@@ -29,16 +29,18 @@ function hostOrigin(trigger) {
 }
 function renderNavigation() {
     const origin = returnPath.at(-1);
-    const originPage = origin ? navigation.pageFor(origin.page) : null;
+    const fallbackToSettings = !origin && page === 'network';
+    const originPage = origin ? navigation.pageFor(origin.page) : (fallbackToSettings ? navigation.pageFor('settings') : null);
     const label = originPage ? '返回' + originPage.label : '';
     const span = byId('context-back')?.querySelector('span');
     if (span && span.textContent !== label) span.textContent = label;
-    if (byId('return-bar')) byId('return-bar').hidden = !origin;
-    navigation.select(page, false, origin?.page);
+    if (byId('return-bar')) byId('return-bar').hidden = !origin && !fallbackToSettings;
+    navigation.select(page, false, origin?.page || 'settings');
 }
 byId('context-back').onclick = () => {
     const origin = returnPath.pop();
     if (origin) void openPage(origin.page, true, origin);
+    else if (page === 'network') void openPage('settings', true);
 };
 
 let directory = '';
@@ -71,42 +73,65 @@ function selectedTargetRadio() {
     return byId('target-mode-selector')?.querySelector('input[name="target-mode"]:checked')?.value || 'local_host';
 }
 
-function isLegacyVmBlocked(selected = selectedTargetRadio()) {
-    return selected === 'legacy_vm' && targetInfo?.legacy_vm_available === false;
+function setTargetRemoteTokenVisible(visible) {
+    const input = byId('target-remote-token');
+    const toggleBtn = byId('target-remote-token-toggle');
+    if (!input || !toggleBtn) return;
+    input.type = visible ? 'text' : 'password';
+    const label = visible ? '隐藏远程管理令牌' : '显示远程管理令牌';
+    toggleBtn.title = label;
+    toggleBtn.setAttribute('aria-label', label);
+    toggleBtn.setAttribute('aria-pressed', String(Boolean(visible)));
+    window.modelcatVisuals?.setIcon(toggleBtn, visible ? 'eyeOff' : 'eye');
+}
+
+byId('target-remote-token-toggle')?.addEventListener('click', () => {
+    const input = byId('target-remote-token');
+    if (input && !input.disabled) setTargetRemoteTokenVisible(input.type === 'password');
+});
+
+function isTargetModeDirty() {
+    const selected = selectedTargetRadio();
+    if (!targetInfo) return true;
+    const currentMode = targetInfo.mode === 'remote_vps' ? 'remote_vps' : 'local_host';
+    if (selected !== currentMode) return true;
+    if (selected === 'local_host') {
+        const bind = (byId('target-local-bind')?.value || '').trim() || '127.0.0.1:19701';
+        const savedBind = (targetInfo.bind || '127.0.0.1:19701').trim();
+        return bind !== savedBind;
+    }
+    const url = (byId('target-remote-url')?.value || '').trim().replace(/\/+$/, '');
+    const savedUrl = (targetInfo.remote_url || '').trim().replace(/\/+$/, '');
+    const label = (byId('target-remote-label')?.value || '').trim();
+    const savedLabel = (targetInfo.remote_label || '').trim();
+    const tokenVal = (byId('target-remote-token')?.value || '').trim();
+    if (url !== savedUrl || label !== savedLabel || Boolean(tokenVal)) return true;
+    return targetInfo.healthy === false;
+}
+
+function updateTargetApplyButton() {
+    const applyBtn = byId('target-mode-apply');
+    if (applyBtn) applyBtn.disabled = switchingTarget || !isTargetModeDirty();
 }
 
 function updateTargetFormFields(selected) {
     const localFields = byId('target-local-fields');
     const remoteFields = byId('target-remote-fields');
-    const legacyFields = byId('target-legacy-fields');
-    if (!localFields || !remoteFields || !legacyFields) return;
+    if (!localFields || !remoteFields) return;
     localFields.hidden = selected !== 'local_host';
     remoteFields.hidden = selected !== 'remote_vps';
-    legacyFields.hidden = selected !== 'legacy_vm';
     byId('target-local-bind').required = selected === 'local_host';
     byId('target-remote-url').required = selected === 'remote_vps';
-    const legacyBlocked = isLegacyVmBlocked(selected);
-    const legacyWarning = byId('target-legacy-unavailable');
-    if (legacyWarning) legacyWarning.hidden = !legacyBlocked;
-    const applyBtn = byId('target-mode-apply');
-    if (applyBtn) applyBtn.disabled = switchingTarget || legacyBlocked;
-}
-
-function updateHostEndpoints(view) {
-    const base = (view?.active_url || ('http://' + (view?.bind || '127.0.0.1:19701'))).replace(/\/+$/, '');
-    const v1 = byId('host-endpoint-v1');
-    const v1beta = byId('host-endpoint-v1beta');
-    if (v1) v1.textContent = base + '/v1';
-    if (v1beta) v1beta.textContent = base + '/v1beta';
-    const list = byId('host-endpoint-list');
-    if (list) list.hidden = view?.mode === 'legacy_vm' && !running;
+    if (selected !== 'remote_vps') setTargetRemoteTokenVisible(false);
+    updateTargetApplyButton();
 }
 
 function syncTargetUi(view) {
     if (!view) return;
+    const uiMode = view.mode === 'remote_vps' ? 'remote_vps' : 'local_host';
     const selector = byId('target-mode-selector');
     if (selector) {
-        const radio = selector.querySelector('input[value="' + view.mode + '"]');
+        const radio = selector.querySelector('input[value="' + uiMode + '"]');
         if (radio) radio.checked = true;
     }
     const localBind = byId('target-local-bind');
@@ -121,15 +146,14 @@ function syncTargetUi(view) {
             ? '已保存管理令牌（留空保持不变）'
             : '输入远程节点的 control.token';
     }
-    updateTargetFormFields(view.mode);
-    updateHostEndpoints(view);
+    updateTargetFormFields(uiMode);
     const badge = byId('target-mode-badge');
     if (badge && window.modelcatVisuals) {
         if (view.mode === 'local_host') {
             window.modelcatVisuals.stateBadge(
                 badge,
                 view.healthy ? 'online' : 'idle',
-                view.healthy ? '本机轻量 · ' + (view.bind || '127.0.0.1:19701') : '本机轻量（未启动）'
+                view.healthy ? '本机模式 · ' + (view.bind || '127.0.0.1:19701') : '本机模式（未启动）'
             );
         } else if (view.mode === 'remote_vps') {
             const prefix = view.remote_label ? view.remote_label + ' · ' : '远程 VPS · ';
@@ -142,7 +166,7 @@ function syncTargetUi(view) {
             window.modelcatVisuals.stateBadge(
                 badge,
                 running ? 'online' : 'idle',
-                running ? '旧版虚拟机 · 运行中' : '旧版虚拟机'
+                running ? '工作区 · 运行中' : '工作区'
             );
         }
     }
@@ -224,7 +248,7 @@ function render() {
 
     const toolsStart = byId('tools-start-workspace');
     byId('tool-vm-state').textContent = !legacy
-        ? '当前为轻量模式（未启用虚拟机）'
+        ? '当前为本机模式'
         : starting ? '启动中' : stopping ? '停止中' : running ? '运行中' : ready && !busy ? '已停止' : '正在检查…';
     byId('tools-network').disabled = busy || !verified;
     byId('tools-network').textContent = running ? '网络设置' : '启动并设置网络';
@@ -236,7 +260,7 @@ function render() {
     window.modelcatVisuals.stateBadge(
         byId('account-state'),
         !legacy ? 'online' : verified ? 'online' : 'idle',
-        !legacy ? '本机轻量模式（免平台登录）' : !ready ? '正在检查' : verified ? '平台 API Key 已验证' : '尚未验证'
+        !legacy ? '本机模式（免平台登录）' : !ready ? '正在检查' : verified ? '平台 API Key 已验证' : '尚未验证'
     );
     byId('path-label').textContent = directory || '正在读取';
     byId('choose').disabled = !legacy || busy || running || !verified;
@@ -302,8 +326,14 @@ function render() {
                     ? '准备就绪后将自动打开此页。'
                     : '启动本机工作区后，即可使用此功能。')
         : starting || running ? '准备就绪后将自动打开此页。' : '启动本机工作区后，即可使用此功能。';
-    byId('offline-start').hidden = !(legacy || local);
-    byId('offline-start').disabled = busy || (running && page !== 'tools');
+    const offlineStart = byId('offline-start');
+    offlineStart.hidden = !(legacy || local || (targetMode === 'remote_vps' && bootFailed));
+    offlineStart.disabled = busy || (running && !bootFailed && page !== 'tools');
+    const offlineStartLabel = bootFailed ? '重新连接' : '启动工作区';
+    if (offlineStart.textContent !== offlineStartLabel) {
+        offlineStart.replaceChildren(document.createTextNode(offlineStartLabel));
+        window.modelcatVisuals?.setIcon(offlineStart, bootFailed ? 'refresh' : 'play');
+    }
     byId('offline-settings').hidden = legacy;
 
     byId('open-network').disabled = !verified || busy || (targetMode === 'remote_vps' && !running);
@@ -311,14 +341,13 @@ function render() {
         ? '打开网络设置'
         : starting ? '正在启动…' : running ? '打开网络设置' : '启动并打开设置';
     byId('network-detail').textContent = !legacy
-        ? '管理全局 CAT 托管出口（网关、API Key 与在线区域）、默认代理、并发上限与完整节点 JSON 配置。'
+        ? '配置默认出站代理、节点并发上限与完整 JSON 配置。'
         : running ? '管理代理规则、工作区出口和连接检测。' : verified ? '此设置使用工作区服务，打开时将启动工作区。' : '验证平台账号后可使用工作区网络设置。';
 
     for (const el of document.querySelectorAll('[data-legacy-vm-only]')) {
         el.hidden = !legacy;
     }
-    const applyBtn = byId('target-mode-apply');
-    if (applyBtn) applyBtn.disabled = switchingTarget || isLegacyVmBlocked();
+    updateTargetApplyButton();
     syncHostCatRelayPanel();
     updateConnectivity();
 }
@@ -350,9 +379,12 @@ function loadGuest(url, destination, fromLaunch = false) {
             if (!guestReady && guestOrigin === expectedOrigin && !isLegacyVm()) {
                 bootFailed = true;
                 handingOff = false;
+                running = false;
+                guestOrigin = '';
+                guest.src = 'about:blank';
                 status.textContent = targetMode === 'remote_vps'
                     ? '连接远程 VPS 超时，请检查远程地址、HTTPS 证书或管理令牌。'
-                    : '本地工作区页面响应超时，请点击重试或检查本地监听地址。';
+                    : '本地工作区页面响应超时，请点击「重新连接」重试或检查本地监听地址。';
                 render();
             }
         }, 10000);
@@ -362,6 +394,14 @@ function loadGuest(url, destination, fromLaunch = false) {
 function sendToGuest(message) {
     if (!guest.contentWindow || !guestOrigin) return;
     guest.contentWindow.postMessage(message, guestOrigin);
+}
+
+function sendRuntimeToGuest() {
+    if (!guestReady) return;
+    sendToGuest({
+        type: 'runtime',
+        health: { ...(runtimeHealth || {}), target_mode: targetMode },
+    });
 }
 
 function skipWorkspaceArrival() {
@@ -420,7 +460,7 @@ function animateWorkspaceArrival(target) {
 
 window.addEventListener('modelcat-runtime', event => {
     runtimeHealth = event.detail;
-    if (guestReady) sendToGuest({ type: 'runtime', health: runtimeHealth });
+    sendRuntimeToGuest();
 });
 
 window.addEventListener('message', event => {
@@ -459,7 +499,7 @@ window.addEventListener('message', event => {
         clearGuestLoadTimer();
         guestReady = true;
         bootFailed = false;
-        if (runtimeHealth) sendToGuest({ type: 'runtime', health: runtimeHealth });
+        sendRuntimeToGuest();
         if (usesGuest(page) && message.page !== page) sendToGuest({ type: 'page', page });
         const moving = handingOff && allowArrivalMotion && !document.hidden && document.hasFocus()
             && page === 'overview' && message.arrival && animateWorkspaceArrival(message.arrival);
@@ -525,6 +565,10 @@ async function openPage(destination, moveFocus = false, restoreOrigin) {
     if (!next) return;
     if (stopping || (!running && destination === 'network')) return;
     const previous = page;
+    if (previous === 'settings' && destination !== 'settings') {
+        setTargetRemoteTokenVisible(false);
+        setHostCatRelayKeyVisible(false);
+    }
     if (destination !== 'overview') skipWorkspaceArrival();
     if (guestReady && usesGuest(previous) && !usesGuest(destination)) sendToGuest({ type: 'workspace-hidden' });
     page = destination;
@@ -645,9 +689,7 @@ async function startWorkspace() {
         handingOff = false;
         startFailed = !running;
         bootFailed = !running && isLocalHost();
-        status.textContent = String(error).includes('Lima 状态检查超时')
-            ? '无法读取虚拟机状态。请在设置中重新选择工作区目录后重试。'
-            : String(error);
+        status.textContent = String(error);
     } finally {
         busy = stopping;
         starting = false;
@@ -656,24 +698,36 @@ async function startWorkspace() {
     }
 }
 
-for (const btn of document.querySelectorAll('[data-copy-target]')) {
-    let timer;
-    btn.addEventListener('click', async () => {
-        const text = byId(btn.dataset.copyTarget)?.textContent?.trim();
-        if (!text) return;
-        try {
-            await navigator.clipboard.writeText(text);
-            clearTimeout(timer);
-            window.modelcatVisuals?.setIcon(btn, 'check');
-            btn.title = '已复制';
-            timer = setTimeout(() => {
-                window.modelcatVisuals?.setIcon(btn, 'copy');
-                btn.title = '复制';
-            }, 1600);
-        } catch (error) {
-            status.textContent = '复制失败：' + String(error);
+async function retryRemoteVps() {
+    if (targetMode !== 'remote_vps' || busy) return;
+    busy = true;
+    bootFailed = false;
+    status.textContent = '正在重新连接远程 VPS…';
+    render();
+    try {
+        const view = await invoke('host_target_get');
+        targetInfo = view;
+        syncTargetUi(view);
+        if (!view?.active_url || view.healthy === false) {
+            running = false;
+            bootFailed = true;
+            status.textContent = '无法连接到远程 VPS，请检查地址、服务状态或管理令牌。';
+            return;
         }
-    });
+        running = true;
+        guestReady = false;
+        guestOrigin = '';
+        runtimeHealth = { vm_running: true, node_running: true };
+        status.textContent = '';
+        loadGuest(buildTargetGuestUrl(view), usesGuest(page) ? page : 'overview');
+    } catch (error) {
+        running = false;
+        bootFailed = true;
+        status.textContent = String(error);
+    } finally {
+        busy = false;
+        render();
+    }
 }
 
 function syncResourceControls() {
@@ -921,9 +975,17 @@ byId('target-mode-selector')?.addEventListener('change', () => {
     if (feedback) feedback.textContent = '';
 });
 
+for (const id of ['target-local-bind', 'target-remote-url', 'target-remote-token', 'target-remote-label']) {
+    byId(id)?.addEventListener('input', () => {
+        updateTargetApplyButton();
+        const feedback = byId('target-mode-status');
+        if (feedback) feedback.textContent = '';
+    });
+}
+
 byId('target-mode-form')?.addEventListener('submit', async event => {
     event.preventDefault();
-    if (switchingTarget) return;
+    if (switchingTarget || !isTargetModeDirty()) return;
     const feedback = byId('target-mode-status');
     const selected = selectedTargetRadio();
     let mode;
@@ -931,7 +993,7 @@ byId('target-mode-form')?.addEventListener('submit', async event => {
     if (selected === 'local_host') {
         const bind = byId('target-local-bind').value.trim() || '127.0.0.1:19701';
         mode = { mode: 'local_host', bind };
-    } else if (selected === 'remote_vps') {
+    } else {
         const baseUrl = byId('target-remote-url').value.trim();
         const label = byId('target-remote-label').value.trim();
         const tokenInput = byId('target-remote-token').value.trim();
@@ -942,21 +1004,16 @@ byId('target-mode-form')?.addEventListener('submit', async event => {
         }
         mode = { mode: 'remote_vps', base_url: baseUrl, label: label || null };
         remoteToken = tokenInput || null;
-    } else {
-        if (isLegacyVmBlocked('legacy_vm')) {
-            feedback.textContent = '当前轻量预览版未打包 Lima 虚拟机运行时，请使用本机轻量模式或远程 Linux VPS';
-            return;
-        }
-        mode = { mode: 'legacy_vm' };
     }
 
     switchingTarget = true;
-    feedback.textContent = '正在切换连接目标…';
+    feedback.textContent = selected === 'remote_vps' ? '正在验证并连接远程节点…' : '正在切换连接目标…';
     render();
     try {
         const view = await invoke('host_target_set', { mode, remoteToken });
         const tokenField = byId('target-remote-token');
         if (tokenField) tokenField.value = '';
+        setTargetRemoteTokenVisible(false);
         guestReady = false;
         guestOrigin = '';
         guest.removeAttribute('src');
@@ -976,12 +1033,12 @@ byId('target-mode-form')?.addEventListener('submit', async event => {
             stopping = false;
             startFailed = false;
             runtimeHealth = { vm_running: true, node_running: true };
-            feedback.textContent = '已切换到本机轻量模式（' + view.bind + '）';
+            feedback.textContent = '已切换到本机模式（' + view.bind + '）';
             page = 'overview';
             savePage();
             render();
             loadGuest(buildTargetGuestUrl(view), 'overview');
-        } else if (view.mode === 'remote_vps') {
+        } else {
             verified = true;
             ready = true;
             running = Boolean(view.active_url) && view.healthy !== false;
@@ -990,27 +1047,11 @@ byId('target-mode-form')?.addEventListener('submit', async event => {
             startFailed = false;
             bootFailed = Boolean(view.active_url) && view.healthy === false;
             runtimeHealth = { vm_running: true, node_running: view.healthy !== false };
-            if (view.healthy) {
-                feedback.textContent = '已连接到远程 VPS';
-                page = 'overview';
-                savePage();
-                render();
-                if (view.active_url) loadGuest(buildTargetGuestUrl(view), 'overview');
-            } else {
-                feedback.textContent = '已保存远程 VPS 配置，但暂未检测到健康响应（请检查地址、防火墙或服务状态后再切回首页）。';
-                page = 'settings';
-                savePage();
-                render();
-            }
-        } else {
-            verified = false;
-            running = false;
-            ready = false;
-            busy = true;
-            stopping = false;
-            runtimeHealth = undefined;
-            feedback.textContent = '已切换到旧版虚拟机模式';
-            await restoreLegacyVm();
+            feedback.textContent = '已连接到远程 VPS';
+            page = 'overview';
+            savePage();
+            render();
+            if (view.active_url) loadGuest(buildTargetGuestUrl(view), 'overview');
         }
     } catch (error) {
         feedback.textContent = '切换失败：' + String(error);
@@ -1085,7 +1126,11 @@ byId('start').onclick = () => {
     if (running) void openPage('overview', true);
     else void startWorkspace();
 };
-byId('offline-start').onclick = byId('tools-start-workspace').onclick = startWorkspace;
+byId('offline-start').onclick = () => {
+    if (targetMode === 'remote_vps') void retryRemoteVps();
+    else void startWorkspace();
+};
+byId('tools-start-workspace').onclick = startWorkspace;
 byId('offline-settings').onclick = () => void openPage('settings', true);
 
 byId('platform-logout').onclick = async () => {
@@ -1216,6 +1261,22 @@ byId('host-cat-relay-key-toggle')?.addEventListener('click', () => {
     if (input && !input.disabled) setHostCatRelayKeyVisible(input.type === 'password');
 });
 
+function isHostCatRelayDirty() {
+    if (!hostCatRelayState) return false;
+    const gwVal = (byId('host-cat-relay-gateway-input')?.value || '').trim();
+    const savedGw = (hostCatRelayState.gateway_url || '').trim();
+    const keyVal = (byId('host-cat-relay-key-input')?.value || '').trim();
+    return gwVal !== savedGw || Boolean(keyVal);
+}
+
+function updateHostCatRelaySaveButton() {
+    const saveBtn = byId('host-cat-relay-save-btn');
+    if (!saveBtn) return;
+    const dirty = isHostCatRelayDirty();
+    hostCatRelayDirty = dirty;
+    saveBtn.disabled = hostCatRelayBusy || !isHostCatRelayOnline() || !dirty;
+}
+
 function setHostCatRelayControlsDisabled(disabled) {
     for (const id of [
         'host-cat-relay-gateway-input',
@@ -1223,11 +1284,12 @@ function setHostCatRelayControlsDisabled(disabled) {
         'host-cat-relay-key-toggle',
         'host-cat-relay-probe-regions',
         'host-cat-relay-clear-key',
-        'host-cat-relay-save-btn',
     ]) {
         const el = byId(id);
         if (el) el.disabled = Boolean(disabled);
     }
+    const saveBtn = byId('host-cat-relay-save-btn');
+    if (saveBtn) saveBtn.disabled = Boolean(disabled) || !isHostCatRelayDirty();
 }
 
 function renderHostCatRelayConfig(cfg) {
@@ -1272,6 +1334,7 @@ function renderHostCatRelayConfig(cfg) {
             : '加密保存在本机钥匙串，全局所有 CAT 托管账号共用，绝不以明文存储或返回。';
     }
     if (clearBtn) clearBtn.hidden = !cfg.has_api_key;
+    updateHostCatRelaySaveButton();
 }
 
 function renderHostCatRelayRegionsPills(res) {
@@ -1372,15 +1435,39 @@ async function loadHostCatRelaySettings(probeRegions = true) {
 
 function syncHostCatRelayPanel(forceLoad = false) {
     const form = byId('host-cat-relay-form');
-    const offlineHint = byId('host-cat-relay-offline');
+    const offlineBar = byId('host-cat-relay-offline');
+    const offlineStartBtn = byId('host-cat-relay-start-btn');
     if (!form) return;
     const online = isHostCatRelayOnline();
-    if (offlineHint) offlineHint.hidden = online;
+    if (offlineBar) offlineBar.hidden = online;
+    if (offlineStartBtn) {
+        offlineStartBtn.hidden = online || !isLocalHost();
+        offlineStartBtn.disabled = busy || starting || stopping;
+        const label = starting ? '正在启动…' : '启动工作区';
+        if (offlineStartBtn.textContent !== label) {
+            offlineStartBtn.replaceChildren(document.createTextNode(label));
+            window.modelcatVisuals?.setIcon(offlineStartBtn, 'play');
+        }
+    }
     form.dataset.offline = String(!online);
     if (!online) {
         hostCatRelayWasOnline = false;
         hostCatRelayLoaded = false;
+        hostCatRelayDirty = false;
         hostCatRelayState = null;
+        setHostCatRelayKeyVisible(false);
+        const gwInput = byId('host-cat-relay-gateway-input');
+        if (gwInput) {
+            gwInput.value = '';
+            gwInput.placeholder = 'https://token.opendot.pro';
+        }
+        const keyInput = byId('host-cat-relay-key-input');
+        if (keyInput) {
+            keyInput.value = '';
+            keyInput.placeholder = '粘贴平台 API Key (sk-...)';
+        }
+        const keyHint = byId('host-cat-relay-key-hint');
+        if (keyHint) keyHint.textContent = '加密保存在本机钥匙串，全局所有 CAT 托管账号共用，绝不以明文存储或返回。';
         setHostCatRelayControlsDisabled(true);
         const badge = byId('host-cat-relay-status-badge');
         if (badge && window.modelcatVisuals) window.modelcatVisuals.stateBadge(badge, 'idle', '工作区未启动');
@@ -1406,13 +1493,17 @@ function syncHostCatRelayPanel(forceLoad = false) {
     }
 }
 
+byId('host-cat-relay-start-btn')?.addEventListener('click', () => {
+    if (isLocalHost() && !busy) void startWorkspace();
+});
+
 byId('host-cat-relay-gateway-input')?.addEventListener('input', () => {
-    hostCatRelayDirty = true;
-    setHostCatRelaySaveStatus('有未保存的更改');
+    updateHostCatRelaySaveButton();
+    setHostCatRelaySaveStatus(hostCatRelayDirty ? '有未保存的更改' : '');
 });
 byId('host-cat-relay-key-input')?.addEventListener('input', () => {
-    hostCatRelayDirty = true;
-    setHostCatRelaySaveStatus('有未保存的更改');
+    updateHostCatRelaySaveButton();
+    setHostCatRelaySaveStatus(hostCatRelayDirty ? '有未保存的更改' : '');
 });
 
 byId('host-cat-relay-form')?.addEventListener('submit', async event => {
@@ -1489,6 +1580,12 @@ byId('host-cat-relay-clear-key')?.addEventListener('click', async () => {
 
 byId('host-cat-relay-probe-regions')?.addEventListener('click', () => {
     if (hostCatRelayBusy || !isHostCatRelayOnline()) return;
+    const pendingKey = byId('host-cat-relay-key-input')?.value.trim() || '';
+    if (pendingKey) {
+        setHostCatRelaySaveStatus('请先点击「保存配置」保存新 Key（保存时会自动校验）', 'warn');
+        byId('host-cat-relay-save-btn')?.focus();
+        return;
+    }
     const gw = byId('host-cat-relay-gateway-input')?.value.trim() || '';
     void probeHostCatRelayRegions(gw);
 });

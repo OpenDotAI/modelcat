@@ -74,8 +74,8 @@
         const s = data.latest;
         const live = s && data.now - s.stamp < 20;
         el('monitor-time').textContent = s ? '最近采样 ' + clock(s.stamp) : '';
-        el('monitor-message').textContent = !s ? '等待虚拟机首次采样…' : !live ? '采样已中断，图中显示最近记录。' : '';
-        chart('cpu',['cpu'],live ? s.cpu.toFixed(1)+'%' : '—','虚拟机全部核心',100);
+        el('monitor-message').textContent = !s ? '等待工作区首次采样…' : !live ? '采样已中断，图中显示最近记录。' : '';
+        chart('cpu',['cpu'],live ? s.cpu.toFixed(1)+'%' : '—','工作区全部核心',100);
         chart('mem',['mem'],live ? size(s.mem) : '—',s ? '共 '+size(s.ram) : '',s?.ram || 1);
         chart('net',['rx','tx'],live ? '↓ '+rate(s.rx)+'　↑ '+rate(s.tx) : '—','接收（实线） · 发送（虚线）');
         chart('disk',['rd','wr'],live ? '读 '+rate(s.rd)+'　写 '+rate(s.wr) : '—',
@@ -95,7 +95,7 @@
         }).catch(() => {
             if (request !== revision) return;
             el('vm-free').textContent = '';
-            el('monitor-message').textContent = '暂时无法读取虚拟机用量，正在重试。';
+            el('monitor-message').textContent = '暂时无法读取工作区用量，正在重试。';
         }).finally(() => {
             if (request === revision) timer = setTimeout(refresh, 5000);
         });

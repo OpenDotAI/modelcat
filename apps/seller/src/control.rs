@@ -431,10 +431,23 @@ async fn status(State(app): State<Arc<App>>) -> Response {
 async fn config(State(app): State<Arc<App>>) -> Response {
     Json(json!(app.config.read().await.clone())).into_response()
 }
-async fn save_config(State(app): State<Arc<App>>, Json(cfg): Json<Config>) -> Response {
+async fn save_config(State(app): State<Arc<App>>, Json(mut raw): Json<Value>) -> Response {
+    let _guard = app.mutation.lock().await;
     let prev_cat_relay = app.config.read().await.cat_relay.clone();
+    let has_explicit_cat_relay = raw.get("cat_relay").is_some_and(|v| !v.is_null());
+    if let Some(obj) = raw.as_object_mut() {
+        if !has_explicit_cat_relay {
+            if let Ok(val) = serde_json::to_value(&prev_cat_relay) {
+                obj.insert("cat_relay".into(), val);
+            }
+        }
+    }
+    let cfg: Config = match serde_json::from_value(raw) {
+        Ok(cfg) => cfg,
+        Err(e) => return error(format!("配置格式无效：{e}")),
+    };
     let next_cat_relay = cfg.cat_relay.clone();
-    match app.save_config(cfg).await {
+    match app.save_config_locked(cfg).await {
         Ok(()) => {
             if prev_cat_relay != next_cat_relay {
                 app.cat_relays.shutdown();

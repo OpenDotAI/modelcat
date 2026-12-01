@@ -15,6 +15,7 @@
     const trial = byId('inference-form');
     const modelSelect = byId('local-model');
     const send = byId('inference-submit');
+    const stopTrialBtn = byId('inference-stop');
     const workbench = trial.closest('.trial-workbench');
     const promptField = trial.elements.prompt;
     const editor = byId('prompt-editor');
@@ -100,6 +101,7 @@
     let signature = '';
     let wizardTrigger;
     let testing = false;
+    let trialController = null;
     let trialTrace = '';
     let trialRequestId = '';
     let trialModel = '';
@@ -115,6 +117,7 @@
     const isAgyFamily = c => isAntigravity(c) || isGeminiKey(c);
     const isCodexOauth = c => Boolean(c?.oauth && c?.protocol !== 'antigravity');
     const isLocalOllama = c => c?.protocol === 'ollama';
+    const isCustomApi = c => !isAgyFamily(c) && !isCodexOauth(c) && !isLocalOllama(c);
 
     function normalizeProxyUrl(raw) {
         const trimmed = String(raw || '').trim();
@@ -161,7 +164,7 @@
         cat_relay: '经 CAT 平台按区域锁定加密出口，不依赖本机梯子',
         dedicated_proxy: '为当前账号绑定专属代理地址（如独立住宅 IP 或本地代理端口），绝不读取系统代理',
         inherit_workspace: '自动跟随「设置」中的全局代理或本机系统代理；未开启代理时自动直连（适合海外合规区或已开本机代理）',
-        direct: '当前账号使用旧版「强制直连」模式（点击上方任一模式可切换）',
+        direct: '当前账号使用「强制直连」模式（点击上方任一模式可切换）',
     };
 
     function formatCatRegion(region) {
@@ -226,6 +229,7 @@
         const badges = list.querySelectorAll('[data-cooldown-until]');
         if (!badges.length) return;
         const nowSec = Math.floor(Date.now() / 1000);
+        let expiredAny = false;
         for (const badge of badges) {
             const until = Number(badge.dataset.cooldownUntil);
             if (!Number.isFinite(until)) continue;
@@ -233,13 +237,13 @@
             if (rem > 0) {
                 badge.textContent = '冷却中 · ' + rem + 's';
             } else {
-                badge.textContent = '健康';
-                badge.dataset.state = 'ok';
+                badge.textContent = '可重试';
+                badge.dataset.state = 'pending';
                 delete badge.dataset.cooldownUntil;
-                const dot = badge.closest('.connection-row')?.querySelector('.status-dot');
-                if (dot) dot.dataset.state = 'ok';
+                expiredAny = true;
             }
         }
+        if (expiredAny) void refresh?.().catch(() => {});
     }, 1000);
 
     function node(tag, text) {
@@ -283,7 +287,7 @@
     }
 
     function showSource(next, focus = false) {
-        const normalized = ['all', 'agy', 'codex', 'local'].includes(next) ? next : 'all';
+        const normalized = ['all', 'agy', 'codex', 'local', 'custom'].includes(next) ? next : 'all';
         const option = sources.querySelector('input[value="' + normalized + '"]');
         if (option) option.checked = true;
         if (source !== normalized) {
@@ -434,6 +438,7 @@
         agy: { label: '添加 AGY 账号', icon: 'plus', category: 'agy' },
         codex: { label: '添加 Codex 账号', icon: 'plus', category: 'codex' },
         local: { label: '添加本地模型', icon: 'plus', category: 'ollama' },
+        custom: { label: '添加自定义接口', icon: 'plus', category: 'custom' },
     };
 
     function updateToolbarAction() {
@@ -447,14 +452,17 @@
         const agyCount = connections.filter(isAgyFamily).length;
         const codexCount = connections.filter(isCodexOauth).length;
         const localCount = connections.filter(isLocalOllama).length;
+        const customCount = connections.filter(isCustomApi).length;
         const allEl = byId('filter-count-all');
         const agyEl = byId('filter-count-agy');
         const codexEl = byId('filter-count-codex');
         const localEl = byId('filter-count-local');
+        const customEl = byId('filter-count-custom');
         if (allEl) allEl.textContent = String(connections.length);
         if (agyEl) agyEl.textContent = String(agyCount);
         if (codexEl) codexEl.textContent = String(codexCount);
         if (localEl) localEl.textContent = String(localCount);
+        if (customEl) customEl.textContent = String(customCount);
     }
 
     function renderConnections() {
@@ -466,7 +474,9 @@
                 ? connections.filter(isAgyFamily)
                 : source === 'codex'
                     ? connections.filter(isCodexOauth)
-                    : connections.filter(isLocalOllama);
+                    : source === 'local'
+                        ? connections.filter(isLocalOllama)
+                        : connections.filter(isCustomApi);
 
         if (!visible.length) {
             const card = document.createElement('div');
@@ -477,14 +487,18 @@
                     ? '暂无 Codex 账号'
                     : source === 'local'
                         ? '暂无本地模型 (Ollama)'
-                        : '尚未添加模型连接');
+                        : source === 'custom'
+                            ? '暂无自定义 API 接口'
+                            : '尚未添加模型连接');
             const desc = node('p', source === 'agy'
                 ? '支持 Google OAuth 登录或 Gemini API Key，可选 CAT 托管或自定义代理出口锁。'
                 : source === 'codex'
                     ? '连接你的 ChatGPT / Codex 订阅账号，支持多账号池化与定向测试。'
                     : source === 'local'
                         ? '连接本机或局域网内的 Ollama 服务，自动发现本地模型并可用于本地调用或卖家中心报价。'
-                        : '添加 AGY、Codex、本地 Ollama 或兼容 API 后，即可在「本地调用」一键启动托管会话与调试，或在「卖家中心」提交报价。');
+                        : source === 'custom'
+                            ? '接入 OpenAI Chat / Responses、Anthropic Messages 等兼容 API 接口，可用于本地调试或卖家中心对外报价。'
+                            : '添加 AGY、Codex、本地 Ollama 或兼容 API 后，即可在「本地调用」一键启动托管会话与调试，或在「卖家中心」提交报价。');
             const actions = document.createElement('div');
             actions.className = 'controls';
             if (source === 'all') {
@@ -492,7 +506,8 @@
                 agyBtn.className = 'primary';
                 const codexBtn = button('添加 Codex 账号', () => openAdd('codex', codexBtn), 'plus');
                 const ollamaBtn = button('本地模型 (Ollama)', () => openAdd('ollama', ollamaBtn), 'chip');
-                actions.append(agyBtn, codexBtn, ollamaBtn);
+                const customBtn = button('自定义接口', () => openAdd('custom', customBtn), 'cloud');
+                actions.append(agyBtn, codexBtn, ollamaBtn, customBtn);
             } else if (source === 'agy') {
                 const btn = button('添加 AGY 账号', () => openAdd('agy', btn), 'plus');
                 btn.className = 'primary';
@@ -503,6 +518,10 @@
                 actions.append(btn);
             } else if (source === 'local') {
                 const btn = button('添加本地模型', () => openAdd('ollama', btn), 'chip');
+                btn.className = 'primary';
+                actions.append(btn);
+            } else if (source === 'custom') {
+                const btn = button('添加自定义接口', () => openAdd('custom', btn), 'cloud');
                 btn.className = 'primary';
                 actions.append(btn);
             }
@@ -620,11 +639,12 @@
                 renderConnections();
                 try {
                     await api('/api/connections/' + connection.id + '/check', {});
+                    await refresh();
+                    confirmChange(connection.label + ' 模型列表已刷新');
                 } finally {
                     checking.delete(connection.id);
+                    renderConnections();
                 }
-                await refresh();
-                confirmChange(connection.label + ' 模型列表已刷新');
             }), 'refresh');
             checkBtn.className = 'icon-action';
             checkBtn.title = '刷新模型列表';
@@ -685,6 +705,10 @@
                 const useModel = button('调试', () => openModelTest(model.id, useModel), 'play');
                 useModel.className = 'model-try';
                 useModel.dataset.model = model.id;
+                if (connection.enabled === false) {
+                    useModel.disabled = true;
+                    useModel.title = '请先启用此连接';
+                }
                 entry.append(info, useModel);
                 modelsList.append(entry);
             }
@@ -765,6 +789,34 @@
     let drawerUserPickedRegion = '';
     let editingHasLegacyCatKey = false;
     let drawerCatQuickOpen = false;
+    let egressModeUserTouched = false;
+    let catRelayPrefetched = false;
+
+    function defaultEgressModeForOAuthAccount() {
+        return catRelayConfig?.ready ? 'cat_relay' : 'inherit_workspace';
+    }
+
+    async function prefetchCatRelayReady(upgradeAddForm = false) {
+        if (!api) return;
+        try {
+            const cfg = await api('/api/cat-relay/config');
+            catRelayConfig = cfg;
+            catRelayPrefetched = true;
+            if (
+                upgradeAddForm
+                && !editing
+                && wizard.open
+                && (drawerCategory === 'agy' || drawerCategory === 'codex')
+                && !egressModeUserTouched
+                && cfg?.ready
+                && egressModeSelect.value === 'inherit_workspace'
+            ) {
+                setEgressMode('cat_relay');
+            }
+        } catch {
+            // Silent best-effort prefetch; inherit_workspace stays safe default.
+        }
+    }
 
     function setDrawerCatQuickFeedback(text, tone = '') {
         if (!drawerCatQuickFeedback) return;
@@ -1045,7 +1097,7 @@
     function setEgressMode(mode) {
         const clean = ['cat_relay', 'dedicated_proxy', 'inherit_workspace', 'direct'].includes(mode)
             ? mode
-            : 'dedicated_proxy';
+            : 'inherit_workspace';
         egressModeSelect.value = clean;
         for (const btn of egressSegmented.querySelectorAll('button[data-mode]')) {
             btn.setAttribute('aria-pressed', String(btn.dataset.mode === clean));
@@ -1054,7 +1106,10 @@
     }
 
     for (const btn of egressSegmented.querySelectorAll('button[data-mode]')) {
-        btn.addEventListener('click', () => setEgressMode(btn.dataset.mode));
+        btn.addEventListener('click', () => {
+            egressModeUserTouched = true;
+            setEgressMode(btn.dataset.mode);
+        });
     }
 
     function updateNetworkPolicyFields() {
@@ -1069,7 +1124,7 @@
         proxyUrlField.hidden = !dedicated;
         proxyUrlInput.required = showBox && dedicated;
         proxyUrlInput.setCustomValidity('');
-        strictLockRow.hidden = mode === 'direct';
+        strictLockRow.hidden = mode === 'direct' || mode === 'inherit_workspace';
         if (showBox && isCatRelay) {
             void loadDrawerCatRelay(false);
         }
@@ -1116,8 +1171,9 @@
         return true;
     }
 
-    function populateNetworkPolicy(policy, defaultMode = 'dedicated_proxy', defaultStrict = true, hasCatRelayKey = false) {
+    function populateNetworkPolicy(policy, defaultMode = 'inherit_workspace', defaultStrict = true, hasCatRelayKey = false) {
         const mode = policy?.mode || defaultMode;
+        egressModeUserTouched = false;
         editingHasLegacyCatKey = Boolean(hasCatRelayKey);
         drawerSavedCatRegion = mode === 'cat_relay' ? String(policy?.region || '').trim().toLowerCase() : '';
         drawerUserPickedRegion = '';
@@ -1140,7 +1196,7 @@
         const mode = egressModeSelect.value || 'inherit_workspace';
         const policy = {
             mode,
-            strict_egress_lock: mode === 'direct' ? false : Boolean(strictLockInput.checked),
+            strict_egress_lock: (mode === 'direct' || mode === 'inherit_workspace') ? false : Boolean(strictLockInput.checked),
         };
         if (mode === 'dedicated_proxy') {
             policy.proxy_url = normalizeProxyUrl(proxyUrlInput.value);
@@ -1203,11 +1259,29 @@
         }
     }
 
+    function showSecretField(input, toggleBtn, visible, showLabel, hideLabel) {
+        if (!input || !toggleBtn) return;
+        input.type = visible ? 'text' : 'password';
+        const label = visible ? hideLabel : showLabel;
+        toggleBtn.title = label;
+        toggleBtn.setAttribute('aria-label', label);
+        toggleBtn.setAttribute('aria-pressed', String(Boolean(visible)));
+        window.modelcatVisuals.setIcon(toggleBtn, visible ? 'eyeOff' : 'eye');
+    }
+    const agyCallbackToggle = byId('agy-callback-toggle');
+    const codexCallbackInput = byId('codex-callback');
+    const codexCallbackToggle = byId('codex-callback-toggle');
+    const showAgyCallback = visible => showSecretField(agyCallbackInput, agyCallbackToggle, visible, '显示回调内容', '隐藏回调内容');
+    const showCodexCallback = visible => showSecretField(codexCallbackInput, codexCallbackToggle, visible, '显示回调内容', '隐藏回调内容');
+    agyCallbackToggle?.addEventListener('click', () => showAgyCallback(agyCallbackInput.type === 'password'));
+    codexCallbackToggle?.addEventListener('click', () => showCodexCallback(codexCallbackInput.type === 'password'));
+
     function cancelDevice() {
         const attempt = deviceAttempt;
         closeAuthorizationWindow(attempt);
         deviceAttempt = null;
-        byId('codex-callback').value = '';
+        if (codexCallbackInput) codexCallbackInput.value = '';
+        showCodexCallback(false);
         byId('codex-login-method').disabled = false;
         setPolicyDisabled(false);
         if (attempt?.id) void api('/api/connections/codex/' + attempt.id + '/cancel', {}).catch(() => {});
@@ -1221,6 +1295,7 @@
         closeAuthorizationWindow(attempt);
         antigravityAttempt = null;
         agyCallbackInput.value = '';
+        showAgyCallback(false);
         agyPendingBox.hidden = true;
         agyFlowHint.textContent = '';
         setPolicyDisabled(false);
@@ -1410,6 +1485,7 @@
         const body = (raw.includes('://') || raw.includes('state=')) ? { url: raw } : { code: raw };
         const res = await api('/api/connections/antigravity/' + attempt.id + '/callback', body);
         agyCallbackInput.value = '';
+        showAgyCallback(false);
         if (res?.connection) completeAntigravityFlow(attempt, res.connection);
     });
 
@@ -1487,8 +1563,13 @@
 
     byId('codex-submit-callback').onclick = event => run(event.currentTarget, formError, async () => {
         if (!deviceAttempt?.id) return;
-        await api('/api/connections/codex/' + deviceAttempt.id + '/callback', { url: byId('codex-callback').value });
-        byId('codex-callback').value = '';
+        const raw = codexCallbackInput.value.trim();
+        if (!raw) throw new Error('请先粘贴回调地址');
+        await api('/api/connections/codex/' + deviceAttempt.id + '/callback', { url: raw });
+        codexCallbackInput.value = '';
+        showCodexCallback(false);
+        byId('codex-wait-status').textContent = '已提交回调，正在完成授权…';
+        confirmChange('已提交回调，正在完成授权…');
     });
 
     byId('codex-login-method').onchange = updateProtocol;
@@ -1578,7 +1659,12 @@
         window.modelcatVisuals.setIcon(keyToggle, visible ? 'eyeOff' : 'eye');
     }
     keyToggle.onclick = () => showKey(keyInput.type === 'password');
-    form.addEventListener('reset', () => showKey(false));
+    form.addEventListener('reset', () => {
+        showKey(false);
+        showAgyCallback(false);
+        showCodexCallback(false);
+        showDrawerCatQuickKey(false);
+    });
 
     function openWizard(trigger) {
         wizardTrigger = trigger;
@@ -1626,14 +1712,16 @@
             wizardTitle.textContent = '添加 AGY 账号';
             window.modelcatVisuals.setIcon(wizardTitle, 'shield');
             setAgyAuth('antigravity');
-            populateNetworkPolicy(null, 'dedicated_proxy', true);
+            populateNetworkPolicy(null, defaultEgressModeForOAuthAccount(), true);
+            if (!catRelayPrefetched) void prefetchCatRelayReady(true);
         } else if (category === 'codex') {
             wizardTitle.textContent = '添加 Codex 账号';
             window.modelcatVisuals.setIcon(wizardTitle, 'terminal');
             authSelect.value = 'oauth';
             form.elements.protocol.value = 'responses';
-            populateNetworkPolicy(null, 'dedicated_proxy', true);
+            populateNetworkPolicy(null, defaultEgressModeForOAuthAccount(), true);
             updateProtocol();
+            if (!catRelayPrefetched) void prefetchCatRelayReady(true);
         } else if (category === 'ollama') {
             wizardTitle.textContent = '添加本地模型 (Ollama)';
             window.modelcatVisuals.setIcon(wizardTitle, 'chip');
@@ -1700,12 +1788,32 @@
         form.elements.label.focus();
     }
 
+    function abortTrialStream() {
+        if (trialController) {
+            trialController.abort();
+            trialController = null;
+        }
+    }
+
+    stopTrialBtn?.addEventListener('click', () => {
+        abortTrialStream();
+    });
+
     const trialPanel = window.modelcatDrawer(trialDrawer, byId('model-trial-close'), {
-        beforeClose: resetTrialDetails,
+        beforeClose: () => {
+            abortTrialStream();
+            resetTrialDetails();
+        },
         afterClose: finishTrial
     });
     const connectionPanel = window.modelcatDrawer(wizard, byId('connection-cancel'), {
-        beforeClose: () => { cancelActiveOAuth(); showKey(false); },
+        beforeClose: () => {
+            cancelActiveOAuth();
+            showKey(false);
+            showAgyCallback(false);
+            showCodexCallback(false);
+            showDrawerCatQuickKey(false);
+        },
         afterClose: finishForm
     });
 
@@ -1811,15 +1919,7 @@
                             network_policy: nextPolicy,
                             enabled: enabledInput.checked,
                         };
-                        try {
-                            value = await api(endpoint, codexPayload);
-                        } catch (err) {
-                            if (String(err.message).includes('重新授权')) {
-                                value = await api(endpoint + '/rename', { label });
-                            } else {
-                                throw err;
-                            }
-                        }
+                        value = await api(endpoint, codexPayload);
                     } else {
                         value = await api(endpoint + '/rename', { label });
                     }
@@ -1966,7 +2066,9 @@
         if (pickerTrigger.disabled) closePicker();
         localTest.disabled = !modelSelect.value;
         byId('local-setup').hidden = !!modelSelect.value;
+        send.hidden = testing;
         send.disabled = !available || !promptField.value.trim() || testing;
+        if (stopTrialBtn) stopTrialBtn.hidden = !testing;
         byId('copy-model').disabled = !modelSelect.value;
     }
 
@@ -1993,7 +2095,7 @@
     }
 
     async function readTrial(response, output, started) {
-        let first, last, tokens, limited = false;
+        let first, last, tokens, limited = false, incomplete = false, incompleteReason = '';
         let terminal = false;
         const limit = response.headers.get('x-modelcat-output-limit');
         function metadata(value) {
@@ -2005,6 +2107,7 @@
                 || value.choices?.[0]?.finish_reason === 'length'
                 || value.incomplete_details?.reason === 'max_output_tokens'
                 || value.candidates?.[0]?.finishReason === 'MAX_TOKENS';
+            if (value.incomplete_details?.reason) incompleteReason = String(value.incomplete_details.reason);
         }
         function append(text) {
             if (!text) return;
@@ -2029,6 +2132,9 @@
             }
             const unwrapped = event.response || event;
             metadata(unwrapped);
+            if (event.type === 'response.incomplete') {
+                incomplete = true;
+            }
             const choice = unwrapped.choices?.[0];
             append(choice?.delta?.content || unwrapped.delta?.text || (event.type === 'response.output_text.delta' ? event.delta : '') || extractGeminiText(unwrapped));
             terminal ||= Boolean(choice?.finish_reason)
@@ -2064,6 +2170,7 @@
             const value = await response.json();
             const unwrapped = value.response || value;
             metadata(unwrapped);
+            if (unwrapped.status === 'incomplete') incomplete = true;
             output.textContent = unwrapped.choices?.[0]?.message?.content
                 || unwrapped.content?.filter(i => i.type === 'text').map(i => i.text).join('\n')
                 || unwrapped.output_text
@@ -2077,7 +2184,9 @@
             perToken: tokens > 1 && last > first ? (last - first) / (tokens - 1) : null,
             tokens,
             limit,
-            limited
+            limited,
+            incomplete,
+            incompleteReason,
         };
     }
 
@@ -2092,6 +2201,8 @@
         collapseComposer();
         const output = byId('inference-output');
         testing = true;
+        const controller = new AbortController();
+        trialController = controller;
         workbench.dataset.phase = 'sending';
         trialModel = debugTarget?.id || modelSelect.value;
         const prompt = promptField.value;
@@ -2105,6 +2216,8 @@
         modelSelect.disabled = true;
         trialRequestId = '';
         resetTrialDetails();
+        send.hidden = true;
+        if (stopTrialBtn) stopTrialBtn.hidden = false;
         const submit = event.submitter || send;
         const resultStatus = byId('inference-result-status');
         const started = performance.now();
@@ -2114,26 +2227,38 @@
         void run(submit, byId('inference-error'), async () => {
             try {
                 const timing = await api('/api/inference/test', { model: trialModel, prompt, trace: trialTrace, stream: true },
-                    undefined, response => readTrial(response, output, started));
-                workbench.dataset.phase = 'done';
-                resultStatus.textContent = '已完成';
-                byId('trial-limit-note').textContent = timing.limited ? '已达输出上限' : '';
+                    controller.signal, response => readTrial(response, output, started));
+                workbench.dataset.phase = timing.incomplete ? 'failed' : 'done';
+                resultStatus.textContent = timing.incomplete
+                    ? (timing.limited ? '输出未完成（已达上限）' : '输出未完成')
+                    : '已完成';
+                byId('trial-limit-note').textContent = timing.limited
+                    ? '已达输出上限'
+                    : (timing.incomplete && timing.incompleteReason ? '未完成原因：' + timing.incompleteReason : '');
                 metrics.querySelector('[data-metric="total"]').textContent = duration(timing.total);
                 metrics.querySelector('[data-metric="first"]').textContent = timing.first == null ? '—' : duration(timing.first);
                 metrics.querySelector('[data-metric="perToken"]').textContent = timing.perToken == null ? '—' : timing.perToken.toFixed(1) + ' ms';
                 metrics.querySelector('[data-metric="output"]').textContent = (timing.tokens ?? '—') + ' / ' + (timing.limit || '默认');
             } catch (error) {
+                if (controller.signal.aborted || error?.name === 'AbortError') {
+                    workbench.dataset.phase = 'idle';
+                    resultStatus.textContent = '已停止生成';
+                    if (!promptField.value && !output.textContent) promptField.value = prompt;
+                    return;
+                }
                 workbench.dataset.phase = 'failed';
-                if (!promptField.value) promptField.value = prompt;
-                resultStatus.textContent = '请求失败';
-                output.textContent = '';
+                if (!promptField.value && !output.textContent) promptField.value = prompt;
+                resultStatus.textContent = output.textContent ? '输出中断' : '请求失败';
                 throw error;
             } finally {
+                if (trialController === controller) trialController = null;
                 try { await refresh(); }
                 finally {
                     followLatestReply();
                     testing = false;
                     trialTrace = '';
+                    send.hidden = false;
+                    if (stopTrialBtn) stopTrialBtn.hidden = true;
                 }
             }
         }).then(() => {
@@ -2145,9 +2270,14 @@
     byId('trace-model-settings').onclick = () => {
         const sourceId = byId('trace-model-settings').dataset.sourceId;
         byId('trace-open-models').click();
+        showSource('all', false);
         const connection = rowSummary(sourceId);
-        if (connection && connection.getAttribute('aria-expanded') !== 'true') connection.click();
-        connection?.focus();
+        if (!connection) {
+            confirmChange('该历史请求的来源连接已移除或未记录');
+            return;
+        }
+        if (connection.getAttribute('aria-expanded') !== 'true') connection.click();
+        connection.focus();
     };
 
     window.modelcatConnections = {
@@ -2159,6 +2289,7 @@
         },
         invalidateCatRelay() {
             catRelayLoaded = false;
+            catRelayPrefetched = false;
             if (wizard.open && egressModeSelect.value === 'cat_relay') {
                 void loadDrawerCatRelay(true);
             }
@@ -2168,6 +2299,7 @@
         closePicker,
         refreshPicker,
         dismissEditor() {
+            abortTrialStream();
             closePicker();
             collapseComposer();
             if (wizard.open) connectionPanel.close(false);
@@ -2184,6 +2316,10 @@
             updateModelResults();
             window.modelcatHistory?.update(connections, latest, active);
             updateTrialDetails();
+            if (!catRelayPrefetched && api) {
+                catRelayPrefetched = true;
+                void prefetchCatRelayReady(false);
+            }
         },
         activity(items, recent) {
             active = items;

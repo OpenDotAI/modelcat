@@ -22,7 +22,10 @@
 <section id="unlock" hidden>
     <h2 class="section-title" data-icon="key">解锁节点</h2>
     <form id="unlock-form">
-        <input id="token" type="password" placeholder="本地管理密钥" required>
+        <div class="secret-input unlock-secret">
+            <input id="token" type="password" placeholder="本地管理密钥" required>
+            <button type="button" id="token-toggle" class="quiet-button icon-button secret-toggle" data-icon="eye" aria-controls="token" aria-pressed="false" aria-label="显示本地管理密钥" title="显示本地管理密钥"></button>
+        </div>
         <button class="primary" type="submit">解锁</button>
     </form>
     <p class="muted">使用终端的 channel-node open，或读取节点数据目录中的 control.token。</p>
@@ -228,6 +231,7 @@
             <label><input type="radio" name="connection-source" value="agy"><span>AGY <em class="filter-count" id="filter-count-agy">0</em></span></label>
             <label><input type="radio" name="connection-source" value="codex"><span>Codex <em class="filter-count" id="filter-count-codex">0</em></span></label>
             <label><input type="radio" name="connection-source" value="local"><span>本地 <em class="filter-count" id="filter-count-local">0</em></span></label>
+            <label><input type="radio" name="connection-source" value="custom"><span>自定义 API <em class="filter-count" id="filter-count-custom">0</em></span></label>
         </div>
         <div class="pool-toolbar-actions">
             <button id="add-connection-btn" class="primary" data-icon="plus" type="button" aria-haspopup="dialog" aria-controls="connection-wizard">添加连接</button>
@@ -435,7 +439,10 @@
                         <div class="callback-field" id="agy-callback-entry-fields" hidden>
                             <label for="agy-callback">浏览器未自动回调时，粘贴完整回调地址（http://localhost:51121/oauth-callback?...）或授权码</label>
                             <div class="callback-entry">
-                                <input id="agy-callback" type="password" autocomplete="off" spellcheck="false">
+                                <div class="secret-input">
+                                    <input id="agy-callback" type="password" autocomplete="off" spellcheck="false">
+                                    <button type="button" id="agy-callback-toggle" class="quiet-button icon-button secret-toggle" data-icon="eye" aria-controls="agy-callback" aria-pressed="false" aria-label="显示回调内容" title="显示回调内容"></button>
+                                </div>
                                 <button type="button" id="agy-submit-callback">提交</button>
                             </div>
                         </div>
@@ -462,7 +469,10 @@
                         <div class="callback-field" id="callback-entry-fields" hidden>
                             <label for="codex-callback">浏览器未自动返回时，粘贴完整回调地址</label>
                             <div class="callback-entry">
-                                <input id="codex-callback" type="password" autocomplete="off" spellcheck="false">
+                                <div class="secret-input">
+                                    <input id="codex-callback" type="password" autocomplete="off" spellcheck="false">
+                                    <button type="button" id="codex-callback-toggle" class="quiet-button icon-button secret-toggle" data-icon="eye" aria-controls="codex-callback" aria-pressed="false" aria-label="显示回调内容" title="显示回调内容"></button>
+                                </div>
                                 <button type="button" id="codex-submit-callback">提交回调</button>
                             </div>
                         </div>
@@ -545,7 +555,7 @@
                 <div class="controls">
                     <button type="button" id="cat-relay-probe-regions" class="quiet-button" data-icon="refresh">检测在线区域</button>
                     <button type="button" id="cat-relay-clear-key" class="quiet-button" hidden>清除 Key</button>
-                    <button type="submit" id="cat-relay-save-btn" class="primary">保存配置</button>
+                    <button type="submit" id="cat-relay-save-btn" class="primary" disabled>保存配置</button>
                 </div>
             </div>
         </form>
@@ -740,6 +750,8 @@
             <span class="zero-mutation-tag" data-icon="shield">零配置入侵 · 会话级注入</span>
         </div>
 
+        <p id="launcher-remote-notice" class="launcher-remote-notice" role="status" hidden>当前连接远程节点：请点击「复制托管命令」并在本机终端运行</p>
+
         <div class="launcher-fields">
             <div class="form-field">
                 <label for="launcher-project-dir" data-icon="folder">项目目录</label>
@@ -753,7 +765,7 @@
             <div class="form-field">
                 <div class="field-label-row">
                     <label for="launcher-model" class="field-label" data-icon="models">模型</label>
-                    <small id="launcher-model-hint" class="muted">多号池自动故障切换</small>
+                    <small id="launcher-model-hint" class="muted launcher-model-hint">多号池自动故障切换</small>
                 </div>
                 <span class="choice-menu launcher-model-row">
                     <select id="launcher-model" aria-label="启动模型">
@@ -766,7 +778,7 @@
                 </div>
             </div>
 
-            <div class="form-field">
+            <div class="form-field" id="launcher-terminal-field">
                 <div class="field-label-row">
                     <span class="field-label" data-icon="terminal">终端</span>
                     <button type="button" class="quiet-button" id="launcher-refresh-terminals" data-icon="refresh">刷新</button>
@@ -776,7 +788,7 @@
         </div>
 
         <div class="launcher-cta-row">
-            <button type="button" class="primary launcher-launch-btn" id="launcher-launch-btn" data-icon="play" disabled>在 cmux 中启动 AGY</button>
+            <button type="button" class="primary launcher-launch-btn" id="launcher-launch-btn" data-icon="play" disabled>启动 AGY</button>
             <button type="button" class="launcher-copy-btn" id="launcher-copy-btn" data-icon="copy" disabled>复制托管命令</button>
             <span id="launcher-status" class="launcher-status" role="status"></span>
         </div>
@@ -789,52 +801,6 @@
             <div class="launcher-cmd-caption" id="launcher-preview-hint">零配置入侵 · 自动注入会话级端点与密钥</div>
         </div>
     </section>
-
-    <div class="pool-summary-grid" aria-label="账号池速览">
-        <section class="pool-summary-card" id="pool-summary-agy">
-            <div class="pool-summary-head">
-                <div class="pool-summary-title">
-                    <span class="pool-summary-icon" data-tone="agy" data-icon="shield"></span>
-                    <div>
-                        <h3>AGY 账号池</h3>
-                        <small class="muted">Antigravity OAuth · Gemini API</small>
-                    </div>
-                </div>
-                <span class="state-badge" id="summary-agy-badge">未配置</span>
-            </div>
-            <dl class="pool-summary-stats">
-                <div class="pool-stat"><dt>健康 / 总数</dt><dd id="summary-agy-healthy">0 / 0</dd></div>
-                <div class="pool-stat"><dt>冷却 / 异常</dt><dd id="summary-agy-cooling">0</dd></div>
-                <div class="pool-stat"><dt>可用模型</dt><dd id="summary-agy-models">0</dd></div>
-            </dl>
-            <div class="pool-summary-foot">
-                <small id="summary-agy-note" class="muted">支持独立代理出口锁与 429 自动故障切换</small>
-                <button type="button" class="quiet-button" id="summary-agy-manage">管理 / 测试 →</button>
-            </div>
-        </section>
-
-        <section class="pool-summary-card" id="pool-summary-codex">
-            <div class="pool-summary-head">
-                <div class="pool-summary-title">
-                    <span class="pool-summary-icon" data-tone="codex" data-icon="terminal"></span>
-                    <div>
-                        <h3>Codex 账号池</h3>
-                        <small class="muted">ChatGPT / Codex OAuth</small>
-                    </div>
-                </div>
-                <span class="state-badge" id="summary-codex-badge">未配置</span>
-            </div>
-            <dl class="pool-summary-stats">
-                <div class="pool-stat"><dt>健康 / 总数</dt><dd id="summary-codex-healthy">0 / 0</dd></div>
-                <div class="pool-stat"><dt>冷却 / 异常</dt><dd id="summary-codex-cooling">0</dd></div>
-                <div class="pool-stat"><dt>可用模型</dt><dd id="summary-codex-models">0</dd></div>
-            </dl>
-            <div class="pool-summary-foot">
-                <small id="summary-codex-note" class="muted">支持多账号轮换、独立代理与定向诊断</small>
-                <button type="button" class="quiet-button" id="summary-codex-manage">管理 / 测试 →</button>
-            </div>
-        </section>
-    </div>
 </div>
 
 <!-- Original Handcrafted Local Access & Interactive Model Trial Trigger -->
@@ -910,8 +876,8 @@
             <div class="trial-answer">
                 <div class="sent-message"><b>你</b><p id="trial-sent"></p></div>
                 <h3 class="section-title" data-icon="models" id="trial-reply-name">模型回复</h3>
-                <p id="inference-error" role="alert"></p>
                 <pre id="inference-output" tabindex="0" role="region" aria-label="模型回复"></pre>
+                <p id="inference-error" role="alert"></p>
                 <p id="trial-limit-note" role="status"></p>
             </div>
         </div>
@@ -921,6 +887,7 @@
                 <button type="button" id="prompt-expand" class="quiet-button" data-icon="expand" aria-label="展开输入框" title="展开输入框" aria-haspopup="dialog"></button>
                 <span class="prompt-shortcuts">Enter 发送 · Shift+Enter 换行</span>
                 <button title="Enter 发送，Shift+Enter 换行" id="inference-submit" class="primary" type="submit" data-icon="send" disabled>发送</button>
+                <button id="inference-stop" class="quiet-button" type="button" data-icon="stop" hidden>停止生成</button>
             </form>
         </div>
     </section>
@@ -1020,6 +987,15 @@ if (embedded) {
     if (backLink) backLink.hidden = true;
 }
 const stopCoreLink = $('.stop-workspace');
+function updateStopCoreLink() {
+    if (!stopCoreLink || !embedded) return;
+    const isRemote = runtimeHealth?.target_mode === 'remote_vps';
+    const label = isRemote ? '切换连接目标' : '停止工作区';
+    stopCoreLink.title = label;
+    stopCoreLink.setAttribute('aria-label', label);
+    const captionSpans = stopCoreLink.querySelectorAll('.topology-core-caption span');
+    if (captionSpans.length >= 2) captionSpans[1].textContent = label;
+}
 if (stopCoreLink) {
     if (!embedded) {
         stopCoreLink.removeAttribute('href');
@@ -1030,14 +1006,38 @@ if (stopCoreLink) {
     }
     const handleCoreStop = event => {
         event.preventDefault();
-        if (embedded) parent.postMessage({ type: 'host', action: 'stop' }, '*');
-        else notify('当前为命令行独立运行模式，请在终端按 Ctrl+C 停止节点');
+        if (embedded) {
+            if (runtimeHealth?.target_mode === 'remote_vps') {
+                parent.postMessage({ type: 'host', action: 'settings' }, '*');
+                return;
+            }
+            if (!window.confirm('确定要停止本机工作区吗？进行中的请求将会中断。')) return;
+            parent.postMessage({ type: 'host', action: 'stop' }, '*');
+        } else {
+            notify('当前为命令行独立运行模式，请在终端按 Ctrl+C 停止节点');
+        }
     };
     stopCoreLink.addEventListener('click', handleCoreStop);
     stopCoreLink.addEventListener('keydown', event => {
         if (!embedded && (event.key === 'Enter' || event.key === ' ')) handleCoreStop(event);
     });
 }
+
+function setUnlockTokenVisible(visible) {
+    const input = $('#token');
+    const toggle = $('#token-toggle');
+    if (!input || !toggle) return;
+    input.type = visible ? 'text' : 'password';
+    const label = visible ? '隐藏本地管理密钥' : '显示本地管理密钥';
+    toggle.title = label;
+    toggle.setAttribute('aria-label', label);
+    toggle.setAttribute('aria-pressed', String(Boolean(visible)));
+    window.modelcatVisuals.setIcon(toggle, visible ? 'eyeOff' : 'eye');
+}
+$('#token-toggle')?.addEventListener('click', () => {
+    const input = $('#token');
+    if (input) setUnlockTokenVisible(input.type === 'password');
+});
 
 const noticeTimers = new WeakMap();
 function notify(message, target = $('#notice')) {
@@ -1225,6 +1225,8 @@ let configEditSaving = false;
 
 window.addEventListener('modelcat-runtime', event => {
     runtimeHealth = event.detail;
+    window.modelcatLauncher?.setHostMode?.(runtimeHealth?.target_mode || '');
+    updateStopCoreLink();
     renderWorkspaceRuntime();
 });
 
@@ -1292,8 +1294,9 @@ function renderWorkspaceRuntime() {
         visuals.stateBadge($(element), state, label);
     }
 
-    const issue = runtimeHealth.issue || (runtimeHealth.vm_running === false ? '工作区虚拟机已停止' : runtimeHealth.docker_ready === false ? 'Docker 引擎未就绪' : !s && config ? '无法读取节点状态' : '');
+    const issue = runtimeHealth.issue || (runtimeHealth.vm_running === false ? (s?.vm_workspace ? '工作区已停止' : '本地节点已停止') : runtimeHealth.docker_ready === false ? 'Docker 引擎未就绪' : !s && config ? '无法读取节点状态' : '');
     if ($('#runtime-issue').textContent !== issue) $('#runtime-issue').textContent = issue;
+    updateStopCoreLink();
 
     const unquoted = s ? quoteCandidates(s).filter(row =>
         !s.config.offers.some(offer => offer.provider === row.provider && offer.upstream_model === row.upstreamId)
@@ -1332,13 +1335,13 @@ function renderWorkspaceRuntime() {
         timing = Math.max(0, rt.retry_at - now) + ' 秒后重试';
     }
     if ($('#gateway-time').textContent !== timing) $('#gateway-time').textContent = timing;
-    $('#pause').disabled = !s || updatingOrders;
+    $('#pause').disabled = !s || !s.binding || updatingOrders;
     if (!updatingOrders) {
-        $('#pause').checked = Boolean(s && !s.config.paused);
+        $('#pause').checked = Boolean(s?.binding && !s.config.paused);
         const label = $('#order-action');
-        const state = !s ? '读取中' : s.config.paused ? '已暂停' : '已开启';
+        const state = !s ? '读取中' : !s.binding ? '未绑定' : s.config.paused ? '已暂停' : '已开启';
         if (label.textContent !== state) label.textContent = state;
-        label.closest('label').title = !s ? '' : s.config.paused ? '开启接单' : '暂停接单';
+        label.closest('label').title = !s ? '' : !s.binding ? '请先前往「节点绑定」绑定节点' : s.config.paused ? '开启接单' : '暂停接单';
     }
 }
 
@@ -1361,6 +1364,7 @@ async function refresh() {
 
     window.modelcatVisuals.stateBadge($('#step-binding'), s.binding ? 'online' : 'idle', s.binding ? '已绑定' : '待绑定');
     const nodeId = s.binding?.node_id || '';
+    $('#load-quotes').disabled = !nodeId;
     if ($('#step-quotes').dataset.node !== nodeId) {
         $('#step-quotes').dataset.node = nodeId;
         $('#quote-reviews').replaceChildren();
@@ -1431,6 +1435,7 @@ async function refresh() {
         ['本节点启用', r => {
             const toggle = action('', async () => {
                 const next = structuredClone(config);
+                delete next.cat_relay;
                 next.offers.find(x => x.model === r.model).enabled = !r.enabled;
                 await api('/api/config', next);
             });
@@ -1509,7 +1514,16 @@ function renderLocalModels(models, aliases = {}) {
         window.modelcatConnections.refreshPicker();
     }
     const publicIds = new Map(Object.entries(aliases).map(([name, route]) => [route, name]));
-    for (const option of list.options) option.dataset.clientId = publicIds.get(option.value) || option.value;
+    const pooledNames = new Set(
+        Object.entries(aliases)
+            .filter(([name, route]) => route === 'pool/' + name)
+            .map(([name]) => name)
+    );
+    for (const option of list.options) {
+        const choice = window.modelcatConnections.choice(option.value);
+        option.dataset.clientId = publicIds.get(option.value)
+            || (choice?.name && pooledNames.has(choice.name) ? choice.name : option.value);
+    }
     window.modelcatConnections.updateTrialModel();
 }
 
@@ -1657,6 +1671,7 @@ async function submitQuotes(prepareModels, onSubmitted, button = $('#submit-quot
 $('#unlock-form').onsubmit = e => {
     e.preventDefault();
     token = $('#token').value.trim();
+    setUnlockTokenVisible(false);
     sessionStorage.setItem('node-token', token);
     refresh().catch(err => notify(err.message));
     if (currentPage === 'network') void loadCatRelaySettings(true);
@@ -1805,6 +1820,7 @@ $('#offer-form').onsubmit = e => {
     perform(async () => {
         const offer = { ...Object.fromEntries(new FormData(e.target)), enabled: true };
         const next = structuredClone(config);
+        delete next.cat_relay;
         const i = next.offers.findIndex(o => o.model === offer.model);
         if (i >= 0) next.offers[i] = offer;
         else next.offers.push(offer);
@@ -1852,8 +1868,9 @@ $('#settings').onsubmit = async e => {
         $('#proxy').focus();
         return;
     }
+    const { cat_relay: _ignoredCatRelay, ...restConfig } = config || {};
     const next = {
-        ...config,
+        ...restConfig,
         concurrency: Number($('#concurrency').value),
         upstream_proxy: proxy || 'auto',
         proxy_mode: mode,
@@ -1909,6 +1926,22 @@ $('#cat-relay-key-toggle')?.addEventListener('click', () => {
     if (input) setCatRelayKeyVisible(input.type === 'password');
 });
 
+function isCatRelaySettingsDirty() {
+    if (!catRelaySettingsState) return false;
+    const gwVal = ($('#cat-relay-gateway-input')?.value || '').trim();
+    const savedGw = (catRelaySettingsState.gateway_url || '').trim();
+    const keyVal = ($('#cat-relay-key-input')?.value || '').trim();
+    return gwVal !== savedGw || Boolean(keyVal);
+}
+
+function updateCatRelaySaveButton() {
+    const saveBtn = $('#cat-relay-save-btn');
+    if (!saveBtn) return;
+    const dirty = isCatRelaySettingsDirty();
+    catRelaySettingsDirty = dirty;
+    saveBtn.disabled = catRelaySettingsBusy || !dirty;
+}
+
 function renderCatRelayConfigCard(cfg) {
     if (!cfg) return;
     catRelaySettingsState = cfg;
@@ -1951,6 +1984,7 @@ function renderCatRelayConfigCard(cfg) {
             : '加密保存在本机钥匙串，全局所有 CAT 托管账号共用，绝不以明文存储或返回。';
     }
     if (clearBtn) clearBtn.hidden = !cfg.has_api_key;
+    updateCatRelaySaveButton();
 }
 
 function renderCatRelayRegionsPills(res) {
@@ -2042,17 +2076,17 @@ async function loadCatRelaySettings(probeRegions = true) {
 }
 
 $('#cat-relay-gateway-input')?.addEventListener('input', () => {
-    catRelaySettingsDirty = true;
-    setCatRelaySaveStatus('有未保存的更改');
+    updateCatRelaySaveButton();
+    setCatRelaySaveStatus(catRelaySettingsDirty ? '有未保存的更改' : '');
 });
 $('#cat-relay-key-input')?.addEventListener('input', () => {
-    catRelaySettingsDirty = true;
-    setCatRelaySaveStatus('有未保存的更改');
+    updateCatRelaySaveButton();
+    setCatRelaySaveStatus(catRelaySettingsDirty ? '有未保存的更改' : '');
 });
 
 $('#cat-relay-settings-form')?.addEventListener('submit', async e => {
     e.preventDefault();
-    if (catRelaySettingsBusy) return;
+    if (catRelaySettingsBusy || !isCatRelaySettingsDirty()) return;
     const gatewayInput = $('#cat-relay-gateway-input');
     const keyInput = $('#cat-relay-key-input');
     const saveBtn = $('#cat-relay-save-btn');
@@ -2091,7 +2125,7 @@ $('#cat-relay-settings-form')?.addEventListener('submit', async e => {
         setCatRelaySaveStatus('保存失败：' + error.message, 'error');
     } finally {
         catRelaySettingsBusy = false;
-        saveBtn.disabled = false;
+        updateCatRelaySaveButton();
     }
 });
 
@@ -2121,10 +2155,18 @@ $('#cat-relay-clear-key')?.addEventListener('click', async () => {
     } finally {
         catRelaySettingsBusy = false;
         clearBtn.disabled = false;
+        updateCatRelaySaveButton();
     }
 });
 
 $('#cat-relay-probe-regions')?.addEventListener('click', () => {
+    if (catRelaySettingsBusy) return;
+    const pendingKey = $('#cat-relay-key-input')?.value.trim() || '';
+    if (pendingKey) {
+        setCatRelaySaveStatus('请先点击「保存配置」保存新 Key（保存时会自动校验）', 'warn');
+        $('#cat-relay-save-btn')?.focus();
+        return;
+    }
     const gw = $('#cat-relay-gateway-input')?.value.trim() || '';
     void probeCatRelaySettingsRegions(gw);
 });
@@ -2172,6 +2214,10 @@ $('#save-json').onclick = async () => {
         }
         await api('/api/config', next);
         configEditBase = null;
+        catRelaySettingsDirty = false;
+        window.modelcatConnections?.invalidateCatRelay?.();
+        if (embedded) parent.postMessage({ type: 'cat-relay-changed' }, '*');
+        if (currentPage === 'network' && token) void loadCatRelaySettings(true);
         message = '完整配置已保存';
     } catch (error) {
         message = error.message;
@@ -2230,7 +2276,7 @@ async function loadGatewayAccount(destination) {
     try {
         const binding = nodeSnapshot?.binding;
         const nodeId = binding?.node_id;
-        if (!nodeId) throw Error('请先在卖家中心绑定节点。');
+        if (!nodeId) throw Error('请先前往「节点绑定」绑定节点。');
         const account = await readGatewayAccount();
         if (bindingIdentity(nodeSnapshot?.binding) !== bindingIdentity(binding)) return;
         if (quotes) {
@@ -2267,7 +2313,7 @@ async function loadGatewayAccount(destination) {
         if (quotes) $('#step-quotes').textContent = error.message;
         else throw error;
     } finally {
-        button.disabled = false;
+        button.disabled = !nodeSnapshot?.binding?.node_id;
     }
 }
 
@@ -2311,7 +2357,16 @@ $('#ledger-search').oninput = renderLedger;
 function updateBillingOnEntry() {
     if (currentPage !== 'billing' || !nodeSnapshot) return;
     const binding = bindingIdentity(nodeSnapshot.binding);
-    $('#ledger-bind').hidden = Boolean(binding);
+    const hasBinding = Boolean(binding);
+    $('#ledger-bind').hidden = hasBinding;
+    $('#load-earnings').disabled = !hasBinding;
+    const ledgerSearch = $('#ledger-search');
+    if (ledgerSearch) {
+        ledgerSearch.hidden = !hasBinding;
+        if (ledgerSearch.parentElement?.classList.contains('catalog-tools')) {
+            ledgerSearch.parentElement.hidden = !hasBinding;
+        }
+    }
     if (displayedBillingBinding === binding) {
         if (binding && !document.hidden && !billingInBackground && Date.now() - ledgerChecked >= 60000) void refreshEarnings();
         return;
@@ -2553,7 +2608,9 @@ async function saveCatalogQuotes(rows) {
         }
         edits.push(edit);
     }
-    await api('/api/quotes/save', edits);
+    for (let i = 0; i < edits.length; i += 128) {
+        await api('/api/quotes/save', edits.slice(i, i + 128));
+    }
     return rows.map(row => row.dataset.model);
 }
 
@@ -2593,7 +2650,9 @@ function renderQuoteActions() {
     if (button.getAttribute('aria-busy') === 'true') return;
     button.querySelector('span').textContent = changed ? '提交 ' + changed + ' 项审核'
         : references ? '按参考价提交 ' + references + ' 项' : '提交审核';
-    button.title = changed ? '提交所有已修改的模型报价' : '提交当前列表中参考价完整、尚未保存的模型报价';
+    button.title = !nodeSnapshot?.binding
+        ? '请先前往「节点绑定」绑定节点后提交审核'
+        : changed ? '提交所有已修改的模型报价' : '提交当前列表中参考价完整、尚未保存的模型报价';
     button.disabled = !(changed || references) || !nodeSnapshot?.binding || quotePending || submittingQuotes;
 }
 
@@ -2692,16 +2751,22 @@ function guestOrigin() {
     return { page: currentPage, scroll: window.scrollY, triggerId: trigger?.id, node: trigger?.dataset.node };
 }
 
-function showPage(tab, focus = false, fromHost = false, traceReturn = false) {
+function showPage(tab, focus = false, fromHost = false, traceReturn = false, preserveBilling = false) {
     if (tab === currentPage) {
+        if (tab === 'billing' && !preserveBilling && billingRequest) {
+            billingRequest = null;
+            $('#request-billing').hidden = true;
+        }
         if (focus) $('#page-title').focus({ preventScroll: true });
         return;
     }
     const origin = guestOrigin();
     if (currentPage === 'local') maskLocalKey();
+    if (currentPage === 'network') setCatRelayKeyVisible(false);
     window.modelcatHistory.dismissDetail();
     if (currentPage === 'models' || currentPage === 'local') window.modelcatConnections.dismissEditor();
     if (currentPage === 'billing') displayedBillingBinding = undefined;
+    if (tab === 'billing' && !preserveBilling) billingRequest = null;
     currentPage = tab;
     updateBillingOnEntry();
 
@@ -2777,8 +2842,9 @@ $('#open-bind-node').onclick = () => {
 
 window.modelcatConnections.configure(api, refresh, {
     openCatRelaySettings() {
+        const alreadyNetwork = currentPage === 'network';
         showPage('network', true);
-        void loadCatRelaySettings(true);
+        if (alreadyNetwork && token) void loadCatRelaySettings(true);
         const card = $('#cat-relay-settings-card');
         if (card) card.scrollIntoView({ block: 'start' });
         $('#cat-relay-gateway-input')?.focus();
@@ -2823,14 +2889,14 @@ window.modelcatOpenBilling = record => {
     billingRequest = { record, binding: bindingIdentity(nodeSnapshot?.binding) };
     $('#billed-request-id').textContent = record.id;
     $('#billed-model').textContent = [record.model, record.source_label].filter(Boolean).join(' · ');
-    const status = record.status === 'ok' ? '已完成' : record.status ? '处理失败' : '处理中';
+    const status = record.status === 'ok' ? '已完成' : record.status === 'cancelled' ? '已取消' : record.status ? '处理失败' : '处理中';
     $('#billed-result').textContent = record.http_status ? status + ' · HTTP ' + record.http_status : status;
     const count = new Intl.NumberFormat('zh-CN');
     const usage = [[record.input_tokens, '输入'], [record.output_tokens, '输出'], [record.cache_tokens, '缓存']];
     $('#billed-usage').textContent = usage.filter(([value]) => Number.isFinite(value))
         .map(([value, label]) => label + ' ' + count.format(value)).join(' · ') || '暂无用量';
     renderRequestSettlement(null, '正在查询网关…');
-    showPage('billing');
+    showPage('billing', false, false, false, true);
     $('#request-billing-title').focus();
     void refreshEarnings();
 };
@@ -2855,7 +2921,7 @@ $('#workspace-next').onclick = () => {
     showPage('models', true);
     window.modelcatConnections.showSource('all');
     if (nodeSnapshot?.connections?.length) return;
-    window.modelcatConnections.openAdd('agy');
+    window.modelcatConnections.openAdd('picker');
 };
 
 const initialPage = navigation.pageFor(pageParams.get('page'));
@@ -2874,7 +2940,10 @@ if (embedded) {
             if (message.focus && currentPage === 'overview') $('#page-title').focus({ preventScroll: true });
         } else if (message?.type === 'workspace-hidden') {
             billingInBackground = true;
-            window.modelcatConnections.closePicker();
+            maskLocalKey();
+            setUnlockTokenVisible(false);
+            setCatRelayKeyVisible(false);
+            window.modelcatConnections?.dismissEditor?.();
             window.modelcatHistory.dismissDetail();
         } else if (message?.type === 'runtime') {
             window.dispatchEvent(new CustomEvent('modelcat-runtime', { detail: message.health }));

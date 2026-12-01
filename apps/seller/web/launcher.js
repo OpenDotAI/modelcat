@@ -4,6 +4,7 @@
     if (!section) return;
 
     const toolSwitcher = byId('launcher-tool-switcher');
+    const remoteNotice = byId('launcher-remote-notice');
     const projectDirInput = byId('launcher-project-dir');
     const chooseDirBtn = byId('launcher-choose-dir');
     const recentDirsBox = byId('launcher-recent-dirs');
@@ -12,6 +13,7 @@
     const emptyCta = byId('launcher-empty-cta');
     const emptyText = byId('launcher-empty-text');
     const emptyBtn = byId('launcher-empty-btn');
+    const terminalField = byId('launcher-terminal-field');
     const terminalPills = byId('launcher-terminal-pills');
     const refreshTerminalsBtn = byId('launcher-refresh-terminals');
     const previewCode = byId('launcher-preview-code');
@@ -24,21 +26,26 @@
     const STORAGE_DIR_KEY = 'modelcat.launcher.projectDir';
     const STORAGE_RECENT_KEY = 'modelcat.launcher.recentDirs';
     const STORAGE_MODEL_PREFIX = 'modelcat.launcher.model.';
+    const AUTO_MODEL_SENTINEL = '__auto__';
 
     let api = null;
     let notify = () => {};
     let callbacks = {};
     let latestSnapshot = null;
+    let hostTargetMode = '';
 
     let activeTool = readStorage(STORAGE_TOOL_KEY) === 'codex' ? 'codex' : 'agy';
     let terminals = [];
     let selectedTerminal = '';
     let terminalsLoaded = false;
+    let terminalsError = '';
     let loadingTerminals = false;
     let modelSignature = '';
     let previewTimer = 0;
     let previewController = null;
     let lastValidPlan = false;
+    let hasUsableAccount = false;
+    let hasAnyToolAccount = false;
     let launching = false;
     let copying = false;
     let statusTimer = 0;
@@ -46,6 +53,14 @@
 
     const isAgyConn = conn => conn?.protocol === 'antigravity' || conn?.protocol === 'gemini_api_key';
     const isCodexConn = conn => Boolean(conn?.oauth && conn?.protocol !== 'antigravity');
+
+    function isRemoteTarget() {
+        if (hostTargetMode === 'remote_vps' || hostTargetMode === 'legacy_vm') return true;
+        if (latestSnapshot?.vm_workspace === true) return true;
+        const host = location.hostname;
+        if (host && !['127.0.0.1', 'localhost', '::1', '[::1]'].includes(host)) return true;
+        return false;
+    }
 
     function toolLabel(tool = activeTool) {
         return tool === 'codex' ? 'Codex' : 'AGY';
@@ -92,6 +107,52 @@
         return parts[parts.length - 1] || trimmed;
     }
 
+    function shellQuote(arg) {
+        return "'" + String(arg).replace(/'/g, "'\\''") + "'";
+    }
+
+    function tomlEscapeBasic(value) {
+        return String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    }
+
+    function buildRemoteShellCommand(apiKey) {
+        const dir = projectDirInput.value.trim();
+        const origin = location.origin.replace(/\/+$/, '');
+        const model = modelSelect.value.trim();
+        const parts = [];
+        if (dir) parts.push('cd ' + shellQuote(dir) + ' &&');
+        if (activeTool === 'codex') {
+            const baseUrl = origin + '/v1';
+            const providerTable = 'model_providers.modelcat={ name="ModelCat", base_url="'
+                + tomlEscapeBasic(baseUrl)
+                + '", env_key="MODELCAT_API_KEY", wire_api="responses" }';
+            const cmd = [
+                'MODELCAT_API_KEY=' + shellQuote(apiKey),
+                'codex',
+                '-c', shellQuote('model_provider="modelcat"'),
+                '-c', shellQuote(providerTable),
+            ];
+            if (model) cmd.push('-m', shellQuote(model));
+            parts.push(cmd.join(' '));
+        } else {
+            const settings = { model_provider: 'gemini' };
+            if (model) settings.model = model;
+            const cmd = [
+                'GEMINI_API_KEY=' + shellQuote(apiKey),
+                'GOOGLE_GEMINI_BASE_URL=' + shellQuote(origin),
+                'agy',
+                '--settings', shellQuote(JSON.stringify(settings)),
+            ];
+            parts.push(cmd.join(' '));
+        }
+        return parts.join(' ');
+    }
+
+    function invalidatePlan() {
+        lastValidPlan = false;
+        updateActionButtons();
+    }
+
     function renderRecentDirs() {
         const recent = readRecentDirs();
         const current = projectDirInput.value.trim();
@@ -118,6 +179,7 @@
                 writeStorage(STORAGE_DIR_KEY, dir);
                 renderRecentDirs();
                 setStatus('');
+                invalidatePlan();
                 void refreshPreview();
             });
             recentDirsBox.append(chip);
@@ -139,42 +201,104 @@
         }
     }
 
+    function hasDetectedAvailableTerminal() {
+        return terminalsLoaded && terminals.some(item => item.available && item.id === selectedTerminal);
+    }
+
     function terminalDisplayName(id = selectedTerminal) {
         const found = terminals.find(item => item.id === id);
         if (found) return found.name === 'Terminal.app' ? 'Terminal' : found.name;
-        if (!id) return '终端';
-        return id === 'terminal' ? 'Terminal' : id;
+        return '';
     }
 
     function updatePrimaryButtonLabel() {
-        const term = terminalDisplayName();
         const tool = toolLabel();
-        const text = launching ? '正在启动 ' + tool + '…' : '在 ' + term + ' 中启动 ' + tool;
+        const term = hasDetectedAvailableTerminal() ? terminalDisplayName() : '';
+        let text;
+        if (launching) {
+            text = '正在启动 ' + tool + '…';
+        } else if (isRemoteTarget()) {
+            text = '仅本机支持启动 ' + tool;
+        } else if (term) {
+            text = '在 ' + term + ' 中启动 ' + tool;
+        } else {
+            text = '启动 ' + tool;
+        }
         launchBtn.replaceChildren(document.createTextNode(text));
         window.modelcatVisuals?.setIcon?.(launchBtn, 'play');
     }
 
+    function updateRemoteModeUi() {
+        const remote = isRemoteTarget();
+        if (remoteNotice) remoteNotice.hidden = !remote;
+        if (terminalField) terminalField.hidden = remote;
+        const canPickDir = Boolean(window.modelcatNavigation?.canPickProjectDir?.());
+        chooseDirBtn.hidden = !canPickDir;
+        projectDirInput.placeholder = remote
+            ? '可选：输入本机项目目录（用于本机终端 cd，不会发送到远程节点）'
+            : '/Users/you/workspace/my-project';
+    }
+
     function updateActionButtons() {
+        updateRemoteModeUi();
+        const remote = isRemoteTarget();
         const hasDir = Boolean(projectDirInput.value.trim());
-        launchBtn.disabled = !api || !hasDir || !lastValidPlan || launching;
-        copyBtn.disabled = !api || !hasDir || !lastValidPlan || copying;
+        const terminalReady = hasDetectedAvailableTerminal();
+
+        if (remote) {
+            launchBtn.disabled = true;
+            launchBtn.title = '当前连接远程节点：请点击「复制托管命令」并在本机终端运行';
+            copyBtn.disabled = !api || !hasUsableAccount || copying;
+            copyBtn.title = !hasUsableAccount ? ('请先配置可用的 ' + toolLabel() + ' 账号') : '复制托管命令到本机终端运行';
+        } else {
+            launchBtn.disabled = !api || !hasUsableAccount || !hasDir || !lastValidPlan || !terminalReady || launching;
+            if (!hasUsableAccount) {
+                launchBtn.title = '请先配置并启用至少一个 ' + toolLabel() + ' 账号';
+            } else if (!terminalReady) {
+                launchBtn.title = terminalsError || '尚未检测到可用终端，请点击刷新重试';
+            } else if (!hasDir) {
+                launchBtn.title = '请先输入或选择项目目录';
+            } else if (!lastValidPlan) {
+                launchBtn.title = '请等待启动命令校验通过';
+            } else {
+                launchBtn.title = '';
+            }
+            copyBtn.disabled = !api || !hasUsableAccount || !hasDir || !lastValidPlan || copying;
+            copyBtn.title = !hasUsableAccount ? ('请先配置可用的 ' + toolLabel() + ' 账号') : '';
+        }
         updatePrimaryButtonLabel();
     }
 
     function renderTerminalPills() {
         terminalPills.replaceChildren();
+        if (loadingTerminals && !terminalsLoaded) {
+            const msg = document.createElement('span');
+            msg.className = 'muted';
+            msg.textContent = '正在检测本机终端…';
+            terminalPills.append(msg);
+            updateActionButtons();
+            return;
+        }
         const sorted = [...terminals].sort((a, b) => Number(Boolean(b.available)) - Number(Boolean(a.available)));
-        const items = sorted.length
-            ? sorted
-            : [{ id: 'terminal', name: 'Terminal.app', available: true }];
-
-        const selectedItem = items.find(item => item.id === selectedTerminal);
-        if (!selectedItem || !selectedItem.available) {
-            const firstAvail = items.find(item => item.available);
-            selectedTerminal = firstAvail ? firstAvail.id : items[0].id;
+        if (!sorted.length) {
+            selectedTerminal = '';
+            const msg = document.createElement('span');
+            msg.className = 'muted';
+            msg.textContent = terminalsError
+                ? '检测本机终端失败（点击右侧刷新重试）'
+                : '未检测到可用本机终端，请点击刷新重试或改用「复制托管命令」';
+            terminalPills.append(msg);
+            updateActionButtons();
+            return;
         }
 
-        for (const item of items) {
+        const selectedItem = sorted.find(item => item.id === selectedTerminal);
+        if (!selectedItem || !selectedItem.available) {
+            const firstAvail = sorted.find(item => item.available);
+            selectedTerminal = firstAvail ? firstAvail.id : '';
+        }
+
+        for (const item of sorted) {
             const pill = document.createElement('button');
             pill.type = 'button';
             pill.className = 'terminal-pill';
@@ -200,7 +324,7 @@
             }
             terminalPills.append(pill);
         }
-        updatePrimaryButtonLabel();
+        updateActionButtons();
     }
 
     async function selectTerminal(id) {
@@ -216,14 +340,19 @@
                 setStatus('保存终端偏好失败：' + error.message, 'error');
             }
         }
-        if (projectDirInput.value.trim()) schedulePreview(60);
+        if (!isRemoteTarget() && projectDirInput.value.trim()) {
+            invalidatePlan();
+            schedulePreview(60);
+        }
     }
 
     async function loadTerminals(force = false) {
-        if (!api || loadingTerminals) return;
+        if (!api || loadingTerminals || isRemoteTarget()) return;
         if (terminalsLoaded && !force) return;
         loadingTerminals = true;
+        terminalsError = '';
         refreshTerminalsBtn.disabled = true;
+        renderTerminalPills();
         try {
             const data = await api('/api/launcher/terminals');
             terminals = Array.isArray(data?.terminals) ? data.terminals : [];
@@ -233,18 +362,20 @@
                 selectedTerminal = preferredEntry.id;
             } else if (!currentEntry) {
                 const firstInstalled = terminals.find(item => item.available);
-                selectedTerminal = firstInstalled ? firstInstalled.id : (terminals[0]?.id || 'terminal');
+                selectedTerminal = firstInstalled ? firstInstalled.id : '';
             }
-            renderTerminalPills();
             terminalsLoaded = true;
+            terminalsError = '';
+            renderTerminalPills();
             if (force) setStatus('已刷新本机终端列表', 'ok');
         } catch (error) {
+            terminalsError = '检测终端失败：' + error.message;
             if (!terminalsLoaded) {
-                terminals = [{ id: 'terminal', name: 'Terminal.app', available: true }];
-                selectedTerminal = 'terminal';
-                renderTerminalPills();
+                terminals = [];
+                selectedTerminal = '';
             }
-            if (force) setStatus('检测终端失败：' + error.message, 'error');
+            renderTerminalPills();
+            setStatus(terminalsError, 'error');
         } finally {
             loadingTerminals = false;
             refreshTerminalsBtn.disabled = false;
@@ -270,6 +401,15 @@
         previewController?.abort();
         previewController = null;
 
+        if (isRemoteTarget()) {
+            lastValidPlan = hasUsableAccount;
+            previewCode.textContent = buildRemoteShellCommand('••••');
+            previewHint.textContent = '远程节点模式 · 复制命令后请在本机终端运行（自动注入节点端点 ' + location.origin + ' 与密钥）';
+            previewHint.dataset.state = 'ok';
+            updateActionButtons();
+            return;
+        }
+
         const dir = projectDirInput.value.trim();
         if (!dir) {
             lastValidPlan = false;
@@ -283,6 +423,8 @@
 
         const controller = new AbortController();
         previewController = controller;
+        lastValidPlan = false;
+        updateActionButtons();
         previewHint.textContent = '正在生成 ' + toolLabel() + ' 托管命令…';
         delete previewHint.dataset.state;
         try {
@@ -308,6 +450,31 @@
                 updateActionButtons();
             }
         }
+    }
+
+    function computeToolStats(snapshot, tool) {
+        const connections = Array.isArray(snapshot?.connections) ? snapshot.connections : [];
+        const predicate = tool === 'codex' ? isCodexConn : isAgyConn;
+        const allTool = connections.filter(predicate);
+        const enabled = allTool.filter(conn => conn.enabled !== false);
+        let healthy = 0;
+        let cooling = 0;
+        let authFailed = 0;
+        for (const conn of enabled) {
+            const st = conn.pool_health?.status || 'healthy';
+            if (st === 'cooldown') cooling += 1;
+            else if (st === 'auth_failed') authFailed += 1;
+            else healthy += 1;
+        }
+        return {
+            total: allTool.length,
+            enabled: enabled.length,
+            disabled: allTool.length - enabled.length,
+            healthy,
+            cooling,
+            authFailed,
+            issues: cooling + authFailed,
+        };
     }
 
     function buildModelGroups(snapshot, tool) {
@@ -338,20 +505,65 @@
             }));
 
         return {
-            hasAccount: matching.length > 0,
+            stats: computeToolStats(snapshot, tool),
             pooledItems,
             pinnedItems,
         };
     }
 
+    function renderModelHintLine(stats, pooledItems) {
+        modelHint.replaceChildren();
+        if (!latestSnapshot || stats.total === 0) {
+            modelHint.textContent = '未配置账号';
+            return;
+        }
+        const badge = document.createElement('span');
+        badge.className = 'launcher-pool-badge';
+        if (stats.enabled === 0) {
+            badge.dataset.tone = 'idle';
+            badge.textContent = stats.total + ' 个已停用';
+        } else if (stats.healthy === 0 && stats.authFailed > 0 && stats.cooling === 0) {
+            badge.dataset.tone = 'error';
+            badge.textContent = '需重新授权';
+        } else if (stats.healthy === 0 && stats.issues > 0) {
+            badge.dataset.tone = 'warn';
+            badge.textContent = stats.issues + ' 异常 / 冷却';
+        } else if (stats.issues > 0) {
+            badge.dataset.tone = 'warn';
+            badge.textContent = stats.healthy + ' 健康 · ' + stats.issues + (stats.authFailed > 0 ? ' 异常' : ' 冷却');
+        } else if (pooledItems.some(i => i.label.includes('多号池'))) {
+            badge.dataset.tone = 'ok';
+            badge.textContent = stats.healthy + ' 健康 · 多号池切换';
+        } else {
+            badge.dataset.tone = 'ok';
+            badge.textContent = stats.healthy + ' 健康 · 单号托管';
+        }
+
+        const manageLink = document.createElement('button');
+        manageLink.type = 'button';
+        manageLink.className = 'launcher-pool-link';
+        manageLink.textContent = '管理账号池 ›';
+        manageLink.addEventListener('click', () => {
+            callbacks.openPool?.(activeTool, null);
+        });
+
+        modelHint.append(badge, manageLink);
+    }
+
     function syncModelsForTool(force = false) {
-        const { hasAccount, pooledItems, pinnedItems } = buildModelGroups(latestSnapshot, activeTool);
-        const nextSignature = JSON.stringify([activeTool, hasAccount, pooledItems, pinnedItems]);
-        if (!force && nextSignature === modelSignature) return;
+        const { stats, pooledItems, pinnedItems } = buildModelGroups(latestSnapshot, activeTool);
+        hasAnyToolAccount = stats.total > 0;
+        hasUsableAccount = stats.enabled > 0;
+
+        const nextSignature = JSON.stringify([activeTool, stats, pooledItems, pinnedItems]);
+        if (!force && nextSignature === modelSignature) {
+            updateActionButtons();
+            return;
+        }
         modelSignature = nextSignature;
 
         const storageKey = STORAGE_MODEL_PREFIX + activeTool;
-        const previous = force ? '' : modelSelect.value;
+        const previous = force ? null : modelSelect.value;
         const saved = readStorage(storageKey);
         const allValues = new Set(['']);
 
@@ -380,8 +592,10 @@
 
         modelSelect.replaceChildren(fragment);
 
-        if (previous && allValues.has(previous)) {
+        if (previous !== null && allValues.has(previous)) {
             modelSelect.value = previous;
+        } else if (saved === AUTO_MODEL_SENTINEL) {
+            modelSelect.value = '';
         } else if (saved && allValues.has(saved)) {
             modelSelect.value = saved;
         } else if (pooledItems.length) {
@@ -390,124 +604,32 @@
             modelSelect.value = '';
         }
 
-        const showEmpty = Boolean(latestSnapshot) && !hasAccount;
+        const showEmpty = Boolean(latestSnapshot) && !hasUsableAccount;
         emptyCta.hidden = !showEmpty;
         if (showEmpty) {
-            emptyText.textContent = '尚未配置 ' + toolLabel() + ' 账号，添加后可自动池化路由';
-            emptyBtn.textContent = '去添加 ' + toolLabel() + ' 账号 →';
+            if (hasAnyToolAccount) {
+                emptyText.textContent = '所有 ' + toolLabel() + ' 账号已停用，前往模型配置重新启用后即可启动';
+                emptyBtn.textContent = '去启用 ' + toolLabel() + ' 账号 →';
+            } else {
+                emptyText.textContent = '尚未配置 ' + toolLabel() + ' 账号，添加后可自动池化路由';
+                emptyBtn.textContent = '去添加 ' + toolLabel() + ' 账号 →';
+            }
         }
-        modelHint.textContent = pooledItems.some(i => i.label.includes('多号池'))
-            ? '多号池自动故障切换'
-            : hasAccount ? '单号托管路由' : '未配置账号';
+        renderModelHintLine(stats, pooledItems);
+        updateActionButtons();
 
-        if (projectDirInput.value.trim()) {
+        if (isRemoteTarget() || projectDirInput.value.trim()) {
             schedulePreview(60);
         }
     }
 
-    function summarizePool(connections, predicate) {
-        const list = connections.filter(predicate);
-        let healthy = 0;
-        let cooling = 0;
-        let authFailed = 0;
-        let disabled = 0;
-        let strictLocked = 0;
-        const modelSet = new Set();
-
-        for (const conn of list) {
-            const st = conn.enabled === false ? 'disabled' : (conn.pool_health?.status || 'healthy');
-            if (st === 'healthy') healthy += 1;
-            else if (st === 'cooldown') cooling += 1;
-            else if (st === 'auth_failed') authFailed += 1;
-            else if (st === 'disabled') disabled += 1;
-            if (
-                conn.enabled !== false &&
-                (conn.network_policy?.mode === 'dedicated_proxy' || conn.network_policy?.mode === 'cat_relay') &&
-                conn.network_policy?.strict_egress_lock !== false
-            ) {
-                strictLocked += 1;
-            }
-            if (conn.enabled !== false) {
-                for (const m of conn.models || []) {
-                    const name = String(m.name || '').replace(/^models\//, '').trim();
-                    if (name) modelSet.add(name);
-                }
-            }
-        }
-        return {
-            total: list.length,
-            healthy,
-            cooling,
-            authFailed,
-            disabled,
-            issues: cooling + authFailed,
-            models: modelSet.size,
-            strictLocked,
-        };
-    }
-
-    function renderPoolSummary(snapshot) {
-        const connections = Array.isArray(snapshot?.connections) ? snapshot.connections : [];
-        const agy = summarizePool(connections, isAgyConn);
-        const codex = summarizePool(connections, isCodexConn);
-
-        const applyCard = (prefix, stats, toolName) => {
-            const healthyEl = byId('summary-' + prefix + '-healthy');
-            const coolingEl = byId('summary-' + prefix + '-cooling');
-            const modelsEl = byId('summary-' + prefix + '-models');
-            const badgeEl = byId('summary-' + prefix + '-badge');
-            const noteEl = byId('summary-' + prefix + '-note');
-            const btnEl = byId('summary-' + prefix + '-manage');
-
-            healthyEl.textContent = stats.healthy + ' / ' + stats.total;
-            healthyEl.dataset.tone = stats.healthy > 0 ? 'ok' : '';
-            coolingEl.textContent = String(stats.issues);
-            coolingEl.dataset.tone = stats.issues > 0 ? 'warn' : '';
-            modelsEl.textContent = String(stats.models);
-
-            if (stats.total === 0) {
-                badgeEl.textContent = '未配置';
-                badgeEl.dataset.state = 'idle';
-                noteEl.textContent = '点击右侧添加第一个 ' + toolName + ' 账号';
-                btnEl.textContent = '+ 添加 ' + toolName + ' 账号';
-            } else if (stats.healthy === 0 && stats.issues === 0 && stats.disabled > 0) {
-                badgeEl.textContent = '已停用';
-                badgeEl.dataset.state = 'idle';
-                noteEl.textContent = '所有 ' + toolName + ' 账号已停用，前往模型配置重新启用';
-                btnEl.textContent = '管理 / 启用 →';
-            } else if (stats.authFailed > 0 && stats.healthy === 0 && stats.cooling === 0) {
-                badgeEl.textContent = '需重新授权';
-                badgeEl.dataset.state = 'offline';
-                noteEl.textContent = '账号授权已失效，前往模型配置重新授权后即可恢复';
-                btnEl.textContent = '管理 / 授权 →';
-            } else if (stats.issues > 0 && stats.healthy === 0) {
-                badgeEl.textContent = stats.authFailed > 0 ? '冷却 / 需授权' : '全部冷却中';
-                badgeEl.dataset.state = 'pending';
-                noteEl.textContent = '可在账号池点击「测试」查看冷却剩余时间或重新授权';
-                btnEl.textContent = '管理 / 测试 →';
-            } else if (stats.issues > 0) {
-                badgeEl.textContent = stats.healthy + ' 健康 · ' + stats.issues + (stats.authFailed > 0 ? ' 异常' : ' 冷却');
-                badgeEl.dataset.state = 'pending';
-                noteEl.textContent = '已自动绕过异常账号，剩余健康账号正常提供服务';
-                btnEl.textContent = '管理 / 测试 →';
-            } else {
-                badgeEl.textContent = stats.healthy + ' 健康';
-                badgeEl.dataset.state = 'online';
-                noteEl.textContent = stats.strictLocked > 0
-                    ? stats.strictLocked + ' 个账号已启用严格出口代理锁'
-                    : (stats.healthy > 1 ? '多号池就绪，可直接一键启动' : '账号就绪，可直接一键启动');
-                btnEl.textContent = '管理 / 测试 →';
-            }
-        };
-
-        applyCard('agy', agy, 'AGY');
-        applyCard('codex', codex, 'Codex');
-    }
-
     function sync(snapshot) {
+        const wasRemote = isRemoteTarget();
         latestSnapshot = snapshot;
-        renderPoolSummary(snapshot);
         syncModelsForTool(false);
+        if (wasRemote !== isRemoteTarget()) {
+            void refreshPreview();
+        }
     }
 
     function setActiveTool(tool) {
@@ -518,17 +640,22 @@
         for (const btn of toolSwitcher.querySelectorAll('button[data-tool]')) {
             btn.setAttribute('aria-pressed', String(btn.dataset.tool === activeTool));
         }
+        invalidatePlan();
         syncModelsForTool(true);
-        updatePrimaryButtonLabel();
-        if (projectDirInput.value.trim()) {
+        if (isRemoteTarget() || projectDirInput.value.trim()) {
             void refreshPreview();
         }
     }
 
     async function copyShellCommand() {
         if (!api || copying) return;
+        if (!hasUsableAccount) {
+            setStatus('请先配置并启用至少一个 ' + toolLabel() + ' 账号', 'error');
+            return;
+        }
+        const remote = isRemoteTarget();
         const dir = projectDirInput.value.trim();
-        if (!dir) {
+        if (!remote && !dir) {
             setStatus('请先输入项目目录', 'error');
             projectDirInput.focus();
             return;
@@ -538,29 +665,37 @@
         const payload = buildPayload();
         try {
             let copied = false;
-            if (navigator.clipboard?.write && typeof ClipboardItem !== 'undefined') {
-                try {
-                    const blobPromise = api(endpointBase() + '/preview', payload).then(plan => {
-                        if (!plan?.shell_command) throw new Error('未能生成托管命令');
-                        return new Blob([plan.shell_command], { type: 'text/plain' });
-                    });
-                    await navigator.clipboard.write([new ClipboardItem({ 'text/plain': blobPromise })]);
-                    copied = true;
-                } catch {
-                    // Fallback below
+            if (remote) {
+                const { key } = await api('/api/local-key');
+                if (!key) throw new Error('无法读取节点密钥');
+                const command = buildRemoteShellCommand(key);
+                await navigator.clipboard.writeText(command);
+                copied = true;
+            } else {
+                if (navigator.clipboard?.write && typeof ClipboardItem !== 'undefined') {
+                    try {
+                        const blobPromise = api(endpointBase() + '/preview', payload).then(plan => {
+                            if (!plan?.shell_command) throw new Error('未能生成托管命令');
+                            return new Blob([plan.shell_command], { type: 'text/plain' });
+                        });
+                        await navigator.clipboard.write([new ClipboardItem({ 'text/plain': blobPromise })]);
+                        copied = true;
+                    } catch {
+                        // Fallback below
+                    }
+                }
+                if (!copied) {
+                    const plan = await api(endpointBase() + '/preview', payload);
+                    if (!plan?.shell_command) throw new Error('未能生成托管命令');
+                    await navigator.clipboard.writeText(plan.shell_command);
                 }
             }
-            if (!copied) {
-                const plan = await api(endpointBase() + '/preview', payload);
-                if (!plan?.shell_command) throw new Error('未能生成托管命令');
-                await navigator.clipboard.writeText(plan.shell_command);
-            }
-            rememberRecentDir(dir);
+            if (dir) rememberRecentDir(dir);
             const msg = '已复制，可直接粘贴到终端回车';
             setStatus(msg, 'ok');
             clearTimeout(copyTimer);
             copyBtn.dataset.copied = 'true';
-            copyBtn.replaceChildren(document.createTextNode(msg));
+            copyBtn.replaceChildren(document.createTextNode('已复制'));
             window.modelcatVisuals?.setIcon?.(copyBtn, 'check');
             copyTimer = setTimeout(() => {
                 delete copyBtn.dataset.copied;
@@ -578,7 +713,15 @@
     }
 
     async function launchTerminal() {
-        if (!api || launching) return;
+        if (!api || launching || isRemoteTarget()) return;
+        if (!hasUsableAccount) {
+            setStatus('请先配置并启用至少一个 ' + toolLabel() + ' 账号', 'error');
+            return;
+        }
+        if (!hasDetectedAvailableTerminal()) {
+            setStatus(terminalsError || '未检测到可用本机终端，请点击刷新重试', 'error');
+            return;
+        }
         const dir = projectDirInput.value.trim();
         if (!dir) {
             setStatus('请先输入项目目录', 'error');
@@ -587,12 +730,12 @@
         }
         launching = true;
         updateActionButtons();
-        setStatus('正在拉起 ' + terminalDisplayName() + ' 并启动 ' + toolLabel() + '…');
+        setStatus('正在向 ' + terminalDisplayName() + ' 发送 ' + toolLabel() + ' 启动命令…');
         try {
             const result = await api(endpointBase() + '/launch', buildPayload());
             rememberRecentDir(dir);
-            const termName = terminalDisplayName(result?.terminal || selectedTerminal);
-            const msg = '已在 ' + termName + ' 中启动 ' + toolLabel();
+            const termName = terminalDisplayName(result?.terminal || selectedTerminal) || '终端';
+            const msg = '已向 ' + termName + ' 发送 ' + toolLabel() + ' 启动命令';
             setStatus(msg, 'ok');
             notify(msg);
         } catch (error) {
@@ -612,17 +755,7 @@
     }
 
     emptyBtn.addEventListener('click', () => {
-        callbacks.openPool?.(activeTool, activeTool);
-    });
-
-    byId('summary-agy-manage')?.addEventListener('click', () => {
-        const hasAgy = (latestSnapshot?.connections || []).some(isAgyConn);
-        callbacks.openPool?.('agy', hasAgy ? null : 'agy');
-    });
-
-    byId('summary-codex-manage')?.addEventListener('click', () => {
-        const hasCodex = (latestSnapshot?.connections || []).some(isCodexConn);
-        callbacks.openPool?.('codex', hasCodex ? null : 'codex');
+        callbacks.openPool?.(activeTool, hasAnyToolAccount ? null : activeTool);
     });
 
     chooseDirBtn.addEventListener('click', async () => {
@@ -640,6 +773,7 @@
                 writeStorage(STORAGE_DIR_KEY, selected);
                 rememberRecentDir(selected);
                 setStatus('');
+                invalidatePlan();
                 await refreshPreview();
             }
         } catch (error) {
@@ -652,6 +786,7 @@
     projectDirInput.addEventListener('input', () => {
         writeStorage(STORAGE_DIR_KEY, projectDirInput.value.trim());
         renderRecentDirs();
+        invalidatePlan();
         schedulePreview(240);
     });
 
@@ -663,21 +798,20 @@
     });
 
     modelSelect.addEventListener('change', () => {
-        writeStorage(STORAGE_MODEL_PREFIX + activeTool, modelSelect.value);
-        if (projectDirInput.value.trim()) void refreshPreview();
+        writeStorage(STORAGE_MODEL_PREFIX + activeTool, modelSelect.value || AUTO_MODEL_SENTINEL);
+        invalidatePlan();
+        if (isRemoteTarget() || projectDirInput.value.trim()) void refreshPreview();
     });
 
     refreshTerminalsBtn.addEventListener('click', () => void loadTerminals(true));
     launchBtn.addEventListener('click', () => void launchTerminal());
     copyBtn.addEventListener('click', () => void copyShellCommand());
 
-    const canPickDir = Boolean(window.modelcatNavigation?.canPickProjectDir?.());
-    chooseDirBtn.hidden = !canPickDir;
-
     const savedDir = readStorage(STORAGE_DIR_KEY);
     if (savedDir) projectDirInput.value = savedDir;
     renderRecentDirs();
     renderTerminalPills();
+    updateActionButtons();
 
     window.modelcatLauncher = {
         configure(call, toast, opts = {}) {
@@ -686,13 +820,24 @@
             callbacks = opts || {};
             updateActionButtons();
         },
+        setHostMode(mode) {
+            const next = String(mode || '');
+            if (next === hostTargetMode) return;
+            hostTargetMode = next;
+            invalidatePlan();
+            updateActionButtons();
+            if (isRemoteTarget() || projectDirInput.value.trim()) {
+                void refreshPreview();
+            }
+        },
         sync,
         onShow() {
-            void loadTerminals(false);
-            if (projectDirInput.value.trim()) {
+            updateActionButtons();
+            if (!isRemoteTarget()) {
+                void loadTerminals(false);
+            }
+            if (isRemoteTarget() || projectDirInput.value.trim()) {
                 void refreshPreview();
-            } else {
-                updateActionButtons();
             }
         },
     };

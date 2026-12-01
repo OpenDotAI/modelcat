@@ -944,3 +944,102 @@ fn cat_relay_regions_api_discovers_live_regions_and_inherits_global_gateway_and_
         });
     });
 }
+
+#[test]
+fn post_api_config_preserves_cat_relay_when_omitted_and_allows_explicit_update() {
+    crate::testenv::with_temp_data_dir("post-config-preserves-cat-relay", || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            use axum::{
+                body::Body,
+                http::{Request, StatusCode},
+            };
+            use tower::ServiceExt;
+
+            let app = App::open().await.unwrap();
+            let router = crate::control::router(app.clone());
+
+            // 1. Set global CAT relay gateway URL via PUT /api/cat-relay/config.
+            let put = router
+                .clone()
+                .oneshot(
+                    Request::put("/api/cat-relay/config")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({ "gateway_url": "https://relay.example.com" }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(put.status(), StatusCode::OK);
+            assert_eq!(
+                app.config.read().await.cat_relay.gateway_url,
+                "https://relay.example.com"
+            );
+
+            // 2. Save proxy & concurrency via POST /api/config WITHOUT cat_relay field.
+            let save_without = router
+                .clone()
+                .oneshot(
+                    Request::post("/api/config")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "name": "MSP node",
+                                "paused": true,
+                                "concurrency": 6,
+                                "offers": [],
+                                "upstream_proxy": "off",
+                                "proxy_mode": "rules",
+                                "claude_api_direct": false
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(save_without.status(), StatusCode::OK);
+            {
+                let cfg = app.config.read().await;
+                assert_eq!(cfg.concurrency, 6);
+                assert_eq!(cfg.upstream_proxy, "off");
+                assert_eq!(
+                    cfg.cat_relay.gateway_url, "https://relay.example.com",
+                    "omitting cat_relay must preserve live server-side cat_relay"
+                );
+            }
+
+            // 3. Explicit cat_relay in POST /api/config (e.g., advanced JSON editor) still updates cleanly.
+            let save_explicit = router
+                .oneshot(
+                    Request::post("/api/config")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "name": "MSP node",
+                                "paused": true,
+                                "concurrency": 6,
+                                "offers": [],
+                                "upstream_proxy": "off",
+                                "proxy_mode": "rules",
+                                "claude_api_direct": false,
+                                "cat_relay": { "gateway_url": "https://relay2.example.com" }
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(save_explicit.status(), StatusCode::OK);
+            assert_eq!(
+                app.config.read().await.cat_relay.gateway_url,
+                "https://relay2.example.com"
+            );
+        });
+    });
+}

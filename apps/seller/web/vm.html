@@ -94,16 +94,15 @@
     <section class="desktop-panel preference-group" id="target-mode-panel" aria-labelledby="target-mode-title">
         <div class="section-toolbar">
             <h2 class="section-title" id="target-mode-title" data-icon="network">连接目标</h2>
-            <output id="target-mode-badge" class="state-badge">本机轻量模式</output>
+            <output id="target-mode-badge" class="state-badge">本机模式</output>
         </div>
         <form id="target-mode-form">
             <fieldset class="segments" id="target-mode-selector" aria-labelledby="target-mode-title">
-                <label><input type="radio" name="target-mode" value="local_host" checked><span>本机轻量模式</span></label>
+                <label><input type="radio" name="target-mode" value="local_host" checked><span>本机模式</span></label>
                 <label><input type="radio" name="target-mode" value="remote_vps"><span>远程 Linux VPS</span></label>
-                <label><input type="radio" name="target-mode" value="legacy_vm"><span>旧版虚拟机</span></label>
             </fieldset>
             <div id="target-local-fields" class="target-mode-fields">
-                <p class="muted">直接在本机启动轻量节点服务，无需 Lima 虚拟机或平台登录，秒开可用。</p>
+                <p class="muted">直接在本机运行本地节点服务，无需额外登录，开箱即用。</p>
                 <div class="form-field">
                     <label for="target-local-bind">本地监听地址</label>
                     <input id="target-local-bind" type="text" value="127.0.0.1:19701" placeholder="127.0.0.1:19701" autocomplete="off" spellcheck="false">
@@ -117,19 +116,18 @@
                 </div>
                 <div class="form-field">
                     <label for="target-remote-token">远程管理令牌（control.token）</label>
-                    <input id="target-remote-token" type="password" placeholder="输入远程节点的 control.token" autocomplete="off" spellcheck="false">
+                    <div class="secret-input">
+                        <input id="target-remote-token" type="password" placeholder="输入远程节点的 control.token" autocomplete="off" spellcheck="false">
+                        <button type="button" id="target-remote-token-toggle" class="quiet-button icon-button secret-toggle" data-icon="eye" aria-controls="target-remote-token" aria-pressed="false" aria-label="显示远程管理令牌" title="显示远程管理令牌"></button>
+                    </div>
                 </div>
                 <div class="form-field">
                     <label for="target-remote-label">节点备注（可选）</label>
                     <input id="target-remote-label" type="text" maxlength="128" placeholder="例如：东京 VPS" autocomplete="off">
                 </div>
             </div>
-            <div id="target-legacy-fields" class="target-mode-fields" hidden>
-                <p class="muted">使用旧版内置 Lima 虚拟机工作区（需平台 API Key 验证及虚拟磁盘空间）。</p>
-                <p id="target-legacy-unavailable" class="policy-lock-warning" role="alert" hidden>当前轻量预览版未打包 Lima 虚拟机运行时，请使用本机轻量模式或远程 Linux VPS</p>
-            </div>
             <div class="controls target-mode-actions">
-                <button type="submit" id="target-mode-apply" class="primary">应用并切换</button>
+                <button type="submit" id="target-mode-apply" class="primary" disabled>应用并切换</button>
                 <span id="target-mode-status" class="muted" role="status"></span>
             </div>
         </form>
@@ -162,7 +160,10 @@
             <h2 class="section-title" id="host-cat-relay-title" data-icon="shield">CAT 托管出口</h2>
             <output id="host-cat-relay-status-badge" class="state-badge" data-state="idle">正在检查</output>
         </div>
-        <p id="host-cat-relay-offline" class="muted" hidden>工作区未启动，启动后可配置 CAT 托管出口</p>
+        <div id="host-cat-relay-offline" class="host-cat-offline-bar" hidden>
+            <span class="muted">工作区未启动，启动后可配置 CAT 托管出口</span>
+            <button type="button" id="host-cat-relay-start-btn" class="primary" data-icon="play">启动工作区</button>
+        </div>
         <form id="host-cat-relay-form">
             <div class="form-field">
                 <label for="host-cat-relay-gateway-input">CAT 网关地址</label>
@@ -189,27 +190,15 @@
                 <div class="controls">
                     <button type="button" id="host-cat-relay-probe-regions" class="quiet-button" data-icon="refresh">检测在线区域</button>
                     <button type="button" id="host-cat-relay-clear-key" class="quiet-button" hidden>清除 Key</button>
-                    <button type="submit" id="host-cat-relay-save-btn" class="primary">保存配置</button>
+                    <button type="submit" id="host-cat-relay-save-btn" class="primary" disabled>保存配置</button>
                 </div>
             </div>
         </form>
     </section>
     <section class="desktop-panel preference-group">
-        <h2 class="section-title" data-icon="network">网络连接与本地端点</h2>
-        <div class="pref-line"><div><strong>CAT 托管出口、代理与并发配置</strong><p id="network-detail" class="muted"></p></div>
+        <h2 class="section-title" data-icon="network">网络设置</h2>
+        <div class="pref-line"><div><strong>全局代理、并发与完整配置</strong><p id="network-detail" class="muted"></p></div>
             <button id="open-network">打开网络设置</button></div>
-        <dl class="endpoint-copy-list" id="host-endpoint-list">
-            <div class="endpoint-copy-row">
-                <dt>OpenAI 端点</dt>
-                <dd><code id="host-endpoint-v1">http://127.0.0.1:19701/v1</code></dd>
-                <dd><button type="button" class="icon-button quiet-button" data-copy-target="host-endpoint-v1" data-icon="copy" aria-label="复制 OpenAI 端点" title="复制"></button></dd>
-            </div>
-            <div class="endpoint-copy-row">
-                <dt>Gemini 端点</dt>
-                <dd><code id="host-endpoint-v1beta">http://127.0.0.1:19701/v1beta</code></dd>
-                <dd><button type="button" class="icon-button quiet-button" data-copy-target="host-endpoint-v1beta" data-icon="copy" aria-label="复制 Gemini 端点" title="复制"></button></dd>
-            </div>
-        </dl>
     </section>
     <p id="exit-save-status" class="muted" role="status"></p>
     <p id="settings-error" role="alert" hidden></p><button type="button" id="exit-retry" hidden>重新读取运行偏好</button>
@@ -224,7 +213,7 @@
 </section>
 <section id="tools" aria-label="工具管理" hidden>
     <section class="tool-environment" aria-labelledby="tool-vm-title">
-        <div class="tool-environment-head"><div><h2 class="section-title" id="tool-vm-title" data-icon="chip">工作区虚拟机</h2>
+        <div class="tool-environment-head"><div><h2 class="section-title" id="tool-vm-title" data-icon="chip">工作区运行环境</h2>
             <small id="tool-vm-state" role="status"></small><small id="vm-free"></small></div>
             <button id="monitor-open" data-icon="activity" hidden>资源监控</button>
             <button id="tools-start-workspace" class="primary" data-icon="play" hidden><span>启动工作区</span></button></div>
@@ -249,7 +238,7 @@
         <div class="tool-setting"><span class="tool-setting-label"><span data-icon="network"></span><strong>模型出站网络</strong></span>
             <button id="tools-network" class="quiet-button">网络设置</button></div>
     </section>
-    <section aria-labelledby="tool-container-title"><h2 class="section-title" id="tool-container-title">虚拟机内的工具</h2>
+    <section aria-labelledby="tool-container-title"><h2 class="section-title" id="tool-container-title">工作区内的工具</h2>
     <fieldset class="tool-picker" id="tool-picker">
         <legend class="sr-only">选择工具</legend>
         <label><input type="radio" name="workspace-tool" value="codex" checked>
@@ -345,8 +334,8 @@
         $('autostart').checked = !!status?.autostart;
         $('autostart').disabled = !status?.authorized;
         $('refresh').hidden = !workspaceRunning;
-        $('tool-folder-state').textContent = status ? (status.authorized ? '虚拟机内的 /workspace，可读写' : '在虚拟机内保存此工具读写的项目文件') :
-            (workspaceRunning ? '正在读取目录状态' : '启动虚拟机后可创建专用目录');
+        $('tool-folder-state').textContent = status ? (status.authorized ? '工作区内的 /workspace，可读写' : '在工作区内保存此工具读写的项目文件') :
+            (workspaceRunning ? '正在读取目录状态' : '启动工作区后可创建专用目录');
         const busy = !!operation;
         for (const id of ['authorize', 'tool-start', 'stop', 'restart']) $(id).disabled = busy;
         $('autostart').disabled = busy || !status?.authorized;

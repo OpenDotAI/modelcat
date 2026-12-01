@@ -1,4 +1,4 @@
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     net::SocketAddr,
@@ -305,26 +305,40 @@ fn remote_http_client(base_url: &str, timeout: Duration) -> Result<reqwest::Clie
     Ok(builder.build()?)
 }
 
-async fn probe_healthz(base_url: &str, loopback_only: bool) -> bool {
-    let client = if loopback_only {
-        loopback_http_client(Duration::from_secs(1))
-    } else {
-        remote_http_client(base_url, Duration::from_secs(2))
-    };
-    let Ok(http) = client else {
-        return false;
-    };
-    let url = format!("{}/healthz", base_url.trim_end_matches('/'));
-    let Ok(resp) = http.get(url).send().await else {
-        return false;
-    };
-    if !resp.status().is_success() {
-        return false;
+async fn verify_remote_target(base_url: &str, token: Option<&str>) -> Result<()> {
+    let token = token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("请输入远程节点的管理令牌（control.token）"))?;
+    let http = remote_http_client(base_url, Duration::from_secs(5))?;
+    let url = format!("{}/api/status", base_url.trim_end_matches('/'));
+    let resp = http.get(url).bearer_auth(token).send().await.map_err(|e| {
+        if e.is_timeout() {
+            anyhow!("连接远程节点超时，请检查地址、端口或防火墙设置")
+        } else {
+            anyhow!("无法连接到远程节点，请检查地址、HTTPS 证书或服务状态")
+        }
+    })?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        bail!("远程节点认证失败，请检查管理令牌");
     }
-    resp.json::<serde_json::Value>()
+    if !status.is_success() {
+        bail!(
+            "远程节点返回异常状态（HTTP {}），请确认该地址为有效的 ModelCat 节点",
+            status.as_u16()
+        );
+    }
+    let payload = resp
+        .json::<serde_json::Value>()
         .await
-        .ok()
-        .is_some_and(|v| v["ok"] == true)
+        .map_err(|_| anyhow!("远程节点响应格式异常，请确认该地址为 ModelCat 节点"))?;
+    ensure!(
+        payload.is_object()
+            && (payload.get("version").is_some() || payload.get("runtime").is_some()),
+        "远程节点响应格式异常，请确认该地址为 ModelCat 节点"
+    );
+    Ok(())
 }
 
 async fn probe_local_channel_node(addr: SocketAddr) -> Option<(String, String)> {
@@ -536,7 +550,7 @@ impl LocalHostState {
         // Reuse an already running in-process server if it matches the configured bind.
         let legacy_vm_available = self.is_legacy_vm_available();
         {
-            let mut running = self.running.lock().await;
+            let running = self.running.lock().await;
             if let Some(srv) = running.as_ref() {
                 if !srv.handle.is_finished()
                     && (srv.configured_bind == bind || srv.actual_bind == bind)
@@ -555,13 +569,13 @@ impl LocalHostState {
                     });
                 }
             }
-            if let Some(old) = running.take() {
-                stop_running_server(old).await;
-            }
         }
 
         // Attach if a local channel-node instance is already healthy with matching local token.
         if let Some((origin, token)) = probe_local_channel_node(addr).await {
+            if let Some(old) = self.running.lock().await.take() {
+                stop_running_server(old).await;
+            }
             self.set_allowed_origin(Some(origin.clone()));
             return Ok(TargetModeView {
                 mode: "local_host".into(),
@@ -577,6 +591,8 @@ impl LocalHostState {
         }
 
         // Start in-process Axum server with vm_workspace == false.
+        // Bind the new listener BEFORE stopping any existing server so bind failures
+        // preserve the previous working instance.
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .with_context(|| format!("无法监听本地端口 {addr}，请检查端口是否被其他程序占用"))?;
@@ -587,6 +603,10 @@ impl LocalHostState {
         let app = crate::state::App::open_for_mode(false).await?;
         app.runtime.write().await.connection = "unbound".into();
         let token = app.token.clone();
+
+        if let Some(old) = self.running.lock().await.take() {
+            stop_running_server(old).await;
+        }
 
         let draining = app.clone();
         let router = crate::control::router(app.clone());
@@ -698,7 +718,9 @@ impl LocalHostState {
                         .map(|u| u.origin().ascii_serialization()),
                 );
                 let token = get_remote_vps_token().ok().flatten();
-                let healthy = probe_healthz(&base_url, false).await;
+                let healthy = verify_remote_target(&base_url, token.as_deref())
+                    .await
+                    .is_ok();
                 TargetModeView {
                     mode: "remote_vps".into(),
                     active_url: Some(base_url.clone()),
@@ -735,37 +757,57 @@ impl LocalHostState {
     ) -> Result<TargetModeView> {
         let normalized = mode.normalized()?;
         let _guard = self.lifecycle.lock().await;
-
-        if let Some(raw_token) = remote_token {
-            let trimmed = raw_token.trim();
-            if !trimmed.is_empty() {
-                set_remote_vps_token(trimmed)?;
-            }
-        }
-
         let path = self.config_path();
-        save_target_mode(&path, &normalized)?;
-        *self.mode.write().unwrap_or_else(|e| e.into_inner()) = normalized.clone();
-
         let legacy_vm_available = self.is_legacy_vm_available();
+
         match &normalized {
             TargetMode::LocalHost { .. } => {
-                self.start_local_host_locked().await
+                let prev_mode = self.current_mode();
+                *self.mode.write().unwrap_or_else(|e| e.into_inner()) = normalized.clone();
+                match self.start_local_host_locked().await {
+                    Ok(view) => {
+                        if let Err(err) = save_target_mode(&path, &normalized) {
+                            *self.mode.write().unwrap_or_else(|e| e.into_inner()) = prev_mode;
+                            return Err(err);
+                        }
+                        Ok(view)
+                    }
+                    Err(err) => {
+                        *self.mode.write().unwrap_or_else(|e| e.into_inner()) = prev_mode;
+                        Err(err)
+                    }
+                }
             }
             TargetMode::RemoteVps { base_url, label } => {
+                let supplied_token = remote_token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let candidate_token = supplied_token
+                    .clone()
+                    .or_else(|| get_remote_vps_token().ok().flatten());
+
+                // Verify BOTH reachability and control.token authentication BEFORE committing.
+                verify_remote_target(base_url, candidate_token.as_deref()).await?;
+
+                if let Some(ref raw_token) = supplied_token {
+                    set_remote_vps_token(raw_token)?;
+                }
+                save_target_mode(&path, &normalized)?;
+                *self.mode.write().unwrap_or_else(|e| e.into_inner()) = normalized.clone();
+
                 self.shutdown_local_host().await;
                 self.set_allowed_origin(
                     reqwest::Url::parse(base_url)
                         .ok()
                         .map(|u| u.origin().ascii_serialization()),
                 );
-                let token = get_remote_vps_token().ok().flatten();
-                let healthy = probe_healthz(base_url, false).await;
                 Ok(TargetModeView {
                     mode: "remote_vps".into(),
                     active_url: Some(base_url.clone()),
-                    token,
-                    healthy,
+                    token: candidate_token,
+                    healthy: true,
                     has_remote_token: has_remote_token(),
                     bind: DEFAULT_LOCAL_BIND.to_owned(),
                     remote_url: Some(base_url.clone()),
@@ -774,6 +816,8 @@ impl LocalHostState {
                 })
             }
             TargetMode::LegacyVm => {
+                save_target_mode(&path, &normalized)?;
+                *self.mode.write().unwrap_or_else(|e| e.into_inner()) = normalized.clone();
                 self.shutdown_local_host().await;
                 self.set_allowed_origin(None);
                 Ok(TargetModeView {
@@ -994,9 +1038,8 @@ mod tests {
                 assert_eq!(status_json["vm_workspace"], false);
                 assert_eq!(status_json["runtime"]["connection"], "unbound");
 
-                // Switching to RemoteVps stores token in keychain only (never in target-mode.json)
-                // and cleanly shuts down the in-process LocalHost server.
-                let switched = state
+                // 1. Unreachable RemoteVps must fail BEFORE committing and preserve running LocalHost.
+                let unreachable = state
                     .set_target_mode(
                         TargetMode::RemoteVps {
                             base_url: "http://127.0.0.1:1".into(),
@@ -1004,12 +1047,76 @@ mod tests {
                         },
                         Some("secret-vps-token-xyz".into()),
                     )
+                    .await;
+                assert!(unreachable.is_err());
+                assert!(matches!(state.current_mode(), TargetMode::LocalHost { .. }));
+                assert!(state.running_app().await.is_some());
+
+                // 2. Reachable RemoteVps with wrong control.token must return auth error and keep LocalHost intact.
+                let mock_remote_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mock_remote_url = format!("http://{}", mock_remote_listener.local_addr().unwrap());
+                let mock_remote = tokio::spawn(async move {
+                    use axum::{
+                        http::{HeaderMap, StatusCode},
+                        routing::get,
+                        Json, Router,
+                    };
+                    let router = Router::new().route(
+                        "/api/status",
+                        get(|headers: HeaderMap| async move {
+                            match headers.get("authorization").and_then(|v| v.to_str().ok()) {
+                                Some("Bearer secret-vps-token-xyz") => (
+                                    StatusCode::OK,
+                                    Json(serde_json::json!({
+                                        "version": "0.1.0",
+                                        "runtime": {"connection": "unbound"}
+                                    })),
+                                ),
+                                _ => (
+                                    StatusCode::UNAUTHORIZED,
+                                    Json(serde_json::json!({"error": "unauthorized"})),
+                                ),
+                            }
+                        }),
+                    );
+                    axum::serve(mock_remote_listener, router).await.unwrap();
+                });
+
+                let bad_auth = state
+                    .set_target_mode(
+                        TargetMode::RemoteVps {
+                            base_url: mock_remote_url.clone(),
+                            label: Some("Wrong Token".into()),
+                        },
+                        Some("wrong-token".into()),
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(
+                    bad_auth.to_string().contains("远程节点认证失败"),
+                    "unexpected error: {bad_auth}"
+                );
+                assert!(matches!(state.current_mode(), TargetMode::LocalHost { .. }));
+                assert!(state.running_app().await.is_some());
+                assert_eq!(get_remote_vps_token().ok().flatten(), None);
+
+                // 3. Valid RemoteVps token succeeds, stores token in keychain only (never in target-mode.json),
+                //    and cleanly shuts down the in-process LocalHost server.
+                let switched = state
+                    .set_target_mode(
+                        TargetMode::RemoteVps {
+                            base_url: mock_remote_url.clone(),
+                            label: Some("Live Remote".into()),
+                        },
+                        Some("secret-vps-token-xyz".into()),
+                    )
                     .await
                     .unwrap();
                 assert_eq!(switched.mode, "remote_vps");
+                assert!(switched.healthy);
                 assert!(switched.has_remote_token);
                 assert_eq!(switched.token.as_deref(), Some("secret-vps-token-xyz"));
-                assert!(state.is_origin_allowed("http://127.0.0.1:1"));
+                assert!(state.is_origin_allowed(&mock_remote_url));
                 let persisted = std::fs::read_to_string(&cfg_path).unwrap();
                 assert!(!persisted.contains("secret-vps-token-xyz"));
 
@@ -1022,6 +1129,7 @@ mod tests {
                         .is_err(),
                     "in-process local host should have shut down"
                 );
+                mock_remote.abort();
             });
         });
     }
