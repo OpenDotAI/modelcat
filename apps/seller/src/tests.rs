@@ -630,3 +630,297 @@ fn local_model_key_cannot_manage_node_and_foreign_origin_is_rejected() {
         });
     });
 }
+
+#[test]
+fn cat_relay_global_config_api_persists_encrypted_key_and_supports_bound_node_fallback() {
+    crate::testenv::with_temp_data_dir("cat-relay-cfg", || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            use axum::{
+                body::Body,
+                http::{Request, StatusCode},
+            };
+            use ed25519_dalek::SigningKey;
+            use serde_json::{json, Value};
+            use tower::ServiceExt;
+
+            let app = App::open().await.unwrap();
+            let router = crate::control::router(app.clone());
+
+            // Local API token cannot read/write CAT relay control endpoints.
+            let denied = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/cat-relay/config")
+                        .header("authorization", format!("Bearer {}", app.api_token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+
+            // Initially unconfigured.
+            let initial = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/cat-relay/config")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(initial.status(), StatusCode::OK);
+            let initial_json: Value =
+                serde_json::from_slice(&axum::body::to_bytes(initial.into_body(), 16384).await.unwrap())
+                    .unwrap();
+            assert_eq!(initial_json["effective_gateway_url"], "https://token.opendot.pro");
+            assert_eq!(initial_json["has_api_key"], false);
+            assert_eq!(initial_json["using_bound_node"], false);
+            assert_eq!(initial_json["token_source"], "none");
+            assert_eq!(initial_json["ready"], false);
+
+            // Save global gateway + encrypted API key via PUT /api/cat-relay/config.
+            let secret = "sk-cat-global-secret-never-echoed";
+            let put_resp = router
+                .clone()
+                .oneshot(
+                    Request::put("/api/cat-relay/config")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "gateway_url": "https://token.opendot.pro/",
+                                "api_key": secret,
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(put_resp.status(), StatusCode::OK);
+            let put_bytes = axum::body::to_bytes(put_resp.into_body(), 16384).await.unwrap();
+            let put_text = String::from_utf8_lossy(&put_bytes);
+            assert!(!put_text.contains(secret), "plaintext API key must never appear in response");
+            let put_json: Value = serde_json::from_slice(&put_bytes).unwrap();
+            assert_eq!(put_json["gateway_url"], "https://token.opendot.pro");
+            assert_eq!(put_json["effective_gateway_url"], "https://token.opendot.pro");
+            assert_eq!(put_json["has_api_key"], true);
+            assert_eq!(put_json["token_source"], "global_key");
+            assert_eq!(put_json["ready"], true);
+
+            // Stored config JSON in SQLite must never contain the plaintext API key.
+            let stored_cfg = app.store.get_setting("node.config").await.unwrap().unwrap();
+            assert!(!stored_cfg.contains(secret));
+
+            // Invalid remote http:// gateway URL is rejected.
+            let bad_gw = router
+                .clone()
+                .oneshot(
+                    Request::put("/api/cat-relay/config")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({"gateway_url": "http://remote.example"}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad_gw.status(), StatusCode::BAD_REQUEST);
+
+            // Bind node to the same gateway, then clear global key -> automatically falls back to bound_node.
+            let signing = SigningKey::from_bytes(&[7u8; 32]);
+            let pubkey_b64 = base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                signing.verifying_key().as_bytes(),
+            );
+            *app.binding.write().await = Some(crate::config::Binding {
+                gateway_url: "https://token.opendot.pro".into(),
+                node_id: "node-test-1".into(),
+                node_secret: "bound-node-secret-xyz".into(),
+                gateway_public_key: pubkey_b64,
+                currency: "USD".into(),
+            });
+
+            let clear_resp = router
+                .clone()
+                .oneshot(
+                    Request::put("/api/cat-relay/config")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({"clear_api_key": true}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(clear_resp.status(), StatusCode::OK);
+            let clear_bytes = axum::body::to_bytes(clear_resp.into_body(), 16384).await.unwrap();
+            assert!(!String::from_utf8_lossy(&clear_bytes).contains("bound-node-secret-xyz"));
+            let clear_json: Value = serde_json::from_slice(&clear_bytes).unwrap();
+            assert_eq!(clear_json["has_api_key"], false);
+            assert_eq!(clear_json["using_bound_node"], true);
+            assert_eq!(clear_json["bound_gateway"], "https://token.opendot.pro");
+            assert_eq!(clear_json["token_source"], "bound_node");
+            assert_eq!(clear_json["ready"], true);
+        });
+    });
+}
+
+#[test]
+fn cat_relay_regions_api_discovers_live_regions_and_inherits_global_gateway_and_key() {
+    crate::testenv::with_temp_data_dir("cat-relay-regions", || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            use axum::{
+                body::Body,
+                http::{HeaderMap, Request, StatusCode},
+                routing::get,
+                Router,
+            };
+            use serde_json::{json, Value};
+            use tower::ServiceExt;
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mock_gw = format!("http://{}", listener.local_addr().unwrap());
+            let mock_server = tokio::spawn(async move {
+                let gw_router = Router::new().route(
+                    "/market/relay/regions",
+                    get(|headers: HeaderMap| async move {
+                        let ua = headers
+                            .get("user-agent")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        assert_eq!(ua, crate::cat_relay::MODELCAT_USER_AGENT);
+                        match headers.get("authorization").and_then(|v| v.to_str().ok()) {
+                            Some("Bearer sk-live-mock-key") => (
+                                StatusCode::OK,
+                                r#"{"enabled":true,"default_region":"kr","regions":[{"id":"kr","count":1}]}"#,
+                            ),
+                            _ => (StatusCode::UNAUTHORIZED, r#"{"error":"unauthorized"}"#),
+                        }
+                    }),
+                );
+                axum::serve(listener, gw_router).await.unwrap();
+            });
+
+            let app = App::open().await.unwrap();
+            let router = crate::control::router(app.clone());
+
+            // 1. Unconfigured returns ok=false, configured=false without failing HTTP.
+            let uncfg = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/cat-relay/regions")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(uncfg.status(), StatusCode::OK);
+            let uncfg_json: Value =
+                serde_json::from_slice(&axum::body::to_bytes(uncfg.into_body(), 16384).await.unwrap())
+                    .unwrap();
+            assert_eq!(uncfg_json["ok"], false);
+            assert_eq!(uncfg_json["configured"], false);
+            assert_eq!(uncfg_json["regions"], json!([]));
+
+            // 2. Configure global gateway + key, then query /api/cat-relay/regions.
+            let put = router
+                .clone()
+                .oneshot(
+                    Request::put("/api/cat-relay/config")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "gateway_url": mock_gw,
+                                "api_key": "sk-live-mock-key",
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(put.status(), StatusCode::OK);
+
+            let live = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/cat-relay/regions")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(live.status(), StatusCode::OK);
+            let live_json: Value =
+                serde_json::from_slice(&axum::body::to_bytes(live.into_body(), 16384).await.unwrap())
+                    .unwrap();
+            assert_eq!(live_json["ok"], true);
+            assert_eq!(live_json["configured"], true);
+            assert_eq!(live_json["enabled"], true);
+            assert_eq!(live_json["default_region"], "kr");
+            assert_eq!(
+                live_json["regions"],
+                json!([{"id": "kr", "count": 1, "label": "韩国 (kr)"}])
+            );
+
+            // 3. Account policy with empty gateway_url inherits global gateway + key and starts bridge.
+            let cfg = app.config.read().await.clone();
+            let policy = crate::net_policy::AccountNetworkPolicy {
+                mode: crate::net_policy::EgressMode::CatRelay {
+                    gateway_url: String::new(),
+                    region: Some("kr".into()),
+                    account_slot: Some("slot-kr".into()),
+                    auth_key_ref: None,
+                },
+                strict_egress_lock: true,
+                ip_probe_url: None,
+            };
+            let resolved_proxy = app
+                .resolve_effective_proxy_url(&policy, &cfg)
+                .await
+                .unwrap()
+                .expect("should resolve local loopback CAT bridge");
+            assert!(resolved_proxy.starts_with("http://127.0.0.1:"));
+            assert_eq!(app.cat_relays.active_bridge_count(), 1);
+
+            // Updating global key shuts down existing cached bridges cleanly.
+            let rotate = router
+                .clone()
+                .oneshot(
+                    Request::put("/api/cat-relay/config")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({"api_key": "sk-wrong-key"}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(rotate.status(), StatusCode::OK);
+            assert_eq!(app.cat_relays.active_bridge_count(), 0);
+
+            // Wrong key returns ok=false, configured=true with concise error.
+            let bad_auth = router
+                .oneshot(
+                    Request::get("/api/cat-relay/regions")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad_auth.status(), StatusCode::OK);
+            let bad_json: Value =
+                serde_json::from_slice(&axum::body::to_bytes(bad_auth.into_body(), 16384).await.unwrap())
+                    .unwrap();
+            assert_eq!(bad_json["ok"], false);
+            assert_eq!(bad_json["configured"], true);
+            assert!(bad_json["error"].as_str().unwrap_or("").contains("401"));
+
+            mock_server.abort();
+        });
+    });
+}

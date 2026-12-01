@@ -2611,9 +2611,147 @@ input, textarea { caret-color: var(--input-focus); }
     background: var(--canvas);
 }
 .policy-card[data-disabled="true"] { opacity: .68; }
-.policy-card .segments > button { padding: .3rem .35rem; font-size: .84rem; white-space: nowrap; }
+.policy-card .segments > button { padding: .35rem .45rem; font-size: .85rem; white-space: nowrap; }
+.egress-mode-desc {
+    margin: -.35rem 0 0;
+    font-size: .82rem;
+    line-height: 1.45;
+    color: var(--muted);
+}
 .cat-relay-fields { display: grid; gap: .65rem; }
 .cat-relay-fields[hidden] { display: none; }
+
+/* Drawer Global CAT Relay Status Bar & Inline Quick Config */
+.cat-status-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: .5rem .75rem;
+    padding: .58rem .75rem;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface);
+    font-size: .84rem;
+}
+.cat-status-bar[data-state="ready"] {
+    border-color: color-mix(in srgb, var(--signal) 38%, var(--border));
+    background: color-mix(in srgb, var(--signal) 7%, var(--surface));
+}
+.cat-status-bar[data-state="warn"] {
+    border-color: color-mix(in srgb, var(--pending) 48%, var(--border));
+    background: color-mix(in srgb, var(--pending) 9%, var(--surface));
+}
+.cat-status-main {
+    display: inline-flex;
+    align-items: center;
+    gap: .45rem;
+    min-width: 0;
+    font-weight: 560;
+    color: var(--ink);
+}
+.cat-status-dot {
+    width: .52rem;
+    height: .52rem;
+    border-radius: 50%;
+    flex: none;
+    background: var(--muted);
+}
+.cat-status-bar[data-state="ready"] .cat-status-dot {
+    background: var(--signal);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--signal) 20%, transparent);
+}
+.cat-status-bar[data-state="warn"] .cat-status-dot {
+    background: var(--pending);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--pending) 22%, transparent);
+}
+.cat-status-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: .35rem;
+    flex-wrap: wrap;
+}
+.cat-status-actions button {
+    padding: .24rem .55rem;
+    font-size: .8rem;
+    min-height: 0;
+}
+.cat-quick-config {
+    display: grid;
+    gap: .6rem;
+    padding: .75rem .85rem;
+    border: 1px dashed color-mix(in srgb, var(--accent) 42%, var(--border));
+    border-radius: 8px;
+    background: var(--surface);
+}
+.cat-quick-config[hidden] { display: none; }
+.cat-quick-title {
+    font-size: .84rem;
+    font-weight: 600;
+    color: var(--ink);
+}
+.cat-quick-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: .5rem;
+}
+.cat-quick-actions button {
+    padding: .35rem .75rem;
+    font-size: .84rem;
+}
+
+/* Settings Panel Global CAT Relay Card */
+#cat-relay-settings-card { margin-bottom: 1.35rem; }
+.cat-settings-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: .75rem;
+    margin-bottom: .6rem;
+}
+.cat-settings-head h2 { margin: 0; }
+#cat-relay-settings-form .net-row input[type="url"],
+#cat-relay-settings-form .net-row input[type="password"] {
+    width: min(23rem, 100%);
+}
+.cat-regions-summary-row { align-items: flex-start; }
+.cat-region-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .4rem;
+    justify-content: flex-end;
+    max-width: 100%;
+}
+.cat-region-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: .24rem .62rem;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--signal) 42%, var(--border));
+    background: color-mix(in srgb, var(--signal) 10%, var(--canvas));
+    color: var(--ink);
+    font-size: .82rem;
+    font-weight: 540;
+    font-variant-numeric: tabular-nums;
+}
+.cat-region-pill.is-default {
+    border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+    background: color-mix(in srgb, var(--accent) 13%, var(--canvas));
+}
+.cat-region-empty {
+    font-size: .85rem;
+    font-weight: 450;
+    color: var(--muted);
+}
+.cat-region-empty.is-error { color: var(--danger); }
+.cat-settings-actions-row {
+    background: color-mix(in srgb, var(--canvas) 55%, var(--surface));
+    border-bottom-left-radius: 12px;
+    border-bottom-right-radius: 12px;
+}
+.cat-settings-actions-row .muted { font-weight: 450; font-size: .86rem; }
 .policy-card-title {
     display: inline-flex;
     align-items: center;

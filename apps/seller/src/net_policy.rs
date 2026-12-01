@@ -44,6 +44,7 @@ fn is_off(value: &str) -> bool {
 pub enum EgressMode {
     /// CAT platform managed zero-MITM relay tunnel.
     CatRelay {
+        #[serde(default)]
         gateway_url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         region: Option<String>,
@@ -109,7 +110,7 @@ impl fmt::Display for EgressError {
             Self::CatRelayAuthMissing => {
                 write!(
                     f,
-                    "CAT 托管需要鉴权 Key，或先将节点绑定到同一 CAT 网关"
+                    "尚未配置全局 CAT 鉴权 Key，请前往网络设置配置，或先将节点绑定到同一 CAT 网关"
                 )
             }
             Self::CatRelayBridgeFailed(reason) => {
@@ -160,8 +161,10 @@ impl ProxyClientCache {
                 region,
                 ..
             } => {
-                crate::cat_relay::validate_gateway_url(gateway_url)
-                    .map_err(EgressError::InvalidProxyUrl)?;
+                if !gateway_url.trim().is_empty() {
+                    crate::cat_relay::validate_gateway_url(gateway_url)
+                        .map_err(EgressError::InvalidProxyUrl)?;
+                }
                 crate::cat_relay::normalize_region(region.as_deref())
                     .map_err(EgressError::InvalidProxyUrl)?;
                 Err(EgressError::CatRelayBridgeFailed(
@@ -444,6 +447,23 @@ mod tests {
         assert_eq!(encoded_cat["auth_key_ref"], "cat_relay_key.conn1");
         let decoded_cat: AccountNetworkPolicy = serde_json::from_value(encoded_cat).unwrap();
         assert_eq!(decoded_cat, cat_relay);
+
+        // Omitted gateway_url defaults to "" (inherit global CAT gateway) and passes static validation.
+        let inherited_cat: AccountNetworkPolicy =
+            serde_json::from_str(r#"{"mode":"cat_relay","region":"kr"}"#).unwrap();
+        assert_eq!(
+            inherited_cat.mode,
+            EgressMode::CatRelay {
+                gateway_url: String::new(),
+                region: Some("kr".into()),
+                account_slot: None,
+                auth_key_ref: None,
+            }
+        );
+        assert!(matches!(
+            ProxyClientCache::resolve_proxy(&inherited_cat, &Config::default()),
+            Err(EgressError::CatRelayBridgeFailed(_))
+        ));
     }
 
     #[test]

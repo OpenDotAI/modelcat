@@ -311,7 +311,7 @@ function render() {
         ? '打开网络设置'
         : starting ? '正在启动…' : running ? '打开网络设置' : '启动并打开设置';
     byId('network-detail').textContent = !legacy
-        ? '管理全局默认代理、并发上限与完整节点 JSON 配置（账号级独立代理在模型配置中设置）。'
+        ? '管理全局 CAT 托管出口（网关、API Key 与在线区域）、默认代理、并发上限与完整节点 JSON 配置。'
         : running ? '管理代理规则、工作区出口和连接检测。' : verified ? '此设置使用工作区服务，打开时将启动工作区。' : '验证平台账号后可使用工作区网络设置。';
 
     for (const el of document.querySelectorAll('[data-legacy-vm-only]')) {

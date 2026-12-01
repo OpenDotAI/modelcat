@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -37,11 +38,201 @@ use tokio_tungstenite::{
 
 pub const DEFAULT_CAT_GATEWAY_URL: &str = "https://token.opendot.pro";
 pub const CAT_RELAY_KEY_PREFIX: &str = "cat_relay_key.";
+pub const CAT_RELAY_GLOBAL_KEY_REF: &str = "cat_relay.global_key";
+pub const MODELCAT_USER_AGENT: &str = "ModelCat/0.2.0";
 
 const MAX_HEAD_BYTES: usize = 16 * 1024;
 const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const CAT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const CAT_REGIONS_TIMEOUT: Duration = Duration::from_secs(8);
 const HALF_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayRegionInfo {
+    pub id: String,
+    pub count: u64,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayRegionsResult {
+    pub ok: bool,
+    pub configured: bool,
+    pub gateway_url: String,
+    pub enabled: bool,
+    pub default_region: String,
+    pub regions: Vec<RelayRegionInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct RawRelayRegion {
+    id: String,
+    #[serde(default)]
+    count: u64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct RawRelayRegionsResponse {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    default_region: String,
+    #[serde(default)]
+    regions: Vec<RawRelayRegion>,
+}
+
+/// Map a CAT relay region code to a human-friendly Chinese label.
+pub fn region_label(id: &str) -> String {
+    match id.trim().to_ascii_lowercase().as_str() {
+        "kr" => "韩国 (kr)".to_owned(),
+        "sg" => "新加坡 (sg)".to_owned(),
+        "my" => "马来西亚 (my)".to_owned(),
+        "us" => "美国 (us)".to_owned(),
+        "jp" => "日本 (jp)".to_owned(),
+        "hk" => "香港 (hk)".to_owned(),
+        "tw" => "台湾 (tw)".to_owned(),
+        "eu" => "欧洲 (eu)".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Query live online egress regions directly from `<gateway>/market/relay/regions`.
+pub async fn fetch_live_regions(gateway_url: &str, token: &str) -> RelayRegionsResult {
+    let normalized_gateway = match validate_gateway_url(gateway_url) {
+        Ok(url) => url,
+        Err(reason) => {
+            return RelayRegionsResult {
+                ok: false,
+                configured: true,
+                gateway_url: gateway_url.trim().to_owned(),
+                enabled: false,
+                default_region: String::new(),
+                regions: Vec::new(),
+                error: Some(reason),
+            };
+        }
+    };
+
+    let token_trimmed = token.trim();
+    if token_trimmed.is_empty() {
+        return RelayRegionsResult {
+            ok: false,
+            configured: false,
+            gateway_url: normalized_gateway,
+            enabled: false,
+            default_region: String::new(),
+            regions: Vec::new(),
+            error: Some("尚未配置全局 CAT 凭据".to_owned()),
+        };
+    }
+
+    let client = match reqwest::Client::builder()
+        .no_proxy()
+        .timeout(CAT_REGIONS_TIMEOUT)
+        .user_agent(MODELCAT_USER_AGENT)
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return RelayRegionsResult {
+                ok: false,
+                configured: true,
+                gateway_url: normalized_gateway,
+                enabled: false,
+                default_region: String::new(),
+                regions: Vec::new(),
+                error: Some(format!("初始化 HTTP 客户端失败：{e}")),
+            };
+        }
+    };
+
+    let url = format!("{normalized_gateway}/market/relay/regions");
+    let resp = match client
+        .get(&url)
+        .bearer_auth(token_trimmed)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = if e.is_timeout() {
+                "连接 CAT 网关超时，请稍后重试".to_owned()
+            } else {
+                "无法连接 CAT 网关，请检查网络或网关地址".to_owned()
+            };
+            return RelayRegionsResult {
+                ok: false,
+                configured: true,
+                gateway_url: normalized_gateway,
+                enabled: false,
+                default_region: String::new(),
+                regions: Vec::new(),
+                error: Some(msg),
+            };
+        }
+    };
+
+    let status = resp.status();
+    if !status.is_success() {
+        let msg = match status.as_u16() {
+            401 => "CAT 鉴权失败（HTTP 401），请检查全局 API Key 是否正确".to_owned(),
+            403 => "无权限访问 CAT 托管中继（HTTP 403）".to_owned(),
+            404 => "该网关未开启 CAT 托管区域发现接口（HTTP 404）".to_owned(),
+            code => format!("CAT 网关返回异常状态（HTTP {code}）"),
+        };
+        return RelayRegionsResult {
+            ok: false,
+            configured: true,
+            gateway_url: normalized_gateway,
+            enabled: false,
+            default_region: String::new(),
+            regions: Vec::new(),
+            error: Some(msg),
+        };
+    }
+
+    let raw = match resp.json::<RawRelayRegionsResponse>().await {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return RelayRegionsResult {
+                ok: false,
+                configured: true,
+                gateway_url: normalized_gateway,
+                enabled: false,
+                default_region: String::new(),
+                regions: Vec::new(),
+                error: Some("CAT 网关返回的区域数据格式无效".to_owned()),
+            };
+        }
+    };
+
+    let mut regions = Vec::with_capacity(raw.regions.len());
+    for entry in raw.regions {
+        let id = entry.id.trim().to_ascii_lowercase();
+        if id.is_empty() {
+            continue;
+        }
+        let label = region_label(&id);
+        regions.push(RelayRegionInfo {
+            id,
+            count: entry.count,
+            label,
+        });
+    }
+    let default_region = raw.default_region.trim().to_ascii_lowercase();
+
+    RelayRegionsResult {
+        ok: true,
+        configured: true,
+        gateway_url: normalized_gateway,
+        enabled: raw.enabled,
+        default_region,
+        regions,
+        error: None,
+    }
+}
 
 /// Keychain key name for a connection's CAT relay authentication token.
 pub fn cat_relay_key_ref(conn_id: &str) -> String {
@@ -574,6 +765,9 @@ async fn dial_cat_tunnel(
     let auth_header = HeaderValue::from_str(&format!("Bearer {}", cfg.token))
         .map_err(|_| TunnelDialError::Unauthorized)?;
     request.headers_mut().insert("authorization", auth_header);
+    request
+        .headers_mut()
+        .insert("user-agent", HeaderValue::from_static(MODELCAT_USER_AGENT));
 
     // Direct TCP/TLS dial via tokio-tungstenite: never reads HTTP_PROXY/HTTPS_PROXY
     // and never recursively proxies through this local bridge.
@@ -1216,5 +1410,88 @@ mod tests {
         cat_handle.abort();
         remote_handle.abort();
         local_handle.abort();
+    }
+
+    #[test]
+    fn region_label_maps_known_regions_and_falls_back_cleanly() {
+        assert_eq!(region_label("kr"), "韩国 (kr)");
+        assert_eq!(region_label("KR"), "韩国 (kr)");
+        assert_eq!(region_label("sg"), "新加坡 (sg)");
+        assert_eq!(region_label("my"), "马来西亚 (my)");
+        assert_eq!(region_label("us"), "美国 (us)");
+        assert_eq!(region_label("jp"), "日本 (jp)");
+        assert_eq!(region_label("hk"), "香港 (hk)");
+        assert_eq!(region_label("tw"), "台湾 (tw)");
+        assert_eq!(region_label("eu"), "欧洲 (eu)");
+        assert_eq!(region_label("de"), "de");
+    }
+
+    #[tokio::test]
+    async fn fetch_live_regions_parses_gateway_response_and_sends_user_agent() {
+        use axum::{http::HeaderMap, routing::get, Router};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/market/relay/regions",
+                get(|headers: HeaderMap| async move {
+                    let ua = headers
+                        .get("user-agent")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if ua != MODELCAT_USER_AGENT {
+                        return (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            r#"{"error":"missing user-agent"}"#,
+                        );
+                    }
+                    match headers.get("authorization").and_then(|v| v.to_str().ok()) {
+                        Some("Bearer sk-valid-live") => (
+                            axum::http::StatusCode::OK,
+                            r#"{"enabled":true,"default_region":"kr","regions":[{"id":"kr","count":1}]}"#,
+                        ),
+                        Some("Bearer sk-forbidden") => (
+                            axum::http::StatusCode::FORBIDDEN,
+                            r#"{"error":"forbidden"}"#,
+                        ),
+                        _ => (
+                            axum::http::StatusCode::UNAUTHORIZED,
+                            r#"{"error":"unauthorized"}"#,
+                        ),
+                    }
+                }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let base = format!("http://{addr}");
+        let ok = fetch_live_regions(&base, "sk-valid-live").await;
+        assert!(ok.ok);
+        assert!(ok.configured);
+        assert!(ok.enabled);
+        assert_eq!(ok.gateway_url, base);
+        assert_eq!(ok.default_region, "kr");
+        assert_eq!(
+            ok.regions,
+            vec![RelayRegionInfo {
+                id: "kr".into(),
+                count: 1,
+                label: "韩国 (kr)".into(),
+            }]
+        );
+        assert!(ok.error.is_none());
+
+        let unauth = fetch_live_regions(&base, "sk-wrong").await;
+        assert!(!unauth.ok);
+        assert!(unauth.configured);
+        assert!(unauth.regions.is_empty());
+        assert!(unauth.error.as_deref().unwrap_or("").contains("401"));
+
+        let forbidden = fetch_live_regions(&base, "sk-forbidden").await;
+        assert!(!forbidden.ok);
+        assert!(forbidden.error.as_deref().unwrap_or("").contains("403"));
+
+        server.abort();
     }
 }

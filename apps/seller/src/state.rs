@@ -278,9 +278,57 @@ impl App {
         *self.antigravity_endpoints.write().await = endpoints;
     }
 
-    /// Resolve the CAT relay Bearer token: explicit override -> encrypted keychain
-    /// (`cat_relay_key.<conn_id>`) -> bound node's `Binding.node_secret` when bound
-    /// to the same CAT gateway origin.
+    /// Resolve the workspace-global CAT relay gateway URL, effective Bearer token, and token source:
+    /// - `effective_gateway_url`: `cfg.cat_relay.gateway_url` (if non-empty & valid)
+    ///   -> `Binding.gateway_url` (if bound & valid) -> `"https://token.opendot.pro"`.
+    /// - `effective_token`: `keychain[CAT_RELAY_GLOBAL_KEY_REF]` (`"global_key"`)
+    ///   -> `Binding.node_secret` when `Binding.gateway_url` matches `effective_gateway_url` (`"bound_node"`)
+    ///   -> `None` (`"none"`).
+    pub(crate) async fn resolve_global_cat_relay(
+        &self,
+        cfg: &Config,
+    ) -> (String, Option<String>, &'static str) {
+        let binding = self.binding.read().await.clone();
+        let effective_gateway_url = if !cfg.cat_relay.gateway_url.trim().is_empty() {
+            crate::cat_relay::validate_gateway_url(&cfg.cat_relay.gateway_url)
+                .unwrap_or_else(|_| crate::cat_relay::DEFAULT_CAT_GATEWAY_URL.to_owned())
+        } else if let Some(bound_gw) = binding
+            .as_ref()
+            .and_then(|b| crate::cat_relay::validate_gateway_url(&b.gateway_url).ok())
+        {
+            bound_gw
+        } else {
+            crate::cat_relay::DEFAULT_CAT_GATEWAY_URL.to_owned()
+        };
+
+        if let Ok(Some(secret)) = keychain::get(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF) {
+            let trimmed = secret.trim();
+            if !trimmed.is_empty() {
+                return (effective_gateway_url, Some(trimmed.to_owned()), "global_key");
+            }
+        }
+
+        if let Some(bound) = binding {
+            if crate::cat_relay::validate_gateway_url(&bound.gateway_url)
+                .ok()
+                .as_deref()
+                == Some(effective_gateway_url.as_str())
+                && !bound.node_secret.trim().is_empty()
+            {
+                return (
+                    effective_gateway_url,
+                    Some(bound.node_secret.trim().to_owned()),
+                    "bound_node",
+                );
+            }
+        }
+
+        (effective_gateway_url, None, "none")
+    }
+
+    /// Resolve the CAT relay Bearer token: explicit override -> legacy per-account keychain
+    /// (`cat_relay_key.<conn_id>`) -> workspace-global keychain (`cat_relay.global_key`)
+    /// -> bound node's `Binding.node_secret` when bound to the same CAT gateway origin.
     pub async fn resolve_cat_relay_token(
         &self,
         gateway_url: &str,
@@ -297,15 +345,26 @@ impl App {
         }
 
         if let Some(key_ref) = auth_key_ref.map(str::trim).filter(|s| !s.is_empty()) {
-            if !crate::cat_relay::is_valid_cat_relay_key_ref(key_ref) {
-                return Err(EgressError::CatRelayAuthMissing);
+            if crate::cat_relay::is_valid_cat_relay_key_ref(key_ref) {
+                let stored = keychain::get(key_ref).map_err(|e| {
+                    EgressError::CatRelayBridgeFailed(format!("无法读取钥匙串：{e}"))
+                })?;
+                if let Some(secret) = stored
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                {
+                    return Ok(secret);
+                }
             }
-            let stored = keychain::get(key_ref)
-                .map_err(|e| EgressError::CatRelayBridgeFailed(format!("无法读取钥匙串：{e}")))?;
-            if let Some(secret) = stored.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
-                return Ok(secret);
-            }
-            return Err(EgressError::CatRelayAuthMissing);
+        }
+
+        let global_stored = keychain::get(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF)
+            .map_err(|e| EgressError::CatRelayBridgeFailed(format!("无法读取钥匙串：{e}")))?;
+        if let Some(secret) = global_stored
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(secret);
         }
 
         let binding = self.binding.read().await.clone();
@@ -316,7 +375,7 @@ impl App {
                 == Some(normalized_gateway.as_str())
                 && !bound.node_secret.trim().is_empty()
             {
-                return Ok(bound.node_secret);
+                return Ok(bound.node_secret.trim().to_owned());
             }
         }
 
@@ -351,8 +410,15 @@ impl App {
                 account_slot,
                 auth_key_ref,
             } => {
-                let normalized_gateway = crate::cat_relay::validate_gateway_url(gateway_url)
-                    .map_err(EgressError::InvalidProxyUrl)?;
+                let normalized_gateway = if !gateway_url.trim().is_empty() {
+                    crate::cat_relay::validate_gateway_url(gateway_url)
+                        .map_err(EgressError::InvalidProxyUrl)?
+                } else if !config.cat_relay.gateway_url.trim().is_empty() {
+                    crate::cat_relay::validate_gateway_url(&config.cat_relay.gateway_url)
+                        .map_err(EgressError::InvalidProxyUrl)?
+                } else {
+                    self.resolve_global_cat_relay(config).await.0
+                };
                 let normalized_region =
                     crate::cat_relay::normalize_region(region.as_deref())
                         .map_err(EgressError::InvalidProxyUrl)?;

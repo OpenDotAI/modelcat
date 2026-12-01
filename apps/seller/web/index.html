@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ModelCat · 渠道节点</title>
-<link rel="stylesheet" href="/workspace.css?v=ux3">
+<link rel="stylesheet" href="/workspace.css?v=ux4">
 <link rel="icon" href="/modelcat.svg" type="image/svg+xml">
 <body class="workspace">
 <aside class="sidebar" data-shell="guest"></aside>
@@ -334,46 +334,59 @@
                 <div class="policy-card-title" data-icon="network">出口网络策略</div>
                 <div class="segments segments-full" id="egress-mode-segmented" role="group" aria-label="出口网络策略">
                     <button type="button" data-mode="cat_relay" aria-pressed="false">CAT 托管</button>
-                    <button type="button" data-mode="dedicated_proxy" aria-pressed="true">独立代理</button>
-                    <button type="button" data-mode="inherit_workspace" aria-pressed="false">全局代理</button>
-                    <button type="button" data-mode="direct" aria-pressed="false">直连</button>
+                    <button type="button" data-mode="dedicated_proxy" aria-pressed="true">自定义代理</button>
+                    <button type="button" data-mode="inherit_workspace" aria-pressed="false">跟随系统</button>
                 </div>
+                <p id="egress-mode-desc" class="egress-mode-desc"></p>
                 <select id="connection-egress-mode" name="egressMode" hidden>
                     <option value="cat_relay">CAT 托管</option>
-                    <option value="dedicated_proxy">独立代理</option>
-                    <option value="inherit_workspace">全局代理</option>
-                    <option value="direct">直连</option>
+                    <option value="dedicated_proxy">自定义代理</option>
+                    <option value="inherit_workspace">跟随系统</option>
+                    <option value="direct">强制直连</option>
                 </select>
 
                 <div id="connection-cat-relay-fields" class="cat-relay-fields" hidden>
-                    <div class="form-field">
-                        <label for="connection-cat-gateway">CAT 网关地址</label>
-                        <input id="connection-cat-gateway" name="catGatewayUrl" type="url" value="https://token.opendot.pro" placeholder="https://token.opendot.pro" autocomplete="off" autocapitalize="none" spellcheck="false">
-                        <small class="field-hint">通过零 MITM 加密隧道直连 CAT 托管出口，无需本机 VPN。</small>
+                    <div id="drawer-cat-status-bar" class="cat-status-bar" data-state="loading">
+                        <div class="cat-status-main">
+                            <span class="cat-status-dot" aria-hidden="true"></span>
+                            <span id="drawer-cat-status-text">正在读取全局 CAT 托管配置…</span>
+                        </div>
+                        <div class="cat-status-actions">
+                            <button type="button" id="drawer-cat-quick-toggle" class="quiet-button" hidden>在此快速配置</button>
+                            <button type="button" id="drawer-cat-refresh-regions" class="quiet-button" data-icon="refresh" hidden>刷新</button>
+                            <button type="button" id="drawer-cat-open-settings" class="quiet-button">设置</button>
+                        </div>
                     </div>
+
+                    <div id="drawer-cat-quick-config" class="cat-quick-config" hidden>
+                        <div class="cat-quick-title">在此快速配置（全局生效）</div>
+                        <div class="form-field">
+                            <label for="drawer-cat-quick-gateway">CAT 网关地址</label>
+                            <input id="drawer-cat-quick-gateway" type="url" placeholder="https://token.opendot.pro" autocomplete="off" autocapitalize="none" spellcheck="false">
+                        </div>
+                        <div class="form-field">
+                            <label for="drawer-cat-quick-key">CAT 鉴权 Key</label>
+                            <input id="drawer-cat-quick-key" type="password" placeholder="粘贴平台 API Key (sk-...)" autocomplete="off" autocapitalize="none" spellcheck="false">
+                        </div>
+                        <div class="cat-quick-actions">
+                            <span id="drawer-cat-quick-feedback" class="field-hint" role="status"></span>
+                            <button type="button" id="drawer-cat-quick-save" class="primary">保存为全局配置</button>
+                        </div>
+                    </div>
+
                     <div class="form-field">
                         <label for="connection-cat-region">出口区域（Region）</label>
                         <select id="connection-cat-region" name="catRegion">
-                            <option value="">默认区域</option>
-                            <option value="sg">新加坡 (sg)</option>
-                            <option value="my">马来西亚 (my)</option>
-                            <option value="us">美国 (us)</option>
-                            <option value="kr">韩国 · 首尔 (kr)</option>
-                            <option value="jp">日本 (jp)</option>
+                            <option value="" disabled selected>正在检测在线区域…</option>
                         </select>
-                        <small class="field-hint">严格锁定出口区域；若所选区域不可用将直接熔断，绝不跨区或回退直连。</small>
-                    </div>
-                    <div class="form-field">
-                        <label for="connection-cat-key">CAT 鉴权 Key</label>
-                        <input id="connection-cat-key" name="catRelayKey" type="password" placeholder="留空则复用已绑定节点凭据，或填平台 API Key" autocomplete="off" autocapitalize="none" spellcheck="false">
-                        <small id="connection-cat-key-hint" class="field-hint">密钥加密保存在本机钥匙串，绝不以明文写入配置或接口返回。</small>
+                        <small id="connection-cat-region-hint" class="field-hint">严格锁定出口区域；若所选区域不可用将直接熔断，绝不跨区或回退直连。</small>
                     </div>
                 </div>
 
                 <div class="form-field" id="connection-proxy-url-field">
                     <label for="connection-proxy-url">代理地址</label>
                     <input id="connection-proxy-url" name="proxyUrl" type="text" placeholder="socks5://127.0.0.1:10801" autocomplete="off" autocapitalize="none" spellcheck="false">
-                    <small class="field-hint">支持 <code>socks5://</code> 或 <code>http://</code>，推荐每号绑定独立代理；<code>socks5://</code> 自动转为 <code>socks5h://</code>。</small>
+                    <small class="field-hint">支持 <code>socks5://</code> 或 <code>http://</code>，推荐每号绑定专属代理；<code>socks5://</code> 自动转为 <code>socks5h://</code>。</small>
                 </div>
 
                 <label class="policy-toggle-row" id="connection-strict-lock-row">
@@ -498,6 +511,39 @@
      ====================================================================== -->
 <section id="network-preferences" data-tab-pane="network" hidden>
     <a class="prefs-back" data-host-link hidden href="tauri://localhost/vm.html?page=settings">‹ 返回设置</a>
+    <div class="net-group" id="cat-relay-settings-card">
+        <div class="cat-settings-head">
+            <h2 class="section-title" data-icon="shield">CAT 托管出口</h2>
+            <output id="cat-relay-status-badge" class="state-badge" data-state="idle">正在检查</output>
+        </div>
+        <form id="cat-relay-settings-form" class="net-box">
+            <label class="net-row" for="cat-relay-gateway-input">
+                <span>CAT 网关地址<small id="cat-relay-gateway-hint">全局 CAT 托管出口网关，留空默认使用已绑定节点网关或 https://token.opendot.pro。</small></span>
+                <input id="cat-relay-gateway-input" type="url" placeholder="https://token.opendot.pro" autocomplete="off" autocapitalize="none" spellcheck="false">
+            </label>
+            <label class="net-row" for="cat-relay-key-input">
+                <span>CAT 鉴权 Key<small id="cat-relay-key-hint">加密保存在本机钥匙串，全局所有 CAT 托管账号共用，绝不以明文存储或返回。</small></span>
+                <input id="cat-relay-key-input" type="password" placeholder="粘贴平台 API Key (sk-...)" autocomplete="off" autocapitalize="none" spellcheck="false">
+            </label>
+            <div class="net-row cat-regions-summary-row">
+                <div>
+                    <span>在线出口区域</span>
+                    <small id="cat-relay-regions-hint">实时发现网关当前在线的托管出口区域，账号配置仅显示实际在线区域。</small>
+                </div>
+                <div id="cat-relay-regions-pills" class="cat-region-pills" aria-live="polite">
+                    <span class="cat-region-empty">尚未检测</span>
+                </div>
+            </div>
+            <div class="net-row cat-settings-actions-row">
+                <span id="cat-relay-save-status" class="muted" role="status"></span>
+                <div class="controls">
+                    <button type="button" id="cat-relay-probe-regions" class="quiet-button" data-icon="refresh">检测在线区域</button>
+                    <button type="button" id="cat-relay-clear-key" class="quiet-button" hidden>清除 Key</button>
+                    <button type="submit" id="cat-relay-save-btn" class="primary">保存配置</button>
+                </div>
+            </div>
+        </form>
+    </div>
     <form id="settings">
         <div class="net-group">
             <h2 class="section-title" data-icon="network">出站连接</h2>
@@ -902,7 +948,7 @@
 <script src="/drawer.js?v=ux3"></script>
 <script src="/request-history.js"></script>
 <script src="/visuals.js"></script>
-<script src="/connections.js?v=ux3"></script>
+<script src="/connections.js?v=ux4"></script>
 <script src="/launcher.js?v=ux3"></script>
 <script>
 const $ = s => document.querySelector(s);
@@ -997,12 +1043,13 @@ function notify(message, target = $('#notice')) {
     }, 7000));
 }
 
-async function api(path, body, signal, readResponse) {
+async function apiRequest(method, path, body, signal, readResponse) {
+    const hasBody = body !== undefined;
     const r = await fetch(path, {
         signal,
-        method: body ? 'POST' : 'GET',
-        headers: { Authorization: 'Bearer ' + token, ...(body ? { 'Content-Type': 'application/json' } : {}) },
-        body: body ? JSON.stringify(body) : undefined,
+        method,
+        headers: { Authorization: 'Bearer ' + token, ...(hasBody ? { 'Content-Type': 'application/json' } : {}) },
+        body: hasBody ? JSON.stringify(body) : undefined,
     });
     if (r.status === 401 && path === '/api/status') {
         maskLocalKey();
@@ -1023,6 +1070,10 @@ async function api(path, body, signal, readResponse) {
     }
     return v;
 }
+function api(path, body, signal, readResponse) {
+    return apiRequest(body ? 'POST' : 'GET', path, body, signal, readResponse);
+}
+api.put = (path, body, signal) => apiRequest('PUT', path, body, signal);
 
 function table(id, cols, rows) {
     const el = $(id);
@@ -1602,6 +1653,7 @@ $('#unlock-form').onsubmit = e => {
     token = $('#token').value.trim();
     sessionStorage.setItem('node-token', token);
     refresh().catch(err => notify(err.message));
+    if (currentPage === 'network') void loadCatRelaySettings(true);
 };
 
 $('#pause').onchange = async event => {
@@ -1818,6 +1870,212 @@ $('#settings').onsubmit = async e => {
         await refresh().catch(error => notify(error.message));
     }
 };
+
+// =========================================================================
+// GLOBAL CAT RELAY SETTINGS CARD
+// =========================================================================
+let catRelaySettingsState = null;
+let catRelaySettingsDirty = false;
+let catRelaySettingsBusy = false;
+
+function renderCatRelayConfigCard(cfg) {
+    if (!cfg) return;
+    catRelaySettingsState = cfg;
+    const badge = $('#cat-relay-status-badge');
+    const gatewayInput = $('#cat-relay-gateway-input');
+    const gatewayHint = $('#cat-relay-gateway-hint');
+    const keyInput = $('#cat-relay-key-input');
+    const clearBtn = $('#cat-relay-clear-key');
+
+    if (badge) {
+        if (cfg.token_source === 'global_key') {
+            window.modelcatVisuals.stateBadge(badge, 'online', '已就绪 · 全局 Key');
+        } else if (cfg.token_source === 'bound_node') {
+            window.modelcatVisuals.stateBadge(badge, 'online', '已就绪 · 复用节点凭据');
+        } else {
+            window.modelcatVisuals.stateBadge(badge, 'paused', '未配置');
+        }
+    }
+    if (gatewayInput && !catRelaySettingsDirty) {
+        gatewayInput.value = cfg.gateway_url || '';
+        gatewayInput.placeholder = cfg.effective_gateway_url || 'https://token.opendot.pro';
+    }
+    if (gatewayHint) {
+        gatewayHint.textContent = cfg.gateway_url
+            ? '当前全局 CAT 网关：' + cfg.effective_gateway_url
+            : '当前默认使用 ' + (cfg.effective_gateway_url || 'https://token.opendot.pro') + (cfg.bound_gateway ? '（来自已绑定节点）' : '');
+    }
+    if (keyInput) {
+        keyInput.placeholder = cfg.token_source === 'global_key'
+            ? '已配置全局 Key（留空保持不变）'
+            : cfg.token_source === 'bound_node'
+                ? '已自动复用绑定节点凭据（可选填覆盖）'
+                : '粘贴平台 API Key (sk-...)';
+    }
+    if (clearBtn) clearBtn.hidden = !cfg.has_api_key;
+}
+
+function renderCatRelayRegionsPills(res) {
+    const pills = $('#cat-relay-regions-pills');
+    const hint = $('#cat-relay-regions-hint');
+    if (!pills) return;
+    pills.replaceChildren();
+
+    if (!res) {
+        const span = Object.assign(document.createElement('span'), {
+            className: 'cat-region-empty',
+            textContent: '尚未检测',
+        });
+        pills.append(span);
+        return;
+    }
+    if (!res.ok) {
+        const span = Object.assign(document.createElement('span'), {
+            className: 'cat-region-empty' + (res.configured ? ' is-error' : ''),
+            textContent: res.error || (res.configured ? '检测失败' : '请先配置全局 CAT 凭据'),
+        });
+        pills.append(span);
+        if (hint) hint.textContent = res.configured ? ('网关 ' + (res.gateway_url || '') + ' 区域检测未通过。') : '配置全局 API Key 或绑定同一 CAT 网关节点后即可发现可用区域。';
+        return;
+    }
+    const regions = Array.isArray(res.regions) ? res.regions : [];
+    if (!res.enabled || regions.length === 0) {
+        const span = Object.assign(document.createElement('span'), {
+            className: 'cat-region-empty',
+            textContent: '网关当前暂无在线出口区域',
+        });
+        pills.append(span);
+        if (hint) hint.textContent = '网关 ' + res.gateway_url + ' 已连通，但目前没有在线的托管出口节点。';
+        return;
+    }
+    for (const region of regions) {
+        const isDefault = Boolean(res.default_region && region.id === res.default_region);
+        const pill = document.createElement('span');
+        pill.className = 'cat-region-pill' + (isDefault ? ' is-default' : '');
+        const labelText = region.label || region.id;
+        const countText = Number.isFinite(region.count) ? (' · ' + region.count + ' 条可用') : '';
+        pill.textContent = labelText + countText + (isDefault ? ' (默认)' : '');
+        pills.append(pill);
+    }
+    if (hint) {
+        hint.textContent = '已从 ' + res.gateway_url + ' 发现 ' + regions.length + ' 个在线区域。';
+    }
+}
+
+async function probeCatRelaySettingsRegions(explicitGateway = '') {
+    const probeBtn = $('#cat-relay-probe-regions');
+    const pills = $('#cat-relay-regions-pills');
+    if (probeBtn) probeBtn.disabled = true;
+    if (pills) {
+        pills.replaceChildren(Object.assign(document.createElement('span'), {
+            className: 'cat-region-empty',
+            textContent: '正在检测在线区域…',
+        }));
+    }
+    try {
+        const gw = explicitGateway.trim();
+        const query = gw ? ('?gateway_url=' + encodeURIComponent(gw)) : '';
+        const res = await api('/api/cat-relay/regions' + query);
+        renderCatRelayRegionsPills(res);
+        return res;
+    } catch (error) {
+        renderCatRelayRegionsPills({ ok: false, configured: true, error: error.message });
+        return null;
+    } finally {
+        if (probeBtn) probeBtn.disabled = false;
+    }
+}
+
+async function loadCatRelaySettings(probeRegions = true) {
+    if (!token) return;
+    try {
+        const cfg = await api('/api/cat-relay/config');
+        renderCatRelayConfigCard(cfg);
+        if (probeRegions) {
+            if (cfg.ready) await probeCatRelaySettingsRegions();
+            else renderCatRelayRegionsPills({ ok: false, configured: false, error: '尚未配置全局 CAT 凭据' });
+        }
+    } catch (error) {
+        const badge = $('#cat-relay-status-badge');
+        if (badge) window.modelcatVisuals.stateBadge(badge, 'offline', '读取失败');
+        const statusEl = $('#cat-relay-save-status');
+        if (statusEl) statusEl.textContent = error.message;
+    }
+}
+
+$('#cat-relay-gateway-input')?.addEventListener('input', () => {
+    catRelaySettingsDirty = true;
+    const statusEl = $('#cat-relay-save-status');
+    if (statusEl) statusEl.textContent = '有未保存的更改';
+});
+$('#cat-relay-key-input')?.addEventListener('input', () => {
+    catRelaySettingsDirty = true;
+    const statusEl = $('#cat-relay-save-status');
+    if (statusEl) statusEl.textContent = '有未保存的更改';
+});
+
+$('#cat-relay-settings-form')?.addEventListener('submit', async e => {
+    e.preventDefault();
+    if (catRelaySettingsBusy) return;
+    const gatewayInput = $('#cat-relay-gateway-input');
+    const keyInput = $('#cat-relay-key-input');
+    const saveBtn = $('#cat-relay-save-btn');
+    const statusEl = $('#cat-relay-save-status');
+    const payload = {
+        gateway_url: gatewayInput.value.trim(),
+    };
+    const keyVal = keyInput.value.trim();
+    if (keyVal) payload.api_key = keyVal;
+
+    catRelaySettingsBusy = true;
+    saveBtn.disabled = true;
+    statusEl.textContent = '正在保存…';
+    try {
+        const updated = await api.put('/api/cat-relay/config', payload);
+        catRelaySettingsDirty = false;
+        keyInput.value = '';
+        renderCatRelayConfigCard(updated);
+        window.modelcatConnections?.invalidateCatRelay?.();
+        notify('CAT 托管出口配置已保存。', statusEl);
+        if (updated.ready) await probeCatRelaySettingsRegions();
+        else renderCatRelayRegionsPills({ ok: false, configured: false, error: '尚未配置全局 CAT 凭据' });
+        void refresh().catch(() => {});
+    } catch (error) {
+        statusEl.textContent = error.message;
+    } finally {
+        catRelaySettingsBusy = false;
+        saveBtn.disabled = false;
+    }
+});
+
+$('#cat-relay-clear-key')?.addEventListener('click', async () => {
+    if (catRelaySettingsBusy) return;
+    const clearBtn = $('#cat-relay-clear-key');
+    const statusEl = $('#cat-relay-save-status');
+    catRelaySettingsBusy = true;
+    clearBtn.disabled = true;
+    statusEl.textContent = '正在清除全局 Key…';
+    try {
+        const updated = await api.put('/api/cat-relay/config', { clear_api_key: true });
+        $('#cat-relay-key-input').value = '';
+        catRelaySettingsDirty = false;
+        renderCatRelayConfigCard(updated);
+        window.modelcatConnections?.invalidateCatRelay?.();
+        notify(updated.using_bound_node ? '已清除全局 Key，自动复用绑定节点凭据。' : '已清除全局 CAT 鉴权 Key。', statusEl);
+        if (updated.ready) await probeCatRelaySettingsRegions();
+        else renderCatRelayRegionsPills({ ok: false, configured: false, error: '尚未配置全局 CAT 凭据' });
+    } catch (error) {
+        statusEl.textContent = error.message;
+    } finally {
+        catRelaySettingsBusy = false;
+        clearBtn.disabled = false;
+    }
+});
+
+$('#cat-relay-probe-regions')?.addEventListener('click', () => {
+    const gw = $('#cat-relay-gateway-input')?.value.trim() || '';
+    void probeCatRelaySettingsRegions(gw);
+});
 
 function renderConfigEdit(message) {
     const dirty = configEditBase !== null;
@@ -2414,6 +2672,7 @@ function showPage(tab, focus = false, fromHost = false, traceReturn = false) {
     if (tab === 'overview') void refreshTraffic();
     if (tab === 'requests' && nodeSnapshot) void window.modelcatHistory.load();
     if (tab === 'local') window.modelcatLauncher?.onShow();
+    if (tab === 'network' && token) void loadCatRelaySettings(true);
     if (tab === 'overview' || tab === 'local' || tab === 'requests' || tab === 'seller') void refreshActivity();
 }
 
@@ -2464,7 +2723,19 @@ $('#open-bind-node').onclick = () => {
     $('#choose-binding')?.focus();
 };
 
-window.modelcatConnections.configure(api, refresh);
+window.modelcatConnections.configure(api, refresh, {
+    openCatRelaySettings() {
+        showPage('network', true);
+        void loadCatRelaySettings(true);
+        const card = $('#cat-relay-settings-card');
+        if (card) card.scrollIntoView({ block: 'start' });
+        $('#cat-relay-gateway-input')?.focus();
+    },
+    onCatRelayConfigChanged() {
+        catRelaySettingsDirty = false;
+        if (currentPage === 'network') void loadCatRelaySettings(true);
+    },
+});
 window.modelcatLauncher?.configure(api, notify, {
     openPool(filter = 'all', addKind = null) {
         showPage('models', true);

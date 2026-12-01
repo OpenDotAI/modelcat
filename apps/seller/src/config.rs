@@ -93,6 +93,12 @@ pub enum ProxyMode {
     Global,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CatRelayConfig {
+    pub gateway_url: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -103,6 +109,7 @@ pub struct Config {
     pub upstream_proxy: String,
     pub proxy_mode: ProxyMode,
     pub claude_api_direct: bool,
+    pub cat_relay: CatRelayConfig,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -114,6 +121,7 @@ impl Default for Config {
             upstream_proxy: "auto".into(),
             proxy_mode: ProxyMode::Rules,
             claude_api_direct: false,
+            cat_relay: CatRelayConfig::default(),
         }
     }
 }
@@ -148,6 +156,10 @@ impl Config {
         );
         if !matches!(self.upstream_proxy.as_str(), "auto" | "off") {
             asale_client_core::http::validate(&self.upstream_proxy).map_err(anyhow::Error::msg)?;
+        }
+        if !self.cat_relay.gateway_url.trim().is_empty() {
+            crate::cat_relay::validate_gateway_url(&self.cat_relay.gateway_url)
+                .map_err(anyhow::Error::msg)?;
         }
         Ok(())
     }

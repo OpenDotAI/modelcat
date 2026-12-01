@@ -6,7 +6,7 @@ use crate::{
 };
 use axum::{
     body::Body,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, Uri},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
@@ -54,6 +54,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/launcher/codex/launch", post(launcher_codex_launch))
         .route("/api/inference/test", post(connections::trial))
         .route("/api/config", get(config).post(save_config))
+        .route("/api/cat-relay/config", get(cat_relay_config).put(save_cat_relay_config))
+        .route("/api/cat-relay/regions", get(cat_relay_regions))
         .route("/api/bind", post(bind))
         .route("/api/import", post(import))
         .route("/api/models/discover", post(discover))
@@ -430,11 +432,192 @@ async fn config(State(app): State<Arc<App>>) -> Response {
     Json(json!(app.config.read().await.clone())).into_response()
 }
 async fn save_config(State(app): State<Arc<App>>, Json(cfg): Json<Config>) -> Response {
+    let prev_cat_relay = app.config.read().await.cat_relay.clone();
+    let next_cat_relay = cfg.cat_relay.clone();
     match app.save_config(cfg).await {
-        Ok(()) => Json(json!({"ok":true})).into_response(),
+        Ok(()) => {
+            if prev_cat_relay != next_cat_relay {
+                app.cat_relays.shutdown();
+            }
+            Json(json!({"ok":true})).into_response()
+        }
         Err(e) => error(e),
     }
 }
+
+async fn cat_relay_config_view(app: &App) -> Value {
+    let cfg = app.config.read().await.clone();
+    let binding = app.binding.read().await.clone();
+    let (effective_gateway_url, token, token_source) = app.resolve_global_cat_relay(&cfg).await;
+    let has_api_key = keychain::get(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF)
+        .ok()
+        .flatten()
+        .is_some_and(|s| !s.trim().is_empty());
+    let bound_gateway = binding
+        .as_ref()
+        .and_then(|b| crate::cat_relay::validate_gateway_url(&b.gateway_url).ok())
+        .or_else(|| {
+            binding
+                .as_ref()
+                .map(|b| b.gateway_url.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        });
+    json!({
+        "gateway_url": cfg.cat_relay.gateway_url,
+        "effective_gateway_url": effective_gateway_url,
+        "has_api_key": has_api_key,
+        "using_bound_node": token_source == "bound_node",
+        "bound_gateway": bound_gateway,
+        "token_source": token_source,
+        "ready": token.is_some(),
+    })
+}
+
+async fn cat_relay_config(State(app): State<Arc<App>>) -> Response {
+    Json(cat_relay_config_view(&app).await).into_response()
+}
+
+#[derive(serde::Deserialize, Default)]
+struct CatRelayConfigUpdate {
+    gateway_url: Option<String>,
+    api_key: Option<String>,
+    #[serde(default)]
+    clear_api_key: bool,
+}
+
+async fn save_cat_relay_config(
+    State(app): State<Arc<App>>,
+    Json(input): Json<CatRelayConfigUpdate>,
+) -> Response {
+    let _guard = app.mutation.lock().await;
+    let mut cfg = app.config.read().await.clone();
+    let mut changed = false;
+
+    if let Some(raw_gw) = input.gateway_url {
+        let trimmed = raw_gw.trim();
+        let next_gw = if trimmed.is_empty() {
+            String::new()
+        } else {
+            match crate::cat_relay::validate_gateway_url(trimmed) {
+                Ok(normalized) => normalized,
+                Err(reason) => return error(reason),
+            }
+        };
+        if cfg.cat_relay.gateway_url != next_gw {
+            cfg.cat_relay.gateway_url = next_gw;
+            if let Err(e) = app.save_config_locked(cfg).await {
+                return error(e);
+            }
+            changed = true;
+        }
+    }
+
+    if input.clear_api_key {
+        if let Err(e) = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF) {
+            return error(format!("无法清除全局 CAT 鉴权 Key：{e}"));
+        }
+        changed = true;
+    } else if let Some(raw_key) = input.api_key.as_deref() {
+        let trimmed = raw_key.trim();
+        if !trimmed.is_empty() {
+            let validated = match connections::validate_cat_relay_key_input(Some(trimmed)) {
+                Ok(Some(secret)) => secret,
+                Ok(None) => String::new(),
+                Err(e) => return error(e),
+            };
+            if !validated.is_empty() {
+                if let Err(e) =
+                    keychain::set(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF, &validated)
+                {
+                    return error(format!("无法保存全局 CAT 鉴权 Key：{e}"));
+                }
+                changed = true;
+            }
+        }
+    }
+
+    if changed {
+        app.cat_relays.shutdown();
+    }
+
+    drop(_guard);
+    Json(cat_relay_config_view(&app).await).into_response()
+}
+
+#[derive(serde::Deserialize, Default)]
+struct CatRelayRegionsQuery {
+    gateway_url: Option<String>,
+}
+
+async fn cat_relay_regions(
+    State(app): State<Arc<App>>,
+    Query(query): Query<CatRelayRegionsQuery>,
+) -> Response {
+    let cfg = app.config.read().await.clone();
+    let (default_gateway, _, _) = app.resolve_global_cat_relay(&cfg).await;
+
+    let target_gateway = match query
+        .gateway_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match crate::cat_relay::validate_gateway_url(raw) {
+            Ok(normalized) => normalized,
+            Err(reason) => {
+                return Json(crate::cat_relay::RelayRegionsResult {
+                    ok: false,
+                    configured: false,
+                    gateway_url: raw.to_owned(),
+                    enabled: false,
+                    default_region: String::new(),
+                    regions: Vec::new(),
+                    error: Some(reason),
+                })
+                .into_response();
+            }
+        },
+        None => default_gateway,
+    };
+
+    let global_token = keychain::get(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF)
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let effective_token = match global_token {
+        Some(secret) => Some(secret),
+        None => {
+            let binding = app.binding.read().await.clone();
+            binding.and_then(|bound| {
+                let matches = crate::cat_relay::validate_gateway_url(&bound.gateway_url)
+                    .ok()
+                    .as_deref()
+                    == Some(target_gateway.as_str());
+                let secret = bound.node_secret.trim().to_owned();
+                (matches && !secret.is_empty()).then_some(secret)
+            })
+        }
+    };
+
+    let Some(token) = effective_token else {
+        return Json(crate::cat_relay::RelayRegionsResult {
+            ok: false,
+            configured: false,
+            gateway_url: target_gateway,
+            enabled: false,
+            default_region: String::new(),
+            regions: Vec::new(),
+            error: Some("尚未配置全局 CAT 凭据".to_owned()),
+        })
+        .into_response();
+    };
+
+    let result = crate::cat_relay::fetch_live_regions(&target_gateway, &token).await;
+    Json(result).into_response()
+}
+
 async fn bind(State(app): State<Arc<App>>, Json(binding): Json<Binding>) -> Response {
     if let Err(e) = binding.validate() {
         return error(e);
@@ -448,6 +631,7 @@ async fn bind(State(app): State<Arc<App>>, Json(binding): Json<Binding>) -> Resp
     {
         Ok(()) => {
             *app.binding.write().await = Some(binding);
+            app.cat_relays.shutdown();
             Json(json!({"ok":true})).into_response()
         }
         Err(e) => error(e),

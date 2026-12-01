@@ -430,10 +430,17 @@ pub(crate) async fn browser_launch(
             gateway_url,
             region,
             ..
-        } => Some(match region.as_deref().filter(|s| !s.is_empty()) {
-            Some(r) => format!("CAT 托管 · {gateway_url} ({r})"),
-            None => format!("CAT 托管 · {gateway_url}"),
-        }),
+        } => {
+            let effective_gw = if !gateway_url.trim().is_empty() {
+                gateway_url.clone()
+            } else {
+                app.resolve_global_cat_relay(&cfg).await.0
+            };
+            Some(match region.as_deref().filter(|s| !s.is_empty()) {
+                Some(r) => format!("CAT 托管 · {} ({effective_gw})", crate::cat_relay::region_label(r)),
+                None => format!("CAT 托管 · {effective_gw}"),
+            })
+        }
         EgressMode::Direct => None,
         _ => resolved_proxy.as_deref().map(super::redact_proxy_url),
     };
