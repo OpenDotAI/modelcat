@@ -1315,6 +1315,7 @@
         if (attempt?.id) void api('/api/connections/codex/' + attempt.id + '/cancel', {}).catch(() => {});
         codexPendingBox.hidden = true;
         byId('connection-device-code').textContent = '';
+        resetCodexCopyButton();
         form.elements.label.readOnly = false;
         syncOAuthPendingVisibility();
     }
@@ -1354,10 +1355,32 @@
         submitConnection?.focus({ preventScroll: true });
     });
 
+    let codexCopyTimer = 0;
+    function resetCodexCopyButton() {
+        clearTimeout(codexCopyTimer);
+        codexCopyTimer = 0;
+        if (!codexCopyCode) return;
+        codexCopyCode.textContent = '复制';
+        window.modelcatVisuals.setIcon(codexCopyCode, 'copy');
+    }
+    function flashCodexCopyButton() {
+        if (!codexCopyCode) return;
+        clearTimeout(codexCopyTimer);
+        codexCopyCode.textContent = '已复制';
+        window.modelcatVisuals.setIcon(codexCopyCode, 'check');
+        codexCopyTimer = setTimeout(() => {
+            codexCopyTimer = 0;
+            if (!codexCopyCode) return;
+            codexCopyCode.textContent = '复制';
+            window.modelcatVisuals.setIcon(codexCopyCode, 'copy');
+        }, 2200);
+    }
+
     codexCopyCode?.addEventListener('click', () => {
         const code = byId('connection-device-code')?.textContent?.trim();
         if (!code) return;
         void navigator.clipboard.writeText(code).then(() => {
+            flashCodexCopyButton();
             confirmChange('已复制设备码');
         }).catch(error => {
             formError.textContent = '复制失败：' + error.message;
@@ -1582,14 +1605,18 @@
             }
             attempt.url = browser ? flow.url : 'https://auth.openai.com/codex/device';
             byId('connection-device-code').textContent = flow.code || '';
+            resetCodexCopyButton();
             codexPendingBox.hidden = false;
             syncOAuthPendingVisibility();
             openBrowser.textContent = browser ? '返回授权窗口 ↗' : '打开 OpenAI 授权页 ↗';
             (browser ? byId('codex-wait-status') : openBrowser).focus({ preventScroll: true });
-            if (browser) {
-                try { await launchBrowser(attempt); }
-                catch (error) { if (attempt === deviceAttempt) formError.textContent = error.message; }
+            if (!browser && flow.code && navigator.clipboard?.writeText) {
+                void navigator.clipboard.writeText(flow.code).then(() => {
+                    if (attempt === deviceAttempt) flashCodexCopyButton();
+                }).catch(() => {});
             }
+            try { await launchBrowser(attempt); }
+            catch (error) { if (attempt === deviceAttempt) formError.textContent = error.message; }
             while (attempt === deviceAttempt) {
                 await new Promise(resolve => setTimeout(resolve, (flow.interval || 2) * 1000));
                 if (attempt !== deviceAttempt) return;

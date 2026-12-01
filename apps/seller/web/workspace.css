@@ -1500,11 +1500,11 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
 }
 .oauth-status-dot {
     flex: none;
-    width: .52rem;
-    height: .52rem;
+    width: 8px;
+    height: 8px;
     border-radius: 50%;
     background: var(--pending);
-    box-shadow: 0 0 0 3px color-mix(in srgb, var(--pending) 22%, transparent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--pending) 16%, transparent);
 }
 @media (prefers-reduced-motion: no-preference) {
     .oauth-status-dot {
@@ -1513,11 +1513,11 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
     @keyframes oauth-dot-pulse {
         0%, 100% {
             opacity: 1;
-            box-shadow: 0 0 0 3px color-mix(in srgb, var(--pending) 24%, transparent);
+            box-shadow: 0 0 0 2px color-mix(in srgb, var(--pending) 18%, transparent);
         }
         50% {
             opacity: .72;
-            box-shadow: 0 0 0 6px color-mix(in srgb, var(--pending) 6%, transparent);
+            box-shadow: 0 0 0 4px color-mix(in srgb, var(--pending) 4%, transparent);
         }
     }
 }
@@ -3296,6 +3296,18 @@ input, textarea { caret-color: var(--input-focus); }
     overflow-wrap: anywhere;
 }
 .drawer-actions { justify-content: flex-end; padding-top: .35rem; }
+#connection-form .drawer-actions {
+    justify-content: stretch;
+    gap: .6rem;
+    margin-top: .5rem;
+    padding-top: .85rem;
+    border-top: 1px solid var(--border);
+}
+#connection-form .drawer-actions > button {
+    flex: 1 1 0;
+    min-height: 2.6rem;
+    justify-content: center;
+}
 .drawer-actions:not(:has(> :not([hidden]))) { display: none; }
 
 /* ==========================================================================
