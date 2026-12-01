@@ -421,8 +421,17 @@ impl LocalHostState {
 
     /// Set the persistence path for `target-mode.json`, load any saved config,
     /// update the allowed WebView origin, and return the active `TargetMode`.
+    /// If persisted mode is `LegacyVm` on a build without the bundled legacy VM
+    /// runtime, fall back cleanly to `LocalHost`.
     pub fn configure_path(&self, path: PathBuf) -> TargetMode {
-        let loaded = load_target_mode(&path);
+        let mut loaded = load_target_mode(&path);
+        if matches!(loaded, TargetMode::LegacyVm) && !self.is_legacy_vm_available() {
+            tracing::warn!(
+                "persisted target mode is legacy_vm in {}, but legacy VM runtime is unavailable; falling back to local_host",
+                path.display()
+            );
+            loaded = TargetMode::default();
+        }
         *self.config_path.write().unwrap_or_else(|e| e.into_inner()) = path;
         *self.mode.write().unwrap_or_else(|e| e.into_inner()) = loaded.clone();
         self.set_allowed_origin(origin_for_mode(&loaded));
@@ -730,6 +739,26 @@ impl LocalHostState {
                     bind: DEFAULT_LOCAL_BIND.to_owned(),
                     remote_url: Some(base_url),
                     remote_label: label,
+                    legacy_vm_available,
+                }
+            }
+            TargetMode::LegacyVm if !legacy_vm_available => {
+                let fallback = TargetMode::default();
+                let bind = match &fallback {
+                    TargetMode::LocalHost { bind } => bind.clone(),
+                    _ => DEFAULT_LOCAL_BIND.to_owned(),
+                };
+                *self.mode.write().unwrap_or_else(|e| e.into_inner()) = fallback.clone();
+                self.set_allowed_origin(origin_for_mode(&fallback));
+                TargetModeView {
+                    mode: "local_host".into(),
+                    active_url: None,
+                    token: read_local_control_token(),
+                    healthy: false,
+                    has_remote_token: remote_token_present,
+                    bind,
+                    remote_url: None,
+                    remote_label: None,
                     legacy_vm_available,
                 }
             }
@@ -1153,6 +1182,37 @@ mod tests {
         std::fs::create_dir_all(limactl.parent().unwrap()).unwrap();
         std::fs::write(&limactl, b"#!/bin/sh\n").unwrap();
         assert!(state.is_legacy_vm_available());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_legacy_vm_target_mode_falls_back_to_local_host_when_unavailable() {
+        let env_configured = std::env::var_os("MODELCAT_VM_DEV_DATA")
+            .is_some_and(|v| !v.is_empty())
+            || std::env::var_os("MODELCAT_VM_RUNTIME")
+                .is_some_and(|v| has_limactl_in_runtime(Path::new(&v)));
+        let dir = std::env::temp_dir().join(format!("legacy-vm-fallback-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join(TARGET_MODE_FILE);
+        save_target_mode(&cfg_path, &TargetMode::LegacyVm).unwrap();
+
+        let state = LocalHostState::new();
+        state.set_resource_dir(Some(dir.clone()));
+        let loaded = state.configure_path(cfg_path.clone());
+        if !env_configured {
+            assert_eq!(loaded, TargetMode::default());
+            assert_eq!(state.current_mode(), TargetMode::default());
+            assert!(!state.is_legacy_vm());
+        }
+
+        // Once the legacy VM runtime binary is present, persisted legacy_vm is respected.
+        let limactl = dir.join("vm-runtime/lima/bin/limactl");
+        std::fs::create_dir_all(limactl.parent().unwrap()).unwrap();
+        std::fs::write(&limactl, b"#!/bin/sh\n").unwrap();
+        let reloaded = state.configure_path(cfg_path);
+        assert_eq!(reloaded, TargetMode::LegacyVm);
+        assert!(state.is_legacy_vm());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

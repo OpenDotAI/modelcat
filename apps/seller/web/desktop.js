@@ -258,11 +258,25 @@ function updateTargetFormFields(selected) {
     const localFields = byId('target-local-fields');
     const remoteFields = byId('target-remote-fields');
     if (!localFields || !remoteFields) return;
-    localFields.hidden = selected !== 'local_host';
-    remoteFields.hidden = selected !== 'remote_vps';
-    byId('target-local-bind').required = selected === 'local_host';
-    byId('target-remote-url').required = selected === 'remote_vps';
-    if (selected !== 'remote_vps') setTargetRemoteTokenVisible(false);
+    const isLocal = selected === 'local_host';
+    const isRemote = selected === 'remote_vps';
+    localFields.hidden = !isLocal;
+    remoteFields.hidden = !isRemote;
+    const localBind = byId('target-local-bind');
+    if (localBind) {
+        localBind.disabled = !isLocal;
+        localBind.required = isLocal;
+    }
+    const remoteUrl = byId('target-remote-url');
+    if (remoteUrl) {
+        remoteUrl.disabled = !isRemote;
+        remoteUrl.required = isRemote;
+    }
+    for (const id of ['target-remote-token', 'target-remote-label', 'target-remote-token-toggle']) {
+        const el = byId(id);
+        if (el) el.disabled = !isRemote;
+    }
+    if (!isRemote) setTargetRemoteTokenVisible(false);
     updateTargetApplyButton();
 }
 
@@ -312,6 +326,17 @@ function syncTargetUi(view) {
     }
     for (const el of document.querySelectorAll('[data-legacy-vm-only]')) {
         el.hidden = view.mode !== 'legacy_vm';
+    }
+    if (view.mode !== 'legacy_vm') {
+        const exitStatus = byId('exit-save-status');
+        const settingsError = byId('settings-error');
+        const exitRetry = byId('exit-retry');
+        if (exitStatus) exitStatus.textContent = '';
+        if (settingsError) {
+            settingsError.textContent = '';
+            settingsError.hidden = true;
+        }
+        if (exitRetry) exitRetry.hidden = true;
     }
 }
 
@@ -968,10 +993,12 @@ async function updateStopOnExit(enabled) {
     feedback.textContent = enabled === undefined ? '' : '正在保存运行偏好…';
     try {
         savedStopOnExit = await invoke('vm_stop_on_exit', enabled === undefined ? {} : { enabled });
+        if (!isLegacyVm()) return;
         toggle.checked = savedStopOnExit;
         toggle.disabled = false;
         if (enabled !== undefined) feedback.textContent = savedStopOnExit ? '已保存，退出时会关闭工作区。' : '已保存，退出后工作区将继续运行。';
     } catch (failure) {
+        if (!isLegacyVm()) return;
         feedback.textContent = '';
         error.textContent = String(failure);
         error.hidden = false;
@@ -1197,6 +1224,7 @@ byId('target-mode-form')?.addEventListener('submit', async event => {
         targetInfo = view;
         bootFailed = false;
         hostCatRelayLoadSeq++;
+        hostCatRelayProbeSeq++;
         hostCatRelayLoaded = false;
         hostCatRelayDirty = false;
         hostCatRelayState = null;
@@ -1407,7 +1435,12 @@ let hostCatRelayBusy = false;
 let hostCatRelayLoading = false;
 let hostCatRelayLoaded = false;
 let hostCatRelayLoadSeq = 0;
+let hostCatRelayProbeSeq = 0;
 let hostCatRelayWasOnline = false;
+
+function hostCatRelayTargetKey() {
+    return String(targetMode || '') + '|' + String(targetInfo?.active_url || '');
+}
 
 function isHostCatRelayOnline() {
     if (!running || stopping || bootFailed) return false;
@@ -1566,6 +1599,14 @@ function renderHostCatRelayRegionsPills(res) {
 
 async function probeHostCatRelayRegions(explicitGateway = '') {
     if (!isHostCatRelayOnline()) return null;
+    const loadSeq = hostCatRelayLoadSeq;
+    const probeSeq = ++hostCatRelayProbeSeq;
+    const targetKey = hostCatRelayTargetKey();
+    const isCurrent = () =>
+        loadSeq === hostCatRelayLoadSeq &&
+        probeSeq === hostCatRelayProbeSeq &&
+        isHostCatRelayOnline() &&
+        hostCatRelayTargetKey() === targetKey;
     const probeBtn = byId('host-cat-relay-probe-regions');
     const pills = byId('host-cat-relay-regions-pills');
     if (probeBtn) probeBtn.disabled = true;
@@ -1578,14 +1619,18 @@ async function probeHostCatRelayRegions(explicitGateway = '') {
     try {
         const gw = explicitGateway.trim();
         const res = await invoke('host_cat_relay_regions', gw ? { gatewayUrl: gw } : {});
+        if (!isCurrent()) return null;
         renderHostCatRelayRegionsPills(res);
         return res;
     } catch (error) {
+        if (!isCurrent()) return null;
         const errRes = { ok: false, configured: true, error: String(error) };
         renderHostCatRelayRegionsPills(errRes);
         return errRes;
     } finally {
-        if (probeBtn) probeBtn.disabled = hostCatRelayBusy || !isHostCatRelayOnline();
+        if (probeBtn && probeSeq === hostCatRelayProbeSeq) {
+            probeBtn.disabled = hostCatRelayBusy || !isHostCatRelayOnline();
+        }
     }
 }
 
@@ -1630,6 +1675,8 @@ function syncHostCatRelayPanel(forceLoad = false) {
     }
     form.dataset.offline = String(!online);
     if (!online) {
+        hostCatRelayLoadSeq++;
+        hostCatRelayProbeSeq++;
         hostCatRelayWasOnline = false;
         hostCatRelayLoaded = false;
         hostCatRelayDirty = false;

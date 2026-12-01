@@ -65,6 +65,26 @@ pub(crate) struct Pending {
     target: Option<String>,
     network_policy: AccountNetworkPolicy,
     cat_relay_key: Option<String>,
+    transient_poll_errors: u8,
+}
+
+const MAX_TRANSIENT_POLL_ERRORS: u8 = 6;
+
+fn is_transient_poll_error_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("close_notify")
+        || lower.contains("unexpected eof")
+        || lower.contains("connection closed")
+        || lower.contains("broken pipe")
+        || lower.contains("reset by peer")
+}
+
+fn is_transient_poll_error(err: &reqwest::Error) -> bool {
+    if err.is_timeout() || err.is_connect() || err.is_request() {
+        return true;
+    }
+    let full = format!("{err:?} {err}");
+    is_transient_poll_error_text(&full)
 }
 
 #[derive(Deserialize)]
@@ -195,6 +215,7 @@ pub(crate) async fn start(State(app): State<Arc<App>>, Json(input): Json<Start>)
                 target: input.id,
                 network_policy,
                 cat_relay_key,
+                transient_poll_errors: 0,
             });
             let workspace = app.clone();
             tokio::spawn(async move {
@@ -249,6 +270,7 @@ pub(crate) async fn start(State(app): State<Arc<App>>, Json(input): Json<Start>)
             target: input.id,
             network_policy,
             cat_relay_key,
+            transient_poll_errors: 0,
         });
         Ok(json!({"id":id,"code":code,"interval":seconds}))
     }
@@ -339,6 +361,43 @@ async fn advance(app: &App, session: &mut Pending) -> Result<Value> {
     result
 }
 
+async fn poll_device_token(
+    http: &reqwest::Client,
+    url: &str,
+    device_auth_id: &str,
+    user_code: &str,
+    transient_poll_errors: &mut u8,
+) -> Result<Option<reqwest::Response>> {
+    match http
+        .post(url)
+        .header(reqwest::header::CONNECTION, "close")
+        .json(&json!({"device_auth_id": device_auth_id, "user_code": user_code}))
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+    {
+        Ok(response) => {
+            *transient_poll_errors = 0;
+            Ok(Some(response))
+        }
+        Err(err) => {
+            if is_transient_poll_error(&err) {
+                *transient_poll_errors = transient_poll_errors.saturating_add(1);
+                tracing::warn!(
+                    count = *transient_poll_errors,
+                    "transient Codex device-code poll error: {err}"
+                );
+                if *transient_poll_errors <= MAX_TRANSIENT_POLL_ERRORS {
+                    return Ok(None);
+                }
+            } else {
+                tracing::warn!("non-transient Codex device-code poll error: {err}");
+            }
+            Err(anyhow!("轮询 OpenAI 授权状态时网络多次中断，请检查网络或代理后重试"))
+        }
+    }
+}
+
 async fn finish(app: &App, s: &mut Pending) -> Result<Value> {
     if Instant::now() < s.next_poll {
         return Ok(json!({"pending":true}));
@@ -359,12 +418,10 @@ async fn finish(app: &App, s: &mut Pending) -> Result<Value> {
             super::codex_browser::CALLBACK,
         )
     } else {
-        let response = http
-            .post(format!("{DEVICE}/token"))
-            .json(&json!({"device_auth_id":s.device,"user_code":s.code}))
-            .timeout(Duration::from_secs(20))
-            .send()
-            .await?;
+        let response = match poll_device_token(&http, &format!("{DEVICE}/token"), &s.device, &s.code, &mut s.transient_poll_errors).await? {
+            Some(response) => response,
+            None => return Ok(json!({"pending": true})),
+        };
         if matches!(
             response.status(),
             StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
@@ -852,6 +909,90 @@ mod tests {
                 handle_a.abort();
                 handle_b.abort();
             });
+        });
+    }
+
+    #[test]
+    fn device_code_poll_recovers_from_transient_connection_eof_and_bounds_retries() {
+        assert!(is_transient_poll_error_text(
+            "connection error: peer closed connection without sending TLS close_notify: https://docs.rs/rustls"
+        ));
+        assert!(is_transient_poll_error_text("unexpected EOF during handshake"));
+        assert!(is_transient_poll_error_text("broken pipe"));
+        assert!(is_transient_poll_error_text("Connection reset by peer"));
+        assert!(!is_transient_poll_error_text("invalid certificate"));
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_srv = Arc::clone(&hits);
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let n = hits_srv.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let _ = stream.read(&mut buf).await;
+                        if n < 2 {
+                            // Abruptly close without HTTP response to simulate unexpected EOF.
+                            drop(stream);
+                            return;
+                        }
+                        let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            let http = asale_client_core::http::build_strict(
+                None,
+                Duration::from_secs(3),
+                Some(Duration::from_secs(5)),
+                true,
+            )
+            .unwrap();
+            let url = format!("http://{addr}/token");
+            let mut errors = 0u8;
+
+            // First two polls encounter abrupt EOF -> tolerated as pending (Ok(None)).
+            assert!(poll_device_token(&http, &url, "dev", "ABCD", &mut errors)
+                .await
+                .unwrap()
+                .is_none());
+            assert_eq!(errors, 1);
+            assert!(poll_device_token(&http, &url, "dev", "ABCD", &mut errors)
+                .await
+                .unwrap()
+                .is_none());
+            assert_eq!(errors, 2);
+
+            // Third poll succeeds (HTTP 404 pending) and resets transient counter back to 0.
+            let resp = poll_device_token(&http, &url, "dev", "ABCD", &mut errors)
+                .await
+                .unwrap()
+                .expect("expected HTTP response after recovery");
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+            assert_eq!(errors, 0);
+
+            // Exceeding MAX_TRANSIENT_POLL_ERRORS returns clean Chinese error without leaking rustls URLs.
+            server.abort();
+            let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dead_addr = dead_listener.local_addr().unwrap();
+            drop(dead_listener);
+            let dead_url = format!("http://{dead_addr}/token");
+            errors = MAX_TRANSIENT_POLL_ERRORS;
+            let err = poll_device_token(&http, &dead_url, "dev", "ABCD", &mut errors)
+                .await
+                .unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("轮询 OpenAI 授权状态时网络多次中断"), "unexpected msg: {msg}");
+            assert!(!msg.contains("rustls"));
         });
     }
 }

@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ModelCat</title>
-<link rel="stylesheet" href="workspace.css?v=ux6">
+<link rel="stylesheet" href="workspace.css?v=ux9">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <body class="workspace desktop" data-entry="loading">
 <aside class="sidebar" data-shell="host"></aside>
@@ -155,6 +155,9 @@
         <div class="setting-row pref-line"><div><label for="stop-on-exit">退出时关闭工作区</label>
             <p id="exit-detail" class="muted">关闭主窗口或退出 ModelCat 时，停止工作区和其中的服务。</p></div>
             <input id="stop-on-exit" type="checkbox" switch role="switch" aria-describedby="exit-detail" disabled></div>
+        <p id="exit-save-status" class="muted" role="status"></p>
+        <p id="settings-error" role="alert" hidden></p>
+        <button type="button" id="exit-retry" hidden>重新读取运行偏好</button>
     </section>
     <section class="desktop-panel preference-group" id="host-cat-relay-panel" aria-labelledby="host-cat-relay-title">
         <div class="section-toolbar">
@@ -201,8 +204,6 @@
         <div class="pref-line"><div><strong>全局代理、并发与完整配置</strong><p id="network-detail" class="muted"></p></div>
             <button id="open-network">打开网络设置</button></div>
     </section>
-    <p id="exit-save-status" class="muted" role="status"></p>
-    <p id="settings-error" role="alert" hidden></p><button type="button" id="exit-retry" hidden>重新读取运行偏好</button>
 </div>
 <section id="offline" class="desktop-panel" hidden>
     <h2 id="offline-title" class="section-title" data-icon="chip">工作区已停止</h2>
@@ -301,7 +302,7 @@
 <script src="visuals.js?v=ux6"></script>
 <script src="desktop-account.js"></script>
 <script src="vm-monitor.js?v=axes2"></script>
-<script src="desktop.js?v=ux5"></script>
+<script src="desktop.js?v=ux6"></script>
 <script>
 {
     const $ = id => document.getElementById(id);

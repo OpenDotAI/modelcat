@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ModelCat · 渠道节点</title>
-<link rel="stylesheet" href="/workspace.css?v=ux8">
+<link rel="stylesheet" href="/workspace.css?v=ux9">
 <link rel="icon" href="/modelcat.svg" type="image/svg+xml">
 <body class="workspace">
 <div id="standalone-docking" class="docking-overlay" data-docking="idle" data-docking-scope="window" aria-label="正在对接工作区" hidden></div>
@@ -439,7 +439,7 @@
                         </div>
                     </div>
                     <p id="agy-flow-hint" class="oauth-pending-hint"></p>
-                    <p class="oauth-pending-hint">隔离窗口不含旧浏览器密码或扩展；若提示无通行密钥，点「试试其他方式」即可。</p>
+                    <p id="agy-window-hint" class="oauth-pending-hint">隔离窗口不含旧浏览器密码或扩展；若提示无通行密钥，点「试试其他方式」即可。</p>
                     <div id="agy-manual" class="oauth-pending-footer-wrap">
                         <div class="oauth-pending-footer">
                             <button type="button" class="panel-action oauth-disclosure-btn" id="agy-manual-toggle" data-panel-label="手动粘贴回调地址或授权码" data-panel-close="收起" aria-controls="agy-callback-entry-fields" aria-expanded="false">手动粘贴回调地址或授权码</button>
@@ -477,7 +477,7 @@
                             <button type="button" class="oauth-open-btn" id="codex-open-browser">打开 OpenAI 授权页 <span aria-hidden="true">↗</span></button>
                         </div>
                     </div>
-                    <p class="oauth-pending-hint">隔离窗口不含旧浏览器密码或扩展；若提示无通行密钥，点「试试其他方式」即可。</p>
+                    <p id="codex-pending-hint" class="oauth-pending-hint">隔离窗口不含旧浏览器密码或扩展；若提示无通行密钥，点「试试其他方式」即可。</p>
                     <div id="device-code-line" class="oauth-device-code" hidden>
                         <span class="oauth-device-code-label">设备码</span>
                         <strong id="connection-device-code"></strong>
@@ -770,7 +770,7 @@
                     Codex <span class="tool-badge-sub">OpenAI</span>
                 </button>
             </div>
-            <span class="zero-mutation-tag" data-icon="shield">零配置入侵 · 会话级注入</span>
+            <span class="zero-mutation-tag" data-icon="shield" title="仅在本次终端会话中通过环境变量注入 ModelCat 端点与临时密钥，绝不修改本机 ~/.codex 或 ~/.gemini 全局配置">零配置入侵 · 会话级注入</span>
         </div>
 
         <p id="launcher-remote-notice" class="launcher-remote-notice" role="status" hidden>当前连接远程节点：请点击「复制托管命令」并在本机终端运行</p>
@@ -816,12 +816,38 @@
             <span id="launcher-status" class="launcher-status" role="status"></span>
         </div>
 
-        <div class="launcher-cmd-strip">
-            <div class="launcher-cmd-bar">
-                <span class="launcher-cmd-prompt">$</span>
-                <code id="launcher-preview-code">输入有效项目目录后自动生成托管启动命令…</code>
+        <div class="launcher-footer">
+            <div id="launcher-readiness" class="launcher-readiness" aria-label="启动就绪检查">
+                <button type="button" class="readiness-node" id="readiness-account" data-state="todo">
+                    <span class="readiness-dot" aria-hidden="true"></span>
+                    <span class="readiness-label">账号池</span>
+                    <span class="readiness-value" id="readiness-account-value">检查中</span>
+                </button>
+                <span class="readiness-connector" id="readiness-conn-1" aria-hidden="true"></span>
+                <button type="button" class="readiness-node" id="readiness-dir" data-state="todo">
+                    <span class="readiness-dot" aria-hidden="true"></span>
+                    <span class="readiness-label">项目目录</span>
+                    <span class="readiness-value" id="readiness-dir-value">选择目录</span>
+                </button>
+                <span class="readiness-connector" id="readiness-conn-2" aria-hidden="true"></span>
+                <button type="button" class="readiness-node" id="readiness-terminal" data-state="todo">
+                    <span class="readiness-dot" aria-hidden="true"></span>
+                    <span class="readiness-label">终端</span>
+                    <span class="readiness-value" id="readiness-terminal-value">检测中</span>
+                </button>
             </div>
-            <div class="launcher-cmd-caption" id="launcher-preview-hint">零配置入侵 · 自动注入会话级端点与密钥</div>
+            <p id="launcher-readiness-error" class="launcher-readiness-error" role="alert" hidden></p>
+
+            <div id="launcher-cmd-strip" class="launcher-cmd-strip" hidden>
+                <div class="launcher-cmd-bar" id="launcher-cmd-bar" data-expanded="false">
+                    <span class="launcher-cmd-prompt" aria-hidden="true">&gt;_</span>
+                    <code id="launcher-preview-code"></code>
+                    <div class="launcher-cmd-actions">
+                        <button type="button" class="launcher-cmd-icon-btn" id="launcher-inline-copy" data-icon="copy" aria-label="复制托管命令" title="复制托管命令"></button>
+                        <button type="button" class="launcher-cmd-expand-btn" id="launcher-cmd-expand" aria-expanded="false">展开</button>
+                    </div>
+                </div>
+            </div>
         </div>
     </section>
 </div>
@@ -869,12 +895,12 @@
             <div class="workspace-summary trial-route">
                 <div class="trial-map">
                     <span class="trial-wire" aria-hidden="true"><i></i><i></i></span>
+                    <label class="trial-station trial-origin" for="trial-prompt"><span class="station-icon" data-icon="mac"></span><b>此页面</b></label>
+                    <div class="trial-station"><span class="station-core" data-trial-cat></span><b>ModelCat</b></div>
                     <div class="trial-station model-destination">
                         <span class="station-icon" aria-hidden="true" id="trial-target-icon" data-icon="models"></span>
                         <div class="destination-caption"><b id="destination-model">选择模型</b><small id="destination-source"></small></div>
                     </div>
-                    <div class="trial-station"><span class="station-core" data-trial-cat></span><b>ModelCat</b></div>
-                    <label class="trial-station trial-origin" for="trial-prompt"><span class="station-icon" data-icon="mac"></span><b>此页面</b></label>
                 </div>
             </div>
             <div class="trial-status">
@@ -944,8 +970,8 @@
 <script src="/drawer.js?v=ux3"></script>
 <script src="/request-history.js"></script>
 <script src="/visuals.js?v=ux6"></script>
-<script src="/connections.js?v=ux6"></script>
-<script src="/launcher.js?v=ux3"></script>
+<script src="/connections.js?v=ux7"></script>
+<script src="/launcher.js?v=ux4"></script>
 <script>
 const $ = s => document.querySelector(s);
 let token = sessionStorage.getItem('node-token') || '';
@@ -2915,7 +2941,11 @@ function showPage(tab, focus = false, fromHost = false, traceReturn = false, pre
     }
     const origin = guestOrigin();
     if (currentPage === 'local') maskLocalKey();
-    if (currentPage === 'network') setCatRelayKeyVisible(false);
+    if (currentPage === 'network') {
+        setCatRelayKeyVisible(false);
+        const configDialog = $('#config-editor');
+        if (configDialog?.open) configDialog.close();
+    }
     window.modelcatHistory.dismissDetail();
     if (currentPage === 'models' || currentPage === 'local') window.modelcatConnections.dismissEditor();
     if (currentPage === 'billing') displayedBillingBinding = undefined;
@@ -3101,6 +3131,8 @@ if (embedded) {
             maskLocalKey();
             setUnlockTokenVisible(false);
             setCatRelayKeyVisible(false);
+            const configDialog = $('#config-editor');
+            if (configDialog?.open) configDialog.close();
             window.modelcatConnections?.dismissEditor?.();
             window.modelcatHistory.dismissDetail();
         } else if (message?.type === 'runtime') {

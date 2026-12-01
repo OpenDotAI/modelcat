@@ -102,6 +102,7 @@
     let wizardTrigger;
     let testing = false;
     let trialController = null;
+    let trialSessionSeq = 0;
     let trialTrace = '';
     let trialRequestId = '';
     let trialModel = '';
@@ -1296,6 +1297,11 @@
     agyCallbackToggle?.addEventListener('click', () => showAgyCallback(agyCallbackInput.type === 'password'));
     codexCallbackToggle?.addEventListener('click', () => showCodexCallback(codexCallbackInput.type === 'password'));
 
+    const codexSubmitCallback = byId('codex-submit-callback');
+    const codexPendingHint = byId('codex-pending-hint');
+    const agyWindowHint = byId('agy-window-hint');
+    const isEmbeddedDesktop = () => typeof embedded !== 'undefined' && Boolean(embedded);
+
     function syncOAuthPendingVisibility() {
         const waiting = !codexPendingBox.hidden || !agyPendingBox.hidden;
         submitConnection.hidden = waiting;
@@ -1304,8 +1310,10 @@
 
     function cancelDevice() {
         const attempt = deviceAttempt;
+        attempt?.callbackController?.abort();
         closeAuthorizationWindow(attempt);
         deviceAttempt = null;
+        if (codexSubmitCallback) codexSubmitCallback.disabled = false;
         if (codexCallbackInput) codexCallbackInput.value = '';
         showCodexCallback(false);
         if (codexManualToggle) window.modelcatVisuals.setPanelOpen(codexManualToggle, false);
@@ -1322,8 +1330,10 @@
 
     function cancelAntigravity() {
         const attempt = antigravityAttempt;
+        attempt?.callbackController?.abort();
         closeAuthorizationWindow(attempt);
         antigravityAttempt = null;
+        if (agySubmitCallback) agySubmitCallback.disabled = false;
         agyCallbackInput.value = '';
         showAgyCallback(false);
         if (agyManualToggle) window.modelcatVisuals.setPanelOpen(agyManualToggle, false);
@@ -1518,6 +1528,11 @@
             attempt.loopback_listening = Boolean(flow.loopback_listening);
 
             byId('agy-wait-status').textContent = '等待 Google 账号授权…';
+            if (agyWindowHint) {
+                agyWindowHint.textContent = isEmbeddedDesktop()
+                    ? '隔离窗口不含旧浏览器密码或扩展；若提示无通行密钥，点「试试其他方式」即可。'
+                    : '已在新标签页打开 Google 授权页，完成授权后返回此窗口等待自动保存。';
+            }
             agyPendingBox.hidden = false;
             syncOAuthPendingVisibility();
             if (agyManualToggle) window.modelcatVisuals.setPanelOpen(agyManualToggle, !attempt.loopback_listening);
@@ -1562,17 +1577,35 @@
         }
     }
 
-    agySubmitCallback.onclick = event => run(event.currentTarget, formError, async () => {
+    agySubmitCallback.onclick = async event => {
         const attempt = antigravityAttempt;
         if (!attempt?.id) return;
+        const btn = event.currentTarget;
         const raw = agyCallbackInput.value.trim();
-        if (!raw) throw new Error('请先粘贴回调地址或授权码');
-        const body = (raw.includes('://') || raw.includes('state=')) ? { url: raw } : { code: raw };
-        const res = await api('/api/connections/antigravity/' + attempt.id + '/callback', body);
-        agyCallbackInput.value = '';
-        showAgyCallback(false);
-        if (res?.connection) completeAntigravityFlow(attempt, res.connection);
-    });
+        formError.textContent = '';
+        if (!raw) {
+            formError.textContent = '请先粘贴回调地址或授权码';
+            return;
+        }
+        attempt.callbackController?.abort();
+        const controller = new AbortController();
+        attempt.callbackController = controller;
+        btn.disabled = true;
+        try {
+            const body = (raw.includes('://') || raw.includes('state=')) ? { url: raw } : { code: raw };
+            const res = await api('/api/connections/antigravity/' + attempt.id + '/callback', body, controller.signal);
+            if (attempt !== antigravityAttempt || controller.signal.aborted) return;
+            agyCallbackInput.value = '';
+            showAgyCallback(false);
+            if (res?.connection) completeAntigravityFlow(attempt, res.connection);
+        } catch (error) {
+            if (attempt !== antigravityAttempt || controller.signal.aborted || error?.name === 'AbortError') return;
+            formError.textContent = error.message || String(error);
+        } finally {
+            if (attempt.callbackController === controller) attempt.callbackController = null;
+            if (attempt === antigravityAttempt) btn.disabled = false;
+        }
+    };
 
     async function authorizeDevice() {
         const attempt = {};
@@ -1606,6 +1639,17 @@
             attempt.url = browser ? flow.url : 'https://auth.openai.com/codex/device';
             byId('connection-device-code').textContent = flow.code || '';
             resetCodexCopyButton();
+            if (codexPendingHint) {
+                if (!browser) {
+                    codexPendingHint.textContent = isEmbeddedDesktop()
+                        ? '设备码已自动复制，请在弹出的授权页中粘贴确认（隔离窗不含旧密码或扩展，若提示无通行密钥请点「试试其他方式」）。'
+                        : '设备码已自动复制，请在新打开的 OpenAI 授权页中粘贴确认，完成后返回此窗口等待自动保存。';
+                } else {
+                    codexPendingHint.textContent = isEmbeddedDesktop()
+                        ? '隔离窗口不含旧浏览器密码或扩展；若提示无通行密钥，点「试试其他方式」即可。'
+                        : '已在新标签页打开 OpenAI 授权页，完成登录后返回此窗口等待自动保存。';
+                }
+            }
             codexPendingBox.hidden = false;
             syncOAuthPendingVisibility();
             openBrowser.textContent = browser ? '返回授权窗口 ↗' : '打开 OpenAI 授权页 ↗';
@@ -1662,16 +1706,35 @@
         }
     };
 
-    byId('codex-submit-callback').onclick = event => run(event.currentTarget, formError, async () => {
-        if (!deviceAttempt?.id) return;
+    codexSubmitCallback.onclick = async event => {
+        const attempt = deviceAttempt;
+        if (!attempt?.id) return;
+        const btn = event.currentTarget;
         const raw = codexCallbackInput.value.trim();
-        if (!raw) throw new Error('请先粘贴回调地址');
-        await api('/api/connections/codex/' + deviceAttempt.id + '/callback', { url: raw });
-        codexCallbackInput.value = '';
-        showCodexCallback(false);
-        byId('codex-wait-status').textContent = '已提交回调，正在完成授权…';
-        confirmChange('已提交回调，正在完成授权…');
-    });
+        formError.textContent = '';
+        if (!raw) {
+            formError.textContent = '请先粘贴回调地址';
+            return;
+        }
+        attempt.callbackController?.abort();
+        const controller = new AbortController();
+        attempt.callbackController = controller;
+        btn.disabled = true;
+        try {
+            await api('/api/connections/codex/' + attempt.id + '/callback', { url: raw }, controller.signal);
+            if (attempt !== deviceAttempt || controller.signal.aborted) return;
+            codexCallbackInput.value = '';
+            showCodexCallback(false);
+            byId('codex-wait-status').textContent = '已提交回调，正在完成授权…';
+            confirmChange('已提交回调，正在完成授权…');
+        } catch (error) {
+            if (attempt !== deviceAttempt || controller.signal.aborted || error?.name === 'AbortError') return;
+            formError.textContent = error.message || String(error);
+        } finally {
+            if (attempt.callbackController === controller) attempt.callbackController = null;
+            if (attempt === deviceAttempt) btn.disabled = false;
+        }
+    };
 
     byId('codex-login-method').onchange = updateProtocol;
 
@@ -1771,6 +1834,8 @@
     });
 
     function openWizard(trigger) {
+        cancelWaitSave();
+        formSessionSeq++;
         wizardTrigger = trigger;
         byId('connection-saved').hidden = true;
         agySecretHint.hidden = true;
@@ -1892,11 +1957,39 @@
         form.elements.label.focus();
     }
 
+    let waitSaveController = null;
+    let formSessionSeq = 0;
+    function cancelWaitSave() {
+        if (waitSaveController) {
+            waitSaveController.abort();
+            waitSaveController = null;
+        }
+        const waitEl = byId('connection-wait');
+        if (waitEl) waitEl.hidden = true;
+    }
+
     function abortTrialStream() {
         if (trialController) {
             trialController.abort();
             trialController = null;
         }
+    }
+
+    function resetTrialSession() {
+        trialSessionSeq++;
+        promptField.value = '';
+        byId('trial-sent').textContent = '';
+        byId('inference-output').textContent = '';
+        byId('inference-error').textContent = '';
+        byId('trial-limit-note').textContent = '';
+        for (const value of metrics.querySelectorAll('[data-metric]')) value.textContent = '';
+        metrics.hidden = true;
+        trialRequestId = '';
+        trialTrace = '';
+        trialModel = '';
+        workbench.dataset.phase = 'idle';
+        workbench.removeAttribute('data-has-output');
+        resetTrialDetails();
     }
 
     stopTrialBtn?.addEventListener('click', () => {
@@ -1905,13 +1998,16 @@
 
     const trialPanel = window.modelcatDrawer(trialDrawer, byId('model-trial-close'), {
         beforeClose: () => {
+            collapseComposer();
             abortTrialStream();
-            resetTrialDetails();
+            resetTrialSession();
         },
         afterClose: finishTrial
     });
     const connectionPanel = window.modelcatDrawer(wizard, byId('connection-cancel'), {
         beforeClose: () => {
+            formSessionSeq++;
+            cancelWaitSave();
             cancelActiveOAuth();
             showKey(false);
             showAgyCallback(false);
@@ -1923,6 +2019,7 @@
 
     function finishTrial(restoreFocus) {
         debugTarget = undefined;
+        resetTrialSession();
         if (!modelSelect.value && modelSelect.options.length) modelSelect.selectedIndex = 0;
         updateTrialModel();
         if (restoreFocus && trialTrigger?.isConnected) trialTrigger.focus({ preventScroll: true });
@@ -1957,20 +2054,29 @@
 
     const waitNotice = byId('connection-wait');
     const stopWaiting = byId('connection-stop');
-    async function saveWhenReachable(endpoint, payload) {
+    async function saveWhenReachable(endpoint, payload, sessionSeq) {
+        cancelWaitSave();
         const controller = new AbortController();
+        waitSaveController = controller;
         const { signal } = controller;
         stopWaiting.onclick = () => controller.abort();
         let probe = false;
         try {
             for (;;) {
+                if (signal.aborted || sessionSeq !== formSessionSeq) return null;
                 try {
-                    if (!probe) return await api(endpoint, payload);
+                    if (!probe) {
+                        const saved = await api(endpoint, payload, signal);
+                        if (signal.aborted) return null;
+                        return saved;
+                    }
                     await api(endpoint + '?probe_only=true', payload, signal);
                     signal.throwIfAborted();
+                    if (sessionSeq !== formSessionSeq) return null;
                     waitNotice.hidden = true;
                     probe = false;
                 } catch (error) {
+                    if (signal.aborted || sessionSeq !== formSessionSeq || error?.name === 'AbortError') return null;
                     if (typeof inDesktop === 'undefined' || !inDesktop || error.code !== 'local_service_unreachable') throw error;
                     probe = true;
                     waitNotice.hidden = false;
@@ -1983,11 +2089,14 @@
                 }
             }
         } catch (error) {
-            if (!signal.aborted) throw error;
+            if (!signal.aborted && sessionSeq === formSessionSeq && error?.name !== 'AbortError') throw error;
             return null;
         } finally {
-            stopWaiting.onclick = null;
-            waitNotice.hidden = true;
+            if (waitSaveController === controller) {
+                waitSaveController = null;
+                stopWaiting.onclick = null;
+                waitNotice.hidden = true;
+            }
         }
     }
 
@@ -2002,6 +2111,8 @@
         if (agy && !editing) { void authorizeAntigravity(); return; }
         if (codexOauth && !editing) { void authorizeDevice(); return; }
 
+        const sessionSeq = formSessionSeq;
+        const wasEditing = Boolean(editing);
         const submit = event.submitter || submitConnection;
         void run(submit, formError, async () => {
             const endpoint = editing ? '/api/connections/' + editing : '/api/connections';
@@ -2046,17 +2157,23 @@
                         payload.network_policy = readNetworkPolicy();
                     }
                     if (editing) payload.enabled = enabledInput.checked;
-                    value = await saveWhenReachable(endpoint, payload);
+                    value = await saveWhenReachable(endpoint, payload, sessionSeq);
                 }
                 if (!value) return;
-                const wasEditing = Boolean(editing);
+                if (sessionSeq !== formSessionSeq) {
+                    await refresh();
+                    confirmChange((wasEditing ? '已保存 ' : '已添加 ') + value.label + ' · ' + (value.models?.length || 0) + ' 个模型');
+                    return;
+                }
                 await connectionPanel.close(false);
                 await refresh();
                 confirmChange((wasEditing ? '已保存 ' : '已添加 ') + value.label + ' · ' + (value.models?.length || 0) + ' 个模型');
                 (rowSummary(value.id) || addConnectionBtn).focus();
             } finally {
-                submit.textContent = initialLabel;
-                updateProtocol();
+                if (sessionSeq === formSessionSeq) {
+                    submit.textContent = initialLabel;
+                    updateProtocol();
+                }
             }
         });
     };
@@ -2122,6 +2239,21 @@
     document.addEventListener('pointerdown', event => {
         if (!pickerPanel.hidden && !pickerTrigger.parentElement.contains(event.target)) closePicker();
     });
+    pickerTrigger.parentElement.addEventListener('keydown', event => {
+        if (event.key === 'Escape' && !pickerPanel.hidden) {
+            event.preventDefault();
+            event.stopPropagation();
+            closePicker();
+            pickerTrigger.focus({ preventScroll: true });
+        }
+    });
+    pickerTrigger.parentElement.addEventListener('focusout', event => {
+        if (pickerPanel.hidden) return;
+        const next = event.relatedTarget;
+        if (next && !pickerTrigger.parentElement.contains(next)) {
+            closePicker();
+        }
+    });
 
     const localTest = byId('local-test');
     localTest.onclick = () => openModelTest(modelSelect.value, localTest);
@@ -2132,6 +2264,7 @@
             confirmChange('请等待当前回复完成后再切换模型');
             return;
         }
+        if (!testing) resetTrialSession();
         debugTarget = { id, ...window.modelcatConnections.choice(id) };
         trialTrigger = trigger;
         updateTrialModel();
@@ -2147,10 +2280,12 @@
         if (trialModel && trialModel !== id && !testing) {
             byId('inference-output').textContent = '';
             byId('inference-error').textContent = '';
+            byId('trial-limit-note').textContent = '';
             trialRequestId = '';
             resetTrialDetails();
             trialModel = '';
             workbench.dataset.phase = 'idle';
+            workbench.removeAttribute('data-has-output');
             metrics.hidden = true;
         }
         if (workbench.dataset.phase === 'idle') {
@@ -2304,10 +2439,12 @@
         if (testing || !workbench.hasAttribute('data-ready') || !promptField.value.trim()) return;
         collapseComposer();
         const output = byId('inference-output');
+        const sessionSeq = trialSessionSeq;
         testing = true;
         const controller = new AbortController();
         trialController = controller;
         workbench.dataset.phase = 'sending';
+        workbench.removeAttribute('data-has-output');
         trialModel = debugTarget?.id || modelSelect.value;
         const prompt = promptField.value;
         promptField.value = '';
@@ -2332,6 +2469,8 @@
             try {
                 const timing = await api('/api/inference/test', { model: trialModel, prompt, trace: trialTrace, stream: true },
                     controller.signal, response => readTrial(response, output, started));
+                if (sessionSeq !== trialSessionSeq) return;
+                workbench.toggleAttribute('data-has-output', Boolean(output.textContent));
                 workbench.dataset.phase = timing.incomplete ? 'failed' : 'done';
                 resultStatus.textContent = timing.incomplete
                     ? (timing.limited ? '输出未完成（已达上限）' : '输出未完成')
@@ -2344,12 +2483,16 @@
                 metrics.querySelector('[data-metric="perToken"]').textContent = timing.perToken == null ? '—' : timing.perToken.toFixed(1) + ' ms';
                 metrics.querySelector('[data-metric="output"]').textContent = (timing.tokens ?? '—') + ' / ' + (timing.limit || '默认');
             } catch (error) {
+                if (sessionSeq !== trialSessionSeq) return;
                 if (controller.signal.aborted || error?.name === 'AbortError') {
-                    workbench.dataset.phase = 'idle';
+                    const hasOutput = Boolean(output.textContent);
+                    workbench.toggleAttribute('data-has-output', hasOutput);
+                    workbench.dataset.phase = 'stopped';
                     resultStatus.textContent = '已停止生成';
-                    if (!promptField.value && !output.textContent) promptField.value = prompt;
+                    if (!promptField.value && !hasOutput) promptField.value = prompt;
                     return;
                 }
+                workbench.toggleAttribute('data-has-output', Boolean(output.textContent));
                 workbench.dataset.phase = 'failed';
                 if (!promptField.value && !output.textContent) promptField.value = prompt;
                 resultStatus.textContent = output.textContent ? '输出中断' : '请求失败';
@@ -2358,7 +2501,7 @@
                 if (trialController === controller) trialController = null;
                 try { await refresh(); }
                 finally {
-                    followLatestReply();
+                    if (sessionSeq === trialSessionSeq) followLatestReply();
                     testing = false;
                     trialTrace = '';
                     send.hidden = false;
@@ -2367,7 +2510,7 @@
             }
         }).then(() => {
             updateTrialModel();
-            scheduleFollow();
+            if (sessionSeq === trialSessionSeq) scheduleFollow();
         });
     };
 

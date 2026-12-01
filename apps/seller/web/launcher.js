@@ -16,8 +16,21 @@
     const terminalField = byId('launcher-terminal-field');
     const terminalPills = byId('launcher-terminal-pills');
     const refreshTerminalsBtn = byId('launcher-refresh-terminals');
+    const readinessStrip = byId('launcher-readiness');
+    const readinessErrorEl = byId('launcher-readiness-error');
+    const readinessAccountBtn = byId('readiness-account');
+    const readinessAccountValue = byId('readiness-account-value');
+    const readinessDirBtn = byId('readiness-dir');
+    const readinessDirValue = byId('readiness-dir-value');
+    const readinessTerminalBtn = byId('readiness-terminal');
+    const readinessTerminalValue = byId('readiness-terminal-value');
+    const readinessConn1 = byId('readiness-conn-1');
+    const readinessConn2 = byId('readiness-conn-2');
+    const cmdStrip = byId('launcher-cmd-strip');
+    const cmdBar = byId('launcher-cmd-bar');
     const previewCode = byId('launcher-preview-code');
-    const previewHint = byId('launcher-preview-hint');
+    const inlineCopyBtn = byId('launcher-inline-copy');
+    const expandBtn = byId('launcher-cmd-expand');
     const launchBtn = byId('launcher-launch-btn');
     const copyBtn = byId('launcher-copy-btn');
     const statusEl = byId('launcher-status');
@@ -43,9 +56,13 @@
     let modelSignature = '';
     let previewTimer = 0;
     let previewController = null;
+    let previewLoading = false;
+    let previewError = '';
     let lastValidPlan = false;
     let hasUsableAccount = false;
     let hasAnyToolAccount = false;
+    let latestAccountStats = { total: 0, enabled: 0, disabled: 0, healthy: 0, cooling: 0, authFailed: 0, issues: 0 };
+    let cmdExpanded = false;
     let launching = false;
     let copying = false;
     let statusTimer = 0;
@@ -150,7 +167,109 @@
 
     function invalidatePlan() {
         lastValidPlan = false;
+        previewError = '';
         updateActionButtons();
+    }
+
+    function setCmdExpanded(expanded) {
+        cmdExpanded = Boolean(expanded);
+        if (cmdBar) cmdBar.dataset.expanded = String(cmdExpanded);
+        if (expandBtn) {
+            expandBtn.textContent = cmdExpanded ? '收起' : '展开';
+            expandBtn.setAttribute('aria-expanded', String(cmdExpanded));
+        }
+    }
+
+    function setReadinessNode(btn, valueEl, state, valueText, titleText) {
+        if (!btn) return;
+        btn.dataset.state = state;
+        if (valueEl) valueEl.textContent = valueText;
+        btn.title = titleText || '';
+    }
+
+    function renderReadinessAndCommandBar() {
+        const remote = isRemoteTarget();
+        const dir = projectDirInput.value.trim();
+        const hasDir = Boolean(dir);
+        const terminalReady = hasDetectedAvailableTerminal();
+        const hasCommand = Boolean(previewCode?.textContent?.trim());
+
+        // Node 1: 账号池
+        if (!latestSnapshot) {
+            setReadinessNode(readinessAccountBtn, readinessAccountValue, 'todo', '检查中', '正在读取账号池');
+        } else if (hasUsableAccount) {
+            setReadinessNode(
+                readinessAccountBtn,
+                readinessAccountValue,
+                'ready',
+                latestAccountStats.enabled + ' 个可用',
+                '已启用 ' + latestAccountStats.enabled + ' 个 ' + toolLabel() + ' 账号，点击管理账号池'
+            );
+        } else if (hasAnyToolAccount) {
+            setReadinessNode(
+                readinessAccountBtn,
+                readinessAccountValue,
+                'warn',
+                '已停用',
+                '所有 ' + toolLabel() + ' 账号已停用，点击前往启用'
+            );
+        } else {
+            setReadinessNode(
+                readinessAccountBtn,
+                readinessAccountValue,
+                'warn',
+                '未配置',
+                '尚未配置 ' + toolLabel() + ' 账号，点击前往添加'
+            );
+        }
+
+        // Node 2: 项目目录
+        if (remote) {
+            setReadinessNode(
+                readinessDirBtn,
+                readinessDirValue,
+                'ready',
+                hasDir ? pathBasename(dir) : '可选目录',
+                hasDir ? dir : '远程模式目录可选，点击输入本机项目路径'
+            );
+        } else if (hasDir && lastValidPlan) {
+            setReadinessNode(readinessDirBtn, readinessDirValue, 'ready', pathBasename(dir), dir);
+        } else if (hasDir && previewLoading) {
+            setReadinessNode(readinessDirBtn, readinessDirValue, 'todo', '校验中…', dir);
+        } else if (hasDir && previewError) {
+            setReadinessNode(readinessDirBtn, readinessDirValue, 'error', '目录无效', previewError);
+        } else {
+            setReadinessNode(readinessDirBtn, readinessDirValue, 'todo', '选择目录', '点击选择或输入项目目录');
+        }
+
+        // Node 3: 终端
+        if (remote) {
+            setReadinessNode(readinessTerminalBtn, readinessTerminalValue, 'ready', '本机执行', '远程节点模式：复制托管命令后在本机终端运行');
+        } else if (terminalReady) {
+            const termName = terminalDisplayName();
+            setReadinessNode(readinessTerminalBtn, readinessTerminalValue, 'ready', termName, '当前终端：' + termName);
+        } else if (loadingTerminals && !terminalsLoaded) {
+            setReadinessNode(readinessTerminalBtn, readinessTerminalValue, 'todo', '检测中…', '正在检测本机终端');
+        } else {
+            setReadinessNode(readinessTerminalBtn, readinessTerminalValue, 'warn', '未检测到', terminalsError || '未检测到可用本机终端，点击刷新重试');
+        }
+
+        if (readinessConn1) readinessConn1.dataset.done = String(readinessAccountBtn?.dataset.state === 'ready');
+        if (readinessConn2) readinessConn2.dataset.done = String(readinessDirBtn?.dataset.state === 'ready');
+
+        const readyForTerminalBar = remote
+            ? (hasUsableAccount && hasCommand)
+            : (hasUsableAccount && hasDir && lastValidPlan && terminalReady && hasCommand);
+
+        if (readinessStrip) readinessStrip.hidden = readyForTerminalBar;
+        if (cmdStrip) cmdStrip.hidden = !readyForTerminalBar;
+        if (!readyForTerminalBar && cmdExpanded) setCmdExpanded(false);
+        if (readinessErrorEl) {
+            const errText = (!readyForTerminalBar && !remote && previewError) ? previewError : '';
+            readinessErrorEl.textContent = errText;
+            readinessErrorEl.hidden = !errText;
+        }
+        if (inlineCopyBtn) inlineCopyBtn.disabled = copyBtn.disabled;
     }
 
     function renderRecentDirs() {
@@ -267,6 +386,7 @@
             copyBtn.title = !hasUsableAccount ? ('请先配置可用的 ' + toolLabel() + ' 账号') : '';
         }
         updatePrimaryButtonLabel();
+        renderReadinessAndCommandBar();
     }
 
     function renderTerminalPills() {
@@ -400,12 +520,12 @@
         clearTimeout(previewTimer);
         previewController?.abort();
         previewController = null;
+        previewLoading = false;
+        previewError = '';
 
         if (isRemoteTarget()) {
             lastValidPlan = hasUsableAccount;
             previewCode.textContent = buildRemoteShellCommand('••••');
-            previewHint.textContent = '远程节点模式 · 复制命令后请在本机终端运行（自动注入节点端点 ' + location.origin + ' 与密钥）';
-            previewHint.dataset.state = 'ok';
             updateActionButtons();
             return;
         }
@@ -413,9 +533,7 @@
         const dir = projectDirInput.value.trim();
         if (!dir) {
             lastValidPlan = false;
-            previewCode.textContent = '输入有效项目目录后自动生成托管启动命令…';
-            previewHint.textContent = '零配置入侵 · 自动注入会话级端点与密钥';
-            delete previewHint.dataset.state;
+            previewCode.textContent = '';
             updateActionButtons();
             return;
         }
@@ -423,30 +541,29 @@
 
         const controller = new AbortController();
         previewController = controller;
+        previewLoading = true;
         lastValidPlan = false;
         updateActionButtons();
-        previewHint.textContent = '正在生成 ' + toolLabel() + ' 托管命令…';
-        delete previewHint.dataset.state;
         try {
             const plan = await api(endpointBase() + '/preview', buildPayload(), controller.signal);
             if (previewController !== controller) return;
+            previewLoading = false;
+            previewError = '';
             lastValidPlan = true;
             previewCode.textContent = plan.display_command || '';
-            previewHint.textContent = '零配置入侵 · 自动注入会话级端点（' + (plan.base_url || location.origin) + '）与密钥（••••）';
-            previewHint.dataset.state = 'ok';
             rememberRecentDir(dir);
         } catch (error) {
             if (controller.signal.aborted || previewController !== controller) return;
+            previewLoading = false;
             lastValidPlan = false;
-            const hint = error.status === 404
+            previewCode.textContent = '';
+            previewError = error.status === 404
                 ? '当前节点尚未启用 ' + toolLabel() + ' 启动接口，请升级/重启节点后重试'
-                : '请确认项目目录存在于本机且为有效文件夹路径';
-            previewCode.textContent = '无法生成启动命令：' + error.message;
-            previewHint.textContent = hint;
-            previewHint.dataset.state = 'error';
+                : '无法生成启动命令：' + error.message;
         } finally {
             if (previewController === controller) {
                 previewController = null;
+                previewLoading = false;
                 updateActionButtons();
             }
         }
@@ -552,6 +669,7 @@
 
     function syncModelsForTool(force = false) {
         const { stats, pooledItems, pinnedItems } = buildModelGroups(latestSnapshot, activeTool);
+        latestAccountStats = stats;
         hasAnyToolAccount = stats.total > 0;
         hasUsableAccount = stats.enabled > 0;
 
@@ -697,10 +815,18 @@
             copyBtn.dataset.copied = 'true';
             copyBtn.replaceChildren(document.createTextNode('已复制'));
             window.modelcatVisuals?.setIcon?.(copyBtn, 'check');
+            if (inlineCopyBtn) {
+                inlineCopyBtn.dataset.copied = 'true';
+                window.modelcatVisuals?.setIcon?.(inlineCopyBtn, 'check');
+            }
             copyTimer = setTimeout(() => {
                 delete copyBtn.dataset.copied;
                 copyBtn.replaceChildren(document.createTextNode('复制托管命令'));
                 window.modelcatVisuals?.setIcon?.(copyBtn, 'copy');
+                if (inlineCopyBtn) {
+                    delete inlineCopyBtn.dataset.copied;
+                    window.modelcatVisuals?.setIcon?.(inlineCopyBtn, 'copy');
+                }
             }, 2200);
         } catch (error) {
             const msg = '复制失败：' + error.message;
@@ -806,6 +932,34 @@
     refreshTerminalsBtn.addEventListener('click', () => void loadTerminals(true));
     launchBtn.addEventListener('click', () => void launchTerminal());
     copyBtn.addEventListener('click', () => void copyShellCommand());
+    inlineCopyBtn?.addEventListener('click', () => void copyShellCommand());
+    expandBtn?.addEventListener('click', () => setCmdExpanded(!cmdExpanded));
+
+    readinessAccountBtn?.addEventListener('click', () => {
+        callbacks.openPool?.(activeTool, hasAnyToolAccount ? null : activeTool);
+    });
+    readinessDirBtn?.addEventListener('click', () => {
+        const canPick = Boolean(window.modelcatNavigation?.canPickProjectDir?.()) && !chooseDirBtn.hidden;
+        if (canPick) {
+            chooseDirBtn.click();
+        } else {
+            projectDirInput.focus();
+            projectDirInput.select();
+        }
+    });
+    readinessTerminalBtn?.addEventListener('click', () => {
+        if (isRemoteTarget()) {
+            copyBtn.focus();
+            return;
+        }
+        if (!hasDetectedAvailableTerminal()) {
+            void loadTerminals(true);
+            return;
+        }
+        const activePill = terminalPills.querySelector('.terminal-pill[aria-pressed="true"]')
+            || terminalPills.querySelector('.terminal-pill:not(:disabled)');
+        activePill?.focus();
+    });
 
     const savedDir = readStorage(STORAGE_DIR_KEY);
     if (savedDir) projectDirInput.value = savedDir;

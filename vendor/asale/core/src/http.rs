@@ -235,7 +235,8 @@ pub fn build_strict(
     let mut b = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(connect_timeout);
+        .connect_timeout(connect_timeout)
+        .pool_idle_timeout(Duration::from_secs(10));
     if let Some(timeout) = request_timeout {
         b = b.timeout(timeout);
     }
