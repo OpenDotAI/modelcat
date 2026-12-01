@@ -95,8 +95,179 @@
         earnings: 'M225 144H295C333 144 310 182 346 182H380'
     };
 
+    function buildWorkspaceAstroSvg() {
+        const outerTicks = [];
+        for (let deg = 0; deg < 360; deg += 15) {
+            const rad = deg * Math.PI / 180;
+            const isCardinal = deg % 90 === 0;
+            const isMajor = deg % 45 === 0;
+            const r1 = 142;
+            const r2 = isCardinal ? 135.5 : isMajor ? 137.5 : 139.2;
+            const x1 = (170 + r1 * Math.cos(rad)).toFixed(2);
+            const y1 = (170 + r1 * Math.sin(rad)).toFixed(2);
+            const x2 = (170 + r2 * Math.cos(rad)).toFixed(2);
+            const y2 = (170 + r2 * Math.sin(rad)).toFixed(2);
+            outerTicks.push(`<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" class="${isCardinal ? 'astro-tick-cardinal' : 'astro-tick'}"/>`);
+        }
+        const innerTicks = [];
+        for (let deg = 0; deg < 360; deg += 30) {
+            const rad = deg * Math.PI / 180;
+            const isCardinal = deg % 90 === 0;
+            const r1 = 98;
+            const r2 = isCardinal ? 93 : 95.2;
+            const x1 = (170 + r1 * Math.cos(rad)).toFixed(2);
+            const y1 = (170 + r1 * Math.sin(rad)).toFixed(2);
+            const x2 = (170 + r2 * Math.cos(rad)).toFixed(2);
+            const y2 = (170 + r2 * Math.sin(rad)).toFixed(2);
+            innerTicks.push(`<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" class="${isCardinal ? 'astro-tick-cardinal' : 'astro-tick'}"/>`);
+        }
+        const outerStars = [
+            [42, 74, 1.15], [296, 62, 1.05], [312, 214, 0.95],
+            [258, 294, 1.1], [68, 276, 1.0], [26, 184, 0.85]
+        ].map(([cx, cy, r]) => `<circle class="astro-star" cx="${cx}" cy="${cy}" r="${r}"/>`).join('');
+        const innerStars = [
+            [92, 112, 0.9], [246, 118, 1.0], [234, 236, 0.85], [104, 238, 0.95]
+        ].map(([cx, cy, r]) => `<circle class="astro-star" cx="${cx}" cy="${cy}" r="${r}"/>`).join('');
+        return `
+            <div class="topology-backdrop" aria-hidden="true">
+                <svg class="topology-astro" viewBox="0 0 340 340" focusable="false">
+                    <g class="astro-ring-outer">
+                        <circle class="astro-orbit astro-orbit--outer" cx="170" cy="170" r="142"/>
+                        ${outerTicks.join('')}
+                        ${outerStars}
+                        <path class="astro-crosshair" d="M294 62h4m-2-2v4M66 276h4m-2-2v4"/>
+                    </g>
+                    <g class="astro-ring-inner">
+                        <circle class="astro-orbit astro-orbit--mid" cx="170" cy="170" r="98"/>
+                        <circle class="astro-orbit astro-orbit--inner" cx="170" cy="170" r="62"/>
+                        ${innerTicks.join('')}
+                        ${innerStars}
+                    </g>
+                </svg>
+            </div>`;
+    }
+
+    function renderDockingStage(container, { logoSrc = 'modelcat.svg', initialStep = '唤醒本机引擎' } = {}) {
+        if (!container || container.dataset.dockingBuilt === '1') return;
+        container.dataset.dockingBuilt = '1';
+        const cx = 480;
+        const cy = 302;
+        const rays = [];
+        for (let i = 0; i < 28; i++) {
+            const jitter = ((i * 37) % 11) - 5.5;
+            const deg = (i * (360 / 28) + jitter + 360) % 360;
+            const angle = deg * Math.PI / 180;
+            const inTelemetryCone = deg > 60 && deg < 120;
+            const rOut = 365 + ((i * 53) % 135);
+            const rIn = inTelemetryCone ? (168 + ((i * 23) % 26)) : (104 + ((i * 29) % 40));
+            const x1 = (cx + rOut * Math.cos(angle)).toFixed(1);
+            const y1 = (cy + rOut * Math.sin(angle)).toFixed(1);
+            const x2 = (cx + rIn * Math.cos(angle)).toFixed(1);
+            const y2 = (cy + rIn * Math.sin(angle)).toFixed(1);
+            const tier = i % 3 === 0 ? 'near' : i % 3 === 1 ? 'mid' : 'far';
+            const dur = (2.15 + ((i * 19) % 11) * 0.11).toFixed(2);
+            const delay = (-((i * 0.37) % 2.8)).toFixed(2);
+            rays.push(`<line class="warp-ray warp-ray--${tier}" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" pathLength="100" style="--ray-dur:${dur}s;--ray-delay:${delay}s"/>`);
+        }
+        const microStars = [
+            [118, 92, 1.05], [216, 148, 0.85], [336, 76, 1.15], [642, 84, 1.0],
+            [758, 126, 0.9], [848, 188, 1.1], [812, 342, 0.85], [872, 476, 1.0],
+            [734, 514, 1.15], [612, 558, 0.85], [352, 548, 1.05], [224, 496, 0.9],
+            [112, 444, 1.1], [154, 316, 0.8], [86, 212, 0.95], [696, 232, 0.85]
+        ].map(([x, y, r]) => `<circle class="warp-star" cx="${x}" cy="${y}" r="${r}"/>`).join('');
+
+        const dialOuterTicks = [];
+        for (let deg = 0; deg < 360; deg += 10) {
+            const rad = deg * Math.PI / 180;
+            const isCardinal = deg % 90 === 0;
+            const isMajor = deg % 30 === 0;
+            const r1 = 110;
+            const r2 = isCardinal ? 103.2 : isMajor ? 105.6 : 107.6;
+            const x1 = (140 + r1 * Math.cos(rad)).toFixed(2);
+            const y1 = (140 + r1 * Math.sin(rad)).toFixed(2);
+            const x2 = (140 + r2 * Math.cos(rad)).toFixed(2);
+            const y2 = (140 + r2 * Math.sin(rad)).toFixed(2);
+            const cls = isCardinal ? 'dial-tick dial-tick--cardinal' : isMajor ? 'dial-tick dial-tick--major' : 'dial-tick';
+            dialOuterTicks.push(`<line class="${cls}" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}"/>`);
+        }
+
+        const dialInnerNotches = [0, 90, 180, 270].map(deg => {
+            const rad = deg * Math.PI / 180;
+            const x1 = (140 + 82 * Math.cos(rad)).toFixed(2);
+            const y1 = (140 + 82 * Math.sin(rad)).toFixed(2);
+            const x2 = (140 + 76.5 * Math.cos(rad)).toFixed(2);
+            const y2 = (140 + 76.5 * Math.sin(rad)).toFixed(2);
+            return `<line class="dial-tick dial-tick--cardinal" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}"/>`;
+        }).join('');
+
+        const dialInnerBeads = [45, 135, 225, 315].map(deg => {
+            const rad = deg * Math.PI / 180;
+            const x = (140 + 82 * Math.cos(rad)).toFixed(2);
+            const y = (140 + 82 * Math.sin(rad)).toFixed(2);
+            return `<circle class="dial-bead" cx="${x}" cy="${y}" r="1.45"/>`;
+        }).join('');
+
+        const gradId = 'docking-horizon-arc-' + Math.random().toString(36).slice(2, 7);
+        container.innerHTML = `
+            <svg class="docking-warp" viewBox="0 0 960 640" preserveAspectRatio="xMidYMid slice" aria-hidden="true" focusable="false">
+                <g class="docking-warp-field">
+                    ${rays.join('')}
+                    ${microStars}
+                    <path class="warp-datum" d="M214 148h4m-2-2v4M756 126h4m-2-2v4M732 514h4m-2-2v4M222 496h4m-2-2v4"/>
+                </g>
+            </svg>
+            <div class="docking-center">
+                <div class="docking-astrolabe" aria-hidden="true">
+                    <span class="docking-horizon-glow"></span>
+                    <svg class="docking-dial" viewBox="0 0 280 280" focusable="false">
+                        <defs>
+                            <linearGradient id="${gradId}" x1="0%" y1="0%" x2="100%" y2="100%">
+                                <stop offset="0%" stop-color="#f59e0b" stop-opacity="0"/>
+                                <stop offset="34%" stop-color="#f59e0b" stop-opacity="0.68"/>
+                                <stop offset="62%" stop-color="#e86a3a" stop-opacity="0.92"/>
+                                <stop offset="86%" stop-color="#f59e0b" stop-opacity="0.22"/>
+                                <stop offset="100%" stop-color="#f59e0b" stop-opacity="0"/>
+                            </linearGradient>
+                        </defs>
+                        <g class="dial-frame">
+                            <line x1="140" y1="11" x2="140" y2="18"/>
+                            <line x1="140" y1="262" x2="140" y2="269"/>
+                            <line x1="11" y1="140" x2="18" y2="140"/>
+                            <line x1="262" y1="140" x2="269" y2="140"/>
+                        </g>
+                        <g class="docking-ring-outer">
+                            <circle class="dial-ring dial-ring--outer" cx="140" cy="140" r="110"/>
+                            <circle class="dial-arc dial-arc--outer" cx="140" cy="140" r="110"/>
+                            ${dialOuterTicks.join('')}
+                        </g>
+                        <g class="docking-ring-inner">
+                            <circle class="dial-ring dial-ring--inner" cx="140" cy="140" r="82"/>
+                            ${dialInnerNotches}
+                            ${dialInnerBeads}
+                        </g>
+                        <g class="docking-horizon-ring">
+                            <circle class="dial-ring dial-ring--horizon" cx="140" cy="140" r="59"/>
+                            <circle class="dial-horizon-crescent" cx="140" cy="140" r="59" stroke="url(#${gradId})"/>
+                        </g>
+                    </svg>
+                    <div class="docking-core">
+                        <img src="${logoSrc}" alt="">
+                    </div>
+                </div>
+                <div class="docking-telemetry" role="status" aria-live="polite">
+                    <div class="docking-steps" aria-hidden="true">
+                        <span data-docking-step="0" data-state="active"></span>
+                        <span data-docking-step="1" data-state="pending"></span>
+                        <span data-docking-step="2" data-state="pending"></span>
+                    </div>
+                    <p class="docking-status-text" data-docking-text>${initialStep}</p>
+                </div>
+            </div>`;
+    }
+
     if (topology) {
         topology.innerHTML = `
+            ${workspaceDiagram ? buildWorkspaceAstroSvg() : ''}
             <svg class="topology-wires" viewBox="0 0 ${diagramWidth} ${diagramHeight}" preserveAspectRatio="none" aria-hidden="true">
                 ${workspaceDiagram
                     ? ''
@@ -132,13 +303,20 @@
     }
 
     function topologyState({
-        workspace = 'idle', models = 'idle', gateway = 'idle', active = 0,
+        workspace = 'idle', models = 'idle', gateway = 'idle', active = 0, recentCount = 0,
         gatewayUrl, agentRunning = false, subscriberActive = false, hasCloud = false, hasLocal = false,
         vmWorkspace = false
     }) {
         if (!workspaceDiagram) return;
         topology.dataset.workspace = workspace;
-        topology.dataset.active = String(workspace === 'online' && active > 0);
+        const isOnline = workspace === 'online';
+        const isActive = isOnline && active > 0;
+        const isWarm = isOnline && !isActive && recentCount > 0;
+        const activityLevel = !isOnline ? 'offline' : isActive ? 'active' : isWarm ? 'warm' : 'idle';
+        const flowSpeed = isActive ? '1.35s' : isWarm ? '2.6s' : '4.8s';
+        topology.dataset.active = String(isActive);
+        topology.dataset.activity = activityLevel;
+        topology.style.setProperty('--flow-speed', flowSpeed);
         const states = workspaceDiagram ? {
             agent: agentRunning ? 'online' : 'idle', gateway, subscriber: subscriberActive ? 'online' : 'idle',
             cloud: hasCloud ? 'online' : 'idle', localModel: hasLocal ? 'online' : 'idle'
@@ -582,5 +760,28 @@
         if (close) close.closest('dialog').close();
     });
 
-    window.modelcatVisuals = { setPanelOpen, setIcon, stateBadge, topologyState, renderCharts, flowState, gatewayTraffic };
+    function setDockingStep(container, stepIndex, label) {
+        if (!container) return;
+        const clamped = Math.max(0, Math.min(2, Number(stepIndex) || 0));
+        container.dataset.dockingStep = String(clamped);
+        for (const dot of container.querySelectorAll('[data-docking-step]')) {
+            const idx = Number(dot.dataset.dockingStep);
+            dot.dataset.state = idx < clamped ? 'done' : idx === clamped ? 'active' : 'pending';
+        }
+        const textEl = container.querySelector('[data-docking-text]');
+        if (textEl && label && textEl.textContent !== label) {
+            textEl.textContent = label;
+            if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+                textEl.animate(
+                    [{ opacity: 0.35, transform: 'translateY(3px)' }, { opacity: 1, transform: 'none' }],
+                    { duration: 180, easing: 'cubic-bezier(.22, 1, .36, 1)' }
+                );
+            }
+        }
+    }
+
+    window.modelcatVisuals = {
+        setPanelOpen, setIcon, stateBadge, topologyState, renderCharts, flowState, gatewayTraffic,
+        renderDockingStage, setDockingStep
+    };
 })();

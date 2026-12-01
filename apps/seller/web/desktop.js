@@ -4,7 +4,114 @@ const navigation = window.modelcatNavigation;
 const status = byId('status');
 const toggle = byId('stop-on-exit');
 const guest = byId('workspace-frame');
+const dockingOverlay = byId('docking-overlay');
 const params = new URLSearchParams(location.search);
+
+const DOCKING_MIN_MS = 980;
+const DOCKING_SETTLE_MS = 390;
+let dockingState = 'idle'; // 'idle' | 'active' | 'settling'
+let dockingStartedAt = 0;
+let dockingStep = 0;
+let dockingStepTimer = 0;
+let dockingCompleteTimer = 0;
+let dockingSettleTimer = 0;
+
+function clearDockingTimers() {
+    clearTimeout(dockingStepTimer);
+    clearTimeout(dockingCompleteTimer);
+    clearTimeout(dockingSettleTimer);
+    dockingStepTimer = 0;
+    dockingCompleteTimer = 0;
+    dockingSettleTimer = 0;
+}
+
+function prefersReducedMotion() {
+    return matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+function setDockingStep(step, label) {
+    if (!dockingOverlay) return;
+    dockingStep = step;
+    window.modelcatVisuals?.setDockingStep?.(dockingOverlay, step, label);
+}
+
+function beginDocking(scope = 'stage', firstLabel) {
+    if (!dockingOverlay) return;
+    clearDockingTimers();
+    const initial = firstLabel || (targetMode === 'remote_vps' ? '连接远程节点' : '唤醒本机引擎');
+    window.modelcatVisuals?.renderDockingStage?.(dockingOverlay, {
+        logoSrc: 'modelcat.svg',
+        initialStep: initial,
+    });
+    dockingState = 'active';
+    dockingStartedAt = performance.now();
+    dockingOverlay.hidden = false;
+    dockingOverlay.dataset.dockingScope = scope;
+    dockingOverlay.dataset.docking = 'active';
+    setDockingStep(0, initial);
+    dockingStepTimer = setTimeout(() => {
+        if (dockingState === 'active' && dockingStep < 1) {
+            setDockingStep(1, '建立路由通道');
+        }
+    }, 360);
+}
+
+function cancelDocking(immediate = false) {
+    clearDockingTimers();
+    dockingState = 'idle';
+    if (!dockingOverlay) return;
+    dockingOverlay.dataset.docking = 'idle';
+    dockingOverlay.hidden = true;
+    if (immediate) dockingOverlay.dataset.dockingScope = 'stage';
+}
+
+function settleDocking() {
+    if (!dockingOverlay || dockingState !== 'active') return;
+    clearDockingTimers();
+    if (prefersReducedMotion()) {
+        cancelDocking(true);
+        return;
+    }
+    dockingState = 'settling';
+    dockingOverlay.dataset.docking = 'settling';
+    dockingSettleTimer = setTimeout(() => {
+        dockingState = 'idle';
+        dockingOverlay.dataset.docking = 'idle';
+        dockingOverlay.hidden = true;
+    }, DOCKING_SETTLE_MS);
+}
+
+function completeDocking() {
+    if (dockingState !== 'active') return;
+    clearDockingTimers();
+    if (prefersReducedMotion()) {
+        cancelDocking(true);
+        return;
+    }
+    const elapsed = performance.now() - dockingStartedAt;
+    const remaining = Math.max(0, DOCKING_MIN_MS - elapsed);
+    if (remaining > 280) {
+        if (dockingStep < 1) setDockingStep(1, '建立路由通道');
+        dockingStepTimer = setTimeout(() => {
+            if (dockingState === 'active') setDockingStep(2, '轨道已对接');
+        }, Math.max(80, remaining - 240));
+        dockingCompleteTimer = setTimeout(settleDocking, remaining);
+    } else {
+        setDockingStep(2, '轨道已对接');
+        dockingCompleteTimer = setTimeout(settleDocking, 220);
+    }
+}
+
+// Initialize docking stage synchronously so first paint is never blank or jittery.
+if (dockingOverlay) {
+    const initialAction = params.get('action');
+    const initialPageParam = params.get('page');
+    if (initialAction === 'stopped' || initialAction === 'stop' || initialPageParam === 'settings') {
+        cancelDocking(true);
+    } else {
+        beginDocking('window', '唤醒本机引擎');
+    }
+}
 
 let guestOrigin = '';
 let guestReady = false;
@@ -218,7 +325,7 @@ function render() {
     const bootLoader = byId('boot-loader');
     const bootText = byId('boot-loader-text');
     if (bootLoader) {
-        bootLoader.hidden = !waitingForDirectGuest;
+        bootLoader.hidden = !waitingForDirectGuest || dockingState !== 'idle';
         if (bootText) {
             bootText.textContent = targetMode === 'remote_vps'
                 ? '正在连接远程 ModelCat VPS…'
@@ -382,6 +489,7 @@ function loadGuest(url, destination, fromLaunch = false) {
                 running = false;
                 guestOrigin = '';
                 guest.src = 'about:blank';
+                cancelDocking();
                 status.textContent = targetMode === 'remote_vps'
                     ? '连接远程 VPS 超时，请检查远程地址、HTTPS 证书或管理令牌。'
                     : '本地工作区页面响应超时，请点击「重新连接」重试或检查本地监听地址。';
@@ -501,13 +609,15 @@ window.addEventListener('message', event => {
         bootFailed = false;
         sendRuntimeToGuest();
         if (usesGuest(page) && message.page !== page) sendToGuest({ type: 'page', page });
-        const moving = handingOff && allowArrivalMotion && !document.hidden && document.hasFocus()
+        const dockingActive = dockingState === 'active';
+        const moving = !dockingActive && handingOff && allowArrivalMotion && !document.hidden && document.hasFocus()
             && page === 'overview' && message.arrival && animateWorkspaceArrival(message.arrival);
         allowArrivalMotion = false;
         if (message.arrival && !moving) sendToGuest({ type: 'arrival-complete' });
         if (handingOff) status.textContent = '';
         handingOff = false;
         render();
+        if (dockingActive) completeDocking();
     } else if (guestReady && message?.type === 'cat-relay-changed') {
         hostCatRelayLoaded = false;
         hostCatRelayDirty = false;
@@ -570,6 +680,7 @@ async function openPage(destination, moveFocus = false, restoreOrigin) {
         setHostCatRelayKeyVisible(false);
     }
     if (destination !== 'overview') skipWorkspaceArrival();
+    if (destination === 'settings') cancelDocking();
     if (guestReady && usesGuest(previous) && !usesGuest(destination)) sendToGuest({ type: 'workspace-hidden' });
     page = destination;
     savePage();
@@ -656,13 +767,18 @@ async function startWorkspace() {
     startFailed = false;
     bootFailed = false;
     stageShownAt = -Infinity;
+    const dockDuringStart = page === 'overview' || !navigation.pageFor(page)?.host;
+    if (dockDuringStart) beginDocking('stage', '唤醒本机引擎');
     render();
     showStartupStage(isLocalHost() ? '正在启动本机工作区…' : '正在检查工作区…');
     try {
         let url = '';
         if (isLocalHost()) {
             const started = await invoke('host_start_local');
-            if (stopping) return;
+            if (stopping) {
+                cancelDocking();
+                return;
+            }
             targetInfo = started;
             syncTargetUi(started);
             verified = true;
@@ -673,19 +789,25 @@ async function startWorkspace() {
             if (!url) throw new Error('本地轻量节点未返回有效访问地址');
         } else {
             url = await invoke('vm_start', { directory });
-            if (stopping) return;
+            if (stopping) {
+                cancelDocking();
+                return;
+            }
             running = true;
         }
         if (page === 'overview' || !navigation.pageFor(page).host) {
             handingOff = page === 'overview';
             guestReady = false;
             status.textContent = handingOff ? '正在打开首页…' : '';
+            if (dockingState === 'active') setDockingStep(1, '建立路由通道');
             loadGuest(url, page, handingOff && allowArrivalMotion);
         } else {
+            cancelDocking();
             status.textContent = '';
             if (page === 'tools' && isLegacyVm()) window.modelcatUpdateTools?.(running);
         }
     } catch (error) {
+        cancelDocking();
         handingOff = false;
         startFailed = !running;
         bootFailed = !running && isLocalHost();
@@ -703,6 +825,7 @@ async function retryRemoteVps() {
     busy = true;
     bootFailed = false;
     status.textContent = '正在重新连接远程 VPS…';
+    beginDocking('stage', '连接远程节点');
     render();
     try {
         const view = await invoke('host_target_get');
@@ -711,6 +834,7 @@ async function retryRemoteVps() {
         if (!view?.active_url || view.healthy === false) {
             running = false;
             bootFailed = true;
+            cancelDocking();
             status.textContent = '无法连接到远程 VPS，请检查地址、服务状态或管理令牌。';
             return;
         }
@@ -719,8 +843,10 @@ async function retryRemoteVps() {
         guestOrigin = '';
         runtimeHealth = { vm_running: true, node_running: true };
         status.textContent = '';
+        if (dockingState === 'active') setDockingStep(1, '建立路由通道');
         loadGuest(buildTargetGuestUrl(view), usesGuest(page) ? page : 'overview');
     } catch (error) {
+        cancelDocking();
         running = false;
         bootFailed = true;
         status.textContent = String(error);
@@ -829,6 +955,7 @@ async function restoreLocalHost() {
         history.replaceState(null, '', location.pathname + (query ? '?' + query : ''));
     }
     if (action === 'stopped') {
+        cancelDocking(true);
         if (targetInfo) {
             targetInfo = { ...targetInfo, healthy: false };
             syncTargetUi(targetInfo);
@@ -853,6 +980,7 @@ async function restoreLocalHost() {
         return;
     }
     if (action === 'stop') {
+        cancelDocking(true);
         verified = true;
         ready = true;
         running = true;
@@ -879,7 +1007,10 @@ async function restoreLocalHost() {
     savePage();
     render();
     if (usesGuest(page)) {
+        if (dockingState === 'active') setDockingStep(1, '建立路由通道');
         loadGuest(buildTargetGuestUrl(started), page);
+    } else {
+        cancelDocking(true);
     }
 }
 
@@ -895,6 +1026,7 @@ async function restoreRemoteVps(target) {
     status.textContent = params.get('status') || '';
     const requestedPage = navigation.pageFor(params.get('page'))?.id || 'overview';
     if (!target.active_url) {
+        cancelDocking(true);
         page = 'settings';
         savePage();
         render();
@@ -904,7 +1036,10 @@ async function restoreRemoteVps(target) {
     savePage();
     render();
     if (usesGuest(page)) {
+        if (dockingState === 'active') setDockingStep(1, '建立路由通道');
         loadGuest(buildTargetGuestUrl(target), page);
+    } else {
+        cancelDocking(true);
     }
 }
 
@@ -912,6 +1047,7 @@ async function restoreLegacyVm() {
     void updateStopOnExit();
     verified = await invoke('vm_platform_verified');
     if (!verified) {
+        cancelDocking(true);
         const market = new URL('/market', await invoke('vm_platform_gateway'));
         byId('platform-link').href = market.href;
         byId('platform-host').textContent = market.host;
@@ -927,13 +1063,16 @@ async function restoreLegacyVm() {
     running = await invoke('vm_attach_workspace', { directory });
     busy = false;
     render();
+    if (!running) cancelDocking(true);
     if (running) {
         if (params.get('action') === 'stop') {
+            cancelDocking(true);
             await stopWorkspace();
             return;
         }
         if (page === 'tools') window.modelcatUpdateTools?.(running);
         if ((page === 'overview' && !params.has('status')) || !navigation.pageFor(page).host) await openPage(page);
+        else cancelDocking(true);
     }
 }
 
@@ -943,6 +1082,9 @@ async function restore() {
         targetMode = target?.mode || 'local_host';
         targetInfo = target;
         syncTargetUi(target);
+        if (targetMode === 'remote_vps' && dockingState === 'active' && dockingStep === 0) {
+            setDockingStep(0, '连接远程节点');
+        }
 
         if (targetMode === 'local_host') {
             await restoreLocalHost();
@@ -954,6 +1096,7 @@ async function restore() {
         }
         await restoreLegacyVm();
     } catch (error) {
+        cancelDocking(true);
         ready = true;
         busy = false;
         bootFailed = true;
@@ -1036,6 +1179,7 @@ byId('target-mode-form')?.addEventListener('submit', async event => {
             feedback.textContent = '已切换到本机模式（' + view.bind + '）';
             page = 'overview';
             savePage();
+            beginDocking('stage', '唤醒本机引擎');
             render();
             loadGuest(buildTargetGuestUrl(view), 'overview');
         } else {
@@ -1050,6 +1194,7 @@ byId('target-mode-form')?.addEventListener('submit', async event => {
             feedback.textContent = '已连接到远程 VPS';
             page = 'overview';
             savePage();
+            if (view.active_url && view.healthy !== false) beginDocking('stage', '连接远程节点');
             render();
             if (view.active_url) loadGuest(buildTargetGuestUrl(view), 'overview');
         }
@@ -1066,6 +1211,7 @@ navigation.onNavigate(destination => {
     void openPage(destination, true);
 });
 function showWorkspaceStopping() {
+    cancelDocking(true);
     returnPath.length = 0;
     workspaceArrival?.finishEarly();
     clearTimeout(stageTimer);
@@ -1593,11 +1739,13 @@ byId('host-cat-relay-probe-regions')?.addEventListener('click', () => {
 window.addEventListener('online', updateConnectivity);
 window.addEventListener('offline', updateConnectivity);
 
-void updateAppearance();
-Promise.all([
-    window.__TAURI__.event.listen('tauri://blur', skipWorkspaceArrival),
-    window.__TAURI__.event.listen('workspace-stopping', showWorkspaceStopping),
-    window.__TAURI__.event.listen('workspace-start-progress', event => {
-        if (starting && !handingOff) showStartupStage(event.payload);
-    })
-]).catch(() => {}).then(restore);
+if (window.__TAURI__?.core?.invoke) {
+    void updateAppearance();
+    Promise.all([
+        window.__TAURI__.event.listen('tauri://blur', skipWorkspaceArrival),
+        window.__TAURI__.event.listen('workspace-stopping', showWorkspaceStopping),
+        window.__TAURI__.event.listen('workspace-start-progress', event => {
+            if (starting && !handingOff) showStartupStage(event.payload);
+        })
+    ]).catch(() => {}).then(restore);
+}

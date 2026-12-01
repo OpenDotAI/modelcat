@@ -3,9 +3,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ModelCat · 渠道节点</title>
-<link rel="stylesheet" href="/workspace.css?v=ux5">
+<link rel="stylesheet" href="/workspace.css?v=ux6">
 <link rel="icon" href="/modelcat.svg" type="image/svg+xml">
 <body class="workspace">
+<div id="standalone-docking" class="docking-overlay" data-docking="idle" data-docking-scope="window" aria-label="正在对接工作区" hidden></div>
 <aside class="sidebar" data-shell="guest"></aside>
 <script src="/navigation.js"></script>
 <main class="workspace-main">
@@ -920,7 +921,7 @@
 
 <script src="/drawer.js?v=ux3"></script>
 <script src="/request-history.js"></script>
-<script src="/visuals.js"></script>
+<script src="/visuals.js?v=ux6"></script>
 <script src="/connections.js?v=ux4"></script>
 <script src="/launcher.js?v=ux3"></script>
 <script>
@@ -1212,8 +1213,55 @@ let statsPending;
 let statsKey;
 let statsOwner;
 let activeRequests = null;
+let recentRequestCount = 0;
 let subscriberActive = false;
 let activityPending = false;
+let standaloneDockingActive = false;
+let standaloneDockingStartedAt = 0;
+let standaloneDockingTimer = 0;
+
+function countRecentRequests(records, nowSec = Math.floor(Date.now() / 1000)) {
+    if (!Array.isArray(records) || !records.length) return 0;
+    const cutoff = nowSec - 120;
+    let count = 0;
+    for (const record of records) {
+        if (record && typeof record.at === 'number' && record.at >= cutoff) count++;
+    }
+    return count;
+}
+
+function startStandaloneDocking() {
+    const overlay = $('#standalone-docking');
+    if (!overlay || embedded || !token || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    window.modelcatVisuals?.renderDockingStage?.(overlay, { logoSrc: '/modelcat.svg', initialStep: '建立路由通道' });
+    window.modelcatVisuals?.setDockingStep?.(overlay, 1, '建立路由通道');
+    standaloneDockingActive = true;
+    standaloneDockingStartedAt = performance.now();
+    overlay.hidden = false;
+    overlay.dataset.docking = 'active';
+}
+
+function finishStandaloneDocking(immediate = false) {
+    const overlay = $('#standalone-docking');
+    if (!overlay || !standaloneDockingActive) return;
+    standaloneDockingActive = false;
+    clearTimeout(standaloneDockingTimer);
+    if (immediate || matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        overlay.dataset.docking = 'idle';
+        overlay.hidden = true;
+        return;
+    }
+    window.modelcatVisuals?.setDockingStep?.(overlay, 2, '轨道已对接');
+    const elapsed = performance.now() - standaloneDockingStartedAt;
+    const hold = Math.max(180, Math.min(480, 620 - elapsed));
+    standaloneDockingTimer = setTimeout(() => {
+        overlay.dataset.docking = 'settling';
+        standaloneDockingTimer = setTimeout(() => {
+            overlay.dataset.docking = 'idle';
+            overlay.hidden = true;
+        }, 390);
+    }, hold);
+}
 let billingRequest = null;
 let billingOrigin = 'overview';
 let earningsRefresh = null;
@@ -1264,6 +1312,7 @@ function renderWorkspaceRuntime() {
     visuals.topologyState({
         workspace: workspaceState,
         active,
+        recentCount: recentRequestCount,
         agentRunning: runtimeHealth.agent_running === true || (!s?.vm_workspace && Boolean(s?.local_models?.length)),
         subscriberActive,
         gateway: gatewayState,
@@ -1349,7 +1398,9 @@ async function refresh() {
     const s = await api('/api/status', undefined, AbortSignal.timeout(8000)).catch(error => {
         nodeSnapshot = null;
         activeRequests = null;
+        recentRequestCount = 0;
         subscriberActive = false;
+        finishStandaloneDocking(true);
         if (!config) $('#unlock').hidden = false;
         if (config) renderWorkspaceRuntime();
         reportWorkspaceReady();
@@ -1357,10 +1408,14 @@ async function refresh() {
     });
     config = s.config;
     nodeSnapshot = s;
+    if (activeRequests == null) {
+        recentRequestCount = countRecentRequests(s.records, s.runtime?.now);
+    }
     $('#unlock').hidden = true;
     $('#app').classList.remove('hidden');
     renderWorkspaceRuntime();
     reportWorkspaceReady(true);
+    finishStandaloneDocking();
 
     window.modelcatVisuals.stateBadge($('#step-binding'), s.binding ? 'online' : 'idle', s.binding ? '已绑定' : '待绑定');
     const nodeId = s.binding?.node_id || '';
@@ -2808,9 +2863,11 @@ async function refreshActivity() {
         if (gateway) Object.assign(rt, gateway);
         window.modelcatConnections.activity(requests || [], recent || []);
         const subscriber = (requests || []).some(request => request.gateway);
-        if (nodeSnapshot && (gatewayChanged || active !== activeRequests || subscriber !== subscriberActive)) {
+        const recentCount = countRecentRequests(recent, gateway?.now);
+        if (nodeSnapshot && (gatewayChanged || active !== activeRequests || recentCount !== recentRequestCount || subscriber !== subscriberActive)) {
             subscriberActive = subscriber;
             activeRequests = active;
+            recentRequestCount = recentCount;
             renderWorkspaceRuntime();
         }
     } catch {
@@ -2927,7 +2984,10 @@ $('#workspace-next').onclick = () => {
 const initialPage = navigation.pageFor(pageParams.get('page'));
 showPage(initialPage && !initialPage.host ? initialPage.id : 'overview');
 
-if (token) refresh().catch(e => notify(e.message));
+if (token) {
+    startStandaloneDocking();
+    refresh().catch(e => notify(e.message));
+}
 setInterval(() => { if (token && config) refresh().catch(() => {}); }, 10000);
 
 if (embedded) {

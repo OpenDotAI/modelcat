@@ -25,6 +25,18 @@
     --chart-cool: #416783;
     --chart-warm: #876a34;
     --chart-neutral: #657977;
+    --horizon-coral: #e86a3a;
+    --horizon-amber: #d98218;
+    --docking-bg: #f6f7f8;
+    --docking-ring: #344f65;
+    --docking-brass: #b27b32;
+    --docking-star: #344f65;
+    --docking-core-bg: linear-gradient(145deg, rgba(255, 255, 255, 0.96), rgba(242, 245, 248, 0.92));
+    --docking-core-border: color-mix(in srgb, var(--horizon-coral) 30%, var(--border));
+    --docking-core-shadow: 0 10px 28px rgba(37, 53, 67, 0.10), 0 0 26px rgba(232, 106, 58, 0.13);
+    --astro-stroke: #344f65;
+    --astro-opacity: 0.068;
+    --astro-star-opacity: 0.085;
     font: 87.5%/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
     color: var(--ink);
     background: var(--canvas);
@@ -54,6 +66,18 @@
         --chart-cool: #91b6cf;
         --chart-warm: #d1b078;
         --chart-neutral: #9eb8ad;
+        --horizon-coral: #e86a3a;
+        --horizon-amber: #f59e0b;
+        --docking-bg: #0b0e14;
+        --docking-ring: #dce6f0;
+        --docking-brass: #f0be6f;
+        --docking-star: #f3ecdf;
+        --docking-core-bg: linear-gradient(145deg, rgba(26, 33, 46, 0.94), rgba(13, 17, 25, 0.96));
+        --docking-core-border: rgba(245, 158, 11, 0.36);
+        --docking-core-shadow: 0 16px 40px rgba(0, 0, 0, 0.56), 0 0 36px rgba(245, 158, 11, 0.22);
+        --astro-stroke: #e4ded0;
+        --astro-opacity: 0.095;
+        --astro-star-opacity: 0.12;
     }
 }
 
@@ -221,6 +245,7 @@ html:has(> .workspace.embedded) { overscroll-behavior-y: none; }
     --summary-line: color-mix(in srgb, var(--border) 78%, var(--accent));
     --summary-paper: color-mix(in srgb, var(--selected) 26%, var(--surface));
     min-width: 0;
+    overflow: hidden;
     border: 1px solid var(--summary-line);
     border-radius: 16px;
     background:
@@ -820,9 +845,71 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
     left: 50%;
     transform: translateX(-50%);
 }
-[data-topology="workspace"] [data-wire="localModel"] { --phase: -1.4s; }
-[data-topology="workspace"] [data-wire="cloud"] { --phase: -2.1s; }
+[data-topology="workspace"] [data-wire="agent"] { --phase: -.25s; }
+[data-topology="workspace"] [data-wire="localModel"] { --phase: -1.15s; }
+[data-topology="workspace"] [data-wire="cloud"] { --phase: -2.05s; }
+[data-topology="workspace"] [data-wire="gateway"] { --phase: -2.9s; }
+[data-topology="workspace"] [data-wire="subscriber"] { --phase: -3.65s; }
 [data-topology="workspace"] { container-type: inline-size; }
+[data-topology="workspace"] .topology-wires { z-index: 1; }
+[data-topology="workspace"] .topology-core,
+[data-topology="workspace"] .topology-node { z-index: 2; }
+
+/* Ultra-Restrained Astronomical Topology Backdrop */
+.topology-backdrop {
+    position: absolute;
+    inset: -16px -12px;
+    z-index: 0;
+    pointer-events: none;
+    overflow: hidden;
+    -webkit-mask-image: radial-gradient(ellipse 64% 74% at 39.333% 46.46%, #000 0%, #000 40%, rgba(0, 0, 0, 0.36) 68%, transparent 96%);
+    mask-image: radial-gradient(ellipse 64% 74% at 39.333% 46.46%, #000 0%, #000 40%, rgba(0, 0, 0, 0.36) 68%, transparent 96%);
+}
+.topology-astro {
+    position: absolute;
+    left: 39.333%;
+    top: 46.46%;
+    width: 78%;
+    aspect-ratio: 1;
+    transform: translate(-50%, -50%);
+    overflow: visible;
+    fill: none;
+}
+.astro-orbit {
+    stroke: var(--astro-stroke);
+    stroke-opacity: var(--astro-opacity);
+    stroke-width: 0.85;
+    vector-effect: non-scaling-stroke;
+}
+.astro-orbit--outer { stroke-dasharray: 26 6 2 6; }
+.astro-orbit--mid { stroke-width: 0.8; }
+.astro-orbit--inner { stroke-dasharray: 2 5; stroke-width: 0.75; }
+.astro-tick,
+.astro-tick-cardinal,
+.astro-crosshair {
+    stroke: var(--astro-stroke);
+    stroke-linecap: round;
+    vector-effect: non-scaling-stroke;
+}
+.astro-tick { stroke-width: 0.75; stroke-opacity: var(--astro-opacity); }
+.astro-tick-cardinal { stroke-width: 1; stroke-opacity: var(--astro-star-opacity); }
+.astro-crosshair { stroke-width: 0.75; stroke-opacity: var(--astro-star-opacity); }
+.astro-star { fill: var(--astro-stroke); fill-opacity: var(--astro-star-opacity); }
+.astro-ring-outer,
+.astro-ring-inner {
+    transform-origin: 170px 170px;
+}
+@media (prefers-reduced-motion: no-preference) {
+    [data-topology="workspace"][data-visible="true"] .astro-ring-outer {
+        animation: astro-orbit-cw 110s linear infinite;
+    }
+    [data-topology="workspace"][data-visible="true"] .astro-ring-inner {
+        animation: astro-orbit-ccw 160s linear infinite;
+    }
+}
+@keyframes astro-orbit-cw { to { transform: rotate(360deg); } }
+@keyframes astro-orbit-ccw { to { transform: rotate(-360deg); } }
+
 [data-topology="workspace"] [data-node="gateway"] > :last-child {
     max-width: 29cqw;
     overflow: hidden;
@@ -864,28 +951,117 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
     background: var(--core-face);
     font-size: .74rem;
 }
-@media (prefers-reduced-motion: no-preference) {
-    [data-topology="workspace"][data-visible="true"][data-workspace="online"] .topology-core::after {
-        animation: workspace-breath 4s ease-in-out infinite;
+
+/* Semantic Traffic-Reactive Light Pulses & Core Accretion Glow */
+[data-topology="workspace"] [data-wire][data-state="idle"] .route-track {
+    stroke-dasharray: 2.2 3.5;
+    opacity: .62;
+}
+[data-topology="workspace"] [data-wire][data-state="online"] .route-track {
+    opacity: .56;
+    transition: opacity 260ms ease, stroke 260ms ease;
+}
+[data-topology="workspace"][data-activity="warm"] [data-wire][data-state="online"] .route-track {
+    opacity: .68;
+}
+[data-topology="workspace"][data-activity="active"] [data-wire][data-state="online"] .route-track {
+    opacity: .84;
+}
+[data-topology="workspace"][data-activity="active"] [data-wire][data-state="online"] {
+    --wire-trail: var(--horizon-coral);
+    --wire-head: var(--horizon-amber);
+}
+@media (prefers-color-scheme: dark) {
+    [data-topology="workspace"][data-activity="active"] [data-wire][data-state="online"] {
+        --wire-trail: var(--horizon-amber);
+        --wire-head: #fff3d6;
     }
-    [data-topology="workspace"][data-visible="true"][data-workspace="online"][data-active="false"]
-        [data-wire][data-state="online"] :is(.route-trail, .route-light) {
+}
+[data-topology="workspace"][data-activity="warm"] .topology-core {
+    border-color: color-mix(in srgb, var(--horizon-amber) 36%, var(--core-edge));
+    box-shadow: var(--core-shadow), 0 0 16px color-mix(in srgb, var(--horizon-amber) 16%, transparent);
+}
+[data-topology="workspace"][data-activity="active"] .topology-core {
+    border-color: color-mix(in srgb, var(--horizon-coral) 62%, var(--core-edge));
+    box-shadow:
+        var(--core-shadow),
+        0 0 22px color-mix(in srgb, var(--horizon-coral) 30%, transparent),
+        0 0 6px color-mix(in srgb, var(--horizon-amber) 34%, transparent);
+}
+@media (prefers-reduced-motion: no-preference) {
+    [data-topology="workspace"] .topology-core {
+        transition: border-color 320ms ease, box-shadow 320ms ease;
+    }
+    [data-topology="workspace"][data-visible="true"][data-workspace="online"]
+        [data-wire]:is([data-state="online"], [data-state="pending"]) :is(.route-trail, .route-light) {
         display: block;
-        opacity: .8;
-        animation: circuit-flow 5.6s linear infinite;
+        animation: circuit-flow var(--flow-speed, 4.8s) linear infinite;
         animation-delay: var(--phase, 0s);
+    }
+    [data-topology="workspace"][data-visible="true"][data-activity="idle"] [data-wire][data-state="online"] .route-trail {
+        stroke-width: 2.3;
+        stroke-dasharray: 9 91;
+        opacity: .48;
+    }
+    [data-topology="workspace"][data-visible="true"][data-activity="idle"] [data-wire][data-state="online"] .route-light {
+        stroke-width: 2.2;
+        stroke-dasharray: 2 98;
+        opacity: .84;
+    }
+    [data-topology="workspace"][data-visible="true"][data-activity="warm"] [data-wire][data-state="online"] .route-trail {
+        stroke-width: 2.8;
+        stroke-dasharray: 11 89;
+        opacity: .66;
+    }
+    [data-topology="workspace"][data-visible="true"][data-activity="warm"] [data-wire][data-state="online"] .route-light {
+        stroke-width: 2.5;
+        stroke-dasharray: 2.4 97.6;
+        opacity: .94;
+    }
+    [data-topology="workspace"][data-visible="true"][data-activity="active"] [data-wire][data-state="online"] .route-trail {
+        stroke-width: 3.4;
+        stroke-dasharray: 14 86;
+        opacity: .82;
+    }
+    [data-topology="workspace"][data-visible="true"][data-activity="active"] [data-wire][data-state="online"] .route-light {
+        stroke-width: 2.8;
+        stroke-dasharray: 2.8 97.2;
+        opacity: 1;
+    }
+    [data-topology="workspace"][data-visible="true"][data-workspace="online"] .topology-core::after {
+        border-color: color-mix(in srgb, var(--accent) 42%, var(--horizon-amber));
+        animation: workspace-breath 4.8s ease-in-out infinite;
+    }
+    [data-topology="workspace"][data-visible="true"][data-activity="warm"] .topology-core::after {
+        border-color: color-mix(in srgb, var(--horizon-amber) 56%, var(--core-edge));
+        box-shadow: 0 0 12px color-mix(in srgb, var(--horizon-amber) 22%, transparent);
+        animation: workspace-breath 3s ease-in-out infinite;
+    }
+    [data-topology="workspace"][data-visible="true"][data-activity="active"] .topology-core::after {
+        border-color: color-mix(in srgb, var(--horizon-coral) 74%, var(--horizon-amber));
+        box-shadow: 0 0 18px color-mix(in srgb, var(--horizon-coral) 34%, transparent);
+        animation: core-accretion 1.8s cubic-bezier(.22, .62, .36, 1) infinite;
     }
 }
 @keyframes workspace-breath {
-    0%, 100% { opacity: .28; transform: scale(.92); }
-    50% { opacity: .8; transform: scale(1.06); }
+    0%, 100% { opacity: .24; transform: scale(.93); }
+    50% { opacity: .66; transform: scale(1.05); }
+}
+@keyframes core-accretion {
+    0%, 100% { opacity: .34; transform: scale(.95); }
+    45% { opacity: .88; transform: scale(1.13); }
 }
 
 @media (prefers-reduced-motion: reduce) {
     .topology[data-visible="true"] [data-wire] :is(.route-trail, .route-light),
+    .topology[data-visible="true"] .topology-core::after,
+    .astro-ring-outer,
+    .astro-ring-inner {
+        animation: none !important;
+    }
+    .topology[data-visible="true"] [data-wire] :is(.route-trail, .route-light),
     .topology[data-visible="true"] .topology-core::after {
         display: none !important;
-        animation: none !important;
     }
 }
 
@@ -2900,3 +3076,296 @@ input, textarea { caret-color: var(--input-focus); }
 #agy-manual { border-block-start: 1px solid var(--border); }
 .agy-meta-summary { margin-bottom: .65rem; }
 .drawer-actions { justify-content: flex-end; padding-top: .35rem; }
+
+/* ==========================================================================
+   Option A: Interstellar Precision Docking Startup (Endurance + Gargantua)
+   ========================================================================== */
+.docking-overlay {
+    position: absolute;
+    inset: 0;
+    z-index: 12;
+    display: grid;
+    place-items: center;
+    overflow: hidden;
+    user-select: none;
+    -webkit-user-select: none;
+    background:
+        radial-gradient(circle at 50% 47%,
+            rgba(232, 106, 58, 0.11) 0%,
+            rgba(217, 130, 24, 0.055) 18%,
+            rgba(52, 79, 101, 0.03) 38%,
+            transparent 66%),
+        var(--docking-bg);
+    opacity: 1;
+    transition: opacity 380ms cubic-bezier(.22, 1, .36, 1);
+}
+.docking-overlay[data-docking-scope="window"] {
+    position: fixed;
+    inset: 0;
+    z-index: 20;
+}
+@media (prefers-color-scheme: dark) {
+    .docking-overlay {
+        background:
+            radial-gradient(circle at 50% 47%,
+                rgba(245, 158, 11, 0.20) 0%,
+                rgba(232, 106, 58, 0.11) 17%,
+                rgba(165, 191, 210, 0.045) 36%,
+                transparent 64%),
+            var(--docking-bg);
+    }
+}
+.docking-warp {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    fill: none;
+}
+.docking-warp-field {
+    transform-origin: 480px 302px;
+    transition: transform 380ms cubic-bezier(.22, 1, .36, 1), opacity 340ms ease-out;
+}
+.warp-ray {
+    stroke: var(--docking-star);
+    stroke-linecap: round;
+    stroke-dasharray: 15 100;
+    stroke-dashoffset: -32;
+    vector-effect: non-scaling-stroke;
+}
+.warp-ray--near { stroke-width: 1.05; stroke-opacity: 0.28; }
+.warp-ray--mid  { stroke-width: 0.85; stroke-opacity: 0.21; }
+.warp-ray--far  { stroke-width: 0.7;  stroke-opacity: 0.15; }
+.warp-star { fill: var(--docking-star); fill-opacity: 0.24; }
+.warp-datum { stroke: var(--docking-brass); stroke-width: 0.75; stroke-opacity: 0.26; }
+@media (prefers-color-scheme: dark) {
+    .warp-ray--near { stroke-opacity: 0.36; }
+    .warp-ray--mid  { stroke-opacity: 0.27; }
+    .warp-ray--far  { stroke-opacity: 0.19; }
+    .warp-star { fill-opacity: 0.32; }
+    .warp-datum { stroke-opacity: 0.34; }
+}
+
+.docking-center {
+    position: relative;
+    z-index: 2;
+    display: grid;
+    justify-items: center;
+    gap: 1.05rem;
+    padding: 1.5rem;
+}
+.docking-astrolabe {
+    position: relative;
+    display: grid;
+    place-items: center;
+    width: 236px;
+    height: 236px;
+    transition: transform 380ms cubic-bezier(.22, 1, .36, 1), opacity 340ms ease-out;
+}
+.docking-horizon-glow {
+    position: absolute;
+    inset: 14%;
+    border-radius: 50%;
+    pointer-events: none;
+    background: radial-gradient(circle,
+        rgba(232, 106, 58, 0.20) 0%,
+        rgba(217, 130, 24, 0.11) 42%,
+        transparent 72%);
+}
+@media (prefers-color-scheme: dark) {
+    .docking-horizon-glow {
+        background: radial-gradient(circle,
+            rgba(245, 158, 11, 0.28) 0%,
+            rgba(232, 106, 58, 0.15) 42%,
+            transparent 72%);
+    }
+}
+.docking-dial {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    fill: none;
+    overflow: visible;
+}
+.dial-frame line {
+    stroke: var(--docking-ring);
+    stroke-width: 0.9;
+    stroke-opacity: 0.28;
+    stroke-linecap: round;
+}
+.dial-ring {
+    stroke: var(--docking-ring);
+    vector-effect: non-scaling-stroke;
+}
+.dial-ring--outer { stroke-width: 0.85; stroke-opacity: 0.22; }
+.dial-ring--inner { stroke-width: 0.85; stroke-opacity: 0.30; stroke-dasharray: 56 14 22 14; }
+.dial-ring--horizon { stroke-width: 0.8; stroke: var(--docking-brass); stroke-opacity: 0.28; }
+.dial-arc--outer {
+    stroke: var(--docking-brass);
+    stroke-width: 1.35;
+    stroke-opacity: 0.44;
+    stroke-dasharray: 42 132 28 132;
+    stroke-linecap: round;
+}
+.dial-tick {
+    stroke: var(--docking-ring);
+    stroke-width: 0.7;
+    stroke-opacity: 0.22;
+    stroke-linecap: round;
+}
+.dial-tick--major { stroke-width: 0.9; stroke-opacity: 0.36; }
+.dial-tick--cardinal { stroke: var(--docking-brass); stroke-width: 1.15; stroke-opacity: 0.62; }
+.dial-bead { fill: var(--docking-brass); fill-opacity: 0.52; }
+.dial-horizon-crescent {
+    stroke-width: 1.9;
+    stroke-linecap: round;
+    stroke-dasharray: 145 230;
+}
+@media (prefers-color-scheme: dark) {
+    .dial-frame line { stroke-opacity: 0.34; }
+    .dial-ring--outer { stroke-opacity: 0.26; }
+    .dial-ring--inner { stroke-opacity: 0.36; }
+    .dial-arc--outer { stroke-opacity: 0.56; }
+    .dial-tick--cardinal { stroke-opacity: 0.74; }
+    .dial-bead { fill-opacity: 0.68; }
+}
+
+.docking-ring-outer,
+.docking-ring-inner,
+.docking-horizon-ring {
+    transform-origin: 140px 140px;
+}
+
+.docking-core {
+    position: relative;
+    z-index: 2;
+    display: grid;
+    place-items: center;
+    width: 74px;
+    height: 74px;
+    border-radius: 26%;
+    border: 1px solid var(--docking-core-border);
+    background: var(--docking-core-bg);
+    box-shadow: var(--docking-core-shadow);
+    transition: transform 380ms cubic-bezier(.22, 1, .36, 1), opacity 340ms ease-out;
+}
+.docking-core img {
+    display: block;
+    width: 58px;
+    height: 58px;
+}
+
+.docking-telemetry {
+    display: grid;
+    justify-items: center;
+    gap: .55rem;
+    transition: transform 320ms cubic-bezier(.22, 1, .36, 1), opacity 280ms ease-out;
+}
+.docking-steps {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+.docking-steps > span {
+    display: block;
+    width: 5px;
+    height: 3px;
+    border-radius: 99px;
+    background: color-mix(in srgb, var(--docking-ring) 26%, transparent);
+    transition: width 240ms cubic-bezier(.22, 1, .36, 1), background-color 240ms ease;
+}
+.docking-steps > span[data-state="done"] {
+    width: 8px;
+    background: color-mix(in srgb, var(--docking-brass) 65%, transparent);
+}
+.docking-steps > span[data-state="active"] {
+    width: 18px;
+    background: var(--horizon-coral);
+}
+@media (prefers-color-scheme: dark) {
+    .docking-steps > span[data-state="active"] {
+        background: var(--horizon-amber);
+    }
+}
+.docking-status-text {
+    margin: 0;
+    font-size: .88rem;
+    font-weight: 520;
+    letter-spacing: .09em;
+    color: color-mix(in srgb, var(--ink) 86%, transparent);
+    font-variant-numeric: tabular-nums;
+}
+
+/* Smooth 380ms Docking Settle Hand-Off */
+.docking-overlay[data-docking="settling"] {
+    opacity: 0;
+    pointer-events: none;
+}
+.docking-overlay[data-docking="settling"] .docking-warp-field {
+    transform: scale(0.84);
+    opacity: 0;
+}
+.docking-overlay[data-docking="settling"] .docking-astrolabe {
+    transform: scale(1.06);
+    opacity: 0;
+}
+.docking-overlay[data-docking="settling"] .docking-core {
+    transform: scale(0.95);
+    opacity: 0;
+}
+.docking-overlay[data-docking="settling"] .docking-telemetry {
+    transform: translateY(5px);
+    opacity: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+    .docking-overlay[data-docking="active"] .warp-ray {
+        animation: docking-warp-in var(--ray-dur, 2.6s) cubic-bezier(.38, .08, .62, .94) infinite;
+        animation-delay: var(--ray-delay, 0s);
+    }
+    .docking-overlay[data-docking="active"] .docking-ring-outer {
+        animation: astro-orbit-cw 34s linear infinite;
+    }
+    .docking-overlay[data-docking="active"] .docking-ring-inner {
+        animation: astro-orbit-ccw 24s linear infinite;
+    }
+    .docking-overlay[data-docking="active"] .docking-horizon-ring {
+        animation: astro-orbit-cw 16s linear infinite;
+    }
+    .docking-overlay[data-docking="active"] .docking-horizon-glow {
+        animation: docking-horizon-pulse 3.6s ease-in-out infinite;
+    }
+}
+@keyframes docking-warp-in {
+    0% { stroke-dashoffset: 15; opacity: 0; }
+    16% { opacity: 1; }
+    80% { opacity: 0.88; }
+    100% { stroke-dashoffset: -100; opacity: 0; }
+}
+@keyframes docking-horizon-pulse {
+    0%, 100% { transform: scale(0.96); opacity: 0.76; }
+    50% { transform: scale(1.04); opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .docking-overlay,
+    .docking-warp-field,
+    .docking-astrolabe,
+    .docking-core,
+    .docking-telemetry {
+        transition: none !important;
+    }
+    .docking-overlay .warp-ray,
+    .docking-overlay .docking-ring-outer,
+    .docking-overlay .docking-ring-inner,
+    .docking-overlay .docking-horizon-ring,
+    .docking-overlay .docking-horizon-glow {
+        animation: none !important;
+    }
+    .docking-overlay .warp-ray {
+        stroke-dasharray: none;
+        stroke-opacity: 0.08;
+    }
+}
