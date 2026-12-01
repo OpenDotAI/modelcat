@@ -568,7 +568,7 @@
         }
         for (const direction of ['rx', 'tx']) {
             const incoming = direction === 'rx';
-            const legend = tokens ? (incoming ? '输入' : '输出') : (incoming ? '↓ 网关接收' : '↑ 网关发送');
+            const legend = tokens ? (incoming ? '输入' : '输出') : (incoming ? '↓ 平台网关接收' : '↑ 平台网关发送');
             chart.querySelector('[data-legend="' + direction + '"]').textContent = legend;
             chart.querySelector('[data-detail-label="' + direction + '"]').textContent = legend;
             const value = tokens && data ? totals[direction] : data?.latest?.[direction];
@@ -587,7 +587,7 @@
         }
         gapLabel.hidden = gapWidth / seconds < 0.16;
         if (!gapLabel.hidden) gapLabel.style.left = ((gapStart + gapWidth / 2 - cutoff) / seconds * 100) + '%';
-        const empty = !data ? errorText : tokens && !totals.requests ? '此时段暂无请求' : samples.length ? '' : '等待网关采样';
+        const empty = !data ? errorText : tokens && !totals.requests ? '此时段暂无请求' : samples.length ? '' : '等待平台网关采样';
         chart.querySelector('.traffic-empty').textContent = empty;
         chart.querySelector('.traffic-scale').textContent = (tokens ? peak : data) ? format(scale) + (tokens ? ' Token' : '') : '';
         document.getElementById('traffic-start').textContent = tokens && data

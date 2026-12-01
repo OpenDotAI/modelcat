@@ -89,8 +89,8 @@
         <div id="traffic" class="traffic">
             <div>
                 <div class="traffic-rates">
-                    <span><i data-legend="rx">↓ 网关接收</i> <b data-rate="rx">—</b></span>
-                    <span><i data-legend="tx">↑ 网关发送</i> <b data-rate="tx">—</b></span>
+                    <span><i data-legend="rx">↓ 平台网关接收</i> <b data-rate="rx">—</b></span>
+                    <span><i data-legend="tx">↑ 平台网关发送</i> <b data-rate="tx">—</b></span>
                 </div>
                 <div class="traffic-plot">
                     <span class="traffic-scale"></span>
@@ -119,8 +119,8 @@
                 <caption>累计流量</caption>
                 <thead><tr><th scope="col">统计范围</th><th scope="col">接收</th><th scope="col">发送</th></tr></thead>
                 <tbody>
-                    <tr><th scope="row">网关 · 本地累计</th><td id="total-gw-in">—</td><td id="total-gw-out">—</td></tr>
-                    <tr><th scope="row">厂商 · 最近记录</th><td id="total-up-in">—</td><td id="total-up-out">—</td></tr>
+                    <tr><th scope="row" title="ModelCat 与 CAT 平台接单网关之间的累计流量">平台网关 · 接单</th><td id="total-gw-in">—</td><td id="total-gw-out">—</td></tr>
+                    <tr><th scope="row" title="ModelCat 与上游模型服务（OpenAI / Google / 本地模型等）的最近调用流量">上游模型 · 调用</th><td id="total-up-in">—</td><td id="total-up-out">—</td></tr>
                 </tbody>
             </table>
             <table id="token-totals" hidden>
@@ -192,7 +192,7 @@
             <select name="provider" id="manual-provider">
                 <option value="custom">已配置 API / 本地模型</option>
             </select>
-            <input name="upstream_model" placeholder="厂商模型 ID" required>
+            <input name="upstream_model" placeholder="上游模型 ID" required>
             <input name="input_price_per_m" placeholder="输入单价 / M" required>
             <input name="output_price_per_m" placeholder="输出单价 / M" required>
             <button type="submit" class="primary">保存</button>
