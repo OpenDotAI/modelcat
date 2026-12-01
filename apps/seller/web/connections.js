@@ -2274,6 +2274,32 @@
         promptField.focus({ preventScroll: true });
     }
 
+    function resolveLocalEndpoint(modelId) {
+        const origin = location.origin;
+        if (!modelId) {
+            return { label: '接口地址', url: origin + '/v1' };
+        }
+        const selectedChoice = window.modelcatConnections.choice(modelId);
+        const protocol = String(selectedChoice?.protocol || '').toLowerCase();
+        if (protocol === 'antigravity' || protocol === 'gemini_api_key' || protocol === 'gemini') {
+            return { label: '接口地址 (Gemini)', url: origin + '/v1beta' };
+        }
+        if (protocol === 'messages' || protocol === 'anthropic') {
+            return { label: '接口地址 (Anthropic)', url: origin };
+        }
+        if (protocol === 'chat_completions' || protocol === 'responses' || protocol === 'ollama' || protocol === 'openai') {
+            return { label: '接口地址 (OpenAI)', url: origin + '/v1' };
+        }
+        const lowerId = String(modelId).toLowerCase();
+        if (lowerId.startsWith('claude-') || lowerId.includes('/claude-')) {
+            return { label: '接口地址 (Anthropic)', url: origin };
+        }
+        if (lowerId.startsWith('gemini-') || lowerId.includes('/gemini-')) {
+            return { label: '接口地址 (Gemini)', url: origin + '/v1beta' };
+        }
+        return { label: '接口地址 (OpenAI)', url: origin + '/v1' };
+    }
+
     function updateTrialModel() {
         const id = debugTarget?.id || modelSelect.value;
         const available = !!id && [...modelSelect.options].some(option => option.value === id);
@@ -2297,6 +2323,17 @@
         byId('destination-source').textContent = choice?.source || '';
         const targetIcon = byId('trial-target-icon');
         if (targetIcon) window.modelcatVisuals?.setIcon?.(targetIcon, choice?.protocol === 'ollama' ? 'chip' : 'models');
+        const endpoint = resolveLocalEndpoint(modelSelect.value);
+        const apiLabelEl = byId('local-api-label');
+        if (apiLabelEl) apiLabelEl.textContent = endpoint.label;
+        const apiUrlEl = byId('local-api');
+        if (apiUrlEl) apiUrlEl.textContent = endpoint.url;
+        const copyAddressBtn = byId('copy-address');
+        if (copyAddressBtn) {
+            const copyLabel = '复制' + endpoint.label;
+            copyAddressBtn.setAttribute('aria-label', copyLabel);
+            if (copyAddressBtn.dataset.glyph !== 'check') copyAddressBtn.title = copyLabel;
+        }
         const clientId = modelSelect.selectedOptions[0]?.dataset.clientId || modelSelect.value;
         byId('local-model-id').textContent = clientId || '暂无可用模型';
         modelSelect.disabled = !modelSelect.value || testing;

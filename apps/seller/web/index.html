@@ -870,8 +870,7 @@
         <button type="button" id="local-setup" data-open-tab="models" hidden>配置模型</button>
     </div>
     <dl class="connection-rows">
-        <div><dt>OpenAI 端点</dt><dd><code id="local-api"></code></dd><dd><button class="icon-button" id="copy-address" data-icon="copy" aria-label="复制 OpenAI 端点" title="复制 OpenAI 端点"></button></dd></div>
-        <div><dt>Gemini 端点</dt><dd><code id="local-api-v1beta"></code></dd><dd><button class="icon-button" id="copy-address-v1beta" data-icon="copy" aria-label="复制 Gemini 端点" title="复制 Gemini 端点"></button></dd></div>
+        <div><dt id="local-api-label">接口地址</dt><dd><code id="local-api"></code></dd><dd><button class="icon-button" id="copy-address" data-icon="copy" aria-label="复制接口地址" title="复制接口地址"></button></dd></div>
         <div><dt>模型 ID</dt><dd><code id="local-model-id"></code></dd><dd><button class="icon-button" id="copy-model" data-icon="copy" aria-label="复制模型 ID" title="复制模型 ID"></button></dd></div>
         <div><dt>API Key</dt><dd><code id="local-api-key" aria-label="工作区密钥，已隐藏">••••••••</code></dd><dd class="local-key-actions"><button id="toggle-local-key" type="button" class="quiet-button icon-button" data-icon="eye" aria-label="显示 API Key" title="显示 API Key" aria-controls="local-api-key"></button><button class="icon-button" id="copy-key" data-icon="copy" aria-label="复制工作区密钥" title="复制工作区密钥"></button></dd></div>
     </dl>
@@ -1707,7 +1706,6 @@ function renderLocalModels(models, aliases = {}) {
 }
 
 $('#local-api').textContent = location.origin + '/v1';
-$('#local-api-v1beta').textContent = location.origin + '/v1beta';
 
 const copyTimers = new WeakMap();
 async function copyAccessValue(button, write) {
@@ -1720,12 +1718,11 @@ async function copyAccessValue(button, write) {
         notify('已复制' + label.replace(/^复制/, ''));
         copyTimers.set(button, setTimeout(() => {
             window.modelcatVisuals.setIcon(button, 'copy');
-            button.title = label;
+            button.title = button.getAttribute('aria-label') || label;
         }, 1500));
     } catch (error) { notify('复制失败：' + error.message); }
 }
-$('#copy-address').onclick = event => copyAccessValue(event.currentTarget, () => navigator.clipboard.writeText(location.origin + '/v1'));
-$('#copy-address-v1beta').onclick = event => copyAccessValue(event.currentTarget, () => navigator.clipboard.writeText(location.origin + '/v1beta'));
+$('#copy-address').onclick = event => copyAccessValue(event.currentTarget, () => navigator.clipboard.writeText($('#local-api').textContent));
 $('#copy-model').onclick = event => copyAccessValue(event.currentTarget, () => navigator.clipboard.writeText($('#local-model-id').textContent));
 
 const keyValue = $('#local-api-key');

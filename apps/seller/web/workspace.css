@@ -1881,8 +1881,8 @@ button.oauth-cancel-btn:hover:not(:disabled) {
 #model-picker-results button:is(:hover,:focus-visible) { background: var(--hover); }
 
 .local-access .connection-rows { border-top: 1px solid var(--border); }
-.local-access .connection-rows > div { grid-template-columns: 6.5rem minmax(0, 1fr) auto; padding: .52rem 0; }
-.local-access .connection-rows dt { grid-column: auto; color: var(--muted); }
+.local-access .connection-rows > div { grid-template-columns: 10rem minmax(0, 1fr) auto; padding: .52rem 0; }
+.local-access .connection-rows dt { grid-column: auto; color: var(--muted); white-space: nowrap; }
 .local-key-actions { display: flex; align-items: center; gap: .25rem; }
 .local-access .connection-rows code { font-size: .9rem; }
 #local-model-id, .request-id-value { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

@@ -5,6 +5,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::str::FromStr;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::Url;
@@ -414,9 +415,43 @@ pub fn build_codex_launch_plan(
     })
 }
 
+const STALE_EPHEMERAL_SCRIPT_MAX_AGE: Duration = Duration::from_secs(60 * 60);
+const CMUX_BOOT_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const CMUX_BOOT_POLL_ATTEMPTS: usize = 20;
+
+/// Best-effort sweep of leftover `*.command` files in `launchers_dir` older than `max_age`.
+fn sweep_stale_ephemeral_scripts(launchers_dir: &Path, max_age: Duration) {
+    let Ok(entries) = fs::read_dir(launchers_dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("command") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if now
+            .duration_since(modified)
+            .is_ok_and(|age| age >= max_age)
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
 /// Write a `0700` self-deleting POSIX shell script under `launchers_dir` that
-/// `cd`s into `plan.project_dir`, exports every entry in `plan.env`, removes
-/// itself (`rm -f -- "$0"`), and `exec`s `plan.argv`.
+/// `cd`s into `plan.project_dir`, exports every entry in `plan.env`, schedules
+/// a delayed background cleanup (`(sleep 3 && rm -f -- "$0") >/dev/null 2>&1 &`)
+/// to avoid racing macOS LaunchServices / Finder handoff, and `exec`s `plan.argv`.
 pub fn write_ephemeral_script(launchers_dir: &Path, plan: &AgyLaunchPlan) -> Result<PathBuf> {
     validate_no_control_chars("project_dir", &plan.project_dir)?;
     if plan.project_dir.is_empty() {
@@ -457,6 +492,8 @@ pub fn write_ephemeral_script(launchers_dir: &Path, plan: &AgyLaunchPlan) -> Res
         let _ = fs::set_permissions(launchers_dir, fs::Permissions::from_mode(0o700));
     }
 
+    sweep_stale_ephemeral_scripts(launchers_dir, STALE_EPHEMERAL_SCRIPT_MAX_AGE);
+
     let prefix = plan
         .argv
         .first()
@@ -482,7 +519,7 @@ pub fn write_ephemeral_script(launchers_dir: &Path, plan: &AgyLaunchPlan) -> Res
     }
     let exec_line = format_exec_argv(&plan.argv);
     script_body.push_str(&format!(
-        "rm -f -- \"$0\"\n\
+        "(sleep 3 && rm -f -- \"$0\") >/dev/null 2>&1 &\n\
          exec {exec_line}\n"
     ));
 
@@ -561,14 +598,49 @@ struct LaunchCommandSpec {
 }
 
 fn launch_cmux(project_dir: &str, script_path: &Path, bin_dirs: &[&Path]) -> Result<()> {
+    launch_cmux_with(
+        project_dir,
+        script_path,
+        bin_dirs,
+        execute_launch_spec,
+        CMUX_BOOT_POLL_INTERVAL,
+        CMUX_BOOT_POLL_ATTEMPTS,
+    )
+}
+
+fn launch_cmux_with<F>(
+    project_dir: &str,
+    script_path: &Path,
+    bin_dirs: &[&Path],
+    mut exec: F,
+    poll_interval: Duration,
+    max_attempts: usize,
+) -> Result<()>
+where
+    F: FnMut(&LaunchCommandSpec) -> Result<()>,
+{
     if let Some(cmux_bin) = find_cli_binary(TerminalApp::Cmux, bin_dirs) {
         let primary = build_cmux_cli_spec(&cmux_bin, project_dir, script_path)?;
-        if execute_launch_spec(&primary).is_ok() {
+        if exec(&primary).is_ok() {
             return Ok(());
+        }
+        // cmux.app may be closed (no live CLI socket yet). Launch cmux.app cleanly
+        // via pure `open -a cmux` (without passing the .command file to LaunchServices)
+        // and poll until its CLI socket comes up.
+        let boot = build_open_app_only_spec("cmux");
+        if exec(&boot).is_ok() {
+            for _ in 0..max_attempts {
+                if !poll_interval.is_zero() {
+                    std::thread::sleep(poll_interval);
+                }
+                if exec(&primary).is_ok() {
+                    return Ok(());
+                }
+            }
         }
     }
     let fallback = build_open_app_spec("cmux", script_path)?;
-    execute_launch_spec(&fallback)
+    exec(&fallback)
 }
 
 fn build_cmux_cli_spec(
@@ -583,11 +655,21 @@ fn build_cmux_cli_spec(
             "new-workspace".to_string(),
             "--cwd".to_string(),
             project_dir.to_string(),
+            "--focus".to_string(),
+            "true".to_string(),
             "--command".to_string(),
             format!("/bin/sh {}", posix_shell_quote(script_str)),
         ],
         detached: false,
     })
+}
+
+fn build_open_app_only_spec(app_name: &str) -> LaunchCommandSpec {
+    LaunchCommandSpec {
+        program: "open".to_string(),
+        args: vec!["-a".to_string(), app_name.to_string()],
+        detached: false,
+    }
 }
 
 fn build_open_app_spec(app_name: &str, script_path: &Path) -> Result<LaunchCommandSpec> {
@@ -1297,13 +1379,15 @@ mod tests {
 
         let content = fs::read_to_string(&script).unwrap();
         assert!(content.starts_with("#!/bin/sh\n"));
+        assert!(content.contains("trap 'rm -f -- \"$0\"' EXIT\n"));
         assert!(content.contains(&format!(
             "cd {}\n",
             posix_shell_quote(project.to_str().unwrap())
         )));
         assert!(content.contains("export GEMINI_API_KEY='sk-local-secret'\n"));
         assert!(content.contains("export GOOGLE_GEMINI_BASE_URL='http://127.0.0.1:19701'\n"));
-        assert!(content.contains("rm -f -- \"$0\"\n"));
+        assert!(content.contains("(sleep 3 && rm -f -- \"$0\") >/dev/null 2>&1 &\n"));
+        assert!(!content.contains("\nrm -f -- \"$0\"\n"));
         assert!(content.contains(
             "exec agy --settings '{\"modelProvider\":\"gemini\",\"model\":\"gemini-2.5-pro\"}' '--verbose'\n"
         ));
@@ -1387,9 +1471,11 @@ mod tests {
 
         let cmux = build_terminal_launch_spec(TerminalApp::Cmux, project, &script, &[&bins]).unwrap();
         assert_eq!(cmux.program, bins.join("cmux").to_str().unwrap());
-        assert_eq!(cmux.args[0], "new-workspace");
-        assert_eq!(cmux.args[1], "--cwd");
-        assert_eq!(cmux.args[2], project);
+        assert_eq!(
+            cmux.args[0..5],
+            ["new-workspace", "--cwd", project, "--focus", "true"]
+        );
+        assert_eq!(cmux.args[5], "--command");
 
         let ghostty =
             build_terminal_launch_spec(TerminalApp::Ghostty, project, &script, &[&bins]).unwrap();
@@ -1480,10 +1566,15 @@ mod tests {
             .expect("execute ephemeral script");
         assert!(status.success());
 
-        // Script must self-delete on execution.
+        // Script uses a delayed background self-delete so LaunchServices/Finder handoff
+        // never races with immediate unlink; verify it stays intact briefly and removes itself.
+        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        while script.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
         assert!(
             !script.exists(),
-            "ephemeral script should have removed itself after starting"
+            "ephemeral script should have removed itself after delayed cleanup"
         );
 
         let captured = fs::read_to_string(&capture).unwrap();
@@ -1660,6 +1751,10 @@ mod tests {
 
         let (script, status) = run_res.unwrap();
         assert!(status.success());
+        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        while script.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
         assert!(!script.exists(), "ephemeral codex script must self-delete");
         assert_eq!(
             fs::read(&config_file).unwrap().as_slice(),
@@ -1699,5 +1794,97 @@ mod tests {
             !ghostty.available,
             "ghostty binary bundled inside cmux.app must NOT mark Ghostty as installed"
         );
+    }
+
+    #[test]
+    fn cmux_cold_boot_opens_app_without_script_and_polls_focus_workspace() {
+        let root = TempDirGuard::new("cmux-cold-boot");
+        let bins = root.path().join("bin");
+        fs::create_dir_all(&bins).unwrap();
+        let cmux_bin = bins.join("cmux");
+        fs::write(&cmux_bin, b"#!/bin/sh\n").unwrap();
+        let script = root.path().join("agy-cold.command");
+        fs::write(&script, b"#!/bin/sh\n").unwrap();
+        let project = "/tmp/cmux-project";
+
+        // 1. Cold-boot succeeds on 3rd poll after pure `open -a cmux`.
+        let mut calls: Vec<LaunchCommandSpec> = Vec::new();
+        let mut primary_calls = 0usize;
+        let res = launch_cmux_with(
+            project,
+            &script,
+            &[bins.as_path()],
+            |spec| {
+                calls.push(spec.clone());
+                if spec.program == "open" {
+                    return Ok(());
+                }
+                primary_calls += 1;
+                if primary_calls >= 3 {
+                    Ok(())
+                } else {
+                    bail!("socket not ready")
+                }
+            },
+            Duration::ZERO,
+            5,
+        );
+        assert!(res.is_ok());
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0].program, cmux_bin.to_str().unwrap());
+        assert_eq!(
+            calls[0].args[0..5],
+            ["new-workspace", "--cwd", project, "--focus", "true"]
+        );
+        // Boot call MUST be pure `open -a cmux` with NO script path argument.
+        assert_eq!(calls[1].program, "open");
+        assert_eq!(calls[1].args, vec!["-a", "cmux"]);
+        assert_eq!(calls[2].program, cmux_bin.to_str().unwrap());
+        assert_eq!(calls[3].program, cmux_bin.to_str().unwrap());
+
+        // 2. If polling times out, falls back to `open -a cmux <script>`.
+        let mut fallback_calls: Vec<LaunchCommandSpec> = Vec::new();
+        let res = launch_cmux_with(
+            project,
+            &script,
+            &[bins.as_path()],
+            |spec| {
+                fallback_calls.push(spec.clone());
+                if spec.program == "open" {
+                    Ok(())
+                } else {
+                    bail!("socket still unavailable")
+                }
+            },
+            Duration::ZERO,
+            2,
+        );
+        assert!(res.is_ok());
+        assert_eq!(fallback_calls.len(), 5);
+        assert_eq!(fallback_calls[1].args, vec!["-a", "cmux"]);
+        assert_eq!(
+            fallback_calls[4].args,
+            vec!["-a", "cmux", script.to_str().unwrap()]
+        );
+    }
+
+    #[test]
+    fn sweep_stale_ephemeral_scripts_cleans_only_expired_command_files() {
+        let root = TempDirGuard::new("agy-sweep");
+        let stale = root.path().join("old.command");
+        let keep_other = root.path().join("notes.txt");
+        fs::write(&stale, b"#!/bin/sh\n").unwrap();
+        fs::write(&keep_other, b"keep").unwrap();
+
+        // Zero max_age sweeps *.command immediately while leaving non-.command files alone.
+        sweep_stale_ephemeral_scripts(root.path(), Duration::ZERO);
+        assert!(!stale.exists(), "expired .command file should be swept");
+        assert!(keep_other.exists(), "non-.command file must remain untouched");
+
+        // Fresh .command file is preserved under the 1-hour threshold.
+        let fresh = root.path().join("fresh.command");
+        fs::write(&fresh, b"#!/bin/sh\n").unwrap();
+        sweep_stale_ephemeral_scripts(root.path(), STALE_EPHEMERAL_SCRIPT_MAX_AGE);
+        assert!(fresh.exists(), "fresh .command file should not be swept");
     }
 }
