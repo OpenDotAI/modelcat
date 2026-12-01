@@ -50,6 +50,8 @@ pub struct Offer {
     pub output_price_per_m: String,
     #[serde(default = "yes")]
     pub enabled: bool,
+    #[serde(default)]
+    pub wire: String,
 }
 fn yes() -> bool {
     true
@@ -63,9 +65,16 @@ impl Offer {
         ensure!(
             matches!(
                 self.provider.as_str(),
-                "claude" | "codex" | "custom" | "kiro"
+                "claude" | "codex" | "gemini" | "custom" | "kiro"
             ),
             "unsupported provider"
+        );
+        ensure!(
+            matches!(
+                self.wire.as_str(),
+                "" | "responses" | "chat_completions" | "gemini" | "messages"
+            ),
+            "unsupported wire protocol"
         );
         for price in [&self.input_price_per_m, &self.output_price_per_m] {
             let parts: Vec<_> = price.split('.').collect();

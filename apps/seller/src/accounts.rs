@@ -274,14 +274,15 @@ impl App {
         let local = self.ollama_models.read().await;
         let claude = if self.vm_workspace { crate::claude_api::sale_models(cfg) } else { vec![] };
         let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let now_ts = now();
         cfg.offers
             .iter()
             .filter(|o| o.enabled && (
-                crate::connections::can_serve(&o.provider, &o.upstream_model)
+                crate::connections::can_serve_healthy(&self.connection_pool, &o.provider, &o.upstream_model, now_ts)
                 ||
                 (o.provider == "custom" && local.iter().any(|model| model.id() == o.upstream_model))
                 || (o.provider == "claude" && claude.contains(&o.upstream_model))
-                || pool.any_sellable(&o.provider, &o.upstream_model, now())
+                || pool.any_sellable(&o.provider, &o.upstream_model, now_ts)
             ))
             .map(|o| o.model.clone())
             .collect()

@@ -591,7 +591,7 @@ mod tests {
                 let model = "claude-api/claude-fixture";
                 let offer = Offer {
                     model: "claude-public".into(), provider: "claude".into(), upstream_model: model.into(),
-                    input_price_per_m: "1".into(), output_price_per_m: "2".into(), enabled: true,
+                    input_price_per_m: "1".into(), output_price_per_m: "2".into(), enabled: true, wire: String::new(),
                 };
                 let config = Config {
                     upstream_proxy: proxy.clone(),

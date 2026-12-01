@@ -203,7 +203,7 @@ pub async fn execute(
     let ollama = crate::ollama::sale_model(&app, &payload.upstream.provider, &payload.model).await;
     let route = LocalRecord {
         id: id.clone(),
-        model: connection.as_ref().map_or(model, |route| route.model.clone()),
+        model: connection.as_ref().map_or(model, |route| route.model().to_owned()),
         upstream_bytes_out: body_len,
         gateway,
         source_id: connection.as_ref().map(|route| route.id().to_owned()),
@@ -223,10 +223,17 @@ pub async fn execute(
         started: std::time::Instant::now(),
     });
     let worker = tokio::spawn(async move {
-        if let Some(route) = connection {
-            executor::execute(
-                &route.http, &route, payload, &tx, Some(sink.as_ref()), &verifier, cancel,
-            ).await;
+        if let Some(dispatch) = connection {
+            match dispatch {
+                crate::connections::SaleDispatch::Executor(route) => {
+                    executor::execute(
+                        &route.http, &route, payload, &tx, Some(sink.as_ref()), &verifier, cancel,
+                    ).await;
+                }
+                crate::connections::SaleDispatch::Antigravity(sale) => {
+                    sale.execute(payload, &tx, Some(sink.as_ref()), &verifier, cancel).await;
+                }
+            }
             return;
         }
         if let Some(route) = claude {
@@ -290,7 +297,7 @@ pub async fn execute(
                 bytes_in += raw.len() as u64;
                 // Inspect usage across chunk boundaries without retaining a conversation.
                 tracker.extend_from_slice(&raw);
-                if tracker.windows(7).any(|w| w == b"\"usage\"") {
+                if chunk_has_usage(&tracker) {
                     usage_known = true;
                 }
                 if tracker.len() > 32 {
@@ -305,9 +312,7 @@ pub async fn execute(
                 .and_then(|s| B64.decode(s).ok())
             {
                 bytes_in += raw.len() as u64;
-                usage_known = serde_json::from_slice::<Value>(&raw)
-                    .ok()
-                    .is_some_and(|v| v.get("usage").is_some());
+                usage_known = body_has_usage(&raw);
             }
         }
         if matches!(event.msg_type.as_str(), "stream_end" | "http_response") {
@@ -366,4 +371,79 @@ pub async fn execute(
     drop(flight);
     let mut runtime = app.runtime.write().await;
     runtime.active = runtime.active.saturating_sub(1);
+}
+
+pub(crate) fn chunk_has_usage(bytes: &[u8]) -> bool {
+    bytes.windows(7).any(|w| w == b"\"usage\"")
+        || bytes.windows(15).any(|w| w == b"\"usageMetadata\"")
+}
+
+pub(crate) fn body_has_usage(raw: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(raw).ok().is_some_and(|v| {
+        v.get("usage").is_some()
+            || v.get("usageMetadata").is_some()
+            || v.pointer("/response/usage").is_some()
+            || v.pointer("/response/usageMetadata").is_some()
+            || v.pointer("/message/usage").is_some()
+    })
+}
+
+#[allow(dead_code)]
+pub(crate) fn extract_usage_from_value(v: &Value) -> Option<Usage> {
+    if let Some(meta) = v
+        .get("usageMetadata")
+        .or_else(|| v.pointer("/response/usageMetadata"))
+    {
+        let prompt = meta["promptTokenCount"].as_i64().unwrap_or(0).max(0);
+        let cached = meta["cachedContentTokenCount"].as_i64().unwrap_or(0).max(0);
+        let candidates = meta["candidatesTokenCount"].as_i64().unwrap_or(0).max(0);
+        let thoughts = meta["thoughtsTokenCount"].as_i64().unwrap_or(0).max(0);
+        return Some(Usage {
+            input_tokens: prompt.saturating_sub(cached),
+            output_tokens: candidates.saturating_add(thoughts),
+            cache_read_tokens: cached,
+            cache_write_tokens: 0,
+            ..Usage::default()
+        });
+    }
+    let usage = v
+        .get("usage")
+        .or_else(|| v.pointer("/response/usage"))
+        .or_else(|| v.pointer("/message/usage"))?;
+    let raw_input = usage["prompt_tokens"]
+        .as_i64()
+        .or_else(|| usage["input_tokens"].as_i64())
+        .unwrap_or(0)
+        .max(0);
+    let output = usage["completion_tokens"]
+        .as_i64()
+        .or_else(|| usage["output_tokens"].as_i64())
+        .unwrap_or(0)
+        .max(0);
+    if let Some(cached) = usage
+        .pointer("/prompt_tokens_details/cached_tokens")
+        .or_else(|| usage.pointer("/input_tokens_details/cached_tokens"))
+        .and_then(Value::as_i64)
+    {
+        let cached = cached.max(0);
+        return Some(Usage {
+            input_tokens: raw_input.saturating_sub(cached),
+            output_tokens: output,
+            cache_read_tokens: cached,
+            cache_write_tokens: 0,
+            ..Usage::default()
+        });
+    }
+    let cache_read = usage["cache_read_input_tokens"].as_i64().unwrap_or(0).max(0);
+    let cache_write = usage["cache_creation_input_tokens"]
+        .as_i64()
+        .unwrap_or(0)
+        .max(0);
+    Some(Usage {
+        input_tokens: raw_input,
+        output_tokens: output,
+        cache_read_tokens: cache_read,
+        cache_write_tokens: cache_write,
+        ..Usage::default()
+    })
 }

@@ -74,6 +74,15 @@ impl Protocol {
         }
     }
 
+    pub(crate) fn wire(self) -> &'static str {
+        match self {
+            Self::Responses => "responses",
+            Self::ChatCompletions | Self::Ollama => "chat_completions",
+            Self::GeminiApiKey | Self::Antigravity => "gemini",
+            Self::Messages => "messages",
+        }
+    }
+
     fn resource(self) -> &'static str {
         match self {
             Self::ChatCompletions | Self::Ollama => "chat/completions",
@@ -411,8 +420,9 @@ impl Connection {
             "label": self.label,
             "base": self.base.as_str(),
             "protocol": self.protocol,
+            "wire": self.protocol.wire(),
             "oauth": self.oauth.is_some() || self.antigravity.is_some(),
-            "offer_provider": self.protocol.offer_provider(),
+            "offer_provider": self.offer_provider(),
             "models": models,
             "network_policy": redacted_network_policy(&self.network_policy),
             "has_cat_relay_key": has_cat_relay_key,
@@ -420,6 +430,14 @@ impl Connection {
             "antigravity_meta": antigravity_meta,
             "pool_health": pool_health,
         })
+    }
+
+    pub(crate) fn offer_provider(&self) -> &'static str {
+        if self.oauth.is_some() {
+            "codex"
+        } else {
+            self.protocol.offer_provider()
+        }
     }
 
     async fn http_client(&self, app: &App, config: &Config, streaming: bool) -> Result<Client> {
@@ -1013,16 +1031,107 @@ pub(crate) fn is_model_id(id: &str) -> bool {
 pub(crate) fn can_serve(provider: &str, id: &str) -> bool {
     resolve(id).is_ok_and(|(connection, _)| {
         connection.enabled
-            && connection.oauth.is_none()
-            && connection.antigravity.is_none()
-            && connection.protocol.offer_provider() == provider
+            && connection.offer_provider() == provider
+            && !(connection.protocol == Protocol::Messages && connection.oauth.is_some())
     })
+}
+
+pub(crate) fn can_serve_healthy(
+    pool: &ConnectionPool,
+    provider: &str,
+    id: &str,
+    now: i64,
+) -> bool {
+    let Ok((connection, model)) = resolve(id) else {
+        return false;
+    };
+    if !connection.enabled
+        || connection.offer_provider() != provider
+        || (connection.protocol == Protocol::Messages && connection.oauth.is_some())
+    {
+        return false;
+    }
+    let clean_model = model.trim().trim_start_matches("models/");
+    let is_conn_healthy = |conn_id: &str| -> bool {
+        let Some(acct) = pool.account_state(conn_id) else {
+            return true;
+        };
+        if acct.auth_failed {
+            return false;
+        }
+        if acct.account_cooldown_until.is_some_and(|t| t > now) {
+            return false;
+        }
+        if let Some(lane) = acct
+            .lanes
+            .get(&model)
+            .or_else(|| acct.lanes.get(clean_model))
+        {
+            if lane.cooldown_until.is_some_and(|t| t > now) {
+                return false;
+            }
+        }
+        true
+    };
+    if is_conn_healthy(&connection.id) {
+        return true;
+    }
+    if connection.oauth.is_some() || connection.protocol == Protocol::Antigravity {
+        if let Ok(all) = saved() {
+            return all.iter().any(|c| {
+                c.id != connection.id
+                    && c.enabled
+                    && c.offer_provider() == provider
+                    && c.protocol == connection.protocol
+                    && c.oauth.is_some() == connection.oauth.is_some()
+                    && c.models.iter().any(|m| {
+                        m == &model || m.trim().trim_start_matches("models/") == clean_model
+                    })
+                    && is_conn_healthy(&c.id)
+            });
+        }
+    }
+    false
+}
+
+pub(crate) enum SaleDispatch {
+    Executor(SaleRoute),
+    Antigravity(AntigravitySale),
+}
+
+impl SaleDispatch {
+    pub(crate) fn id(&self) -> &str {
+        match self {
+            Self::Executor(route) => route.id(),
+            Self::Antigravity(route) => route.id(),
+        }
+    }
+    pub(crate) fn label(&self) -> &str {
+        match self {
+            Self::Executor(route) => route.label(),
+            Self::Antigravity(route) => route.label(),
+        }
+    }
+    pub(crate) fn model(&self) -> &str {
+        match self {
+            Self::Executor(route) => &route.model,
+            Self::Antigravity(route) => &route.model,
+        }
+    }
+    pub(crate) fn endpoint(&self) -> Option<String> {
+        match self {
+            Self::Executor(route) => route.endpoint(),
+            Self::Antigravity(route) => route.endpoint(),
+        }
+    }
 }
 
 pub(crate) struct SaleRoute {
     connection: Connection,
     pub model: String,
     pub http: Client,
+    pool: Arc<ConnectionPool>,
+    lease: std::sync::Mutex<Option<crate::connection_pool::LeaseGuard>>,
 }
 
 impl SaleRoute {
@@ -1041,46 +1150,747 @@ impl SaleRoute {
 
 impl TokenProvider for SaleRoute {
     fn acquire(&self, provider: &str, model: &str) -> Option<LeasedToken> {
-        (provider == self.connection.protocol.offer_provider() && is_model_id(model)).then(|| {
+        (provider == self.connection.offer_provider() && is_model_id(model)).then(|| {
+            let upstream_base = match self.connection.protocol {
+                Protocol::Ollama => {
+                    format!("{}/v1", self.connection.base.trim_end_matches('/'))
+                }
+                Protocol::GeminiApiKey => {
+                    let base = gemini::normalize_base(&self.connection.base)
+                        .unwrap_or_else(|_| gemini::DEFAULT_GEMINI_BASE.to_owned());
+                    format!("{base}/v1beta")
+                }
+                _ => self.connection.base.clone(),
+            };
+            let upstream_model = if self.connection.protocol == Protocol::GeminiApiKey {
+                None
+            } else {
+                Some(self.model.clone())
+            };
+            let upstream_account_id = self
+                .connection
+                .oauth
+                .as_ref()
+                .map(|c| c.account_id().to_owned())
+                .filter(|s| !s.is_empty());
             LeasedToken {
                 token: self.connection.key.clone(),
                 account_id: self.connection.id.clone(),
-                upstream_base: Some(if matches!(self.connection.protocol, Protocol::Ollama) {
-                    format!("{}/v1", self.connection.base.trim_end_matches('/'))
-                } else {
-                    self.connection.base.clone()
-                }),
-                upstream_model: Some(self.model.clone()),
+                upstream_account_id,
+                upstream_base: Some(upstream_base),
+                upstream_model,
                 upstream_wire: Some(match self.connection.protocol {
                     Protocol::Messages => asale_protocol::ids::Wire::Claude,
                     Protocol::Responses => asale_protocol::ids::Wire::Responses,
+                    Protocol::GeminiApiKey | Protocol::Antigravity => {
+                        asale_protocol::ids::Wire::Gemini
+                    }
                     _ => asale_protocol::ids::Wire::Openai,
                 }),
                 ..Default::default()
             }
         })
     }
+
+    fn report(
+        &self,
+        _provider: &str,
+        _account_id: &str,
+        _model: &str,
+        outcome: asale_client_core::executor::TaskOutcome,
+    ) {
+        use asale_client_core::{executor::TaskOutcome, pool::UpstreamErrorKind};
+        let Ok(mut guard) = self.lease.lock() else {
+            return;
+        };
+        let Some(mut lease) = guard.take() else {
+            return;
+        };
+        let now_ts = crate::state::now();
+        match outcome {
+            TaskOutcome::Success { .. } => {
+                self.pool.record_success(&mut lease, None, now_ts);
+            }
+            TaskOutcome::RateLimited { reset_at }
+            | TaskOutcome::QuotaExhausted { reset_at } => {
+                self.pool.record_error(
+                    &mut lease,
+                    UpstreamErrorKind::RateLimited { reset_at },
+                    "market sale rate limited",
+                    false,
+                    now_ts,
+                );
+            }
+            TaskOutcome::AuthFailed => {
+                self.pool.record_error(
+                    &mut lease,
+                    UpstreamErrorKind::AuthFailed,
+                    "market sale auth failed",
+                    false,
+                    now_ts,
+                );
+            }
+            TaskOutcome::Blocked | TaskOutcome::ClientUnsupported => {
+                self.pool.record_error(
+                    &mut lease,
+                    UpstreamErrorKind::Blocked,
+                    "market sale blocked",
+                    false,
+                    now_ts,
+                );
+            }
+            TaskOutcome::Unsupported => {
+                self.pool.record_error(
+                    &mut lease,
+                    UpstreamErrorKind::Unsupported,
+                    "market sale unsupported",
+                    false,
+                    now_ts,
+                );
+            }
+            TaskOutcome::ServerError | TaskOutcome::HandedOff => {
+                self.pool.record_error(
+                    &mut lease,
+                    UpstreamErrorKind::ServerError,
+                    "market sale server error",
+                    false,
+                    now_ts,
+                );
+            }
+        }
+    }
 }
 
-pub(crate) async fn sale_route(app: &App, payload: &mut HttpRequestPayload) -> Result<SaleRoute> {
+pub(crate) struct AntigravitySale {
+    app: Arc<App>,
+    connection: Connection,
+    pub model: String,
+    is_stream: bool,
+    body_bytes: Vec<u8>,
+    project: String,
+    endpoints: crate::state::AntigravityEndpoints,
+    http: Client,
+    lease: Option<crate::connection_pool::LeaseGuard>,
+}
+
+impl AntigravitySale {
+    pub(crate) fn id(&self) -> &str {
+        &self.connection.id
+    }
+    pub(crate) fn label(&self) -> &str {
+        &self.connection.label
+    }
+    pub(crate) fn endpoint(&self) -> Option<String> {
+        Url::parse(&self.endpoints.inference_base)
+            .ok()
+            .map(|url| url.authority().to_owned())
+    }
+
+    pub(crate) async fn execute(
+        mut self,
+        payload: HttpRequestPayload,
+        out: &tokio::sync::mpsc::UnboundedSender<asale_client_core::protocol::Envelope>,
+        sink: Option<&dyn asale_client_core::executor::RecordSink>,
+        verifier: &asale_client_core::security::QuotaVerifier,
+        mut cancel: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        use asale_client_core::{
+            executor::{usage_from_body, UsageScanner},
+            pool::UpstreamErrorKind,
+            protocol::{self, Envelope, Usage},
+        };
+        use base64::{engine::general_purpose::STANDARD as B64, Engine};
+
+        let task_id = payload.task_id.clone();
+        let now_ts = crate::state::now();
+        if payload.quota_sig.trim().is_empty() {
+            let _ = out.send(Envelope::with_id(
+                &task_id,
+                protocol::T_ERROR,
+                json!({"task_id": task_id, "code": "QUOTA_SIG_INVALID", "message": "missing quota grant signature", "retriable": true}),
+            ));
+            return;
+        }
+        if let Err(err) = verifier.verify(
+            &payload.task_id,
+            &payload.model,
+            payload.budget_tokens,
+            payload.exp,
+            &payload.quota_sig,
+            now_ts,
+        ) {
+            let _ = out.send(Envelope::with_id(
+                &task_id,
+                protocol::T_ERROR,
+                json!({"task_id": task_id, "code": "QUOTA_SIG_INVALID", "message": err.to_string(), "retriable": true}),
+            ));
+            return;
+        }
+
+        let wrapped = match asale_client_core::antigravity::request(
+            &self.body_bytes,
+            &self.model,
+            &self.project,
+            &task_id,
+        ) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let _ = out.send(Envelope::with_id(
+                    &task_id,
+                    protocol::T_ERROR,
+                    json!({"task_id": task_id, "code": protocol::codes::UPSTREAM_4XX, "message": format!("Antigravity request build failed: {err}"), "retriable": false}),
+                ));
+                if let Some(r) = sink {
+                    r.record(&task_id, "gemini", &self.connection.id, &self.model, &Usage::default(), "upstream_400").await;
+                }
+                return;
+            }
+        };
+
+        let req_url = asale_client_core::antigravity::url_at(
+            &self.endpoints.inference_base,
+            self.is_stream,
+        );
+        let ua = asale_client_core::antigravity::user_agent();
+
+        let send_once = |http: &Client, token: &str, body: Vec<u8>, is_stream: bool| {
+            let mut req = http
+                .post(&req_url)
+                .bearer_auth(token)
+                .header("user-agent", &ua)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body);
+            if !is_stream {
+                req = req.timeout(Duration::from_secs(120));
+            }
+            req.send()
+        };
+
+        let first = tokio::select! {
+            res = send_once(&self.http, &self.connection.key, wrapped.clone(), self.is_stream) => res,
+            _ = &mut cancel => {
+                if let Some(r) = sink {
+                    r.record(&task_id, "gemini", &self.connection.id, &self.model, &Usage::default(), "canceled").await;
+                }
+                return;
+            }
+        };
+
+        let resp = match first {
+            Ok(resp) if resp.status() == StatusCode::UNAUTHORIZED => {
+                match antigravity::ensure_fresh(
+                    &self.app,
+                    &self.connection.id,
+                    true,
+                    &self.endpoints,
+                )
+                .await
+                {
+                    Ok(refreshed) => {
+                        self.connection = refreshed;
+                        let retry = tokio::select! {
+                            res = send_once(&self.http, &self.connection.key, wrapped, self.is_stream) => res,
+                            _ = &mut cancel => {
+                                if let Some(r) = sink {
+                                    r.record(&task_id, "gemini", &self.connection.id, &self.model, &Usage::default(), "canceled").await;
+                                }
+                                return;
+                            }
+                        };
+                        match retry {
+                            Ok(r) => r,
+                            Err(err) => {
+                                if let Some(mut lease) = self.lease.take() {
+                                    self.app.connection_pool.record_error(
+                                        &mut lease,
+                                        UpstreamErrorKind::ServerError,
+                                        &err.to_string(),
+                                        false,
+                                        crate::state::now(),
+                                    );
+                                }
+                                let _ = out.send(Envelope::with_id(
+                                    &task_id,
+                                    protocol::T_ERROR,
+                                    json!({"task_id": task_id, "code": "UPSTREAM_5XX", "message": format!("upstream send: {err}"), "retriable": true}),
+                                ));
+                                if let Some(r) = sink {
+                                    r.record(&task_id, "gemini", &self.connection.id, &self.model, &Usage::default(), "upstream_error").await;
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(mut lease) = self.lease.take() {
+                            self.app.connection_pool.record_error(
+                                &mut lease,
+                                UpstreamErrorKind::AuthFailed,
+                                &format!("{err:#}"),
+                                false,
+                                crate::state::now(),
+                            );
+                        }
+                        let _ = out.send(Envelope::with_id(
+                            &task_id,
+                            protocol::T_ERROR,
+                            json!({"task_id": task_id, "code": protocol::codes::TOKEN_EXPIRED, "message": format!("Antigravity re-auth failed: {err:#}"), "retriable": true}),
+                        ));
+                        if let Some(r) = sink {
+                            r.record(&task_id, "gemini", &self.connection.id, &self.model, &Usage::default(), "upstream_401").await;
+                        }
+                        return;
+                    }
+                }
+            }
+            Ok(resp) => resp,
+            Err(err) => {
+                if let Some(mut lease) = self.lease.take() {
+                    self.app.connection_pool.record_error(
+                        &mut lease,
+                        UpstreamErrorKind::ServerError,
+                        &err.to_string(),
+                        false,
+                        crate::state::now(),
+                    );
+                }
+                let _ = out.send(Envelope::with_id(
+                    &task_id,
+                    protocol::T_ERROR,
+                    json!({"task_id": task_id, "code": "UPSTREAM_5XX", "message": format!("upstream send: {err}"), "retriable": true}),
+                ));
+                if let Some(r) = sink {
+                    r.record(&task_id, "gemini", &self.connection.id, &self.model, &Usage::default(), "upstream_error").await;
+                }
+                return;
+            }
+        };
+
+        let status = resp.status().as_u16();
+        if status >= 400 {
+            let headers = resp.headers().clone();
+            let err_bytes = resp.bytes().await.unwrap_or_default();
+            let detail = String::from_utf8_lossy(&err_bytes);
+            let now_err = crate::state::now();
+            let (code, retriable, kind) = if status == 429 {
+                let reset_at =
+                    crate::connection_pool::parse_retry_after(&headers, &err_bytes, now_err);
+                (
+                    protocol::codes::UPSTREAM_RATE_LIMIT,
+                    true,
+                    Some(UpstreamErrorKind::RateLimited { reset_at }),
+                )
+            } else if matches!(status, 401 | 403) {
+                (
+                    protocol::codes::TOKEN_EXPIRED,
+                    true,
+                    Some(UpstreamErrorKind::AuthFailed),
+                )
+            } else if status >= 500 {
+                (
+                    protocol::codes::UPSTREAM_5XX,
+                    true,
+                    Some(UpstreamErrorKind::ServerError),
+                )
+            } else {
+                (protocol::codes::UPSTREAM_4XX, false, None)
+            };
+            if let Some(mut lease) = self.lease.take() {
+                if let Some(kind) = kind {
+                    self.app
+                        .connection_pool
+                        .record_error(&mut lease, kind, &detail, false, now_err);
+                } else {
+                    self.app.connection_pool.record_success(&mut lease, None, now_err);
+                }
+            }
+            let _ = out.send(Envelope::with_id(
+                &task_id,
+                protocol::T_ERROR,
+                json!({"task_id": task_id, "code": code, "message": format!("upstream {status}"), "retriable": retriable}),
+            ));
+            if let Some(r) = sink {
+                r.record(
+                    &task_id,
+                    "gemini",
+                    &self.connection.id,
+                    &self.model,
+                    &Usage::default(),
+                    &format!("upstream_{status}"),
+                )
+                .await;
+            }
+            return;
+        }
+
+        if let Some(mut lease) = self.lease.take() {
+            self.app
+                .connection_pool
+                .record_success(&mut lease, None, crate::state::now());
+        }
+
+        if !self.is_stream {
+            let raw = tokio::select! {
+                b = resp.bytes() => b,
+                _ = &mut cancel => {
+                    if let Some(r) = sink {
+                        r.record(&task_id, "gemini", &self.connection.id, &self.model, &Usage::default(), "canceled").await;
+                    }
+                    return;
+                }
+            };
+            let raw = match raw {
+                Ok(b) => b,
+                Err(err) => {
+                    let _ = out.send(Envelope::with_id(
+                        &task_id,
+                        protocol::T_ERROR,
+                        json!({"task_id": task_id, "code": "UPSTREAM_5XX", "message": format!("body: {err}"), "retriable": true}),
+                    ));
+                    if let Some(r) = sink {
+                        r.record(&task_id, "gemini", &self.connection.id, &self.model, &Usage::default(), "upstream_error").await;
+                    }
+                    return;
+                }
+            };
+            let unwrapped = match asale_client_core::gemini::response(&raw) {
+                Ok(b) => b,
+                Err(err) => {
+                    let _ = out.send(Envelope::with_id(
+                        &task_id,
+                        protocol::T_ERROR,
+                        json!({"task_id": task_id, "code": "UPSTREAM_5XX", "message": format!("Antigravity envelope: {err}"), "retriable": true}),
+                    ));
+                    if let Some(r) = sink {
+                        r.record(&task_id, "gemini", &self.connection.id, &self.model, &Usage::default(), "upstream_error").await;
+                    }
+                    return;
+                }
+            };
+            let usage = usage_from_body(&unwrapped);
+            let _ = out.send(Envelope::with_id(
+                &task_id,
+                protocol::T_HTTP_RESPONSE,
+                json!({
+                    "task_id": task_id,
+                    "status": status,
+                    "body_b64": B64.encode(&unwrapped),
+                    "content_type": "application/json",
+                    "usage": {
+                        "input_tokens": usage.input_tokens,
+                        "output_tokens": usage.output_tokens,
+                        "cache_read_tokens": usage.cache_read_tokens,
+                        "cache_write_tokens": usage.cache_write_tokens
+                    }
+                }),
+            ));
+            if let Some(r) = sink {
+                r.record(&task_id, "gemini", &self.connection.id, &self.model, &usage, "ok").await;
+            }
+            return;
+        }
+
+        // Streaming path: unwrap Antigravity SSE chunks back to native Gemini SSE frames.
+        let _ = out.send(Envelope::with_id(
+            &task_id,
+            protocol::T_STREAM_START,
+            json!({"task_id": task_id, "status": status, "headers": {}}),
+        ));
+        let mut stream = asale_client_core::gemini::stream(resp, true);
+        let mut seq: u64 = 0;
+        let mut scan = UsageScanner::new();
+        let mut budget_hit = false;
+
+        loop {
+            let next = tokio::select! {
+                chunk = stream.next() => chunk,
+                _ = &mut cancel => {
+                    let usage = scan.flush();
+                    if let Some(r) = sink {
+                        r.record(&task_id, "gemini", &self.connection.id, &self.model, &usage, "canceled").await;
+                    }
+                    return;
+                }
+            };
+            let Some(chunk) = next else { break };
+            let bytes = match chunk {
+                Ok(b) => b,
+                Err(err) => {
+                    let usage = scan.flush();
+                    let _ = out.send(Envelope::with_id(
+                        &task_id,
+                        protocol::T_ERROR,
+                        json!({"task_id": task_id, "code": "UPSTREAM_5XX", "message": format!("stream: {err}"), "retriable": true}),
+                    ));
+                    if let Some(r) = sink {
+                        r.record(&task_id, "gemini", &self.connection.id, &self.model, &usage, "stream_error").await;
+                    }
+                    return;
+                }
+            };
+            scan.push(&bytes);
+            if scan.usage().output_tokens > payload.budget_tokens && payload.budget_tokens > 0 {
+                budget_hit = true;
+            }
+            let _ = out.send(Envelope::with_id(
+                &task_id,
+                protocol::T_STREAM_CHUNK,
+                json!({"task_id": task_id, "seq": seq, "data_b64": B64.encode(&bytes)}),
+            ));
+            seq += 1;
+            if budget_hit {
+                if !scan.completed() {
+                    let _ = out.send(Envelope::with_id(
+                        &task_id,
+                        protocol::T_ERROR,
+                        json!({"task_id": task_id, "code": "BUDGET_EXCEEDED", "message": "output exceeded budget", "retriable": false}),
+                    ));
+                }
+                break;
+            }
+        }
+
+        let usage = scan.flush();
+        let _ = out.send(Envelope::with_id(
+            &task_id,
+            protocol::T_STREAM_END,
+            json!({
+                "task_id": task_id,
+                "finish_reason": if budget_hit { "budget" } else { "end_turn" },
+                "usage": {
+                    "input_tokens": usage.input_tokens,
+                    "output_tokens": usage.output_tokens,
+                    "cache_read_tokens": usage.cache_read_tokens,
+                    "cache_write_tokens": usage.cache_write_tokens
+                }
+            }),
+        ));
+        if let Some(r) = sink {
+            r.record(&task_id, "gemini", &self.connection.id, &self.model, &usage, "ok").await;
+        }
+    }
+}
+
+fn parse_gemini_sale_path(path: &str) -> Option<&'static str> {
+    let rest = path.strip_prefix("/v1beta/models/")?;
+    let (model_part, method) = rest.rsplit_once(':')?;
+    if model_part.is_empty() {
+        return None;
+    }
+    match method {
+        "generateContent" => Some("generateContent"),
+        "streamGenerateContent" => Some("streamGenerateContent"),
+        _ => None,
+    }
+}
+
+fn select_pool_connection(
+    app: &App,
+    pinned: Connection,
+    model: &str,
+) -> (Connection, Option<crate::connection_pool::LeaseGuard>) {
+    if pinned.oauth.is_none() && pinned.protocol != Protocol::Antigravity {
+        return (pinned, None);
+    }
+    let clean_model = model.trim().trim_start_matches("models/");
+    let entries = match saved() {
+        Ok(list) => list,
+        Err(_) => return (pinned, None),
+    };
+    let mut matching: Vec<Connection> = entries
+        .into_iter()
+        .filter(|c| {
+            c.enabled
+                && c.protocol == pinned.protocol
+                && c.oauth.is_some() == pinned.oauth.is_some()
+                && c.models.iter().any(|m| {
+                    m == model || m.trim().trim_start_matches("models/") == clean_model
+                })
+        })
+        .collect();
+    if !matching.iter().any(|c| c.id == pinned.id) {
+        matching.push(pinned.clone());
+    }
+    let candidates: Vec<PoolCandidate> = matching
+        .iter()
+        .map(|c| PoolCandidate {
+            id: c.id.clone(),
+            label: c.label.clone(),
+            protocol: c.protocol.as_str().to_owned(),
+            models: c.models.clone(),
+            enabled: c.enabled,
+            priority: 0,
+        })
+        .collect();
+    let empty = std::collections::HashSet::new();
+    let now_ts = crate::state::now();
+    // Prefer pinned connection when healthy; fall back to a healthy sibling in the pool.
+    if let Some((cand, lease)) = app
+        .connection_pool
+        .acquire(&candidates, clean_model, None, Some(&pinned.id), &empty, now_ts)
+        .or_else(|| {
+            app.connection_pool
+                .acquire(&candidates, clean_model, None, None, &empty, now_ts)
+        })
+    {
+        if let Some(conn) = matching.into_iter().find(|c| c.id == cand.id) {
+            return (conn, Some(lease));
+        }
+    }
+    (pinned, None)
+}
+
+pub(crate) async fn sale_route(
+    app: &Arc<App>,
+    payload: &mut HttpRequestPayload,
+) -> Result<SaleDispatch> {
     use base64::{engine::general_purpose::STANDARD, Engine};
-    let (connection, model) = resolve(&payload.model)?;
+    let (pinned, model) = resolve(&payload.model)?;
+    ensure!(pinned.enabled, "此模型连接已停用");
     ensure!(
-        connection.enabled && connection.oauth.is_none() && connection.antigravity.is_none(),
-        "此账号用于本地调用"
+        !(pinned.protocol == Protocol::Messages && pinned.oauth.is_some()),
+        "此账号暂不支持对外接单"
     );
-    let protocol = connection.protocol;
+    let protocol = pinned.protocol;
     ensure!(
-        payload.upstream.provider == protocol.offer_provider(),
+        payload.upstream.provider == pinned.offer_provider(),
         "任务与报价来源不符"
     );
+    ensure!(payload.upstream.method == "POST", "任务协议与报价来源不符");
     let path = Url::parse(&payload.upstream.url)?.path().to_owned();
-    ensure!(
-        payload.upstream.method == "POST" && path == format!("/v1/{}", protocol.resource()),
-        "任务协议与报价来源不符"
-    );
+
+    if protocol == Protocol::Antigravity {
+        let method = parse_gemini_sale_path(&path).context("任务协议与报价来源不符")?;
+        let is_stream = method == "streamGenerateContent";
+        let mut body: Value = serde_json::from_slice(&STANDARD.decode(&payload.upstream.body_b64)?)?;
+        ensure!(body.is_object(), "任务消息格式无效");
+        let gen_cfg = body
+            .as_object_mut()
+            .expect("verified object")
+            .entry("generationConfig")
+            .or_insert_with(|| json!({}));
+        if let Some(obj) = gen_cfg.as_object_mut() {
+            let limit = obj
+                .get("maxOutputTokens")
+                .and_then(Value::as_i64)
+                .unwrap_or(payload.budget_tokens);
+            ensure!(limit > 0, "任务输出上限无效");
+            obj.insert("maxOutputTokens".into(), json!(limit.min(payload.budget_tokens)));
+        }
+        let clean_model = model.trim().trim_start_matches("models/").to_owned();
+        let (chosen, lease) = select_pool_connection(app, pinned, &clean_model);
+        let endpoints = app.antigravity_endpoints().await;
+        let chosen = antigravity::ensure_fresh(app, &chosen.id, false, &endpoints).await?;
+        let (chosen, project) = antigravity::ensure_project(app, &chosen.id, &endpoints).await?;
+        let config = app.config.read().await.clone();
+        let http = app
+            .client_for_policy(&chosen.network_policy, &config, is_stream)
+            .await
+            .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+        let body_bytes = serde_json::to_vec(&body)?;
+        return Ok(SaleDispatch::Antigravity(AntigravitySale {
+            app: Arc::clone(app),
+            connection: chosen,
+            model: clean_model,
+            is_stream,
+            body_bytes,
+            project,
+            endpoints,
+            http,
+            lease,
+        }));
+    }
+
+    if protocol == Protocol::GeminiApiKey {
+        let method = parse_gemini_sale_path(&path).context("任务协议与报价来源不符")?;
+        let is_stream = method == "streamGenerateContent";
+        let mut body: Value = serde_json::from_slice(&STANDARD.decode(&payload.upstream.body_b64)?)?;
+        ensure!(body.is_object(), "任务消息格式无效");
+        let gen_cfg = body
+            .as_object_mut()
+            .expect("verified object")
+            .entry("generationConfig")
+            .or_insert_with(|| json!({}));
+        if let Some(obj) = gen_cfg.as_object_mut() {
+            let limit = obj
+                .get("maxOutputTokens")
+                .and_then(Value::as_i64)
+                .unwrap_or(payload.budget_tokens);
+            ensure!(limit > 0, "任务输出上限无效");
+            obj.insert("maxOutputTokens".into(), json!(limit.min(payload.budget_tokens)));
+        }
+        let clean_model = model.trim().trim_start_matches("models/").to_owned();
+        payload.stream = is_stream;
+        payload.upstream.body_b64 = STANDARD.encode(serde_json::to_vec(&body)?);
+        payload.upstream.url = if is_stream {
+            format!(
+                "https://generativelanguage.googleapis.com/v1beta/models/{clean_model}:streamGenerateContent?alt=sse"
+            )
+        } else {
+            format!(
+                "https://generativelanguage.googleapis.com/v1beta/models/{clean_model}:generateContent"
+            )
+        };
+        payload.upstream.headers.clear();
+        payload
+            .upstream
+            .headers
+            .insert("content-type".into(), json!("application/json"));
+        let config = app.config.read().await.clone();
+        let http = pinned.http_client(app, &config, is_stream).await?;
+        return Ok(SaleDispatch::Executor(SaleRoute {
+            connection: pinned,
+            model: clean_model,
+            http,
+            pool: Arc::clone(&app.connection_pool),
+            lease: std::sync::Mutex::new(None),
+        }));
+    }
+
+    let path_ok = if protocol == Protocol::Responses {
+        path == "/v1/responses" || path == "/backend-api/codex/responses"
+    } else {
+        path == format!("/v1/{}", protocol.resource())
+    };
+    ensure!(path_ok, "任务协议与报价来源不符");
     let mut body: Value = serde_json::from_slice(&STANDARD.decode(&payload.upstream.body_b64)?)?;
     ensure!(body.is_object(), "任务消息格式无效");
+
+    if pinned.oauth.is_some() {
+        if let Some(limit) = body["max_output_tokens"].as_i64() {
+            ensure!(limit > 0, "任务输出上限无效");
+            body["max_output_tokens"] = json!(limit.min(payload.budget_tokens));
+        }
+        crate::control::prepare_codex_body(&mut body);
+        body["stream"] = json!(true);
+        body["store"] = json!(false);
+        if !body["instructions"].is_string() {
+            body["instructions"] = json!("You are a helpful assistant.");
+        }
+        let (chosen, lease) = select_pool_connection(app, pinned, &model);
+        let chosen = codex::refresh_if_needed(app, &chosen.id, false).await?;
+        payload.upstream.body_b64 = STANDARD.encode(serde_json::to_vec(&body)?);
+        payload.upstream.url = "https://chatgpt.com/backend-api/codex/responses".into();
+        payload.upstream.headers.clear();
+        payload
+            .upstream
+            .headers
+            .insert("content-type".into(), json!("application/json"));
+        payload.upstream.headers.insert(
+            "user-agent".into(),
+            json!(asale_client_core::executor::codex_user_agent()),
+        );
+        let config = app.config.read().await.clone();
+        let http = chosen.http_client(app, &config, true).await?;
+        return Ok(SaleDispatch::Executor(SaleRoute {
+            connection: chosen,
+            model,
+            http,
+            pool: Arc::clone(&app.connection_pool),
+            lease: std::sync::Mutex::new(lease),
+        }));
+    }
+
     let limit_key = if protocol == Protocol::Responses {
         "max_output_tokens"
     } else if body.get("max_completion_tokens").is_some() {
@@ -1091,24 +1901,64 @@ pub(crate) async fn sale_route(app: &App, payload: &mut HttpRequestPayload) -> R
     let limit = body[limit_key].as_i64().unwrap_or(payload.budget_tokens);
     ensure!(limit > 0, "任务输出上限无效");
     body[limit_key] = json!(limit.min(payload.budget_tokens));
+    let preserved_beta = if protocol == Protocol::Messages {
+        payload
+            .upstream
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("anthropic-beta"))
+            .and_then(|(_, v)| v.as_str())
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    let preserved_version = if protocol == Protocol::Messages {
+        payload
+            .upstream
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("anthropic-version"))
+            .and_then(|(_, v)| v.as_str())
+            .map(str::to_owned)
+    } else {
+        None
+    };
     payload.upstream.body_b64 = STANDARD.encode(serde_json::to_vec(&body)?);
-    payload.upstream.url = format!("https://placeholder.invalid{path}");
+    payload.upstream.url = if protocol == Protocol::Messages {
+        "https://api.anthropic.com/v1/messages".into()
+    } else {
+        format!("https://placeholder.invalid{path}")
+    };
     payload.upstream.headers.clear();
     payload
         .upstream
         .headers
         .insert("content-type".into(), json!("application/json"));
+    if let Some(beta) = preserved_beta {
+        payload
+            .upstream
+            .headers
+            .insert("anthropic-beta".into(), json!(beta));
+    }
+    if let Some(version) = preserved_version {
+        payload
+            .upstream
+            .headers
+            .insert("anthropic-version".into(), json!(version));
+    }
     let config = app.config.read().await.clone();
     let http = if matches!(protocol, Protocol::Ollama) {
         crate::ollama::client().clone()
     } else {
-        client(&config, &connection.base)?
+        pinned.http_client(app, &config, payload.stream).await?
     };
-    Ok(SaleRoute {
-        connection,
+    Ok(SaleDispatch::Executor(SaleRoute {
+        connection: pinned,
         model,
         http,
-    })
+        pool: Arc::clone(&app.connection_pool),
+        lease: std::sync::Mutex::new(None),
+    }))
 }
 
 #[derive(Deserialize)]

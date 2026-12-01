@@ -66,6 +66,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/oauth/:id/code", post(oauth_code))
         .route("/api/quotes/save", post(save_quotes))
         .route("/api/quotes/submit", post(submit_quotes))
+        .route("/api/market/pricing", get(market_pricing))
         .route("/api/earnings", get(earnings))
         .route("/api/proxy/test", post(proxy_test))
         .route("/api/proxy/claude-oauth", post(oauth_proxy_test))
@@ -744,6 +745,7 @@ async fn submit_quotes(State(app): State<Arc<App>>, Json(selection): Json<Value>
         Some(Value::Null) => &[],
         _ => return error("无法读取已有报价"),
     };
+    let use_platform_bid = selection["use_platform_bid"].as_bool().unwrap_or(false);
     let mut skipped = 0;
     let offers = app.config.read().await.offers.clone();
     let mut results = vec![];
@@ -767,20 +769,44 @@ async fn submit_quotes(State(app): State<Arc<App>>, Json(selection): Json<Value>
             q["input_micros_per_m"].as_i64() == micros(&o.input_price_per_m) &&
             q["output_micros_per_m"].as_i64() == micros(&o.output_price_per_m)
         };
-        if active.clone().any(|q| q["approved"] == false && !same_quote(q)) {
+        if !use_platform_bid && active.clone().any(|q| q["approved"] == false && !same_quote(q)) {
             pending.push(o.model.clone());
             continue;
         }
-        if active.clone().any(same_quote) {
+        if active
+            .clone()
+            .any(|q| same_quote(q) && (!use_platform_bid || q["approved"] == true))
+        {
             skipped += 1;
             continue;
         }
-        match gateway::submit_quote(&binding, o).await {
+        match gateway::submit_quote_with_bid(&binding, o, use_platform_bid).await {
             Ok(v) => results.push(v),
             Err(e) => return error(format!("报价 {} 提交失败（已提交 {} 项）：{e}", o.model, results.len())),
         }
     }
     Json(json!({"quotes":results,"skipped":skipped,"pending_models":pending})).into_response()
+}
+async fn market_pricing(State(app): State<Arc<App>>) -> Response {
+    let Some(binding) = app.binding.read().await.clone() else {
+        return Json(json!({"bound": false, "prices": []})).into_response();
+    };
+    match gateway::market_pricing(&binding).await {
+        Ok(mut value) => {
+            if let Some(obj) = value.as_object_mut() {
+                obj.entry("bound".to_owned()).or_insert(json!(true));
+                obj.entry("prices".to_owned()).or_insert(json!([]));
+            }
+            Json(value).into_response()
+        }
+        Err(err) => Json(json!({
+            "bound": true,
+            "offline": true,
+            "error": err.to_string(),
+            "prices": []
+        }))
+        .into_response(),
+    }
 }
 async fn earnings(State(app): State<Arc<App>>) -> Response {
     match gateway::account(&app).await {
@@ -1515,7 +1541,7 @@ mod compatibility_tests {
                     currency:"USD".into(), ..Default::default() });
                 app.config.write().await.offers = vec![crate::config::Offer {
                     model:"test-model".into(), provider:"custom".into(), upstream_model:"test-model".into(),
-                    input_price_per_m:"0.150000".into(), output_price_per_m:"0.60".into(), enabled:true,
+                    input_price_per_m:"0.150000".into(), output_price_per_m:"0.60".into(), enabled:true, wire:String::new(),
                 }];
                 let submit = || submit_quotes(State(app.clone()), Json(json!({})));
                 let (first, second) = tokio::join!(submit(),submit());

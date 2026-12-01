@@ -17,6 +17,10 @@ impl Credential {
         self.expires
     }
 
+    pub(super) fn account_id(&self) -> &str {
+        &self.account
+    }
+
     pub(super) fn from_tokens(tokens: &Value, previous: Option<&Self>) -> Result<(String, Self)> {
         let access = field(tokens, "access_token")?;
         HeaderValue::from_str(access).context("授权服务返回了无效令牌")?;

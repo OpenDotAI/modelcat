@@ -154,14 +154,65 @@ async fn connect(app: Arc<App>, binding: &Binding) -> Result<()> {
 }
 
 pub async fn submit_quote(b: &crate::config::Binding, offer: &crate::config::Offer) -> Result<Value> {
+    submit_quote_with_bid(b, offer, false).await
+}
+
+pub async fn submit_quote_with_bid(
+    b: &crate::config::Binding,
+    offer: &crate::config::Offer,
+    use_platform_bid: bool,
+) -> Result<Value> {
     offer.validate()?;
-    let resp=asale_client_core::http::plain().post(format!("{}/market/api/node/quotes",b.gateway_url.trim_end_matches('/')))
-        .bearer_auth(&b.node_secret).header("X-Node-ID",&b.node_id).timeout(Duration::from_secs(15))
-        .json(&json!({"model":offer.model,"provider":offer.provider,"upstream_model":offer.upstream_model,"input_price_per_m":offer.input_price_per_m,"output_price_per_m":offer.output_price_per_m})).send().await?;
+    let mut body = json!({
+        "model": offer.model,
+        "provider": offer.provider,
+        "upstream_model": offer.upstream_model,
+        "input_price_per_m": offer.input_price_per_m,
+        "output_price_per_m": offer.output_price_per_m,
+    });
+    if !offer.wire.is_empty() {
+        body["wire"] = json!(offer.wire);
+    }
+    if use_platform_bid {
+        body["use_platform_bid"] = json!(true);
+    }
+    let resp = asale_client_core::http::plain()
+        .post(format!(
+            "{}/market/api/node/quotes",
+            b.gateway_url.trim_end_matches('/')
+        ))
+        .bearer_auth(&b.node_secret)
+        .header("X-Node-ID", &b.node_id)
+        .timeout(Duration::from_secs(15))
+        .json(&body)
+        .send()
+        .await?;
     ensure!(
         resp.status().is_success(),
         "GW rejected quote; check node binding and price"
     );
+    Ok(resp.json().await?)
+}
+
+pub async fn market_pricing(b: &crate::config::Binding) -> Result<Value> {
+    let resp = asale_client_core::http::plain()
+        .get(format!(
+            "{}/market/api/node/pricing",
+            b.gateway_url.trim_end_matches('/')
+        ))
+        .bearer_auth(&b.node_secret)
+        .header("X-Node-ID", &b.node_id)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await?;
+    match resp.status().as_u16() {
+        401 => anyhow::bail!("节点凭据无效，请在卖家中心重新绑定。"),
+        403 => anyhow::bail!("网关拒绝读取收购价，请检查节点审核状态。"),
+        _ => ensure!(
+            resp.status().is_success(),
+            "网关暂时无法提供平台收购价，请稍后重试。"
+        ),
+    }
     Ok(resp.json().await?)
 }
 

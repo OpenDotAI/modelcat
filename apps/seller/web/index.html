@@ -175,13 +175,13 @@
         <small class="muted" id="quote-price-source"></small>
         <button class="quiet-button" data-icon="refresh" id="discover-models">刷新可用模型</button>
     </header>
-    <p class="ledger-note" id="quote-policy-note">为保护个人订阅账号安全，仅 API Key 与本地模型支持对外报价接单；AGY / Codex OAuth 账号默认用于本地多号池调用。</p>
+    <p class="ledger-note" id="quote-policy-note">已接入的 Codex、Gemini / AGY、API Key 与本地模型均可开启平台接单；采用平台收购价将自动通过审核并立即上线。</p>
     <div class="quote-actions controls">
-        <label class="quote-search-field"><span data-icon="search" aria-hidden="true"></span><input id="quote-search" type="search" placeholder="搜索模型或来源" aria-label="搜索模型或来源"></label>
+        <label class="quote-search-field"><span data-icon="search" aria-hidden="true"></span><input id="quote-search" type="search" placeholder="搜索模型、协议或来源" aria-label="搜索模型、协议或来源"></label>
         <small id="quote-autosaved" role="status"></small><small id="quote-feedback" class="quote-result" role="status"></small>
         <button id="quote-changes" type="button" aria-pressed="false" disabled>只看改动</button>
         <button id="reset-quotes" class="quiet-button" title="恢复所有改动模型的平台已批准报价，没有已批准报价时清空手填价格" disabled>重置报价</button>
-        <button class="primary" data-icon="send" id="submit-edits" title="将所有已修改的模型报价提交审核" disabled><span>提交审核</span></button>
+        <button class="primary" data-icon="send" id="submit-edits" title="将所有已修改的自定义报价提交审核" disabled><span>提交审核</span></button>
     </div>
     <div id="discovered-models" class="scroll"></div>
     <p id="quote-no-match" class="muted" hidden>没有匹配的模型</p>
@@ -191,6 +191,8 @@
             <input name="model" placeholder="对外模型 ID" required>
             <select name="provider" id="manual-provider">
                 <option value="custom">已配置 API / 本地模型</option>
+                <option value="codex">Codex</option>
+                <option value="gemini">Gemini / AGY</option>
             </select>
             <input name="upstream_model" placeholder="上游模型 ID" required>
             <input name="input_price_per_m" placeholder="输入单价 / M" required>
@@ -1585,15 +1587,13 @@ async function refresh() {
 
     const manualProvider = $('#manual-provider');
     if (manualProvider) {
-        const legacyCodex = manualProvider.querySelector('option[value="codex"]');
-        if (s.vm_workspace) {
-            if (!legacyCodex) manualProvider.append(new Option('Codex', 'codex'));
-        } else if (legacyCodex) {
-            if (manualProvider.value === 'codex') manualProvider.value = 'custom';
-            legacyCodex.remove();
-        }
+        if (!manualProvider.querySelector('option[value="codex"]')) manualProvider.append(new Option('Codex', 'codex'));
+        if (!manualProvider.querySelector('option[value="gemini"]')) manualProvider.append(new Option('Gemini / AGY', 'gemini'));
     }
 
+    if (currentPage === 'seller' && marketPricing.binding !== identity) {
+        void loadMarketPricing(true);
+    }
     renderDiscovered(s);
     renderReferencePrices(s.reference_prices);
     renderQuoteActions();
@@ -1607,7 +1607,24 @@ async function refresh() {
     renderSavedSubmit();
     table('#offers', [
         ['模型', quoteModelLabel],
-        ['来源', r => isOllamaOffer(r) ? 'Ollama' : isClaudeApiOffer(r) ? 'Claude API Key' : connectionFor(r.upstream_model)?.label || r.provider],
+        ['来源与协议', r => {
+            const wrap = document.createElement('div');
+            wrap.className = 'bid-model-head';
+            const src = document.createElement('span');
+            src.textContent = isOllamaOffer(r) ? 'Ollama' : isClaudeApiOffer(r) ? 'Claude API Key' : connectionFor(r.upstream_model)?.label || r.provider;
+            const proto = protocolBadgeInfo({
+                wire: r.wire,
+                provider: r.provider,
+                protocol: connectionFor(r.upstream_model)?.protocol || '',
+                oauth: Boolean(connectionFor(r.upstream_model)?.oauth)
+            });
+            const pill = document.createElement('span');
+            pill.className = 'protocol-pill';
+            if (proto.wire) pill.dataset.wire = proto.wire;
+            pill.textContent = proto.label;
+            wrap.append(src, pill);
+            return wrap;
+        }],
         ['输入（美元 / 百万 Token）', r => Number(r.input_price_per_m).toFixed(2)],
         ['输出（美元 / 百万 Token）', r => Number(r.output_price_per_m).toFixed(2)],
         ['本节点启用', r => {
@@ -2615,38 +2632,437 @@ $('#ledger-bind').onclick = () => {
 $('#load-earnings').onclick = refreshEarnings;
 $('#load-quotes').onclick = () => loadGatewayAccount('quotes');
 
-// Seller Catalog / Quoting Editor
+// Seller Catalog / Platform Bid & Custom Quoting Editor
+let marketPricing = { bound: false, offline: false, loaded: false, prices: new Map(), binding: '', revision: 0 };
+let marketPricingInFlight = null;
+const customPriceExpanded = new Set();
+const bidTogglingModels = new Set();
+const sessionAutoApproved = new Set();
+
+function parseMarketPriceNumber(raw, micros) {
+    if (raw !== undefined && raw !== null && raw !== '') {
+        const n = Number(raw);
+        if (Number.isFinite(n) && n >= 0) return n;
+    }
+    if (micros !== undefined && micros !== null && Number.isFinite(Number(micros))) {
+        const n = Number(micros) / 1e6;
+        if (Number.isFinite(n) && n >= 0) return n;
+    }
+    return null;
+}
+
+function formatBidDecimal(value) {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return '0';
+    return Number(n.toFixed(6)).toString();
+}
+
+function formatBidDisplay(value) {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return '—';
+    return n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 6, useGrouping: false });
+}
+
+function protocolBadgeInfo(row) {
+    const wire = row.wire || (row.protocol === 'responses' ? 'responses' : (row.protocol === 'gemini_api_key' || row.protocol === 'antigravity') ? 'gemini' : row.protocol === 'messages' ? 'messages' : (row.protocol === 'chat_completions' || row.protocol === 'ollama') ? 'chat_completions' : '');
+    if (wire === 'responses') {
+        return { wire, label: (row.oauth || row.provider === 'codex') ? 'Codex / Responses' : 'OpenAI Responses' };
+    }
+    if (wire === 'gemini') {
+        return { wire, label: 'Gemini 原生' };
+    }
+    if (wire === 'messages') {
+        return { wire, label: 'Anthropic Messages' };
+    }
+    if (wire === 'chat_completions') {
+        return { wire, label: row.protocol === 'ollama' ? 'Ollama 本地' : 'OpenAI Chat' };
+    }
+    return { wire: '', label: row.provider || '兼容接口' };
+}
+
+function sourceLabelText(row) {
+    const base = row.label || row.provider || '';
+    if (row.protocol === 'antigravity') return base + ' · Gemini OAuth';
+    if (row.protocol === 'gemini_api_key') return base + ' · Gemini API Key';
+    if (row.protocol === 'responses' && row.oauth) return base + ' · Codex 订阅';
+    if (row.protocol === 'ollama') return base === 'Ollama' ? 'Ollama 本地模型' : base + ' · 本地模型';
+    return base;
+}
+
+function lookupPlatformBid(row) {
+    if (!marketPricing.prices.size) return null;
+    const keys = [row.sourceModel, row.id].filter(Boolean);
+    for (const raw of keys) {
+        const clean = String(raw).trim().replace(/^models\//, '');
+        if (marketPricing.prices.has(clean)) return marketPricing.prices.get(clean);
+        const lower = clean.toLowerCase();
+        if (marketPricing.prices.has(lower)) return marketPricing.prices.get(lower);
+    }
+    return null;
+}
+
+async function loadMarketPricing(force = false) {
+    if (!token) return;
+    const binding = bindingIdentity(nodeSnapshot?.binding);
+    if (!force && marketPricing.loaded && marketPricing.binding === binding) return;
+    if (marketPricingInFlight) return marketPricingInFlight;
+    marketPricingInFlight = (async () => {
+        try {
+            const data = await api('/api/market/pricing', undefined, AbortSignal.timeout(8000));
+            const map = new Map();
+            const list = Array.isArray(data?.prices) ? data.prices : Array.isArray(data?.models) ? data.models : [];
+            for (const item of list) {
+                const rawModel = String(item?.model || item?.id || '').trim().replace(/^models\//, '');
+                if (!rawModel) continue;
+                const input = parseMarketPriceNumber(
+                    item.bid_input_per_m ?? item.input_price_per_m ?? item.input_per_m ?? item.input,
+                    item.bid_input_micros_per_m ?? item.input_micros_per_m
+                );
+                const output = parseMarketPriceNumber(
+                    item.bid_output_per_m ?? item.output_price_per_m ?? item.output_per_m ?? item.output,
+                    item.bid_output_micros_per_m ?? item.output_micros_per_m
+                );
+                if (input === null || output === null) continue;
+                const entry = {
+                    model: rawModel,
+                    input,
+                    output,
+                    currency: item.currency || nodeSnapshot?.binding?.currency || 'USD',
+                    wire: item.wire || ''
+                };
+                map.set(rawModel, entry);
+                map.set(rawModel.toLowerCase(), entry);
+            }
+            marketPricing = {
+                bound: Boolean(data?.bound),
+                offline: Boolean(data?.offline),
+                loaded: true,
+                prices: map,
+                count: list.length,
+                binding: bindingIdentity(nodeSnapshot?.binding) || binding,
+                revision: marketPricing.revision + 1
+            };
+        } catch {
+            marketPricing = {
+                bound: Boolean(nodeSnapshot?.binding),
+                offline: true,
+                loaded: true,
+                prices: new Map(),
+                count: 0,
+                binding,
+                revision: marketPricing.revision + 1
+            };
+        } finally {
+            marketPricingInFlight = null;
+            if (nodeSnapshot) {
+                renderReferencePrices(nodeSnapshot.reference_prices);
+                renderDiscovered(nodeSnapshot);
+                renderQuoteActions();
+            }
+        }
+    })();
+    return marketPricingInFlight;
+}
+
 function quoteCandidates(snapshot) {
     return snapshot.quote_candidates || [];
 }
+
+function gatewayQuoteFor(row, offer) {
+    const binding = nodeSnapshot?.binding;
+    if (!binding) return null;
+    const known = gatewayAccount?.binding === bindingIdentity(binding) ? gatewayAccount?.account?.quotes : null;
+    if (!Array.isArray(known)) return null;
+    const targetModel = offer?.model || row.id;
+    const matches = known.filter(q => q.node_id === binding.node_id && q.enabled && q.model === targetModel);
+    return matches.find(q => q.approved) || matches[0] || null;
+}
+
+async function toggleBidSelling(row, bid, enable) {
+    if (bidTogglingModels.has(row.id)) return;
+    const feedback = $('#quote-feedback');
+    if (enable && !nodeSnapshot?.binding) {
+        feedback.textContent = '请先前往「节点绑定」绑定平台节点，再开启接单。';
+        return;
+    }
+    bidTogglingModels.add(row.id);
+    discoveredSignature = '';
+    if (nodeSnapshot) renderDiscovered(nodeSnapshot);
+    feedback.textContent = '';
+    try {
+        if (enable) {
+            await api('/api/quotes/save', [{
+                model: row.id,
+                upstream: row.upstreamId,
+                input: formatBidDecimal(bid.input),
+                output: formatBidDecimal(bid.output),
+                enabled: true
+            }]);
+            const result = await api('/api/quotes/submit', { models: [row.id], use_platform_bid: true });
+            const submitted = Array.isArray(result?.quotes) ? result.quotes : [];
+            const autoApproved = submitted.some(q => q.approved === true || q.status === 'approved') || (result?.skipped > 0);
+            if (autoApproved) sessionAutoApproved.add(row.id);
+            await loadGatewayAccount('quotes');
+            const label = row.sourceModel || row.id;
+            notify(autoApproved ? `已开启 ${label} 接单，平台收购价已自动审核上线。` : `已按平台收购价提交 ${label}。`, feedback);
+        } else {
+            const next = structuredClone(config);
+            delete next.cat_relay;
+            const target = (next.offers || []).find(o => o.provider === row.provider && o.upstream_model === row.upstreamId)
+                || (next.offers || []).find(o => o.model === row.id);
+            if (target) {
+                target.enabled = false;
+                await api('/api/config', next);
+            }
+            sessionAutoApproved.delete(row.id);
+            notify(`已暂停 ${row.sourceModel || row.id} 接单。`, feedback);
+        }
+        discoveredSignature = '';
+        await refresh();
+    } catch (error) {
+        feedback.textContent = error.message || '操作失败，请稍后重试';
+    } finally {
+        bidTogglingModels.delete(row.id);
+        discoveredSignature = '';
+        if (nodeSnapshot) renderDiscovered(nodeSnapshot);
+    }
+}
+
+async function toggleOfferEnabled(row, offer, enable) {
+    if (bidTogglingModels.has(row.id)) return;
+    const feedback = $('#quote-feedback');
+    bidTogglingModels.add(row.id);
+    discoveredSignature = '';
+    if (nodeSnapshot) renderDiscovered(nodeSnapshot);
+    try {
+        const next = structuredClone(config);
+        delete next.cat_relay;
+        const target = (next.offers || []).find(o => o.model === offer.model);
+        if (target) {
+            target.enabled = enable;
+            await api('/api/config', next);
+        }
+        if (!enable) sessionAutoApproved.delete(row.id);
+        notify(enable ? `已启用 ${row.sourceModel || row.id} 报价。` : `已暂停 ${row.sourceModel || row.id} 接单。`, feedback);
+        discoveredSignature = '';
+        await refresh();
+    } catch (error) {
+        feedback.textContent = error.message || '操作失败，请稍后重试';
+    } finally {
+        bidTogglingModels.delete(row.id);
+        discoveredSignature = '';
+        if (nodeSnapshot) renderDiscovered(nodeSnapshot);
+    }
+}
+
 function renderDiscovered(snapshot) {
     const rows = quoteCandidates(snapshot);
     const accounts = snapshot.accounts || [];
     const binding = bindingIdentity(snapshot.binding);
-    const signature = JSON.stringify([binding, rows, config.offers, accounts.map(a => a.discovery_error)]);
+    const knownQuotes = gatewayAccount?.binding === binding ? (gatewayAccount?.account?.quotes || []) : [];
+    const signature = JSON.stringify([
+        binding,
+        rows,
+        config.offers,
+        accounts.map(a => a.discovery_error),
+        marketPricing.revision,
+        knownQuotes.map(q => [q.model, q.approved, q.enabled]),
+        [...customPriceExpanded],
+        [...bidTogglingModels],
+        [...sessionAutoApproved]
+    ]);
     if (discoveredSignature === signature) return;
     const container = $('#discovered-models');
     if (container.dataset.binding !== binding) $('#quote-changes').setAttribute('aria-pressed', 'false');
     container.dataset.binding = binding;
     discoveredSignature = signature;
-    table('#discovered-models', [
-        ['来源', r => r.label],
-        ['模型', r => r.sourceModel || r.id],
-        ['输入（美元 / 百万 Token）', r => priceInput(r, 'input')],
-        ['输出（美元 / 百万 Token）', r => priceInput(r, 'output')]
-    ], rows);
-    const tableRows = container.querySelector('table').rows;
-    rows.forEach((model, index) => {
-        const row = tableRows[index + 1];
-        Object.assign(row.dataset, { model: model.id, upstream: model.upstreamId, provider: model.provider });
-        row.classList.toggle('quote-edited', Boolean(row.querySelector('[data-edited="true"]')));
-    });
+
+    const tbl = document.createElement('table');
+    const thead = document.createElement('thead');
+    const headRow = document.createElement('tr');
+    for (const [cls, text] of [['col-model', '模型与来源'], ['col-bid', '平台收购价'], ['col-action', '接单操作']]) {
+        const th = document.createElement('th');
+        th.scope = 'col';
+        th.className = cls;
+        th.textContent = text;
+        headRow.append(th);
+    }
+    thead.append(headRow);
+    const tbody = document.createElement('tbody');
+
+    for (const r of rows) {
+        const tr = document.createElement('tr');
+        Object.assign(tr.dataset, { model: r.id, upstream: r.upstreamId, provider: r.provider });
+        const offer = (config.offers || []).find(o => o.provider === r.provider && o.upstream_model === r.upstreamId);
+        const bid = lookupPlatformBid(r);
+        const gwQuote = gatewayQuoteFor(r, offer);
+        const isEnabled = Boolean(offer && offer.enabled);
+        const isApproved = Boolean((gwQuote && gwQuote.approved) || sessionAutoApproved.has(r.id));
+        const isPending = Boolean(gwQuote && !gwQuote.approved);
+        const busy = bidTogglingModels.has(r.id);
+
+        // Col 1: Model + Protocol badge + Account source
+        const tdModel = document.createElement('td');
+        tdModel.className = 'bid-model-col';
+        const head = document.createElement('div');
+        head.className = 'bid-model-head';
+        const name = document.createElement('span');
+        name.className = 'bid-model-name';
+        name.textContent = r.sourceModel || r.id;
+        const proto = protocolBadgeInfo(r);
+        const pill = document.createElement('span');
+        pill.className = 'protocol-pill';
+        if (proto.wire) pill.dataset.wire = proto.wire;
+        pill.textContent = proto.label;
+        head.append(name, pill);
+        const meta = document.createElement('small');
+        meta.className = 'bid-source-meta';
+        meta.textContent = sourceLabelText(r) + (r.enabled === false ? ' · 连接已停用' : '');
+        tdModel.append(head, meta);
+
+        // Col 2: Platform Bid price OR custom price fallback disclosure
+        const tdPrice = document.createElement('td');
+        tdPrice.className = 'bid-price-col';
+        if (bid) {
+            const rateLine = document.createElement('span');
+            rateLine.className = 'bid-rate-line';
+            rateLine.textContent = `输入 $${formatBidDisplay(bid.input)} / 输出 $${formatBidDisplay(bid.output)}`;
+            const rateSub = document.createElement('small');
+            rateSub.className = 'bid-rate-sub';
+            rateSub.textContent = '/ 1M tokens · 平台收购价，自动审核上线';
+            tdPrice.append(rateLine, rateSub);
+        } else {
+            const wrap = document.createElement('div');
+            wrap.className = 'bid-none-wrap';
+            const label = document.createElement('span');
+            label.className = 'bid-none-label';
+            if (offer) {
+                label.textContent = `自报价：输入 $${formatBidDisplay(offer.input_price_per_m)} / 输出 $${formatBidDisplay(offer.output_price_per_m)}`;
+            } else {
+                label.textContent = '暂未公布平台收购价';
+            }
+            const expanded = customPriceExpanded.has(r.upstreamId);
+            const panel = document.createElement('div');
+            panel.className = 'bid-custom-panel';
+            panel.hidden = !expanded;
+            const inWrap = document.createElement('label');
+            inWrap.className = 'bid-custom-field';
+            const inLabel = document.createElement('span');
+            inLabel.textContent = '输入 ($/1M)';
+            inWrap.append(inLabel, priceInput(r, 'input'));
+            const outWrap = document.createElement('label');
+            outWrap.className = 'bid-custom-field';
+            const outLabel = document.createElement('span');
+            outLabel.textContent = '输出 ($/1M)';
+            outWrap.append(outLabel, priceInput(r, 'output'));
+            panel.append(inWrap, outWrap);
+            if (panel.querySelector('[data-edited="true"]')) {
+                panel.hidden = false;
+                customPriceExpanded.add(r.upstreamId);
+            }
+            wrap.append(label, panel);
+            tdPrice.append(wrap);
+        }
+
+        // Col 3: 1-Click Bid toggle OR custom disclosure action
+        const tdAction = document.createElement('td');
+        tdAction.className = 'bid-action-col';
+        const actionWrap = document.createElement('div');
+        actionWrap.className = 'bid-action-wrap';
+
+        if (bid) {
+            if (isEnabled) {
+                const badge = document.createElement('span');
+                badge.className = 'state-badge';
+                window.modelcatVisuals.stateBadge(
+                    badge,
+                    isApproved ? 'online' : 'pending',
+                    isApproved ? '已上线接单' : isPending ? '审核中' : '已开启'
+                );
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'bid-toggle-btn is-active';
+                btn.setAttribute('aria-pressed', 'true');
+                btn.disabled = busy;
+                btn.textContent = busy ? '处理中…' : '接单中';
+                btn.title = '点击暂停此模型接单';
+                btn.onclick = () => void toggleBidSelling(r, bid, false);
+                actionWrap.append(badge, btn);
+            } else {
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'primary bid-toggle-btn';
+                btn.setAttribute('aria-pressed', 'false');
+                btn.disabled = busy || r.enabled === false;
+                btn.textContent = busy ? '开启中…' : '一键开启接单';
+                btn.title = r.enabled === false ? '请先在「模型配置」启用此连接' : '按平台收购价一键开启并自动审核上线';
+                btn.onclick = () => void toggleBidSelling(r, bid, true);
+                actionWrap.append(btn);
+            }
+        } else {
+            if (offer && isEnabled) {
+                const badge = document.createElement('span');
+                badge.className = 'state-badge';
+                window.modelcatVisuals.stateBadge(
+                    badge,
+                    isApproved ? 'online' : isPending ? 'pending' : 'idle',
+                    isApproved ? '已上线接单' : isPending ? '待审核' : '已保存'
+                );
+                const pauseBtn = document.createElement('button');
+                pauseBtn.type = 'button';
+                pauseBtn.className = 'bid-toggle-btn is-active';
+                pauseBtn.setAttribute('aria-pressed', 'true');
+                pauseBtn.disabled = busy;
+                pauseBtn.textContent = busy ? '处理中…' : '接单中';
+                pauseBtn.title = '点击暂停此模型接单';
+                pauseBtn.onclick = () => void toggleOfferEnabled(r, offer, false);
+                actionWrap.append(badge, pauseBtn);
+            } else if (offer && !isEnabled) {
+                const resumeBtn = document.createElement('button');
+                resumeBtn.type = 'button';
+                resumeBtn.className = 'quiet-button bid-toggle-btn';
+                resumeBtn.disabled = busy || r.enabled === false;
+                resumeBtn.textContent = busy ? '处理中…' : '恢复接单';
+                resumeBtn.onclick = () => void toggleOfferEnabled(r, offer, true);
+                actionWrap.append(resumeBtn);
+            }
+            const expanded = customPriceExpanded.has(r.upstreamId);
+            const disc = document.createElement('button');
+            disc.type = 'button';
+            disc.className = 'quiet-button custom-price-disclosure';
+            disc.setAttribute('aria-expanded', String(expanded));
+            disc.textContent = expanded ? '收起报价' : offer ? '改价' : '自定义报价';
+            disc.onclick = () => {
+                if (customPriceExpanded.has(r.upstreamId)) customPriceExpanded.delete(r.upstreamId);
+                else customPriceExpanded.add(r.upstreamId);
+                discoveredSignature = '';
+                renderDiscovered(nodeSnapshot || snapshot);
+                renderReferencePrices(nodeSnapshot?.reference_prices);
+                renderQuoteActions();
+            };
+            actionWrap.append(disc);
+        }
+        tdAction.append(actionWrap);
+
+        tr.append(tdModel, tdPrice, tdAction);
+        tr.classList.toggle('quote-edited', Boolean(tr.querySelector('[data-edited="true"]')));
+        tbody.append(tr);
+    }
+
+    tbl.append(thead, tbody);
+    container.replaceChildren(tbl);
+    if (!rows.length) {
+        const empty = document.createElement('p');
+        empty.className = 'muted';
+        empty.textContent = '暂无可上架的模型，请先前往「模型配置」添加 Codex、Gemini / AGY 或 API 连接。';
+        container.replaceChildren(empty);
+    }
     for (const a of accounts) {
         if (a.discovery_error) {
             const message = document.createElement('p');
             message.className = 'muted';
             message.textContent = a.provider + ' · ' + a.discovery_error;
-            $('#discovered-models').append(message);
+            container.append(message);
         }
     }
     filterQuoteRows();
@@ -2732,9 +3148,20 @@ function updateQuoteDifference(field) {
 function renderReferencePrices(catalog) {
     const checked = catalog?.checked;
     const source = $('#quote-price-source');
-    source.title = checked ? 'Models.dev · 最近核对 ' + new Date(checked * 1000).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) + (catalog.failed ? ' · 暂用缓存' : '')
-        : catalog?.failed ? '参考价暂不可用，后台将重试。' : '参考价正在后台同步…';
-    source.textContent = checked && !catalog.failed ? '参考价 · Models.dev' : checked ? '参考价 · Models.dev（缓存）' : catalog?.failed ? '参考价同步失败' : '参考价同步中';
+    if (marketPricing.loaded && marketPricing.bound && !marketPricing.offline && marketPricing.count > 0) {
+        source.textContent = `平台收购价 · 已同步（${marketPricing.count} 个模型）`;
+        source.title = '已从平台网关同步实时收购价，一键开启即自动审核上线';
+    } else if (marketPricing.loaded && marketPricing.bound && marketPricing.offline) {
+        source.textContent = '平台收购价暂不可用';
+        source.title = '暂时无法连接平台网关获取收购价，请稍后刷新或使用自定义报价';
+    } else if (marketPricing.loaded && !marketPricing.bound) {
+        source.textContent = '绑定平台节点后同步收购价';
+        source.title = '前往「节点绑定」绑定平台节点后即可获取平台收购价';
+    } else {
+        source.title = checked ? '参考价 · 最近核对 ' + new Date(checked * 1000).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) + (catalog.failed ? ' · 暂用缓存' : '')
+            : catalog?.failed ? '参考价暂不可用，后台将重试。' : '平台收购价同步中…';
+        source.textContent = checked && !catalog.failed ? '平台收购价同步中' : '平台收购价同步中';
+    }
     source.setAttribute('aria-label', source.title);
     for (const label of document.querySelectorAll('#discovered-models [data-reference]')) {
         const model = label.dataset.lookup;
@@ -2742,7 +3169,7 @@ function renderReferencePrices(catalog) {
         const value = price?.[label.dataset.reference];
         const text = Number.isFinite(value) ? '参考 $' + value : !model ? '本地定价' : checked ? '暂无参考价' : '参考 —';
         const field = label.previousElementSibling;
-        field.placeholder = Number.isFinite(value) ? value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 12, useGrouping: false }) : '—';
+        field.placeholder = Number.isFinite(value) ? value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 12, useGrouping: false }) : '待填写';
         if (validQuote(String(value))) field.dataset.referencePrice = String(value);
         else delete field.dataset.referencePrice;
         if (!validQuote(field.dataset.referencePrice)) field.placeholder = '待填写';
@@ -2755,9 +3182,9 @@ function renderReferencePrices(catalog) {
 function referenceQuoteRows() {
     return [...document.querySelectorAll('#discovered-models tr[data-model]')].filter(row => {
         if (row.hidden || config.offers.some(offer => offer.model === row.dataset.model)) return false;
-        return [...row.querySelectorAll('[data-price]')].every(field =>
-            !field.value && validQuote(field.dataset.referencePrice)
-        );
+        const fields = [...row.querySelectorAll('[data-price]')];
+        if (!fields.length) return false;
+        return fields.every(field => !field.value && validQuote(field.dataset.referencePrice));
     });
 }
 
@@ -2893,14 +3320,18 @@ $('#submit-edits').onclick = async () => {
     finally { lockQuoteEditor(false); }
 };
 
-$('#discover-models').onclick = () => perform(async () => { discoveredSignature = ''; await api('/api/models/discover', {}); });
+$('#discover-models').onclick = () => perform(async () => {
+    discoveredSignature = '';
+    await api('/api/models/discover', {});
+    await loadMarketPricing(true);
+});
 
 function filterQuoteRows() {
     const query = $('#quote-search').value.trim().toLocaleLowerCase();
     const onlyChanges = $('#quote-changes').getAttribute('aria-pressed') === 'true';
     const rows = [...document.querySelectorAll('#discovered-models tr[data-model]')];
     for (const row of rows) {
-        const name = [row.dataset.model, row.cells[0].textContent, row.cells[1].textContent].join(' ').toLocaleLowerCase();
+        const name = [row.dataset.model, row.cells[0]?.textContent, row.cells[1]?.textContent, row.cells[2]?.textContent].join(' ').toLocaleLowerCase();
         row.hidden = (onlyChanges && !row.classList.contains('quote-edited')) || !name.includes(query);
     }
     $('#quote-no-match').hidden = !rows.length || rows.some(row => !row.hidden);
@@ -2970,6 +3401,12 @@ function showPage(tab, focus = false, fromHost = false, traceReturn = false, pre
     if (tab === 'requests' && nodeSnapshot) void window.modelcatHistory.load();
     if (tab === 'local') window.modelcatLauncher?.onShow();
     if (tab === 'network' && token) void loadCatRelaySettings(true);
+    if (tab === 'seller' && token) {
+        void loadMarketPricing();
+        if (nodeSnapshot?.binding?.node_id && gatewayAccount?.binding !== bindingIdentity(nodeSnapshot.binding)) {
+            void loadGatewayAccount('quotes');
+        }
+    }
     if (tab === 'overview' || tab === 'local' || tab === 'requests' || tab === 'seller') void refreshActivity();
 }
 
