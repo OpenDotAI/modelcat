@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ModelCat · 渠道节点</title>
-<link rel="stylesheet" href="/workspace.css?v=ux6">
+<link rel="stylesheet" href="/workspace.css?v=ux7">
 <link rel="icon" href="/modelcat.svg" type="image/svg+xml">
 <body class="workspace">
 <div id="standalone-docking" class="docking-overlay" data-docking="idle" data-docking-scope="window" aria-label="正在对接工作区" hidden></div>
@@ -175,7 +175,7 @@
         <small class="muted" id="quote-price-source"></small>
         <button class="quiet-button" data-icon="refresh" id="discover-models">刷新可用模型</button>
     </header>
-    <p class="ledger-note" id="quote-policy-note">为保护个人订阅账号安全，仅 API Key 与本地 Ollama 模型支持对外报价接单；AGY / Codex OAuth 账号默认用于本地多号池调用。</p>
+    <p class="ledger-note" id="quote-policy-note">为保护个人订阅账号安全，仅 API Key 与本地模型支持对外报价接单；AGY / Codex OAuth 账号默认用于本地多号池调用。</p>
     <div class="quote-actions controls">
         <label class="quote-search-field"><span data-icon="search" aria-hidden="true"></span><input id="quote-search" type="search" placeholder="搜索模型或来源" aria-label="搜索模型或来源"></label>
         <small id="quote-autosaved" role="status"></small><small id="quote-feedback" class="quote-result" role="status"></small>
@@ -264,8 +264,8 @@
                 <button type="button" class="connection-type-card" data-pick-category="ollama">
                     <span class="connection-type-icon" data-icon="chip" aria-hidden="true"></span>
                     <span class="connection-type-copy">
-                        <strong>本地模型 (Ollama)</strong>
-                        <small>连接本机或局域网 Ollama 服务，自动发现本地模型</small>
+                        <strong>本地模型</strong>
+                        <small>连接本机或局域网本地推理服务（如 Ollama / LM Studio / vLLM），自动发现可用模型</small>
                     </span>
                 </button>
                 <button type="button" class="connection-type-card" data-pick-category="custom">
@@ -354,12 +354,13 @@
                     <div id="drawer-cat-status-bar" class="cat-status-bar" data-state="loading">
                         <div class="cat-status-main">
                             <span class="cat-status-dot" aria-hidden="true"></span>
-                            <span id="drawer-cat-status-text">正在读取全局 CAT 托管配置…</span>
+                            <span id="drawer-cat-status-text" class="cat-status-host">正在读取 CAT 配置…</span>
+                            <span id="drawer-cat-status-badge" class="cat-status-pill" hidden></span>
                         </div>
                         <div class="cat-status-actions">
-                            <button type="button" id="drawer-cat-quick-toggle" class="quiet-button" hidden>在此快速配置</button>
-                            <button type="button" id="drawer-cat-refresh-regions" class="quiet-button" data-icon="refresh" hidden>刷新</button>
-                            <button type="button" id="drawer-cat-open-settings" class="quiet-button">设置</button>
+                            <button type="button" id="drawer-cat-quick-toggle" class="quiet-button cat-status-link" hidden>快速配置</button>
+                            <button type="button" id="drawer-cat-refresh-regions" class="quiet-button icon-button cat-status-icon-btn" data-icon="refresh" title="刷新在线区域" aria-label="刷新在线区域" hidden></button>
+                            <button type="button" id="drawer-cat-open-settings" class="quiet-button cat-status-link">设置</button>
                         </div>
                     </div>
 
@@ -428,24 +429,30 @@
                 </div>
                 <div id="connection-antigravity-pending" class="oauth-pending-card" hidden>
                     <div class="authorization-status">
-                        <p role="status" tabindex="-1" id="agy-wait-status" data-icon="clock">等待 Google 账号授权…</p>
-                        <div class="controls">
-                            <button type="button" class="quiet-button" id="agy-copy-url" data-icon="copy">复制链接</button>
-                            <button type="button" id="agy-open-browser">打开授权页 ↗</button>
+                        <div class="oauth-status-heading">
+                            <span class="oauth-status-dot" aria-hidden="true"></span>
+                            <p role="status" tabindex="-1" id="agy-wait-status">等待 Google 账号授权…</p>
+                        </div>
+                        <div class="oauth-pending-actions">
+                            <button type="button" class="quiet-button oauth-copy-btn" id="agy-copy-url" data-icon="copy" title="复制授权链接">复制</button>
+                            <button type="button" class="oauth-open-btn" id="agy-open-browser">打开授权页 <span aria-hidden="true">↗</span></button>
                         </div>
                     </div>
-                    <p id="agy-flow-hint" class="agy-flow-hint"></p>
-                    <p class="agy-flow-hint">独立授权窗为全新隔离配置（不含旧浏览器密码或扩展）；若提示「没有可用的通行密钥」，点击「试试其他方式」改用密码或手机验证即可。</p>
-                    <div id="agy-manual">
-                        <button type="button" class="panel-action" data-panel-label="手动粘贴回调地址或授权码" data-panel-close="收起" aria-controls="agy-callback-entry-fields" aria-expanded="false">手动粘贴回调地址或授权码</button>
+                    <p id="agy-flow-hint" class="oauth-pending-hint"></p>
+                    <p class="oauth-pending-hint">隔离窗口不含旧浏览器密码或扩展；若提示无通行密钥，点「试试其他方式」即可。</p>
+                    <div id="agy-manual" class="oauth-pending-footer-wrap">
+                        <div class="oauth-pending-footer">
+                            <button type="button" class="panel-action oauth-disclosure-btn" id="agy-manual-toggle" data-panel-label="手动粘贴回调地址或授权码" data-panel-close="收起" aria-controls="agy-callback-entry-fields" aria-expanded="false">手动粘贴回调地址或授权码</button>
+                            <button type="button" class="oauth-cancel-btn" id="agy-cancel-auth">取消授权</button>
+                        </div>
                         <div class="callback-field" id="agy-callback-entry-fields" hidden>
                             <label for="agy-callback">浏览器未自动回调时，粘贴完整回调地址（http://localhost:51121/oauth-callback?...）或授权码</label>
                             <div class="callback-entry">
                                 <div class="secret-input">
-                                    <input id="agy-callback" type="password" autocomplete="off" spellcheck="false">
+                                    <input id="agy-callback" type="password" autocomplete="off" spellcheck="false" placeholder="http://localhost:51121/oauth-callback?...">
                                     <button type="button" id="agy-callback-toggle" class="quiet-button icon-button secret-toggle" data-icon="eye" aria-controls="agy-callback" aria-pressed="false" aria-label="显示回调内容" title="显示回调内容"></button>
                                 </div>
-                                <button type="button" id="agy-submit-callback">提交</button>
+                                <button type="button" class="primary" id="agy-submit-callback">提交</button>
                             </div>
                         </div>
                     </div>
@@ -460,23 +467,35 @@
                         <label><input type="radio" name="codexMethod" value="device"><span>一次性设备码</span></label>
                     </div>
                 </fieldset>
-                <div id="connection-device-pending" hidden>
+                <div id="connection-device-pending" class="oauth-pending-card" hidden>
                     <div class="authorization-status">
-                        <p role="status" tabindex="-1" id="codex-wait-status" data-icon="clock">等待 OpenAI 账号授权…</p>
-                        <button type="button" class="quiet-button" id="codex-open-browser">打开 OpenAI 授权页 <span aria-hidden="true">↗</span></button>
+                        <div class="oauth-status-heading">
+                            <span class="oauth-status-dot" aria-hidden="true"></span>
+                            <p role="status" tabindex="-1" id="codex-wait-status">等待 OpenAI 账号授权…</p>
+                        </div>
+                        <div class="oauth-pending-actions">
+                            <button type="button" class="oauth-open-btn" id="codex-open-browser">打开 OpenAI 授权页 <span aria-hidden="true">↗</span></button>
+                        </div>
                     </div>
-                    <p class="agy-flow-hint">独立授权窗为全新隔离配置（不含旧浏览器密码或扩展）；若提示「没有可用的通行密钥」，点击「试试其他方式」改用密码或手机验证即可。</p>
-                    <p id="device-code-line">设备码 <strong id="connection-device-code"></strong></p>
-                    <div id="codex-manual">
-                        <button type="button" class="panel-action" data-panel-label="手动提交回调地址" data-panel-close="收起" aria-controls="callback-entry-fields" aria-expanded="false">手动提交回调地址</button>
+                    <p class="oauth-pending-hint">隔离窗口不含旧浏览器密码或扩展；若提示无通行密钥，点「试试其他方式」即可。</p>
+                    <div id="device-code-line" class="oauth-device-code" hidden>
+                        <span class="oauth-device-code-label">设备码</span>
+                        <strong id="connection-device-code"></strong>
+                        <button type="button" class="quiet-button oauth-copy-btn" id="codex-copy-code" data-icon="copy">复制</button>
+                    </div>
+                    <div id="codex-manual" class="oauth-pending-footer-wrap">
+                        <div class="oauth-pending-footer">
+                            <button type="button" class="panel-action oauth-disclosure-btn" id="codex-manual-toggle" data-panel-label="手动提交回调地址" data-panel-close="收起" aria-controls="callback-entry-fields" aria-expanded="false">手动提交回调地址</button>
+                            <button type="button" class="oauth-cancel-btn" id="codex-cancel-auth">取消授权</button>
+                        </div>
                         <div class="callback-field" id="callback-entry-fields" hidden>
                             <label for="codex-callback">浏览器未自动返回时，粘贴完整回调地址</label>
                             <div class="callback-entry">
                                 <div class="secret-input">
-                                    <input id="codex-callback" type="password" autocomplete="off" spellcheck="false">
+                                    <input id="codex-callback" type="password" autocomplete="off" spellcheck="false" placeholder="http://localhost:1455/auth/callback?...">
                                     <button type="button" id="codex-callback-toggle" class="quiet-button icon-button secret-toggle" data-icon="eye" aria-controls="codex-callback" aria-pressed="false" aria-label="显示回调内容" title="显示回调内容"></button>
                                 </div>
-                                <button type="button" id="codex-submit-callback">提交回调</button>
+                                <button type="button" class="primary" id="codex-submit-callback">提交回调</button>
                             </div>
                         </div>
                     </div>
@@ -487,6 +506,8 @@
                 <h4 data-icon="models">上次检测到的模型 <span id="detected-count"></span></h4>
                 <ul id="detected-list"></ul>
             </div>
+
+            <p id="connection-error" role="alert"></p>
 
             <div class="controls drawer-actions">
                 <button id="connection-reauthorize" type="button" hidden>重新授权</button>
@@ -507,7 +528,6 @@
             <p role="status">正在等待本地服务。若 macOS 询问本地网络权限，请点「允许」。连通后会自动保存。</p>
             <button type="button" class="quiet-button" id="connection-stop">停止等待</button>
         </div>
-        <p id="connection-error" role="alert"></p>
     </dialog>
 
     <dialog id="remove-connection" aria-labelledby="remove-title">
@@ -924,7 +944,7 @@
 <script src="/drawer.js?v=ux3"></script>
 <script src="/request-history.js"></script>
 <script src="/visuals.js?v=ux6"></script>
-<script src="/connections.js?v=ux4"></script>
+<script src="/connections.js?v=ux5"></script>
 <script src="/launcher.js?v=ux3"></script>
 <script>
 const $ = s => document.querySelector(s);
@@ -1074,7 +1094,7 @@ function notify(message, target = $('#notice')) {
 }
 
 async function apiRequest(method, path, body, signal, readResponse) {
-    const hasBody = body !== undefined;
+    const hasBody = body !== undefined && body !== null && method !== 'GET' && method !== 'HEAD';
     const r = await fetch(path, {
         signal,
         method,

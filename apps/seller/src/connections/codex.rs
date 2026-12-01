@@ -315,8 +315,14 @@ pub(crate) async fn poll(State(app): State<Arc<App>>, Path(id): Path<String>) ->
         return failure(StatusCode::NOT_FOUND, "授权已取消或过期");
     };
     if session.started.elapsed() >= Duration::from_secs(900) {
+        let is_browser = session.browser.is_some() || session.device.is_empty();
         *slot = None;
-        return failure(StatusCode::GONE, "设备码已过期，请重新授权");
+        let msg = if is_browser {
+            "授权已超时或失效，请重新点击登录"
+        } else {
+            "设备码已过期，请重新获取"
+        };
+        return failure(StatusCode::GONE, msg);
     }
     reply(advance(&app, session).await)
 }

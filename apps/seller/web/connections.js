@@ -486,7 +486,7 @@
                 : source === 'codex'
                     ? '暂无 Codex 账号'
                     : source === 'local'
-                        ? '暂无本地模型 (Ollama)'
+                        ? '暂无本地模型'
                         : source === 'custom'
                             ? '暂无自定义 API 接口'
                             : '尚未添加模型连接');
@@ -495,17 +495,17 @@
                 : source === 'codex'
                     ? '连接你的 ChatGPT / Codex 订阅账号，支持多账号池化与定向测试。'
                     : source === 'local'
-                        ? '连接本机或局域网内的 Ollama 服务，自动发现本地模型并可用于本地调用或卖家中心报价。'
+                        ? '连接本机或局域网内的本地模型服务（如 Ollama / LM Studio / vLLM），自动发现模型并可用于本地调用或卖家中心报价。'
                         : source === 'custom'
                             ? '接入 OpenAI Chat / Responses、Anthropic Messages 等兼容 API 接口，可用于本地调试或卖家中心对外报价。'
-                            : '添加 AGY、Codex、本地 Ollama 或兼容 API 后，即可在「本地调用」一键启动托管会话与调试，或在「卖家中心」提交报价。');
+                            : '添加 AGY、Codex、本地模型或兼容 API 后，即可在「本地调用」一键启动托管会话与调试，或在「卖家中心」提交报价。');
             const actions = document.createElement('div');
             actions.className = 'controls';
             if (source === 'all') {
                 const agyBtn = button('添加 AGY 账号', () => openAdd('agy', agyBtn), 'plus');
                 agyBtn.className = 'primary';
                 const codexBtn = button('添加 Codex 账号', () => openAdd('codex', codexBtn), 'plus');
-                const ollamaBtn = button('本地模型 (Ollama)', () => openAdd('ollama', ollamaBtn), 'chip');
+                const ollamaBtn = button('本地模型', () => openAdd('ollama', ollamaBtn), 'chip');
                 const customBtn = button('自定义接口', () => openAdd('custom', customBtn), 'cloud');
                 actions.append(agyBtn, codexBtn, ollamaBtn, customBtn);
             } else if (source === 'agy') {
@@ -517,7 +517,7 @@
                 btn.className = 'primary';
                 actions.append(btn);
             } else if (source === 'local') {
-                const btn = button('添加本地模型', () => openAdd('ollama', btn), 'chip');
+                const btn = button('添加本地模型', () => openAdd('ollama', btn), 'plus');
                 btn.className = 'primary';
                 actions.append(btn);
             } else if (source === 'custom') {
@@ -744,6 +744,7 @@
     const catRelayFields = byId('connection-cat-relay-fields');
     const drawerCatStatusBar = byId('drawer-cat-status-bar');
     const drawerCatStatusText = byId('drawer-cat-status-text');
+    const drawerCatStatusBadge = byId('drawer-cat-status-badge');
     const drawerCatQuickToggle = byId('drawer-cat-quick-toggle');
     const drawerCatRefreshBtn = byId('drawer-cat-refresh-regions');
     const drawerCatOpenSettingsBtn = byId('drawer-cat-open-settings');
@@ -770,9 +771,15 @@
     const agyFlowHint = byId('agy-flow-hint');
     const agyOpenBrowser = byId('agy-open-browser');
     const agyCopyUrl = byId('agy-copy-url');
+    const agyManualToggle = byId('agy-manual-toggle');
+    const agyCancelAuth = byId('agy-cancel-auth');
     const agyCallbackInput = byId('agy-callback');
     const agySubmitCallback = byId('agy-submit-callback');
     const agySwitchGemini = byId('antigravity-switch-gemini');
+    const codexPendingBox = byId('connection-device-pending');
+    const codexManualToggle = byId('codex-manual-toggle');
+    const codexCancelAuth = byId('codex-cancel-auth');
+    const codexCopyCode = byId('codex-copy-code');
 
     let deviceAttempt = null;
     let antigravityAttempt = null;
@@ -855,26 +862,34 @@
 
         if (catRelayLoading) {
             drawerCatStatusBar.dataset.state = 'loading';
-            drawerCatStatusText.textContent = '正在读取全局 CAT 托管配置与在线区域…';
+            drawerCatStatusText.textContent = '正在读取 CAT 配置…';
+            drawerCatStatusBar.title = '正在读取全局 CAT 托管配置与在线区域…';
+            if (drawerCatStatusBadge) {
+                drawerCatStatusBadge.textContent = '';
+                drawerCatStatusBadge.hidden = true;
+            }
             drawerCatRefreshBtn.hidden = true;
             drawerCatQuickToggle.hidden = true;
             drawerCatOpenSettingsBtn.textContent = '设置';
         } else if (cfg?.ready) {
             const host = formatHost(cfg.effective_gateway_url) || 'token.opendot.pro';
             const masked = cfg.api_key_masked ? String(cfg.api_key_masked) : '';
-            const src = cfg.token_source === 'bound_node'
-                ? '复用节点凭据'
-                : masked
-                    ? ('已配置 · ' + masked)
-                    : '全局 Key';
+            const badgeText = cfg.token_source === 'bound_node'
+                ? '已绑定节点'
+                : masked || '全局 Key';
             const authFailed = res && res.configured && !res.ok;
             drawerCatStatusBar.dataset.state = authFailed ? 'warn' : 'ready';
-            drawerCatStatusText.textContent = '已接入 ' + host + '（' + src + '）' + (authFailed ? ' · 校验未通过' : '');
+            drawerCatStatusText.textContent = authFailed ? (host + ' · 校验失败') : host;
+            drawerCatStatusBar.title = '已接入 ' + host + ' · ' + badgeText + (authFailed ? '（校验未通过）' : '');
+            if (drawerCatStatusBadge) {
+                drawerCatStatusBadge.textContent = badgeText;
+                drawerCatStatusBadge.hidden = false;
+            }
             drawerCatRefreshBtn.hidden = false;
             drawerCatQuickConfig.hidden = !drawerCatQuickOpen;
             if (authFailed) {
                 drawerCatQuickToggle.hidden = false;
-                drawerCatQuickToggle.textContent = drawerCatQuickOpen ? '收起配置' : '修改全局 Key';
+                drawerCatQuickToggle.textContent = drawerCatQuickOpen ? '收起' : '修改 Key';
             } else {
                 drawerCatQuickToggle.hidden = !drawerCatQuickOpen;
                 drawerCatQuickToggle.textContent = '收起';
@@ -890,12 +905,17 @@
             }
         } else {
             drawerCatStatusBar.dataset.state = 'warn';
-            drawerCatStatusText.textContent = '尚未配置全局 CAT 凭据';
+            drawerCatStatusText.textContent = '未配置 CAT 凭据';
+            drawerCatStatusBar.title = '尚未配置全局 CAT 凭据';
+            if (drawerCatStatusBadge) {
+                drawerCatStatusBadge.textContent = '';
+                drawerCatStatusBadge.hidden = true;
+            }
             drawerCatRefreshBtn.hidden = true;
             drawerCatQuickConfig.hidden = !drawerCatQuickOpen;
             drawerCatQuickToggle.hidden = false;
-            drawerCatQuickToggle.textContent = drawerCatQuickOpen ? '收起快速配置' : '在此快速配置';
-            drawerCatOpenSettingsBtn.textContent = '去设置配置';
+            drawerCatQuickToggle.textContent = drawerCatQuickOpen ? '收起' : '快速配置';
+            drawerCatOpenSettingsBtn.textContent = '设置';
             if (!drawerCatQuickGateway.value.trim()) {
                 drawerCatQuickGateway.value = cfg?.gateway_url || cfg?.effective_gateway_url || DEFAULT_CAT_GATEWAY_URL;
             }
@@ -1276,18 +1296,27 @@
     agyCallbackToggle?.addEventListener('click', () => showAgyCallback(agyCallbackInput.type === 'password'));
     codexCallbackToggle?.addEventListener('click', () => showCodexCallback(codexCallbackInput.type === 'password'));
 
+    function syncOAuthPendingVisibility() {
+        const waiting = !codexPendingBox.hidden || !agyPendingBox.hidden;
+        submitConnection.hidden = waiting;
+        if (waiting) reauthorize.hidden = true;
+    }
+
     function cancelDevice() {
         const attempt = deviceAttempt;
         closeAuthorizationWindow(attempt);
         deviceAttempt = null;
         if (codexCallbackInput) codexCallbackInput.value = '';
         showCodexCallback(false);
+        if (codexManualToggle) window.modelcatVisuals.setPanelOpen(codexManualToggle, false);
+        byId('codex-wait-status').textContent = '等待 OpenAI 账号授权…';
         byId('codex-login-method').disabled = false;
         setPolicyDisabled(false);
         if (attempt?.id) void api('/api/connections/codex/' + attempt.id + '/cancel', {}).catch(() => {});
-        byId('connection-device-pending').hidden = true;
+        codexPendingBox.hidden = true;
         byId('connection-device-code').textContent = '';
         form.elements.label.readOnly = false;
+        syncOAuthPendingVisibility();
     }
 
     function cancelAntigravity() {
@@ -1296,10 +1325,13 @@
         antigravityAttempt = null;
         agyCallbackInput.value = '';
         showAgyCallback(false);
+        if (agyManualToggle) window.modelcatVisuals.setPanelOpen(agyManualToggle, false);
+        byId('agy-wait-status').textContent = '等待 Google 账号授权…';
         agyPendingBox.hidden = true;
         agyFlowHint.textContent = '';
         setPolicyDisabled(false);
         form.elements.label.readOnly = false;
+        syncOAuthPendingVisibility();
         if (attempt?.id) void api('/api/connections/antigravity/' + attempt.id + '/cancel', {}).catch(() => {});
     }
 
@@ -1307,6 +1339,30 @@
         cancelDevice();
         cancelAntigravity();
     }
+
+    codexCancelAuth?.addEventListener('click', () => {
+        cancelDevice();
+        formError.textContent = '';
+        updateProtocol();
+        submitConnection?.focus({ preventScroll: true });
+    });
+
+    agyCancelAuth?.addEventListener('click', () => {
+        cancelAntigravity();
+        formError.textContent = '';
+        updateProtocol();
+        submitConnection?.focus({ preventScroll: true });
+    });
+
+    codexCopyCode?.addEventListener('click', () => {
+        const code = byId('connection-device-code')?.textContent?.trim();
+        if (!code) return;
+        void navigator.clipboard.writeText(code).then(() => {
+            confirmChange('已复制设备码');
+        }).catch(error => {
+            formError.textContent = '复制失败：' + error.message;
+        });
+    });
 
     const openBrowser = byId('codex-open-browser');
     async function launchBrowser(attempt, provider = 'codex') {
@@ -1403,9 +1459,13 @@
         const wasEditing = Boolean(editing);
         antigravityAttempt = null;
         agyCallbackInput.value = '';
+        showAgyCallback(false);
+        if (agyManualToggle) window.modelcatVisuals.setPanelOpen(agyManualToggle, false);
         agyPendingBox.hidden = true;
+        agyFlowHint.textContent = '';
         setPolicyDisabled(false);
         form.elements.label.readOnly = false;
+        syncOAuthPendingVisibility();
         showSavedScreen(connection, wasEditing);
     }
 
@@ -1434,8 +1494,10 @@
             attempt.redirect_uri = flow.redirect_uri;
             attempt.loopback_listening = Boolean(flow.loopback_listening);
 
+            byId('agy-wait-status').textContent = '等待 Google 账号授权…';
             agyPendingBox.hidden = false;
-            window.modelcatVisuals.setPanelOpen(byId('agy-manual').querySelector('button'), !attempt.loopback_listening);
+            syncOAuthPendingVisibility();
+            if (agyManualToggle) window.modelcatVisuals.setPanelOpen(agyManualToggle, !attempt.loopback_listening);
             byId('agy-wait-status').focus({ preventScroll: true });
 
             try {
@@ -1512,12 +1574,16 @@
                 return;
             }
             attempt.id = flow.id;
+            byId('codex-wait-status').textContent = '等待 OpenAI 账号授权…';
             byId('device-code-line').hidden = browser;
-            byId('codex-manual').hidden = !browser;
-            window.modelcatVisuals.setPanelOpen(byId('codex-manual').querySelector('button'), false);
+            if (codexManualToggle) {
+                codexManualToggle.hidden = !browser;
+                window.modelcatVisuals.setPanelOpen(codexManualToggle, false);
+            }
             attempt.url = browser ? flow.url : 'https://auth.openai.com/codex/device';
             byId('connection-device-code').textContent = flow.code || '';
-            byId('connection-device-pending').hidden = false;
+            codexPendingBox.hidden = false;
+            syncOAuthPendingVisibility();
             openBrowser.textContent = browser ? '返回授权窗口 ↗' : '打开 OpenAI 授权页 ↗';
             (browser ? byId('codex-wait-status') : openBrowser).focus({ preventScroll: true });
             if (browser) {
@@ -1538,6 +1604,14 @@
                 if (attempt !== deviceAttempt || connection.pending) continue;
                 closeAuthorizationWindow(attempt);
                 deviceAttempt = null;
+                if (codexCallbackInput) codexCallbackInput.value = '';
+                showCodexCallback(false);
+                if (codexManualToggle) window.modelcatVisuals.setPanelOpen(codexManualToggle, false);
+                codexPendingBox.hidden = true;
+                byId('codex-login-method').disabled = false;
+                setPolicyDisabled(false);
+                form.elements.label.readOnly = false;
+                syncOAuthPendingVisibility();
                 showSavedScreen(connection, Boolean(editing));
                 return;
             }
@@ -1594,7 +1668,7 @@
         form.elements.base.required = !hideBase && !geminiKey;
         const baseNote = byId('connection-base-note');
         if (geminiKey) baseNote.textContent = '留空默认使用官方地址 https://generativelanguage.googleapis.com';
-        else if (local) baseNote.textContent = '例如 http://127.0.0.1:11434';
+        else if (local) baseNote.textContent = '例如 http://127.0.0.1:11434（支持 Ollama / LM Studio / vLLM 等本地服务）';
         else baseNote.textContent = '只填主机地址将自动补齐 /v1';
 
         const hideKey = local || codexOauth || agy;
@@ -1611,8 +1685,9 @@
         setPolicyDisabled(busyOAuth);
         updateNetworkPolicyFields();
 
+        const waitingOAuth = !codexPendingBox.hidden || !agyPendingBox.hidden;
         enabledRow.hidden = !editing;
-        reauthorize.hidden = !(codexOauth || agy) || !editing;
+        reauthorize.hidden = !(codexOauth || agy) || !editing || waitingOAuth;
         reauthorize.disabled = busyOAuth;
 
         if (agy) {
@@ -1622,10 +1697,11 @@
                 ? '保存配置'
                 : (form.elements.codexMethod.value === 'browser' ? '使用 ChatGPT 登录' : '获取设备码');
         } else if (local) {
-            submitConnection.textContent = editing ? '检测并保存' : '检测并添加 Ollama';
+            submitConnection.textContent = editing ? '检测并保存' : '检测并添加';
         } else {
             submitConnection.textContent = '测试并保存';
         }
+        submitConnection.hidden = waitingOAuth;
         submitConnection.disabled = busyOAuth;
 
         const original = connections.find(c => c.id === editing);
@@ -1640,7 +1716,7 @@
             : geminiKey
                 ? 'https://generativelanguage.googleapis.com（可选）'
                 : 'https://api.example.com';
-        form.elements.label.placeholder = agy ? 'AGY-US-01' : geminiKey ? 'Gemini-Key-01' : codexOauth ? 'Codex-01' : local ? '本机 Ollama' : '自定义接口';
+        form.elements.label.placeholder = agy ? 'AGY-US-01' : geminiKey ? 'Gemini-Key-01' : codexOauth ? 'Codex-01' : local ? '本地模型' : '自定义接口';
 
         if (agy && editing) renderAntigravityMeta(original);
         else renderAntigravityMeta(null);
@@ -1664,6 +1740,7 @@
         showAgyCallback(false);
         showCodexCallback(false);
         showDrawerCatQuickKey(false);
+        syncOAuthPendingVisibility();
     });
 
     function openWizard(trigger) {
@@ -1723,11 +1800,11 @@
             updateProtocol();
             if (!catRelayPrefetched) void prefetchCatRelayReady(true);
         } else if (category === 'ollama') {
-            wizardTitle.textContent = '添加本地模型 (Ollama)';
+            wizardTitle.textContent = '添加本地模型';
             window.modelcatVisuals.setIcon(wizardTitle, 'chip');
             authSelect.value = 'key';
             form.elements.protocol.value = 'ollama';
-            form.elements.label.value = '本机 Ollama';
+            form.elements.label.value = '本地模型';
             form.elements.base.value = 'http://127.0.0.1:11434';
             populateNetworkPolicy(null, 'direct', false);
             updateProtocol();
