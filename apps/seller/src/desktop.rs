@@ -79,7 +79,7 @@ fn handle_stop_workspace(app: &tauri::AppHandle) {
             let target = if is_local_host {
                 "tauri://localhost/vm.html?action=stopped"
             } else {
-                "tauri://localhost/vm.html?page=settings"
+                "tauri://localhost/vm.html?page=settings&section=runtime"
             };
             let url = tauri::Url::parse(target).unwrap();
             let _ = window.navigate(url);
@@ -124,7 +124,7 @@ async fn host_target_set(
         return Err("请在 ModelCat 主窗口切换连接目标".into());
     }
     if matches!(mode, TargetMode::LegacyVm) && !state.is_legacy_vm_available() {
-        return Err("当前轻量预览版未打包 Lima 虚拟机运行时，请使用本机轻量模式或远程 Linux VPS".into());
+        return Err("当前版本仅支持本机模式或远程 Linux VPS".into());
     }
     let view = state
         .set_target_mode(mode, remote_token)
@@ -174,7 +174,7 @@ async fn resolve_workspace_endpoint(
     if local_host.is_legacy_vm() {
         let (origin, token) = vm_state
             .active_management_endpoint()
-            .ok_or_else(|| "工作区未启动，启动后可配置 CAT 托管出口".to_string())?;
+            .ok_or_else(|| "工作区未启动，启动后可读取或修改工作区配置".to_string())?;
         return Ok((origin, token, true));
     }
     local_host
@@ -183,7 +183,7 @@ async fn resolve_workspace_endpoint(
         .map_err(|error| format!("{error:#}"))
 }
 
-async fn workspace_cat_relay_request(
+async fn workspace_api_request(
     local_host: &LocalHostState,
     vm_state: &vm::VmState,
     method: reqwest::Method,
@@ -233,6 +233,47 @@ async fn workspace_cat_relay_request(
 }
 
 #[tauri::command]
+async fn host_workspace_config_get(
+    window: tauri::WebviewWindow,
+    local_host: tauri::State<'_, Arc<LocalHostState>>,
+    vm_state: tauri::State<'_, Arc<vm::VmState>>,
+) -> std::result::Result<serde_json::Value, String> {
+    if window.label() != "main" {
+        return Err("请在 ModelCat 主窗口读取工作区配置".into());
+    }
+    workspace_api_request(
+        local_host.inner(),
+        vm_state.inner(),
+        reqwest::Method::GET,
+        "/api/config",
+        None,
+        std::time::Duration::from_secs(5),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn host_workspace_config_put(
+    window: tauri::WebviewWindow,
+    local_host: tauri::State<'_, Arc<LocalHostState>>,
+    vm_state: tauri::State<'_, Arc<vm::VmState>>,
+    payload: serde_json::Value,
+) -> std::result::Result<serde_json::Value, String> {
+    if window.label() != "main" {
+        return Err("请在 ModelCat 主窗口修改工作区配置".into());
+    }
+    workspace_api_request(
+        local_host.inner(),
+        vm_state.inner(),
+        reqwest::Method::POST,
+        "/api/config",
+        Some(payload),
+        std::time::Duration::from_secs(5),
+    )
+    .await
+}
+
+#[tauri::command]
 async fn host_cat_relay_config_get(
     window: tauri::WebviewWindow,
     local_host: tauri::State<'_, Arc<LocalHostState>>,
@@ -241,7 +282,7 @@ async fn host_cat_relay_config_get(
     if window.label() != "main" {
         return Err("请在 ModelCat 主窗口读取 CAT 托管出口配置".into());
     }
-    workspace_cat_relay_request(
+    workspace_api_request(
         local_host.inner(),
         vm_state.inner(),
         reqwest::Method::GET,
@@ -274,7 +315,7 @@ async fn host_cat_relay_config_put(
     if let Some(clear) = clear_api_key {
         payload.insert("clear_api_key".into(), serde_json::Value::Bool(clear));
     }
-    workspace_cat_relay_request(
+    workspace_api_request(
         local_host.inner(),
         vm_state.inner(),
         reqwest::Method::PUT,
@@ -311,7 +352,7 @@ async fn host_cat_relay_regions(
         }
         None => "/api/cat-relay/regions".to_owned(),
     };
-    workspace_cat_relay_request(
+    workspace_api_request(
         local_host.inner(),
         vm_state.inner(),
         reqwest::Method::GET,
@@ -511,6 +552,8 @@ pub fn run() -> Result<()> {
             host_target_set,
             host_start_local,
             host_stop_local,
+            host_workspace_config_get,
+            host_workspace_config_put,
             host_cat_relay_config_get,
             host_cat_relay_config_put,
             host_cat_relay_regions,

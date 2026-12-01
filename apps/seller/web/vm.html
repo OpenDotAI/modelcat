@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ModelCat</title>
-<link rel="stylesheet" href="workspace.css?v=ux9">
+<link rel="stylesheet" href="workspace.css?v=ux10">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <body class="workspace desktop" data-entry="loading">
 <aside class="sidebar" data-shell="host"></aside>
@@ -92,50 +92,14 @@
     </section>
 </div>
 <div id="settings" hidden>
-    <section class="desktop-panel preference-group" id="target-mode-panel" aria-labelledby="target-mode-title">
-        <div class="section-toolbar">
-            <h2 class="section-title" id="target-mode-title" data-icon="network">连接目标</h2>
-            <output id="target-mode-badge" class="state-badge">本机模式</output>
-        </div>
-        <form id="target-mode-form">
-            <fieldset class="segments" id="target-mode-selector" aria-labelledby="target-mode-title">
-                <label><input type="radio" name="target-mode" value="local_host" checked><span>本机模式</span></label>
-                <label><input type="radio" name="target-mode" value="remote_vps"><span>远程 Linux VPS</span></label>
-            </fieldset>
-            <div id="target-local-fields" class="target-mode-fields">
-                <p class="muted">直接在本机运行本地节点服务，无需额外登录，开箱即用。</p>
-                <div class="form-field">
-                    <label for="target-local-bind">本地监听地址</label>
-                    <input id="target-local-bind" type="text" value="127.0.0.1:19701" placeholder="127.0.0.1:19701" autocomplete="off" spellcheck="false">
-                </div>
+    <!-- Section 1: 通用 -->
+    <section class="desktop-panel preference-group settings-section" id="host-general-panel" aria-labelledby="host-general-title">
+        <h2 class="section-title settings-section-title" id="host-general-title" data-icon="settings">通用</h2>
+        <div class="settings-row">
+            <div class="settings-row-meta">
+                <span class="settings-row-label" id="appearance-title">外观</span>
+                <small class="field-hint">切换应用界面主题，默认跟随系统外观</small>
             </div>
-            <div id="target-remote-fields" class="target-mode-fields" hidden>
-                <p class="muted">连接到已部署的远程 ModelCat Linux VPS（仅允许 https:// 或本机回环地址）。管理令牌仅加密保存在本地密钥库，不会写入配置文件。</p>
-                <div class="form-field">
-                    <label for="target-remote-url">远程 VPS 地址</label>
-                    <input id="target-remote-url" type="url" placeholder="https://modelcat.example.com" autocomplete="off" spellcheck="false">
-                </div>
-                <div class="form-field">
-                    <label for="target-remote-token">远程管理令牌（control.token）</label>
-                    <div class="secret-input">
-                        <input id="target-remote-token" type="password" placeholder="输入远程节点的 control.token" autocomplete="off" spellcheck="false">
-                        <button type="button" id="target-remote-token-toggle" class="quiet-button icon-button secret-toggle" data-icon="eye" aria-controls="target-remote-token" aria-pressed="false" aria-label="显示远程管理令牌" title="显示远程管理令牌"></button>
-                    </div>
-                </div>
-                <div class="form-field">
-                    <label for="target-remote-label">节点备注（可选）</label>
-                    <input id="target-remote-label" type="text" maxlength="128" placeholder="例如：东京 VPS" autocomplete="off">
-                </div>
-            </div>
-            <div class="controls target-mode-actions">
-                <button type="submit" id="target-mode-apply" class="primary" disabled>应用并切换</button>
-                <span id="target-mode-status" class="muted" role="status"></span>
-            </div>
-        </form>
-    </section>
-    <section class="desktop-panel preference-group">
-        <div class="section-toolbar">
-            <h2 class="section-title" id="appearance-title">外观</h2>
             <fieldset class="segments" id="appearance" aria-labelledby="appearance-title" disabled>
                 <label><input type="radio" name="appearance" value="system" checked><span>随系统</span></label>
                 <label><input type="radio" name="appearance" value="light"><span>浅色</span></label>
@@ -144,6 +108,133 @@
         </div>
         <p id="appearance-error" role="alert" hidden></p>
     </section>
+
+    <!-- Section 2: 网络与 CAT 托管 -->
+    <section class="desktop-panel preference-group settings-section" id="host-cat-relay-panel" aria-labelledby="host-cat-relay-title">
+        <div class="section-toolbar settings-section-toolbar">
+            <h2 class="section-title settings-section-title" id="host-cat-relay-title" data-icon="shield">网络与 CAT 托管</h2>
+            <output id="host-cat-relay-status-badge" class="state-badge" data-state="idle">正在检查</output>
+        </div>
+        <div id="host-cat-relay-offline" class="host-cat-offline-bar" hidden>
+            <span class="muted">工作区未启动，启动后可配置 CAT 托管出口与默认上游代理</span>
+            <button type="button" id="host-cat-relay-start-btn" class="primary" data-icon="play">启动工作区</button>
+        </div>
+        <div class="settings-subsection">
+            <div class="settings-subhead">CAT 托管出口</div>
+            <form id="host-cat-relay-form">
+                <div class="form-field">
+                    <label for="host-cat-relay-gateway-input">CAT 网关地址</label>
+                    <input id="host-cat-relay-gateway-input" type="url" placeholder="https://token.opendot.pro" autocomplete="off" autocapitalize="none" spellcheck="false">
+                    <small id="host-cat-relay-gateway-hint" class="field-hint">全局 CAT 托管出口网关，留空默认使用已绑定节点网关或 https://token.opendot.pro。</small>
+                </div>
+                <div class="form-field">
+                    <label for="host-cat-relay-key-input">CAT 鉴权 Key</label>
+                    <div class="secret-input">
+                        <input id="host-cat-relay-key-input" type="password" placeholder="粘贴平台 API Key (sk-...)" autocomplete="off" autocapitalize="none" spellcheck="false">
+                        <button type="button" id="host-cat-relay-key-toggle" class="quiet-button icon-button secret-toggle" data-icon="eye" aria-controls="host-cat-relay-key-input" aria-pressed="false" aria-label="显示 CAT 鉴权 Key" title="显示 CAT 鉴权 Key"></button>
+                    </div>
+                    <small id="host-cat-relay-key-hint" class="field-hint">加密保存在本机钥匙串，全局所有 CAT 托管账号共用，绝不以明文存储或返回。</small>
+                </div>
+                <div class="host-cat-regions-block">
+                    <span>在线出口区域</span>
+                    <div id="host-cat-relay-regions-pills" class="cat-region-pills" aria-live="polite">
+                        <span class="cat-region-empty">尚未检测</span>
+                    </div>
+                    <small id="host-cat-relay-regions-hint" class="field-hint">实时发现网关当前在线的托管出口区域，账号配置仅显示实际在线区域。</small>
+                </div>
+                <div class="host-cat-actions-row">
+                    <span id="host-cat-relay-save-status" class="cat-save-status" role="status"></span>
+                    <div class="controls">
+                        <button type="button" id="host-cat-relay-probe-regions" class="quiet-button" data-icon="refresh">检测在线区域</button>
+                        <button type="button" id="host-cat-relay-clear-key" class="quiet-button" hidden>清除 Key</button>
+                        <button type="submit" id="host-cat-relay-save-btn" class="primary" disabled>保存配置</button>
+                    </div>
+                </div>
+            </form>
+        </div>
+        <hr class="settings-divider">
+        <form id="host-upstream-proxy-form" class="settings-inline-form">
+            <div class="settings-row">
+                <div class="settings-row-meta">
+                    <label class="settings-row-label" for="host-upstream-proxy">默认上游代理</label>
+                    <small id="host-upstream-proxy-hint" class="field-hint">供「跟随系统」账号使用；留空或 <code>auto</code> 自动探测，填 <code>off</code> 强制直连</small>
+                </div>
+                <div class="settings-inline-control settings-inline-proxy">
+                    <input id="host-upstream-proxy" type="text" placeholder="auto" aria-describedby="host-upstream-proxy-hint" autocomplete="off" autocapitalize="none" spellcheck="false" disabled>
+                    <button type="submit" id="host-upstream-proxy-save" class="primary" disabled>保存</button>
+                </div>
+            </div>
+            <p id="host-upstream-proxy-status" class="cat-save-status settings-inline-status" role="status"></p>
+        </form>
+    </section>
+
+    <!-- Section 3: 运行与节点 -->
+    <section class="desktop-panel preference-group settings-section" id="host-runtime-panel" aria-labelledby="host-runtime-title">
+        <h2 class="section-title settings-section-title" id="host-runtime-title" data-icon="network">运行与节点</h2>
+        <div class="settings-row runtime-summary-row">
+            <div class="settings-row-meta runtime-summary-meta">
+                <div class="runtime-summary-head">
+                    <span class="settings-row-label">运行位置</span>
+                    <output id="target-mode-badge" class="state-badge" data-state="idle">本机模式</output>
+                </div>
+                <small id="target-mode-caption" class="field-hint">本地模型网关运行在此 Mac 上</small>
+            </div>
+            <button type="button" id="target-mode-toggle" class="runtime-toggle-btn" aria-expanded="false" aria-controls="target-mode-editor">修改端口 / 切换远程节点</button>
+        </div>
+        <div id="target-mode-editor" class="target-mode-editor" hidden>
+            <form id="target-mode-form">
+                <fieldset class="segments" id="target-mode-selector" aria-label="运行位置">
+                    <label><input type="radio" name="target-mode" value="local_host" checked><span>本机模式</span></label>
+                    <label><input type="radio" name="target-mode" value="remote_vps"><span>远程 Linux VPS</span></label>
+                </fieldset>
+                <div id="target-local-fields" class="target-mode-fields">
+                    <p class="muted">直接在本机运行本地节点服务，无需额外登录，开箱即用。</p>
+                    <div class="form-field">
+                        <label for="target-local-bind">本地监听地址</label>
+                        <input id="target-local-bind" type="text" value="127.0.0.1:19701" placeholder="127.0.0.1:19701" autocomplete="off" spellcheck="false">
+                    </div>
+                </div>
+                <div id="target-remote-fields" class="target-mode-fields" hidden>
+                    <p class="muted">连接到已部署的远程 ModelCat Linux VPS（仅允许 https:// 或本机回环地址）。管理令牌仅加密保存在本地密钥库，不会写入配置文件。</p>
+                    <div class="form-field">
+                        <label for="target-remote-url">远程 VPS 地址</label>
+                        <input id="target-remote-url" type="url" placeholder="https://modelcat.example.com" autocomplete="off" spellcheck="false">
+                    </div>
+                    <div class="form-field">
+                        <label for="target-remote-token">远程管理令牌（control.token）</label>
+                        <div class="secret-input">
+                            <input id="target-remote-token" type="password" placeholder="输入远程节点的 control.token" autocomplete="off" spellcheck="false">
+                            <button type="button" id="target-remote-token-toggle" class="quiet-button icon-button secret-toggle" data-icon="eye" aria-controls="target-remote-token" aria-pressed="false" aria-label="显示远程管理令牌" title="显示远程管理令牌"></button>
+                        </div>
+                    </div>
+                    <div class="form-field">
+                        <label for="target-remote-label">节点备注（可选）</label>
+                        <input id="target-remote-label" type="text" maxlength="128" placeholder="例如：东京 VPS" autocomplete="off">
+                    </div>
+                </div>
+                <div class="controls target-mode-actions">
+                    <button type="submit" id="target-mode-apply" class="primary" disabled>应用并切换</button>
+                    <button type="button" id="target-mode-cancel" class="quiet-button">收起</button>
+                    <span id="target-mode-status" class="cat-save-status" role="status"></span>
+                </div>
+            </form>
+        </div>
+        <hr class="settings-divider">
+        <form id="host-concurrency-form" class="settings-inline-form">
+            <div class="settings-row">
+                <div class="settings-row-meta">
+                    <label class="settings-row-label" for="host-max-concurrent">最大并发请求数</label>
+                    <small id="host-max-concurrent-hint" class="field-hint">同时转发到上游模型的最大并发连接数（1–32）</small>
+                </div>
+                <div class="settings-inline-control settings-inline-number">
+                    <input id="host-max-concurrent" type="number" min="1" max="32" step="1" value="2" required aria-describedby="host-max-concurrent-hint" disabled>
+                    <button type="submit" id="host-max-concurrent-save" class="primary" disabled>保存</button>
+                </div>
+            </div>
+            <p id="host-max-concurrent-status" class="cat-save-status settings-inline-status" role="status"></p>
+        </form>
+    </section>
+
     <section class="desktop-panel preference-group" data-legacy-vm-only hidden>
         <h2 class="section-title" data-icon="folder">工作区存储</h2>
         <div class="pref-line"><div><strong>存储目录</strong><code id="path-label">正在读取</code>
@@ -159,51 +250,44 @@
         <p id="settings-error" role="alert" hidden></p>
         <button type="button" id="exit-retry" hidden>重新读取运行偏好</button>
     </section>
-    <section class="desktop-panel preference-group" id="host-cat-relay-panel" aria-labelledby="host-cat-relay-title">
-        <div class="section-toolbar">
-            <h2 class="section-title" id="host-cat-relay-title" data-icon="shield">CAT 托管出口</h2>
-            <output id="host-cat-relay-status-badge" class="state-badge" data-state="idle">正在检查</output>
-        </div>
-        <div id="host-cat-relay-offline" class="host-cat-offline-bar" hidden>
-            <span class="muted">工作区未启动，启动后可配置 CAT 托管出口</span>
-            <button type="button" id="host-cat-relay-start-btn" class="primary" data-icon="play">启动工作区</button>
-        </div>
-        <form id="host-cat-relay-form">
-            <div class="form-field">
-                <label for="host-cat-relay-gateway-input">CAT 网关地址</label>
-                <input id="host-cat-relay-gateway-input" type="url" placeholder="https://token.opendot.pro" autocomplete="off" autocapitalize="none" spellcheck="false">
-                <small id="host-cat-relay-gateway-hint" class="field-hint">全局 CAT 托管出口网关，留空默认使用已绑定节点网关或 https://token.opendot.pro。</small>
-            </div>
-            <div class="form-field">
-                <label for="host-cat-relay-key-input">CAT 鉴权 Key</label>
-                <div class="secret-input">
-                    <input id="host-cat-relay-key-input" type="password" placeholder="粘贴平台 API Key (sk-...)" autocomplete="off" autocapitalize="none" spellcheck="false">
-                    <button type="button" id="host-cat-relay-key-toggle" class="quiet-button icon-button secret-toggle" data-icon="eye" aria-controls="host-cat-relay-key-input" aria-pressed="false" aria-label="显示 CAT 鉴权 Key" title="显示 CAT 鉴权 Key"></button>
+
+    <!-- Section 4: 高级 -->
+    <details class="desktop-panel preference-group settings-advanced" id="host-advanced-panel">
+        <summary class="settings-advanced-summary">
+            <span class="section-title" data-icon="tools">高级设置</span>
+            <span class="settings-advanced-chevron" aria-hidden="true"></span>
+        </summary>
+        <div class="settings-advanced-body">
+            <div class="settings-row">
+                <div class="settings-row-meta">
+                    <span class="settings-row-label">完整配置 JSON</span>
+                    <small class="field-hint">直接查看或编辑节点底层配置 JSON</small>
                 </div>
-                <small id="host-cat-relay-key-hint" class="field-hint">加密保存在本机钥匙串，全局所有 CAT 托管账号共用，绝不以明文存储或返回。</small>
+                <button type="button" id="host-open-config-json" aria-haspopup="dialog" aria-controls="host-config-editor" disabled>编辑 JSON…</button>
             </div>
-            <div class="host-cat-regions-block">
-                <span>在线出口区域</span>
-                <div id="host-cat-relay-regions-pills" class="cat-region-pills" aria-live="polite">
-                    <span class="cat-region-empty">尚未检测</span>
-                </div>
-                <small id="host-cat-relay-regions-hint" class="field-hint">实时发现网关当前在线的托管出口区域，账号配置仅显示实际在线区域。</small>
+        </div>
+    </details>
+
+    <dialog id="host-config-editor" class="task-dialog host-config-dialog" aria-labelledby="host-config-heading">
+        <header>
+            <div>
+                <h2 id="host-config-heading">完整配置 JSON</h2>
+                <small class="field-hint">保存前实时校验 JSON 格式，保存后自动刷新网络与并发配置。</small>
             </div>
-            <div class="host-cat-actions-row">
-                <span id="host-cat-relay-save-status" class="cat-save-status" role="status"></span>
+            <button type="button" id="host-config-close" class="quiet-button host-config-close-btn" data-close-dialog aria-label="关闭" title="关闭">×</button>
+        </header>
+        <div class="host-config-body">
+            <textarea id="host-config-json" aria-label="完整配置 JSON" aria-describedby="host-config-status" spellcheck="false" autocomplete="off"></textarea>
+            <div class="host-config-footer">
+                <p id="host-config-status" class="cat-save-status" role="status"></p>
                 <div class="controls">
-                    <button type="button" id="host-cat-relay-probe-regions" class="quiet-button" data-icon="refresh">检测在线区域</button>
-                    <button type="button" id="host-cat-relay-clear-key" class="quiet-button" hidden>清除 Key</button>
-                    <button type="submit" id="host-cat-relay-save-btn" class="primary" disabled>保存配置</button>
+                    <button type="button" id="host-config-discard" class="quiet-button" hidden>恢复</button>
+                    <button type="button" id="host-config-cancel" class="quiet-button" data-close-dialog>取消</button>
+                    <button type="button" id="host-config-save" class="primary" disabled>保存 JSON</button>
                 </div>
             </div>
-        </form>
-    </section>
-    <section class="desktop-panel preference-group">
-        <h2 class="section-title" data-icon="network">网络设置</h2>
-        <div class="pref-line"><div><strong>全局代理、并发与完整配置</strong><p id="network-detail" class="muted"></p></div>
-            <button id="open-network">打开网络设置</button></div>
-    </section>
+        </div>
+    </dialog>
 </div>
 <section id="offline" class="desktop-panel" hidden>
     <h2 id="offline-title" class="section-title" data-icon="chip">工作区已停止</h2>
@@ -302,7 +386,7 @@
 <script src="visuals.js?v=ux6"></script>
 <script src="desktop-account.js"></script>
 <script src="vm-monitor.js?v=axes2"></script>
-<script src="desktop.js?v=ux6"></script>
+<script src="desktop.js?v=ux7"></script>
 <script>
 {
     const $ = id => document.getElementById(id);

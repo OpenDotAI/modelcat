@@ -280,6 +280,27 @@ function updateTargetFormFields(selected) {
     updateTargetApplyButton();
 }
 
+function setTargetModeEditorOpen(open) {
+    const editor = byId('target-mode-editor');
+    const toggleBtn = byId('target-mode-toggle');
+    if (!editor || !toggleBtn) return;
+    const expanded = Boolean(open);
+    editor.hidden = !expanded;
+    toggleBtn.setAttribute('aria-expanded', String(expanded));
+    if (!expanded) setTargetRemoteTokenVisible(false);
+}
+
+byId('target-mode-toggle')?.addEventListener('click', () => {
+    const editor = byId('target-mode-editor');
+    if (!editor) return;
+    setTargetModeEditorOpen(editor.hidden);
+});
+
+byId('target-mode-cancel')?.addEventListener('click', () => {
+    setTargetModeEditorOpen(false);
+    byId('target-mode-toggle')?.focus({ preventScroll: true });
+});
+
 function syncTargetUi(view) {
     if (!view) return;
     const uiMode = view.mode === 'remote_vps' ? 'remote_vps' : 'local_host';
@@ -302,6 +323,7 @@ function syncTargetUi(view) {
     }
     updateTargetFormFields(uiMode);
     const badge = byId('target-mode-badge');
+    const caption = byId('target-mode-caption');
     if (badge && window.modelcatVisuals) {
         if (view.mode === 'local_host') {
             window.modelcatVisuals.stateBadge(
@@ -309,19 +331,30 @@ function syncTargetUi(view) {
                 view.healthy ? 'online' : 'idle',
                 view.healthy ? '本机模式 · ' + (view.bind || '127.0.0.1:19701') : '本机模式（未启动）'
             );
+            if (caption) {
+                caption.textContent = view.healthy
+                    ? '本地模型网关运行在此 Mac 上'
+                    : '本地节点尚未启动，启动工作区后即可使用';
+            }
         } else if (view.mode === 'remote_vps') {
-            const prefix = view.remote_label ? view.remote_label + ' · ' : '远程 VPS · ';
+            const label = view.remote_label ? '远程节点 · ' + view.remote_label : '远程节点 · ' + (view.healthy ? '已连接' : '待连接');
             window.modelcatVisuals.stateBadge(
                 badge,
                 view.healthy ? 'online' : 'pending',
-                prefix + (view.healthy ? '已连接' : '待连接')
+                label
             );
+            if (caption) {
+                caption.textContent = view.remote_url
+                    ? '当前通过远程管理令牌连接到云端节点（' + view.remote_url + '）'
+                    : '当前通过远程管理令牌连接到云端节点';
+            }
         } else {
             window.modelcatVisuals.stateBadge(
                 badge,
                 running ? 'online' : 'idle',
                 running ? '工作区 · 运行中' : '工作区'
             );
+            if (caption) caption.textContent = '独立工作区运行环境';
         }
     }
     for (const el of document.querySelectorAll('[data-legacy-vm-only]')) {
@@ -484,9 +517,9 @@ function render() {
         : starting ? '工作区正在启动' : running ? '正在打开工作区' : '工作区已停止';
     byId('offline-detail').textContent = !legacy
         ? (targetMode === 'remote_vps'
-            ? '目标地址：' + (targetInfo?.active_url || '未配置') + '。请在「设置 → 连接目标」中检查地址与令牌，或切回本机轻量模式。'
+            ? '目标地址：' + (targetInfo?.active_url || '未配置') + '。请在「设置 → 运行与节点」中检查地址与令牌，或切回本机模式。'
             : bootFailed
-                ? '未能连接到 ' + (targetInfo?.active_url || 'http://127.0.0.1:19701') + '，请在「设置 → 连接目标」中检查监听地址或重试。'
+                ? '未能连接到 ' + (targetInfo?.active_url || 'http://127.0.0.1:19701') + '，请在「设置 → 运行与节点」中检查监听地址或重试。'
                 : starting || running
                     ? '准备就绪后将自动打开此页。'
                     : '启动本机工作区后，即可使用此功能。')
@@ -501,19 +534,12 @@ function render() {
     }
     byId('offline-settings').hidden = legacy;
 
-    byId('open-network').disabled = !verified || busy || (targetMode === 'remote_vps' && !running);
-    byId('open-network').textContent = targetMode === 'remote_vps'
-        ? '打开网络设置'
-        : starting ? '正在启动…' : running ? '打开网络设置' : '启动并打开设置';
-    byId('network-detail').textContent = !legacy
-        ? '配置默认出站代理、节点并发上限与完整 JSON 配置。'
-        : running ? '管理代理规则、工作区出口和连接检测。' : verified ? '此设置使用工作区服务，打开时将启动工作区。' : '验证平台账号后可使用工作区网络设置。';
-
     for (const el of document.querySelectorAll('[data-legacy-vm-only]')) {
         el.hidden = !legacy;
     }
     updateTargetApplyButton();
     syncHostCatRelayPanel();
+    syncHostWorkspaceConfigPanel();
     updateConnectivity();
 }
 
@@ -702,11 +728,14 @@ window.addEventListener('message', event => {
             if (isLegacyVm() || isLocalHost()) void stopWorkspace();
             else {
                 const feedback = byId('target-mode-status');
-                if (feedback) feedback.textContent = '远程 VPS 请在服务器端停止，或在此切换回本机轻量模式。';
-                void openPage('settings', true);
+                if (feedback) feedback.textContent = '远程 VPS 请在服务器端停止，或在此切换回本机模式。';
+                void openPage('settings', true, undefined, { section: 'runtime' });
             }
         }
-        if (message.action === 'settings') void openPage('settings', true);
+        if (message.action === 'settings') {
+            const section = typeof message.section === 'string' ? message.section : '';
+            void openPage('settings', true, undefined, section ? { section } : null);
+        }
         if (message.action === 'tools') {
             if (isLegacyVm()) {
                 if (message.origin?.page === page) rememberOrigin(message.origin);
@@ -718,6 +747,28 @@ window.addEventListener('message', event => {
     }
 });
 
+function focusSettingsSection(section) {
+    if (page !== 'settings' || !section) return;
+    requestAnimationFrame(() => {
+        if (page !== 'settings') return;
+        const behavior = prefersReducedMotion() ? 'auto' : 'smooth';
+        if (section === 'cat-relay') {
+            const panel = byId('host-cat-relay-panel');
+            panel?.scrollIntoView({ behavior, block: 'start' });
+            const keyInput = byId('host-cat-relay-key-input');
+            const gwInput = byId('host-cat-relay-gateway-input');
+            const targetInput = (keyInput && !keyInput.disabled)
+                ? keyInput
+                : (gwInput && !gwInput.disabled ? gwInput : null);
+            targetInput?.focus({ preventScroll: true });
+        } else if (section === 'runtime') {
+            setTargetModeEditorOpen(true);
+            const panel = byId('host-runtime-panel');
+            panel?.scrollIntoView({ behavior, block: 'start' });
+        }
+    });
+}
+
 function savePage() {
     if (params.get('page') !== page && (page !== 'overview' || params.has('page'))) {
         params.set('page', page);
@@ -725,7 +776,7 @@ function savePage() {
     }
 }
 
-async function openPage(destination, moveFocus = false, restoreOrigin) {
+async function openPage(destination, moveFocus = false, restoreOrigin, options = null) {
     if (isLegacyVm() && !verified && destination !== 'settings') destination = 'overview';
     if (!isLegacyVm() && destination === 'tools') destination = 'local';
     if (!isLegacyVm() && destination === 'account') destination = 'overview';
@@ -736,6 +787,8 @@ async function openPage(destination, moveFocus = false, restoreOrigin) {
     if (previous === 'settings' && destination !== 'settings') {
         setTargetRemoteTokenVisible(false);
         setHostCatRelayKeyVisible(false);
+        const configDialog = byId('host-config-editor');
+        if (configDialog?.open) configDialog.close();
     }
     if (destination !== 'overview') skipWorkspaceArrival();
     if (destination === 'settings') cancelDocking();
@@ -786,9 +839,12 @@ async function openPage(destination, moveFocus = false, restoreOrigin) {
     }
     if (page === 'settings') {
         syncHostCatRelayPanel(true);
+        syncHostWorkspaceConfigPanel(true);
     }
     if (isLegacyVm() && (page === 'account' || previous === 'account')) window.modelcatUpdateAccount?.();
-    if (moveFocus) {
+    if (page === 'settings' && options?.section) {
+        focusSettingsSection(options.section);
+    } else if (moveFocus) {
         const target = restoreOrigin?.trigger || byId(verified || page === 'settings' ? 'page-title' : 'key');
         target?.focus({ preventScroll: true });
         stage.scrollTop = restoreOrigin?.scroll || 0;
@@ -1062,10 +1118,17 @@ async function restoreLocalHost() {
     bootFailed = false;
     runtimeHealth = { vm_running: true, node_running: true };
     status.textContent = params.get('status') || '';
+    const requestedSection = params.get('section') || '';
+    if (requestedSection) {
+        params.delete('section');
+        const query = params.toString();
+        history.replaceState(null, '', location.pathname + (query ? '?' + query : ''));
+    }
     const requestedPage = navigation.pageFor(params.get('page'))?.id || 'overview';
     page = requestedPage === 'tools' ? 'local' : requestedPage === 'account' ? 'overview' : requestedPage;
     savePage();
     render();
+    if (page === 'settings' && requestedSection) focusSettingsSection(requestedSection);
     if (usesGuest(page)) {
         advanceDockingToRoute();
         loadGuest(buildTargetGuestUrl(started), page);
@@ -1084,17 +1147,25 @@ async function restoreRemoteVps(target) {
     bootFailed = !target.active_url;
     runtimeHealth = { vm_running: true, node_running: target.healthy !== false };
     status.textContent = params.get('status') || '';
+    const requestedSection = params.get('section') || '';
+    if (requestedSection) {
+        params.delete('section');
+        const query = params.toString();
+        history.replaceState(null, '', location.pathname + (query ? '?' + query : ''));
+    }
     const requestedPage = navigation.pageFor(params.get('page'))?.id || 'overview';
     if (!target.active_url) {
         cancelDocking(true);
         page = 'settings';
         savePage();
         render();
+        focusSettingsSection('runtime');
         return;
     }
     page = requestedPage === 'tools' ? 'local' : requestedPage === 'account' ? 'overview' : requestedPage;
     savePage();
     render();
+    if (page === 'settings' && requestedSection) focusSettingsSection(requestedSection);
     if (usesGuest(page)) {
         advanceDockingToRoute();
         loadGuest(buildTargetGuestUrl(target), page);
@@ -1228,6 +1299,12 @@ byId('target-mode-form')?.addEventListener('submit', async event => {
         hostCatRelayLoaded = false;
         hostCatRelayDirty = false;
         hostCatRelayState = null;
+        hostWorkspaceConfigLoadSeq++;
+        hostWorkspaceConfigLoaded = false;
+        hostWorkspaceConfig = null;
+        hostProxyDirty = false;
+        hostConcurrencyDirty = false;
+        setTargetModeEditorOpen(false);
         syncTargetUi(view);
         if (view.mode === 'local_host') {
             verified = true;
@@ -1338,7 +1415,7 @@ byId('offline-start').onclick = () => {
     else void startWorkspace();
 };
 byId('tools-start-workspace').onclick = startWorkspace;
-byId('offline-settings').onclick = () => void openPage('settings', true);
+byId('offline-settings').onclick = () => void openPage('settings', true, undefined, { section: 'runtime' });
 
 byId('platform-logout').onclick = async () => {
     if (!isLegacyVm() || busy || !verified) return;
@@ -1359,14 +1436,17 @@ byId('platform-logout').onclick = async () => {
     }
 };
 byId('back-to-sign-in').onclick = () => openPage('overview', true);
-byId('tools-network').onclick = byId('open-network').onclick = async event => {
-    const origin = hostOrigin(event.currentTarget);
-    if (!running && (isLegacyVm() || isLocalHost())) await startWorkspace();
-    if (running && page === origin.page) {
-        rememberOrigin(origin);
-        await openPage('network', true);
-    }
-};
+const toolsNetworkBtn = byId('tools-network');
+if (toolsNetworkBtn) {
+    toolsNetworkBtn.onclick = async event => {
+        const origin = hostOrigin(event.currentTarget);
+        if (!running && (isLegacyVm() || isLocalHost())) await startWorkspace();
+        if (running && page === origin.page) {
+            rememberOrigin(origin);
+            await openPage('network', true);
+        }
+    };
+}
 toggle.onchange = () => updateStopOnExit(toggle.checked);
 byId('exit-retry').onclick = () => updateStopOnExit();
 
@@ -1814,6 +1894,372 @@ byId('host-cat-relay-probe-regions')?.addEventListener('click', () => {
     }
     const gw = byId('host-cat-relay-gateway-input')?.value.trim() || '';
     void probeHostCatRelayRegions(gw);
+});
+
+// =========================================================================
+// UNIFIED SETTINGS: DEFAULT UPSTREAM PROXY, CONCURRENCY & RAW JSON EDITOR
+// =========================================================================
+let hostWorkspaceConfig = null;
+let hostWorkspaceConfigLoading = false;
+let hostWorkspaceConfigLoaded = false;
+let hostWorkspaceConfigLoadSeq = 0;
+let hostWorkspaceConfigWasOnline = false;
+let hostProxyDirty = false;
+let hostProxyBusy = false;
+let hostConcurrencyDirty = false;
+let hostConcurrencyBusy = false;
+let hostConfigJsonBase = null;
+let hostConfigJsonBasePretty = '';
+let hostConfigJsonBusy = false;
+let hostConfigJsonLoading = false;
+
+function setInlineSettingsStatus(id, text, tone = '') {
+    const el = byId(id);
+    if (!el) return;
+    el.textContent = text || '';
+    if (tone) el.dataset.tone = tone;
+    else el.removeAttribute('data-tone');
+}
+
+function normalizedHostProxyValue(raw) {
+    const trimmed = String(raw || '').trim();
+    return trimmed || 'auto';
+}
+
+function isHostProxyDirty() {
+    if (!hostWorkspaceConfig) return false;
+    const current = normalizedHostProxyValue(byId('host-upstream-proxy')?.value);
+    const saved = normalizedHostProxyValue(hostWorkspaceConfig.upstream_proxy);
+    return current !== saved;
+}
+
+function isHostConcurrencyDirty() {
+    if (!hostWorkspaceConfig) return false;
+    const input = byId('host-max-concurrent');
+    if (!input) return false;
+    const raw = input.value.trim();
+    if (!raw) return false;
+    const num = Number(raw);
+    if (!Number.isInteger(num)) return true;
+    return num !== Number(hostWorkspaceConfig.concurrency || 2);
+}
+
+function updateHostProxyButtons() {
+    const online = isHostCatRelayOnline();
+    const input = byId('host-upstream-proxy');
+    const saveBtn = byId('host-upstream-proxy-save');
+    const form = byId('host-upstream-proxy-form');
+    if (form) form.dataset.offline = String(!online);
+    if (input) input.disabled = !online || hostProxyBusy;
+    hostProxyDirty = online && isHostProxyDirty();
+    if (saveBtn) saveBtn.disabled = !online || hostProxyBusy || !hostProxyDirty;
+}
+
+function updateHostConcurrencyButtons() {
+    const online = isHostCatRelayOnline();
+    const input = byId('host-max-concurrent');
+    const saveBtn = byId('host-max-concurrent-save');
+    const form = byId('host-concurrency-form');
+    if (form) form.dataset.offline = String(!online);
+    if (input) input.disabled = !online || hostConcurrencyBusy;
+    hostConcurrencyDirty = online && isHostConcurrencyDirty();
+    if (saveBtn) saveBtn.disabled = !online || hostConcurrencyBusy || !hostConcurrencyDirty;
+}
+
+function renderHostWorkspaceConfig(cfg) {
+    if (!cfg || typeof cfg !== 'object') return;
+    hostWorkspaceConfig = cfg;
+    const proxyInput = byId('host-upstream-proxy');
+    if (proxyInput && !hostProxyDirty) {
+        proxyInput.value = cfg.upstream_proxy || 'auto';
+    }
+    const concInput = byId('host-max-concurrent');
+    if (concInput && !hostConcurrencyDirty) {
+        concInput.value = String(cfg.concurrency ?? 2);
+    }
+    updateHostProxyButtons();
+    updateHostConcurrencyButtons();
+}
+
+async function loadHostWorkspaceConfig(force = false) {
+    if (!isHostCatRelayOnline()) return null;
+    if (hostWorkspaceConfigLoading && !force) return null;
+    const seq = ++hostWorkspaceConfigLoadSeq;
+    hostWorkspaceConfigLoading = true;
+    try {
+        const cfg = await invoke('host_workspace_config_get');
+        if (seq !== hostWorkspaceConfigLoadSeq || !isHostCatRelayOnline()) return null;
+        hostWorkspaceConfigLoaded = true;
+        renderHostWorkspaceConfig(cfg);
+        return cfg;
+    } catch (error) {
+        if (seq !== hostWorkspaceConfigLoadSeq) return null;
+        setInlineSettingsStatus('host-upstream-proxy-status', '读取配置失败：' + String(error), 'error');
+        return null;
+    } finally {
+        if (seq === hostWorkspaceConfigLoadSeq) hostWorkspaceConfigLoading = false;
+    }
+}
+
+function syncHostWorkspaceConfigPanel(forceLoad = false) {
+    const online = isHostCatRelayOnline();
+    const jsonOpenBtn = byId('host-open-config-json');
+    if (jsonOpenBtn) jsonOpenBtn.disabled = !online;
+    if (!online) {
+        hostWorkspaceConfigLoadSeq++;
+        hostWorkspaceConfigWasOnline = false;
+        hostWorkspaceConfigLoaded = false;
+        hostWorkspaceConfig = null;
+        hostProxyDirty = false;
+        hostConcurrencyDirty = false;
+        updateHostProxyButtons();
+        updateHostConcurrencyButtons();
+        setInlineSettingsStatus('host-upstream-proxy-status', '');
+        setInlineSettingsStatus('host-max-concurrent-status', '');
+        const dialog = byId('host-config-editor');
+        if (dialog?.open) {
+            const saveBtn = byId('host-config-save');
+            if (saveBtn) saveBtn.disabled = true;
+            setInlineSettingsStatus('host-config-status', '工作区未启动，暂无法保存配置', 'warn');
+        }
+        return;
+    }
+    updateHostProxyButtons();
+    updateHostConcurrencyButtons();
+    if (!hostWorkspaceConfigWasOnline) {
+        hostWorkspaceConfigWasOnline = true;
+        hostWorkspaceConfigLoaded = false;
+    }
+    if (page === 'settings' && (forceLoad || !hostWorkspaceConfigLoaded) && !hostWorkspaceConfigLoading) {
+        void loadHostWorkspaceConfig(forceLoad);
+    }
+}
+
+byId('host-upstream-proxy')?.addEventListener('input', () => {
+    updateHostProxyButtons();
+    setInlineSettingsStatus('host-upstream-proxy-status', hostProxyDirty ? '有未保存的更改' : '');
+});
+
+byId('host-upstream-proxy-form')?.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (hostProxyBusy || !isHostCatRelayOnline() || !isHostProxyDirty()) return;
+    const input = byId('host-upstream-proxy');
+    const normalized = normalizedHostProxyValue(input?.value);
+    hostProxyBusy = true;
+    updateHostProxyButtons();
+    setInlineSettingsStatus('host-upstream-proxy-status', '正在保存…');
+    try {
+        const latest = await invoke('host_workspace_config_get').catch(() => hostWorkspaceConfig);
+        const next = structuredClone(latest || {});
+        delete next.cat_relay;
+        next.upstream_proxy = normalized;
+        if ((normalized === 'auto' || normalized === 'off') && next.proxy_mode === 'global') {
+            next.proxy_mode = 'rules';
+        }
+        await invoke('host_workspace_config_put', { payload: next });
+        const fresh = await invoke('host_workspace_config_get').catch(() => next);
+        hostProxyDirty = false;
+        hostWorkspaceConfigLoaded = true;
+        renderHostWorkspaceConfig(fresh);
+        setInlineSettingsStatus('host-upstream-proxy-status', '✓ 已保存默认上游代理', 'ok');
+    } catch (error) {
+        setInlineSettingsStatus('host-upstream-proxy-status', '保存失败：' + String(error), 'error');
+    } finally {
+        hostProxyBusy = false;
+        updateHostProxyButtons();
+    }
+});
+
+byId('host-max-concurrent')?.addEventListener('input', () => {
+    updateHostConcurrencyButtons();
+    setInlineSettingsStatus('host-max-concurrent-status', hostConcurrencyDirty ? '有未保存的更改' : '');
+});
+
+byId('host-concurrency-form')?.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (hostConcurrencyBusy || !isHostCatRelayOnline() || !isHostConcurrencyDirty()) return;
+    const input = byId('host-max-concurrent');
+    const raw = (input?.value || '').trim();
+    const val = Number(raw);
+    if (!Number.isInteger(val) || val < 1 || val > 32) {
+        setInlineSettingsStatus('host-max-concurrent-status', '请输入 1 到 32 之间的整数', 'error');
+        input?.focus();
+        return;
+    }
+    hostConcurrencyBusy = true;
+    updateHostConcurrencyButtons();
+    setInlineSettingsStatus('host-max-concurrent-status', '正在保存…');
+    try {
+        const latest = await invoke('host_workspace_config_get').catch(() => hostWorkspaceConfig);
+        const next = structuredClone(latest || {});
+        delete next.cat_relay;
+        next.concurrency = val;
+        await invoke('host_workspace_config_put', { payload: next });
+        const fresh = await invoke('host_workspace_config_get').catch(() => next);
+        hostConcurrencyDirty = false;
+        hostWorkspaceConfigLoaded = true;
+        renderHostWorkspaceConfig(fresh);
+        setInlineSettingsStatus('host-max-concurrent-status', '✓ 已保存并发上限（' + val + '）', 'ok');
+    } catch (error) {
+        setInlineSettingsStatus('host-max-concurrent-status', '保存失败：' + String(error), 'error');
+    } finally {
+        hostConcurrencyBusy = false;
+        updateHostConcurrencyButtons();
+    }
+});
+
+function validateHostConfigJson() {
+    const field = byId('host-config-json');
+    const saveBtn = byId('host-config-save');
+    const discardBtn = byId('host-config-discard');
+    if (!field || !saveBtn) return null;
+    if (hostConfigJsonLoading || hostConfigJsonBusy) {
+        saveBtn.disabled = true;
+        if (discardBtn) discardBtn.disabled = true;
+        return null;
+    }
+    let parsed;
+    try {
+        parsed = JSON.parse(field.value);
+    } catch (err) {
+        field.setAttribute('aria-invalid', 'true');
+        const detail = err?.message ? '（' + err.message + '）' : '';
+        setInlineSettingsStatus('host-config-status', 'JSON 格式有误，请检查引号、逗号和括号' + detail, 'error');
+        saveBtn.disabled = true;
+        if (discardBtn) {
+            discardBtn.hidden = false;
+            discardBtn.disabled = false;
+        }
+        return null;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        field.setAttribute('aria-invalid', 'true');
+        setInlineSettingsStatus('host-config-status', '根节点必须为 JSON 对象（{ ... }）', 'error');
+        saveBtn.disabled = true;
+        if (discardBtn) {
+            discardBtn.hidden = false;
+            discardBtn.disabled = false;
+        }
+        return null;
+    }
+    field.removeAttribute('aria-invalid');
+    const serialized = JSON.stringify(parsed);
+    const dirty = hostConfigJsonBase !== null && serialized !== hostConfigJsonBase;
+    if (discardBtn) {
+        discardBtn.hidden = !dirty;
+        discardBtn.disabled = false;
+    }
+    if (!isHostCatRelayOnline()) {
+        saveBtn.disabled = true;
+        setInlineSettingsStatus('host-config-status', '工作区未启动，暂无法保存配置', 'warn');
+        return parsed;
+    }
+    saveBtn.disabled = !dirty;
+    setInlineSettingsStatus(
+        'host-config-status',
+        dirty ? 'JSON 语法有效 · 有未保存的更改' : '当前无未保存更改',
+        dirty ? 'warn' : ''
+    );
+    return parsed;
+}
+
+byId('host-open-config-json')?.addEventListener('click', async () => {
+    if (!isHostCatRelayOnline()) return;
+    const dialog = byId('host-config-editor');
+    const field = byId('host-config-json');
+    const saveBtn = byId('host-config-save');
+    const discardBtn = byId('host-config-discard');
+    if (!dialog || !field) return;
+    hostConfigJsonLoading = true;
+    field.readOnly = true;
+    field.removeAttribute('aria-invalid');
+    field.value = '';
+    if (saveBtn) saveBtn.disabled = true;
+    if (discardBtn) discardBtn.hidden = true;
+    setInlineSettingsStatus('host-config-status', '正在读取完整配置…');
+    if (!dialog.open) dialog.showModal();
+    try {
+        const cfg = await invoke('host_workspace_config_get');
+        hostWorkspaceConfig = cfg;
+        hostWorkspaceConfigLoaded = true;
+        hostConfigJsonBase = JSON.stringify(cfg);
+        hostConfigJsonBasePretty = JSON.stringify(cfg, null, 2);
+        field.value = hostConfigJsonBasePretty;
+        field.readOnly = false;
+        setInlineSettingsStatus('host-config-status', '已加载当前配置');
+        field.focus();
+    } catch (error) {
+        setInlineSettingsStatus('host-config-status', '读取失败：' + String(error), 'error');
+    } finally {
+        hostConfigJsonLoading = false;
+        if (hostConfigJsonBase !== null && saveBtn) saveBtn.disabled = true;
+    }
+});
+
+byId('host-config-json')?.addEventListener('input', () => {
+    validateHostConfigJson();
+});
+
+byId('host-config-discard')?.addEventListener('click', () => {
+    const field = byId('host-config-json');
+    if (!field || hostConfigJsonBusy) return;
+    field.value = hostConfigJsonBasePretty;
+    field.removeAttribute('aria-invalid');
+    validateHostConfigJson();
+    setInlineSettingsStatus('host-config-status', '已恢复当前配置');
+    field.focus();
+});
+
+byId('host-config-save')?.addEventListener('click', async () => {
+    if (hostConfigJsonBusy || hostConfigJsonLoading || !isHostCatRelayOnline()) return;
+    const parsed = validateHostConfigJson();
+    if (!parsed) {
+        byId('host-config-json')?.focus();
+        return;
+    }
+    const field = byId('host-config-json');
+    const saveBtn = byId('host-config-save');
+    const discardBtn = byId('host-config-discard');
+    hostConfigJsonBusy = true;
+    if (field) field.readOnly = true;
+    if (saveBtn) saveBtn.disabled = true;
+    if (discardBtn) discardBtn.disabled = true;
+    setInlineSettingsStatus('host-config-status', '正在保存完整配置…');
+    try {
+        await invoke('host_workspace_config_put', { payload: parsed });
+        const fresh = await invoke('host_workspace_config_get').catch(() => parsed);
+        hostWorkspaceConfig = fresh;
+        hostWorkspaceConfigLoaded = true;
+        hostProxyDirty = false;
+        hostConcurrencyDirty = false;
+        hostCatRelayDirty = false;
+        hostCatRelayLoaded = false;
+        renderHostWorkspaceConfig(fresh);
+        void loadHostCatRelaySettings(true);
+        if (guestReady) sendToGuest({ type: 'cat-relay-changed' });
+        hostConfigJsonBase = JSON.stringify(fresh);
+        hostConfigJsonBasePretty = JSON.stringify(fresh, null, 2);
+        if (field) field.value = hostConfigJsonBasePretty;
+        if (discardBtn) discardBtn.hidden = true;
+        setInlineSettingsStatus('host-config-status', '✓ 完整配置已保存，已同步刷新 CAT / 代理 / 并发状态', 'ok');
+    } catch (error) {
+        setInlineSettingsStatus('host-config-status', '保存失败：' + String(error), 'error');
+    } finally {
+        hostConfigJsonBusy = false;
+        if (field) field.readOnly = false;
+        if (discardBtn) discardBtn.disabled = false;
+        if (hostConfigJsonBase !== null) {
+            const currentValid = (() => {
+                try {
+                    const obj = JSON.parse(field?.value || '');
+                    return obj && typeof obj === 'object' && !Array.isArray(obj) && JSON.stringify(obj) !== hostConfigJsonBase;
+                } catch {
+                    return false;
+                }
+            })();
+            if (saveBtn) saveBtn.disabled = !currentValid || !isHostCatRelayOnline();
+        }
+    }
 });
 
 window.addEventListener('online', updateConnectivity);

@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ModelCat · 渠道节点</title>
-<link rel="stylesheet" href="/workspace.css?v=ux9">
+<link rel="stylesheet" href="/workspace.css?v=ux10">
 <link rel="icon" href="/modelcat.svg" type="image/svg+xml">
 <body class="workspace">
 <div id="standalone-docking" class="docking-overlay" data-docking="idle" data-docking-scope="window" aria-label="正在对接工作区" hidden></div>
@@ -1069,7 +1069,7 @@ if (stopCoreLink) {
         if (embedded) {
             if (runtimeHealth?.target_mode === 'remote_vps') {
                 clearStopCoreArm();
-                parent.postMessage({ type: 'host', action: 'settings' }, '*');
+                parent.postMessage({ type: 'host', action: 'settings', section: 'runtime' }, '*');
                 return;
             }
             const inflight = Number(nodeSnapshot?.active || 0);
@@ -3007,7 +3007,13 @@ setInterval(refreshActivity, 500);
 
 navigation.onNavigate(tab => showPage(tab, true));
 document.querySelectorAll('[data-open-tab]').forEach(button => {
-    button.addEventListener('click', () => showPage(button.dataset.openTab, true));
+    button.addEventListener('click', () => {
+        if (embedded && button.dataset.openTab === 'network') {
+            parent.postMessage({ type: 'host', action: 'settings', section: 'cat-relay' }, '*');
+            return;
+        }
+        showPage(button.dataset.openTab, true);
+    });
 });
 $('#open-quote').onclick = () => {
     showPage('seller');
@@ -3024,6 +3030,10 @@ $('#open-bind-node').onclick = () => {
 
 window.modelcatConnections.configure(api, refresh, {
     openCatRelaySettings() {
+        if (embedded) {
+            parent.postMessage({ type: 'host', action: 'settings', section: 'cat-relay' }, '*');
+            return;
+        }
         const alreadyNetwork = currentPage === 'network';
         showPage('network', true);
         if (alreadyNetwork && token) void loadCatRelaySettings(true);

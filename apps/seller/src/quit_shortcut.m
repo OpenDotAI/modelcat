@@ -78,6 +78,9 @@ int modelcat_launch_application(const char *app_path, const char *const *argv, s
     @autoreleasepool {
         NSString *path = [NSString stringWithUTF8String:app_path];
         if (!path) return -1;
+        if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
+            return -1;
+        }
         NSURL *url = [NSURL fileURLWithPath:path];
         if (!url) return -1;
 
@@ -93,6 +96,7 @@ int modelcat_launch_application(const char *app_path, const char *const *argv, s
         config.createsNewApplicationInstance = YES;
         config.activates = YES;
         config.addsToRecentItems = NO;
+        config.promptsUserIfNeeded = NO;
         config.arguments = args;
 
         dispatch_semaphore_t done = dispatch_semaphore_create(0);
