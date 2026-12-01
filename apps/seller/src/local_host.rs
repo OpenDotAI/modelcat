@@ -91,6 +91,35 @@ pub struct TargetModeView {
     pub bind: String,
     pub remote_url: Option<String>,
     pub remote_label: Option<String>,
+    pub legacy_vm_available: bool,
+}
+
+fn has_limactl_in_runtime(runtime_dir: &Path) -> bool {
+    runtime_dir.join("lima/bin/limactl").is_file()
+}
+
+pub fn legacy_vm_available_in(resource_dir: Option<&Path>) -> bool {
+    if std::env::var_os("MODELCAT_VM_DEV_DATA").is_some_and(|v| !v.is_empty()) {
+        return true;
+    }
+    if let Some(runtime_dir) = std::env::var_os("MODELCAT_VM_RUNTIME") {
+        if has_limactl_in_runtime(Path::new(&runtime_dir)) {
+            return true;
+        }
+    }
+    if let Some(res_dir) = resource_dir {
+        if has_limactl_in_runtime(&res_dir.join("vm-runtime")) {
+            return true;
+        }
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| {
+            exe.parent()?
+                .parent()
+                .map(|contents| contents.join("Resources/vm-runtime"))
+        })
+        .is_some_and(|runtime_dir| has_limactl_in_runtime(&runtime_dir))
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -336,6 +365,7 @@ struct RunningLocalHost {
 
 pub struct LocalHostState {
     config_path: RwLock<PathBuf>,
+    resource_dir: RwLock<Option<PathBuf>>,
     mode: RwLock<TargetMode>,
     allowed_origin: RwLock<Option<String>>,
     exit_requested: AtomicBool,
@@ -360,6 +390,7 @@ impl LocalHostState {
         let origin = origin_for_mode(&mode);
         Self {
             config_path: RwLock::new(path),
+            resource_dir: RwLock::new(None),
             mode: RwLock::new(mode),
             allowed_origin: RwLock::new(origin),
             exit_requested: AtomicBool::new(false),
@@ -382,6 +413,22 @@ impl LocalHostState {
         *self.mode.write().unwrap_or_else(|e| e.into_inner()) = loaded.clone();
         self.set_allowed_origin(origin_for_mode(&loaded));
         loaded
+    }
+
+    pub fn set_resource_dir(&self, path: Option<PathBuf>) {
+        *self
+            .resource_dir
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = path;
+    }
+
+    pub fn is_legacy_vm_available(&self) -> bool {
+        let res_dir = self
+            .resource_dir
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        legacy_vm_available_in(res_dir.as_deref())
     }
 
     pub fn config_path(&self) -> PathBuf {
@@ -455,6 +502,7 @@ impl LocalHostState {
         );
 
         // Reuse an already running in-process server if it matches the configured bind.
+        let legacy_vm_available = self.is_legacy_vm_available();
         {
             let mut running = self.running.lock().await;
             if let Some(srv) = running.as_ref() {
@@ -471,6 +519,7 @@ impl LocalHostState {
                         bind: srv.actual_bind.clone(),
                         remote_url: None,
                         remote_label: None,
+                        legacy_vm_available,
                     });
                 }
             }
@@ -491,6 +540,7 @@ impl LocalHostState {
                 bind: addr.to_string(),
                 remote_url: None,
                 remote_label: None,
+                legacy_vm_available,
             });
         }
 
@@ -539,12 +589,14 @@ impl LocalHostState {
             bind: actual_bind,
             remote_url: None,
             remote_label: None,
+            legacy_vm_available,
         })
     }
 
     pub async fn current_view(&self) -> TargetModeView {
         let mode = self.current_mode();
         let remote_token_present = has_remote_token();
+        let legacy_vm_available = self.is_legacy_vm_available();
         match mode {
             TargetMode::LocalHost { bind } => {
                 {
@@ -560,6 +612,7 @@ impl LocalHostState {
                             bind: srv.actual_bind.clone(),
                             remote_url: None,
                             remote_label: None,
+                            legacy_vm_available,
                         };
                     }
                 }
@@ -575,6 +628,7 @@ impl LocalHostState {
                             bind: addr.to_string(),
                             remote_url: None,
                             remote_label: None,
+                            legacy_vm_available,
                         };
                     }
                     let origin = format!("http://{addr}");
@@ -590,6 +644,7 @@ impl LocalHostState {
                         bind: addr.to_string(),
                         remote_url: None,
                         remote_label: None,
+                        legacy_vm_available,
                     };
                 }
                 TargetModeView {
@@ -601,6 +656,7 @@ impl LocalHostState {
                     bind,
                     remote_url: None,
                     remote_label: None,
+                    legacy_vm_available,
                 }
             }
             TargetMode::RemoteVps { base_url, label } => {
@@ -620,6 +676,7 @@ impl LocalHostState {
                     bind: DEFAULT_LOCAL_BIND.to_owned(),
                     remote_url: Some(base_url),
                     remote_label: label,
+                    legacy_vm_available,
                 }
             }
             TargetMode::LegacyVm => {
@@ -633,6 +690,7 @@ impl LocalHostState {
                     bind: DEFAULT_LOCAL_BIND.to_owned(),
                     remote_url: None,
                     remote_label: None,
+                    legacy_vm_available,
                 }
             }
         }
@@ -657,6 +715,7 @@ impl LocalHostState {
         save_target_mode(&path, &normalized)?;
         *self.mode.write().unwrap_or_else(|e| e.into_inner()) = normalized.clone();
 
+        let legacy_vm_available = self.is_legacy_vm_available();
         match &normalized {
             TargetMode::LocalHost { .. } => {
                 self.start_local_host_locked().await
@@ -679,6 +738,7 @@ impl LocalHostState {
                     bind: DEFAULT_LOCAL_BIND.to_owned(),
                     remote_url: Some(base_url.clone()),
                     remote_label: label.clone(),
+                    legacy_vm_available,
                 })
             }
             TargetMode::LegacyVm => {
@@ -693,6 +753,7 @@ impl LocalHostState {
                     bind: DEFAULT_LOCAL_BIND.to_owned(),
                     remote_url: None,
                     remote_label: None,
+                    legacy_vm_available,
                 })
             }
         }
@@ -931,5 +992,28 @@ mod tests {
                 );
             });
         });
+    }
+
+    #[test]
+    fn legacy_vm_availability_detects_bundled_limactl_in_resources() {
+        let dir = std::env::temp_dir().join(format!("legacy-vm-res-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = LocalHostState::from_config_path(dir.join(TARGET_MODE_FILE));
+        state.set_resource_dir(Some(dir.clone()));
+
+        let env_configured = std::env::var_os("MODELCAT_VM_DEV_DATA")
+            .is_some_and(|v| !v.is_empty())
+            || std::env::var_os("MODELCAT_VM_RUNTIME")
+                .is_some_and(|v| has_limactl_in_runtime(Path::new(&v)));
+        if !env_configured {
+            assert!(!state.is_legacy_vm_available());
+        }
+
+        let limactl = dir.join("vm-runtime/lima/bin/limactl");
+        std::fs::create_dir_all(limactl.parent().unwrap()).unwrap();
+        std::fs::write(&limactl, b"#!/bin/sh\n").unwrap();
+        assert!(state.is_legacy_vm_available());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

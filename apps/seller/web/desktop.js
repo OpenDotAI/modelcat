@@ -71,6 +71,10 @@ function selectedTargetRadio() {
     return byId('target-mode-selector')?.querySelector('input[name="target-mode"]:checked')?.value || 'local_host';
 }
 
+function isLegacyVmBlocked(selected = selectedTargetRadio()) {
+    return selected === 'legacy_vm' && targetInfo?.legacy_vm_available === false;
+}
+
 function updateTargetFormFields(selected) {
     const localFields = byId('target-local-fields');
     const remoteFields = byId('target-remote-fields');
@@ -81,6 +85,11 @@ function updateTargetFormFields(selected) {
     legacyFields.hidden = selected !== 'legacy_vm';
     byId('target-local-bind').required = selected === 'local_host';
     byId('target-remote-url').required = selected === 'remote_vps';
+    const legacyBlocked = isLegacyVmBlocked(selected);
+    const legacyWarning = byId('target-legacy-unavailable');
+    if (legacyWarning) legacyWarning.hidden = !legacyBlocked;
+    const applyBtn = byId('target-mode-apply');
+    if (applyBtn) applyBtn.disabled = switchingTarget || legacyBlocked;
 }
 
 function updateHostEndpoints(view) {
@@ -309,7 +318,7 @@ function render() {
         el.hidden = !legacy;
     }
     const applyBtn = byId('target-mode-apply');
-    if (applyBtn) applyBtn.disabled = switchingTarget;
+    if (applyBtn) applyBtn.disabled = switchingTarget || isLegacyVmBlocked();
     updateConnectivity();
 }
 
@@ -500,7 +509,8 @@ function savePage() {
 
 async function openPage(destination, moveFocus = false, restoreOrigin) {
     if (isLegacyVm() && !verified && destination !== 'settings') destination = 'overview';
-    if (!isLegacyVm() && (destination === 'tools' || destination === 'account')) destination = 'overview';
+    if (!isLegacyVm() && destination === 'tools') destination = 'local';
+    if (!isLegacyVm() && destination === 'account') destination = 'overview';
     const next = navigation.pageFor(destination);
     if (!next) return;
     if (stopping || (!running && destination === 'network')) return;
@@ -798,7 +808,7 @@ async function restoreLocalHost() {
     runtimeHealth = { vm_running: true, node_running: true };
     status.textContent = params.get('status') || '';
     const requestedPage = navigation.pageFor(params.get('page'))?.id || 'overview';
-    page = (requestedPage === 'tools' || requestedPage === 'account') ? 'overview' : requestedPage;
+    page = requestedPage === 'tools' ? 'local' : requestedPage === 'account' ? 'overview' : requestedPage;
     savePage();
     render();
     if (usesGuest(page)) {
@@ -823,7 +833,7 @@ async function restoreRemoteVps(target) {
         render();
         return;
     }
-    page = (requestedPage === 'tools' || requestedPage === 'account') ? 'overview' : requestedPage;
+    page = requestedPage === 'tools' ? 'local' : requestedPage === 'account' ? 'overview' : requestedPage;
     savePage();
     render();
     if (usesGuest(page)) {
@@ -920,6 +930,10 @@ byId('target-mode-form')?.addEventListener('submit', async event => {
         mode = { mode: 'remote_vps', base_url: baseUrl, label: label || null };
         remoteToken = tokenInput || null;
     } else {
+        if (isLegacyVmBlocked('legacy_vm')) {
+            feedback.textContent = '当前轻量预览版未打包 Lima 虚拟机运行时，请使用本机轻量模式或远程 Linux VPS';
+            return;
+        }
         mode = { mode: 'legacy_vm' };
     }
 

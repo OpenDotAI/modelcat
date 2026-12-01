@@ -305,8 +305,10 @@ html:has(> .workspace.embedded) { overscroll-behavior-y: none; }
     min-width: 0; padding: .3rem 0; line-height: 1.35;
     overflow-wrap: anywhere; font-size: .94rem;
 }
-.order-feedback { margin-top: .25rem; }
-#gateway-time:not(:empty) { margin-inline-start: .6em; color: var(--muted); font-variant-numeric: tabular-nums; }
+.order-feedback { display: flex; flex-wrap: wrap; align-items: baseline; gap: .2rem .55rem; margin-top: .25rem; }
+#gateway-time:empty { display: none; }
+#gateway-time:not(:empty) { color: var(--muted); font-variant-numeric: tabular-nums; }
+.workspace-main section #open-bind-node { color: var(--accent); margin: 0; padding: 0 .25rem; min-height: 0; }
 #node-status { color: var(--muted); overflow-wrap: anywhere; }
 .row { display: flex; flex-wrap: wrap; gap: 1rem; }
 .row > div { min-width: 3rem; }

@@ -61,7 +61,7 @@
                 <button type="button" id="order-model-list-action" hidden class="panel-action" data-panel-label="查看模型" data-panel-close="收起模型" aria-controls="order-models" aria-expanded="false">查看模型</button>
                 <button type="button" id="open-quote" class="quiet-button" hidden></button>
             </div>
-            <div class="order-feedback"><span id="node-status" role="status"></span><span id="gateway-time" aria-live="off"></span></div>
+            <div class="order-feedback"><span id="node-status" role="status"></span><span id="gateway-time" aria-live="off"></span><button type="button" id="open-bind-node" class="quiet-button" hidden>去绑定节点 <span aria-hidden="true">›</span></button></div>
         </div>
         <label class="seller-toggle"><span id="order-action">读取中</span>
             <span class="order-switch">
@@ -171,6 +171,7 @@
         <small class="muted" id="quote-price-source"></small>
         <button class="quiet-button" data-icon="refresh" id="discover-models">刷新可用模型</button>
     </header>
+    <p class="ledger-note" id="quote-policy-note">为保护个人订阅账号安全，仅 API Key 与本地 Ollama 模型支持对外报价接单；AGY / Codex OAuth 账号默认用于本地多号池调用。</p>
     <div class="quote-actions controls">
         <label class="quote-search-field"><span data-icon="search" aria-hidden="true"></span><input id="quote-search" type="search" placeholder="搜索模型或来源" aria-label="搜索模型或来源"></label>
         <small id="quote-autosaved" role="status"></small><small id="quote-feedback" class="quote-result" role="status"></small>
@@ -184,9 +185,8 @@
         <button type="button" class="panel-action" data-panel-label="手动添加模型" data-panel-close="收起" aria-controls="offer-form" aria-expanded="false">手动添加模型</button>
         <form id="offer-form" hidden>
             <input name="model" placeholder="对外模型 ID" required>
-            <select name="provider">
+            <select name="provider" id="manual-provider">
                 <option value="custom">已配置 API / 本地模型</option>
-                <option value="codex">Codex</option>
             </select>
             <input name="upstream_model" placeholder="厂商模型 ID" required>
             <input name="input_price_per_m" placeholder="输入单价 / M" required>
@@ -1115,6 +1115,8 @@ function showSellerView(view) {
         button.setAttribute('aria-pressed', String(active));
         document.getElementById(button.getAttribute('aria-controls')).hidden = !active;
     }
+    const bindNodeLink = $('#open-bind-node');
+    if (bindNodeLink) bindNodeLink.hidden = !nodeSnapshot || Boolean(nodeSnapshot.binding) || (currentPage === 'seller' && sellerView === 'node');
     if ((view === 'review' || view === 'saved') && nodeSnapshot?.binding) void loadGatewayAccount('quotes');
 }
 document.querySelectorAll('[data-seller-view]').forEach(button => {
@@ -1181,7 +1183,8 @@ function renderWorkspaceRuntime() {
         gateway: gatewayState,
         gatewayUrl: s?.binding?.gateway_url,
         hasCloud: s?.local_models?.some(id => !localIds.has(id)),
-        hasLocal: s?.local_models?.some(id => localIds.has(id))
+        hasLocal: s?.local_models?.some(id => localIds.has(id)),
+        vmWorkspace: Boolean(s?.vm_workspace)
     });
     visuals.stateBadge($('#topology-status'), workspaceState, healthText(workspaceRunning, '运行中', '已停止'));
     visuals.stateBadge($('#connection'), gatewayState, '网关' + gateway);
@@ -1233,6 +1236,8 @@ function renderWorkspaceRuntime() {
     }
     const statusLine = $('#node-status');
     if (statusLine.textContent !== summary) statusLine.textContent = summary;
+    const bindNodeLink = $('#open-bind-node');
+    if (bindNodeLink) bindNodeLink.hidden = !s || Boolean(s.binding) || (currentPage === 'seller' && sellerView === 'node');
 
     const rt = s?.runtime;
     let timing = '';
@@ -1311,6 +1316,17 @@ async function refresh() {
     const isOllamaOffer = offer => offer.provider === 'custom' && (s.ollama_models || []).includes(offer.upstream_model);
     const isClaudeApiOffer = offer => offer.provider === 'claude' && offer.upstream_model.startsWith('claude-api/');
     const connectionFor = id => (s.connections || []).find(connection => (connection.models || []).some(model => model.id === id));
+
+    const manualProvider = $('#manual-provider');
+    if (manualProvider) {
+        const legacyCodex = manualProvider.querySelector('option[value="codex"]');
+        if (s.vm_workspace) {
+            if (!legacyCodex) manualProvider.append(new Option('Codex', 'codex'));
+        } else if (legacyCodex) {
+            if (manualProvider.value === 'codex') manualProvider.value = 'custom';
+            legacyCodex.remove();
+        }
+    }
 
     renderDiscovered(s);
     renderReferencePrices(s.reference_prices);
@@ -1972,8 +1988,11 @@ function updateBillingOnEntry() {
         $('#balance-value').textContent = '—';
         $('#earnings').replaceChildren();
         $('#confirmed').replaceChildren();
-        renderLedger();
     }
+    if (!ledgerManual) {
+        selectLedger(nodeSnapshot?.binding?.node_id ? 'earnings' : 'local-usage');
+    }
+    renderLedger();
     if (binding && gatewayAccount?.binding === binding && gatewayAccount.account) {
         showLedgerAccount(gatewayAccount.account, binding, gatewayAccount.received);
         ledgerChecked = gatewayAccount.received;
@@ -2412,6 +2431,11 @@ $('#open-quote').onclick = () => {
     title.focus({ preventScroll: true });
     title.scrollIntoView({ block: 'start' });
 };
+$('#open-bind-node').onclick = () => {
+    showPage('seller', true);
+    showSellerView('node');
+    $('#choose-binding')?.focus();
+};
 
 window.modelcatConnections.configure(api, refresh);
 window.modelcatLauncher?.configure(api, notify, {
@@ -2432,6 +2456,11 @@ $('.topology-panel .topology').addEventListener('click', event => {
         } else {
             showPage('local', true);
         }
+        return;
+    }
+    if (node.dataset.node === 'gateway') {
+        showPage('seller', true);
+        showSellerView('node');
         return;
     }
     showPage('models', true);

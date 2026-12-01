@@ -118,9 +118,10 @@
                 </a>` : `<img src="${topology.dataset.logo}" alt="">`}
             </div>
             ${workspaceDiagram
-                ? topologyNode('agent', 'terminal', '工作区 Agent', '打开工具管理') +
+                ? topologyNode('agent', 'terminal', '本机 Agent / CLI', '打开本地启动台') +
                   topologyNode('cloud', 'cloud', '云端 LLM', '管理云端模型连接') +
-                  topologyNode('localModel', 'chip', '本地 LLM', '管理本地模型连接') + topologyNode('gateway', 'gateway', '平台网关') +
+                  topologyNode('localModel', 'chip', '本地 LLM', '管理本地模型连接') +
+                  topologyNode('gateway', 'gateway', '平台网关', '前往节点绑定') +
                   topologyNode('subscriber', 'account', '订阅者')
                 : ['cloud','chip','terminal','coins'].map(symbol =>
                     `<span class="intro-node topology-tile" data-symbol="${symbol}" aria-hidden="true">${icon(symbol)}</span>`).join('')}`;
@@ -132,7 +133,8 @@
 
     function topologyState({
         workspace = 'idle', models = 'idle', gateway = 'idle', active = 0,
-        gatewayUrl, agentRunning = false, subscriberActive = false, hasCloud = false, hasLocal = false
+        gatewayUrl, agentRunning = false, subscriberActive = false, hasCloud = false, hasLocal = false,
+        vmWorkspace = false
     }) {
         if (!workspaceDiagram) return;
         topology.dataset.workspace = workspace;
@@ -142,13 +144,22 @@
             cloud: hasCloud ? 'online' : 'idle', localModel: hasLocal ? 'online' : 'idle'
         } : {client: workspace, vm: workspace, models, gateway};
         if (workspaceDiagram) {
+            const agentTile = topology.querySelector('[data-node="agent"]');
+            const agentLabel = vmWorkspace ? '工作区 Agent' : '本机 Agent / CLI';
+            const agentAction = vmWorkspace ? '打开工具管理' : '打开本地启动台';
+            if (agentTile) {
+                if (agentTile.lastElementChild.textContent !== agentLabel) agentTile.lastElementChild.textContent = agentLabel;
+                agentTile.title = agentAction;
+                agentTile.setAttribute('aria-label', `${agentLabel}，${agentAction}`);
+            }
             const gatewayTile = topology.querySelector('[data-node="gateway"]');
             let host = '';
             try { if (gatewayUrl) host = new URL(gatewayUrl).host; } catch {}
             const label = host || '平台网关';
             if (gatewayTile.lastElementChild.textContent !== label) gatewayTile.lastElementChild.textContent = label;
-            gatewayTile.title = label;
-            topology.setAttribute('aria-label', `工作区 Agent 调用 ModelCat API。ModelCat 接入云端 LLM（${hasCloud ? '已配置' : '未配置'}）和本地 LLM（${hasLocal ? '已配置' : '未配置'}），可通过${label}向订阅者提供已发布的模型。订阅者从网关发起请求。`);
+            gatewayTile.title = '前往节点绑定';
+            gatewayTile.setAttribute('aria-label', `${label}，前往节点绑定`);
+            topology.setAttribute('aria-label', `${agentLabel} 调用 ModelCat API。ModelCat 接入云端 LLM（${hasCloud ? '已配置' : '未配置'}）和本地 LLM（${hasLocal ? '已配置' : '未配置'}），可通过${label}向订阅者提供已发布的模型。订阅者从网关发起请求。`);
         }
         for (const [node, state] of Object.entries(states)) {
             const tile = topology.querySelector('[data-node="' + node + '"]');

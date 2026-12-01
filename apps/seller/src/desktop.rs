@@ -16,6 +16,30 @@ fn ensure_vm_monitor_started(app: &tauri::AppHandle) {
     }
 }
 
+fn sync_workspace_tools_menu_label(app: &tauri::AppHandle, is_legacy_vm: bool) {
+    let label = if is_legacy_vm {
+        "工具管理"
+    } else {
+        "打开启动台"
+    };
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(menu) = app_handle.menu() else {
+            return;
+        };
+        if let Ok(items) = menu.items() {
+            for item in items {
+                if let MenuItemKind::Submenu(submenu) = item {
+                    if let Some(MenuItemKind::MenuItem(tools)) = submenu.get("workspace-tools") {
+                        let _ = tools.set_text(label);
+                        return;
+                    }
+                }
+            }
+        }
+    });
+}
+
 fn handle_desktop_quit(app: &tauri::AppHandle) {
     let local_host = app.state::<Arc<LocalHostState>>().inner().clone();
     if local_host.is_legacy_vm() {
@@ -99,10 +123,14 @@ async fn host_target_set(
     if window.label() != "main" {
         return Err("请在 ModelCat 主窗口切换连接目标".into());
     }
+    if matches!(mode, TargetMode::LegacyVm) && !state.is_legacy_vm_available() {
+        return Err("当前轻量预览版未打包 Lima 虚拟机运行时，请使用本机轻量模式或远程 Linux VPS".into());
+    }
     let view = state
         .set_target_mode(mode, remote_token)
         .await
         .map_err(|error| format!("{error:#}"))?;
+    sync_workspace_tools_menu_label(&app, view.mode == "legacy_vm");
     if view.mode == "legacy_vm" {
         ensure_vm_monitor_started(&app);
     }
@@ -353,7 +381,7 @@ pub fn run() -> Result<()> {
             let menu = Menu::default(app)?;
             let settings = MenuItem::with_id(app, "desktop-settings", "设置…", true, Some("CmdOrCtrl+,"))?;
             let stop = MenuItem::with_id(app, "stop-workspace", "停止工作区", true, None::<&str>)?;
-            let tools = MenuItem::with_id(app, "workspace-tools", "工具管理", true, None::<&str>)?;
+            let tools = MenuItem::with_id(app, "workspace-tools", "打开启动台", true, None::<&str>)?;
             if let Some(MenuItemKind::Submenu(application)) = menu.items()?.first() {
                 #[cfg(target_os = "macos")]
                 {
@@ -376,7 +404,14 @@ pub fn run() -> Result<()> {
             }
             let page = match event.id().as_ref() {
                 "desktop-settings" => "settings",
-                "workspace-tools" => "tools",
+                "workspace-tools" => {
+                    let local_host = app.state::<Arc<LocalHostState>>().inner();
+                    if local_host.is_legacy_vm() {
+                        "tools"
+                    } else {
+                        "local"
+                    }
+                }
                 _ => return,
             };
             if let Some(window) = app.get_webview_window("main") {
@@ -403,7 +438,9 @@ pub fn run() -> Result<()> {
                     PathBuf::from(channel_node::state::data_dir()).join(TARGET_MODE_FILE)
                 });
             let local_host = app.state::<Arc<LocalHostState>>().inner().clone();
+            local_host.set_resource_dir(app.path().resource_dir().ok());
             let initial_mode = local_host.configure_path(target_config);
+            sync_workspace_tools_menu_label(app.handle(), matches!(initial_mode, TargetMode::LegacyVm));
 
             let appearance = saved_appearance(app.handle()).unwrap_or_default();
             app.set_theme(appearance.theme());
