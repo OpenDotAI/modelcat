@@ -146,15 +146,37 @@
         return { badge: 'OpenAI API', tone: 'cloud', icon: 'cloud' };
     }
 
+    const DEFAULT_CAT_GATEWAY_URL = 'https://token.opendot.pro';
+    const CAT_REGION_LABELS = {
+        sg: '新加坡 (sg)',
+        my: '马来西亚 (my)',
+        us: '美国 (us)',
+        kr: '韩国 · 首尔 (kr)',
+        jp: '日本 (jp)',
+    };
+
+    function formatCatRegion(region) {
+        const key = String(region || '').trim().toLowerCase();
+        if (!key) return '';
+        return CAT_REGION_LABELS[key] || key;
+    }
+
     function proxyChipInfo(policy) {
-        if (!policy || policy.mode === 'inherit_workspace') return { text: '跟随工作区', strict: false };
+        if (!policy || policy.mode === 'inherit_workspace') return { text: '全局代理', strict: false };
         if (policy.mode === 'direct') return { text: '直连', strict: false };
+        if (policy.mode === 'cat_relay') {
+            const host = formatHost(policy.gateway_url) || 'token.opendot.pro';
+            const regionLabel = formatCatRegion(policy.region);
+            const strict = policy.strict_egress_lock !== false;
+            const text = regionLabel ? ('CAT 托管 · ' + regionLabel) : ('CAT 托管 · ' + host);
+            return { text, strict };
+        }
         if (policy.mode === 'dedicated_proxy') {
             const addr = policy.proxy_url || '未配置代理';
             const strict = policy.strict_egress_lock !== false;
-            return { text: addr + (strict ? ' · 严格锁' : ''), strict };
+            return { text: '独立代理 · ' + addr + (strict ? ' · 严格锁' : ''), strict };
         }
-        return { text: '跟随工作区', strict: false };
+        return { text: '全局代理', strict: false };
     }
 
     function poolHealthInfo(connection) {
@@ -339,7 +361,7 @@
         } else if (r.egress_proxy) {
             items.push(['出口代理', r.egress_proxy + (r.strict_egress_lock ? ' · 严格锁' : '')]);
         } else {
-            items.push(['出口模式', r.egress_mode === 'direct' ? '直连' : '跟随工作区']);
+            items.push(['出口模式', r.egress_mode === 'direct' ? '直连' : r.egress_mode === 'cat_relay' ? 'CAT 托管' : '全局代理']);
         }
         items.push(['首字延迟 (TTFT)', r.ttft_ms != null ? duration(r.ttft_ms) : (r.total_ms != null ? duration(r.total_ms) : '—')]);
         items.push(['HTTP 状态', r.http_status != null ? 'HTTP ' + r.http_status + ' · ' + meta.label : meta.label]);
@@ -674,6 +696,11 @@
     const networkPolicyBox = byId('connection-network-policy');
     const egressSegmented = byId('egress-mode-segmented');
     const egressModeSelect = byId('connection-egress-mode');
+    const catRelayFields = byId('connection-cat-relay-fields');
+    const catGatewayInput = byId('connection-cat-gateway');
+    const catRegionSelect = byId('connection-cat-region');
+    const catKeyInput = byId('connection-cat-key');
+    const catKeyHint = byId('connection-cat-key-hint');
     const proxyUrlField = byId('connection-proxy-url-field');
     const proxyUrlInput = byId('connection-proxy-url');
     const strictLockRow = byId('connection-strict-lock-row');
@@ -704,7 +731,9 @@
     }
 
     function setEgressMode(mode) {
-        const clean = ['dedicated_proxy', 'inherit_workspace', 'direct'].includes(mode) ? mode : 'dedicated_proxy';
+        const clean = ['cat_relay', 'dedicated_proxy', 'inherit_workspace', 'direct'].includes(mode)
+            ? mode
+            : 'dedicated_proxy';
         egressModeSelect.value = clean;
         for (const btn of egressSegmented.querySelectorAll('button[data-mode]')) {
             btn.setAttribute('aria-pressed', String(btn.dataset.mode === clean));
@@ -718,12 +747,29 @@
 
     function updateNetworkPolicyFields() {
         const showBox = !networkPolicyBox.hidden;
-        const dedicated = egressModeSelect.value === 'dedicated_proxy';
+        const mode = egressModeSelect.value;
+        const isCatRelay = mode === 'cat_relay';
+        const dedicated = mode === 'dedicated_proxy';
+        catRelayFields.hidden = !isCatRelay;
+        catGatewayInput.required = showBox && isCatRelay;
+        catGatewayInput.setCustomValidity('');
         proxyUrlField.hidden = !dedicated;
         proxyUrlInput.required = showBox && dedicated;
         proxyUrlInput.setCustomValidity('');
-        strictLockRow.hidden = egressModeSelect.value === 'direct';
+        strictLockRow.hidden = mode === 'direct';
     }
+
+    catGatewayInput.addEventListener('input', () => {
+        catGatewayInput.setCustomValidity('');
+        if (formError.textContent.includes('CAT 网关')) formError.textContent = '';
+    });
+    catGatewayInput.addEventListener('invalid', () => {
+        if (catGatewayInput.required && !catGatewayInput.value.trim()) {
+            const msg = '选择「CAT 托管」时请填写 CAT 网关地址（默认 ' + DEFAULT_CAT_GATEWAY_URL + '）';
+            catGatewayInput.setCustomValidity(msg);
+            formError.textContent = msg;
+        }
+    });
 
     proxyUrlInput.addEventListener('input', () => {
         proxyUrlInput.setCustomValidity('');
@@ -731,25 +777,62 @@
     });
     proxyUrlInput.addEventListener('invalid', () => {
         if (proxyUrlInput.required && !proxyUrlInput.value.trim()) {
-            const msg = '选择「独立代理」时请填写代理地址（如 socks5://127.0.0.1:10801），或改选「跟随工作区 / 直连」';
+            const msg = '选择「独立代理」时请填写代理地址（如 socks5://127.0.0.1:10801），或改选「CAT 托管 / 全局代理 / 直连」';
             proxyUrlInput.setCustomValidity(msg);
             formError.textContent = msg;
         }
     });
 
     function validatePolicyBeforeSubmit() {
-        if (!networkPolicyBox.hidden && egressModeSelect.value === 'dedicated_proxy' && !proxyUrlInput.value.trim()) {
-            const msg = '选择「独立代理」时请填写代理地址（如 socks5://127.0.0.1:10801），或改选「跟随工作区 / 直连」';
+        if (networkPolicyBox.hidden) return true;
+        const mode = egressModeSelect.value;
+        if (mode === 'dedicated_proxy' && !proxyUrlInput.value.trim()) {
+            const msg = '选择「独立代理」时请填写代理地址（如 socks5://127.0.0.1:10801），或改选「CAT 托管 / 全局代理 / 直连」';
             formError.textContent = msg;
             proxyUrlInput.focus();
+            return false;
+        }
+        if (mode === 'cat_relay' && !catGatewayInput.value.trim()) {
+            const msg = '选择「CAT 托管」时请填写 CAT 网关地址（默认 ' + DEFAULT_CAT_GATEWAY_URL + '）';
+            formError.textContent = msg;
+            catGatewayInput.focus();
             return false;
         }
         return true;
     }
 
-    function populateNetworkPolicy(policy, defaultMode = 'dedicated_proxy', defaultStrict = true) {
+    function ensureRegionOption(region) {
+        const clean = String(region || '').trim().toLowerCase();
+        if (!clean) {
+            catRegionSelect.value = '';
+            return;
+        }
+        let option = [...catRegionSelect.options].find(opt => opt.value === clean);
+        if (!option) {
+            option = document.createElement('option');
+            option.value = clean;
+            option.textContent = formatCatRegion(clean);
+            catRegionSelect.append(option);
+        }
+        catRegionSelect.value = clean;
+    }
+
+    function populateNetworkPolicy(policy, defaultMode = 'dedicated_proxy', defaultStrict = true, hasCatRelayKey = false) {
         const mode = policy?.mode || defaultMode;
         proxyUrlInput.value = mode === 'dedicated_proxy' ? (policy?.proxy_url || '') : '';
+        catGatewayInput.value = mode === 'cat_relay'
+            ? (policy?.gateway_url || DEFAULT_CAT_GATEWAY_URL)
+            : DEFAULT_CAT_GATEWAY_URL;
+        ensureRegionOption(mode === 'cat_relay' ? (policy?.region || '') : '');
+        catKeyInput.value = '';
+        catKeyInput.placeholder = hasCatRelayKey
+            ? '已保存专属 Key（留空保留，输入新 Key 可覆盖）'
+            : '留空则复用已绑定节点凭据，或填平台 API Key';
+        if (catKeyHint) {
+            catKeyHint.textContent = hasCatRelayKey
+                ? '已在本机钥匙串中保存专属 CAT 鉴权 Key；留空将沿用现有密钥。'
+                : '密钥加密保存在本机钥匙串，绝不以明文写入配置或接口返回。';
+        }
         strictLockInput.checked = policy?.strict_egress_lock ?? defaultStrict;
         ipProbeInput.value = policy?.ip_probe_url || '';
         policyAdvancedDetails.open = Boolean(policy?.ip_probe_url);
@@ -764,10 +847,20 @@
         };
         if (mode === 'dedicated_proxy') {
             policy.proxy_url = normalizeProxyUrl(proxyUrlInput.value);
+        } else if (mode === 'cat_relay') {
+            policy.gateway_url = (catGatewayInput.value.trim() || DEFAULT_CAT_GATEWAY_URL).replace(/\/+$/, '');
+            const region = catRegionSelect.value.trim().toLowerCase();
+            if (region) policy.region = region;
         }
         const probe = ipProbeInput.value.trim();
         if (probe) policy.ip_probe_url = probe;
         return policy;
+    }
+
+    function readCatRelayKey() {
+        if (egressModeSelect.value !== 'cat_relay') return null;
+        const raw = catKeyInput.value.trim();
+        return raw || null;
     }
 
     function setAgyAuth(mode) {
@@ -834,6 +927,7 @@
 
     function cancelAntigravity() {
         const attempt = antigravityAttempt;
+        closeAuthorizationWindow(attempt);
         antigravityAttempt = null;
         agyCallbackInput.value = '';
         agyPendingBox.hidden = true;
@@ -849,7 +943,7 @@
     }
 
     const openBrowser = byId('codex-open-browser');
-    async function launchBrowser(attempt) {
+    async function launchBrowser(attempt, provider = 'codex') {
         if (typeof embedded === 'undefined' || !embedded) {
             window.open(attempt.url, '_blank', 'noopener');
             return;
@@ -866,24 +960,30 @@
                 if (data.error) reject(new Error(data.error));
                 else resolve();
             };
-            parent.postMessage({ type: 'workspace-authorization', attempt: attempt.id }, '*', [channel.port2]);
+            parent.postMessage({ type: 'workspace-authorization', attempt: attempt.id, provider }, '*', [channel.port2]);
         });
     }
     openBrowser.onclick = () => {
-        if (deviceAttempt) void run(openBrowser, formError, () => launchBrowser(deviceAttempt));
+        if (deviceAttempt) void run(openBrowser, formError, () => launchBrowser(deviceAttempt, 'codex'));
     };
 
     async function openAntigravityBrowser(attempt) {
         const info = await api('/api/connections/antigravity/' + attempt.id + '/browser');
-        const targetUrl = info?.url || attempt.url;
+        const targetUrl = info?.authorize_url || info?.url || attempt.url;
         attempt.url = targetUrl;
         const parts = [];
         parts.push(attempt.loopback_listening
             ? '本地回调监听已就绪（' + (info?.redirect_uri || attempt.redirect_uri || 'http://localhost:51121/oauth-callback') + '）'
             : '本地 51121 端口不可用，请在完成授权后手动粘贴回调地址');
-        if (info?.proxy) parts.push('令牌换取将锁定经由代理 ' + info.proxy);
+        if (info?.proxy_display || info?.proxy) {
+            parts.push('授权与令牌换取均锁定经由 ' + (info.proxy_display || info.proxy));
+        }
         agyFlowHint.textContent = parts.join(' · ');
-        if (targetUrl) window.open(targetUrl, '_blank', 'noopener');
+        if (typeof embedded !== 'undefined' && embedded) {
+            await launchBrowser(attempt, 'antigravity');
+        } else if (targetUrl) {
+            window.open(targetUrl, '_blank', 'noopener');
+        }
     }
 
     agyOpenBrowser.onclick = () => {
@@ -933,6 +1033,7 @@
 
     function completeAntigravityFlow(attempt, connection) {
         if (attempt !== antigravityAttempt) return;
+        closeAuthorizationWindow(attempt);
         const wasEditing = Boolean(editing);
         antigravityAttempt = null;
         agyCallbackInput.value = '';
@@ -957,6 +1058,8 @@
                 label: form.elements.label.value.trim(),
                 network_policy: readNetworkPolicy(),
             };
+            const catKey = readCatRelayKey();
+            if (catKey) payload.cat_relay_key = catKey;
             const flow = await api('/api/connections/antigravity/start', payload);
             if (attempt !== antigravityAttempt) {
                 await api('/api/connections/antigravity/' + flow.id + '/cancel', {}).catch(() => {});
@@ -1038,6 +1141,8 @@
                 browser,
                 network_policy: readNetworkPolicy(),
             };
+            const catKey = readCatRelayKey();
+            if (catKey) payload.cat_relay_key = catKey;
             const flow = await api('/api/connections/codex/start', payload);
             if (attempt !== deviceAttempt) {
                 await api('/api/connections/codex/' + flow.id + '/cancel', {}).catch(() => {});
@@ -1291,7 +1396,8 @@
         populateNetworkPolicy(
             connection.network_policy,
             isAntigravity(connection) ? 'dedicated_proxy' : 'inherit_workspace',
-            true
+            true,
+            Boolean(connection.has_cat_relay_key)
         );
 
         byId('detected-models').hidden = !connection.models?.length;
@@ -1405,19 +1511,23 @@
             submit.textContent = (codexOauth || agy) ? '正在保存…' : '正在验证并保存…';
             try {
                 let value;
+                const catKey = readCatRelayKey();
                 if (codexOauth) {
                     const nextPolicy = readNetworkPolicy();
                     const orig = connections.find(c => c.id === editing);
                     const policyChanged = JSON.stringify(orig?.network_policy || {}) !== JSON.stringify(nextPolicy)
-                        || (orig?.enabled !== false) !== enabledInput.checked;
+                        || (orig?.enabled !== false) !== enabledInput.checked
+                        || Boolean(catKey);
                     if (policyChanged) {
+                        const codexPayload = {
+                            label,
+                            protocol: 'responses',
+                            network_policy: nextPolicy,
+                            enabled: enabledInput.checked,
+                        };
+                        if (catKey) codexPayload.cat_relay_key = catKey;
                         try {
-                            value = await api(endpoint, {
-                                label,
-                                protocol: 'responses',
-                                network_policy: nextPolicy,
-                                enabled: enabledInput.checked,
-                            });
+                            value = await api(endpoint, codexPayload);
                         } catch (err) {
                             if (String(err.message).includes('重新授权')) {
                                 value = await api(endpoint + '/rename', { label });
@@ -1429,12 +1539,14 @@
                         value = await api(endpoint + '/rename', { label });
                     }
                 } else if (agy) {
-                    value = await api(endpoint, {
+                    const agyPayload = {
                         label,
                         protocol: 'antigravity',
                         network_policy: readNetworkPolicy(),
                         enabled: enabledInput.checked,
-                    });
+                    };
+                    if (catKey) agyPayload.cat_relay_key = catKey;
+                    value = await api(endpoint, agyPayload);
                 } else {
                     const payload = {
                         label,
@@ -1442,7 +1554,10 @@
                         protocol,
                         key: local ? '' : form.elements.key.value,
                     };
-                    if (!local) payload.network_policy = readNetworkPolicy();
+                    if (!local) {
+                        payload.network_policy = readNetworkPolicy();
+                        if (catKey) payload.cat_relay_key = catKey;
+                    }
                     if (editing) payload.enabled = enabledInput.checked;
                     value = await saveWhenReachable(endpoint, payload);
                 }

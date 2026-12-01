@@ -154,6 +154,8 @@ pub(crate) struct ConnectionInput {
     #[serde(default)]
     network_policy: Option<AccountNetworkPolicy>,
     #[serde(default)]
+    cat_relay_key: Option<String>,
+    #[serde(default)]
     enabled: Option<bool>,
 }
 
@@ -223,18 +225,37 @@ pub(crate) fn redact_proxy_url(raw: &str) -> String {
 
 fn redacted_network_policy(policy: &AccountNetworkPolicy) -> AccountNetworkPolicy {
     let mut copy = policy.clone();
-    if let EgressMode::DedicatedProxy { proxy_url } = &mut copy.mode {
-        *proxy_url = redact_proxy_url(proxy_url);
+    match &mut copy.mode {
+        EgressMode::DedicatedProxy { proxy_url } => {
+            *proxy_url = redact_proxy_url(proxy_url);
+        }
+        EgressMode::CatRelay { auth_key_ref, .. } => {
+            // Never expose internal keychain key references or secrets in API views.
+            *auth_key_ref = None;
+        }
+        EgressMode::Direct | EgressMode::InheritWorkspace => {}
     }
     copy
 }
 
 fn egress_mode_str(mode: &EgressMode) -> &'static str {
     match mode {
+        EgressMode::CatRelay { .. } => "cat_relay",
         EgressMode::DedicatedProxy { .. } => "dedicated_proxy",
         EgressMode::Direct => "direct",
         EgressMode::InheritWorkspace => "inherit_workspace",
     }
+}
+
+pub(crate) fn validate_cat_relay_key_input(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    ensure!(
+        trimmed.len() <= 4096 && trimmed.bytes().all(|b| b.is_ascii_graphic()),
+        "CAT 鉴权 Key 格式无效"
+    );
+    Ok(Some(trimmed.to_owned()))
 }
 
 pub(crate) fn local_service_host(host: &str) -> bool {
@@ -376,6 +397,14 @@ impl Connection {
             })
         });
 
+        let has_cat_relay_key = matches!(
+            &self.network_policy.mode,
+            EgressMode::CatRelay {
+                auth_key_ref: Some(key_ref),
+                ..
+            } if crate::cat_relay::is_valid_cat_relay_key_ref(key_ref)
+        );
+
         json!({
             "plan": plan,
             "id": self.id,
@@ -386,26 +415,47 @@ impl Connection {
             "offer_provider": self.protocol.offer_provider(),
             "models": models,
             "network_policy": redacted_network_policy(&self.network_policy),
+            "has_cat_relay_key": has_cat_relay_key,
             "enabled": self.enabled,
             "antigravity_meta": antigravity_meta,
             "pool_health": pool_health,
         })
     }
 
-    fn http_client(&self, app: &App, config: &Config, streaming: bool) -> Result<Client> {
+    async fn http_client(&self, app: &App, config: &Config, streaming: bool) -> Result<Client> {
+        self.http_client_with_token(app, config, streaming, None)
+            .await
+    }
+
+    async fn http_client_with_token(
+        &self,
+        app: &App,
+        config: &Config,
+        streaming: bool,
+        cat_token: Option<&str>,
+    ) -> Result<Client> {
         if self.protocol.is_gemini_family()
             || self.oauth.is_some()
             || !matches!(self.network_policy.mode, EgressMode::InheritWorkspace)
         {
             return app
-                .proxy_clients
-                .client_for(&self.network_policy, config, streaming)
+                .client_for_policy_with_token(&self.network_policy, config, streaming, cat_token)
+                .await
                 .map_err(|e| anyhow!("出口代理策略错误：{e}"));
         }
         client(config, &self.base)
     }
 
     async fn discover(&self, app: &App, config: &Config) -> Result<Vec<String>> {
+        self.discover_with_token(app, config, None).await
+    }
+
+    async fn discover_with_token(
+        &self,
+        app: &App,
+        config: &Config,
+        cat_token: Option<&str>,
+    ) -> Result<Vec<String>> {
         if self.oauth.is_some() {
             return codex::discover(app, self, config).await;
         }
@@ -416,8 +466,8 @@ impl Connection {
         }
         if matches!(self.protocol, Protocol::GeminiApiKey) {
             let http = app
-                .proxy_clients
-                .client_for(&self.network_policy, config, false)
+                .client_for_policy_with_token(&self.network_policy, config, false, cat_token)
+                .await
                 .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
             return gemini::discover(self, &http).await;
         }
@@ -429,7 +479,7 @@ impl Connection {
         let url = Url::parse(&self.base)?.join("models")?;
         let host = url.host_str().unwrap_or_default();
         let local = local_service_host(host) || host.ends_with(".local");
-        let http = self.http_client(app, config, false)?;
+        let http = self.http_client_with_token(app, config, false, cat_token).await?;
         let response = self
             .protocol
             .authenticate(http.get(url), &self.key)
@@ -551,7 +601,9 @@ pub(crate) async fn update(
 
 async fn test_and_save(app: &App, id: Option<String>, input: ConnectionInput, test: ConnectionTest) -> Response {
     match if test.probe_only {
-        tested_connection(app, id, input).await.map(|(connection, _)| connection)
+        tested_connection(app, id, input)
+            .await
+            .map(|(connection, _, _)| connection)
     } else {
         save_connection(app, id, input).await
     } {
@@ -564,24 +616,58 @@ async fn test_and_save(app: &App, id: Option<String>, input: ConnectionInput, te
     }
 }
 
-fn merge_network_policy(
+pub(crate) fn merge_network_policy(
     incoming: Option<AccountNetworkPolicy>,
     original: Option<&Connection>,
 ) -> AccountNetworkPolicy {
     match (incoming, original) {
-        (Some(mut policy), Some(orig)) => {
-            if let (
-                EgressMode::DedicatedProxy { proxy_url: inc_url },
-                EgressMode::DedicatedProxy { proxy_url: orig_url },
-            ) = (&mut policy.mode, &orig.network_policy.mode)
-            {
-                if inc_url.trim() == redact_proxy_url(orig_url) {
-                    *inc_url = orig_url.clone();
+        (Some(mut policy), orig_opt) => {
+            match &mut policy.mode {
+                EgressMode::DedicatedProxy { proxy_url: inc_url } => {
+                    if let Some(EgressMode::DedicatedProxy { proxy_url: orig_url }) =
+                        orig_opt.map(|o| &o.network_policy.mode)
+                    {
+                        if inc_url.trim() == redact_proxy_url(orig_url) {
+                            *inc_url = orig_url.clone();
+                        }
+                    }
                 }
+                EgressMode::CatRelay {
+                    gateway_url,
+                    region,
+                    account_slot,
+                    auth_key_ref,
+                } => {
+                    if let Ok(normalized) = crate::cat_relay::validate_gateway_url(gateway_url) {
+                        *gateway_url = normalized;
+                    } else {
+                        *gateway_url = gateway_url.trim().to_owned();
+                    }
+                    if let Ok(normalized_region) =
+                        crate::cat_relay::normalize_region(region.as_deref())
+                    {
+                        *region = normalized_region;
+                    }
+                    *account_slot = account_slot
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    // NEVER trust a client-supplied keychain key reference.
+                    *auth_key_ref = orig_opt.and_then(|orig| match &orig.network_policy.mode {
+                        EgressMode::CatRelay {
+                            auth_key_ref: Some(orig_ref),
+                            ..
+                        } if crate::cat_relay::is_valid_cat_relay_key_ref(orig_ref) => {
+                            Some(orig_ref.clone())
+                        }
+                        _ => None,
+                    });
+                }
+                EgressMode::Direct | EgressMode::InheritWorkspace => {}
             }
             policy
         }
-        (Some(policy), None) => policy,
         (None, Some(orig)) => orig.network_policy.clone(),
         (None, None) => AccountNetworkPolicy::default(),
     }
@@ -591,7 +677,7 @@ async fn tested_connection(
     app: &App,
     id: Option<String>,
     input: ConnectionInput,
-) -> Result<(Connection, Option<Connection>)> {
+) -> Result<(Connection, Option<Connection>, Option<String>)> {
     let original = id
         .as_ref()
         .map(|id| {
@@ -610,7 +696,9 @@ async fn tested_connection(
 
     let config = app.config.read().await.clone();
     let network_policy = merge_network_policy(input.network_policy, original.as_ref());
-    ProxyClientCache::resolve_proxy(&network_policy, &config)
+    let cat_relay_key = validate_cat_relay_key_input(input.cat_relay_key.as_deref())?;
+    app.resolve_effective_proxy_url_with_token(&network_policy, &config, cat_relay_key.as_deref())
+        .await
         .map_err(|e| anyhow!("出口代理配置无效：{e}"))?;
 
     // Updating an existing Codex OAuth connection's metadata/proxy/enabled state
@@ -626,7 +714,7 @@ async fn tested_connection(
         if let Some(enabled) = input.enabled {
             updated.enabled = enabled;
         }
-        return Ok((updated, Some(orig.clone())));
+        return Ok((updated, Some(orig.clone()), cat_relay_key));
     }
 
     // Updating an existing Antigravity connection's metadata/proxy/enabled state
@@ -642,7 +730,7 @@ async fn tested_connection(
         if let Some(enabled) = input.enabled {
             updated.enabled = enabled;
         }
-        return Ok((updated, Some(orig)));
+        return Ok((updated, Some(orig), cat_relay_key));
     }
     ensure!(
         original
@@ -692,8 +780,10 @@ async fn tested_connection(
         network_policy,
         enabled,
     };
-    connection.models = connection.discover(app, &config).await?;
-    Ok((connection, original))
+    connection.models = connection
+        .discover_with_token(app, &config, cat_relay_key.as_deref())
+        .await?;
+    Ok((connection, original, cat_relay_key))
 }
 
 async fn save_connection(
@@ -701,9 +791,22 @@ async fn save_connection(
     id: Option<String>,
     input: ConnectionInput,
 ) -> Result<Connection> {
-    let (connection, original) = tested_connection(app, id, input).await?;
+    let (mut connection, original, cat_relay_key) = tested_connection(app, id, input).await?;
     let _guard = app.connection_setup.lock().await;
     let mut connections = saved()?;
+    if let EgressMode::CatRelay {
+        ref mut auth_key_ref,
+        ..
+    } = connection.network_policy.mode
+    {
+        if let Some(secret) = cat_relay_key {
+            let key_ref = crate::cat_relay::cat_relay_key_ref(&connection.id);
+            keychain::set(&key_ref, &secret)?;
+            *auth_key_ref = Some(key_ref);
+        }
+    } else {
+        let _ = keychain::delete(&crate::cat_relay::cat_relay_key_ref(&connection.id));
+    }
     if let Some(original) = original {
         let prior = connections
             .iter_mut()
@@ -846,6 +949,9 @@ pub(crate) async fn remove(State(app): State<Arc<App>>, Path(id): Path<String>) 
         entries.retain(|entry| entry.id != id);
         persist(&entries)
     });
+    if result.is_ok() {
+        let _ = keychain::delete(&crate::cat_relay::cat_relay_key_ref(&id));
+    }
     match result {
         Ok(()) => Json(json!({"ok":true})).into_response(),
         Err(error) => failure(StatusCode::INTERNAL_SERVER_ERROR, error),
@@ -1231,19 +1337,20 @@ pub(crate) async fn proxy_pooled(
         let buffer = oauth && req_body["stream"] != true;
         let is_stream = !buffer && (oauth || req_body["stream"] == true);
 
-        let route_res = (|| -> Result<(Client, Url)> {
+        let route_res = async {
             let base = Url::parse(&connection.base)?;
             if matches!(connection.protocol, Protocol::Ollama) {
-                return Ok((
+                return Ok::<_, anyhow::Error>((
                     crate::ollama::client().clone(),
                     base.join("v1/")?.join(resource)?,
                 ));
             }
             Ok((
-                connection.http_client(&app, &config, is_stream)?,
+                connection.http_client(&app, &config, is_stream).await?,
                 base.join(resource)?,
             ))
-        })();
+        }
+        .await;
 
         let (http, endpoint) = match route_res {
             Ok(pair) => pair,
@@ -1682,8 +1789,11 @@ pub(crate) async fn test_connection(
         .into_response()
     };
 
-    // Step 1: Resolve strict per-account proxy client (fail-closed, AB-2).
-    let resolved_proxy = match ProxyClientCache::resolve_proxy(&conn.network_policy, &cfg) {
+    // Step 1: Resolve strict per-account proxy client (fail-closed, AB-2), including CatRelay bridge.
+    let resolved_proxy = match app
+        .resolve_effective_proxy_url(&conn.network_policy, &cfg)
+        .await
+    {
         Ok(p) => p,
         Err(err) => {
             return build_report(
@@ -1705,11 +1815,21 @@ pub(crate) async fn test_connection(
             );
         }
     };
-    let egress_proxy: Option<String> = resolved_proxy.as_deref().map(redact_proxy_url);
+    let egress_proxy: Option<String> = match &conn.network_policy.mode {
+        EgressMode::CatRelay {
+            gateway_url,
+            region,
+            ..
+        } => Some(match region.as_deref().filter(|s| !s.is_empty()) {
+            Some(r) => format!("CAT 托管 · {gateway_url} ({r})"),
+            None => format!("CAT 托管 · {gateway_url}"),
+        }),
+        _ => resolved_proxy.as_deref().map(redact_proxy_url),
+    };
 
     let http = match app
         .proxy_clients
-        .client_for(&conn.network_policy, &cfg, false)
+        .client_for_resolved(resolved_proxy, false, true)
     {
         Ok(c) => c,
         Err(err) => {
@@ -2370,20 +2490,21 @@ async fn forward(
     let buffer = oauth && body["stream"] != true;
     let is_stream = !buffer && (oauth || body["stream"] == true);
     let config = app.config.read().await.clone();
-    let route = || -> Result<(Client, Url)> {
+    let route = async {
         let base = Url::parse(&connection.base)?;
         if matches!(connection.protocol, Protocol::Ollama) {
-            return Ok((
+            return Ok::<_, anyhow::Error>((
                 crate::ollama::client().clone(),
                 base.join("v1/")?.join(resource)?,
             ));
         }
         Ok((
-            connection.http_client(&app, &config, is_stream)?,
+            connection.http_client(&app, &config, is_stream).await?,
             base.join(resource)?,
         ))
-    };
-    let (client, endpoint) = match route() {
+    }
+    .await;
+    let (client, endpoint) = match route {
         Ok(value) => value,
         Err(error) => return failure(StatusCode::BAD_GATEWAY, error),
     };
@@ -2617,7 +2738,7 @@ mod tests {
                 let input = |key: &str| ConnectionInput {
                     label: "test".into(), base: format!("http://{address}"),
                     protocol: Protocol::Responses, key: key.into(),
-                    network_policy: None, enabled: None,
+                    network_policy: None, cat_relay_key: None, enabled: None,
                 };
                 let save = |key: &str, probe_only| test_and_save(&app, None, input(key), ConnectionTest { probe_only });
                 let response = save("fixture", false).await;
@@ -2659,7 +2780,7 @@ mod tests {
                 let app = App::open_for_mode(true).await.unwrap();
                 let connection = save_connection(&app, None, ConnectionInput { label:"local".into(),
                     base, protocol:Protocol::Responses, key:"fixture".into(),
-                    network_policy: None, enabled: None }).await.unwrap();
+                    network_policy: None, cat_relay_key: None, enabled: None }).await.unwrap();
                 let reply = run_trial_with_trace(app, &connection.model_id(0), "long answer", None, false).await;
                 assert_eq!(reply.status(), StatusCode::OK);
                 let body = axum::body::to_bytes(reply.into_body(), 65536).await.unwrap();
@@ -2682,6 +2803,7 @@ mod tests {
                     protocol: Protocol::Ollama,
                     key: String::new(),
                     network_policy: None,
+                    cat_relay_key: None,
                     enabled: None,
                 };
                 let app = App::open_for_mode(true).await.unwrap();
@@ -2777,6 +2899,7 @@ mod tests {
                     protocol: Protocol::Ollama,
                     key: String::new(),
                     network_policy: None,
+                    cat_relay_key: None,
                     enabled: None,
                 }).await.unwrap();
                 let model = connection.model_id(0);
@@ -3033,6 +3156,7 @@ mod tests {
                             strict_egress_lock: true,
                             ip_probe_url: Some("http://probe.fixture.invalid/ip".into()),
                         }),
+                        cat_relay_key: None,
                         enabled: Some(true),
                     },
                 )

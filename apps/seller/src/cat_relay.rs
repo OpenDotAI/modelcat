@@ -1,0 +1,1220 @@
+//! CAT Platform Managed Zero-MITM Relay Bridge.
+//!
+//! Spawns cached loopback HTTP proxy listeners (`127.0.0.1:0`) that bridge
+//! local `CONNECT <host>:<port>` (HTTPS / TLS — zero MITM) and plain HTTP
+//! proxy requests over authenticated WebSockets to a CAT gateway:
+//!
+//!   `wss://<gateway>/market/relay/tunnel?target=<host:port>[&account=<slot>][&region=<region>]`
+//!
+//! Security & anti-ban invariants:
+//! - Strict fail-closed: if the CAT gateway returns `401`, `403`, `502`, `503`,
+//!   or is unreachable, the bridge returns the corresponding HTTP error (`403`,
+//!   `502`, or `503`) and closes the socket. It NEVER falls back to direct
+//!   network or ambient `HTTPS_PROXY` environment variables.
+//! - Direct CAT dial: `tokio-tungstenite::connect_async` dials TCP+TLS directly
+//!   without consulting `HTTP_PROXY`/`HTTPS_PROXY`, so it can never recursively
+//!   proxy through itself.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{
+        client::IntoClientRequest,
+        http::{HeaderValue, StatusCode},
+        Error as WsError, Message,
+    },
+    MaybeTlsStream, WebSocketStream,
+};
+
+pub const DEFAULT_CAT_GATEWAY_URL: &str = "https://token.opendot.pro";
+pub const CAT_RELAY_KEY_PREFIX: &str = "cat_relay_key.";
+
+const MAX_HEAD_BYTES: usize = 16 * 1024;
+const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const CAT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const HALF_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Keychain key name for a connection's CAT relay authentication token.
+pub fn cat_relay_key_ref(conn_id: &str) -> String {
+    format!("{CAT_RELAY_KEY_PREFIX}{conn_id}")
+}
+
+/// Ensure a stored keychain key reference is strictly scoped to `cat_relay_key.*`.
+pub fn is_valid_cat_relay_key_ref(key_ref: &str) -> bool {
+    let Some(suffix) = key_ref.strip_prefix(CAT_RELAY_KEY_PREFIX) else {
+        return false;
+    };
+    !suffix.is_empty()
+        && suffix.len() <= 128
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Validate and normalize a CAT gateway origin URL.
+///
+/// Remote gateways MUST use `https://`. Loopback (`127.0.0.1`, `localhost`,
+/// `[::1]`) may use `http://` for local dev and offline tests. Credentials,
+/// non-root paths, queries, and fragments are rejected.
+pub fn validate_gateway_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("CAT 网关地址不能为空".into());
+    }
+    let url = reqwest::Url::parse(trimmed).map_err(|e| format!("CAT 网关地址无效：{e}"))?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| "CAT 网关地址缺少主机名".to_string())?;
+    let is_loopback = matches!(host, "127.0.0.1" | "localhost" | "[::1]");
+    match url.scheme() {
+        "https" => {}
+        "http" if is_loopback => {}
+        "http" => {
+            return Err("远程 CAT 网关必须使用 https://（仅本机回环允许 http://）".into());
+        }
+        other => {
+            return Err(format!("不支持的 CAT 网关协议：{other}://"));
+        }
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("CAT 网关地址不能包含用户名或密码".into());
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("CAT 网关地址不能包含查询参数或片段".into());
+    }
+    if !matches!(url.path(), "" | "/") {
+        return Err("CAT 网关地址必须为纯域名原点（不含路径）".into());
+    }
+    let mut normalized = format!("{}://{host}", url.scheme());
+    if let Some(port) = url.port() {
+        normalized.push_str(&format!(":{port}"));
+    }
+    Ok(normalized)
+}
+
+/// Validate and normalize an optional CAT egress region tag (e.g. `"sg"`, `"us"`).
+pub fn normalize_region(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.len() > 32
+        || !lower
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    {
+        return Err(format!("无效的 CAT 出口区域标识：{trimmed:?}"));
+    }
+    Ok(Some(lower))
+}
+
+/// Build the authenticated CAT relay WebSocket URL for a given `target` (`host:port`).
+pub fn build_tunnel_ws_url(
+    gateway_url: &str,
+    target: &str,
+    account_slot: Option<&str>,
+    region: Option<&str>,
+) -> Result<String, String> {
+    let normalized_gateway = validate_gateway_url(gateway_url)?;
+    let normalized_region = normalize_region(region)?;
+    let mut url =
+        reqwest::Url::parse(&normalized_gateway).map_err(|e| format!("CAT 网关地址无效：{e}"))?;
+    let ws_scheme = if url.scheme() == "https" { "wss" } else { "ws" };
+    url.set_scheme(ws_scheme)
+        .map_err(|_| "无法构造 WebSocket 协议地址".to_string())?;
+    url.set_path("/market/relay/tunnel");
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("target", target);
+        if let Some(slot) = account_slot.map(str::trim).filter(|s| !s.is_empty()) {
+            pairs.append_pair("account", slot);
+        }
+        if let Some(reg) = normalized_region.as_deref() {
+            pairs.append_pair("region", reg);
+        }
+    }
+    Ok(url.into())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct RelayKey {
+    gateway_url: String,
+    token_sha256: [u8; 32],
+    region: Option<String>,
+    account_slot: Option<String>,
+}
+
+#[derive(Clone)]
+struct BridgeConfig {
+    gateway_url: String,
+    token: String,
+    region: Option<String>,
+    account_slot: Option<String>,
+}
+
+struct BridgeEntry {
+    proxy_url: String,
+    shutdown: watch::Sender<bool>,
+    accept_task: tokio::task::JoinHandle<()>,
+}
+
+/// Manages cached local loopback HTTP proxy listeners backed by CAT relay WebSockets.
+pub struct CatRelayManager {
+    bridges: Mutex<HashMap<RelayKey, BridgeEntry>>,
+}
+
+impl Default for CatRelayManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CatRelayManager {
+    pub fn new() -> Self {
+        Self {
+            bridges: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Return a cached (or newly bound) loopback proxy URL (`http://127.0.0.1:<port>`)
+    /// keyed by `(gateway_url, token_sha256, region, account_slot)`.
+    pub async fn ensure_proxy(
+        &self,
+        gateway_url: &str,
+        token: &str,
+        region: Option<&str>,
+        account_slot: Option<&str>,
+    ) -> Result<String, String> {
+        let normalized_gateway = validate_gateway_url(gateway_url)?;
+        let normalized_region = normalize_region(region)?;
+        let token_trimmed = token.trim();
+        if token_trimmed.is_empty() {
+            return Err("CAT 托管鉴权令牌不能为空".into());
+        }
+        HeaderValue::from_str(&format!("Bearer {token_trimmed}"))
+            .map_err(|_| "CAT 托管鉴权令牌包含非法字符".to_string())?;
+        let normalized_slot = account_slot
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let token_sha256: [u8; 32] = Sha256::digest(token_trimmed.as_bytes()).into();
+        let key = RelayKey {
+            gateway_url: normalized_gateway.clone(),
+            token_sha256,
+            region: normalized_region.clone(),
+            account_slot: normalized_slot.clone(),
+        };
+
+        {
+            let guard = self.bridges.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get(&key) {
+                if !entry.accept_task.is_finished() {
+                    return Ok(entry.proxy_url.clone());
+                }
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("无法监听本地 CAT 中继代理端口：{e}"))?;
+        let local_addr: SocketAddr = listener
+            .local_addr()
+            .map_err(|e| format!("无法获取本地 CAT 中继代理地址：{e}"))?;
+        let proxy_url = format!("http://{local_addr}");
+
+        let mut guard = self.bridges.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get(&key) {
+            if !entry.accept_task.is_finished() {
+                drop(listener);
+                return Ok(entry.proxy_url.clone());
+            }
+        }
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let cfg = Arc::new(BridgeConfig {
+            gateway_url: normalized_gateway,
+            token: token_trimmed.to_owned(),
+            region: normalized_region,
+            account_slot: normalized_slot,
+        });
+        let accept_task = tokio::spawn(run_bridge_listener(listener, cfg, shutdown_rx));
+
+        guard.insert(
+            key,
+            BridgeEntry {
+                proxy_url: proxy_url.clone(),
+                shutdown: shutdown_tx,
+                accept_task,
+            },
+        );
+        Ok(proxy_url)
+    }
+
+    pub fn active_bridge_count(&self) -> usize {
+        self.bridges
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|entry| !entry.accept_task.is_finished())
+            .count()
+    }
+
+    /// Gracefully stop all local CAT relay listeners and active tunnel tasks.
+    pub fn shutdown(&self) {
+        let mut guard = self.bridges.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, entry) in guard.drain() {
+            let _ = entry.shutdown.send(true);
+            entry.accept_task.abort();
+        }
+    }
+}
+
+impl Drop for CatRelayManager {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+async fn run_bridge_listener(
+    listener: TcpListener,
+    cfg: Arc<BridgeConfig>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                let Ok((socket, _)) = accepted else {
+                    break;
+                };
+                let _ = socket.set_nodelay(true);
+                let conn_cfg = Arc::clone(&cfg);
+                let conn_shutdown = shutdown_rx.clone();
+                tokio::spawn(async move {
+                    handle_client_connection(socket, conn_cfg, conn_shutdown).await;
+                });
+            }
+        }
+    }
+}
+
+enum ParsedProxyRequest {
+    Connect {
+        target: String,
+        remainder: Vec<u8>,
+    },
+    PlainHttp {
+        target: String,
+        rewritten_head: Vec<u8>,
+        remainder: Vec<u8>,
+    },
+}
+
+enum TunnelDialError {
+    Unauthorized,
+    Forbidden,
+    RegionUnavailable,
+    BadGateway(String),
+}
+
+async fn handle_client_connection(
+    mut stream: TcpStream,
+    cfg: Arc<BridgeConfig>,
+    shutdown_rx: watch::Receiver<bool>,
+) {
+    let head = match read_http_head(&mut stream).await {
+        Ok(head) => head,
+        Err(msg) => {
+            let _ = write_http_error(&mut stream, 400, "Bad Request", "bad_request", &msg).await;
+            return;
+        }
+    };
+
+    let parsed = match parse_proxy_request(&head.head_bytes, head.remainder) {
+        Ok(p) => p,
+        Err(msg) => {
+            let _ = write_http_error(&mut stream, 400, "Bad Request", "bad_request", &msg).await;
+            return;
+        }
+    };
+
+    match parsed {
+        ParsedProxyRequest::Connect { target, remainder } => {
+            match dial_cat_tunnel(&cfg, &target).await {
+                Ok(ws) => {
+                    if stream
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let _ = stream.flush().await;
+                    let initial = (!remainder.is_empty()).then_some(remainder);
+                    pump_tcp_ws(stream, ws, initial, shutdown_rx).await;
+                }
+                Err(err) => {
+                    write_dial_error(&mut stream, err).await;
+                }
+            }
+        }
+        ParsedProxyRequest::PlainHttp {
+            target,
+            mut rewritten_head,
+            remainder,
+        } => match dial_cat_tunnel(&cfg, &target).await {
+            Ok(ws) => {
+                rewritten_head.extend_from_slice(&remainder);
+                pump_tcp_ws(stream, ws, Some(rewritten_head), shutdown_rx).await;
+            }
+            Err(err) => {
+                write_dial_error(&mut stream, err).await;
+            }
+        },
+    }
+}
+
+struct ReadHead {
+    head_bytes: Vec<u8>,
+    remainder: Vec<u8>,
+}
+
+async fn read_http_head(stream: &mut TcpStream) -> Result<ReadHead, String> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 2048];
+    let read_fut = async {
+        loop {
+            let n = stream
+                .read(&mut chunk)
+                .await
+                .map_err(|e| format!("failed reading proxy request: {e}"))?;
+            if n == 0 {
+                return Err("client closed before completing HTTP headers".into());
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = find_header_end(&buf) {
+                let remainder = buf.split_off(pos + 4);
+                return Ok(ReadHead {
+                    head_bytes: buf,
+                    remainder,
+                });
+            }
+            if buf.len() > MAX_HEAD_BYTES {
+                return Err("HTTP proxy request headers exceed limit".into());
+            }
+        }
+    };
+    tokio::time::timeout(HEAD_READ_TIMEOUT, read_fut)
+        .await
+        .map_err(|_| "timed out reading HTTP proxy request headers".to_string())?
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn validate_authority_target(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.bytes().any(|b| b <= 0x20 || b >= 0x7f)
+    {
+        return Err("invalid CONNECT target".into());
+    }
+    let (host, port_str) = if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((ipv6, after)) = rest.split_once(']') else {
+            return Err("malformed IPv6 CONNECT target".into());
+        };
+        let Some(port_s) = after.strip_prefix(':') else {
+            return Err("CONNECT target missing port".into());
+        };
+        if ipv6.is_empty() {
+            return Err("CONNECT target missing host".into());
+        }
+        (format!("[{ipv6}]"), port_s)
+    } else {
+        let Some((h, p)) = trimmed.rsplit_once(':') else {
+            return Err("CONNECT target must be host:port".into());
+        };
+        if h.is_empty() || h.contains('/') || h.contains('@') {
+            return Err("invalid CONNECT host".into());
+        }
+        (h.to_owned(), p)
+    };
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| "invalid CONNECT port".to_string())?;
+    if port == 0 {
+        return Err("CONNECT port must be non-zero".into());
+    }
+    Ok(format!("{host}:{port}"))
+}
+
+fn parse_proxy_request(head_bytes: &[u8], remainder: Vec<u8>) -> Result<ParsedProxyRequest, String> {
+    let head_str = std::str::from_utf8(head_bytes)
+        .map_err(|_| "proxy request headers are not valid UTF-8".to_string())?;
+    let mut lines = head_str.split("\r\n");
+    let request_line = lines
+        .next()
+        .ok_or_else(|| "empty proxy request".to_string())?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts
+        .next()
+        .ok_or_else(|| "missing HTTP method".to_string())?;
+    let uri_str = parts
+        .next()
+        .ok_or_else(|| "missing HTTP request target".to_string())?;
+    let version = parts
+        .next()
+        .ok_or_else(|| "missing HTTP version".to_string())?;
+    if parts.next().is_some() || !version.starts_with("HTTP/1.") {
+        return Err("unsupported HTTP request line".into());
+    }
+
+    if method.eq_ignore_ascii_case("CONNECT") {
+        let target = validate_authority_target(uri_str)?;
+        return Ok(ParsedProxyRequest::Connect { target, remainder });
+    }
+
+    // Plain-HTTP forward proxy request (absolute-form URI: `http://host[:port]/path`).
+    let url = reqwest::Url::parse(uri_str)
+        .map_err(|_| "plain proxy request requires an absolute http:// URI".to_string())?;
+    if url.scheme() != "http" {
+        return Err("unsupported proxy request scheme".into());
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| "proxy request URI missing host".to_string())?;
+    let port = url.port().unwrap_or(80);
+    let target = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let path_and_query = match url.query() {
+        Some(q) => format!("{}?{q}", url.path()),
+        None => url.path().to_owned(),
+    };
+
+    let mut rewritten = String::with_capacity(head_str.len() + 32);
+    rewritten.push_str(method);
+    rewritten.push(' ');
+    rewritten.push_str(&path_and_query);
+    rewritten.push(' ');
+    rewritten.push_str(version);
+    rewritten.push_str("\r\n");
+
+    let mut has_host = false;
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        let Some((name, _)) = line.split_once(':') else {
+            continue;
+        };
+        let lower = name.trim().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "proxy-connection" | "connection" | "proxy-authorization"
+        ) {
+            continue;
+        }
+        if lower == "host" {
+            has_host = true;
+        }
+        rewritten.push_str(line);
+        rewritten.push_str("\r\n");
+    }
+    if !has_host {
+        if port == 80 {
+            rewritten.push_str(&format!("Host: {host}\r\n"));
+        } else {
+            rewritten.push_str(&format!("Host: {target}\r\n"));
+        }
+    }
+    rewritten.push_str("Connection: close\r\n\r\n");
+
+    Ok(ParsedProxyRequest::PlainHttp {
+        target,
+        rewritten_head: rewritten.into_bytes(),
+        remainder,
+    })
+}
+
+async fn dial_cat_tunnel(
+    cfg: &BridgeConfig,
+    target: &str,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, TunnelDialError> {
+    let ws_url = build_tunnel_ws_url(
+        &cfg.gateway_url,
+        target,
+        cfg.account_slot.as_deref(),
+        cfg.region.as_deref(),
+    )
+    .map_err(TunnelDialError::BadGateway)?;
+
+    let mut request = ws_url
+        .as_str()
+        .into_client_request()
+        .map_err(|e| TunnelDialError::BadGateway(format!("invalid tunnel WS request: {e}")))?;
+    let auth_header = HeaderValue::from_str(&format!("Bearer {}", cfg.token))
+        .map_err(|_| TunnelDialError::Unauthorized)?;
+    request.headers_mut().insert("authorization", auth_header);
+
+    // Direct TCP/TLS dial via tokio-tungstenite: never reads HTTP_PROXY/HTTPS_PROXY
+    // and never recursively proxies through this local bridge.
+    let connect_result = tokio::time::timeout(CAT_CONNECT_TIMEOUT, connect_async(request)).await;
+    match connect_result {
+        Ok(Ok((ws, _resp))) => Ok(ws),
+        Ok(Err(WsError::Http(resp))) => match resp.status() {
+            StatusCode::UNAUTHORIZED => Err(TunnelDialError::Unauthorized),
+            StatusCode::FORBIDDEN => Err(TunnelDialError::Forbidden),
+            StatusCode::SERVICE_UNAVAILABLE => Err(TunnelDialError::RegionUnavailable),
+            status => Err(TunnelDialError::BadGateway(format!(
+                "CAT relay rejected tunnel with HTTP {}",
+                status.as_u16()
+            ))),
+        },
+        Ok(Err(err)) => Err(TunnelDialError::BadGateway(format!(
+            "CAT relay connection failed: {err}"
+        ))),
+        Err(_) => Err(TunnelDialError::BadGateway(
+            "CAT relay connection timed out".into(),
+        )),
+    }
+}
+
+async fn write_dial_error(stream: &mut TcpStream, err: TunnelDialError) {
+    match err {
+        TunnelDialError::Unauthorized => {
+            let _ = write_http_error(
+                stream,
+                403,
+                "Forbidden",
+                "unauthorized",
+                "CAT relay authentication failed (401)",
+            )
+            .await;
+        }
+        TunnelDialError::Forbidden => {
+            let _ = write_http_error(
+                stream,
+                403,
+                "Forbidden",
+                "forbidden",
+                "CAT relay rejected target domain or port (403)",
+            )
+            .await;
+        }
+        TunnelDialError::RegionUnavailable => {
+            let _ = write_http_error(
+                stream,
+                503,
+                "Service Unavailable",
+                "region_unavailable",
+                "CAT relay requested egress region is unavailable (503)",
+            )
+            .await;
+        }
+        TunnelDialError::BadGateway(detail) => {
+            let _ =
+                write_http_error(stream, 502, "Bad Gateway", "bad_gateway", &detail).await;
+        }
+    }
+}
+
+async fn write_http_error(
+    stream: &mut TcpStream,
+    code: u16,
+    reason: &str,
+    error_tag: &str,
+    body: &str,
+) -> std::io::Result<()> {
+    let resp = format!(
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nX-Cat-Relay-Error: {error_tag}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(resp.as_bytes()).await?;
+    stream.flush().await?;
+    let _ = stream.shutdown().await;
+    Ok(())
+}
+
+async fn pump_tcp_ws(
+    mut tcp: TcpStream,
+    ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    initial_client_bytes: Option<Vec<u8>>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let (mut ws_sink, mut ws_stream) = ws.split();
+    if let Some(initial) = initial_client_bytes {
+        if !initial.is_empty() && ws_sink.send(Message::Binary(initial)).await.is_err() {
+            let _ = tcp.shutdown().await;
+            return;
+        }
+    }
+
+    let (mut tcp_read, mut tcp_write) = tcp.split();
+    let mut buf = vec![0u8; 32 * 1024];
+    let mut tcp_eof = false;
+    let drain_sleep = tokio::time::sleep(Duration::from_secs(3600));
+    tokio::pin!(drain_sleep);
+
+    loop {
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    let _ = ws_sink.send(Message::Close(None)).await;
+                    let _ = tcp_write.shutdown().await;
+                    break;
+                }
+            }
+            _ = &mut drain_sleep, if tcp_eof => {
+                let _ = ws_sink.send(Message::Close(None)).await;
+                let _ = tcp_write.shutdown().await;
+                break;
+            }
+            read_res = tcp_read.read(&mut buf), if !tcp_eof => {
+                match read_res {
+                    Ok(0) => {
+                        tcp_eof = true;
+                        drain_sleep.as_mut().reset(tokio::time::Instant::now() + HALF_CLOSE_DRAIN_TIMEOUT);
+                    }
+                    Ok(n) => {
+                        if ws_sink.send(Message::Binary(buf[..n].to_vec())).await.is_err() {
+                            let _ = tcp_write.shutdown().await;
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        let _ = ws_sink.send(Message::Close(None)).await;
+                        let _ = tcp_write.shutdown().await;
+                        break;
+                    }
+                }
+            }
+            ws_msg = ws_stream.next() => {
+                match ws_msg {
+                    Some(Ok(Message::Binary(data))) => {
+                        if !data.is_empty() && tcp_write.write_all(&data).await.is_err() {
+                            let _ = ws_sink.send(Message::Close(None)).await;
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if ws_sink.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {}
+                    Some(Ok(Message::Text(_))) => {}
+                    Some(Ok(Message::Close(_))) | None => {
+                        let _ = tcp_write.shutdown().await;
+                        break;
+                    }
+                    Some(Err(_)) => {
+                        let _ = tcp_write.shutdown().await;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap as StdHashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio_tungstenite::tungstenite::handshake::server::{
+        ErrorResponse, Request as WsRequest, Response as WsResponse,
+    };
+
+    struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl EnvRestore {
+        fn capture(keys: &[&'static str]) -> Self {
+            Self(keys.iter().map(|&k| (k, std::env::var_os(k))).collect())
+        }
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            for (k, v) in &self.0 {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct MockCatState {
+        expected_token: String,
+        target_map: Arc<StdHashMap<String, SocketAddr>>,
+        blocked_targets: Arc<Vec<String>>,
+        unavailable_regions: Arc<Vec<String>>,
+        recorded_queries: Arc<Mutex<Vec<(String, Option<String>, Option<String>)>>>,
+        tunnel_hits: Arc<AtomicUsize>,
+    }
+
+    async fn spawn_mock_cat_gateway(
+        state: MockCatState,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let conn_state = state.clone();
+                tokio::spawn(async move {
+                    let chosen_target: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
+                    let chosen_cb = Arc::clone(&chosen_target);
+                    let cb = move |req: &WsRequest, resp: WsResponse| -> Result<WsResponse, ErrorResponse> {
+                        let make_err = |code: u16, body: &str| -> ErrorResponse {
+                            tokio_tungstenite::tungstenite::http::Response::builder()
+                                .status(code)
+                                .body(Some(body.to_owned()))
+                                .unwrap()
+                        };
+                        let auth = req
+                            .headers()
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if auth != format!("Bearer {}", conn_state.expected_token) {
+                            return Err(make_err(401, "bad token"));
+                        }
+                        let uri = req.uri();
+                        if uri.path() != "/market/relay/tunnel" {
+                            return Err(make_err(404, "not found"));
+                        }
+                        let parsed = reqwest::Url::parse(&format!(
+                            "http://127.0.0.1{}",
+                            uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/")
+                        ))
+                        .unwrap();
+                        let mut target = String::new();
+                        let mut account = None;
+                        let mut region = None;
+                        for (k, v) in parsed.query_pairs() {
+                            match k.as_ref() {
+                                "target" => target = v.into_owned(),
+                                "account" => account = Some(v.into_owned()),
+                                "region" => region = Some(v.into_owned()),
+                                _ => {}
+                            }
+                        }
+                        conn_state.recorded_queries.lock().unwrap().push((
+                            target.clone(),
+                            account,
+                            region.clone(),
+                        ));
+
+                        if let Some(ref reg) = region {
+                            if conn_state.unavailable_regions.iter().any(|r| r == reg) {
+                                return Err(make_err(503, "region_unavailable"));
+                            }
+                        }
+                        if conn_state.blocked_targets.iter().any(|b| b == &target) {
+                            return Err(make_err(403, "domain not allowlisted"));
+                        }
+                        let Some(&mapped_addr) = conn_state.target_map.get(&target) else {
+                            return Err(make_err(502, "egress dial failed"));
+                        };
+                        *chosen_cb.lock().unwrap() = Some(mapped_addr);
+                        conn_state.tunnel_hits.fetch_add(1, Ordering::SeqCst);
+                        Ok(resp)
+                    };
+
+                    let Ok(ws) = tokio_tungstenite::accept_hdr_async(stream, cb).await else {
+                        return;
+                    };
+                    let mapped = *chosen_target.lock().unwrap();
+                    if let Some(mapped) = mapped {
+                        proxy_ws_to_tcp(ws, mapped).await;
+                    }
+                });
+            }
+        });
+        (addr, handle)
+    }
+
+    async fn proxy_ws_to_tcp(
+        ws: tokio_tungstenite::WebSocketStream<TcpStream>,
+        target: SocketAddr,
+    ) {
+        let (mut ws_sink, mut ws_stream) = ws.split();
+        let Ok(mut tcp) = TcpStream::connect(target).await else {
+            let _ = ws_sink.send(Message::Close(None)).await;
+            return;
+        };
+        let (mut tcp_read, mut tcp_write) = tcp.split();
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            tokio::select! {
+                read_res = tcp_read.read(&mut buf) => {
+                    match read_res {
+                        Ok(0) | Err(_) => {
+                            let _ = ws_sink.send(Message::Close(None)).await;
+                            break;
+                        }
+                        Ok(n) => {
+                            if ws_sink.send(Message::Binary(buf[..n].to_vec())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                ws_msg = ws_stream.next() => {
+                    match ws_msg {
+                        Some(Ok(Message::Binary(data))) => {
+                            if tcp_write.write_all(&data).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                            let _ = tcp_write.shutdown().await;
+                            break;
+                        }
+                        Some(Ok(_)) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    async fn spawn_echo_target() -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    if let Ok(n) = socket.read(&mut buf).await {
+                        if n > 0 {
+                            let mut resp = b"ECHO:".to_vec();
+                            resp.extend_from_slice(&buf[..n]);
+                            let _ = socket.write_all(&resp).await;
+                        }
+                    }
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (addr, hits, handle)
+    }
+
+    async fn spawn_http_target(
+        body: &'static str,
+    ) -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (addr, hits, handle)
+    }
+
+    #[test]
+    fn validates_gateway_url_region_and_ws_query() {
+        assert_eq!(
+            validate_gateway_url("https://token.opendot.pro/").unwrap(),
+            "https://token.opendot.pro"
+        );
+        assert_eq!(
+            validate_gateway_url("http://127.0.0.1:8080").unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert!(validate_gateway_url("http://token.opendot.pro").is_err());
+        assert!(validate_gateway_url("https://user:pass@token.opendot.pro").is_err());
+        assert!(validate_gateway_url("https://token.opendot.pro/path").is_err());
+        assert!(validate_gateway_url("https://token.opendot.pro?foo=1").is_err());
+
+        assert_eq!(normalize_region(Some(" SG ")).unwrap().as_deref(), Some("sg"));
+        assert_eq!(normalize_region(Some("   ")).unwrap(), None);
+        assert!(normalize_region(Some("sg/us")).is_err());
+
+        let ws = build_tunnel_ws_url(
+            "https://token.opendot.pro/",
+            "oauth2.googleapis.com:443",
+            Some("slot-a"),
+            Some("SG"),
+        )
+        .unwrap();
+        assert_eq!(
+            ws,
+            "wss://token.opendot.pro/market/relay/tunnel?target=oauth2.googleapis.com%3A443&account=slot-a&region=sg"
+        );
+        assert!(is_valid_cat_relay_key_ref(&cat_relay_key_ref("conn_123-abc")));
+        assert!(!is_valid_cat_relay_key_ref("node.binding"));
+    }
+
+    #[tokio::test]
+    async fn connect_tunnel_passes_raw_stream_and_forwards_region_and_slot() {
+        let (echo_addr, echo_hits, echo_handle) = spawn_echo_target().await;
+        let mut target_map = StdHashMap::new();
+        target_map.insert("oauth2.googleapis.com:443".to_owned(), echo_addr);
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let tunnel_hits = Arc::new(AtomicUsize::new(0));
+        let cat_state = MockCatState {
+            expected_token: "sk-cat-valid".into(),
+            target_map: Arc::new(target_map),
+            blocked_targets: Arc::new(vec!["evil.example:443".into()]),
+            unavailable_regions: Arc::new(vec!["mars".into()]),
+            recorded_queries: Arc::clone(&recorded),
+            tunnel_hits: Arc::clone(&tunnel_hits),
+        };
+
+        let (cat_addr, cat_handle) = spawn_mock_cat_gateway(cat_state).await;
+
+        let manager = CatRelayManager::new();
+        let gateway_url = format!("http://{cat_addr}");
+        let proxy_url = manager
+            .ensure_proxy(&gateway_url, "sk-cat-valid", Some("sg"), Some("acct-1"))
+            .await
+            .unwrap();
+        // Second call with identical key reuses the exact same loopback bridge.
+        let proxy_url_2 = manager
+            .ensure_proxy(&gateway_url, "sk-cat-valid", Some("SG"), Some("acct-1"))
+            .await
+            .unwrap();
+        assert_eq!(proxy_url, proxy_url_2);
+        assert_eq!(manager.active_bridge_count(), 1);
+
+        let bridge_addr: SocketAddr = proxy_url.strip_prefix("http://").unwrap().parse().unwrap();
+        let mut client = TcpStream::connect(bridge_addr).await.unwrap();
+        client
+            .write_all(b"CONNECT oauth2.googleapis.com:443 HTTP/1.1\r\nHost: oauth2.googleapis.com:443\r\n\r\n")
+            .await
+            .unwrap();
+
+        let mut resp_buf = [0u8; 256];
+        let n = client.read(&mut resp_buf).await.unwrap();
+        let head = String::from_utf8_lossy(&resp_buf[..n]);
+        assert!(
+            head.starts_with("HTTP/1.1 200 Connection Established\r\n\r\n"),
+            "unexpected CONNECT response: {head:?}"
+        );
+
+        // Send synthetic opaque TLS-like bytes through the zero-MITM binary tunnel.
+        client.write_all(b"\x16\x03\x01hello-tls").await.unwrap();
+        let mut payload = Vec::new();
+        client.read_to_end(&mut payload).await.unwrap();
+        assert_eq!(payload, b"ECHO:\x16\x03\x01hello-tls");
+
+        assert_eq!(tunnel_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(echo_hits.load(Ordering::SeqCst), 1);
+        let queries = recorded.lock().unwrap().clone();
+        assert_eq!(
+            queries,
+            vec![(
+                "oauth2.googleapis.com:443".to_owned(),
+                Some("acct-1".to_owned()),
+                Some("sg".to_owned())
+            )]
+        );
+
+        manager.shutdown();
+        assert_eq!(manager.active_bridge_count(), 0);
+        cat_handle.abort();
+        echo_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn cat_403_503_and_unreachable_fail_closed_with_zero_direct_or_env_proxy_hits() {
+        let _lock = crate::codex_catalog::HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore = EnvRestore::capture(&[
+            "HTTPS_PROXY",
+            "HTTP_PROXY",
+            "https_proxy",
+            "http_proxy",
+            "ALL_PROXY",
+        ]);
+
+        let (decoy_addr, decoy_hits, decoy_handle) =
+            spawn_http_target(r#"{"ip":"198.51.100.77"}"#).await;
+        let decoy_url = format!("http://{decoy_addr}");
+        std::env::set_var("HTTPS_PROXY", &decoy_url);
+        std::env::set_var("HTTP_PROXY", &decoy_url);
+        std::env::set_var("https_proxy", &decoy_url);
+        std::env::set_var("http_proxy", &decoy_url);
+
+        let cat_state = MockCatState {
+            expected_token: "sk-cat-valid".into(),
+            target_map: Arc::new(StdHashMap::new()),
+            blocked_targets: Arc::new(vec!["blocked.example:443".into()]),
+            unavailable_regions: Arc::new(vec!["my".into()]),
+            recorded_queries: Arc::new(Mutex::new(Vec::new())),
+            tunnel_hits: Arc::new(AtomicUsize::new(0)),
+        };
+        let (cat_addr, cat_handle) = spawn_mock_cat_gateway(cat_state).await;
+
+        let manager = CatRelayManager::new();
+        let gateway_url = format!("http://{cat_addr}");
+
+        // 1) CAT 403 domain rejection -> 403 Forbidden
+        let proxy_403 = manager
+            .ensure_proxy(&gateway_url, "sk-cat-valid", Some("sg"), None)
+            .await
+            .unwrap();
+        let addr_403: SocketAddr = proxy_403.strip_prefix("http://").unwrap().parse().unwrap();
+        let mut s = TcpStream::connect(addr_403).await.unwrap();
+        s.write_all(b"CONNECT blocked.example:443 HTTP/1.1\r\nHost: blocked.example:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        assert!(out.starts_with("HTTP/1.1 403 Forbidden\r\n"), "got: {out:?}");
+
+        // 2) CAT 503 region_unavailable -> 503 Service Unavailable (never falls back!)
+        let proxy_503 = manager
+            .ensure_proxy(&gateway_url, "sk-cat-valid", Some("my"), None)
+            .await
+            .unwrap();
+        let addr_503: SocketAddr = proxy_503.strip_prefix("http://").unwrap().parse().unwrap();
+        let mut s = TcpStream::connect(addr_503).await.unwrap();
+        s.write_all(b"CONNECT oauth2.googleapis.com:443 HTTP/1.1\r\nHost: oauth2.googleapis.com:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        assert!(
+            out.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+            "got: {out:?}"
+        );
+
+        // 3) Dead/unreachable CAT gateway -> 502 Bad Gateway with 0 decoy hits
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+        let dead_proxy = manager
+            .ensure_proxy(&format!("http://{dead_addr}"), "sk-cat-valid", Some("sg"), None)
+            .await
+            .unwrap();
+        let addr_dead: SocketAddr = dead_proxy.strip_prefix("http://").unwrap().parse().unwrap();
+        let mut s = TcpStream::connect(addr_dead).await.unwrap();
+        s.write_all(b"CONNECT oauth2.googleapis.com:443 HTTP/1.1\r\nHost: oauth2.googleapis.com:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        assert!(out.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "got: {out:?}");
+
+        assert_eq!(
+            decoy_hits.load(Ordering::SeqCst),
+            0,
+            "ambient HTTPS_PROXY must receive zero hits on CAT failure"
+        );
+
+        manager.shutdown();
+        cat_handle.abort();
+        decoy_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn reqwest_client_with_bypass_loopback_still_routes_external_hosts_through_loopback_cat_bridge() {
+        let (remote_addr, remote_hits, remote_handle) =
+            spawn_http_target(r#"{"ip":"203.0.113.88"}"#).await;
+        let (local_addr, local_hits, local_handle) =
+            spawn_http_target(r#"{"local":true}"#).await;
+
+        let mut target_map = StdHashMap::new();
+        target_map.insert("probe.fixture.invalid:80".to_owned(), remote_addr);
+
+        let tunnel_hits = Arc::new(AtomicUsize::new(0));
+        let cat_state = MockCatState {
+            expected_token: "sk-cat-req".into(),
+            target_map: Arc::new(target_map),
+            blocked_targets: Arc::new(vec![]),
+            unavailable_regions: Arc::new(vec![]),
+            recorded_queries: Arc::new(Mutex::new(Vec::new())),
+            tunnel_hits: Arc::clone(&tunnel_hits),
+        };
+        let (cat_addr, cat_handle) = spawn_mock_cat_gateway(cat_state).await;
+
+        let manager = CatRelayManager::new();
+        let bridge_url = manager
+            .ensure_proxy(&format!("http://{cat_addr}"), "sk-cat-req", Some("us"), Some("s1"))
+            .await
+            .unwrap();
+
+        let cache = crate::net_policy::ProxyClientCache::new();
+        let client = cache
+            .client_for_resolved(Some(bridge_url), false, true)
+            .unwrap();
+
+        // External/fixture host MUST traverse the loopback CAT bridge even with bypass_loopback = true.
+        let (ip, _) = crate::net_policy::ProxyClientCache::probe_egress_ip(
+            &client,
+            "http://probe.fixture.invalid/ip",
+        )
+        .await
+        .unwrap();
+        assert_eq!(ip, "203.0.113.88");
+        assert_eq!(tunnel_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(remote_hits.load(Ordering::SeqCst), 1);
+
+        // Direct loopback target bypasses the bridge cleanly when bypass_loopback = true.
+        let local_body = client
+            .get(format!("http://{local_addr}/health"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(local_body, r#"{"local":true}"#);
+        assert_eq!(local_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(tunnel_hits.load(Ordering::SeqCst), 1);
+
+        manager.shutdown();
+        cat_handle.abort();
+        remote_handle.abort();
+        local_handle.abort();
+    }
+}

@@ -2056,6 +2056,7 @@ input, textarea { caret-color: var(--input-focus); }
 /* Button-based Segmented Controls */
 .segments.segments-full { display: grid; width: 100%; background: var(--canvas); }
 .segments.segments-full:has(> button:nth-child(3)) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.segments.segments-full:has(> button:nth-child(4)) { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .segments.segments-full:has(> button:nth-child(2):last-child) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .segments > button {
     display: inline-flex;
@@ -2610,7 +2611,9 @@ input, textarea { caret-color: var(--input-focus); }
     background: var(--canvas);
 }
 .policy-card[data-disabled="true"] { opacity: .68; }
-.policy-card .segments > button { padding: .3rem .45rem; font-size: .86rem; white-space: nowrap; }
+.policy-card .segments > button { padding: .3rem .35rem; font-size: .84rem; white-space: nowrap; }
+.cat-relay-fields { display: grid; gap: .65rem; }
+.cat-relay-fields[hidden] { display: none; }
 .policy-card-title {
     display: inline-flex;
     align-items: center;

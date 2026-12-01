@@ -64,6 +64,7 @@ pub(crate) struct Pending {
     label: String,
     target: Option<String>,
     network_policy: AccountNetworkPolicy,
+    cat_relay_key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -75,6 +76,8 @@ pub(crate) struct Start {
     id: Option<String>,
     #[serde(default)]
     network_policy: Option<AccountNetworkPolicy>,
+    #[serde(default)]
+    cat_relay_key: Option<String>,
     #[serde(default)]
     proxy_url: Option<String>,
     #[serde(default)]
@@ -149,8 +152,10 @@ pub(crate) async fn start(State(app): State<Arc<App>>, Json(input): Json<Start>)
             None
         };
         let network_policy = resolve_start_policy(&input, existing.as_ref());
+        let cat_relay_key = super::validate_cat_relay_key_input(input.cat_relay_key.as_deref())?;
         let config = app.config.read().await.clone();
-        ProxyClientCache::resolve_proxy(&network_policy, &config)
+        app.resolve_effective_proxy_url_with_token(&network_policy, &config, cat_relay_key.as_deref())
+            .await
             .map_err(|e| anyhow!("出口代理配置无效：{e}"))?;
 
         let mut slot = app.codex_device.lock().await;
@@ -189,6 +194,7 @@ pub(crate) async fn start(State(app): State<Arc<App>>, Json(input): Json<Start>)
                 label: label.into(),
                 target: input.id,
                 network_policy,
+                cat_relay_key,
             });
             let workspace = app.clone();
             tokio::spawn(async move {
@@ -210,8 +216,8 @@ pub(crate) async fn start(State(app): State<Arc<App>>, Json(input): Json<Start>)
             return Ok(data);
         }
         let http = app
-            .proxy_clients
-            .client_for(&network_policy, &config, false)
+            .client_for_policy_with_token(&network_policy, &config, false, cat_relay_key.as_deref())
+            .await
             .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
         let data = json_reply(
             http.post(format!("{DEVICE}/usercode"))
@@ -242,6 +248,7 @@ pub(crate) async fn start(State(app): State<Arc<App>>, Json(input): Json<Start>)
             label: label.into(),
             target: input.id,
             network_policy,
+            cat_relay_key,
         });
         Ok(json!({"id":id,"code":code,"interval":seconds}))
     }
@@ -250,27 +257,40 @@ pub(crate) async fn start(State(app): State<Arc<App>>, Json(input): Json<Start>)
 }
 
 pub(crate) async fn browser_launch(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
-    let slot = app.codex_device.lock().await;
-    let Some(attempt) = slot
-        .as_ref()
-        .filter(|p| p.id == id && p.started.elapsed() < Duration::from_secs(900))
-    else {
-        return reply(Err(anyhow!("授权已结束，请重新登录")));
+    let (url, network_policy, cat_relay_key) = {
+        let slot = app.codex_device.lock().await;
+        let Some(attempt) = slot
+            .as_ref()
+            .filter(|p| p.id == id && p.started.elapsed() < Duration::from_secs(900))
+        else {
+            return reply(Err(anyhow!("授权已结束，请重新登录")));
+        };
+        let url = attempt
+            .browser
+            .as_ref()
+            .map_or("https://auth.openai.com/codex/device".to_owned(), |b| {
+                b.url.clone()
+            });
+        (
+            url,
+            attempt.network_policy.clone(),
+            attempt.cat_relay_key.clone(),
+        )
     };
-    let url = attempt
-        .browser
-        .as_ref()
-        .map_or("https://auth.openai.com/codex/device", |b| &b.url);
     let config = app.config.read().await.clone();
-    let proxy = match ProxyClientCache::resolve_proxy(&attempt.network_policy, &config) {
+    let proxy = match app
+        .resolve_effective_proxy_url_with_token(&network_policy, &config, cat_relay_key.as_deref())
+        .await
+    {
         Ok(Some(resolved)) => resolved,
-        Ok(None) => match &attempt.network_policy.mode {
+        Ok(None) => match &network_policy.mode {
             EgressMode::Direct => "off".into(),
             EgressMode::InheritWorkspace => match config.upstream_proxy.as_str() {
                 "auto" => asale_client_core::http::auto_proxy().unwrap_or_else(|| "auto".into()),
                 setting => setting.to_owned(),
             },
             EgressMode::DedicatedProxy { proxy_url } => proxy_url.clone(),
+            EgressMode::CatRelay { .. } => String::new(),
         },
         Err(_) => String::new(),
     };
@@ -320,8 +340,8 @@ async fn finish(app: &App, s: &mut Pending) -> Result<Value> {
     s.next_poll = Instant::now() + s.interval;
     let config = app.config.read().await.clone();
     let http = app
-        .proxy_clients
-        .client_for(&s.network_policy, &config, false)
+        .client_for_policy_with_token(&s.network_policy, &config, false, s.cat_relay_key.as_deref())
+        .await
         .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
     let (code, verifier, redirect) = if let Some(browser) = &s.browser {
         let Some(code) = browser.take()? else {
@@ -367,18 +387,33 @@ async fn finish(app: &App, s: &mut Pending) -> Result<Value> {
     .await
     .context("已收到授权码，换取令牌失败")?;
     let (key, credential) = Credential::from_tokens(&tokens, None).context("无法读取授权凭据")?;
+    let conn_id = s
+        .target
+        .clone()
+        .unwrap_or_else(|| Uuid::new_v4().simple().to_string());
+    let mut final_policy = s.network_policy.clone();
+    if let EgressMode::CatRelay {
+        ref mut auth_key_ref,
+        ..
+    } = final_policy.mode
+    {
+        if let Some(secret) = s.cat_relay_key.as_deref() {
+            let key_ref = crate::cat_relay::cat_relay_key_ref(&conn_id);
+            crate::keychain::set(&key_ref, secret)?;
+            *auth_key_ref = Some(key_ref);
+        }
+    } else {
+        let _ = crate::keychain::delete(&crate::cat_relay::cat_relay_key_ref(&conn_id));
+    }
     let connection = Connection {
-        id: s
-            .target
-            .clone()
-            .unwrap_or_else(|| Uuid::new_v4().simple().to_string()),
+        id: conn_id,
         label: s.label.clone(),
         base: BASE.into(),
         protocol: Protocol::Responses,
         key,
         oauth: Some(credential),
         antigravity: None,
-        network_policy: s.network_policy.clone(),
+        network_policy: final_policy,
         enabled: true,
         models: vec![],
     };
@@ -428,8 +463,8 @@ fn reply(result: Result<Value>) -> Response {
 
 pub(super) async fn discover(app: &App, c: &Connection, config: &Config) -> Result<Vec<String>> {
     let http = app
-        .proxy_clients
-        .client_for(&c.network_policy, config, false)
+        .client_for_policy(&c.network_policy, config, false)
+        .await
         .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
     let base = if c.base.trim().is_empty() {
         BASE
@@ -498,8 +533,8 @@ async fn refresh_if_needed_at(
 
     let config = app.config.read().await.clone();
     let http = app
-        .proxy_clients
-        .client_for(&current.network_policy, &config, false)
+        .client_for_policy(&current.network_policy, &config, false)
+        .await
         .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
     let token_url = format!("{}/oauth/token", auth_base.trim_end_matches('/'));
     let tokens = json_reply(http.post(token_url).form(&[
@@ -654,6 +689,7 @@ mod tests {
                             strict_egress_lock: true,
                             ip_probe_url: None,
                         }),
+                        cat_relay_key: None,
                         proxy_url: None,
                         strict_egress_lock: None,
                     }),
@@ -669,6 +705,7 @@ mod tests {
                         label: "Codex A".into(),
                         id: None,
                         network_policy: None,
+                        cat_relay_key: None,
                         proxy_url: Some("socks5://127.0.0.1:10801".into()),
                         strict_egress_lock: None,
                     }),

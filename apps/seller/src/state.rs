@@ -112,6 +112,7 @@ pub struct App {
     pub ollama_models: RwLock<Vec<crate::ollama::Model>>,
     pub pool: Arc<Mutex<AccountPool>>,
     pub proxy_clients: Arc<crate::net_policy::ProxyClientCache>,
+    pub cat_relays: Arc<crate::cat_relay::CatRelayManager>,
     pub connection_pool: Arc<crate::connection_pool::ConnectionPool>,
     pub refresh_locks: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) antigravity_flow: tokio::sync::Mutex<Option<crate::connections::antigravity::Pending>>,
@@ -227,6 +228,7 @@ impl App {
             ollama_models: RwLock::new(ollama_models),
             pool: Arc::new(Mutex::new(AccountPool::new(Strategy::RoundRobin))),
             proxy_clients: Arc::new(crate::net_policy::ProxyClientCache::new()),
+            cat_relays: Arc::new(crate::cat_relay::CatRelayManager::new()),
             connection_pool,
             refresh_locks: Default::default(),
             antigravity_flow: Default::default(),
@@ -275,6 +277,134 @@ impl App {
     pub async fn set_antigravity_endpoints(&self, endpoints: Option<AntigravityEndpoints>) {
         *self.antigravity_endpoints.write().await = endpoints;
     }
+
+    /// Resolve the CAT relay Bearer token: explicit override -> encrypted keychain
+    /// (`cat_relay_key.<conn_id>`) -> bound node's `Binding.node_secret` when bound
+    /// to the same CAT gateway origin.
+    pub async fn resolve_cat_relay_token(
+        &self,
+        gateway_url: &str,
+        auth_key_ref: Option<&str>,
+        override_token: Option<&str>,
+    ) -> std::result::Result<String, crate::net_policy::EgressError> {
+        use crate::net_policy::EgressError;
+
+        let normalized_gateway = crate::cat_relay::validate_gateway_url(gateway_url)
+            .map_err(EgressError::InvalidProxyUrl)?;
+
+        if let Some(raw) = override_token.map(str::trim).filter(|s| !s.is_empty()) {
+            return Ok(raw.to_owned());
+        }
+
+        if let Some(key_ref) = auth_key_ref.map(str::trim).filter(|s| !s.is_empty()) {
+            if !crate::cat_relay::is_valid_cat_relay_key_ref(key_ref) {
+                return Err(EgressError::CatRelayAuthMissing);
+            }
+            let stored = keychain::get(key_ref)
+                .map_err(|e| EgressError::CatRelayBridgeFailed(format!("无法读取钥匙串：{e}")))?;
+            if let Some(secret) = stored.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+                return Ok(secret);
+            }
+            return Err(EgressError::CatRelayAuthMissing);
+        }
+
+        let binding = self.binding.read().await.clone();
+        if let Some(bound) = binding {
+            if crate::cat_relay::validate_gateway_url(&bound.gateway_url)
+                .ok()
+                .as_deref()
+                == Some(normalized_gateway.as_str())
+                && !bound.node_secret.trim().is_empty()
+            {
+                return Ok(bound.node_secret);
+            }
+        }
+
+        Err(EgressError::CatRelayAuthMissing)
+    }
+
+    /// Resolve effective proxy URL for any `AccountNetworkPolicy`, starting or reusing
+    /// a local loopback CAT relay bridge (`http://127.0.0.1:<port>`) for `EgressMode::CatRelay`.
+    pub async fn resolve_effective_proxy_url(
+        &self,
+        policy: &crate::net_policy::AccountNetworkPolicy,
+        config: &Config,
+    ) -> std::result::Result<Option<String>, crate::net_policy::EgressError> {
+        self.resolve_effective_proxy_url_with_token(policy, config, None)
+            .await
+    }
+
+    /// Same as [`resolve_effective_proxy_url`], with an optional in-memory CAT token override
+    /// (used during OAuth setup or pre-save probe before persisting to keychain).
+    pub async fn resolve_effective_proxy_url_with_token(
+        &self,
+        policy: &crate::net_policy::AccountNetworkPolicy,
+        config: &Config,
+        override_token: Option<&str>,
+    ) -> std::result::Result<Option<String>, crate::net_policy::EgressError> {
+        use crate::net_policy::{EgressError, EgressMode, ProxyClientCache};
+
+        match &policy.mode {
+            EgressMode::CatRelay {
+                gateway_url,
+                region,
+                account_slot,
+                auth_key_ref,
+            } => {
+                let normalized_gateway = crate::cat_relay::validate_gateway_url(gateway_url)
+                    .map_err(EgressError::InvalidProxyUrl)?;
+                let normalized_region =
+                    crate::cat_relay::normalize_region(region.as_deref())
+                        .map_err(EgressError::InvalidProxyUrl)?;
+                let token = self
+                    .resolve_cat_relay_token(
+                        &normalized_gateway,
+                        auth_key_ref.as_deref(),
+                        override_token,
+                    )
+                    .await?;
+                let bridge_url = self
+                    .cat_relays
+                    .ensure_proxy(
+                        &normalized_gateway,
+                        &token,
+                        normalized_region.as_deref(),
+                        account_slot.as_deref(),
+                    )
+                    .await
+                    .map_err(EgressError::CatRelayBridgeFailed)?;
+                Ok(Some(bridge_url))
+            }
+            _ => ProxyClientCache::resolve_proxy(policy, config),
+        }
+    }
+
+    /// Return a cached strict `reqwest::Client` for `policy` (supporting `CatRelay` via
+    /// cached loopback bridge and `bypass_loopback = true`).
+    pub async fn client_for_policy(
+        &self,
+        policy: &crate::net_policy::AccountNetworkPolicy,
+        config: &Config,
+        streaming: bool,
+    ) -> std::result::Result<reqwest::Client, crate::net_policy::EgressError> {
+        self.client_for_policy_with_token(policy, config, streaming, None)
+            .await
+    }
+
+    /// Same as [`client_for_policy`], with an optional in-memory CAT token override.
+    pub async fn client_for_policy_with_token(
+        &self,
+        policy: &crate::net_policy::AccountNetworkPolicy,
+        config: &Config,
+        streaming: bool,
+        override_token: Option<&str>,
+    ) -> std::result::Result<reqwest::Client, crate::net_policy::EgressError> {
+        let proxy_url = self
+            .resolve_effective_proxy_url_with_token(policy, config, override_token)
+            .await?;
+        self.proxy_clients
+            .client_for_resolved(proxy_url, streaming, true)
+    }
     pub async fn save_config(&self, cfg: Config) -> Result<()> {
         let _guard = self.mutation.lock().await;
         self.save_config_locked(cfg).await
@@ -317,6 +447,7 @@ impl App {
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
         self.config.write().await.paused = true;
+        self.cat_relays.shutdown();
         self.network_stop.notify_one();
         loop {
             let runtime = self.runtime.read().await;

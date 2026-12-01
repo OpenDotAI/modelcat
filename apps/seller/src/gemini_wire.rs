@@ -401,10 +401,10 @@ async fn dispatch_model_action_inner(
                 .iter()
                 .any(|c| c.enabled && !tried.contains(&c.id) && c.serves_model(&target_model));
 
-        // Fail-closed strict per-account HTTP client (AB-2).
+        // Fail-closed strict per-account HTTP client (AB-2), including CAT managed relay bridge.
         let http = match app
-            .proxy_clients
-            .client_for(&conn.network_policy, &cfg, is_stream)
+            .client_for_policy(&conn.network_policy, &cfg, is_stream)
+            .await
         {
             Ok(client) => client,
             Err(egress_err) => {

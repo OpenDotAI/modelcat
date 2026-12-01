@@ -446,7 +446,10 @@ window.addEventListener('message', event => {
     }
     if (guestReady && message?.type === 'workspace-authorization' && event.ports[0]) {
         const port = event.ports[0];
-        invoke('workspace_authorization', { attempt: message.attempt })
+        invoke('workspace_authorization', {
+            attempt: message.attempt,
+            provider: typeof message.provider === 'string' ? message.provider : null,
+        })
             .then(() => port.postMessage({}), error => port.postMessage({ error: String(error) }))
             .finally(() => port.close());
     } else if (guestReady && message?.type === 'close-workspace-authorization') {

@@ -13,7 +13,7 @@
 
 use super::{failure, persist, saved, Connection, Protocol};
 use crate::{
-    net_policy::{AccountNetworkPolicy, EgressMode, ProxyClientCache},
+    net_policy::{AccountNetworkPolicy, EgressMode},
     state::{now, App},
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -111,6 +111,7 @@ struct FlowParams {
     state: String,
     redirect_uri: String,
     network_policy: AccountNetworkPolicy,
+    cat_relay_key: Option<String>,
     provider: crate::oauth::OAuthProvider,
     endpoints: Endpoints,
 }
@@ -146,6 +147,8 @@ pub(crate) struct StartInput {
     #[serde(default)]
     pub(crate) network_policy: Option<AccountNetworkPolicy>,
     #[serde(default)]
+    pub(crate) cat_relay_key: Option<String>,
+    #[serde(default)]
     pub(crate) proxy_url: Option<String>,
     #[serde(default)]
     pub(crate) strict_egress_lock: Option<bool>,
@@ -171,7 +174,11 @@ fn resolve_start_policy(
     existing: Option<&Connection>,
 ) -> AccountNetworkPolicy {
     if let Some(policy) = &input.network_policy {
-        return policy.clone();
+        let mut merged = super::merge_network_policy(Some(policy.clone()), existing);
+        if let Some(strict) = input.strict_egress_lock {
+            merged.strict_egress_lock = strict;
+        }
+        return merged;
     }
     if let Some(proxy) = input
         .proxy_url
@@ -179,13 +186,14 @@ fn resolve_start_policy(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return AccountNetworkPolicy {
+        let raw = AccountNetworkPolicy {
             mode: EgressMode::DedicatedProxy {
                 proxy_url: proxy.to_owned(),
             },
             strict_egress_lock: input.strict_egress_lock.unwrap_or(true),
             ip_probe_url: existing.and_then(|c| c.network_policy.ip_probe_url.clone()),
         };
+        return super::merge_network_policy(Some(raw), existing);
     }
     if let Some(prev) = existing {
         let mut policy = prev.network_policy.clone();
@@ -228,9 +236,11 @@ pub(crate) async fn start(
         };
 
         let network_policy = resolve_start_policy(&input, existing.as_ref());
+        let cat_relay_key = super::validate_cat_relay_key_input(input.cat_relay_key.as_deref())?;
         let cfg = app.config.read().await.clone();
-        // Fail fast on misconfigured proxy before even opening the browser (AB-2).
-        ProxyClientCache::resolve_proxy(&network_policy, &cfg)
+        // Fail fast on misconfigured proxy or missing CAT auth before opening the browser (AB-2).
+        app.resolve_effective_proxy_url_with_token(&network_policy, &cfg, cat_relay_key.as_deref())
+            .await
             .map_err(|e| anyhow!("出口代理配置无效：{e}"))?;
 
         let mut slot = app.antigravity_flow.lock().await;
@@ -238,7 +248,9 @@ pub(crate) async fn start(
             let state = active.flow_state.lock().await;
             if state.outcome.is_none() {
                 ensure!(
-                    active.params.label == label && active.params.target == input.id,
+                    active.params.label == label
+                        && active.params.target == input.id
+                        && active.params.network_policy == network_policy,
                     "已有 Antigravity 授权正在进行，请完成或取消后重试"
                 );
                 return Ok(json!({
@@ -276,6 +288,7 @@ pub(crate) async fn start(
             state: state_token,
             redirect_uri: CALLBACK_URI.to_owned(),
             network_policy,
+            cat_relay_key,
             provider,
             endpoints,
         };
@@ -383,27 +396,60 @@ pub(crate) async fn start(
     reply(result)
 }
 
-/// Return authorize URL and resolved proxy display for opening in browser (`GET /api/connections/antigravity/:id/browser`).
+/// Return authorize URL and resolved proxy URL for opening in isolated Chrome or browser
+/// (`GET /api/connections/antigravity/:id/browser`).
 pub(crate) async fn browser_launch(
     State(app): State<Arc<App>>,
     Path(id): Path<String>,
 ) -> Response {
-    let slot = app.antigravity_flow.lock().await;
-    let Some(attempt) = slot
-        .as_ref()
-        .filter(|p| p.id == id && p.started.elapsed() < FLOW_TTL)
-    else {
-        return reply(Err(anyhow!("授权已结束，请重新发起 Antigravity 登录")));
+    let (url, redirect_uri, network_policy, cat_relay_key) = {
+        let slot = app.antigravity_flow.lock().await;
+        let Some(attempt) = slot
+            .as_ref()
+            .filter(|p| p.id == id && p.started.elapsed() < FLOW_TTL)
+        else {
+            return reply(Err(anyhow!("授权已结束，请重新发起 Antigravity 登录")));
+        };
+        (
+            attempt.url.clone(),
+            attempt.params.redirect_uri.clone(),
+            attempt.params.network_policy.clone(),
+            attempt.params.cat_relay_key.clone(),
+        )
     };
     let cfg = app.config.read().await.clone();
-    let proxy = ProxyClientCache::resolve_proxy(&attempt.params.network_policy, &cfg)
-        .ok()
-        .flatten()
-        .map(|p| super::redact_proxy_url(&p));
+    let resolved_proxy = match app
+        .resolve_effective_proxy_url_with_token(&network_policy, &cfg, cat_relay_key.as_deref())
+        .await
+    {
+        Ok(p) => p,
+        Err(err) => return reply(Err(anyhow!("出口代理配置无效：{err}"))),
+    };
+    let proxy_display: Option<String> = match &network_policy.mode {
+        EgressMode::CatRelay {
+            gateway_url,
+            region,
+            ..
+        } => Some(match region.as_deref().filter(|s| !s.is_empty()) {
+            Some(r) => format!("CAT 托管 · {gateway_url} ({r})"),
+            None => format!("CAT 托管 · {gateway_url}"),
+        }),
+        EgressMode::Direct => None,
+        _ => resolved_proxy.as_deref().map(super::redact_proxy_url),
+    };
+    let egress_mode = match &network_policy.mode {
+        EgressMode::CatRelay { .. } => "cat_relay",
+        EgressMode::DedicatedProxy { .. } => "dedicated_proxy",
+        EgressMode::Direct => "direct",
+        EgressMode::InheritWorkspace => "inherit_workspace",
+    };
     let mut response = Json(json!({
-        "url": attempt.url,
-        "redirect_uri": attempt.params.redirect_uri,
-        "proxy": proxy,
+        "url": url,
+        "authorize_url": url,
+        "redirect_uri": redirect_uri,
+        "proxy": resolved_proxy,
+        "proxy_display": proxy_display,
+        "egress_mode": egress_mode,
     }))
     .into_response();
     response
@@ -526,12 +572,17 @@ pub(crate) async fn cancel(
 }
 
 /// One-time OAuth code exchange + `loadCodeAssist` + `fetchAvailableModels` handshake
-/// strictly through `app.proxy_clients.client_for` (AB-2, AB-4).
+/// strictly through `app.client_for_policy` (AB-2, AB-4).
 async fn complete_exchange(app: &App, params: &FlowParams, code: String) -> Result<Value> {
     let cfg = app.config.read().await.clone();
     let http = app
-        .proxy_clients
-        .client_for(&params.network_policy, &cfg, false)
+        .client_for_policy_with_token(
+            &params.network_policy,
+            &cfg,
+            false,
+            params.cat_relay_key.as_deref(),
+        )
+        .await
         .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
 
     let auth_code = crate::oauth::AuthCode {
@@ -582,6 +633,21 @@ async fn complete_exchange(app: &App, params: &FlowParams, code: String) -> Resu
         .clone()
         .unwrap_or_else(|| Uuid::new_v4().simple().to_string());
 
+    let mut final_policy = params.network_policy.clone();
+    if let EgressMode::CatRelay {
+        ref mut auth_key_ref,
+        ..
+    } = final_policy.mode
+    {
+        if let Some(secret) = params.cat_relay_key.as_deref() {
+            let key_ref = crate::cat_relay::cat_relay_key_ref(&conn_id);
+            crate::keychain::set(&key_ref, secret)?;
+            *auth_key_ref = Some(key_ref);
+        }
+    } else {
+        let _ = crate::keychain::delete(&crate::cat_relay::cat_relay_key_ref(&conn_id));
+    }
+
     let connection = Connection {
         id: conn_id.clone(),
         label: params.label.clone(),
@@ -591,7 +657,7 @@ async fn complete_exchange(app: &App, params: &FlowParams, code: String) -> Resu
         key: access_token,
         oauth: None,
         antigravity: Some(cred),
-        network_policy: params.network_policy.clone(),
+        network_policy: final_policy,
         enabled: true,
     };
 
@@ -695,8 +761,8 @@ pub(crate) async fn ensure_fresh(
 
     let cfg = app.config.read().await.clone();
     let http = app
-        .proxy_clients
-        .client_for(&current.network_policy, &cfg, false)
+        .client_for_policy(&current.network_policy, &cfg, false)
+        .await
         .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
 
     let mut form = vec![
@@ -789,8 +855,8 @@ pub(crate) async fn ensure_project(
 
     let cfg = app.config.read().await.clone();
     let http = app
-        .proxy_clients
-        .client_for(&current.network_policy, &cfg, false)
+        .client_for_policy(&current.network_policy, &cfg, false)
+        .await
         .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
 
     let project = asale_client_core::antigravity::resolve_project_at(
@@ -825,8 +891,8 @@ pub(crate) async fn discover_catalog(
     let fresh = ensure_fresh(app, &conn.id, false, endpoints).await?;
     let cfg = app.config.read().await.clone();
     let http = app
-        .proxy_clients
-        .client_for(&fresh.network_policy, &cfg, false)
+        .client_for_policy(&fresh.network_policy, &cfg, false)
+        .await
         .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
     asale_client_core::antigravity::discover_catalog_at(
         &http,

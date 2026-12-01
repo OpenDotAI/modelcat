@@ -333,15 +333,42 @@
             <div id="connection-network-policy" class="policy-card">
                 <div class="policy-card-title" data-icon="network">出口网络策略</div>
                 <div class="segments segments-full" id="egress-mode-segmented" role="group" aria-label="出口网络策略">
+                    <button type="button" data-mode="cat_relay" aria-pressed="false">CAT 托管</button>
                     <button type="button" data-mode="dedicated_proxy" aria-pressed="true">独立代理</button>
-                    <button type="button" data-mode="inherit_workspace" aria-pressed="false">跟随工作区</button>
+                    <button type="button" data-mode="inherit_workspace" aria-pressed="false">全局代理</button>
                     <button type="button" data-mode="direct" aria-pressed="false">直连</button>
                 </div>
                 <select id="connection-egress-mode" name="egressMode" hidden>
+                    <option value="cat_relay">CAT 托管</option>
                     <option value="dedicated_proxy">独立代理</option>
-                    <option value="inherit_workspace">跟随工作区</option>
+                    <option value="inherit_workspace">全局代理</option>
                     <option value="direct">直连</option>
                 </select>
+
+                <div id="connection-cat-relay-fields" class="cat-relay-fields" hidden>
+                    <div class="form-field">
+                        <label for="connection-cat-gateway">CAT 网关地址</label>
+                        <input id="connection-cat-gateway" name="catGatewayUrl" type="url" value="https://token.opendot.pro" placeholder="https://token.opendot.pro" autocomplete="off" autocapitalize="none" spellcheck="false">
+                        <small class="field-hint">通过零 MITM 加密隧道直连 CAT 托管出口，无需本机 VPN。</small>
+                    </div>
+                    <div class="form-field">
+                        <label for="connection-cat-region">出口区域（Region）</label>
+                        <select id="connection-cat-region" name="catRegion">
+                            <option value="">默认区域</option>
+                            <option value="sg">新加坡 (sg)</option>
+                            <option value="my">马来西亚 (my)</option>
+                            <option value="us">美国 (us)</option>
+                            <option value="kr">韩国 · 首尔 (kr)</option>
+                            <option value="jp">日本 (jp)</option>
+                        </select>
+                        <small class="field-hint">严格锁定出口区域；若所选区域不可用将直接熔断，绝不跨区或回退直连。</small>
+                    </div>
+                    <div class="form-field">
+                        <label for="connection-cat-key">CAT 鉴权 Key</label>
+                        <input id="connection-cat-key" name="catRelayKey" type="password" placeholder="留空则复用已绑定节点凭据，或填平台 API Key" autocomplete="off" autocapitalize="none" spellcheck="false">
+                        <small id="connection-cat-key-hint" class="field-hint">密钥加密保存在本机钥匙串，绝不以明文写入配置或接口返回。</small>
+                    </div>
+                </div>
 
                 <div class="form-field" id="connection-proxy-url-field">
                     <label for="connection-proxy-url">代理地址</label>

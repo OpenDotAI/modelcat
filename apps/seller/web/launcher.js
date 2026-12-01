@@ -420,7 +420,11 @@
             else if (st === 'cooldown') cooling += 1;
             else if (st === 'auth_failed') authFailed += 1;
             else if (st === 'disabled') disabled += 1;
-            if (conn.enabled !== false && conn.network_policy?.mode === 'dedicated_proxy' && conn.network_policy?.strict_egress_lock !== false) {
+            if (
+                conn.enabled !== false &&
+                (conn.network_policy?.mode === 'dedicated_proxy' || conn.network_policy?.mode === 'cat_relay') &&
+                conn.network_policy?.strict_egress_lock !== false
+            ) {
                 strictLocked += 1;
             }
             if (conn.enabled !== false) {

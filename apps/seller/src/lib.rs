@@ -1,5 +1,6 @@
 pub mod accounts;
 pub mod agy_launcher;
+pub mod cat_relay;
 mod claude_api;
 #[cfg(feature = "oauth-preview")]
 mod claude_oauth_preview;

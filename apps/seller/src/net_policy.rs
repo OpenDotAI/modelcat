@@ -42,6 +42,16 @@ fn is_off(value: &str) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum EgressMode {
+    /// CAT platform managed zero-MITM relay tunnel.
+    CatRelay {
+        gateway_url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        region: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_slot: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_key_ref: Option<String>,
+    },
     /// Dedicated proxy locked to this account (recommended for Antigravity OAuth).
     DedicatedProxy { proxy_url: String },
     /// Explicitly direct (no proxy; ignores env/OS proxies via `.no_proxy()`).
@@ -84,6 +94,8 @@ impl Default for AccountNetworkPolicy {
 pub enum EgressError {
     ProxyRequiredButMissing,
     InvalidProxyUrl(String),
+    CatRelayAuthMissing,
+    CatRelayBridgeFailed(String),
     ClientBuildFailed(String),
 }
 
@@ -94,6 +106,15 @@ impl fmt::Display for EgressError {
                 write!(f, "dedicated proxy is required but proxy_url is empty")
             }
             Self::InvalidProxyUrl(reason) => write!(f, "invalid proxy URL: {reason}"),
+            Self::CatRelayAuthMissing => {
+                write!(
+                    f,
+                    "CAT 托管需要鉴权 Key，或先将节点绑定到同一 CAT 网关"
+                )
+            }
+            Self::CatRelayBridgeFailed(reason) => {
+                write!(f, "CAT 托管中继桥接启动失败：{reason}")
+            }
             Self::ClientBuildFailed(reason) => write!(f, "failed to build HTTP client: {reason}"),
         }
     }
@@ -134,6 +155,19 @@ impl ProxyClientCache {
         workspace: &'a crate::config::Config,
     ) -> std::result::Result<Option<String>, EgressError> {
         match &policy.mode {
+            EgressMode::CatRelay {
+                gateway_url,
+                region,
+                ..
+            } => {
+                crate::cat_relay::validate_gateway_url(gateway_url)
+                    .map_err(EgressError::InvalidProxyUrl)?;
+                crate::cat_relay::normalize_region(region.as_deref())
+                    .map_err(EgressError::InvalidProxyUrl)?;
+                Err(EgressError::CatRelayBridgeFailed(
+                    "CAT relay requires async bridge resolution".into(),
+                ))
+            }
             EgressMode::Direct => Ok(None),
             EgressMode::DedicatedProxy { proxy_url } => {
                 let trimmed = proxy_url.trim();
@@ -160,6 +194,43 @@ impl ProxyClientCache {
         }
     }
 
+    /// Return a cached strict `reqwest::Client` for an already-resolved proxy URL
+    /// (used for both static proxy policies and dynamic loopback CAT relay bridges).
+    pub fn client_for_resolved(
+        &self,
+        proxy_url: Option<String>,
+        streaming: bool,
+        bypass_loopback: bool,
+    ) -> std::result::Result<reqwest::Client, EgressError> {
+        let normalized_proxy = proxy_url.map(|p| normalize_proxy_url(&p));
+        let key = ClientKey {
+            proxy_url: normalized_proxy.clone(),
+            streaming,
+            bypass_loopback,
+        };
+        if let Some(client) = self
+            .clients
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
+            return Ok(client.clone());
+        }
+
+        let request_timeout = (!streaming).then_some(NON_STREAMING_REQUEST_TIMEOUT);
+        let client = asale_client_core::http::build_strict(
+            normalized_proxy.as_deref(),
+            CONNECT_TIMEOUT,
+            request_timeout,
+            bypass_loopback,
+        )
+        .map_err(EgressError::ClientBuildFailed)?;
+
+        let mut guard = self.clients.write().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(key).or_insert_with(|| client.clone());
+        Ok(entry.clone())
+    }
+
     /// Return a cached strict `reqwest::Client` for this account policy.
     /// `streaming = true` omits total request timeout (connect timeout = 15s only)
     /// for long SSE streams. Uses `bypass_loopback = true` (production default).
@@ -181,32 +252,7 @@ impl ProxyClientCache {
         bypass_loopback: bool,
     ) -> std::result::Result<reqwest::Client, EgressError> {
         let proxy_url = Self::resolve_proxy(policy, workspace)?;
-        let key = ClientKey {
-            proxy_url: proxy_url.clone(),
-            streaming,
-            bypass_loopback,
-        };
-        if let Some(client) = self
-            .clients
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-        {
-            return Ok(client.clone());
-        }
-
-        let request_timeout = (!streaming).then_some(NON_STREAMING_REQUEST_TIMEOUT);
-        let client = asale_client_core::http::build_strict(
-            proxy_url.as_deref(),
-            CONNECT_TIMEOUT,
-            request_timeout,
-            bypass_loopback,
-        )
-        .map_err(EgressError::ClientBuildFailed)?;
-
-        let mut guard = self.clients.write().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.entry(key).or_insert_with(|| client.clone());
-        Ok(entry.clone())
+        self.client_for_resolved(proxy_url, streaming, bypass_loopback)
     }
 
     /// Optional egress IP probe strictly through `client`. Never falls back.
@@ -379,6 +425,25 @@ mod tests {
         let direct: AccountNetworkPolicy = serde_json::from_str(r#"{"mode":"direct"}"#).unwrap();
         assert_eq!(direct.mode, EgressMode::Direct);
         assert!(direct.strict_egress_lock);
+
+        let cat_relay = AccountNetworkPolicy {
+            mode: EgressMode::CatRelay {
+                gateway_url: "https://token.opendot.pro".into(),
+                region: Some("sg".into()),
+                account_slot: Some("slot-01".into()),
+                auth_key_ref: Some("cat_relay_key.conn1".into()),
+            },
+            strict_egress_lock: true,
+            ip_probe_url: None,
+        };
+        let encoded_cat = serde_json::to_value(&cat_relay).unwrap();
+        assert_eq!(encoded_cat["mode"], "cat_relay");
+        assert_eq!(encoded_cat["gateway_url"], "https://token.opendot.pro");
+        assert_eq!(encoded_cat["region"], "sg");
+        assert_eq!(encoded_cat["account_slot"], "slot-01");
+        assert_eq!(encoded_cat["auth_key_ref"], "cat_relay_key.conn1");
+        let decoded_cat: AccountNetworkPolicy = serde_json::from_value(encoded_cat).unwrap();
+        assert_eq!(decoded_cat, cat_relay);
     }
 
     #[test]
