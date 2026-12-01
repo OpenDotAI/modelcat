@@ -2689,14 +2689,34 @@ function sourceLabelText(row) {
     return base;
 }
 
+let offerMutationQueue = Promise.resolve();
+function enqueueOfferMutation(fn) {
+    const run = offerMutationQueue.then(fn, fn);
+    offerMutationQueue = run.catch(() => {});
+    return run;
+}
+
+async function updateSingleOfferConfig(matcher, updater) {
+    const fresh = await api('/api/config');
+    delete fresh.cat_relay;
+    fresh.offers = Array.isArray(fresh.offers) ? fresh.offers : [];
+    const idx = fresh.offers.findIndex(matcher);
+    if (updater(fresh.offers, idx) !== false) {
+        await api('/api/config', fresh);
+        config = fresh;
+    }
+}
+
 function lookupPlatformBid(row) {
-    if (!marketPricing.prices.size) return null;
-    const keys = [row.sourceModel, row.id].filter(Boolean);
-    for (const raw of keys) {
-        const clean = String(raw).trim().replace(/^models\//, '');
-        if (marketPricing.prices.has(clean)) return marketPricing.prices.get(clean);
-        const lower = clean.toLowerCase();
-        if (marketPricing.prices.has(lower)) return marketPricing.prices.get(lower);
+    if (!marketPricing.prices.size || !row?.id) return null;
+    const key = String(row.id).trim();
+    const entries = marketPricing.prices.get(key);
+    if (!entries || !entries.length) return null;
+    const rowWire = row.wire || protocolBadgeInfo(row).wire || '';
+    for (const entry of entries) {
+        if (entry.input <= 0 && entry.output <= 0) continue;
+        if (entry.wire && entry.wire !== rowWire) continue;
+        return entry;
     }
     return null;
 }
@@ -2711,8 +2731,9 @@ async function loadMarketPricing(force = false) {
             const data = await api('/api/market/pricing', undefined, AbortSignal.timeout(8000));
             const map = new Map();
             const list = Array.isArray(data?.prices) ? data.prices : Array.isArray(data?.models) ? data.models : [];
+            let validCount = 0;
             for (const item of list) {
-                const rawModel = String(item?.model || item?.id || '').trim().replace(/^models\//, '');
+                const rawModel = String(item?.model || item?.id || '').trim();
                 if (!rawModel) continue;
                 const input = parseMarketPriceNumber(
                     item.bid_input_per_m ?? item.input_price_per_m ?? item.input_per_m ?? item.input,
@@ -2722,23 +2743,24 @@ async function loadMarketPricing(force = false) {
                     item.bid_output_per_m ?? item.output_price_per_m ?? item.output_per_m ?? item.output,
                     item.bid_output_micros_per_m ?? item.output_micros_per_m
                 );
-                if (input === null || output === null) continue;
+                if (input === null || output === null || (input <= 0 && output <= 0)) continue;
                 const entry = {
                     model: rawModel,
                     input,
                     output,
                     currency: item.currency || nodeSnapshot?.binding?.currency || 'USD',
-                    wire: item.wire || ''
+                    wire: String(item.wire || '').trim()
                 };
-                map.set(rawModel, entry);
-                map.set(rawModel.toLowerCase(), entry);
+                if (!map.has(rawModel)) map.set(rawModel, []);
+                map.get(rawModel).push(entry);
+                validCount += 1;
             }
             marketPricing = {
                 bound: Boolean(data?.bound),
                 offline: Boolean(data?.offline),
                 loaded: true,
                 prices: map,
-                count: list.length,
+                count: validCount,
                 binding: bindingIdentity(nodeSnapshot?.binding) || binding,
                 revision: marketPricing.revision + 1
             };
@@ -2790,35 +2812,61 @@ async function toggleBidSelling(row, bid, enable) {
     if (nodeSnapshot) renderDiscovered(nodeSnapshot);
     feedback.textContent = '';
     try {
-        if (enable) {
-            await api('/api/quotes/save', [{
-                model: row.id,
-                upstream: row.upstreamId,
-                input: formatBidDecimal(bid.input),
-                output: formatBidDecimal(bid.output),
-                enabled: true
-            }]);
-            const result = await api('/api/quotes/submit', { models: [row.id], use_platform_bid: true });
-            const submitted = Array.isArray(result?.quotes) ? result.quotes : [];
-            const autoApproved = submitted.some(q => q.approved === true || q.status === 'approved') || (result?.skipped > 0);
-            if (autoApproved) sessionAutoApproved.add(row.id);
-            await loadGatewayAccount('quotes');
-            const label = row.sourceModel || row.id;
-            notify(autoApproved ? `已开启 ${label} 接单，平台收购价已自动审核上线。` : `已按平台收购价提交 ${label}。`, feedback);
-        } else {
-            const next = structuredClone(config);
-            delete next.cat_relay;
-            const target = (next.offers || []).find(o => o.provider === row.provider && o.upstream_model === row.upstreamId)
-                || (next.offers || []).find(o => o.model === row.id);
-            if (target) {
-                target.enabled = false;
-                await api('/api/config', next);
+        await enqueueOfferMutation(async () => {
+            if (enable) {
+                const before = await api('/api/config');
+                const prevOffer = (before.offers || []).find(o => o.model === row.id) || null;
+                await api('/api/quotes/save', [{
+                    model: row.id,
+                    upstream: row.upstreamId,
+                    input: formatBidDecimal(bid.input),
+                    output: formatBidDecimal(bid.output),
+                    enabled: true
+                }]);
+                let result;
+                try {
+                    result = await api('/api/quotes/submit', { models: [row.id], use_platform_bid: true });
+                } catch (submitError) {
+                    try {
+                        await updateSingleOfferConfig(
+                            o => o.model === row.id,
+                            (offers, idx) => {
+                                if (prevOffer) {
+                                    if (idx >= 0) offers[idx] = prevOffer;
+                                    else offers.push(prevOffer);
+                                } else if (idx >= 0) {
+                                    offers.splice(idx, 1);
+                                } else {
+                                    return false;
+                                }
+                            }
+                        );
+                    } catch {
+                        // Best-effort rollback; keep surfacing the submit failure.
+                    }
+                    await refresh().catch(() => {});
+                    throw submitError;
+                }
+                const submitted = Array.isArray(result?.quotes) ? result.quotes : [];
+                const autoApproved = submitted.some(q => q.approved === true || q.status === 'approved') || (result?.skipped > 0);
+                if (autoApproved) sessionAutoApproved.add(row.id);
+                await loadGatewayAccount('quotes');
+                const label = row.sourceModel || row.id;
+                notify(autoApproved ? `已开启 ${label} 接单，平台收购价已自动审核上线。` : `已按平台收购价提交 ${label}。`, feedback);
+            } else {
+                await updateSingleOfferConfig(
+                    o => (o.provider === row.provider && o.upstream_model === row.upstreamId) || o.model === row.id,
+                    (offers, idx) => {
+                        if (idx < 0) return false;
+                        offers[idx].enabled = false;
+                    }
+                );
+                sessionAutoApproved.delete(row.id);
+                notify(`已暂停 ${row.sourceModel || row.id} 接单。`, feedback);
             }
-            sessionAutoApproved.delete(row.id);
-            notify(`已暂停 ${row.sourceModel || row.id} 接单。`, feedback);
-        }
-        discoveredSignature = '';
-        await refresh();
+            discoveredSignature = '';
+            await refresh();
+        });
     } catch (error) {
         feedback.textContent = error.message || '操作失败，请稍后重试';
     } finally {
@@ -2835,17 +2883,19 @@ async function toggleOfferEnabled(row, offer, enable) {
     discoveredSignature = '';
     if (nodeSnapshot) renderDiscovered(nodeSnapshot);
     try {
-        const next = structuredClone(config);
-        delete next.cat_relay;
-        const target = (next.offers || []).find(o => o.model === offer.model);
-        if (target) {
-            target.enabled = enable;
-            await api('/api/config', next);
-        }
-        if (!enable) sessionAutoApproved.delete(row.id);
-        notify(enable ? `已启用 ${row.sourceModel || row.id} 报价。` : `已暂停 ${row.sourceModel || row.id} 接单。`, feedback);
-        discoveredSignature = '';
-        await refresh();
+        await enqueueOfferMutation(async () => {
+            await updateSingleOfferConfig(
+                o => o.model === offer.model,
+                (offers, idx) => {
+                    if (idx < 0) return false;
+                    offers[idx].enabled = enable;
+                }
+            );
+            if (!enable) sessionAutoApproved.delete(row.id);
+            notify(enable ? `已启用 ${row.sourceModel || row.id} 报价。` : `已暂停 ${row.sourceModel || row.id} 接单。`, feedback);
+            discoveredSignature = '';
+            await refresh();
+        });
     } catch (error) {
         feedback.textContent = error.message || '操作失败，请稍后重试';
     } finally {

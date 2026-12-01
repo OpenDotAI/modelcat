@@ -162,8 +162,20 @@ pub async fn execute(
         match crate::connections::sale_route(&app, &mut payload).await {
             Ok(route) => Some(route),
             Err(error) => {
-                let _ = out.send(Envelope::with_id(&id, "error",
-                    json!({"code":"JOB_REJECTED","message":error.to_string()}))).await;
+                let err_payload = if error
+                    .downcast_ref::<crate::connections::LaneUnusable>()
+                    .is_some()
+                {
+                    json!({
+                        "task_id": id,
+                        "code": asale_client_core::protocol::codes::LANE_UNUSABLE,
+                        "message": error.to_string(),
+                        "retriable": true
+                    })
+                } else {
+                    json!({"code": "JOB_REJECTED", "message": error.to_string()})
+                };
+                let _ = out.send(Envelope::with_id(&id, "error", err_payload)).await;
                 return;
             }
         }
@@ -378,72 +390,16 @@ pub(crate) fn chunk_has_usage(bytes: &[u8]) -> bool {
         || bytes.windows(15).any(|w| w == b"\"usageMetadata\"")
 }
 
-pub(crate) fn body_has_usage(raw: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(raw).ok().is_some_and(|v| {
-        v.get("usage").is_some()
-            || v.get("usageMetadata").is_some()
-            || v.pointer("/response/usage").is_some()
-            || v.pointer("/response/usageMetadata").is_some()
-            || v.pointer("/message/usage").is_some()
-    })
+fn is_non_empty_object(v: Option<&Value>) -> bool {
+    v.and_then(Value::as_object).is_some_and(|obj| !obj.is_empty())
 }
 
-#[allow(dead_code)]
-pub(crate) fn extract_usage_from_value(v: &Value) -> Option<Usage> {
-    if let Some(meta) = v
-        .get("usageMetadata")
-        .or_else(|| v.pointer("/response/usageMetadata"))
-    {
-        let prompt = meta["promptTokenCount"].as_i64().unwrap_or(0).max(0);
-        let cached = meta["cachedContentTokenCount"].as_i64().unwrap_or(0).max(0);
-        let candidates = meta["candidatesTokenCount"].as_i64().unwrap_or(0).max(0);
-        let thoughts = meta["thoughtsTokenCount"].as_i64().unwrap_or(0).max(0);
-        return Some(Usage {
-            input_tokens: prompt.saturating_sub(cached),
-            output_tokens: candidates.saturating_add(thoughts),
-            cache_read_tokens: cached,
-            cache_write_tokens: 0,
-            ..Usage::default()
-        });
-    }
-    let usage = v
-        .get("usage")
-        .or_else(|| v.pointer("/response/usage"))
-        .or_else(|| v.pointer("/message/usage"))?;
-    let raw_input = usage["prompt_tokens"]
-        .as_i64()
-        .or_else(|| usage["input_tokens"].as_i64())
-        .unwrap_or(0)
-        .max(0);
-    let output = usage["completion_tokens"]
-        .as_i64()
-        .or_else(|| usage["output_tokens"].as_i64())
-        .unwrap_or(0)
-        .max(0);
-    if let Some(cached) = usage
-        .pointer("/prompt_tokens_details/cached_tokens")
-        .or_else(|| usage.pointer("/input_tokens_details/cached_tokens"))
-        .and_then(Value::as_i64)
-    {
-        let cached = cached.max(0);
-        return Some(Usage {
-            input_tokens: raw_input.saturating_sub(cached),
-            output_tokens: output,
-            cache_read_tokens: cached,
-            cache_write_tokens: 0,
-            ..Usage::default()
-        });
-    }
-    let cache_read = usage["cache_read_input_tokens"].as_i64().unwrap_or(0).max(0);
-    let cache_write = usage["cache_creation_input_tokens"]
-        .as_i64()
-        .unwrap_or(0)
-        .max(0);
-    Some(Usage {
-        input_tokens: raw_input,
-        output_tokens: output,
-        cache_read_tokens: cache_read,
-        cache_write_tokens: cache_write,
-        ..Usage::default()
+pub(crate) fn body_has_usage(raw: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(raw).ok().is_some_and(|v| {
+        is_non_empty_object(v.get("usage"))
+            || is_non_empty_object(v.get("usageMetadata"))
+            || is_non_empty_object(v.pointer("/response/usage"))
+            || is_non_empty_object(v.pointer("/response/usageMetadata"))
+            || is_non_empty_object(v.pointer("/message/usage"))
     })
 }

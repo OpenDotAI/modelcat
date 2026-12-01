@@ -766,6 +766,7 @@ async fn submit_quotes(State(app): State<Arc<App>>, Json(selection): Json<Value>
         let same_quote = |q: &Value| {
             q["currency"] == binding.currency && q["provider"] == o.provider &&
             q["upstream_model"] == o.upstream_model &&
+            q["wire"].as_str().unwrap_or("") == o.wire &&
             q["input_micros_per_m"].as_i64() == micros(&o.input_price_per_m) &&
             q["output_micros_per_m"].as_i64() == micros(&o.output_price_per_m)
         };
@@ -1528,6 +1529,7 @@ mod compatibility_tests {
                             let rate = body["input_price_per_m"].as_str().unwrap().parse::<f64>().unwrap();
                             let quote = json!({"node_id":"test","currency":"USD","enabled":true,"approved":false,
                                 "model":body["model"],"provider":body["provider"],"upstream_model":body["upstream_model"],
+                                "wire":body.get("wire").and_then(Value::as_str).unwrap_or(""),
                                 "input_micros_per_m":(rate * 1e6).round() as i64,"output_micros_per_m":600000});
                             rows.lock().await.push(quote.clone());
                             Json(quote)
@@ -1558,6 +1560,13 @@ mod compatibility_tests {
                 rows.lock().await[0]["approved"] = json!(true);
                 assert_eq!(submit().await.status(), StatusCode::OK);
                 assert_eq!(rows.lock().await.len(),2);
+                // Updating wire must not be skipped by dedup; matching wire is deduplicated.
+                rows.lock().await[1]["approved"] = json!(true);
+                app.config.write().await.offers[0].wire = "responses".into();
+                assert_eq!(submit().await.status(), StatusCode::OK);
+                assert_eq!(rows.lock().await.len(), 3);
+                assert_eq!(submit().await.status(), StatusCode::OK);
+                assert_eq!(rows.lock().await.len(), 3);
                 server.abort();
             });
         });

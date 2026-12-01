@@ -1280,6 +1280,11 @@ impl AntigravitySale {
     pub(crate) fn label(&self) -> &str {
         &self.connection.label
     }
+    #[cfg(test)]
+    pub(crate) fn body_bytes(&self) -> &[u8] {
+        &self.body_bytes
+    }
+
     pub(crate) fn endpoint(&self) -> Option<String> {
         Url::parse(&self.endpoints.inference_base)
             .ok()
@@ -1684,19 +1689,46 @@ fn parse_gemini_sale_path(path: &str) -> Option<&'static str> {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct LaneUnusable(pub(crate) String);
+
+impl std::fmt::Display for LaneUnusable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LaneUnusable {}
+
+fn cap_gemini_output_tokens(body: &mut Value, budget_tokens: i64) -> Result<()> {
+    let gen_cfg = body
+        .as_object_mut()
+        .context("任务消息格式无效")?
+        .entry("generationConfig")
+        .or_insert_with(|| json!({}));
+    if !gen_cfg.is_object() {
+        *gen_cfg = json!({});
+    }
+    let obj = gen_cfg.as_object_mut().expect("verified object");
+    let limit = obj
+        .get("maxOutputTokens")
+        .and_then(Value::as_i64)
+        .unwrap_or(budget_tokens);
+    ensure!(limit > 0, "任务输出上限无效");
+    obj.insert("maxOutputTokens".into(), json!(limit.min(budget_tokens)));
+    Ok(())
+}
+
 fn select_pool_connection(
     app: &App,
     pinned: Connection,
     model: &str,
-) -> (Connection, Option<crate::connection_pool::LeaseGuard>) {
+) -> Result<(Connection, Option<crate::connection_pool::LeaseGuard>)> {
     if pinned.oauth.is_none() && pinned.protocol != Protocol::Antigravity {
-        return (pinned, None);
+        return Ok((pinned, None));
     }
     let clean_model = model.trim().trim_start_matches("models/");
-    let entries = match saved() {
-        Ok(list) => list,
-        Err(_) => return (pinned, None),
-    };
+    let entries = saved()?;
     let mut matching: Vec<Connection> = entries
         .into_iter()
         .filter(|c| {
@@ -1708,7 +1740,7 @@ fn select_pool_connection(
                 })
         })
         .collect();
-    if !matching.iter().any(|c| c.id == pinned.id) {
+    if pinned.enabled && !matching.iter().any(|c| c.id == pinned.id) {
         matching.push(pinned.clone());
     }
     let candidates: Vec<PoolCandidate> = matching
@@ -1734,10 +1766,12 @@ fn select_pool_connection(
         })
     {
         if let Some(conn) = matching.into_iter().find(|c| c.id == cand.id) {
-            return (conn, Some(lease));
+            return Ok((conn, Some(lease)));
         }
     }
-    (pinned, None)
+    Err(anyhow::Error::new(LaneUnusable(format!(
+        "当前无可用健康账号服务模型 {clean_model}"
+    ))))
 }
 
 pub(crate) async fn sale_route(
@@ -1764,21 +1798,9 @@ pub(crate) async fn sale_route(
         let is_stream = method == "streamGenerateContent";
         let mut body: Value = serde_json::from_slice(&STANDARD.decode(&payload.upstream.body_b64)?)?;
         ensure!(body.is_object(), "任务消息格式无效");
-        let gen_cfg = body
-            .as_object_mut()
-            .expect("verified object")
-            .entry("generationConfig")
-            .or_insert_with(|| json!({}));
-        if let Some(obj) = gen_cfg.as_object_mut() {
-            let limit = obj
-                .get("maxOutputTokens")
-                .and_then(Value::as_i64)
-                .unwrap_or(payload.budget_tokens);
-            ensure!(limit > 0, "任务输出上限无效");
-            obj.insert("maxOutputTokens".into(), json!(limit.min(payload.budget_tokens)));
-        }
+        cap_gemini_output_tokens(&mut body, payload.budget_tokens)?;
         let clean_model = model.trim().trim_start_matches("models/").to_owned();
-        let (chosen, lease) = select_pool_connection(app, pinned, &clean_model);
+        let (chosen, lease) = select_pool_connection(app, pinned, &clean_model)?;
         let endpoints = app.antigravity_endpoints().await;
         let chosen = antigravity::ensure_fresh(app, &chosen.id, false, &endpoints).await?;
         let (chosen, project) = antigravity::ensure_project(app, &chosen.id, &endpoints).await?;
@@ -1806,19 +1828,7 @@ pub(crate) async fn sale_route(
         let is_stream = method == "streamGenerateContent";
         let mut body: Value = serde_json::from_slice(&STANDARD.decode(&payload.upstream.body_b64)?)?;
         ensure!(body.is_object(), "任务消息格式无效");
-        let gen_cfg = body
-            .as_object_mut()
-            .expect("verified object")
-            .entry("generationConfig")
-            .or_insert_with(|| json!({}));
-        if let Some(obj) = gen_cfg.as_object_mut() {
-            let limit = obj
-                .get("maxOutputTokens")
-                .and_then(Value::as_i64)
-                .unwrap_or(payload.budget_tokens);
-            ensure!(limit > 0, "任务输出上限无效");
-            obj.insert("maxOutputTokens".into(), json!(limit.min(payload.budget_tokens)));
-        }
+        cap_gemini_output_tokens(&mut body, payload.budget_tokens)?;
         let clean_model = model.trim().trim_start_matches("models/").to_owned();
         payload.stream = is_stream;
         payload.upstream.body_b64 = STANDARD.encode(serde_json::to_vec(&body)?);
@@ -1867,7 +1877,7 @@ pub(crate) async fn sale_route(
         if !body["instructions"].is_string() {
             body["instructions"] = json!("You are a helpful assistant.");
         }
-        let (chosen, lease) = select_pool_connection(app, pinned, &model);
+        let (chosen, lease) = select_pool_connection(app, pinned, &model)?;
         let chosen = codex::refresh_if_needed(app, &chosen.id, false).await?;
         payload.upstream.body_b64 = STANDARD.encode(serde_json::to_vec(&body)?);
         payload.upstream.url = "https://chatgpt.com/backend-api/codex/responses".into();
@@ -1901,6 +1911,22 @@ pub(crate) async fn sale_route(
     let limit = body[limit_key].as_i64().unwrap_or(payload.budget_tokens);
     ensure!(limit > 0, "任务输出上限无效");
     body[limit_key] = json!(limit.min(payload.budget_tokens));
+    if path == "/v1/chat/completions"
+        && (payload.stream || body.get("stream").and_then(Value::as_bool) == Some(true))
+    {
+        let opts = body
+            .as_object_mut()
+            .expect("verified object")
+            .entry("stream_options")
+            .or_insert_with(|| json!({}));
+        if !opts.is_object() {
+            *opts = json!({});
+        }
+        let obj = opts.as_object_mut().expect("verified object");
+        if obj.get("include_usage").is_none_or(Value::is_null) {
+            obj.insert("include_usage".into(), json!(true));
+        }
+    }
     let preserved_beta = if protocol == Protocol::Messages {
         payload
             .upstream

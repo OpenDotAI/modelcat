@@ -1157,7 +1157,7 @@ fn offers_candidates_unblock_codex_and_antigravity_oauth_with_canonical_ids_and_
 }
 
 #[test]
-fn runner_extracts_gemini_usage_metadata_with_thoughts_and_cache_and_marks_usage_known() {
+fn runner_body_has_usage_and_core_gemini_metering() {
     let gemini_body = json!({
         "candidates": [{"content": {"parts": [{"text": "hello"}]}}],
         "usageMetadata": {
@@ -1171,27 +1171,28 @@ fn runner_extracts_gemini_usage_metadata_with_thoughts_and_cache_and_marks_usage
     assert!(crate::runner::body_has_usage(&raw));
     assert!(crate::runner::chunk_has_usage(&raw));
 
-    let usage = crate::runner::extract_usage_from_value(&gemini_body).unwrap();
-    assert_eq!(usage.input_tokens, 900);
-    assert_eq!(usage.cache_read_tokens, 300);
-    assert_eq!(usage.output_tokens, 600);
-
     let core_usage = asale_client_core::executor::usage_from_body(&raw);
     assert_eq!(core_usage.input_tokens, 900);
     assert_eq!(core_usage.cache_read_tokens, 300);
     assert_eq!(core_usage.output_tokens, 600);
 
-    let openai_body = json!({
-        "usage": {
-            "input_tokens": 5000,
-            "input_tokens_details": {"cached_tokens": 4200},
-            "output_tokens": 110
-        }
-    });
-    let openai_usage = crate::runner::extract_usage_from_value(&openai_body).unwrap();
-    assert_eq!(openai_usage.input_tokens, 800);
-    assert_eq!(openai_usage.cache_read_tokens, 4200);
-    assert_eq!(openai_usage.output_tokens, 110);
+    // Null or empty usage objects must not mark usage_known=true.
+    for empty_case in [
+        json!({"usage": null}),
+        json!({"usage": {}}),
+        json!({"usageMetadata": null}),
+        json!({"usageMetadata": {}}),
+        json!({"response": {"usageMetadata": {}}}),
+        json!({"message": {"usage": null}}),
+    ] {
+        assert!(
+            !crate::runner::body_has_usage(&serde_json::to_vec(&empty_case).unwrap()),
+            "unexpected usage_known=true for {empty_case}"
+        );
+    }
+    assert!(crate::runner::body_has_usage(
+        &serde_json::to_vec(&json!({"usage": {"input_tokens": 10, "output_tokens": 5}})).unwrap()
+    ));
 }
 
 #[test]
@@ -1803,6 +1804,208 @@ fn market_ws_jobs_execute_native_chat_codex_gemini_and_antigravity_with_usage_me
             assert_eq!(end.payload["usage"]["output_tokens"], 150);
 
             upstream_srv.abort();
+        });
+    });
+}
+
+#[test]
+fn sale_route_hardening_guards_pool_refusal_null_gen_cfg_and_chat_stream_usage() {
+    use crate::connection_pool::PoolCandidate;
+    use asale_client_core::{pool::UpstreamErrorKind, protocol::HttpRequestPayload};
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    use serde_json::Value;
+    use std::{collections::HashSet, sync::Arc};
+
+    crate::testenv::with_temp_data_dir("sale-route-hardening", || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let app = Arc::new(App::open_for_mode(true).await.unwrap());
+            let now = crate::state::now();
+            let connections_json = json!([
+                {
+                    "id": "chat-conn",
+                    "label": "OpenAI Chat",
+                    "base": "http://127.0.0.1:1/v1",
+                    "protocol": "chat_completions",
+                    "models": ["gpt-4o-mini"],
+                    "key": "sk-chat",
+                    "enabled": true
+                },
+                {
+                    "id": "gem-api-conn",
+                    "label": "Gemini Key",
+                    "base": "http://127.0.0.1:1/v1beta",
+                    "protocol": "gemini_api_key",
+                    "models": ["gemini-2.5-flash"],
+                    "key": "AIza-test",
+                    "enabled": true
+                },
+                {
+                    "id": "codex-conn",
+                    "label": "Codex OAuth",
+                    "base": "https://chatgpt.com/backend-api/codex",
+                    "protocol": "responses",
+                    "models": ["gpt-5.4"],
+                    "key": "tok-codex",
+                    "oauth": {
+                        "refresh": "ref-codex",
+                        "expires": now + 7200,
+                        "account": "acct-codex"
+                    },
+                    "enabled": true
+                },
+                {
+                    "id": "agy-conn",
+                    "label": "AGY OAuth",
+                    "base": "https://cloudcode-pa.googleapis.com",
+                    "protocol": "antigravity",
+                    "models": ["gemini-2.5-pro"],
+                    "key": "tok-agy",
+                    "antigravity": {
+                        "refresh_token": "ref-agy",
+                        "expires_at": now + 7200,
+                        "email": "agy@example.com",
+                        "project": "proj-agy"
+                    },
+                    "enabled": true
+                }
+            ]);
+            let conns: Vec<crate::connections::Connection> =
+                serde_json::from_value(connections_json).unwrap();
+            crate::connections::persist(&conns).unwrap();
+            let model_id_for = |conn_id: &str| {
+                conns.iter().find(|c| c.id == conn_id).unwrap().model_id(0)
+            };
+
+            let make_payload = |model: String, provider: &str, url: &str, stream: bool, body: Value| -> HttpRequestPayload {
+                serde_json::from_value(json!({
+                    "id": "t-1",
+                    "task_id": "t-1",
+                    "quota_sig": "",
+                    "model": model,
+                    "exp": now + 120,
+                    "budget_tokens": 256,
+                    "stream": stream,
+                    "upstream": {
+                        "provider": provider,
+                        "method": "POST",
+                        "url": url,
+                        "headers": {},
+                        "body_b64": B64.encode(body.to_string())
+                    }
+                }))
+                .unwrap()
+            };
+
+            // 1. Streaming /v1/chat/completions injects stream_options.include_usage = true.
+            let mut chat_req = make_payload(
+                model_id_for("chat-conn"),
+                "custom",
+                "https://placeholder.invalid/v1/chat/completions",
+                true,
+                json!({"model": "gpt-4o-mini", "stream": true, "messages": [{"role": "user", "content": "hi"}]}),
+            );
+            crate::connections::sale_route(&app, &mut chat_req).await.unwrap();
+            let chat_body: Value =
+                serde_json::from_slice(&B64.decode(&chat_req.upstream.body_b64).unwrap()).unwrap();
+            assert_eq!(chat_body["stream_options"]["include_usage"], true);
+
+            // 2. Gemini API Key route replaces "generationConfig": null with capped object.
+            let mut gem_req = make_payload(
+                model_id_for("gem-api-conn"),
+                "gemini",
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+                false,
+                json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}], "generationConfig": null}),
+            );
+            crate::connections::sale_route(&app, &mut gem_req).await.unwrap();
+            let gem_body: Value =
+                serde_json::from_slice(&B64.decode(&gem_req.upstream.body_b64).unwrap()).unwrap();
+            assert_eq!(gem_body["generationConfig"]["maxOutputTokens"], 256);
+
+            // 3. Antigravity route replaces "generationConfig": null when healthy.
+            let mut agy_req = make_payload(
+                model_id_for("agy-conn"),
+                "gemini",
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent",
+                false,
+                json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}], "generationConfig": null}),
+            );
+            let dispatch = crate::connections::sale_route(&app, &mut agy_req).await.unwrap();
+            match dispatch {
+                crate::connections::SaleDispatch::Antigravity(sale) => {
+                    let agy_body: Value = serde_json::from_slice(sale.body_bytes()).unwrap();
+                    assert_eq!(agy_body["generationConfig"]["maxOutputTokens"], 256);
+                }
+                _ => panic!("expected Antigravity dispatch"),
+            }
+
+            // 4. Cooling/auth-failed OAuth pool refuses lease -> LaneUnusable (no fallback to pinned).
+            let empty = HashSet::new();
+            let agy_cand = [PoolCandidate {
+                id: "agy-conn".into(),
+                label: "AGY OAuth".into(),
+                protocol: "antigravity".into(),
+                models: vec!["gemini-2.5-pro".into()],
+                enabled: true,
+                priority: 0,
+            }];
+            let (_, mut agy_lease) = app
+                .connection_pool
+                .acquire(&agy_cand, "gemini-2.5-pro", None, None, &empty, now)
+                .unwrap();
+            app.connection_pool.record_error(
+                &mut agy_lease,
+                UpstreamErrorKind::AuthFailed,
+                "401 unauthorized",
+                false,
+                now,
+            );
+
+            let codex_cand = [PoolCandidate {
+                id: "codex-conn".into(),
+                label: "Codex OAuth".into(),
+                protocol: "responses".into(),
+                models: vec!["gpt-5.4".into()],
+                enabled: true,
+                priority: 0,
+            }];
+            let (_, mut codex_lease) = app
+                .connection_pool
+                .acquire(&codex_cand, "gpt-5.4", None, None, &empty, now)
+                .unwrap();
+            app.connection_pool.record_error(
+                &mut codex_lease,
+                UpstreamErrorKind::RateLimited { reset_at: Some(now + 600) },
+                "429 rate limited",
+                false,
+                now,
+            );
+
+            let mut agy_blocked = make_payload(
+                model_id_for("agy-conn"),
+                "gemini",
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent",
+                false,
+                json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}),
+            );
+            let agy_err = crate::connections::sale_route(&app, &mut agy_blocked)
+                .await
+                .err()
+                .expect("auth-failed AGY pool must return error");
+            assert!(agy_err.downcast_ref::<crate::connections::LaneUnusable>().is_some());
+
+            let mut codex_blocked = make_payload(
+                model_id_for("codex-conn"),
+                "codex",
+                "https://chatgpt.com/backend-api/codex/responses",
+                true,
+                json!({"model": "gpt-5.4", "input": "hi"}),
+            );
+            let codex_err = crate::connections::sale_route(&app, &mut codex_blocked)
+                .await
+                .err()
+                .expect("cooling Codex pool must return error");
+            assert!(codex_err.downcast_ref::<crate::connections::LaneUnusable>().is_some());
         });
     });
 }
