@@ -1,15 +1,18 @@
 (() => {
     const byId = id => document.getElementById(id);
-    const add = byId('connection-add');
+    const addAgyBtn = byId('add-agy-btn');
+    const addCodexBtn = byId('add-codex-btn');
+    const addCustomBtn = byId('add-custom-btn');
     const wizard = byId('connection-wizard');
     const wizardTitle = byId('connection-wizard-title');
-    const types = byId('connection-types');
     const form = byId('connection-form');
     const list = byId('connection-list');
     const sources = document.querySelector('.connection-sources');
-    const trial = byId('inference-form');
     const feedback = byId('connection-feedback');
     const formError = byId('connection-error');
+
+    // Trial drawer elements
+    const trial = byId('inference-form');
     const modelSelect = byId('local-model');
     const send = byId('inference-submit');
     const workbench = trial.closest('.trial-workbench');
@@ -35,27 +38,18 @@
         if (event.ctrlKey) return;
         if (event.deltaY < 0 && reader.scrollTop > 0) followReply = false;
         if (event.deltaMode === 0 && event.deltaY > 0 && event.deltaY >= bottomGap()) followReply = true;
-    }, {passive: true});
-    reader.addEventListener('keydown', event => {
-        if (event.defaultPrevented) return;
-        if (['ArrowUp', 'PageUp', 'Home'].includes(event.key) || (event.key === ' ' && event.shiftKey)) {
-            if (reader.scrollTop > 0) followReply = false;
-        }
-        if (event.key === 'End') followReply = true;
-    });
+    }, { passive: true });
     reader.addEventListener('pointerdown', () => {
         draggingReader = true;
         lastReaderTop = reader.scrollTop;
     });
     window.addEventListener('pointerup', () => { draggingReader = false; });
-    reader.addEventListener('pointercancel', () => { draggingReader = false; });
-    reader.addEventListener('touchmove', () => { followReply = false; }, {passive: true});
     reader.addEventListener('scroll', () => {
         const top = reader.scrollTop;
         if (draggingReader && top < lastReaderTop) followReply = false;
         if (top > lastReaderTop && bottomGap() <= 4) followReply = true;
         lastReaderTop = top;
-    }, {passive: true});
+    }, { passive: true });
     let followFrame = 0;
     function scheduleFollow() {
         if (!followReply || followFrame) return;
@@ -64,50 +58,22 @@
             followLatestReply();
         });
     }
-    const replyLayout = new ResizeObserver(() => {
-        if (workbench.dataset.phase !== 'idle') scheduleFollow();
-    });
-    for (const element of [reader, ...reader.children]) replyLayout.observe(element);
+
     const metrics = byId('trial-metrics');
-    const statusBar = workbench.querySelector('.trial-status');
-    const route = workbench.querySelector('.trial-route');
-    new IntersectionObserver(([entry]) => {
-        const pinned = entry.rootBounds && entry.boundingClientRect.bottom <= entry.rootBounds.top;
-        statusBar.toggleAttribute('data-pinned', Boolean(pinned));
-    }, {root: reader, threshold: [0, 0.01]}).observe(route);
     const detailsToggle = byId('trial-details-toggle');
     const currentFacts = byId('trial-current-facts');
     const detailsPopover = byId('trial-details-popover');
-    function positionDetails() {
-        if (!detailsPopover.matches(':popover-open')) return;
-        const button = detailsToggle.getBoundingClientRect();
-        const gap = 6;
-        const below = window.innerHeight - button.bottom - gap * 2;
-        const above = button.top - gap * 2;
-        const openAbove = below < detailsPopover.scrollHeight + 2 && above > below;
-        detailsPopover.style.maxHeight = Math.max(0, openAbove ? above : below) + 'px';
-        const top = openAbove ? button.top - gap - detailsPopover.offsetHeight : button.bottom + gap;
-        detailsPopover.style.top = top + 'px';
-        detailsPopover.style.left = Math.max(gap, button.right - detailsPopover.offsetWidth) + 'px';
-    }
-    detailsPopover.addEventListener('toggle', positionDetails);
-    reader.addEventListener('scroll', positionDetails, {passive: true});
-    window.addEventListener('resize', positionDetails);
-    new ResizeObserver(positionDetails).observe(currentFacts);
     function resetTrialDetails() {
-        detailsPopover.hidePopover();
+        try { detailsPopover.hidePopover(); } catch {}
         byId('trial-current-details').hidden = true;
     }
     function moveComposer(parent) {
-        const {selectionStart, selectionEnd, selectionDirection} = promptField;
+        const { selectionStart, selectionEnd, selectionDirection } = promptField;
         parent.append(trial);
-        promptField.focus({preventScroll: true});
+        promptField.focus({ preventScroll: true });
         promptField.setSelectionRange(selectionStart, selectionEnd, selectionDirection);
     }
-    byId('prompt-expand').onclick = () => {
-        editor.showModal();
-        moveComposer(editor);
-    };
+    byId('prompt-expand').onclick = () => { editor.showModal(); moveComposer(editor); };
     function collapseComposer() {
         if (!editor.open) return;
         editor.close();
@@ -122,17 +88,17 @@
         if (!event.repeat && !send.disabled) trial.requestSubmit(send);
     });
 
+    // State
     let connections = [];
-    let source = 'all';
+    let source = 'all'; // 'all' | 'agy' | 'codex'
     let editing = '';
+    let drawerCategory = 'agy'; // 'agy' | 'codex' | 'custom'
     let latest = [];
     let active = [];
     let api;
     let refresh;
     let signature = '';
     let wizardTrigger;
-    const drafts = new Map();
-    let activeKind;
     let testing = false;
     let trialTrace = '';
     let trialRequestId = '';
@@ -144,9 +110,10 @@
     const testingConnections = new Set();
     const testResults = new Map();
 
-    const isAntigravity = connection => connection?.protocol === 'antigravity';
-    const isGeminiKey = connection => connection?.protocol === 'gemini_api_key';
-    const isCodexOauth = connection => Boolean(connection?.oauth && connection?.protocol !== 'antigravity');
+    const isAntigravity = c => c?.protocol === 'antigravity';
+    const isGeminiKey = c => c?.protocol === 'gemini_api_key';
+    const isAgyFamily = c => isAntigravity(c) || isGeminiKey(c);
+    const isCodexOauth = c => Boolean(c?.oauth && c?.protocol !== 'antigravity');
 
     function normalizeProxyUrl(raw) {
         const trimmed = String(raw || '').trim();
@@ -160,7 +127,7 @@
     }
 
     function duration(ms) {
-        return ms < 1000 ? Math.round(ms) + ' ms' : (ms / 1000).toFixed(1) + ' 秒';
+        return ms < 1000 ? Math.round(ms) + ' ms' : (ms / 1000).toFixed(1) + ' s';
     }
 
     function formatTimestamp(unixSecs) {
@@ -168,68 +135,57 @@
         return new Date(unixSecs * 1000).toLocaleString('zh-CN');
     }
 
-    function noteCheck(connection, ok, started) {
-        localStorage.setItem('check.' + connection.id, JSON.stringify({
-            base: connection.base, ok, ms: performance.now() - started, at: Date.now()
-        }));
-    }
-
-    function readCheck(connection) {
-        try {
-            const result = JSON.parse(localStorage.getItem('check.' + connection.id));
-            return result?.base === connection.base ? result : null;
-        } catch { return null; }
-    }
-
     function protocolInfo(connection) {
-        if (isAntigravity(connection)) return {badge: 'Antigravity', tone: 'antigravity', icon: 'shield'};
-        if (isGeminiKey(connection)) return {badge: 'Gemini', tone: 'gemini', icon: 'key'};
-        if (isCodexOauth(connection)) return {badge: 'ChatGPT OAuth', tone: 'oauth', icon: 'account'};
-        if (connection.protocol === 'ollama') return {badge: 'Ollama', tone: 'local', icon: 'chip'};
-        if (connection.protocol === 'messages') return {badge: 'Anthropic', tone: 'cloud', icon: 'cloud'};
-        if (connection.protocol === 'responses') return {badge: 'OpenAI Responses', tone: 'cloud', icon: 'cloud'};
-        return {badge: 'OpenAI', tone: 'cloud', icon: 'cloud'};
+        if (isAntigravity(connection)) return { badge: 'AGY OAuth', tone: 'antigravity', icon: 'shield' };
+        if (isGeminiKey(connection)) return { badge: 'Gemini Key', tone: 'gemini', icon: 'key' };
+        if (isCodexOauth(connection)) return { badge: 'Codex OAuth', tone: 'oauth', icon: 'terminal' };
+        if (connection.protocol === 'ollama') return { badge: 'Ollama', tone: 'local', icon: 'chip' };
+        if (connection.protocol === 'messages') return { badge: 'Anthropic', tone: 'cloud', icon: 'cloud' };
+        if (connection.protocol === 'responses') return { badge: 'Responses', tone: 'cloud', icon: 'cloud' };
+        return { badge: 'OpenAI API', tone: 'cloud', icon: 'cloud' };
     }
 
-    function proxySummary(policy) {
-        if (!policy || policy.mode === 'inherit_workspace') return '代理: 跟随工作区';
-        if (policy.mode === 'direct') return '代理: 直连';
+    function proxyChipInfo(policy) {
+        if (!policy || policy.mode === 'inherit_workspace') return { text: '跟随工作区', strict: false };
+        if (policy.mode === 'direct') return { text: '直连', strict: false };
         if (policy.mode === 'dedicated_proxy') {
-            const addr = policy.proxy_url || '未配置';
-            return '独立代理: ' + addr + (policy.strict_egress_lock !== false ? ' · 严格锁' : '');
+            const addr = policy.proxy_url || '未配置代理';
+            const strict = policy.strict_egress_lock !== false;
+            return { text: addr + (strict ? ' · 严格锁' : ''), strict };
         }
-        return '代理: 跟随工作区';
+        return { text: '跟随工作区', strict: false };
     }
 
     function poolHealthInfo(connection) {
         const ph = connection.pool_health;
         if (connection.enabled === false || ph?.status === 'disabled') {
-            return {label: '已停用', state: 'disabled', cooldownUntil: null};
+            return { label: '已停用', state: 'disabled', cooldownUntil: null };
         }
         if (ph?.status === 'auth_failed' || ph?.auth_failed) {
-            return {label: '需重新授权', state: 'failed', cooldownUntil: null};
+            return { label: '需重新授权', state: 'failed', cooldownUntil: null };
         }
         if (ph?.status === 'cooldown' || (ph?.cooldown_until && ph.cooldown_until > Math.floor(Date.now() / 1000))) {
             const nowSec = Math.floor(Date.now() / 1000);
             const until = ph.cooldown_until || (nowSec + Math.max(1, ph.retry_after_secs || 1));
             const rem = Math.max(1, until - nowSec);
-            return {label: '冷却中 (剩余 ' + rem + 's)', state: 'pending', cooldownUntil: until};
+            return { label: '冷却中 · ' + rem + 's', state: 'pending', cooldownUntil: until };
         }
-        return {label: '健康', state: 'ok', cooldownUntil: null};
+        return { label: '健康', state: 'ok', cooldownUntil: null };
     }
 
     function testStatusMeta(status, ok) {
         const map = {
-            healthy: {label: '健康', state: 'ok'},
-            proxy_misconfigured: {label: '代理配置无效', state: 'failed'},
-            proxy_unreachable: {label: '代理不可达', state: 'failed'},
-            auth_expired: {label: '需重新授权', state: 'failed'},
-            rate_limited: {label: '上游限流 (429)', state: 'pending'},
-            upstream_error: {label: '上游错误', state: 'failed'},
+            healthy: { label: '健康', state: 'ok' },
+            proxy_misconfigured: { label: '代理配置无效', state: 'failed' },
+            proxy_unreachable: { label: '代理不可达', state: 'failed' },
+            auth_expired: { label: '需重新授权', state: 'failed' },
+            rate_limited: { label: '命中 429 冷却', state: 'pending' },
+            upstream_error: { label: '上游错误', state: 'failed' },
         };
-        return map[status] || {label: ok ? '健康' : (status || '检测失败'), state: ok ? 'ok' : 'failed'};
+        return map[status] || { label: ok ? '健康' : (status || '检测失败'), state: ok ? 'ok' : 'failed' };
     }
 
+    // Live 1s cooldown countdown tick
     setInterval(() => {
         const badges = list.querySelectorAll('[data-cooldown-until]');
         if (!badges.length) return;
@@ -239,88 +195,19 @@
             if (!Number.isFinite(until)) continue;
             const rem = until - nowSec;
             if (rem > 0) {
-                badge.textContent = '冷却中 (剩余 ' + rem + 's)';
+                badge.textContent = '冷却中 · ' + rem + 's';
             } else {
                 badge.textContent = '健康';
                 badge.dataset.state = 'ok';
                 delete badge.dataset.cooldownUntil;
+                const dot = badge.closest('.connection-row')?.querySelector('.status-dot');
+                if (dot) dot.dataset.state = 'ok';
             }
         }
     }, 1000);
 
-    function updateModelResults() {
-        const byConnection = new Map();
-        for (const record of latest) {
-            if (!record.source_id || !record.status) continue;
-            if (!byConnection.has(record.source_id)) byConnection.set(record.source_id, new Map());
-            byConnection.get(record.source_id).set(record.model, record);
-        }
-        for (const cell of list.querySelectorAll('[data-model-result]')) {
-            const record = byConnection.get(cell.closest('.connection-row').dataset.id)?.get(cell.dataset.modelResult);
-            const phase = record?.status;
-            const detail = phase === 'ok' ? '成功' : phase === 'cancelled' ? '已取消' : '失败';
-            const value = phase ? '最近调用' + detail + (record.duration_ms == null ? '' : ' · ' + duration(record.duration_ms)) : '暂无调用记录';
-            if (cell.textContent !== value) cell.textContent = value;
-        }
-    }
-
-    const connectionTypes = [
-        {
-            id: 'antigravity',
-            name: 'Antigravity (Google OAuth)',
-            description: 'Google 订阅账号，支持独立代理出口锁与多号池',
-            icon: 'shield',
-            auth: 'antigravity',
-            protocol: 'antigravity',
-            source: 'cloud',
-        },
-        {
-            id: 'gemini_api_key',
-            name: 'Gemini API Key',
-            description: '原生 Gemini /v1beta 协议，支持独立代理与故障切换',
-            icon: 'key',
-            auth: 'gemini_api_key',
-            protocol: 'gemini_api_key',
-            source: 'cloud',
-        },
-        {
-            id: 'cloud',
-            name: '云端 API / Codex OAuth',
-            description: 'OpenAI、Anthropic、ChatGPT OAuth 或自建网关',
-            icon: 'cloud',
-            auth: 'key',
-            protocol: 'chat_completions',
-            source: 'cloud',
-        },
-        {
-            id: 'ollama',
-            name: '本地服务 (Ollama)',
-            description: '连接运行中的 Ollama',
-            icon: 'chip',
-            auth: 'key',
-            protocol: 'ollama',
-            source: 'local',
-        },
-    ];
-
-    function kindForConnection(connection) {
-        if (isAntigravity(connection)) return connectionTypes[0];
-        if (isGeminiKey(connection)) return connectionTypes[1];
-        if (connection.protocol === 'ollama') return connectionTypes[3];
-        return connectionTypes[2];
-    }
-
-    let feedbackTimer;
-    function confirmChange(message) {
-        clearTimeout(feedbackTimer);
-        feedback.textContent = message;
-        feedbackTimer = setTimeout(() => {
-            if (feedback.textContent === message) feedback.textContent = '';
-        }, 3500);
-    }
-
     function node(tag, text) {
-        return Object.assign(document.createElement(tag), {textContent: text});
+        return Object.assign(document.createElement(tag), { textContent: text });
     }
 
     function button(text, handler, icon) {
@@ -331,50 +218,69 @@
         return control;
     }
 
+    let feedbackTimer;
+    function confirmChange(message) {
+        clearTimeout(feedbackTimer);
+        feedback.textContent = message;
+        feedback.hidden = !message;
+        feedbackTimer = setTimeout(() => {
+            if (feedback.textContent === message) {
+                feedback.textContent = '';
+                feedback.hidden = true;
+            }
+        }, 4000);
+    }
+
     async function run(control, output, work) {
         control.disabled = true;
-        output.textContent = '';
+        if (output) output.textContent = '';
         try {
             await work();
         } catch (error) {
-            output.textContent = error.message;
+            if (output) {
+                output.textContent = error.message;
+                output.hidden = false;
+            }
         } finally {
             control.disabled = false;
         }
     }
 
-    function showSource(next, focus = true) {
-        const option = sources.querySelector('input[value="' + next + '"]');
-        option.checked = true;
-        if (source !== next) {
-            source = next;
+    function showSource(next, focus = false) {
+        const normalized = ['all', 'agy', 'codex'].includes(next) ? next : 'all';
+        const option = sources.querySelector('input[value="' + normalized + '"]');
+        if (option) option.checked = true;
+        if (source !== normalized) {
+            source = normalized;
             renderConnections();
         }
-        if (focus) option.focus();
+        if (focus && option) option.focus();
     }
     sources.addEventListener('change', event => showSource(event.target.value, false));
 
     let openModelList = '';
     function setModelList(btn, open) {
         const panel = document.getElementById(btn.getAttribute('aria-controls'));
-        const start = panel.getBoundingClientRect().height;
-        for (const motion of panel.getAnimations()) motion.cancel();
+        if (!panel) return;
         btn.setAttribute('aria-expanded', String(open));
+        panel.hidden = !open;
         panel.inert = !open;
-        if (matchMedia('(prefers-reduced-motion: reduce)').matches) {
-            panel.hidden = !open;
-            return;
+    }
+
+    function updateModelResults() {
+        const byConnection = new Map();
+        for (const record of latest) {
+            if (!record.source_id || !record.status) continue;
+            if (!byConnection.has(record.source_id)) byConnection.set(record.source_id, new Map());
+            byConnection.get(record.source_id).set(record.model, record);
         }
-        panel.hidden = false;
-        const height = panel.firstElementChild.getBoundingClientRect().height;
-        const frames = [{height: start + 'px', easing: 'cubic-bezier(.24,.68,.32,1)'}];
-        if (open) frames.push({height: (height + 3) + 'px', offset: .72, easing: 'ease-out'});
-        frames.push({height: (open ? height : 0) + 'px'});
-        const motion = panel.animate(frames, {duration: open ? 310 : 150, fill: 'both'});
-        motion.onfinish = () => {
-            if (btn.getAttribute('aria-expanded') === String(open)) panel.hidden = !open;
-            motion.cancel();
-        };
+        for (const cell of list.querySelectorAll('[data-model-result]')) {
+            const record = byConnection.get(cell.closest('.connection-row')?.dataset.id)?.get(cell.dataset.modelResult);
+            const phase = record?.status;
+            const detail = phase === 'ok' ? '成功' : phase === 'cancelled' ? '已取消' : '失败';
+            const value = phase ? '最近 ' + detail + (record.duration_ms == null ? '' : ' · ' + duration(record.duration_ms)) : '暂无调用';
+            if (cell.textContent !== value) cell.textContent = value;
+        }
     }
 
     function renderDiagnosticsBox(connectionId) {
@@ -382,7 +288,7 @@
             const box = document.createElement('div');
             box.className = 'connection-diagnostics';
             box.dataset.state = 'pending';
-            box.append(node('p', '正在通过该账号出口策略执行定向测试…'));
+            box.append(node('p', '正在通过该账号出口策略执行定向测试（出口 IP · 令牌 · 首字延迟）…'));
             return box;
         }
         const entry = testResults.get(connectionId);
@@ -393,16 +299,17 @@
         const head = document.createElement('div');
         head.className = 'diagnostics-head';
 
+        const closeBtn = button('收起', () => {
+            testResults.delete(connectionId);
+            renderConnections();
+        });
+        closeBtn.className = 'quiet-button diagnostics-close';
+
         if (entry.error) {
             box.dataset.state = 'failed';
-            const badge = node('span', '测试请求失败');
+            const badge = node('span', '测试失败');
             badge.className = 'diagnostics-badge';
             badge.dataset.state = 'failed';
-            const closeBtn = button('收起', () => {
-                testResults.delete(connectionId);
-                renderConnections();
-            });
-            closeBtn.className = 'quiet-button diagnostics-close';
             head.append(badge, closeBtn);
             const errText = node('p', entry.error);
             errText.className = 'diagnostics-error';
@@ -414,44 +321,35 @@
         const meta = testStatusMeta(r.status, r.ok);
         box.dataset.state = meta.state;
 
-        const badge = node('span', (r.ok ? '测试通过 · ' : '测试异常 · ') + meta.label);
+        const badge = node('span', (r.ok ? '测试通过 · ' : '检测异常 · ') + meta.label);
         badge.className = 'diagnostics-badge';
         badge.dataset.state = meta.state;
 
-        const timeLabel = node('small', '检测于 ' + new Date(entry.at).toLocaleTimeString('zh-CN'));
+        const timeLabel = node('small', new Date(entry.at).toLocaleTimeString('zh-CN'));
         timeLabel.className = 'muted';
-
-        const closeBtn = button('收起', () => {
-            testResults.delete(connectionId);
-            renderConnections();
-        });
-        closeBtn.className = 'quiet-button diagnostics-close';
         head.append(badge, timeLabel, closeBtn);
 
         const grid = document.createElement('dl');
         grid.className = 'diagnostics-grid';
+
         const items = [];
-        const statusDetail = meta.label + (r.http_status != null ? ' (HTTP ' + r.http_status + ')' : '');
-        items.push(['状态', statusDetail]);
         if (r.egress_ip) {
-            items.push(['出口 IP', r.egress_ip + (r.proxy_latency_ms != null ? ' · ' + duration(r.proxy_latency_ms) : '')]);
+            items.push(['出口 IP', r.egress_ip + (r.proxy_latency_ms != null ? ' (' + duration(r.proxy_latency_ms) + ')' : '')]);
         } else if (r.egress_proxy) {
             items.push(['出口代理', r.egress_proxy + (r.strict_egress_lock ? ' · 严格锁' : '')]);
         } else {
             items.push(['出口模式', r.egress_mode === 'direct' ? '直连' : '跟随工作区']);
         }
-        if (r.ttft_ms != null || r.total_ms != null) {
-            const ttftText = r.ttft_ms != null ? duration(r.ttft_ms) : '—';
-            const totalText = r.total_ms != null ? '（总耗时 ' + duration(r.total_ms) + '）' : '';
-            items.push(['首字延迟', ttftText + totalText]);
-        }
+        items.push(['首字延迟 (TTFT)', r.ttft_ms != null ? duration(r.ttft_ms) : (r.total_ms != null ? duration(r.total_ms) : '—')]);
+        items.push(['HTTP 状态', r.http_status != null ? 'HTTP ' + r.http_status + ' · ' + meta.label : meta.label]);
+        items.push([
+            '冷却状态',
+            (r.cooldown_until || r.retry_after_secs)
+                ? '命中冷却（剩余 ' + (r.retry_after_secs || Math.max(1, r.cooldown_until - Math.floor(Date.now() / 1000))) + 's）'
+                : '未命中冷却'
+        ]);
         if (r.model_tested) items.push(['测试模型', r.model_tested]);
         if (r.project) items.push(['托管项目', r.project]);
-        if (r.cooldown_until || r.retry_after_secs) {
-            const untilStr = r.cooldown_until ? formatTimestamp(r.cooldown_until) : '';
-            const remStr = r.retry_after_secs ? '剩余 ' + r.retry_after_secs + 's' : '';
-            items.push(['冷却状态', [untilStr, remStr].filter(Boolean).join(' · ')]);
-        }
 
         for (const [label, value] of items) {
             const cell = document.createElement('div');
@@ -474,405 +372,276 @@
         renderConnections();
         try {
             const result = await api('/api/connections/' + connection.id + '/test', {});
-            testResults.set(connection.id, {result, at: Date.now()});
+            testResults.set(connection.id, { result, at: Date.now() });
             if (result.ok) {
                 confirmChange(connection.label + ' 测试通过' + (result.ttft_ms != null ? ' · TTFT ' + duration(result.ttft_ms) : ''));
             }
         } catch (error) {
-            testResults.set(connection.id, {error: error.message, at: Date.now()});
+            testResults.set(connection.id, { error: error.message, at: Date.now() });
         } finally {
             testingConnections.delete(connection.id);
             renderConnections();
             void refresh().catch(() => {});
-            if (control?.isConnected) control.focus({preventScroll: true});
+            if (control?.isConnected) control.focus({ preventScroll: true });
         }
     }
 
+    function updateFilterCounts() {
+        const agyCount = connections.filter(isAgyFamily).length;
+        const codexCount = connections.filter(isCodexOauth).length;
+        const allEl = byId('filter-count-all');
+        const agyEl = byId('filter-count-agy');
+        const codexEl = byId('filter-count-codex');
+        if (allEl) allEl.textContent = String(connections.length);
+        if (agyEl) agyEl.textContent = String(agyCount);
+        if (codexEl) codexEl.textContent = String(codexCount);
+    }
+
     function renderConnections() {
-        const visible = source === 'all' ? connections : connections.filter(connection =>
-            (connection.protocol === 'ollama' ? 'local' : 'cloud') === source
-        );
+        updateFilterCounts();
+        const visible = source === 'all'
+            ? connections
+            : source === 'agy'
+                ? connections.filter(isAgyFamily)
+                : connections.filter(isCodexOauth);
+
         if (!visible.length) {
-            const message = {
-                all: '添加 Antigravity OAuth、Gemini API Key、云端 API 或本地服务，即可开始调用模型。',
-                cloud: '暂无云端模型连接。',
-                local: '暂无本地模型连接。'
-            };
-            const empty = node('p', message[source]);
-            empty.className = 'connection-empty';
-            list.replaceChildren(empty);
+            const card = document.createElement('div');
+            card.className = 'connection-empty-card';
+            const title = node('h3', source === 'agy' ? '暂无 AGY / Gemini 账号' : source === 'codex' ? '暂无 Codex 账号' : '账号池为空');
+            const desc = node('p', source === 'agy'
+                ? '支持 Google OAuth 登录或 Gemini API Key，可为每个账号绑定独立代理出口锁。'
+                : source === 'codex'
+                    ? '连接你的 ChatGPT / Codex 订阅账号，支持多账号池化与定向测试。'
+                    : '添加 AGY 或 Codex 账号后，即可在「启动台」一键启动托管会话，并享受多号池防封与 429 自动故障切换。');
+            const actions = document.createElement('div');
+            actions.className = 'controls';
+            if (source === 'all' || source === 'agy') {
+                const btn = button('添加 AGY 账号', () => openAdd('agy', btn), 'plus');
+                btn.className = 'primary';
+                actions.append(btn);
+            }
+            if (source === 'all' || source === 'codex') {
+                const btn = button('添加 Codex 账号', () => openAdd('codex', btn), 'plus');
+                if (source === 'codex') btn.className = 'primary';
+                actions.append(btn);
+            }
+            card.append(title, desc, actions);
+            list.replaceChildren(card);
             return;
         }
 
         const rows = document.createDocumentFragment();
         for (const connection of visible) {
             const proto = protocolInfo(connection);
+            const ph = poolHealthInfo(connection);
+            const isChecking = checking.has(connection.id);
+            const isTesting = testingConnections.has(connection.id);
+
             const row = document.createElement('article');
             row.className = 'connection-row';
             row.dataset.id = connection.id;
+
             const header = document.createElement('div');
             header.className = 'connection-head';
-            header.dataset.panelRow = '';
+
             const summary = node('button', '');
             summary.type = 'button';
             summary.className = 'connection-heading';
-            const mark = node('span', '');
-            mark.className = 'connection-mark';
-            window.modelcatVisuals.setIcon(mark, proto.icon);
-            const identity = node('span', '');
+
+            const dotWrap = document.createElement('span');
+            dotWrap.className = 'connection-dot-wrap';
+            const dot = document.createElement('span');
+            dot.className = 'status-dot';
+            dot.dataset.state = isChecking ? 'pending' : ph.state;
+            dotWrap.append(dot);
+
+            const identity = document.createElement('span');
             identity.className = 'connection-identity';
-            const caption = node('span', '');
+
+            const caption = document.createElement('span');
             caption.className = 'connection-caption';
 
             const protoPill = node('span', proto.badge);
             protoPill.className = 'connection-pill';
             protoPill.dataset.tone = proto.tone;
 
-            const ph = poolHealthInfo(connection);
-            const health = node('small', checking.has(connection.id) ? '检测中…' : ph.label);
+            const health = node('span', isChecking ? '检测中…' : ph.label);
             health.className = 'connection-health';
-            health.dataset.state = checking.has(connection.id) ? 'pending' : ph.state;
-            if (ph.cooldownUntil && !checking.has(connection.id)) {
+            health.dataset.state = isChecking ? 'pending' : ph.state;
+            if (ph.cooldownUntil && !isChecking) {
                 health.dataset.cooldownUntil = String(ph.cooldownUntil);
                 health.title = '冷却至 ' + formatTimestamp(ph.cooldownUntil);
-            } else {
-                const previous = readCheck(connection);
-                if (previous) {
-                    health.title = '上次检测：' + new Date(previous.at).toLocaleString() + ' · ' + duration(previous.ms);
-                }
             }
 
             caption.append(node('strong', connection.label), protoPill, health);
 
-            const metaParts = [];
+            // Monospace metadata pills
+            const metaRow = document.createElement('span');
+            metaRow.className = 'connection-meta-pills';
+
+            if (connection.protocol !== 'ollama') {
+                const proxy = proxyChipInfo(connection.network_policy);
+                const chip = node('span', proxy.text);
+                chip.className = 'meta-chip';
+                if (proxy.strict) chip.dataset.lock = 'strict';
+                metaRow.append(chip);
+            }
             if (isAntigravity(connection)) {
-                const email = connection.antigravity_meta?.email;
-                const tier = connection.antigravity_meta?.tier || connection.plan;
-                metaParts.push(email || 'Google OAuth');
-                if (tier) metaParts.push(tier);
+                if (connection.antigravity_meta?.email) {
+                    metaRow.append(Object.assign(node('span', connection.antigravity_meta.email), { className: 'meta-chip' }));
+                }
                 if (connection.antigravity_meta?.project) {
-                    metaParts.push('项目: ' + connection.antigravity_meta.project);
+                    metaRow.append(Object.assign(node('span', 'project:' + connection.antigravity_meta.project), { className: 'meta-chip' }));
                 }
             } else if (isCodexOauth(connection)) {
-                metaParts.push(connection.plan ? 'ChatGPT · ' + connection.plan : 'ChatGPT OAuth');
+                if (connection.plan) {
+                    metaRow.append(Object.assign(node('span', connection.plan), { className: 'meta-chip' }));
+                }
             } else {
                 const host = formatHost(connection.base);
-                if (host) metaParts.push(host);
+                if (host) metaRow.append(Object.assign(node('span', host), { className: 'meta-chip' }));
             }
-            metaParts.push(connection.models.length + ' 个模型');
-            if (connection.protocol !== 'ollama') {
-                metaParts.push(proxySummary(connection.network_policy));
-            }
-            const metaLine = node('small', metaParts.join(' · '));
-            metaLine.className = 'connection-meta';
-            identity.append(caption, metaLine);
-            summary.append(mark, identity);
+            const modelChip = node('span', (connection.models?.length || 0) + ' 个模型 ▾');
+            modelChip.className = 'meta-chip meta-chip-models';
+            metaRow.append(modelChip);
 
-            const content = document.createElement('div');
-            content.className = 'connection-expanded';
+            identity.append(caption, metaRow);
+            summary.append(dotWrap, identity);
+
             const panel = document.createElement('div');
             panel.className = 'connection-reveal';
             panel.id = 'connection-models-' + connection.id;
             panel.hidden = openModelList !== connection.id;
+            panel.inert = panel.hidden;
             summary.setAttribute('aria-controls', panel.id);
             summary.setAttribute('aria-expanded', String(!panel.hidden));
             summary.onclick = () => {
                 const open = summary.getAttribute('aria-expanded') !== 'true';
-                const previous = rowSummary(openModelList);
-                if (previous && previous !== summary) setModelList(previous, false);
+                const prev = rowSummary(openModelList);
+                if (prev && prev !== summary) setModelList(prev, false);
                 openModelList = open ? connection.id : '';
                 setModelList(summary, open);
             };
 
             const toolbar = document.createElement('div');
             toolbar.className = 'connection-toolbar';
-            const testBtn = button(testingConnections.has(connection.id) ? '测试中…' : '测试连接', () => {
+
+            const testBtn = button(isTesting ? '测试中…' : '测试', () => {
                 void runConnectionTest(connection, testBtn);
             }, 'bolt');
-            testBtn.disabled = testingConnections.has(connection.id);
+            testBtn.disabled = isTesting;
             testBtn.className = 'connection-test-btn';
 
-            const check = button('重新检测', () => run(check, feedback, async () => {
+            const editBtn = button('编辑', () => openForm(connection, editBtn));
+
+            const checkBtn = button('', () => run(checkBtn, feedback, async () => {
                 checking.add(connection.id);
-                health.textContent = '检测中…';
-                const started = performance.now();
+                renderConnections();
                 try {
                     await api('/api/connections/' + connection.id + '/check', {});
-                    noteCheck(connection, true, started);
-                } catch (error) {
+                } finally {
                     checking.delete(connection.id);
-                    noteCheck(connection, false, started);
-                    renderConnections();
-                    rowSummary(connection.id)?.focus({preventScroll: true});
-                    throw error;
                 }
-                checking.delete(connection.id);
                 await refresh();
-                renderConnections();
-                rowSummary(connection.id)?.focus({preventScroll: true});
+                confirmChange(connection.label + ' 模型列表已刷新');
             }), 'refresh');
+            checkBtn.className = 'icon-action';
+            checkBtn.title = '刷新模型列表';
+            checkBtn.setAttribute('aria-label', '刷新模型列表');
+            checkBtn.disabled = isChecking;
 
-            const remove = button('移除连接', () => {
+            const removeBtn = button('', () => {
                 const dialog = byId('remove-connection');
-                byId('remove-description').textContent = '将移除「' + connection.label + '」及其保存在本机的凭据。';
+                byId('remove-description').textContent = '将移除「' + connection.label + '」及其保存在本机钥匙串中的凭据。';
                 dialog.returnValue = '';
                 dialog.onclose = () => {
                     if (dialog.returnValue !== 'remove') return;
-                    void run(remove, feedback, async () => {
+                    void run(removeBtn, feedback, async () => {
                         await api('/api/connections/' + connection.id + '/remove', {});
-                        localStorage.removeItem('check.' + connection.id);
                         testResults.delete(connection.id);
                         await refresh();
-                        add.focus({preventScroll: true});
                         confirmChange('已移除 ' + connection.label);
                     });
                 };
                 dialog.showModal();
             }, 'trash');
-
-            const edit = button('编辑', () => openForm(connection, edit), 'settings');
-            edit.setAttribute('aria-label', '编辑连接');
-            check.disabled = checking.has(connection.id);
-            remove.lastChild.remove();
-            remove.title = '移除连接';
-            remove.setAttribute('aria-label', '移除连接');
-            remove.className = 'remove-action';
+            removeBtn.className = 'icon-action remove-action';
+            removeBtn.title = '移除账号';
+            removeBtn.setAttribute('aria-label', '移除账号');
 
             if (connection.oauth) {
-                const renew = button('刷新令牌', () => run(renew, feedback, async () => {
+                const renewBtn = button('', () => run(renewBtn, feedback, async () => {
                     await api('/api/connections/' + connection.id + '/refresh', {});
                     await refresh();
-                    confirmChange('令牌已刷新');
-                }), 'refresh');
-                toolbar.append(testBtn, edit, check, renew, remove);
+                    confirmChange(connection.label + ' 令牌已刷新');
+                }), 'key');
+                renewBtn.className = 'icon-action';
+                renewBtn.title = '刷新 OAuth 令牌';
+                renewBtn.setAttribute('aria-label', '刷新 OAuth 令牌');
+                toolbar.append(testBtn, editBtn, checkBtn, renewBtn, removeBtn);
             } else {
-                toolbar.append(testBtn, edit, check, remove);
+                toolbar.append(testBtn, editBtn, checkBtn, removeBtn);
             }
 
             header.append(summary, toolbar);
 
             const diagBox = renderDiagnosticsBox(connection.id);
 
-            const label = node('h3', '可用模型');
-            label.className = 'model-list-title';
-            content.append(label);
-            const models = document.createElement('ul');
-            models.setAttribute('aria-label', '可用模型');
-            for (const model of connection.models) {
+            const content = document.createElement('div');
+            content.className = 'connection-expanded';
+            const titleEl = node('h4', '可用模型');
+            titleEl.className = 'model-list-title';
+            content.append(titleEl);
+            const modelsList = document.createElement('ul');
+            for (const model of connection.models || []) {
                 const entry = document.createElement('li');
-                const name = node('span', model.name);
-                const info = node('span', '');
+                const info = document.createElement('span');
                 info.className = 'model-entry';
-                const result = node('small', '');
-                result.dataset.modelResult = model.name;
-                info.append(name, result);
+                const mName = node('span', model.name);
+                const mRes = node('small', '');
+                mRes.dataset.modelResult = model.name;
+                info.append(mName, mRes);
                 const useModel = button('调试', () => openModelTest(model.id, useModel), 'play');
                 useModel.className = 'model-try';
                 useModel.dataset.model = model.id;
-                useModel.setAttribute('aria-haspopup', 'dialog');
-                useModel.setAttribute('aria-label', '调试 ' + model.name);
                 entry.append(info, useModel);
-                models.append(entry);
+                modelsList.append(entry);
             }
-            content.append(models);
+            content.append(modelsList);
             panel.append(content);
+
             if (diagBox) row.append(header, diagBox, panel);
             else row.append(header, panel);
             rows.append(row);
         }
+
         list.replaceChildren(rows);
         updateModelResults();
     }
 
     function rowSummary(id) {
+        if (!id) return null;
         return list.querySelector('[data-id="' + CSS.escape(id) + '"] .connection-heading');
     }
 
-    const pickerTrigger = byId('model-picker-trigger');
-    const pickerPanel = byId('model-picker-panel');
-    const pickerSearch = byId('model-picker-search');
-    const pickerResults = byId('model-picker-results');
-
-    function refreshPicker() {
-        if (pickerPanel.hidden) return;
-        const query = pickerSearch.value.trim().toLowerCase();
-        const groups = new Map();
-        for (const option of modelSelect.options) {
-            if (!option.value || !option.label.toLowerCase().includes(query)) continue;
-            const choice = window.modelcatConnections.choice(option.value);
-            const src = choice?.source || '';
-            if (!groups.has(src)) groups.set(src, []);
-            groups.get(src).push({id: option.value, name: choice?.name || option.label});
-        }
-        const content = document.createDocumentFragment();
-        for (const [src, models] of groups) {
-            const group = node('div', '');
-            group.setAttribute('role', 'group');
-            if (src) {
-                group.setAttribute('aria-label', src);
-                group.append(node('strong', src));
-            }
-            for (const model of models) {
-                const item = node('button', model.name);
-                item.type = 'button';
-                item.dataset.value = model.id;
-                item.setAttribute('aria-pressed', String(model.id === modelSelect.value));
-                group.append(item);
-            }
-            content.append(group);
-        }
-        if (!groups.size) content.append(node('p', '没有匹配的模型'));
-        pickerResults.replaceChildren(content);
-        pickerResults.scrollTop = 0;
-    }
-
-    function closePicker() {
-        pickerPanel.hidden = true;
-        pickerTrigger.setAttribute('aria-expanded', 'false');
-    }
-    pickerTrigger.onclick = () => {
-        if (!pickerPanel.hidden) { closePicker(); return; }
-        pickerSearch.value = '';
-        pickerPanel.hidden = false;
-        pickerTrigger.setAttribute('aria-expanded', 'true');
-        refreshPicker();
-        pickerSearch.focus({preventScroll: true});
-    };
-    pickerSearch.oninput = refreshPicker;
-    pickerResults.onclick = event => {
-        const item = event.target.closest('button');
-        if (!item || modelSelect.disabled) return;
-        modelSelect.value = item.dataset.value;
-        modelSelect.dispatchEvent(new Event('change'));
-        closePicker();
-        pickerTrigger.focus({preventScroll: true});
-    };
-    pickerPanel.onkeydown = event => {
-        if (event.isComposing) return;
-        if (event.key === 'Escape') {
-            event.preventDefault();
-            closePicker();
-            pickerTrigger.focus();
-        } else if (event.key === 'Enter' && event.target === pickerSearch) {
-            event.preventDefault();
-            pickerResults.querySelector('button')?.click();
-        } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-            event.preventDefault();
-            const items = [pickerSearch, ...pickerResults.querySelectorAll('button')];
-            const step = event.key === 'ArrowDown' ? 1 : -1;
-            items[(items.indexOf(event.target) + step + items.length) % items.length].focus();
-        }
-    };
-    const pickerRoot = pickerTrigger.parentElement;
-    pickerRoot.addEventListener('focusout', event => {
-        if (event.relatedTarget && !pickerRoot.contains(event.relatedTarget)) closePicker();
-    });
-    document.addEventListener('pointerdown', event => {
-        if (!pickerPanel.hidden && !pickerRoot.contains(event.target)) closePicker();
-    });
-
-    const localTest = byId('local-test');
-    localTest.onclick = () => openModelTest(modelSelect.value, localTest);
-    function openModelTest(id, trigger) {
-        if (!id) return;
-        if (testing && trialModel !== id) {
-            confirmChange('请等待当前模型返回后再切换模型');
-            return;
-        }
-        debugTarget = {id, ...window.modelcatConnections.choice(id)};
-        trialTrigger = trigger;
-        updateTrialModel();
-        trialPanel.open();
-        if (testing) followLatestReply();
-        else reader.scrollTop = 0;
-        promptField.focus({preventScroll: true});
-    }
-
-    function updateTrialModel() {
-        const id = debugTarget?.id || modelSelect.value;
-        const available = !!id && [...modelSelect.options].some(option => option.value === id);
-        if (trialModel && trialModel !== id && !testing) {
-            byId('inference-output').textContent = '';
-            byId('inference-error').textContent = '';
-            trialRequestId = '';
-            resetTrialDetails();
-            trialModel = '';
-            workbench.dataset.phase = 'idle';
-            metrics.hidden = true;
-        }
-        if (workbench.dataset.phase === 'idle') {
-            byId('inference-result-status').textContent = available ? '待发送' : debugTarget ? '此模型已不可用' : '暂无可用模型';
-        }
-        workbench.toggleAttribute('data-ready', available);
-        const choice = debugTarget || window.modelcatConnections.choice(modelSelect.value);
-        const protocol = choice?.protocol;
-        byId('destination-model').textContent = choice?.name || modelSelect.selectedOptions[0]?.text || '暂无可用模型';
-        byId('destination-source').textContent = choice?.source || '';
-        window.modelcatVisuals.setIcon(byId('trial-target-icon'), protocol === 'ollama' || modelSelect.value.startsWith('ollama/') ? 'chip' : 'models');
-        const clientId = modelSelect.selectedOptions[0]?.dataset.clientId || modelSelect.value;
-        byId('local-model-id').textContent = clientId || '暂无可用模型';
-        byId('local-model-id').title = clientId;
-        modelSelect.disabled = !modelSelect.value || testing;
-        pickerTrigger.textContent = modelSelect.selectedOptions[0]?.label || '暂无可用模型';
-        pickerTrigger.disabled = modelSelect.disabled;
-        if (pickerTrigger.disabled) closePicker();
-        localTest.disabled = !modelSelect.value;
-        byId('local-setup').hidden = !!modelSelect.value;
-        send.disabled = !available || !trial.elements.prompt.value.trim() || testing;
-        byId('copy-model').disabled = !modelSelect.value;
-    }
-
-    function updateTrialDetails() {
-        if (trialTrace) {
-            const current = active.find(r => r.trace === trialTrace) || latest.find(r => r.trace === trialTrace);
-            if (current) {
-                trialRequestId = current.id;
-                trialTrace = '';
-            }
-        }
-        if (!trialRequestId) return;
-        const record = latest.find(r => r.id === trialRequestId) || active.find(r => r.id === trialRequestId);
-        renderFacts(currentFacts, record || {id: trialRequestId});
-        byId('trial-current-details').hidden = false;
-    }
-
-    function renderFacts(facts, selectedRequest) {
-        if (!selectedRequest) {
-            if (facts.childElementCount) facts.replaceChildren();
-            delete facts.dataset.record;
-            return;
-        }
-        const fields = [
-            ['请求 ID', selectedRequest.id],
-            ['HTTP 状态码', selectedRequest.http_status],
-            ['输入 Token', selectedRequest.input_tokens],
-        ];
-        const sig = JSON.stringify(fields);
-        if (facts.dataset.record === sig) return;
-        facts.dataset.record = sig;
-        facts.replaceChildren();
-        for (const [label, value] of fields) {
-            if (value == null) continue;
-            const line = document.createElement('div');
-            const detail = node('dd', value);
-            if (label === '请求 ID') {
-                detail.className = 'request-id-value';
-                detail.title = value;
-            }
-            line.append(node('dt', label), detail);
-            facts.append(line);
-        }
-    }
-
-    const auth = byId('connection-auth');
+    // =========================================================================
+    // SLIDE-OVER DRAWER (ADD / EDIT)
+    // =========================================================================
+    const authSelect = byId('connection-auth');
+    const agyAuthGroup = byId('agy-auth-group');
+    const agyAuthSegmented = byId('agy-auth-segmented');
     const submitConnection = form.querySelector('button[type="submit"]');
     const reauthorize = byId('connection-reauthorize');
     const networkPolicyBox = byId('connection-network-policy');
+    const egressSegmented = byId('egress-mode-segmented');
     const egressModeSelect = byId('connection-egress-mode');
     const proxyUrlField = byId('connection-proxy-url-field');
     const proxyUrlInput = byId('connection-proxy-url');
+    const strictLockRow = byId('connection-strict-lock-row');
     const strictLockInput = byId('connection-strict-lock');
     const ipProbeInput = byId('connection-ip-probe');
+    const policyAdvancedDetails = byId('policy-advanced-details');
     const enabledRow = byId('connection-enabled-row');
     const enabledInput = byId('connection-enabled');
     const agySection = byId('connection-antigravity');
@@ -889,27 +658,48 @@
     let deviceAttempt = null;
     let antigravityAttempt = null;
 
+    function setPolicyDisabled(disabled) {
+        networkPolicyBox.dataset.disabled = String(Boolean(disabled));
+        for (const el of networkPolicyBox.querySelectorAll('input, button, select')) {
+            el.disabled = Boolean(disabled);
+        }
+    }
+
+    function setEgressMode(mode) {
+        const clean = ['dedicated_proxy', 'inherit_workspace', 'direct'].includes(mode) ? mode : 'dedicated_proxy';
+        egressModeSelect.value = clean;
+        for (const btn of egressSegmented.querySelectorAll('button[data-mode]')) {
+            btn.setAttribute('aria-pressed', String(btn.dataset.mode === clean));
+        }
+        updateNetworkPolicyFields();
+    }
+
+    for (const btn of egressSegmented.querySelectorAll('button[data-mode]')) {
+        btn.addEventListener('click', () => setEgressMode(btn.dataset.mode));
+    }
+
     function updateNetworkPolicyFields() {
         const showBox = !networkPolicyBox.hidden;
         const dedicated = egressModeSelect.value === 'dedicated_proxy';
         proxyUrlField.hidden = !dedicated;
         proxyUrlInput.required = showBox && dedicated;
+        strictLockRow.hidden = egressModeSelect.value === 'direct';
     }
 
-    function populateNetworkPolicy(policy, defaultMode = 'inherit_workspace', defaultStrict = true) {
+    function populateNetworkPolicy(policy, defaultMode = 'dedicated_proxy', defaultStrict = true) {
         const mode = policy?.mode || defaultMode;
-        egressModeSelect.value = mode;
         proxyUrlInput.value = mode === 'dedicated_proxy' ? (policy?.proxy_url || '') : '';
         strictLockInput.checked = policy?.strict_egress_lock ?? defaultStrict;
         ipProbeInput.value = policy?.ip_probe_url || '';
-        updateNetworkPolicyFields();
+        policyAdvancedDetails.open = Boolean(policy?.ip_probe_url);
+        setEgressMode(mode);
     }
 
     function readNetworkPolicy() {
         const mode = egressModeSelect.value || 'inherit_workspace';
         const policy = {
             mode,
-            strict_egress_lock: Boolean(strictLockInput.checked),
+            strict_egress_lock: mode === 'direct' ? false : Boolean(strictLockInput.checked),
         };
         if (mode === 'dedicated_proxy') {
             policy.proxy_url = normalizeProxyUrl(proxyUrlInput.value);
@@ -919,7 +709,28 @@
         return policy;
     }
 
-    egressModeSelect.addEventListener('change', updateNetworkPolicyFields);
+    function setAgyAuth(mode) {
+        const next = mode === 'gemini_api_key' ? 'gemini_api_key' : 'antigravity';
+        authSelect.value = next;
+        form.elements.protocol.value = next;
+        for (const btn of agyAuthSegmented.querySelectorAll('button[data-auth]')) {
+            btn.setAttribute('aria-pressed', String(btn.dataset.auth === next));
+        }
+        agySecretHint.hidden = true;
+        formError.textContent = '';
+        if (!editing) {
+            if (next === 'antigravity' && (!form.elements.label.value.trim() || form.elements.label.value.trim() === 'Gemini-Key-01')) {
+                form.elements.label.value = '';
+            }
+        }
+        updateProtocol();
+    }
+
+    for (const btn of agyAuthSegmented.querySelectorAll('button[data-auth]')) {
+        btn.addEventListener('click', () => {
+            if (!editing && !antigravityAttempt) setAgyAuth(btn.dataset.auth);
+        });
+    }
 
     function renderAntigravityMeta(connection) {
         const meta = connection?.antigravity_meta;
@@ -930,9 +741,9 @@
         }
         const rows = [];
         if (meta.email) rows.push(['Google 账号', meta.email]);
-        if (meta.project) rows.push(['托管项目 (Cached)', meta.project]);
+        if (meta.project) rows.push(['托管项目', meta.project]);
         if (meta.tier) rows.push(['订阅层级', meta.tier]);
-        if (meta.expires_at) rows.push(['令牌过期时间', formatTimestamp(meta.expires_at)]);
+        if (meta.expires_at) rows.push(['令牌过期', formatTimestamp(meta.expires_at)]);
         agyMetaBox.replaceChildren(...rows.map(([k, v]) => {
             const div = document.createElement('div');
             div.append(node('dt', k), node('dd', v));
@@ -943,7 +754,7 @@
 
     function closeAuthorizationWindow(attempt) {
         if (typeof embedded !== 'undefined' && embedded && attempt?.id) {
-            parent.postMessage({type: 'close-workspace-authorization', attempt: attempt.id}, '*');
+            parent.postMessage({ type: 'close-workspace-authorization', attempt: attempt.id }, '*');
         }
     }
 
@@ -953,6 +764,7 @@
         deviceAttempt = null;
         byId('codex-callback').value = '';
         byId('codex-login-method').disabled = false;
+        setPolicyDisabled(false);
         if (attempt?.id) void api('/api/connections/codex/' + attempt.id + '/cancel', {}).catch(() => {});
         byId('connection-device-pending').hidden = true;
         byId('connection-device-code').textContent = '';
@@ -965,7 +777,7 @@
         agyCallbackInput.value = '';
         agyPendingBox.hidden = true;
         agyFlowHint.textContent = '';
-        networkPolicyBox.disabled = false;
+        setPolicyDisabled(false);
         form.elements.label.readOnly = false;
         if (attempt?.id) void api('/api/connections/antigravity/' + attempt.id + '/cancel', {}).catch(() => {});
     }
@@ -987,13 +799,13 @@
                 channel.port1.close();
                 reject(new Error('打开浏览器超时，请重试'));
             }, 30000);
-            channel.port1.onmessage = ({data}) => {
+            channel.port1.onmessage = ({ data }) => {
                 clearTimeout(timer);
                 channel.port1.close();
                 if (data.error) reject(new Error(data.error));
                 else resolve();
             };
-            parent.postMessage({type: 'workspace-authorization', attempt: attempt.id}, '*', [channel.port2]);
+            parent.postMessage({ type: 'workspace-authorization', attempt: attempt.id }, '*', [channel.port2]);
         });
     }
     openBrowser.onclick = () => {
@@ -1006,13 +818,11 @@
         attempt.url = targetUrl;
         const parts = [];
         parts.push(attempt.loopback_listening
-            ? '本地回调监听已就绪 (' + (info?.redirect_uri || attempt.redirect_uri || 'http://localhost:51121/oauth-callback') + ')'
+            ? '本地回调监听已就绪（' + (info?.redirect_uri || attempt.redirect_uri || 'http://localhost:51121/oauth-callback') + '）'
             : '本地 51121 端口不可用，请在完成授权后手动粘贴回调地址');
         if (info?.proxy) parts.push('令牌换取将锁定经由代理 ' + info.proxy);
         agyFlowHint.textContent = parts.join(' · ');
-        if (targetUrl) {
-            window.open(targetUrl, '_blank', 'noopener');
-        }
+        if (targetUrl) window.open(targetUrl, '_blank', 'noopener');
     }
 
     agyOpenBrowser.onclick = () => {
@@ -1029,42 +839,33 @@
     };
 
     agySwitchGemini.onclick = () => {
-        agySecretHint.hidden = true;
-        formError.textContent = '';
-        auth.value = 'gemini_api_key';
-        form.elements.protocol.value = 'gemini_api_key';
-        if (!form.elements.label.value.trim() || form.elements.label.value.trim() === 'Antigravity') {
-            form.elements.label.value = 'Gemini API';
-        }
-        updateProtocol();
+        setAgyAuth('gemini_api_key');
         form.elements.key.focus();
     };
 
     function showSavedScreen(connection, isReauth) {
         formError.textContent = '';
         agySecretHint.hidden = true;
-        if (source === 'local') showSource('cloud', false);
         connections = [...connections.filter(item => item.id !== connection.id), connection];
         renderConnections();
         form.hidden = true;
-        byId('connection-back').hidden = true;
-        wizardTitle.textContent = isReauth ? '已重新授权' : '连接已保存';
+        wizardTitle.textContent = isReauth ? '已重新授权' : '账号已添加';
         byId('connection-saved-name').textContent = connection.label;
         byId('connection-saved-models').textContent = connection.model_check_failed
-            ? '模型清单获取失败，可在连接列表中重新检测。'
-            : '已检测到 ' + connection.models.length + ' 个模型';
+            ? '模型清单获取失败，可在账号卡片点击刷新重试。'
+            : '已检测到 ' + (connection.models?.length || 0) + ' 个模型';
         if (isAntigravity(connection)) {
-            const parts = ['Antigravity'];
+            const parts = ['AGY OAuth'];
             if (connection.antigravity_meta?.email) parts.push(connection.antigravity_meta.email);
-            if (connection.antigravity_meta?.project) parts.push('项目 ' + connection.antigravity_meta.project);
+            if (connection.antigravity_meta?.project) parts.push(connection.antigravity_meta.project);
             byId('connection-saved-plan').textContent = parts.join(' · ');
         } else {
-            byId('connection-saved-plan').textContent = connection.plan ? 'ChatGPT · ' + connection.plan : 'ChatGPT OAuth';
+            byId('connection-saved-plan').textContent = connection.plan ? 'Codex · ' + connection.plan : 'Codex OAuth';
         }
-        byId('connection-saved-list').replaceChildren(...connection.models.map(m => node('li', m.name)));
+        byId('connection-saved-list').replaceChildren(...(connection.models || []).map(m => node('li', m.name)));
         byId('connection-saved').hidden = false;
         byId('connection-cancel').textContent = '完成';
-        wizardTrigger = rowSummary(connection.id) || add;
+        wizardTrigger = rowSummary(connection.id) || addAgyBtn;
         byId('connection-cancel').focus();
         void refresh().catch(() => {});
     }
@@ -1075,7 +876,7 @@
         antigravityAttempt = null;
         agyCallbackInput.value = '';
         agyPendingBox.hidden = true;
-        networkPolicyBox.disabled = false;
+        setPolicyDisabled(false);
         form.elements.label.readOnly = false;
         showSavedScreen(connection, wasEditing);
     }
@@ -1087,8 +888,7 @@
         agySecretHint.hidden = true;
         submitConnection.disabled = true;
         reauthorize.disabled = true;
-        auth.disabled = true;
-        networkPolicyBox.disabled = true;
+        setPolicyDisabled(true);
         form.elements.label.readOnly = true;
         try {
             const payload = {
@@ -1108,7 +908,7 @@
 
             agyPendingBox.hidden = false;
             window.modelcatVisuals.setPanelOpen(byId('agy-manual').querySelector('button'), !attempt.loopback_listening);
-            byId('agy-wait-status').focus({preventScroll: true});
+            byId('agy-wait-status').focus({ preventScroll: true });
 
             try {
                 await openAntigravityBrowser(attempt);
@@ -1124,7 +924,7 @@
                     result = await api('/api/connections/antigravity/' + flow.id + '/poll', {});
                 } catch (error) {
                     if (!(error instanceof TypeError)) throw error;
-                    if (attempt === antigravityAttempt) formError.textContent = '本地节点连接中断，正在重试检查回调状态…';
+                    if (attempt === antigravityAttempt) formError.textContent = '节点连接中断，正在重试检查回调…';
                     continue;
                 }
                 if (attempt !== antigravityAttempt || result.pending) continue;
@@ -1154,12 +954,10 @@
         if (!attempt?.id) return;
         const raw = agyCallbackInput.value.trim();
         if (!raw) throw new Error('请先粘贴回调地址或授权码');
-        const body = (raw.includes('://') || raw.includes('state=')) ? {url: raw} : {code: raw};
+        const body = (raw.includes('://') || raw.includes('state=')) ? { url: raw } : { code: raw };
         const res = await api('/api/connections/antigravity/' + attempt.id + '/callback', body);
         agyCallbackInput.value = '';
-        if (res?.connection) {
-            completeAntigravityFlow(attempt, res.connection);
-        }
+        if (res?.connection) completeAntigravityFlow(attempt, res.connection);
     });
 
     async function authorizeDevice() {
@@ -1170,12 +968,18 @@
         reauthorize.disabled = true;
         const browser = form.elements.codexMethod.value === 'browser';
         byId('codex-login-method').disabled = true;
-        auth.disabled = true;
+        setPolicyDisabled(true);
         form.elements.label.readOnly = true;
         try {
-            const flow = await api('/api/connections/codex/start', {id: editing || null, label: form.elements.label.value, browser});
+            const payload = {
+                id: editing || null,
+                label: form.elements.label.value.trim(),
+                browser,
+                network_policy: readNetworkPolicy(),
+            };
+            const flow = await api('/api/connections/codex/start', payload);
             if (attempt !== deviceAttempt) {
-                await api('/api/connections/codex/' + flow.id + '/cancel', {});
+                await api('/api/connections/codex/' + flow.id + '/cancel', {}).catch(() => {});
                 return;
             }
             attempt.id = flow.id;
@@ -1185,21 +989,21 @@
             attempt.url = browser ? flow.url : 'https://auth.openai.com/codex/device';
             byId('connection-device-code').textContent = flow.code || '';
             byId('connection-device-pending').hidden = false;
-            openBrowser.firstChild.textContent = browser ? '返回授权窗口 ' : '打开授权页 ';
-            (browser ? byId('codex-wait-status') : openBrowser).focus({preventScroll: true});
+            openBrowser.textContent = browser ? '返回授权窗口 ↗' : '打开 OpenAI 授权页 ↗';
+            (browser ? byId('codex-wait-status') : openBrowser).focus({ preventScroll: true });
             if (browser) {
                 try { await launchBrowser(attempt); }
                 catch (error) { if (attempt === deviceAttempt) formError.textContent = error.message; }
             }
             while (attempt === deviceAttempt) {
-                await new Promise(resolve => setTimeout(resolve, flow.interval * 1000));
+                await new Promise(resolve => setTimeout(resolve, (flow.interval || 2) * 1000));
                 if (attempt !== deviceAttempt) return;
                 let connection;
                 try {
                     connection = await api('/api/connections/codex/' + flow.id + '/poll', {});
                 } catch (error) {
                     if (!(error instanceof TypeError)) throw error;
-                    if (attempt === deviceAttempt) formError.textContent = '工作区连接中断，正在重试查询授权结果…';
+                    if (attempt === deviceAttempt) formError.textContent = '节点连接中断，正在重试查询授权结果…';
                     continue;
                 }
                 if (attempt !== deviceAttempt || connection.pending) continue;
@@ -1220,7 +1024,7 @@
 
     reauthorize.onclick = () => {
         if (!form.reportValidity()) return;
-        if (auth.value === 'antigravity') {
+        if (authSelect.value === 'antigravity') {
             if (!antigravityAttempt) void authorizeAntigravity();
         } else if (!deviceAttempt) {
             void authorizeDevice();
@@ -1229,61 +1033,35 @@
 
     byId('codex-submit-callback').onclick = event => run(event.currentTarget, formError, async () => {
         if (!deviceAttempt?.id) return;
-        await api('/api/connections/codex/' + deviceAttempt.id + '/callback', {url: byId('codex-callback').value});
+        await api('/api/connections/codex/' + deviceAttempt.id + '/callback', { url: byId('codex-callback').value });
         byId('codex-callback').value = '';
     });
 
     byId('codex-login-method').onchange = updateProtocol;
 
-    auth.onchange = () => {
-        agySecretHint.hidden = true;
-        formError.textContent = '';
-        if (auth.value === 'antigravity') {
-            form.elements.protocol.value = 'antigravity';
-            if (!form.elements.label.value) form.elements.label.value = 'Antigravity';
-            if (!editing) {
-                egressModeSelect.value = 'dedicated_proxy';
-                strictLockInput.checked = true;
-            }
-        } else if (auth.value === 'gemini_api_key') {
-            form.elements.protocol.value = 'gemini_api_key';
-            if (!form.elements.label.value) form.elements.label.value = 'Gemini API';
-            if (!editing && egressModeSelect.value === 'dedicated_proxy' && !proxyUrlInput.value.trim()) {
-                egressModeSelect.value = 'inherit_workspace';
-            }
-        } else if (auth.value === 'oauth') {
-            if (form.elements.protocol.value === 'antigravity' || form.elements.protocol.value === 'gemini_api_key') {
-                form.elements.protocol.value = 'responses';
-            }
-            if (!form.elements.label.value) form.elements.label.value = 'ChatGPT / Codex';
-        } else {
-            if (form.elements.protocol.value === 'antigravity' || form.elements.protocol.value === 'gemini_api_key') {
-                form.elements.protocol.value = 'chat_completions';
-            }
-        }
-        updateProtocol();
-    };
-
     function updateProtocol() {
         const local = form.elements.protocol.value === 'ollama';
-        const agy = !local && auth.value === 'antigravity';
-        const geminiKey = !local && auth.value === 'gemini_api_key';
-        const codexOauth = !local && auth.value === 'oauth';
-        const genericKey = !local && !agy && !geminiKey && !codexOauth;
+        const agy = !local && authSelect.value === 'antigravity';
+        const geminiKey = !local && authSelect.value === 'gemini_api_key';
+        const codexOauth = !local && authSelect.value === 'oauth';
+        const customKey = !local && !agy && !geminiKey && !codexOauth;
         const busyOAuth = Boolean(deviceAttempt || antigravityAttempt);
 
         if (agy) form.elements.protocol.value = 'antigravity';
         else if (geminiKey) form.elements.protocol.value = 'gemini_api_key';
 
-        auth.disabled = Boolean(editing || busyOAuth);
-        byId('connection-auth-field').hidden = local;
+        agyAuthGroup.hidden = Boolean(editing) || drawerCategory !== 'agy';
+        byId('connection-protocol-label').hidden = !(drawerCategory === 'custom' && (customKey || local));
 
         const hideBase = codexOauth || agy;
         byId('connection-base-field').hidden = hideBase;
         form.elements.base.disabled = hideBase;
         form.elements.base.required = !hideBase && !geminiKey;
+        const baseNote = byId('connection-base-note');
+        if (geminiKey) baseNote.textContent = '留空默认使用官方地址 https://generativelanguage.googleapis.com';
+        else if (local) baseNote.textContent = '例如 http://127.0.0.1:11434';
+        else baseNote.textContent = '只填主机地址将自动补齐 /v1';
 
-        byId('connection-protocol-label').hidden = !genericKey;
         const hideKey = local || codexOauth || agy;
         byId('connection-key-label').hidden = hideKey;
         form.elements.key.disabled = hideKey;
@@ -1292,85 +1070,48 @@
         agySection.hidden = !agy;
         if (!agy) agySecretHint.hidden = true;
 
-        const showPolicy = !local && !codexOauth;
+        // Export network policy shown for AGY, Gemini Key, Codex OAuth, and custom cloud APIs!
+        const showPolicy = !local;
         networkPolicyBox.hidden = !showPolicy;
-        networkPolicyBox.disabled = Boolean(antigravityAttempt);
+        setPolicyDisabled(busyOAuth);
         updateNetworkPolicyFields();
 
-        enabledRow.hidden = !editing || codexOauth;
-
+        enabledRow.hidden = !editing;
         reauthorize.hidden = !(codexOauth || agy) || !editing;
         reauthorize.disabled = busyOAuth;
 
         if (agy) {
             submitConnection.textContent = editing ? '保存配置' : '发起 Google OAuth 登录';
         } else if (codexOauth) {
-            submitConnection.textContent = editing ? '保存' : form.elements.codexMethod.value === 'browser' ? '使用 ChatGPT 登录' : '获取设备码';
+            submitConnection.textContent = editing
+                ? '保存配置'
+                : (form.elements.codexMethod.value === 'browser' ? '使用 ChatGPT 登录' : '获取设备码');
         } else {
             submitConnection.textContent = '测试并保存';
         }
         submitConnection.disabled = busyOAuth;
 
-        const endpointsEl = byId('connection-endpoints');
-        if (agy || geminiKey) {
-            const geminiRoutes = [
-                ['Gemini 原生生成', '/v1beta/models/{model}:generateContent'],
-                ['Gemini 流式生成', '/v1beta/models/{model}:streamGenerateContent?alt=sse'],
-                ['Gemini 模型列表', '/v1beta/models'],
-            ];
-            endpointsEl.replaceChildren(...geminiRoutes.map(([name, path]) => {
-                const line = node('div', '');
-                line.append(node('dt', name), node('dd', path));
-                return line;
-            }));
-        } else {
-            const routes = {
-                chat_completions: ['OpenAI Chat Completions', 'chat/completions'],
-                responses: ['OpenAI Responses', 'responses'],
-                messages: ['Anthropic Messages', 'messages'],
-            };
-            const selectedRoute = routes[codexOauth ? 'responses' : form.elements.protocol.value] || routes.chat_completions;
-            const activeRoutes = local ? [routes.chat_completions, routes.messages] : [selectedRoute];
-            endpointsEl.replaceChildren(...activeRoutes.map(([name, resource]) => {
-                const line = node('div', '');
-                line.append(node('dt', name), node('dd', '/v1/' + resource));
-                return line;
-            }));
-        }
-
-        const original = connections.find(connection => connection.id === editing);
+        const original = connections.find(c => c.id === editing);
         const normalizedBase = form.elements.base.value.trim();
         const sameGeminiBase = geminiKey && (!normalizedBase || normalizedBase === original?.base);
         const canReuse = Boolean(original) && original.protocol === form.elements.protocol.value &&
             (sameGeminiBase || original.base === normalizedBase);
         form.elements.key.required = !hideKey && !canReuse;
-        form.elements.key.placeholder = canReuse ? '留空以保留现有密钥' : (geminiKey ? 'AIzaSy...' : '');
-        byId('connection-base-help').hidden = local || geminiKey;
+        form.elements.key.placeholder = canReuse ? '留空以保留现有密钥' : (geminiKey ? 'AIzaSy...' : 'sk-...');
         form.elements.base.placeholder = local
-            ? 'http://192.168.1.20:11434'
+            ? 'http://127.0.0.1:11434'
             : geminiKey
-                ? 'https://generativelanguage.googleapis.com（留空使用官方地址）'
+                ? 'https://generativelanguage.googleapis.com（可选）'
                 : 'https://api.example.com';
+        form.elements.label.placeholder = agy ? 'AGY-US-01' : geminiKey ? 'Gemini-Key-01' : codexOauth ? 'Codex-01' : '自定义接口';
 
-        const namePlaceholder = agy ? 'AGY-US-01' : geminiKey ? 'Gemini-Key-01' : local ? '本地 Ollama' : '团队网关';
-        form.elements.label.placeholder = namePlaceholder;
         if (agy && editing) renderAntigravityMeta(original);
         else renderAntigravityMeta(null);
     }
 
-    const baseHelp = byId('connection-base-help');
-    baseHelp.onfocusin = baseHelp.onpointerenter = () => delete baseHelp.dataset.dismissed;
-    baseHelp.querySelector('button').onclick = event => {
-        delete baseHelp.dataset.dismissed;
-        event.currentTarget.focus();
-    };
-    wizard.addEventListener('keydown', event => {
-        if (event.key === 'Escape' && !baseHelp.hidden && !baseHelp.hasAttribute('data-dismissed') &&
-            baseHelp.matches(':hover, :focus-within')) {
-            baseHelp.dataset.dismissed = '';
-            event.preventDefault();
-        }
-    });
+    form.elements.protocol.onchange = updateProtocol;
+    form.elements.base.oninput = updateProtocol;
+
     const keyInput = form.elements.key;
     const keyToggle = byId('connection-key-toggle');
     function showKey(visible) {
@@ -1388,39 +1129,40 @@
         agySecretHint.hidden = true;
         byId('connection-cancel').textContent = '取消';
         connectionPanel.open();
-        add.setAttribute('aria-expanded', 'true');
         feedback.textContent = '';
+        feedback.hidden = true;
         formError.textContent = '';
     }
 
-    function chooseType() {
-        form.hidden = true;
-        types.hidden = false;
-        byId('connection-back').hidden = true;
-        formError.textContent = '';
-        agySecretHint.hidden = true;
-        wizardTitle.textContent = '添加连接';
-        window.modelcatVisuals.setIcon(wizardTitle, 'link');
-        for (const card of types.children) {
-            card.hidden = source !== 'all' && card.dataset.source !== source;
-        }
-        wizardTitle.focus();
-    }
-
-    function showForm(kind) {
-        activeKind = kind;
-        const saved = connections.find(connection => connection.id === editing);
-        byId('detected-models').hidden = !saved;
-        if (saved) {
-            byId('detected-count').textContent = saved.models.length + ' 个';
-            byId('detected-list').replaceChildren(...saved.models.map(model => node('li', model.name)));
-        }
-        wizardTitle.textContent = editing ? '编辑 ' + form.elements.label.value : kind.name;
-        window.modelcatVisuals.setIcon(wizardTitle, kind.icon);
-        types.hidden = true;
+    function openAdd(category = 'agy', trigger = null) {
+        editing = '';
+        drawerCategory = category;
+        form.reset();
+        openWizard(trigger || (category === 'codex' ? addCodexBtn : addAgyBtn));
+        byId('detected-models').hidden = true;
         form.hidden = false;
-        byId('connection-back').hidden = Boolean(editing);
-        updateProtocol();
+        enabledInput.checked = true;
+
+        if (category === 'agy') {
+            wizardTitle.textContent = '添加 AGY 账号';
+            window.modelcatVisuals.setIcon(wizardTitle, 'shield');
+            setAgyAuth('antigravity');
+            populateNetworkPolicy(null, 'dedicated_proxy', true);
+        } else if (category === 'codex') {
+            wizardTitle.textContent = '添加 Codex 账号';
+            window.modelcatVisuals.setIcon(wizardTitle, 'terminal');
+            authSelect.value = 'oauth';
+            form.elements.protocol.value = 'responses';
+            populateNetworkPolicy(null, 'dedicated_proxy', true);
+            updateProtocol();
+        } else {
+            wizardTitle.textContent = '添加自定义兼容接口';
+            window.modelcatVisuals.setIcon(wizardTitle, 'cloud');
+            authSelect.value = 'key';
+            form.elements.protocol.value = 'chat_completions';
+            populateNetworkPolicy(null, 'inherit_workspace', true);
+            updateProtocol();
+        }
         form.elements.label.focus();
     }
 
@@ -1429,13 +1171,17 @@
         form.reset();
         editing = connection.id;
         if (isAntigravity(connection)) {
-            auth.value = 'antigravity';
+            drawerCategory = 'agy';
+            authSelect.value = 'antigravity';
         } else if (isGeminiKey(connection)) {
-            auth.value = 'gemini_api_key';
+            drawerCategory = 'agy';
+            authSelect.value = 'gemini_api_key';
         } else if (isCodexOauth(connection)) {
-            auth.value = 'oauth';
+            drawerCategory = 'codex';
+            authSelect.value = 'oauth';
         } else {
-            auth.value = 'key';
+            drawerCategory = 'custom';
+            authSelect.value = 'key';
         }
         form.elements.label.value = connection.label;
         form.elements.base.value = connection.base || '';
@@ -1446,11 +1192,21 @@
             isAntigravity(connection) ? 'dedicated_proxy' : 'inherit_workspace',
             true
         );
-        showForm(kindForConnection(connection));
+
+        byId('detected-models').hidden = !connection.models?.length;
+        if (connection.models?.length) {
+            byId('detected-count').textContent = '(' + connection.models.length + ')';
+            byId('detected-list').replaceChildren(...connection.models.map(m => node('li', m.name)));
+        }
+        wizardTitle.textContent = '编辑 · ' + connection.label;
+        window.modelcatVisuals.setIcon(wizardTitle, protocolInfo(connection).icon);
+        form.hidden = false;
+        updateProtocol();
+        form.elements.label.focus();
     }
 
     const trialPanel = window.modelcatDrawer(trialDrawer, byId('model-trial-close'), {
-        beforeClose: () => detailsPopover.hidePopover(),
+        beforeClose: resetTrialDetails,
         afterClose: finishTrial
     });
     const connectionPanel = window.modelcatDrawer(wizard, byId('connection-cancel'), {
@@ -1462,101 +1218,26 @@
         debugTarget = undefined;
         if (!modelSelect.value && modelSelect.options.length) modelSelect.selectedIndex = 0;
         updateTrialModel();
-        if (restoreFocus) {
-            const trigger = trialTrigger.isConnected ? trialTrigger :
-                [...list.querySelectorAll('.model-try')].find(item => item.dataset.model === trialTrigger.dataset.model);
-            (trigger || add).focus({preventScroll: true});
-        }
+        if (restoreFocus && trialTrigger?.isConnected) trialTrigger.focus({ preventScroll: true });
     }
+
     function finishForm(restoreFocus) {
-        const origin = wizardTrigger?.isConnected ? wizardTrigger : (rowSummary(editing) || add);
+        const origin = wizardTrigger?.isConnected ? wizardTrigger : (rowSummary(editing) || addAgyBtn);
         form.reset();
-        drafts.clear();
         editing = '';
         agySecretHint.hidden = true;
-        add.setAttribute('aria-expanded', 'false');
-        if (restoreFocus) origin.focus({preventScroll: true});
+        if (restoreFocus && origin) origin.focus({ preventScroll: true });
     }
 
-    function snapshotDraft() {
-        return {
-            label: form.elements.label.value,
-            auth: auth.value,
-            base: form.elements.base.value,
-            protocol: form.elements.protocol.value,
-            key: form.elements.key.value,
-            egressMode: egressModeSelect.value,
-            proxyUrl: proxyUrlInput.value,
-            strictEgressLock: strictLockInput.checked,
-            ipProbeUrl: ipProbeInput.value,
-        };
-    }
-
-    function openDraft(kind) {
-        form.reset();
-        auth.value = kind.auth;
-        form.elements.protocol.value = kind.protocol;
-        enabledInput.checked = true;
-        populateNetworkPolicy(
-            null,
-            kind.id === 'antigravity' ? 'dedicated_proxy' : 'inherit_workspace',
-            true
-        );
-        const savedDraft = drafts.get(kind);
-        if (savedDraft) {
-            form.elements.label.value = savedDraft.label;
-            auth.value = savedDraft.auth;
-            form.elements.base.value = savedDraft.base;
-            form.elements.protocol.value = savedDraft.protocol;
-            form.elements.key.value = savedDraft.key;
-            egressModeSelect.value = savedDraft.egressMode;
-            proxyUrlInput.value = savedDraft.proxyUrl;
-            strictLockInput.checked = savedDraft.strictEgressLock;
-            ipProbeInput.value = savedDraft.ipProbeUrl;
-        }
-        showForm(kind);
-    }
-
-    for (const kind of connectionTypes) {
-        const card = button('', () => openDraft(kind), kind.icon);
-        card.dataset.source = kind.source;
-        const label = node('span', '');
-        label.append(node('strong', kind.name), node('small', kind.description));
-        card.append(label);
-        types.append(card);
-    }
-
-    form.elements.protocol.onchange = () => {
-        if (form.elements.protocol.value === 'gemini_api_key') auth.value = 'gemini_api_key';
-        updateProtocol();
-    };
-    form.elements.base.oninput = updateProtocol;
-
-    add.onclick = () => {
-        if (wizard.open && !editing) { connectionPanel.close(); return; }
-        editing = '';
-        form.reset();
-        openWizard(add);
-        if (source === 'local') {
-            openDraft(connectionTypes[3]);
-            return;
-        }
-        chooseType();
-    };
-
-    byId('connection-back').onclick = () => {
-        cancelActiveOAuth();
-        if (activeKind) drafts.set(activeKind, snapshotDraft());
-        chooseType();
-        const index = connectionTypes.indexOf(activeKind);
-        if (index >= 0) types.children[index]?.focus({preventScroll: true});
-    };
+    addAgyBtn.onclick = () => openAdd('agy', addAgyBtn);
+    addCodexBtn.onclick = () => openAdd('codex', addCodexBtn);
+    addCustomBtn.onclick = () => openAdd('custom', addCustomBtn);
 
     const waitNotice = byId('connection-wait');
     const stopWaiting = byId('connection-stop');
     async function saveWhenReachable(endpoint, payload) {
         const controller = new AbortController();
-        const {signal} = controller;
+        const { signal } = controller;
         stopWaiting.onclick = () => controller.abort();
         let probe = false;
         try {
@@ -1573,15 +1254,9 @@
                     waitNotice.hidden = false;
                     stopWaiting.disabled = false;
                     await new Promise((resolve, reject) => {
-                        const cancel = () => {
-                            clearTimeout(timer);
-                            reject(signal.reason);
-                        };
-                        const timer = setTimeout(() => {
-                            signal.removeEventListener('abort', cancel);
-                            resolve();
-                        }, 2000);
-                        signal.addEventListener('abort', cancel, {once: true});
+                        const cancel = () => { clearTimeout(timer); reject(signal.reason); };
+                        const timer = setTimeout(() => { signal.removeEventListener('abort', cancel); resolve(); }, 2000);
+                        signal.addEventListener('abort', cancel, { once: true });
                     });
                 }
             }
@@ -1598,32 +1273,44 @@
         event.preventDefault();
         if (deviceAttempt || antigravityAttempt) return;
         const local = form.elements.protocol.value === 'ollama';
-        const agy = !local && auth.value === 'antigravity';
-        const codexOauth = !local && auth.value === 'oauth';
+        const agy = !local && authSelect.value === 'antigravity';
+        const codexOauth = !local && authSelect.value === 'oauth';
 
-        if (agy && !editing) {
-            void authorizeAntigravity();
-            return;
-        }
-        if (codexOauth && !editing) {
-            void authorizeDevice();
-            return;
-        }
+        if (agy && !editing) { void authorizeAntigravity(); return; }
+        if (codexOauth && !editing) { void authorizeDevice(); return; }
 
         const submit = event.submitter || submitConnection;
         void run(submit, formError, async () => {
             const endpoint = editing ? '/api/connections/' + editing : '/api/connections';
-            const controls = [...wizard.querySelectorAll('input, select, button:not([type="submit"]), summary'), add];
             const label = form.elements.label.value.trim();
-            const protocol = agy ? 'antigravity' : auth.value === 'gemini_api_key' ? 'gemini_api_key' : form.elements.protocol.value;
+            const protocol = agy ? 'antigravity' : authSelect.value === 'gemini_api_key' ? 'gemini_api_key' : form.elements.protocol.value;
             const initialLabel = submit.textContent;
-            controls.forEach(control => control.disabled = true);
-            submit.textContent = (codexOauth || agy) ? '正在保存…' : '正在测试…';
+            submit.textContent = (codexOauth || agy) ? '正在保存…' : '正在验证并保存…';
             try {
-                const started = performance.now();
                 let value;
                 if (codexOauth) {
-                    value = await api(endpoint + '/rename', {label});
+                    const nextPolicy = readNetworkPolicy();
+                    const orig = connections.find(c => c.id === editing);
+                    const policyChanged = JSON.stringify(orig?.network_policy || {}) !== JSON.stringify(nextPolicy)
+                        || (orig?.enabled !== false) !== enabledInput.checked;
+                    if (policyChanged) {
+                        try {
+                            value = await api(endpoint, {
+                                label,
+                                protocol: 'responses',
+                                network_policy: nextPolicy,
+                                enabled: enabledInput.checked,
+                            });
+                        } catch (err) {
+                            if (String(err.message).includes('重新授权')) {
+                                value = await api(endpoint + '/rename', { label });
+                            } else {
+                                throw err;
+                            }
+                        }
+                    } else {
+                        value = await api(endpoint + '/rename', { label });
+                    }
                 } else if (agy) {
                     value = await api(endpoint, {
                         label,
@@ -1643,21 +1330,150 @@
                     value = await saveWhenReachable(endpoint, payload);
                 }
                 if (!value) return;
-                if (!codexOauth && !agy) noteCheck(value, true, started);
                 const wasEditing = Boolean(editing);
-                const savedSource = protocol === 'ollama' ? 'local' : 'cloud';
-                if (source !== 'all' && source !== savedSource) showSource(savedSource, false);
                 await connectionPanel.close(false);
                 await refresh();
-                confirmChange((wasEditing ? '已保存 ' : '已添加 ') + value.label + ' · ' + value.models.length + ' 个模型');
-                (rowSummary(value.id) || add).focus();
+                confirmChange((wasEditing ? '已保存 ' : '已添加 ') + value.label + ' · ' + (value.models?.length || 0) + ' 个模型');
+                (rowSummary(value.id) || addAgyBtn).focus();
             } finally {
-                controls.forEach(control => control.disabled = false);
                 submit.textContent = initialLabel;
                 updateProtocol();
             }
         });
     };
+
+    // =========================================================================
+    // SETTINGS MODEL PICKER & INTERACTIVE TRIAL DRAWER
+    // =========================================================================
+    const pickerTrigger = byId('model-picker-trigger');
+    const pickerPanel = byId('model-picker-panel');
+    const pickerSearch = byId('model-picker-search');
+    const pickerResults = byId('model-picker-results');
+
+    function refreshPicker() {
+        if (pickerPanel.hidden) return;
+        const query = pickerSearch.value.trim().toLowerCase();
+        const groups = new Map();
+        for (const option of modelSelect.options) {
+            if (!option.value || !option.label.toLowerCase().includes(query)) continue;
+            const choice = window.modelcatConnections.choice(option.value);
+            const src = choice?.source || '';
+            if (!groups.has(src)) groups.set(src, []);
+            groups.get(src).push({ id: option.value, name: choice?.name || option.label });
+        }
+        const content = document.createDocumentFragment();
+        for (const [src, models] of groups) {
+            const group = node('div', '');
+            group.setAttribute('role', 'group');
+            if (src) group.append(node('strong', src));
+            for (const model of models) {
+                const item = node('button', model.name);
+                item.type = 'button';
+                item.dataset.value = model.id;
+                item.setAttribute('aria-pressed', String(model.id === modelSelect.value));
+                group.append(item);
+            }
+            content.append(group);
+        }
+        if (!groups.size) content.append(node('p', '没有匹配的模型'));
+        pickerResults.replaceChildren(content);
+    }
+
+    function closePicker() {
+        pickerPanel.hidden = true;
+        pickerTrigger.setAttribute('aria-expanded', 'false');
+    }
+    pickerTrigger.onclick = () => {
+        if (!pickerPanel.hidden) { closePicker(); return; }
+        pickerSearch.value = '';
+        pickerPanel.hidden = false;
+        pickerTrigger.setAttribute('aria-expanded', 'true');
+        refreshPicker();
+        pickerSearch.focus({ preventScroll: true });
+    };
+    pickerSearch.oninput = refreshPicker;
+    pickerResults.onclick = event => {
+        const item = event.target.closest('button');
+        if (!item || modelSelect.disabled) return;
+        modelSelect.value = item.dataset.value;
+        modelSelect.dispatchEvent(new Event('change'));
+        closePicker();
+        pickerTrigger.focus({ preventScroll: true });
+    };
+    document.addEventListener('pointerdown', event => {
+        if (!pickerPanel.hidden && !pickerTrigger.parentElement.contains(event.target)) closePicker();
+    });
+
+    const localTest = byId('local-test');
+    localTest.onclick = () => openModelTest(modelSelect.value, localTest);
+
+    function openModelTest(id, trigger) {
+        if (!id) return;
+        if (testing && trialModel !== id) {
+            confirmChange('请等待当前回复完成后再切换模型');
+            return;
+        }
+        debugTarget = { id, ...window.modelcatConnections.choice(id) };
+        trialTrigger = trigger;
+        updateTrialModel();
+        trialPanel.open();
+        if (testing) followLatestReply();
+        else reader.scrollTop = 0;
+        promptField.focus({ preventScroll: true });
+    }
+
+    function updateTrialModel() {
+        const id = debugTarget?.id || modelSelect.value;
+        const available = !!id && [...modelSelect.options].some(option => option.value === id);
+        if (trialModel && trialModel !== id && !testing) {
+            byId('inference-output').textContent = '';
+            byId('inference-error').textContent = '';
+            trialRequestId = '';
+            resetTrialDetails();
+            trialModel = '';
+            workbench.dataset.phase = 'idle';
+            metrics.hidden = true;
+        }
+        if (workbench.dataset.phase === 'idle') {
+            byId('inference-result-status').textContent = available ? '待发送' : '暂无可用模型';
+        }
+        workbench.toggleAttribute('data-ready', available);
+        const choice = debugTarget || window.modelcatConnections.choice(modelSelect.value);
+        byId('destination-model').textContent = choice?.name || modelSelect.selectedOptions[0]?.text || '暂无可用模型';
+        byId('destination-source').textContent = choice?.source || '';
+        const clientId = modelSelect.selectedOptions[0]?.dataset.clientId || modelSelect.value;
+        byId('local-model-id').textContent = clientId || '暂无可用模型';
+        modelSelect.disabled = !modelSelect.value || testing;
+        pickerTrigger.textContent = modelSelect.selectedOptions[0]?.label || '暂无可用模型';
+        pickerTrigger.disabled = modelSelect.disabled;
+        if (pickerTrigger.disabled) closePicker();
+        localTest.disabled = !modelSelect.value;
+        byId('local-setup').hidden = !!modelSelect.value;
+        send.disabled = !available || !promptField.value.trim() || testing;
+        byId('copy-model').disabled = !modelSelect.value;
+    }
+
+    function updateTrialDetails() {
+        if (trialTrace) {
+            const current = active.find(r => r.trace === trialTrace) || latest.find(r => r.trace === trialTrace);
+            if (current) { trialRequestId = current.id; trialTrace = ''; }
+        }
+        if (!trialRequestId) return;
+        const record = latest.find(r => r.id === trialRequestId) || active.find(r => r.id === trialRequestId);
+        const fields = [
+            ['请求 ID', record?.id || trialRequestId],
+            ['HTTP 状态码', record?.http_status],
+            ['输入 Token', record?.input_tokens],
+        ];
+        currentFacts.replaceChildren();
+        for (const [label, value] of fields) {
+            if (value == null) continue;
+            const row = document.createElement('div');
+            row.append(node('dt', label), node('dd', String(value)));
+            currentFacts.append(row);
+        }
+        byId('trial-current-details').hidden = false;
+    }
 
     async function readTrial(response, output, started) {
         let first, last, tokens, limited = false;
@@ -1669,7 +1485,6 @@
                 ?? value.usageMetadata?.candidatesTokenCount
                 ?? tokens;
             limited ||= value.stop_reason === 'max_tokens'
-                || value.delta?.stop_reason === 'max_tokens'
                 || value.choices?.[0]?.finish_reason === 'length'
                 || value.incomplete_details?.reason === 'max_output_tokens'
                 || value.candidates?.[0]?.finishReason === 'MAX_TOKENS';
@@ -1679,7 +1494,6 @@
             last = performance.now();
             if (first == null) {
                 first = last;
-                workbench.setAttribute('data-receiving', '');
                 byId('inference-result-status').textContent = '正在接收回复…';
                 output.replaceChildren(document.createTextNode(''));
             }
@@ -1688,18 +1502,18 @@
         }
         function extractGeminiText(payload) {
             const parts = payload?.candidates?.[0]?.content?.parts;
-            if (!Array.isArray(parts)) return '';
-            return parts.map(part => typeof part?.text === 'string' ? part.text : '').join('');
+            return Array.isArray(parts) ? parts.map(p => typeof p?.text === 'string' ? p.text : '').join('') : '';
         }
         function eventData(raw) {
             if (raw === '[DONE]') { terminal = true; return; }
             const event = JSON.parse(raw);
-            if (event.error || event.type === 'response.failed') throw Error(event.error?.message || event.response?.error?.message || '模型返回错误');
+            if (event.error || event.type === 'response.failed') {
+                throw Error(event.error?.message || event.response?.error?.message || '模型返回错误');
+            }
             const unwrapped = event.response || event;
             metadata(unwrapped);
             const choice = unwrapped.choices?.[0];
-            const geminiText = extractGeminiText(unwrapped);
-            append(choice?.delta?.content || unwrapped.delta?.text || (event.type === 'response.output_text.delta' ? event.delta : '') || geminiText);
+            append(choice?.delta?.content || unwrapped.delta?.text || (event.type === 'response.output_text.delta' ? event.delta : '') || extractGeminiText(unwrapped));
             terminal ||= Boolean(choice?.finish_reason)
                 || Boolean(unwrapped.candidates?.[0]?.finishReason)
                 || ['message_stop', 'response.completed', 'response.incomplete'].includes(event.type);
@@ -1715,8 +1529,8 @@
             }
             try {
                 for (;;) {
-                    const {value, done} = await stream.read();
-                    pending += decoder.decode(value, {stream: !done});
+                    const { value, done } = await stream.read();
+                    pending += decoder.decode(value, { stream: !done });
                     const lines = pending.split(/\r?\n/);
                     pending = lines.pop();
                     for (const entry of lines) line(entry);
@@ -1734,9 +1548,9 @@
             const unwrapped = value.response || value;
             metadata(unwrapped);
             output.textContent = unwrapped.choices?.[0]?.message?.content
-                || unwrapped.content?.filter(item => item.type === 'text').map(item => item.text).join('\n')
+                || unwrapped.content?.filter(i => i.type === 'text').map(i => i.text).join('\n')
                 || unwrapped.output_text
-                || unwrapped.output?.flatMap(item => item.content || []).filter(item => item.type === 'output_text').map(item => item.text).join('\n')
+                || unwrapped.output?.flatMap(i => i.content || []).filter(i => i.type === 'output_text').map(i => i.text).join('\n')
                 || extractGeminiText(unwrapped)
                 || JSON.stringify(value, null, 2);
         }
@@ -1751,13 +1565,13 @@
     }
 
     modelSelect.addEventListener('change', updateTrialModel);
-    trial.elements.prompt.addEventListener('input', () => {
+    promptField.addEventListener('input', () => {
         send.disabled = !workbench.hasAttribute('data-ready') || !promptField.value.trim() || testing;
     });
+
     trial.onsubmit = event => {
         event.preventDefault();
-        if (testing || !workbench.hasAttribute('data-ready')) return;
-        if (!promptField.value.trim()) return;
+        if (testing || !workbench.hasAttribute('data-ready') || !promptField.value.trim()) return;
         collapseComposer();
         const output = byId('inference-output');
         testing = true;
@@ -1765,23 +1579,16 @@
         trialModel = debugTarget?.id || modelSelect.value;
         const prompt = promptField.value;
         promptField.value = '';
-        const shortcuts = trial.querySelector('.prompt-shortcuts');
-        const readyHint = shortcuts.textContent;
-        shortcuts.textContent = '可起草下一条，回复后可发送';
-        promptField.focus({preventScroll: true});
         byId('trial-sent').textContent = prompt;
         followReply = true;
         for (const value of metrics.querySelectorAll('[data-metric]')) value.textContent = '';
         metrics.hidden = false;
         byId('trial-limit-note').textContent = '';
-        byId('trial-reply-name').lastChild.textContent = byId('destination-model').textContent;
         trialTrace = crypto.randomUUID();
         modelSelect.disabled = true;
         trialRequestId = '';
         resetTrialDetails();
-        const submit = event.submitter;
-        const oldText = submit.lastChild.textContent;
-        submit.lastChild.textContent = '等待回复';
+        const submit = event.submitter || send;
         const resultStatus = byId('inference-result-status');
         const started = performance.now();
         resultStatus.textContent = '等待模型响应…';
@@ -1789,15 +1596,15 @@
         followLatestReply();
         void run(submit, byId('inference-error'), async () => {
             try {
-                const timing = await api('/api/inference/test', {model: trialModel, prompt, trace: trialTrace, stream: true},
+                const timing = await api('/api/inference/test', { model: trialModel, prompt, trace: trialTrace, stream: true },
                     undefined, response => readTrial(response, output, started));
                 workbench.dataset.phase = 'done';
-                resultStatus.textContent = '';
+                resultStatus.textContent = '已完成';
                 byId('trial-limit-note').textContent = timing.limited ? '已达输出上限' : '';
                 metrics.querySelector('[data-metric="total"]').textContent = duration(timing.total);
                 metrics.querySelector('[data-metric="first"]').textContent = timing.first == null ? '—' : duration(timing.first);
                 metrics.querySelector('[data-metric="perToken"]').textContent = timing.perToken == null ? '—' : timing.perToken.toFixed(1) + ' ms';
-                metrics.querySelector('[data-metric="output"]').textContent = (timing.tokens ?? '—') + ' / ' + (timing.limit || '服务默认');
+                metrics.querySelector('[data-metric="output"]').textContent = (timing.tokens ?? '—') + ' / ' + (timing.limit || '默认');
             } catch (error) {
                 workbench.dataset.phase = 'failed';
                 if (!promptField.value) promptField.value = prompt;
@@ -1805,15 +1612,11 @@
                 output.textContent = '';
                 throw error;
             } finally {
-                workbench.removeAttribute('data-receiving');
-                try {
-                    await refresh();
-                } finally {
+                try { await refresh(); }
+                finally {
                     followLatestReply();
                     testing = false;
                     trialTrace = '';
-                    shortcuts.textContent = readyHint;
-                    submit.lastChild.textContent = oldText;
                 }
             }
         }).then(() => {
@@ -1821,6 +1624,7 @@
             scheduleFollow();
         });
     };
+
     byId('trace-model-settings').onclick = () => {
         const sourceId = byId('trace-model-settings').dataset.sourceId;
         byId('trace-open-models').click();
@@ -1832,12 +1636,13 @@
     window.modelcatConnections = {
         configure(call, update) { api = call; refresh = update; },
         showSource,
+        openAdd,
         closePicker,
         refreshPicker,
         dismissEditor() {
             closePicker();
             collapseComposer();
-            if (wizard.open && !add.disabled) connectionPanel.close(false);
+            if (wizard.open) connectionPanel.close(false);
             if (trialDrawer.open) trialPanel.close(false);
         },
         sync(items, records) {
@@ -1849,7 +1654,7 @@
             }
             latest = records;
             updateModelResults();
-            modelcatHistory.update(connections, latest, active);
+            window.modelcatHistory?.update(connections, latest, active);
             updateTrialDetails();
         },
         activity(items, recent) {
@@ -1859,15 +1664,22 @@
             latest = latest.map(record => updates.get(record.id) || record);
             latest = [...latest, ...recent.slice().reverse().filter(record => !known.has(record.id))].slice(-1000);
             updateModelResults();
-            modelcatHistory.update(connections, latest, active);
+            window.modelcatHistory?.update(connections, latest, active);
             updateTrialDetails();
         },
         selectRequest(id) { trialRequestId = id; updateTrialDetails(); },
         updateTrialModel,
         choice(id) {
             for (const connection of connections) {
-                const model = connection.models.find(item => item.id === id);
-                if (model) return {name: model.name, source: connection.label, label: model.name + ' · ' + connection.label, protocol: connection.protocol};
+                const model = (connection.models || []).find(item => item.id === id);
+                if (model) {
+                    return {
+                        name: model.name,
+                        source: connection.label,
+                        label: model.name + ' · ' + connection.label,
+                        protocol: connection.protocol
+                    };
+                }
             }
         },
     };

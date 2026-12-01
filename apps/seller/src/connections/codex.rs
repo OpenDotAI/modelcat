@@ -13,7 +13,11 @@ pub(super) struct Credential {
 }
 
 impl Credential {
-    fn from_tokens(tokens: &Value, previous: Option<&Self>) -> Result<(String, Self)> {
+    pub(super) fn expires_at(&self) -> i64 {
+        self.expires
+    }
+
+    pub(super) fn from_tokens(tokens: &Value, previous: Option<&Self>) -> Result<(String, Self)> {
         let access = field(tokens, "access_token")?;
         HeaderValue::from_str(access).context("授权服务返回了无效令牌")?;
         let refresh = tokens["refresh_token"]
@@ -59,6 +63,7 @@ pub(crate) struct Pending {
     code: String,
     label: String,
     target: Option<String>,
+    network_policy: AccountNetworkPolicy,
 }
 
 #[derive(Deserialize)]
@@ -66,7 +71,51 @@ pub(crate) struct Start {
     #[serde(default)]
     browser: bool,
     label: String,
+    #[serde(default)]
     id: Option<String>,
+    #[serde(default)]
+    network_policy: Option<AccountNetworkPolicy>,
+    #[serde(default)]
+    proxy_url: Option<String>,
+    #[serde(default)]
+    strict_egress_lock: Option<bool>,
+}
+
+fn resolve_start_policy(input: &Start, existing: Option<&Connection>) -> AccountNetworkPolicy {
+    if let Some(policy) = &input.network_policy {
+        let mut merged = super::merge_network_policy(Some(policy.clone()), existing);
+        if let Some(strict) = input.strict_egress_lock {
+            merged.strict_egress_lock = strict;
+        }
+        return merged;
+    }
+    if let Some(proxy) = input
+        .proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let raw = AccountNetworkPolicy {
+            mode: EgressMode::DedicatedProxy {
+                proxy_url: proxy.to_owned(),
+            },
+            strict_egress_lock: input.strict_egress_lock.unwrap_or(true),
+            ip_probe_url: existing.and_then(|c| c.network_policy.ip_probe_url.clone()),
+        };
+        return super::merge_network_policy(Some(raw), existing);
+    }
+    if let Some(prev) = existing {
+        let mut policy = prev.network_policy.clone();
+        if let Some(strict) = input.strict_egress_lock {
+            policy.strict_egress_lock = strict;
+        }
+        return policy;
+    }
+    AccountNetworkPolicy {
+        mode: EgressMode::InheritWorkspace,
+        strict_egress_lock: input.strict_egress_lock.unwrap_or(true),
+        ip_probe_url: None,
+    }
 }
 
 async fn json_reply(request: reqwest::RequestBuilder) -> Result<Value> {
@@ -74,7 +123,7 @@ async fn json_reply(request: reqwest::RequestBuilder) -> Result<Value> {
         .timeout(Duration::from_secs(20))
         .send()
         .await
-        .context("无法连接 OpenAI，请检查工作区代理")?;
+        .context("无法连接 OpenAI，请检查账号出口代理")?;
     ensure!(
         response.status().is_success(),
         "OpenAI 返回 HTTP {}，请检查账号授权或网络",
@@ -90,29 +139,65 @@ pub(crate) async fn start(State(app): State<Arc<App>>, Json(input): Json<Start>)
             !label.is_empty() && label.chars().count() <= 64,
             "请输入 1 到 64 个字符的连接名称"
         );
-        if let Some(id) = &input.id {
-            ensure!(
-                saved()?.iter().any(|c| c.id == *id && c.oauth.is_some()),
-                "OAuth 连接已删除"
-            );
-        }
+        let existing = if let Some(id) = &input.id {
+            let found = saved()?
+                .into_iter()
+                .find(|c| c.id == *id && c.oauth.is_some())
+                .context("OAuth 连接已删除")?;
+            Some(found)
+        } else {
+            None
+        };
+        let network_policy = resolve_start_policy(&input, existing.as_ref());
+        let config = app.config.read().await.clone();
+        ProxyClientCache::resolve_proxy(&network_policy, &config)
+            .map_err(|e| anyhow!("出口代理配置无效：{e}"))?;
+
         let mut slot = app.codex_device.lock().await;
-        if let Some(existing) = slot.as_ref().filter(|p| p.outcome.is_none() && p.started.elapsed() < Duration::from_secs(900)) {
-            ensure!(existing.label==label && existing.target==input.id && existing.browser.is_some()==input.browser,"已有授权正在进行，请完成或取消后重试");
-            return Ok(json!({"id":existing.id,"code":existing.code,"url":existing.browser.as_ref().map(|b|&b.url),"interval":existing.interval.as_secs()}));
+        if let Some(existing_pending) = slot
+            .as_ref()
+            .filter(|p| p.outcome.is_none() && p.started.elapsed() < Duration::from_secs(900))
+        {
+            ensure!(
+                existing_pending.label == label
+                    && existing_pending.target == input.id
+                    && existing_pending.browser.is_some() == input.browser
+                    && existing_pending.network_policy == network_policy,
+                "已有授权正在进行，请完成或取消后重试"
+            );
+            return Ok(json!({
+                "id": existing_pending.id,
+                "code": existing_pending.code,
+                "url": existing_pending.browser.as_ref().map(|b| &b.url),
+                "interval": existing_pending.interval.as_secs()
+            }));
         }
-        *slot=None;
+        *slot = None;
         if input.browser {
-            let browser=super::codex_browser::Browser::start().await?;
-            let id=Uuid::new_v4().to_string();
-            let data=json!({"url":browser.url,"id":id,"interval":2});
-            *slot=Some(Pending {id:id.clone(),outcome:None,started:Instant::now(),next_poll:Instant::now(),interval:Duration::from_secs(2),browser:Some(browser),device:String::new(),code:String::new(),label:label.into(),target:input.id});
+            let browser = super::codex_browser::Browser::start().await?;
+            let id = Uuid::new_v4().to_string();
+            let data = json!({"url":browser.url,"id":id,"interval":2});
+            *slot = Some(Pending {
+                id: id.clone(),
+                outcome: None,
+                started: Instant::now(),
+                next_poll: Instant::now(),
+                interval: Duration::from_secs(2),
+                browser: Some(browser),
+                device: String::new(),
+                code: String::new(),
+                label: label.into(),
+                target: input.id,
+                network_policy,
+            });
             let workspace = app.clone();
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     let mut slot = workspace.codex_device.lock().await;
-                    let Some(session) = slot.as_mut().filter(|s| s.id == id) else { break };
+                    let Some(session) = slot.as_mut().filter(|s| s.id == id) else {
+                        break;
+                    };
                     if session.started.elapsed() >= Duration::from_secs(900) {
                         *slot = None;
                         break;
@@ -124,7 +209,10 @@ pub(crate) async fn start(State(app): State<Arc<App>>, Json(input): Json<Start>)
             });
             return Ok(data);
         }
-        let http = client(&*app.config.read().await, AUTH)?;
+        let http = app
+            .proxy_clients
+            .client_for(&network_policy, &config, false)
+            .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
         let data = json_reply(
             http.post(format!("{DEVICE}/usercode"))
                 .json(&json!({"client_id":crate::oauth::codex_client_id()})),
@@ -153,6 +241,7 @@ pub(crate) async fn start(State(app): State<Arc<App>>, Json(input): Json<Start>)
             code: code.into(),
             label: label.into(),
             target: input.id,
+            network_policy,
         });
         Ok(json!({"id":id,"code":code,"interval":seconds}))
     }
@@ -162,17 +251,33 @@ pub(crate) async fn start(State(app): State<Arc<App>>, Json(input): Json<Start>)
 
 pub(crate) async fn browser_launch(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
     let slot = app.codex_device.lock().await;
-    let Some(attempt) = slot.as_ref().filter(|p| p.id == id && p.started.elapsed() < Duration::from_secs(900)) else {
+    let Some(attempt) = slot
+        .as_ref()
+        .filter(|p| p.id == id && p.started.elapsed() < Duration::from_secs(900))
+    else {
         return reply(Err(anyhow!("授权已结束，请重新登录")));
     };
-    let url = attempt.browser.as_ref().map_or("https://auth.openai.com/codex/device", |b| &b.url);
-    let config = app.config.read().await;
-    let proxy = match config.upstream_proxy.as_str() {
-        "auto" => asale_client_core::http::auto_proxy().unwrap_or_else(|| "auto".into()),
-        setting => setting.to_owned(),
+    let url = attempt
+        .browser
+        .as_ref()
+        .map_or("https://auth.openai.com/codex/device", |b| &b.url);
+    let config = app.config.read().await.clone();
+    let proxy = match ProxyClientCache::resolve_proxy(&attempt.network_policy, &config) {
+        Ok(Some(resolved)) => resolved,
+        Ok(None) => match &attempt.network_policy.mode {
+            EgressMode::Direct => "off".into(),
+            EgressMode::InheritWorkspace => match config.upstream_proxy.as_str() {
+                "auto" => asale_client_core::http::auto_proxy().unwrap_or_else(|| "auto".into()),
+                setting => setting.to_owned(),
+            },
+            EgressMode::DedicatedProxy { proxy_url } => proxy_url.clone(),
+        },
+        Err(_) => String::new(),
     };
     let mut response = Json(json!({"url":url, "proxy":proxy})).into_response();
-    response.headers_mut().insert("cache-control", HeaderValue::from_static("no-store"));
+    response
+        .headers_mut()
+        .insert("cache-control", HeaderValue::from_static("no-store"));
     response
 }
 
@@ -214,7 +319,10 @@ async fn finish(app: &App, s: &mut Pending) -> Result<Value> {
     }
     s.next_poll = Instant::now() + s.interval;
     let config = app.config.read().await.clone();
-    let http = client(&config, AUTH)?;
+    let http = app
+        .proxy_clients
+        .client_for(&s.network_policy, &config, false)
+        .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
     let (code, verifier, redirect) = if let Some(browser) = &s.browser {
         let Some(code) = browser.take()? else {
             return Ok(json!({"pending":true}));
@@ -256,7 +364,8 @@ async fn finish(app: &App, s: &mut Pending) -> Result<Value> {
         ("code_verifier", verifier.as_str()),
         ("redirect_uri", redirect),
     ]))
-    .await.context("已收到授权码，换取令牌失败")?;
+    .await
+    .context("已收到授权码，换取令牌失败")?;
     let (key, credential) = Credential::from_tokens(&tokens, None).context("无法读取授权凭据")?;
     let connection = Connection {
         id: s
@@ -269,14 +378,20 @@ async fn finish(app: &App, s: &mut Pending) -> Result<Value> {
         key,
         oauth: Some(credential),
         antigravity: None,
-        network_policy: Default::default(),
+        network_policy: s.network_policy.clone(),
         enabled: true,
         models: vec![],
     };
-    save_authorized(app, connection, s.target.as_deref()).await.context("保存 OAuth 连接失败")
+    save_authorized(app, connection, s.target.as_deref())
+        .await
+        .context("保存 OAuth 连接失败")
 }
 
-async fn save_authorized(app: &App, mut connection: Connection, target: Option<&str>) -> Result<Value> {
+async fn save_authorized(
+    app: &App,
+    mut connection: Connection,
+    target: Option<&str>,
+) -> Result<Value> {
     let guard = app.connection_setup.lock().await;
     let mut entries = saved()?;
     if let Some(id) = target {
@@ -292,10 +407,12 @@ async fn save_authorized(app: &App, mut connection: Connection, target: Option<&
     }
     persist(&entries)?;
     drop(guard);
+    app.connection_pool.clear_auth_failure(&connection.id);
+    let _ = app.connection_pool.persist_state(&app.store).await;
     match super::check_saved(app, connection.id.clone()).await {
-        Ok(updated) => Ok(updated.view()),
+        Ok(updated) => Ok(updated.view_with_pool(Some(&app.connection_pool), now())),
         Err(_) => {
-            let mut view = connection.view();
+            let mut view = connection.view_with_pool(Some(&app.connection_pool), now());
             view["model_check_failed"] = json!(true);
             Ok(view)
         }
@@ -309,9 +426,18 @@ fn reply(result: Result<Value>) -> Response {
     }
 }
 
-pub(super) async fn discover(c: &Connection, config: &Config) -> Result<Vec<String>> {
-    let http = client(config, BASE)?;
-    let data = json_reply(authorize(c, http.get(format!("{BASE}models"))).query(&[(
+pub(super) async fn discover(app: &App, c: &Connection, config: &Config) -> Result<Vec<String>> {
+    let http = app
+        .proxy_clients
+        .client_for(&c.network_policy, config, false)
+        .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+    let base = if c.base.trim().is_empty() {
+        BASE
+    } else {
+        c.base.as_str()
+    };
+    let url = Url::parse(base)?.join("models")?;
+    let data = json_reply(authorize(c, http.get(url)).query(&[(
         "client_version",
         asale_client_core::executor::codex_cli_version(),
     )]))
@@ -342,35 +468,71 @@ pub(super) fn authorize(
     request
 }
 
-pub(super) async fn fresh(app: &App, id: &str, force: bool) -> Result<Connection> {
-    let _guard = app.connection_setup.lock().await;
+pub(super) async fn refresh_if_needed(app: &App, id: &str, force: bool) -> Result<Connection> {
+    refresh_if_needed_at(app, id, force, AUTH).await
+}
+
+async fn refresh_if_needed_at(
+    app: &App,
+    id: &str,
+    force: bool,
+    auth_base: &str,
+) -> Result<Connection> {
+    if !force {
+        let current = super::find_by_id(id)?;
+        let old = current.oauth.as_ref().context("请选择 OAuth 连接")?;
+        if old.expires > now() + 120 && !current.key.is_empty() {
+            return Ok(current);
+        }
+    }
+
+    let lock = app.refresh_lock(id);
+    let _refresh_guard = lock.lock().await;
+
+    // Double-checked re-read from keychain under per-account lock.
+    let current = super::find_by_id(id)?;
+    let old = current.oauth.as_ref().context("请选择 OAuth 连接")?;
+    if !force && old.expires > now() + 120 && !current.key.is_empty() {
+        return Ok(current);
+    }
+
+    let config = app.config.read().await.clone();
+    let http = app
+        .proxy_clients
+        .client_for(&current.network_policy, &config, false)
+        .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+    let token_url = format!("{}/oauth/token", auth_base.trim_end_matches('/'));
+    let tokens = json_reply(http.post(token_url).form(&[
+        ("client_id", &crate::oauth::codex_client_id()),
+        ("grant_type", &"refresh_token".to_owned()),
+        ("refresh_token", &old.refresh),
+    ]))
+    .await
+    .context("刷新令牌失败，请检查网络或重新授权")?;
+    let (key, credential) = Credential::from_tokens(&tokens, Some(old))?;
+
+    let _setup_guard = app.connection_setup.lock().await;
     let mut entries = saved()?;
     let c = entries
         .iter_mut()
         .find(|c| c.id == id)
         .context("连接已删除")?;
-    let old = c.oauth.as_ref().context("请选择 OAuth 连接")?;
-    if force || old.expires <= now() + 120 {
-        let http = client(&*app.config.read().await, AUTH)?;
-        let tokens = json_reply(http.post(format!("{AUTH}/oauth/token")).form(&[
-            ("client_id", &crate::oauth::codex_client_id()),
-            ("grant_type", &"refresh_token".to_owned()),
-            ("refresh_token", &old.refresh),
-        ]))
-        .await
-        .context("刷新令牌失败，请检查网络或重新授权")?;
-        let (key, credential) = Credential::from_tokens(&tokens, Some(old))?;
-        c.key = key;
-        c.oauth = Some(credential);
-        let updated = c.clone();
-        persist(&entries)?;
-        return Ok(updated);
-    }
-    Ok(c.clone())
+    c.key = key;
+    c.oauth = Some(credential);
+    let updated = c.clone();
+    persist(&entries)?;
+    drop(_setup_guard);
+
+    app.connection_pool.clear_auth_failure(id);
+    Ok(updated)
 }
 
 pub(crate) async fn refresh(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
-    reply(fresh(&app, &id, true).await.map(|c| c.view()))
+    reply(
+        refresh_if_needed(&app, &id, true)
+            .await
+            .map(|c| c.view_with_pool(Some(&app.connection_pool), now())),
+    )
 }
 
 #[derive(Deserialize)]
@@ -428,6 +590,224 @@ mod tests {
                 assert_eq!(entries.len(), 1);
                 assert_eq!(entries[0].key, "renewed");
                 assert_eq!(entries[0].models, ["previous-model"]);
+            });
+        });
+    }
+
+    async fn spawn_codex_mock_proxy(
+        models_body: &'static str,
+        token_body: &'static str,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.contains("/oauth/token") {
+                        token_body
+                    } else {
+                        models_body
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (addr, hits, handle)
+    }
+
+    #[test]
+    fn start_validates_and_retains_per_account_network_policy() {
+        crate::testenv::with_temp_data_dir("codex-start-policy", || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let app = App::open_for_mode(true).await.unwrap();
+                // Empty dedicated proxy must fail closed immediately.
+                let bad_resp = start(
+                    State(app.clone()),
+                    Json(Start {
+                        browser: true,
+                        label: "Bad Proxy".into(),
+                        id: None,
+                        network_policy: Some(AccountNetworkPolicy {
+                            mode: EgressMode::DedicatedProxy {
+                                proxy_url: "   ".into(),
+                            },
+                            strict_egress_lock: true,
+                            ip_probe_url: None,
+                        }),
+                        proxy_url: None,
+                        strict_egress_lock: None,
+                    }),
+                )
+                .await;
+                assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+                // Valid dedicated proxy via proxy_url defaults strict_egress_lock = true.
+                let ok_resp = start(
+                    State(app.clone()),
+                    Json(Start {
+                        browser: true,
+                        label: "Codex A".into(),
+                        id: None,
+                        network_policy: None,
+                        proxy_url: Some("socks5://127.0.0.1:10801".into()),
+                        strict_egress_lock: None,
+                    }),
+                )
+                .await;
+                assert_eq!(ok_resp.status(), StatusCode::OK);
+                let start_bytes = axum::body::to_bytes(ok_resp.into_body(), 4096).await.unwrap();
+                let start_json: Value = serde_json::from_slice(&start_bytes).unwrap();
+                let flow_id = start_json["id"].as_str().unwrap().to_owned();
+
+                {
+                    let slot = app.codex_device.lock().await;
+                    let pending = slot.as_ref().unwrap();
+                    assert!(pending.network_policy.strict_egress_lock);
+                    assert_eq!(
+                        pending.network_policy.mode,
+                        EgressMode::DedicatedProxy {
+                            proxy_url: "socks5://127.0.0.1:10801".into()
+                        }
+                    );
+                }
+
+                let launch_resp = browser_launch(State(app.clone()), Path(flow_id.clone())).await;
+                assert_eq!(launch_resp.status(), StatusCode::OK);
+                let launch_bytes = axum::body::to_bytes(launch_resp.into_body(), 4096)
+                    .await
+                    .unwrap();
+                let launch_json: Value = serde_json::from_slice(&launch_bytes).unwrap();
+                assert_eq!(launch_json["proxy"], "socks5h://127.0.0.1:10801");
+
+                let _ = cancel(State(app), Path(flow_id)).await;
+            });
+        });
+    }
+
+    #[test]
+    fn codex_discover_and_refresh_isolate_per_account_proxies_and_fail_closed() {
+        use std::sync::atomic::Ordering;
+        crate::testenv::with_temp_data_dir("codex-proxy-isolation", || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let (proxy_a, hits_a, handle_a) = spawn_codex_mock_proxy(
+                    r#"{"models":[{"slug":"gpt-5.4"}]}"#,
+                    r#"{"access_token":"tok-a-fresh","refresh_token":"ref-a-2","expires_in":3600}"#,
+                )
+                .await;
+                let (proxy_b, hits_b, handle_b) = spawn_codex_mock_proxy(
+                    r#"{"models":[{"slug":"gpt-5.4"},{"slug":"codex-mini"}]}"#,
+                    r#"{"access_token":"tok-b-fresh","refresh_token":"ref-b-2","expires_in":3600}"#,
+                )
+                .await;
+                let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let dead_addr = dead_listener.local_addr().unwrap();
+                drop(dead_listener);
+
+                let app = App::open_for_mode(true).await.unwrap();
+                let make_conn = |id: &str, proxy_addr: std::net::SocketAddr, tok: &str| {
+                    let (key, cred) = Credential::from_tokens(
+                        &json!({"access_token": tok, "refresh_token": format!("ref-{id}"), "expires_in": 60}),
+                        None,
+                    )
+                    .unwrap();
+                    Connection {
+                        id: id.into(),
+                        label: id.into(),
+                        base: "http://codex.fixture.invalid/backend-api/codex/".into(),
+                        protocol: Protocol::Responses,
+                        models: vec![],
+                        key,
+                        oauth: Some(cred),
+                        antigravity: None,
+                        network_policy: AccountNetworkPolicy {
+                            mode: EgressMode::DedicatedProxy {
+                                proxy_url: format!("http://{proxy_addr}"),
+                            },
+                            strict_egress_lock: true,
+                            ip_probe_url: None,
+                        },
+                        enabled: true,
+                    }
+                };
+
+                let conn_a = make_conn("codex-a", proxy_a, "tok-a-old");
+                let conn_b = make_conn("codex-b", proxy_b, "tok-b-old");
+                let conn_dead = make_conn("codex-dead", dead_addr, "tok-dead");
+                persist(&[conn_a.clone(), conn_b.clone(), conn_dead.clone()]).unwrap();
+
+                let cfg = app.config.read().await.clone();
+
+                // Account A discover + refresh strictly hit Proxy A (zero hits on Proxy B).
+                let models_a = discover(&app, &conn_a, &cfg).await.unwrap();
+                assert_eq!(models_a, vec!["gpt-5.4"]);
+                assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+                assert_eq!(hits_b.load(Ordering::SeqCst), 0);
+
+                let refreshed_a = refresh_if_needed_at(
+                    &app,
+                    "codex-a",
+                    false,
+                    "http://auth.fixture.invalid",
+                )
+                .await
+                .unwrap();
+                assert_eq!(refreshed_a.key, "tok-a-fresh");
+                assert_eq!(hits_a.load(Ordering::SeqCst), 2);
+                assert_eq!(hits_b.load(Ordering::SeqCst), 0);
+
+                // Account B discover + refresh strictly hit Proxy B (no additional hits on Proxy A).
+                let models_b = discover(&app, &conn_b, &cfg).await.unwrap();
+                assert_eq!(models_b, vec!["codex-mini", "gpt-5.4"]);
+                assert_eq!(hits_a.load(Ordering::SeqCst), 2);
+                assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+
+                let refreshed_b = refresh_if_needed_at(
+                    &app,
+                    "codex-b",
+                    false,
+                    "http://auth.fixture.invalid",
+                )
+                .await
+                .unwrap();
+                assert_eq!(refreshed_b.key, "tok-b-fresh");
+                assert_eq!(hits_a.load(Ordering::SeqCst), 2);
+                assert_eq!(hits_b.load(Ordering::SeqCst), 2);
+
+                // Unreachable dedicated proxy fails closed with zero cross-hits.
+                assert!(discover(&app, &conn_dead, &cfg).await.is_err());
+                assert!(refresh_if_needed_at(
+                    &app,
+                    "codex-dead",
+                    true,
+                    "http://auth.fixture.invalid",
+                )
+                .await
+                .is_err());
+                assert_eq!(hits_a.load(Ordering::SeqCst), 2);
+                assert_eq!(hits_b.load(Ordering::SeqCst), 2);
+
+                handle_a.abort();
+                handle_b.abort();
             });
         });
     }

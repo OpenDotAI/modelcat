@@ -186,10 +186,14 @@ pub(crate) fn pool_candidates() -> Result<Vec<PoolCandidate>> {
     Ok(saved()?
         .into_iter()
         .map(|c| {
-            let priority = match c.protocol {
-                Protocol::Antigravity => 0,
-                Protocol::GeminiApiKey => 1,
-                _ => 2,
+            let priority = if c.oauth.is_some() {
+                0
+            } else {
+                match c.protocol {
+                    Protocol::Antigravity => 0,
+                    Protocol::GeminiApiKey => 1,
+                    _ => 2,
+                }
             };
             PoolCandidate {
                 id: c.id,
@@ -390,6 +394,7 @@ impl Connection {
 
     fn http_client(&self, app: &App, config: &Config, streaming: bool) -> Result<Client> {
         if self.protocol.is_gemini_family()
+            || self.oauth.is_some()
             || !matches!(self.network_policy.mode, EgressMode::InheritWorkspace)
         {
             return app
@@ -402,7 +407,7 @@ impl Connection {
 
     async fn discover(&self, app: &App, config: &Config) -> Result<Vec<String>> {
         if self.oauth.is_some() {
-            return codex::discover(self, config).await;
+            return codex::discover(app, self, config).await;
         }
         if matches!(self.protocol, Protocol::Antigravity) {
             let endpoints = app.antigravity_endpoints().await;
@@ -596,10 +601,6 @@ async fn tested_connection(
                 .context("连接已删除")
         })
         .transpose()?;
-    ensure!(
-        original.as_ref().is_none_or(|c| c.oauth.is_none()),
-        "请通过重新授权更新 OAuth 连接"
-    );
 
     let label = input.label.trim();
     ensure!(
@@ -611,6 +612,22 @@ async fn tested_connection(
     let network_policy = merge_network_policy(input.network_policy, original.as_ref());
     ProxyClientCache::resolve_proxy(&network_policy, &config)
         .map_err(|e| anyhow!("出口代理配置无效：{e}"))?;
+
+    // Updating an existing Codex OAuth connection's metadata/proxy/enabled state
+    // preserves OAuth tokens & discovered models without triggering re-auth.
+    if let Some(orig) = original.as_ref().filter(|c| c.oauth.is_some()) {
+        ensure!(
+            input.protocol == Protocol::Responses,
+            "无法更改 Codex OAuth 连接的协议类型"
+        );
+        let mut updated = orig.clone();
+        updated.label = label.to_owned();
+        updated.network_policy = network_policy;
+        if let Some(enabled) = input.enabled {
+            updated.enabled = enabled;
+        }
+        return Ok((updated, Some(orig.clone())));
+    }
 
     // Updating an existing Antigravity connection's metadata/proxy/enabled state
     // preserves OAuth tokens & cached project without triggering re-auth or extra Google calls.
@@ -798,7 +815,7 @@ async fn check_saved(app: &App, id: String) -> Result<Connection> {
         return Ok(updated);
     }
     if connection.oauth.is_some() {
-        connection = codex::fresh(app, &id, false).await?;
+        connection = codex::refresh_if_needed(app, &id, false).await?;
     }
     let models = connection.discover(app, &config).await?;
     let _guard = app.connection_setup.lock().await;
@@ -1052,8 +1069,86 @@ pub(crate) async fn proxy(app: Arc<App>, id: &str, path: &str, body: Value) -> R
     }
 }
 
-/// Route a pooled raw model name (`pool/<model>`) on `/v1/*` endpoints using `app.connection_pool`.
-pub(crate) async fn proxy_pooled(app: Arc<App>, model: &str, path: &str, body: Value) -> Response {
+fn extract_pooled_session_key(
+    headers: Option<&axum::http::HeaderMap>,
+    body: &Value,
+) -> String {
+    use sha2::{Digest, Sha256};
+    if let Some(raw) = headers
+        .and_then(|h| h.get("x-modelcat-session"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+    {
+        return raw.to_owned();
+    }
+    for field in [
+        "prompt_cache_key",
+        "previous_response_id",
+        "session_id",
+        "sessionId",
+        "user",
+    ] {
+        if let Some(raw) = body
+            .get(field)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 128)
+        {
+            return raw.to_owned();
+        }
+    }
+    let seed = body
+        .get("input")
+        .and_then(|v| v.as_array().and_then(|a| a.first()).or(Some(v)))
+        .or_else(|| {
+            body.get("messages")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+        })
+        .unwrap_or(body);
+    let encoded = serde_json::to_vec(seed).unwrap_or_default();
+    let digest = Sha256::digest(&encoded);
+    format!("p:{:x}", digest)[..34].to_owned()
+}
+
+fn is_codex_auth_refresh_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}");
+    msg.contains("HTTP 400")
+        || msg.contains("HTTP 401")
+        || msg.contains("HTTP 403")
+        || msg.contains("invalid_grant")
+        || msg.contains("缺少刷新令牌")
+        || msg.contains("请选择 OAuth 连接")
+}
+
+fn rate_limited_failure(retry_after_secs: Option<i64>, message: impl std::fmt::Display) -> Response {
+    let mut resp = failure(StatusCode::TOO_MANY_REQUESTS, message);
+    if let Some(secs) = retry_after_secs {
+        if let Ok(val) = HeaderValue::from_str(&secs.max(1).to_string()) {
+            resp.headers_mut().insert(header::RETRY_AFTER, val);
+        }
+    }
+    resp
+}
+
+/// Route a pooled raw model name (`pool/<model>`) on `/v1/responses`, `/v1/chat/completions`,
+/// or `/v1/messages` with sticky session affinity and strictly pre-stream failover across
+/// multiple connections (429 with `Retry-After` cooldown, 5xx, auth failure, and proxy outages).
+pub(crate) async fn proxy_pooled(
+    app: Arc<App>,
+    model: &str,
+    path: &str,
+    headers: Option<&axum::http::HeaderMap>,
+    body: Value,
+) -> Response {
+    use asale_client_core::pool::UpstreamErrorKind;
+    use std::collections::{HashMap, HashSet};
+
+    if app.stopping.load(std::sync::atomic::Ordering::Relaxed) {
+        return failure(StatusCode::SERVICE_UNAVAILABLE, "工作区正在停止");
+    }
+
     let entries = match saved() {
         Ok(list) => list,
         Err(err) => return failure(StatusCode::INTERNAL_SERVER_ERROR, err),
@@ -1072,56 +1167,383 @@ pub(crate) async fn proxy_pooled(app: Arc<App>, model: &str, path: &str, body: V
     if matching.is_empty() {
         return failure(StatusCode::NOT_FOUND, "未找到支持该模型与协议的可用连接");
     }
-    let candidates: Vec<PoolCandidate> = matching
-        .iter()
-        .map(|c| PoolCandidate {
+
+    let mut conn_map: HashMap<String, Connection> = HashMap::with_capacity(matching.len());
+    let mut candidates: Vec<PoolCandidate> = Vec::with_capacity(matching.len());
+    for c in matching {
+        let priority = if c.oauth.is_some() { 0 } else { 1 };
+        candidates.push(PoolCandidate {
             id: c.id.clone(),
             label: c.label.clone(),
             protocol: c.protocol.as_str().to_owned(),
             models: c.models.clone(),
             enabled: c.enabled,
-            priority: 1,
-        })
-        .collect();
-    let now = crate::state::now();
-    let exclude = std::collections::HashSet::new();
-    let Some((cand, mut lease)) =
-        app.connection_pool
-            .acquire(&candidates, model, None, None, &exclude, now)
-    else {
-        return failure(StatusCode::TOO_MANY_REQUESTS, "该模型的可用连接正在冷却中");
-    };
-    let Some(connection) = matching.into_iter().find(|c| c.id == cand.id) else {
-        return failure(StatusCode::NOT_FOUND, "模型连接已删除");
-    };
-    let resource = if connection.protocol == Protocol::Ollama && wanted_suffix == "messages" {
-        "messages"
-    } else {
-        connection.protocol.resource()
-    };
-    let response = forward(app.clone(), connection, model.to_owned(), resource, body, None).await;
-    if response.status().is_success() {
-        app.connection_pool.record_success(&mut lease, None, crate::state::now());
-    } else if response.status() == StatusCode::TOO_MANY_REQUESTS {
-        app.connection_pool.record_error(
-            &mut lease,
-            asale_client_core::pool::UpstreamErrorKind::RateLimited { reset_at: None },
-            "upstream 429",
-            false,
-            crate::state::now(),
-        );
-    } else if response.status().is_server_error() {
-        app.connection_pool.record_error(
-            &mut lease,
-            asale_client_core::pool::UpstreamErrorKind::ServerError,
-            &format!("upstream {}", response.status().as_u16()),
-            false,
-            crate::state::now(),
-        );
-    } else {
-        app.connection_pool.record_success(&mut lease, None, crate::state::now());
+            priority,
+        });
+        conn_map.insert(c.id.clone(), c);
     }
-    response
+
+    let session_key = extract_pooled_session_key(headers, &body);
+    let config = app.config.read().await.clone();
+    let max_attempts = crate::connection_pool::MAX_FAILOVER_ATTEMPTS.min(candidates.len()).max(1);
+
+    let mut tried: HashSet<String> = HashSet::new();
+    let mut last_err_response: Option<Response> = None;
+    let mut last_was_429 = false;
+    let mut pool_dirty = false;
+
+    for attempt in 0..max_attempts {
+        let now_ts = crate::state::now();
+        let Some((cand, mut lease)) = app.connection_pool.acquire(
+            &candidates,
+            model,
+            Some(&session_key),
+            None,
+            &tried,
+            now_ts,
+        ) else {
+            break;
+        };
+        tried.insert(cand.id.clone());
+
+        let Some(mut connection) = conn_map.get(&cand.id).cloned() else {
+            continue;
+        };
+
+        let has_more = (attempt + 1 < max_attempts)
+            && candidates
+                .iter()
+                .any(|c| c.enabled && !tried.contains(&c.id) && c.serves_model(model));
+
+        let resource = if connection.protocol == Protocol::Ollama && wanted_suffix == "messages" {
+            "messages"
+        } else {
+            connection.protocol.resource()
+        };
+
+        let oauth = connection.oauth.is_some();
+        let mut req_body = body.clone();
+        let buffer = oauth && req_body["stream"] != true;
+        let is_stream = !buffer && (oauth || req_body["stream"] == true);
+
+        let route_res = (|| -> Result<(Client, Url)> {
+            let base = Url::parse(&connection.base)?;
+            if matches!(connection.protocol, Protocol::Ollama) {
+                return Ok((
+                    crate::ollama::client().clone(),
+                    base.join("v1/")?.join(resource)?,
+                ));
+            }
+            Ok((
+                connection.http_client(&app, &config, is_stream)?,
+                base.join(resource)?,
+            ))
+        })();
+
+        let (http, endpoint) = match route_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                app.connection_pool.record_error(
+                    &mut lease,
+                    UpstreamErrorKind::ServerError,
+                    &err.to_string(),
+                    has_more,
+                    now_ts,
+                );
+                pool_dirty = true;
+                last_was_429 = false;
+                last_err_response = Some(failure(StatusCode::BAD_GATEWAY, err));
+                continue;
+            }
+        };
+
+        if oauth {
+            crate::control::prepare_codex_body(&mut req_body);
+            req_body["stream"] = json!(true);
+            req_body["store"] = json!(false);
+            if !req_body["instructions"].is_string() {
+                req_body["instructions"] = json!("You are a helpful assistant.");
+            }
+            match codex::refresh_if_needed(&app, &connection.id, false).await {
+                Ok(fresh) => connection = fresh,
+                Err(err) => {
+                    let is_auth = is_codex_auth_refresh_error(&err);
+                    let kind = if is_auth {
+                        UpstreamErrorKind::AuthFailed
+                    } else {
+                        UpstreamErrorKind::ServerError
+                    };
+                    let status = if is_auth {
+                        StatusCode::UNAUTHORIZED
+                    } else {
+                        StatusCode::BAD_GATEWAY
+                    };
+                    app.connection_pool.record_error(
+                        &mut lease,
+                        kind,
+                        &format!("{err:#}"),
+                        has_more && !is_auth,
+                        now_ts,
+                    );
+                    pool_dirty = true;
+                    last_was_429 = false;
+                    last_err_response = Some(failure(status, err));
+                    continue;
+                }
+            }
+        }
+
+        req_body["model"] = json!(model);
+        let payload_bytes = req_body.to_string().into_bytes();
+        let bytes_out = payload_bytes.len() as u64;
+
+        let build_req = |conn: &Connection, bytes: Vec<u8>| {
+            let mut req = if oauth {
+                codex::authorize(conn, http.post(endpoint.clone()))
+            } else {
+                conn.protocol.authenticate(http.post(endpoint.clone()), &conn.key)
+            };
+            if conn.protocol == Protocol::Ollama && resource == "messages" {
+                req = req.header("anthropic-version", "2023-06-01");
+            }
+            req = req
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(bytes);
+            if !is_stream {
+                req = req.timeout(Duration::from_secs(120));
+            }
+            req
+        };
+
+        let first_send = build_req(&connection, payload_bytes.clone()).send().await;
+        let send_result = match first_send {
+            Ok(resp) if oauth && resp.status() == StatusCode::UNAUTHORIZED => {
+                // Single forced token refresh retry on the same Codex account before failover.
+                match codex::refresh_if_needed(&app, &connection.id, true).await {
+                    Ok(refreshed) => {
+                        connection = refreshed;
+                        build_req(&connection, payload_bytes).send().await
+                    }
+                    Err(err) => {
+                        app.connection_pool.record_error(
+                            &mut lease,
+                            UpstreamErrorKind::AuthFailed,
+                            &format!("{err:#}"),
+                            false,
+                            crate::state::now(),
+                        );
+                        pool_dirty = true;
+                        last_was_429 = false;
+                        last_err_response = Some(failure(
+                            StatusCode::UNAUTHORIZED,
+                            format!("Codex 令牌刷新失败：{err:#}"),
+                        ));
+                        continue;
+                    }
+                }
+            }
+            other => other,
+        };
+
+        let upstream = match send_result {
+            Ok(resp) => resp,
+            Err(err) => {
+                let status = if err.is_timeout() {
+                    StatusCode::GATEWAY_TIMEOUT
+                } else {
+                    StatusCode::BAD_GATEWAY
+                };
+                let msg = if err.is_timeout() {
+                    "等待模型服务响应超时"
+                } else {
+                    "无法连接模型服务"
+                };
+                app.connection_pool.record_error(
+                    &mut lease,
+                    UpstreamErrorKind::ServerError,
+                    &err.to_string(),
+                    has_more,
+                    crate::state::now(),
+                );
+                pool_dirty = true;
+                last_was_429 = false;
+                last_err_response = Some(failure(status, msg));
+                continue;
+            }
+        };
+
+        let status = upstream.status();
+
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            let resp_headers = upstream.headers().clone();
+            let err_bytes = upstream.bytes().await.unwrap_or_default();
+            let now_err = crate::state::now();
+            let reset_at =
+                crate::connection_pool::parse_retry_after(&resp_headers, &err_bytes, now_err);
+            let detail = String::from_utf8_lossy(&err_bytes);
+            app.connection_pool.record_error(
+                &mut lease,
+                UpstreamErrorKind::RateLimited { reset_at },
+                &detail,
+                has_more,
+                now_err,
+            );
+            pool_dirty = true;
+            last_was_429 = true;
+            let retry_secs = reset_at.map(|t| (t - now_err).max(1));
+            last_err_response = Some(rate_limited_failure(
+                retry_secs,
+                "上游账号限流（HTTP 429）",
+            ));
+            continue;
+        }
+
+        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            let err_bytes = upstream.bytes().await.unwrap_or_default();
+            let detail = String::from_utf8_lossy(&err_bytes);
+            app.connection_pool.record_error(
+                &mut lease,
+                UpstreamErrorKind::AuthFailed,
+                &detail,
+                false,
+                crate::state::now(),
+            );
+            pool_dirty = true;
+            last_was_429 = false;
+            last_err_response = Some(failure(
+                status,
+                if oauth {
+                    "Codex 账号授权已失效，请重新登录"
+                } else {
+                    "上游认证失败，请检查凭据"
+                },
+            ));
+            continue;
+        }
+
+        if status.is_server_error() || status.is_redirection() {
+            let err_bytes = upstream.bytes().await.unwrap_or_default();
+            let detail = String::from_utf8_lossy(&err_bytes);
+            app.connection_pool.record_error(
+                &mut lease,
+                UpstreamErrorKind::ServerError,
+                &detail,
+                has_more,
+                crate::state::now(),
+            );
+            pool_dirty = true;
+            last_was_429 = false;
+            last_err_response = Some(failure(
+                StatusCode::BAD_GATEWAY,
+                if status.is_redirection() {
+                    "模型服务返回了重定向".to_owned()
+                } else {
+                    format!("模型服务返回 HTTP {}", status.as_u16())
+                },
+            ));
+            continue;
+        }
+
+        // Client 4xx (400/404/422 etc.): DO NOT fail over, DO NOT cool down account.
+        if status.is_client_error() {
+            app.connection_pool
+                .record_success(&mut lease, Some(&session_key), crate::state::now());
+            if pool_dirty {
+                let app_p = Arc::clone(&app);
+                tokio::spawn(async move {
+                    let _ = app_p.connection_pool.persist_state(&app_p.store).await;
+                });
+            }
+            let record = LocalRecord {
+                model: model.to_owned(),
+                source_id: Some(connection.id),
+                source_label: Some(connection.label),
+                endpoint: Some(endpoint.authority().to_owned()),
+                upstream_bytes_out: bytes_out,
+                ..Default::default()
+            };
+            return trace_response(app.clone(), record, None, async move {
+                if oauth {
+                    return Ok(failure(status, "Codex 调用失败，请检查模型、额度和授权状态"));
+                }
+                let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
+                let mut response = (status, Body::from_stream(upstream.bytes_stream())).into_response();
+                if let Some(content_type) = content_type {
+                    response.headers_mut().insert(header::CONTENT_TYPE, content_type);
+                }
+                Ok(response)
+            })
+            .await;
+        }
+
+        // 2xx OK — commit response downstream and bind sticky affinity!
+        app.connection_pool
+            .record_success(&mut lease, Some(&session_key), crate::state::now());
+        if pool_dirty {
+            let app_p = Arc::clone(&app);
+            tokio::spawn(async move {
+                let _ = app_p.connection_pool.persist_state(&app_p.store).await;
+            });
+        }
+        let record = LocalRecord {
+            model: model.to_owned(),
+            source_id: Some(connection.id),
+            source_label: Some(connection.label),
+            endpoint: Some(endpoint.authority().to_owned()),
+            upstream_bytes_out: bytes_out,
+            ..Default::default()
+        };
+        return trace_response(app.clone(), record, None, async move {
+            if buffer {
+                let mut bytes = Vec::new();
+                let mut stream = upstream.bytes_stream();
+                while let Some(chunk) = stream.next().await {
+                    let chunk = chunk.map_err(|_| failure(StatusCode::BAD_GATEWAY, "Codex 回复中断"))?;
+                    if bytes.len() + chunk.len() > 32 << 20 {
+                        return Err(failure(StatusCode::BAD_GATEWAY, "回复过大"));
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                return crate::control::buffered_response(&bytes)
+                    .map(|value| Json(value).into_response())
+                    .ok_or_else(|| failure(StatusCode::BAD_GATEWAY, "Codex 回复未完成"));
+            }
+            let content_type = upstream
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .cloned()
+                .or_else(|| oauth.then(|| HeaderValue::from_static("text/event-stream")));
+            let mut response = (status, Body::from_stream(upstream.bytes_stream())).into_response();
+            if let Some(content_type) = content_type {
+                response.headers_mut().insert(header::CONTENT_TYPE, content_type);
+            }
+            Ok(response)
+        })
+        .await;
+    }
+
+    if pool_dirty {
+        let app_p = Arc::clone(&app);
+        tokio::spawn(async move {
+            let _ = app_p.connection_pool.persist_state(&app_p.store).await;
+        });
+    }
+
+    let now_end = crate::state::now();
+    let earliest_retry = app
+        .connection_pool
+        .earliest_retry_after(&candidates, model, now_end);
+    if let Some(mut resp) = last_err_response {
+        if last_was_429 {
+            if let Some(secs) = earliest_retry {
+                if let Ok(val) = HeaderValue::from_str(&secs.max(1).to_string()) {
+                    resp.headers_mut().insert(header::RETRY_AFTER, val);
+                }
+            }
+        }
+        return resp;
+    }
+    rate_limited_failure(earliest_retry, "该模型的可用连接正在冷却中")
 }
 
 #[derive(Default, Deserialize)]
@@ -1200,7 +1622,11 @@ pub(crate) async fn test_connection(
     let mut egress_ip: Option<String> = None;
     let mut proxy_latency_ms: Option<u64> = None;
     let mut token_valid: Option<bool>;
-    let mut token_expires_at: Option<i64> = conn.antigravity.as_ref().map(|c| c.expires_at);
+    let mut token_expires_at: Option<i64> = conn
+        .antigravity
+        .as_ref()
+        .map(|c| c.expires_at)
+        .or_else(|| conn.oauth.as_ref().map(|c| c.expires_at()));
     let mut project: Option<String> = conn.antigravity.as_ref().and_then(|c| c.project.clone());
     let mut http_status: Option<u16> = None;
     let mut ttft_ms: Option<u64> = None;
@@ -1604,6 +2030,131 @@ pub(crate) async fn test_connection(
                 }
             }
         }
+        Protocol::Responses if conn.oauth.is_some() => {
+            match codex::refresh_if_needed(&app, &conn.id, false).await {
+                Ok(fresh) => {
+                    conn = fresh;
+                    token_valid = Some(true);
+                    token_expires_at = conn.oauth.as_ref().map(|c| c.expires_at());
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    let is_auth = is_codex_auth_refresh_error(&err);
+                    token_valid = Some(false);
+                    if !is_auth {
+                        proxy_ok = Some(false);
+                    }
+                    return build_report(
+                        false,
+                        if is_auth {
+                            "auth_expired"
+                        } else {
+                            "proxy_unreachable"
+                        },
+                        egress_proxy,
+                        proxy_ok,
+                        egress_ip,
+                        proxy_latency_ms,
+                        token_valid,
+                        token_expires_at,
+                        project,
+                        model_tested,
+                        None,
+                        None,
+                        cooldown_until,
+                        retry_after_secs,
+                        Some(msg),
+                    );
+                }
+            }
+
+            if skip_inference {
+                ok = true;
+                status = "healthy";
+                proxy_ok = proxy_ok.or(Some(true));
+            } else {
+                let model = model_tested
+                    .clone()
+                    .unwrap_or_else(|| "gpt-5.4".to_owned());
+                model_tested = Some(model.clone());
+                let endpoint = match Url::parse(&conn.base).and_then(|base| base.join("responses")) {
+                    Ok(u) => u,
+                    Err(err) => {
+                        return build_report(
+                            false,
+                            "upstream_error",
+                            egress_proxy,
+                            proxy_ok,
+                            egress_ip,
+                            proxy_latency_ms,
+                            token_valid,
+                            token_expires_at,
+                            project,
+                            model_tested,
+                            None,
+                            None,
+                            cooldown_until,
+                            retry_after_secs,
+                            Some(err.to_string()),
+                        );
+                    }
+                };
+                let mut body = json!({
+                    "model": model,
+                    "input": "Reply with OK.",
+                    "instructions": "You are a helpful assistant.",
+                    "stream": true,
+                    "store": false,
+                    "max_output_tokens": 16
+                });
+                crate::control::prepare_codex_body(&mut body);
+                let req_start = Instant::now();
+                match codex::authorize(&conn, http.post(endpoint))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .timeout(Duration::from_secs(30))
+                    .json(&body)
+                    .send()
+                    .await
+                {
+                    Ok(resp) => {
+                        ttft_ms = Some(req_start.elapsed().as_millis() as u64);
+                        proxy_ok = Some(true);
+                        let code = resp.status();
+                        http_status = Some(code.as_u16());
+                        let headers = resp.headers().clone();
+                        if code.is_success() {
+                            ok = true;
+                            status = "healthy";
+                        } else if matches!(code, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                            token_valid = Some(false);
+                            status = "auth_expired";
+                            error_msg = Some(format!("Codex 认证失败（HTTP {}）", code.as_u16()));
+                        } else if code == StatusCode::TOO_MANY_REQUESTS {
+                            status = "rate_limited";
+                            let body_bytes = resp.bytes().await.unwrap_or_default();
+                            let now_after = crate::state::now();
+                            if let Some(ts) = crate::connection_pool::parse_retry_after(
+                                &headers,
+                                &body_bytes,
+                                now_after,
+                            ) {
+                                cooldown_until = Some(ts);
+                                retry_after_secs = Some((ts - now_after).max(1));
+                            }
+                            error_msg = Some("Codex 上游限流（HTTP 429）".into());
+                        } else {
+                            status = "upstream_error";
+                            error_msg = Some(format!("Codex 返回 HTTP {}", code.as_u16()));
+                        }
+                    }
+                    Err(err) => {
+                        proxy_ok = Some(false);
+                        status = "proxy_unreachable";
+                        error_msg = Some(format!("请求失败（代理或上游不可达）：{err}"));
+                    }
+                }
+            }
+        }
         _ => {
             token_valid = Some(conn.protocol == Protocol::Ollama || !conn.key.is_empty());
             if skip_inference {
@@ -1667,11 +2218,7 @@ pub(crate) async fn test_connection(
                     http
                 };
                 let req_start = Instant::now();
-                let req = if conn.oauth.is_some() {
-                    codex::authorize(&conn, client_to_use.post(endpoint))
-                } else {
-                    conn.protocol.authenticate(client_to_use.post(endpoint), &conn.key)
-                };
+                let req = conn.protocol.authenticate(client_to_use.post(endpoint), &conn.key);
                 match req
                     .header(header::CONTENT_TYPE, "application/json")
                     .timeout(Duration::from_secs(30))
@@ -1684,6 +2231,7 @@ pub(crate) async fn test_connection(
                         proxy_ok = Some(true);
                         let code = resp.status();
                         http_status = Some(code.as_u16());
+                        let headers = resp.headers().clone();
                         if code.is_success() {
                             ok = true;
                             status = "healthy";
@@ -1693,6 +2241,16 @@ pub(crate) async fn test_connection(
                             error_msg = Some(format!("上游认证失败（HTTP {}）", code.as_u16()));
                         } else if code == StatusCode::TOO_MANY_REQUESTS {
                             status = "rate_limited";
+                            let body_bytes = resp.bytes().await.unwrap_or_default();
+                            let now_after = crate::state::now();
+                            if let Some(ts) = crate::connection_pool::parse_retry_after(
+                                &headers,
+                                &body_bytes,
+                                now_after,
+                            ) {
+                                cooldown_until = Some(ts);
+                                retry_after_secs = Some((ts - now_after).max(1));
+                            }
                             error_msg = Some("上游限流（HTTP 429）".into());
                         } else {
                             status = "upstream_error";
@@ -1803,6 +2361,9 @@ async fn forward(
     if app.stopping.load(std::sync::atomic::Ordering::Relaxed) {
         return failure(StatusCode::SERVICE_UNAVAILABLE, "工作区正在停止");
     }
+    let oauth = connection.oauth.is_some();
+    let buffer = oauth && body["stream"] != true;
+    let is_stream = !buffer && (oauth || body["stream"] == true);
     let config = app.config.read().await.clone();
     let route = || -> Result<(Client, Url)> {
         let base = Url::parse(&connection.base)?;
@@ -1813,7 +2374,7 @@ async fn forward(
             ));
         }
         Ok((
-            connection.http_client(&app, &config, body["stream"] == true)?,
+            connection.http_client(&app, &config, is_stream)?,
             base.join(resource)?,
         ))
     };
@@ -1821,20 +2382,27 @@ async fn forward(
         Ok(value) => value,
         Err(error) => return failure(StatusCode::BAD_GATEWAY, error),
     };
-    let oauth = connection.oauth.is_some();
-    let buffer = oauth && body["stream"] != true;
     let connection = if oauth {
         crate::control::prepare_codex_body(&mut body);
         body["stream"] = json!(true);
         body["store"] = json!(false);
-        if !body["instructions"].is_string() {body["instructions"] = json!("You are a helpful assistant.");}
-        match codex::fresh(&app, &connection.id, false).await {
-            Ok(current) => current,
-            Err(error) => return failure(StatusCode::BAD_GATEWAY,error),
+        if !body["instructions"].is_string() {
+            body["instructions"] = json!("You are a helpful assistant.");
         }
-    } else {connection};
-    let request = if oauth { codex::authorize(&connection,client.post(endpoint.clone())) }
-        else { connection.protocol.authenticate(client.post(endpoint.clone()), &connection.key) };
+        match codex::refresh_if_needed(&app, &connection.id, false).await {
+            Ok(current) => current,
+            Err(error) => return failure(StatusCode::BAD_GATEWAY, error),
+        }
+    } else {
+        connection
+    };
+    let request = if oauth {
+        codex::authorize(&connection, client.post(endpoint.clone()))
+    } else {
+        connection
+            .protocol
+            .authenticate(client.post(endpoint.clone()), &connection.key)
+    };
     body["model"] = json!(model);
     let bytes = body.to_string().into_bytes();
     let record = LocalRecord {
@@ -1849,10 +2417,12 @@ async fn forward(
     if connection.protocol == Protocol::Ollama && resource == "messages" {
         request = request.header("anthropic-version", "2023-06-01");
     }
-    let request = request
+    let mut request = request
         .header(header::CONTENT_TYPE, "application/json")
-        .timeout(Duration::from_secs(120))
         .body(bytes);
+    if !is_stream {
+        request = request.timeout(Duration::from_secs(120));
+    }
     trace_response(app, record, trace, async {
         match request.send().await {
             Ok(upstream) => {
@@ -1860,7 +2430,14 @@ async fn forward(
                     return Ok(failure(StatusCode::BAD_GATEWAY, "模型服务返回了重定向"));
                 }
                 if oauth && !upstream.status().is_success() {
-                    return Ok(failure(upstream.status(), "Codex 调用失败，请检查模型、额度和授权状态"));
+                    let status = upstream.status();
+                    let retry_after = upstream.headers().get(header::RETRY_AFTER).cloned();
+                    let mut resp =
+                        failure(status, "Codex 调用失败，请检查模型、额度和授权状态");
+                    if let Some(val) = retry_after {
+                        resp.headers_mut().insert(header::RETRY_AFTER, val);
+                    }
+                    return Ok(resp);
                 }
                 if buffer {
                     let mut bytes = Vec::new();
@@ -2124,6 +2701,7 @@ mod tests {
                     app.clone(),
                     "same-model",
                     "/v1/chat/completions",
+                    None,
                     json!({"messages":[{"role":"user","content":"ping"}]}),
                 )
                 .await;
@@ -2248,5 +2826,291 @@ mod tests {
             &mut wrapped,
         );
         assert_eq!((wrapped.input_tokens, wrapped.output_tokens), (10, 5));
+    }
+
+    async fn spawn_codex_egress_proxy(
+        ip_reply: &'static str,
+        responses_status: &'static str,
+        retry_after: Option<&'static str>,
+        responses_body: &'static str,
+        content_type: &'static str,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let resp = if req.contains("/ip") {
+                        let body = format!(r#"{{"ip":"{ip_reply}"}}"#);
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else {
+                        let retry_hdr = retry_after
+                            .map(|v| format!("Retry-After: {v}\r\n"))
+                            .unwrap_or_default();
+                        format!(
+                            "HTTP/1.1 {responses_status}\r\nContent-Type: {content_type}\r\n{retry_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{responses_body}",
+                            responses_body.len()
+                        )
+                    };
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (addr, hits, handle)
+    }
+
+    #[test]
+    fn codex_pooled_per_account_proxy_isolation_sticky_affinity_and_429_failover() {
+        use std::sync::atomic::Ordering;
+        crate::testenv::with_temp_data_dir("codex-pool-429-failover", || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let sse_ok_b = "data:{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_b\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"from-codex-b\"}]}],\"usage\":{\"input_tokens\":7,\"output_tokens\":3}}}\n\n";
+
+                let (proxy_a, hits_a, handle_a) = spawn_codex_egress_proxy(
+                    "198.51.100.10",
+                    "429 Too Many Requests",
+                    Some("45"),
+                    r#"{"error":{"message":"rate limit exceeded"}}"#,
+                    "application/json",
+                )
+                .await;
+                let (proxy_b, hits_b, handle_b) = spawn_codex_egress_proxy(
+                    "203.0.113.20",
+                    "200 OK",
+                    None,
+                    sse_ok_b,
+                    "text/event-stream",
+                )
+                .await;
+
+                let app = App::open_for_mode(true).await.unwrap();
+                let make_codex = |id: &str, label: &str, proxy_addr: std::net::SocketAddr| {
+                    let (key, cred) = codex::Credential::from_tokens(
+                        &json!({"access_token": format!("tok-{id}"), "refresh_token": format!("ref-{id}"), "expires_in": 3600}),
+                        None,
+                    )
+                    .unwrap();
+                    Connection {
+                        id: id.into(),
+                        label: label.into(),
+                        base: "http://codex.fixture.invalid/backend-api/codex/".into(),
+                        protocol: Protocol::Responses,
+                        models: vec!["gpt-5.4".into()],
+                        key,
+                        oauth: Some(cred),
+                        antigravity: None,
+                        network_policy: AccountNetworkPolicy {
+                            mode: EgressMode::DedicatedProxy {
+                                proxy_url: format!("http://{proxy_addr}"),
+                            },
+                            strict_egress_lock: true,
+                            ip_probe_url: Some("http://probe.fixture.invalid/ip".into()),
+                        },
+                        enabled: true,
+                    }
+                };
+
+                let conn_a = make_codex("codex-a", "Codex A", proxy_a);
+                let conn_b = make_codex("codex-b", "Codex B", proxy_b);
+                persist(&[conn_a.clone(), conn_b.clone()]).unwrap();
+
+                // Both connections advertise gpt-5.4 -> alias resolves to pool/gpt-5.4.
+                let (_, aliases) = app.local_catalog().await;
+                assert_eq!(aliases.get("gpt-5.4").map(String::as_str), Some("pool/gpt-5.4"));
+
+                // Request 1: hits Codex A (429 with Retry-After: 45) -> pre-stream failover to Codex B (200 OK).
+                let mut headers = axum::http::HeaderMap::new();
+                headers.insert("x-modelcat-session", HeaderValue::from_static("sess-codex-1"));
+                let resp1 = proxy_pooled(
+                    app.clone(),
+                    "gpt-5.4",
+                    "/v1/responses",
+                    Some(&headers),
+                    json!({"model": "gpt-5.4", "input": "hello", "stream": false}),
+                )
+                .await;
+                assert_eq!(resp1.status(), StatusCode::OK);
+                let body1 = axum::body::to_bytes(resp1.into_body(), 8192).await.unwrap();
+                let json1: Value = serde_json::from_slice(&body1).unwrap();
+                assert_eq!(json1["id"], "resp_b");
+                assert_eq!(hits_a.load(Ordering::SeqCst), 1, "Codex A should have been tried first");
+                assert_eq!(hits_b.load(Ordering::SeqCst), 1, "Codex B should have served failover");
+
+                // Codex A must now be cooling down in connection_pool.
+                let now_ts = crate::state::now();
+                let state_a = app.connection_pool.account_state("codex-a").unwrap();
+                let cd_a = state_a
+                    .lanes
+                    .get("gpt-5.4")
+                    .and_then(|l| l.cooldown_until)
+                    .or(state_a.account_cooldown_until);
+                assert!(cd_a.is_some_and(|t| t >= now_ts + 40), "expected >=40s cooldown from Retry-After: 45, got {cd_a:?}");
+
+                // Request 2 with same session goes straight to Codex B (sticky affinity + A cooling), ZERO hits on A.
+                let resp2 = proxy_pooled(
+                    app.clone(),
+                    "gpt-5.4",
+                    "/v1/responses",
+                    Some(&headers),
+                    json!({"model": "gpt-5.4", "input": "follow up", "stream": false}),
+                )
+                .await;
+                assert_eq!(resp2.status(), StatusCode::OK);
+                assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+                assert_eq!(hits_b.load(Ordering::SeqCst), 2);
+
+                // Targeted test_connection on Codex B verifies egress IP + token + /responses ping.
+                let test_b = test_connection(
+                    State(app.clone()),
+                    Path("codex-b".into()),
+                    Bytes::from_static(b"{}"),
+                )
+                .await;
+                assert_eq!(test_b.status(), StatusCode::OK);
+                let tb_bytes = axum::body::to_bytes(test_b.into_body(), 8192).await.unwrap();
+                let tb_json: Value = serde_json::from_slice(&tb_bytes).unwrap();
+                assert_eq!(tb_json["ok"], true);
+                assert_eq!(tb_json["status"], "healthy");
+                assert_eq!(tb_json["egress_ip"], "203.0.113.20");
+                assert_eq!(tb_json["http_status"], 200);
+                assert!(tb_json["ttft_ms"].as_u64().is_some());
+                assert_eq!(tb_json["token_valid"], true);
+                assert!(tb_json["token_expires_at"].as_i64().is_some());
+
+                // Targeted test_connection on Codex A verifies egress IP + 429 rate_limited + cooldown_until.
+                let test_a = test_connection(
+                    State(app.clone()),
+                    Path("codex-a".into()),
+                    Bytes::from_static(b"{}"),
+                )
+                .await;
+                assert_eq!(test_a.status(), StatusCode::OK);
+                let ta_bytes = axum::body::to_bytes(test_a.into_body(), 8192).await.unwrap();
+                let ta_json: Value = serde_json::from_slice(&ta_bytes).unwrap();
+                assert_eq!(ta_json["ok"], false);
+                assert_eq!(ta_json["status"], "rate_limited");
+                assert_eq!(ta_json["egress_ip"], "198.51.100.10");
+                assert_eq!(ta_json["http_status"], 429);
+                assert!(ta_json["cooldown_until"].as_i64().is_some());
+
+                // Updating Codex B's network_policy via tested_connection preserves OAuth tokens & models.
+                let updated = save_connection(
+                    &app,
+                    Some("codex-b".into()),
+                    ConnectionInput {
+                        label: "Codex B Renamed".into(),
+                        base: String::new(),
+                        protocol: Protocol::Responses,
+                        key: String::new(),
+                        network_policy: Some(AccountNetworkPolicy {
+                            mode: EgressMode::DedicatedProxy {
+                                proxy_url: format!("http://{proxy_b}"),
+                            },
+                            strict_egress_lock: true,
+                            ip_probe_url: Some("http://probe.fixture.invalid/ip".into()),
+                        }),
+                        enabled: Some(true),
+                    },
+                )
+                .await
+                .unwrap();
+                assert_eq!(updated.label, "Codex B Renamed");
+                assert!(updated.oauth.is_some());
+                assert_eq!(updated.models, vec!["gpt-5.4"]);
+
+                handle_a.abort();
+                handle_b.abort();
+            });
+        });
+    }
+
+    #[test]
+    fn codex_pooled_fails_over_prestream_on_proxy_outage() {
+        use std::sync::atomic::Ordering;
+        crate::testenv::with_temp_data_dir("codex-pool-proxy-outage", || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let dead_addr = dead_listener.local_addr().unwrap();
+                drop(dead_listener);
+
+                let sse_ok = "data:{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_healthy\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n";
+                let (healthy_proxy, healthy_hits, healthy_handle) = spawn_codex_egress_proxy(
+                    "203.0.113.55",
+                    "200 OK",
+                    None,
+                    sse_ok,
+                    "text/event-stream",
+                )
+                .await;
+
+                let app = App::open_for_mode(true).await.unwrap();
+                let make_codex = |id: &str, proxy_addr: std::net::SocketAddr| {
+                    let (key, cred) = codex::Credential::from_tokens(
+                        &json!({"access_token": format!("tok-{id}"), "refresh_token": format!("ref-{id}"), "expires_in": 3600}),
+                        None,
+                    )
+                    .unwrap();
+                    Connection {
+                        id: id.into(),
+                        label: id.into(),
+                        base: "http://codex.fixture.invalid/backend-api/codex/".into(),
+                        protocol: Protocol::Responses,
+                        models: vec!["gpt-5.4".into()],
+                        key,
+                        oauth: Some(cred),
+                        antigravity: None,
+                        network_policy: AccountNetworkPolicy {
+                            mode: EgressMode::DedicatedProxy {
+                                proxy_url: format!("http://{proxy_addr}"),
+                            },
+                            strict_egress_lock: true,
+                            ip_probe_url: None,
+                        },
+                        enabled: true,
+                    }
+                };
+
+                persist(&[
+                    make_codex("codex-1-dead", dead_addr),
+                    make_codex("codex-2-ok", healthy_proxy),
+                ])
+                .unwrap();
+
+                let resp = proxy_pooled(
+                    app.clone(),
+                    "gpt-5.4",
+                    "/v1/responses",
+                    None,
+                    json!({"model": "gpt-5.4", "input": "ping", "stream": false}),
+                )
+                .await;
+                assert_eq!(resp.status(), StatusCode::OK);
+                let body = axum::body::to_bytes(resp.into_body(), 8192).await.unwrap();
+                let payload: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(payload["id"], "resp_healthy");
+                assert_eq!(healthy_hits.load(Ordering::SeqCst), 1);
+
+                healthy_handle.abort();
+            });
+        });
     }
 }

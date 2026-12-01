@@ -3,10 +3,16 @@
     const section = byId('agy-launcher');
     if (!section) return;
 
+    const toolSwitcher = byId('launcher-tool-switcher');
     const projectDirInput = byId('launcher-project-dir');
     const chooseDirBtn = byId('launcher-choose-dir');
+    const recentDirsBox = byId('launcher-recent-dirs');
     const modelSelect = byId('launcher-model');
-    const terminalSelect = byId('launcher-terminal');
+    const modelHint = byId('launcher-model-hint');
+    const emptyCta = byId('launcher-empty-cta');
+    const emptyText = byId('launcher-empty-text');
+    const emptyBtn = byId('launcher-empty-btn');
+    const terminalPills = byId('launcher-terminal-pills');
     const refreshTerminalsBtn = byId('launcher-refresh-terminals');
     const previewCode = byId('launcher-preview-code');
     const previewHint = byId('launcher-preview-hint');
@@ -14,12 +20,19 @@
     const copyBtn = byId('launcher-copy-btn');
     const statusEl = byId('launcher-status');
 
+    const STORAGE_TOOL_KEY = 'modelcat.launcher.tool';
     const STORAGE_DIR_KEY = 'modelcat.launcher.projectDir';
-    const STORAGE_MODEL_KEY = 'modelcat.launcher.model';
+    const STORAGE_RECENT_KEY = 'modelcat.launcher.recentDirs';
+    const STORAGE_MODEL_PREFIX = 'modelcat.launcher.model.';
 
-    let api;
+    let api = null;
     let notify = () => {};
+    let callbacks = {};
+    let latestSnapshot = null;
+
+    let activeTool = readStorage(STORAGE_TOOL_KEY) === 'codex' ? 'codex' : 'agy';
     let terminals = [];
+    let selectedTerminal = '';
     let terminalsLoaded = false;
     let loadingTerminals = false;
     let modelSignature = '';
@@ -29,7 +42,18 @@
     let launching = false;
     let copying = false;
     let statusTimer = 0;
-    let copyIconTimer = 0;
+    let copyTimer = 0;
+
+    const isAgyConn = conn => conn?.protocol === 'antigravity' || conn?.protocol === 'gemini_api_key';
+    const isCodexConn = conn => Boolean(conn?.oauth && conn?.protocol !== 'antigravity');
+
+    function toolLabel(tool = activeTool) {
+        return tool === 'codex' ? 'Codex' : 'AGY';
+    }
+
+    function endpointBase(tool = activeTool) {
+        return tool === 'codex' ? '/api/launcher/codex' : '/api/launcher/agy';
+    }
 
     function readStorage(key) {
         try { return localStorage.getItem(key) || ''; } catch { return ''; }
@@ -39,7 +63,65 @@
         try {
             if (value) localStorage.setItem(key, value);
             else localStorage.removeItem(key);
-        } catch { /* Storage may be unavailable. */ }
+        } catch { /* Storage unavailable */ }
+    }
+
+    function readRecentDirs() {
+        try {
+            const parsed = JSON.parse(localStorage.getItem(STORAGE_RECENT_KEY) || '[]');
+            return Array.isArray(parsed)
+                ? parsed.filter(item => typeof item === 'string' && item.trim()).slice(0, 4)
+                : [];
+        } catch {
+            return [];
+        }
+    }
+
+    function rememberRecentDir(dir) {
+        const clean = String(dir || '').trim();
+        if (!clean) return;
+        const list = [clean, ...readRecentDirs().filter(item => item !== clean)].slice(0, 4);
+        writeStorage(STORAGE_RECENT_KEY, JSON.stringify(list));
+        renderRecentDirs();
+    }
+
+    function pathBasename(dir) {
+        const trimmed = dir.replace(/\/+$/, '');
+        if (!trimmed) return '/';
+        const parts = trimmed.split('/');
+        return parts[parts.length - 1] || trimmed;
+    }
+
+    function renderRecentDirs() {
+        const recent = readRecentDirs();
+        const current = projectDirInput.value.trim();
+        recentDirsBox.replaceChildren();
+        if (!recent.length) {
+            recentDirsBox.hidden = true;
+            return;
+        }
+        recentDirsBox.hidden = false;
+        const label = document.createElement('span');
+        label.className = 'recent-chips-label';
+        label.textContent = '最近项目';
+        recentDirsBox.append(label);
+
+        for (const dir of recent) {
+            const chip = document.createElement('button');
+            chip.type = 'button';
+            chip.className = 'recent-chip';
+            chip.textContent = pathBasename(dir);
+            chip.title = dir;
+            chip.setAttribute('aria-pressed', String(dir === current));
+            chip.addEventListener('click', () => {
+                projectDirInput.value = dir;
+                writeStorage(STORAGE_DIR_KEY, dir);
+                renderRecentDirs();
+                setStatus('');
+                void refreshPreview();
+            });
+            recentDirsBox.append(chip);
+        }
     }
 
     function setStatus(message, state = '') {
@@ -57,40 +139,79 @@
         }
     }
 
+    function terminalDisplayName(id = selectedTerminal) {
+        const found = terminals.find(item => item.id === id);
+        if (found) return found.name === 'Terminal.app' ? 'Terminal' : found.name;
+        if (!id) return '终端';
+        return id === 'terminal' ? 'Terminal' : id;
+    }
+
+    function updatePrimaryButtonLabel() {
+        const term = terminalDisplayName();
+        const tool = toolLabel();
+        const text = launching ? '正在启动 ' + tool + '…' : '在 ' + term + ' 中启动 ' + tool;
+        launchBtn.replaceChildren(document.createTextNode(text));
+        window.modelcatVisuals?.setIcon?.(launchBtn, 'play');
+    }
+
     function updateActionButtons() {
         const hasDir = Boolean(projectDirInput.value.trim());
         launchBtn.disabled = !api || !hasDir || !lastValidPlan || launching;
         copyBtn.disabled = !api || !hasDir || !lastValidPlan || copying;
+        updatePrimaryButtonLabel();
     }
 
-    function terminalDisplayName(id) {
-        const found = terminals.find(item => item.id === id);
-        return found ? found.name : (id || '默认终端');
+    function renderTerminalPills() {
+        terminalPills.replaceChildren();
+        const sorted = [...terminals].sort((a, b) => Number(Boolean(b.available)) - Number(Boolean(a.available)));
+        const items = sorted.length
+            ? sorted
+            : [{ id: 'terminal', name: 'Terminal.app', available: true }];
+
+        if (!selectedTerminal || !items.some(item => item.id === selectedTerminal)) {
+            const firstAvail = items.find(item => item.available);
+            selectedTerminal = firstAvail ? firstAvail.id : items[0].id;
+        }
+
+        for (const item of items) {
+            const pill = document.createElement('button');
+            pill.type = 'button';
+            pill.className = 'terminal-pill';
+            pill.dataset.terminalId = item.id;
+            pill.dataset.available = String(Boolean(item.available));
+            pill.setAttribute('aria-pressed', String(item.id === selectedTerminal));
+            pill.title = item.available
+                ? (item.path ? item.name + ' · ' + item.path : item.name + '（已安装）')
+                : item.name + '（未检测到安装）';
+
+            const dot = document.createElement('span');
+            dot.className = 'term-dot';
+            dot.setAttribute('aria-hidden', 'true');
+            const label = document.createElement('span');
+            label.textContent = item.name === 'Terminal.app' ? 'Terminal' : item.name;
+            pill.append(dot, label);
+
+            pill.addEventListener('click', () => {
+                void selectTerminal(item.id);
+            });
+            terminalPills.append(pill);
+        }
+        updatePrimaryButtonLabel();
     }
 
-    function renderTerminals(list, preferred) {
-        terminals = Array.isArray(list) ? list : [];
-        const previous = terminalSelect.value;
-        terminalSelect.replaceChildren();
-        if (!terminals.length) {
-            terminalSelect.append(new Option('Terminal.app (默认)', 'terminal'));
-            terminalSelect.value = 'terminal';
-            return;
+    async function selectTerminal(id) {
+        if (!id || id === selectedTerminal) return;
+        selectedTerminal = id;
+        renderTerminalPills();
+        if (api) {
+            try {
+                await api('/api/launcher/terminals/preferred', { terminal: id });
+                setStatus('默认终端已设为 ' + terminalDisplayName(id), 'ok');
+            } catch (error) {
+                setStatus('保存终端偏好失败：' + error.message, 'error');
+            }
         }
-        for (const item of terminals) {
-            const label = item.available ? item.name + ' (已安装)' : item.name + ' (未检测到)';
-            const option = new Option(label, item.id);
-            if (!item.available) option.dataset.unavailable = 'true';
-            terminalSelect.append(option);
-        }
-        if (preferred && terminals.some(item => item.id === preferred)) {
-            terminalSelect.value = preferred;
-        } else if (previous && terminals.some(item => item.id === previous)) {
-            terminalSelect.value = previous;
-        } else {
-            const firstInstalled = terminals.find(item => item.available);
-            terminalSelect.value = firstInstalled ? firstInstalled.id : terminals[0].id;
-        }
+        if (projectDirInput.value.trim()) schedulePreview(60);
     }
 
     async function loadTerminals(force = false) {
@@ -100,12 +221,21 @@
         refreshTerminalsBtn.disabled = true;
         try {
             const data = await api('/api/launcher/terminals');
-            renderTerminals(data.terminals, data.preferred);
+            terminals = Array.isArray(data?.terminals) ? data.terminals : [];
+            if (data?.preferred && terminals.some(item => item.id === data.preferred)) {
+                selectedTerminal = data.preferred;
+            } else if (!selectedTerminal || !terminals.some(item => item.id === selectedTerminal)) {
+                const firstInstalled = terminals.find(item => item.available);
+                selectedTerminal = firstInstalled ? firstInstalled.id : (terminals[0]?.id || 'terminal');
+            }
+            renderTerminalPills();
             terminalsLoaded = true;
             if (force) setStatus('已刷新本机终端列表', 'ok');
         } catch (error) {
             if (!terminalsLoaded) {
-                terminalSelect.replaceChildren(new Option('检测失败（将使用默认终端）', ''));
+                terminals = [{ id: 'terminal', name: 'Terminal.app', available: true }];
+                selectedTerminal = 'terminal';
+                renderTerminalPills();
             }
             if (force) setStatus('检测终端失败：' + error.message, 'error');
         } finally {
@@ -118,12 +248,12 @@
         return {
             project_dir: projectDirInput.value.trim(),
             model: modelSelect.value || null,
-            terminal: terminalSelect.value || null,
+            terminal: selectedTerminal || null,
             extra_args: [],
         };
     }
 
-    function schedulePreview(delay = 220) {
+    function schedulePreview(delay = 200) {
         clearTimeout(previewTimer);
         previewTimer = setTimeout(() => { void refreshPreview(); }, delay);
     }
@@ -136,8 +266,8 @@
         const dir = projectDirInput.value.trim();
         if (!dir) {
             lastValidPlan = false;
-            previewCode.textContent = '输入有效项目目录后自动生成托管启动命令预览…';
-            previewHint.textContent = 'API Key 已脱敏显示，复制或启动时自动注入真实密钥';
+            previewCode.textContent = '输入有效项目目录后自动生成托管启动命令…';
+            previewHint.textContent = '零配置入侵 · 自动注入会话级端点与密钥';
             delete previewHint.dataset.state;
             updateActionButtons();
             return;
@@ -146,20 +276,24 @@
 
         const controller = new AbortController();
         previewController = controller;
-        previewHint.textContent = '正在生成托管启动命令预览…';
+        previewHint.textContent = '正在生成 ' + toolLabel() + ' 托管命令…';
         delete previewHint.dataset.state;
         try {
-            const plan = await api('/api/launcher/agy/preview', buildPayload(), controller.signal);
+            const plan = await api(endpointBase() + '/preview', buildPayload(), controller.signal);
             if (previewController !== controller) return;
             lastValidPlan = true;
             previewCode.textContent = plan.display_command || '';
-            previewHint.textContent = 'API Key 已脱敏（••••）· 代理端点 ' + (plan.base_url || location.origin) + ' · 不修改全局 settings.json';
+            previewHint.textContent = '零配置入侵 · 自动注入会话级端点（' + (plan.base_url || location.origin) + '）与密钥（••••）';
             previewHint.dataset.state = 'ok';
+            rememberRecentDir(dir);
         } catch (error) {
             if (controller.signal.aborted || previewController !== controller) return;
             lastValidPlan = false;
+            const hint = error.status === 404
+                ? '当前节点尚未启用 ' + toolLabel() + ' 启动接口，请升级/重启节点后重试'
+                : '请确认项目目录存在于本机且为有效文件夹路径';
             previewCode.textContent = '无法生成启动命令：' + error.message;
-            previewHint.textContent = '请确认项目目录存在于本机且为有效文件夹路径';
+            previewHint.textContent = hint;
             previewHint.dataset.state = 'error';
         } finally {
             if (previewController === controller) {
@@ -169,31 +303,23 @@
         }
     }
 
-    function buildModelGroups(snapshot) {
+    function buildModelGroups(snapshot, tool) {
         const connections = Array.isArray(snapshot?.connections) ? snapshot.connections : [];
-        const localAliases = snapshot?.local_aliases || {};
-        const localModels = Array.isArray(snapshot?.local_models) ? snapshot.local_models : [];
+        const predicate = tool === 'codex' ? isCodexConn : isAgyConn;
+        const matching = connections.filter(conn => conn.enabled !== false && predicate(conn));
 
-        const isGeminiFamily = conn => conn.protocol === 'antigravity' || conn.protocol === 'gemini_api_key';
         const pooledCounts = new Map();
-        const pinnedGemini = [];
+        const pinnedItems = [];
 
-        for (const conn of connections) {
-            if (conn.enabled === false || !isGeminiFamily(conn)) continue;
+        for (const conn of matching) {
             for (const model of conn.models || []) {
                 const rawName = String(model.name || '').replace(/^models\//, '').trim();
                 if (!rawName) continue;
                 pooledCounts.set(rawName, (pooledCounts.get(rawName) || 0) + 1);
-                pinnedGemini.push({
+                pinnedItems.push({
                     value: model.id,
-                    label: rawName + ' · ' + conn.label + '（固定连接）',
+                    label: rawName + ' · ' + conn.label + '（固定单号）',
                 });
-            }
-        }
-
-        for (const [alias, target] of Object.entries(localAliases)) {
-            if (typeof target === 'string' && target.startsWith('pool/') && !pooledCounts.has(alias)) {
-                pooledCounts.set(alias, 2);
             }
         }
 
@@ -201,40 +327,33 @@
             .sort((a, b) => a[0].localeCompare(b[0]))
             .map(([name, count]) => ({
                 value: name,
-                label: count > 1 ? name + '（多号池 · ' + count + ' 个连接）' : name + '（池化路由）',
+                label: count > 1 ? name + '（多号池 · ' + count + ' 个账号）' : name,
             }));
 
-        const fallbackItems = [];
-        if (!pooledItems.length && !pinnedGemini.length) {
-            const choice = window.modelcatConnections?.choice;
-            for (const id of localModels) {
-                const info = choice?.(id);
-                fallbackItems.push({
-                    value: id,
-                    label: info?.label || id,
-                });
-            }
-        }
-
-        return { pooledItems, pinnedGemini, fallbackItems };
+        return {
+            hasAccount: matching.length > 0,
+            pooledItems,
+            pinnedItems,
+        };
     }
 
-    function sync(snapshot) {
-        const { pooledItems, pinnedGemini, fallbackItems } = buildModelGroups(snapshot);
-        const nextSignature = JSON.stringify([pooledItems, pinnedGemini, fallbackItems]);
-        if (nextSignature === modelSignature) return;
+    function syncModelsForTool(force = false) {
+        const { hasAccount, pooledItems, pinnedItems } = buildModelGroups(latestSnapshot, activeTool);
+        const nextSignature = JSON.stringify([activeTool, hasAccount, pooledItems, pinnedItems]);
+        if (!force && nextSignature === modelSignature) return;
         modelSignature = nextSignature;
 
-        const previous = modelSelect.value;
-        const saved = readStorage(STORAGE_MODEL_KEY);
+        const storageKey = STORAGE_MODEL_PREFIX + activeTool;
+        const previous = force ? '' : modelSelect.value;
+        const saved = readStorage(storageKey);
         const allValues = new Set(['']);
 
         const fragment = document.createDocumentFragment();
-        fragment.append(new Option('自动（使用 AGY 默认模型）', ''));
+        fragment.append(new Option('自动（使用 ' + toolLabel() + ' 默认模型）', ''));
 
         if (pooledItems.length) {
             const group = document.createElement('optgroup');
-            group.label = '多号池模型（推荐 · 自动故障切换）';
+            group.label = '多号池路由（推荐 · 429 自动切换）';
             for (const item of pooledItems) {
                 allValues.add(item.value);
                 group.append(new Option(item.label, item.value));
@@ -242,20 +361,10 @@
             fragment.append(group);
         }
 
-        if (pinnedGemini.length) {
+        if (pinnedItems.length) {
             const group = document.createElement('optgroup');
-            group.label = '固定连接模型（Pinned 单号调试）';
-            for (const item of pinnedGemini) {
-                allValues.add(item.value);
-                group.append(new Option(item.label, item.value));
-            }
-            fragment.append(group);
-        }
-
-        if (fallbackItems.length) {
-            const group = document.createElement('optgroup');
-            group.label = '其他已配置模型';
-            for (const item of fallbackItems) {
+            group.label = '固定账号调试（Pinned）';
+            for (const item of pinnedItems) {
                 allValues.add(item.value);
                 group.append(new Option(item.label, item.value));
             }
@@ -274,8 +383,111 @@
             modelSelect.value = '';
         }
 
+        const showEmpty = Boolean(latestSnapshot) && !hasAccount;
+        emptyCta.hidden = !showEmpty;
+        if (showEmpty) {
+            emptyText.textContent = '尚未配置 ' + toolLabel() + ' 账号，添加后可自动池化路由';
+            emptyBtn.textContent = '去添加 ' + toolLabel() + ' 账号 →';
+        }
+        modelHint.textContent = pooledItems.some(i => i.label.includes('多号池'))
+            ? '多号池自动故障切换'
+            : hasAccount ? '单号托管路由' : '未配置账号';
+
         if (projectDirInput.value.trim()) {
-            schedulePreview(80);
+            schedulePreview(60);
+        }
+    }
+
+    function summarizePool(connections, predicate) {
+        const list = connections.filter(predicate);
+        let healthy = 0;
+        let cooling = 0;
+        let strictLocked = 0;
+        const modelSet = new Set();
+
+        for (const conn of list) {
+            const st = conn.enabled === false ? 'disabled' : (conn.pool_health?.status || 'healthy');
+            if (st === 'healthy') healthy += 1;
+            else if (st === 'cooldown' || st === 'auth_failed') cooling += 1;
+            if (conn.network_policy?.mode === 'dedicated_proxy' && conn.network_policy?.strict_egress_lock !== false) {
+                strictLocked += 1;
+            }
+            if (conn.enabled !== false) {
+                for (const m of conn.models || []) {
+                    const name = String(m.name || '').replace(/^models\//, '').trim();
+                    if (name) modelSet.add(name);
+                }
+            }
+        }
+        return { total: list.length, healthy, cooling, models: modelSet.size, strictLocked };
+    }
+
+    function renderPoolSummary(snapshot) {
+        const connections = Array.isArray(snapshot?.connections) ? snapshot.connections : [];
+        const agy = summarizePool(connections, isAgyConn);
+        const codex = summarizePool(connections, isCodexConn);
+
+        const applyCard = (prefix, stats, toolName) => {
+            const healthyEl = byId('summary-' + prefix + '-healthy');
+            const coolingEl = byId('summary-' + prefix + '-cooling');
+            const modelsEl = byId('summary-' + prefix + '-models');
+            const badgeEl = byId('summary-' + prefix + '-badge');
+            const noteEl = byId('summary-' + prefix + '-note');
+            const btnEl = byId('summary-' + prefix + '-manage');
+
+            healthyEl.textContent = stats.healthy + ' / ' + stats.total;
+            healthyEl.dataset.tone = stats.healthy > 0 ? 'ok' : '';
+            coolingEl.textContent = String(stats.cooling);
+            coolingEl.dataset.tone = stats.cooling > 0 ? 'warn' : '';
+            modelsEl.textContent = String(stats.models);
+
+            if (stats.total === 0) {
+                badgeEl.textContent = '未配置';
+                badgeEl.dataset.state = 'idle';
+                noteEl.textContent = '点击右侧添加第一个 ' + toolName + ' 账号';
+                btnEl.textContent = '+ 添加 ' + toolName + ' 账号';
+            } else if (stats.cooling > 0 && stats.healthy === 0) {
+                badgeEl.textContent = '全部冷却中';
+                badgeEl.dataset.state = 'pending';
+                noteEl.textContent = '可在账号池点击「测试」查看冷却剩余时间';
+                btnEl.textContent = '管理 / 测试 →';
+            } else if (stats.cooling > 0) {
+                badgeEl.textContent = stats.healthy + ' 健康 · ' + stats.cooling + ' 冷却';
+                badgeEl.dataset.state = 'pending';
+                noteEl.textContent = '已自动绕过冷却账号，剩余健康账号正常提供服务';
+                btnEl.textContent = '管理 / 测试 →';
+            } else {
+                badgeEl.textContent = stats.healthy + ' 健康';
+                badgeEl.dataset.state = 'online';
+                noteEl.textContent = stats.strictLocked > 0
+                    ? stats.strictLocked + ' 个账号已启用严格出口代理锁'
+                    : '多号池就绪，可直接一键启动';
+                btnEl.textContent = '管理 / 测试 →';
+            }
+        };
+
+        applyCard('agy', agy, 'AGY');
+        applyCard('codex', codex, 'Codex');
+    }
+
+    function sync(snapshot) {
+        latestSnapshot = snapshot;
+        renderPoolSummary(snapshot);
+        syncModelsForTool(false);
+    }
+
+    function setActiveTool(tool) {
+        const next = tool === 'codex' ? 'codex' : 'agy';
+        if (next === activeTool) return;
+        activeTool = next;
+        writeStorage(STORAGE_TOOL_KEY, activeTool);
+        for (const btn of toolSwitcher.querySelectorAll('button[data-tool]')) {
+            btn.setAttribute('aria-pressed', String(btn.dataset.tool === activeTool));
+        }
+        syncModelsForTool(true);
+        updatePrimaryButtonLabel();
+        if (projectDirInput.value.trim()) {
+            void refreshPreview();
         }
     }
 
@@ -294,31 +506,33 @@
             let copied = false;
             if (navigator.clipboard?.write && typeof ClipboardItem !== 'undefined') {
                 try {
-                    const blobPromise = api('/api/launcher/agy/preview', payload).then(plan => {
+                    const blobPromise = api(endpointBase() + '/preview', payload).then(plan => {
                         if (!plan?.shell_command) throw new Error('未能生成托管命令');
                         return new Blob([plan.shell_command], { type: 'text/plain' });
                     });
                     await navigator.clipboard.write([new ClipboardItem({ 'text/plain': blobPromise })]);
                     copied = true;
                 } catch {
-                    // Fallback to direct writeText below.
+                    // Fallback below
                 }
             }
             if (!copied) {
-                const plan = await api('/api/launcher/agy/preview', payload);
+                const plan = await api(endpointBase() + '/preview', payload);
                 if (!plan?.shell_command) throw new Error('未能生成托管命令');
                 await navigator.clipboard.writeText(plan.shell_command);
             }
-            const msg = '已复制（可直接粘贴到 cmux 分屏回车）';
+            rememberRecentDir(dir);
+            const msg = '已复制，可直接粘贴到终端回车';
             setStatus(msg, 'ok');
-            notify(msg);
-            if (window.modelcatVisuals?.setIcon) {
-                clearTimeout(copyIconTimer);
-                window.modelcatVisuals.setIcon(copyBtn, 'check');
-                copyIconTimer = setTimeout(() => {
-                    window.modelcatVisuals.setIcon(copyBtn, 'copy');
-                }, 1800);
-            }
+            clearTimeout(copyTimer);
+            copyBtn.dataset.copied = 'true';
+            copyBtn.replaceChildren(document.createTextNode(msg));
+            window.modelcatVisuals?.setIcon?.(copyBtn, 'check');
+            copyTimer = setTimeout(() => {
+                delete copyBtn.dataset.copied;
+                copyBtn.replaceChildren(document.createTextNode('复制托管命令'));
+                window.modelcatVisuals?.setIcon?.(copyBtn, 'copy');
+            }, 2200);
         } catch (error) {
             const msg = '复制失败：' + error.message;
             setStatus(msg, 'error');
@@ -339,11 +553,12 @@
         }
         launching = true;
         updateActionButtons();
-        setStatus('正在拉起终端并启动 AGY…');
+        setStatus('正在拉起 ' + terminalDisplayName() + ' 并启动 ' + toolLabel() + '…');
         try {
-            const result = await api('/api/launcher/agy/launch', buildPayload());
-            const termName = terminalDisplayName(result?.terminal || terminalSelect.value);
-            const msg = '已在 ' + termName + ' 中启动 AGY';
+            const result = await api(endpointBase() + '/launch', buildPayload());
+            rememberRecentDir(dir);
+            const termName = terminalDisplayName(result?.terminal || selectedTerminal);
+            const msg = '已在 ' + termName + ' 中启动 ' + toolLabel();
             setStatus(msg, 'ok');
             notify(msg);
         } catch (error) {
@@ -356,10 +571,30 @@
         }
     }
 
+    // Event bindings
+    for (const btn of toolSwitcher.querySelectorAll('button[data-tool]')) {
+        btn.setAttribute('aria-pressed', String(btn.dataset.tool === activeTool));
+        btn.addEventListener('click', () => setActiveTool(btn.dataset.tool));
+    }
+
+    emptyBtn.addEventListener('click', () => {
+        callbacks.openPool?.(activeTool, activeTool);
+    });
+
+    byId('summary-agy-manage')?.addEventListener('click', () => {
+        const hasAgy = (latestSnapshot?.connections || []).some(isAgyConn);
+        callbacks.openPool?.('agy', hasAgy ? null : 'agy');
+    });
+
+    byId('summary-codex-manage')?.addEventListener('click', () => {
+        const hasCodex = (latestSnapshot?.connections || []).some(isCodexConn);
+        callbacks.openPool?.('codex', hasCodex ? null : 'codex');
+    });
+
     chooseDirBtn.addEventListener('click', async () => {
         const nav = window.modelcatNavigation;
         if (typeof nav?.chooseProjectDir !== 'function' || !nav?.canPickProjectDir?.()) {
-            setStatus('仅 ModelCat 桌面应用支持原生目录选择，请直接粘贴本机项目绝对路径', 'error');
+            setStatus('仅 ModelCat 桌面应用支持原生目录选择，请直接输入本机绝对路径', 'error');
             projectDirInput.focus();
             return;
         }
@@ -369,6 +604,7 @@
             if (selected) {
                 projectDirInput.value = selected;
                 writeStorage(STORAGE_DIR_KEY, selected);
+                rememberRecentDir(selected);
                 setStatus('');
                 await refreshPreview();
             }
@@ -381,6 +617,7 @@
 
     projectDirInput.addEventListener('input', () => {
         writeStorage(STORAGE_DIR_KEY, projectDirInput.value.trim());
+        renderRecentDirs();
         schedulePreview(240);
     });
 
@@ -392,44 +629,24 @@
     });
 
     modelSelect.addEventListener('change', () => {
-        writeStorage(STORAGE_MODEL_KEY, modelSelect.value);
+        writeStorage(STORAGE_MODEL_PREFIX + activeTool, modelSelect.value);
         if (projectDirInput.value.trim()) void refreshPreview();
     });
 
-    terminalSelect.addEventListener('change', async () => {
-        const selected = terminalSelect.value;
-        if (api && selected) {
-            try {
-                await api('/api/launcher/terminals/preferred', { terminal: selected });
-                setStatus('已保存顺手终端：' + terminalDisplayName(selected), 'ok');
-            } catch (error) {
-                setStatus('保存顺手终端失败：' + error.message, 'error');
-            }
-        }
-        if (projectDirInput.value.trim()) schedulePreview(80);
-    });
-
-    refreshTerminalsBtn.addEventListener('click', () => {
-        void loadTerminals(true);
-    });
-
-    launchBtn.addEventListener('click', () => {
-        void launchTerminal();
-    });
-
-    copyBtn.addEventListener('click', () => {
-        void copyShellCommand();
-    });
+    refreshTerminalsBtn.addEventListener('click', () => void loadTerminals(true));
+    launchBtn.addEventListener('click', () => void launchTerminal());
+    copyBtn.addEventListener('click', () => void copyShellCommand());
 
     const savedDir = readStorage(STORAGE_DIR_KEY);
-    if (savedDir) {
-        projectDirInput.value = savedDir;
-    }
+    if (savedDir) projectDirInput.value = savedDir;
+    renderRecentDirs();
+    renderTerminalPills();
 
     window.modelcatLauncher = {
-        configure(call, toast) {
+        configure(call, toast, opts = {}) {
             api = call;
             if (typeof toast === 'function') notify = toast;
+            callbacks = opts || {};
             updateActionButtons();
         },
         sync,

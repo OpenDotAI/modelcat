@@ -138,7 +138,8 @@ pub struct AgyLaunchRequest {
     pub extra_args: Vec<String>,
 }
 
-/// Fully constructed, zero-config-mutation AGY launch specification.
+/// Fully constructed, zero-config-mutation ephemeral CLI launch specification
+/// (shared by AGY and Codex managed launchers).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgyLaunchPlan {
     pub project_dir: String,
@@ -148,7 +149,7 @@ pub struct AgyLaunchPlan {
     pub argv: Vec<String>,
     /// Ready-to-paste POSIX single-line command containing the real API key.
     pub shell_command: String,
-    /// Display-safe POSIX command with `GEMINI_API_KEY='••••'`.
+    /// Display-safe POSIX command with secret API key values masked as `'••••'`.
     pub display_command: String,
 }
 
@@ -156,6 +157,16 @@ pub struct AgyLaunchPlan {
 #[serde(rename_all = "camelCase")]
 struct EphemeralAgySettings<'a> {
     model_provider: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct EphemeralCodexSettings<'a> {
+    model_provider: &'static str,
+    base_url: String,
+    env_key: &'static str,
+    wire_api: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<&'a str>,
 }
@@ -198,16 +209,19 @@ pub fn default_preferred_terminal(detected: &[DetectedTerminal]) -> TerminalApp 
         .unwrap_or(TerminalApp::Terminal)
 }
 
-/// Construct an ephemeral AGY launch plan.
-///
-/// This function NEVER opens, reads, or modifies `~/.gemini/antigravity-cli/settings.json`.
-pub fn build_launch_plan(
-    project_dir: &Path,
+struct ValidatedLaunchInputs<'a> {
+    project_dir: &'a str,
+    base_url: String,
+    model: Option<&'a str>,
+}
+
+fn validate_launch_inputs<'a>(
+    project_dir: &'a Path,
     base_url: &str,
     api_key: &str,
-    model: Option<&str>,
+    model: Option<&'a str>,
     extra_args: &[String],
-) -> Result<AgyLaunchPlan> {
+) -> Result<ValidatedLaunchInputs<'a>> {
     let project_dir_str = project_dir
         .to_str()
         .ok_or_else(|| anyhow!("project_dir must be valid UTF-8"))?;
@@ -247,9 +261,28 @@ pub fn build_launch_plan(
         validate_no_control_chars(&format!("extra_args[{idx}]"), arg)?;
     }
 
+    Ok(ValidatedLaunchInputs {
+        project_dir: project_dir_str,
+        base_url: normalized_base_url,
+        model: normalized_model,
+    })
+}
+
+/// Construct an ephemeral AGY launch plan.
+///
+/// This function NEVER opens, reads, or modifies `~/.gemini/antigravity-cli/settings.json`.
+pub fn build_launch_plan(
+    project_dir: &Path,
+    base_url: &str,
+    api_key: &str,
+    model: Option<&str>,
+    extra_args: &[String],
+) -> Result<AgyLaunchPlan> {
+    let validated = validate_launch_inputs(project_dir, base_url, api_key, model, extra_args)?;
+
     let settings = EphemeralAgySettings {
         model_provider: "gemini",
-        model: normalized_model,
+        model: validated.model,
     };
     let settings_json =
         serde_json::to_string(&settings).context("failed to serialize ephemeral AGY settings")?;
@@ -258,8 +291,11 @@ pub fn build_launch_plan(
     env.insert("GEMINI_API_KEY".to_string(), api_key.to_string());
     env.insert(
         "GOOGLE_GEMINI_BASE_URL".to_string(),
-        normalized_base_url.clone(),
+        validated.base_url.clone(),
     );
+
+    let mut masked_env = env.clone();
+    masked_env.insert("GEMINI_API_KEY".to_string(), "••••".to_string());
 
     let mut argv = Vec::with_capacity(3 + extra_args.len());
     argv.push("agy".to_string());
@@ -267,24 +303,72 @@ pub fn build_launch_plan(
     argv.push(settings_json.clone());
     argv.extend(extra_args.iter().cloned());
 
-    let shell_command = format_shell_command(
-        project_dir_str,
-        api_key,
-        &normalized_base_url,
-        &settings_json,
-        extra_args,
-    );
-    let display_command = format_shell_command(
-        project_dir_str,
-        "••••",
-        &normalized_base_url,
-        &settings_json,
-        extra_args,
-    );
+    let shell_command = format_plan_shell_command(validated.project_dir, &env, &argv);
+    let display_command = format_plan_shell_command(validated.project_dir, &masked_env, &argv);
 
     Ok(AgyLaunchPlan {
-        project_dir: project_dir_str.to_string(),
-        base_url: normalized_base_url,
+        project_dir: validated.project_dir.to_string(),
+        base_url: validated.base_url,
+        settings_json,
+        env,
+        argv,
+        shell_command,
+        display_command,
+    })
+}
+
+/// Construct an ephemeral Codex CLI launch plan using `-c` overrides.
+///
+/// This function NEVER opens, reads, or modifies `~/.codex/config.toml`.
+pub fn build_codex_launch_plan(
+    project_dir: &Path,
+    base_url: &str,
+    api_key: &str,
+    model: Option<&str>,
+    extra_args: &[String],
+) -> Result<AgyLaunchPlan> {
+    let validated = validate_launch_inputs(project_dir, base_url, api_key, model, extra_args)?;
+
+    let codex_base_url = format!("{}/v1", validated.base_url);
+    let settings = EphemeralCodexSettings {
+        model_provider: "modelcat",
+        base_url: codex_base_url.clone(),
+        env_key: "MODELCAT_API_KEY",
+        wire_api: "responses",
+        model: validated.model,
+    };
+    let settings_json =
+        serde_json::to_string(&settings).context("failed to serialize ephemeral Codex settings")?;
+
+    let mut env = BTreeMap::new();
+    env.insert("MODELCAT_API_KEY".to_string(), api_key.to_string());
+
+    let mut masked_env = BTreeMap::new();
+    masked_env.insert("MODELCAT_API_KEY".to_string(), "••••".to_string());
+
+    let provider_table = format!(
+        "model_providers.modelcat={{ name=\"ModelCat\", base_url=\"{}\", env_key=\"MODELCAT_API_KEY\", wire_api=\"responses\" }}",
+        toml_escape_basic(&codex_base_url),
+    );
+
+    let mut argv = Vec::with_capacity(5 + usize::from(validated.model.is_some()) * 2 + extra_args.len());
+    argv.push("codex".to_string());
+    argv.push("-c".to_string());
+    argv.push("model_provider=\"modelcat\"".to_string());
+    argv.push("-c".to_string());
+    argv.push(provider_table);
+    if let Some(m) = validated.model {
+        argv.push("-m".to_string());
+        argv.push(m.to_string());
+    }
+    argv.extend(extra_args.iter().cloned());
+
+    let shell_command = format_plan_shell_command(validated.project_dir, &env, &argv);
+    let display_command = format_plan_shell_command(validated.project_dir, &masked_env, &argv);
+
+    Ok(AgyLaunchPlan {
+        project_dir: validated.project_dir.to_string(),
+        base_url: validated.base_url,
         settings_json,
         env,
         argv,
@@ -294,29 +378,29 @@ pub fn build_launch_plan(
 }
 
 /// Write a `0700` self-deleting POSIX shell script under `launchers_dir` that
-/// `cd`s into `plan.project_dir`, exports `GEMINI_API_KEY` and
-/// `GOOGLE_GEMINI_BASE_URL`, removes itself (`rm -f -- "$0"`), and `exec`s AGY.
+/// `cd`s into `plan.project_dir`, exports every entry in `plan.env`, removes
+/// itself (`rm -f -- "$0"`), and `exec`s `plan.argv`.
 pub fn write_ephemeral_script(launchers_dir: &Path, plan: &AgyLaunchPlan) -> Result<PathBuf> {
     validate_no_control_chars("project_dir", &plan.project_dir)?;
     if plan.project_dir.is_empty() {
         bail!("launch plan project_dir must not be empty");
     }
 
-    let api_key = plan
-        .env
-        .get("GEMINI_API_KEY")
-        .ok_or_else(|| anyhow!("launch plan missing GEMINI_API_KEY"))?;
-    validate_no_control_chars("GEMINI_API_KEY", api_key)?;
-    if api_key.trim().is_empty() {
-        bail!("launch plan GEMINI_API_KEY must not be empty");
+    if !plan.base_url.is_empty() {
+        validate_no_control_chars("base_url", &plan.base_url)?;
+        let _ = normalize_base_url(&plan.base_url)?;
     }
 
-    let base_url = plan
-        .env
-        .get("GOOGLE_GEMINI_BASE_URL")
-        .ok_or_else(|| anyhow!("launch plan missing GOOGLE_GEMINI_BASE_URL"))?;
-    validate_no_control_chars("GOOGLE_GEMINI_BASE_URL", base_url)?;
-    let _ = normalize_base_url(base_url)?;
+    for (key, value) in &plan.env {
+        validate_env_name(key)?;
+        validate_no_control_chars(key, value)?;
+        if value.trim().is_empty() {
+            bail!("launch plan env {key} must not be empty");
+        }
+        if key == "GOOGLE_GEMINI_BASE_URL" {
+            let _ = normalize_base_url(value)?;
+        }
+    }
 
     if plan.argv.is_empty() {
         bail!("launch plan argv must not be empty");
@@ -336,22 +420,34 @@ pub fn write_ephemeral_script(launchers_dir: &Path, plan: &AgyLaunchPlan) -> Res
         let _ = fs::set_permissions(launchers_dir, fs::Permissions::from_mode(0o700));
     }
 
-    let script_path = launchers_dir.join(format!("agy-{}.command", Uuid::new_v4()));
-    let exec_line = format_exec_argv(&plan.argv);
-    let script_body = format!(
+    let prefix = plan
+        .argv
+        .first()
+        .map(String::as_str)
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 32
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+        .unwrap_or("launcher");
+    let script_path = launchers_dir.join(format!("{prefix}-{}.command", Uuid::new_v4()));
+
+    let mut script_body = format!(
         "#!/bin/sh\n\
          trap 'rm -f -- \"$0\"' EXIT\n\
          set -e\n\
-         cd {project_dir}\n\
-         export GEMINI_API_KEY={api_key}\n\
-         export GOOGLE_GEMINI_BASE_URL={base_url}\n\
-         rm -f -- \"$0\"\n\
-         exec {exec_line}\n",
+         cd {project_dir}\n",
         project_dir = posix_shell_quote(&plan.project_dir),
-        api_key = posix_shell_quote(api_key),
-        base_url = posix_shell_quote(base_url),
-        exec_line = exec_line,
     );
+    for (key, value) in &plan.env {
+        script_body.push_str(&format!("export {key}={}\n", posix_shell_quote(value)));
+    }
+    let exec_line = format_exec_argv(&plan.argv);
+    script_body.push_str(&format!(
+        "rm -f -- \"$0\"\n\
+         exec {exec_line}\n"
+    ));
 
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -681,6 +777,23 @@ fn validate_no_control_chars(field: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_env_name(name: &str) -> Result<()> {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        bail!("launch plan env variable name must not be empty");
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_')
+        || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        bail!("launch plan contains invalid env variable name: {name}");
+    }
+    Ok(())
+}
+
+fn toml_escape_basic(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
 fn normalize_base_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -723,24 +836,20 @@ fn posix_shell_quote(value: &str) -> String {
     out
 }
 
-fn format_shell_command(
+fn format_plan_shell_command(
     project_dir: &str,
-    api_key_value: &str,
-    base_url: &str,
-    settings_json: &str,
-    extra_args: &[String],
+    env: &BTreeMap<String, String>,
+    argv: &[String],
 ) -> String {
-    let mut cmd = format!(
-        "cd {dir} && GEMINI_API_KEY={key} GOOGLE_GEMINI_BASE_URL={url} agy --settings {settings}",
-        dir = posix_shell_quote(project_dir),
-        key = posix_shell_quote(api_key_value),
-        url = posix_shell_quote(base_url),
-        settings = posix_shell_quote(settings_json),
-    );
-    for arg in extra_args {
+    let mut cmd = format!("cd {} &&", posix_shell_quote(project_dir));
+    for (key, value) in env {
         cmd.push(' ');
-        cmd.push_str(&posix_shell_quote(arg));
+        cmd.push_str(key);
+        cmd.push('=');
+        cmd.push_str(&posix_shell_quote(value));
     }
+    cmd.push(' ');
+    cmd.push_str(&format_exec_argv(argv));
     cmd
 }
 
@@ -748,6 +857,22 @@ fn format_exec_argv(argv: &[String]) -> String {
     if argv.len() >= 3 && argv[0] == "agy" && argv[1] == "--settings" {
         let mut out = format!("agy --settings {}", posix_shell_quote(&argv[2]));
         for arg in &argv[3..] {
+            out.push(' ');
+            out.push_str(&posix_shell_quote(arg));
+        }
+        out
+    } else if argv.len() >= 5 && argv[0] == "codex" && argv[1] == "-c" && argv[3] == "-c" {
+        let mut out = format!(
+            "codex -c {} -c {}",
+            posix_shell_quote(&argv[2]),
+            posix_shell_quote(&argv[4]),
+        );
+        let mut idx = 5;
+        if argv.len() >= 7 && argv[5] == "-m" {
+            out.push_str(&format!(" -m {}", posix_shell_quote(&argv[6])));
+            idx = 7;
+        }
+        for arg in &argv[idx..] {
             out.push(' ');
             out.push_str(&posix_shell_quote(arg));
         }
@@ -1319,5 +1444,187 @@ mod tests {
         );
         assert!(captured.contains("ARG=--prompt\n"));
         assert!(captured.contains("ARG=hello 'world'\n"));
+    }
+
+    #[test]
+    fn build_codex_launch_plan_escapes_masks_key_and_includes_provider_and_model() {
+        let root = TempDirGuard::new("codex-plan");
+        let project = root.path().join("my 'codex' repo");
+        fs::create_dir_all(&project).unwrap();
+
+        let secret = "mc-codex-'secret'-98765";
+        let plan = build_codex_launch_plan(
+            &project,
+            "http://127.0.0.1:19701///",
+            secret,
+            Some("gpt-5.4"),
+            &["--search".to_string(), "fix 'bug'".to_string()],
+        )
+        .unwrap();
+
+        assert_eq!(plan.base_url, "http://127.0.0.1:19701");
+        assert_eq!(plan.project_dir, project.to_str().unwrap());
+        assert_eq!(plan.env.len(), 1);
+        assert_eq!(
+            plan.env.get("MODELCAT_API_KEY").map(String::as_str),
+            Some(secret)
+        );
+        assert_eq!(
+            plan.argv,
+            vec![
+                "codex",
+                "-c",
+                "model_provider=\"modelcat\"",
+                "-c",
+                "model_providers.modelcat={ name=\"ModelCat\", base_url=\"http://127.0.0.1:19701/v1\", env_key=\"MODELCAT_API_KEY\", wire_api=\"responses\" }",
+                "-m",
+                "gpt-5.4",
+                "--search",
+                "fix 'bug'",
+            ]
+        );
+
+        let expected_dir = posix_shell_quote(project.to_str().unwrap());
+        assert!(plan.shell_command.starts_with(&format!("cd {expected_dir} && ")));
+        assert!(plan
+            .shell_command
+            .contains("MODELCAT_API_KEY='mc-codex-'\\''secret'\\''-98765'"));
+        assert!(plan.shell_command.contains(
+            "codex -c 'model_provider=\"modelcat\"' -c 'model_providers.modelcat={ name=\"ModelCat\", base_url=\"http://127.0.0.1:19701/v1\", env_key=\"MODELCAT_API_KEY\", wire_api=\"responses\" }' -m 'gpt-5.4' '--search' 'fix '\\''bug'\\'''"
+        ));
+
+        // Display command masks the secret and NEVER leaks any part of api_key.
+        assert!(plan.display_command.contains("MODELCAT_API_KEY='••••'"));
+        assert!(!plan.display_command.contains(secret));
+        assert!(!plan.display_command.contains("mc-codex"));
+        assert!(!plan.settings_json.contains(secret));
+    }
+
+    #[test]
+    fn build_codex_launch_plan_omits_model_when_none_or_blank_and_rejects_invalid_inputs() {
+        let root = TempDirGuard::new("codex-plan-nomodel");
+        for model in [None, Some(""), Some("   ")] {
+            let plan = build_codex_launch_plan(
+                root.path(),
+                "https://gateway.example.com/",
+                "codex-key",
+                model,
+                &[],
+            )
+            .unwrap();
+            assert_eq!(plan.base_url, "https://gateway.example.com");
+            assert!(!plan.argv.iter().any(|a| a == "-m"));
+            assert_eq!(plan.argv.len(), 5);
+            assert!(plan.shell_command.contains("base_url=\"https://gateway.example.com/v1\""));
+        }
+
+        let missing = root.path().join("nope");
+        assert!(build_codex_launch_plan(&missing, "http://127.0.0.1:19701", "k", None, &[]).is_err());
+        assert!(build_codex_launch_plan(root.path(), "http://127.0.0.1:19701", "  ", None, &[]).is_err());
+        assert!(build_codex_launch_plan(root.path(), "ftp://127.0.0.1:19701", "k", None, &[]).is_err());
+        assert!(build_codex_launch_plan(root.path(), "http://127.0.0.1:19701", "k\n", None, &[]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ephemeral_script_executes_codex_plan_and_never_touches_codex_config_toml() {
+        let _home_lock = crate::codex_catalog::HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = TempDirGuard::new("codex-exec-e2e");
+        let fake_home = root.path().join("home");
+        let codex_dir = fake_home.join(".codex");
+        let config_file = codex_dir.join("config.toml");
+        let project = root.path().join("codex 'proj'");
+        let launchers = root.path().join("launchers");
+        let fake_bin = root.path().join("fake-bin");
+        let capture = root.path().join("captured.txt");
+        fs::create_dir_all(&codex_dir).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&fake_bin).unwrap();
+
+        let sentinel = b"model_provider = \"openai\"\n";
+        fs::write(&config_file, sentinel).unwrap();
+
+        let fake_codex = fake_bin.join("codex");
+        let fake_codex_body = format!(
+            "#!/bin/sh\n\
+             {{\n\
+               printf 'PWD=%s\\n' \"$PWD\"\n\
+               printf 'KEY=%s\\n' \"$MODELCAT_API_KEY\"\n\
+               printf 'ARGC=%s\\n' \"$#\"\n\
+               for arg in \"$@\"; do\n\
+                 printf 'ARG=%s\\n' \"$arg\"\n\
+               done\n\
+             }} > {out}\n",
+            out = posix_shell_quote(capture.to_str().unwrap())
+        );
+        fs::write(&fake_codex, fake_codex_body).unwrap();
+        fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let original_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &fake_home);
+
+        let secret = "sk-codex-'quote'-42";
+        let run_res = (|| -> Result<(PathBuf, std::process::ExitStatus)> {
+            let plan = build_codex_launch_plan(
+                &project,
+                "http://127.0.0.1:19701/",
+                secret,
+                Some("gpt-5.4"),
+                &["--full-auto".to_string()],
+            )?;
+            let script = write_ephemeral_script(&launchers, &plan)?;
+            let mode = fs::metadata(&script)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+            assert!(
+                script
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.starts_with("codex-") && n.ends_with(".command"))
+            );
+            let syntax = Command::new("/bin/sh").arg("-n").arg(&script).status()?;
+            assert!(syntax.success());
+
+            let path_env = format!(
+                "{}:{}",
+                fake_bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let status = Command::new("/bin/sh")
+                .arg(&script)
+                .env("PATH", path_env)
+                .status()?;
+            Ok((script, status))
+        })();
+
+        if let Some(prev) = original_home {
+            std::env::set_var("HOME", prev);
+        } else {
+            std::env::remove_var("HOME");
+        }
+
+        let (script, status) = run_res.unwrap();
+        assert!(status.success());
+        assert!(!script.exists(), "ephemeral codex script must self-delete");
+        assert_eq!(
+            fs::read(&config_file).unwrap().as_slice(),
+            sentinel,
+            "~/.codex/config.toml must remain untouched"
+        );
+
+        let captured = fs::read_to_string(&capture).unwrap();
+        let canonical_project = fs::canonicalize(&project).unwrap();
+        assert!(captured.contains(&format!("PWD={}\n", canonical_project.display())));
+        assert!(captured.contains(&format!("KEY={secret}\n")));
+        assert!(captured.contains("ARGC=7\n"));
+        assert!(captured.contains("ARG=-c\n"));
+        assert!(captured.contains("ARG=model_provider=\"modelcat\"\n"));
+        assert!(captured.contains(
+            "ARG=model_providers.modelcat={ name=\"ModelCat\", base_url=\"http://127.0.0.1:19701/v1\", env_key=\"MODELCAT_API_KEY\", wire_api=\"responses\" }\n"
+        ));
+        assert!(captured.contains("ARG=-m\n"));
+        assert!(captured.contains("ARG=gpt-5.4\n"));
+        assert!(captured.contains("ARG=--full-auto\n"));
     }
 }

@@ -50,6 +50,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/launcher/terminals/preferred", post(launcher_set_preferred))
         .route("/api/launcher/agy/preview", post(launcher_agy_preview))
         .route("/api/launcher/agy/launch", post(launcher_agy_launch))
+        .route("/api/launcher/codex/preview", post(launcher_codex_preview))
+        .route("/api/launcher/codex/launch", post(launcher_codex_launch))
         .route("/api/inference/test", post(connections::trial))
         .route("/api/config", get(config).post(save_config))
         .route("/api/bind", post(bind))
@@ -755,6 +757,54 @@ async fn launcher_agy_launch(
     }
 }
 
+async fn launcher_codex_preview(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(req): Json<crate::agy_launcher::AgyLaunchRequest>,
+) -> Response {
+    let base_url = launcher_base_url(&headers);
+    match crate::agy_launcher::build_codex_launch_plan(
+        std::path::Path::new(&req.project_dir),
+        &base_url,
+        &app.api_token,
+        req.model.as_deref(),
+        &req.extra_args,
+    ) {
+        Ok(plan) => ([("cache-control", "no-store")], Json(plan)).into_response(),
+        Err(err) => error(err),
+    }
+}
+
+async fn launcher_codex_launch(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(req): Json<crate::agy_launcher::AgyLaunchRequest>,
+) -> Response {
+    let base_url = launcher_base_url(&headers);
+    let plan = match crate::agy_launcher::build_codex_launch_plan(
+        std::path::Path::new(&req.project_dir),
+        &base_url,
+        &app.api_token,
+        req.model.as_deref(),
+        &req.extra_args,
+    ) {
+        Ok(plan) => plan,
+        Err(err) => return error(err),
+    };
+    let terminal = match req.terminal {
+        Some(term) => term,
+        None => {
+            let detected = crate::agy_launcher::detect_terminals();
+            resolve_preferred_terminal(&app, &detected).await
+        }
+    };
+    let launchers_dir = app.data_dir_path().join("launchers");
+    match crate::agy_launcher::launch_in_terminal(terminal, &plan, &launchers_dir) {
+        Ok(()) => Json(json!({"ok": true, "terminal": terminal})).into_response(),
+        Err(err) => error(err),
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct ClaudeKey {
     key: String,
@@ -846,6 +896,16 @@ async fn local_proxy_with_trace(
     if connections::is_model_id(model) {
         return connections::proxy(app, model, uri.path(), request.clone()).await;
     }
+    if let Some(pooled) = model.strip_prefix("pool/") {
+        return connections::proxy_pooled(
+            app,
+            pooled,
+            uri.path(),
+            Some(&headers),
+            request.clone(),
+        )
+        .await;
+    }
     let connection_alias = app.config.read().await.offers.iter()
         .find(|offer| offer.enabled && offer.model == model && connections::is_model_id(&offer.upstream_model))
         .map(|offer| offer.upstream_model.clone());
@@ -855,7 +915,14 @@ async fn local_proxy_with_trace(
     let (_, aliases) = app.local_catalog().await;
     if let Some(id) = aliases.get(model) {
         if let Some(pooled) = id.strip_prefix("pool/") {
-            return connections::proxy_pooled(app, pooled, uri.path(), request).await;
+            return connections::proxy_pooled(
+                app,
+                pooled,
+                uri.path(),
+                Some(&headers),
+                request,
+            )
+            .await;
         }
         return connections::proxy(app, id, uri.path(), request).await;
     }
@@ -1313,5 +1380,56 @@ mod compatibility_tests {
         let text = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(text.contains("HTTP 400"));
         assert!(!text.contains("secret"));
+    }
+
+    #[test]
+    fn codex_launcher_preview_route_returns_no_store_and_masked_command() {
+        crate::testenv::with_temp_data_dir("codex-launcher-preview", || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let app = App::open_for_mode(false).await.unwrap();
+                    let project_dir = app.data_dir_path().join("proj");
+                    std::fs::create_dir_all(&project_dir).unwrap();
+
+                    let mut headers = HeaderMap::new();
+                    headers.insert(
+                        axum::http::header::HOST,
+                        axum::http::HeaderValue::from_static("127.0.0.1:19701"),
+                    );
+                    let resp = launcher_codex_preview(
+                        State(app.clone()),
+                        headers,
+                        Json(crate::agy_launcher::AgyLaunchRequest {
+                            project_dir: project_dir.display().to_string(),
+                            model: Some("gpt-5.4".into()),
+                            terminal: None,
+                            extra_args: vec!["--search".into()],
+                        }),
+                    )
+                    .await;
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    assert_eq!(
+                        resp.headers()
+                            .get(axum::http::header::CACHE_CONTROL)
+                            .and_then(|v| v.to_str().ok()),
+                        Some("no-store")
+                    );
+                    let bytes = axum::body::to_bytes(resp.into_body(), 8192).await.unwrap();
+                    let plan: crate::agy_launcher::AgyLaunchPlan =
+                        serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(plan.base_url, "http://127.0.0.1:19701");
+                    assert!(plan.shell_command.contains(&app.api_token));
+                    assert!(plan.display_command.contains("MODELCAT_API_KEY='••••'"));
+                    assert!(!plan.display_command.contains(&app.api_token));
+                    assert!(plan.shell_command.contains("model_provider=\"modelcat\""));
+                    assert!(plan
+                        .shell_command
+                        .contains("base_url=\"http://127.0.0.1:19701/v1\""));
+                    assert!(plan.shell_command.contains("-m 'gpt-5.4'"));
+                });
+        });
     }
 }
