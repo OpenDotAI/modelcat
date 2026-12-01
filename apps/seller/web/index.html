@@ -988,12 +988,24 @@ if (embedded) {
     if (backLink) backLink.hidden = true;
 }
 const stopCoreLink = $('.stop-workspace');
+let stopCoreArmed = false;
+let stopCoreArmTimer = 0;
+function clearStopCoreArm() {
+    if (stopCoreArmTimer) {
+        clearTimeout(stopCoreArmTimer);
+        stopCoreArmTimer = 0;
+    }
+    if (!stopCoreArmed) return;
+    stopCoreArmed = false;
+    updateStopCoreLink();
+}
 function updateStopCoreLink() {
     if (!stopCoreLink || !embedded) return;
     const isRemote = runtimeHealth?.target_mode === 'remote_vps';
-    const label = isRemote ? '切换连接目标' : '停止工作区';
+    const label = isRemote ? '切换连接目标' : stopCoreArmed ? '再次点击确认停止' : '停止工作区';
     stopCoreLink.title = label;
     stopCoreLink.setAttribute('aria-label', label);
+    stopCoreLink.dataset.armed = stopCoreArmed ? 'true' : 'false';
     const captionSpans = stopCoreLink.querySelectorAll('.topology-core-caption span');
     if (captionSpans.length >= 2) captionSpans[1].textContent = label;
 }
@@ -1009,10 +1021,19 @@ if (stopCoreLink) {
         event.preventDefault();
         if (embedded) {
             if (runtimeHealth?.target_mode === 'remote_vps') {
+                clearStopCoreArm();
                 parent.postMessage({ type: 'host', action: 'settings' }, '*');
                 return;
             }
-            if (!window.confirm('确定要停止本机工作区吗？进行中的请求将会中断。')) return;
+            const inflight = Number(nodeSnapshot?.active || 0);
+            if (inflight > 0 && !stopCoreArmed) {
+                stopCoreArmed = true;
+                updateStopCoreLink();
+                notify(`当前有 ${inflight} 个进行中的请求，再次点击猫头确认停止工作区`);
+                stopCoreArmTimer = setTimeout(clearStopCoreArm, 4000);
+                return;
+            }
+            clearStopCoreArm();
             parent.postMessage({ type: 'host', action: 'stop' }, '*');
         } else {
             notify('当前为命令行独立运行模式，请在终端按 Ctrl+C 停止节点');
@@ -1216,9 +1237,25 @@ let activeRequests = null;
 let recentRequestCount = 0;
 let subscriberActive = false;
 let activityPending = false;
-let standaloneDockingActive = false;
+const STANDALONE_DOCKING_MIN_MS = 2050;
+const STANDALONE_DOCKING_STEP1_MS = 680;
+const STANDALONE_DOCKING_STEP2_HOLD_MS = 520;
+const STANDALONE_DOCKING_SETTLE_MS = 440;
+let standaloneDockingState = 'idle'; // 'idle' | 'active' | 'finishing' | 'settling'
 let standaloneDockingStartedAt = 0;
+let standaloneDockingStep = 0;
+let standaloneDockingStep1Timer = 0;
+let standaloneDockingStep2Timer = 0;
 let standaloneDockingTimer = 0;
+
+function clearStandaloneDockingTimers() {
+    clearTimeout(standaloneDockingStep1Timer);
+    clearTimeout(standaloneDockingStep2Timer);
+    clearTimeout(standaloneDockingTimer);
+    standaloneDockingStep1Timer = 0;
+    standaloneDockingStep2Timer = 0;
+    standaloneDockingTimer = 0;
+}
 
 function countRecentRequests(records, nowSec = Math.floor(Date.now() / 1000)) {
     if (!Array.isArray(records) || !records.length) return 0;
@@ -1233,34 +1270,73 @@ function countRecentRequests(records, nowSec = Math.floor(Date.now() / 1000)) {
 function startStandaloneDocking() {
     const overlay = $('#standalone-docking');
     if (!overlay || embedded || !token || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-    window.modelcatVisuals?.renderDockingStage?.(overlay, { logoSrc: '/modelcat.svg', initialStep: '建立路由通道' });
-    window.modelcatVisuals?.setDockingStep?.(overlay, 1, '建立路由通道');
-    standaloneDockingActive = true;
+    clearStandaloneDockingTimers();
+    window.modelcatVisuals?.renderDockingStage?.(overlay, { logoSrc: '/modelcat.svg', initialStep: '连接本机节点' });
+    window.modelcatVisuals?.setDockingStep?.(overlay, 0, '连接本机节点');
+    standaloneDockingStep = 0;
+    standaloneDockingState = 'active';
     standaloneDockingStartedAt = performance.now();
     overlay.hidden = false;
     overlay.dataset.docking = 'active';
+    standaloneDockingStep1Timer = setTimeout(() => {
+        if (standaloneDockingState !== 'active' && standaloneDockingState !== 'finishing') return;
+        if (standaloneDockingStep >= 1) return;
+        standaloneDockingStep = 1;
+        window.modelcatVisuals?.setDockingStep?.(overlay, 1, '建立路由通道');
+    }, STANDALONE_DOCKING_STEP1_MS);
 }
 
 function finishStandaloneDocking(immediate = false) {
     const overlay = $('#standalone-docking');
-    if (!overlay || !standaloneDockingActive) return;
-    standaloneDockingActive = false;
-    clearTimeout(standaloneDockingTimer);
+    if (!overlay || standaloneDockingState === 'idle') return;
     if (immediate || matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        clearStandaloneDockingTimers();
+        standaloneDockingState = 'idle';
         overlay.dataset.docking = 'idle';
         overlay.hidden = true;
         return;
     }
-    window.modelcatVisuals?.setDockingStep?.(overlay, 2, '轨道已对接');
+    if (standaloneDockingState !== 'active') return;
+    clearStandaloneDockingTimers();
+    standaloneDockingState = 'finishing';
     const elapsed = performance.now() - standaloneDockingStartedAt;
-    const hold = Math.max(180, Math.min(480, 620 - elapsed));
+    const remaining = Math.max(0, STANDALONE_DOCKING_MIN_MS - elapsed);
+    const step1Delay = standaloneDockingStep < 1 ? Math.max(0, STANDALONE_DOCKING_STEP1_MS - elapsed) : -1;
+    const minFinish = Math.max(remaining, STANDALONE_DOCKING_STEP2_HOLD_MS + (step1Delay > 0 ? step1Delay : 0));
+    const step2Delay = Math.max(0, minFinish - STANDALONE_DOCKING_STEP2_HOLD_MS);
+
+    if (step1Delay === 0) {
+        standaloneDockingStep = 1;
+        window.modelcatVisuals?.setDockingStep?.(overlay, 1, '建立路由通道');
+    } else if (step1Delay > 0) {
+        standaloneDockingStep1Timer = setTimeout(() => {
+            if (standaloneDockingState !== 'finishing' || standaloneDockingStep >= 1) return;
+            standaloneDockingStep = 1;
+            window.modelcatVisuals?.setDockingStep?.(overlay, 1, '建立路由通道');
+        }, step1Delay);
+    }
+
+    if (step2Delay === 0) {
+        standaloneDockingStep = 2;
+        window.modelcatVisuals?.setDockingStep?.(overlay, 2, '轨道已对接');
+    } else {
+        standaloneDockingStep2Timer = setTimeout(() => {
+            if (standaloneDockingState !== 'finishing') return;
+            standaloneDockingStep = 2;
+            window.modelcatVisuals?.setDockingStep?.(overlay, 2, '轨道已对接');
+        }, step2Delay);
+    }
+
     standaloneDockingTimer = setTimeout(() => {
+        if (standaloneDockingState !== 'finishing') return;
+        standaloneDockingState = 'settling';
         overlay.dataset.docking = 'settling';
         standaloneDockingTimer = setTimeout(() => {
+            standaloneDockingState = 'idle';
             overlay.dataset.docking = 'idle';
             overlay.hidden = true;
-        }, 390);
-    }, hold);
+        }, STANDALONE_DOCKING_SETTLE_MS);
+    }, minFinish);
 }
 let billingRequest = null;
 let billingOrigin = 'overview';

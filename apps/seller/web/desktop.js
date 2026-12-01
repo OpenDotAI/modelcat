@@ -7,20 +7,26 @@ const guest = byId('workspace-frame');
 const dockingOverlay = byId('docking-overlay');
 const params = new URLSearchParams(location.search);
 
-const DOCKING_MIN_MS = 980;
-const DOCKING_SETTLE_MS = 390;
+const DOCKING_MIN_MS = 2150;
+const DOCKING_STEP1_MS = 720;
+const DOCKING_STEP2_HOLD_MS = 520;
+const DOCKING_SETTLE_MS = 440;
 let dockingState = 'idle'; // 'idle' | 'active' | 'settling'
+let dockingCompleting = false;
 let dockingStartedAt = 0;
 let dockingStep = 0;
-let dockingStepTimer = 0;
+let dockingStep1Timer = 0;
+let dockingStep2Timer = 0;
 let dockingCompleteTimer = 0;
 let dockingSettleTimer = 0;
 
 function clearDockingTimers() {
-    clearTimeout(dockingStepTimer);
+    clearTimeout(dockingStep1Timer);
+    clearTimeout(dockingStep2Timer);
     clearTimeout(dockingCompleteTimer);
     clearTimeout(dockingSettleTimer);
-    dockingStepTimer = 0;
+    dockingStep1Timer = 0;
+    dockingStep2Timer = 0;
     dockingCompleteTimer = 0;
     dockingSettleTimer = 0;
 }
@@ -35,6 +41,16 @@ function setDockingStep(step, label) {
     window.modelcatVisuals?.setDockingStep?.(dockingOverlay, step, label);
 }
 
+function advanceDockingToRoute() {
+    if (dockingState !== 'active' || dockingStep >= 1) return;
+    const elapsed = performance.now() - dockingStartedAt;
+    if (elapsed >= DOCKING_STEP1_MS) {
+        clearTimeout(dockingStep1Timer);
+        dockingStep1Timer = 0;
+        setDockingStep(1, '建立路由通道');
+    }
+}
+
 function beginDocking(scope = 'stage', firstLabel) {
     if (!dockingOverlay) return;
     clearDockingTimers();
@@ -44,21 +60,23 @@ function beginDocking(scope = 'stage', firstLabel) {
         initialStep: initial,
     });
     dockingState = 'active';
+    dockingCompleting = false;
     dockingStartedAt = performance.now();
     dockingOverlay.hidden = false;
     dockingOverlay.dataset.dockingScope = scope;
     dockingOverlay.dataset.docking = 'active';
     setDockingStep(0, initial);
-    dockingStepTimer = setTimeout(() => {
+    dockingStep1Timer = setTimeout(() => {
         if (dockingState === 'active' && dockingStep < 1) {
             setDockingStep(1, '建立路由通道');
         }
-    }, 360);
+    }, DOCKING_STEP1_MS);
 }
 
 function cancelDocking(immediate = false) {
     clearDockingTimers();
     dockingState = 'idle';
+    dockingCompleting = false;
     if (!dockingOverlay) return;
     dockingOverlay.dataset.docking = 'idle';
     dockingOverlay.hidden = true;
@@ -68,6 +86,7 @@ function cancelDocking(immediate = false) {
 function settleDocking() {
     if (!dockingOverlay || dockingState !== 'active') return;
     clearDockingTimers();
+    dockingCompleting = false;
     if (prefersReducedMotion()) {
         cancelDocking(true);
         return;
@@ -82,24 +101,38 @@ function settleDocking() {
 }
 
 function completeDocking() {
-    if (dockingState !== 'active') return;
+    if (dockingState !== 'active' || dockingCompleting) return;
     clearDockingTimers();
     if (prefersReducedMotion()) {
         cancelDocking(true);
         return;
     }
+    dockingCompleting = true;
     const elapsed = performance.now() - dockingStartedAt;
     const remaining = Math.max(0, DOCKING_MIN_MS - elapsed);
-    if (remaining > 280) {
-        if (dockingStep < 1) setDockingStep(1, '建立路由通道');
-        dockingStepTimer = setTimeout(() => {
-            if (dockingState === 'active') setDockingStep(2, '轨道已对接');
-        }, Math.max(80, remaining - 240));
-        dockingCompleteTimer = setTimeout(settleDocking, remaining);
-    } else {
-        setDockingStep(2, '轨道已对接');
-        dockingCompleteTimer = setTimeout(settleDocking, 220);
+    const step1Delay = dockingStep < 1 ? Math.max(0, DOCKING_STEP1_MS - elapsed) : -1;
+    const minFinish = Math.max(remaining, DOCKING_STEP2_HOLD_MS + (step1Delay > 0 ? step1Delay : 0));
+    const step2Delay = Math.max(0, minFinish - DOCKING_STEP2_HOLD_MS);
+
+    if (step1Delay === 0) {
+        setDockingStep(1, '建立路由通道');
+    } else if (step1Delay > 0) {
+        dockingStep1Timer = setTimeout(() => {
+            if (dockingState === 'active' && dockingStep < 1) {
+                setDockingStep(1, '建立路由通道');
+            }
+        }, step1Delay);
     }
+
+    if (step2Delay === 0) {
+        setDockingStep(2, '轨道已对接');
+    } else {
+        dockingStep2Timer = setTimeout(() => {
+            if (dockingState === 'active') setDockingStep(2, '轨道已对接');
+        }, step2Delay);
+    }
+
+    dockingCompleteTimer = setTimeout(settleDocking, minFinish);
 }
 
 // Initialize docking stage synchronously so first paint is never blank or jittery.
@@ -799,7 +832,7 @@ async function startWorkspace() {
             handingOff = page === 'overview';
             guestReady = false;
             status.textContent = handingOff ? '正在打开首页…' : '';
-            if (dockingState === 'active') setDockingStep(1, '建立路由通道');
+            advanceDockingToRoute();
             loadGuest(url, page, handingOff && allowArrivalMotion);
         } else {
             cancelDocking();
@@ -843,7 +876,7 @@ async function retryRemoteVps() {
         guestOrigin = '';
         runtimeHealth = { vm_running: true, node_running: true };
         status.textContent = '';
-        if (dockingState === 'active') setDockingStep(1, '建立路由通道');
+        advanceDockingToRoute();
         loadGuest(buildTargetGuestUrl(view), usesGuest(page) ? page : 'overview');
     } catch (error) {
         cancelDocking();
@@ -1007,7 +1040,7 @@ async function restoreLocalHost() {
     savePage();
     render();
     if (usesGuest(page)) {
-        if (dockingState === 'active') setDockingStep(1, '建立路由通道');
+        advanceDockingToRoute();
         loadGuest(buildTargetGuestUrl(started), page);
     } else {
         cancelDocking(true);
@@ -1036,7 +1069,7 @@ async function restoreRemoteVps(target) {
     savePage();
     render();
     if (usesGuest(page)) {
-        if (dockingState === 'active') setDockingStep(1, '建立路由通道');
+        advanceDockingToRoute();
         loadGuest(buildTargetGuestUrl(target), page);
     } else {
         cancelDocking(true);
