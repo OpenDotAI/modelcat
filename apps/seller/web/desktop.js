@@ -9,7 +9,7 @@ const params = new URLSearchParams(location.search);
 let guestOrigin = '';
 let guestReady = false;
 let runtimeHealth;
-let page = 'local';
+let page = 'overview';
 const returnPath = [];
 const stage = document.querySelector('.desktop-stage');
 let targetMode = 'local_host';
@@ -17,6 +17,27 @@ let targetInfo = null;
 let switchingTarget = false;
 let bootFailed = false;
 const isLegacyVm = () => targetMode === 'legacy_vm';
+
+function rememberOrigin(origin) {
+    if (returnPath.length >= 32) returnPath.shift();
+    returnPath.push(origin);
+}
+function hostOrigin(trigger) {
+    return { page, scroll: stage.scrollTop, trigger };
+}
+function renderNavigation() {
+    const origin = returnPath.at(-1);
+    const originPage = origin ? navigation.pageFor(origin.page) : null;
+    const label = originPage ? '返回' + originPage.label : '';
+    const span = byId('context-back')?.querySelector('span');
+    if (span && span.textContent !== label) span.textContent = label;
+    if (byId('return-bar')) byId('return-bar').hidden = !origin;
+    navigation.select(page, false, origin?.page);
+}
+byId('context-back').onclick = () => {
+    const origin = returnPath.pop();
+    if (origin) void openPage(origin.page, true, origin);
+};
 
 let directory = '';
 let verified = false;
@@ -29,41 +50,13 @@ let stageTimer;
 let stageShownAt;
 let stopping = false;
 let startFailed = false;
+let handingOff = false;
+let allowArrivalMotion = false;
+let workspaceArrival;
 let verifying = false;
 let verificationFailed = false;
 let verificationInterrupted = false;
 let savedStopOnExit = true;
-
-function normalizePage(raw) {
-    const found = navigation.pageFor(raw);
-    if (!found) return 'local';
-    if (!isLegacyVm() && found.id === 'overview') return 'local';
-    return found.id;
-}
-
-function rememberOrigin(origin) {
-    if (returnPath.length >= 32) returnPath.shift();
-    returnPath.push(origin);
-}
-
-function hostOrigin(trigger) {
-    return { page, scroll: stage.scrollTop, trigger };
-}
-
-function renderNavigation() {
-    const origin = returnPath.at(-1);
-    const originPage = origin ? navigation.pageFor(origin.page) : null;
-    const label = originPage ? '返回' + originPage.label : '';
-    const span = byId('context-back')?.querySelector('span');
-    if (span && span.textContent !== label) span.textContent = label;
-    if (byId('return-bar')) byId('return-bar').hidden = !origin;
-    navigation.select(page, false, origin?.page);
-}
-
-byId('context-back').onclick = () => {
-    const origin = returnPath.pop();
-    if (origin) void openPage(origin.page, true, origin);
-};
 
 function buildTargetGuestUrl(view) {
     if (!view?.active_url) return '';
@@ -119,7 +112,6 @@ function syncTargetUi(view) {
     }
     updateTargetFormFields(view.mode);
     updateHostEndpoints(view);
-
     const badge = byId('target-mode-badge');
     if (badge && window.modelcatVisuals) {
         if (view.mode === 'local_host') {
@@ -173,7 +165,7 @@ function usesGuest(destination) {
 function render() {
     const legacy = isLegacyVm();
     const signIn = legacy && ready && !verified && page !== 'settings';
-    const showWorkspace = legacy && ready && verified && (page === 'overview' || page === 'local') && !guestReady;
+    const showWorkspace = legacy && ready && verified && page === 'overview';
     const showGuest = guestReady && usesGuest(page);
     const waitingForDirectGuest = !legacy && (!ready || (usesGuest(page) && !guestReady && !bootFailed));
     const showDirectOffline = !legacy && ready && !showGuest && !waitingForDirectGuest && page !== 'settings';
@@ -194,7 +186,6 @@ function render() {
                 : '正在启动本地轻量节点…';
         }
     }
-
     const hostHeading = byId('host-heading');
     if (hostHeading) {
         hostHeading.hidden = showGuest || waitingForDirectGuest || signIn;
@@ -210,54 +201,47 @@ function render() {
     byId('tools').hidden = !legacy || !verified || page !== 'tools';
     window.vmMonitor?.setVisible(legacy && verified && running && !stopping && page === 'tools');
 
-    const legacyOffline = legacy && ready && verified && page !== 'overview' && page !== 'local' && !navigation.pageFor(page)?.host && !showGuest;
+    const legacyOffline = legacy && ready && verified && page !== 'overview' && !navigation.pageFor(page)?.host && !showGuest;
     byId('offline').hidden = !(showDirectOffline || legacyOffline);
 
     const feedback = byId(showWorkspace ? 'workspace-feedback' : 'host-feedback');
     if (status.parentNode !== feedback) feedback.append(status);
 
     const toolsStart = byId('tools-start-workspace');
-    if (byId('tool-vm-state')) {
-        byId('tool-vm-state').textContent = !legacy
-            ? '当前为轻量模式（未启用虚拟机）'
-            : starting ? '启动中' : stopping ? '停止中' : running ? '运行中' : ready && !busy ? '已停止' : '正在检查…';
-    }
-    if (byId('tools-network')) {
-        byId('tools-network').disabled = busy || !verified;
-        byId('tools-network').textContent = running ? '网络设置' : '启动并设置网络';
-    }
-    if (toolsStart) {
-        toolsStart.hidden = !legacy || !ready || running;
-        toolsStart.disabled = busy;
-        toolsStart.querySelector('span').textContent = starting ? '正在启动…' : '启动工作区';
-    }
+    byId('tool-vm-state').textContent = !legacy
+        ? '当前为轻量模式（未启用虚拟机）'
+        : starting ? '启动中' : stopping ? '停止中' : running ? '运行中' : ready && !busy ? '已停止' : '正在检查…';
+    byId('tools-network').disabled = busy || !verified;
+    byId('tools-network').textContent = running ? '网络设置' : '启动并设置网络';
+    toolsStart.hidden = !legacy || !ready || running;
+    toolsStart.disabled = busy;
+    toolsStart.querySelector('span').textContent = starting ? '正在启动…' : '启动工作区';
     if (legacy && !running && page === 'tools') renderToolWorkspaceState();
 
-    if (byId('account-state') && window.modelcatVisuals) {
-        window.modelcatVisuals.stateBadge(
-            byId('account-state'),
-            !legacy ? 'online' : verified ? 'online' : 'idle',
-            !legacy ? '本机轻量模式（免平台登录）' : !ready ? '正在检查' : verified ? '平台 API Key 已验证' : '尚未验证'
-        );
-    }
-
-    if (byId('path-label')) byId('path-label').textContent = directory || '正在读取';
-    if (byId('choose')) byId('choose').disabled = !legacy || busy || running || !verified;
+    window.modelcatVisuals.stateBadge(
+        byId('account-state'),
+        !legacy ? 'online' : verified ? 'online' : 'idle',
+        !legacy ? '本机轻量模式（免平台登录）' : !ready ? '正在检查' : verified ? '平台 API Key 已验证' : '尚未验证'
+    );
+    byId('path-label').textContent = directory || '正在读取';
+    byId('choose').disabled = !legacy || busy || running || !verified;
     const storageHint = byId('storage-hint');
-    if (storageHint) {
-        storageHint.textContent = !legacy ? '' : running ? '停止工作区后可以更换目录。' : !verified && ready ? '验证平台账号后可以选择目录。' : '';
-        storageHint.hidden = !storageHint.textContent;
-    }
+    storageHint.textContent = !legacy ? '' : running ? '停止工作区后可以更换目录。' : !verified && ready ? '验证平台账号后可以选择目录。' : '';
+    storageHint.hidden = !storageHint.textContent;
 
     const start = byId('start');
-    if (start) {
-        start.setAttribute('aria-disabled', String(busy));
-        start.dataset.state = starting ? 'starting' : stopping ? 'pending' : busy && !running ? 'checking' : running ? 'online' : 'idle';
-        const label = stopping ? '停止中' : starting ? '启动中'
-            : running ? '打开启动台' : busy ? '正在检查工作区' : startFailed ? '重试启动工作区' : '启动旧版工作区';
-        byId('workspace-action').textContent = label;
-        start.setAttribute('aria-label', label);
-    }
+    start.setAttribute('aria-disabled', String(busy || handingOff));
+    start.dataset.state = starting || handingOff ? 'starting' : stopping ? 'pending' : busy && !running ? 'checking' : running ? 'online' : 'idle';
+    const action = byId('workspace-action');
+    const label = handingOff ? '正在打开运行总览' : stopping ? '停止中' : starting ? '启动中'
+        : running ? '打开运行总览' : busy ? '正在检查工作区' : startFailed ? '重试启动工作区' : '启动工作区';
+    action.textContent = label;
+    start.setAttribute('aria-label', label);
+    start.title = label;
+    action.hidden = handingOff || !(starting || stopping);
+    const overlay = byId('workspace-power');
+    overlay.hidden = start.dataset.state !== 'idle';
+    window.modelcatVisuals.setIcon(overlay, 'power');
 
     byId('offline-title').textContent = !legacy
         ? (targetMode === 'remote_vps' ? '无法连接到远程 VPS' : '本地节点未就绪')
@@ -265,18 +249,18 @@ function render() {
     byId('offline-detail').textContent = !legacy
         ? (targetMode === 'remote_vps'
             ? '目标地址：' + (targetInfo?.active_url || '未配置') + '。请在「设置 → 连接目标」中检查地址与令牌，或切回本机轻量模式。'
-            : '未能连接到 ' + (targetInfo?.active_url || 'http://127.0.0.1:19701') + '，请在「设置 → 连接目标」中检查端口或重试。')
+            : '未能连接到 ' + (targetInfo?.active_url || 'http://127.0.0.1:19701') + '，请在「设置 → 连接目标」中检查监听地址或重试。')
         : starting || running ? '准备就绪后将自动打开此页。' : '启动本机工作区后，即可使用此功能。';
     byId('offline-start').hidden = !legacy;
-    byId('offline-start').disabled = busy || running;
+    byId('offline-start').disabled = busy || (running && page !== 'tools');
     byId('offline-settings').hidden = legacy;
 
     byId('open-network').disabled = !verified || busy || (!legacy && !running);
     byId('open-network').textContent = !legacy
-        ? '打开节点设置'
-        : starting ? '正在启动…' : running ? '打开节点设置' : '启动并打开设置';
+        ? '打开网络设置'
+        : starting ? '正在启动…' : running ? '打开网络设置' : '启动并打开设置';
     byId('network-detail').textContent = !legacy
-        ? '查看本地访问密钥（API Key）、配置全局默认代理、并发上限及高级选项。'
+        ? '管理全局默认代理、并发上限与完整节点 JSON 配置（账号级独立代理在模型配置中设置）。'
         : running ? '管理代理规则、工作区出口和连接检测。' : verified ? '此设置使用工作区服务，打开时将启动工作区。' : '验证平台账号后可使用工作区网络设置。';
 
     for (const el of document.querySelectorAll('[data-legacy-vm-only]')) {
@@ -289,26 +273,78 @@ function render() {
 
 function renderToolWorkspaceState() {
     const pending = busy && !startFailed;
-    window.modelcatVisuals.stateBadge(
-        byId('tool-status'),
-        pending ? 'pending' : 'offline',
-        starting ? '工作区启动中' : pending ? '正在检查工作区…' : startFailed ? '工作区启动失败' : '工作区已停止'
-    );
+    window.modelcatVisuals.stateBadge(byId('tool-status'), pending ? 'pending' : 'offline',
+        starting ? '工作区启动中' : pending ? '正在检查工作区…' : startFailed ? '工作区启动失败' : '工作区已停止');
 }
 
-function loadGuest(url, destination) {
+function loadGuest(url, destination, fromLaunch = false) {
     if (!url) return;
     const target = new URL(url);
     guestOrigin = target.origin;
     target.searchParams.set('desktop', '1');
     target.searchParams.set('embedded', '1');
     target.searchParams.set('page', destination);
+    if (fromLaunch) target.searchParams.set('launch', '1');
     guest.src = target.href;
 }
 
 function sendToGuest(message) {
     if (!guest.contentWindow || !guestOrigin) return;
     guest.contentWindow.postMessage(message, guestOrigin);
+}
+
+function skipWorkspaceArrival() {
+    allowArrivalMotion = false;
+    workspaceArrival?.finishEarly();
+}
+
+window.addEventListener('blur', skipWorkspaceArrival);
+document.addEventListener('visibilitychange', () => {
+    if (document.hidden) skipWorkspaceArrival();
+});
+
+function animateWorkspaceArrival(target) {
+    const start = byId('start');
+    const core = start.querySelector('.topology-core');
+    const bounds = core.getBoundingClientRect();
+    if (!bounds.width || !bounds.height || !target.width || !target.height) return false;
+
+    const focus = document.activeElement === start;
+    const frame = guest.getBoundingClientRect();
+    const x = frame.left + target.left - bounds.left;
+    const y = frame.top + target.top - bounds.top;
+    const scale = target.width / bounds.width;
+    const fromBorder = getComputedStyle(core).borderColor;
+    const movingCore = core.cloneNode(false);
+    movingCore.append(core.querySelector('img').cloneNode());
+    Object.assign(movingCore.style, { left: bounds.left + 'px', top: bounds.top + 'px', width: bounds.width + 'px' });
+    movingCore.classList.add('workspace-moving-core');
+    document.body.append(movingCore);
+    const move = movingCore.animate([
+        { transform: 'translate(0, 0) scale(1)', borderColor: fromBorder },
+        { transform: 'translate(' + x + 'px, ' + y + 'px) scale(' + scale + ')', borderColor: target.borderColor }
+    ], { duration: 620, easing: 'cubic-bezier(.45, 0, .22, 1)', fill: 'both' });
+    let revealTimeout;
+    const complete = (moveFocus = false) => {
+        if (revealTimeout !== undefined) return;
+        sendToGuest({ type: 'arrival-complete', focus: focus && moveFocus });
+        revealTimeout = setTimeout(cleanup, 500);
+    };
+    const cleanup = () => {
+        clearTimeout(revealTimeout);
+        window.removeEventListener('resize', finishEarly);
+        workspaceArrival = undefined;
+        move.cancel();
+        movingCore.remove();
+    };
+    const finishEarly = () => {
+        complete();
+        cleanup();
+    };
+    window.addEventListener('resize', finishEarly);
+    workspaceArrival = { cleanup, finishEarly };
+    move.finished.then(() => complete(page === 'overview'), () => {});
+    return true;
 }
 
 window.addEventListener('modelcat-runtime', event => {
@@ -350,13 +386,22 @@ window.addEventListener('message', event => {
         bootFailed = false;
         if (runtimeHealth) sendToGuest({ type: 'runtime', health: runtimeHealth });
         if (usesGuest(page) && message.page !== page) sendToGuest({ type: 'page', page });
+        const moving = handingOff && allowArrivalMotion && !document.hidden && document.hasFocus()
+            && page === 'overview' && message.arrival && animateWorkspaceArrival(message.arrival);
+        allowArrivalMotion = false;
+        if (message.arrival && !moving) sendToGuest({ type: 'arrival-complete' });
+        if (handingOff) status.textContent = '';
+        handingOff = false;
         render();
+    } else if (guestReady && message?.type === 'arrival-visible') {
+        workspaceArrival?.cleanup();
     } else if (guestReady && usesGuest(page) && message?.type === 'page-ready' && message.page === page) {
         render();
         if (message.focus) sendToGuest({ type: 'focus', page, restore: message.restore });
     } else if (guestReady && usesGuest(page) && message?.type === 'page') {
         const destination = navigation.pageFor(message.page);
-        if (destination && !destination.host) {
+        if (destination?.id === 'overview' || (destination && !destination.host)) {
+            if (destination.id !== 'overview') skipWorkspaceArrival();
             if (message.origin?.page === page && destination.id !== page) rememberOrigin(message.origin);
             if (message.traceReturn && returnPath.at(-1)?.page === destination.id) returnPath.pop();
             page = destination.id;
@@ -370,26 +415,31 @@ window.addEventListener('message', event => {
         }
         if (message.action === 'settings') void openPage('settings', true);
         if (message.action === 'tools') {
-            if (message.origin?.page === page) rememberOrigin(message.origin);
-            void openPage('tools', true);
+            if (isLegacyVm()) {
+                if (message.origin?.page === page) rememberOrigin(message.origin);
+                void openPage('tools', true);
+            } else {
+                void openPage('local', true);
+            }
         }
     }
 });
 
 function savePage() {
-    if (params.get('page') !== page && (page !== 'local' || params.has('page'))) {
+    if (params.get('page') !== page && (page !== 'overview' || params.has('page'))) {
         params.set('page', page);
         history.replaceState(null, '', location.pathname + '?' + params);
     }
 }
 
 async function openPage(destination, moveFocus = false, restoreOrigin) {
-    destination = normalizePage(destination);
-    if (isLegacyVm() && !verified && destination !== 'settings') destination = 'local';
+    if (isLegacyVm() && !verified && destination !== 'settings') destination = 'overview';
+    if (!isLegacyVm() && (destination === 'tools' || destination === 'account')) destination = 'overview';
     const next = navigation.pageFor(destination);
     if (!next) return;
     if (stopping || (!running && destination === 'network')) return;
     const previous = page;
+    if (destination !== 'overview') skipWorkspaceArrival();
     if (guestReady && usesGuest(previous) && !usesGuest(destination)) sendToGuest({ type: 'workspace-hidden' });
     page = destination;
     savePage();
@@ -442,7 +492,6 @@ async function openPage(destination, moveFocus = false, restoreOrigin) {
         stage.scrollTop = restoreOrigin?.scroll || 0;
     }
 }
-
 window.modelcatOpenPage = (destination, trigger) => {
     if (destination !== page) rememberOrigin(hostOrigin(trigger));
     return openPage(destination, true);
@@ -454,6 +503,10 @@ function showStartupStage(message) {
     const show = () => {
         stageShownAt = performance.now();
         status.textContent = message;
+        if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+            status.animate([{ opacity: .45, transform: 'translateY(3px)' }, { opacity: 1, transform: 'none' }],
+                { duration: 160, easing: 'ease-out' });
+        }
     };
     const delay = stageShownAt + 900 - performance.now();
     if (delay > 0) stageTimer = setTimeout(show, delay);
@@ -461,9 +514,11 @@ function showStartupStage(message) {
 }
 
 async function startWorkspace() {
-    if (!isLegacyVm() || busy || !verified) return;
+    if (!isLegacyVm()) return;
+    if (busy || !verified) return;
     busy = true;
     starting = true;
+    allowArrivalMotion = page === 'overview' && !document.hidden && document.hasFocus();
     startFailed = false;
     stageShownAt = -Infinity;
     render();
@@ -472,16 +527,20 @@ async function startWorkspace() {
         const url = await invoke('vm_start', { directory });
         if (stopping) return;
         running = true;
-        if (!navigation.pageFor(page)?.host) {
-            status.textContent = '';
-            loadGuest(url, page);
+        if (page === 'overview' || !navigation.pageFor(page).host) {
+            handingOff = page === 'overview';
+            status.textContent = handingOff ? '正在打开首页…' : '';
+            loadGuest(url, page, handingOff && allowArrivalMotion);
         } else {
             status.textContent = '';
             if (page === 'tools') window.modelcatUpdateTools?.(running);
         }
     } catch (error) {
+        handingOff = false;
         startFailed = !running;
-        status.textContent = String(error);
+        status.textContent = String(error).includes('Lima 状态检查超时')
+            ? '无法读取虚拟机状态。请在设置中重新选择工作区目录后重试。'
+            : String(error);
     } finally {
         busy = stopping;
         starting = false;
@@ -490,7 +549,6 @@ async function startWorkspace() {
     }
 }
 
-// Copy endpoint buttons on Settings page
 for (const btn of document.querySelectorAll('[data-copy-target]')) {
     let timer;
     btn.addEventListener('click', async () => {
@@ -513,7 +571,6 @@ for (const btn of document.querySelectorAll('[data-copy-target]')) {
 
 function syncResourceControls() {
     const form = byId('vm-limits');
-    if (!form) return;
     for (const button of form.querySelectorAll('[data-step]')) {
         const input = button.parentElement.querySelector('input');
         button.disabled = button.dataset.step === '-1' ? input.valueAsNumber <= Number(input.min) :
@@ -616,7 +673,8 @@ async function restoreLocalHost() {
     bootFailed = false;
     runtimeHealth = { vm_running: true, node_running: true };
     status.textContent = params.get('status') || '';
-    page = normalizePage(params.get('page') || 'local');
+    const requestedPage = navigation.pageFor(params.get('page'))?.id || 'overview';
+    page = (requestedPage === 'tools' || requestedPage === 'account') ? 'overview' : requestedPage;
     savePage();
     render();
     if (usesGuest(page)) {
@@ -634,14 +692,14 @@ async function restoreRemoteVps(target) {
     bootFailed = !target.active_url;
     runtimeHealth = { vm_running: true, node_running: target.healthy !== false };
     status.textContent = params.get('status') || '';
-    const requestedPage = normalizePage(params.get('page') || 'local');
+    const requestedPage = navigation.pageFor(params.get('page'))?.id || 'overview';
     if (!target.active_url) {
         page = 'settings';
         savePage();
         render();
         return;
     }
-    page = requestedPage;
+    page = (requestedPage === 'tools' || requestedPage === 'account') ? 'overview' : requestedPage;
     savePage();
     render();
     if (usesGuest(page)) {
@@ -661,9 +719,9 @@ async function restoreLegacyVm() {
     ready = true;
     busy = verified;
     status.textContent = params.get('status') || '';
-    const requestedPage = normalizePage(params.get('page') || 'local');
-    await openPage(requestedPage !== 'network' ? requestedPage : 'local');
-    if (!verified && page !== 'settings') byId('key').focus();
+    const requestedPage = navigation.pageFor(params.get('page'))?.id;
+    await openPage(requestedPage && requestedPage !== 'network' ? requestedPage : 'overview');
+    if (!verified && page === 'overview') byId('key').focus();
     if (!verified) return;
     running = await invoke('vm_attach_workspace', { directory });
     busy = false;
@@ -674,7 +732,7 @@ async function restoreLegacyVm() {
             return;
         }
         if (page === 'tools') window.modelcatUpdateTools?.(running);
-        if (!navigation.pageFor(page)?.host) await openPage(page);
+        if ((page === 'overview' && !params.has('status')) || !navigation.pageFor(page).host) await openPage(page);
     }
 }
 
@@ -704,7 +762,7 @@ async function restore() {
             page = 'settings';
         }
         render();
-        if (isLegacyVm() && !verified && page !== 'settings') {
+        if (isLegacyVm() && !verified && page === 'overview') {
             byId('platform-status').textContent = '暂时无法读取本机的工作区状态，请重新打开 ModelCat。';
         }
     }
@@ -755,7 +813,6 @@ byId('target-mode-form')?.addEventListener('submit', async event => {
         targetInfo = view;
         bootFailed = false;
         syncTargetUi(view);
-
         if (view.mode === 'local_host') {
             verified = true;
             ready = true;
@@ -765,10 +822,10 @@ byId('target-mode-form')?.addEventListener('submit', async event => {
             startFailed = false;
             runtimeHealth = { vm_running: true, node_running: true };
             feedback.textContent = '已切换到本机轻量模式（' + view.bind + '）';
-            page = 'local';
+            page = 'overview';
             savePage();
             render();
-            loadGuest(buildTargetGuestUrl(view), 'local');
+            loadGuest(buildTargetGuestUrl(view), 'overview');
         } else if (view.mode === 'remote_vps') {
             verified = true;
             ready = true;
@@ -779,11 +836,11 @@ byId('target-mode-form')?.addEventListener('submit', async event => {
             runtimeHealth = { vm_running: true, node_running: view.healthy !== false };
             feedback.textContent = view.healthy
                 ? '已连接到远程 VPS'
-                : '已保存远程 VPS 配置（暂未检测到健康响应）';
-            page = 'local';
+                : '已保存远程 VPS 配置（暂未检测到健康响应，可在首页查看连接状态）';
+            page = 'overview';
             savePage();
             render();
-            if (view.active_url) loadGuest(buildTargetGuestUrl(view), 'local');
+            if (view.active_url) loadGuest(buildTargetGuestUrl(view), 'overview');
         } else {
             verified = false;
             running = false;
@@ -806,12 +863,12 @@ navigation.onNavigate(destination => {
     returnPath.length = 0;
     void openPage(destination, true);
 });
-
 function showWorkspaceStopping() {
     returnPath.length = 0;
+    workspaceArrival?.finishEarly();
     clearTimeout(stageTimer);
-    starting = false;
-    page = 'local';
+    handingOff = starting = false;
+    page = 'overview';
     busy = true;
     stopping = true;
     status.textContent = '';
@@ -819,7 +876,8 @@ function showWorkspaceStopping() {
 }
 
 async function stopWorkspace() {
-    if (!isLegacyVm() || busy || !running) return;
+    if (!isLegacyVm()) return;
+    if (busy || !running) return;
     showWorkspaceStopping();
     try {
         await invoke('vm_stop');
@@ -830,10 +888,9 @@ async function stopWorkspace() {
         render();
     }
 }
-
 byId('start').onclick = () => {
-    if (busy) return;
-    if (running) void openPage('local', true);
+    if (busy || handingOff) return;
+    if (running) void openPage('overview', true);
     else void startWorkspace();
 };
 byId('offline-start').onclick = byId('tools-start-workspace').onclick = startWorkspace;
@@ -857,8 +914,7 @@ byId('platform-logout').onclick = async () => {
         render();
     }
 };
-
-byId('back-to-sign-in').onclick = () => openPage('local', true);
+byId('back-to-sign-in').onclick = () => openPage('overview', true);
 byId('tools-network').onclick = byId('open-network').onclick = async event => {
     const origin = hostOrigin(event.currentTarget);
     if (!running && isLegacyVm()) await startWorkspace();
@@ -867,7 +923,6 @@ byId('tools-network').onclick = byId('open-network').onclick = async event => {
         await openPage('network', true);
     }
 };
-
 toggle.onchange = () => updateStopOnExit(toggle.checked);
 byId('exit-retry').onclick = () => updateStopOnExit();
 
@@ -911,7 +966,7 @@ byId('platform-form').onsubmit = async event => {
         await invoke('vm_verify_platform', { key: key.value });
         key.value = '';
         verified = true;
-        await openPage('local', true);
+        await openPage('overview', true);
     } catch (error) {
         verificationFailed = true;
         const message = String(error);
@@ -923,7 +978,7 @@ byId('platform-form').onsubmit = async event => {
         submit.disabled = false;
         submit.textContent = verificationFailed ? '重试验证' : '验证并继续';
         updateConnectivity();
-        if (verificationFailed && page !== 'settings') key.focus();
+        if (verificationFailed && page === 'overview') key.focus();
     }
 };
 
@@ -932,8 +987,9 @@ window.addEventListener('offline', updateConnectivity);
 
 void updateAppearance();
 Promise.all([
+    window.__TAURI__.event.listen('tauri://blur', skipWorkspaceArrival),
     window.__TAURI__.event.listen('workspace-stopping', showWorkspaceStopping),
     window.__TAURI__.event.listen('workspace-start-progress', event => {
-        if (starting) showStartupStage(event.payload);
+        if (starting && !handingOff) showStartupStage(event.payload);
     })
 ]).catch(() => {}).then(restore);

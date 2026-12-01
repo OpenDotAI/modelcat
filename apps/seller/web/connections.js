@@ -2,6 +2,7 @@
     const byId = id => document.getElementById(id);
     const addAgyBtn = byId('add-agy-btn');
     const addCodexBtn = byId('add-codex-btn');
+    const addOllamaBtn = byId('add-ollama-btn');
     const addCustomBtn = byId('add-custom-btn');
     const wizard = byId('connection-wizard');
     const wizardTitle = byId('connection-wizard-title');
@@ -114,6 +115,7 @@
     const isGeminiKey = c => c?.protocol === 'gemini_api_key';
     const isAgyFamily = c => isAntigravity(c) || isGeminiKey(c);
     const isCodexOauth = c => Boolean(c?.oauth && c?.protocol !== 'antigravity');
+    const isLocalOllama = c => c?.protocol === 'ollama';
 
     function normalizeProxyUrl(raw) {
         const trimmed = String(raw || '').trim();
@@ -247,7 +249,7 @@
     }
 
     function showSource(next, focus = false) {
-        const normalized = ['all', 'agy', 'codex'].includes(next) ? next : 'all';
+        const normalized = ['all', 'agy', 'codex', 'local'].includes(next) ? next : 'all';
         const option = sources.querySelector('input[value="' + normalized + '"]');
         if (option) option.checked = true;
         if (source !== normalized) {
@@ -389,12 +391,15 @@
     function updateFilterCounts() {
         const agyCount = connections.filter(isAgyFamily).length;
         const codexCount = connections.filter(isCodexOauth).length;
+        const localCount = connections.filter(isLocalOllama).length;
         const allEl = byId('filter-count-all');
         const agyEl = byId('filter-count-agy');
         const codexEl = byId('filter-count-codex');
+        const localEl = byId('filter-count-local');
         if (allEl) allEl.textContent = String(connections.length);
         if (agyEl) agyEl.textContent = String(agyCount);
         if (codexEl) codexEl.textContent = String(codexCount);
+        if (localEl) localEl.textContent = String(localCount);
     }
 
     function renderConnections() {
@@ -403,17 +408,27 @@
             ? connections
             : source === 'agy'
                 ? connections.filter(isAgyFamily)
-                : connections.filter(isCodexOauth);
+                : source === 'codex'
+                    ? connections.filter(isCodexOauth)
+                    : connections.filter(isLocalOllama);
 
         if (!visible.length) {
             const card = document.createElement('div');
             card.className = 'connection-empty-card';
-            const title = node('h3', source === 'agy' ? '暂无 AGY / Gemini 账号' : source === 'codex' ? '暂无 Codex 账号' : '账号池为空');
+            const title = node('h3', source === 'agy'
+                ? '暂无 AGY / Gemini 账号'
+                : source === 'codex'
+                    ? '暂无 Codex 账号'
+                    : source === 'local'
+                        ? '暂无本地模型 (Ollama)'
+                        : '尚未添加模型连接');
             const desc = node('p', source === 'agy'
                 ? '支持 Google OAuth 登录或 Gemini API Key，可为每个账号绑定独立代理出口锁。'
                 : source === 'codex'
                     ? '连接你的 ChatGPT / Codex 订阅账号，支持多账号池化与定向测试。'
-                    : '添加 AGY 或 Codex 账号后，即可在「启动台」一键启动托管会话，并享受多号池防封与 429 自动故障切换。');
+                    : source === 'local'
+                        ? '连接本机或局域网内的 Ollama 服务，自动发现本地模型并可用于本地调用或卖家中心报价。'
+                        : '添加 AGY、Codex、本地 Ollama 或兼容 API 后，即可在「本地调用」一键启动托管会话与调试，或在「卖家中心」提交报价。');
             const actions = document.createElement('div');
             actions.className = 'controls';
             if (source === 'all' || source === 'agy') {
@@ -424,6 +439,11 @@
             if (source === 'all' || source === 'codex') {
                 const btn = button('添加 Codex 账号', () => openAdd('codex', btn), 'plus');
                 if (source === 'codex') btn.className = 'primary';
+                actions.append(btn);
+            }
+            if (source === 'all' || source === 'local') {
+                const btn = button('本地模型 (Ollama)', () => openAdd('ollama', btn), 'chip');
+                if (source === 'local') btn.className = 'primary';
                 actions.append(btn);
             }
             card.append(title, desc, actions);
@@ -1086,6 +1106,8 @@
             submitConnection.textContent = editing
                 ? '保存配置'
                 : (form.elements.codexMethod.value === 'browser' ? '使用 ChatGPT 登录' : '获取设备码');
+        } else if (local) {
+            submitConnection.textContent = editing ? '检测并保存' : '检测并添加 Ollama';
         } else {
             submitConnection.textContent = '测试并保存';
         }
@@ -1103,7 +1125,7 @@
             : geminiKey
                 ? 'https://generativelanguage.googleapis.com（可选）'
                 : 'https://api.example.com';
-        form.elements.label.placeholder = agy ? 'AGY-US-01' : geminiKey ? 'Gemini-Key-01' : codexOauth ? 'Codex-01' : '自定义接口';
+        form.elements.label.placeholder = agy ? 'AGY-US-01' : geminiKey ? 'Gemini-Key-01' : codexOauth ? 'Codex-01' : local ? '本机 Ollama' : '自定义接口';
 
         if (agy && editing) renderAntigravityMeta(original);
         else renderAntigravityMeta(null);
@@ -1138,7 +1160,7 @@
         editing = '';
         drawerCategory = category;
         form.reset();
-        openWizard(trigger || (category === 'codex' ? addCodexBtn : addAgyBtn));
+        openWizard(trigger || (category === 'codex' ? addCodexBtn : category === 'ollama' ? (addOllamaBtn || addAgyBtn) : addAgyBtn));
         byId('detected-models').hidden = true;
         form.hidden = false;
         enabledInput.checked = true;
@@ -1154,6 +1176,15 @@
             authSelect.value = 'oauth';
             form.elements.protocol.value = 'responses';
             populateNetworkPolicy(null, 'dedicated_proxy', true);
+            updateProtocol();
+        } else if (category === 'ollama') {
+            wizardTitle.textContent = '添加本地模型 (Ollama)';
+            window.modelcatVisuals.setIcon(wizardTitle, 'chip');
+            authSelect.value = 'key';
+            form.elements.protocol.value = 'ollama';
+            form.elements.label.value = '本机 Ollama';
+            form.elements.base.value = 'http://127.0.0.1:11434';
+            populateNetworkPolicy(null, 'direct', false);
             updateProtocol();
         } else {
             wizardTitle.textContent = '添加自定义兼容接口';
@@ -1179,6 +1210,9 @@
         } else if (isCodexOauth(connection)) {
             drawerCategory = 'codex';
             authSelect.value = 'oauth';
+        } else if (isLocalOllama(connection)) {
+            drawerCategory = 'ollama';
+            authSelect.value = 'key';
         } else {
             drawerCategory = 'custom';
             authSelect.value = 'key';
@@ -1231,6 +1265,7 @@
 
     addAgyBtn.onclick = () => openAdd('agy', addAgyBtn);
     addCodexBtn.onclick = () => openAdd('codex', addCodexBtn);
+    if (addOllamaBtn) addOllamaBtn.onclick = () => openAdd('ollama', addOllamaBtn);
     addCustomBtn.onclick = () => openAdd('custom', addCustomBtn);
 
     const waitNotice = byId('connection-wait');
@@ -1441,6 +1476,8 @@
         const choice = debugTarget || window.modelcatConnections.choice(modelSelect.value);
         byId('destination-model').textContent = choice?.name || modelSelect.selectedOptions[0]?.text || '暂无可用模型';
         byId('destination-source').textContent = choice?.source || '';
+        const targetIcon = byId('trial-target-icon');
+        if (targetIcon) window.modelcatVisuals?.setIcon?.(targetIcon, choice?.protocol === 'ollama' ? 'chip' : 'models');
         const clientId = modelSelect.selectedOptions[0]?.dataset.clientId || modelSelect.value;
         byId('local-model-id').textContent = clientId || '暂无可用模型';
         modelSelect.disabled = !modelSelect.value || testing;
