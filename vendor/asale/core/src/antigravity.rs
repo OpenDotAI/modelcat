@@ -26,6 +26,13 @@ pub struct Account {
     pub models: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountCatalog {
+    pub project: String,
+    pub tier: Option<String>,
+    pub models: Vec<String>,
+}
+
 #[derive(Debug)]
 pub struct ApiError {
     pub status: u16,
@@ -117,16 +124,48 @@ fn default_tier(loaded: &Value) -> &str {
         .unwrap_or("free-tier")
 }
 
+fn resolved_tier(loaded: &Value) -> Option<String> {
+    loaded["currentTier"]["id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            loaded["paidTier"]["id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            loaded["allowedTiers"]
+                .as_array()
+                .and_then(|tiers| tiers.iter().find(|t| t["isDefault"] == true))
+                .and_then(|t| t["id"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_owned)
+}
+
 pub async fn resolve_project(http: &reqwest::Client, token: &str) -> anyhow::Result<String> {
     resolve_project_at(http, CONTROL, INFERENCE, token).await
 }
 
-async fn resolve_project_at(
+pub async fn resolve_project_at(
     http: &reqwest::Client,
     control: &str,
     inference: &str,
     token: &str,
 ) -> anyhow::Result<String> {
+    let (project, _) = resolve_project_with_tier_at(http, control, inference, token).await?;
+    Ok(project)
+}
+
+async fn resolve_project_with_tier_at(
+    http: &reqwest::Client,
+    control: &str,
+    inference: &str,
+    token: &str,
+) -> anyhow::Result<(String, Option<String>)> {
     let loaded = call(
         http,
         control,
@@ -135,8 +174,9 @@ async fn resolve_project_at(
         json!({"metadata":{"ideType":"ANTIGRAVITY"}}),
     )
     .await?;
+    let detected_tier = resolved_tier(&loaded);
     if let Some(id) = project(&loaded) {
-        return Ok(id);
+        return Ok((id, detected_tier));
     }
     let tier = loaded["allowedTiers"]
         .as_array()
@@ -167,9 +207,10 @@ async fn resolve_project_at(
             if let Some(error) = onboard.get("error") {
                 anyhow::bail!("Antigravity onboarding failed: {error}");
             }
-            return project(&onboard["response"])
+            let id = project(&onboard["response"])
                 .or_else(|| project(&onboard))
-                .ok_or_else(|| anyhow::anyhow!("Antigravity onboarding returned no project"));
+                .ok_or_else(|| anyhow::anyhow!("Antigravity onboarding returned no project"))?;
+            return Ok((id, detected_tier.or_else(|| Some(tier.to_owned()))));
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
@@ -181,13 +222,26 @@ pub async fn discover(http: &reqwest::Client, token: &str) -> anyhow::Result<Acc
     discover_at(http, CONTROL, INFERENCE, token).await
 }
 
-async fn discover_at(
+pub async fn discover_at(
     http: &reqwest::Client,
     control: &str,
     inference: &str,
     token: &str,
 ) -> anyhow::Result<Account> {
-    let project = resolve_project_at(http, control, inference, token).await?;
+    let catalog = discover_catalog_at(http, control, inference, token).await?;
+    Ok(Account {
+        project: catalog.project,
+        models: catalog.models,
+    })
+}
+
+pub async fn discover_catalog_at(
+    http: &reqwest::Client,
+    control: &str,
+    inference: &str,
+    token: &str,
+) -> anyhow::Result<AccountCatalog> {
+    let (project, tier) = resolve_project_with_tier_at(http, control, inference, token).await?;
     let value = call(
         http,
         inference,
@@ -196,8 +250,9 @@ async fn discover_at(
         json!({"project":project}),
     )
     .await?;
-    Ok(Account {
+    Ok(AccountCatalog {
         project,
+        tier,
         models: models(&value)?,
     })
 }
@@ -217,14 +272,24 @@ fn models(value: &Value) -> anyhow::Result<Vec<String>> {
 }
 
 pub fn url(stream: bool) -> String {
+    url_at(INFERENCE, stream)
+}
+
+pub fn url_at(inference_base: &str, stream: bool) -> String {
+    let base = inference_base.trim_end_matches('/');
     format!(
-        "{INFERENCE}:{}",
+        "{base}:{}",
         if stream {
             "streamGenerateContent?alt=sse"
         } else {
             "generateContent"
         }
     )
+}
+
+pub fn count_tokens_url_at(inference_base: &str) -> String {
+    let base = inference_base.trim_end_matches('/');
+    format!("{base}:countTokens")
 }
 
 pub fn request(body: &[u8], model: &str, project: &str, task_id: &str) -> anyhow::Result<Vec<u8>> {
@@ -673,6 +738,105 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error.to_string(), "UNSUPPORTED_CLIENT: migrate");
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn url_helpers_build_inference_and_count_tokens_endpoints() {
+        assert_eq!(
+            url_at("http://127.0.0.1:9999/v1internal", false),
+            "http://127.0.0.1:9999/v1internal:generateContent"
+        );
+        assert_eq!(
+            url_at("http://127.0.0.1:9999/v1internal/", true),
+            "http://127.0.0.1:9999/v1internal:streamGenerateContent?alt=sse"
+        );
+        assert_eq!(
+            count_tokens_url_at("http://127.0.0.1:9999/v1internal/"),
+            "http://127.0.0.1:9999/v1internal:countTokens"
+        );
+        assert_eq!(url(false), format!("{INFERENCE}:generateContent"));
+        assert_eq!(url(true), format!("{INFERENCE}:streamGenerateContent?alt=sse"));
+    }
+
+    #[tokio::test]
+    async fn discover_catalog_at_extracts_tier_in_exact_two_calls() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1internal", listener.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = calls.clone();
+
+        let server = tokio::spawn(async move {
+            let steps = [
+                (
+                    "loadCodeAssist",
+                    json!({
+                        "cloudaicompanionProject": {"id": "managed-pro"},
+                        "currentTier": {"id": "paid-tier"}
+                    }),
+                ),
+                (
+                    "fetchAvailableModels",
+                    json!({
+                        "models": {
+                            "models/gemini-2.5-pro": {},
+                            "claude-sonnet-4-5": {}
+                        }
+                    }),
+                ),
+            ];
+            for (method, body) in steps {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                calls_srv.fetch_add(1, Ordering::SeqCst);
+                let mut input = Vec::new();
+                loop {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap();
+                    assert!(n > 0);
+                    input.extend_from_slice(&buf[..n]);
+                    let raw = String::from_utf8_lossy(&input);
+                    if let Some((headers, data)) = raw.split_once("\r\n\r\n") {
+                        let length = headers
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if data.len() >= length {
+                            break;
+                        }
+                    }
+                }
+                let raw = String::from_utf8(input).unwrap();
+                assert!(raw.starts_with(&format!("POST /v1internal:{method} ")));
+                let data = body.to_string();
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",
+                            data.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let catalog = discover_catalog_at(&http, &base, &base, "tok").await.unwrap();
+        assert_eq!(catalog.project, "managed-pro");
+        assert_eq!(catalog.tier.as_deref(), Some("paid-tier"));
+        assert_eq!(catalog.models, vec!["claude-sonnet-4-5", "gemini-2.5-pro"]);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
         server.await.unwrap();
     }
 }

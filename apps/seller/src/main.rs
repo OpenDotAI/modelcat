@@ -126,6 +126,17 @@ enum Action {
     },
     /// Manage model provider connections in the running workspace.
     Connections { #[command(subcommand)] action: ConnectionAction },
+    /// Launch Antigravity CLI (agy) in a project directory pointed at local ModelCat (zero global settings mutation).
+    LaunchAgy {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        terminal: Option<String>,
+        #[arg(long)]
+        print_only: bool,
+    },
     /// Sign in to the Mac workspace using a platform key from stdin or a file.
     #[cfg(feature = "desktop")]
     Login { #[arg(long)] key_file: Option<PathBuf> },
@@ -166,6 +177,16 @@ enum ConnectionAction {
     /// Read JSON containing label, base, protocol and optionally key. Use - for stdin.
     Save { file: PathBuf, #[arg(long)] id: Option<String>, #[arg(long)] check_only: bool },
     Check { id: String },
+    /// Test a single connection directly (bypassing pool rotation) with egress & latency diagnostics.
+    Test {
+        id: String,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        no_ip: bool,
+        #[arg(long)]
+        skip_inference: bool,
+    },
     Rename { id: String, label: String },
     Refresh { id: String },
     Remove { id: String },
@@ -182,6 +203,15 @@ impl ConnectionAction {
                 (id.as_deref(), if *check_only { "?probe_only=true" } else { "" }, input)
             }
             Self::Check { id } => (Some(id.as_str()), "/check", serde_json::json!({})),
+            Self::Test { id, model, no_ip, skip_inference } => (
+                Some(id.as_str()),
+                "/test",
+                serde_json::json!({
+                    "model": model,
+                    "check_ip": !*no_ip,
+                    "skip_inference": *skip_inference,
+                }),
+            ),
             Self::Rename { id, label } => (Some(id.as_str()), "/rename", serde_json::json!({"label":label})),
             Self::Refresh { id } => (Some(id.as_str()), "/refresh", serde_json::json!({})),
             Self::Remove { id } => (Some(id.as_str()), "/remove", serde_json::json!({})),
@@ -364,23 +394,19 @@ async fn main() -> Result<()> {
                     "/api/ollama/register", serde_json::json!({"origin":url,"model":model}),
                 ),
             };
-            #[cfg(feature = "desktop")]
-            if let Some((origin, token)) = vm::workspace_connection(cli.data_dir.as_deref())? {
-                println!("{}", rpc_authenticated(&origin, path, Some(body), &token).await?);
-                return Ok(());
-            }
-            println!("{}", rpc(&base, path, Some(body)).await?);
+            println!(
+                "{}",
+                management_rpc(&base, cli.data_dir.as_deref(), path, Some(body)).await?
+            );
             Ok(())
         }
         Action::Network { action: NetworkAction::Check { provider } } => {
             let path = if provider == "claude-oauth" { "/api/proxy/claude-oauth" } else { "/api/proxy/test" };
             let body = Some(serde_json::json!({}));
-            #[cfg(feature = "desktop")]
-            if let Some((origin, token)) = vm::workspace_connection(cli.data_dir.as_deref())? {
-                println!("{}", rpc_authenticated(&origin, path, body, &token).await?);
-                return Ok(());
-            }
-            println!("{}", rpc(&base, path, body).await?);
+            println!(
+                "{}",
+                management_rpc(&base, cli.data_dir.as_deref(), path, body).await?
+            );
             Ok(())
         }
         Action::Logs { lines } => {
@@ -407,8 +433,17 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Action::ApiKey => {
+            if let Ok(local_key) = fs::read_to_string(
+                PathBuf::from(state::data_dir()).join("local-api.token"),
+            ) {
+                let trimmed = local_key.trim();
+                if !trimmed.is_empty() {
+                    println!("{trimmed}");
+                    return Ok(());
+                }
+            }
             #[cfg(feature = "desktop")]
-            if let Some((origin, token)) = vm::workspace_connection(cli.data_dir.as_deref())? {
+            if let Ok(Some((origin, token))) = vm::workspace_connection(cli.data_dir.as_deref()) {
                 let response = rpc_authenticated(&origin, "/api/local-key", None, &token).await?;
                 let key = response["key"].as_str()
                     .ok_or_else(|| anyhow::anyhow!("workspace did not return a local model API key"))?;
@@ -491,6 +526,57 @@ async fn main() -> Result<()> {
         Action::Connections { action } => {
             let (path, body) = action.request()?;
             print_response(&base,cli.data_dir.as_deref(), &path,body).await
+        }
+        Action::LaunchAgy {
+            dir,
+            model,
+            terminal,
+            print_only,
+        } => {
+            let api_key = match fs::read_to_string(
+                PathBuf::from(state::data_dir()).join("local-api.token"),
+            ) {
+                Ok(raw) if !raw.trim().is_empty() => raw.trim().to_owned(),
+                _ => {
+                    let response =
+                        management_rpc(&base, cli.data_dir.as_deref(), "/api/local-key", None)
+                            .await?;
+                    response["key"]
+                        .as_str()
+                        .context("node did not return a local model API key")?
+                        .to_owned()
+                }
+            };
+            let plan = channel_node::agy_launcher::build_launch_plan(
+                dir,
+                &base,
+                &api_key,
+                model.as_deref(),
+                &[],
+            )?;
+            if *print_only {
+                println!("{}", plan.shell_command);
+                return Ok(());
+            }
+            let target_terminal = match terminal {
+                Some(raw) => raw.parse::<channel_node::agy_launcher::TerminalApp>()?,
+                None => {
+                    let detected = channel_node::agy_launcher::detect_terminals();
+                    channel_node::agy_launcher::default_preferred_terminal(&detected)
+                }
+            };
+            let launchers_dir = PathBuf::from(state::data_dir()).join("launchers");
+            channel_node::agy_launcher::launch_in_terminal(
+                target_terminal,
+                &plan,
+                &launchers_dir,
+            )?;
+            println!(
+                "Launched AGY in {} for {}",
+                target_terminal.display_name(),
+                plan.project_dir
+            );
+            Ok(())
         }
         Action::OfferList => {
             let snapshot = management_rpc(&base, cli.data_dir.as_deref(), "/api/status", None).await?;
@@ -601,9 +687,13 @@ async fn management_rpc(
 }
 
 fn management_target(base: &str, _directory: Option<&Path>) -> Result<(String, String)> {
+    // Local Host Mode (V0.1 default): prefer local control.token directly with zero VM dependency.
+    if let Ok(token) = read_token() {
+        return Ok((base.to_owned(), token));
+    }
     #[cfg(feature = "desktop")]
     if base == "http://127.0.0.1:19701" {
-        if let Some(connection) = vm::workspace_connection(_directory)? {
+        if let Ok(Some(connection)) = vm::workspace_connection(_directory) {
             return Ok(connection);
         }
     }
@@ -635,9 +725,16 @@ async fn management_request(base: &str, path: &str, body: Option<serde_json::Val
     } else {
         http.get(format!("{base}{path}"))
     };
+    let timeout_secs = if path == "/api/inference/test" {
+        600
+    } else if path.ends_with("/test") {
+        60
+    } else {
+        30
+    };
     Ok(req
         .bearer_auth(token)
-        .timeout(Duration::from_secs(if path == "/api/inference/test" { 600 } else { 30 }))
+        .timeout(Duration::from_secs(timeout_secs))
         .send()
         .await?)
 }
@@ -738,7 +835,11 @@ async fn serve(bind: &str) -> Result<()> {
     let refresh_app = app.clone();
     let refresh = tokio::spawn(async move {
         loop {
-            refresh_app.refresh_accounts().await;
+            // AB-1: Never touch connections or Antigravity accounts in background loops.
+            // Only run legacy subscription refresh if non-VM legacy `accounts` rows exist.
+            if !refresh_app.vm_workspace && !refresh_app.accounts.read().await.is_empty() {
+                refresh_app.refresh_accounts().await;
+            }
             tokio::time::sleep(Duration::from_secs(60)).await;
         }
     });

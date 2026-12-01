@@ -1,15 +1,20 @@
 pub mod accounts;
+pub mod agy_launcher;
 mod claude_api;
 #[cfg(feature = "oauth-preview")]
 mod claude_oauth_preview;
 pub mod config;
+pub mod connection_pool;
 mod connections;
 pub mod control;
 pub mod desktop_install;
 pub mod discovery;
 pub mod gateway;
+pub mod gemini_wire;
 pub mod kiro;
+pub mod local_host;
 pub mod model_capabilities;
+pub mod net_policy;
 pub mod onboarding;
 mod offers;
 pub mod ollama;

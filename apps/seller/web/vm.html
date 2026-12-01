@@ -5,6 +5,17 @@
 <title>ModelCat</title>
 <link rel="stylesheet" href="workspace.css?v=monitor2">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
+<style>
+#target-mode-panel .section-toolbar { margin-bottom: .75rem; }
+#target-mode-selector { grid-template-columns: repeat(3, minmax(0, 1fr)); margin: 0; width: 100%; }
+#target-mode-selector span { padding: .35rem .65rem; }
+#target-mode-form { display: grid; gap: .8rem; margin-top: .5rem; }
+.target-mode-fields { display: grid; gap: .65rem; padding-top: .65rem; border-top: 1px solid var(--border); }
+.target-mode-fields p { margin: 0; }
+.target-mode-fields input { width: min(28rem, 100%); }
+.target-mode-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; padding-top: .35rem; }
+#target-mode-status:empty { display: none; }
+</style>
 <body class="workspace desktop" data-entry="loading">
 <aside class="sidebar" data-shell="host"></aside>
 <script src="navigation.js"></script>
@@ -87,6 +98,48 @@
     </section>
 </div>
 <div id="settings" hidden>
+    <section class="desktop-panel preference-group" id="target-mode-panel" aria-labelledby="target-mode-title">
+        <div class="section-toolbar">
+            <h2 class="section-title" id="target-mode-title" data-icon="network">连接目标</h2>
+            <output id="target-mode-badge" class="state-badge">本地轻量模式</output>
+        </div>
+        <form id="target-mode-form">
+            <fieldset class="segments" id="target-mode-selector" aria-labelledby="target-mode-title">
+                <label><input type="radio" name="target-mode" value="local_host" checked><span>本地轻量模式</span></label>
+                <label><input type="radio" name="target-mode" value="remote_vps"><span>远程 Linux VPS</span></label>
+                <label><input type="radio" name="target-mode" value="legacy_vm"><span>旧版虚拟机</span></label>
+            </fieldset>
+            <div id="target-local-fields" class="target-mode-fields">
+                <p class="muted">直接在本机启动轻量节点服务，无需 Lima 虚拟机或平台登录，秒开可用。</p>
+                <div class="form-field">
+                    <label for="target-local-bind">本地监听地址</label>
+                    <input id="target-local-bind" type="text" value="127.0.0.1:19701" placeholder="127.0.0.1:19701" autocomplete="off" spellcheck="false">
+                </div>
+            </div>
+            <div id="target-remote-fields" class="target-mode-fields" hidden>
+                <p class="muted">连接到已部署的远程 ModelCat Linux VPS（仅允许 https:// 或本机回环地址）。管理令牌仅加密保存在本地密钥库，不会写入配置文件。</p>
+                <div class="form-field">
+                    <label for="target-remote-url">远程 VPS 地址</label>
+                    <input id="target-remote-url" type="url" placeholder="https://modelcat.example.com" autocomplete="off" spellcheck="false">
+                </div>
+                <div class="form-field">
+                    <label for="target-remote-token">远程管理令牌（control.token）</label>
+                    <input id="target-remote-token" type="password" placeholder="输入远程节点的 control.token" autocomplete="off" spellcheck="false">
+                </div>
+                <div class="form-field">
+                    <label for="target-remote-label">节点备注（可选）</label>
+                    <input id="target-remote-label" type="text" maxlength="128" placeholder="例如：东京 VPS" autocomplete="off">
+                </div>
+            </div>
+            <div id="target-legacy-fields" class="target-mode-fields" hidden>
+                <p class="muted">使用旧版内置 Lima 虚拟机工作区（需平台 API Key 验证及虚拟磁盘空间）。</p>
+            </div>
+            <div class="controls target-mode-actions">
+                <button type="submit" id="target-mode-apply" class="primary">应用并切换</button>
+                <span id="target-mode-status" class="muted" role="status"></span>
+            </div>
+        </form>
+    </section>
     <section class="desktop-panel preference-group">
         <div class="section-toolbar">
             <h2 class="section-title" id="appearance-title">外观</h2>
@@ -98,13 +151,13 @@
         </div>
         <p id="appearance-error" role="alert" hidden></p>
     </section>
-    <section class="desktop-panel preference-group">
+    <section class="desktop-panel preference-group" data-legacy-vm-only>
         <h2 class="section-title" data-icon="folder">工作区存储</h2>
         <div class="pref-line"><div><strong>存储目录</strong><code id="path-label">正在读取</code>
             <p id="storage-hint" class="muted" hidden></p></div>
             <button id="choose" aria-describedby="storage-hint" disabled>更换目录…</button></div>
     </section>
-    <section class="desktop-panel preference-group">
+    <section class="desktop-panel preference-group" data-legacy-vm-only>
         <h2 class="section-title" data-icon="power">运行偏好</h2>
         <div class="setting-row pref-line"><div><label for="stop-on-exit">退出时关闭工作区</label>
             <p id="exit-detail" class="muted">关闭主窗口或退出 ModelCat 时，停止工作区和其中的服务。</p></div>

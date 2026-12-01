@@ -268,6 +268,9 @@ async fn finish(app: &App, s: &mut Pending) -> Result<Value> {
         protocol: Protocol::Responses,
         key,
         oauth: Some(credential),
+        antigravity: None,
+        network_policy: Default::default(),
+        enabled: true,
         models: vec![],
     };
     save_authorized(app, connection, s.target.as_deref()).await.context("保存 OAuth 连接失败")
@@ -408,7 +411,9 @@ mod tests {
                 }), None).unwrap();
                 let mut connection = Connection {
                     id: "fixture".into(), label: "fixture".into(), base: BASE.into(),
-                    protocol: Protocol::Responses, key, oauth: Some(credential), models: vec![],
+                    protocol: Protocol::Responses, key, oauth: Some(credential),
+                    antigravity: None, network_policy: Default::default(), enabled: true,
+                    models: vec![],
                 };
                 let view = save_authorized(&app, connection.clone(), None).await.unwrap();
                 assert_eq!(view["model_check_failed"], true);

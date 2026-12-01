@@ -11,6 +11,11 @@ let runtimeHealth;
 let page = 'overview';
 const returnPath = [];
 const stage = document.querySelector('.desktop-stage');
+let targetMode = 'local_host';
+let targetInfo = null;
+let switchingTarget = false;
+const isLegacyVm = () => targetMode === 'legacy_vm';
+
 function rememberOrigin(origin) {
     if (returnPath.length >= 32) returnPath.shift();
     returnPath.push(origin);
@@ -49,10 +54,81 @@ let verificationFailed = false;
 let verificationInterrupted = false;
 let savedStopOnExit = true;
 
+function buildTargetGuestUrl(view) {
+    if (!view?.active_url) return '';
+    const url = new URL(view.active_url);
+    if (view.token) url.hash = 'token=' + encodeURIComponent(view.token);
+    return url.href;
+}
+
+function selectedTargetRadio() {
+    return byId('target-mode-selector')?.querySelector('input[name="target-mode"]:checked')?.value || 'local_host';
+}
+
+function updateTargetFormFields(selected) {
+    const localFields = byId('target-local-fields');
+    const remoteFields = byId('target-remote-fields');
+    const legacyFields = byId('target-legacy-fields');
+    if (!localFields || !remoteFields || !legacyFields) return;
+    localFields.hidden = selected !== 'local_host';
+    remoteFields.hidden = selected !== 'remote_vps';
+    legacyFields.hidden = selected !== 'legacy_vm';
+    byId('target-local-bind').required = selected === 'local_host';
+    byId('target-remote-url').required = selected === 'remote_vps';
+}
+
+function syncTargetUi(view) {
+    if (!view) return;
+    const selector = byId('target-mode-selector');
+    if (selector) {
+        const radio = selector.querySelector('input[value="' + view.mode + '"]');
+        if (radio) radio.checked = true;
+    }
+    const localBind = byId('target-local-bind');
+    if (localBind && view.bind) localBind.value = view.bind;
+    const remoteUrl = byId('target-remote-url');
+    if (remoteUrl && view.remote_url != null) remoteUrl.value = view.remote_url;
+    const remoteLabel = byId('target-remote-label');
+    if (remoteLabel) remoteLabel.value = view.remote_label || '';
+    const remoteToken = byId('target-remote-token');
+    if (remoteToken) {
+        remoteToken.placeholder = view.has_remote_token
+            ? '已保存管理令牌（留空保持不变）'
+            : '输入远程节点的 control.token';
+    }
+    updateTargetFormFields(view.mode);
+    const badge = byId('target-mode-badge');
+    if (badge && window.modelcatVisuals) {
+        if (view.mode === 'local_host') {
+            window.modelcatVisuals.stateBadge(
+                badge,
+                view.healthy ? 'online' : 'idle',
+                view.healthy ? '本地轻量 · ' + (view.bind || '127.0.0.1:19701') : '本地轻量（未启动）'
+            );
+        } else if (view.mode === 'remote_vps') {
+            const prefix = view.remote_label ? view.remote_label + ' · ' : '远程 VPS · ';
+            window.modelcatVisuals.stateBadge(
+                badge,
+                view.healthy ? 'online' : 'pending',
+                prefix + (view.healthy ? '已连接' : '待连接')
+            );
+        } else {
+            window.modelcatVisuals.stateBadge(
+                badge,
+                running ? 'online' : 'idle',
+                running ? '旧版虚拟机 · 运行中' : '旧版虚拟机'
+            );
+        }
+    }
+    for (const el of document.querySelectorAll('[data-legacy-vm-only]')) {
+        el.hidden = view.mode !== 'legacy_vm';
+    }
+}
+
 function updateConnectivity() {
     const offline = navigator.onLine === false;
-    byId('internet-status').hidden = !verified || !offline;
-    if (!verified && !verifying) {
+    byId('internet-status').hidden = !isLegacyVm() || !verified || !offline;
+    if (isLegacyVm() && !verified && !verifying) {
         const feedback = byId('platform-status');
         if (offline) {
             feedback.textContent = '当前离线。首次验证需要联网，请连接网络后重试。';
@@ -66,8 +142,9 @@ function updateConnectivity() {
 }
 
 function render() {
-    const signIn = ready && !verified && page !== 'settings';
-    const showWorkspace = ready && verified && page === 'overview';
+    const legacy = isLegacyVm();
+    const signIn = legacy && ready && !verified && page !== 'settings';
+    const showWorkspace = ready && verified && page === 'overview' && (!guestReady || legacy);
     const showGuest = guestReady && usesGuest(page);
     document.body.toggleAttribute('data-guest-visible', showGuest);
     guest.inert = !showGuest;
@@ -76,30 +153,38 @@ function render() {
     renderNavigation();
     byId('entry').hidden = !signIn;
     byId('platform').hidden = !signIn;
-    byId('workspace').hidden = !showWorkspace;
-    byId('back-to-sign-in').hidden = verified || page !== 'settings';
+    byId('workspace').hidden = !showWorkspace || !legacy;
+    byId('back-to-sign-in').hidden = !legacy || verified || page !== 'settings';
     byId('account').hidden = !verified || page !== 'account';
-    byId('platform-logout').disabled = !verified || busy;
+    byId('platform-logout').disabled = !legacy || !verified || busy;
     byId('settings').hidden = page !== 'settings';
     byId('tools').hidden = !verified || page !== 'tools';
-    window.vmMonitor.setVisible(verified && running && !stopping && page === 'tools');
-    byId('offline').hidden = !ready || !verified || page === 'overview' || navigation.pageFor(page).host;
-    const feedback = byId(showWorkspace ? 'workspace-feedback' : 'host-feedback');
+    window.vmMonitor.setVisible(legacy && verified && running && !stopping && page === 'tools');
+    const showDirectPending = !legacy && ready && verified && !guestReady && (page === 'overview' || !navigation.pageFor(page).host);
+    byId('offline').hidden = legacy
+        ? (!ready || !verified || page === 'overview' || navigation.pageFor(page).host)
+        : !showDirectPending;
+    const feedback = byId(showWorkspace && legacy ? 'workspace-feedback' : 'host-feedback');
     if (status.parentNode !== feedback) feedback.append(status);
     const toolsStart = byId('tools-start-workspace');
-    byId('tool-vm-state').textContent = starting ? '启动中' : stopping ? '停止中' : running ? '运行中' : ready && !busy ? '已停止' : '正在检查…';
+    byId('tool-vm-state').textContent = !legacy
+        ? '当前为轻量模式（未启用虚拟机）'
+        : starting ? '启动中' : stopping ? '停止中' : running ? '运行中' : ready && !busy ? '已停止' : '正在检查…';
     byId('tools-network').disabled = busy || !verified;
     byId('tools-network').textContent = running ? '网络设置' : '启动并设置网络';
-    toolsStart.hidden = !ready || running;
+    toolsStart.hidden = !legacy || !ready || running;
     toolsStart.disabled = busy;
     toolsStart.querySelector('span').textContent = starting ? '正在启动…' : '启动工作区';
-    if (!running && page === 'tools') renderToolWorkspaceState();
-    window.modelcatVisuals.stateBadge(byId('account-state'), verified ? 'online' : 'idle',
-        !ready ? '正在检查' : verified ? '平台 API Key 已验证' : '尚未验证');
+    if (legacy && !running && page === 'tools') renderToolWorkspaceState();
+    window.modelcatVisuals.stateBadge(
+        byId('account-state'),
+        !legacy ? 'online' : verified ? 'online' : 'idle',
+        !legacy ? '本地轻量模式（免平台登录）' : !ready ? '正在检查' : verified ? '平台 API Key 已验证' : '尚未验证'
+    );
     byId('path-label').textContent = directory || '正在读取';
-    byId('choose').disabled = busy || running || !verified;
+    byId('choose').disabled = !legacy || busy || running || !verified;
     const storageHint = byId('storage-hint');
-    storageHint.textContent = running ? '停止工作区后可以更换目录。' : !verified && ready ? '验证平台账号后可以选择目录。' : '';
+    storageHint.textContent = !legacy ? '' : running ? '停止工作区后可以更换目录。' : !verified && ready ? '验证平台账号后可以选择目录。' : '';
     storageHint.hidden = !storageHint.textContent;
     const start = byId('start');
     start.setAttribute('aria-disabled', String(busy || handingOff));
@@ -114,12 +199,30 @@ function render() {
     const overlay = byId('workspace-power');
     overlay.hidden = start.dataset.state !== 'idle';
     window.modelcatVisuals.setIcon(overlay, 'power');
-    byId('offline-title').textContent = starting ? '工作区正在启动' : running ? '正在打开工作区' : '工作区已停止';
-    byId('offline-detail').textContent = starting || running ? '准备就绪后将自动打开此页。' : '启动本机工作区后，即可使用此功能。';
+    byId('offline-title').textContent = !legacy
+        ? (targetMode === 'remote_vps'
+            ? (targetInfo?.healthy === false ? '无法连接到远程 VPS' : '正在连接远程 VPS…')
+            : (running ? '正在加载本地节点…' : '本地节点未启动'))
+        : starting ? '工作区正在启动' : running ? '正在打开工作区' : '工作区已停止';
+    byId('offline-detail').textContent = !legacy
+        ? (targetMode === 'remote_vps'
+            ? '目标地址：' + (targetInfo?.active_url || '未配置') + '。可在「设置 → 连接目标」中检查地址与令牌，或切回本地轻量模式。'
+            : '正在连接 ' + (targetInfo?.active_url || 'http://127.0.0.1:19701') + '，如长时间未响应请在「设置 → 连接目标」中检查监听地址。')
+        : starting || running ? '准备就绪后将自动打开此页。' : '启动本机工作区后，即可使用此功能。';
+    byId('offline-start').hidden = !legacy;
     byId('offline-start').disabled = busy || (running && page !== 'tools');
     byId('open-network').disabled = !verified || busy;
-    byId('open-network').textContent = starting ? '正在启动…' : running ? '打开网络设置' : '启动并打开设置';
-    byId('network-detail').textContent = running ? '管理代理规则、工作区出口和连接检测。' : verified ? '此设置使用工作区服务，打开时将启动工作区。' : '验证平台账号后可使用工作区网络设置。';
+    byId('open-network').textContent = !legacy
+        ? '打开网络设置'
+        : starting ? '正在启动…' : running ? '打开网络设置' : '启动并打开设置';
+    byId('network-detail').textContent = !legacy
+        ? '管理全局默认代理与出站规则（账号级独立代理在模型连接中设置）。'
+        : running ? '管理代理规则、工作区出口和连接检测。' : verified ? '此设置使用工作区服务，打开时将启动工作区。' : '验证平台账号后可使用工作区网络设置。';
+    for (const el of document.querySelectorAll('[data-legacy-vm-only]')) {
+        el.hidden = !legacy;
+    }
+    const applyBtn = byId('target-mode-apply');
+    if (applyBtn) applyBtn.disabled = switchingTarget;
     updateConnectivity();
 }
 
@@ -134,6 +237,7 @@ function usesGuest(destination) {
 }
 
 function loadGuest(url, destination, fromLaunch = false) {
+    if (!url) return;
     const target = new URL(url);
     guestOrigin = target.origin;
     target.searchParams.set('desktop', '1');
@@ -144,6 +248,7 @@ function loadGuest(url, destination, fromLaunch = false) {
 }
 
 function sendToGuest(message) {
+    if (!guest.contentWindow || !guestOrigin) return;
     guest.contentWindow.postMessage(message, guestOrigin);
 }
 
@@ -209,6 +314,25 @@ window.addEventListener('modelcat-runtime', event => {
 window.addEventListener('message', event => {
     if (event.source !== guest.contentWindow || event.origin !== guestOrigin) return;
     const message = event.data;
+    if (message?.type === 'modelcat:choose-project-dir') {
+        const initial = typeof message.initial === 'string' && message.initial.trim() ? message.initial.trim() : null;
+        const port = event.ports[0];
+        invoke('choose_project_directory', { initial })
+            .then(
+                selected => {
+                    const payload = { path: selected ?? null };
+                    if (port) port.postMessage(payload);
+                    else sendToGuest({ type: 'modelcat:choose-project-dir:result', requestId: message.requestId ?? null, ...payload });
+                },
+                error => {
+                    const payload = { path: null, error: String(error) };
+                    if (port) port.postMessage(payload);
+                    else sendToGuest({ type: 'modelcat:choose-project-dir:result', requestId: message.requestId ?? null, ...payload });
+                }
+            )
+            .finally(() => port?.close());
+        return;
+    }
     if (guestReady && message?.type === 'workspace-authorization' && event.ports[0]) {
         const port = event.ports[0];
         invoke('workspace_authorization', {attempt: message.attempt})
@@ -243,7 +367,10 @@ window.addEventListener('message', event => {
             renderNavigation();
         }
     } else if (guestReady && usesGuest(page) && message?.type === 'host') {
-        if (message.action === 'stop') void stopWorkspace();
+        if (message.action === 'stop') {
+            if (isLegacyVm()) void stopWorkspace();
+            else void openPage('settings', true);
+        }
         if (message.action === 'settings') void openPage('settings', true);
         if (message.action === 'tools') {
             if (message.origin?.page === page) rememberOrigin(message.origin);
@@ -260,7 +387,7 @@ function savePage() {
 }
 
 async function openPage(destination, moveFocus = false, restoreOrigin) {
-    if (!verified && destination !== 'settings') destination = 'overview';
+    if (isLegacyVm() && !verified && destination !== 'settings') destination = 'overview';
     const next = navigation.pageFor(destination);
     if (!next) return;
     if (stopping || (!running && destination === 'network')) return;
@@ -279,7 +406,20 @@ async function openPage(destination, moveFocus = false, restoreOrigin) {
         if (opening || guestOrigin) return;
         opening = true;
         try {
-            const url = await invoke('vm_open');
+            let url = '';
+            if (targetMode === 'local_host') {
+                const started = await invoke('host_start_local');
+                targetInfo = started;
+                syncTargetUi(started);
+                url = buildTargetGuestUrl(started);
+            } else if (targetMode === 'remote_vps') {
+                const view = targetInfo?.active_url ? targetInfo : await invoke('host_target_get');
+                targetInfo = view;
+                syncTargetUi(view);
+                url = buildTargetGuestUrl(view);
+            } else {
+                url = await invoke('vm_open');
+            }
             if (url) {
                 loadGuest(url, usesGuest(page) ? page : destination);
                 return;
@@ -292,11 +432,11 @@ async function openPage(destination, moveFocus = false, restoreOrigin) {
             opening = false;
         }
     }
-    if (page === 'tools') {
+    if (page === 'tools' && isLegacyVm()) {
         window.modelcatUpdateTools?.(running);
         void loadVmLimits();
     }
-    if (page === 'account' || previous === 'account') window.modelcatUpdateAccount();
+    if (isLegacyVm() && (page === 'account' || previous === 'account')) window.modelcatUpdateAccount();
     if (moveFocus) {
         const target = restoreOrigin?.trigger || byId(verified || page === 'settings' ? 'page-title' : 'key');
         target.focus({preventScroll: true});
@@ -325,6 +465,7 @@ function showStartupStage(message) {
 }
 
 async function startWorkspace() {
+    if (!isLegacyVm()) return;
     if (busy || !verified) return;
     busy = true;
     starting = true;
@@ -379,6 +520,7 @@ byId('vm-limits').onclick = event => {
     syncResourceControls();
 };
 async function loadVmLimits(limits) {
+    if (!isLegacyVm()) return;
     const form = byId('vm-limits');
     const feedback = byId('limits-feedback');
     const fields = form.querySelector('fieldset');
@@ -426,6 +568,7 @@ async function updateAppearance(mode) {
 appearanceControl.onchange = event => void updateAppearance(event.target.value);
 
 async function updateStopOnExit(enabled) {
+    if (!isLegacyVm()) return;
     const error = byId('settings-error');
     const retry = byId('exit-retry');
     const feedback = byId('exit-save-status');
@@ -447,43 +590,200 @@ async function updateStopOnExit(enabled) {
     }
 }
 
+async function restoreLocalHost() {
+    const started = await invoke('host_start_local');
+    targetInfo = started;
+    syncTargetUi(started);
+    verified = true;
+    ready = true;
+    running = true;
+    busy = false;
+    stopping = false;
+    startFailed = false;
+    runtimeHealth = { vm_running: true, node_running: true };
+    status.textContent = params.get('status') || '';
+    const requestedPage = navigation.pageFor(params.get('page'))?.id || 'overview';
+    page = requestedPage;
+    savePage();
+    render();
+    if (usesGuest(page)) {
+        loadGuest(buildTargetGuestUrl(started), page);
+    }
+}
+
+async function restoreRemoteVps(target) {
+    verified = true;
+    ready = true;
+    running = Boolean(target.active_url);
+    busy = false;
+    stopping = false;
+    startFailed = false;
+    runtimeHealth = { vm_running: true, node_running: target.healthy !== false };
+    status.textContent = params.get('status') || '';
+    const requestedPage = navigation.pageFor(params.get('page'))?.id || 'overview';
+    if (!target.active_url) {
+        page = 'settings';
+        savePage();
+        render();
+        return;
+    }
+    page = requestedPage;
+    savePage();
+    render();
+    if (usesGuest(page)) {
+        loadGuest(buildTargetGuestUrl(target), page);
+    }
+}
+
+async function restoreLegacyVm() {
+    void updateStopOnExit();
+    verified = await invoke('vm_platform_verified');
+    if (!verified) {
+        const market = new URL('/market', await invoke('vm_platform_gateway'));
+        byId('platform-link').href = market.href;
+        byId('platform-host').textContent = market.host;
+    }
+    directory = await invoke(verified ? 'vm_workspace_directory' : 'vm_default_directory');
+    ready = true;
+    busy = verified;
+    status.textContent = params.get('status') || '';
+    const requestedPage = navigation.pageFor(params.get('page'))?.id;
+    await openPage(requestedPage && requestedPage !== 'network' ? requestedPage : 'overview');
+    if (!verified && page === 'overview') byId('key').focus();
+    if (!verified) return;
+    running = await invoke('vm_attach_workspace', {directory});
+    busy = false;
+    render();
+    if (running) {
+        if (params.get('action') === 'stop') {
+            await stopWorkspace();
+            return;
+        }
+        if (page === 'tools') window.modelcatUpdateTools?.(running);
+        if ((page === 'overview' && !params.has('status')) || !navigation.pageFor(page).host) await openPage(page);
+    }
+}
+
 async function restore() {
     try {
-        verified = await invoke('vm_platform_verified');
-        if (!verified) {
-            const market = new URL('/market', await invoke('vm_platform_gateway'));
-            byId('platform-link').href = market.href;
-            byId('platform-host').textContent = market.host;
+        const target = await invoke('host_target_get');
+        targetMode = target?.mode || 'local_host';
+        targetInfo = target;
+        syncTargetUi(target);
+
+        if (targetMode === 'local_host') {
+            await restoreLocalHost();
+            return;
         }
-        directory = await invoke(verified ? 'vm_workspace_directory' : 'vm_default_directory');
-        ready = true;
-        busy = verified;
-        status.textContent = params.get('status') || '';
-        const requestedPage = navigation.pageFor(params.get('page'))?.id;
-        await openPage(requestedPage && requestedPage !== 'network' ? requestedPage : 'overview');
-        if (!verified && page === 'overview') byId('key').focus();
-        if (!verified) return;
-        running = await invoke('vm_attach_workspace', {directory});
-        busy = false;
-        render();
-        if (running) {
-            if (params.get('action') === 'stop') {
-                await stopWorkspace();
-                return;
-            }
-            if (page === 'tools') window.modelcatUpdateTools?.(running);
-            if ((page === 'overview' && !params.has('status')) || !navigation.pageFor(page).host) await openPage(page);
+        if (targetMode === 'remote_vps') {
+            await restoreRemoteVps(target);
+            return;
         }
+        await restoreLegacyVm();
     } catch (error) {
         ready = true;
         busy = false;
         status.textContent = String(error);
+        if (!isLegacyVm()) {
+            verified = true;
+            page = 'settings';
+        }
         render();
-        if (!verified && page === 'overview') {
+        if (isLegacyVm() && !verified && page === 'overview') {
             byId('platform-status').textContent = '暂时无法读取本机的工作区状态，请重新打开 ModelCat。';
         }
     }
 }
+
+byId('target-mode-selector')?.addEventListener('change', () => {
+    updateTargetFormFields(selectedTargetRadio());
+    const feedback = byId('target-mode-status');
+    if (feedback) feedback.textContent = '';
+});
+
+byId('target-mode-form')?.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (switchingTarget) return;
+    const feedback = byId('target-mode-status');
+    const selected = selectedTargetRadio();
+    let mode;
+    let remoteToken = null;
+    if (selected === 'local_host') {
+        const bind = byId('target-local-bind').value.trim() || '127.0.0.1:19701';
+        mode = { mode: 'local_host', bind };
+    } else if (selected === 'remote_vps') {
+        const baseUrl = byId('target-remote-url').value.trim();
+        const label = byId('target-remote-label').value.trim();
+        const tokenInput = byId('target-remote-token').value.trim();
+        if (!baseUrl) {
+            feedback.textContent = '请输入远程 VPS 地址（https://...）';
+            byId('target-remote-url').focus();
+            return;
+        }
+        mode = { mode: 'remote_vps', base_url: baseUrl, label: label || null };
+        remoteToken = tokenInput || null;
+    } else {
+        mode = { mode: 'legacy_vm' };
+    }
+
+    switchingTarget = true;
+    feedback.textContent = '正在切换连接目标…';
+    render();
+    try {
+        const view = await invoke('host_target_set', { mode, remoteToken });
+        const tokenField = byId('target-remote-token');
+        if (tokenField) tokenField.value = '';
+        guestReady = false;
+        guestOrigin = '';
+        guest.removeAttribute('src');
+        targetMode = view.mode;
+        targetInfo = view;
+        syncTargetUi(view);
+        if (view.mode === 'local_host') {
+            verified = true;
+            ready = true;
+            running = true;
+            busy = false;
+            stopping = false;
+            startFailed = false;
+            runtimeHealth = { vm_running: true, node_running: true };
+            feedback.textContent = '已切换到本地轻量模式（' + view.bind + '）';
+            page = 'overview';
+            savePage();
+            render();
+            loadGuest(buildTargetGuestUrl(view), 'overview');
+        } else if (view.mode === 'remote_vps') {
+            verified = true;
+            ready = true;
+            running = Boolean(view.active_url);
+            busy = false;
+            stopping = false;
+            startFailed = false;
+            runtimeHealth = { vm_running: true, node_running: view.healthy !== false };
+            feedback.textContent = view.healthy
+                ? '已连接到远程 VPS'
+                : '已保存远程 VPS 配置（暂未检测到健康响应，可在首页查看连接状态）';
+            page = 'overview';
+            savePage();
+            render();
+            if (view.active_url) loadGuest(buildTargetGuestUrl(view), 'overview');
+        } else {
+            verified = false;
+            running = false;
+            ready = false;
+            busy = true;
+            stopping = false;
+            runtimeHealth = undefined;
+            feedback.textContent = '已切换到旧版虚拟机模式';
+            await restoreLegacyVm();
+        }
+    } catch (error) {
+        feedback.textContent = '切换失败：' + String(error);
+    } finally {
+        switchingTarget = false;
+        render();
+    }
+});
 
 navigation.onNavigate(destination => {
     returnPath.length = 0;
@@ -502,6 +802,7 @@ function showWorkspaceStopping() {
 }
 
 async function stopWorkspace() {
+    if (!isLegacyVm()) return;
     if (busy || !running) return;
     showWorkspaceStopping();
     try {
@@ -520,7 +821,7 @@ byId('start').onclick = () => {
 };
 byId('offline-start').onclick = byId('tools-start-workspace').onclick = startWorkspace;
 byId('platform-logout').onclick = async () => {
-    if (busy || !verified) return;
+    if (!isLegacyVm() || busy || !verified) return;
     busy = true;
     stopping = true;
     const button = byId('platform-logout');
@@ -540,7 +841,7 @@ byId('platform-logout').onclick = async () => {
 byId('back-to-sign-in').onclick = () => openPage('overview', true);
 byId('tools-network').onclick = byId('open-network').onclick = async event => {
     const origin = hostOrigin(event.currentTarget);
-    if (!running) await startWorkspace();
+    if (!running && isLegacyVm()) await startWorkspace();
     if (running && page === origin.page) {
         rememberOrigin(origin);
         await openPage('network', true);
@@ -550,6 +851,7 @@ toggle.onchange = () => updateStopOnExit(toggle.checked);
 byId('exit-retry').onclick = () => updateStopOnExit();
 
 byId('choose').onclick = async () => {
+    if (!isLegacyVm()) return;
     busy = true;
     render();
     try {
@@ -568,7 +870,7 @@ byId('choose').onclick = async () => {
 
 byId('platform-form').onsubmit = async event => {
     event.preventDefault();
-    if (verifying || verified) return;
+    if (!isLegacyVm() || verifying || verified) return;
     if (navigator.onLine === false) {
         updateConnectivity();
         return;
@@ -608,7 +910,6 @@ window.addEventListener('online', updateConnectivity);
 window.addEventListener('offline', updateConnectivity);
 
 void updateAppearance();
-updateStopOnExit();
 Promise.all([
     window.__TAURI__.event.listen('tauri://blur', skipWorkspaceArrival),
     window.__TAURI__.event.listen('workspace-stopping', showWorkspaceStopping),

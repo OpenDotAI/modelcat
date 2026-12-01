@@ -1,8 +1,12 @@
+pub(crate) mod antigravity;
 pub(crate) mod codex;
 mod codex_browser;
+pub(crate) mod gemini;
 use crate::{
     config::Config,
+    connection_pool::{ConnectionPool, PoolCandidate},
     keychain,
+    net_policy::{AccountNetworkPolicy, EgressMode, ProxyClientCache},
     state::{App, FailureAt, LocalRecord},
 };
 use anyhow::{anyhow, ensure, Context, Result};
@@ -31,19 +35,41 @@ pub(crate) const TRIAL_OUTPUT_TOKENS: i64 = 4096;
 const CONNECTIONS: &str = "node.model_connections";
 const MAX_CATALOG_BYTES: usize = 2 << 20;
 
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Protocol {
+pub(crate) enum Protocol {
     ChatCompletions,
     Messages,
     Responses,
     Ollama,
+    GeminiApiKey,
+    Antigravity,
 }
 
 impl Protocol {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::ChatCompletions => "chat_completions",
+            Self::Messages => "messages",
+            Self::Responses => "responses",
+            Self::Ollama => "ollama",
+            Self::GeminiApiKey => "gemini_api_key",
+            Self::Antigravity => "antigravity",
+        }
+    }
+
+    pub(crate) fn is_gemini_family(self) -> bool {
+        matches!(self, Self::GeminiApiKey | Self::Antigravity)
+    }
+
     fn offer_provider(self) -> &'static str {
         match self {
             Self::Messages => "claude",
+            Self::GeminiApiKey | Self::Antigravity => "gemini",
             Self::ChatCompletions | Self::Responses | Self::Ollama => "custom",
         }
     }
@@ -53,12 +79,13 @@ impl Protocol {
             Self::ChatCompletions | Self::Ollama => "chat/completions",
             Self::Messages => "messages",
             Self::Responses => "responses",
+            Self::GeminiApiKey | Self::Antigravity => "generateContent",
         }
     }
 
     fn authenticate(self, request: reqwest::RequestBuilder, key: &str) -> reqwest::RequestBuilder {
         match self {
-            Self::ChatCompletions | Self::Responses => {
+            Self::ChatCompletions | Self::Responses | Self::Antigravity => {
                 let mut value = HeaderValue::from_str(&format!("Bearer {}", key))
                     .expect("valid authorization header");
                 value.set_sensitive(true);
@@ -72,10 +99,21 @@ impl Protocol {
                     .header("x-api-key", value)
                     .header("anthropic-version", "2023-06-01")
             }
+            Self::GeminiApiKey => {
+                let mut value = HeaderValue::from_str(key).expect("validated Gemini API key");
+                value.set_sensitive(true);
+                request.header("x-goog-api-key", value)
+            }
         }
     }
 
     fn test_body(self, prompt: String) -> Value {
+        if self.is_gemini_family() {
+            return json!({
+                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "generationConfig": {"maxOutputTokens": TRIAL_OUTPUT_TOKENS}
+            });
+        }
         if self == Self::Responses {
             return json!({"input":prompt,"stream":false,"store":false,"max_output_tokens":TRIAL_OUTPUT_TOKENS});
         }
@@ -88,38 +126,114 @@ impl Protocol {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-struct Connection {
-    id: String,
-    label: String,
-    base: String,
-    protocol: Protocol,
-    models: Vec<String>,
-    key: String,
+pub(crate) struct Connection {
+    pub(crate) id: String,
+    pub(crate) label: String,
+    pub(crate) base: String,
+    pub(crate) protocol: Protocol,
+    pub(crate) models: Vec<String>,
+    pub(crate) key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     oauth: Option<codex::Credential>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) antigravity: Option<antigravity::Credential>,
+    #[serde(default)]
+    pub(crate) network_policy: AccountNetworkPolicy,
+    #[serde(default = "default_true")]
+    pub(crate) enabled: bool,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct ConnectionInput {
     label: String,
+    #[serde(default)]
     base: String,
     protocol: Protocol,
     #[serde(default)]
     key: String,
+    #[serde(default)]
+    network_policy: Option<AccountNetworkPolicy>,
+    #[serde(default)]
+    enabled: Option<bool>,
 }
 
-fn saved() -> Result<Vec<Connection>> {
+pub(crate) fn saved() -> Result<Vec<Connection>> {
     keychain::get(CONNECTIONS)?
         .map(|raw| serde_json::from_str(&raw).context("无法读取已保存的模型连接"))
         .transpose()
         .map(Option::unwrap_or_default)
 }
 
-fn persist(connections: &[Connection]) -> Result<()> {
+pub(crate) fn persist(connections: &[Connection]) -> Result<()> {
     keychain::set(CONNECTIONS, &serde_json::to_string(connections)?)
 }
 
-fn local_service_host(host: &str) -> bool {
+pub(crate) fn find_by_id(id: &str) -> Result<Connection> {
+    saved()?
+        .into_iter()
+        .find(|entry| entry.id == id)
+        .context("连接已删除")
+}
+
+pub(crate) fn gemini_connections() -> Result<Vec<Connection>> {
+    Ok(saved()?
+        .into_iter()
+        .filter(|c| c.protocol.is_gemini_family())
+        .collect())
+}
+
+pub(crate) fn pool_candidates() -> Result<Vec<PoolCandidate>> {
+    Ok(saved()?
+        .into_iter()
+        .map(|c| {
+            let priority = match c.protocol {
+                Protocol::Antigravity => 0,
+                Protocol::GeminiApiKey => 1,
+                _ => 2,
+            };
+            PoolCandidate {
+                id: c.id,
+                label: c.label,
+                protocol: c.protocol.as_str().to_owned(),
+                models: c.models,
+                enabled: c.enabled,
+                priority,
+            }
+        })
+        .collect())
+}
+
+pub(crate) fn redact_proxy_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(mut parsed) = Url::parse(trimmed) {
+        if parsed.password().is_some() {
+            let _ = parsed.set_password(Some("****"));
+            return parsed.into();
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn redacted_network_policy(policy: &AccountNetworkPolicy) -> AccountNetworkPolicy {
+    let mut copy = policy.clone();
+    if let EgressMode::DedicatedProxy { proxy_url } = &mut copy.mode {
+        *proxy_url = redact_proxy_url(proxy_url);
+    }
+    copy
+}
+
+fn egress_mode_str(mode: &EgressMode) -> &'static str {
+    match mode {
+        EgressMode::DedicatedProxy { .. } => "dedicated_proxy",
+        EgressMode::Direct => "direct",
+        EgressMode::InheritWorkspace => "inherit_workspace",
+    }
+}
+
+pub(crate) fn local_service_host(host: &str) -> bool {
     match host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>() {
         Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private(),
         Ok(std::net::IpAddr::V6(ip)) => ip.is_loopback() || ip.is_unique_local(),
@@ -179,42 +293,141 @@ pub(crate) fn client(config: &Config, base: &str) -> Result<Client> {
 }
 
 impl Connection {
-    fn model_id(&self, index: usize) -> String {
+    pub(crate) fn model_id(&self, index: usize) -> String {
         use sha2::{Digest, Sha256};
         let digest = Sha256::digest(self.models[index].as_bytes());
         format!("connection/{}/{:x}", self.id, digest)
     }
 
-    fn view(&self) -> Value {
+    pub(crate) fn view(&self) -> Value {
+        self.view_with_pool(None, crate::state::now())
+    }
+
+    pub(crate) fn view_with_pool(&self, pool: Option<&ConnectionPool>, now: i64) -> Value {
         let models: Vec<_> = self
             .models
             .iter()
             .enumerate()
             .map(|(index, name)| json!({"id": self.model_id(index), "name": name}))
             .collect();
-        let plan = self.oauth.as_ref()
+        let plan = self
+            .oauth
+            .as_ref()
             .and_then(|_| asale_client_core::cli_import::jwt_claims(&self.key))
-            .and_then(|claims| claims["https://api.openai.com/auth"]["chatgpt_plan_type"]
-                .as_str().filter(|s| s.len() <= 40 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
-                .map(str::to_owned));
-        json!({"plan":plan,"id":self.id,"label":self.label,"base":self.base.as_str(),"protocol":self.protocol,"oauth":self.oauth.is_some(),"offer_provider":self.protocol.offer_provider(),"models":models})
+            .and_then(|claims| {
+                claims["https://api.openai.com/auth"]["chatgpt_plan_type"]
+                    .as_str()
+                    .filter(|s| {
+                        s.len() <= 40
+                            && s.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                    })
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                self.antigravity
+                    .as_ref()
+                    .and_then(|c| c.quota_snapshot.as_ref())
+                    .and_then(|q| q.tier.clone())
+            });
+
+        let antigravity_meta = self.antigravity.as_ref().map(|c| {
+            json!({
+                "email": c.email,
+                "project": c.project,
+                "expires_at": c.expires_at,
+                "tier": c.quota_snapshot.as_ref().and_then(|q| q.tier.as_deref()),
+                "has_refresh": !c.refresh_token.is_empty(),
+            })
+        });
+
+        let pool_health = pool.map(|p| {
+            let acct = p.account_state(&self.id);
+            let auth_failed = acct.as_ref().is_some_and(|a| a.auth_failed);
+            let acct_cd = acct
+                .as_ref()
+                .and_then(|a| a.account_cooldown_until.filter(|t| *t > now));
+            let earliest_lane_cd = acct.as_ref().and_then(|a| {
+                a.lanes
+                    .values()
+                    .filter_map(|l| l.cooldown_until.filter(|t| *t > now))
+                    .min()
+            });
+            let cooldown_until = acct_cd.or(earliest_lane_cd);
+            let status = if !self.enabled {
+                "disabled"
+            } else if auth_failed {
+                "auth_failed"
+            } else if cooldown_until.is_some() {
+                "cooldown"
+            } else {
+                "healthy"
+            };
+            json!({
+                "status": status,
+                "auth_failed": auth_failed,
+                "cooldown_until": cooldown_until,
+                "retry_after_secs": cooldown_until.map(|t| (t - now).max(1)),
+                "in_use": acct.as_ref().map(|a| a.in_use).unwrap_or(0),
+            })
+        });
+
+        json!({
+            "plan": plan,
+            "id": self.id,
+            "label": self.label,
+            "base": self.base.as_str(),
+            "protocol": self.protocol,
+            "oauth": self.oauth.is_some() || self.antigravity.is_some(),
+            "offer_provider": self.protocol.offer_provider(),
+            "models": models,
+            "network_policy": redacted_network_policy(&self.network_policy),
+            "enabled": self.enabled,
+            "antigravity_meta": antigravity_meta,
+            "pool_health": pool_health,
+        })
     }
 
-    async fn discover(&self, config: &Config) -> Result<Vec<String>> {
-        if self.oauth.is_some() { return codex::discover(self, config).await; }
+    fn http_client(&self, app: &App, config: &Config, streaming: bool) -> Result<Client> {
+        if self.protocol.is_gemini_family()
+            || !matches!(self.network_policy.mode, EgressMode::InheritWorkspace)
+        {
+            return app
+                .proxy_clients
+                .client_for(&self.network_policy, config, streaming)
+                .map_err(|e| anyhow!("出口代理策略错误：{e}"));
+        }
+        client(config, &self.base)
+    }
+
+    async fn discover(&self, app: &App, config: &Config) -> Result<Vec<String>> {
+        if self.oauth.is_some() {
+            return codex::discover(self, config).await;
+        }
+        if matches!(self.protocol, Protocol::Antigravity) {
+            let endpoints = app.antigravity_endpoints().await;
+            let catalog = antigravity::discover_catalog(app, self, &endpoints).await?;
+            return Ok(catalog.models);
+        }
+        if matches!(self.protocol, Protocol::GeminiApiKey) {
+            let http = app
+                .proxy_clients
+                .client_for(&self.network_policy, config, false)
+                .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+            return gemini::discover(self, &http).await;
+        }
         if matches!(self.protocol, Protocol::Ollama) {
             return crate::ollama::discover(&crate::ollama::origin(&self.base)?)
-                .await.context("工作区无法读取 Ollama 的模型列表。请确认服务已启动，再检查地址。");
+                .await
+                .context("工作区无法读取 Ollama 的模型列表。请确认服务已启动，再检查地址。");
         }
         let url = Url::parse(&self.base)?.join("models")?;
         let host = url.host_str().unwrap_or_default();
         let local = local_service_host(host) || host.ends_with(".local");
+        let http = self.http_client(app, config, false)?;
         let response = self
             .protocol
-            .authenticate(
-                client(config, &self.base)?.get(url),
-                &self.key,
-            )
+            .authenticate(http.get(url), &self.key)
             .timeout(Duration::from_secs(15))
             .send()
             .await
@@ -222,20 +435,36 @@ impl Connection {
                 let cause = std::error::Error::source(&error);
                 let network_error = std::iter::successors(cause, |&e| e.source())
                     .filter_map(|e| e.downcast_ref::<std::io::Error>())
-                    .any(|e| matches!(e.kind(), std::io::ErrorKind::ConnectionRefused
-                        | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::TimedOut
-                        | std::io::ErrorKind::NetworkUnreachable | std::io::ErrorKind::HostUnreachable
-                        | std::io::ErrorKind::PermissionDenied));
+                    .any(|e| {
+                        matches!(
+                            e.kind(),
+                            std::io::ErrorKind::ConnectionRefused
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::TimedOut
+                                | std::io::ErrorKind::NetworkUnreachable
+                                | std::io::ErrorKind::HostUnreachable
+                                | std::io::ErrorKind::PermissionDenied
+                        )
+                    });
                 if local && (error.is_timeout() || network_error) {
                     anyhow!(LocalServiceUnavailable)
                 } else {
                     anyhow!("工作区无法连接此服务")
                 }
             })?;
-        if matches!(response.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-            return Err(anyhow!("服务拒绝了 API Key。请检查密钥是否有效，以及是否有读取模型的权限。"));
+        if matches!(
+            response.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ) {
+            return Err(anyhow!(
+                "服务拒绝了 API Key。请检查密钥是否有效，以及是否有读取模型的权限。"
+            ));
         }
-        ensure!(response.status().is_success(), "读取模型列表失败（HTTP {}）", response.status().as_u16());
+        ensure!(
+            response.status().is_success(),
+            "读取模型列表失败（HTTP {}）",
+            response.status().as_u16()
+        );
         let mut stream = response.bytes_stream();
         let mut data = Vec::new();
         while let Some(chunk) = stream.next().await {
@@ -246,8 +475,8 @@ impl Connection {
             );
             data.extend_from_slice(&chunk);
         }
-        let listing: Value =
-            serde_json::from_slice(&data).map_err(|_| anyhow!("服务返回的模型列表格式不受支持"))?;
+        let listing: Value = serde_json::from_slice(&data)
+            .map_err(|_| anyhow!("服务返回的模型列表格式不受支持"))?;
         let mut models: Vec<String> = listing["data"]
             .as_array()
             .into_iter()
@@ -267,8 +496,15 @@ pub(crate) fn views() -> Result<Vec<Value>> {
     Ok(saved()?.iter().map(Connection::view).collect())
 }
 
-pub(crate) async fn list() -> Response {
-    match views() {
+pub(crate) fn views_with_pool(pool: &ConnectionPool, now: i64) -> Result<Vec<Value>> {
+    Ok(saved()?
+        .iter()
+        .map(|c| c.view_with_pool(Some(pool), now))
+        .collect())
+}
+
+pub(crate) async fn list(State(app): State<Arc<App>>) -> Response {
+    match views_with_pool(&app.connection_pool, crate::state::now()) {
         Ok(connections) => Json(json!({"connections":connections})).into_response(),
         Err(error) => failure(StatusCode::INTERNAL_SERVER_ERROR, error),
     }
@@ -314,12 +550,35 @@ async fn test_and_save(app: &App, id: Option<String>, input: ConnectionInput, te
     } else {
         save_connection(app, id, input).await
     } {
-        Ok(connection) => Json(connection.view()).into_response(),
+        Ok(connection) => Json(connection.view_with_pool(Some(&app.connection_pool), crate::state::now())).into_response(),
         Err(error) if error.is::<LocalServiceUnavailable>() => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"error":{"code":"local_service_unreachable","message":error.to_string()}})),
         ).into_response(),
         Err(error) => failure(StatusCode::BAD_REQUEST, error),
+    }
+}
+
+fn merge_network_policy(
+    incoming: Option<AccountNetworkPolicy>,
+    original: Option<&Connection>,
+) -> AccountNetworkPolicy {
+    match (incoming, original) {
+        (Some(mut policy), Some(orig)) => {
+            if let (
+                EgressMode::DedicatedProxy { proxy_url: inc_url },
+                EgressMode::DedicatedProxy { proxy_url: orig_url },
+            ) = (&mut policy.mode, &orig.network_policy.mode)
+            {
+                if inc_url.trim() == redact_proxy_url(orig_url) {
+                    *inc_url = orig_url.clone();
+                }
+            }
+            policy
+        }
+        (Some(policy), None) => policy,
+        (None, Some(orig)) => orig.network_policy.clone(),
+        (None, None) => AccountNetworkPolicy::default(),
     }
 }
 
@@ -337,18 +596,52 @@ async fn tested_connection(
                 .context("连接已删除")
         })
         .transpose()?;
-    ensure!(original.as_ref().is_none_or(|c| c.oauth.is_none()), "请通过重新授权更新 OAuth 连接");
-    let base: String = if input.protocol == Protocol::Ollama {
-        crate::ollama::origin(&input.base)?
-    } else {
-        base_url(&input.base)?
-    }
-    .into();
+    ensure!(
+        original.as_ref().is_none_or(|c| c.oauth.is_none()),
+        "请通过重新授权更新 OAuth 连接"
+    );
+
     let label = input.label.trim();
     ensure!(
         !label.is_empty() && label.chars().count() <= 64,
         "连接名称须为 1 到 64 个字符"
     );
+
+    let config = app.config.read().await.clone();
+    let network_policy = merge_network_policy(input.network_policy, original.as_ref());
+    ProxyClientCache::resolve_proxy(&network_policy, &config)
+        .map_err(|e| anyhow!("出口代理配置无效：{e}"))?;
+
+    // Updating an existing Antigravity connection's metadata/proxy/enabled state
+    // preserves OAuth tokens & cached project without triggering re-auth or extra Google calls.
+    if input.protocol == Protocol::Antigravity {
+        let orig = original
+            .clone()
+            .filter(|c| c.protocol == Protocol::Antigravity)
+            .context("请通过 Antigravity OAuth 登录流程添加连接")?;
+        let mut updated = orig.clone();
+        updated.label = label.to_owned();
+        updated.network_policy = network_policy;
+        if let Some(enabled) = input.enabled {
+            updated.enabled = enabled;
+        }
+        return Ok((updated, Some(orig)));
+    }
+    ensure!(
+        original
+            .as_ref()
+            .is_none_or(|c| c.protocol != Protocol::Antigravity),
+        "无法更改 Antigravity OAuth 连接的协议类型"
+    );
+
+    let base: String = if input.protocol == Protocol::Ollama {
+        crate::ollama::origin(&input.base)?.into()
+    } else if input.protocol == Protocol::GeminiApiKey {
+        gemini::normalize_base(&input.base)?
+    } else {
+        base_url(&input.base)?.into()
+    };
+
     let local = matches!(input.protocol, Protocol::Ollama);
     let key = if local {
         ""
@@ -366,6 +659,10 @@ async fn tested_connection(
             || (!key.is_empty() && key.len() <= 4096 && key.bytes().all(|b| b.is_ascii_graphic())),
         "请输入有效的 API Key"
     );
+    let enabled = input
+        .enabled
+        .or_else(|| original.as_ref().map(|c| c.enabled))
+        .unwrap_or(true);
     let mut connection = Connection {
         id: id.unwrap_or_else(|| Uuid::new_v4().simple().to_string()),
         label: label.to_owned(),
@@ -374,9 +671,11 @@ async fn tested_connection(
         models: vec![],
         key: key.to_owned(),
         oauth: None,
+        antigravity: None,
+        network_policy,
+        enabled,
     };
-    let config = app.config.read().await.clone();
-    connection.models = connection.discover(&config).await?;
+    connection.models = connection.discover(app, &config).await?;
     Ok((connection, original))
 }
 
@@ -424,7 +723,7 @@ pub(crate) async fn rename(
     let result = saved().and_then(|mut entries| {
         let entry = entries.iter_mut().find(|entry| entry.id == id).context("连接已删除")?;
         entry.label = label.to_owned();
-        let view = entry.view();
+        let view = entry.view_with_pool(Some(&app.connection_pool), crate::state::now());
         persist(&entries)?;
         Ok(view)
     });
@@ -434,9 +733,24 @@ pub(crate) async fn rename(
     }
 }
 
+pub(crate) async fn refresh(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
+    let conn = match find_by_id(&id) {
+        Ok(c) => c,
+        Err(err) => return failure(StatusCode::NOT_FOUND, err),
+    };
+    if conn.protocol == Protocol::Antigravity {
+        let endpoints = app.antigravity_endpoints().await;
+        return match antigravity::ensure_fresh(&app, &id, true, &endpoints).await {
+            Ok(updated) => Json(updated.view_with_pool(Some(&app.connection_pool), crate::state::now())).into_response(),
+            Err(err) => failure(StatusCode::BAD_REQUEST, format!("{err:#}")),
+        };
+    }
+    codex::refresh(State(app), Path(id)).await
+}
+
 pub(crate) async fn recheck(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
     match check_saved(&app, id).await {
-        Ok(connection) => Json(connection.view()).into_response(),
+        Ok(connection) => Json(connection.view_with_pool(Some(&app.connection_pool), crate::state::now())).into_response(),
         Err(error) => failure(StatusCode::BAD_REQUEST, error),
     }
 }
@@ -447,8 +761,46 @@ async fn check_saved(app: &App, id: String) -> Result<Connection> {
         .find(|entry| entry.id == id)
         .context("连接已删除")?;
     let config = app.config.read().await.clone();
-    if connection.oauth.is_some() { connection = codex::fresh(app, &id, false).await?; }
-    let models = connection.discover(&config).await?;
+    if connection.protocol == Protocol::Antigravity {
+        let endpoints = app.antigravity_endpoints().await;
+        let catalog = antigravity::discover_catalog(app, &connection, &endpoints).await?;
+        let ts = crate::state::now();
+        let _guard = app.connection_setup.lock().await;
+        let mut entries = saved()?;
+        let entry = entries
+            .iter_mut()
+            .find(|entry| entry.id == id)
+            .context("连接已删除")?;
+        entry.models = catalog.models;
+        if let Some(cred) = entry.antigravity.as_mut() {
+            cred.project = Some(catalog.project);
+            cred.project_resolved_at = Some(ts);
+            cred.models_cached_at = Some(ts);
+            let snapshot = antigravity::QuotaSnapshot {
+                updated_at: ts,
+                tier: catalog.tier,
+                model_resets: cred
+                    .quota_snapshot
+                    .as_ref()
+                    .map(|q| q.model_resets.clone())
+                    .unwrap_or_default(),
+                remaining_fraction: cred
+                    .quota_snapshot
+                    .as_ref()
+                    .map(|q| q.remaining_fraction.clone())
+                    .unwrap_or_default(),
+            };
+            cred.quota_snapshot = Some(snapshot.clone());
+            app.connection_pool.update_quota_snapshot(&id, snapshot);
+        }
+        let updated = entry.clone();
+        persist(&entries)?;
+        return Ok(updated);
+    }
+    if connection.oauth.is_some() {
+        connection = codex::fresh(app, &id, false).await?;
+    }
+    let models = connection.discover(app, &config).await?;
     let _guard = app.connection_setup.lock().await;
     let mut entries = saved()?;
     let entry = entries
@@ -463,7 +815,12 @@ async fn check_saved(app: &App, id: String) -> Result<Connection> {
 }
 
 fn same_settings(a: &Connection, b: &Connection) -> bool {
-    a.base == b.base && a.label == b.label && a.protocol == b.protocol && a.key == b.key
+    a.base == b.base
+        && a.label == b.label
+        && a.protocol == b.protocol
+        && a.key == b.key
+        && a.network_policy == b.network_policy
+        && a.enabled == b.enabled
 }
 
 pub(crate) async fn remove(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
@@ -478,28 +835,35 @@ pub(crate) async fn remove(State(app): State<Arc<App>>, Path(id): Path<String>) 
     }
 }
 
-/// Map unambiguous upstream names to stable per-connection route IDs.
+/// Map upstream model names to pinned IDs (when unique) or `pool/<name>` aliases (when offered
+/// by 2+ enabled connections) while keeping every pinned `connection/<id>/<hash>` route intact.
 pub(crate) fn local_ids(reserved: &std::collections::HashSet<&str>)
     -> (Vec<String>, std::collections::BTreeMap<String, String>)
 {
     let entries = saved().unwrap_or_default();
     let mut ids = Vec::new();
     let mut aliases = std::collections::BTreeMap::new();
-    let mut seen = std::collections::HashSet::new();
-    for connection in &entries {
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for connection in entries.iter().filter(|c| c.enabled) {
         for (index, name) in connection.models.iter().enumerate() {
             let id = connection.model_id(index);
             if !is_model_id(name) && !reserved.contains(name.as_str()) {
-                if seen.insert(name) {
+                let count = counts.entry(name.clone()).or_insert(0);
+                *count += 1;
+                if *count == 1 {
                     aliases.insert(name.clone(), id.clone());
                 } else {
-                    aliases.remove(name);
+                    aliases.insert(name.clone(), format!("pool/{name}"));
                 }
             }
             ids.push(id);
         }
     }
     (ids, aliases)
+}
+
+pub(crate) fn resolve_connection_model(id: &str) -> Result<(Connection, String)> {
+    resolve(id)
 }
 
 fn resolve(id: &str) -> Result<(Connection, String)> {
@@ -524,7 +888,12 @@ pub(crate) fn is_model_id(id: &str) -> bool {
 }
 
 pub(crate) fn can_serve(provider: &str, id: &str) -> bool {
-    resolve(id).is_ok_and(|(connection, _)| connection.oauth.is_none() && connection.protocol.offer_provider() == provider)
+    resolve(id).is_ok_and(|(connection, _)| {
+        connection.enabled
+            && connection.oauth.is_none()
+            && connection.antigravity.is_none()
+            && connection.protocol.offer_provider() == provider
+    })
 }
 
 pub(crate) struct SaleRoute {
@@ -573,7 +942,10 @@ impl TokenProvider for SaleRoute {
 pub(crate) async fn sale_route(app: &App, payload: &mut HttpRequestPayload) -> Result<SaleRoute> {
     use base64::{engine::general_purpose::STANDARD, Engine};
     let (connection, model) = resolve(&payload.model)?;
-    ensure!(connection.oauth.is_none(), "此账号用于本地调用");
+    ensure!(
+        connection.enabled && connection.oauth.is_none() && connection.antigravity.is_none(),
+        "此账号用于本地调用"
+    );
     let protocol = connection.protocol;
     ensure!(
         payload.upstream.provider == protocol.offer_provider(),
@@ -666,6 +1038,9 @@ pub(crate) async fn run_trial_with_trace(app: Arc<App>, id: &str, prompt: &str, 
 pub(crate) async fn proxy(app: Arc<App>, id: &str, path: &str, body: Value) -> Response {
     match resolve(id) {
         Ok((connection, model)) => {
+            if !connection.enabled {
+                return failure(StatusCode::SERVICE_UNAVAILABLE, "该模型连接已停用");
+            }
             let resource = match path.strip_prefix("/v1/") {
                 Some("messages") if connection.protocol == Protocol::Ollama => "messages",
                 Some(path) if path == connection.protocol.resource() => connection.protocol.resource(),
@@ -675,6 +1050,682 @@ pub(crate) async fn proxy(app: Arc<App>, id: &str, path: &str, body: Value) -> R
         }
         Err(error) => failure(StatusCode::NOT_FOUND, error),
     }
+}
+
+/// Route a pooled raw model name (`pool/<model>`) on `/v1/*` endpoints using `app.connection_pool`.
+pub(crate) async fn proxy_pooled(app: Arc<App>, model: &str, path: &str, body: Value) -> Response {
+    let entries = match saved() {
+        Ok(list) => list,
+        Err(err) => return failure(StatusCode::INTERNAL_SERVER_ERROR, err),
+    };
+    let wanted_suffix = path.strip_prefix("/v1/").unwrap_or("");
+    let matching: Vec<Connection> = entries
+        .into_iter()
+        .filter(|c| {
+            c.enabled
+                && !c.protocol.is_gemini_family()
+                && c.models.iter().any(|m| m == model)
+                && (c.protocol.resource() == wanted_suffix
+                    || (c.protocol == Protocol::Ollama && wanted_suffix == "messages"))
+        })
+        .collect();
+    if matching.is_empty() {
+        return failure(StatusCode::NOT_FOUND, "未找到支持该模型与协议的可用连接");
+    }
+    let candidates: Vec<PoolCandidate> = matching
+        .iter()
+        .map(|c| PoolCandidate {
+            id: c.id.clone(),
+            label: c.label.clone(),
+            protocol: c.protocol.as_str().to_owned(),
+            models: c.models.clone(),
+            enabled: c.enabled,
+            priority: 1,
+        })
+        .collect();
+    let now = crate::state::now();
+    let exclude = std::collections::HashSet::new();
+    let Some((cand, mut lease)) =
+        app.connection_pool
+            .acquire(&candidates, model, None, None, &exclude, now)
+    else {
+        return failure(StatusCode::TOO_MANY_REQUESTS, "该模型的可用连接正在冷却中");
+    };
+    let Some(connection) = matching.into_iter().find(|c| c.id == cand.id) else {
+        return failure(StatusCode::NOT_FOUND, "模型连接已删除");
+    };
+    let resource = if connection.protocol == Protocol::Ollama && wanted_suffix == "messages" {
+        "messages"
+    } else {
+        connection.protocol.resource()
+    };
+    let response = forward(app.clone(), connection, model.to_owned(), resource, body, None).await;
+    if response.status().is_success() {
+        app.connection_pool.record_success(&mut lease, None, crate::state::now());
+    } else if response.status() == StatusCode::TOO_MANY_REQUESTS {
+        app.connection_pool.record_error(
+            &mut lease,
+            asale_client_core::pool::UpstreamErrorKind::RateLimited { reset_at: None },
+            "upstream 429",
+            false,
+            crate::state::now(),
+        );
+    } else if response.status().is_server_error() {
+        app.connection_pool.record_error(
+            &mut lease,
+            asale_client_core::pool::UpstreamErrorKind::ServerError,
+            &format!("upstream {}", response.status().as_u16()),
+            false,
+            crate::state::now(),
+        );
+    } else {
+        app.connection_pool.record_success(&mut lease, None, crate::state::now());
+    }
+    response
+}
+
+#[derive(Default, Deserialize)]
+pub(crate) struct TestConnectionInput {
+    #[serde(default)]
+    pub(crate) model: Option<String>,
+    #[serde(default)]
+    pub(crate) check_ip: Option<bool>,
+    #[serde(default)]
+    pub(crate) skip_inference: Option<bool>,
+    #[serde(default)]
+    pub(crate) ip_probe_url: Option<String>,
+}
+
+/// Single-account targeted diagnostic probe (`POST /api/connections/:id/test`).
+/// Bypasses `ConnectionPool` rotation, strictly uses `app.proxy_clients.client_for`
+/// (fail-closed, AB-2), optionally probes egress IP, verifies token/project, and
+/// optionally executes a minimal inference ping reporting TTFT & status diagnostics.
+pub(crate) async fn test_connection(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    raw_body: Bytes,
+) -> Response {
+    let input: TestConnectionInput = if raw_body.trim_ascii().is_empty() {
+        TestConnectionInput::default()
+    } else {
+        match serde_json::from_slice(&raw_body) {
+            Ok(v) => v,
+            Err(err) => return failure(StatusCode::BAD_REQUEST, format!("请求体 JSON 无效：{err}")),
+        }
+    };
+
+    let mut conn = match find_by_id(&id) {
+        Ok(c) => c,
+        Err(_) => return failure(StatusCode::NOT_FOUND, "连接不存在"),
+    };
+
+    let started = Instant::now();
+    let now_ts = crate::state::now();
+    let egress_mode = egress_mode_str(&conn.network_policy.mode);
+    let strict_egress_lock = conn.network_policy.strict_egress_lock;
+
+    let mut model_tested = input
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_start_matches("models/").to_owned())
+        .or_else(|| conn.models.first().cloned());
+
+    let acct_state = app.connection_pool.account_state(&conn.id);
+    let mut cooldown_until: Option<i64> = acct_state.as_ref().and_then(|a| {
+        let acct_cd = a.account_cooldown_until.filter(|t| *t > now_ts);
+        let lane_cd = model_tested
+            .as_deref()
+            .and_then(|m| a.lanes.get(m))
+            .and_then(|l| l.cooldown_until.filter(|t| *t > now_ts))
+            .or_else(|| {
+                a.lanes
+                    .values()
+                    .filter_map(|l| l.cooldown_until.filter(|t| *t > now_ts))
+                    .min()
+            });
+        match (acct_cd, lane_cd) {
+            (Some(x), Some(y)) => Some(x.max(y)),
+            (x, y) => x.or(y),
+        }
+    });
+    let mut retry_after_secs: Option<i64> = cooldown_until.map(|t| (t - now_ts).max(1));
+
+    let conn_id = conn.id.clone();
+    let conn_label = conn.label.clone();
+    let conn_protocol_str = conn.protocol.as_str();
+
+    let mut proxy_ok: Option<bool> = None;
+    let mut egress_ip: Option<String> = None;
+    let mut proxy_latency_ms: Option<u64> = None;
+    let mut token_valid: Option<bool>;
+    let mut token_expires_at: Option<i64> = conn.antigravity.as_ref().map(|c| c.expires_at);
+    let mut project: Option<String> = conn.antigravity.as_ref().and_then(|c| c.project.clone());
+    let mut http_status: Option<u16> = None;
+    let mut ttft_ms: Option<u64> = None;
+    let mut ok = false;
+    let status: &str;
+    let mut error_msg: Option<String> = None;
+
+    let cfg = app.config.read().await.clone();
+
+    let build_report = |ok: bool,
+                        status: &str,
+                        egress_proxy: Option<String>,
+                        proxy_ok: Option<bool>,
+                        egress_ip: Option<String>,
+                        proxy_latency_ms: Option<u64>,
+                        token_valid: Option<bool>,
+                        token_expires_at: Option<i64>,
+                        project: Option<String>,
+                        model_tested: Option<String>,
+                        http_status: Option<u16>,
+                        ttft_ms: Option<u64>,
+                        cooldown_until: Option<i64>,
+                        retry_after_secs: Option<i64>,
+                        error: Option<String>| {
+        Json(json!({
+            "connection_id": conn_id,
+            "label": conn_label,
+            "protocol": conn_protocol_str,
+            "ok": ok,
+            "status": status,
+            "egress_mode": egress_mode,
+            "egress_proxy": egress_proxy,
+            "strict_egress_lock": strict_egress_lock,
+            "proxy_ok": proxy_ok,
+            "egress_ip": egress_ip,
+            "proxy_latency_ms": proxy_latency_ms,
+            "token_valid": token_valid,
+            "token_expires_at": token_expires_at,
+            "project": project,
+            "model_tested": model_tested,
+            "http_status": http_status,
+            "ttft_ms": ttft_ms,
+            "total_ms": started.elapsed().as_millis() as u64,
+            "cooldown_until": cooldown_until,
+            "retry_after_secs": retry_after_secs,
+            "error": error,
+        }))
+        .into_response()
+    };
+
+    // Step 1: Resolve strict per-account proxy client (fail-closed, AB-2).
+    let resolved_proxy = match ProxyClientCache::resolve_proxy(&conn.network_policy, &cfg) {
+        Ok(p) => p,
+        Err(err) => {
+            return build_report(
+                false,
+                "proxy_misconfigured",
+                None,
+                Some(false),
+                None,
+                None,
+                None,
+                token_expires_at,
+                project,
+                model_tested,
+                None,
+                None,
+                cooldown_until,
+                retry_after_secs,
+                Some(err.to_string()),
+            );
+        }
+    };
+    let egress_proxy: Option<String> = resolved_proxy.as_deref().map(redact_proxy_url);
+
+    let http = match app
+        .proxy_clients
+        .client_for(&conn.network_policy, &cfg, false)
+    {
+        Ok(c) => c,
+        Err(err) => {
+            return build_report(
+                false,
+                "proxy_misconfigured",
+                egress_proxy,
+                Some(false),
+                None,
+                None,
+                None,
+                token_expires_at,
+                project,
+                model_tested,
+                None,
+                None,
+                cooldown_until,
+                retry_after_secs,
+                Some(err.to_string()),
+            );
+        }
+    };
+
+    // Step 2: Optional egress IP probe strictly through `http`.
+    let probe_url = input
+        .ip_probe_url
+        .as_deref()
+        .or(conn.network_policy.ip_probe_url.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if input.check_ip != Some(false) {
+        if let Some(url) = probe_url {
+            match ProxyClientCache::probe_egress_ip(&http, url).await {
+                Ok((ip, lat_ms)) => {
+                    egress_ip = Some(ip);
+                    proxy_latency_ms = Some(lat_ms);
+                    proxy_ok = Some(true);
+                }
+                Err(err) => {
+                    return build_report(
+                        false,
+                        "proxy_unreachable",
+                        egress_proxy,
+                        Some(false),
+                        None,
+                        None,
+                        None,
+                        token_expires_at,
+                        project,
+                        model_tested,
+                        None,
+                        None,
+                        cooldown_until,
+                        retry_after_secs,
+                        Some(format!("代理不可达或出口 IP 探测失败：{err}")),
+                    );
+                }
+            }
+        }
+    }
+
+    // Step 3: Protocol-specific credential / project / inference probe.
+    let skip_inference = input.skip_inference == Some(true);
+    match conn.protocol {
+        Protocol::Antigravity => {
+            let endpoints = app.antigravity_endpoints().await;
+            match antigravity::ensure_fresh(&app, &conn.id, false, &endpoints).await {
+                Ok(fresh) => {
+                    conn = fresh;
+                    token_valid = Some(true);
+                    token_expires_at = conn.antigravity.as_ref().map(|c| c.expires_at);
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    let is_auth = msg.contains("被拒绝")
+                        || msg.contains("HTTP 400")
+                        || msg.contains("HTTP 401")
+                        || msg.contains("HTTP 403")
+                        || msg.contains("invalid_grant")
+                        || msg.contains("缺少刷新令牌");
+                    token_valid = Some(false);
+                    if !is_auth {
+                        proxy_ok = Some(false);
+                    }
+                    return build_report(
+                        false,
+                        if is_auth { "auth_expired" } else { "proxy_unreachable" },
+                        egress_proxy,
+                        proxy_ok,
+                        egress_ip,
+                        proxy_latency_ms,
+                        token_valid,
+                        token_expires_at,
+                        project,
+                        model_tested,
+                        None,
+                        None,
+                        cooldown_until,
+                        retry_after_secs,
+                        Some(msg),
+                    );
+                }
+            }
+
+            let resolved_proj = match antigravity::ensure_project(&app, &conn.id, &endpoints).await {
+                Ok((updated, proj)) => {
+                    conn = updated;
+                    project = Some(proj.clone());
+                    proj
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    let st = if let Some(api_err) = err.downcast_ref::<asale_client_core::antigravity::ApiError>() {
+                        http_status = Some(api_err.status);
+                        match api_err.status {
+                            401 | 403 => {
+                                token_valid = Some(false);
+                                "auth_expired"
+                            }
+                            429 => "rate_limited",
+                            _ => "upstream_error",
+                        }
+                    } else {
+                        proxy_ok = Some(false);
+                        "proxy_unreachable"
+                    };
+                    return build_report(
+                        false,
+                        st,
+                        egress_proxy,
+                        proxy_ok,
+                        egress_ip,
+                        proxy_latency_ms,
+                        token_valid,
+                        token_expires_at,
+                        project,
+                        model_tested,
+                        http_status,
+                        None,
+                        cooldown_until,
+                        retry_after_secs,
+                        Some(msg),
+                    );
+                }
+            };
+
+            if skip_inference {
+                ok = true;
+                status = "healthy";
+                proxy_ok = proxy_ok.or(Some(true));
+            } else {
+                let model = model_tested
+                    .clone()
+                    .unwrap_or_else(|| "gemini-2.5-flash".to_owned());
+                model_tested = Some(model.clone());
+                let raw_req = serde_json::to_vec(&json!({
+                    "contents": [{"role": "user", "parts": [{"text": "Reply with OK."}]}],
+                    "generationConfig": {"maxOutputTokens": 8}
+                }))
+                .unwrap_or_default();
+                let wrapped = match asale_client_core::antigravity::request(
+                    &raw_req,
+                    &model,
+                    &resolved_proj,
+                    &Uuid::new_v4().simple().to_string(),
+                ) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        return build_report(
+                            false,
+                            "upstream_error",
+                            egress_proxy,
+                            proxy_ok,
+                            egress_ip,
+                            proxy_latency_ms,
+                            token_valid,
+                            token_expires_at,
+                            project,
+                            model_tested,
+                            None,
+                            None,
+                            cooldown_until,
+                            retry_after_secs,
+                            Some(err.to_string()),
+                        );
+                    }
+                };
+                let url = asale_client_core::antigravity::url_at(&endpoints.inference_base, false);
+                let req_start = Instant::now();
+                match http
+                    .post(&url)
+                    .bearer_auth(&conn.key)
+                    .header("user-agent", asale_client_core::antigravity::user_agent())
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .timeout(Duration::from_secs(30))
+                    .body(wrapped)
+                    .send()
+                    .await
+                {
+                    Ok(resp) => {
+                        ttft_ms = Some(req_start.elapsed().as_millis() as u64);
+                        proxy_ok = Some(true);
+                        let code = resp.status();
+                        http_status = Some(code.as_u16());
+                        let headers = resp.headers().clone();
+                        let body_bytes = resp.bytes().await.unwrap_or_default();
+                        if code.is_success() {
+                            ok = true;
+                            status = "healthy";
+                        } else if matches!(code, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                            token_valid = Some(false);
+                            status = "auth_expired";
+                            error_msg = Some(format!("Antigravity 返回 HTTP {}", code.as_u16()));
+                        } else if code == StatusCode::TOO_MANY_REQUESTS {
+                            status = "rate_limited";
+                            let now_after = crate::state::now();
+                            let reset_at = crate::connection_pool::parse_retry_after(
+                                &headers,
+                                &body_bytes,
+                                now_after,
+                            );
+                            if let Some(ts) = reset_at {
+                                cooldown_until = Some(ts);
+                                retry_after_secs = Some((ts - now_after).max(1));
+                            }
+                            error_msg = Some("上游限流（HTTP 429）".into());
+                        } else {
+                            status = "upstream_error";
+                            error_msg = Some(format!("Antigravity 返回 HTTP {}", code.as_u16()));
+                        }
+                    }
+                    Err(err) => {
+                        proxy_ok = Some(false);
+                        status = "proxy_unreachable";
+                        error_msg = Some(format!("请求失败（代理或上游不可达）：{err}"));
+                    }
+                }
+            }
+        }
+        Protocol::GeminiApiKey => {
+            token_valid = Some(!conn.key.is_empty());
+            if skip_inference {
+                ok = true;
+                status = "healthy";
+                proxy_ok = proxy_ok.or(Some(true));
+            } else {
+                let model = model_tested
+                    .clone()
+                    .unwrap_or_else(|| "gemini-2.5-flash".to_owned());
+                model_tested = Some(model.clone());
+                let url = match gemini::endpoint_url(&conn.base, &model, "generateContent", false) {
+                    Ok(u) => u,
+                    Err(err) => {
+                        return build_report(
+                            false,
+                            "upstream_error",
+                            egress_proxy,
+                            proxy_ok,
+                            egress_ip,
+                            proxy_latency_ms,
+                            token_valid,
+                            token_expires_at,
+                            project,
+                            model_tested,
+                            None,
+                            None,
+                            cooldown_until,
+                            retry_after_secs,
+                            Some(err.to_string()),
+                        );
+                    }
+                };
+                let body = json!({
+                    "contents": [{"role": "user", "parts": [{"text": "Reply with OK."}]}],
+                    "generationConfig": {"maxOutputTokens": 8}
+                });
+                let req_start = Instant::now();
+                match http
+                    .post(url)
+                    .header("x-goog-api-key", &conn.key)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .timeout(Duration::from_secs(30))
+                    .json(&body)
+                    .send()
+                    .await
+                {
+                    Ok(resp) => {
+                        ttft_ms = Some(req_start.elapsed().as_millis() as u64);
+                        proxy_ok = Some(true);
+                        let code = resp.status();
+                        http_status = Some(code.as_u16());
+                        let headers = resp.headers().clone();
+                        let body_bytes = resp.bytes().await.unwrap_or_default();
+                        if code.is_success() {
+                            ok = true;
+                            status = "healthy";
+                        } else if matches!(code, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                            token_valid = Some(false);
+                            status = "auth_expired";
+                            error_msg = Some(format!("Gemini API 拒绝密钥（HTTP {}）", code.as_u16()));
+                        } else if code == StatusCode::TOO_MANY_REQUESTS {
+                            status = "rate_limited";
+                            let now_after = crate::state::now();
+                            if let Some(ts) = crate::connection_pool::parse_retry_after(
+                                &headers,
+                                &body_bytes,
+                                now_after,
+                            ) {
+                                cooldown_until = Some(ts);
+                                retry_after_secs = Some((ts - now_after).max(1));
+                            }
+                            error_msg = Some("Gemini API 限流（HTTP 429）".into());
+                        } else {
+                            status = "upstream_error";
+                            error_msg = Some(format!("Gemini API 返回 HTTP {}", code.as_u16()));
+                        }
+                    }
+                    Err(err) => {
+                        proxy_ok = Some(false);
+                        status = "proxy_unreachable";
+                        error_msg = Some(format!("请求失败（代理或上游不可达）：{err}"));
+                    }
+                }
+            }
+        }
+        _ => {
+            token_valid = Some(conn.protocol == Protocol::Ollama || !conn.key.is_empty());
+            if skip_inference {
+                ok = true;
+                status = "healthy";
+                proxy_ok = proxy_ok.or(Some(true));
+            } else {
+                let Some(model) = model_tested.clone() else {
+                    return build_report(
+                        false,
+                        "upstream_error",
+                        egress_proxy,
+                        proxy_ok,
+                        egress_ip,
+                        proxy_latency_ms,
+                        token_valid,
+                        token_expires_at,
+                        project,
+                        model_tested,
+                        None,
+                        None,
+                        cooldown_until,
+                        retry_after_secs,
+                        Some("此连接没有可测试的模型".into()),
+                    );
+                };
+                let resource = conn.protocol.resource();
+                let endpoint = match Url::parse(&conn.base).and_then(|base| {
+                    if conn.protocol == Protocol::Ollama {
+                        base.join("v1/")?.join(resource)
+                    } else {
+                        base.join(resource)
+                    }
+                }) {
+                    Ok(u) => u,
+                    Err(err) => {
+                        return build_report(
+                            false,
+                            "upstream_error",
+                            egress_proxy,
+                            proxy_ok,
+                            egress_ip,
+                            proxy_latency_ms,
+                            token_valid,
+                            token_expires_at,
+                            project,
+                            model_tested,
+                            None,
+                            None,
+                            cooldown_until,
+                            retry_after_secs,
+                            Some(err.to_string()),
+                        );
+                    }
+                };
+                let mut body = conn.protocol.test_body("Reply with OK.".into());
+                body["model"] = json!(model);
+                let client_to_use = if conn.protocol == Protocol::Ollama {
+                    crate::ollama::client().clone()
+                } else {
+                    http
+                };
+                let req_start = Instant::now();
+                let req = if conn.oauth.is_some() {
+                    codex::authorize(&conn, client_to_use.post(endpoint))
+                } else {
+                    conn.protocol.authenticate(client_to_use.post(endpoint), &conn.key)
+                };
+                match req
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .timeout(Duration::from_secs(30))
+                    .json(&body)
+                    .send()
+                    .await
+                {
+                    Ok(resp) => {
+                        ttft_ms = Some(req_start.elapsed().as_millis() as u64);
+                        proxy_ok = Some(true);
+                        let code = resp.status();
+                        http_status = Some(code.as_u16());
+                        if code.is_success() {
+                            ok = true;
+                            status = "healthy";
+                        } else if matches!(code, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                            token_valid = Some(false);
+                            status = "auth_expired";
+                            error_msg = Some(format!("上游认证失败（HTTP {}）", code.as_u16()));
+                        } else if code == StatusCode::TOO_MANY_REQUESTS {
+                            status = "rate_limited";
+                            error_msg = Some("上游限流（HTTP 429）".into());
+                        } else {
+                            status = "upstream_error";
+                            error_msg = Some(format!("上游返回 HTTP {}", code.as_u16()));
+                        }
+                    }
+                    Err(err) => {
+                        proxy_ok = Some(false);
+                        status = "proxy_unreachable";
+                        error_msg = Some(format!("请求失败：{err}"));
+                    }
+                }
+            }
+        }
+    }
+
+    build_report(
+        ok,
+        status,
+        egress_proxy,
+        proxy_ok,
+        egress_ip,
+        proxy_latency_ms,
+        token_valid,
+        token_expires_at,
+        project,
+        model_tested,
+        http_status,
+        ttft_ms,
+        cooldown_until,
+        retry_after_secs,
+        error_msg,
+    )
 }
 
 fn failure(status: StatusCode, error: impl std::fmt::Display) -> Response {
@@ -761,7 +1812,10 @@ async fn forward(
                 base.join("v1/")?.join(resource)?,
             ));
         }
-        Ok((client(&config, &connection.base)?, base.join(resource)?))
+        Ok((
+            connection.http_client(&app, &config, body["stream"] == true)?,
+            base.join(resource)?,
+        ))
     };
     let (client, endpoint) = match route() {
         Ok(value) => value,
@@ -909,7 +1963,22 @@ pub(crate) async fn trace_response(
     response
 }
 
-fn read_usage(value: &Value, record: &mut LocalRecord) {
+pub(crate) fn read_usage(value: &Value, record: &mut LocalRecord) {
+    if let Some(meta) = value
+        .get("usageMetadata")
+        .or_else(|| value.pointer("/response/usageMetadata"))
+    {
+        if let Some(tokens) = meta["promptTokenCount"].as_i64() {
+            record.input_tokens = tokens;
+        }
+        if let Some(tokens) = meta["candidatesTokenCount"].as_i64() {
+            record.output_tokens = tokens;
+        }
+        if let Some(tokens) = meta["cachedContentTokenCount"].as_i64() {
+            record.cache_tokens = tokens;
+        }
+        return;
+    }
     let usage = value.get("usage")
         .or_else(|| value.pointer("/message/usage"))
         .or_else(|| value.pointer("/response/usage"));
@@ -966,6 +2035,7 @@ mod tests {
                 let input = |key: &str| ConnectionInput {
                     label: "test".into(), base: format!("http://{address}"),
                     protocol: Protocol::Responses, key: key.into(),
+                    network_policy: None, enabled: None,
                 };
                 let save = |key: &str, probe_only| test_and_save(&app, None, input(key), ConnectionTest { probe_only });
                 let response = save("fixture", false).await;
@@ -1006,7 +2076,8 @@ mod tests {
                 let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
                 let app = App::open_for_mode(true).await.unwrap();
                 let connection = save_connection(&app, None, ConnectionInput { label:"local".into(),
-                    base, protocol:Protocol::Responses, key:"fixture".into() }).await.unwrap();
+                    base, protocol:Protocol::Responses, key:"fixture".into(),
+                    network_policy: None, enabled: None }).await.unwrap();
                 let reply = run_trial_with_trace(app, &connection.model_id(0), "long answer", None, false).await;
                 assert_eq!(reply.status(), StatusCode::OK);
                 let body = axum::body::to_bytes(reply.into_body(), 65536).await.unwrap();
@@ -1028,6 +2099,8 @@ mod tests {
                     base: base.into(),
                     protocol: Protocol::Ollama,
                     key: String::new(),
+                    network_policy: None,
+                    enabled: None,
                 };
                 let app = App::open_for_mode(true).await.unwrap();
                 let a = save_connection(&app, None, input("First", &first))
@@ -1042,8 +2115,27 @@ mod tests {
                     .unwrap();
                 assert_ne!(a.model_id(0), b.model_id(0));
                 let (routes, aliases) = app.local_catalog().await;
-                assert!(!aliases.contains_key("same-model"));
+                assert_eq!(
+                    aliases.get("same-model").map(String::as_str),
+                    Some("pool/same-model")
+                );
                 assert!(routes.contains(&a.model_id(0)) && routes.contains(&b.model_id(0)));
+                let pooled_reply = proxy_pooled(
+                    app.clone(),
+                    "same-model",
+                    "/v1/chat/completions",
+                    json!({"messages":[{"role":"user","content":"ping"}]}),
+                )
+                .await;
+                assert_eq!(pooled_reply.status(), StatusCode::OK);
+                let pooled_bytes = axum::body::to_bytes(pooled_reply.into_body(), 4096)
+                    .await
+                    .unwrap();
+                let pooled_payload: Value = serde_json::from_slice(&pooled_bytes).unwrap();
+                assert!(matches!(
+                    pooled_payload["choices"][0]["message"]["content"].as_str(),
+                    Some("first endpoint" | "second endpoint")
+                ));
                 let make_request = |connection: &Connection| {
                     let path = "/v1/chat/completions";
                     let id = connection.model_id(0);
@@ -1101,6 +2193,8 @@ mod tests {
                     base: address,
                     protocol: Protocol::Ollama,
                     key: String::new(),
+                    network_policy: None,
+                    enabled: None,
                 }).await.unwrap();
                 let model = connection.model_id(0);
                 let request = json!({"messages":[{"role":"user","content":"ping"}]});
@@ -1124,5 +2218,35 @@ mod tests {
                     StatusCode::BAD_GATEWAY, FailureAt::ModelRoute).await;
             });
         });
+    }
+
+    #[test]
+    fn connection_serde_is_backwards_compatible_and_reads_gemini_usage() {
+        let legacy_json = json!({
+            "id": "old-1",
+            "label": "Legacy",
+            "base": "https://api.example.com/v1/",
+            "protocol": "chat_completions",
+            "models": ["gpt-4o"],
+            "key": "sk-test"
+        });
+        let conn: Connection = serde_json::from_value(legacy_json).unwrap();
+        assert!(conn.enabled);
+        assert!(conn.antigravity.is_none());
+        assert_eq!(conn.network_policy, AccountNetworkPolicy::default());
+
+        let mut record = LocalRecord::default();
+        read_usage(
+            &json!({"usageMetadata":{"promptTokenCount":42,"candidatesTokenCount":17,"cachedContentTokenCount":9}}),
+            &mut record,
+        );
+        assert_eq!((record.input_tokens, record.output_tokens, record.cache_tokens), (42, 17, 9));
+
+        let mut wrapped = LocalRecord::default();
+        read_usage(
+            &json!({"response":{"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5}}}),
+            &mut wrapped,
+        );
+        assert_eq!((wrapped.input_tokens, wrapped.output_tokens), (10, 5));
     }
 }

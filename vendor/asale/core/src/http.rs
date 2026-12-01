@@ -208,6 +208,49 @@ pub fn build(proxy: Option<&str>) -> reqwest::Client {
     build_inner(proxy, false)
 }
 
+/// Normalize `socks5://` to `socks5h://` so DNS resolves through the proxy
+/// instead of leaking locally.
+fn normalize_proxy_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("socks5://") {
+        format!("socks5h://{rest}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Fail-closed HTTP client builder for per-account egress locking.
+///
+/// - Always calls `.no_proxy()` first so ambient env/OS proxies never leak in.
+/// - Normalizes `socks5://` to `socks5h://` so DNS resolves through the proxy.
+/// - Disables redirects to prevent cross-host credential leakage.
+/// - Attaches `LOCAL_NO_PROXY` ONLY when `bypass_loopback == true` (ignoring ambient `NO_PROXY`).
+/// - Returns `Err` on invalid proxy URL or client build error (NEVER falls back to direct).
+pub fn build_strict(
+    proxy: Option<&str>,
+    connect_timeout: Duration,
+    request_timeout: Option<Duration>,
+    bypass_loopback: bool,
+) -> Result<reqwest::Client, String> {
+    let mut b = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(connect_timeout);
+    if let Some(timeout) = request_timeout {
+        b = b.timeout(timeout);
+    }
+    if let Some(raw) = proxy {
+        validate(raw)?;
+        let normalized = normalize_proxy_url(raw);
+        let mut p = reqwest::Proxy::all(&normalized).map_err(|e| e.to_string())?;
+        if bypass_loopback {
+            p = p.no_proxy(reqwest::NoProxy::from_string(LOCAL_NO_PROXY));
+        }
+        b = b.proxy(p);
+    }
+    b.build().map_err(|e| e.to_string())
+}
+
 /// `identify_to_asale` adds the version header the platform's minimum-version
 /// gate reads. Only for asale's own hosts: a provider has no use for our build
 /// number, and every header we add to a provider request is one more thing that
@@ -377,6 +420,31 @@ fn system_proxy() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl EnvRestore {
+        fn capture(keys: &[&'static str]) -> Self {
+            Self(keys.iter().map(|&k| (k, std::env::var_os(k))).collect())
+        }
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            for (k, v) in &self.0 {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
 
     fn clear_env() {
         for k in PROXY_KEYS {
@@ -387,6 +455,8 @@ mod tests {
     /// Env and the preference are process-global, so the cases share one test.
     #[test]
     fn resolution_order() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = EnvRestore::capture(&PROXY_KEYS);
         clear_env();
         set_preference(ProxyPref::Auto);
         // With nothing set the OS decides (possibly "none"); asserting a fixed
@@ -468,5 +538,195 @@ mod tests {
         // Must degrade to direct rather than panic the refresh loop.
         let _ = build(Some("not a url"));
         let _ = build(None);
+    }
+
+    async fn spawn_http_responder(
+        status: &'static str,
+        extra_headers: &'static str,
+        body: &'static str,
+    ) -> (std::net::SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        (addr, hits, handle)
+    }
+
+    #[test]
+    fn build_strict_rejects_invalid_proxy_urls() {
+        for bad in ["", "   ", "127.0.0.1:7890", "ftp://127.0.0.1:21", "http://", "not a url"] {
+            let err = build_strict(
+                Some(bad),
+                Duration::from_secs(5),
+                Some(Duration::from_secs(10)),
+                true,
+            )
+            .expect_err(&format!("expected error for invalid proxy {bad:?}"));
+            assert!(!err.is_empty());
+        }
+    }
+
+    #[test]
+    fn build_strict_normalizes_socks5_to_socks5h() {
+        assert_eq!(normalize_proxy_url("socks5://127.0.0.1:1080"), "socks5h://127.0.0.1:1080");
+        assert_eq!(normalize_proxy_url("  socks5://user:pass@127.0.0.1:1080  "), "socks5h://user:pass@127.0.0.1:1080");
+        assert_eq!(normalize_proxy_url("socks5h://127.0.0.1:1080"), "socks5h://127.0.0.1:1080");
+        assert_eq!(normalize_proxy_url("http://127.0.0.1:7890"), "http://127.0.0.1:7890");
+        assert!(build_strict(
+            Some("socks5://127.0.0.1:1080"),
+            Duration::from_secs(5),
+            None,
+            true,
+        )
+        .is_ok());
+    }
+
+    #[tokio::test]
+    async fn build_strict_disables_redirects() {
+        let (target_addr, target_hits, target_handle) =
+            spawn_http_responder("200 OK", "", "secret").await;
+        let location = Box::leak(format!("Location: http://{target_addr}/secret\r\n").into_boxed_str());
+        let (redir_addr, redir_hits, redir_handle) =
+            spawn_http_responder("302 Found", location, "").await;
+
+        let client = build_strict(
+            None,
+            Duration::from_secs(2),
+            Some(Duration::from_secs(5)),
+            true,
+        )
+        .unwrap();
+        let resp = client.get(format!("http://{redir_addr}/start")).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+        assert_eq!(redir_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+
+        redir_handle.abort();
+        target_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn build_strict_unreachable_proxy_fails_closed_despite_env_proxy() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = EnvRestore::capture(&["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy", "NO_PROXY", "no_proxy"]);
+
+        let (working_proxy_addr, working_proxy_hits, working_proxy_handle) =
+            spawn_http_responder("200 OK", "", "via-env-proxy").await;
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let working_url = format!("http://{working_proxy_addr}");
+        std::env::set_var("HTTPS_PROXY", &working_url);
+        std::env::set_var("HTTP_PROXY", &working_url);
+        std::env::set_var("https_proxy", &working_url);
+        std::env::set_var("http_proxy", &working_url);
+        // Also pollute NO_PROXY with the target domain to confirm build_strict ignores ambient NO_PROXY.
+        std::env::set_var("NO_PROXY", "target.fixture.invalid");
+
+        let client = build_strict(
+            Some(&format!("http://{dead_addr}")),
+            Duration::from_secs(2),
+            Some(Duration::from_secs(2)),
+            true,
+        )
+        .unwrap();
+
+        let err = client
+            .get("http://target.fixture.invalid/v1/test")
+            .send()
+            .await
+            .expect_err("unreachable dedicated proxy must fail closed");
+        assert!(err.is_connect() || err.is_request() || err.is_timeout());
+        assert_eq!(
+            working_proxy_hits.load(Ordering::SeqCst),
+            0,
+            "ambient HTTPS_PROXY/HTTP_PROXY must never be used as fallback"
+        );
+
+        working_proxy_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn build_strict_bypass_loopback_flag_is_respected() {
+        let (proxy_addr, proxy_hits, proxy_handle) =
+            spawn_http_responder("200 OK", "", "via-proxy").await;
+        let (target_addr, target_hits, target_handle) =
+            spawn_http_responder("200 OK", "", "direct-loopback").await;
+
+        let proxy_url = format!("http://{proxy_addr}");
+
+        // bypass_loopback == true: loopback goes direct, non-loopback uses proxy.
+        let bypass_client = build_strict(
+            Some(&proxy_url),
+            Duration::from_secs(2),
+            Some(Duration::from_secs(5)),
+            true,
+        )
+        .unwrap();
+        let body = bypass_client
+            .get(format!("http://{target_addr}/local"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, "direct-loopback");
+        assert_eq!(target_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 0);
+
+        let body = bypass_client
+            .get("http://upstream.fixture.invalid/remote")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, "via-proxy");
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+
+        // bypass_loopback == false: even loopback traffic routes through the proxy.
+        let strict_loopback_client = build_strict(
+            Some(&proxy_url),
+            Duration::from_secs(2),
+            Some(Duration::from_secs(5)),
+            false,
+        )
+        .unwrap();
+        let body = strict_loopback_client
+            .get(format!("http://{target_addr}/local"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, "via-proxy");
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(target_hits.load(Ordering::SeqCst), 1);
+
+        proxy_handle.abort();
+        target_handle.abort();
     }
 }

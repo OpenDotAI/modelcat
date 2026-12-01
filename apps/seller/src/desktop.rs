@@ -1,15 +1,69 @@
 use crate::vm;
 use anyhow::Result;
+use channel_node::local_host::{LocalHostState, TargetMode, TargetModeView, TARGET_MODE_FILE};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem, MenuItemKind, Submenu};
 use tauri::window::Color;
 use tauri::{Manager, Theme, WebviewUrl, WebviewWindowBuilder};
+
+static VM_MONITOR_STARTED: AtomicBool = AtomicBool::new(false);
+
+fn ensure_vm_monitor_started(app: &tauri::AppHandle) {
+    if !VM_MONITOR_STARTED.swap(true, Ordering::SeqCst) {
+        tauri::async_runtime::spawn(vm::monitor_workspace(app.clone()));
+    }
+}
+
+fn handle_desktop_quit(app: &tauri::AppHandle) {
+    let local_host = app.state::<Arc<LocalHostState>>().inner().clone();
+    if local_host.is_legacy_vm() {
+        vm::stop_workspace(app, true);
+        return;
+    }
+    if !local_host.begin_exit() {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        local_host.shutdown_local_host().await;
+        app.exit(0);
+    });
+}
+
+fn handle_system_exit(app: &tauri::AppHandle) {
+    let local_host = app.state::<Arc<LocalHostState>>().inner().clone();
+    if local_host.is_legacy_vm() {
+        vm::stop_workspace_on_system_exit(app);
+    } else {
+        local_host.shutdown_local_host_blocking();
+    }
+}
+
+fn handle_stop_workspace(app: &tauri::AppHandle) {
+    let local_host = app.state::<Arc<LocalHostState>>().inner().clone();
+    if local_host.is_legacy_vm() {
+        vm::stop_workspace(app, false);
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        local_host.shutdown_local_host().await;
+        if let Some(window) = app.get_webview_window("main") {
+            let url = tauri::Url::parse("tauri://localhost/vm.html?page=settings").unwrap();
+            let _ = window.navigate(url);
+            let _ = window.set_focus();
+        }
+    });
+}
 
 #[cfg(target_os = "macos")]
 fn install_quit_shortcut(app: &tauri::AppHandle) {
     static APP: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
     extern "C" fn quit() {
         if let Some(app) = APP.get() {
-            vm::stop_workspace(app, true);
+            handle_desktop_quit(app);
         }
     }
     extern "C" {
@@ -18,6 +72,125 @@ fn install_quit_shortcut(app: &tauri::AppHandle) {
     if APP.set(app.clone()).is_ok() {
         // Tauri calls setup on the AppKit main thread.
         unsafe { modelcat_install_quit_shortcut(quit) };
+    }
+}
+
+#[tauri::command]
+async fn host_target_get(
+    state: tauri::State<'_, Arc<LocalHostState>>,
+) -> std::result::Result<TargetModeView, String> {
+    Ok(state.current_view().await)
+}
+
+#[tauri::command]
+async fn host_target_set(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<LocalHostState>>,
+    mode: TargetMode,
+    remote_token: Option<String>,
+) -> std::result::Result<TargetModeView, String> {
+    if window.label() != "main" {
+        return Err("请在 ModelCat 主窗口切换连接目标".into());
+    }
+    let view = state
+        .set_target_mode(mode, remote_token)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    if view.mode == "legacy_vm" {
+        ensure_vm_monitor_started(&app);
+    }
+    Ok(view)
+}
+
+#[tauri::command]
+async fn host_start_local(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, Arc<LocalHostState>>,
+) -> std::result::Result<TargetModeView, String> {
+    if window.label() != "main" {
+        return Err("请在 ModelCat 主窗口启动本地服务".into());
+    }
+    state
+        .start_local_host()
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[cfg(target_os = "macos")]
+fn choose_macos_project_directory(initial: Option<&str>) -> Result<Option<String>> {
+    use anyhow::Context;
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSModalResponseCancel, NSModalResponseOK, NSOpenPanel};
+    use objc2_foundation::{NSString, NSURL};
+    use std::path::Path;
+
+    let main_thread = MainThreadMarker::new().context("无法在主线程打开目录选择器")?;
+    let panel = NSOpenPanel::openPanel(main_thread);
+    panel.setCanChooseFiles(false);
+    panel.setCanChooseDirectories(true);
+    panel.setAllowsMultipleSelection(false);
+    panel.setPrompt(Some(&NSString::from_str("选择项目目录")));
+    panel.setMessage(Some(&NSString::from_str(
+        "选择要通过 ModelCat 启动的本地代码项目目录。",
+    )));
+
+    let initial_dir = initial
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_dir()));
+    if let Some(dir) = initial_dir.as_deref().and_then(Path::to_str) {
+        panel.setDirectoryURL(Some(&NSURL::fileURLWithPath_isDirectory(
+            &NSString::from_str(dir),
+            true,
+        )));
+    }
+
+    let response = panel.runModal();
+    if response == NSModalResponseCancel {
+        return Ok(None);
+    }
+    anyhow::ensure!(response == NSModalResponseOK, "无法打开项目目录选择器");
+    let selected = panel
+        .URL()
+        .and_then(|url| url.path())
+        .context("无法读取所选项目目录")?
+        .to_string();
+    anyhow::ensure!(
+        !selected.chars().any(|c| c.is_control()),
+        "项目目录路径包含非法控制字符"
+    );
+    let path = PathBuf::from(&selected);
+    anyhow::ensure!(path.is_dir(), "所选路径不是有效目录");
+    Ok(Some(selected))
+}
+
+#[tauri::command]
+async fn choose_project_directory(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    initial: Option<String>,
+) -> std::result::Result<Option<String>, String> {
+    if window.label() != "main" {
+        return Err("请在 ModelCat 主窗口选择项目目录".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.run_on_main_thread(move || {
+            let _ = tx.send(choose_macos_project_directory(initial.as_deref()));
+        })
+        .map_err(|error| error.to_string())?;
+        rx.await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| format!("{error:#}"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, initial);
+        Err("此平台暂不支持图形目录选择器".into())
     }
 }
 
@@ -118,14 +291,21 @@ fn open_login(url: &tauri::Url) {
         let _ = std::process::Command::new("open").arg(url.as_str()).spawn();
     }
 }
+
 pub fn run() -> Result<()> {
-    let state = std::sync::Arc::new(vm::VmState::default());
+    let state = Arc::new(vm::VmState::default());
+    let local_host = Arc::new(LocalHostState::default());
     let result = tauri::Builder::default()
         .manage(state)
+        .manage(local_host)
         .manage(crate::codex_login::CodexLogin::default())
         .manage(crate::codex_login::AuthorizationWindows::default())
         .invoke_handler(tauri::generate_handler![
             desktop_appearance,
+            host_target_get,
+            host_target_set,
+            host_start_local,
+            choose_project_directory,
             vm::vm_default_directory,
             vm::vm_workspace_directory,
             vm::vm_choose_directory,
@@ -166,10 +346,10 @@ pub fn run() -> Result<()> {
         })
         .on_menu_event(|app, event| {
             if event.id() == "desktop-quit" {
-                vm::stop_workspace(app, true);
+                handle_desktop_quit(app);
             }
             if event.id() == "stop-workspace" {
-                vm::stop_workspace(app, false);
+                handle_stop_workspace(app);
             }
             let page = match event.id().as_ref() {
                 "desktop-settings" => "settings",
@@ -192,20 +372,35 @@ pub fn run() -> Result<()> {
             } else {
                 "ModelCat"
             };
+            let target_config = app
+                .path()
+                .app_config_dir()
+                .map(|dir| dir.join(TARGET_MODE_FILE))
+                .unwrap_or_else(|_| {
+                    PathBuf::from(channel_node::state::data_dir()).join(TARGET_MODE_FILE)
+                });
+            let local_host = app.state::<Arc<LocalHostState>>().inner().clone();
+            let initial_mode = local_host.configure_path(target_config);
+
             let appearance = saved_appearance(app.handle()).unwrap_or_default();
             app.set_theme(appearance.theme());
+            let nav_host = local_host.clone();
             let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("vm.html".into()))
                 .title(title)
                 .inner_size(1120.0, 780.0)
                 .min_inner_size(800.0, 600.0)
                 .incognito(true)
                 .disable_drag_drop_handler()
-                .on_navigation(|target| {
-                    if (target.scheme() == "tauri" && target.host_str() == Some("localhost"))
-                        || (target.scheme() == "http"
-                            && target.host_str() == Some("127.0.0.1")
-                            && target.port() == Some(vm::workspace_host_port()))
-                    {
+                .on_navigation(move |target| {
+                    let allowed_tauri =
+                        target.scheme() == "tauri" && target.host_str() == Some("localhost");
+                    let allowed_target =
+                        nav_host.is_origin_allowed(&target.origin().ascii_serialization());
+                    let allowed_legacy_vm = nav_host.is_legacy_vm()
+                        && target.scheme() == "http"
+                        && target.host_str() == Some("127.0.0.1")
+                        && target.port() == Some(vm::workspace_host_port());
+                    if allowed_tauri || allowed_target || allowed_legacy_vm {
                         true
                     } else {
                         open_login(target);
@@ -227,7 +422,9 @@ pub fn run() -> Result<()> {
             }
             #[cfg(target_os = "macos")]
             install_quit_shortcut(app.handle());
-            tauri::async_runtime::spawn(vm::monitor_workspace(app.handle().clone()));
+            if matches!(initial_mode, TargetMode::LegacyVm) {
+                ensure_vm_monitor_started(app.handle());
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -236,7 +433,7 @@ pub fn run() -> Result<()> {
             }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                vm::stop_workspace(window.app_handle(), true);
+                handle_desktop_quit(window.app_handle());
             }
             if let tauri::WindowEvent::ThemeChanged(theme) = event {
                 let _ = window.set_background_color(Some(canvas_color(*theme)));
@@ -250,10 +447,10 @@ pub fn run() -> Result<()> {
         match event {
             tauri::RunEvent::ExitRequested { code: None, api, .. } => {
                 api.prevent_exit();
-                vm::stop_workspace(app, true);
+                handle_desktop_quit(app);
             }
             // macOS can skip ExitRequested for a system quit such as Dock → Quit.
-            tauri::RunEvent::Exit => vm::stop_workspace_on_system_exit(app),
+            tauri::RunEvent::Exit => handle_system_exit(app),
             _ => {}
         }
     });

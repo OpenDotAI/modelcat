@@ -72,6 +72,25 @@ pub enum FailureAt {
     ModelRoute,
     Model,
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AntigravityEndpoints {
+    pub authorize_url: String,
+    pub token_url: String,
+    pub control_base: String,
+    pub inference_base: String,
+}
+
+impl Default for AntigravityEndpoints {
+    fn default() -> Self {
+        Self {
+            authorize_url: "https://accounts.google.com/o/oauth2/v2/auth".into(),
+            token_url: "https://oauth2.googleapis.com/token".into(),
+            control_base: asale_client_core::antigravity::CONTROL.into(),
+            inference_base: asale_client_core::antigravity::INFERENCE.into(),
+        }
+    }
+}
+
 #[derive(Default, Clone, Serialize)]
 pub struct Runtime {
     pub connection: String,
@@ -85,12 +104,18 @@ pub struct Runtime {
 }
 pub struct App {
     pub vm_workspace: bool,
+    data_dir: PathBuf,
     pub(crate) pricing: RwLock<crate::pricing::Catalog>,
     pub store: Arc<LocalStore>,
     pub config: RwLock<Config>,
     pub accounts: RwLock<Vec<Account>>,
     pub ollama_models: RwLock<Vec<crate::ollama::Model>>,
     pub pool: Arc<Mutex<AccountPool>>,
+    pub proxy_clients: Arc<crate::net_policy::ProxyClientCache>,
+    pub connection_pool: Arc<crate::connection_pool::ConnectionPool>,
+    pub refresh_locks: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub(crate) antigravity_flow: tokio::sync::Mutex<Option<crate::connections::antigravity::Pending>>,
+    pub antigravity_endpoints: RwLock<Option<AntigravityEndpoints>>,
     pub runtime: RwLock<Runtime>,
     pub traffic: RwLock<crate::traffic::History>,
     pub(crate) codex_device: tokio::sync::Mutex<Option<crate::connections::codex::Pending>>,
@@ -117,7 +142,7 @@ impl App {
         Self::open_for_mode(std::env::var_os("MODELCAT_VM_WORKSPACE").is_some()).await
     }
 
-    pub(crate) async fn open_for_mode(vm_workspace: bool) -> Result<Arc<Self>> {
+    pub async fn open_for_mode(vm_workspace: bool) -> Result<Arc<Self>> {
         let dir = PathBuf::from(data_dir());
         std::fs::create_dir_all(&dir)?;
         #[cfg(unix)]
@@ -190,14 +215,22 @@ impl App {
         crate::token_usage::initialize(&store.pool, &records).await?;
         let traffic = crate::traffic::History::load(&store.pool, now()).await?;
         let (gw_bytes_in, gw_bytes_out) = traffic.totals();
+        let connection_pool = Arc::new(crate::connection_pool::ConnectionPool::new());
+        connection_pool.load_persisted(&store).await?;
         let app = Arc::new(Self {
             vm_workspace,
+            data_dir: dir,
             pricing: Default::default(),
             store,
             config: RwLock::new(config),
             accounts: RwLock::new(accounts),
             ollama_models: RwLock::new(ollama_models),
             pool: Arc::new(Mutex::new(AccountPool::new(Strategy::RoundRobin))),
+            proxy_clients: Arc::new(crate::net_policy::ProxyClientCache::new()),
+            connection_pool,
+            refresh_locks: Default::default(),
+            antigravity_flow: Default::default(),
+            antigravity_endpoints: Default::default(),
             runtime: RwLock::new(Runtime { gw_bytes_in, gw_bytes_out, ..Runtime::default() }),
             traffic: RwLock::new(traffic),
             codex_device: Default::default(),
@@ -221,6 +254,26 @@ impl App {
         });
         app.rebuild().await;
         Ok(app)
+    }
+    pub fn data_dir_path(&self) -> PathBuf {
+        self.data_dir.clone()
+    }
+    pub fn refresh_lock(&self, conn_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.refresh_locks.lock().unwrap_or_else(|e| e.into_inner());
+        locks
+            .entry(conn_id.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+    pub async fn antigravity_endpoints(&self) -> AntigravityEndpoints {
+        self.antigravity_endpoints
+            .read()
+            .await
+            .clone()
+            .unwrap_or_default()
+    }
+    pub async fn set_antigravity_endpoints(&self, endpoints: Option<AntigravityEndpoints>) {
+        *self.antigravity_endpoints.write().await = endpoints;
     }
     pub async fn save_config(&self, cfg: Config) -> Result<()> {
         let _guard = self.mutation.lock().await;

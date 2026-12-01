@@ -94,5 +94,37 @@
         }
     }
 
-    window.modelcatNavigation = { pageFor, select, onNavigate };
+    function canPickProjectDir() {
+        return Boolean(window.__TAURI__?.core?.invoke || (desktop && window.parent !== window));
+    }
+
+    function chooseProjectDir(initial = null) {
+        const normalized = typeof initial === 'string' && initial.trim() ? initial.trim() : null;
+        if (window.__TAURI__?.core?.invoke) {
+            return window.__TAURI__.core.invoke('choose_project_directory', { initial: normalized });
+        }
+        if (window.parent !== window) {
+            return new Promise((resolve, reject) => {
+                const channel = new MessageChannel();
+                channel.port1.onmessage = event => {
+                    channel.port1.close();
+                    if (event.data?.error) reject(new Error(String(event.data.error)));
+                    else resolve(event.data?.path ?? null);
+                };
+                channel.port1.onmessageerror = () => {
+                    channel.port1.close();
+                    reject(new Error('无法读取桌面目录选择结果'));
+                };
+                window.parent.postMessage(
+                    { type: 'modelcat:choose-project-dir', initial: normalized },
+                    '*',
+                    [channel.port2]
+                );
+            });
+        }
+        return Promise.reject(new Error('仅 ModelCat 桌面应用支持原生目录选择，请手动输入项目路径'));
+    }
+
+    window.modelcatChooseProjectDir = chooseProjectDir;
+    window.modelcatNavigation = { pageFor, select, onNavigate, chooseProjectDir, canPickProjectDir };
 })();

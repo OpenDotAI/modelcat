@@ -35,10 +35,21 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/connections/codex/:id/callback", post(connections::codex::callback))
         .route("/api/connections/codex/:id/poll", post(connections::codex::poll))
         .route("/api/connections/codex/:id/cancel", post(connections::codex::cancel))
-        .route("/api/connections/:id/refresh", post(connections::codex::refresh))
+        .route("/api/connections/antigravity/start", post(connections::antigravity::start))
+        .route("/api/connections/antigravity/:id/browser", get(connections::antigravity::browser_launch))
+        .route("/api/connections/antigravity/:id/callback", post(connections::antigravity::callback))
+        .route("/api/connections/antigravity/:id/poll", post(connections::antigravity::poll))
+        .route("/api/connections/antigravity/:id/cancel", post(connections::antigravity::cancel))
+        .route("/api/connections/:id/test", post(connections::test_connection))
+        .route("/api/connections/:id/refresh", post(connections::refresh))
         .route("/api/connections/:id/rename", post(connections::rename))
         .route("/api/connections/:id/check", post(connections::recheck))
         .route("/api/connections/:id/remove", post(connections::remove))
+        .route("/api/pool/status", get(pool_status))
+        .route("/api/launcher/terminals", get(launcher_terminals))
+        .route("/api/launcher/terminals/preferred", post(launcher_set_preferred))
+        .route("/api/launcher/agy/preview", post(launcher_agy_preview))
+        .route("/api/launcher/agy/launch", post(launcher_agy_launch))
         .route("/api/inference/test", post(connections::trial))
         .route("/api/config", get(config).post(save_config))
         .route("/api/bind", post(bind))
@@ -144,6 +155,15 @@ pub fn router(app: Arc<App>) -> Router {
             }),
         )
         .route(
+            "/launcher.js",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../web/launcher.js"),
+                )
+            }),
+        )
+        .route(
             "/healthz",
             get(|| async { Json(json!({"ok":true,"name":"channel-node"})) }),
         );
@@ -163,10 +183,25 @@ pub fn local_router(app: Arc<App>) -> Router {
         .route("/v1/chat/completions", post(local_proxy))
         .route("/v1/messages", post(local_proxy))
         .route("/v1/messages/count_tokens", post(local_proxy))
+        .route("/v1beta/models", get(crate::gemini_wire::list_models))
+        .route(
+            "/v1beta/models/*rest",
+            get(crate::gemini_wire::get_model).post(crate::gemini_wire::dispatch_model_action),
+        )
         .route_layer(middleware::from_fn_with_state(app.clone(), auth))
         .layer(axum::extract::DefaultBodyLimit::max(8 << 20))
         .with_state(app)
 }
+
+fn extract_query_key(query: Option<&str>) -> Option<String> {
+    let q = query?;
+    let parsed = reqwest::Url::parse(&format!("http://localhost/?{q}")).ok()?;
+    parsed
+        .query_pairs()
+        .find(|(k, _)| k == "key")
+        .map(|(_, v)| v.into_owned())
+}
+
 async fn auth(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
@@ -195,12 +230,41 @@ async fn auth(
             return StatusCode::FORBIDDEN.into_response();
         }
     }
-    let local_api = request.uri().path().starts_with("/v1/");
-    let presented = match headers.get("authorization") {
-        Some(value) => value.to_str().ok().and_then(|v| v.strip_prefix("Bearer ")),
-        None if local_api => headers.get("x-api-key").and_then(|v| v.to_str().ok()),
-        None => None,
-    }.unwrap_or("");
+    let path = request.uri().path();
+    let local_api = path.starts_with("/v1/") || path.starts_with("/v1beta/");
+    let presented: String = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::to_owned)
+        .or_else(|| {
+            local_api
+                .then(|| {
+                    headers
+                        .get("x-goog-api-key")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned)
+                })
+                .flatten()
+        })
+        .or_else(|| {
+            local_api
+                .then(|| {
+                    headers
+                        .get("x-api-key")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned)
+                })
+                .flatten()
+        })
+        .or_else(|| {
+            if local_api {
+                extract_query_key(request.uri().query())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default();
     use sha2::{Digest, Sha256};
     let a = Sha256::digest(presented.as_bytes());
     let expected = if local_api {
@@ -346,7 +410,7 @@ async fn status(State(app): State<Arc<App>>) -> Response {
         .clone();
     let claude = claude_view(&cfg);
     let workspace = app.vm_workspace;
-    let connections = connections::views().unwrap_or_default();
+    let connections = connections::views_with_pool(&app.connection_pool, crate::state::now()).unwrap_or_default();
     let pricing = {
         let catalog = app.pricing.read().await;
         let connection_names = connections.iter().filter(|c| c["protocol"] != "ollama" && c["oauth"] != true)
@@ -572,6 +636,125 @@ async fn local_key(State(app): State<Arc<App>>) -> Response {
     ([ ("cache-control", "no-store") ], Json(json!({"key":app.api_token}))).into_response()
 }
 
+const PREFERRED_TERMINAL_SETTING_KEY: &str = "node.preferred_terminal";
+
+async fn pool_status(State(app): State<Arc<App>>) -> Response {
+    let candidates = match connections::pool_candidates() {
+        Ok(list) => list,
+        Err(err) => return error(err),
+    };
+    Json(
+        app.connection_pool
+            .status_snapshot(&candidates, crate::state::now()),
+    )
+    .into_response()
+}
+
+async fn resolve_preferred_terminal(
+    app: &App,
+    detected: &[crate::agy_launcher::DetectedTerminal],
+) -> crate::agy_launcher::TerminalApp {
+    if let Ok(Some(saved)) = app.store.get_setting(PREFERRED_TERMINAL_SETTING_KEY).await {
+        if let Ok(term) = saved.parse::<crate::agy_launcher::TerminalApp>() {
+            return term;
+        }
+    }
+    crate::agy_launcher::default_preferred_terminal(detected)
+}
+
+fn launcher_base_url(headers: &HeaderMap) -> String {
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| matches!(*s, "http" | "https"))
+        .unwrap_or("http");
+    let host = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        .unwrap_or("127.0.0.1:19701");
+    format!("{proto}://{host}")
+}
+
+async fn launcher_terminals(State(app): State<Arc<App>>) -> Response {
+    let terminals = crate::agy_launcher::detect_terminals();
+    let preferred = resolve_preferred_terminal(&app, &terminals).await;
+    Json(json!({
+        "terminals": terminals,
+        "preferred": preferred,
+    }))
+    .into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct PreferredTerminalInput {
+    terminal: crate::agy_launcher::TerminalApp,
+}
+
+async fn launcher_set_preferred(
+    State(app): State<Arc<App>>,
+    Json(input): Json<PreferredTerminalInput>,
+) -> Response {
+    match app
+        .store
+        .set_setting(PREFERRED_TERMINAL_SETTING_KEY, input.terminal.as_str())
+        .await
+    {
+        Ok(()) => Json(json!({"ok": true, "preferred": input.terminal})).into_response(),
+        Err(err) => error(err),
+    }
+}
+
+async fn launcher_agy_preview(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(req): Json<crate::agy_launcher::AgyLaunchRequest>,
+) -> Response {
+    let base_url = launcher_base_url(&headers);
+    match crate::agy_launcher::build_launch_plan(
+        std::path::Path::new(&req.project_dir),
+        &base_url,
+        &app.api_token,
+        req.model.as_deref(),
+        &req.extra_args,
+    ) {
+        Ok(plan) => ([("cache-control", "no-store")], Json(plan)).into_response(),
+        Err(err) => error(err),
+    }
+}
+
+async fn launcher_agy_launch(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(req): Json<crate::agy_launcher::AgyLaunchRequest>,
+) -> Response {
+    let base_url = launcher_base_url(&headers);
+    let plan = match crate::agy_launcher::build_launch_plan(
+        std::path::Path::new(&req.project_dir),
+        &base_url,
+        &app.api_token,
+        req.model.as_deref(),
+        &req.extra_args,
+    ) {
+        Ok(plan) => plan,
+        Err(err) => return error(err),
+    };
+    let terminal = match req.terminal {
+        Some(term) => term,
+        None => {
+            let detected = crate::agy_launcher::detect_terminals();
+            resolve_preferred_terminal(&app, &detected).await
+        }
+    };
+    let launchers_dir = app.data_dir_path().join("launchers");
+    match crate::agy_launcher::launch_in_terminal(terminal, &plan, &launchers_dir) {
+        Ok(()) => Json(json!({"ok": true, "terminal": terminal})).into_response(),
+        Err(err) => error(err),
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct ClaudeKey {
     key: String,
@@ -671,6 +854,9 @@ async fn local_proxy_with_trace(
     }
     let (_, aliases) = app.local_catalog().await;
     if let Some(id) = aliases.get(model) {
+        if let Some(pooled) = id.strip_prefix("pool/") {
+            return connections::proxy_pooled(app, pooled, uri.path(), request).await;
+        }
         return connections::proxy(app, id, uri.path(), request).await;
     }
     if uri.path() == "/v1/chat/completions" {

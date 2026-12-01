@@ -149,7 +149,9 @@
             <div class="form-field" id="connection-auth-field">
                 <label for="connection-auth">认证方式</label>
                 <span class="choice-menu"><select id="connection-auth" name="auth">
-                    <option value="key">API Key</option>
+                    <option value="antigravity">Antigravity (Google OAuth)</option>
+                    <option value="gemini_api_key">Gemini API Key</option>
+                    <option value="key">API Key（通用 / OpenAI / Anthropic）</option>
                     <option value="oauth">ChatGPT / Codex 订阅账号 · OAuth</option>
                 </select></span>
             </div>
@@ -169,6 +171,8 @@
                     <option value="chat_completions">OpenAI · Chat Completions</option>
                     <option value="responses">OpenAI · Responses</option>
                     <option value="messages">Anthropic · Messages</option>
+                    <option value="gemini_api_key">Google · Gemini API (v1beta)</option>
+                    <option value="antigravity" hidden>Google · Antigravity (OAuth)</option>
                     <option value="ollama" hidden>Ollama</option>
                 </select></span>
             </div>
@@ -177,6 +181,68 @@
                 <div class="connection-secret">
                     <input id="connection-key" name="key" type="password" required autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
                     <button type="button" id="connection-key-toggle" class="quiet-button icon-button" data-icon="eye" aria-controls="connection-key" aria-label="显示 API Key" title="显示 API Key"></button>
+                </div>
+            </div>
+            <label class="policy-toggle-row" id="connection-enabled-row" hidden>
+                <input id="connection-enabled" name="enabled" type="checkbox" checked>
+                <span><strong>启用此连接</strong><small>关闭后该账号暂停参与多号池轮换与本地推理。</small></span>
+            </label>
+            <fieldset id="connection-network-policy" class="network-policy-box">
+                <legend data-icon="network">账号网络与代理策略</legend>
+                <div class="form-field">
+                    <label for="connection-egress-mode">代理模式</label>
+                    <span class="choice-menu"><select id="connection-egress-mode" name="egressMode">
+                        <option value="dedicated_proxy">独立代理 (dedicated_proxy)</option>
+                        <option value="inherit_workspace">跟随工作区 (inherit_workspace)</option>
+                        <option value="direct">直连 (direct)</option>
+                    </select></span>
+                </div>
+                <div class="form-field" id="connection-proxy-url-field">
+                    <label for="connection-proxy-url" data-icon="link">代理地址</label>
+                    <input id="connection-proxy-url" name="proxyUrl" type="text" placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:10801" autocomplete="off" autocapitalize="none" spellcheck="false">
+                    <small class="field-hint">支持 <code>http://</code> 与 <code>socks5://</code>（自动规范化为 <code>socks5h://</code> 远端解析 DNS）。</small>
+                </div>
+                <label class="policy-toggle-row" id="connection-strict-lock-row">
+                    <input id="connection-strict-lock" name="strictEgressLock" type="checkbox" checked>
+                    <span>
+                        <strong>严格出口锁 (Fail-Closed)</strong>
+                        <small class="policy-lock-warning">代理不可用时熔断，严禁回退直连</small>
+                    </span>
+                </label>
+                <div class="form-field" id="connection-ip-probe-field">
+                    <label for="connection-ip-probe">IP 探测地址（可选）</label>
+                    <input id="connection-ip-probe" name="ipProbeUrl" type="url" placeholder="https://api.ipify.org?format=json" autocomplete="off" autocapitalize="none" spellcheck="false">
+                    <small class="field-hint">仅在手动点击「测试连接」时通过该账号代理探测出口 IP，平时零后台探测。</small>
+                </div>
+            </fieldset>
+            <div id="connection-antigravity" hidden>
+                <dl id="antigravity-saved-meta" class="endpoint-preview agy-meta-summary" hidden></dl>
+                <div id="antigravity-secret-hint" class="agy-inline-guidance" role="alert" hidden>
+                    <strong>未配置 Antigravity OAuth 客户端密钥</strong>
+                    <p>请先在启动 ModelCat 前设置环境变量 <code>ASALE_OAUTH_CLIENT_SECRET_ANTIGRAVITY</code> 后重试，或直接使用 Gemini API Key 接入。</p>
+                    <div class="controls">
+                        <button type="button" id="antigravity-switch-gemini" class="quiet-button" data-icon="key">改用 Gemini API Key</button>
+                    </div>
+                </div>
+                <div id="connection-antigravity-pending" hidden>
+                    <div class="authorization-status">
+                        <p role="status" tabindex="-1" id="agy-wait-status" data-icon="clock">等待 Google 账号授权…</p>
+                        <div class="controls">
+                            <button type="button" class="quiet-button" id="agy-copy-url" data-icon="copy">复制链接</button>
+                            <button type="button" class="quiet-button" id="agy-open-browser">打开 Google 授权页 <span aria-hidden="true">↗</span></button>
+                        </div>
+                    </div>
+                    <p id="agy-flow-hint" class="agy-flow-hint"></p>
+                    <div id="agy-manual">
+                        <button type="button" class="panel-action" data-panel-label="手动提交回调地址或授权码" data-panel-close="收起" aria-controls="agy-callback-entry-fields" aria-expanded="false">手动提交回调地址或授权码</button>
+                        <div class="callback-field" id="agy-callback-entry-fields" hidden>
+                            <label for="agy-callback">浏览器未自动回调时，粘贴完整回调地址（http://localhost:51121/oauth-callback?...）或授权码</label>
+                            <div class="callback-entry">
+                                <input id="agy-callback" type="password" autocomplete="off" spellcheck="false">
+                                <button type="button" id="agy-submit-callback">提交回调</button>
+                            </div>
+                        </div>
+                    </div>
                 </div>
             </div>
             <div id="connection-device" hidden>
@@ -510,6 +576,48 @@
 <dialog id="prompt-editor" aria-labelledby="prompt-editor-title">
     <header><h3 id="prompt-editor-title">编辑消息</h3><button id="prompt-collapse" class="quiet-button" type="button">收起</button></header>
 </dialog>
+<section class="agy-launcher" id="agy-launcher" aria-labelledby="agy-launcher-title" data-tab-pane="local">
+    <header class="section-toolbar">
+        <div>
+            <h2 class="section-title" id="agy-launcher-title" data-icon="play">AGY 项目启动台</h2>
+            <p class="launcher-intro">通过临时参数与环境变量启动托管 AGY 会话，不修改本机 <code>~/.gemini/antigravity-cli/settings.json</code>。</p>
+        </div>
+        <button type="button" class="quiet-button" id="launcher-refresh-terminals" data-icon="refresh" title="重新检测本机终端">刷新终端</button>
+    </header>
+    <div class="launcher-grid">
+        <div class="form-field launcher-dir-field">
+            <label for="launcher-project-dir" data-icon="folder">项目目录</label>
+            <div class="launcher-dir-row">
+                <input id="launcher-project-dir" type="text" placeholder="/Users/you/workspace/my-project" autocomplete="off" autocapitalize="none" spellcheck="false">
+                <button type="button" id="launcher-choose-dir" data-icon="folder">选择目录</button>
+            </div>
+        </div>
+        <div class="form-field">
+            <label for="launcher-model" data-icon="models">模型选择</label>
+            <span class="choice-menu"><select id="launcher-model" aria-label="AGY 启动模型">
+                <option value="">自动（使用 AGY 默认模型）</option>
+            </select></span>
+        </div>
+        <div class="form-field">
+            <label for="launcher-terminal" data-icon="terminal">顺手终端</label>
+            <span class="choice-menu"><select id="launcher-terminal" aria-label="顺手终端">
+                <option value="">正在检测终端…</option>
+            </select></span>
+        </div>
+    </div>
+    <div class="launcher-preview-box">
+        <div class="launcher-preview-head">
+            <span class="launcher-preview-label" data-icon="terminal">托管启动命令预览</span>
+            <small id="launcher-preview-hint" class="muted">API Key 已脱敏显示，复制或启动时自动注入真实密钥</small>
+        </div>
+        <pre class="launcher-preview-code"><code id="launcher-preview-code">输入有效项目目录后自动生成托管启动命令预览…</code></pre>
+    </div>
+    <div class="launcher-actions controls">
+        <button type="button" class="primary" id="launcher-launch-btn" data-icon="play" disabled>打开终端并启动 AGY</button>
+        <button type="button" id="launcher-copy-btn" data-icon="copy" disabled>一键复制托管命令</button>
+        <span id="launcher-status" class="launcher-status" role="status"></span>
+    </div>
+</section>
 <section class="local-access" aria-labelledby="local-access-title" data-tab-pane="local">
     <h2 class="section-title" id="local-access-title" data-icon="terminal">客户端接入</h2>
     <p>将下列参数填入本机客户端的模型设置。</p>
@@ -550,7 +658,7 @@
 <dl id="detail-fields" class="detail-fields" tabindex="-1"></dl>
 <button id="trace-billing" type="button" data-icon="billing" hidden>查看结算</button>
 <p id="detail-feedback" role="status"></p></dialog>
-<script src="/drawer.js"></script><script src="/request-history.js"></script><script src="/visuals.js"></script><script src="/connections.js"></script>
+<script src="/drawer.js"></script><script src="/request-history.js"></script><script src="/visuals.js"></script><script src="/connections.js"></script><script src="/launcher.js"></script>
 <script>
 const $=s=>document.querySelector(s);let token=sessionStorage.getItem('node-token')||'',config=null,flow=null,discoveredSignature='';
 function updateInternetStatus() {
@@ -946,6 +1054,7 @@ if(!settingsDirty&&!settingsSaving){
 renderProxyMode();
 window.modelcatConnections.sync(s.connections || [], s.records);
 renderLocalModels(s.local_models, s.local_aliases);
+window.modelcatLauncher?.sync(s);
 renderClaudeSource(s.claude_api);
 const registeredModels = s.ollama_models.length;
 for (const id of ['ollama-state', 'source-ollama']) {
@@ -2026,6 +2135,7 @@ function showPage(tab, focus = false, fromHost = false, traceReturn = false) {
     window.scrollTo(0, 0);
     if (tab === 'overview') void refreshTraffic();
     if (tab === 'requests' && nodeSnapshot) void modelcatHistory.load();
+    if (tab === 'local') window.modelcatLauncher?.onShow();
     if (tab === 'overview' || tab === 'local' || tab === 'requests') void refreshActivity();
 }
 async function refreshActivity() {
@@ -2069,6 +2179,7 @@ $('#open-quote').onclick = () => {
     title.scrollIntoView({block: 'start'});
 };
 window.modelcatConnections.configure(api, refresh);
+window.modelcatLauncher?.configure(api, notify);
 $('.topology-panel .topology').addEventListener('click', event => {
     const node = event.target.closest('button[data-node]');
     if (!node) return;
