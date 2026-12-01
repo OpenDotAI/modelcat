@@ -175,11 +175,46 @@ fn browser_proxy(setting: &str) -> Result<Option<String>> {
     Ok(Some(format!("--proxy-server={scheme}://{host}:{port}")))
 }
 
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn modelcat_launch_application(
+        app_path: *const std::ffi::c_char,
+        argv: *const *const std::ffi::c_char,
+        argc: usize,
+    ) -> std::ffi::c_int;
+    fn modelcat_is_authorization_running(pid: std::ffi::c_int) -> bool;
+    fn modelcat_focus_authorization(pid: std::ffi::c_int) -> bool;
+    fn modelcat_quit_authorization(pid: std::ffi::c_int) -> bool;
+    fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+}
+
+#[cfg(target_os = "macos")]
+const SIGTERM: std::ffi::c_int = 15;
+
+fn chrome_authorization_args(directory: &Path, proxy: &str, url: &Url) -> Vec<String> {
+    vec![
+        format!("--user-data-dir={}", directory.display()),
+        proxy.to_owned(),
+        "--window-size=520,700".into(),
+        "--no-first-run".into(),
+        "--no-default-browser-check".into(),
+        "--disable-background-mode".into(),
+        "--disable-component-update".into(),
+        "--disable-quic".into(),
+        "--proxy-bypass-list=localhost;127.0.0.1;[::1]".into(),
+        "--disable-extensions".into(),
+        format!("--app={url}"),
+    ]
+}
+
 #[derive(Default)]
 pub(crate) struct AuthorizationWindows(Mutex<Option<AuthorizationWindow>>);
 
 struct AuthorizationWindow {
     attempt: uuid::Uuid,
+    #[cfg(target_os = "macos")]
+    pid: i32,
+    #[cfg(not(target_os = "macos"))]
     child: std::process::Child,
     _profile_lock: std::fs::File,
     proxy: String,
@@ -202,47 +237,81 @@ impl AuthorizationWindow {
         ensure!(!(directory.join("SingletonSocket").canonicalize()
             .is_ok_and(|socket| std::os::unix::net::UnixStream::connect(socket).is_ok())),
             "请先退出此前的 ModelCat 授权窗口，再重新授权");
-        let mut command = std::process::Command::new(binary);
-        command.arg(format!("--user-data-dir={}", directory.display()))
-            .arg(&proxy)
-            .args(["--window-size=520,700", "--no-first-run", "--no-default-browser-check",
-                "--disable-background-mode", "--disable-quic", "--proxy-bypass-list=localhost;127.0.0.1;[::1]"])
-            .arg("--disable-extensions");
-        let child = command.current_dir(directory).arg(format!("--app={url}"))
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
-            .context("无法打开独立授权窗口")?;
-        Ok(Self { attempt, child, _profile_lock: lock, proxy })
+        let args = chrome_authorization_args(directory, &proxy, url);
+        #[cfg(target_os = "macos")]
+        {
+            // Launch Chrome via LaunchServices (NSWorkspace) so Chrome runs as its own
+            // responsible process rather than inheriting ModelCat's TCC attribution chain.
+            let app_path = std::ffi::CString::new(CHROME).context("浏览器路径无效")?;
+            let c_args: Vec<std::ffi::CString> = args
+                .iter()
+                .map(|arg| std::ffi::CString::new(arg.as_str()).context("授权浏览器参数无效"))
+                .collect::<Result<_>>()?;
+            let arg_ptrs: Vec<*const std::ffi::c_char> =
+                c_args.iter().map(|arg| arg.as_ptr()).collect();
+            let pid = unsafe {
+                modelcat_launch_application(app_path.as_ptr(), arg_ptrs.as_ptr(), arg_ptrs.len())
+            };
+            ensure!(pid > 0, "无法打开独立授权窗口");
+            Ok(Self { attempt, pid, _profile_lock: lock, proxy })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let child = std::process::Command::new(binary)
+                .args(&args)
+                .current_dir(directory)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .context("无法打开独立授权窗口")?;
+            Ok(Self { attempt, child, _profile_lock: lock, proxy })
+        }
     }
 
     fn focus(&mut self) -> Result<bool> {
-        if self.child.try_wait()?.is_some() { return Ok(false); }
         #[cfg(target_os = "macos")]
         {
-            extern "C" { fn modelcat_focus_authorization(pid: i32) -> bool; }
-            // This PID belongs to the child whose exit status we just checked.
-            return Ok(unsafe { modelcat_focus_authorization(self.child.id() as i32) });
+            if !unsafe { modelcat_is_authorization_running(self.pid) } {
+                return Ok(false);
+            }
+            Ok(unsafe { modelcat_focus_authorization(self.pid) })
         }
         #[cfg(not(target_os = "macos"))]
-        Ok(true)
+        {
+            if self.child.try_wait()?.is_some() { return Ok(false); }
+            Ok(true)
+        }
     }
 }
 
 impl Drop for AuthorizationWindow {
     fn drop(&mut self) {
-        if matches!(self.child.try_wait(), Ok(Some(_))) { return; }
-        // Give Chrome time to commit its cookie database before releasing the profile.
         #[cfg(target_os = "macos")]
-        unsafe {
-            extern "C" { fn modelcat_quit_authorization(pid: i32) -> bool; }
-            modelcat_quit_authorization(self.child.id() as i32);
+        {
+            if !unsafe { modelcat_is_authorization_running(self.pid) } { return; }
+            // Give Chrome time to commit its cookie database before releasing the profile.
+            unsafe { modelcat_quit_authorization(self.pid); }
+            let deadline = std::time::Instant::now() + Duration::from_secs(4);
+            while std::time::Instant::now() < deadline {
+                if !unsafe { modelcat_is_authorization_running(self.pid) } { return; }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            if unsafe { modelcat_is_authorization_running(self.pid) } {
+                unsafe { kill(self.pid, SIGTERM); }
+            }
         }
-        let deadline = std::time::Instant::now() + Duration::from_secs(4);
-        while std::time::Instant::now() < deadline {
+        #[cfg(not(target_os = "macos"))]
+        {
             if matches!(self.child.try_wait(), Ok(Some(_))) { return; }
-            std::thread::sleep(Duration::from_millis(40));
+            let deadline = std::time::Instant::now() + Duration::from_secs(4);
+            while std::time::Instant::now() < deadline {
+                if matches!(self.child.try_wait(), Ok(Some(_))) { return; }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
@@ -268,7 +337,11 @@ pub async fn close_workspace_authorization(
 ) -> std::result::Result<(), String> {
     if window.label() != "main" { return Err("授权窗口无效".into()); }
     let mut active = windows.0.lock().await;
-    if active.as_ref().is_some_and(|w| w.attempt.to_string() == attempt) { active.take(); }
+    if active.as_ref().is_some_and(|w| w.attempt.to_string() == attempt) {
+        if let Some(prev) = active.take() {
+            let _ = tokio::task::spawn_blocking(move || drop(prev)).await;
+        }
+    }
     Ok(())
 }
 
@@ -326,8 +399,17 @@ pub async fn workspace_authorization(
             let directory = window.path().app_local_data_dir()?
                 .join("Authorization").join(profile_subdir);
             std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&directory)?;
-            active.take();
-            *active = Some(AuthorizationWindow::launch(id, &url, proxy, &directory)?);
+            if let Some(prev) = active.take() {
+                let _ = tokio::task::spawn_blocking(move || drop(prev)).await;
+            }
+            let launch_url = url.clone();
+            let launch_dir = directory.clone();
+            let launched = tokio::task::spawn_blocking(move || {
+                AuthorizationWindow::launch(id, &launch_url, proxy, &launch_dir)
+            })
+            .await
+            .context("无法打开独立授权窗口")??;
+            *active = Some(launched);
             return Ok(());
         }
 
@@ -407,8 +489,17 @@ pub async fn workspace_authorization(
             let directory = window.path().app_local_data_dir()?
                 .join("Authorization").join(profile_subdir);
             std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&directory)?;
-            active.take();
-            *active = Some(AuthorizationWindow::launch(id, &url, proxy, &directory)?);
+            if let Some(prev) = active.take() {
+                let _ = tokio::task::spawn_blocking(move || drop(prev)).await;
+            }
+            let launch_url = url.clone();
+            let launch_dir = directory.clone();
+            let launched = tokio::task::spawn_blocking(move || {
+                AuthorizationWindow::launch(id, &launch_url, proxy, &launch_dir)
+            })
+            .await
+            .context("无法打开独立授权窗口")??;
+            *active = Some(launched);
         } else {
             open_system_browser(&url).await?;
         }
@@ -744,6 +835,26 @@ mod browser_tests {
         assert!(antigravity_authorization_url(&json!("https://accounts.google.com/o/oauth2/v2/auth?client_id=abc")).is_ok());
         assert!(antigravity_authorization_url(&json!("http://accounts.google.com/o/oauth2/v2/auth")).is_err());
         assert!(antigravity_authorization_url(&json!("https://evil.example/o/oauth2/v2/auth")).is_err());
+
+        let args = chrome_authorization_args(
+            Path::new("/tmp/modelcat-auth-profile"),
+            "--proxy-server=http://127.0.0.1:7890",
+            &Url::parse("https://accounts.google.com/o/oauth2/v2/auth")?,
+        );
+        assert!(args.iter().any(|a| a == "--disable-component-update"));
+        assert!(args.iter().any(|a| a == "--disable-background-mode"));
+        assert!(args.iter().any(|a| a == "--disable-extensions"));
+        assert!(args.iter().any(|a| a == "--user-data-dir=/tmp/modelcat-auth-profile"));
+        assert!(args.iter().any(|a| a == "--proxy-server=http://127.0.0.1:7890"));
+        assert!(args.iter().any(|a| a == "--app=https://accounts.google.com/o/oauth2/v2/auth"));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(!unsafe { modelcat_is_authorization_running(0) });
+            assert!(!unsafe { modelcat_is_authorization_running(-1) });
+            let missing = std::ffi::CString::new("/Applications/ModelCat-Nonexistent-Test.app")?;
+            let pid = unsafe { modelcat_launch_application(missing.as_ptr(), std::ptr::null(), 0) };
+            assert_eq!(pid, -1);
+        }
         Ok(())
     }
 

@@ -1,4 +1,6 @@
 #import <AppKit/AppKit.h>
+#include <stdbool.h>
+#include <stddef.h>
 
 static const NSTimeInterval confirmationInterval = 2.0;
 static NSTimeInterval confirmationDeadline;
@@ -70,12 +72,71 @@ void modelcat_install_quit_shortcut(void (*quit)(void)) {
 }
 
 
+int modelcat_launch_application(const char *app_path, const char *const *argv, size_t argc) {
+    if (!app_path) return -1;
+    if (argc > 0 && !argv) return -1;
+    @autoreleasepool {
+        NSString *path = [NSString stringWithUTF8String:app_path];
+        if (!path) return -1;
+        NSURL *url = [NSURL fileURLWithPath:path];
+        if (!url) return -1;
+
+        NSMutableArray<NSString *> *args = [NSMutableArray arrayWithCapacity:argc];
+        for (size_t i = 0; i < argc; i++) {
+            if (!argv[i]) return -1;
+            NSString *arg = [NSString stringWithUTF8String:argv[i]];
+            if (!arg) return -1;
+            [args addObject:arg];
+        }
+
+        NSWorkspaceOpenConfiguration *config = [NSWorkspaceOpenConfiguration configuration];
+        config.createsNewApplicationInstance = YES;
+        config.activates = YES;
+        config.addsToRecentItems = NO;
+        config.arguments = args;
+
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        __block int launched_pid = -1;
+        [[NSWorkspace sharedWorkspace] openApplicationAtURL:url
+                                              configuration:config
+                                          completionHandler:^(NSRunningApplication *app, NSError *error) {
+            if (app && !error) {
+                pid_t pid = app.processIdentifier;
+                if (pid > 0) {
+                    launched_pid = (int)pid;
+                }
+            }
+            dispatch_semaphore_signal(done);
+        }];
+
+        dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC));
+        if (dispatch_semaphore_wait(done, deadline) != 0) {
+            return -1;
+        }
+        return launched_pid;
+    }
+}
+
+bool modelcat_is_authorization_running(int pid) {
+    if (pid <= 0) return false;
+    @autoreleasepool {
+        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        return app != nil && !app.terminated;
+    }
+}
+
 bool modelcat_focus_authorization(int pid) {
-    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-    return [app activateWithOptions:NSApplicationActivateAllWindows];
+    if (pid <= 0) return false;
+    @autoreleasepool {
+        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        return [app activateWithOptions:NSApplicationActivateAllWindows];
+    }
 }
 
 bool modelcat_quit_authorization(int pid) {
-    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-    return [app terminate];
+    if (pid <= 0) return false;
+    @autoreleasepool {
+        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        return [app terminate];
+    }
 }

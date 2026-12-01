@@ -15,8 +15,8 @@
     const pages = [
         { id: 'overview', group: 'run', label: desktop ? '首页' : '工作区', icon: 'overview', host: desktop },
         { id: 'requests', group: 'run', label: '请求记录', icon: 'activity' },
-        { id: 'local', group: 'models', label: '本地调用', icon: 'terminal' },
         { id: 'models', group: 'models', label: '模型配置', icon: 'models' },
+        { id: 'local', group: 'models', label: '本地调用', icon: 'terminal' },
         { id: 'tools', group: 'models', label: '工具管理', icon: 'tools', host: true, legacyVmOnly: true },
         { id: 'seller', group: 'seller', label: '卖家中心', icon: 'seller' },
         { id: 'billing', group: 'seller', label: '收益与记录', icon: 'billing' },
