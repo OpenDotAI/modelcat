@@ -1035,6 +1035,11 @@ pub(crate) async fn run_trial(app: Arc<App>, id: &str, prompt: &str) -> Response
 pub(crate) async fn run_trial_with_trace(app: Arc<App>, id: &str, prompt: &str, trace: Option<Uuid>, stream: bool) -> Response {
     match resolve(id) {
         Ok((connection, model)) => {
+            if connection.protocol.is_gemini_family() {
+                let body = connection.protocol.test_body(prompt.to_owned());
+                let limit = body["generationConfig"]["maxOutputTokens"].as_i64();
+                return crate::gemini_wire::dispatch_trial(app, id, body, trace, stream, limit).await;
+            }
             let mut body = connection.protocol.test_body(prompt.to_owned());
             body["stream"] = json!(stream);
             if stream && matches!(connection.protocol, Protocol::ChatCompletions | Protocol::Ollama) {

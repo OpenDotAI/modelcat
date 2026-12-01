@@ -90,6 +90,21 @@ impl TerminalApp {
             TerminalApp::Terminal => &[],
         }
     }
+
+    /// App-bundle-internal binary directories owned exclusively by this terminal.
+    /// Scoped per terminal so another app's bundled binary (e.g., `cmux.app`'s
+    /// internal `ghostty` binary) never causes a false-positive detection.
+    const fn bundle_bin_dirs(self) -> &'static [&'static str] {
+        match self {
+            TerminalApp::Cmux => &["/Applications/cmux.app/Contents/Resources/bin"],
+            TerminalApp::Ghostty => &["/Applications/Ghostty.app/Contents/MacOS"],
+            TerminalApp::ITerm2 => &[],
+            TerminalApp::Warp => &[],
+            TerminalApp::WezTerm => &["/Applications/WezTerm.app/Contents/MacOS"],
+            TerminalApp::Kitty => &["/Applications/kitty.app/Contents/MacOS"],
+            TerminalApp::Terminal => &[],
+        }
+    }
 }
 
 impl fmt::Display for TerminalApp {
@@ -179,7 +194,8 @@ pub fn detect_terminals_in(app_dirs: &[&Path], bin_dirs: &[&Path]) -> Vec<Detect
         .iter()
         .copied()
         .map(|id| {
-            let found = find_app_bundle(id, app_dirs).or_else(|| find_cli_binary(id, bin_dirs));
+            let found = find_app_bundle(id, app_dirs)
+                .or_else(|| find_cli_binary(id, bin_dirs));
             DetectedTerminal {
                 id,
                 name: id.display_name().to_string(),
@@ -194,10 +210,31 @@ pub fn detect_terminals_in(app_dirs: &[&Path], bin_dirs: &[&Path]) -> Vec<Detect
 /// Detect installed macOS terminals using standard `/Applications` and `PATH` locations.
 pub fn detect_terminals() -> Vec<DetectedTerminal> {
     let app_dirs = default_app_dirs();
-    let bin_dirs = default_bin_dirs();
+    let shared_bin_dirs = default_bin_dirs();
     let app_refs: Vec<&Path> = app_dirs.iter().map(PathBuf::as_path).collect();
-    let bin_refs: Vec<&Path> = bin_dirs.iter().map(PathBuf::as_path).collect();
-    detect_terminals_in(&app_refs, &bin_refs)
+    TerminalApp::ALL
+        .iter()
+        .copied()
+        .map(|id| {
+            let mut term_bin_dirs: Vec<&Path> =
+                shared_bin_dirs.iter().map(PathBuf::as_path).collect();
+            for owned in id.bundle_bin_dirs() {
+                let p = Path::new(owned);
+                if !term_bin_dirs.contains(&p) {
+                    term_bin_dirs.push(p);
+                }
+            }
+            let found = find_app_bundle(id, &app_refs)
+                .or_else(|| find_cli_binary(id, &term_bin_dirs));
+            DetectedTerminal {
+                id,
+                name: id.display_name().to_string(),
+                available: found.is_some(),
+                path: found.map(|p| p.to_string_lossy().into_owned()),
+                supports_direct_launch: true,
+            }
+        })
+        .collect()
 }
 
 /// Pick the highest-priority available terminal, falling back to `Terminal.app`.
@@ -493,7 +530,13 @@ pub fn launch_in_terminal(
     launchers_dir: &Path,
 ) -> Result<()> {
     let script_path = write_ephemeral_script(launchers_dir, plan)?;
-    let bin_dirs = default_bin_dirs();
+    let mut bin_dirs = default_bin_dirs();
+    for owned in terminal.bundle_bin_dirs() {
+        let p = PathBuf::from(owned);
+        if !bin_dirs.contains(&p) {
+            bin_dirs.push(p);
+        }
+    }
     let bin_refs: Vec<&Path> = bin_dirs.iter().map(PathBuf::as_path).collect();
 
     let result = match terminal {
@@ -718,11 +761,29 @@ fn find_app_bundle(terminal: TerminalApp, app_dirs: &[&Path]) -> Option<PathBuf>
     None
 }
 
+fn belongs_to_other_app_bundle(terminal: TerminalApp, candidate: &Path) -> bool {
+    for component in candidate.components() {
+        let Some(name) = component.as_os_str().to_str() else {
+            continue;
+        };
+        if name.ends_with(".app") {
+            let owned = terminal
+                .app_bundle_names()
+                .iter()
+                .any(|bundle| bundle.eq_ignore_ascii_case(name));
+            if !owned {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn find_cli_binary(terminal: TerminalApp, bin_dirs: &[&Path]) -> Option<PathBuf> {
     for dir in bin_dirs {
         for bin in terminal.cli_binary_names() {
             let candidate = dir.join(bin);
-            if candidate.is_file() {
+            if candidate.is_file() && !belongs_to_other_app_bundle(terminal, &candidate) {
                 return Some(candidate);
             }
         }
@@ -754,14 +815,7 @@ fn default_bin_dirs() -> Vec<PathBuf> {
             }
         }
     }
-    for extra in [
-        "/opt/homebrew/bin",
-        "/usr/local/bin",
-        "/Applications/cmux.app/Contents/Resources/bin",
-        "/Applications/Ghostty.app/Contents/MacOS",
-        "/Applications/WezTerm.app/Contents/MacOS",
-        "/Applications/kitty.app/Contents/MacOS",
-    ] {
+    for extra in ["/opt/homebrew/bin", "/usr/local/bin"] {
         let path = PathBuf::from(extra);
         if !dirs.contains(&path) {
             dirs.push(path);
@@ -1626,5 +1680,24 @@ mod tests {
         assert!(captured.contains("ARG=-m\n"));
         assert!(captured.contains("ARG=gpt-5.4\n"));
         assert!(captured.contains("ARG=--full-auto\n"));
+    }
+
+    #[test]
+    fn detect_terminals_ignores_ghostty_bundled_inside_cmux_app() {
+        let dir = TempDirGuard::new("cmux-ghostty-isolation");
+        let apps = dir.path().join("Applications");
+        let cmux_bin = apps.join("cmux.app/Contents/Resources/bin");
+        fs::create_dir_all(&cmux_bin).unwrap();
+        fs::write(cmux_bin.join("cmux"), b"#!/bin/sh\n").unwrap();
+        fs::write(cmux_bin.join("ghostty"), b"#!/bin/sh\n").unwrap();
+
+        let detected = detect_terminals_in(&[&apps], &[&cmux_bin]);
+        let cmux = detected.iter().find(|t| t.id == TerminalApp::Cmux).unwrap();
+        let ghostty = detected.iter().find(|t| t.id == TerminalApp::Ghostty).unwrap();
+        assert!(cmux.available, "cmux.app should be detected");
+        assert!(
+            !ghostty.available,
+            "ghostty binary bundled inside cmux.app must NOT mark Ghostty as installed"
+        );
     }
 }

@@ -2221,8 +2221,9 @@ input, textarea { caret-color: var(--input-focus); }
     font-size: .86rem;
     font-weight: 540;
 }
-.terminal-pill[data-available="false"] { opacity: .62; color: var(--muted); }
-.terminal-pill:hover { background: var(--hover); }
+.terminal-pill[data-available="false"],
+.terminal-pill:disabled { opacity: .45; color: var(--muted); cursor: not-allowed; }
+.terminal-pill:hover:not(:disabled) { background: var(--hover); }
 .terminal-pill[aria-pressed="true"] {
     background: var(--selected);
     border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
@@ -2353,6 +2354,10 @@ input, textarea { caret-color: var(--input-focus); }
 }
 .pool-summary-foot small { font-size: .8rem; min-width: 0; }
 .pool-summary-foot button { flex: none; font-size: .84rem; color: var(--accent); padding: .2rem .5rem; }
+.pool-summary-card .state-badge[data-state="offline"] {
+    color: var(--danger);
+    border-color: color-mix(in srgb, var(--danger) 45%, var(--border));
+}
 
 @media (max-width: 780px) {
     .launcher-fields, .pool-summary-grid { grid-template-columns: minmax(0, 1fr); }
@@ -2574,7 +2579,7 @@ input, textarea { caret-color: var(--input-focus); }
 .diagnostics-badge[data-state="ok"] { color: var(--signal); border-color: color-mix(in srgb, var(--signal) 45%, var(--border)); }
 .diagnostics-badge[data-state="pending"] { color: var(--pending); border-color: color-mix(in srgb, var(--pending) 45%, var(--border)); }
 .diagnostics-badge[data-state="failed"] { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, var(--border)); }
-.diagnostics-close { margin-inline-start: auto; font-size: .82rem; padding: .15rem .45rem; min-height: 24px; }
+.workspace-main #connection-list .diagnostics-head > .diagnostics-close { margin-inline-start: auto !important; font-size: .82rem; padding: .15rem .45rem; min-height: 24px; }
 .diagnostics-grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(10.5rem, 1fr));
@@ -2603,6 +2608,7 @@ input, textarea { caret-color: var(--input-focus); }
     background: var(--canvas);
 }
 .policy-card[data-disabled="true"] { opacity: .68; }
+.policy-card .segments > button { padding: .3rem .45rem; font-size: .86rem; white-space: nowrap; }
 .policy-card-title {
     display: inline-flex;
     align-items: center;

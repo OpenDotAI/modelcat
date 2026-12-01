@@ -8,6 +8,7 @@ const params = new URLSearchParams(location.search);
 
 let guestOrigin = '';
 let guestReady = false;
+let guestLoadTimer = 0;
 let runtimeHealth;
 let page = 'overview';
 const returnPath = [];
@@ -318,8 +319,14 @@ function renderToolWorkspaceState() {
         starting ? '工作区启动中' : pending ? '正在检查工作区…' : startFailed ? '工作区启动失败' : '工作区已停止');
 }
 
+function clearGuestLoadTimer() {
+    clearTimeout(guestLoadTimer);
+    guestLoadTimer = 0;
+}
+
 function loadGuest(url, destination, fromLaunch = false) {
     if (!url) return;
+    clearGuestLoadTimer();
     const target = new URL(url);
     guestOrigin = target.origin;
     target.searchParams.set('desktop', '1');
@@ -327,6 +334,19 @@ function loadGuest(url, destination, fromLaunch = false) {
     target.searchParams.set('page', destination);
     if (fromLaunch) target.searchParams.set('launch', '1');
     guest.src = target.href;
+    if (!isLegacyVm()) {
+        const expectedOrigin = guestOrigin;
+        guestLoadTimer = setTimeout(() => {
+            if (!guestReady && guestOrigin === expectedOrigin && !isLegacyVm()) {
+                bootFailed = true;
+                handingOff = false;
+                status.textContent = targetMode === 'remote_vps'
+                    ? '连接远程 VPS 超时，请检查远程地址、HTTPS 证书或管理令牌。'
+                    : '本地工作区页面响应超时，请点击重试或检查本地监听地址。';
+                render();
+            }
+        }, 10000);
+    }
 }
 
 function sendToGuest(message) {
@@ -423,6 +443,7 @@ window.addEventListener('message', event => {
     } else if (guestReady && message?.type === 'close-workspace-authorization') {
         void invoke('close_workspace_authorization', { attempt: message.attempt }).catch(() => {});
     } else if (message?.type === 'workspace-ready') {
+        clearGuestLoadTimer();
         guestReady = true;
         bootFailed = false;
         if (runtimeHealth) sendToGuest({ type: 'runtime', health: runtimeHealth });
@@ -452,7 +473,11 @@ window.addEventListener('message', event => {
     } else if (guestReady && usesGuest(page) && message?.type === 'host') {
         if (message.action === 'stop') {
             if (isLegacyVm() || isLocalHost()) void stopWorkspace();
-            else void openPage('settings', true);
+            else {
+                const feedback = byId('target-mode-status');
+                if (feedback) feedback.textContent = '远程 VPS 请在服务器端停止，或在此切换回本机轻量模式。';
+                void openPage('settings', true);
+            }
         }
         if (message.action === 'settings') void openPage('settings', true);
         if (message.action === 'tools') {
@@ -928,18 +953,24 @@ byId('target-mode-form')?.addEventListener('submit', async event => {
         } else if (view.mode === 'remote_vps') {
             verified = true;
             ready = true;
-            running = Boolean(view.active_url);
+            running = Boolean(view.active_url) && view.healthy !== false;
             busy = false;
             stopping = false;
             startFailed = false;
+            bootFailed = Boolean(view.active_url) && view.healthy === false;
             runtimeHealth = { vm_running: true, node_running: view.healthy !== false };
-            feedback.textContent = view.healthy
-                ? '已连接到远程 VPS'
-                : '已保存远程 VPS 配置（暂未检测到健康响应，可在首页查看连接状态）';
-            page = 'overview';
-            savePage();
-            render();
-            if (view.active_url) loadGuest(buildTargetGuestUrl(view), 'overview');
+            if (view.healthy) {
+                feedback.textContent = '已连接到远程 VPS';
+                page = 'overview';
+                savePage();
+                render();
+                if (view.active_url) loadGuest(buildTargetGuestUrl(view), 'overview');
+            } else {
+                feedback.textContent = '已保存远程 VPS 配置，但暂未检测到健康响应（请检查地址、防火墙或服务状态后再切回首页）。';
+                page = 'settings';
+                savePage();
+                render();
+            }
         } else {
             verified = false;
             running = false;
@@ -981,6 +1012,7 @@ async function stopWorkspace() {
         showWorkspaceStopping();
         status.textContent = '正在停止本机工作区…';
         try {
+            clearGuestLoadTimer();
             const view = await invoke('host_stop_local');
             if (view) {
                 targetInfo = view;

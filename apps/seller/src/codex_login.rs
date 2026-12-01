@@ -276,6 +276,7 @@ pub async fn close_workspace_authorization(
 pub async fn workspace_authorization(
     window: WebviewWindow,
     state: State<'_, std::sync::Arc<crate::vm::VmState>>,
+    local_host: State<'_, std::sync::Arc<channel_node::local_host::LocalHostState>>,
     windows: State<'_, AuthorizationWindows>,
     attempt: String,
 ) -> std::result::Result<(), String> {
@@ -283,25 +284,80 @@ pub async fn workspace_authorization(
         ensure!(window.label() == "main", "授权窗口无效");
         let id = uuid::Uuid::parse_str(&attempt).context("授权请求编号无效")?;
         let mut active = windows.0.lock().await;
-        let management = crate::vm::vm_open(state.clone()).await.map_err(anyhow::Error::msg)?
-            .context("请先开启工作区")?;
-        let base = Url::parse(&management)?;
+        if local_host.is_legacy_vm() {
+            let management = crate::vm::vm_open(state.clone()).await.map_err(anyhow::Error::msg)?
+                .context("请先开启工作区")?;
+            let base = Url::parse(&management)?;
+            let launch: Value = reqwest::Client::builder().no_proxy()
+                .redirect(reqwest::redirect::Policy::none()).timeout(REQUEST_TIMEOUT).build()?
+                .get(base.join(&format!("api/connections/codex/{id}/browser"))?)
+                .bearer_auth(crate::vm::management_token(&base)?)
+                .send().await.context("无法读取工作区授权设置")?
+                .error_for_status().context("授权已结束或工作区不可用")?.json().await?;
+            let proxy = authorization_proxy(launch["proxy"].as_str().context("工作区未返回代理设置")?)?;
+            let url = authorization_url(&launch["url"])?;
+            if let Some(w) = active.as_mut() {
+                if w.attempt == id && w.proxy == proxy && w.focus()? { return Ok(()); }
+            }
+            let directory = window.path().app_local_data_dir()?
+                .join("Authorization").join(state.authorization_profile_id()?);
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&directory)?;
+            active.take();
+            *active = Some(AuthorizationWindow::launch(id, &url, proxy, &directory)?);
+            return Ok(());
+        }
+
+        let view = local_host.current_view().await;
+        let base_raw = view.active_url.context("请先启动本机工作区或配置远程 VPS")?;
+        let token = view.token.filter(|t| !t.is_empty()).context("缺少工作区管理令牌，请重新连接工作区")?;
+        let base = Url::parse(&base_raw)?;
         let launch: Value = reqwest::Client::builder().no_proxy()
             .redirect(reqwest::redirect::Policy::none()).timeout(REQUEST_TIMEOUT).build()?
             .get(base.join(&format!("api/connections/codex/{id}/browser"))?)
-            .bearer_auth(crate::vm::management_token(&base)?)
+            .bearer_auth(&token)
             .send().await.context("无法读取工作区授权设置")?
             .error_for_status().context("授权已结束或工作区不可用")?.json().await?;
-        let proxy = authorization_proxy(launch["proxy"].as_str().context("工作区未返回代理设置")?)?;
         let url = authorization_url(&launch["url"])?;
-        if let Some(w) = active.as_mut() {
-            if w.attempt == id && w.proxy == proxy && w.focus()? { return Ok(()); }
+        let proxy_setting = launch["proxy"].as_str().unwrap_or("auto").trim();
+        let has_chrome = Path::new(CHROME).join("Contents/MacOS/Google Chrome").is_file();
+
+        let chrome_proxy: Option<String> = match proxy_setting {
+            "" | "auto" => {
+                if has_chrome {
+                    asale_client_core::http::auto_proxy()
+                        .as_deref()
+                        .and_then(|addr| browser_proxy(addr).ok().flatten())
+                } else {
+                    None
+                }
+            }
+            "off" => has_chrome.then(|| "--no-proxy-server".to_owned()),
+            explicit => {
+                ensure!(has_chrome, "使用账号独立代理授权需要安装 Google Chrome，或改用「一次性设备码」登录");
+                browser_proxy(explicit)?
+            }
+        };
+
+        if let Some(proxy) = chrome_proxy {
+            if let Some(w) = active.as_mut() {
+                if w.attempt == id && w.proxy == proxy && w.focus()? { return Ok(()); }
+            }
+            let directory = window.path().app_local_data_dir()?
+                .join("Authorization").join("local-host");
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&directory)?;
+            active.take();
+            *active = Some(AuthorizationWindow::launch(id, &url, proxy, &directory)?);
+        } else {
+            let status = Command::new("/usr/bin/open")
+                .arg(url.as_str())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await
+                .context("无法打开系统浏览器进行授权")?;
+            ensure!(status.success(), "无法打开系统浏览器进行授权");
         }
-        let directory = window.path().app_local_data_dir()?
-            .join("Authorization").join(state.authorization_profile_id()?);
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&directory)?;
-        active.take();
-        *active = Some(AuthorizationWindow::launch(id, &url, proxy, &directory)?);
         Ok(())
     }.await.map_err(|e: anyhow::Error| format!("{e:#}"))
 }

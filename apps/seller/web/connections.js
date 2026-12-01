@@ -721,7 +721,30 @@
         const dedicated = egressModeSelect.value === 'dedicated_proxy';
         proxyUrlField.hidden = !dedicated;
         proxyUrlInput.required = showBox && dedicated;
+        proxyUrlInput.setCustomValidity('');
         strictLockRow.hidden = egressModeSelect.value === 'direct';
+    }
+
+    proxyUrlInput.addEventListener('input', () => {
+        proxyUrlInput.setCustomValidity('');
+        if (formError.textContent.includes('代理地址')) formError.textContent = '';
+    });
+    proxyUrlInput.addEventListener('invalid', () => {
+        if (proxyUrlInput.required && !proxyUrlInput.value.trim()) {
+            const msg = '选择「独立代理」时请填写代理地址（如 socks5://127.0.0.1:10801），或改选「跟随工作区 / 直连」';
+            proxyUrlInput.setCustomValidity(msg);
+            formError.textContent = msg;
+        }
+    });
+
+    function validatePolicyBeforeSubmit() {
+        if (!networkPolicyBox.hidden && egressModeSelect.value === 'dedicated_proxy' && !proxyUrlInput.value.trim()) {
+            const msg = '选择「独立代理」时请填写代理地址（如 socks5://127.0.0.1:10801），或改选「跟随工作区 / 直连」';
+            formError.textContent = msg;
+            proxyUrlInput.focus();
+            return false;
+        }
+        return true;
     }
 
     function populateNetworkPolicy(policy, defaultMode = 'dedicated_proxy', defaultStrict = true) {
@@ -1061,6 +1084,7 @@
     }
 
     reauthorize.onclick = () => {
+        if (!validatePolicyBeforeSubmit()) return;
         if (!form.reportValidity()) return;
         if (authSelect.value === 'antigravity') {
             if (!antigravityAttempt) void authorizeAntigravity();
@@ -1080,7 +1104,7 @@
     function updateProtocol() {
         const local = form.elements.protocol.value === 'ollama';
         const agy = !local && authSelect.value === 'antigravity';
-        const geminiKey = !local && authSelect.value === 'gemini_api_key';
+        const geminiKey = !local && (authSelect.value === 'gemini_api_key' || form.elements.protocol.value === 'gemini_api_key');
         const codexOauth = !local && authSelect.value === 'oauth';
         const customKey = !local && !agy && !geminiKey && !codexOauth;
         const busyOAuth = Boolean(deviceAttempt || antigravityAttempt);
@@ -1089,7 +1113,7 @@
         else if (geminiKey) form.elements.protocol.value = 'gemini_api_key';
 
         agyAuthGroup.hidden = Boolean(editing) || drawerCategory !== 'agy';
-        byId('connection-protocol-label').hidden = !(drawerCategory === 'custom' && (customKey || local));
+        byId('connection-protocol-label').hidden = !(drawerCategory === 'custom' && (customKey || geminiKey || local));
 
         const hideBase = codexOauth || agy;
         byId('connection-base-field').hidden = hideBase;
@@ -1175,6 +1199,7 @@
     }
 
     function openTypePicker(trigger = null) {
+        cancelActiveOAuth();
         editing = '';
         drawerCategory = '';
         form.reset();
@@ -1193,6 +1218,7 @@
             openTypePicker(trigger);
             return;
         }
+        cancelActiveOAuth();
         editing = '';
         drawerCategory = category;
         form.reset();
@@ -1236,6 +1262,7 @@
     }
 
     function openForm(connection, trigger) {
+        cancelActiveOAuth();
         openWizard(trigger);
         if (typePicker) typePicker.hidden = true;
         if (backToPickerBtn) backToPickerBtn.hidden = true;
@@ -1361,6 +1388,7 @@
     form.onsubmit = event => {
         event.preventDefault();
         if (deviceAttempt || antigravityAttempt) return;
+        if (!validatePolicyBeforeSubmit()) return;
         const local = form.elements.protocol.value === 'ollama';
         const agy = !local && authSelect.value === 'antigravity';
         const codexOauth = !local && authSelect.value === 'oauth';

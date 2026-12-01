@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ModelCat · 渠道节点</title>
-<link rel="stylesheet" href="/workspace.css?v=restore2">
+<link rel="stylesheet" href="/workspace.css?v=ux3">
 <link rel="icon" href="/modelcat.svg" type="image/svg+xml">
 <body class="workspace">
 <aside class="sidebar" data-shell="guest"></aside>
@@ -327,13 +327,13 @@
                     <strong>启用此连接</strong>
                     <small>关闭后该账号暂停参与多号池轮换与托管调用。</small>
                 </span>
-                <input id="connection-enabled" name="enabled" type="checkbox" role="switch" checked>
+                <input id="connection-enabled" name="enabled" type="checkbox" switch role="switch" checked>
             </label>
 
             <div id="connection-network-policy" class="policy-card">
                 <div class="policy-card-title" data-icon="network">出口网络策略</div>
                 <div class="segments segments-full" id="egress-mode-segmented" role="group" aria-label="出口网络策略">
-                    <button type="button" data-mode="dedicated_proxy" aria-pressed="true">独立代理（推荐）</button>
+                    <button type="button" data-mode="dedicated_proxy" aria-pressed="true">独立代理</button>
                     <button type="button" data-mode="inherit_workspace" aria-pressed="false">跟随工作区</button>
                     <button type="button" data-mode="direct" aria-pressed="false">直连</button>
                 </div>
@@ -345,8 +345,8 @@
 
                 <div class="form-field" id="connection-proxy-url-field">
                     <label for="connection-proxy-url">代理地址</label>
-                    <input id="connection-proxy-url" name="proxyUrl" type="text" placeholder="socks5://127.0.0.1:10801 或 http://127.0.0.1:7890" autocomplete="off" autocapitalize="none" spellcheck="false">
-                    <small class="field-hint"><code>socks5://</code> 自动规范化为 <code>socks5h://</code>（远端解析 DNS 防泄漏）。</small>
+                    <input id="connection-proxy-url" name="proxyUrl" type="text" placeholder="socks5://127.0.0.1:10801" autocomplete="off" autocapitalize="none" spellcheck="false">
+                    <small class="field-hint">支持 <code>socks5://</code> 或 <code>http://</code>，推荐每号绑定独立代理；<code>socks5://</code> 自动转为 <code>socks5h://</code>。</small>
                 </div>
 
                 <label class="policy-toggle-row" id="connection-strict-lock-row">
@@ -354,7 +354,7 @@
                         <strong>严格出口锁</strong>
                         <small class="policy-lock-warning">代理断连时熔断，绝不回退直连</small>
                     </span>
-                    <input id="connection-strict-lock" name="strictEgressLock" type="checkbox" role="switch" checked>
+                    <input id="connection-strict-lock" name="strictEgressLock" type="checkbox" switch role="switch" checked>
                 </label>
 
                 <details class="subtle-details" id="policy-advanced-details">
@@ -872,11 +872,11 @@
     <p id="detail-feedback" role="status"></p>
 </dialog>
 
-<script src="/drawer.js"></script>
+<script src="/drawer.js?v=ux3"></script>
 <script src="/request-history.js"></script>
 <script src="/visuals.js"></script>
-<script src="/connections.js?v=restore2"></script>
-<script src="/launcher.js"></script>
+<script src="/connections.js?v=ux3"></script>
+<script src="/launcher.js?v=ux3"></script>
 <script>
 const $ = s => document.querySelector(s);
 let token = sessionStorage.getItem('node-token') || '';
@@ -942,10 +942,21 @@ if (embedded) {
 }
 const stopCoreLink = $('.stop-workspace');
 if (stopCoreLink) {
-    stopCoreLink.addEventListener('click', event => {
+    if (!embedded) {
+        stopCoreLink.removeAttribute('href');
+        stopCoreLink.setAttribute('role', 'button');
+        stopCoreLink.setAttribute('tabindex', '0');
+        stopCoreLink.title = '命令行独立运行中（请在终端按 Ctrl+C 停止）';
+        stopCoreLink.setAttribute('aria-label', stopCoreLink.title);
+    }
+    const handleCoreStop = event => {
         event.preventDefault();
         if (embedded) parent.postMessage({ type: 'host', action: 'stop' }, '*');
-        else showPage('network', true);
+        else notify('当前为命令行独立运行模式，请在终端按 Ctrl+C 停止节点');
+    };
+    stopCoreLink.addEventListener('click', handleCoreStop);
+    stopCoreLink.addEventListener('keydown', event => {
+        if (!embedded && (event.key === 'Enter' || event.key === ' ')) handleCoreStop(event);
     });
 }
 

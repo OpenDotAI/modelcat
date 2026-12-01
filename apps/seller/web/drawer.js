@@ -38,9 +38,21 @@ window.modelcatDrawer = function (dialog, closeButton, {beforeClose, afterClose}
         if (!closeButton.disabled) void close();
     };
     closeButton.onclick = () => close();
-    return {open() { if (!dialog.open) dialog.showModal(); }, close, dismiss() {
-        if (!dialog.open) return;
-        if (!dialog.inert) beforeClose?.();
-        finish(false);
-    }};
+    return {
+        open() {
+            if (dialog.inert || pendingClose) {
+                const closing = pendingClose;
+                pendingClose = null;
+                closing?.cancel();
+                finish(false);
+            }
+            if (!dialog.open) dialog.showModal();
+        },
+        close,
+        dismiss() {
+            if (!dialog.open) return;
+            if (!dialog.inert) beforeClose?.();
+            finish(false);
+        }
+    };
 };

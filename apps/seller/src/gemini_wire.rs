@@ -212,6 +212,45 @@ pub async fn dispatch_model_action(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    dispatch_model_action_inner(app, &rest, uri.query(), &headers, body, None).await
+}
+
+/// Pinned trial dispatch for `/api/inference/test` when the selected model belongs
+/// to a Gemini-family connection (`Protocol::Antigravity` or `Protocol::GeminiApiKey`).
+pub async fn dispatch_trial(
+    app: Arc<App>,
+    pinned_model_id: &str,
+    body: Value,
+    trace: Option<Uuid>,
+    stream: bool,
+    output_limit: Option<i64>,
+) -> Response {
+    let method = if stream {
+        "streamGenerateContent"
+    } else {
+        "generateContent"
+    };
+    let rest = format!("{pinned_model_id}:{method}");
+    let query = stream.then_some("alt=sse");
+    let headers = HeaderMap::new();
+    let raw = Bytes::from(body.to_string());
+    let mut response = dispatch_model_action_inner(app, &rest, query, &headers, raw, trace).await;
+    if let Some(limit) = output_limit {
+        response
+            .headers_mut()
+            .insert("x-modelcat-output-limit", limit.into());
+    }
+    response
+}
+
+async fn dispatch_model_action_inner(
+    app: Arc<App>,
+    rest: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    body: Bytes,
+    trace: Option<Uuid>,
+) -> Response {
     if app.stopping.load(std::sync::atomic::Ordering::SeqCst) {
         return gemini_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -220,7 +259,7 @@ pub async fn dispatch_model_action(
         );
     }
 
-    let Some((raw_model_part, method)) = parse_action_path(&rest) else {
+    let Some((raw_model_part, method)) = parse_action_path(rest) else {
         return gemini_error(
             StatusCode::NOT_FOUND,
             "NOT_FOUND",
@@ -277,8 +316,8 @@ pub async fn dispatch_model_action(
     };
 
     let is_stream = method == "streamGenerateContent";
-    let want_sse = is_stream || query_has_alt_sse(uri.query());
-    let session_key = extract_session_key(&headers, &body_json);
+    let want_sse = is_stream || query_has_alt_sse(query);
+    let session_key = extract_session_key(headers, &body_json);
 
     let all_gemini = match connections::gemini_connections() {
         Ok(list) => list,
@@ -695,7 +734,7 @@ pub async fn dispatch_model_action(
                 upstream_bytes_out: bytes_out,
                 ..Default::default()
             };
-            return connections::trace_response(app.clone(), record, None, async move {
+            return connections::trace_response(app.clone(), record, trace, async move {
                 let mut response = (status, err_bytes).into_response();
                 response
                     .headers_mut()
@@ -727,7 +766,7 @@ pub async fn dispatch_model_action(
         let is_antigravity = conn.protocol == Protocol::Antigravity;
         let is_count_tokens = method == "countTokens";
 
-        return connections::trace_response(app.clone(), record, None, async move {
+        return connections::trace_response(app.clone(), record, trace, async move {
             if is_antigravity {
                 if is_stream {
                     let unwrapped_stream = asale_client_core::gemini::stream(upstream, true);

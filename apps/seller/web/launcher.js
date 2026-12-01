@@ -168,7 +168,8 @@
             ? sorted
             : [{ id: 'terminal', name: 'Terminal.app', available: true }];
 
-        if (!selectedTerminal || !items.some(item => item.id === selectedTerminal)) {
+        const selectedItem = items.find(item => item.id === selectedTerminal);
+        if (!selectedItem || !selectedItem.available) {
             const firstAvail = items.find(item => item.available);
             selectedTerminal = firstAvail ? firstAvail.id : items[0].id;
         }
@@ -179,7 +180,8 @@
             pill.className = 'terminal-pill';
             pill.dataset.terminalId = item.id;
             pill.dataset.available = String(Boolean(item.available));
-            pill.setAttribute('aria-pressed', String(item.id === selectedTerminal));
+            pill.disabled = !item.available;
+            pill.setAttribute('aria-pressed', String(item.available && item.id === selectedTerminal));
             pill.title = item.available
                 ? (item.path ? item.name + ' · ' + item.path : item.name + '（已安装）')
                 : item.name + '（未检测到安装）';
@@ -191,16 +193,19 @@
             label.textContent = item.name === 'Terminal.app' ? 'Terminal' : item.name;
             pill.append(dot, label);
 
-            pill.addEventListener('click', () => {
-                void selectTerminal(item.id);
-            });
+            if (item.available) {
+                pill.addEventListener('click', () => {
+                    void selectTerminal(item.id);
+                });
+            }
             terminalPills.append(pill);
         }
         updatePrimaryButtonLabel();
     }
 
     async function selectTerminal(id) {
-        if (!id || id === selectedTerminal) return;
+        const entry = terminals.find(item => item.id === id);
+        if (!id || id === selectedTerminal || (entry && !entry.available)) return;
         selectedTerminal = id;
         renderTerminalPills();
         if (api) {
@@ -222,9 +227,11 @@
         try {
             const data = await api('/api/launcher/terminals');
             terminals = Array.isArray(data?.terminals) ? data.terminals : [];
-            if (data?.preferred && terminals.some(item => item.id === data.preferred)) {
-                selectedTerminal = data.preferred;
-            } else if (!selectedTerminal || !terminals.some(item => item.id === selectedTerminal)) {
+            const preferredEntry = terminals.find(item => item.id === data?.preferred && item.available);
+            const currentEntry = terminals.find(item => item.id === selectedTerminal && item.available);
+            if (preferredEntry) {
+                selectedTerminal = preferredEntry.id;
+            } else if (!currentEntry) {
                 const firstInstalled = terminals.find(item => item.available);
                 selectedTerminal = firstInstalled ? firstInstalled.id : (terminals[0]?.id || 'terminal');
             }
@@ -402,14 +409,18 @@
         const list = connections.filter(predicate);
         let healthy = 0;
         let cooling = 0;
+        let authFailed = 0;
+        let disabled = 0;
         let strictLocked = 0;
         const modelSet = new Set();
 
         for (const conn of list) {
             const st = conn.enabled === false ? 'disabled' : (conn.pool_health?.status || 'healthy');
             if (st === 'healthy') healthy += 1;
-            else if (st === 'cooldown' || st === 'auth_failed') cooling += 1;
-            if (conn.network_policy?.mode === 'dedicated_proxy' && conn.network_policy?.strict_egress_lock !== false) {
+            else if (st === 'cooldown') cooling += 1;
+            else if (st === 'auth_failed') authFailed += 1;
+            else if (st === 'disabled') disabled += 1;
+            if (conn.enabled !== false && conn.network_policy?.mode === 'dedicated_proxy' && conn.network_policy?.strict_egress_lock !== false) {
                 strictLocked += 1;
             }
             if (conn.enabled !== false) {
@@ -419,7 +430,16 @@
                 }
             }
         }
-        return { total: list.length, healthy, cooling, models: modelSet.size, strictLocked };
+        return {
+            total: list.length,
+            healthy,
+            cooling,
+            authFailed,
+            disabled,
+            issues: cooling + authFailed,
+            models: modelSet.size,
+            strictLocked,
+        };
     }
 
     function renderPoolSummary(snapshot) {
@@ -437,8 +457,8 @@
 
             healthyEl.textContent = stats.healthy + ' / ' + stats.total;
             healthyEl.dataset.tone = stats.healthy > 0 ? 'ok' : '';
-            coolingEl.textContent = String(stats.cooling);
-            coolingEl.dataset.tone = stats.cooling > 0 ? 'warn' : '';
+            coolingEl.textContent = String(stats.issues);
+            coolingEl.dataset.tone = stats.issues > 0 ? 'warn' : '';
             modelsEl.textContent = String(stats.models);
 
             if (stats.total === 0) {
@@ -446,22 +466,32 @@
                 badgeEl.dataset.state = 'idle';
                 noteEl.textContent = '点击右侧添加第一个 ' + toolName + ' 账号';
                 btnEl.textContent = '+ 添加 ' + toolName + ' 账号';
-            } else if (stats.cooling > 0 && stats.healthy === 0) {
-                badgeEl.textContent = '全部冷却中';
+            } else if (stats.healthy === 0 && stats.issues === 0 && stats.disabled > 0) {
+                badgeEl.textContent = '已停用';
+                badgeEl.dataset.state = 'idle';
+                noteEl.textContent = '所有 ' + toolName + ' 账号已停用，前往模型配置重新启用';
+                btnEl.textContent = '管理 / 启用 →';
+            } else if (stats.authFailed > 0 && stats.healthy === 0 && stats.cooling === 0) {
+                badgeEl.textContent = '需重新授权';
+                badgeEl.dataset.state = 'offline';
+                noteEl.textContent = '账号授权已失效，前往模型配置重新授权后即可恢复';
+                btnEl.textContent = '管理 / 授权 →';
+            } else if (stats.issues > 0 && stats.healthy === 0) {
+                badgeEl.textContent = stats.authFailed > 0 ? '冷却 / 需授权' : '全部冷却中';
                 badgeEl.dataset.state = 'pending';
-                noteEl.textContent = '可在账号池点击「测试」查看冷却剩余时间';
+                noteEl.textContent = '可在账号池点击「测试」查看冷却剩余时间或重新授权';
                 btnEl.textContent = '管理 / 测试 →';
-            } else if (stats.cooling > 0) {
-                badgeEl.textContent = stats.healthy + ' 健康 · ' + stats.cooling + ' 冷却';
+            } else if (stats.issues > 0) {
+                badgeEl.textContent = stats.healthy + ' 健康 · ' + stats.issues + (stats.authFailed > 0 ? ' 异常' : ' 冷却');
                 badgeEl.dataset.state = 'pending';
-                noteEl.textContent = '已自动绕过冷却账号，剩余健康账号正常提供服务';
+                noteEl.textContent = '已自动绕过异常账号，剩余健康账号正常提供服务';
                 btnEl.textContent = '管理 / 测试 →';
             } else {
                 badgeEl.textContent = stats.healthy + ' 健康';
                 badgeEl.dataset.state = 'online';
                 noteEl.textContent = stats.strictLocked > 0
                     ? stats.strictLocked + ' 个账号已启用严格出口代理锁'
-                    : '多号池就绪，可直接一键启动';
+                    : (stats.healthy > 1 ? '多号池就绪，可直接一键启动' : '账号就绪，可直接一键启动');
                 btnEl.textContent = '管理 / 测试 →';
             }
         };
@@ -636,6 +666,9 @@
     refreshTerminalsBtn.addEventListener('click', () => void loadTerminals(true));
     launchBtn.addEventListener('click', () => void launchTerminal());
     copyBtn.addEventListener('click', () => void copyShellCommand());
+
+    const canPickDir = Boolean(window.modelcatNavigation?.canPickProjectDir?.());
+    chooseDirBtn.hidden = !canPickDir;
 
     const savedDir = readStorage(STORAGE_DIR_KEY);
     if (savedDir) projectDirInput.value = savedDir;
