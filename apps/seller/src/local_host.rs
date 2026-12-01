@@ -482,6 +482,38 @@ impl LocalHostState {
             .map(|srv| srv.app.clone())
     }
 
+    /// Resolve `(base_url, bearer_token, is_loopback)` for the active workspace
+    /// (`LocalHost` or `RemoteVps`) so the desktop shell can call workspace APIs
+    /// directly without browser cross-origin restrictions.
+    pub async fn active_workspace_api(&self) -> Result<(String, String, bool)> {
+        match self.current_mode() {
+            TargetMode::LocalHost { bind } => {
+                {
+                    let running = self.running.lock().await;
+                    if let Some(srv) = running.as_ref().filter(|s| !s.handle.is_finished()) {
+                        return Ok((srv.origin.clone(), srv.token.clone(), true));
+                    }
+                }
+                if let Ok(addr) = bind.trim().parse::<SocketAddr>() {
+                    if let Some((origin, token)) = probe_local_channel_node(addr).await {
+                        return Ok((origin, token, true));
+                    }
+                }
+                bail!("工作区未启动，启动后可配置 CAT 托管出口")
+            }
+            TargetMode::RemoteVps { base_url, .. } => {
+                let token = get_remote_vps_token()?
+                    .context("尚未配置远程 VPS 管理令牌（control.token）")?;
+                let loopback = reqwest::Url::parse(&base_url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(is_loopback_host))
+                    .unwrap_or(false);
+                Ok((base_url, token, loopback))
+            }
+            TargetMode::LegacyVm => bail!("旧版虚拟机模式请使用虚拟机管理接口"),
+        }
+    }
+
     pub async fn start_local_host(&self) -> Result<TargetModeView> {
         let _guard = self.lifecycle.lock().await;
         self.start_local_host_locked().await

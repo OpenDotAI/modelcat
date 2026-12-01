@@ -104,6 +104,16 @@ pub struct VmState {
     workspace: Mutex<Option<Workspace>>,
 }
 
+impl VmState {
+    pub(crate) fn active_management_endpoint(&self) -> Option<(String, String)> {
+        let guard = self.workspace.lock().ok()?;
+        let url = guard.as_ref()?.management_url.as_ref()?;
+        let token = management_token(url).ok()?.to_owned();
+        let origin = url.origin().ascii_serialization();
+        Some((origin, token))
+    }
+}
+
 struct Workspace {
     driver: Driver,
     _lock: std::fs::File,

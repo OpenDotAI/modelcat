@@ -167,6 +167,161 @@ async fn host_stop_local(
     Ok(view)
 }
 
+async fn resolve_workspace_endpoint(
+    local_host: &LocalHostState,
+    vm_state: &vm::VmState,
+) -> std::result::Result<(String, String, bool), String> {
+    if local_host.is_legacy_vm() {
+        let (origin, token) = vm_state
+            .active_management_endpoint()
+            .ok_or_else(|| "工作区未启动，启动后可配置 CAT 托管出口".to_string())?;
+        return Ok((origin, token, true));
+    }
+    local_host
+        .active_workspace_api()
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+async fn workspace_cat_relay_request(
+    local_host: &LocalHostState,
+    vm_state: &vm::VmState,
+    method: reqwest::Method,
+    path_and_query: &str,
+    body: Option<serde_json::Value>,
+    timeout: std::time::Duration,
+) -> std::result::Result<serde_json::Value, String> {
+    let (base_url, token, is_loopback) = resolve_workspace_endpoint(local_host, vm_state).await?;
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout);
+    if is_loopback {
+        builder = builder.no_proxy();
+    }
+    let client = builder
+        .build()
+        .map_err(|e| format!("无法初始化工作区请求客户端：{e}"))?;
+    let url = format!("{}{}", base_url.trim_end_matches('/'), path_and_query);
+    let mut req = client.request(method, &url).bearer_auth(&token);
+    if let Some(json_body) = body {
+        req = req.json(&json_body);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|_| "无法连接工作区服务，请确认工作区已启动".to_string())?;
+    let status = resp.status();
+    let payload = resp.json::<serde_json::Value>().await.ok();
+    if !status.is_success() {
+        if let Some(msg) = payload
+            .as_ref()
+            .and_then(|v| v.get("error"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Err(msg.to_owned());
+        }
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return Err("工作区管理令牌无效（HTTP 401）".into());
+        }
+        return Err(format!(
+            "工作区接口返回异常状态（HTTP {}）",
+            status.as_u16()
+        ));
+    }
+    payload.ok_or_else(|| "工作区返回了无效的 JSON 响应".to_string())
+}
+
+#[tauri::command]
+async fn host_cat_relay_config_get(
+    window: tauri::WebviewWindow,
+    local_host: tauri::State<'_, Arc<LocalHostState>>,
+    vm_state: tauri::State<'_, Arc<vm::VmState>>,
+) -> std::result::Result<serde_json::Value, String> {
+    if window.label() != "main" {
+        return Err("请在 ModelCat 主窗口读取 CAT 托管出口配置".into());
+    }
+    workspace_cat_relay_request(
+        local_host.inner(),
+        vm_state.inner(),
+        reqwest::Method::GET,
+        "/api/cat-relay/config",
+        None,
+        std::time::Duration::from_secs(5),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn host_cat_relay_config_put(
+    window: tauri::WebviewWindow,
+    local_host: tauri::State<'_, Arc<LocalHostState>>,
+    vm_state: tauri::State<'_, Arc<vm::VmState>>,
+    gateway_url: Option<String>,
+    api_key: Option<String>,
+    clear_api_key: Option<bool>,
+) -> std::result::Result<serde_json::Value, String> {
+    if window.label() != "main" {
+        return Err("请在 ModelCat 主窗口修改 CAT 托管出口配置".into());
+    }
+    let mut payload = serde_json::Map::new();
+    if let Some(gw) = gateway_url {
+        payload.insert("gateway_url".into(), serde_json::Value::String(gw));
+    }
+    if let Some(key) = api_key {
+        payload.insert("api_key".into(), serde_json::Value::String(key));
+    }
+    if let Some(clear) = clear_api_key {
+        payload.insert("clear_api_key".into(), serde_json::Value::Bool(clear));
+    }
+    workspace_cat_relay_request(
+        local_host.inner(),
+        vm_state.inner(),
+        reqwest::Method::PUT,
+        "/api/cat-relay/config",
+        Some(serde_json::Value::Object(payload)),
+        std::time::Duration::from_secs(5),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn host_cat_relay_regions(
+    window: tauri::WebviewWindow,
+    local_host: tauri::State<'_, Arc<LocalHostState>>,
+    vm_state: tauri::State<'_, Arc<vm::VmState>>,
+    gateway_url: Option<String>,
+) -> std::result::Result<serde_json::Value, String> {
+    if window.label() != "main" {
+        return Err("请在 ModelCat 主窗口检测 CAT 在线区域".into());
+    }
+    let path = match gateway_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(gw) => {
+            let mut url = reqwest::Url::parse("http://localhost/api/cat-relay/regions")
+                .expect("static path");
+            url.query_pairs_mut().append_pair("gateway_url", gw);
+            match url.query() {
+                Some(q) => format!("/api/cat-relay/regions?{q}"),
+                None => "/api/cat-relay/regions".to_owned(),
+            }
+        }
+        None => "/api/cat-relay/regions".to_owned(),
+    };
+    workspace_cat_relay_request(
+        local_host.inner(),
+        vm_state.inner(),
+        reqwest::Method::GET,
+        &path,
+        None,
+        std::time::Duration::from_secs(12),
+    )
+    .await
+}
+
 #[cfg(target_os = "macos")]
 fn choose_macos_project_directory(initial: Option<&str>) -> Result<Option<String>> {
     use anyhow::Context;
@@ -356,6 +511,9 @@ pub fn run() -> Result<()> {
             host_target_set,
             host_start_local,
             host_stop_local,
+            host_cat_relay_config_get,
+            host_cat_relay_config_put,
+            host_cat_relay_regions,
             choose_project_directory,
             vm::vm_default_directory,
             vm::vm_workspace_directory,

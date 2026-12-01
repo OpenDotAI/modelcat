@@ -98,6 +98,28 @@ pub fn region_label(id: &str) -> String {
     }
 }
 
+/// Produce a safe, non-sensitive masked fingerprint of an API key for UI display.
+///
+/// Examples:
+/// - `"sk-abcdef12345678"` -> `Some("sk-••••5678")`
+/// - keys with <= 8 characters -> `Some("••••")`
+/// - empty or whitespace-only input -> `None`
+///
+/// NEVER returns the full plaintext secret.
+pub fn mask_api_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 8 {
+        return Some("••••".to_owned());
+    }
+    let prefix: String = chars[..3].iter().collect();
+    let suffix: String = chars[chars.len() - 4..].iter().collect();
+    Some(format!("{prefix}••••{suffix}"))
+}
+
 /// Query live online egress regions directly from `<gateway>/market/relay/regions`.
 pub async fn fetch_live_regions(gateway_url: &str, token: &str) -> RelayRegionsResult {
     let normalized_gateway = match validate_gateway_url(gateway_url) {
@@ -1424,6 +1446,39 @@ mod tests {
         assert_eq!(region_label("tw"), "台湾 (tw)");
         assert_eq!(region_label("eu"), "欧洲 (eu)");
         assert_eq!(region_label("de"), "de");
+    }
+
+    #[test]
+    fn mask_api_key_returns_safe_fingerprint_and_never_leaks_plaintext() {
+        assert_eq!(mask_api_key(""), None);
+        assert_eq!(mask_api_key("   \t\n "), None);
+
+        // Short keys (<= 8 chars) collapse to bullets only.
+        for short in ["a", "sk-1", "12345678", "  12345678  "] {
+            let masked = mask_api_key(short).expect("non-empty key masks");
+            assert_eq!(masked, "••••");
+            assert!(!masked.contains(short.trim()));
+        }
+
+        // 9-char boundary and typical API keys show 3-char prefix + •••• + 4-char suffix.
+        assert_eq!(mask_api_key("sk-ab1234").as_deref(), Some("sk-••••1234"));
+        let secret = "sk-abcdef9876543210secret1234";
+        let masked = mask_api_key(secret).expect("long key masks");
+        assert_eq!(masked, "sk-••••1234");
+        assert_ne!(masked, secret);
+        assert!(!masked.contains("abcdef"));
+        assert!(!masked.contains("9876543210"));
+        assert!(!masked.contains("secret"));
+
+        // Trimmed whitespace and non-ASCII characters do not panic.
+        assert_eq!(
+            mask_api_key("  sk-cat-prod-key-9988  ").as_deref(),
+            Some("sk-••••9988")
+        );
+        assert_eq!(
+            mask_api_key("密钥前中间隐藏后四位1234").as_deref(),
+            Some("密钥前••••1234")
+        );
     }
 
     #[tokio::test]

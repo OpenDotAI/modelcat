@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ModelCat</title>
-<link rel="stylesheet" href="workspace.css?v=ux4">
+<link rel="stylesheet" href="workspace.css?v=ux5">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <body class="workspace desktop" data-entry="loading">
 <aside class="sidebar" data-shell="host"></aside>
@@ -157,6 +157,43 @@
             <p id="exit-detail" class="muted">关闭主窗口或退出 ModelCat 时，停止工作区和其中的服务。</p></div>
             <input id="stop-on-exit" type="checkbox" switch role="switch" aria-describedby="exit-detail" disabled></div>
     </section>
+    <section class="desktop-panel preference-group" id="host-cat-relay-panel" aria-labelledby="host-cat-relay-title">
+        <div class="section-toolbar">
+            <h2 class="section-title" id="host-cat-relay-title" data-icon="shield">CAT 托管出口</h2>
+            <output id="host-cat-relay-status-badge" class="state-badge" data-state="idle">正在检查</output>
+        </div>
+        <p id="host-cat-relay-offline" class="muted" hidden>工作区未启动，启动后可配置 CAT 托管出口</p>
+        <form id="host-cat-relay-form">
+            <div class="form-field">
+                <label for="host-cat-relay-gateway-input">CAT 网关地址</label>
+                <input id="host-cat-relay-gateway-input" type="url" placeholder="https://token.opendot.pro" autocomplete="off" autocapitalize="none" spellcheck="false">
+                <small id="host-cat-relay-gateway-hint" class="field-hint">全局 CAT 托管出口网关，留空默认使用已绑定节点网关或 https://token.opendot.pro。</small>
+            </div>
+            <div class="form-field">
+                <label for="host-cat-relay-key-input">CAT 鉴权 Key</label>
+                <div class="secret-input">
+                    <input id="host-cat-relay-key-input" type="password" placeholder="粘贴平台 API Key (sk-...)" autocomplete="off" autocapitalize="none" spellcheck="false">
+                    <button type="button" id="host-cat-relay-key-toggle" class="quiet-button icon-button secret-toggle" data-icon="eye" aria-controls="host-cat-relay-key-input" aria-pressed="false" aria-label="显示 CAT 鉴权 Key" title="显示 CAT 鉴权 Key"></button>
+                </div>
+                <small id="host-cat-relay-key-hint" class="field-hint">加密保存在本机钥匙串，全局所有 CAT 托管账号共用，绝不以明文存储或返回。</small>
+            </div>
+            <div class="host-cat-regions-block">
+                <span>在线出口区域</span>
+                <div id="host-cat-relay-regions-pills" class="cat-region-pills" aria-live="polite">
+                    <span class="cat-region-empty">尚未检测</span>
+                </div>
+                <small id="host-cat-relay-regions-hint" class="field-hint">实时发现网关当前在线的托管出口区域，账号配置仅显示实际在线区域。</small>
+            </div>
+            <div class="host-cat-actions-row">
+                <span id="host-cat-relay-save-status" class="cat-save-status" role="status"></span>
+                <div class="controls">
+                    <button type="button" id="host-cat-relay-probe-regions" class="quiet-button" data-icon="refresh">检测在线区域</button>
+                    <button type="button" id="host-cat-relay-clear-key" class="quiet-button" hidden>清除 Key</button>
+                    <button type="submit" id="host-cat-relay-save-btn" class="primary">保存配置</button>
+                </div>
+            </div>
+        </form>
+    </section>
     <section class="desktop-panel preference-group">
         <h2 class="section-title" data-icon="network">网络连接与本地端点</h2>
         <div class="pref-line"><div><strong>CAT 托管出口、代理与并发配置</strong><p id="network-detail" class="muted"></p></div>
@@ -274,7 +311,7 @@
 <script src="visuals.js"></script>
 <script src="desktop-account.js"></script>
 <script src="vm-monitor.js?v=axes2"></script>
-<script src="desktop.js?v=ux3"></script>
+<script src="desktop.js?v=ux4"></script>
 <script>
 {
     const $ = id => document.getElementById(id);

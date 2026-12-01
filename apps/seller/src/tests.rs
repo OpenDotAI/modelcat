@@ -676,6 +676,7 @@ fn cat_relay_global_config_api_persists_encrypted_key_and_supports_bound_node_fa
                     .unwrap();
             assert_eq!(initial_json["effective_gateway_url"], "https://token.opendot.pro");
             assert_eq!(initial_json["has_api_key"], false);
+            assert!(initial_json["api_key_masked"].is_null());
             assert_eq!(initial_json["using_bound_node"], false);
             assert_eq!(initial_json["token_source"], "none");
             assert_eq!(initial_json["ready"], false);
@@ -707,8 +708,26 @@ fn cat_relay_global_config_api_persists_encrypted_key_and_supports_bound_node_fa
             assert_eq!(put_json["gateway_url"], "https://token.opendot.pro");
             assert_eq!(put_json["effective_gateway_url"], "https://token.opendot.pro");
             assert_eq!(put_json["has_api_key"], true);
+            assert_eq!(put_json["api_key_masked"], "sk-••••hoed");
             assert_eq!(put_json["token_source"], "global_key");
             assert_eq!(put_json["ready"], true);
+
+            // GET /api/cat-relay/config also returns the masked fingerprint and never leaks plaintext.
+            let get_after_put = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/cat-relay/config")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(get_after_put.status(), StatusCode::OK);
+            let get_bytes = axum::body::to_bytes(get_after_put.into_body(), 16384).await.unwrap();
+            assert!(!String::from_utf8_lossy(&get_bytes).contains(secret));
+            let get_json: Value = serde_json::from_slice(&get_bytes).unwrap();
+            assert_eq!(get_json["api_key_masked"], "sk-••••hoed");
 
             // Stored config JSON in SQLite must never contain the plaintext API key.
             let stored_cfg = app.store.get_setting("node.config").await.unwrap().unwrap();
@@ -758,6 +777,7 @@ fn cat_relay_global_config_api_persists_encrypted_key_and_supports_bound_node_fa
             assert!(!String::from_utf8_lossy(&clear_bytes).contains("bound-node-secret-xyz"));
             let clear_json: Value = serde_json::from_slice(&clear_bytes).unwrap();
             assert_eq!(clear_json["has_api_key"], false);
+            assert!(clear_json["api_key_masked"].is_null());
             assert_eq!(clear_json["using_bound_node"], true);
             assert_eq!(clear_json["bound_gateway"], "https://token.opendot.pro");
             assert_eq!(clear_json["token_source"], "bound_node");

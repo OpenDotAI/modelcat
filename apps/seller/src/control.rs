@@ -449,10 +449,15 @@ async fn cat_relay_config_view(app: &App) -> Value {
     let cfg = app.config.read().await.clone();
     let binding = app.binding.read().await.clone();
     let (effective_gateway_url, token, token_source) = app.resolve_global_cat_relay(&cfg).await;
-    let has_api_key = keychain::get(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF)
+    let global_key = keychain::get(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF)
         .ok()
         .flatten()
-        .is_some_and(|s| !s.trim().is_empty());
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let has_api_key = global_key.is_some();
+    let api_key_masked = global_key
+        .as_deref()
+        .and_then(crate::cat_relay::mask_api_key);
     let bound_gateway = binding
         .as_ref()
         .and_then(|b| crate::cat_relay::validate_gateway_url(&b.gateway_url).ok())
@@ -466,6 +471,7 @@ async fn cat_relay_config_view(app: &App) -> Value {
         "gateway_url": cfg.cat_relay.gateway_url,
         "effective_gateway_url": effective_gateway_url,
         "has_api_key": has_api_key,
+        "api_key_masked": api_key_masked,
         "using_bound_node": token_source == "bound_node",
         "bound_gateway": bound_gateway,
         "token_source": token_source,

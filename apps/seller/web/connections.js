@@ -726,6 +726,7 @@
     const drawerCatQuickConfig = byId('drawer-cat-quick-config');
     const drawerCatQuickGateway = byId('drawer-cat-quick-gateway');
     const drawerCatQuickKey = byId('drawer-cat-quick-key');
+    const drawerCatQuickKeyToggle = byId('drawer-cat-quick-key-toggle');
     const drawerCatQuickSave = byId('drawer-cat-quick-save');
     const drawerCatQuickFeedback = byId('drawer-cat-quick-feedback');
     const catRegionSelect = byId('connection-cat-region');
@@ -763,6 +764,27 @@
     let drawerSavedCatRegion = '';
     let drawerUserPickedRegion = '';
     let editingHasLegacyCatKey = false;
+    let drawerCatQuickOpen = false;
+
+    function setDrawerCatQuickFeedback(text, tone = '') {
+        if (!drawerCatQuickFeedback) return;
+        drawerCatQuickFeedback.textContent = text || '';
+        if (tone) drawerCatQuickFeedback.dataset.tone = tone;
+        else drawerCatQuickFeedback.removeAttribute('data-tone');
+    }
+
+    function showDrawerCatQuickKey(visible) {
+        if (!drawerCatQuickKey || !drawerCatQuickKeyToggle) return;
+        drawerCatQuickKey.type = visible ? 'text' : 'password';
+        const label = visible ? '隐藏 CAT 鉴权 Key' : '显示 CAT 鉴权 Key';
+        drawerCatQuickKeyToggle.title = label;
+        drawerCatQuickKeyToggle.setAttribute('aria-label', label);
+        drawerCatQuickKeyToggle.setAttribute('aria-pressed', String(Boolean(visible)));
+        window.modelcatVisuals.setIcon(drawerCatQuickKeyToggle, visible ? 'eyeOff' : 'eye');
+    }
+    drawerCatQuickKeyToggle?.addEventListener('click', () => {
+        showDrawerCatQuickKey(drawerCatQuickKey.type === 'password');
+    });
 
     function setPolicyDisabled(disabled) {
         networkPolicyBox.dataset.disabled = String(Boolean(disabled));
@@ -787,22 +809,46 @@
             drawerCatOpenSettingsBtn.textContent = '设置';
         } else if (cfg?.ready) {
             const host = formatHost(cfg.effective_gateway_url) || 'token.opendot.pro';
-            const src = cfg.token_source === 'bound_node' ? '已绑定节点' : '全局 Key';
-            drawerCatStatusBar.dataset.state = 'ready';
-            drawerCatStatusText.textContent = '已接入 ' + host + '（' + src + '）';
+            const masked = cfg.api_key_masked ? String(cfg.api_key_masked) : '';
+            const src = cfg.token_source === 'bound_node'
+                ? '复用节点凭据'
+                : masked
+                    ? ('已配置 · ' + masked)
+                    : '全局 Key';
+            const authFailed = res && res.configured && !res.ok;
+            drawerCatStatusBar.dataset.state = authFailed ? 'warn' : 'ready';
+            drawerCatStatusText.textContent = '已接入 ' + host + '（' + src + '）' + (authFailed ? ' · 校验未通过' : '');
             drawerCatRefreshBtn.hidden = false;
-            drawerCatQuickToggle.hidden = true;
-            drawerCatQuickConfig.hidden = true;
+            drawerCatQuickConfig.hidden = !drawerCatQuickOpen;
+            if (authFailed) {
+                drawerCatQuickToggle.hidden = false;
+                drawerCatQuickToggle.textContent = drawerCatQuickOpen ? '收起配置' : '修改全局 Key';
+            } else {
+                drawerCatQuickToggle.hidden = !drawerCatQuickOpen;
+                drawerCatQuickToggle.textContent = '收起';
+            }
             drawerCatOpenSettingsBtn.textContent = '设置';
+            if (drawerCatQuickGateway && !drawerCatQuickGateway.value.trim()) {
+                drawerCatQuickGateway.value = cfg.gateway_url || cfg.effective_gateway_url || DEFAULT_CAT_GATEWAY_URL;
+            }
+            if (drawerCatQuickKey) {
+                drawerCatQuickKey.placeholder = masked
+                    ? ('已配置 · ' + masked + '（留空保持不变）')
+                    : '粘贴平台 API Key (sk-...)';
+            }
         } else {
             drawerCatStatusBar.dataset.state = 'warn';
             drawerCatStatusText.textContent = '尚未配置全局 CAT 凭据';
             drawerCatRefreshBtn.hidden = true;
+            drawerCatQuickConfig.hidden = !drawerCatQuickOpen;
             drawerCatQuickToggle.hidden = false;
-            drawerCatQuickToggle.textContent = drawerCatQuickConfig.hidden ? '在此快速配置' : '收起快速配置';
+            drawerCatQuickToggle.textContent = drawerCatQuickOpen ? '收起快速配置' : '在此快速配置';
             drawerCatOpenSettingsBtn.textContent = '去设置配置';
             if (!drawerCatQuickGateway.value.trim()) {
                 drawerCatQuickGateway.value = cfg?.gateway_url || cfg?.effective_gateway_url || DEFAULT_CAT_GATEWAY_URL;
+            }
+            if (drawerCatQuickKey) {
+                drawerCatQuickKey.placeholder = '粘贴平台 API Key (sk-...)';
             }
         }
 
@@ -927,10 +973,10 @@
     });
 
     drawerCatQuickToggle?.addEventListener('click', () => {
-        drawerCatQuickConfig.hidden = !drawerCatQuickConfig.hidden;
-        drawerCatQuickToggle.textContent = drawerCatQuickConfig.hidden ? '在此快速配置' : '收起快速配置';
-        if (!drawerCatQuickConfig.hidden) {
-            drawerCatQuickFeedback.textContent = '';
+        drawerCatQuickOpen = !drawerCatQuickOpen;
+        renderDrawerCatStatusAndRegions();
+        if (drawerCatQuickOpen) {
+            setDrawerCatQuickFeedback('');
             (drawerCatQuickGateway.value.trim() ? drawerCatQuickKey : drawerCatQuickGateway).focus();
         }
     });
@@ -945,25 +991,52 @@
         const gw = drawerCatQuickGateway.value.trim();
         const key = drawerCatQuickKey.value.trim();
         if (!key && !catRelayConfig?.ready) {
-            drawerCatQuickFeedback.textContent = '请填写平台 API Key';
+            setDrawerCatQuickFeedback('请填写平台 API Key', 'error');
             drawerCatQuickKey.focus();
             return;
         }
         drawerCatQuickSave.disabled = true;
-        drawerCatQuickFeedback.textContent = '正在保存全局配置…';
+        setDrawerCatQuickFeedback('正在保存并验证…');
         try {
             const payload = { gateway_url: gw };
             if (key) payload.api_key = key;
             const updated = await api.put('/api/cat-relay/config', payload);
             catRelayConfig = updated;
             drawerCatQuickKey.value = '';
-            drawerCatQuickFeedback.textContent = '';
-            drawerCatQuickConfig.hidden = true;
+            showDrawerCatQuickKey(false);
             formError.textContent = '';
+            drawerCatQuickOpen = true;
             onCatRelayConfigChangedCb?.();
-            await loadDrawerCatRelay(true);
+
+            if (updated?.ready) {
+                const seq = ++catRelayLoadSeq;
+                let probeRes = null;
+                try {
+                    probeRes = await api('/api/cat-relay/regions');
+                } catch (probeErr) {
+                    probeRes = { ok: false, configured: true, regions: [], error: probeErr.message };
+                }
+                if (seq === catRelayLoadSeq) {
+                    catRelayRegions = probeRes;
+                    catRelayLoaded = true;
+                    catRelayLoading = false;
+                    renderDrawerCatStatusAndRegions();
+                }
+                if (probeRes?.ok) {
+                    const count = Array.isArray(probeRes.regions) ? probeRes.regions.length : 0;
+                    setDrawerCatQuickFeedback('✓ 已保存并验证通过 · 发现 ' + count + ' 个在线区域', 'ok');
+                } else {
+                    const reason = probeRes?.error || '无法连通 CAT 网关';
+                    setDrawerCatQuickFeedback('已保存，但鉴权校验失败：' + reason, 'error');
+                }
+            } else {
+                catRelayRegions = { ok: false, configured: false, regions: [], error: '尚未配置全局 CAT 凭据' };
+                catRelayLoaded = true;
+                renderDrawerCatStatusAndRegions();
+                setDrawerCatQuickFeedback('已保存网关地址（尚未配置 CAT 鉴权 Key）', 'warn');
+            }
         } catch (error) {
-            drawerCatQuickFeedback.textContent = error.message;
+            setDrawerCatQuickFeedback('保存失败：' + error.message, 'error');
         } finally {
             drawerCatQuickSave.disabled = false;
         }
@@ -1030,8 +1103,8 @@
             }
             if (!catRelayConfig?.ready && !editingHasLegacyCatKey) {
                 formError.textContent = '尚未配置全局 CAT 凭据，请先在上方快速配置或前往「网络设置」配置';
-                drawerCatQuickConfig.hidden = false;
-                drawerCatQuickToggle.textContent = '收起快速配置';
+                drawerCatQuickOpen = true;
+                renderDrawerCatStatusAndRegions();
                 drawerCatQuickKey.focus();
                 return false;
             }
@@ -1048,9 +1121,11 @@
         editingHasLegacyCatKey = Boolean(hasCatRelayKey);
         drawerSavedCatRegion = mode === 'cat_relay' ? String(policy?.region || '').trim().toLowerCase() : '';
         drawerUserPickedRegion = '';
+        drawerCatQuickOpen = false;
         drawerCatQuickConfig.hidden = true;
         drawerCatQuickKey.value = '';
-        drawerCatQuickFeedback.textContent = '';
+        showDrawerCatQuickKey(false);
+        setDrawerCatQuickFeedback('');
         proxyUrlInput.value = mode === 'dedicated_proxy' ? (policy?.proxy_url || '') : '';
         strictLockInput.checked = policy?.strict_egress_lock ?? defaultStrict;
         ipProbeInput.value = policy?.ip_probe_url || '';
@@ -1499,6 +1574,7 @@
         keyInput.type = visible ? 'text' : 'password';
         keyToggle.title = visible ? '隐藏 API Key' : '显示 API Key';
         keyToggle.setAttribute('aria-label', keyToggle.title);
+        keyToggle.setAttribute('aria-pressed', String(Boolean(visible)));
         window.modelcatVisuals.setIcon(keyToggle, visible ? 'eyeOff' : 'eye');
     }
     keyToggle.onclick = () => showKey(keyInput.type === 'password');
