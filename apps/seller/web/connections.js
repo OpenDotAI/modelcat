@@ -1,9 +1,8 @@
 (() => {
     const byId = id => document.getElementById(id);
-    const addAgyBtn = byId('add-agy-btn');
-    const addCodexBtn = byId('add-codex-btn');
-    const addOllamaBtn = byId('add-ollama-btn');
-    const addCustomBtn = byId('add-custom-btn');
+    const addConnectionBtn = byId('add-connection-btn');
+    const typePicker = byId('connection-type-picker');
+    const backToPickerBtn = byId('connection-back-to-picker');
     const wizard = byId('connection-wizard');
     const wizardTitle = byId('connection-wizard-title');
     const form = byId('connection-form');
@@ -388,6 +387,20 @@
         }
     }
 
+    const toolbarActionMeta = {
+        all: { label: '添加连接', icon: 'plus', category: 'picker' },
+        agy: { label: '添加 AGY 账号', icon: 'plus', category: 'agy' },
+        codex: { label: '添加 Codex 账号', icon: 'plus', category: 'codex' },
+        local: { label: '添加本地模型', icon: 'plus', category: 'ollama' },
+    };
+
+    function updateToolbarAction() {
+        if (!addConnectionBtn) return;
+        const meta = toolbarActionMeta[source] || toolbarActionMeta.all;
+        addConnectionBtn.textContent = meta.label;
+        window.modelcatVisuals.setIcon(addConnectionBtn, meta.icon);
+    }
+
     function updateFilterCounts() {
         const agyCount = connections.filter(isAgyFamily).length;
         const codexCount = connections.filter(isCodexOauth).length;
@@ -404,6 +417,7 @@
 
     function renderConnections() {
         updateFilterCounts();
+        updateToolbarAction();
         const visible = source === 'all'
             ? connections
             : source === 'agy'
@@ -431,19 +445,23 @@
                         : '添加 AGY、Codex、本地 Ollama 或兼容 API 后，即可在「本地调用」一键启动托管会话与调试，或在「卖家中心」提交报价。');
             const actions = document.createElement('div');
             actions.className = 'controls';
-            if (source === 'all' || source === 'agy') {
+            if (source === 'all') {
+                const agyBtn = button('添加 AGY 账号', () => openAdd('agy', agyBtn), 'plus');
+                agyBtn.className = 'primary';
+                const codexBtn = button('添加 Codex 账号', () => openAdd('codex', codexBtn), 'plus');
+                const ollamaBtn = button('本地模型 (Ollama)', () => openAdd('ollama', ollamaBtn), 'chip');
+                actions.append(agyBtn, codexBtn, ollamaBtn);
+            } else if (source === 'agy') {
                 const btn = button('添加 AGY 账号', () => openAdd('agy', btn), 'plus');
                 btn.className = 'primary';
                 actions.append(btn);
-            }
-            if (source === 'all' || source === 'codex') {
+            } else if (source === 'codex') {
                 const btn = button('添加 Codex 账号', () => openAdd('codex', btn), 'plus');
-                if (source === 'codex') btn.className = 'primary';
+                btn.className = 'primary';
                 actions.append(btn);
-            }
-            if (source === 'all' || source === 'local') {
-                const btn = button('本地模型 (Ollama)', () => openAdd('ollama', btn), 'chip');
-                if (source === 'local') btn.className = 'primary';
+            } else if (source === 'local') {
+                const btn = button('添加本地模型', () => openAdd('ollama', btn), 'chip');
+                btn.className = 'primary';
                 actions.append(btn);
             }
             card.append(title, desc, actions);
@@ -885,7 +903,7 @@
         byId('connection-saved-list').replaceChildren(...(connection.models || []).map(m => node('li', m.name)));
         byId('connection-saved').hidden = false;
         byId('connection-cancel').textContent = '完成';
-        wizardTrigger = rowSummary(connection.id) || addAgyBtn;
+        wizardTrigger = rowSummary(connection.id) || addConnectionBtn;
         byId('connection-cancel').focus();
         void refresh().catch(() => {});
     }
@@ -1156,11 +1174,31 @@
         formError.textContent = '';
     }
 
-    function openAdd(category = 'agy', trigger = null) {
+    function openTypePicker(trigger = null) {
+        editing = '';
+        drawerCategory = '';
+        form.reset();
+        openWizard(trigger || addConnectionBtn);
+        wizardTitle.textContent = '添加连接';
+        window.modelcatVisuals.setIcon(wizardTitle, 'plus');
+        if (typePicker) typePicker.hidden = false;
+        if (backToPickerBtn) backToPickerBtn.hidden = true;
+        form.hidden = true;
+        byId('detected-models').hidden = true;
+        typePicker?.querySelector('[data-pick-category]')?.focus();
+    }
+
+    function openAdd(category = 'agy', trigger = null, fromPicker = false) {
+        if (category === 'picker') {
+            openTypePicker(trigger);
+            return;
+        }
         editing = '';
         drawerCategory = category;
         form.reset();
-        openWizard(trigger || (category === 'codex' ? addCodexBtn : category === 'ollama' ? (addOllamaBtn || addAgyBtn) : addAgyBtn));
+        openWizard(trigger || addConnectionBtn);
+        if (typePicker) typePicker.hidden = true;
+        if (backToPickerBtn) backToPickerBtn.hidden = !fromPicker;
         byId('detected-models').hidden = true;
         form.hidden = false;
         enabledInput.checked = true;
@@ -1199,6 +1237,8 @@
 
     function openForm(connection, trigger) {
         openWizard(trigger);
+        if (typePicker) typePicker.hidden = true;
+        if (backToPickerBtn) backToPickerBtn.hidden = true;
         form.reset();
         editing = connection.id;
         if (isAntigravity(connection)) {
@@ -1256,17 +1296,31 @@
     }
 
     function finishForm(restoreFocus) {
-        const origin = wizardTrigger?.isConnected ? wizardTrigger : (rowSummary(editing) || addAgyBtn);
+        const origin = wizardTrigger?.isConnected ? wizardTrigger : (rowSummary(editing) || addConnectionBtn);
         form.reset();
         editing = '';
         agySecretHint.hidden = true;
+        if (typePicker) typePicker.hidden = true;
+        if (backToPickerBtn) backToPickerBtn.hidden = true;
         if (restoreFocus && origin) origin.focus({ preventScroll: true });
     }
 
-    addAgyBtn.onclick = () => openAdd('agy', addAgyBtn);
-    addCodexBtn.onclick = () => openAdd('codex', addCodexBtn);
-    if (addOllamaBtn) addOllamaBtn.onclick = () => openAdd('ollama', addOllamaBtn);
-    addCustomBtn.onclick = () => openAdd('custom', addCustomBtn);
+    if (addConnectionBtn) {
+        addConnectionBtn.onclick = () => {
+            const meta = toolbarActionMeta[source] || toolbarActionMeta.all;
+            if (meta.category === 'picker') openTypePicker(addConnectionBtn);
+            else openAdd(meta.category, addConnectionBtn);
+        };
+    }
+    typePicker?.addEventListener('click', event => {
+        const card = event.target.closest('[data-pick-category]');
+        if (!card) return;
+        openAdd(card.dataset.pickCategory, wizardTrigger || addConnectionBtn, true);
+    });
+    if (backToPickerBtn) {
+        backToPickerBtn.onclick = () => openTypePicker(wizardTrigger || addConnectionBtn);
+    }
+    updateToolbarAction();
 
     const waitNotice = byId('connection-wait');
     const stopWaiting = byId('connection-stop');
@@ -1369,7 +1423,7 @@
                 await connectionPanel.close(false);
                 await refresh();
                 confirmChange((wasEditing ? '已保存 ' : '已添加 ') + value.label + ' · ' + (value.models?.length || 0) + ' 个模型');
-                (rowSummary(value.id) || addAgyBtn).focus();
+                (rowSummary(value.id) || addConnectionBtn).focus();
             } finally {
                 submit.textContent = initialLabel;
                 updateProtocol();

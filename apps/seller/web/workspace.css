@@ -594,7 +594,7 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
 .embedded[data-workspace-arriving] .topology-panel .topology-core { visibility: hidden; }
 @media (prefers-reduced-motion: no-preference) {
     button.workspace-launch .topology-core { transition: border-color 160ms ease-out; }
-    .workspace-launch:is([data-state="idle"], [data-state="starting"]) .topology-core::after {
+    .workspace-launch:is([data-state="idle"], [data-state="stopped"], [data-state="starting"]) .topology-core::after {
         inset: -8%;
         border: 0;
         box-shadow: 0 0 1rem color-mix(in srgb, var(--accent) 24%, transparent);
@@ -2373,9 +2373,67 @@ input, textarea { caret-color: var(--input-focus); }
 .pool-toolbar :is(button, input, select) { margin: 0; }
 .pool-toolbar-actions {
     display: flex;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     align-items: center;
     gap: .45rem;
+    flex-shrink: 0;
+}
+.connection-type-picker {
+    display: grid;
+    gap: .85rem;
+}
+.connection-type-picker > p {
+    margin: 0;
+    font-size: .9rem;
+}
+.connection-type-grid {
+    display: grid;
+    gap: .6rem;
+}
+.connection-type-card {
+    display: flex;
+    align-items: flex-start;
+    gap: .8rem;
+    width: 100%;
+    padding: .9rem 1rem;
+    text-align: left;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: var(--surface);
+    color: var(--ink);
+    cursor: pointer;
+    transition: border-color 140ms ease, background 140ms ease;
+}
+.connection-type-card:hover {
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--selected) 55%, var(--surface));
+}
+.connection-type-icon {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 2.15rem;
+    height: 2.15rem;
+    border-radius: 9px;
+    background: var(--canvas);
+    color: var(--accent);
+}
+.connection-type-copy {
+    display: grid;
+    gap: .2rem;
+}
+.connection-type-copy strong {
+    font-size: .95rem;
+    font-weight: 640;
+}
+.connection-type-copy small {
+    font-size: .82rem;
+    line-height: 1.45;
+    color: var(--muted);
+}
+.picker-back-btn {
+    justify-self: start;
+    margin-bottom: -.2rem;
 }
 .filter-count {
     font-style: normal;

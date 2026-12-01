@@ -17,6 +17,7 @@ let targetInfo = null;
 let switchingTarget = false;
 let bootFailed = false;
 const isLegacyVm = () => targetMode === 'legacy_vm';
+const isLocalHost = () => targetMode === 'local_host';
 
 function rememberOrigin(origin) {
     if (returnPath.length >= 32) returnPath.shift();
@@ -164,11 +165,15 @@ function usesGuest(destination) {
 
 function render() {
     const legacy = isLegacyVm();
+    const local = isLocalHost();
     const signIn = legacy && ready && !verified && page !== 'settings';
-    const showWorkspace = legacy && ready && verified && page === 'overview';
+    const showWorkspace = ready && page === 'overview' && (
+        (legacy && verified)
+        || (local && (!running || stopping || starting || handingOff))
+    );
     const showGuest = guestReady && usesGuest(page);
-    const waitingForDirectGuest = !legacy && (!ready || (usesGuest(page) && !guestReady && !bootFailed));
-    const showDirectOffline = !legacy && ready && !showGuest && !waitingForDirectGuest && page !== 'settings';
+    const waitingForDirectGuest = !legacy && !showWorkspace && (!ready || (usesGuest(page) && !guestReady && !bootFailed));
+    const showDirectOffline = !legacy && ready && !showGuest && !waitingForDirectGuest && !showWorkspace && page !== 'settings';
 
     document.body.toggleAttribute('data-guest-visible', showGuest);
     guest.inert = !showGuest;
@@ -230,33 +235,69 @@ function render() {
     storageHint.hidden = !storageHint.textContent;
 
     const start = byId('start');
+    const localStopped = local && ready && !running && !busy && !stopping && !starting && !handingOff;
     start.setAttribute('aria-disabled', String(busy || handingOff));
-    start.dataset.state = starting || handingOff ? 'starting' : stopping ? 'pending' : busy && !running ? 'checking' : running ? 'online' : 'idle';
+    start.dataset.state = starting || handingOff
+        ? 'starting'
+        : stopping
+            ? 'pending'
+            : localStopped
+                ? 'stopped'
+                : busy && !running
+                    ? 'checking'
+                    : running
+                        ? 'online'
+                        : 'idle';
     const action = byId('workspace-action');
-    const label = handingOff ? '正在打开运行总览' : stopping ? '停止中' : starting ? '启动中'
-        : running ? '打开运行总览' : busy ? '正在检查工作区' : startFailed ? '重试启动工作区' : '启动工作区';
+    const label = handingOff
+        ? '正在打开运行总览'
+        : stopping
+            ? '停止中'
+            : starting
+                ? '启动中'
+                : running
+                    ? '打开运行总览'
+                    : busy
+                        ? '正在检查工作区'
+                        : startFailed
+                            ? '重试启动工作区'
+                            : local
+                                ? '点击启动工作区'
+                                : '启动工作区';
     action.textContent = label;
     start.setAttribute('aria-label', label);
     start.title = label;
-    action.hidden = handingOff || !(starting || stopping);
+    action.hidden = handingOff || !(starting || stopping || localStopped);
     const overlay = byId('workspace-power');
-    overlay.hidden = start.dataset.state !== 'idle';
+    overlay.hidden = start.dataset.state !== 'idle' && start.dataset.state !== 'stopped';
     window.modelcatVisuals.setIcon(overlay, 'power');
 
     byId('offline-title').textContent = !legacy
-        ? (targetMode === 'remote_vps' ? '无法连接到远程 VPS' : '本地节点未就绪')
+        ? (targetMode === 'remote_vps'
+            ? '无法连接到远程 VPS'
+            : bootFailed
+                ? '本地节点未就绪'
+                : starting
+                    ? '工作区正在启动'
+                    : running
+                        ? '正在打开工作区'
+                        : '工作区已停止')
         : starting ? '工作区正在启动' : running ? '正在打开工作区' : '工作区已停止';
     byId('offline-detail').textContent = !legacy
         ? (targetMode === 'remote_vps'
             ? '目标地址：' + (targetInfo?.active_url || '未配置') + '。请在「设置 → 连接目标」中检查地址与令牌，或切回本机轻量模式。'
-            : '未能连接到 ' + (targetInfo?.active_url || 'http://127.0.0.1:19701') + '，请在「设置 → 连接目标」中检查监听地址或重试。')
+            : bootFailed
+                ? '未能连接到 ' + (targetInfo?.active_url || 'http://127.0.0.1:19701') + '，请在「设置 → 连接目标」中检查监听地址或重试。'
+                : starting || running
+                    ? '准备就绪后将自动打开此页。'
+                    : '启动本机工作区后，即可使用此功能。')
         : starting || running ? '准备就绪后将自动打开此页。' : '启动本机工作区后，即可使用此功能。';
-    byId('offline-start').hidden = !legacy;
+    byId('offline-start').hidden = !(legacy || local);
     byId('offline-start').disabled = busy || (running && page !== 'tools');
     byId('offline-settings').hidden = legacy;
 
-    byId('open-network').disabled = !verified || busy || (!legacy && !running);
-    byId('open-network').textContent = !legacy
+    byId('open-network').disabled = !verified || busy || (targetMode === 'remote_vps' && !running);
+    byId('open-network').textContent = targetMode === 'remote_vps'
         ? '打开网络设置'
         : starting ? '正在启动…' : running ? '打开网络设置' : '启动并打开设置';
     byId('network-detail').textContent = !legacy
@@ -410,7 +451,7 @@ window.addEventListener('message', event => {
         }
     } else if (guestReady && usesGuest(page) && message?.type === 'host') {
         if (message.action === 'stop') {
-            if (isLegacyVm()) void stopWorkspace();
+            if (isLegacyVm() || isLocalHost()) void stopWorkspace();
             else void openPage('settings', true);
         }
         if (message.action === 'settings') void openPage('settings', true);
@@ -514,30 +555,48 @@ function showStartupStage(message) {
 }
 
 async function startWorkspace() {
-    if (!isLegacyVm()) return;
-    if (busy || !verified) return;
+    if (targetMode === 'remote_vps') return;
+    if (isLegacyVm() && (busy || !verified)) return;
+    if (isLocalHost() && busy) return;
     busy = true;
     starting = true;
     allowArrivalMotion = page === 'overview' && !document.hidden && document.hasFocus();
     startFailed = false;
+    bootFailed = false;
     stageShownAt = -Infinity;
     render();
-    showStartupStage('正在检查工作区…');
+    showStartupStage(isLocalHost() ? '正在启动本机工作区…' : '正在检查工作区…');
     try {
-        const url = await invoke('vm_start', { directory });
-        if (stopping) return;
-        running = true;
+        let url = '';
+        if (isLocalHost()) {
+            const started = await invoke('host_start_local');
+            if (stopping) return;
+            targetInfo = started;
+            syncTargetUi(started);
+            verified = true;
+            ready = true;
+            running = true;
+            runtimeHealth = { vm_running: true, node_running: true };
+            url = buildTargetGuestUrl(started);
+            if (!url) throw new Error('本地轻量节点未返回有效访问地址');
+        } else {
+            url = await invoke('vm_start', { directory });
+            if (stopping) return;
+            running = true;
+        }
         if (page === 'overview' || !navigation.pageFor(page).host) {
             handingOff = page === 'overview';
+            guestReady = false;
             status.textContent = handingOff ? '正在打开首页…' : '';
             loadGuest(url, page, handingOff && allowArrivalMotion);
         } else {
             status.textContent = '';
-            if (page === 'tools') window.modelcatUpdateTools?.(running);
+            if (page === 'tools' && isLegacyVm()) window.modelcatUpdateTools?.(running);
         }
     } catch (error) {
         handingOff = false;
         startFailed = !running;
+        bootFailed = !running && isLocalHost();
         status.textContent = String(error).includes('Lima 状态检查超时')
             ? '无法读取虚拟机状态。请在设置中重新选择工作区目录后重试。'
             : String(error);
@@ -661,6 +720,46 @@ async function updateStopOnExit(enabled) {
 }
 
 async function restoreLocalHost() {
+    const action = params.get('action');
+    if (action === 'stopped' || action === 'stop') {
+        params.delete('action');
+        const query = params.toString();
+        history.replaceState(null, '', location.pathname + (query ? '?' + query : ''));
+    }
+    if (action === 'stopped') {
+        if (targetInfo) {
+            targetInfo = { ...targetInfo, healthy: false };
+            syncTargetUi(targetInfo);
+        }
+        verified = true;
+        ready = true;
+        running = false;
+        busy = false;
+        stopping = false;
+        starting = false;
+        handingOff = false;
+        startFailed = false;
+        bootFailed = false;
+        guestReady = false;
+        guestOrigin = '';
+        guest.src = 'about:blank';
+        runtimeHealth = { vm_running: false, node_running: false };
+        status.textContent = params.get('status') || '';
+        page = 'overview';
+        savePage();
+        render();
+        return;
+    }
+    if (action === 'stop') {
+        verified = true;
+        ready = true;
+        running = true;
+        busy = false;
+        stopping = false;
+        page = 'overview';
+        await stopWorkspace();
+        return;
+    }
     const started = await invoke('host_start_local');
     targetInfo = started;
     syncTargetUi(started);
@@ -876,8 +975,38 @@ function showWorkspaceStopping() {
 }
 
 async function stopWorkspace() {
-    if (!isLegacyVm()) return;
+    if (targetMode === 'remote_vps') return;
     if (busy || !running) return;
+    if (isLocalHost()) {
+        showWorkspaceStopping();
+        status.textContent = '正在停止本机工作区…';
+        try {
+            const view = await invoke('host_stop_local');
+            if (view) {
+                targetInfo = view;
+                syncTargetUi(view);
+            }
+            guestReady = false;
+            guestOrigin = '';
+            guest.src = 'about:blank';
+            running = false;
+            stopping = false;
+            busy = false;
+            startFailed = false;
+            bootFailed = false;
+            page = 'overview';
+            runtimeHealth = { vm_running: false, node_running: false };
+            status.textContent = '';
+            savePage();
+            render();
+        } catch (error) {
+            busy = false;
+            stopping = false;
+            status.textContent = String(error);
+            render();
+        }
+        return;
+    }
     showWorkspaceStopping();
     try {
         await invoke('vm_stop');
@@ -917,7 +1046,7 @@ byId('platform-logout').onclick = async () => {
 byId('back-to-sign-in').onclick = () => openPage('overview', true);
 byId('tools-network').onclick = byId('open-network').onclick = async event => {
     const origin = hostOrigin(event.currentTarget);
-    if (!running && isLegacyVm()) await startWorkspace();
+    if (!running && (isLegacyVm() || isLocalHost())) await startWorkspace();
     if (running && page === origin.page) {
         rememberOrigin(origin);
         await openPage('network', true);

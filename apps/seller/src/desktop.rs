@@ -47,11 +47,17 @@ fn handle_stop_workspace(app: &tauri::AppHandle) {
         vm::stop_workspace(app, false);
         return;
     }
+    let is_local_host = matches!(local_host.current_mode(), TargetMode::LocalHost { .. });
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         local_host.shutdown_local_host().await;
         if let Some(window) = app.get_webview_window("main") {
-            let url = tauri::Url::parse("tauri://localhost/vm.html?page=settings").unwrap();
+            let target = if is_local_host {
+                "tauri://localhost/vm.html?action=stopped"
+            } else {
+                "tauri://localhost/vm.html?page=settings"
+            };
+            let url = tauri::Url::parse(target).unwrap();
             let _ = window.navigate(url);
             let _ = window.set_focus();
         }
@@ -115,6 +121,22 @@ async fn host_start_local(
         .start_local_host()
         .await
         .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn host_stop_local(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, Arc<LocalHostState>>,
+) -> std::result::Result<TargetModeView, String> {
+    if window.label() != "main" {
+        return Err("请在 ModelCat 主窗口停止本地服务".into());
+    }
+    state.shutdown_local_host().await;
+    let mut view = state.current_view().await;
+    if view.mode == "local_host" {
+        view.healthy = false;
+    }
+    Ok(view)
 }
 
 #[cfg(target_os = "macos")]
@@ -305,6 +327,7 @@ pub fn run() -> Result<()> {
             host_target_get,
             host_target_set,
             host_start_local,
+            host_stop_local,
             choose_project_directory,
             vm::vm_default_directory,
             vm::vm_workspace_directory,

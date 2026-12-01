@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ModelCat · 渠道节点</title>
-<link rel="stylesheet" href="/workspace.css?v=restore1">
+<link rel="stylesheet" href="/workspace.css?v=restore2">
 <link rel="icon" href="/modelcat.svg" type="image/svg+xml">
 <body class="workspace">
 <aside class="sidebar" data-shell="guest"></aside>
@@ -230,10 +230,7 @@
             <label><input type="radio" name="connection-source" value="local"><span>本地 <em class="filter-count" id="filter-count-local">0</em></span></label>
         </div>
         <div class="pool-toolbar-actions">
-            <button id="add-agy-btn" class="primary" data-icon="plus" type="button" aria-haspopup="dialog" aria-controls="connection-wizard">添加 AGY 账号</button>
-            <button id="add-codex-btn" data-icon="plus" type="button" aria-haspopup="dialog" aria-controls="connection-wizard">添加 Codex 账号</button>
-            <button id="add-ollama-btn" data-icon="chip" type="button" aria-haspopup="dialog" aria-controls="connection-wizard">本地模型 (Ollama)</button>
-            <button id="add-custom-btn" class="quiet-button" type="button" title="添加自定义 OpenAI / Anthropic 兼容接口">自定义接口</button>
+            <button id="add-connection-btn" class="primary" data-icon="plus" type="button" aria-haspopup="dialog" aria-controls="connection-wizard">添加连接</button>
         </div>
     </header>
 
@@ -242,7 +239,41 @@
             <h3 class="with-glyph" data-icon="shield" id="connection-wizard-title" tabindex="-1">添加账号</h3>
             <button class="quiet-button" type="button" id="connection-cancel">取消</button>
         </header>
+        <div id="connection-type-picker" class="connection-type-picker" hidden>
+            <p class="muted">选择要添加的模型连接类型：</p>
+            <div class="connection-type-grid">
+                <button type="button" class="connection-type-card" data-pick-category="agy">
+                    <span class="connection-type-icon" data-icon="shield" aria-hidden="true"></span>
+                    <span class="connection-type-copy">
+                        <strong>AGY 账号</strong>
+                        <small>Google OAuth 登录或 Gemini API Key，支持独立代理出口锁</small>
+                    </span>
+                </button>
+                <button type="button" class="connection-type-card" data-pick-category="codex">
+                    <span class="connection-type-icon" data-icon="terminal" aria-hidden="true"></span>
+                    <span class="connection-type-copy">
+                        <strong>Codex 账号</strong>
+                        <small>ChatGPT / Codex 订阅 OAuth 接入，支持多号池轮换</small>
+                    </span>
+                </button>
+                <button type="button" class="connection-type-card" data-pick-category="ollama">
+                    <span class="connection-type-icon" data-icon="chip" aria-hidden="true"></span>
+                    <span class="connection-type-copy">
+                        <strong>本地模型 (Ollama)</strong>
+                        <small>连接本机或局域网 Ollama 服务，自动发现本地模型</small>
+                    </span>
+                </button>
+                <button type="button" class="connection-type-card" data-pick-category="custom">
+                    <span class="connection-type-icon" data-icon="cloud" aria-hidden="true"></span>
+                    <span class="connection-type-copy">
+                        <strong>自定义接口</strong>
+                        <small>OpenAI Chat / Responses、Anthropic Messages 等兼容 API</small>
+                    </span>
+                </button>
+            </div>
+        </div>
         <form id="connection-form" class="connection-form" hidden>
+            <button type="button" id="connection-back-to-picker" class="quiet-button picker-back-btn" data-icon="back" hidden>更换连接类型</button>
             <div class="form-field" id="agy-auth-group" hidden>
                 <span class="field-label">接入方式</span>
                 <div class="segments segments-full" id="agy-auth-segmented" role="group" aria-label="AGY 接入方式">
@@ -844,7 +875,7 @@
 <script src="/drawer.js"></script>
 <script src="/request-history.js"></script>
 <script src="/visuals.js"></script>
-<script src="/connections.js"></script>
+<script src="/connections.js?v=restore2"></script>
 <script src="/launcher.js"></script>
 <script>
 const $ = s => document.querySelector(s);
