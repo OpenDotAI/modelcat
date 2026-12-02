@@ -663,6 +663,252 @@ pub(crate) async fn callback(
 }
 
 // ============================================================================
+// Codex Quota Watermark Parsing (HTTP `x-codex-*` Headers + `codex.rate_limits`)
+// ============================================================================
+
+fn parse_percent_str(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim().trim_end_matches('%').trim();
+    let val: f64 = trimmed.parse().ok()?;
+    (val.is_finite() && val >= 0.0).then_some(val.clamp(0.0, 100.0))
+}
+
+fn parse_percent_value(val: &Value) -> Option<f64> {
+    if let Some(n) = val.as_f64() {
+        return (n.is_finite() && n >= 0.0).then_some(n.clamp(0.0, 100.0));
+    }
+    val.as_str().and_then(parse_percent_str)
+}
+
+fn normalize_unix_ts(ts: i64) -> Option<i64> {
+    if ts <= 0 {
+        return None;
+    }
+    Some(if ts > 10_000_000_000 { ts / 1000 } else { ts })
+}
+
+fn parse_reset_ts_str(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(n) = trimmed.parse::<i64>() {
+        return normalize_unix_ts(n);
+    }
+    if let Ok(f) = trimmed.parse::<f64>() {
+        if f.is_finite() && f > 0.0 {
+            return normalize_unix_ts(f.trunc() as i64);
+        }
+    }
+    chrono::DateTime::parse_from_rfc3339(trimmed)
+        .ok()
+        .map(|dt| dt.timestamp())
+        .and_then(normalize_unix_ts)
+}
+
+fn parse_reset_ts_value(val: &Value) -> Option<i64> {
+    if let Some(n) = val.as_i64() {
+        return normalize_unix_ts(n);
+    }
+    if let Some(f) = val.as_f64() {
+        if f.is_finite() && f > 0.0 {
+            return normalize_unix_ts(f.trunc() as i64);
+        }
+    }
+    val.as_str().and_then(parse_reset_ts_str)
+}
+
+fn parse_reset_after_str(raw: &str, now_ts: i64) -> Option<i64> {
+    let secs: f64 = raw.trim().parse().ok()?;
+    if !secs.is_finite() || secs <= 0.0 {
+        return None;
+    }
+    Some(now_ts.saturating_add(secs.ceil() as i64))
+}
+
+fn parse_reset_after_value(val: &Value, now_ts: i64) -> Option<i64> {
+    if let Some(n) = val.as_i64() {
+        return (n > 0).then(|| now_ts.saturating_add(n));
+    }
+    if let Some(f) = val.as_f64() {
+        return (f.is_finite() && f > 0.0).then(|| now_ts.saturating_add(f.ceil() as i64));
+    }
+    val.as_str().and_then(|s| parse_reset_after_str(s, now_ts))
+}
+
+fn extract_window_quota(win: &Value, now_ts: i64) -> (Option<f64>, Option<i64>) {
+    let used = win
+        .get("used_percent")
+        .or_else(|| win.get("usedPercent"))
+        .and_then(parse_percent_value);
+    let reset_at = win
+        .get("resets_at")
+        .or_else(|| win.get("reset_at"))
+        .or_else(|| win.get("resetsAt"))
+        .or_else(|| win.get("resetAt"))
+        .and_then(parse_reset_ts_value)
+        .or_else(|| {
+            win.get("reset_after_seconds")
+                .or_else(|| win.get("resets_in_seconds"))
+                .or_else(|| win.get("resetAfterSeconds"))
+                .and_then(|v| parse_reset_after_value(v, now_ts))
+        });
+    (used, reset_at)
+}
+
+pub(crate) fn parse_codex_quota_header_pairs<'a>(
+    pairs: impl Iterator<Item = (&'a str, &'a str)>,
+    now_ts: i64,
+) -> Option<crate::connection_pool::CodexQuotaSnapshot> {
+    let mut primary_used: Option<f64> = None;
+    let mut primary_reset_at: Option<i64> = None;
+    let mut primary_reset_after: Option<i64> = None;
+    let mut secondary_used: Option<f64> = None;
+    let mut secondary_reset_at: Option<i64> = None;
+    let mut secondary_reset_after: Option<i64> = None;
+
+    for (raw_name, raw_val) in pairs {
+        let name = raw_name.trim().to_ascii_lowercase();
+        match name.as_str() {
+            "x-codex-primary-used-percent" => primary_used = parse_percent_str(raw_val),
+            "x-codex-primary-reset-at" => primary_reset_at = parse_reset_ts_str(raw_val),
+            "x-codex-primary-reset-after-seconds" => {
+                primary_reset_after = parse_reset_after_str(raw_val, now_ts)
+            }
+            "x-codex-secondary-used-percent" => secondary_used = parse_percent_str(raw_val),
+            "x-codex-secondary-reset-at" => secondary_reset_at = parse_reset_ts_str(raw_val),
+            "x-codex-secondary-reset-after-seconds" => {
+                secondary_reset_after = parse_reset_after_str(raw_val, now_ts)
+            }
+            _ => {}
+        }
+    }
+
+    if primary_used.is_none() && secondary_used.is_none() {
+        return None;
+    }
+
+    Some(crate::connection_pool::CodexQuotaSnapshot {
+        primary_used_percent: primary_used,
+        primary_reset_at: primary_reset_at.or(primary_reset_after),
+        secondary_used_percent: secondary_used,
+        secondary_reset_at: secondary_reset_at.or(secondary_reset_after),
+        observed_at: now_ts,
+    })
+}
+
+pub(crate) fn parse_codex_quota_headers(
+    headers: &reqwest::header::HeaderMap,
+    now_ts: i64,
+) -> Option<crate::connection_pool::CodexQuotaSnapshot> {
+    parse_codex_quota_header_pairs(
+        headers
+            .iter()
+            .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str(), s))),
+        now_ts,
+    )
+}
+
+pub(crate) fn parse_codex_quota_header_map(
+    headers: &std::collections::BTreeMap<String, String>,
+    now_ts: i64,
+) -> Option<crate::connection_pool::CodexQuotaSnapshot> {
+    parse_codex_quota_header_pairs(
+        headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        now_ts,
+    )
+}
+
+pub(crate) fn parse_codex_rate_limits_json(
+    val: &Value,
+    now_ts: i64,
+) -> Option<crate::connection_pool::CodexQuotaSnapshot> {
+    let event_type = val.get("type").and_then(Value::as_str);
+    let has_rate_limits_key = val.get("rate_limits").is_some()
+        || val.pointer("/payload/rate_limits").is_some();
+    if let Some(kind) = event_type {
+        if kind != "codex.rate_limits" && !has_rate_limits_key {
+            return None;
+        }
+    }
+    let root = val
+        .get("rate_limits")
+        .or_else(|| val.pointer("/payload/rate_limits"))
+        .unwrap_or(val);
+    let (primary_used_percent, primary_reset_at) = root
+        .get("primary")
+        .or_else(|| root.get("primary_window"))
+        .map(|w| extract_window_quota(w, now_ts))
+        .unwrap_or((None, None));
+    let (secondary_used_percent, secondary_reset_at) = root
+        .get("secondary")
+        .or_else(|| root.get("secondary_window"))
+        .map(|w| extract_window_quota(w, now_ts))
+        .unwrap_or((None, None));
+
+    if primary_used_percent.is_none() && secondary_used_percent.is_none() {
+        return None;
+    }
+
+    Some(crate::connection_pool::CodexQuotaSnapshot {
+        primary_used_percent,
+        primary_reset_at,
+        secondary_used_percent,
+        secondary_reset_at,
+        observed_at: now_ts,
+    })
+}
+
+pub(crate) fn parse_codex_rate_limits_event(
+    raw: &str,
+    now_ts: i64,
+) -> Option<crate::connection_pool::CodexQuotaSnapshot> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let val: Value = serde_json::from_str(trimmed).ok()?;
+    parse_codex_rate_limits_json(&val, now_ts)
+}
+
+pub(crate) fn observe_codex_quota_headers(
+    pool: &ConnectionPool,
+    conn_id: &str,
+    headers: &reqwest::header::HeaderMap,
+    now_ts: i64,
+) {
+    if let Some(snap) = parse_codex_quota_headers(headers, now_ts) {
+        pool.update_codex_quota(conn_id, snap);
+    }
+}
+
+pub(crate) fn observe_codex_quota_sse(
+    pool: &ConnectionPool,
+    conn_id: &str,
+    bytes: &[u8],
+    now_ts: i64,
+) {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return;
+    };
+    if !text.contains("rate_limits") && !text.contains("used_percent") {
+        return;
+    }
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(data) = trimmed.strip_prefix("data:") else {
+            continue;
+        };
+        let payload = data.trim();
+        if payload.is_empty() || payload == "[DONE]" {
+            continue;
+        }
+        if let Some(snap) = parse_codex_rate_limits_event(payload, now_ts) {
+            pool.update_codex_quota(conn_id, snap);
+        }
+    }
+}
+
+// ============================================================================
 // Codex WebSocket Upstream (`responses_websockets=2026-02-06`) + HTTP Fallback
 // ============================================================================
 
@@ -910,7 +1156,12 @@ async fn dial_ws_with_proxy(
     request: tokio_tungstenite::tungstenite::http::Request<()>,
     resolved_proxy: Option<&str>,
 ) -> std::result::Result<
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    (
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        tokio_tungstenite::tungstenite::handshake::client::Response,
+    ),
     WsFallback,
 > {
     if let Some(proxy_raw) = resolved_proxy.map(str::trim).filter(|s| !s.is_empty()) {
@@ -928,22 +1179,22 @@ async fn dial_ws_with_proxy(
             .port_or_known_default()
             .unwrap_or(if ws_url.scheme() == "wss" { 443 } else { 80 });
         let tcp = establish_http_connect_tunnel(&proxy_url, target_host, target_port).await?;
-        let (ws, _resp) = tokio::time::timeout(
+        let (ws, resp) = tokio::time::timeout(
             WS_DIAL_TIMEOUT,
             tokio_tungstenite::client_async_tls_with_config(request, tcp, None, None),
         )
         .await
         .map_err(|_| WsFallback::HandshakeFailed("WS TLS handshake timed out".into()))?
         .map_err(|e| WsFallback::HandshakeFailed(format!("{e}")))?;
-        return Ok(ws);
+        return Ok((ws, resp));
     }
 
-    let (ws, _resp) =
+    let (ws, resp) =
         tokio::time::timeout(WS_DIAL_TIMEOUT, tokio_tungstenite::connect_async(request))
             .await
             .map_err(|_| WsFallback::HandshakeFailed("WS connect timed out".into()))?
             .map_err(|e| WsFallback::HandshakeFailed(format!("{e}")))?;
-    Ok(ws)
+    Ok((ws, resp))
 }
 
 /// Attempt to stream a Codex Responses turn over OpenAI's WebSocket Responses API
@@ -953,12 +1204,27 @@ async fn dial_ws_with_proxy(
 /// If the handshake fails, the proxy scheme is unsupported (e.g. SOCKS5), or the socket
 /// closes/errors before emitting any real response event (including close `1009`), returns
 /// `Err(WsFallback)` so the caller can seamlessly fall back to HTTP SSE.
+#[allow(dead_code)]
 pub(crate) async fn open_ws_sse_stream(
     endpoint: &Url,
     token: &str,
     account_id: Option<&str>,
     body: &Value,
     resolved_proxy: Option<&str>,
+) -> std::result::Result<
+    tokio::sync::mpsc::Receiver<std::result::Result<Bytes, std::io::Error>>,
+    WsFallback,
+> {
+    open_ws_sse_stream_with_observer(endpoint, token, account_id, body, resolved_proxy, None).await
+}
+
+pub(crate) async fn open_ws_sse_stream_with_observer(
+    endpoint: &Url,
+    token: &str,
+    account_id: Option<&str>,
+    body: &Value,
+    resolved_proxy: Option<&str>,
+    quota_observer: Option<(Arc<ConnectionPool>, String)>,
 ) -> std::result::Result<
     tokio::sync::mpsc::Receiver<std::result::Result<Bytes, std::io::Error>>,
     WsFallback,
@@ -996,7 +1262,19 @@ pub(crate) async fn open_ws_sse_stream(
     let create_frame =
         build_ws_create_frame(body).map_err(|e| WsFallback::HandshakeFailed(e.to_string()))?;
 
-    let mut ws = dial_ws_with_proxy(&ws_url, request, resolved_proxy).await?;
+    let (mut ws, handshake_resp) = dial_ws_with_proxy(&ws_url, request, resolved_proxy).await?;
+
+    if let Some((pool, conn_id)) = quota_observer.as_ref() {
+        if let Some(snap) = parse_codex_quota_header_pairs(
+            handshake_resp
+                .headers()
+                .iter()
+                .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str(), s))),
+            now(),
+        ) {
+            pool.update_codex_quota(conn_id, snap);
+        }
+    }
 
     if let Err(err) = tokio::time::timeout(WS_DIAL_TIMEOUT, ws.send(Message::Text(create_frame)))
         .await
@@ -1028,6 +1306,13 @@ pub(crate) async fn open_ws_sse_stream(
                 let Some((kind, sse)) = ws_frame_to_sse(&text) else {
                     continue;
                 };
+                if kind.as_deref() == Some("codex.rate_limits") {
+                    if let Some((pool, conn_id)) = quota_observer.as_ref() {
+                        if let Some(snap) = parse_codex_rate_limits_event(&text, now()) {
+                            pool.update_codex_quota(conn_id, snap);
+                        }
+                    }
+                }
                 match kind.as_deref() {
                     Some("codex.rate_limits" | "codex.response.metadata") => {
                         prelude_chunks.push(Bytes::from(sse));
@@ -1056,6 +1341,13 @@ pub(crate) async fn open_ws_sse_stream(
                 let Some((kind, sse)) = ws_frame_to_sse(&text) else {
                     continue;
                 };
+                if kind.as_deref() == Some("codex.rate_limits") {
+                    if let Some((pool, conn_id)) = quota_observer.as_ref() {
+                        if let Some(snap) = parse_codex_rate_limits_event(&text, now()) {
+                            pool.update_codex_quota(conn_id, snap);
+                        }
+                    }
+                }
                 match kind.as_deref() {
                     Some("codex.rate_limits" | "codex.response.metadata") => {
                         prelude_chunks.push(Bytes::from(sse));
@@ -1135,6 +1427,13 @@ pub(crate) async fn open_ws_sse_stream(
                     let Some((kind, sse)) = ws_frame_to_sse(&text) else {
                         continue;
                     };
+                    if kind.as_deref() == Some("codex.rate_limits") {
+                        if let Some((pool, conn_id)) = quota_observer.as_ref() {
+                            if let Some(snap) = parse_codex_rate_limits_event(&text, now()) {
+                                pool.update_codex_quota(conn_id, snap);
+                            }
+                        }
+                    }
                     if is_error_ws_event(kind.as_deref()) {
                         let label = kind.as_deref().unwrap_or("error");
                         let _ = tx
@@ -1163,6 +1462,13 @@ pub(crate) async fn open_ws_sse_stream(
                     let Some((kind, sse)) = ws_frame_to_sse(&text) else {
                         continue;
                     };
+                    if kind.as_deref() == Some("codex.rate_limits") {
+                        if let Some((pool, conn_id)) = quota_observer.as_ref() {
+                            if let Some(snap) = parse_codex_rate_limits_event(&text, now()) {
+                                pool.update_codex_quota(conn_id, snap);
+                            }
+                        }
+                    }
                     if is_error_ws_event(kind.as_deref()) {
                         let label = kind.as_deref().unwrap_or("error");
                         let _ = tx
@@ -1786,5 +2092,112 @@ mod tests {
         srv_fail.await.unwrap();
 
         assert_eq!(percent_decode_str("user%40corp:p%3Ass%2F1"), "user@corp:p:ss/1");
+    }
+
+    #[tokio::test]
+    async fn parse_codex_quota_headers_and_rate_limits_events() {
+        use futures_util::SinkExt;
+        use reqwest::header::HeaderMap;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let now_ts = 1_796_000_000i64;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-codex-primary-used-percent",
+            HeaderValue::from_static("42.5"),
+        );
+        headers.insert(
+            "x-codex-primary-reset-at",
+            HeaderValue::from_static("1796018000"),
+        );
+        headers.insert(
+            "x-codex-secondary-used-percent",
+            HeaderValue::from_static("18"),
+        );
+        headers.insert(
+            "x-codex-secondary-reset-after-seconds",
+            HeaderValue::from_static("86400"),
+        );
+        let parsed_hdr = parse_codex_quota_headers(&headers, now_ts).expect("header snapshot");
+        assert_eq!(parsed_hdr.primary_used_percent, Some(42.5));
+        assert_eq!(parsed_hdr.primary_reset_at, Some(1_796_018_000));
+        assert_eq!(parsed_hdr.secondary_used_percent, Some(18.0));
+        assert_eq!(parsed_hdr.secondary_reset_at, Some(now_ts + 86_400));
+        assert_eq!(parsed_hdr.observed_at, now_ts);
+
+        // Nested `rate_limits.primary`/`secondary` JSON event shape.
+        let ev_a = json!({
+            "type": "codex.rate_limits",
+            "rate_limits": {
+                "primary": { "used_percent": 72, "resets_at": 1_796_010_000 },
+                "secondary": { "used_percent": 31.5, "resets_at": 1_796_500_000 }
+            }
+        });
+        let snap_a = parse_codex_rate_limits_json(&ev_a, now_ts).expect("event A snapshot");
+        assert_eq!(snap_a.primary_used_percent, Some(72.0));
+        assert_eq!(snap_a.primary_reset_at, Some(1_796_010_000));
+        assert_eq!(snap_a.secondary_used_percent, Some(31.5));
+        assert_eq!(snap_a.secondary_reset_at, Some(1_796_500_000));
+
+        // Alternative `primary_window`/`secondary_window` JSON shape.
+        let ev_b = json!({
+            "type": "codex.rate_limits",
+            "primary_window": { "used_percent": 65, "reset_at": "2026-12-02T18:00:00Z" },
+            "secondary_window": { "used_percent": 88, "reset_after_seconds": 3600 }
+        });
+        let snap_b = parse_codex_rate_limits_json(&ev_b, now_ts).expect("event B snapshot");
+        assert_eq!(snap_b.primary_used_percent, Some(65.0));
+        assert!(snap_b.primary_reset_at.is_some());
+        assert_eq!(snap_b.secondary_used_percent, Some(88.0));
+        assert_eq!(snap_b.secondary_reset_at, Some(now_ts + 3600));
+
+        // Live WS `codex.rate_limits` prelude frame updates ConnectionPool observer.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await;
+            ws.send(Message::Text(
+                json!({
+                    "type": "codex.rate_limits",
+                    "rate_limits": {
+                        "primary": { "used_percent": 74, "resets_at": now() + 3600 },
+                        "secondary": { "used_percent": 22, "resets_at": now() + 86400 }
+                    }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                json!({"type": "response.completed", "response": {"id": "r_q", "status": "completed"}})
+                    .to_string(),
+            ))
+            .await
+            .unwrap();
+        });
+
+        let pool = Arc::new(ConnectionPool::new());
+        let endpoint = Url::parse(&format!("http://{addr}/backend-api/codex/responses")).unwrap();
+        let body = json!({"model": "gpt-5.4", "input": "hi", "stream": true});
+        let mut rx = open_ws_sse_stream_with_observer(
+            &endpoint,
+            "tok",
+            None,
+            &body,
+            None,
+            Some((Arc::clone(&pool), "codex-ws-q".to_string())),
+        )
+        .await
+        .expect("ws stream with quota observer");
+        while rx.recv().await.is_some() {}
+        srv.await.unwrap();
+
+        let observed = pool
+            .codex_quota("codex-ws-q")
+            .expect("WS rate_limits frame must populate pool codex_quota");
+        assert_eq!(observed.primary_used_percent, Some(74.0));
+        assert_eq!(observed.secondary_used_percent, Some(22.0));
     }
 }

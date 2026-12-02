@@ -439,26 +439,41 @@ async fn warmup_single_codex(
 
     match send_res {
         Ok(resp) => {
+            let now_ts = crate::state::now();
+            connections::codex::observe_codex_quota_headers(
+                &app.connection_pool,
+                &fresh.id,
+                resp.headers(),
+                now_ts,
+            );
             let status = resp.status();
             let code = status.as_u16();
             if status.is_success() {
                 match tokio::time::timeout(WARMUP_TIMEOUT, resp.text()).await {
-                    Ok(Ok(text)) => match inspect_warmup_sse_body(&text) {
-                        Ok(()) => WarmupAccountResult {
-                            id: fresh.id,
-                            label: fresh.label,
-                            ok: true,
-                            http_status: Some(code),
-                            error: None,
-                        },
-                        Err(err) => WarmupAccountResult {
-                            id: fresh.id,
-                            label: fresh.label,
-                            ok: false,
-                            http_status: Some(code),
-                            error: Some(err),
-                        },
-                    },
+                    Ok(Ok(text)) => {
+                        connections::codex::observe_codex_quota_sse(
+                            &app.connection_pool,
+                            &fresh.id,
+                            text.as_bytes(),
+                            crate::state::now(),
+                        );
+                        match inspect_warmup_sse_body(&text) {
+                            Ok(()) => WarmupAccountResult {
+                                id: fresh.id,
+                                label: fresh.label,
+                                ok: true,
+                                http_status: Some(code),
+                                error: None,
+                            },
+                            Err(err) => WarmupAccountResult {
+                                id: fresh.id,
+                                label: fresh.label,
+                                ok: false,
+                                http_status: Some(code),
+                                error: Some(err),
+                            },
+                        }
+                    }
                     Ok(Err(err)) => WarmupAccountResult {
                         id: fresh.id,
                         label: fresh.label,

@@ -643,16 +643,48 @@ where
     exec(&fallback)
 }
 
+fn cmux_workspace_name(project_dir: &str, script_path: &Path) -> String {
+    let basename = Path::new(project_dir)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.chars().filter(|c| !c.is_control()).collect::<String>())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let Some(folder) = basename else {
+        return "ModelCat".to_string();
+    };
+    let tool = script_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(|name| {
+            let lower = name.to_ascii_lowercase();
+            if lower.starts_with("codex-") || lower == "codex.command" {
+                Some("Codex")
+            } else if lower.starts_with("agy-") || lower == "agy.command" {
+                Some("AGY")
+            } else {
+                None
+            }
+        });
+    match tool {
+        Some(prefix) => format!("{prefix} · {folder}"),
+        None => folder,
+    }
+}
+
 fn build_cmux_cli_spec(
     cmux_bin: &Path,
     project_dir: &str,
     script_path: &Path,
 ) -> Result<LaunchCommandSpec> {
     let script_str = path_to_utf8(script_path)?;
+    let workspace_name = cmux_workspace_name(project_dir, script_path);
     Ok(LaunchCommandSpec {
         program: path_to_utf8(cmux_bin)?.to_string(),
         args: vec![
             "new-workspace".to_string(),
+            "--name".to_string(),
+            workspace_name,
             "--cwd".to_string(),
             project_dir.to_string(),
             "--focus".to_string(),
@@ -1472,10 +1504,18 @@ mod tests {
         let cmux = build_terminal_launch_spec(TerminalApp::Cmux, project, &script, &[&bins]).unwrap();
         assert_eq!(cmux.program, bins.join("cmux").to_str().unwrap());
         assert_eq!(
-            cmux.args[0..5],
-            ["new-workspace", "--cwd", project, "--focus", "true"]
+            cmux.args[0..7],
+            [
+                "new-workspace",
+                "--name",
+                "AGY · my 'dev' proj",
+                "--cwd",
+                project,
+                "--focus",
+                "true"
+            ]
         );
-        assert_eq!(cmux.args[5], "--command");
+        assert_eq!(cmux.args[7], "--command");
 
         let ghostty =
             build_terminal_launch_spec(TerminalApp::Ghostty, project, &script, &[&bins]).unwrap();
@@ -1833,8 +1873,16 @@ mod tests {
         assert_eq!(calls.len(), 4);
         assert_eq!(calls[0].program, cmux_bin.to_str().unwrap());
         assert_eq!(
-            calls[0].args[0..5],
-            ["new-workspace", "--cwd", project, "--focus", "true"]
+            calls[0].args[0..7],
+            [
+                "new-workspace",
+                "--name",
+                "AGY · cmux-project",
+                "--cwd",
+                project,
+                "--focus",
+                "true"
+            ]
         );
         // Boot call MUST be pure `open -a cmux` with NO script path argument.
         assert_eq!(calls[1].program, "open");
@@ -1886,5 +1934,65 @@ mod tests {
         fs::write(&fresh, b"#!/bin/sh\n").unwrap();
         sweep_stale_ephemeral_scripts(root.path(), STALE_EPHEMERAL_SCRIPT_MAX_AGE);
         assert!(fresh.exists(), "fresh .command file should not be swept");
+    }
+
+    #[test]
+    fn build_cmux_cli_spec_sets_readable_workspace_name_with_fallback() {
+        let cmux_bin = Path::new("/Applications/cmux.app/Contents/Resources/bin/cmux");
+
+        let codex_spec = build_cmux_cli_spec(
+            cmux_bin,
+            "/Users/creek/Downloads",
+            Path::new("/tmp/codex-1234.command"),
+        )
+        .unwrap();
+        assert_eq!(
+            codex_spec.args[0..3],
+            ["new-workspace", "--name", "Codex · Downloads"]
+        );
+
+        let agy_spec = build_cmux_cli_spec(
+            cmux_bin,
+            "/Volumes/Lexar SSD/Dev/modelcat/repo",
+            Path::new("/tmp/agy-5678.command"),
+        )
+        .unwrap();
+        assert_eq!(
+            agy_spec.args[0..3],
+            ["new-workspace", "--name", "AGY · repo"]
+        );
+
+        let generic_spec = build_cmux_cli_spec(
+            cmux_bin,
+            "/Users/creek/workspace",
+            Path::new("/tmp/launcher-9999.command"),
+        )
+        .unwrap();
+        assert_eq!(
+            generic_spec.args[0..3],
+            ["new-workspace", "--name", "workspace"]
+        );
+
+        let fallback_spec = build_cmux_cli_spec(
+            cmux_bin,
+            "/",
+            Path::new("/tmp/codex-root.command"),
+        )
+        .unwrap();
+        assert_eq!(
+            fallback_spec.args[0..3],
+            ["new-workspace", "--name", "ModelCat"]
+        );
+
+        let empty_spec = build_cmux_cli_spec(
+            cmux_bin,
+            "",
+            Path::new("/tmp/codex-empty.command"),
+        )
+        .unwrap();
+        assert_eq!(
+            empty_spec.args[0..3],
+            ["new-workspace", "--name", "ModelCat"]
+        );
     }
 }

@@ -129,6 +129,46 @@ impl Default for WarmupConfig {
     }
 }
 
+fn default_quota_guard_enabled() -> bool {
+    true
+}
+
+fn default_max_5h_used_percent() -> u8 {
+    70
+}
+
+fn default_max_7d_used_percent() -> u8 {
+    85
+}
+
+fn default_monthly_subscription_usd() -> f64 {
+    20.0
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct QuotaGuardConfig {
+    #[serde(default = "default_quota_guard_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_max_5h_used_percent")]
+    pub max_5h_used_percent: u8,
+    #[serde(default = "default_max_7d_used_percent")]
+    pub max_7d_used_percent: u8,
+    #[serde(default = "default_monthly_subscription_usd")]
+    pub monthly_subscription_usd: f64,
+}
+
+impl Default for QuotaGuardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_quota_guard_enabled(),
+            max_5h_used_percent: default_max_5h_used_percent(),
+            max_7d_used_percent: default_max_7d_used_percent(),
+            monthly_subscription_usd: default_monthly_subscription_usd(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -141,6 +181,7 @@ pub struct Config {
     pub claude_api_direct: bool,
     pub cat_relay: CatRelayConfig,
     pub warmup: WarmupConfig,
+    pub quota_guard: QuotaGuardConfig,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -154,6 +195,7 @@ impl Default for Config {
             claude_api_direct: false,
             cat_relay: CatRelayConfig::default(),
             warmup: WarmupConfig::default(),
+            quota_guard: QuotaGuardConfig::default(),
         }
     }
 }
@@ -197,6 +239,19 @@ impl Config {
         ensure!(
             self.warmup.hours.iter().all(|&h| h <= 23),
             "warmup hours must be 0..=23"
+        );
+        ensure!(
+            (10..=100).contains(&self.quota_guard.max_5h_used_percent),
+            "quota_guard.max_5h_used_percent must be 10..=100"
+        );
+        ensure!(
+            (10..=100).contains(&self.quota_guard.max_7d_used_percent),
+            "quota_guard.max_7d_used_percent must be 10..=100"
+        );
+        ensure!(
+            self.quota_guard.monthly_subscription_usd.is_finite()
+                && (0.0..=10000.0).contains(&self.quota_guard.monthly_subscription_usd),
+            "quota_guard.monthly_subscription_usd must be 0..=10000"
         );
         Ok(())
     }

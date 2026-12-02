@@ -137,6 +137,21 @@ impl RecordSink for Sink {
             })
             .await;
     }
+
+    async fn observe_quota(
+        &self,
+        provider: &str,
+        account_id: &str,
+        headers: &std::collections::BTreeMap<String, String>,
+    ) {
+        if provider == "codex" && !account_id.is_empty() {
+            if let Some(snap) =
+                crate::connections::codex::parse_codex_quota_header_map(headers, now())
+            {
+                self.app.connection_pool.update_codex_quota(account_id, snap);
+            }
+        }
+    }
 }
 
 pub async fn execute(

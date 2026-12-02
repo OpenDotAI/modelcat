@@ -2309,6 +2309,115 @@ input, textarea { caret-color: var(--input-focus); }
 .seller-warmup-meta small:empty {
     display: none;
 }
+
+/* Seller Quota Watermark & Monthly Recovery Card */
+.workspace-main .seller-quota-card {
+    margin: .55rem 0 .35rem;
+    padding: .9rem 1.15rem;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: var(--surface);
+}
+.workspace-main .seller-quota-card :is(button, input) {
+    margin: 0;
+}
+.seller-quota-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: .7rem 1.15rem;
+}
+.seller-quota-controls {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: .5rem .75rem;
+    flex: 0 1 auto;
+}
+.quota-num-field {
+    display: inline-flex;
+    align-items: center;
+    gap: .35rem;
+    font-size: .82rem;
+    color: var(--muted);
+    white-space: nowrap;
+}
+.quota-input-unit {
+    display: inline-flex;
+    align-items: center;
+    gap: .2rem;
+    color: var(--muted);
+}
+.quota-num-field input {
+    width: 3.7rem;
+    min-height: 30px;
+    padding: .22rem .42rem;
+    font-size: .84rem;
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+    background: var(--canvas);
+}
+#quota-guard-cost {
+    width: 4.1rem;
+}
+.quota-reserve-caption {
+    font-size: .76rem;
+    color: var(--muted);
+    margin-left: .1rem;
+}
+.seller-quota-footer {
+    margin-top: .6rem;
+    padding-top: .55rem;
+    border-top: 1px solid color-mix(in srgb, var(--border) 68%, transparent);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: .45rem 1rem;
+}
+.seller-quota-status {
+    font-size: .8rem;
+    line-height: 1.4;
+}
+.seller-quota-status.is-reserved {
+    color: var(--pending);
+    font-weight: 540;
+}
+.seller-quota-status.is-healthy {
+    color: var(--muted);
+}
+.quota-recovery-box {
+    display: inline-flex;
+    align-items: center;
+    gap: .6rem;
+    margin-left: auto;
+}
+.quota-recovery-text {
+    font-size: .8rem;
+    font-weight: 540;
+    color: var(--ink);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+.quota-recovery-track {
+    width: 6.5rem;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--chart-track);
+    overflow: hidden;
+    flex: 0 0 auto;
+}
+.quota-recovery-fill {
+    display: block;
+    height: 100%;
+    border-radius: 999px;
+    background: var(--accent);
+    transition: width 220ms ease;
+}
+.quota-recovery-fill.is-complete {
+    background: var(--ok, #1a9e66);
+}
 .bid-rate-line { display:block; font-weight:600; color:var(--ink); font-variant-numeric:tabular-nums; font-size:.9rem; }
 .bid-rate-sub { display:block; margin-top:.18rem; font-size:.76rem; color:var(--muted); }
 .bid-none-wrap { display:flex; flex-direction:column; gap:.35rem; }

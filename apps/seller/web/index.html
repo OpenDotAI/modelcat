@@ -175,6 +175,51 @@ window.modelcatApiUrl = (path) => {
         <small id="warmup-status-text" class="muted" role="status"></small>
     </div>
 </section>
+<section class="seller-quota-card" id="seller-quota-guard" data-tab-pane="seller" hidden>
+    <div class="seller-quota-head">
+        <div class="seller-warmup-title-wrap">
+            <h3 class="seller-warmup-title">订阅自留水位线（卖闲置 · 保自用）</h3>
+            <p class="seller-warmup-desc">达到上限后仅暂停对外接单，为本机自用保留余量；窗口刷新后自动恢复。</p>
+        </div>
+        <div class="seller-quota-controls">
+            <label class="warmup-switch-label" title="开启或关闭订阅自留水位线">
+                <span id="quota-guard-toggle-label">已开启</span>
+                <input id="quota-guard-enabled" type="checkbox" role="switch" checked aria-label="开启订阅自留水位线">
+            </label>
+            <label class="quota-num-field">
+                <span>5h 窗口上限</span>
+                <span class="quota-input-unit">
+                    <input id="quota-guard-5h" type="number" min="10" max="100" step="1" value="70" aria-label="5小时窗口上限百分比">
+                    <span>%</span>
+                </span>
+                <small id="quota-guard-reserve-caption" class="quota-reserve-caption">自留 30% 给本机自用</small>
+            </label>
+            <label class="quota-num-field">
+                <span>周窗口上限</span>
+                <span class="quota-input-unit">
+                    <input id="quota-guard-7d" type="number" min="10" max="100" step="1" value="85" aria-label="周窗口上限百分比">
+                    <span>%</span>
+                </span>
+            </label>
+            <label class="quota-num-field">
+                <span>订阅月费 ($)</span>
+                <span class="quota-input-unit">
+                    <input id="quota-guard-cost" type="number" min="0" max="10000" step="1" value="20" aria-label="订阅月费美元">
+                </span>
+            </label>
+            <button type="button" id="quota-guard-save" class="quiet-button">保存</button>
+        </div>
+    </div>
+    <div class="seller-quota-footer">
+        <small id="quota-guard-status-text" class="muted seller-quota-status" role="status"></small>
+        <div class="quota-recovery-box" id="quota-recovery-box">
+            <span id="quota-recovery-text" class="quota-recovery-text">本月已回血 $0.00 / $20（0%）</span>
+            <div class="quota-recovery-track" id="quota-recovery-bar" role="progressbar" aria-label="本月订阅回血进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                <span class="quota-recovery-fill" id="quota-recovery-fill" style="width:0%"></span>
+            </div>
+        </div>
+    </div>
+</section>
 <div class="desk-tabs" data-tab-pane="seller" role="group" aria-label="卖家管理" hidden>
     <button data-icon="tag" data-seller-view="catalog" aria-controls="seller-catalog" aria-pressed="true">模型报价</button>
     <button data-icon="draft" data-seller-view="saved" aria-controls="saved-offers" aria-pressed="false">已保存报价 <span id="saved-count">0</span></button>
@@ -1630,6 +1675,7 @@ async function refresh() {
         void loadMarketPricing(true);
     }
     renderWarmupCard(s);
+    renderQuotaGuardCard(s);
     renderDiscovered(s);
     renderReferencePrices(s.reference_prices);
     renderQuoteActions();
@@ -2487,6 +2533,7 @@ function readGatewayAccount() {
         entry.pending = api('/api/earnings', undefined, AbortSignal.timeout(16000)).then(account => {
             entry.account = account;
             entry.received = Date.now();
+            if (nodeSnapshot) renderQuotaGuardCard(nodeSnapshot);
             return account;
         }).finally(() => { entry.pending = null; });
     }
@@ -2872,6 +2919,247 @@ $('#warmup-run')?.addEventListener('click', async () => {
         warmupRunning = false;
         if (nodeSnapshot) renderWarmupCard(nodeSnapshot);
     }
+});
+
+let quotaGuardDirty = false;
+let quotaGuardSaving = false;
+let quotaGuardError = '';
+
+function parseTimestampMs(raw) {
+    if (raw === null || raw === undefined || raw === '') return null;
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+        return raw > 1e11 ? raw : raw * 1000;
+    }
+    const str = String(raw).trim();
+    if (!str) return null;
+    if (/^\d+(\.\d+)?$/.test(str)) {
+        const n = Number(str);
+        if (Number.isFinite(n) && n > 0) return n > 1e11 ? n : n * 1000;
+    }
+    const parsed = Date.parse(str);
+    return Number.isFinite(parsed) ? parsed : null;
+}
+
+function computeMonthlyEarningsUsd(account) {
+    if (!account || typeof account !== 'object') return 0;
+    const now = new Date();
+    const monthStartMs = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
+    const requests = Array.isArray(account.requests) ? account.requests : [];
+    const timestampedReqs = requests.filter(item =>
+        parseTimestampMs(item?.settled_at ?? item?.completed_at ?? item?.created_at ?? item?.updated_at ?? item?.at) !== null
+    );
+    if (timestampedReqs.length) {
+        let nanos = 0;
+        for (const item of timestampedReqs) {
+            const ts = parseTimestampMs(item?.settled_at ?? item?.completed_at ?? item?.created_at ?? item?.updated_at ?? item?.at);
+            if (ts !== null && ts >= monthStartMs && item?.status !== 'failed') {
+                const cost = Number(item?.cost_nanos);
+                if (Number.isFinite(cost) && cost > 0) nanos += cost;
+            }
+        }
+        return Math.max(0, nanos / 1e9);
+    }
+    let nanos = Number.isFinite(Number(account.pending_nanos)) ? Math.max(0, Number(account.pending_nanos)) : 0;
+    const invoices = Array.isArray(account.invoices) ? account.invoices : [];
+    for (const inv of invoices) {
+        if (inv?.status !== 'paid') continue;
+        const ts = parseTimestampMs(inv?.paid_at ?? inv?.created_at ?? inv?.period_start ?? inv?.updated_at);
+        if (ts !== null && ts < monthStartMs) continue;
+        const amt = Number(inv?.amount_nanos);
+        if (Number.isFinite(amt) && amt > 0) nanos += amt;
+    }
+    return Math.max(0, nanos / 1e9);
+}
+
+function formatUsdCompact(value) {
+    const n = Number(value);
+    if (!Number.isFinite(n) || n <= 0) return '0';
+    return Math.abs(n - Math.round(n)) < 1e-6 ? String(Math.round(n)) : n.toFixed(2).replace(/\.?0+$/, '');
+}
+
+function updateQuotaReserveCaption(raw5h) {
+    const caption = $('#quota-guard-reserve-caption');
+    if (!caption) return;
+    const n = Number(raw5h);
+    if (!Number.isFinite(n)) return;
+    const clamped = Math.max(10, Math.min(100, Math.round(n)));
+    const reserve = Math.max(0, 100 - clamped);
+    caption.textContent = reserve > 0 ? `自留 ${reserve}% 给本机自用` : '不保留自用余量';
+}
+
+function formatQuotaPct(val) {
+    if (val === null || val === undefined || !Number.isFinite(Number(val))) return null;
+    return `${Math.round(Number(val))}%`;
+}
+
+function renderQuotaGuardCard(snapshot) {
+    const enabledEl = $('#quota-guard-enabled');
+    const max5hEl = $('#quota-guard-5h');
+    const max7dEl = $('#quota-guard-7d');
+    const costEl = $('#quota-guard-cost');
+    const toggleLabel = $('#quota-guard-toggle-label');
+    const statusEl = $('#quota-guard-status-text');
+    const saveBtn = $('#quota-guard-save');
+    const recoveryText = $('#quota-recovery-text');
+    const recoveryBar = $('#quota-recovery-bar');
+    const recoveryFill = $('#quota-recovery-fill');
+    if (!enabledEl || !max5hEl || !max7dEl || !costEl) return;
+
+    const qg = snapshot?.quota_guard || {};
+    const cfgQg = snapshot?.config?.quota_guard || {};
+    const enabled = Boolean(qg.enabled ?? cfgQg.enabled ?? true);
+    const max5h = Number.isFinite(Number(qg.max_5h_used_percent ?? cfgQg.max_5h_used_percent))
+        ? Math.round(Number(qg.max_5h_used_percent ?? cfgQg.max_5h_used_percent))
+        : 70;
+    const max7d = Number.isFinite(Number(qg.max_7d_used_percent ?? cfgQg.max_7d_used_percent))
+        ? Math.round(Number(qg.max_7d_used_percent ?? cfgQg.max_7d_used_percent))
+        : 85;
+    const monthlyUsd = Number.isFinite(Number(qg.monthly_subscription_usd ?? cfgQg.monthly_subscription_usd))
+        ? Number(qg.monthly_subscription_usd ?? cfgQg.monthly_subscription_usd)
+        : 20;
+
+    if (!quotaGuardSaving) {
+        enabledEl.checked = enabled;
+        toggleLabel.textContent = enabled ? '已开启' : '未开启';
+    }
+    const editingInput = [max5hEl, max7dEl, costEl].includes(document.activeElement);
+    if (!quotaGuardDirty && !editingInput) {
+        max5hEl.value = String(max5h);
+        max7dEl.value = String(max7d);
+        costEl.value = formatUsdCompact(monthlyUsd);
+    }
+    updateQuotaReserveCaption(max5hEl.value || max5h);
+    enabledEl.disabled = quotaGuardSaving;
+    saveBtn.disabled = quotaGuardSaving;
+
+    if (!quotaGuardSaving) {
+        statusEl.classList.remove('is-reserved', 'is-healthy');
+        if (quotaGuardError) {
+            statusEl.textContent = quotaGuardError;
+        } else if (!enabled) {
+            statusEl.textContent = '水位线保护已关闭，将不限水位对外接单。';
+        } else {
+            const p5 = formatQuotaPct(qg.max_observed_5h_used_percent);
+            const p7 = formatQuotaPct(qg.max_observed_7d_used_percent);
+            const metricParts = [];
+            if (p5) metricParts.push(`5h 已用 ${p5}`);
+            if (p7) metricParts.push(`周已用 ${p7}`);
+            const reservedCount = Number(qg.reserved_count || 0);
+            if (reservedCount > 0) {
+                statusEl.classList.add('is-reserved');
+                const p5Num = Number(qg.max_observed_5h_used_percent);
+                const p7Num = Number(qg.max_observed_7d_used_percent);
+                const hit7d = Number.isFinite(p7Num) && p7Num >= max7d && !(Number.isFinite(p5Num) && p5Num >= max5h);
+                const limitLabel = hit7d ? `周 ${max7d}%` : `${max5h}%`;
+                const detail = metricParts.length ? `（${metricParts.join(' · ')}）` : '';
+                statusEl.textContent = `已达 ${limitLabel} 自留水位，暂停对外接单，窗口刷新后自动恢复${detail}`;
+            } else if (metricParts.length) {
+                statusEl.classList.add('is-healthy');
+                statusEl.textContent = `当前水位：${metricParts.join(' · ')}（可对外接单）`;
+            } else {
+                const reserve = Math.max(0, 100 - max5h);
+                statusEl.textContent = `当前水位：待首次 Codex 调用或预热后同步（自留 ${reserve}% 给本机自用）`;
+            }
+        }
+    }
+
+    const activeAccount = gatewayAccount?.binding === bindingIdentity(snapshot?.binding)
+        ? gatewayAccount?.account
+        : ledgerSnapshot;
+    const earnedUsd = computeMonthlyEarningsUsd(activeAccount);
+    if (monthlyUsd > 0) {
+        const rawPct = Math.round((earnedUsd / monthlyUsd) * 100);
+        const barPct = Math.max(0, Math.min(100, rawPct));
+        recoveryText.textContent = `本月已回血 $${earnedUsd.toFixed(2)} / $${formatUsdCompact(monthlyUsd)}（${rawPct}%）`;
+        recoveryBar.hidden = false;
+        recoveryBar.setAttribute('aria-valuenow', String(barPct));
+        recoveryFill.style.width = `${barPct}%`;
+        recoveryFill.classList.toggle('is-complete', rawPct >= 100);
+    } else {
+        recoveryText.textContent = `本月累计收益 $${earnedUsd.toFixed(2)}`;
+        recoveryBar.hidden = true;
+    }
+}
+
+async function saveQuotaGuardConfig(nextEnabled) {
+    const statusEl = $('#quota-guard-status-text');
+    const revertSwitch = () => {
+        const savedEnabled = Boolean(
+            nodeSnapshot?.quota_guard?.enabled
+                ?? nodeSnapshot?.config?.quota_guard?.enabled
+                ?? config?.quota_guard?.enabled
+                ?? true
+        );
+        const enabledEl = $('#quota-guard-enabled');
+        if (enabledEl) enabledEl.checked = savedEnabled;
+        const toggleLabel = $('#quota-guard-toggle-label');
+        if (toggleLabel) toggleLabel.textContent = savedEnabled ? '已开启' : '未开启';
+    };
+    const max5h = Number($('#quota-guard-5h')?.value);
+    const max7d = Number($('#quota-guard-7d')?.value);
+    const cost = Number($('#quota-guard-cost')?.value);
+    if (!Number.isInteger(max5h) || max5h < 10 || max5h > 100) {
+        quotaGuardError = '5h 窗口上限须为 10–100 的整数';
+        revertSwitch();
+        statusEl.textContent = quotaGuardError;
+        return;
+    }
+    if (!Number.isInteger(max7d) || max7d < 10 || max7d > 100) {
+        quotaGuardError = '周窗口上限须为 10–100 的整数';
+        revertSwitch();
+        statusEl.textContent = quotaGuardError;
+        return;
+    }
+    if (!Number.isFinite(cost) || cost < 0 || cost > 10000) {
+        quotaGuardError = '订阅月费须在 0–10000 美元之间';
+        revertSwitch();
+        statusEl.textContent = quotaGuardError;
+        return;
+    }
+    quotaGuardError = '';
+    quotaGuardSaving = true;
+    statusEl.textContent = '正在保存自留水位设置…';
+    try {
+        const fresh = await api('/api/config');
+        delete fresh.cat_relay;
+        fresh.quota_guard = {
+            enabled: Boolean(nextEnabled),
+            max_5h_used_percent: max5h,
+            max_7d_used_percent: max7d,
+            monthly_subscription_usd: Number(cost.toFixed(2)),
+        };
+        await api('/api/config', fresh);
+        config = fresh;
+        quotaGuardDirty = false;
+        $('#quota-guard-toggle-label').textContent = nextEnabled ? '已开启' : '未开启';
+        notify(
+            nextEnabled
+                ? `已开启自留水位线（5h 上限 ${max5h}% · 周上限 ${max7d}%）。`
+                : '已关闭自留水位线。',
+            statusEl
+        );
+        await refresh();
+    } catch (error) {
+        quotaGuardError = error.message || '保存水位设置失败';
+        statusEl.textContent = quotaGuardError;
+    } finally {
+        quotaGuardSaving = false;
+        if (nodeSnapshot) renderQuotaGuardCard(nodeSnapshot);
+    }
+}
+
+for (const id of ['#quota-guard-5h', '#quota-guard-7d', '#quota-guard-cost']) {
+    $(id)?.addEventListener('input', () => {
+        quotaGuardDirty = true;
+        quotaGuardError = '';
+        if (id === '#quota-guard-5h') updateQuotaReserveCaption($('#quota-guard-5h')?.value);
+    });
+}
+$('#quota-guard-enabled')?.addEventListener('change', event => {
+    void saveQuotaGuardConfig(event.target.checked);
+});
+$('#quota-guard-save')?.addEventListener('click', () => {
+    void saveQuotaGuardConfig($('#quota-guard-enabled')?.checked);
 });
 
 function sourceLabelText(row) {

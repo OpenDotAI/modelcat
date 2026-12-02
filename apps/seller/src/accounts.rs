@@ -244,11 +244,11 @@ impl App {
         if cfg.paused {
             return vec![];
         }
-        self.available_offers(&cfg).await
+        self.available_offers(&cfg, true).await
     }
     pub(crate) async fn local_catalog(&self) -> (Vec<String>, std::collections::BTreeMap<String, String>) {
         let cfg = self.config.read().await.clone();
-        let mut models = self.available_offers(&cfg).await;
+        let mut models = self.available_offers(&cfg, false).await;
         if let Ok(Some(source)) = crate::claude_api::source() {
             models.extend(source.models);
         }
@@ -270,15 +270,26 @@ impl App {
     pub async fn local_models(&self) -> Vec<String> {
         self.local_catalog().await.0
     }
-    async fn available_offers(&self, cfg: &crate::config::Config) -> Vec<String> {
+    async fn available_offers(
+        &self,
+        cfg: &crate::config::Config,
+        apply_market_quota_guard: bool,
+    ) -> Vec<String> {
         let local = self.ollama_models.read().await;
         let claude = if self.vm_workspace { crate::claude_api::sale_models(cfg) } else { vec![] };
         let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         let now_ts = now();
+        let quota_guard = apply_market_quota_guard.then_some(&cfg.quota_guard);
         cfg.offers
             .iter()
             .filter(|o| o.enabled && (
-                crate::connections::can_serve_healthy(&self.connection_pool, &o.provider, &o.upstream_model, now_ts)
+                crate::connections::can_serve_healthy(
+                    &self.connection_pool,
+                    &o.provider,
+                    &o.upstream_model,
+                    quota_guard,
+                    now_ts,
+                )
                 ||
                 (o.provider == "custom" && local.iter().any(|model| model.id() == o.upstream_model))
                 || (o.provider == "claude" && claude.contains(&o.upstream_model))

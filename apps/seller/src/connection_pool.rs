@@ -47,6 +47,106 @@ pub struct PoolQuotaSnapshot {
     pub remaining_fraction: BTreeMap<String, f64>,
 }
 
+/// Observed Codex subscription rolling-window quota usage (5h primary & 7d secondary).
+///
+/// Used exclusively to enforce the seller's market-order watermark (`QuotaGuardConfig`)
+/// while never blocking local personal calls.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+pub struct CodexQuotaSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_used_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_reset_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_used_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_reset_at: Option<i64>,
+    #[serde(default)]
+    pub observed_at: i64,
+}
+
+impl CodexQuotaSnapshot {
+    /// Effective 5h window usage percentage at `now`.
+    /// Once `now >= primary_reset_at`, the window has rolled over and resets to `0.0%`.
+    pub fn effective_primary_used_percent(&self, now: i64) -> Option<f64> {
+        let pct = self.primary_used_percent?;
+        if !pct.is_finite() {
+            return None;
+        }
+        if self.primary_reset_at.is_some_and(|reset| now >= reset) {
+            return Some(0.0);
+        }
+        Some(pct.clamp(0.0, 100.0))
+    }
+
+    /// Effective 7d window usage percentage at `now`.
+    /// Once `now >= secondary_reset_at`, the window has rolled over and resets to `0.0%`.
+    pub fn effective_secondary_used_percent(&self, now: i64) -> Option<f64> {
+        let pct = self.secondary_used_percent?;
+        if !pct.is_finite() {
+            return None;
+        }
+        if self.secondary_reset_at.is_some_and(|reset| now >= reset) {
+            return Some(0.0);
+        }
+        Some(pct.clamp(0.0, 100.0))
+    }
+
+    pub fn effective_primary_reset_at(&self, now: i64) -> Option<i64> {
+        self.primary_reset_at.filter(|&reset| reset > now)
+    }
+
+    pub fn effective_secondary_reset_at(&self, now: i64) -> Option<i64> {
+        self.secondary_reset_at.filter(|&reset| reset > now)
+    }
+
+    /// Whether either window has reached or exceeded the seller's self-use reserve watermark.
+    pub fn is_reserved(&self, guard: &crate::config::QuotaGuardConfig, now: i64) -> bool {
+        if !guard.enabled {
+            return false;
+        }
+        let primary_hit = self
+            .effective_primary_used_percent(now)
+            .is_some_and(|pct| pct >= f64::from(guard.max_5h_used_percent));
+        let secondary_hit = self
+            .effective_secondary_used_percent(now)
+            .is_some_and(|pct| pct >= f64::from(guard.max_7d_used_percent));
+        primary_hit || secondary_hit
+    }
+
+    /// Merge newer observed window readings without clobbering an unreported window.
+    pub fn merge(&mut self, incoming: CodexQuotaSnapshot) {
+        if let Some(pct) = incoming.primary_used_percent.filter(|p| p.is_finite()) {
+            self.primary_used_percent = Some(pct.clamp(0.0, 100.0));
+            self.primary_reset_at = incoming
+                .primary_reset_at
+                .or_else(|| self.primary_reset_at.filter(|&r| r > incoming.observed_at));
+        } else if incoming.primary_reset_at.is_some() {
+            self.primary_reset_at = incoming.primary_reset_at;
+        }
+        if let Some(pct) = incoming.secondary_used_percent.filter(|p| p.is_finite()) {
+            self.secondary_used_percent = Some(pct.clamp(0.0, 100.0));
+            self.secondary_reset_at = incoming
+                .secondary_reset_at
+                .or_else(|| self.secondary_reset_at.filter(|&r| r > incoming.observed_at));
+        } else if incoming.secondary_reset_at.is_some() {
+            self.secondary_reset_at = incoming.secondary_reset_at;
+        }
+        self.observed_at = self.observed_at.max(incoming.observed_at);
+    }
+
+    /// JSON view with reset-expired windows automatically normalised to `0.0`.
+    pub fn effective_view(&self, now: i64) -> Value {
+        json!({
+            "primary_used_percent": self.effective_primary_used_percent(now),
+            "primary_reset_at": self.effective_primary_reset_at(now),
+            "secondary_used_percent": self.effective_secondary_used_percent(now),
+            "secondary_reset_at": self.effective_secondary_reset_at(now),
+            "observed_at": self.observed_at,
+        })
+    }
+}
+
 /// Lightweight routing descriptor for a connection participating in the pool.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PoolCandidate {
@@ -161,6 +261,8 @@ pub struct PoolAccountState {
     pub lanes: BTreeMap<String, PoolLaneState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_snapshot: Option<PoolQuotaSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_quota: Option<CodexQuotaSnapshot>,
 }
 
 impl PoolAccountState {
@@ -653,6 +755,55 @@ impl ConnectionPool {
         acct.quota_snapshot = Some(snapshot);
     }
 
+    /// Merge and store the latest observed Codex rolling-window quota snapshot for `conn_id`.
+    pub fn update_codex_quota(&self, conn_id: &str, snapshot: CodexQuotaSnapshot) {
+        if snapshot.primary_used_percent.is_none()
+            && snapshot.secondary_used_percent.is_none()
+            && snapshot.primary_reset_at.is_none()
+            && snapshot.secondary_reset_at.is_none()
+        {
+            return;
+        }
+        let mut inner = self.lock_inner();
+        let acct = inner.accounts.entry(conn_id.to_string()).or_default();
+        match acct.codex_quota.as_mut() {
+            Some(existing) => existing.merge(snapshot),
+            None => {
+                let mut fresh = CodexQuotaSnapshot::default();
+                fresh.merge(snapshot);
+                acct.codex_quota = Some(fresh);
+            }
+        }
+    }
+
+    /// Read the latest observed Codex rolling-window quota snapshot for `conn_id`.
+    pub fn codex_quota(&self, conn_id: &str) -> Option<CodexQuotaSnapshot> {
+        self.lock_inner()
+            .accounts
+            .get(conn_id)
+            .and_then(|a| a.codex_quota.clone())
+    }
+
+    /// Returns `true` when `guard.enabled` and `conn_id`'s observed Codex 5h or 7d usage has
+    /// reached or exceeded the seller's market watermark (taking window reset expiry into account).
+    ///
+    /// Strictly for CAT market sales — NEVER used to block local user calls.
+    pub fn is_market_quota_reserved(
+        &self,
+        conn_id: &str,
+        guard: &crate::config::QuotaGuardConfig,
+        now: i64,
+    ) -> bool {
+        if !guard.enabled {
+            return false;
+        }
+        self.lock_inner()
+            .accounts
+            .get(conn_id)
+            .and_then(|a| a.codex_quota.as_ref())
+            .is_some_and(|q| q.is_reserved(guard, now))
+    }
+
     /// Return the earliest unix timestamp (`> now`) at which any matching enabled candidate will
     /// automatically recover from cooldown/pause.
     ///
@@ -806,6 +957,7 @@ impl ConnectionPool {
                     "last_used": acct.map(|a| a.last_used).unwrap_or(0),
                     "in_use": acct.map(|a| a.in_use).unwrap_or(0),
                     "quota_snapshot": acct.and_then(|a| a.quota_snapshot.as_ref()),
+                    "codex_quota": acct.and_then(|a| a.codex_quota.as_ref()).map(|q| q.effective_view(now)),
                     "lanes": Value::Object(lanes_map),
                 })
             })

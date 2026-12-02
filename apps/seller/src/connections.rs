@@ -338,17 +338,18 @@ impl Connection {
     }
 
     pub(crate) fn view(&self) -> Value {
-        self.view_with_context(None, None, crate::state::now())
+        self.view_with_context(None, None, None, crate::state::now())
     }
 
     pub(crate) fn view_with_pool(&self, pool: Option<&ConnectionPool>, now: i64) -> Value {
-        self.view_with_context(pool, None, now)
+        self.view_with_context(pool, None, None, now)
     }
 
     pub(crate) fn view_with_context(
         &self,
         pool: Option<&ConnectionPool>,
         proxy_clients: Option<&ProxyClientCache>,
+        quota_guard: Option<&crate::config::QuotaGuardConfig>,
         now: i64,
     ) -> Value {
         let models: Vec<_> = self
@@ -428,6 +429,13 @@ impl Connection {
         );
 
         let canary = proxy_clients.and_then(|c| c.last_canary_for_policy(&self.network_policy));
+        let quota_snapshot = pool
+            .and_then(|p| p.codex_quota(&self.id))
+            .map(|q| q.effective_view(now));
+        let market_quota_reserved = self.oauth.is_some()
+            && pool
+                .zip(quota_guard)
+                .is_some_and(|(p, g)| p.is_market_quota_reserved(&self.id, g, now));
 
         json!({
             "plan": plan,
@@ -444,6 +452,8 @@ impl Connection {
             "enabled": self.enabled,
             "antigravity_meta": antigravity_meta,
             "pool_health": pool_health,
+            "quota_snapshot": quota_snapshot,
+            "market_quota_reserved": market_quota_reserved,
             "egress_ip": canary.as_ref().map(|c| c.ip.as_str()),
             "egress_loc": canary.as_ref().map(|c| c.loc.as_str()),
         })
@@ -589,18 +599,21 @@ pub(crate) fn views() -> Result<Vec<Value>> {
 pub(crate) fn views_with_context(
     pool: &ConnectionPool,
     proxy_clients: Option<&ProxyClientCache>,
+    quota_guard: Option<&crate::config::QuotaGuardConfig>,
     now: i64,
 ) -> Result<Vec<Value>> {
     Ok(saved()?
         .iter()
-        .map(|c| c.view_with_context(Some(pool), proxy_clients, now))
+        .map(|c| c.view_with_context(Some(pool), proxy_clients, quota_guard, now))
         .collect())
 }
 
 pub(crate) async fn list(State(app): State<Arc<App>>) -> Response {
+    let quota_guard = app.config.read().await.quota_guard.clone();
     match views_with_context(
         &app.connection_pool,
         Some(&app.proxy_clients),
+        Some(&quota_guard),
         crate::state::now(),
     ) {
         Ok(connections) => Json(json!({"connections":connections})).into_response(),
@@ -1065,6 +1078,7 @@ pub(crate) fn can_serve_healthy(
     pool: &ConnectionPool,
     provider: &str,
     id: &str,
+    quota_guard: Option<&crate::config::QuotaGuardConfig>,
     now: i64,
 ) -> bool {
     let Ok((connection, model)) = resolve(id) else {
@@ -1077,7 +1091,12 @@ pub(crate) fn can_serve_healthy(
         return false;
     }
     let clean_model = model.trim().trim_start_matches("models/");
-    let is_conn_healthy = |conn_id: &str| -> bool {
+    let is_conn_healthy = |conn_id: &str, is_codex_oauth: bool| -> bool {
+        if is_codex_oauth
+            && quota_guard.is_some_and(|guard| pool.is_market_quota_reserved(conn_id, guard, now))
+        {
+            return false;
+        }
         let Some(acct) = pool.account_state(conn_id) else {
             return true;
         };
@@ -1098,7 +1117,7 @@ pub(crate) fn can_serve_healthy(
         }
         true
     };
-    if is_conn_healthy(&connection.id) {
+    if is_conn_healthy(&connection.id, connection.oauth.is_some()) {
         return true;
     }
     if connection.oauth.is_some() || connection.protocol == Protocol::Antigravity {
@@ -1112,7 +1131,7 @@ pub(crate) fn can_serve_healthy(
                     && c.models.iter().any(|m| {
                         m == &model || m.trim().trim_start_matches("models/") == clean_model
                     })
-                    && is_conn_healthy(&c.id)
+                    && is_conn_healthy(&c.id, c.oauth.is_some())
             });
         }
     }
@@ -1213,12 +1232,16 @@ impl CodexSale {
             .filter(|s| !s.is_empty());
 
         let ws_attempt = tokio::select! {
-            res = codex::open_ws_sse_stream(
+            res = codex::open_ws_sse_stream_with_observer(
                 &self.endpoint,
                 &self.route.connection.key,
                 account_id.as_deref(),
                 &self.body,
                 self.resolved_proxy.as_deref(),
+                Some((
+                    Arc::clone(&self.route.pool),
+                    self.route.connection.id.clone(),
+                )),
             ) => res,
             _ = &mut cancel => {
                 if let Some(r) = sink {
@@ -1981,6 +2004,7 @@ fn select_pool_connection(
     app: &App,
     pinned: Connection,
     model: &str,
+    quota_guard: &crate::config::QuotaGuardConfig,
 ) -> Result<(Connection, Option<crate::connection_pool::LeaseGuard>)> {
     if pinned.oauth.is_none() && pinned.protocol != Protocol::Antigravity {
         return Ok((pinned, None));
@@ -2012,20 +2036,36 @@ fn select_pool_connection(
             priority: 0,
         })
         .collect();
-    let empty = std::collections::HashSet::new();
     let now_ts = crate::state::now();
-    // Prefer pinned connection when healthy; fall back to a healthy sibling in the pool.
+    let mut excluded = std::collections::HashSet::new();
+    if pinned.oauth.is_some() {
+        for c in &matching {
+            if app
+                .connection_pool
+                .is_market_quota_reserved(&c.id, quota_guard, now_ts)
+            {
+                excluded.insert(c.id.clone());
+            }
+        }
+    }
+    // Prefer pinned connection when healthy and below market reserve watermark;
+    // fall back to a healthy, non-reserved sibling in the pool.
     if let Some((cand, lease)) = app
         .connection_pool
-        .acquire(&candidates, clean_model, None, Some(&pinned.id), &empty, now_ts)
+        .acquire(&candidates, clean_model, None, Some(&pinned.id), &excluded, now_ts)
         .or_else(|| {
             app.connection_pool
-                .acquire(&candidates, clean_model, None, None, &empty, now_ts)
+                .acquire(&candidates, clean_model, None, None, &excluded, now_ts)
         })
     {
         if let Some(conn) = matching.into_iter().find(|c| c.id == cand.id) {
             return Ok((conn, Some(lease)));
         }
+    }
+    if !excluded.is_empty() {
+        return Err(anyhow::Error::new(LaneUnusable(
+            "Codex 订阅已达自留水位线，暂停对外接单（本机自用不受影响）".to_owned(),
+        )));
     }
     Err(anyhow::Error::new(LaneUnusable(format!(
         "当前无可用健康账号服务模型 {clean_model}"
@@ -2058,9 +2098,9 @@ pub(crate) async fn sale_route(
         ensure!(body.is_object(), "任务消息格式无效");
         cap_gemini_output_tokens(&mut body, payload.budget_tokens)?;
         let clean_model = model.trim().trim_start_matches("models/").to_owned();
-        let (chosen, lease) = select_pool_connection(app, pinned, &clean_model)?;
-        let endpoints = app.antigravity_endpoints().await;
         let config = app.config.read().await.clone();
+        let (chosen, lease) = select_pool_connection(app, pinned, &clean_model, &config.quota_guard)?;
+        let endpoints = app.antigravity_endpoints().await;
         let resolved_proxy = app
             .resolve_effective_proxy_url(&chosen.network_policy, &config)
             .await
@@ -2158,8 +2198,8 @@ pub(crate) async fn sale_route(
         if !body["instructions"].is_string() {
             body["instructions"] = json!("You are a helpful assistant.");
         }
-        let (chosen, lease) = select_pool_connection(app, pinned, &model)?;
         let config = app.config.read().await.clone();
+        let (chosen, lease) = select_pool_connection(app, pinned, &model, &config.quota_guard)?;
         let resolved_proxy = app
             .resolve_effective_proxy_url(&chosen.network_policy, &config)
             .await
@@ -2733,6 +2773,14 @@ pub(crate) async fn proxy_pooled(
         };
 
         let status = upstream.status();
+        if oauth {
+            codex::observe_codex_quota_headers(
+                &app.connection_pool,
+                &connection.id,
+                upstream.headers(),
+                crate::state::now(),
+            );
+        }
 
         if status == StatusCode::TOO_MANY_REQUESTS {
             let resp_headers = upstream.headers().clone();
@@ -2847,12 +2895,13 @@ pub(crate) async fn proxy_pooled(
         }
         let record = LocalRecord {
             model: model.to_owned(),
-            source_id: Some(connection.id),
+            source_id: Some(connection.id.clone()),
             source_label: Some(connection.label),
             endpoint: Some(endpoint.authority().to_owned()),
             upstream_bytes_out: bytes_out,
             ..Default::default()
         };
+        let conn_id_for_sse = connection.id;
         return trace_response(app.clone(), record, None, async move {
             if buffer {
                 let mut bytes = Vec::new();
@@ -2863,6 +2912,14 @@ pub(crate) async fn proxy_pooled(
                         return Err(failure(StatusCode::BAD_GATEWAY, "回复过大"));
                     }
                     bytes.extend_from_slice(&chunk);
+                }
+                if oauth {
+                    codex::observe_codex_quota_sse(
+                        &app.connection_pool,
+                        &conn_id_for_sse,
+                        &bytes,
+                        crate::state::now(),
+                    );
                 }
                 return crate::control::buffered_response(&bytes)
                     .map(|value| Json(value).into_response())
@@ -3495,6 +3552,12 @@ pub(crate) async fn test_connection(
                         let code = resp.status();
                         http_status = Some(code.as_u16());
                         let headers = resp.headers().clone();
+                        codex::observe_codex_quota_headers(
+                            &app.connection_pool,
+                            &conn.id,
+                            &headers,
+                            crate::state::now(),
+                        );
                         if code.is_success() {
                             ok = true;
                             status = "healthy";
@@ -3825,6 +3888,8 @@ async fn forward(
         .filter(|s| !s.is_empty());
     let ws_body = body;
     let ws_endpoint = endpoint.clone();
+    let ws_conn_id = connection.id.clone();
+    let ws_pool = Arc::clone(&app.connection_pool);
     let mut request = request;
     if connection.protocol == Protocol::Ollama && resource == "messages" {
         request = request.header("anthropic-version", "2023-06-01");
@@ -3837,12 +3902,13 @@ async fn forward(
     }
     trace_response(app, record, trace, async move {
         if oauth {
-            match codex::open_ws_sse_stream(
+            match codex::open_ws_sse_stream_with_observer(
                 &ws_endpoint,
                 &ws_token,
                 ws_account_id.as_deref(),
                 &ws_body,
                 resolved_proxy.as_deref(),
+                Some((Arc::clone(&ws_pool), ws_conn_id.clone())),
             )
             .await
             {
@@ -3881,6 +3947,14 @@ async fn forward(
         }
         match request.send().await {
             Ok(upstream) => {
+                if oauth {
+                    codex::observe_codex_quota_headers(
+                        &ws_pool,
+                        &ws_conn_id,
+                        upstream.headers(),
+                        crate::state::now(),
+                    );
+                }
                 if upstream.status().is_redirection() {
                     return Ok(failure(StatusCode::BAD_GATEWAY, "模型服务返回了重定向"));
                 }
@@ -3901,6 +3975,14 @@ async fn forward(
                         let chunk = chunk.map_err(|_| failure(StatusCode::BAD_GATEWAY, "Codex 回复中断"))?;
                         if bytes.len()+chunk.len()>32<<20 {return Err(failure(StatusCode::BAD_GATEWAY,"回复过大"));}
                         bytes.extend_from_slice(&chunk);
+                    }
+                    if oauth {
+                        codex::observe_codex_quota_sse(
+                            &ws_pool,
+                            &ws_conn_id,
+                            &bytes,
+                            crate::state::now(),
+                        );
                     }
                     return crate::control::buffered_response(&bytes).map(|value|Json(value).into_response())
                         .ok_or_else(||failure(StatusCode::BAD_GATEWAY,"Codex 回复未完成"));
@@ -4654,6 +4736,150 @@ mod tests {
                 assert_eq!(http_hits.load(Ordering::SeqCst), 1, "should have fallen back cleanly to HTTP POST");
 
                 server.abort();
+            });
+        });
+    }
+
+    #[test]
+    fn codex_quota_guard_enforces_market_watermark_auto_resumes_and_never_blocks_local() {
+        crate::testenv::with_temp_data_dir("codex-quota-guard", || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let app = App::open_for_mode(false).await.unwrap();
+                let make_codex = |id: &str, label: &str| {
+                    let (key, cred) = codex::Credential::from_tokens(
+                        &json!({
+                            "access_token": format!("tok-{id}"),
+                            "refresh_token": format!("ref-{id}"),
+                            "expires_in": 3600
+                        }),
+                        None,
+                    )
+                    .unwrap();
+                    Connection {
+                        id: id.into(),
+                        label: label.into(),
+                        base: "https://chatgpt.com/backend-api/codex/".into(),
+                        protocol: Protocol::Responses,
+                        models: vec!["gpt-5.4".into()],
+                        key,
+                        oauth: Some(cred),
+                        antigravity: None,
+                        network_policy: Default::default(),
+                        enabled: true,
+                    }
+                };
+                let conn_a = make_codex("codex-a", "Codex A");
+                let model_id = conn_a.model_id(0);
+                persist(&[conn_a.clone()]).unwrap();
+
+                {
+                    let mut cfg = app.config.write().await;
+                    cfg.paused = false;
+                    cfg.quota_guard = crate::config::QuotaGuardConfig {
+                        enabled: true,
+                        max_5h_used_percent: 70,
+                        max_7d_used_percent: 85,
+                        monthly_subscription_usd: 20.0,
+                    };
+                    cfg.offers.push(crate::config::Offer {
+                        model: "gpt-5.4".into(),
+                        provider: "codex".into(),
+                        upstream_model: model_id.clone(),
+                        input_price_per_m: "1.80".into(),
+                        output_price_per_m: "10.50".into(),
+                        enabled: true,
+                        wire: "responses".into(),
+                    });
+                }
+
+                let guard = app.config.read().await.quota_guard.clone();
+                let now_ts = crate::state::now();
+
+                // Below watermark (42% < 70%): sellable on market.
+                app.connection_pool.update_codex_quota(
+                    "codex-a",
+                    crate::connection_pool::CodexQuotaSnapshot {
+                        primary_used_percent: Some(42.0),
+                        primary_reset_at: Some(now_ts + 3600),
+                        secondary_used_percent: Some(18.0),
+                        secondary_reset_at: Some(now_ts + 86_400),
+                        observed_at: now_ts,
+                    },
+                );
+                assert!(!app.connection_pool.is_market_quota_reserved("codex-a", &guard, now_ts));
+                assert_eq!(app.available_models().await, vec!["gpt-5.4"]);
+                assert!(select_pool_connection(&app, conn_a.clone(), "gpt-5.4", &guard).is_ok());
+
+                // At/above watermark (72% >= 70%): hidden from market `available_models` and
+                // rejected with `LaneUnusable` for market dispatch, while local catalog stays open!
+                app.connection_pool.update_codex_quota(
+                    "codex-a",
+                    crate::connection_pool::CodexQuotaSnapshot {
+                        primary_used_percent: Some(72.0),
+                        primary_reset_at: Some(now_ts + 3600),
+                        secondary_used_percent: Some(18.0),
+                        secondary_reset_at: Some(now_ts + 86_400),
+                        observed_at: now_ts,
+                    },
+                );
+                assert!(app.connection_pool.is_market_quota_reserved("codex-a", &guard, now_ts));
+                assert!(
+                    app.available_models().await.is_empty(),
+                    "reserved Codex account must be withheld from market heartbeat"
+                );
+                let market_err = select_pool_connection(&app, conn_a.clone(), "gpt-5.4", &guard)
+                    .err()
+                    .expect("market sale must be refused when all Codex accounts are reserved");
+                assert!(
+                    market_err.downcast_ref::<LaneUnusable>().is_some(),
+                    "watermark refusal must surface as LaneUnusable"
+                );
+                let (local_models, _) = app.local_catalog().await;
+                assert!(
+                    local_models.contains(&"gpt-5.4".to_string()),
+                    "local personal calls must NEVER be blocked by market quota watermark"
+                );
+
+                // Adding a healthy sibling Codex account below watermark lets market sales fail over to it.
+                let conn_b = make_codex("codex-b", "Codex B");
+                persist(&[conn_a.clone(), conn_b.clone()]).unwrap();
+                app.connection_pool.update_codex_quota(
+                    "codex-b",
+                    crate::connection_pool::CodexQuotaSnapshot {
+                        primary_used_percent: Some(25.0),
+                        primary_reset_at: Some(now_ts + 3600),
+                        secondary_used_percent: Some(10.0),
+                        secondary_reset_at: Some(now_ts + 86_400),
+                        observed_at: now_ts,
+                    },
+                );
+                assert_eq!(app.available_models().await, vec!["gpt-5.4"]);
+                let (picked, _lease) =
+                    select_pool_connection(&app, conn_a.clone(), "gpt-5.4", &guard)
+                        .expect("should route market order to healthy non-reserved sibling");
+                assert_eq!(picked.id, "codex-b");
+
+                // Back to single account: once `now >= primary_reset_at`, account auto-resumes selling.
+                persist(&[conn_a.clone()]).unwrap();
+                app.connection_pool.update_codex_quota(
+                    "codex-a",
+                    crate::connection_pool::CodexQuotaSnapshot {
+                        primary_used_percent: Some(72.0),
+                        primary_reset_at: Some(now_ts - 5),
+                        secondary_used_percent: Some(18.0),
+                        secondary_reset_at: Some(now_ts + 86_400),
+                        observed_at: now_ts - 60,
+                    },
+                );
+                assert!(
+                    !app.connection_pool.is_market_quota_reserved("codex-a", &guard, now_ts),
+                    "expired 5h window must reset to 0% and resume selling automatically"
+                );
+                assert_eq!(app.available_models().await, vec!["gpt-5.4"]);
+                let (resumed, _lease2) =
+                    select_pool_connection(&app, conn_a, "gpt-5.4", &guard)
+                        .expect("resumed account must accept market sales");
+                assert_eq!(resumed.id, "codex-a");
             });
         });
     }

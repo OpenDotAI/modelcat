@@ -416,7 +416,14 @@ async fn status(State(app): State<Arc<App>>) -> Response {
         .clone();
     let claude = claude_view(&cfg);
     let workspace = app.vm_workspace;
-    let connections = connections::views_with_context(&app.connection_pool, Some(&app.proxy_clients), crate::state::now()).unwrap_or_default();
+    let now_ts = crate::state::now();
+    let connections = connections::views_with_context(
+        &app.connection_pool,
+        Some(&app.proxy_clients),
+        Some(&cfg.quota_guard),
+        now_ts,
+    )
+    .unwrap_or_default();
     let pricing = {
         let catalog = app.pricing.read().await;
         let connection_names = connections.iter().filter(|c| c["protocol"] != "ollama" && c["oauth"] != true)
@@ -429,23 +436,64 @@ async fn status(State(app): State<Arc<App>>) -> Response {
     let candidates = crate::offers::candidates(&cfg, &accounts, &connections, &ollama_models, &claude, workspace);
     let (local_models, local_aliases) = app.local_catalog().await;
     let warmup_status = crate::warmup::status_view(&app, &cfg);
-    Json(json!({"version":env!("CARGO_PKG_VERSION"),"runtime":app.runtime.read().await.clone(),"config":cfg,"accounts":accounts,"account_status":pool,"records":records,"binding":binding.map(|b|json!({"gateway_url":b.gateway_url,"node_id":b.node_id,"currency":b.currency})),"available_models":app.available_models().await,"local_models":local_models,"local_aliases":local_aliases,"connections":connections,"quote_candidates":candidates,"reference_prices":pricing,"ollama_models":ollama_models,"claude_api":claude,"vm_workspace":workspace,"oauth_preview":workspace&&cfg!(feature="oauth-preview"),"warmup_status":warmup_status})).into_response()
+    let codex_conns: Vec<&Value> = connections
+        .iter()
+        .filter(|c| c["offer_provider"] == "codex" && c["oauth"] == true && c["enabled"] == true)
+        .collect();
+    let reserved_accounts: Vec<Value> = codex_conns
+        .iter()
+        .filter(|c| c["market_quota_reserved"] == true)
+        .map(|c| {
+            json!({
+                "id": c["id"],
+                "label": c["label"],
+                "quota_snapshot": c["quota_snapshot"],
+            })
+        })
+        .collect();
+    let observed_count = codex_conns
+        .iter()
+        .filter(|c| c["quota_snapshot"].is_object())
+        .count();
+    let max_observed_5h = codex_conns
+        .iter()
+        .filter_map(|c| c["quota_snapshot"]["primary_used_percent"].as_f64())
+        .reduce(f64::max);
+    let max_observed_7d = codex_conns
+        .iter()
+        .filter_map(|c| c["quota_snapshot"]["secondary_used_percent"].as_f64())
+        .reduce(f64::max);
+    let quota_guard = json!({
+        "enabled": cfg.quota_guard.enabled,
+        "max_5h_used_percent": cfg.quota_guard.max_5h_used_percent,
+        "max_7d_used_percent": cfg.quota_guard.max_7d_used_percent,
+        "monthly_subscription_usd": cfg.quota_guard.monthly_subscription_usd,
+        "codex_accounts_total": codex_conns.len(),
+        "codex_accounts_observed": observed_count,
+        "reserved_count": reserved_accounts.len(),
+        "reserved_accounts": reserved_accounts,
+        "max_observed_5h_used_percent": max_observed_5h,
+        "max_observed_7d_used_percent": max_observed_7d,
+    });
+    Json(json!({"version":env!("CARGO_PKG_VERSION"),"runtime":app.runtime.read().await.clone(),"config":cfg,"accounts":accounts,"account_status":pool,"records":records,"binding":binding.map(|b|json!({"gateway_url":b.gateway_url,"node_id":b.node_id,"currency":b.currency})),"available_models":app.available_models().await,"local_models":local_models,"local_aliases":local_aliases,"connections":connections,"quote_candidates":candidates,"reference_prices":pricing,"ollama_models":ollama_models,"claude_api":claude,"vm_workspace":workspace,"oauth_preview":workspace&&cfg!(feature="oauth-preview"),"warmup_status":warmup_status,"quota_guard":quota_guard})).into_response()
 }
 async fn config(State(app): State<Arc<App>>) -> Response {
     Json(json!(app.config.read().await.clone())).into_response()
 }
 async fn save_config(State(app): State<Arc<App>>, Json(mut raw): Json<Value>) -> Response {
     let _guard = app.mutation.lock().await;
-    let (prev_cat_relay, prev_warmup, prev_proxy) = {
+    let (prev_cat_relay, prev_warmup, prev_quota_guard, prev_proxy) = {
         let current = app.config.read().await;
         (
             current.cat_relay.clone(),
             current.warmup.clone(),
+            current.quota_guard.clone(),
             current.upstream_proxy.clone(),
         )
     };
     let has_explicit_cat_relay = raw.get("cat_relay").is_some_and(|v| !v.is_null());
     let has_explicit_warmup = raw.get("warmup").is_some_and(|v| !v.is_null());
+    let has_explicit_quota_guard = raw.get("quota_guard").is_some_and(|v| !v.is_null());
     if let Some(obj) = raw.as_object_mut() {
         if !has_explicit_cat_relay {
             if let Ok(val) = serde_json::to_value(&prev_cat_relay) {
@@ -455,6 +503,11 @@ async fn save_config(State(app): State<Arc<App>>, Json(mut raw): Json<Value>) ->
         if !has_explicit_warmup {
             if let Ok(val) = serde_json::to_value(&prev_warmup) {
                 obj.insert("warmup".into(), val);
+            }
+        }
+        if !has_explicit_quota_guard {
+            if let Ok(val) = serde_json::to_value(&prev_quota_guard) {
+                obj.insert("quota_guard".into(), val);
             }
         }
     }
@@ -1752,6 +1805,95 @@ mod compatibility_tests {
                     assert_eq!(cfg.name, "Renamed node");
                     assert!(cfg.warmup.enabled);
                     assert_eq!(cfg.warmup.hours, vec![8, 13, 18]);
+                });
+        });
+    }
+
+    #[test]
+    fn save_config_preserves_quota_guard_when_omitted_and_validates_bounds() {
+        crate::testenv::with_temp_data_dir("save-config-quota-guard", || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let app = App::open_for_mode(false).await.unwrap();
+                    // Default quota_guard is enabled at 70% / 85% / $20.
+                    {
+                        let cfg = app.config.read().await;
+                        assert!(cfg.quota_guard.enabled);
+                        assert_eq!(cfg.quota_guard.max_5h_used_percent, 70);
+                        assert_eq!(cfg.quota_guard.max_7d_used_percent, 85);
+                        assert!((cfg.quota_guard.monthly_subscription_usd - 20.0).abs() < 1e-9);
+                    }
+
+                    // Explicit update persists custom quota_guard values.
+                    let resp = save_config(
+                        State(app.clone()),
+                        Json(json!({
+                            "name": "MSP node",
+                            "paused": true,
+                            "concurrency": 2,
+                            "offers": [],
+                            "upstream_proxy": "auto",
+                            "proxy_mode": "rules",
+                            "claude_api_direct": false,
+                            "quota_guard": {
+                                "enabled": true,
+                                "max_5h_used_percent": 65,
+                                "max_7d_used_percent": 80,
+                                "monthly_subscription_usd": 200.0
+                            }
+                        })),
+                    )
+                    .await;
+                    assert_eq!(resp.status(), StatusCode::OK);
+
+                    // Saving config without `quota_guard` preserves previously saved settings.
+                    let resp2 = save_config(
+                        State(app.clone()),
+                        Json(json!({
+                            "name": "Updated node",
+                            "paused": true,
+                            "concurrency": 3,
+                            "offers": [],
+                            "upstream_proxy": "auto",
+                            "proxy_mode": "rules",
+                            "claude_api_direct": false
+                        })),
+                    )
+                    .await;
+                    assert_eq!(resp2.status(), StatusCode::OK);
+                    {
+                        let cfg = app.config.read().await;
+                        assert_eq!(cfg.name, "Updated node");
+                        assert!(cfg.quota_guard.enabled);
+                        assert_eq!(cfg.quota_guard.max_5h_used_percent, 65);
+                        assert_eq!(cfg.quota_guard.max_7d_used_percent, 80);
+                        assert!((cfg.quota_guard.monthly_subscription_usd - 200.0).abs() < 1e-9);
+                    }
+
+                    // Out-of-bounds values are rejected.
+                    let bad = save_config(
+                        State(app.clone()),
+                        Json(json!({
+                            "name": "Updated node",
+                            "paused": true,
+                            "concurrency": 3,
+                            "offers": [],
+                            "upstream_proxy": "auto",
+                            "proxy_mode": "rules",
+                            "claude_api_direct": false,
+                            "quota_guard": {
+                                "enabled": true,
+                                "max_5h_used_percent": 5,
+                                "max_7d_used_percent": 80,
+                                "monthly_subscription_usd": 20.0
+                            }
+                        })),
+                    )
+                    .await;
+                    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
                 });
         });
     }
