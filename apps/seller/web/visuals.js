@@ -147,7 +147,7 @@
             </div>`;
     }
 
-    function renderDockingStage(container, { logoSrc = 'modelcat.svg', initialStep = '唤醒本机引擎' } = {}) {
+    function renderDockingStage(container, { logoSrc = 'modelcat.svg', initialStep = '启动本地服务' } = {}) {
         if (!container || container.dataset.dockingBuilt === '1') return;
         container.dataset.dockingBuilt = '1';
         const cx = 480;

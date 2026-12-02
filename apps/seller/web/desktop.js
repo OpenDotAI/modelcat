@@ -7,10 +7,10 @@ const guest = byId('workspace-frame');
 const dockingOverlay = byId('docking-overlay');
 const params = new URLSearchParams(location.search);
 
-const DOCKING_MIN_MS = 2150;
-const DOCKING_STEP1_MS = 720;
-const DOCKING_STEP2_HOLD_MS = 520;
-const DOCKING_SETTLE_MS = 440;
+const DOCKING_MIN_MS = 1480;
+const DOCKING_STEP1_MS = 500;
+const DOCKING_STEP2_HOLD_MS = 450;
+const DOCKING_SETTLE_MS = 400;
 let dockingState = 'idle'; // 'idle' | 'active' | 'settling'
 let dockingCompleting = false;
 let dockingStartedAt = 0;
@@ -47,14 +47,14 @@ function advanceDockingToRoute() {
     if (elapsed >= DOCKING_STEP1_MS) {
         clearTimeout(dockingStep1Timer);
         dockingStep1Timer = 0;
-        setDockingStep(1, '建立路由通道');
+        setDockingStep(1, '加载配置');
     }
 }
 
 function beginDocking(scope = 'stage', firstLabel) {
     if (!dockingOverlay) return;
     clearDockingTimers();
-    const initial = firstLabel || (targetMode === 'remote_vps' ? '连接远程节点' : '唤醒本机引擎');
+    const initial = firstLabel || (targetMode === 'remote_vps' ? '连接远程节点' : '启动本地服务');
     window.modelcatVisuals?.renderDockingStage?.(dockingOverlay, {
         logoSrc: 'modelcat.svg',
         initialStep: initial,
@@ -68,7 +68,7 @@ function beginDocking(scope = 'stage', firstLabel) {
     setDockingStep(0, initial);
     dockingStep1Timer = setTimeout(() => {
         if (dockingState === 'active' && dockingStep < 1) {
-            setDockingStep(1, '建立路由通道');
+            setDockingStep(1, '加载配置');
         }
     }, DOCKING_STEP1_MS);
 }
@@ -115,20 +115,20 @@ function completeDocking() {
     const step2Delay = Math.max(0, minFinish - DOCKING_STEP2_HOLD_MS);
 
     if (step1Delay === 0) {
-        setDockingStep(1, '建立路由通道');
+        setDockingStep(1, '加载配置');
     } else if (step1Delay > 0) {
         dockingStep1Timer = setTimeout(() => {
             if (dockingState === 'active' && dockingStep < 1) {
-                setDockingStep(1, '建立路由通道');
+                setDockingStep(1, '加载配置');
             }
         }, step1Delay);
     }
 
     if (step2Delay === 0) {
-        setDockingStep(2, '轨道已对接');
+        setDockingStep(2, '已就绪');
     } else {
         dockingStep2Timer = setTimeout(() => {
-            if (dockingState === 'active') setDockingStep(2, '轨道已对接');
+            if (dockingState === 'active') setDockingStep(2, '已就绪');
         }, step2Delay);
     }
 
@@ -142,7 +142,7 @@ if (dockingOverlay) {
     if (initialAction === 'stopped' || initialAction === 'stop' || initialPageParam === 'settings') {
         cancelDocking(true);
     } else {
-        beginDocking('window', '唤醒本机引擎');
+        beginDocking('window', '启动本地服务');
     }
 }
 
@@ -882,7 +882,7 @@ async function startWorkspace() {
     bootFailed = false;
     stageShownAt = -Infinity;
     const dockDuringStart = page === 'overview' || !navigation.pageFor(page)?.host;
-    if (dockDuringStart) beginDocking('stage', '唤醒本机引擎');
+    if (dockDuringStart) beginDocking('stage', '启动本地服务');
     render();
     showStartupStage(isLocalHost() ? '正在启动本机工作区…' : '正在检查工作区…');
     try {
@@ -1317,7 +1317,7 @@ byId('target-mode-form')?.addEventListener('submit', async event => {
             feedback.textContent = '已切换到本机模式（' + view.bind + '）';
             page = 'overview';
             savePage();
-            beginDocking('stage', '唤醒本机引擎');
+            beginDocking('stage', '启动本地服务');
             render();
             loadGuest(buildTargetGuestUrl(view), 'overview');
         } else {

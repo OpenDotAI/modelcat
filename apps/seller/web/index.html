@@ -6,7 +6,7 @@
 <link rel="stylesheet" href="/workspace.css?v=ux10">
 <link rel="icon" href="/modelcat.svg" type="image/svg+xml">
 <body class="workspace">
-<div id="standalone-docking" class="docking-overlay" data-docking="idle" data-docking-scope="window" aria-label="正在对接工作区" hidden></div>
+<div id="standalone-docking" class="docking-overlay" data-docking="idle" data-docking-scope="window" aria-label="正在启动工作区" hidden></div>
 <aside class="sidebar" data-shell="guest"></aside>
 <script src="/navigation.js"></script>
 <main class="workspace-main">
@@ -1286,10 +1286,10 @@ let activeRequests = null;
 let recentRequestCount = 0;
 let subscriberActive = false;
 let activityPending = false;
-const STANDALONE_DOCKING_MIN_MS = 2050;
-const STANDALONE_DOCKING_STEP1_MS = 680;
-const STANDALONE_DOCKING_STEP2_HOLD_MS = 520;
-const STANDALONE_DOCKING_SETTLE_MS = 440;
+const STANDALONE_DOCKING_MIN_MS = 1400;
+const STANDALONE_DOCKING_STEP1_MS = 480;
+const STANDALONE_DOCKING_STEP2_HOLD_MS = 440;
+const STANDALONE_DOCKING_SETTLE_MS = 400;
 let standaloneDockingState = 'idle'; // 'idle' | 'active' | 'finishing' | 'settling'
 let standaloneDockingStartedAt = 0;
 let standaloneDockingStep = 0;
@@ -1320,8 +1320,8 @@ function startStandaloneDocking() {
     const overlay = $('#standalone-docking');
     if (!overlay || embedded || !token || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
     clearStandaloneDockingTimers();
-    window.modelcatVisuals?.renderDockingStage?.(overlay, { logoSrc: '/modelcat.svg', initialStep: '连接本机节点' });
-    window.modelcatVisuals?.setDockingStep?.(overlay, 0, '连接本机节点');
+    window.modelcatVisuals?.renderDockingStage?.(overlay, { logoSrc: '/modelcat.svg', initialStep: '连接本地服务' });
+    window.modelcatVisuals?.setDockingStep?.(overlay, 0, '连接本地服务');
     standaloneDockingStep = 0;
     standaloneDockingState = 'active';
     standaloneDockingStartedAt = performance.now();
@@ -1331,7 +1331,7 @@ function startStandaloneDocking() {
         if (standaloneDockingState !== 'active' && standaloneDockingState !== 'finishing') return;
         if (standaloneDockingStep >= 1) return;
         standaloneDockingStep = 1;
-        window.modelcatVisuals?.setDockingStep?.(overlay, 1, '建立路由通道');
+        window.modelcatVisuals?.setDockingStep?.(overlay, 1, '加载配置');
     }, STANDALONE_DOCKING_STEP1_MS);
 }
 
@@ -1356,23 +1356,23 @@ function finishStandaloneDocking(immediate = false) {
 
     if (step1Delay === 0) {
         standaloneDockingStep = 1;
-        window.modelcatVisuals?.setDockingStep?.(overlay, 1, '建立路由通道');
+        window.modelcatVisuals?.setDockingStep?.(overlay, 1, '加载配置');
     } else if (step1Delay > 0) {
         standaloneDockingStep1Timer = setTimeout(() => {
             if (standaloneDockingState !== 'finishing' || standaloneDockingStep >= 1) return;
             standaloneDockingStep = 1;
-            window.modelcatVisuals?.setDockingStep?.(overlay, 1, '建立路由通道');
+            window.modelcatVisuals?.setDockingStep?.(overlay, 1, '加载配置');
         }, step1Delay);
     }
 
     if (step2Delay === 0) {
         standaloneDockingStep = 2;
-        window.modelcatVisuals?.setDockingStep?.(overlay, 2, '轨道已对接');
+        window.modelcatVisuals?.setDockingStep?.(overlay, 2, '已就绪');
     } else {
         standaloneDockingStep2Timer = setTimeout(() => {
             if (standaloneDockingState !== 'finishing') return;
             standaloneDockingStep = 2;
-            window.modelcatVisuals?.setDockingStep?.(overlay, 2, '轨道已对接');
+            window.modelcatVisuals?.setDockingStep?.(overlay, 2, '已就绪');
         }, step2Delay);
     }
 
