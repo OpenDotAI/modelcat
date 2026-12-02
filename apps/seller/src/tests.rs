@@ -1851,6 +1851,7 @@ fn sale_route_hardening_guards_pool_refusal_null_gen_cfg_and_chat_stream_usage()
                         "expires": now + 7200,
                         "account": "acct-codex"
                     },
+                    "network_policy": { "mode": "direct" },
                     "enabled": true
                 },
                 {
@@ -1866,6 +1867,7 @@ fn sale_route_hardening_guards_pool_refusal_null_gen_cfg_and_chat_stream_usage()
                         "email": "agy@example.com",
                         "project": "proj-agy"
                     },
+                    "network_policy": { "mode": "direct" },
                     "enabled": true
                 }
             ]);

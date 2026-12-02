@@ -510,6 +510,10 @@ impl App {
         self.rebuild().await;
         Ok(())
     }
+    pub fn shutdown_cat_relays(&self) {
+        self.cat_relays.shutdown();
+        self.proxy_clients.clear_canaries();
+    }
     pub async fn drain(&self) {
         {
             let _runtime = self.runtime.write().await;
@@ -517,7 +521,7 @@ impl App {
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
         self.config.write().await.paused = true;
-        self.cat_relays.shutdown();
+        self.shutdown_cat_relays();
         self.network_stop.notify_one();
         loop {
             let runtime = self.runtime.read().await;

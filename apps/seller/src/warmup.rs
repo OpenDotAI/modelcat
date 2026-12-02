@@ -272,6 +272,64 @@ async fn execute_warmup_pass(app: &Arc<App>, trigger: &'static str) -> WarmupRun
     }
 }
 
+fn extract_sse_error_message(val: &Value) -> String {
+    for ptr in [
+        "/response/error/message",
+        "/error/message",
+        "/message",
+        "/response/error",
+        "/error",
+    ] {
+        if let Some(s) = val.pointer(ptr).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            return s.to_owned();
+        }
+    }
+    "Codex 预热响应返回错误事件".to_owned()
+}
+
+fn inspect_warmup_sse_body(body: &str) -> Result<(), String> {
+    let mut saw_failed_event_header = false;
+    for raw_line in body.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(ev) = line.strip_prefix("event:") {
+            let ev = ev.trim();
+            if ev == "response.failed" || ev == "error" {
+                saw_failed_event_header = true;
+            }
+            continue;
+        }
+        let json_slice = line
+            .strip_prefix("data:")
+            .map(str::trim)
+            .or_else(|| line.starts_with('{').then_some(line));
+        let Some(json_slice) = json_slice else {
+            continue;
+        };
+        if json_slice == "[DONE]" {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(json_slice) {
+            let kind = val.get("type").and_then(Value::as_str);
+            let resp_status = val.pointer("/response/status").and_then(Value::as_str);
+            let has_error = val.get("error").is_some_and(|v| !v.is_null())
+                || val.pointer("/response/error").is_some_and(|v| !v.is_null());
+            if matches!(kind, Some("response.failed" | "error"))
+                || resp_status == Some("failed")
+                || has_error
+            {
+                return Err(extract_sse_error_message(&val));
+            }
+        }
+    }
+    if saw_failed_event_header {
+        return Err("Codex 预热流返回失败事件".to_owned());
+    }
+    Ok(())
+}
+
 async fn warmup_single_codex(
     app: &App,
     cfg: &Config,
@@ -290,7 +348,26 @@ async fn warmup_single_codex(
         }
     };
 
-    let http = match app.client_for_policy(&conn.network_policy, cfg, false).await {
+    let resolved_proxy = match app
+        .resolve_effective_proxy_url(&conn.network_policy, cfg)
+        .await
+    {
+        Ok(p) => p,
+        Err(err) => {
+            return WarmupAccountResult {
+                id: conn.id.clone(),
+                label: conn.label.clone(),
+                ok: false,
+                http_status: None,
+                error: Some(format!("出口代理策略错误：{err}")),
+            };
+        }
+    };
+
+    let http = match app
+        .proxy_clients
+        .client_for_resolved(resolved_proxy.clone(), false, true)
+    {
         Ok(c) => c,
         Err(err) => {
             return WarmupAccountResult {
@@ -305,7 +382,15 @@ async fn warmup_single_codex(
 
     if let Err(err) = app
         .proxy_clients
-        .verify_egress_canary(&conn.network_policy, &http, "codex", endpoint.as_str(), None, None)
+        .verify_egress_canary(
+            &conn.network_policy,
+            &http,
+            "codex",
+            endpoint.as_str(),
+            resolved_proxy.as_deref(),
+            None,
+            None,
+        )
         .await
     {
         return WarmupAccountResult {
@@ -340,8 +425,7 @@ async fn warmup_single_codex(
         "input": "hi",
         "instructions": "Reply with ok.",
         "stream": true,
-        "store": false,
-        "max_output_tokens": 16
+        "store": false
     });
     crate::control::prepare_codex_body(&mut body);
 
@@ -358,12 +442,37 @@ async fn warmup_single_codex(
             let status = resp.status();
             let code = status.as_u16();
             if status.is_success() {
-                WarmupAccountResult {
-                    id: fresh.id,
-                    label: fresh.label,
-                    ok: true,
-                    http_status: Some(code),
-                    error: None,
+                match tokio::time::timeout(WARMUP_TIMEOUT, resp.text()).await {
+                    Ok(Ok(text)) => match inspect_warmup_sse_body(&text) {
+                        Ok(()) => WarmupAccountResult {
+                            id: fresh.id,
+                            label: fresh.label,
+                            ok: true,
+                            http_status: Some(code),
+                            error: None,
+                        },
+                        Err(err) => WarmupAccountResult {
+                            id: fresh.id,
+                            label: fresh.label,
+                            ok: false,
+                            http_status: Some(code),
+                            error: Some(err),
+                        },
+                    },
+                    Ok(Err(err)) => WarmupAccountResult {
+                        id: fresh.id,
+                        label: fresh.label,
+                        ok: false,
+                        http_status: Some(code),
+                        error: Some(format!("读取预热响应失败：{err}")),
+                    },
+                    Err(_) => WarmupAccountResult {
+                        id: fresh.id,
+                        label: fresh.label,
+                        ok: false,
+                        http_status: Some(code),
+                        error: Some("读取预热响应超时".into()),
+                    },
                 }
             } else {
                 WarmupAccountResult {
@@ -459,7 +568,10 @@ mod tests {
                         let hits_srv = hits_srv.clone();
                         async move {
                             hits_srv.fetch_add(1, Ordering::SeqCst);
-                            assert_eq!(body["max_output_tokens"], 16);
+                            assert!(
+                                body.get("max_output_tokens").is_none(),
+                                "Codex backend rejects max_output_tokens; warmup must omit it"
+                            );
                             assert_eq!(body["store"], false);
                             (
                                 [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
@@ -506,5 +618,25 @@ mod tests {
                 server.abort();
             });
         });
+    }
+
+    #[test]
+    fn warmup_detects_response_failed_in_http_200_sse_stream() {
+        assert!(inspect_warmup_sse_body(
+            "event: response.completed\ndata:{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+        )
+        .is_ok());
+
+        let failed = inspect_warmup_sse_body(
+            "event: response.failed\ndata:{\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"message\":\"quota exhausted\"}}}\n\n",
+        )
+        .unwrap_err();
+        assert!(failed.contains("quota exhausted"));
+
+        let err_ev = inspect_warmup_sse_body(
+            "data:{\"type\":\"error\",\"error\":{\"message\":\"upstream overloaded\"}}\n\n",
+        )
+        .unwrap_err();
+        assert!(err_ev.contains("upstream overloaded"));
     }
 }

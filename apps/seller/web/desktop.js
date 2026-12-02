@@ -205,6 +205,7 @@ let savedStopOnExit = true;
 function buildTargetGuestUrl(view) {
     if (!view?.active_url) return '';
     const url = new URL(view.active_url);
+    if (!url.pathname.endsWith('/')) url.pathname += '/';
     if (view.token) url.hash = 'token=' + encodeURIComponent(view.token);
     return url.href;
 }
@@ -558,6 +559,7 @@ function loadGuest(url, destination, fromLaunch = false) {
     if (!url) return;
     clearGuestLoadTimer();
     const target = new URL(url);
+    if (!target.pathname.endsWith('/')) target.pathname += '/';
     guestOrigin = target.origin;
     target.searchParams.set('desktop', '1');
     target.searchParams.set('embedded', '1');

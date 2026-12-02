@@ -2275,7 +2275,7 @@
     }
 
     function resolveLocalEndpoint(modelId) {
-        const origin = location.origin;
+        const origin = location.origin.replace(/\/+$/, '') + (window.MODELCAT_BASE_PATH || '');
         if (!modelId) {
             return { label: '接口地址', url: origin + '/v1' };
         }

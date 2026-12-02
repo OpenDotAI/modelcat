@@ -436,9 +436,13 @@ async fn config(State(app): State<Arc<App>>) -> Response {
 }
 async fn save_config(State(app): State<Arc<App>>, Json(mut raw): Json<Value>) -> Response {
     let _guard = app.mutation.lock().await;
-    let (prev_cat_relay, prev_warmup) = {
+    let (prev_cat_relay, prev_warmup, prev_proxy) = {
         let current = app.config.read().await;
-        (current.cat_relay.clone(), current.warmup.clone())
+        (
+            current.cat_relay.clone(),
+            current.warmup.clone(),
+            current.upstream_proxy.clone(),
+        )
     };
     let has_explicit_cat_relay = raw.get("cat_relay").is_some_and(|v| !v.is_null());
     let has_explicit_warmup = raw.get("warmup").is_some_and(|v| !v.is_null());
@@ -463,10 +467,13 @@ async fn save_config(State(app): State<Arc<App>>, Json(mut raw): Json<Value>) ->
     }
     cfg.warmup.hours = crate::warmup::normalize_hours(&cfg.warmup.hours);
     let next_cat_relay = cfg.cat_relay.clone();
+    let next_proxy = cfg.upstream_proxy.clone();
     match app.save_config_locked(cfg).await {
         Ok(()) => {
             if prev_cat_relay != next_cat_relay {
-                app.cat_relays.shutdown();
+                app.shutdown_cat_relays();
+            } else if prev_proxy != next_proxy {
+                app.proxy_clients.clear_canaries();
             }
             Json(json!({"ok":true})).into_response()
         }
@@ -583,7 +590,7 @@ async fn save_cat_relay_config(
     }
 
     if changed {
-        app.cat_relays.shutdown();
+        app.shutdown_cat_relays();
     }
 
     drop(_guard);
@@ -677,7 +684,7 @@ async fn bind(State(app): State<Arc<App>>, Json(binding): Json<Binding>) -> Resp
     {
         Ok(()) => {
             *app.binding.write().await = Some(binding);
-            app.cat_relays.shutdown();
+            app.shutdown_cat_relays();
             Json(json!({"ok":true})).into_response()
         }
         Err(e) => error(e),

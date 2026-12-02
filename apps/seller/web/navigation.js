@@ -26,7 +26,7 @@
     ];
 
     const logo = document.createElement('img');
-    logo.src = host ? 'modelcat.svg' : '/modelcat.svg';
+    logo.src = 'modelcat.svg';
     logo.width = logo.height = 36;
     logo.alt = '';
     const brand = document.createElement('div');

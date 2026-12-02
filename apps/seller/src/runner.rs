@@ -315,8 +315,8 @@ pub async fn execute(
                 if chunk_has_usage(&tracker) {
                     usage_known = true;
                 }
-                if tracker.len() > 32 {
-                    let from = tracker.len() - 32;
+                if tracker.len() > 64 {
+                    let from = tracker.len() - 64;
                     tracker = tracker[from..].to_vec();
                 }
             }
@@ -388,9 +388,42 @@ pub async fn execute(
     runtime.active = runtime.active.saturating_sub(1);
 }
 
+fn has_non_empty_object_field(bytes: &[u8], key: &[u8]) -> bool {
+    if bytes.len() < key.len() + 3 {
+        return false;
+    }
+    let mut idx = 0;
+    while idx + key.len() <= bytes.len() {
+        let Some(rel) = bytes[idx..].windows(key.len()).position(|w| w == key) else {
+            break;
+        };
+        let mut pos = idx + rel + key.len();
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos < bytes.len() && bytes[pos] == b':' {
+            pos += 1;
+            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos < bytes.len() && bytes[pos] == b'{' {
+                pos += 1;
+                while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                    pos += 1;
+                }
+                if pos < bytes.len() && bytes[pos] != b'}' {
+                    return true;
+                }
+            }
+        }
+        idx = idx + rel + 1;
+    }
+    false
+}
+
 pub(crate) fn chunk_has_usage(bytes: &[u8]) -> bool {
-    bytes.windows(7).any(|w| w == b"\"usage\"")
-        || bytes.windows(15).any(|w| w == b"\"usageMetadata\"")
+    has_non_empty_object_field(bytes, b"\"usage\"")
+        || has_non_empty_object_field(bytes, b"\"usageMetadata\"")
 }
 
 fn is_non_empty_object(v: Option<&Value>) -> bool {
@@ -405,4 +438,29 @@ pub(crate) fn body_has_usage(raw: &[u8]) -> bool {
             || is_non_empty_object(v.pointer("/response/usageMetadata"))
             || is_non_empty_object(v.pointer("/message/usage"))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_has_usage_rejects_null_and_empty_usage_objects() {
+        assert!(!chunk_has_usage(
+            br#"data:{"type":"response.created","response":{"id":"r1","usage":null}}"#
+        ));
+        assert!(!chunk_has_usage(
+            br#"data:{"type":"response.created","response":{"id":"r1","usage": null}}"#
+        ));
+        assert!(!chunk_has_usage(
+            br#"data:{"usageMetadata": null, "candidates": []}"#
+        ));
+        assert!(!chunk_has_usage(br#"data:{"usage": {}}"#));
+        assert!(chunk_has_usage(
+            br#"data:{"type":"response.completed","response":{"usage":{"input_tokens":12,"output_tokens":5}}}"#
+        ));
+        assert!(chunk_has_usage(
+            br#"data:{"usageMetadata": {"promptTokenCount": 9, "candidatesTokenCount": 3}}"#
+        ));
+    }
 }

@@ -3,12 +3,24 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ModelCat · 渠道节点</title>
-<link rel="stylesheet" href="/workspace.css?v=ux10">
-<link rel="icon" href="/modelcat.svg" type="image/svg+xml">
+<link rel="stylesheet" href="workspace.css?v=ux10">
+<link rel="icon" href="modelcat.svg" type="image/svg+xml">
+<script>
+window.MODELCAT_BASE_PATH = (() => {
+    const p = location.pathname || '/';
+    const dir = p.endsWith('/') ? p.slice(0, -1) : p.replace(/\/[^/]*$/, '');
+    return dir === '/' ? '' : dir;
+})();
+window.modelcatApiUrl = (path) => {
+    if (!path || /^https?:\/\//i.test(path)) return path;
+    const normalized = path.startsWith('/') ? path : '/' + path;
+    return window.MODELCAT_BASE_PATH + normalized;
+};
+</script>
 <body class="workspace">
 <div id="standalone-docking" class="docking-overlay" data-docking="idle" data-docking-scope="window" aria-label="正在启动工作区" hidden></div>
 <aside class="sidebar" data-shell="guest"></aside>
-<script src="/navigation.js"></script>
+<script src="navigation.js"></script>
 <main class="workspace-main">
 <header class="page-heading">
     <h1 id="page-title" tabindex="-1">工作区</h1>
@@ -48,7 +60,7 @@
                     <button data-open-tab="models" id="workspace-models" class="quiet-button" hidden>模型配置 <span aria-hidden="true">›</span></button>
                 </div>
             </div>
-            <div class="topology" data-topology="workspace" data-logo="/modelcat.svg" role="group" aria-label="工作区拓扑"></div>
+            <div class="topology" data-topology="workspace" data-logo="modelcat.svg" role="group" aria-label="工作区拓扑"></div>
         </section>
         <dl id="workspace-runtime" class="runtime-strip">
             <div><dt data-icon="network">节点</dt><dd id="runtime-node">未知</dd></div>
@@ -70,7 +82,7 @@
         <label class="seller-toggle"><span id="order-action">读取中</span>
             <span class="order-switch">
                 <input id="pause" type="checkbox" role="switch" aria-label="平台接单" aria-describedby="node-status" disabled>
-                <span class="order-switch-track" aria-hidden="true"><img src="/modelcat.svg" alt="" width="30" height="30"></span>
+                <span class="order-switch-track" aria-hidden="true"><img src="modelcat.svg" alt="" width="30" height="30"></span>
             </span>
         </label>
         <ul id="order-models" aria-label="当前可接单的模型" hidden></ul>
@@ -908,10 +920,10 @@
         <template id="trial-cat-art">
             <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" aria-hidden="true">
                 <g class="cat-stride">
-                    <use href="/modelcat.svg#tail" class="cat-tail"></use>
-                    <use href="/modelcat.svg#hind-paw" class="cat-hind-paw"></use>
-                    <use href="/modelcat.svg#front-paw" class="cat-front-paw"></use>
-                    <use href="/modelcat.svg#body"></use>
+                    <use href="modelcat.svg#tail" class="cat-tail"></use>
+                    <use href="modelcat.svg#hind-paw" class="cat-hind-paw"></use>
+                    <use href="modelcat.svg#front-paw" class="cat-front-paw"></use>
+                    <use href="modelcat.svg#body"></use>
                 </g>
             </svg>
         </template>
@@ -991,11 +1003,11 @@
     <p id="detail-feedback" role="status"></p>
 </dialog>
 
-<script src="/drawer.js?v=ux3"></script>
-<script src="/request-history.js"></script>
-<script src="/visuals.js?v=ux6"></script>
-<script src="/connections.js?v=ux7"></script>
-<script src="/launcher.js?v=ux4"></script>
+<script src="drawer.js?v=ux3"></script>
+<script src="request-history.js"></script>
+<script src="visuals.js?v=ux6"></script>
+<script src="connections.js?v=ux7"></script>
+<script src="launcher.js?v=ux4"></script>
 <script>
 const $ = s => document.querySelector(s);
 let token = sessionStorage.getItem('node-token') || '';
@@ -1145,7 +1157,7 @@ function notify(message, target = $('#notice')) {
 
 async function apiRequest(method, path, body, signal, readResponse) {
     const hasBody = body !== undefined && body !== null && method !== 'GET' && method !== 'HEAD';
-    const r = await fetch(path, {
+    const r = await fetch(window.modelcatApiUrl(path), {
         signal,
         method,
         headers: { Authorization: 'Bearer ' + token, ...(hasBody ? { 'Content-Type': 'application/json' } : {}) },
@@ -1343,7 +1355,7 @@ function startStandaloneDocking() {
     const overlay = $('#standalone-docking');
     if (!overlay || embedded || !token || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
     clearStandaloneDockingTimers();
-    window.modelcatVisuals?.renderDockingStage?.(overlay, { logoSrc: '/modelcat.svg', initialStep: '连接本地服务' });
+    window.modelcatVisuals?.renderDockingStage?.(overlay, { logoSrc: 'modelcat.svg', initialStep: '连接本地服务' });
     window.modelcatVisuals?.setDockingStep?.(overlay, 0, '连接本地服务');
     standaloneDockingStep = 0;
     standaloneDockingState = 'active';
@@ -1753,7 +1765,7 @@ function renderLocalModels(models, aliases = {}) {
     window.modelcatConnections.updateTrialModel();
 }
 
-$('#local-api').textContent = location.origin + '/v1';
+$('#local-api').textContent = location.origin.replace(/\/+$/, '') + (window.MODELCAT_BASE_PATH || '') + '/v1';
 
 const copyTimers = new WeakMap();
 async function copyAccessValue(button, write) {
@@ -2714,6 +2726,7 @@ function protocolBadgeInfo(row) {
 let warmupDirty = false;
 let warmupSaving = false;
 let warmupRunning = false;
+let warmupError = '';
 
 function parseWarmupHours(raw) {
     const parts = String(raw || '').split(/[\s,，、/]+/).map(s => s.trim()).filter(Boolean);
@@ -2766,6 +2779,10 @@ function renderWarmupCard(snapshot) {
     runBtn.textContent = busy ? '预热中…' : '立即预热';
 
     if (!warmupSaving && !warmupRunning) {
+        if (warmupError) {
+            statusEl.textContent = warmupError;
+            return;
+        }
         const parts = [];
         parts.push(enabled ? `计划时段：${formatWarmupSchedule(hours)}` : `默认时段：${formatWarmupSchedule(hours)}`);
         if (ws.last_run_at && ws.last_result?.message) {
@@ -2784,9 +2801,21 @@ async function saveWarmupConfig(nextEnabled, rawHours) {
     const statusEl = $('#warmup-status-text');
     const parsed = parseWarmupHours(rawHours);
     if (!parsed.ok) {
+        warmupError = parsed.error;
+        const savedEnabled = Boolean(
+            nodeSnapshot?.warmup_status?.enabled
+                ?? nodeSnapshot?.config?.warmup?.enabled
+                ?? config?.warmup?.enabled
+                ?? false
+        );
+        const enabledEl = $('#warmup-enabled');
+        if (enabledEl) enabledEl.checked = savedEnabled;
+        const toggleLabel = $('#warmup-toggle-label');
+        if (toggleLabel) toggleLabel.textContent = savedEnabled ? '已开启' : '未开启';
         statusEl.textContent = parsed.error;
         return;
     }
+    warmupError = '';
     warmupSaving = true;
     statusEl.textContent = '正在保存预热设置…';
     try {
@@ -2806,14 +2835,18 @@ async function saveWarmupConfig(nextEnabled, rawHours) {
         );
         await refresh();
     } catch (error) {
-        statusEl.textContent = error.message || '保存预热设置失败';
+        warmupError = error.message || '保存预热设置失败';
+        statusEl.textContent = warmupError;
     } finally {
         warmupSaving = false;
         if (nodeSnapshot) renderWarmupCard(nodeSnapshot);
     }
 }
 
-$('#warmup-hours')?.addEventListener('input', () => { warmupDirty = true; });
+$('#warmup-hours')?.addEventListener('input', () => {
+    warmupDirty = true;
+    warmupError = '';
+});
 $('#warmup-enabled')?.addEventListener('change', event => {
     void saveWarmupConfig(event.target.checked, $('#warmup-hours')?.value || '8, 13, 18');
 });
@@ -2823,6 +2856,7 @@ $('#warmup-save')?.addEventListener('click', () => {
 $('#warmup-run')?.addEventListener('click', async () => {
     if (warmupRunning) return;
     const statusEl = $('#warmup-status-text');
+    warmupError = '';
     warmupRunning = true;
     if (nodeSnapshot) renderWarmupCard(nodeSnapshot);
     statusEl.textContent = '正在向启用的 Codex 账号发送极小预热探测…';
@@ -2832,7 +2866,8 @@ $('#warmup-run')?.addEventListener('click', async () => {
         notify(msg, statusEl);
         await refresh();
     } catch (error) {
-        statusEl.textContent = error.message || '预热执行失败';
+        warmupError = error.message || '预热执行失败';
+        statusEl.textContent = warmupError;
     } finally {
         warmupRunning = false;
         if (nodeSnapshot) renderWarmupCard(nodeSnapshot);

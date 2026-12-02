@@ -1230,8 +1230,8 @@ impl CodexSale {
 
         let mut ws_rx = match ws_attempt {
             Ok(rx) => rx,
-            Err(reason) => {
-                tracing::debug!(task = %task_id, ?reason, "Codex WS unavailable before first frame; falling back to HTTP SSE");
+            Err(reason) if reason.should_fallback_to_http() => {
+                tracing::debug!(task = %task_id, ?reason, "Codex WS unavailable before submission; falling back to HTTP SSE");
                 executor::execute(
                     &self.route.http,
                     &self.route,
@@ -1242,6 +1242,25 @@ impl CodexSale {
                     cancel,
                 )
                 .await;
+                return;
+            }
+            Err(reason) => {
+                let msg = reason.error_message();
+                tracing::warn!(task = %task_id, ?reason, "Codex WS failed after submission; refusing HTTP double-submit");
+                self.route.report(
+                    "codex",
+                    self.route.id(),
+                    &self.route.model,
+                    asale_client_core::executor::TaskOutcome::ServerError,
+                );
+                let _ = out.send(Envelope::with_id(
+                    &task_id,
+                    protocol::T_ERROR,
+                    json!({"task_id": task_id, "code": "UPSTREAM_5XX", "message": msg, "retriable": false}),
+                ));
+                if let Some(r) = sink {
+                    r.record(&task_id, "codex", self.route.id(), &self.route.model, &Usage::default(), "stream_error").await;
+                }
                 return;
             }
         };
@@ -1344,7 +1363,15 @@ impl CodexSale {
             }),
         ));
         if let Some(r) = sink {
-            r.record(&task_id, "codex", self.route.id(), &self.route.model, &usage, "ok").await;
+            r.record(
+                &task_id,
+                "codex",
+                self.route.id(),
+                &self.route.model,
+                &usage,
+                if budget_hit { "budget" } else { "ok" },
+            )
+            .await;
         }
     }
 }
@@ -1894,7 +1921,15 @@ impl AntigravitySale {
             }),
         ));
         if let Some(r) = sink {
-            r.record(&task_id, "gemini", &self.connection.id, &self.model, &usage, "ok").await;
+            r.record(
+                &task_id,
+                "gemini",
+                &self.connection.id,
+                &self.model,
+                &usage,
+                if budget_hit { "budget" } else { "ok" },
+            )
+            .await;
         }
     }
 }
@@ -2026,9 +2061,13 @@ pub(crate) async fn sale_route(
         let (chosen, lease) = select_pool_connection(app, pinned, &clean_model)?;
         let endpoints = app.antigravity_endpoints().await;
         let config = app.config.read().await.clone();
-        let canary_client = app
-            .client_for_policy(&chosen.network_policy, &config, false)
+        let resolved_proxy = app
+            .resolve_effective_proxy_url(&chosen.network_policy, &config)
             .await
+            .map_err(|e| anyhow::Error::new(LaneUnusable(format!("出口代理策略错误：{e}"))))?;
+        let canary_client = app
+            .proxy_clients
+            .client_for_resolved(resolved_proxy.clone(), false, true)
             .map_err(|e| anyhow::Error::new(LaneUnusable(format!("出口代理策略错误：{e}"))))?;
         if let Err(err) = app
             .proxy_clients
@@ -2037,6 +2076,7 @@ pub(crate) async fn sale_route(
                 &canary_client,
                 "antigravity",
                 &endpoints.inference_base,
+                resolved_proxy.as_deref(),
                 None,
                 None,
             )
@@ -2047,8 +2087,8 @@ pub(crate) async fn sale_route(
         let chosen = antigravity::ensure_fresh(app, &chosen.id, false, &endpoints).await?;
         let (chosen, project) = antigravity::ensure_project(app, &chosen.id, &endpoints).await?;
         let http = app
-            .client_for_policy(&chosen.network_policy, &config, is_stream)
-            .await
+            .proxy_clients
+            .client_for_resolved(resolved_proxy, is_stream, true)
             .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
         let body_bytes = serde_json::to_vec(&body)?;
         return Ok(SaleDispatch::Antigravity(AntigravitySale {
@@ -2141,6 +2181,7 @@ pub(crate) async fn sale_route(
                 &canary_client,
                 "codex",
                 codex_endpoint.as_str(),
+                resolved_proxy.as_deref(),
                 None,
                 None,
             )
@@ -2499,17 +2540,23 @@ pub(crate) async fn proxy_pooled(
                 return Ok::<_, anyhow::Error>((
                     crate::ollama::client().clone(),
                     base.join("v1/")?.join(resource)?,
+                    None,
                 ));
             }
-            Ok((
-                connection.http_client(&app, &config, is_stream).await?,
-                base.join(resource)?,
-            ))
+            let resolved_proxy = app
+                .resolve_effective_proxy_url(&connection.network_policy, &config)
+                .await
+                .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+            let http = app
+                .proxy_clients
+                .client_for_resolved(resolved_proxy.clone(), is_stream, true)
+                .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+            Ok((http, base.join(resource)?, resolved_proxy))
         }
         .await;
 
-        let (http, endpoint) = match route_res {
-            Ok(pair) => pair,
+        let (http, endpoint, resolved_proxy) = match route_res {
+            Ok(triple) => triple,
             Err(err) => {
                 app.connection_pool.record_error(
                     &mut lease,
@@ -2526,6 +2573,51 @@ pub(crate) async fn proxy_pooled(
         };
 
         if oauth {
+            let canary_client = match app
+                .proxy_clients
+                .client_for_resolved(resolved_proxy.clone(), false, true)
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    let msg = format!("出口代理策略错误：{err}");
+                    app.connection_pool.record_error(
+                        &mut lease,
+                        UpstreamErrorKind::ServerError,
+                        &msg,
+                        has_more,
+                        now_ts,
+                    );
+                    pool_dirty = true;
+                    last_was_429 = false;
+                    last_err_response = Some(failure(StatusCode::BAD_GATEWAY, msg));
+                    continue;
+                }
+            };
+            if let Err(err) = app
+                .proxy_clients
+                .verify_egress_canary(
+                    &connection.network_policy,
+                    &canary_client,
+                    "codex",
+                    endpoint.as_str(),
+                    resolved_proxy.as_deref(),
+                    None,
+                    None,
+                )
+                .await
+            {
+                app.connection_pool.record_error(
+                    &mut lease,
+                    UpstreamErrorKind::ServerError,
+                    &err,
+                    has_more,
+                    now_ts,
+                );
+                pool_dirty = true;
+                last_was_429 = false;
+                last_err_response = Some(failure(StatusCode::BAD_GATEWAY, err));
+                continue;
+            }
             crate::control::prepare_codex_body(&mut req_body);
             req_body["stream"] = json!(true);
             req_body["store"] = json!(false);
@@ -3652,19 +3744,49 @@ async fn forward(
             return Ok::<_, anyhow::Error>((
                 crate::ollama::client().clone(),
                 base.join("v1/")?.join(resource)?,
+                None,
             ));
         }
-        Ok((
-            connection.http_client(&app, &config, is_stream).await?,
-            base.join(resource)?,
-        ))
+        let resolved_proxy = app
+            .resolve_effective_proxy_url(&connection.network_policy, &config)
+            .await
+            .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+        let client = app
+            .proxy_clients
+            .client_for_resolved(resolved_proxy.clone(), is_stream, true)
+            .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+        Ok((client, base.join(resource)?, resolved_proxy))
     }
     .await;
-    let (client, endpoint) = match route {
+    let (client, endpoint, resolved_proxy) = match route {
         Ok(value) => value,
         Err(error) => return failure(StatusCode::BAD_GATEWAY, error),
     };
     let connection = if oauth {
+        let canary_client = match app
+            .proxy_clients
+            .client_for_resolved(resolved_proxy.clone(), false, true)
+        {
+            Ok(c) => c,
+            Err(err) => {
+                return failure(StatusCode::BAD_GATEWAY, format!("出口代理策略错误：{err}"));
+            }
+        };
+        if let Err(err) = app
+            .proxy_clients
+            .verify_egress_canary(
+                &connection.network_policy,
+                &canary_client,
+                "codex",
+                endpoint.as_str(),
+                resolved_proxy.as_deref(),
+                None,
+                None,
+            )
+            .await
+        {
+            return failure(StatusCode::BAD_GATEWAY, err);
+        }
         crate::control::prepare_codex_body(&mut body);
         body["stream"] = json!(true);
         body["store"] = json!(false);
@@ -3695,14 +3817,6 @@ async fn forward(
         upstream_bytes_out: bytes.len() as u64,
         ..Default::default()
     };
-    let resolved_proxy_for_ws = if oauth {
-        app.resolve_effective_proxy_url(&connection.network_policy, &config)
-            .await
-            .ok()
-            .flatten()
-    } else {
-        None
-    };
     let ws_token = connection.key.clone();
     let ws_account_id = connection
         .oauth
@@ -3723,36 +3837,46 @@ async fn forward(
     }
     trace_response(app, record, trace, async move {
         if oauth {
-            if let Ok(mut ws_rx) = codex::open_ws_sse_stream(
+            match codex::open_ws_sse_stream(
                 &ws_endpoint,
                 &ws_token,
                 ws_account_id.as_deref(),
                 &ws_body,
-                resolved_proxy_for_ws.as_deref(),
+                resolved_proxy.as_deref(),
             )
             .await
             {
-                if buffer {
-                    let mut collected = Vec::new();
-                    while let Some(chunk) = ws_rx.recv().await {
-                        let chunk =
-                            chunk.map_err(|_| failure(StatusCode::BAD_GATEWAY, "Codex 回复中断"))?;
-                        if collected.len() + chunk.len() > 32 << 20 {
-                            return Err(failure(StatusCode::BAD_GATEWAY, "回复过大"));
+                Ok(mut ws_rx) => {
+                    if buffer {
+                        let mut collected = Vec::new();
+                        while let Some(chunk) = ws_rx.recv().await {
+                            let chunk = chunk
+                                .map_err(|_| failure(StatusCode::BAD_GATEWAY, "Codex 回复中断"))?;
+                            if collected.len() + chunk.len() > 32 << 20 {
+                                return Err(failure(StatusCode::BAD_GATEWAY, "回复过大"));
+                            }
+                            collected.extend_from_slice(&chunk);
                         }
-                        collected.extend_from_slice(&chunk);
+                        return crate::control::buffered_response(&collected)
+                            .map(|value| Json(value).into_response())
+                            .ok_or_else(|| failure(StatusCode::BAD_GATEWAY, "Codex 回复未完成"));
                     }
-                    return crate::control::buffered_response(&collected)
-                        .map(|value| Json(value).into_response())
-                        .ok_or_else(|| failure(StatusCode::BAD_GATEWAY, "Codex 回复未完成"));
+                    let stream = tokio_stream::wrappers::ReceiverStream::new(ws_rx);
+                    let mut response = (StatusCode::OK, Body::from_stream(stream)).into_response();
+                    response.headers_mut().insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/event-stream"),
+                    );
+                    return Ok(response);
                 }
-                let stream = tokio_stream::wrappers::ReceiverStream::new(ws_rx);
-                let mut response = (StatusCode::OK, Body::from_stream(stream)).into_response();
-                response.headers_mut().insert(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("text/event-stream"),
-                );
-                return Ok(response);
+                Err(reason) if reason.should_fallback_to_http() => {
+                    tracing::debug!(?reason, "local Codex WS unavailable before submission; falling back to HTTP SSE");
+                }
+                Err(reason) => {
+                    let msg = reason.error_message();
+                    tracing::warn!(?reason, "local Codex WS failed after submission; refusing HTTP double-submit");
+                    return Err(failure(StatusCode::BAD_GATEWAY, msg));
+                }
             }
         }
         match request.send().await {

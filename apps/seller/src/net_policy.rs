@@ -63,6 +63,21 @@ pub fn is_loopback_target(target_url: &str) -> bool {
     bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
+/// Returns true if `target_url` targets loopback or an RFC 2606 `.invalid` offline test fixture.
+fn is_local_test_target(target_url: &str) -> bool {
+    if is_loopback_target(target_url) {
+        return true;
+    }
+    let Ok(url) = reqwest::Url::parse(target_url.trim()) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let bare = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    bare == "invalid" || bare.ends_with(".invalid")
+}
+
 /// Parse Cloudflare `/cdn-cgi/trace` plain-text `key=value` output into `(ip, loc)`.
 pub fn parse_cdn_cgi_trace(body: &str) -> Result<(String, String)> {
     let mut ip: Option<String> = None;
@@ -306,12 +321,24 @@ impl ProxyClientCache {
             .cloned()
     }
 
+    /// Clear all cached pre-flight egress canary results (e.g. after CAT relay bridge
+    /// shutdown or workspace proxy reconfiguration).
+    pub fn clear_canaries(&self) {
+        self.canaries
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
     /// Pre-flight fail-closed egress canary (`/cdn-cgi/trace`), cached for [`CANARY_TTL`] (30s).
     ///
-    /// - Runs only for explicit proxy policies (`DedicatedProxy` / `CatRelay`), or when
+    /// - Runs for explicit proxy policies (`DedicatedProxy` / `CatRelay`), for
+    ///   `InheritWorkspace` when `resolved_proxy` is an actual non-direct proxy, or when
     ///   `override_probe_url` is explicitly provided by tests.
-    /// - Cleanly skips (`Ok(None)`) when `target_url` is loopback (`127.0.0.1` / `localhost` / `[::1]`)
+    /// - Cleanly skips (`Ok(None)`) when `target_url` is loopback / `.invalid` test fixture
     ///   and neither `override_probe_url` nor `MODELCAT_CANARY_URL` is set.
+    /// - Includes `resolved_proxy` in the cache key so restarted CAT relay bridges or changed
+    ///   workspace proxies never reuse stale canary results.
     /// - Fails closed (`Err(diagnostic)`) before any upstream OAuth/API request if the proxy is
     ///   unreachable, returns non-2xx/invalid trace, resolves to a restricted region, or mismatches
     ///   a pinned 2-letter region.
@@ -321,6 +348,7 @@ impl ProxyClientCache {
         client: &reqwest::Client,
         provider: &str,
         target_url: &str,
+        resolved_proxy: Option<&str>,
         expected_country: Option<&str>,
         override_probe_url: Option<&str>,
     ) -> std::result::Result<Option<EgressCanary>, String> {
@@ -334,14 +362,18 @@ impl ProxyClientCache {
             .map(str::to_owned)
             .or(env_probe);
 
+        let normalized_resolved = resolved_proxy
+            .map(normalize_proxy_url)
+            .filter(|s| !s.is_empty());
         let requires_canary = matches!(
             policy.mode,
             EgressMode::DedicatedProxy { .. } | EgressMode::CatRelay { .. }
-        );
+        ) || (matches!(policy.mode, EgressMode::InheritWorkspace)
+            && normalized_resolved.is_some());
         if !requires_canary && override_probe_url.is_none() {
             return Ok(None);
         }
-        if is_loopback_target(target_url) && explicit_probe.is_none() {
+        if is_local_test_target(target_url) && explicit_probe.is_none() {
             return Ok(None);
         }
 
@@ -351,9 +383,10 @@ impl ProxyClientCache {
         });
         let expected_cc = expected_country_for_policy(policy, expected_country);
         let base_key = canary_base_key(policy);
+        let resolved_tag = normalized_resolved.as_deref().unwrap_or("direct");
         let cache_key = match &base_key {
-            Some(base) => format!("{base}@{probe_url}"),
-            None => format!("direct@{probe_url}"),
+            Some(base) => format!("{base}|{resolved_tag}@{probe_url}"),
+            None => format!("resolved:{resolved_tag}@{probe_url}"),
         };
 
         if let Some(cached) = self
@@ -1118,9 +1151,10 @@ mod tests {
         let workspace = Config::default();
 
         // 1. KR proxy passes and caches for 30s (second call hits cache, zero extra proxy requests).
+        let kr_proxy_url = format!("http://{kr_proxy}");
         let kr_policy = AccountNetworkPolicy {
             mode: EgressMode::DedicatedProxy {
-                proxy_url: format!("http://{kr_proxy}"),
+                proxy_url: kr_proxy_url.clone(),
             },
             strict_egress_lock: true,
             ip_probe_url: None,
@@ -1132,6 +1166,7 @@ mod tests {
                 &kr_client,
                 "codex",
                 "https://chatgpt.com/backend-api/codex/responses",
+                Some(kr_proxy_url.as_str()),
                 None,
                 Some("http://canary.fixture.invalid/cdn-cgi/trace"),
             )
@@ -1148,6 +1183,7 @@ mod tests {
                 &kr_client,
                 "codex",
                 "https://chatgpt.com/backend-api/codex/responses",
+                Some(kr_proxy_url.as_str()),
                 None,
                 Some("http://canary.fixture.invalid/cdn-cgi/trace"),
             )
@@ -1164,6 +1200,7 @@ mod tests {
                 &kr_client,
                 "codex",
                 "https://chatgpt.com/backend-api/codex/responses",
+                Some(kr_proxy_url.as_str()),
                 Some("US"),
                 Some("http://canary.fixture.invalid/cdn-cgi/trace"),
             )
@@ -1171,10 +1208,29 @@ mod tests {
             .expect_err("region mismatch must fail closed");
         assert!(mismatch.contains("loc=KR"));
 
+        // clear_canaries() invalidates cache and forces a fresh probe.
+        cache.clear_canaries();
+        let third = cache
+            .verify_egress_canary(
+                &kr_policy,
+                &kr_client,
+                "codex",
+                "https://chatgpt.com/backend-api/codex/responses",
+                Some(kr_proxy_url.as_str()),
+                None,
+                Some("http://canary.fixture.invalid/cdn-cgi/trace"),
+            )
+            .await
+            .unwrap()
+            .expect("re-probed KR canary");
+        assert_eq!(third.loc, "KR");
+        assert_eq!(kr_hits.load(Ordering::SeqCst), 2, "clear_canaries must force fresh probe");
+
         // 2. CN restricted region fails closed.
+        let cn_proxy_url = format!("http://{cn_proxy}");
         let cn_policy = AccountNetworkPolicy {
             mode: EgressMode::DedicatedProxy {
-                proxy_url: format!("http://{cn_proxy}"),
+                proxy_url: cn_proxy_url.clone(),
             },
             strict_egress_lock: true,
             ip_probe_url: None,
@@ -1186,6 +1242,7 @@ mod tests {
                 &cn_client,
                 "codex",
                 "https://chatgpt.com/backend-api/codex/responses",
+                Some(cn_proxy_url.as_str()),
                 None,
                 Some("http://canary.fixture.invalid/cdn-cgi/trace"),
             )
@@ -1194,10 +1251,67 @@ mod tests {
         assert!(cn_err.contains("egress region check failed: loc=CN"));
         assert_eq!(cn_hits.load(Ordering::SeqCst), 1);
 
+        // 2b. InheritWorkspace resolving to a non-direct proxy MUST run canary and key by resolved proxy.
+        let inherit_policy = AccountNetworkPolicy::default();
+        let inherit_cn_err = cache
+            .verify_egress_canary(
+                &inherit_policy,
+                &cn_client,
+                "codex",
+                "https://chatgpt.com/backend-api/codex/responses",
+                Some(cn_proxy_url.as_str()),
+                None,
+                Some("http://canary.fixture.invalid/cdn-cgi/trace"),
+            )
+            .await
+            .expect_err("InheritWorkspace with CN proxy must fail closed");
+        assert!(inherit_cn_err.contains("loc=CN"));
+        assert_eq!(cn_hits.load(Ordering::SeqCst), 2);
+
+        // Different resolved proxy under the same policy (e.g. new CAT bridge port) must not hit stale cache.
+        let cat_policy = AccountNetworkPolicy {
+            mode: EgressMode::CatRelay {
+                gateway_url: String::new(),
+                region: Some("kr".into()),
+                account_slot: None,
+                auth_key_ref: None,
+            },
+            strict_egress_lock: true,
+            ip_probe_url: None,
+        };
+        let cat_kr = cache
+            .verify_egress_canary(
+                &cat_policy,
+                &kr_client,
+                "codex",
+                "https://chatgpt.com/backend-api/codex/responses",
+                Some(kr_proxy_url.as_str()),
+                None,
+                Some("http://canary.fixture.invalid/cdn-cgi/trace"),
+            )
+            .await
+            .unwrap()
+            .expect("CAT KR bridge");
+        assert_eq!(cat_kr.loc, "KR");
+        let cat_cn_err = cache
+            .verify_egress_canary(
+                &cat_policy,
+                &cn_client,
+                "codex",
+                "https://chatgpt.com/backend-api/codex/responses",
+                Some(cn_proxy_url.as_str()),
+                None,
+                Some("http://canary.fixture.invalid/cdn-cgi/trace"),
+            )
+            .await
+            .expect_err("changed resolved bridge URL must not reuse stale KR canary");
+        assert!(cat_cn_err.contains("loc=CN"));
+
         // 3. Unreachable proxy fails closed.
+        let dead_proxy_url = format!("http://{dead_addr}");
         let dead_policy = AccountNetworkPolicy {
             mode: EgressMode::DedicatedProxy {
-                proxy_url: format!("http://{dead_addr}"),
+                proxy_url: dead_proxy_url.clone(),
             },
             strict_egress_lock: true,
             ip_probe_url: None,
@@ -1209,6 +1323,7 @@ mod tests {
                 &dead_client,
                 "antigravity",
                 "https://cloudcode-pa.googleapis.com",
+                Some(dead_proxy_url.as_str()),
                 None,
                 Some("http://canary.fixture.invalid/cdn-cgi/trace"),
             )
@@ -1223,6 +1338,7 @@ mod tests {
                 &dead_client,
                 "codex",
                 "http://127.0.0.1:9999/v1/responses",
+                Some(dead_proxy_url.as_str()),
                 None,
                 None,
             )

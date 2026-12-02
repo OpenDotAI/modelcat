@@ -1220,4 +1220,59 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn remote_vps_preserves_subpath_while_authorizing_origin() {
+        let mode = TargetMode::RemoteVps {
+            base_url: "https://token.opendot.pro/node-kr/".into(),
+            label: Some("Seoul".into()),
+        }
+        .normalized()
+        .unwrap();
+        assert_eq!(
+            mode,
+            TargetMode::RemoteVps {
+                base_url: "https://token.opendot.pro/node-kr".into(),
+                label: Some("Seoul".into()),
+            }
+        );
+        assert_eq!(
+            origin_for_mode(&mode).as_deref(),
+            Some("https://token.opendot.pro")
+        );
+
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let router = axum::Router::new().route(
+                "/node-kr/api/status",
+                axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                    if headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        == Some("Bearer tok-subpath")
+                    {
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(serde_json::json!({"version": "0.1.0", "runtime": {}})),
+                        )
+                    } else {
+                        (
+                            axum::http::StatusCode::UNAUTHORIZED,
+                            axum::Json(serde_json::json!({"error": "unauthorized"})),
+                        )
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+            let base = format!("http://{addr}/node-kr");
+            verify_remote_target(&base, Some("tok-subpath"))
+                .await
+                .expect("subpath remote verify should succeed");
+            assert!(verify_remote_target(&base, Some("wrong")).await.is_err());
+
+            srv.abort();
+        });
+    }
 }

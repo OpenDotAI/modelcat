@@ -134,7 +134,7 @@
 
     function buildRemoteShellCommand(apiKey) {
         const dir = projectDirInput.value.trim();
-        const origin = location.origin.replace(/\/+$/, '');
+        const origin = location.origin.replace(/\/+$/, '') + (window.MODELCAT_BASE_PATH || '');
         const model = modelSelect.value.trim();
         const parts = [];
         if (dir) parts.push('cd ' + shellQuote(dir) + ' &&');

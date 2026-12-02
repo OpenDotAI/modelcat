@@ -562,10 +562,15 @@ pub(crate) fn authorize(
     request: reqwest::RequestBuilder,
 ) -> reqwest::RequestBuilder {
     let mut request = request.bearer_auth(&c.key);
-    if let Some(credentials) = &c.oauth {
-        if !credentials.account.is_empty() {
-            request = request.header("ChatGPT-Account-Id", &credentials.account);
-        }
+    let account_id = c
+        .oauth
+        .as_ref()
+        .map(|credentials| credentials.account.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| asale_client_core::executor::chatgpt_account_id(&c.key));
+    if let Some(acct) = account_id {
+        request = request.header("ChatGPT-Account-Id", acct);
     }
     request
 }
@@ -663,6 +668,7 @@ pub(crate) async fn callback(
 
 pub(crate) const RESPONSES_WS_BETA: &str = "responses_websockets=2026-02-06";
 const WS_DIAL_TIMEOUT: Duration = Duration::from_secs(15);
+const WS_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(60);
 const WS_PRELUDE_MAX_FRAMES: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -672,7 +678,92 @@ pub(crate) enum WsFallback {
     HandshakeFailed(String),
     ClosedBeforeReply(Option<u16>),
     ServerErrorBeforeReply(String),
-    PreStreamError(String),
+    PostSendError(String),
+}
+
+impl WsFallback {
+    /// Returns true ONLY when the upstream server has definitely not accepted/billed
+    /// the turn, so falling back to HTTP SSE cannot double-submit a paid request.
+    pub(crate) fn should_fallback_to_http(&self) -> bool {
+        matches!(
+            self,
+            Self::NotEligible
+                | Self::UnsupportedProxy
+                | Self::HandshakeFailed(_)
+                | Self::ClosedBeforeReply(Some(1009))
+                | Self::ServerErrorBeforeReply(_)
+        )
+    }
+
+    pub(crate) fn error_message(&self) -> String {
+        match self {
+            Self::NotEligible => "Codex WS not eligible".into(),
+            Self::UnsupportedProxy => "Codex WS proxy unsupported".into(),
+            Self::HandshakeFailed(msg) => format!("Codex WS handshake failed: {msg}"),
+            Self::ClosedBeforeReply(Some(code)) => {
+                format!("Codex WS closed before reply (code {code})")
+            }
+            Self::ClosedBeforeReply(None) => {
+                "Codex WS closed unexpectedly after request submission".into()
+            }
+            Self::ServerErrorBeforeReply(msg) => format!("Codex WS error: {msg}"),
+            Self::PostSendError(msg) => format!("Codex WS failed after request submission: {msg}"),
+        }
+    }
+}
+
+fn percent_decode_str(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn extract_ws_error_detail(raw: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<Value>(raw) {
+        for ptr in [
+            "/response/error/message",
+            "/error/message",
+            "/message",
+            "/response/error",
+            "/error",
+        ] {
+            if let Some(s) = v
+                .pointer(ptr)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return s.to_owned();
+            }
+        }
+    }
+    let trimmed = raw.trim();
+    if trimmed.len() > 240 {
+        format!("{}...", &trimmed[..240])
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 pub(crate) fn build_ws_create_frame(body: &Value) -> Result<String> {
@@ -706,11 +797,12 @@ pub(crate) fn ws_frame_to_sse(raw: &str) -> Option<(Option<String>, Vec<u8>)> {
     Some((kind, sse))
 }
 
-fn is_terminal_ws_event(kind: Option<&str>) -> bool {
-    matches!(
-        kind,
-        Some("response.completed" | "response.failed" | "response.incomplete")
-    )
+fn is_success_terminal_ws_event(kind: Option<&str>) -> bool {
+    matches!(kind, Some("response.completed" | "response.incomplete"))
+}
+
+fn is_error_ws_event(kind: Option<&str>) -> bool {
+    matches!(kind, Some("response.failed" | "error"))
 }
 
 fn ws_url_for_http_endpoint(endpoint: &Url, has_proxy: bool) -> Option<Url> {
@@ -738,6 +830,8 @@ async fn establish_http_connect_tunnel(
 
     let proxy_host = proxy_url
         .host_str()
+        .map(|h| h.trim_matches(['[', ']']))
+        .filter(|h| !h.is_empty())
         .ok_or_else(|| WsFallback::HandshakeFailed("proxy URL missing host".into()))?;
     let proxy_port = proxy_url.port_or_known_default().unwrap_or(80);
     let mut stream = tokio::time::timeout(
@@ -749,16 +843,17 @@ async fn establish_http_connect_tunnel(
     .map_err(|e| WsFallback::HandshakeFailed(format!("proxy connect failed: {e}")))?;
     let _ = stream.set_nodelay(true);
 
-    let authority = if target_host.contains(':') && !target_host.starts_with('[') {
-        format!("[{target_host}]:{target_port}")
+    let bare_target = target_host.trim_matches(['[', ']']);
+    let authority = if bare_target.contains(':') {
+        format!("[{bare_target}]:{target_port}")
     } else {
-        format!("{target_host}:{target_port}")
+        format!("{bare_target}:{target_port}")
     };
 
     let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
     if !proxy_url.username().is_empty() || proxy_url.password().is_some() {
-        let user = proxy_url.username();
-        let pass = proxy_url.password().unwrap_or_default();
+        let user = percent_decode_str(proxy_url.username());
+        let pass = percent_decode_str(proxy_url.password().unwrap_or_default());
         let cred = B64.encode(format!("{user}:{pass}"));
         req.push_str(&format!("Proxy-Authorization: Basic {cred}\r\n"));
     }
@@ -881,7 +976,12 @@ pub(crate) async fn open_ws_sse_stream(
     let auth_header = HeaderValue::from_str(&format!("Bearer {token}"))
         .map_err(|_| WsFallback::HandshakeFailed("invalid bearer token header".into()))?;
     request.headers_mut().insert("authorization", auth_header);
-    if let Some(acct) = account_id.map(str::trim).filter(|s| !s.is_empty()) {
+    let effective_account_id = account_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| asale_client_core::executor::chatgpt_account_id(token));
+    if let Some(acct) = effective_account_id.as_deref() {
         if let Ok(val) = HeaderValue::from_str(acct) {
             request.headers_mut().insert("chatgpt-account-id", val);
         }
@@ -894,27 +994,27 @@ pub(crate) async fn open_ws_sse_stream(
         .insert("openai-beta", HeaderValue::from_static(RESPONSES_WS_BETA));
 
     let create_frame =
-        build_ws_create_frame(body).map_err(|e| WsFallback::PreStreamError(e.to_string()))?;
+        build_ws_create_frame(body).map_err(|e| WsFallback::HandshakeFailed(e.to_string()))?;
 
     let mut ws = dial_ws_with_proxy(&ws_url, request, resolved_proxy).await?;
 
     if let Err(err) = tokio::time::timeout(WS_DIAL_TIMEOUT, ws.send(Message::Text(create_frame)))
         .await
-        .map_err(|_| WsFallback::PreStreamError("WS write timed out".into()))?
+        .map_err(|_| WsFallback::PostSendError("WS write timed out".into()))?
     {
-        return Err(WsFallback::PreStreamError(format!("WS send failed: {err}")));
+        return Err(WsFallback::PostSendError(format!("WS send failed: {err}")));
     }
 
     let mut prelude_chunks: Vec<Bytes> = Vec::new();
     let mut terminal_in_prelude = false;
 
     for _ in 0..WS_PRELUDE_MAX_FRAMES {
-        let next = tokio::time::timeout(WS_DIAL_TIMEOUT, ws.next())
+        let next = tokio::time::timeout(WS_FIRST_FRAME_TIMEOUT, ws.next())
             .await
-            .map_err(|_| WsFallback::PreStreamError("WS first frame timed out".into()))?;
+            .map_err(|_| WsFallback::PostSendError("WS first frame timed out".into()))?;
         match next {
             None => return Err(WsFallback::ClosedBeforeReply(None)),
-            Some(Err(err)) => return Err(WsFallback::PreStreamError(format!("{err}"))),
+            Some(Err(err)) => return Err(WsFallback::PostSendError(format!("{err}"))),
             Some(Ok(Message::Ping(payload))) => {
                 let _ = ws.send(Message::Pong(payload)).await;
             }
@@ -935,8 +1035,15 @@ pub(crate) async fn open_ws_sse_stream(
                     Some("error") => {
                         return Err(WsFallback::ServerErrorBeforeReply(text));
                     }
+                    Some("response.failed") => {
+                        let _ = ws.close(None).await;
+                        return Err(WsFallback::PostSendError(format!(
+                            "response.failed: {}",
+                            extract_ws_error_detail(&text)
+                        )));
+                    }
                     _ => {
-                        terminal_in_prelude = is_terminal_ws_event(kind.as_deref());
+                        terminal_in_prelude = is_success_terminal_ws_event(kind.as_deref());
                         prelude_chunks.push(Bytes::from(sse));
                         break;
                     }
@@ -956,8 +1063,15 @@ pub(crate) async fn open_ws_sse_stream(
                     Some("error") => {
                         return Err(WsFallback::ServerErrorBeforeReply(text));
                     }
+                    Some("response.failed") => {
+                        let _ = ws.close(None).await;
+                        return Err(WsFallback::PostSendError(format!(
+                            "response.failed: {}",
+                            extract_ws_error_detail(&text)
+                        )));
+                    }
                     _ => {
-                        terminal_in_prelude = is_terminal_ws_event(kind.as_deref());
+                        terminal_in_prelude = is_success_terminal_ws_event(kind.as_deref());
                         prelude_chunks.push(Bytes::from(sse));
                         break;
                     }
@@ -982,24 +1096,64 @@ pub(crate) async fn open_ws_sse_stream(
             let _ = ws.close(None).await;
             return;
         }
-        while let Some(item) = ws.next().await {
+        loop {
+            let item = tokio::select! {
+                biased;
+                _ = tx.closed() => {
+                    let _ = ws.close(None).await;
+                    return;
+                }
+                next = ws.next() => next,
+            };
+            let Some(item) = item else {
+                let _ = tx
+                    .send(Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "codex ws closed before response.completed",
+                    )))
+                    .await;
+                return;
+            };
             match item {
                 Ok(Message::Ping(payload)) => {
                     let _ = ws.send(Message::Pong(payload)).await;
                 }
                 Ok(Message::Pong(_) | Message::Frame(_)) => {}
-                Ok(Message::Close(_)) => break,
+                Ok(Message::Close(frame)) => {
+                    let detail = frame
+                        .map(|f| format!("code {}", u16::from(f.code)))
+                        .unwrap_or_else(|| "no close frame".into());
+                    let _ = tx
+                        .send(Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            format!("codex ws closed before response.completed ({detail})"),
+                        )))
+                        .await;
+                    return;
+                }
                 Ok(Message::Text(text)) => {
                     let Some((kind, sse)) = ws_frame_to_sse(&text) else {
                         continue;
                     };
-                    let terminal = is_terminal_ws_event(kind.as_deref());
+                    if is_error_ws_event(kind.as_deref()) {
+                        let label = kind.as_deref().unwrap_or("error");
+                        let _ = tx
+                            .send(Err(std::io::Error::other(format!(
+                                "codex ws {label}: {}",
+                                extract_ws_error_detail(&text)
+                            ))))
+                            .await;
+                        let _ = ws.close(None).await;
+                        return;
+                    }
+                    let terminal = is_success_terminal_ws_event(kind.as_deref());
                     if tx.send(Ok(Bytes::from(sse))).await.is_err() {
-                        break;
+                        let _ = ws.close(None).await;
+                        return;
                     }
                     if terminal {
                         let _ = ws.close(None).await;
-                        break;
+                        return;
                     }
                 }
                 Ok(Message::Binary(bin)) => {
@@ -1009,20 +1163,32 @@ pub(crate) async fn open_ws_sse_stream(
                     let Some((kind, sse)) = ws_frame_to_sse(&text) else {
                         continue;
                     };
-                    let terminal = is_terminal_ws_event(kind.as_deref());
+                    if is_error_ws_event(kind.as_deref()) {
+                        let label = kind.as_deref().unwrap_or("error");
+                        let _ = tx
+                            .send(Err(std::io::Error::other(format!(
+                                "codex ws {label}: {}",
+                                extract_ws_error_detail(&text)
+                            ))))
+                            .await;
+                        let _ = ws.close(None).await;
+                        return;
+                    }
+                    let terminal = is_success_terminal_ws_event(kind.as_deref());
                     if tx.send(Ok(Bytes::from(sse))).await.is_err() {
-                        break;
+                        let _ = ws.close(None).await;
+                        return;
                     }
                     if terminal {
                         let _ = ws.close(None).await;
-                        break;
+                        return;
                     }
                 }
                 Err(err) => {
                     let _ = tx
                         .send(Err(std::io::Error::other(format!("codex ws stream: {err}"))))
                         .await;
-                    break;
+                    return;
                 }
             }
         }
@@ -1543,5 +1709,82 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err_socks, WsFallback::UnsupportedProxy);
+        assert!(err_socks.should_fallback_to_http());
+        assert!(err_426.should_fallback_to_http());
+        assert!(err_1009.should_fallback_to_http());
+        assert!(WsFallback::ServerErrorBeforeReply("bad".into()).should_fallback_to_http());
+        assert!(!WsFallback::PostSendError("timeout".into()).should_fallback_to_http());
+        assert!(!WsFallback::ClosedBeforeReply(None).should_fallback_to_http());
+        assert!(!WsFallback::ClosedBeforeReply(Some(1006)).should_fallback_to_http());
+    }
+
+    #[tokio::test]
+    async fn codex_ws_rejects_truncated_close_and_response_failed() {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+
+        // 1. Truncated WS close after response.created (without response.completed) must yield Err.
+        let listener_trunc = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_trunc = listener_trunc.local_addr().unwrap();
+        let srv_trunc = tokio::spawn(async move {
+            let (stream, _) = listener_trunc.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await;
+            ws.send(Message::Text(
+                json!({"type":"response.created","response":{"id":"r_trunc","usage":null}})
+                    .to_string(),
+            ))
+            .await
+            .unwrap();
+            let _ = ws.close(None).await;
+        });
+
+        let endpoint_trunc =
+            Url::parse(&format!("http://{addr_trunc}/backend-api/codex/responses")).unwrap();
+        let body = json!({"model": "gpt-5.4", "input": "hi", "stream": true});
+        let mut rx = open_ws_sse_stream(&endpoint_trunc, "tok", None, &body, None)
+            .await
+            .expect("prelude created");
+        let first = rx.recv().await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&first).contains("response.created"));
+        let second = rx.recv().await.expect("must emit EOF error on truncated close");
+        assert!(second.is_err(), "truncated WS close must surface as stream error");
+        srv_trunc.await.unwrap();
+
+        // 2. response.failed mid-stream must yield Err (never clean completion).
+        let listener_fail = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_fail = listener_fail.local_addr().unwrap();
+        let srv_fail = tokio::spawn(async move {
+            let (stream, _) = listener_fail.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await;
+            ws.send(Message::Text(
+                json!({"type":"response.created","response":{"id":"r_fail"}}).to_string(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                json!({"type":"response.failed","response":{"status":"failed","error":{"message":"server boom"}}})
+                    .to_string(),
+            ))
+            .await
+            .unwrap();
+        });
+
+        let endpoint_fail =
+            Url::parse(&format!("http://{addr_fail}/backend-api/codex/responses")).unwrap();
+        let mut rx_fail = open_ws_sse_stream(&endpoint_fail, "tok", None, &body, None)
+            .await
+            .expect("prelude created");
+        assert!(rx_fail.recv().await.unwrap().is_ok());
+        let err = rx_fail
+            .recv()
+            .await
+            .expect("expected error chunk")
+            .unwrap_err();
+        assert!(err.to_string().contains("server boom"));
+        srv_fail.await.unwrap();
+
+        assert_eq!(percent_decode_str("user%40corp:p%3Ass%2F1"), "user@corp:p:ss/1");
     }
 }
