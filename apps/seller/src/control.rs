@@ -54,6 +54,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/launcher/codex/launch", post(launcher_codex_launch))
         .route("/api/inference/test", post(connections::trial))
         .route("/api/config", get(config).post(save_config))
+        .route("/api/warmup/run", post(run_warmup))
         .route("/api/cat-relay/config", get(cat_relay_config).put(save_cat_relay_config))
         .route("/api/cat-relay/regions", get(cat_relay_regions))
         .route("/api/bind", post(bind))
@@ -415,7 +416,7 @@ async fn status(State(app): State<Arc<App>>) -> Response {
         .clone();
     let claude = claude_view(&cfg);
     let workspace = app.vm_workspace;
-    let connections = connections::views_with_pool(&app.connection_pool, crate::state::now()).unwrap_or_default();
+    let connections = connections::views_with_context(&app.connection_pool, Some(&app.proxy_clients), crate::state::now()).unwrap_or_default();
     let pricing = {
         let catalog = app.pricing.read().await;
         let connection_names = connections.iter().filter(|c| c["protocol"] != "ollama" && c["oauth"] != true)
@@ -427,26 +428,40 @@ async fn status(State(app): State<Arc<App>>) -> Response {
     let ollama_models: Vec<_> = app.ollama_models.read().await.iter().map(|model| model.id()).collect();
     let candidates = crate::offers::candidates(&cfg, &accounts, &connections, &ollama_models, &claude, workspace);
     let (local_models, local_aliases) = app.local_catalog().await;
-    Json(json!({"version":env!("CARGO_PKG_VERSION"),"runtime":app.runtime.read().await.clone(),"config":cfg,"accounts":accounts,"account_status":pool,"records":records,"binding":binding.map(|b|json!({"gateway_url":b.gateway_url,"node_id":b.node_id,"currency":b.currency})),"available_models":app.available_models().await,"local_models":local_models,"local_aliases":local_aliases,"connections":connections,"quote_candidates":candidates,"reference_prices":pricing,"ollama_models":ollama_models,"claude_api":claude,"vm_workspace":workspace,"oauth_preview":workspace&&cfg!(feature="oauth-preview")})).into_response()
+    let warmup_status = crate::warmup::status_view(&app, &cfg);
+    Json(json!({"version":env!("CARGO_PKG_VERSION"),"runtime":app.runtime.read().await.clone(),"config":cfg,"accounts":accounts,"account_status":pool,"records":records,"binding":binding.map(|b|json!({"gateway_url":b.gateway_url,"node_id":b.node_id,"currency":b.currency})),"available_models":app.available_models().await,"local_models":local_models,"local_aliases":local_aliases,"connections":connections,"quote_candidates":candidates,"reference_prices":pricing,"ollama_models":ollama_models,"claude_api":claude,"vm_workspace":workspace,"oauth_preview":workspace&&cfg!(feature="oauth-preview"),"warmup_status":warmup_status})).into_response()
 }
 async fn config(State(app): State<Arc<App>>) -> Response {
     Json(json!(app.config.read().await.clone())).into_response()
 }
 async fn save_config(State(app): State<Arc<App>>, Json(mut raw): Json<Value>) -> Response {
     let _guard = app.mutation.lock().await;
-    let prev_cat_relay = app.config.read().await.cat_relay.clone();
+    let (prev_cat_relay, prev_warmup) = {
+        let current = app.config.read().await;
+        (current.cat_relay.clone(), current.warmup.clone())
+    };
     let has_explicit_cat_relay = raw.get("cat_relay").is_some_and(|v| !v.is_null());
+    let has_explicit_warmup = raw.get("warmup").is_some_and(|v| !v.is_null());
     if let Some(obj) = raw.as_object_mut() {
         if !has_explicit_cat_relay {
             if let Ok(val) = serde_json::to_value(&prev_cat_relay) {
                 obj.insert("cat_relay".into(), val);
             }
         }
+        if !has_explicit_warmup {
+            if let Ok(val) = serde_json::to_value(&prev_warmup) {
+                obj.insert("warmup".into(), val);
+            }
+        }
     }
-    let cfg: Config = match serde_json::from_value(raw) {
+    let mut cfg: Config = match serde_json::from_value(raw) {
         Ok(cfg) => cfg,
         Err(e) => return error(format!("配置格式无效：{e}")),
     };
+    if let Err(e) = cfg.validate() {
+        return error(e);
+    }
+    cfg.warmup.hours = crate::warmup::normalize_hours(&cfg.warmup.hours);
     let next_cat_relay = cfg.cat_relay.clone();
     match app.save_config_locked(cfg).await {
         Ok(()) => {
@@ -457,6 +472,17 @@ async fn save_config(State(app): State<Arc<App>>, Json(mut raw): Json<Value>) ->
         }
         Err(e) => error(e),
     }
+}
+
+async fn run_warmup(State(app): State<Arc<App>>) -> Response {
+    let summary = crate::warmup::run_once(&app, "manual").await;
+    let cfg = app.config.read().await.clone();
+    let mut view = crate::warmup::status_view(&app, &cfg);
+    if let Some(obj) = view.as_object_mut() {
+        obj.insert("ok".into(), json!(summary.ok));
+        obj.insert("result".into(), json!(summary));
+    }
+    Json(view).into_response()
 }
 
 async fn cat_relay_config_view(app: &App) -> Value {
@@ -1667,6 +1693,58 @@ mod compatibility_tests {
                         .shell_command
                         .contains("base_url=\"http://127.0.0.1:19701/v1\""));
                     assert!(plan.shell_command.contains("-m 'gpt-5.4'"));
+                });
+        });
+    }
+
+    #[test]
+    fn save_config_preserves_warmup_when_omitted_and_normalizes_hours() {
+        crate::testenv::with_temp_data_dir("save-config-warmup", || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let app = App::open_for_mode(false).await.unwrap();
+                    let resp = save_config(
+                        State(app.clone()),
+                        Json(json!({
+                            "name": "MSP node",
+                            "paused": true,
+                            "concurrency": 2,
+                            "offers": [],
+                            "upstream_proxy": "auto",
+                            "proxy_mode": "rules",
+                            "claude_api_direct": false,
+                            "warmup": { "enabled": true, "hours": [18, 8, 13, 8] }
+                        })),
+                    )
+                    .await;
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    {
+                        let cfg = app.config.read().await;
+                        assert!(cfg.warmup.enabled);
+                        assert_eq!(cfg.warmup.hours, vec![8, 13, 18]);
+                    }
+                    // Saving config without `warmup` preserves previously saved warmup config.
+                    let resp2 = save_config(
+                        State(app.clone()),
+                        Json(json!({
+                            "name": "Renamed node",
+                            "paused": true,
+                            "concurrency": 3,
+                            "offers": [],
+                            "upstream_proxy": "auto",
+                            "proxy_mode": "rules",
+                            "claude_api_direct": false
+                        })),
+                    )
+                    .await;
+                    assert_eq!(resp2.status(), StatusCode::OK);
+                    let cfg = app.config.read().await;
+                    assert_eq!(cfg.name, "Renamed node");
+                    assert!(cfg.warmup.enabled);
+                    assert_eq!(cfg.warmup.hours, vec![8, 13, 18]);
                 });
         });
     }

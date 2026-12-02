@@ -137,6 +137,8 @@ pub struct App {
     pub stopping: std::sync::atomic::AtomicBool,
     pub shutdown_requested: tokio::sync::Notify,
     pub network_stop: tokio::sync::Notify,
+    pub warmup_state: Mutex<crate::warmup::WarmupRuntimeState>,
+    pub warmup_run_lock: tokio::sync::Mutex<()>,
 }
 impl App {
     pub async fn open() -> Result<Arc<Self>> {
@@ -253,6 +255,8 @@ impl App {
             stopping: Default::default(),
             shutdown_requested: Default::default(),
             network_stop: Default::default(),
+            warmup_state: Default::default(),
+            warmup_run_lock: Default::default(),
         });
         app.rebuild().await;
         Ok(app)

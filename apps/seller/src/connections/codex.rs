@@ -557,7 +557,7 @@ pub(super) async fn discover(app: &App, c: &Connection, config: &Config) -> Resu
     Ok(models)
 }
 
-pub(super) fn authorize(
+pub(crate) fn authorize(
     c: &Connection,
     request: reqwest::RequestBuilder,
 ) -> reqwest::RequestBuilder {
@@ -570,7 +570,7 @@ pub(super) fn authorize(
     request
 }
 
-pub(super) async fn refresh_if_needed(app: &App, id: &str, force: bool) -> Result<Connection> {
+pub(crate) async fn refresh_if_needed(app: &App, id: &str, force: bool) -> Result<Connection> {
     refresh_if_needed_at(app, id, force, AUTH).await
 }
 
@@ -655,6 +655,380 @@ pub(crate) async fn callback(
             .and_then(|b| b.submit(&input.url))
             .map(|_| json!({"ok":true})),
     )
+}
+
+// ============================================================================
+// Codex WebSocket Upstream (`responses_websockets=2026-02-06`) + HTTP Fallback
+// ============================================================================
+
+pub(crate) const RESPONSES_WS_BETA: &str = "responses_websockets=2026-02-06";
+const WS_DIAL_TIMEOUT: Duration = Duration::from_secs(15);
+const WS_PRELUDE_MAX_FRAMES: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WsFallback {
+    NotEligible,
+    UnsupportedProxy,
+    HandshakeFailed(String),
+    ClosedBeforeReply(Option<u16>),
+    ServerErrorBeforeReply(String),
+    PreStreamError(String),
+}
+
+pub(crate) fn build_ws_create_frame(body: &Value) -> Result<String> {
+    let obj = body
+        .as_object()
+        .context("Codex WS request body must be a JSON object")?;
+    let mut frame = serde_json::Map::with_capacity(obj.len() + 1);
+    frame.insert("type".into(), json!("response.create"));
+    for (k, v) in obj {
+        if k == "stream" || k == "type" {
+            continue;
+        }
+        frame.insert(k.clone(), v.clone());
+    }
+    Ok(serde_json::to_string(&Value::Object(frame))?)
+}
+
+pub(crate) fn ws_frame_to_sse(raw: &str) -> Option<(Option<String>, Vec<u8>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let kind = serde_json::from_str::<Value>(trimmed)
+        .ok()
+        .and_then(|v| v.get("type").and_then(Value::as_str).map(str::to_owned))
+        .filter(|s| !s.is_empty());
+    let sse = match &kind {
+        Some(event) => format!("event: {event}\ndata: {trimmed}\n\n").into_bytes(),
+        None => format!("data: {trimmed}\n\n").into_bytes(),
+    };
+    Some((kind, sse))
+}
+
+fn is_terminal_ws_event(kind: Option<&str>) -> bool {
+    matches!(
+        kind,
+        Some("response.completed" | "response.failed" | "response.incomplete")
+    )
+}
+
+fn ws_url_for_http_endpoint(endpoint: &Url, has_proxy: bool) -> Option<Url> {
+    let mut ws = endpoint.clone();
+    match endpoint.scheme() {
+        "https" => {
+            ws.set_scheme("wss").ok()?;
+            Some(ws)
+        }
+        "http" if !has_proxy && crate::net_policy::is_loopback_target(endpoint.as_str()) => {
+            ws.set_scheme("ws").ok()?;
+            Some(ws)
+        }
+        _ => None,
+    }
+}
+
+async fn establish_http_connect_tunnel(
+    proxy_url: &Url,
+    target_host: &str,
+    target_port: u16,
+) -> std::result::Result<tokio::net::TcpStream, WsFallback> {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let proxy_host = proxy_url
+        .host_str()
+        .ok_or_else(|| WsFallback::HandshakeFailed("proxy URL missing host".into()))?;
+    let proxy_port = proxy_url.port_or_known_default().unwrap_or(80);
+    let mut stream = tokio::time::timeout(
+        WS_DIAL_TIMEOUT,
+        tokio::net::TcpStream::connect((proxy_host, proxy_port)),
+    )
+    .await
+    .map_err(|_| WsFallback::HandshakeFailed("proxy connect timed out".into()))?
+    .map_err(|e| WsFallback::HandshakeFailed(format!("proxy connect failed: {e}")))?;
+    let _ = stream.set_nodelay(true);
+
+    let authority = if target_host.contains(':') && !target_host.starts_with('[') {
+        format!("[{target_host}]:{target_port}")
+    } else {
+        format!("{target_host}:{target_port}")
+    };
+
+    let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+    if !proxy_url.username().is_empty() || proxy_url.password().is_some() {
+        let user = proxy_url.username();
+        let pass = proxy_url.password().unwrap_or_default();
+        let cred = B64.encode(format!("{user}:{pass}"));
+        req.push_str(&format!("Proxy-Authorization: Basic {cred}\r\n"));
+    }
+    req.push_str("\r\n");
+
+    tokio::time::timeout(WS_DIAL_TIMEOUT, stream.write_all(req.as_bytes()))
+        .await
+        .map_err(|_| WsFallback::HandshakeFailed("proxy CONNECT write timed out".into()))?
+        .map_err(|e| WsFallback::HandshakeFailed(format!("proxy CONNECT write failed: {e}")))?;
+
+    let mut head = Vec::with_capacity(512);
+    let mut byte = [0u8; 1];
+    let read_res = tokio::time::timeout(WS_DIAL_TIMEOUT, async {
+        while head.len() < 8192 {
+            let n = stream.read(&mut byte).await?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "proxy closed during CONNECT",
+                ));
+            }
+            head.push(byte[0]);
+            if head.ends_with(b"\r\n\r\n") {
+                return Ok(());
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "proxy CONNECT response too large",
+        ))
+    })
+    .await
+    .map_err(|_| WsFallback::HandshakeFailed("proxy CONNECT response timed out".into()))?
+    .map_err(|e| WsFallback::HandshakeFailed(format!("proxy CONNECT read failed: {e}")));
+    read_res?;
+
+    let head_str = String::from_utf8_lossy(&head);
+    let status_line = head_str.lines().next().unwrap_or_default();
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if code != 200 {
+        return Err(WsFallback::HandshakeFailed(format!(
+            "proxy CONNECT returned HTTP {code}"
+        )));
+    }
+    Ok(stream)
+}
+
+async fn dial_ws_with_proxy(
+    ws_url: &Url,
+    request: tokio_tungstenite::tungstenite::http::Request<()>,
+    resolved_proxy: Option<&str>,
+) -> std::result::Result<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    WsFallback,
+> {
+    if let Some(proxy_raw) = resolved_proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        // Strict anti-leak: NEVER connect directly when a proxy is configured.
+        // HTTP proxies (including local CAT relay CONNECT bridges) tunnel WS via CONNECT + TLS.
+        // SOCKS5 / other schemes fall back cleanly to the proxy-bound reqwest HTTP SSE path.
+        let proxy_url = Url::parse(proxy_raw).map_err(|_| WsFallback::UnsupportedProxy)?;
+        if proxy_url.scheme() != "http" {
+            return Err(WsFallback::UnsupportedProxy);
+        }
+        let target_host = ws_url
+            .host_str()
+            .ok_or_else(|| WsFallback::HandshakeFailed("WS URL missing host".into()))?;
+        let target_port = ws_url
+            .port_or_known_default()
+            .unwrap_or(if ws_url.scheme() == "wss" { 443 } else { 80 });
+        let tcp = establish_http_connect_tunnel(&proxy_url, target_host, target_port).await?;
+        let (ws, _resp) = tokio::time::timeout(
+            WS_DIAL_TIMEOUT,
+            tokio_tungstenite::client_async_tls_with_config(request, tcp, None, None),
+        )
+        .await
+        .map_err(|_| WsFallback::HandshakeFailed("WS TLS handshake timed out".into()))?
+        .map_err(|e| WsFallback::HandshakeFailed(format!("{e}")))?;
+        return Ok(ws);
+    }
+
+    let (ws, _resp) =
+        tokio::time::timeout(WS_DIAL_TIMEOUT, tokio_tungstenite::connect_async(request))
+            .await
+            .map_err(|_| WsFallback::HandshakeFailed("WS connect timed out".into()))?
+            .map_err(|e| WsFallback::HandshakeFailed(format!("{e}")))?;
+    Ok(ws)
+}
+
+/// Attempt to stream a Codex Responses turn over OpenAI's WebSocket Responses API
+/// (`OpenAI-Beta: responses_websockets=2026-02-06`), translating incoming WS JSON event
+/// frames into standard SSE (`event: <type>\ndata: <json>\n\n`) chunks.
+///
+/// If the handshake fails, the proxy scheme is unsupported (e.g. SOCKS5), or the socket
+/// closes/errors before emitting any real response event (including close `1009`), returns
+/// `Err(WsFallback)` so the caller can seamlessly fall back to HTTP SSE.
+pub(crate) async fn open_ws_sse_stream(
+    endpoint: &Url,
+    token: &str,
+    account_id: Option<&str>,
+    body: &Value,
+    resolved_proxy: Option<&str>,
+) -> std::result::Result<
+    tokio::sync::mpsc::Receiver<std::result::Result<Bytes, std::io::Error>>,
+    WsFallback,
+> {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+
+    let has_proxy = resolved_proxy.is_some_and(|s| !s.trim().is_empty());
+    let ws_url = ws_url_for_http_endpoint(endpoint, has_proxy).ok_or(WsFallback::NotEligible)?;
+
+    let mut request = ws_url
+        .as_str()
+        .into_client_request()
+        .map_err(|e| WsFallback::HandshakeFailed(format!("invalid WS request: {e}")))?;
+    let auth_header = HeaderValue::from_str(&format!("Bearer {token}"))
+        .map_err(|_| WsFallback::HandshakeFailed("invalid bearer token header".into()))?;
+    request.headers_mut().insert("authorization", auth_header);
+    if let Some(acct) = account_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(val) = HeaderValue::from_str(acct) {
+            request.headers_mut().insert("chatgpt-account-id", val);
+        }
+    }
+    if let Ok(ua) = HeaderValue::from_str(&asale_client_core::executor::codex_user_agent()) {
+        request.headers_mut().insert("user-agent", ua);
+    }
+    request
+        .headers_mut()
+        .insert("openai-beta", HeaderValue::from_static(RESPONSES_WS_BETA));
+
+    let create_frame =
+        build_ws_create_frame(body).map_err(|e| WsFallback::PreStreamError(e.to_string()))?;
+
+    let mut ws = dial_ws_with_proxy(&ws_url, request, resolved_proxy).await?;
+
+    if let Err(err) = tokio::time::timeout(WS_DIAL_TIMEOUT, ws.send(Message::Text(create_frame)))
+        .await
+        .map_err(|_| WsFallback::PreStreamError("WS write timed out".into()))?
+    {
+        return Err(WsFallback::PreStreamError(format!("WS send failed: {err}")));
+    }
+
+    let mut prelude_chunks: Vec<Bytes> = Vec::new();
+    let mut terminal_in_prelude = false;
+
+    for _ in 0..WS_PRELUDE_MAX_FRAMES {
+        let next = tokio::time::timeout(WS_DIAL_TIMEOUT, ws.next())
+            .await
+            .map_err(|_| WsFallback::PreStreamError("WS first frame timed out".into()))?;
+        match next {
+            None => return Err(WsFallback::ClosedBeforeReply(None)),
+            Some(Err(err)) => return Err(WsFallback::PreStreamError(format!("{err}"))),
+            Some(Ok(Message::Ping(payload))) => {
+                let _ = ws.send(Message::Pong(payload)).await;
+            }
+            Some(Ok(Message::Pong(_))) => {}
+            Some(Ok(Message::Close(frame))) => {
+                let code = frame.map(|f| u16::from(f.code));
+                return Err(WsFallback::ClosedBeforeReply(code));
+            }
+            Some(Ok(Message::Frame(_))) => {}
+            Some(Ok(Message::Text(text))) => {
+                let Some((kind, sse)) = ws_frame_to_sse(&text) else {
+                    continue;
+                };
+                match kind.as_deref() {
+                    Some("codex.rate_limits" | "codex.response.metadata") => {
+                        prelude_chunks.push(Bytes::from(sse));
+                    }
+                    Some("error") => {
+                        return Err(WsFallback::ServerErrorBeforeReply(text));
+                    }
+                    _ => {
+                        terminal_in_prelude = is_terminal_ws_event(kind.as_deref());
+                        prelude_chunks.push(Bytes::from(sse));
+                        break;
+                    }
+                }
+            }
+            Some(Ok(Message::Binary(bin))) => {
+                let Ok(text) = String::from_utf8(bin) else {
+                    continue;
+                };
+                let Some((kind, sse)) = ws_frame_to_sse(&text) else {
+                    continue;
+                };
+                match kind.as_deref() {
+                    Some("codex.rate_limits" | "codex.response.metadata") => {
+                        prelude_chunks.push(Bytes::from(sse));
+                    }
+                    Some("error") => {
+                        return Err(WsFallback::ServerErrorBeforeReply(text));
+                    }
+                    _ => {
+                        terminal_in_prelude = is_terminal_ws_event(kind.as_deref());
+                        prelude_chunks.push(Bytes::from(sse));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if prelude_chunks.is_empty() {
+        return Err(WsFallback::ClosedBeforeReply(None));
+    }
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::result::Result<Bytes, std::io::Error>>(32);
+    tokio::spawn(async move {
+        for chunk in prelude_chunks {
+            if tx.send(Ok(chunk)).await.is_err() {
+                let _ = ws.close(None).await;
+                return;
+            }
+        }
+        if terminal_in_prelude {
+            let _ = ws.close(None).await;
+            return;
+        }
+        while let Some(item) = ws.next().await {
+            match item {
+                Ok(Message::Ping(payload)) => {
+                    let _ = ws.send(Message::Pong(payload)).await;
+                }
+                Ok(Message::Pong(_) | Message::Frame(_)) => {}
+                Ok(Message::Close(_)) => break,
+                Ok(Message::Text(text)) => {
+                    let Some((kind, sse)) = ws_frame_to_sse(&text) else {
+                        continue;
+                    };
+                    let terminal = is_terminal_ws_event(kind.as_deref());
+                    if tx.send(Ok(Bytes::from(sse))).await.is_err() {
+                        break;
+                    }
+                    if terminal {
+                        let _ = ws.close(None).await;
+                        break;
+                    }
+                }
+                Ok(Message::Binary(bin)) => {
+                    let Ok(text) = String::from_utf8(bin) else {
+                        continue;
+                    };
+                    let Some((kind, sse)) = ws_frame_to_sse(&text) else {
+                        continue;
+                    };
+                    let terminal = is_terminal_ws_event(kind.as_deref());
+                    if tx.send(Ok(Bytes::from(sse))).await.is_err() {
+                        break;
+                    }
+                    if terminal {
+                        let _ = ws.close(None).await;
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(Err(std::io::Error::other(format!("codex ws stream: {err}"))))
+                        .await;
+                    break;
+                }
+            }
+        }
+    });
+
+    Ok(rx)
 }
 
 #[cfg(test)]
@@ -998,5 +1372,176 @@ mod tests {
             assert!(msg.contains("轮询 OpenAI 授权状态时网络多次中断"), "unexpected msg: {msg}");
             assert!(!msg.contains("rustls"));
         });
+    }
+
+    #[tokio::test]
+    async fn codex_ws_streams_response_create_as_sse_with_usage_extraction() {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::{handshake::server::Request as WsReq, Message};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut saw_beta = false;
+            let mut saw_auth = false;
+            let mut saw_acct = false;
+            let mut ws = tokio_tungstenite::accept_hdr_async(stream, |req: &WsReq, resp| {
+                saw_beta = req
+                    .headers()
+                    .get("openai-beta")
+                    .and_then(|v| v.to_str().ok())
+                    == Some(RESPONSES_WS_BETA);
+                saw_auth = req
+                    .headers()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    == Some("Bearer tok-ws");
+                saw_acct = req
+                    .headers()
+                    .get("chatgpt-account-id")
+                    .and_then(|v| v.to_str().ok())
+                    == Some("acct-ws");
+                Ok(resp)
+            })
+            .await
+            .unwrap();
+            assert!(saw_beta, "expected OpenAI-Beta header");
+            assert!(saw_auth, "expected Authorization header");
+            assert!(saw_acct, "expected ChatGPT-Account-Id header");
+
+            let incoming = ws.next().await.unwrap().unwrap();
+            let Message::Text(text) = incoming else {
+                panic!("expected response.create text frame");
+            };
+            let parsed: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(parsed["type"], "response.create");
+            assert!(parsed.get("stream").is_none(), "WS create frame must omit stream");
+            assert_eq!(parsed["model"], "gpt-5.4");
+
+            ws.send(Message::Text(
+                json!({"type":"response.created","response":{"id":"resp_ws_1","status":"in_progress"}})
+                    .to_string(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                json!({"type":"response.output_text.delta","delta":"hello "}).to_string(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "type":"response.completed",
+                    "response":{
+                        "id":"resp_ws_1",
+                        "status":"completed",
+                        "output":[{"type":"message","content":[{"type":"output_text","text":"hello world"}]}],
+                        "usage":{"input_tokens":14,"output_tokens":7}
+                    }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+        });
+
+        let endpoint = Url::parse(&format!("http://{addr}/backend-api/codex/responses")).unwrap();
+        let body = json!({
+            "model": "gpt-5.4",
+            "input": [{"role":"user","content":[{"type":"input_text","text":"hi"}]}],
+            "stream": true,
+            "store": false
+        });
+        let mut rx = open_ws_sse_stream(&endpoint, "tok-ws", Some("acct-ws"), &body, None)
+            .await
+            .expect("WS stream should open");
+
+        let mut raw_sse = Vec::new();
+        let mut scanner = asale_client_core::executor::UsageScanner::new();
+        while let Some(chunk) = rx.recv().await {
+            let bytes = chunk.unwrap();
+            scanner.push(&bytes);
+            raw_sse.extend_from_slice(&bytes);
+        }
+        let usage = scanner.flush();
+        assert_eq!(usage.input_tokens, 14);
+        assert_eq!(usage.output_tokens, 7);
+
+        let text = String::from_utf8(raw_sse.clone()).unwrap();
+        assert!(text.contains("event: response.created\n"));
+        assert!(text.contains("event: response.completed\n"));
+
+        let buffered = crate::control::buffered_response(&raw_sse).unwrap();
+        assert_eq!(buffered["id"], "resp_ws_1");
+        assert_eq!(buffered["usage"]["output_tokens"], 7);
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn codex_ws_triggers_fallback_on_426_or_1009_or_socks5_proxy() {
+        use futures_util::SinkExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_tungstenite::tungstenite::{
+            protocol::{frame::coding::CloseCode, CloseFrame},
+            Message,
+        };
+
+        // 1. Server rejecting WS upgrade with HTTP 426 Upgrade Required -> HandshakeFailed fallback.
+        let listener_426 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_426 = listener_426.local_addr().unwrap();
+        let srv_426 = tokio::spawn(async move {
+            let (mut sock, _) = listener_426.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+        });
+
+        let endpoint_426 = Url::parse(&format!("http://{addr_426}/backend-api/codex/responses")).unwrap();
+        let body = json!({"model": "gpt-5.4", "input": "hi", "stream": true});
+        let err_426 = open_ws_sse_stream(&endpoint_426, "tok", None, &body, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err_426, WsFallback::HandshakeFailed(_)));
+        srv_426.await.unwrap();
+
+        // 2. Server accepting WS but closing with 1009 (Message Too Big) before reply -> ClosedBeforeReply(Some(1009)).
+        let listener_1009 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_1009 = listener_1009.local_addr().unwrap();
+        let srv_1009 = tokio::spawn(async move {
+            let (stream, _) = listener_1009.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await;
+            let _ = ws
+                .send(Message::Close(Some(CloseFrame {
+                    code: CloseCode::Size,
+                    reason: "too big".into(),
+                })))
+                .await;
+        });
+
+        let endpoint_1009 = Url::parse(&format!("http://{addr_1009}/backend-api/codex/responses")).unwrap();
+        let err_1009 = open_ws_sse_stream(&endpoint_1009, "tok", None, &body, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err_1009, WsFallback::ClosedBeforeReply(Some(1009)));
+        srv_1009.await.unwrap();
+
+        // 3. SOCKS5 proxy must NEVER bypass directly; cleanly returns UnsupportedProxy for HTTP fallback.
+        let https_endpoint = Url::parse("https://chatgpt.com/backend-api/codex/responses").unwrap();
+        let err_socks = open_ws_sse_stream(
+            &https_endpoint,
+            "tok",
+            None,
+            &body,
+            Some("socks5h://127.0.0.1:10801"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_socks, WsFallback::UnsupportedProxy);
     }
 }

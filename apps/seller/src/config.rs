@@ -108,6 +108,27 @@ pub struct CatRelayConfig {
     pub gateway_url: String,
 }
 
+fn default_warmup_hours() -> Vec<u8> {
+    vec![8, 13, 18]
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WarmupConfig {
+    pub enabled: bool,
+    #[serde(default = "default_warmup_hours")]
+    pub hours: Vec<u8>,
+}
+
+impl Default for WarmupConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hours: default_warmup_hours(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -119,6 +140,7 @@ pub struct Config {
     pub proxy_mode: ProxyMode,
     pub claude_api_direct: bool,
     pub cat_relay: CatRelayConfig,
+    pub warmup: WarmupConfig,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -131,6 +153,7 @@ impl Default for Config {
             proxy_mode: ProxyMode::Rules,
             claude_api_direct: false,
             cat_relay: CatRelayConfig::default(),
+            warmup: WarmupConfig::default(),
         }
     }
 }
@@ -170,6 +193,11 @@ impl Config {
             crate::cat_relay::validate_gateway_url(&self.cat_relay.gateway_url)
                 .map_err(anyhow::Error::msg)?;
         }
+        ensure!(self.warmup.hours.len() <= 24, "too many warmup hours");
+        ensure!(
+            self.warmup.hours.iter().all(|&h| h <= 23),
+            "warmup hours must be 0..=23"
+        );
         Ok(())
     }
     pub fn apply_proxy(&self) {

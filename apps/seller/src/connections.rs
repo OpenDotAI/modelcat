@@ -327,6 +327,10 @@ pub(crate) fn client(config: &Config, base: &str) -> Result<Client> {
 }
 
 impl Connection {
+    pub(crate) fn is_codex_oauth(&self) -> bool {
+        self.oauth.is_some()
+    }
+
     pub(crate) fn model_id(&self, index: usize) -> String {
         use sha2::{Digest, Sha256};
         let digest = Sha256::digest(self.models[index].as_bytes());
@@ -334,10 +338,19 @@ impl Connection {
     }
 
     pub(crate) fn view(&self) -> Value {
-        self.view_with_pool(None, crate::state::now())
+        self.view_with_context(None, None, crate::state::now())
     }
 
     pub(crate) fn view_with_pool(&self, pool: Option<&ConnectionPool>, now: i64) -> Value {
+        self.view_with_context(pool, None, now)
+    }
+
+    pub(crate) fn view_with_context(
+        &self,
+        pool: Option<&ConnectionPool>,
+        proxy_clients: Option<&ProxyClientCache>,
+        now: i64,
+    ) -> Value {
         let models: Vec<_> = self
             .models
             .iter()
@@ -414,6 +427,8 @@ impl Connection {
             } if crate::cat_relay::is_valid_cat_relay_key_ref(key_ref)
         );
 
+        let canary = proxy_clients.and_then(|c| c.last_canary_for_policy(&self.network_policy));
+
         json!({
             "plan": plan,
             "id": self.id,
@@ -429,6 +444,8 @@ impl Connection {
             "enabled": self.enabled,
             "antigravity_meta": antigravity_meta,
             "pool_health": pool_health,
+            "egress_ip": canary.as_ref().map(|c| c.ip.as_str()),
+            "egress_loc": canary.as_ref().map(|c| c.loc.as_str()),
         })
     }
 
@@ -569,15 +586,23 @@ pub(crate) fn views() -> Result<Vec<Value>> {
     Ok(saved()?.iter().map(Connection::view).collect())
 }
 
-pub(crate) fn views_with_pool(pool: &ConnectionPool, now: i64) -> Result<Vec<Value>> {
+pub(crate) fn views_with_context(
+    pool: &ConnectionPool,
+    proxy_clients: Option<&ProxyClientCache>,
+    now: i64,
+) -> Result<Vec<Value>> {
     Ok(saved()?
         .iter()
-        .map(|c| c.view_with_pool(Some(pool), now))
+        .map(|c| c.view_with_context(Some(pool), proxy_clients, now))
         .collect())
 }
 
 pub(crate) async fn list(State(app): State<Arc<App>>) -> Response {
-    match views_with_pool(&app.connection_pool, crate::state::now()) {
+    match views_with_context(
+        &app.connection_pool,
+        Some(&app.proxy_clients),
+        crate::state::now(),
+    ) {
         Ok(connections) => Json(json!({"connections":connections})).into_response(),
         Err(error) => failure(StatusCode::INTERNAL_SERVER_ERROR, error),
     }
@@ -1096,6 +1121,7 @@ pub(crate) fn can_serve_healthy(
 
 pub(crate) enum SaleDispatch {
     Executor(SaleRoute),
+    Codex(CodexSale),
     Antigravity(AntigravitySale),
 }
 
@@ -1103,25 +1129,222 @@ impl SaleDispatch {
     pub(crate) fn id(&self) -> &str {
         match self {
             Self::Executor(route) => route.id(),
+            Self::Codex(sale) => sale.route.id(),
             Self::Antigravity(route) => route.id(),
         }
     }
     pub(crate) fn label(&self) -> &str {
         match self {
             Self::Executor(route) => route.label(),
+            Self::Codex(sale) => sale.route.label(),
             Self::Antigravity(route) => route.label(),
         }
     }
     pub(crate) fn model(&self) -> &str {
         match self {
             Self::Executor(route) => &route.model,
+            Self::Codex(sale) => &sale.route.model,
             Self::Antigravity(route) => &route.model,
         }
     }
     pub(crate) fn endpoint(&self) -> Option<String> {
         match self {
             Self::Executor(route) => route.endpoint(),
+            Self::Codex(sale) => sale.route.endpoint(),
             Self::Antigravity(route) => route.endpoint(),
+        }
+    }
+}
+
+pub(crate) struct CodexSale {
+    pub route: SaleRoute,
+    pub endpoint: Url,
+    pub body: Value,
+    pub resolved_proxy: Option<String>,
+}
+
+impl CodexSale {
+    pub(crate) async fn execute(
+        self,
+        payload: HttpRequestPayload,
+        out: &tokio::sync::mpsc::UnboundedSender<asale_client_core::protocol::Envelope>,
+        sink: Option<&dyn asale_client_core::executor::RecordSink>,
+        verifier: &asale_client_core::security::QuotaVerifier,
+        mut cancel: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        use asale_client_core::{
+            executor::{self, UsageScanner},
+            protocol::{self, Envelope, Usage},
+        };
+        use base64::{engine::general_purpose::STANDARD as B64, Engine};
+
+        let task_id = payload.task_id.clone();
+        let now_ts = crate::state::now();
+        if payload.quota_sig.trim().is_empty() {
+            let _ = out.send(Envelope::with_id(
+                &task_id,
+                protocol::T_ERROR,
+                json!({"task_id": task_id, "code": "QUOTA_SIG_INVALID", "message": "missing quota grant signature", "retriable": true}),
+            ));
+            return;
+        }
+        if let Err(err) = verifier.verify(
+            &payload.task_id,
+            &payload.model,
+            payload.budget_tokens,
+            payload.exp,
+            &payload.quota_sig,
+            now_ts,
+        ) {
+            let _ = out.send(Envelope::with_id(
+                &task_id,
+                protocol::T_ERROR,
+                json!({"task_id": task_id, "code": "QUOTA_SIG_INVALID", "message": err.to_string(), "retriable": true}),
+            ));
+            return;
+        }
+
+        let account_id = self
+            .route
+            .connection
+            .oauth
+            .as_ref()
+            .map(|c| c.account_id().to_owned())
+            .filter(|s| !s.is_empty());
+
+        let ws_attempt = tokio::select! {
+            res = codex::open_ws_sse_stream(
+                &self.endpoint,
+                &self.route.connection.key,
+                account_id.as_deref(),
+                &self.body,
+                self.resolved_proxy.as_deref(),
+            ) => res,
+            _ = &mut cancel => {
+                if let Some(r) = sink {
+                    r.record(&task_id, "codex", self.route.id(), &self.route.model, &Usage::default(), "canceled").await;
+                }
+                return;
+            }
+        };
+
+        let mut ws_rx = match ws_attempt {
+            Ok(rx) => rx,
+            Err(reason) => {
+                tracing::debug!(task = %task_id, ?reason, "Codex WS unavailable before first frame; falling back to HTTP SSE");
+                executor::execute(
+                    &self.route.http,
+                    &self.route,
+                    payload,
+                    out,
+                    sink,
+                    verifier,
+                    cancel,
+                )
+                .await;
+                return;
+            }
+        };
+
+        // WS stream committed: emit standard SSE frames identical to HTTP executor path.
+        let _ = out.send(Envelope::with_id(
+            &task_id,
+            protocol::T_STREAM_START,
+            json!({"task_id": task_id, "status": 200, "headers": {"content-type": "text/event-stream"}}),
+        ));
+
+        let mut seq: u64 = 0;
+        let mut scan = UsageScanner::new();
+        let mut budget_hit = false;
+
+        loop {
+            let next = tokio::select! {
+                chunk = ws_rx.recv() => chunk,
+                _ = &mut cancel => {
+                    let usage = scan.flush();
+                    self.route.report(
+                        "codex",
+                        self.route.id(),
+                        &self.route.model,
+                        asale_client_core::executor::TaskOutcome::Success {
+                            tokens_used: usage.quota_tokens().max(0) as u64,
+                        },
+                    );
+                    if let Some(r) = sink {
+                        r.record(&task_id, "codex", self.route.id(), &self.route.model, &usage, "canceled").await;
+                    }
+                    return;
+                }
+            };
+            let Some(chunk) = next else { break };
+            let bytes = match chunk {
+                Ok(b) => b,
+                Err(err) => {
+                    let usage = scan.flush();
+                    self.route.report(
+                        "codex",
+                        self.route.id(),
+                        &self.route.model,
+                        asale_client_core::executor::TaskOutcome::ServerError,
+                    );
+                    let _ = out.send(Envelope::with_id(
+                        &task_id,
+                        protocol::T_ERROR,
+                        json!({"task_id": task_id, "code": "UPSTREAM_5XX", "message": format!("stream: {err}"), "retriable": true}),
+                    ));
+                    if let Some(r) = sink {
+                        r.record(&task_id, "codex", self.route.id(), &self.route.model, &usage, "stream_error").await;
+                    }
+                    return;
+                }
+            };
+            scan.push(&bytes);
+            if scan.usage().output_tokens > payload.budget_tokens && payload.budget_tokens > 0 {
+                budget_hit = true;
+            }
+            let _ = out.send(Envelope::with_id(
+                &task_id,
+                protocol::T_STREAM_CHUNK,
+                json!({"task_id": task_id, "seq": seq, "data_b64": B64.encode(&bytes)}),
+            ));
+            seq += 1;
+            if budget_hit {
+                if !scan.completed() {
+                    let _ = out.send(Envelope::with_id(
+                        &task_id,
+                        protocol::T_ERROR,
+                        json!({"task_id": task_id, "code": "BUDGET_EXCEEDED", "message": "output exceeded budget", "retriable": false}),
+                    ));
+                }
+                break;
+            }
+        }
+
+        let usage = scan.flush();
+        self.route.report(
+            "codex",
+            self.route.id(),
+            &self.route.model,
+            asale_client_core::executor::TaskOutcome::Success {
+                tokens_used: usage.quota_tokens().max(0) as u64,
+            },
+        );
+        let _ = out.send(Envelope::with_id(
+            &task_id,
+            protocol::T_STREAM_END,
+            json!({
+                "task_id": task_id,
+                "finish_reason": if budget_hit { "budget" } else { "end_turn" },
+                "usage": {
+                    "input_tokens": usage.input_tokens,
+                    "output_tokens": usage.output_tokens,
+                    "cache_read_tokens": usage.cache_read_tokens,
+                    "cache_write_tokens": usage.cache_write_tokens
+                }
+            }),
+        ));
+        if let Some(r) = sink {
+            r.record(&task_id, "codex", self.route.id(), &self.route.model, &usage, "ok").await;
         }
     }
 }
@@ -1802,9 +2025,27 @@ pub(crate) async fn sale_route(
         let clean_model = model.trim().trim_start_matches("models/").to_owned();
         let (chosen, lease) = select_pool_connection(app, pinned, &clean_model)?;
         let endpoints = app.antigravity_endpoints().await;
+        let config = app.config.read().await.clone();
+        let canary_client = app
+            .client_for_policy(&chosen.network_policy, &config, false)
+            .await
+            .map_err(|e| anyhow::Error::new(LaneUnusable(format!("出口代理策略错误：{e}"))))?;
+        if let Err(err) = app
+            .proxy_clients
+            .verify_egress_canary(
+                &chosen.network_policy,
+                &canary_client,
+                "antigravity",
+                &endpoints.inference_base,
+                None,
+                None,
+            )
+            .await
+        {
+            return Err(anyhow::Error::new(LaneUnusable(err)));
+        }
         let chosen = antigravity::ensure_fresh(app, &chosen.id, false, &endpoints).await?;
         let (chosen, project) = antigravity::ensure_project(app, &chosen.id, &endpoints).await?;
-        let config = app.config.read().await.clone();
         let http = app
             .client_for_policy(&chosen.network_policy, &config, is_stream)
             .await
@@ -1878,7 +2119,38 @@ pub(crate) async fn sale_route(
             body["instructions"] = json!("You are a helpful assistant.");
         }
         let (chosen, lease) = select_pool_connection(app, pinned, &model)?;
+        let config = app.config.read().await.clone();
+        let resolved_proxy = app
+            .resolve_effective_proxy_url(&chosen.network_policy, &config)
+            .await
+            .map_err(|e| anyhow::Error::new(LaneUnusable(format!("出口代理策略错误：{e}"))))?;
+        let canary_client = app
+            .proxy_clients
+            .client_for_resolved(resolved_proxy.clone(), false, true)
+            .map_err(|e| anyhow::Error::new(LaneUnusable(format!("出口代理策略错误：{e}"))))?;
+        let codex_endpoint = Url::parse(&chosen.base)
+            .and_then(|base| base.join("responses"))
+            .unwrap_or_else(|_| {
+                Url::parse("https://chatgpt.com/backend-api/codex/responses")
+                    .expect("static codex responses url")
+            });
+        if let Err(err) = app
+            .proxy_clients
+            .verify_egress_canary(
+                &chosen.network_policy,
+                &canary_client,
+                "codex",
+                codex_endpoint.as_str(),
+                None,
+                None,
+            )
+            .await
+        {
+            return Err(anyhow::Error::new(LaneUnusable(err)));
+        }
         let chosen = codex::refresh_if_needed(app, &chosen.id, false).await?;
+        let mut ws_body = body.clone();
+        ws_body["model"] = json!(model);
         payload.upstream.body_b64 = STANDARD.encode(serde_json::to_vec(&body)?);
         payload.upstream.url = "https://chatgpt.com/backend-api/codex/responses".into();
         payload.upstream.headers.clear();
@@ -1890,14 +2162,22 @@ pub(crate) async fn sale_route(
             "user-agent".into(),
             json!(asale_client_core::executor::codex_user_agent()),
         );
-        let config = app.config.read().await.clone();
-        let http = chosen.http_client(app, &config, true).await?;
-        return Ok(SaleDispatch::Executor(SaleRoute {
+        let http = app
+            .proxy_clients
+            .client_for_resolved(resolved_proxy.clone(), true, true)
+            .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+        let route = SaleRoute {
             connection: chosen,
             model,
             http,
             pool: Arc::clone(&app.connection_pool),
             lease: std::sync::Mutex::new(lease),
+        };
+        return Ok(SaleDispatch::Codex(CodexSale {
+            route,
+            endpoint: codex_endpoint,
+            body: ws_body,
+            resolved_proxy,
         }));
     }
 
@@ -3409,12 +3689,28 @@ async fn forward(
     let bytes = body.to_string().into_bytes();
     let record = LocalRecord {
         model,
-        source_id: Some(connection.id),
-        source_label: Some(connection.label),
+        source_id: Some(connection.id.clone()),
+        source_label: Some(connection.label.clone()),
         endpoint: Some(endpoint.authority().to_owned()),
         upstream_bytes_out: bytes.len() as u64,
         ..Default::default()
     };
+    let resolved_proxy_for_ws = if oauth {
+        app.resolve_effective_proxy_url(&connection.network_policy, &config)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let ws_token = connection.key.clone();
+    let ws_account_id = connection
+        .oauth
+        .as_ref()
+        .map(|c| c.account_id().to_owned())
+        .filter(|s| !s.is_empty());
+    let ws_body = body;
+    let ws_endpoint = endpoint.clone();
     let mut request = request;
     if connection.protocol == Protocol::Ollama && resource == "messages" {
         request = request.header("anthropic-version", "2023-06-01");
@@ -3425,7 +3721,40 @@ async fn forward(
     if !is_stream {
         request = request.timeout(Duration::from_secs(120));
     }
-    trace_response(app, record, trace, async {
+    trace_response(app, record, trace, async move {
+        if oauth {
+            if let Ok(mut ws_rx) = codex::open_ws_sse_stream(
+                &ws_endpoint,
+                &ws_token,
+                ws_account_id.as_deref(),
+                &ws_body,
+                resolved_proxy_for_ws.as_deref(),
+            )
+            .await
+            {
+                if buffer {
+                    let mut collected = Vec::new();
+                    while let Some(chunk) = ws_rx.recv().await {
+                        let chunk =
+                            chunk.map_err(|_| failure(StatusCode::BAD_GATEWAY, "Codex 回复中断"))?;
+                        if collected.len() + chunk.len() > 32 << 20 {
+                            return Err(failure(StatusCode::BAD_GATEWAY, "回复过大"));
+                        }
+                        collected.extend_from_slice(&chunk);
+                    }
+                    return crate::control::buffered_response(&collected)
+                        .map(|value| Json(value).into_response())
+                        .ok_or_else(|| failure(StatusCode::BAD_GATEWAY, "Codex 回复未完成"));
+                }
+                let stream = tokio_stream::wrappers::ReceiverStream::new(ws_rx);
+                let mut response = (StatusCode::OK, Body::from_stream(stream)).into_response();
+                response.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/event-stream"),
+                );
+                return Ok(response);
+            }
+        }
         match request.send().await {
             Ok(upstream) => {
                 if upstream.status().is_redirection() {
@@ -4115,6 +4444,92 @@ mod tests {
                 assert_eq!(healthy_hits.load(Ordering::SeqCst), 1);
 
                 healthy_handle.abort();
+            });
+        });
+    }
+
+    #[test]
+    fn codex_forward_falls_back_to_http_when_ws_rejected_426() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        crate::testenv::with_temp_data_dir("codex-ws-http-fallback", || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let ws_rejects = Arc::new(AtomicUsize::new(0));
+                let http_hits = Arc::new(AtomicUsize::new(0));
+                let ws_rejects_srv = Arc::clone(&ws_rejects);
+                let http_hits_srv = Arc::clone(&http_hits);
+
+                let sse_reply = "data:{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_http_fallback\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"fallback ok\"}]}],\"usage\":{\"input_tokens\":5,\"output_tokens\":3}}}\n\n";
+                let router = Router::new().route(
+                    "/backend-api/codex/responses",
+                    axum::routing::get({
+                        let ws_rejects_srv = ws_rejects_srv.clone();
+                        move || {
+                            let ws_rejects_srv = ws_rejects_srv.clone();
+                            async move {
+                                ws_rejects_srv.fetch_add(1, Ordering::SeqCst);
+                                StatusCode::UPGRADE_REQUIRED
+                            }
+                        }
+                    })
+                    .post({
+                        let http_hits_srv = http_hits_srv.clone();
+                        move || {
+                            let http_hits_srv = http_hits_srv.clone();
+                            async move {
+                                http_hits_srv.fetch_add(1, Ordering::SeqCst);
+                                (
+                                    [(header::CONTENT_TYPE, "text/event-stream")],
+                                    sse_reply,
+                                )
+                            }
+                        }
+                    }),
+                );
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+                let app = App::open_for_mode(false).await.unwrap();
+                let (key, cred) = codex::Credential::from_tokens(
+                    &json!({"access_token": "tok-fb", "refresh_token": "ref-fb", "expires_in": 3600}),
+                    None,
+                )
+                .unwrap();
+                let conn = Connection {
+                    id: "codex-fb".into(),
+                    label: "Codex Fallback".into(),
+                    base: format!("http://{addr}/backend-api/codex/"),
+                    protocol: Protocol::Responses,
+                    models: vec!["gpt-5.4".into()],
+                    key,
+                    oauth: Some(cred),
+                    antigravity: None,
+                    network_policy: AccountNetworkPolicy {
+                        mode: EgressMode::Direct,
+                        strict_egress_lock: true,
+                        ip_probe_url: None,
+                    },
+                    enabled: true,
+                };
+                persist(&[conn.clone()]).unwrap();
+
+                let resp = forward(
+                    app.clone(),
+                    conn,
+                    "gpt-5.4".into(),
+                    "responses",
+                    json!({"model": "gpt-5.4", "input": "hi", "stream": false}),
+                    None,
+                )
+                .await;
+                assert_eq!(resp.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(resp.into_body(), 8192).await.unwrap();
+                let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(parsed["id"], "resp_http_fallback");
+                assert_eq!(ws_rejects.load(Ordering::SeqCst), 1, "should have attempted WS upgrade first");
+                assert_eq!(http_hits.load(Ordering::SeqCst), 1, "should have fallen back cleanly to HTTP POST");
+
+                server.abort();
             });
         });
     }

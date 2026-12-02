@@ -24,6 +24,7 @@ pub mod runner;
 pub mod state;
 pub mod traffic;
 mod token_usage;
+pub mod warmup;
 
 #[cfg(test)]
 mod tests;

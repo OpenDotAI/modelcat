@@ -242,6 +242,9 @@ pub async fn execute(
                         &route.http, &route, payload, &tx, Some(sink.as_ref()), &verifier, cancel,
                     ).await;
                 }
+                crate::connections::SaleDispatch::Codex(sale) => {
+                    sale.execute(payload, &tx, Some(sink.as_ref()), &verifier, cancel).await;
+                }
                 crate::connections::SaleDispatch::Antigravity(sale) => {
                     sale.execute(payload, &tx, Some(sink.as_ref()), &verifier, cancel).await;
                 }

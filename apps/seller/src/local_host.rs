@@ -375,6 +375,7 @@ struct RunningLocalHost {
     origin: String,
     token: String,
     handle: tokio::task::JoinHandle<()>,
+    warmup_handle: tokio::task::JoinHandle<()>,
 }
 
 pub struct LocalHostState {
@@ -618,6 +619,7 @@ impl LocalHostState {
         }
 
         let draining = app.clone();
+        let warmup_handle = tokio::spawn(crate::warmup::supervise(app.clone()));
         let router = crate::control::router(app.clone());
         let handle = tokio::spawn(async move {
             let result = axum::serve(listener, router)
@@ -638,6 +640,7 @@ impl LocalHostState {
             origin: origin.clone(),
             token: token.clone(),
             handle,
+            warmup_handle,
         });
         self.set_allowed_origin(Some(origin.clone()));
 
@@ -886,6 +889,7 @@ impl LocalHostState {
 }
 
 async fn stop_running_server(srv: RunningLocalHost) {
+    srv.warmup_handle.abort();
     srv.app.shutdown_requested.notify_one();
     let mut handle = srv.handle;
     if tokio::time::timeout(Duration::from_secs(5), &mut handle)

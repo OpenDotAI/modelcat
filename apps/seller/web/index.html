@@ -140,6 +140,29 @@
      TAB 2: 卖家中心 (Full Quoting, Saved Offers, Reviews & Node Binding)
      ====================================================================== -->
 <div id="seller-service-slot" data-tab-pane="seller" hidden></div>
+<section class="seller-warmup-card" id="seller-warmup" data-tab-pane="seller" hidden>
+    <div class="seller-warmup-head">
+        <div class="seller-warmup-title-wrap">
+            <h3 class="seller-warmup-title">定时预热（5h 窗口唤醒）</h3>
+            <p class="seller-warmup-desc">按设定时段发送极小探测请求，提前启动 5 小时配额刷新窗口，提升每日可售额度。</p>
+        </div>
+        <div class="seller-warmup-controls">
+            <label class="warmup-switch-label" title="开启或关闭 Codex 定时预热">
+                <span id="warmup-toggle-label">未开启</span>
+                <input id="warmup-enabled" type="checkbox" role="switch" aria-label="开启定时预热">
+            </label>
+            <label class="warmup-hours-field">
+                <span>时段 (0–23)</span>
+                <input id="warmup-hours" type="text" inputmode="numeric" value="8, 13, 18" placeholder="8, 13, 18" aria-label="定时预热小时列表">
+            </label>
+            <button type="button" id="warmup-save" class="quiet-button">保存时段</button>
+            <button type="button" id="warmup-run" class="primary">立即预热</button>
+        </div>
+    </div>
+    <div class="seller-warmup-meta">
+        <small id="warmup-status-text" class="muted" role="status"></small>
+    </div>
+</section>
 <div class="desk-tabs" data-tab-pane="seller" role="group" aria-label="卖家管理" hidden>
     <button data-icon="tag" data-seller-view="catalog" aria-controls="seller-catalog" aria-pressed="true">模型报价</button>
     <button data-icon="draft" data-seller-view="saved" aria-controls="saved-offers" aria-pressed="false">已保存报价 <span id="saved-count">0</span></button>
@@ -1594,6 +1617,7 @@ async function refresh() {
     if (currentPage === 'seller' && marketPricing.binding !== identity) {
         void loadMarketPricing(true);
     }
+    renderWarmupCard(s);
     renderDiscovered(s);
     renderReferencePrices(s.reference_prices);
     renderQuoteActions();
@@ -1612,17 +1636,24 @@ async function refresh() {
             wrap.className = 'bid-model-head';
             const src = document.createElement('span');
             src.textContent = isOllamaOffer(r) ? 'Ollama' : isClaudeApiOffer(r) ? 'Claude API Key' : connectionFor(r.upstream_model)?.label || r.provider;
+            const connObj = connectionFor(r.upstream_model);
             const proto = protocolBadgeInfo({
                 wire: r.wire,
                 provider: r.provider,
-                protocol: connectionFor(r.upstream_model)?.protocol || '',
-                oauth: Boolean(connectionFor(r.upstream_model)?.oauth)
+                protocol: connObj?.protocol || '',
+                oauth: Boolean(connObj?.oauth)
             });
             const pill = document.createElement('span');
             pill.className = 'protocol-pill';
             if (proto.wire) pill.dataset.wire = proto.wire;
             pill.textContent = proto.label;
             wrap.append(src, pill);
+            if (connObj?.protocol === 'antigravity') {
+                const riskPill = document.createElement('span');
+                riskPill.className = 'risk-pill risk-pill-warn';
+                riskPill.textContent = '高风险 · 建议改用 API Key';
+                wrap.append(riskPill);
+            }
             return wrap;
         }],
         ['输入（美元 / 百万 Token）', r => Number(r.input_price_per_m).toFixed(2)],
@@ -2680,6 +2711,134 @@ function protocolBadgeInfo(row) {
     return { wire: '', label: row.provider || '兼容接口' };
 }
 
+let warmupDirty = false;
+let warmupSaving = false;
+let warmupRunning = false;
+
+function parseWarmupHours(raw) {
+    const parts = String(raw || '').split(/[\s,，、/]+/).map(s => s.trim()).filter(Boolean);
+    if (!parts.length) return { ok: false, error: '请至少填写一个 0–23 的整点小时（如 8, 13, 18）' };
+    const seen = new Set();
+    for (const part of parts) {
+        const cleaned = part.replace(/:00$/, '');
+        if (!/^\d{1,2}$/.test(cleaned)) {
+            return { ok: false, error: `无效小时「${part}」，请输入 0–23 的整数` };
+        }
+        const n = Number(cleaned);
+        if (!Number.isInteger(n) || n < 0 || n > 23) {
+            return { ok: false, error: `小时「${part}」超出范围（仅支持 0–23）` };
+        }
+        seen.add(n);
+    }
+    return { ok: true, hours: [...seen].sort((a, b) => a - b) };
+}
+
+function formatWarmupSchedule(hours) {
+    if (!Array.isArray(hours) || !hours.length) return '未设置时段';
+    return hours.map(h => String(h).padStart(2, '0') + ':00').join(' / ');
+}
+
+function renderWarmupCard(snapshot) {
+    const enabledEl = $('#warmup-enabled');
+    const hoursEl = $('#warmup-hours');
+    const toggleLabel = $('#warmup-toggle-label');
+    const statusEl = $('#warmup-status-text');
+    const saveBtn = $('#warmup-save');
+    const runBtn = $('#warmup-run');
+    if (!enabledEl || !hoursEl) return;
+
+    const ws = snapshot?.warmup_status || {};
+    const cfgWarmup = snapshot?.config?.warmup || {};
+    const enabled = Boolean(ws.enabled ?? cfgWarmup.enabled ?? false);
+    const hours = Array.isArray(ws.hours) ? ws.hours : (Array.isArray(cfgWarmup.hours) ? cfgWarmup.hours : [8, 13, 18]);
+    const busy = warmupRunning || Boolean(ws.running);
+
+    if (!warmupSaving) {
+        enabledEl.checked = enabled;
+        toggleLabel.textContent = enabled ? '已开启' : '未开启';
+    }
+    if (!warmupDirty && document.activeElement !== hoursEl) {
+        hoursEl.value = hours.join(', ');
+    }
+    enabledEl.disabled = warmupSaving;
+    saveBtn.disabled = warmupSaving;
+    runBtn.disabled = busy;
+    runBtn.textContent = busy ? '预热中…' : '立即预热';
+
+    if (!warmupSaving && !warmupRunning) {
+        const parts = [];
+        parts.push(enabled ? `计划时段：${formatWarmupSchedule(hours)}` : `默认时段：${formatWarmupSchedule(hours)}`);
+        if (ws.last_run_at && ws.last_result?.message) {
+            const dt = new Date(ws.last_run_at * 1000);
+            const hh = String(dt.getHours()).padStart(2, '0');
+            const mm = String(dt.getMinutes()).padStart(2, '0');
+            parts.push(`最近执行 ${hh}:${mm} · ${ws.last_result.message}`);
+        } else if (ws.last_result?.message) {
+            parts.push(ws.last_result.message);
+        }
+        statusEl.textContent = parts.join(' · ');
+    }
+}
+
+async function saveWarmupConfig(nextEnabled, rawHours) {
+    const statusEl = $('#warmup-status-text');
+    const parsed = parseWarmupHours(rawHours);
+    if (!parsed.ok) {
+        statusEl.textContent = parsed.error;
+        return;
+    }
+    warmupSaving = true;
+    statusEl.textContent = '正在保存预热设置…';
+    try {
+        const fresh = await api('/api/config');
+        delete fresh.cat_relay;
+        fresh.warmup = { enabled: Boolean(nextEnabled), hours: parsed.hours };
+        await api('/api/config', fresh);
+        config = fresh;
+        warmupDirty = false;
+        $('#warmup-hours').value = parsed.hours.join(', ');
+        $('#warmup-toggle-label').textContent = nextEnabled ? '已开启' : '未开启';
+        notify(
+            nextEnabled
+                ? `已开启定时预热（${formatWarmupSchedule(parsed.hours)}）。`
+                : '已关闭定时预热。',
+            statusEl
+        );
+        await refresh();
+    } catch (error) {
+        statusEl.textContent = error.message || '保存预热设置失败';
+    } finally {
+        warmupSaving = false;
+        if (nodeSnapshot) renderWarmupCard(nodeSnapshot);
+    }
+}
+
+$('#warmup-hours')?.addEventListener('input', () => { warmupDirty = true; });
+$('#warmup-enabled')?.addEventListener('change', event => {
+    void saveWarmupConfig(event.target.checked, $('#warmup-hours')?.value || '8, 13, 18');
+});
+$('#warmup-save')?.addEventListener('click', () => {
+    void saveWarmupConfig($('#warmup-enabled')?.checked, $('#warmup-hours')?.value || '8, 13, 18');
+});
+$('#warmup-run')?.addEventListener('click', async () => {
+    if (warmupRunning) return;
+    const statusEl = $('#warmup-status-text');
+    warmupRunning = true;
+    if (nodeSnapshot) renderWarmupCard(nodeSnapshot);
+    statusEl.textContent = '正在向启用的 Codex 账号发送极小预热探测…';
+    try {
+        const res = await api('/api/warmup/run', {});
+        const msg = res?.result?.message || res?.last_result?.message || '预热请求已完成';
+        notify(msg, statusEl);
+        await refresh();
+    } catch (error) {
+        statusEl.textContent = error.message || '预热执行失败';
+    } finally {
+        warmupRunning = false;
+        if (nodeSnapshot) renderWarmupCard(nodeSnapshot);
+    }
+});
+
 function sourceLabelText(row) {
     const base = row.label || row.provider || '';
     if (row.protocol === 'antigravity') return base + ' · Gemini OAuth';
@@ -2965,10 +3124,27 @@ function renderDiscovered(snapshot) {
         if (proto.wire) pill.dataset.wire = proto.wire;
         pill.textContent = proto.label;
         head.append(name, pill);
-        const meta = document.createElement('small');
-        meta.className = 'bid-source-meta';
-        meta.textContent = sourceLabelText(r) + (r.enabled === false ? ' · 连接已停用' : '');
-        tdModel.append(head, meta);
+        const isAgyOauth = r.protocol === 'antigravity';
+        if (isAgyOauth) {
+            const sourceRow = document.createElement('div');
+            sourceRow.className = 'bid-source-row';
+            const meta = document.createElement('small');
+            meta.className = 'bid-source-meta';
+            meta.textContent = sourceLabelText(r) + (r.enabled === false ? ' · 连接已停用' : '');
+            const riskPill = document.createElement('span');
+            riskPill.className = 'risk-pill risk-pill-warn';
+            riskPill.textContent = '高风险 · 建议改用 API Key';
+            sourceRow.append(meta, riskPill);
+            const advisory = document.createElement('small');
+            advisory.className = 'bid-risk-advisory';
+            advisory.textContent = 'Google 正在主动限制 Antigravity OAuth 共享调用，长期稳定接单建议改用 Gemini API Key。';
+            tdModel.append(head, sourceRow, advisory);
+        } else {
+            const meta = document.createElement('small');
+            meta.className = 'bid-source-meta';
+            meta.textContent = sourceLabelText(r) + (r.enabled === false ? ' · 连接已停用' : '');
+            tdModel.append(head, meta);
+        }
 
         // Col 2: Platform Bid price OR custom price fallback disclosure
         const tdPrice = document.createElement('td');

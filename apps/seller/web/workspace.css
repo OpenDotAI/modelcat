@@ -2183,6 +2183,132 @@ input, textarea { caret-color: var(--input-focus); }
 .protocol-pill[data-wire="gemini"] { border-color:color-mix(in srgb, var(--chart-cool, #2f7df6) 35%, var(--border)); background:color-mix(in srgb, var(--chart-cool, #2f7df6) 11%, var(--surface)); color:var(--ink); }
 .protocol-pill[data-wire="chat_completions"] { border-color:color-mix(in srgb, var(--muted) 30%, var(--border)); }
 .bid-source-meta { display:block; margin-top:.24rem; font-size:.78rem; color:var(--muted); }
+.bid-source-row { display:flex; align-items:center; flex-wrap:wrap; gap:.35rem .5rem; margin-top:.24rem; }
+.bid-source-row .bid-source-meta { margin-top:0; }
+.risk-pill {
+    display:inline-flex;
+    align-items:center;
+    padding:.12rem .5rem;
+    border-radius:999px;
+    font-size:.73rem;
+    font-weight:560;
+    line-height:1.3;
+    white-space:nowrap;
+}
+.risk-pill-warn {
+    color:var(--pending);
+    background:color-mix(in srgb, var(--horizon-amber) 14%, var(--surface));
+    border:1px solid color-mix(in srgb, var(--horizon-amber) 42%, var(--border));
+}
+.bid-risk-advisory {
+    display:block;
+    margin-top:.24rem;
+    font-size:.76rem;
+    line-height:1.4;
+    color:var(--pending);
+}
+
+/* Seller Scheduled Window Warm-up Card */
+.workspace-main .seller-warmup-card {
+    margin: .75rem 0 .25rem;
+    padding: .9rem 1.15rem;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: var(--surface);
+}
+.seller-warmup-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: .75rem 1.2rem;
+}
+.seller-warmup-title-wrap {
+    min-width: 0;
+    flex: 1 1 17rem;
+}
+.seller-warmup-title {
+    margin: 0;
+    font-size: .95rem;
+    font-weight: 640;
+    color: var(--ink);
+    line-height: 1.35;
+}
+.seller-warmup-desc {
+    margin: .22rem 0 0;
+    font-size: .82rem;
+    line-height: 1.45;
+    color: var(--muted);
+}
+.seller-warmup-controls {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: .5rem .65rem;
+    flex: 0 1 auto;
+}
+.workspace-main .seller-warmup-card :is(button, input) {
+    margin: 0;
+}
+.warmup-switch-label {
+    display: inline-flex;
+    align-items: center;
+    gap: .45rem;
+    font-size: .85rem;
+    font-weight: 560;
+    color: var(--ink);
+    cursor: pointer;
+    user-select: none;
+}
+.warmup-switch-label input[type="checkbox"] {
+    appearance: none;
+    position: relative;
+    width: 36px;
+    height: 20px;
+    min-height: 20px;
+    border-radius: 20px;
+    background: var(--chart-track);
+    border: 1px solid var(--border);
+    cursor: pointer;
+}
+.warmup-switch-label input[type="checkbox"]::before {
+    content: "";
+    position: absolute;
+    inset: 2px auto 2px 2px;
+    width: 14px;
+    border-radius: 50%;
+    background: var(--muted);
+    transition: left 140ms ease, background-color 140ms ease;
+}
+.warmup-switch-label input[type="checkbox"]:checked {
+    background: var(--accent);
+    border-color: var(--accent);
+}
+.warmup-switch-label input[type="checkbox"]:checked::before {
+    left: 18px;
+    background: var(--on-accent);
+}
+.warmup-hours-field {
+    display: inline-flex;
+    align-items: center;
+    gap: .4rem;
+    font-size: .82rem;
+    color: var(--muted);
+}
+.warmup-hours-field input {
+    width: 7.4rem;
+    min-height: 30px;
+    padding: .24rem .55rem;
+    font-size: .84rem;
+    font-variant-numeric: tabular-nums;
+    background: var(--canvas);
+}
+.seller-warmup-meta {
+    margin-top: .45rem;
+}
+.seller-warmup-meta small:empty {
+    display: none;
+}
 .bid-rate-line { display:block; font-weight:600; color:var(--ink); font-variant-numeric:tabular-nums; font-size:.9rem; }
 .bid-rate-sub { display:block; margin-top:.18rem; font-size:.76rem; color:var(--muted); }
 .bid-none-wrap { display:flex; flex-direction:column; gap:.35rem; }

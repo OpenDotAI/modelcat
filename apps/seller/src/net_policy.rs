@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::net::IpAddr;
 use std::path::Path;
-use std::sync::RwLock;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
@@ -18,6 +18,150 @@ use serde::{Deserialize, Serialize};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const NON_STREAMING_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const IP_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const CANARY_TIMEOUT: Duration = Duration::from_secs(8);
+pub const CANARY_TTL: Duration = Duration::from_secs(30);
+pub const CAT_RELAY_CANARY_URL: &str = "https://challenges.cloudflare.com/cdn-cgi/trace";
+pub const CUSTOM_PROXY_CANARY_URL: &str = "https://www.cloudflare.com/cdn-cgi/trace";
+
+/// Result of a pre-flight Cloudflare `/cdn-cgi/trace` egress verification.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EgressCanary {
+    pub ip: String,
+    pub loc: String,
+    pub checked_at_unix: i64,
+    #[serde(skip, default = "Instant::now")]
+    pub checked_at: Instant,
+}
+
+/// Returns true if `loc` (ISO-3166 alpha-2 country/region code) is a known
+/// restricted jurisdiction for OpenAI/Codex or Google/Antigravity/Gemini.
+pub fn is_restricted_region(provider: &str, loc: &str) -> bool {
+    let code = loc.trim().to_ascii_uppercase();
+    if code.is_empty() {
+        return true;
+    }
+    let _ = provider;
+    matches!(
+        code.as_str(),
+        "CN" | "HK" | "MO" | "RU" | "KP" | "IR" | "SY" | "CU"
+    )
+}
+
+/// Returns true if `target_url` addresses a loopback host (used to skip remote
+/// Cloudflare canary probes in local mock servers and offline unit tests).
+pub fn is_loopback_target(target_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(target_url.trim()) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let bare = host.trim_matches(['[', ']']);
+    if bare.eq_ignore_ascii_case("localhost") || bare.ends_with(".localhost") {
+        return true;
+    }
+    bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Parse Cloudflare `/cdn-cgi/trace` plain-text `key=value` output into `(ip, loc)`.
+pub fn parse_cdn_cgi_trace(body: &str) -> Result<(String, String)> {
+    let mut ip: Option<String> = None;
+    let mut loc: Option<String> = None;
+    for raw_line in body.lines() {
+        let line = raw_line.trim();
+        if let Some((key, val)) = line.split_once('=') {
+            match key.trim() {
+                "ip" => {
+                    let v = val.trim();
+                    if !v.is_empty() {
+                        ip = Some(v.to_owned());
+                    }
+                }
+                "loc" => {
+                    let v = val.trim();
+                    if !v.is_empty() {
+                        loc = Some(v.to_ascii_uppercase());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let ip_raw = ip.ok_or_else(|| anyhow!("cdn-cgi/trace response missing ip field"))?;
+    let parsed_ip: IpAddr = ip_raw
+        .parse()
+        .map_err(|_| anyhow!("cdn-cgi/trace returned invalid ip: {ip_raw:?}"))?;
+    let loc_val = loc.ok_or_else(|| anyhow!("cdn-cgi/trace response missing loc field"))?;
+    if loc_val.len() != 2 || !loc_val.bytes().all(|b| b.is_ascii_alphabetic()) {
+        bail!("cdn-cgi/trace returned invalid loc: {loc_val:?}");
+    }
+    Ok((parsed_ip.to_string(), loc_val))
+}
+
+fn canary_base_key(policy: &AccountNetworkPolicy) -> Option<String> {
+    match &policy.mode {
+        EgressMode::DedicatedProxy { proxy_url } => {
+            Some(format!("proxy:{}", normalize_proxy_url(proxy_url)))
+        }
+        EgressMode::CatRelay {
+            gateway_url,
+            region,
+            account_slot,
+            ..
+        } => Some(format!(
+            "cat_relay:{}|{}|{}",
+            gateway_url.trim(),
+            region.as_deref().unwrap_or("").trim().to_ascii_lowercase(),
+            account_slot.as_deref().unwrap_or("").trim(),
+        )),
+        EgressMode::Direct | EgressMode::InheritWorkspace => None,
+    }
+}
+
+fn expected_country_for_policy(
+    policy: &AccountNetworkPolicy,
+    explicit: Option<&str>,
+) -> Option<String> {
+    if let Some(cc) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(cc.to_ascii_uppercase());
+    }
+    if let EgressMode::CatRelay {
+        region: Some(r), ..
+    } = &policy.mode
+    {
+        let upper = r.trim().to_ascii_uppercase();
+        if upper.len() == 2
+            && upper.bytes().all(|b| b.is_ascii_alphabetic())
+            && upper != "EU"
+        {
+            return Some(upper);
+        }
+    }
+    None
+}
+
+fn validate_canary_region(
+    provider: &str,
+    canary: &EgressCanary,
+    expected_country: Option<&str>,
+) -> std::result::Result<(), String> {
+    if is_restricted_region(provider, &canary.loc) {
+        return Err(format!(
+            "egress region check failed: loc={} is restricted for {provider}",
+            canary.loc
+        ));
+    }
+    if let Some(expected) = expected_country {
+        if !canary.loc.eq_ignore_ascii_case(expected) {
+            return Err(format!(
+                "egress region check failed: loc={} does not match pinned region {}",
+                canary.loc,
+                expected.to_ascii_uppercase()
+            ));
+        }
+    }
+    Ok(())
+}
 
 fn default_true() -> bool {
     true
@@ -133,6 +277,8 @@ struct ClientKey {
 
 pub struct ProxyClientCache {
     clients: RwLock<HashMap<ClientKey, reqwest::Client>>,
+    canaries: RwLock<HashMap<String, EgressCanary>>,
+    canary_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl Default for ProxyClientCache {
@@ -145,7 +291,140 @@ impl ProxyClientCache {
     pub fn new() -> Self {
         Self {
             clients: RwLock::new(HashMap::new()),
+            canaries: RwLock::new(HashMap::new()),
+            canary_locks: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Return the most recently cached canary for an explicit proxy/relay policy, if any.
+    pub fn last_canary_for_policy(&self, policy: &AccountNetworkPolicy) -> Option<EgressCanary> {
+        let base_key = canary_base_key(policy)?;
+        self.canaries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&base_key)
+            .cloned()
+    }
+
+    /// Pre-flight fail-closed egress canary (`/cdn-cgi/trace`), cached for [`CANARY_TTL`] (30s).
+    ///
+    /// - Runs only for explicit proxy policies (`DedicatedProxy` / `CatRelay`), or when
+    ///   `override_probe_url` is explicitly provided by tests.
+    /// - Cleanly skips (`Ok(None)`) when `target_url` is loopback (`127.0.0.1` / `localhost` / `[::1]`)
+    ///   and neither `override_probe_url` nor `MODELCAT_CANARY_URL` is set.
+    /// - Fails closed (`Err(diagnostic)`) before any upstream OAuth/API request if the proxy is
+    ///   unreachable, returns non-2xx/invalid trace, resolves to a restricted region, or mismatches
+    ///   a pinned 2-letter region.
+    pub async fn verify_egress_canary(
+        &self,
+        policy: &AccountNetworkPolicy,
+        client: &reqwest::Client,
+        provider: &str,
+        target_url: &str,
+        expected_country: Option<&str>,
+        override_probe_url: Option<&str>,
+    ) -> std::result::Result<Option<EgressCanary>, String> {
+        let env_probe = std::env::var("MODELCAT_CANARY_URL")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let explicit_probe = override_probe_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or(env_probe);
+
+        let requires_canary = matches!(
+            policy.mode,
+            EgressMode::DedicatedProxy { .. } | EgressMode::CatRelay { .. }
+        );
+        if !requires_canary && override_probe_url.is_none() {
+            return Ok(None);
+        }
+        if is_loopback_target(target_url) && explicit_probe.is_none() {
+            return Ok(None);
+        }
+
+        let probe_url = explicit_probe.unwrap_or_else(|| match policy.mode {
+            EgressMode::CatRelay { .. } => CAT_RELAY_CANARY_URL.to_owned(),
+            _ => CUSTOM_PROXY_CANARY_URL.to_owned(),
+        });
+        let expected_cc = expected_country_for_policy(policy, expected_country);
+        let base_key = canary_base_key(policy);
+        let cache_key = match &base_key {
+            Some(base) => format!("{base}@{probe_url}"),
+            None => format!("direct@{probe_url}"),
+        };
+
+        if let Some(cached) = self
+            .canaries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key)
+            .filter(|entry| entry.checked_at.elapsed() < CANARY_TTL)
+            .cloned()
+        {
+            validate_canary_region(provider, &cached, expected_cc.as_deref())?;
+            return Ok(Some(cached));
+        }
+
+        let lock = {
+            let mut locks = self.canary_locks.lock().unwrap_or_else(|e| e.into_inner());
+            locks
+                .entry(cache_key.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let _inflight = lock.lock().await;
+
+        if let Some(cached) = self
+            .canaries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key)
+            .filter(|entry| entry.checked_at.elapsed() < CANARY_TTL)
+            .cloned()
+        {
+            validate_canary_region(provider, &cached, expected_cc.as_deref())?;
+            return Ok(Some(cached));
+        }
+
+        let resp = client
+            .get(&probe_url)
+            .timeout(CANARY_TIMEOUT)
+            .send()
+            .await
+            .map_err(|err| format!("egress canary probe failed: {err}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!(
+                "egress canary probe failed: HTTP {}",
+                status.as_u16()
+            ));
+        }
+        let body = resp
+            .text()
+            .await
+            .map_err(|err| format!("egress canary probe read failed: {err}"))?;
+        let (ip, loc) = parse_cdn_cgi_trace(&body)
+            .map_err(|err| format!("egress canary parse failed: {err}"))?;
+
+        let canary = EgressCanary {
+            ip,
+            loc,
+            checked_at_unix: crate::state::now(),
+            checked_at: Instant::now(),
+        };
+        {
+            let mut guard = self.canaries.write().unwrap_or_else(|e| e.into_inner());
+            guard.insert(cache_key, canary.clone());
+            if let Some(base) = base_key {
+                guard.insert(base, canary.clone());
+            }
+        }
+
+        validate_canary_region(provider, &canary, expected_cc.as_deref())?;
+        Ok(Some(canary))
     }
 
     /// Resolve effective proxy URL according to policy + workspace config.
@@ -796,5 +1075,162 @@ mod tests {
         json_handle.abort();
         err_handle.abort();
         bad_handle.abort();
+    }
+
+    #[test]
+    fn parse_cdn_cgi_trace_and_region_policy() {
+        let trace = "fl=114f12\nh=challenges.cloudflare.com\nip=203.0.113.45\nts=1733136000.123\nvisit_scheme=https\nuag=ModelCat\ncolo=ICN\nsliver=none\nhttp=http/2\nloc=kr\ntls=TLSv1.3\n";
+        let (ip, loc) = parse_cdn_cgi_trace(trace).unwrap();
+        assert_eq!(ip, "203.0.113.45");
+        assert_eq!(loc, "KR");
+
+        assert!(is_restricted_region("codex", "CN"));
+        assert!(is_restricted_region("codex", "hk"));
+        assert!(is_restricted_region("antigravity", "RU"));
+        assert!(is_restricted_region("antigravity", "IR"));
+        assert!(!is_restricted_region("codex", "KR"));
+        assert!(!is_restricted_region("antigravity", "US"));
+        assert!(!is_restricted_region("codex", "SG"));
+
+        assert!(parse_cdn_cgi_trace("loc=KR\n").is_err());
+        assert!(parse_cdn_cgi_trace("ip=203.0.113.45\n").is_err());
+        assert!(parse_cdn_cgi_trace("ip=not-an-ip\nloc=KR\n").is_err());
+
+        assert!(is_loopback_target("http://127.0.0.1:8080/v1/responses"));
+        assert!(is_loopback_target("http://localhost:19701/v1"));
+        assert!(is_loopback_target("http://[::1]:8080/"));
+        assert!(!is_loopback_target("https://chatgpt.com/backend-api/codex/responses"));
+    }
+
+    #[tokio::test]
+    async fn verify_egress_canary_caches_30s_and_fails_closed_on_restricted_or_dead_proxy() {
+        let kr_trace = "fl=10f1\nip=198.51.100.77\nloc=KR\n";
+        let cn_trace = "fl=10f2\nip=198.51.100.88\nloc=CN\n";
+
+        let (kr_proxy, kr_hits, kr_handle) = spawn_mock_proxy("200 OK", kr_trace).await;
+        let (cn_proxy, cn_hits, cn_handle) = spawn_mock_proxy("200 OK", cn_trace).await;
+
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let cache = ProxyClientCache::new();
+        let workspace = Config::default();
+
+        // 1. KR proxy passes and caches for 30s (second call hits cache, zero extra proxy requests).
+        let kr_policy = AccountNetworkPolicy {
+            mode: EgressMode::DedicatedProxy {
+                proxy_url: format!("http://{kr_proxy}"),
+            },
+            strict_egress_lock: true,
+            ip_probe_url: None,
+        };
+        let kr_client = cache.client_for(&kr_policy, &workspace, false).unwrap();
+        let first = cache
+            .verify_egress_canary(
+                &kr_policy,
+                &kr_client,
+                "codex",
+                "https://chatgpt.com/backend-api/codex/responses",
+                None,
+                Some("http://canary.fixture.invalid/cdn-cgi/trace"),
+            )
+            .await
+            .unwrap()
+            .expect("KR canary should return Some");
+        assert_eq!(first.ip, "198.51.100.77");
+        assert_eq!(first.loc, "KR");
+        assert_eq!(kr_hits.load(Ordering::SeqCst), 1);
+
+        let second = cache
+            .verify_egress_canary(
+                &kr_policy,
+                &kr_client,
+                "codex",
+                "https://chatgpt.com/backend-api/codex/responses",
+                None,
+                Some("http://canary.fixture.invalid/cdn-cgi/trace"),
+            )
+            .await
+            .unwrap()
+            .expect("cached KR canary");
+        assert_eq!(second.ip, "198.51.100.77");
+        assert_eq!(kr_hits.load(Ordering::SeqCst), 1, "30s cache must coalesce repeated probes");
+
+        // Pinned region mismatch (expected US, actual KR) fails closed.
+        let mismatch = cache
+            .verify_egress_canary(
+                &kr_policy,
+                &kr_client,
+                "codex",
+                "https://chatgpt.com/backend-api/codex/responses",
+                Some("US"),
+                Some("http://canary.fixture.invalid/cdn-cgi/trace"),
+            )
+            .await
+            .expect_err("region mismatch must fail closed");
+        assert!(mismatch.contains("loc=KR"));
+
+        // 2. CN restricted region fails closed.
+        let cn_policy = AccountNetworkPolicy {
+            mode: EgressMode::DedicatedProxy {
+                proxy_url: format!("http://{cn_proxy}"),
+            },
+            strict_egress_lock: true,
+            ip_probe_url: None,
+        };
+        let cn_client = cache.client_for(&cn_policy, &workspace, false).unwrap();
+        let cn_err = cache
+            .verify_egress_canary(
+                &cn_policy,
+                &cn_client,
+                "codex",
+                "https://chatgpt.com/backend-api/codex/responses",
+                None,
+                Some("http://canary.fixture.invalid/cdn-cgi/trace"),
+            )
+            .await
+            .expect_err("CN must be rejected fail-closed");
+        assert!(cn_err.contains("egress region check failed: loc=CN"));
+        assert_eq!(cn_hits.load(Ordering::SeqCst), 1);
+
+        // 3. Unreachable proxy fails closed.
+        let dead_policy = AccountNetworkPolicy {
+            mode: EgressMode::DedicatedProxy {
+                proxy_url: format!("http://{dead_addr}"),
+            },
+            strict_egress_lock: true,
+            ip_probe_url: None,
+        };
+        let dead_client = cache.client_for(&dead_policy, &workspace, false).unwrap();
+        let dead_err = cache
+            .verify_egress_canary(
+                &dead_policy,
+                &dead_client,
+                "antigravity",
+                "https://cloudcode-pa.googleapis.com",
+                None,
+                Some("http://canary.fixture.invalid/cdn-cgi/trace"),
+            )
+            .await
+            .expect_err("dead proxy must fail closed");
+        assert!(dead_err.contains("egress canary probe failed"));
+
+        // 4. Loopback target cleanly skips canary when no override URL is given.
+        let skipped = cache
+            .verify_egress_canary(
+                &dead_policy,
+                &dead_client,
+                "codex",
+                "http://127.0.0.1:9999/v1/responses",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(skipped.is_none());
+
+        kr_handle.abort();
+        cn_handle.abort();
     }
 }
