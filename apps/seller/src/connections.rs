@@ -3149,9 +3149,14 @@ pub(crate) async fn test_connection(
     {
         Ok(p) => p,
         Err(err) => {
+            let status = if matches!(err, crate::net_policy::EgressError::CatRelayBridgeFailed(_)) {
+                "proxy_unreachable"
+            } else {
+                "proxy_misconfigured"
+            };
             return build_report(
                 false,
-                "proxy_misconfigured",
+                status,
                 None,
                 Some(false),
                 None,

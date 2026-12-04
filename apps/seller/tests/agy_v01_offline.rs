@@ -1945,6 +1945,24 @@ impl MockCatGateway {
                 };
                 let conn_state = state.clone();
                 tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut stream = stream;
+                    let mut peek_buf = [0u8; 256];
+                    if let Ok(n) = stream.peek(&mut peek_buf).await {
+                        let preview = String::from_utf8_lossy(&peek_buf[..n]);
+                        if preview.starts_with("GET /market/api/egress/profile") {
+                            let mut discard = [0u8; 2048];
+                            let _ = stream.read(&mut discard).await;
+                            let _ = stream
+                                .write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                            let _ = stream.shutdown().await;
+                            return;
+                        }
+                    }
+
                     let chosen_target: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
                     let chosen_cb = Arc::clone(&chosen_target);
                     let cb = move |req: &WsRequest,

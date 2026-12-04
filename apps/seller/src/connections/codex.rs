@@ -315,10 +315,11 @@ pub(crate) async fn browser_launch(State(app): State<Arc<App>>, Path(id): Path<S
                 "auto" => asale_client_core::http::auto_proxy().unwrap_or_else(|| "auto".into()),
                 setting => setting.to_owned(),
             },
-            EgressMode::DedicatedProxy { proxy_url } => proxy_url.clone(),
-            EgressMode::CatRelay { .. } => String::new(),
+            EgressMode::DedicatedProxy { .. } | EgressMode::CatRelay { .. } => {
+                return reply(Err(anyhow!("出口代理配置无效：未解析到有效代理地址")));
+            }
         },
-        Err(_) => String::new(),
+        Err(err) => return reply(Err(anyhow!("出口代理配置无效：{err}"))),
     };
     let mut response = Json(json!({"url":url, "proxy":proxy})).into_response();
     response
@@ -2199,5 +2200,84 @@ mod tests {
             .expect("WS rate_limits frame must populate pool codex_quota");
         assert_eq!(observed.primary_used_percent, Some(74.0));
         assert_eq!(observed.secondary_used_percent, Some(22.0));
+    }
+
+    #[test]
+    fn codex_browser_launch_fails_closed_when_cat_relay_proxy_fails() {
+        crate::testenv::with_temp_data_dir("codex-browser-launch-fail-closed", || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                use axum::{routing::get, Router};
+
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let srv = tokio::spawn(async move {
+                    let app = Router::new().route(
+                        "/market/api/egress/profile",
+                        get(|| async {
+                            (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                r#"{"error":{"code":"egress_node_unavailable","message":"node offline"}}"#,
+                            )
+                        }),
+                    );
+                    axum::serve(listener, app).await.unwrap();
+                });
+
+                let app = App::open_for_mode(true).await.unwrap();
+                let flow_id = "codex-fail-closed-flow".to_owned();
+                {
+                    let mut slot = app.codex_device.lock().await;
+                    let started = Instant::now();
+                    *slot = Some(Pending {
+                        id: flow_id.clone(),
+                        outcome: None,
+                        started,
+                        next_poll: started + Duration::from_secs(5),
+                        interval: Duration::from_secs(5),
+                        browser: None,
+                        device: String::new(),
+                        code: String::new(),
+                        label: "Codex CAT Offline".into(),
+                        target: None,
+                        network_policy: AccountNetworkPolicy {
+                            mode: EgressMode::CatRelay {
+                                gateway_url: format!("http://{addr}"),
+                                region: Some("kr".into()),
+                                account_slot: None,
+                                auth_key_ref: None,
+                            },
+                            strict_egress_lock: true,
+                            ip_probe_url: None,
+                        },
+                        cat_relay_key: Some("sk-cat-offline".into()),
+                        transient_poll_errors: 0,
+                    });
+                }
+
+                let launch_resp =
+                    browser_launch(State(app.clone()), Path(flow_id.clone())).await;
+                assert_eq!(
+                    launch_resp.status(),
+                    StatusCode::BAD_REQUEST,
+                    "browser_launch must fail closed (400) instead of falling back to empty proxy"
+                );
+                let body = axum::body::to_bytes(launch_resp.into_body(), 4096)
+                    .await
+                    .unwrap();
+                let json_body: Value = serde_json::from_slice(&body).unwrap();
+                let err_msg = json_body["error"]["message"]
+                    .as_str()
+                    .or_else(|| json_body["error"].as_str())
+                    .unwrap_or("");
+                assert!(
+                    err_msg.contains("出口代理配置无效")
+                        && err_msg.contains("egress_node_unavailable"),
+                    "unexpected error payload: {json_body}"
+                );
+
+                let _ = cancel(State(app), Path(flow_id)).await;
+                srv.abort();
+            });
+        });
     }
 }

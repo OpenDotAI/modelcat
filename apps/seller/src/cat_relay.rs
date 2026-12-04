@@ -17,8 +17,9 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -46,6 +47,7 @@ const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const CAT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const CAT_REGIONS_TIMEOUT: Duration = Duration::from_secs(8);
 const HALF_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const PROFILE_CACHE_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayRegionInfo {
@@ -378,14 +380,27 @@ struct BridgeEntry {
     proxy_url: String,
     shutdown: watch::Sender<bool>,
     accept_task: tokio::task::JoinHandle<()>,
+    /// Timestamp of the last `/market/api/egress/profile` check that authorized
+    /// this WSS fallback (`None` when created directly via `ensure_wss_proxy` or
+    /// `MODELCAT_DISABLE_ANYTLS=1`).
+    profile_checked_at: Option<Instant>,
+}
+
+#[derive(Clone, Debug)]
+struct AnyTlsCacheEntry {
+    proxy_url: String,
+    seat_key: crate::singbox_engine::SingBoxKey,
+    checked_at: Instant,
 }
 
 /// Manages cached local loopback HTTP proxy listeners backed by either
 /// embedded `sing-box` (`anytls`) or CAT relay WebSockets.
 pub struct CatRelayManager {
     bridges: Mutex<HashMap<RelayKey, BridgeEntry>>,
-    anytls_cache: Mutex<HashMap<RelayKey, String>>,
+    anytls_cache: Mutex<HashMap<RelayKey, AnyTlsCacheEntry>>,
     singbox: Arc<crate::singbox_engine::SingBoxManager>,
+    profile_ttl: Duration,
+    generation: AtomicU64,
 }
 
 impl Default for CatRelayManager {
@@ -401,13 +416,6 @@ fn is_anytls_disabled() -> bool {
         .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"))
 }
 
-fn is_loopback_gateway(normalized_gateway: &str) -> bool {
-    reqwest::Url::parse(normalized_gateway)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_owned))
-        .is_some_and(|h| matches!(h.as_str(), "127.0.0.1" | "localhost" | "[::1]"))
-}
-
 impl CatRelayManager {
     pub fn new() -> Self {
         Self::with_singbox(Arc::new(crate::singbox_engine::SingBoxManager::new()))
@@ -418,16 +426,75 @@ impl CatRelayManager {
             bridges: Mutex::new(HashMap::new()),
             anytls_cache: Mutex::new(HashMap::new()),
             singbox,
+            profile_ttl: PROFILE_CACHE_TTL,
+            generation: AtomicU64::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_singbox_and_ttl(
+        singbox: Arc<crate::singbox_engine::SingBoxManager>,
+        profile_ttl: Duration,
+    ) -> Self {
+        Self {
+            bridges: Mutex::new(HashMap::new()),
+            anytls_cache: Mutex::new(HashMap::new()),
+            singbox,
+            profile_ttl,
+            generation: AtomicU64::new(0),
+        }
+    }
+
+    fn stop_wss_bridge(&self, key: &RelayKey) {
+        let mut guard = self.bridges.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.remove(key) {
+            let _ = entry.shutdown.send(true);
+            entry.accept_task.abort();
+        }
+    }
+
+    fn evict_anytls_and_stop(
+        &self,
+        key: &RelayKey,
+        prev_seat_key: Option<&crate::singbox_engine::SingBoxKey>,
+        force_stop_seat: bool,
+    ) {
+        let mut seats_to_stop = Vec::new();
+        {
+            let mut guard = self.anytls_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let mut candidates = Vec::new();
+            if let Some(removed) = guard.remove(key) {
+                candidates.push(removed.seat_key);
+            }
+            if let Some(prev) = prev_seat_key {
+                if !candidates.iter().any(|k| k == prev) {
+                    candidates.push(prev.clone());
+                }
+            }
+            if force_stop_seat && !candidates.is_empty() {
+                guard.retain(|_, entry| !candidates.iter().any(|c| c == &entry.seat_key));
+                seats_to_stop = candidates;
+            } else {
+                for seat_key in candidates {
+                    let still_used = guard.values().any(|entry| entry.seat_key == seat_key);
+                    if !still_used {
+                        seats_to_stop.push(seat_key);
+                    }
+                }
+            }
+        }
+        for seat_key in seats_to_stop {
+            self.singbox.stop_by_key(&seat_key);
         }
     }
 
     /// Return a cached (or newly bound) loopback proxy URL (`http://127.0.0.1:<port>`)
     /// keyed by `(gateway_url, token_sha256, region, account_slot)`.
     ///
-    /// Automatically probes CAT `/market/api/egress/profile` first:
+    /// Automatically probes CAT `/market/api/egress/profile` (revalidated every 60s):
     /// - `anytls` seat + available `sing-box` binary -> embedded `sing-box` `LocalProxy`
-    /// - `503 egress_node_unavailable` -> **STRICT FAIL-CLOSED `Err`**
-    /// - `wss_relay` or `404` -> seamless fallback to loopback HTTP CONNECT -> WSS bridge
+    /// - `503 egress_node_unavailable` / `401` / `403` / transport error -> **STRICT FAIL-CLOSED `Err`**
+    /// - `wss_relay`, `404`, or `MODELCAT_DISABLE_ANYTLS=1` -> loopback HTTP CONNECT -> WSS bridge
     pub async fn ensure_proxy(
         &self,
         gateway_url: &str,
@@ -449,35 +516,53 @@ impl CatRelayManager {
         account_slot: Option<&str>,
         node_id: Option<&str>,
     ) -> Result<String, String> {
+        let start_gen = self.generation.load(Ordering::Acquire);
         let (key, normalized_gateway, normalized_region, token_trimmed, normalized_slot) =
             Self::prepare_key(gateway_url, token, region, account_slot)?;
 
-        // Fast path 1: reuse live cached WSS bridge.
+        let anytls_disabled = is_anytls_disabled();
+
+        // Fast path 1: reuse live cached WSS bridge while within profile revalidation TTL
+        // (or unconditionally when MODELCAT_DISABLE_ANYTLS=1).
         {
             let guard = self.bridges.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = guard.get(&key) {
                 if !entry.accept_task.is_finished() {
-                    return Ok(entry.proxy_url.clone());
+                    let fresh = anytls_disabled
+                        || entry
+                            .profile_checked_at
+                            .is_some_and(|checked_at| checked_at.elapsed() < self.profile_ttl);
+                    if fresh {
+                        return Ok(entry.proxy_url.clone());
+                    }
                 }
             }
         }
 
-        // Fast path 2: reuse live cached embedded sing-box (`anytls`) instance.
-        {
+        // Fast path 2: reuse live cached embedded sing-box (`anytls`) instance while within TTL.
+        let mut prev_anytls_seat: Option<crate::singbox_engine::SingBoxKey> = None;
+        if !anytls_disabled {
             let mut guard = self.anytls_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(cached_url) = guard.get(&key) {
-                if self.singbox.is_proxy_url_alive(cached_url) {
-                    return Ok(cached_url.clone());
+            if let Some(cached) = guard.get(&key).cloned() {
+                let alive = self.singbox.is_proxy_url_alive(&cached.proxy_url);
+                if alive && cached.checked_at.elapsed() < self.profile_ttl {
+                    return Ok(cached.proxy_url);
+                }
+                if alive {
+                    // TTL expired: remember the existing seat key so we can seamlessly
+                    // reuse it if unchanged, rotate cleanly if changed, or stop it on error/revocation.
+                    prev_anytls_seat = Some(cached.seat_key);
+                } else {
+                    guard.remove(&key);
                 }
             }
-            guard.remove(&key);
         }
 
         // Probe CAT `/market/api/egress/profile` unless explicitly disabled.
-        if !is_anytls_disabled() {
+        let profile_checked_at = if !anytls_disabled {
             use crate::singbox_engine::{
                 fetch_egress_profile, find_singbox_binary, EgressAuth, EgressProfileError,
-                EgressProfileOutcome, EngineMode,
+                EgressProfileOutcome, EngineMode, SingBoxKey,
             };
 
             let auth = match node_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -493,17 +578,66 @@ impl CatRelayManager {
             {
                 Ok(EgressProfileOutcome::AnyTls(profile)) => {
                     if find_singbox_binary().is_some() {
-                        let proxy_url = self
+                        let new_seat_key = SingBoxKey::from_profile(
+                            &normalized_gateway,
+                            &profile,
+                            EngineMode::LocalProxy,
+                        );
+                        let proxy_url = match self
                             .singbox
                             .ensure_proxy(&normalized_gateway, &profile, EngineMode::LocalProxy)
-                            .await?;
-                        self.anytls_cache
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(key, proxy_url.clone());
+                            .await
+                        {
+                            Ok(u) => u,
+                            Err(err) => {
+                                self.evict_anytls_and_stop(&key, prev_anytls_seat.as_ref(), false);
+                                self.stop_wss_bridge(&key);
+                                return Err(err);
+                            }
+                        };
+
+                        let mut stale_seats = Vec::new();
+                        {
+                            let mut guard =
+                                self.anytls_cache.lock().unwrap_or_else(|e| e.into_inner());
+                            if self.generation.load(Ordering::Acquire) != start_gen {
+                                drop(guard);
+                                self.singbox.stop_by_key(&new_seat_key);
+                                return Err("CAT 中继管理器已关闭".into());
+                            }
+                            let replaced = guard.insert(
+                                key.clone(),
+                                AnyTlsCacheEntry {
+                                    proxy_url: proxy_url.clone(),
+                                    seat_key: new_seat_key.clone(),
+                                    checked_at: Instant::now(),
+                                },
+                            );
+                            for old in [
+                                prev_anytls_seat,
+                                replaced.map(|r| r.seat_key),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            {
+                                if old != new_seat_key
+                                    && !stale_seats.contains(&old)
+                                    && !guard.values().any(|e| e.seat_key == old)
+                                {
+                                    stale_seats.push(old);
+                                }
+                            }
+                        }
+                        for old_seat in stale_seats {
+                            self.singbox.stop_by_key(&old_seat);
+                        }
+                        self.stop_wss_bridge(&key);
                         return Ok(proxy_url);
                     }
+
+                    self.evict_anytls_and_stop(&key, prev_anytls_seat.as_ref(), false);
                     if !profile.fallback_wss_relay {
+                        self.stop_wss_bridge(&key);
                         return Err(
                             "已分配专属出口节点，但未找到内置代理引擎（sing-box），且服务端未允许回退中继"
                                 .into(),
@@ -514,38 +648,44 @@ impl CatRelayManager {
                         region = %profile.region,
                         "CAT returned anytls profile but sing-box binary not found; falling back to WSS relay"
                     );
+                    Some(Instant::now())
                 }
                 Ok(EgressProfileOutcome::WssRelayFallback) => {
-                    // No anytls seat assigned or older CAT server (404) -> use WSS relay bridge.
+                    // No anytls seat assigned, seat revoked, or older CAT server (404) -> stop any old sing-box child and use WSS relay bridge.
+                    self.evict_anytls_and_stop(&key, prev_anytls_seat.as_ref(), false);
+                    Some(Instant::now())
                 }
                 Err(EgressProfileError::NodeUnavailable { code, message }) => {
-                    // STRICT FAIL-CLOSED: never fall back to WSS relay or direct host IP!
+                    // STRICT FAIL-CLOSED: stop any cached child/bridge immediately!
+                    self.evict_anytls_and_stop(&key, prev_anytls_seat.as_ref(), true);
+                    self.stop_wss_bridge(&key);
                     return Err(format!("CAT 专属出口节点离线（{code}）：{message}"));
                 }
                 Err(EgressProfileError::AuthFailed { status, message }) => {
+                    self.evict_anytls_and_stop(&key, prev_anytls_seat.as_ref(), false);
+                    self.stop_wss_bridge(&key);
                     return Err(format!(
                         "CAT 出口配置鉴权失败（HTTP {status}）：{message}"
                     ));
                 }
-                Err(EgressProfileError::UnexpectedStatus { status: 400, .. })
-                | Err(EgressProfileError::Transport(_))
-                    if is_loopback_gateway(&normalized_gateway) =>
-                {
-                    // Preserve offline WS-only / dead-port loopback mock tests: WSS bridge itself
-                    // remains strictly fail-closed (returns 502 with zero direct/env fallback).
-                }
                 Err(other) => {
+                    self.evict_anytls_and_stop(&key, prev_anytls_seat.as_ref(), false);
+                    self.stop_wss_bridge(&key);
                     return Err(format!("获取 CAT 出口配置失败：{other}"));
                 }
             }
-        }
+        } else {
+            None
+        };
 
         self.ensure_wss_bridge_inner(
+            start_gen,
             key,
             normalized_gateway,
             token_trimmed,
             normalized_region,
             normalized_slot,
+            profile_checked_at,
         )
         .await
     }
@@ -558,14 +698,17 @@ impl CatRelayManager {
         region: Option<&str>,
         account_slot: Option<&str>,
     ) -> Result<String, String> {
+        let start_gen = self.generation.load(Ordering::Acquire);
         let (key, normalized_gateway, normalized_region, token_trimmed, normalized_slot) =
             Self::prepare_key(gateway_url, token, region, account_slot)?;
         self.ensure_wss_bridge_inner(
+            start_gen,
             key,
             normalized_gateway,
             token_trimmed,
             normalized_region,
             normalized_slot,
+            None,
         )
         .await
     }
@@ -605,18 +748,27 @@ impl CatRelayManager {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn ensure_wss_bridge_inner(
         &self,
+        start_gen: u64,
         key: RelayKey,
         normalized_gateway: String,
         token_trimmed: String,
         normalized_region: Option<String>,
         normalized_slot: Option<String>,
+        profile_checked_at: Option<Instant>,
     ) -> Result<String, String> {
         {
-            let guard = self.bridges.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = guard.get(&key) {
+            let mut guard = self.bridges.lock().unwrap_or_else(|e| e.into_inner());
+            if self.generation.load(Ordering::Acquire) != start_gen {
+                return Err("CAT 中继管理器已关闭".into());
+            }
+            if let Some(entry) = guard.get_mut(&key) {
                 if !entry.accept_task.is_finished() {
+                    if profile_checked_at.is_some() {
+                        entry.profile_checked_at = profile_checked_at;
+                    }
                     return Ok(entry.proxy_url.clone());
                 }
             }
@@ -631,8 +783,15 @@ impl CatRelayManager {
         let proxy_url = format!("http://{local_addr}");
 
         let mut guard = self.bridges.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.get(&key) {
+        if self.generation.load(Ordering::Acquire) != start_gen {
+            drop(listener);
+            return Err("CAT 中继管理器已关闭".into());
+        }
+        if let Some(entry) = guard.get_mut(&key) {
             if !entry.accept_task.is_finished() {
+                if profile_checked_at.is_some() {
+                    entry.profile_checked_at = profile_checked_at;
+                }
                 drop(listener);
                 return Ok(entry.proxy_url.clone());
             }
@@ -653,6 +812,7 @@ impl CatRelayManager {
                 proxy_url: proxy_url.clone(),
                 shutdown: shutdown_tx,
                 accept_task,
+                profile_checked_at,
             },
         );
         Ok(proxy_url)
@@ -671,6 +831,7 @@ impl CatRelayManager {
 
     /// Gracefully stop all local CAT relay listeners, embedded `sing-box` instances, and active tunnel tasks.
     pub fn shutdown(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
         let mut guard = self.bridges.lock().unwrap_or_else(|e| e.into_inner());
         for (_, entry) in guard.drain() {
             let _ = entry.shutdown.send(true);
@@ -1194,6 +1355,23 @@ mod tests {
                 };
                 let conn_state = state.clone();
                 tokio::spawn(async move {
+                    let mut stream = stream;
+                    let mut peek_buf = [0u8; 256];
+                    if let Ok(n) = stream.peek(&mut peek_buf).await {
+                        let preview = String::from_utf8_lossy(&peek_buf[..n]);
+                        if preview.starts_with("GET /market/api/egress/profile") {
+                            let mut discard = [0u8; 2048];
+                            let _ = stream.read(&mut discard).await;
+                            let _ = stream
+                                .write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                            let _ = stream.shutdown().await;
+                            return;
+                        }
+                    }
+
                     let chosen_target: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
                     let chosen_cb = Arc::clone(&chosen_target);
                     let cb = move |req: &WsRequest, resp: WsResponse| -> Result<WsResponse, ErrorResponse> {
@@ -1484,8 +1662,34 @@ mod tests {
             "ALL_PROXY",
         ]);
 
-        let (decoy_addr, decoy_hits, decoy_handle) =
-            spawn_http_target(r#"{"ip":"198.51.100.77"}"#).await;
+        let decoy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let decoy_addr = decoy_listener.local_addr().unwrap();
+        let decoy_hits = Arc::new(AtomicUsize::new(0));
+        let decoy_hits_bg = Arc::clone(&decoy_hits);
+        let decoy_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = decoy_listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&decoy_hits_bg);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req_head = String::from_utf8_lossy(&buf[..n]);
+                    // Ignore unrelated background NpmVersion probes from concurrent tests in the same process.
+                    if !req_head.contains("registry.npmjs.org") {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let body = r#"{"ip":"198.51.100.77"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
         let decoy_url = format!("http://{decoy_addr}");
         std::env::set_var("HTTPS_PROXY", &decoy_url);
         std::env::set_var("HTTP_PROXY", &decoy_url);
@@ -1536,12 +1740,21 @@ mod tests {
             "got: {out:?}"
         );
 
-        // 3) Dead/unreachable CAT gateway -> 502 Bad Gateway with 0 decoy hits
+        // 3) Dead/unreachable CAT gateway:
+        //    - ensure_proxy() fails closed immediately (no loopback Transport fallback to WSS!)
+        //    - direct WSS bridge (ensure_wss_proxy) returns 502 Bad Gateway with 0 decoy hits
         let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dead_addr = dead_listener.local_addr().unwrap();
         drop(dead_listener);
+        assert!(
+            manager
+                .ensure_proxy(&format!("http://{dead_addr}"), "sk-cat-valid", Some("sg"), None)
+                .await
+                .is_err(),
+            "unreachable loopback CAT gateway must fail closed on ensure_proxy"
+        );
         let dead_proxy = manager
-            .ensure_proxy(&format!("http://{dead_addr}"), "sk-cat-valid", Some("sg"), None)
+            .ensure_wss_proxy(&format!("http://{dead_addr}"), "sk-cat-valid", Some("sg"), None)
             .await
             .unwrap();
         let addr_dead: SocketAddr = dead_proxy.strip_prefix("http://").unwrap().parse().unwrap();
@@ -1850,6 +2063,177 @@ while True:
         assert_eq!(manager.active_bridge_count(), 0);
         assert_eq!(sb.active_count(), 0);
 
+        server.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn profile_cache_ttl_revalidates_rotates_revokes_and_fails_closed_stopping_old_child() {
+        use axum::{routing::get, Router};
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lock = crate::codex_catalog::HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore = EnvRestore::capture(&["MODELCAT_SINGBOX_BIN", "MODELCAT_DISABLE_ANYTLS"]);
+        std::env::remove_var("MODELCAT_DISABLE_ANYTLS");
+
+        let tmp = std::env::temp_dir().join(format!("mc-cat-ttl-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mock_bin = tmp.join("mock-sing-box");
+        let script = r#"#!/usr/bin/env python3
+import json, signal, socket, sys, time
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+cfg_path = sys.argv[sys.argv.index("-c") + 1]
+with open(cfg_path, "r") as f:
+    cfg = json.load(f)
+port = cfg["inbounds"][0]["listen_port"]
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", port))
+s.listen(8)
+while True:
+    try:
+        conn, _ = s.accept()
+        conn.close()
+    except Exception:
+        time.sleep(0.05)
+"#;
+        std::fs::write(&mock_bin, script).unwrap();
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("MODELCAT_SINGBOX_BIN", &mock_bin);
+
+        // Dynamic mock response controlled by test stages:
+        // 0 = seat A, 1 = seat B (rotated), 2 = 503 offline, 3 = seat C, 4 = wss_relay revoked
+        let stage = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stage_srv = Arc::clone(&stage);
+        let hits_srv = Arc::clone(&hits);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/market/api/egress/profile",
+                get(move || {
+                    let stage_srv = Arc::clone(&stage_srv);
+                    let hits_srv = Arc::clone(&hits_srv);
+                    async move {
+                        hits_srv.fetch_add(1, Ordering::SeqCst);
+                        match stage_srv.load(Ordering::SeqCst) {
+                            0 => (
+                                axum::http::StatusCode::OK,
+                                r#"{"mode":"anytls","seat_id":"es_a","node_id":"en_1","region":"kr","ip_type":"isp","tier":"dedicated","node_status":"online","anytls":{"server":"a.example.net","server_port":8443,"sni":"a.example.net","username":"u1","password":"pw-a","insecure":false},"rules":{"ai_processes":["Claude"],"ai_domains":["claude.ai"]},"fallback_wss_relay":true}"#,
+                            ),
+                            1 => (
+                                axum::http::StatusCode::OK,
+                                r#"{"mode":"anytls","seat_id":"es_b","node_id":"en_2","region":"kr","ip_type":"isp","tier":"dedicated","node_status":"online","anytls":{"server":"b.example.net","server_port":8443,"sni":"b.example.net","username":"u2","password":"pw-b","insecure":false},"rules":{"ai_processes":["Claude"],"ai_domains":["claude.ai"]},"fallback_wss_relay":true}"#,
+                            ),
+                            2 => (
+                                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                r#"{"error":{"code":"egress_node_unavailable","message":"node offline"}}"#,
+                            ),
+                            3 => (
+                                axum::http::StatusCode::OK,
+                                r#"{"mode":"anytls","seat_id":"es_c","node_id":"en_3","region":"kr","ip_type":"isp","tier":"dedicated","node_status":"online","anytls":{"server":"c.example.net","server_port":8443,"sni":"c.example.net","username":"u3","password":"pw-c","insecure":false},"rules":{"ai_processes":["Claude"],"ai_domains":["claude.ai"]},"fallback_wss_relay":true}"#,
+                            ),
+                            _ => (
+                                axum::http::StatusCode::OK,
+                                r#"{"mode":"wss_relay","fallback_wss_relay":true}"#,
+                            ),
+                        }
+                    }
+                }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let sb = Arc::new(crate::singbox_engine::SingBoxManager::with_runtime_dir(
+            tmp.join("sb-runtime"),
+        ));
+        let ttl = Duration::from_millis(80);
+        let manager = CatRelayManager::with_singbox_and_ttl(Arc::clone(&sb), ttl);
+        let base = format!("http://{addr}");
+
+        // 1) Initial fetch -> spawns seat A sing-box.
+        let p_a1 = manager
+            .ensure_proxy(&base, "sk-ttl", Some("kr"), None)
+            .await
+            .expect("seat A");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(sb.active_count(), 1);
+
+        // Within TTL -> cached with zero extra profile queries.
+        let p_a2 = manager
+            .ensure_proxy(&base, "sk-ttl", Some("kr"), None)
+            .await
+            .expect("cached seat A");
+        assert_eq!(p_a1, p_a2);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // 2) After TTL with unchanged seat -> revalidates and reuses live sing-box seamlessly.
+        tokio::time::sleep(ttl + Duration::from_millis(25)).await;
+        let p_a3 = manager
+            .ensure_proxy(&base, "sk-ttl", Some("kr"), None)
+            .await
+            .expect("revalidated seat A");
+        assert_eq!(p_a3, p_a1);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(sb.active_count(), 1);
+
+        // 3) Seat rotation after TTL -> spawns seat B and stops superseded seat A.
+        stage.store(1, Ordering::SeqCst);
+        tokio::time::sleep(ttl + Duration::from_millis(25)).await;
+        let p_b = manager
+            .ensure_proxy(&base, "sk-ttl", Some("kr"), None)
+            .await
+            .expect("rotated seat B");
+        assert_ne!(p_b, p_a1);
+        assert_eq!(sb.active_count(), 1);
+        assert!(!sb.is_proxy_url_alive(&p_a1), "old seat A child must be stopped");
+        assert!(sb.is_proxy_url_alive(&p_b));
+
+        // 4) 503 after TTL -> stops old seat B immediately and fails closed!
+        stage.store(2, Ordering::SeqCst);
+        tokio::time::sleep(ttl + Duration::from_millis(25)).await;
+        let err = manager
+            .ensure_proxy(&base, "sk-ttl", Some("kr"), None)
+            .await
+            .expect_err("503 after TTL must fail closed");
+        assert!(err.contains("egress_node_unavailable"), "got: {err}");
+        assert_eq!(sb.active_count(), 0, "old sing-box must stop on 503");
+        assert_eq!(manager.active_bridge_count(), 0);
+
+        // 5) Seat C -> revoked to wss_relay after TTL -> stops sing-box and switches to WSS bridge.
+        stage.store(3, Ordering::SeqCst);
+        let p_c = manager
+            .ensure_proxy(&base, "sk-ttl", Some("kr"), None)
+            .await
+            .expect("seat C");
+        assert_eq!(sb.active_count(), 1);
+
+        stage.store(4, Ordering::SeqCst);
+        tokio::time::sleep(ttl + Duration::from_millis(25)).await;
+        let p_wss = manager
+            .ensure_proxy(&base, "sk-ttl", Some("kr"), None)
+            .await
+            .expect("revoked to wss_relay");
+        assert_ne!(p_wss, p_c);
+        assert_eq!(sb.active_count(), 0, "revoked seat child must stop");
+        assert_eq!(manager.active_bridge_count(), 1);
+
+        // 6) Cached WSS fallback also revalidates after TTL and fails closed on 503.
+        stage.store(2, Ordering::SeqCst);
+        tokio::time::sleep(ttl + Duration::from_millis(25)).await;
+        let err_wss = manager
+            .ensure_proxy(&base, "sk-ttl", Some("kr"), None)
+            .await
+            .expect_err("503 after WSS TTL must fail closed");
+        assert!(err_wss.contains("egress_node_unavailable"), "got: {err_wss}");
+        assert_eq!(manager.active_bridge_count(), 0);
+
+        manager.shutdown();
         server.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }

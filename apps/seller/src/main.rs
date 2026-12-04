@@ -1126,6 +1126,29 @@ async fn probe_egress_canary_through_proxy(
     Ok((ip, loc, latency_ms))
 }
 
+fn verify_egress_canary_policy(
+    egress_ip: &str,
+    egress_loc: &str,
+    expected_region: Option<&str>,
+) -> Result<()> {
+    if channel_node::net_policy::is_restricted_region("egress_check", egress_loc) {
+        anyhow::bail!(
+            "egress check failed: ip={egress_ip} is in restricted jurisdiction loc={egress_loc}"
+        );
+    }
+    if let Some(raw_region) = expected_region.map(str::trim).filter(|s| !s.is_empty()) {
+        let upper = raw_region.to_ascii_uppercase();
+        if upper.len() == 2 && upper.bytes().all(|b| b.is_ascii_alphabetic()) && upper != "EU" {
+            if !egress_loc.eq_ignore_ascii_case(&upper) {
+                anyhow::bail!(
+                    "egress check failed: ip={egress_ip} reported loc={egress_loc}, expected region {upper}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn run_egress_cli(action: &EgressAction) -> Result<()> {
     use channel_node::singbox_engine::{
         detect_existing_tun_conflict, fetch_egress_profile, find_singbox_binary, EgressAuth,
@@ -1212,6 +1235,15 @@ async fn run_egress_cli(action: &EgressAction) -> Result<()> {
                     sb_manager.shutdown();
                     let _ = fs::remove_dir_all(&runtime_dir);
                     let (egress_ip, egress_loc, latency_ms) = probe_res?;
+                    let expected_region = region
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            let r = profile.region.trim();
+                            (!r.is_empty()).then_some(r)
+                        });
+                    verify_egress_canary_policy(&egress_ip, &egress_loc, expected_region)?;
 
                     println!(
                         "{}",
@@ -1243,6 +1275,7 @@ async fn run_egress_cli(action: &EgressAction) -> Result<()> {
                     let probe_res = probe_egress_canary_through_proxy(&proxy_url, probe_url).await;
                     relay_manager.shutdown();
                     let (egress_ip, egress_loc, latency_ms) = probe_res?;
+                    verify_egress_canary_policy(&egress_ip, &egress_loc, region.as_deref())?;
 
                     println!(
                         "{}",
@@ -1261,5 +1294,21 @@ async fn run_egress_cli(action: &EgressAction) -> Result<()> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::verify_egress_canary_policy;
+
+    #[test]
+    fn egress_canary_policy_rejects_restricted_and_mismatched_regions() {
+        assert!(verify_egress_canary_policy("1.2.3.4", "KR", Some("kr")).is_ok());
+        assert!(verify_egress_canary_policy("1.2.3.4", "DE", Some("eu")).is_ok());
+        assert!(verify_egress_canary_policy("1.2.3.4", "US", None).is_ok());
+        assert!(verify_egress_canary_policy("1.2.3.4", "CN", None).is_err());
+        assert!(verify_egress_canary_policy("1.2.3.4", "CN", Some("cn")).is_err());
+        assert!(verify_egress_canary_policy("1.2.3.4", "HK", Some("hk")).is_err());
+        assert!(verify_egress_canary_policy("1.2.3.4", "JP", Some("kr")).is_err());
     }
 }
