@@ -138,6 +138,7 @@ pub struct App {
     pub ollama_models: RwLock<Vec<crate::ollama::Model>>,
     pub pool: Arc<Mutex<AccountPool>>,
     pub proxy_clients: Arc<crate::net_policy::ProxyClientCache>,
+    pub singbox: Arc<crate::singbox_engine::SingBoxManager>,
     pub cat_relays: Arc<crate::cat_relay::CatRelayManager>,
     pub connection_pool: Arc<crate::connection_pool::ConnectionPool>,
     pub refresh_locks: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -250,6 +251,12 @@ impl App {
         let (gw_bytes_in, gw_bytes_out) = traffic.totals();
         let connection_pool = Arc::new(crate::connection_pool::ConnectionPool::new());
         connection_pool.load_persisted(&store).await?;
+        let singbox = Arc::new(crate::singbox_engine::SingBoxManager::with_runtime_dir(
+            dir.join("singbox-runtime"),
+        ));
+        let cat_relays = Arc::new(crate::cat_relay::CatRelayManager::with_singbox(Arc::clone(
+            &singbox,
+        )));
         let app = Arc::new(Self {
             vm_workspace,
             data_dir: dir,
@@ -260,7 +267,8 @@ impl App {
             ollama_models: RwLock::new(ollama_models),
             pool: Arc::new(Mutex::new(AccountPool::new(Strategy::RoundRobin))),
             proxy_clients: Arc::new(crate::net_policy::ProxyClientCache::new()),
-            cat_relays: Arc::new(crate::cat_relay::CatRelayManager::new()),
+            singbox,
+            cat_relays,
             connection_pool,
             refresh_locks: Default::default(),
             antigravity_flow: Default::default(),
@@ -370,13 +378,27 @@ impl App {
         auth_key_ref: Option<&str>,
         override_token: Option<&str>,
     ) -> std::result::Result<String, crate::net_policy::EgressError> {
+        self.resolve_cat_relay_auth(gateway_url, auth_key_ref, override_token)
+            .await
+            .map(|(token, _)| token)
+    }
+
+    /// Resolve CAT relay credentials as `(bearer_token, optional_seller_node_id)`.
+    /// When falling back to `Binding.node_secret`, also returns `Some(bound.node_id)` so
+    /// `/market/api/egress/profile` can authenticate bound seller nodes with `X-Node-ID`.
+    pub async fn resolve_cat_relay_auth(
+        &self,
+        gateway_url: &str,
+        auth_key_ref: Option<&str>,
+        override_token: Option<&str>,
+    ) -> std::result::Result<(String, Option<String>), crate::net_policy::EgressError> {
         use crate::net_policy::EgressError;
 
         let normalized_gateway = crate::cat_relay::validate_gateway_url(gateway_url)
             .map_err(EgressError::InvalidProxyUrl)?;
 
         if let Some(raw) = override_token.map(str::trim).filter(|s| !s.is_empty()) {
-            return Ok(raw.to_owned());
+            return Ok((raw.to_owned(), None));
         }
 
         if let Some(key_ref) = auth_key_ref.map(str::trim).filter(|s| !s.is_empty()) {
@@ -388,7 +410,7 @@ impl App {
                     .map(|s| s.trim().to_owned())
                     .filter(|s| !s.is_empty())
                 {
-                    return Ok(secret);
+                    return Ok((secret, None));
                 }
             }
         }
@@ -399,7 +421,7 @@ impl App {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
         {
-            return Ok(secret);
+            return Ok((secret, None));
         }
 
         let binding = self.binding.read().await.clone();
@@ -410,7 +432,9 @@ impl App {
                 == Some(normalized_gateway.as_str())
                 && !bound.node_secret.trim().is_empty()
             {
-                return Ok(bound.node_secret.trim().to_owned());
+                let node_id = (!bound.node_id.trim().is_empty())
+                    .then(|| bound.node_id.trim().to_owned());
+                return Ok((bound.node_secret.trim().to_owned(), node_id));
             }
         }
 
@@ -457,8 +481,8 @@ impl App {
                 let normalized_region =
                     crate::cat_relay::normalize_region(region.as_deref())
                         .map_err(EgressError::InvalidProxyUrl)?;
-                let token = self
-                    .resolve_cat_relay_token(
+                let (token, node_id) = self
+                    .resolve_cat_relay_auth(
                         &normalized_gateway,
                         auth_key_ref.as_deref(),
                         override_token,
@@ -466,11 +490,12 @@ impl App {
                     .await?;
                 let bridge_url = self
                     .cat_relays
-                    .ensure_proxy(
+                    .ensure_proxy_with_node(
                         &normalized_gateway,
                         &token,
                         normalized_region.as_deref(),
                         account_slot.as_deref(),
+                        node_id.as_deref(),
                     )
                     .await
                     .map_err(EgressError::CatRelayBridgeFailed)?;
@@ -543,6 +568,7 @@ impl App {
     }
     pub fn shutdown_cat_relays(&self) {
         self.cat_relays.shutdown();
+        self.singbox.shutdown();
         self.proxy_clients.clear_canaries();
     }
     pub async fn drain(&self) {

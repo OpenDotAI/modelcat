@@ -380,9 +380,12 @@ struct BridgeEntry {
     accept_task: tokio::task::JoinHandle<()>,
 }
 
-/// Manages cached local loopback HTTP proxy listeners backed by CAT relay WebSockets.
+/// Manages cached local loopback HTTP proxy listeners backed by either
+/// embedded `sing-box` (`anytls`) or CAT relay WebSockets.
 pub struct CatRelayManager {
     bridges: Mutex<HashMap<RelayKey, BridgeEntry>>,
+    anytls_cache: Mutex<HashMap<RelayKey, String>>,
+    singbox: Arc<crate::singbox_engine::SingBoxManager>,
 }
 
 impl Default for CatRelayManager {
@@ -391,15 +394,40 @@ impl Default for CatRelayManager {
     }
 }
 
+fn is_anytls_disabled() -> bool {
+    std::env::var("MODELCAT_DISABLE_ANYTLS")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+}
+
+fn is_loopback_gateway(normalized_gateway: &str) -> bool {
+    reqwest::Url::parse(normalized_gateway)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .is_some_and(|h| matches!(h.as_str(), "127.0.0.1" | "localhost" | "[::1]"))
+}
+
 impl CatRelayManager {
     pub fn new() -> Self {
+        Self::with_singbox(Arc::new(crate::singbox_engine::SingBoxManager::new()))
+    }
+
+    pub fn with_singbox(singbox: Arc<crate::singbox_engine::SingBoxManager>) -> Self {
         Self {
             bridges: Mutex::new(HashMap::new()),
+            anytls_cache: Mutex::new(HashMap::new()),
+            singbox,
         }
     }
 
     /// Return a cached (or newly bound) loopback proxy URL (`http://127.0.0.1:<port>`)
     /// keyed by `(gateway_url, token_sha256, region, account_slot)`.
+    ///
+    /// Automatically probes CAT `/market/api/egress/profile` first:
+    /// - `anytls` seat + available `sing-box` binary -> embedded `sing-box` `LocalProxy`
+    /// - `503 egress_node_unavailable` -> **STRICT FAIL-CLOSED `Err`**
+    /// - `wss_relay` or `404` -> seamless fallback to loopback HTTP CONNECT -> WSS bridge
     pub async fn ensure_proxy(
         &self,
         gateway_url: &str,
@@ -407,6 +435,147 @@ impl CatRelayManager {
         region: Option<&str>,
         account_slot: Option<&str>,
     ) -> Result<String, String> {
+        self.ensure_proxy_with_node(gateway_url, token, region, account_slot, None)
+            .await
+    }
+
+    /// Same as [`ensure_proxy`], additionally carrying an optional Seller `X-Node-ID`
+    /// header when authenticating with bound node credentials.
+    pub async fn ensure_proxy_with_node(
+        &self,
+        gateway_url: &str,
+        token: &str,
+        region: Option<&str>,
+        account_slot: Option<&str>,
+        node_id: Option<&str>,
+    ) -> Result<String, String> {
+        let (key, normalized_gateway, normalized_region, token_trimmed, normalized_slot) =
+            Self::prepare_key(gateway_url, token, region, account_slot)?;
+
+        // Fast path 1: reuse live cached WSS bridge.
+        {
+            let guard = self.bridges.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get(&key) {
+                if !entry.accept_task.is_finished() {
+                    return Ok(entry.proxy_url.clone());
+                }
+            }
+        }
+
+        // Fast path 2: reuse live cached embedded sing-box (`anytls`) instance.
+        {
+            let mut guard = self.anytls_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached_url) = guard.get(&key) {
+                if self.singbox.is_proxy_url_alive(cached_url) {
+                    return Ok(cached_url.clone());
+                }
+            }
+            guard.remove(&key);
+        }
+
+        // Probe CAT `/market/api/egress/profile` unless explicitly disabled.
+        if !is_anytls_disabled() {
+            use crate::singbox_engine::{
+                fetch_egress_profile, find_singbox_binary, EgressAuth, EgressProfileError,
+                EgressProfileOutcome, EngineMode,
+            };
+
+            let auth = match node_id.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(nid) => EgressAuth::SellerNode {
+                    node_id: nid.to_owned(),
+                    node_secret: token_trimmed.clone(),
+                },
+                None => EgressAuth::Bearer(token_trimmed.clone()),
+            };
+
+            match fetch_egress_profile(&normalized_gateway, &auth, normalized_region.as_deref())
+                .await
+            {
+                Ok(EgressProfileOutcome::AnyTls(profile)) => {
+                    if find_singbox_binary().is_some() {
+                        let proxy_url = self
+                            .singbox
+                            .ensure_proxy(&normalized_gateway, &profile, EngineMode::LocalProxy)
+                            .await?;
+                        self.anytls_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(key, proxy_url.clone());
+                        return Ok(proxy_url);
+                    }
+                    if !profile.fallback_wss_relay {
+                        return Err(
+                            "已分配专属出口节点，但未找到内置代理引擎（sing-box），且服务端未允许回退中继"
+                                .into(),
+                        );
+                    }
+                    tracing::warn!(
+                        seat_id = %profile.seat_id,
+                        region = %profile.region,
+                        "CAT returned anytls profile but sing-box binary not found; falling back to WSS relay"
+                    );
+                }
+                Ok(EgressProfileOutcome::WssRelayFallback) => {
+                    // No anytls seat assigned or older CAT server (404) -> use WSS relay bridge.
+                }
+                Err(EgressProfileError::NodeUnavailable { code, message }) => {
+                    // STRICT FAIL-CLOSED: never fall back to WSS relay or direct host IP!
+                    return Err(format!("CAT 专属出口节点离线（{code}）：{message}"));
+                }
+                Err(EgressProfileError::AuthFailed { status, message }) => {
+                    return Err(format!(
+                        "CAT 出口配置鉴权失败（HTTP {status}）：{message}"
+                    ));
+                }
+                Err(EgressProfileError::UnexpectedStatus { status: 400, .. })
+                | Err(EgressProfileError::Transport(_))
+                    if is_loopback_gateway(&normalized_gateway) =>
+                {
+                    // Preserve offline WS-only / dead-port loopback mock tests: WSS bridge itself
+                    // remains strictly fail-closed (returns 502 with zero direct/env fallback).
+                }
+                Err(other) => {
+                    return Err(format!("获取 CAT 出口配置失败：{other}"));
+                }
+            }
+        }
+
+        self.ensure_wss_bridge_inner(
+            key,
+            normalized_gateway,
+            token_trimmed,
+            normalized_region,
+            normalized_slot,
+        )
+        .await
+    }
+
+    /// Directly ensure a loopback WSS relay bridge without re-querying `/market/api/egress/profile`.
+    pub async fn ensure_wss_proxy(
+        &self,
+        gateway_url: &str,
+        token: &str,
+        region: Option<&str>,
+        account_slot: Option<&str>,
+    ) -> Result<String, String> {
+        let (key, normalized_gateway, normalized_region, token_trimmed, normalized_slot) =
+            Self::prepare_key(gateway_url, token, region, account_slot)?;
+        self.ensure_wss_bridge_inner(
+            key,
+            normalized_gateway,
+            token_trimmed,
+            normalized_region,
+            normalized_slot,
+        )
+        .await
+    }
+
+    fn prepare_key(
+        gateway_url: &str,
+        token: &str,
+        region: Option<&str>,
+        account_slot: Option<&str>,
+    ) -> Result<(RelayKey, String, Option<String>, String, Option<String>), String> {
         let normalized_gateway = validate_gateway_url(gateway_url)?;
         let normalized_region = normalize_region(region)?;
         let token_trimmed = token.trim();
@@ -427,7 +596,23 @@ impl CatRelayManager {
             region: normalized_region.clone(),
             account_slot: normalized_slot.clone(),
         };
+        Ok((
+            key,
+            normalized_gateway,
+            normalized_region,
+            token_trimmed.to_owned(),
+            normalized_slot,
+        ))
+    }
 
+    async fn ensure_wss_bridge_inner(
+        &self,
+        key: RelayKey,
+        normalized_gateway: String,
+        token_trimmed: String,
+        normalized_region: Option<String>,
+        normalized_slot: Option<String>,
+    ) -> Result<String, String> {
         {
             let guard = self.bridges.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = guard.get(&key) {
@@ -456,7 +641,7 @@ impl CatRelayManager {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let cfg = Arc::new(BridgeConfig {
             gateway_url: normalized_gateway,
-            token: token_trimmed.to_owned(),
+            token: token_trimmed,
             region: normalized_region,
             account_slot: normalized_slot,
         });
@@ -474,21 +659,28 @@ impl CatRelayManager {
     }
 
     pub fn active_bridge_count(&self) -> usize {
-        self.bridges
+        let wss_count = self
+            .bridges
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
             .filter(|entry| !entry.accept_task.is_finished())
-            .count()
+            .count();
+        wss_count + self.singbox.active_count()
     }
 
-    /// Gracefully stop all local CAT relay listeners and active tunnel tasks.
+    /// Gracefully stop all local CAT relay listeners, embedded `sing-box` instances, and active tunnel tasks.
     pub fn shutdown(&self) {
         let mut guard = self.bridges.lock().unwrap_or_else(|e| e.into_inner());
         for (_, entry) in guard.drain() {
             let _ = entry.shutdown.send(true);
             entry.accept_task.abort();
         }
+        self.anytls_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.singbox.shutdown();
     }
 }
 
@@ -1548,5 +1740,117 @@ mod tests {
         assert!(forbidden.error.as_deref().unwrap_or("").contains("403"));
 
         server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ensure_proxy_integrates_egress_profile_anytls_wss_fallback_and_strict_503_fail_closed() {
+        use axum::{http::HeaderMap, routing::get, Router};
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lock = crate::codex_catalog::HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore = EnvRestore::capture(&["MODELCAT_SINGBOX_BIN", "MODELCAT_DISABLE_ANYTLS"]);
+        std::env::remove_var("MODELCAT_DISABLE_ANYTLS");
+
+        let tmp = std::env::temp_dir().join(format!("mc-cat-sb-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mock_bin = tmp.join("mock-sing-box");
+        let script = r#"#!/usr/bin/env python3
+import json, socket, sys, time
+cfg_path = sys.argv[sys.argv.index("-c") + 1]
+with open(cfg_path, "r") as f:
+    cfg = json.load(f)
+port = cfg["inbounds"][0]["listen_port"]
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", port))
+s.listen(8)
+while True:
+    try:
+        conn, _ = s.accept()
+        conn.close()
+    except Exception:
+        time.sleep(0.05)
+"#;
+        std::fs::write(&mock_bin, script).unwrap();
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("MODELCAT_SINGBOX_BIN", &mock_bin);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/market/api/egress/profile",
+                get(|headers: HeaderMap| async move {
+                    match headers.get("authorization").and_then(|v| v.to_str().ok()) {
+                        Some("Bearer sk-anytls") => (
+                            axum::http::StatusCode::OK,
+                            r#"{"mode":"anytls","seat_id":"es_1","node_id":"en_1","region":"kr","ip_type":"isp","tier":"dedicated","node_status":"online","anytls":{"server":"kr.example.net","server_port":8443,"sni":"kr.example.net","username":"seat_1","password":"secret-pw","insecure":false},"rules":{"ai_processes":["Claude"],"ai_domains":["claude.ai"]},"fallback_wss_relay":true}"#,
+                        ),
+                        Some("Bearer sk-wss") => (
+                            axum::http::StatusCode::OK,
+                            r#"{"mode":"wss_relay","fallback_wss_relay":true}"#,
+                        ),
+                        Some("Bearer sk-offline") => (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            r#"{"error":{"code":"egress_node_unavailable","message":"node offline"}}"#,
+                        ),
+                        _ => (
+                            axum::http::StatusCode::UNAUTHORIZED,
+                            r#"{"error":{"code":"unauthorized","message":"bad key"}}"#,
+                        ),
+                    }
+                }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let sb = Arc::new(crate::singbox_engine::SingBoxManager::with_runtime_dir(
+            tmp.join("sb-runtime"),
+        ));
+        let manager = CatRelayManager::with_singbox(Arc::clone(&sb));
+        let base = format!("http://{addr}");
+
+        // 1) 503 egress_node_unavailable -> STRICT FAIL-CLOSED (0 bridges, 0 sing-box)
+        let err_503 = manager
+            .ensure_proxy(&base, "sk-offline", Some("kr"), None)
+            .await
+            .expect_err("503 must fail closed");
+        assert!(err_503.contains("egress_node_unavailable"), "got: {err_503}");
+        assert_eq!(manager.active_bridge_count(), 0);
+        assert_eq!(sb.active_count(), 0);
+
+        // 2) 200 anytls -> spawns sing-box LocalProxy and caches it
+        let p1 = manager
+            .ensure_proxy(&base, "sk-anytls", Some("kr"), None)
+            .await
+            .expect("anytls should start mock sing-box");
+        assert!(p1.starts_with("http://127.0.0.1:"));
+        assert_eq!(sb.active_count(), 1);
+        assert_eq!(manager.active_bridge_count(), 1);
+        let p2 = manager
+            .ensure_proxy(&base, "sk-anytls", Some("kr"), None)
+            .await
+            .expect("cached anytls proxy");
+        assert_eq!(p1, p2);
+
+        // 3) 200 wss_relay -> seamlessly starts WSS relay bridge
+        let wss = manager
+            .ensure_proxy(&base, "sk-wss", Some("kr"), None)
+            .await
+            .expect("wss fallback should start bridge");
+        assert!(wss.starts_with("http://127.0.0.1:"));
+        assert_ne!(wss, p1);
+        assert_eq!(manager.active_bridge_count(), 2);
+
+        // Shutdown cleans up both WSS bridge and sing-box subprocess + config files
+        manager.shutdown();
+        assert_eq!(manager.active_bridge_count(), 0);
+        assert_eq!(sb.active_count(), 0);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -21,6 +21,7 @@ mod offers;
 pub mod ollama;
 pub mod pricing;
 pub mod runner;
+pub mod singbox_engine;
 pub mod state;
 pub mod traffic;
 mod token_usage;

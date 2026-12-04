@@ -94,6 +94,11 @@ enum Action {
         #[command(subcommand)]
         action: NetworkAction,
     },
+    /// Inspect and verify CAT managed egress (embedded sing-box anytls or WSS relay).
+    Egress {
+        #[command(subcommand)]
+        action: EgressAction,
+    },
     Bind {
         #[arg(long)]
         file: PathBuf,
@@ -274,6 +279,32 @@ enum NetworkAction {
     },
 }
 
+#[derive(Subcommand)]
+enum EgressAction {
+    /// Fetch and print the CAT egress profile (passwords masked).
+    Profile {
+        #[arg(long)]
+        gateway: Option<String>,
+        #[arg(long)]
+        key: Option<String>,
+        #[arg(long)]
+        region: Option<String>,
+    },
+    /// Fetch profile, launch local sing-box (or WSS relay fallback), verify cdn-cgi/trace canary, and shut down.
+    Check {
+        #[arg(long)]
+        gateway: Option<String>,
+        #[arg(long)]
+        key: Option<String>,
+        #[arg(long)]
+        region: Option<String>,
+        #[arg(long)]
+        canary_url: Option<String>,
+    },
+    /// Check whether another VPN/proxy virtual interface owns global routes.
+    TunCheck,
+}
+
 #[cfg(feature = "desktop")]
 #[derive(Subcommand)]
 enum ToolAction {
@@ -409,6 +440,7 @@ async fn main() -> Result<()> {
             );
             Ok(())
         }
+        Action::Egress { action } => run_egress_cli(action).await,
         Action::Logs { lines } => {
             let text = fs::read_to_string(PathBuf::from(state::data_dir()).join("node.log"))?;
             let rows: Vec<_> = text.lines().collect();
@@ -970,4 +1002,264 @@ fn autostart(bind: &str, enable: bool) -> Result<()> {
     }
     println!("Autostart {}.", if enable { "enabled" } else { "disabled" });
     Ok(())
+}
+
+async fn resolve_egress_cli_credentials(
+    gateway: Option<&str>,
+    key: Option<&str>,
+) -> Result<(String, channel_node::singbox_engine::EgressAuth)> {
+    use channel_node::{cat_relay, keychain, singbox_engine::EgressAuth};
+
+    let binding = keychain::get("node.binding")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<Binding>(&s).ok());
+
+    let raw_gateway = if let Some(gw) = gateway.map(str::trim).filter(|s| !s.is_empty()) {
+        gw.to_owned()
+    } else if let Some(env_gw) = std::env::var("MODELCAT_CAT_GATEWAY")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        env_gw
+    } else {
+        let mut from_db = None;
+        let db_path = PathBuf::from(state::data_dir()).join("node.db");
+        if db_path.is_file() {
+            if let Ok(store) =
+                asale_client_core::store::LocalStore::open(&db_path.display().to_string()).await
+            {
+                if let Ok(Some(cfg_str)) = store.get_setting("node.config").await {
+                    if let Ok(cfg) = serde_json::from_str::<Config>(&cfg_str) {
+                        let gw = cfg.cat_relay.gateway_url.trim();
+                        if !gw.is_empty() {
+                            from_db = Some(gw.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(gw) = from_db {
+            gw
+        } else if let Some(bound_gw) = binding
+            .as_ref()
+            .map(|b| b.gateway_url.trim())
+            .filter(|s| !s.is_empty())
+        {
+            bound_gw.to_owned()
+        } else {
+            cat_relay::DEFAULT_CAT_GATEWAY_URL.to_owned()
+        }
+    };
+
+    let normalized_gateway =
+        cat_relay::validate_gateway_url(&raw_gateway).map_err(anyhow::Error::msg)?;
+
+    let auth = if let Some(k) = key.map(str::trim).filter(|s| !s.is_empty()) {
+        EgressAuth::Bearer(k.to_owned())
+    } else if let Some(env_key) = std::env::var("MODELCAT_CAT_KEY")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        EgressAuth::Bearer(env_key)
+    } else if let Ok(Some(stored)) = keychain::get(cat_relay::CAT_RELAY_GLOBAL_KEY_REF) {
+        let trimmed = stored.trim();
+        if !trimmed.is_empty() {
+            EgressAuth::Bearer(trimmed.to_owned())
+        } else {
+            anyhow::bail!("missing CAT API key: pass --key, set MODELCAT_CAT_KEY, or configure a global CAT key");
+        }
+    } else if let Some(bound) = binding.filter(|b| {
+        cat_relay::validate_gateway_url(&b.gateway_url)
+            .ok()
+            .as_deref()
+            == Some(normalized_gateway.as_str())
+            && !b.node_secret.trim().is_empty()
+    }) {
+        if !bound.node_id.trim().is_empty() {
+            EgressAuth::SellerNode {
+                node_id: bound.node_id.trim().to_owned(),
+                node_secret: bound.node_secret.trim().to_owned(),
+            }
+        } else {
+            EgressAuth::Bearer(bound.node_secret.trim().to_owned())
+        }
+    } else {
+        anyhow::bail!(
+            "missing CAT API key: pass --key <sk>, set MODELCAT_CAT_KEY, or configure a global CAT key / node binding"
+        );
+    };
+
+    Ok((normalized_gateway, auth))
+}
+
+async fn probe_egress_canary_through_proxy(
+    proxy_url: &str,
+    canary_url: &str,
+) -> Result<(String, String, u64)> {
+    let client = asale_client_core::http::build_strict(
+        Some(proxy_url),
+        Duration::from_secs(15),
+        Some(Duration::from_secs(15)),
+        false,
+    )
+    .map_err(anyhow::Error::msg)?;
+
+    let started = std::time::Instant::now();
+    let resp = client
+        .get(canary_url)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .with_context(|| format!("canary request via {proxy_url} to {canary_url} failed"))?;
+    let status = resp.status();
+    let body = resp.text().await?;
+    let latency_ms = started.elapsed().as_millis() as u64;
+    ensure!(
+        status.is_success(),
+        "canary probe returned HTTP {}",
+        status.as_u16()
+    );
+    let (ip, loc) = channel_node::net_policy::parse_cdn_cgi_trace(&body)?;
+    Ok((ip, loc, latency_ms))
+}
+
+async fn run_egress_cli(action: &EgressAction) -> Result<()> {
+    use channel_node::singbox_engine::{
+        detect_existing_tun_conflict, fetch_egress_profile, find_singbox_binary, EgressAuth,
+        EgressProfileOutcome, EngineMode, SingBoxManager,
+    };
+
+    match action {
+        EgressAction::TunCheck => {
+            let warning = detect_existing_tun_conflict();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "conflict": warning.is_some(),
+                    "warning": warning,
+                }))?
+            );
+            Ok(())
+        }
+        EgressAction::Profile {
+            gateway,
+            key,
+            region,
+        } => {
+            let (gw, auth) =
+                resolve_egress_cli_credentials(gateway.as_deref(), key.as_deref()).await?;
+            let outcome = fetch_egress_profile(&gw, &auth, region.as_deref())
+                .await
+                .map_err(anyhow::Error::msg)?;
+            let singbox_bin = find_singbox_binary().map(|p| p.display().to_string());
+            let out = match outcome {
+                EgressProfileOutcome::AnyTls(profile) => {
+                    let mut val = profile.redacted_summary();
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("gateway_url".into(), serde_json::json!(gw));
+                        obj.insert("singbox_binary".into(), serde_json::json!(singbox_bin));
+                    }
+                    val
+                }
+                EgressProfileOutcome::WssRelayFallback => serde_json::json!({
+                    "mode": "wss_relay",
+                    "gateway_url": gw,
+                    "fallback_wss_relay": true,
+                    "singbox_binary": singbox_bin,
+                }),
+            };
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
+        EgressAction::Check {
+            gateway,
+            key,
+            region,
+            canary_url,
+        } => {
+            let (gw, auth) =
+                resolve_egress_cli_credentials(gateway.as_deref(), key.as_deref()).await?;
+            let outcome = fetch_egress_profile(&gw, &auth, region.as_deref())
+                .await
+                .map_err(anyhow::Error::msg)?;
+            let tun_conflict = detect_existing_tun_conflict();
+            let probe_url = canary_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(channel_node::net_policy::CAT_RELAY_CANARY_URL);
+
+            match outcome {
+                EgressProfileOutcome::AnyTls(profile) => {
+                    let runtime_dir = std::env::temp_dir()
+                        .join(format!("modelcat-egress-check-{}", uuid::Uuid::new_v4()));
+                    let sb_manager = SingBoxManager::with_runtime_dir(runtime_dir.clone());
+                    let proxy_res = sb_manager
+                        .ensure_proxy(&gw, &profile, EngineMode::LocalProxy)
+                        .await;
+                    let proxy_url = match proxy_res {
+                        Ok(u) => u,
+                        Err(e) => {
+                            sb_manager.shutdown();
+                            let _ = fs::remove_dir_all(&runtime_dir);
+                            anyhow::bail!(e);
+                        }
+                    };
+                    let probe_res = probe_egress_canary_through_proxy(&proxy_url, probe_url).await;
+                    sb_manager.shutdown();
+                    let _ = fs::remove_dir_all(&runtime_dir);
+                    let (egress_ip, egress_loc, latency_ms) = probe_res?;
+
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "mode": "anytls",
+                            "seat_id": profile.seat_id,
+                            "node_id": profile.node_id,
+                            "region": profile.region,
+                            "egress_ip": egress_ip,
+                            "egress_loc": egress_loc,
+                            "canary_url": probe_url,
+                            "latency_ms": latency_ms,
+                            "tun_conflict": tun_conflict,
+                        }))?
+                    );
+                    Ok(())
+                }
+                EgressProfileOutcome::WssRelayFallback => {
+                    let token = match &auth {
+                        EgressAuth::Bearer(t) => t.as_str(),
+                        EgressAuth::SellerNode { node_secret, .. } => node_secret.as_str(),
+                    };
+                    let relay_manager = channel_node::cat_relay::CatRelayManager::new();
+                    let proxy_url = relay_manager
+                        .ensure_wss_proxy(&gw, token, region.as_deref(), None)
+                        .await
+                        .map_err(anyhow::Error::msg)?;
+                    let probe_res = probe_egress_canary_through_proxy(&proxy_url, probe_url).await;
+                    relay_manager.shutdown();
+                    let (egress_ip, egress_loc, latency_ms) = probe_res?;
+
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "mode": "wss_relay",
+                            "region": region,
+                            "egress_ip": egress_ip,
+                            "egress_loc": egress_loc,
+                            "canary_url": probe_url,
+                            "latency_ms": latency_ms,
+                            "tun_conflict": tun_conflict,
+                        }))?
+                    );
+                    Ok(())
+                }
+            }
+        }
+    }
 }

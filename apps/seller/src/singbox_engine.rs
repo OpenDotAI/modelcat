@@ -1,0 +1,1446 @@
+//! Embedded `sing-box` (`anytls`) Egress Engine.
+//!
+//! Fetches structured egress profiles from CAT (`/market/api/egress/profile`),
+//! locates the trimmed `sing-box` binary, generates v1.12/v1.13 JSON configs
+//! (for both `LocalProxy` and `ProcessTun` modes), detects conflicting system
+//! TUN routes on macOS, and manages child process lifecycles with strict
+//! `0600` config permissions and automatic cleanup on shutdown / drop.
+
+use std::collections::{BTreeSet, HashMap};
+use std::fmt;
+use std::fs;
+use std::io::Write;
+use std::net::TcpListener as StdTcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::net::TcpStream;
+
+pub const SINGBOX_PROFILE_USER_AGENT: &str = "ModelCat/0.2";
+const PROFILE_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+const SINGBOX_READY_TIMEOUT: Duration = Duration::from_secs(5);
+const SINGBOX_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const FALLBACK_DEV_SINGBOX_PATH: &str = "/Volumes/Lexar SSD/Dev/modelcat/builds/sing-box-trimmed";
+
+/// Authentication credentials for CAT `/market/api/egress/profile`.
+#[derive(Clone, PartialEq, Eq)]
+pub enum EgressAuth {
+    /// Buyer API key (`Authorization: Bearer sk-...`) or standalone Bearer token.
+    Bearer(String),
+    /// Bound Seller node (`X-Node-ID: <node_id>` + `Authorization: Bearer <node_secret>`).
+    SellerNode {
+        node_id: String,
+        node_secret: String,
+    },
+}
+
+impl fmt::Debug for EgressAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bearer(_) => f.debug_tuple("Bearer").field(&"[REDACTED]").finish(),
+            Self::SellerNode { node_id, .. } => f
+                .debug_struct("SellerNode")
+                .field("node_id", node_id)
+                .field("node_secret", &"[REDACTED]")
+                .finish(),
+        }
+    }
+}
+
+/// `anytls` upstream connection parameters returned by CAT.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnyTlsSpec {
+    pub server: String,
+    pub server_port: u16,
+    #[serde(default)]
+    pub sni: String,
+    #[serde(default)]
+    pub username: String,
+    pub password: String,
+    #[serde(default)]
+    pub insecure: bool,
+}
+
+impl fmt::Debug for AnyTlsSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AnyTlsSpec")
+            .field("server", &self.server)
+            .field("server_port", &self.server_port)
+            .field("sni", &self.sni)
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("insecure", &self.insecure)
+            .finish()
+    }
+}
+
+/// Selective routing rules (used in `ProcessTun` mode so non-AI traffic stays direct).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EgressRules {
+    #[serde(default)]
+    pub ai_processes: Vec<String>,
+    #[serde(default)]
+    pub ai_domains: Vec<String>,
+}
+
+/// Active `anytls` egress seat profile returned by CAT `GET /market/api/egress/profile`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EgressProfile {
+    pub mode: String,
+    #[serde(default)]
+    pub seat_id: String,
+    #[serde(default)]
+    pub node_id: String,
+    #[serde(default)]
+    pub region: String,
+    #[serde(default)]
+    pub ip_type: String,
+    #[serde(default)]
+    pub tier: String,
+    #[serde(default)]
+    pub node_status: String,
+    pub anytls: AnyTlsSpec,
+    #[serde(default)]
+    pub rules: EgressRules,
+    #[serde(default)]
+    pub fallback_wss_relay: bool,
+}
+
+impl EgressProfile {
+    /// Non-secret JSON summary suitable for CLI / UI / logs (password masked).
+    pub fn redacted_summary(&self) -> serde_json::Value {
+        let masked_pw = crate::cat_relay::mask_api_key(&self.anytls.password)
+            .unwrap_or_else(|| "••••".to_owned());
+        serde_json::json!({
+            "mode": self.mode,
+            "seat_id": self.seat_id,
+            "node_id": self.node_id,
+            "region": self.region,
+            "ip_type": self.ip_type,
+            "tier": self.tier,
+            "node_status": self.node_status,
+            "anytls": {
+                "server": self.anytls.server,
+                "server_port": self.anytls.server_port,
+                "sni": self.anytls.sni,
+                "username": self.anytls.username,
+                "password_masked": masked_pw,
+                "insecure": self.anytls.insecure,
+            },
+            "rules": {
+                "ai_processes": self.rules.ai_processes,
+                "ai_domains": self.rules.ai_domains,
+            },
+            "fallback_wss_relay": self.fallback_wss_relay,
+        })
+    }
+}
+
+/// Operating mode for an embedded `sing-box` instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineMode {
+    /// Local loopback HTTP/SOCKS5 mixed proxy (`127.0.0.1:<port>`); all traffic goes through `anytls-out`.
+    LocalProxy,
+    /// Loopback mixed proxy PLUS system TUN with AI process/domain split routing and `direct-out` final.
+    ProcessTun,
+}
+
+/// Result of querying CAT `/market/api/egress/profile`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EgressProfileOutcome {
+    AnyTls(EgressProfile),
+    WssRelayFallback,
+}
+
+/// Typed error returned by [`fetch_egress_profile`] so callers can enforce strict fail-closed rules.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EgressProfileError {
+    InvalidGateway(String),
+    InvalidRegion(String),
+    AuthMissing(String),
+    /// HTTP 503 (`egress_node_unavailable`) — STRICT FAIL-CLOSED!
+    NodeUnavailable {
+        code: String,
+        message: String,
+    },
+    /// HTTP 401 / 403 — authentication or authorization failure.
+    AuthFailed {
+        status: u16,
+        message: String,
+    },
+    UnexpectedStatus {
+        status: u16,
+        message: String,
+    },
+    InvalidPayload(String),
+    Transport(String),
+}
+
+impl fmt::Display for EgressProfileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidGateway(e) => write!(f, "invalid CAT gateway URL: {e}"),
+            Self::InvalidRegion(e) => write!(f, "invalid CAT egress region: {e}"),
+            Self::AuthMissing(e) => write!(f, "missing CAT auth credentials: {e}"),
+            Self::NodeUnavailable { code, message } => {
+                write!(f, "assigned egress node unavailable ({code}): {message}")
+            }
+            Self::AuthFailed { status, message } => {
+                write!(f, "CAT egress profile auth failed (HTTP {status}): {message}")
+            }
+            Self::UnexpectedStatus { status, message } => {
+                write!(f, "CAT egress profile returned HTTP {status}: {message}")
+            }
+            Self::InvalidPayload(e) => write!(f, "invalid CAT egress profile payload: {e}"),
+            Self::Transport(e) => write!(f, "failed to reach CAT egress profile endpoint: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for EgressProfileError {}
+
+#[derive(Deserialize)]
+struct RawErrorEnvelope {
+    #[serde(default)]
+    error: Option<RawErrorBody>,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawErrorBody {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+fn extract_error_fields(body: &str) -> (Option<String>, Option<String>) {
+    if let Ok(env) = serde_json::from_str::<RawErrorEnvelope>(body) {
+        if let Some(inner) = env.error {
+            return (inner.code, inner.message);
+        }
+        return (env.code, env.message);
+    }
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        (None, None)
+    } else {
+        let snippet: String = trimmed.chars().take(200).collect();
+        (None, Some(snippet))
+    }
+}
+
+/// Fetch the CAT egress profile from `GET {gateway_url}/market/api/egress/profile[?region=<cc>]`.
+///
+/// Behavior:
+/// - `200 OK` with `mode == "anytls"` -> `Ok(EgressProfileOutcome::AnyTls(profile))`
+/// - `200 OK` with `mode == "wss_relay"` -> `Ok(EgressProfileOutcome::WssRelayFallback)`
+/// - `404 Not Found` (older CAT server) -> `Ok(EgressProfileOutcome::WssRelayFallback)`
+/// - `503 Service Unavailable` (`egress_node_unavailable`) -> `Err(NodeUnavailable)` (**STRICT FAIL-CLOSED**)
+/// - `401` / `403` -> `Err(AuthFailed)`
+/// - Never logs `anytls.password` or auth tokens.
+pub async fn fetch_egress_profile(
+    gateway_url: &str,
+    auth: &EgressAuth,
+    region_opt: Option<&str>,
+) -> std::result::Result<EgressProfileOutcome, EgressProfileError> {
+    let normalized_gateway = crate::cat_relay::validate_gateway_url(gateway_url)
+        .map_err(EgressProfileError::InvalidGateway)?;
+    let normalized_region = crate::cat_relay::normalize_region(region_opt)
+        .map_err(EgressProfileError::InvalidRegion)?;
+
+    let mut url = reqwest::Url::parse(&normalized_gateway)
+        .map_err(|e| EgressProfileError::InvalidGateway(e.to_string()))?;
+    url.set_path("/market/api/egress/profile");
+    if let Some(ref cc) = normalized_region {
+        url.query_pairs_mut().append_pair("region", cc);
+    }
+
+    let client = asale_client_core::http::plain();
+    let mut req = client
+        .get(url)
+        .header(reqwest::header::USER_AGENT, SINGBOX_PROFILE_USER_AGENT)
+        .timeout(PROFILE_FETCH_TIMEOUT);
+
+    match auth {
+        EgressAuth::Bearer(token) => {
+            let trimmed = token.trim();
+            if trimmed.is_empty() {
+                return Err(EgressProfileError::AuthMissing(
+                    "bearer token is empty".into(),
+                ));
+            }
+            req = req.bearer_auth(trimmed);
+        }
+        EgressAuth::SellerNode {
+            node_id,
+            node_secret,
+        } => {
+            let nid = node_id.trim();
+            let secret = node_secret.trim();
+            if nid.is_empty() || secret.is_empty() {
+                return Err(EgressProfileError::AuthMissing(
+                    "seller node_id and node_secret are required".into(),
+                ));
+            }
+            req = req.header("X-Node-ID", nid).bearer_auth(secret);
+        }
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| EgressProfileError::Transport(e.to_string()))?;
+    let status = resp.status();
+    let code_u16 = status.as_u16();
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| EgressProfileError::Transport(format!("failed reading response body: {e}")))?;
+
+    match code_u16 {
+        200 => {
+            let val: serde_json::Value = serde_json::from_str(&body)
+                .map_err(|e| EgressProfileError::InvalidPayload(format!("invalid JSON: {e}")))?;
+            let mode = val
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            match mode {
+                "wss_relay" => Ok(EgressProfileOutcome::WssRelayFallback),
+                "anytls" => {
+                    let profile: EgressProfile = serde_json::from_value(val).map_err(|e| {
+                        EgressProfileError::InvalidPayload(format!(
+                            "failed to parse anytls egress profile: {e}"
+                        ))
+                    })?;
+                    if profile.anytls.server.trim().is_empty() {
+                        return Err(EgressProfileError::InvalidPayload(
+                            "anytls.server is empty".into(),
+                        ));
+                    }
+                    if profile.anytls.server_port == 0 {
+                        return Err(EgressProfileError::InvalidPayload(
+                            "anytls.server_port must be non-zero".into(),
+                        ));
+                    }
+                    if profile.anytls.password.is_empty() {
+                        return Err(EgressProfileError::InvalidPayload(
+                            "anytls.password is empty".into(),
+                        ));
+                    }
+                    Ok(EgressProfileOutcome::AnyTls(profile))
+                }
+                other => Err(EgressProfileError::InvalidPayload(format!(
+                    "unsupported egress profile mode: {other:?}"
+                ))),
+            }
+        }
+        404 => Ok(EgressProfileOutcome::WssRelayFallback),
+        503 => {
+            let (err_code, err_msg) = extract_error_fields(&body);
+            Err(EgressProfileError::NodeUnavailable {
+                code: err_code.unwrap_or_else(|| "egress_node_unavailable".to_owned()),
+                message: err_msg.unwrap_or_else(|| {
+                    "assigned egress node is offline (fail-closed)".to_owned()
+                }),
+            })
+        }
+        401 | 403 => {
+            let (_, err_msg) = extract_error_fields(&body);
+            Err(EgressProfileError::AuthFailed {
+                status: code_u16,
+                message: err_msg.unwrap_or_else(|| "unauthorized".to_owned()),
+            })
+        }
+        _ => {
+            let (_, err_msg) = extract_error_fields(&body);
+            Err(EgressProfileError::UnexpectedStatus {
+                status: code_u16,
+                message: err_msg.unwrap_or_else(|| format!("HTTP {code_u16}")),
+            })
+        }
+    }
+}
+
+/// Locate the embedded / trimmed `sing-box` binary in priority order:
+/// 1. `MODELCAT_SINGBOX_BIN` env var (if set & exists)
+/// 2. Adjacent app bundle path `Contents/Resources/bin/sing-box` relative to `current_exe()`
+/// 3. Sibling binary `sing-box-trimmed` (or `sing-box`) next to `current_exe()`,
+///    or `/Volumes/Lexar SSD/Dev/modelcat/builds/sing-box-trimmed`
+pub fn find_singbox_binary() -> Option<PathBuf> {
+    if let Some(raw) = std::env::var_os("MODELCAT_SINGBOX_BIN") {
+        let p = PathBuf::from(raw);
+        if !p.as_os_str().is_empty() && p.is_file() {
+            return Some(p);
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            // macOS .app bundle: <App>.app/Contents/MacOS/<bin> -> ../Resources/bin/sing-box
+            if let Some(contents_dir) = exe_dir.parent() {
+                let bundle_bin = contents_dir.join("Resources/bin/sing-box");
+                if bundle_bin.is_file() {
+                    return Some(bundle_bin);
+                }
+            }
+            // Alternate adjacent layout: <dir>/Contents/Resources/bin/sing-box
+            let adj_bundle_bin = exe_dir.join("Contents/Resources/bin/sing-box");
+            if adj_bundle_bin.is_file() {
+                return Some(adj_bundle_bin);
+            }
+            // Sibling binaries next to current_exe()
+            for name in ["sing-box-trimmed", "sing-box"] {
+                let sibling = exe_dir.join(name);
+                if sibling.is_file() {
+                    return Some(sibling);
+                }
+            }
+        }
+    }
+
+    let dev_path = PathBuf::from(FALLBACK_DEV_SINGBOX_PATH);
+    if dev_path.is_file() {
+        return Some(dev_path);
+    }
+
+    None
+}
+
+/// Generate a valid `sing-box` v1.12/v1.13 JSON configuration for `profile`.
+///
+/// - `EngineMode::LocalProxy`: binds `mixed-in` on `127.0.0.1:<listen_port>` and routes
+///   100% of traffic (`final: "anytls-out"`) through `anytls-out`.
+/// - `EngineMode::ProcessTun`: adds `tun-in` (`172.19.0.1/30`, `auto_route: true`,
+///   `strict_route: false`, `stack: "system"`) with selective rules routing `mixed-in`,
+///   `ai_processes`, and `ai_domains` via `anytls-out`, leaving all other traffic on
+///   `final: "direct-out"`.
+pub fn build_singbox_config(
+    profile: &EgressProfile,
+    listen_port: u16,
+    mode: EngineMode,
+) -> serde_json::Value {
+    let mut inbounds = vec![serde_json::json!({
+        "type": "mixed",
+        "tag": "mixed-in",
+        "listen": "127.0.0.1",
+        "listen_port": listen_port,
+    })];
+
+    if mode == EngineMode::ProcessTun {
+        inbounds.push(serde_json::json!({
+            "type": "tun",
+            "tag": "tun-in",
+            "address": ["172.19.0.1/30"],
+            "auto_route": true,
+            "strict_route": false,
+            "stack": "system",
+        }));
+    }
+
+    let server_name = if !profile.anytls.sni.trim().is_empty() {
+        profile.anytls.sni.trim()
+    } else {
+        profile.anytls.server.trim()
+    };
+
+    let outbounds = vec![
+        serde_json::json!({
+            "type": "anytls",
+            "tag": "anytls-out",
+            "server": profile.anytls.server.trim(),
+            "server_port": profile.anytls.server_port,
+            "password": profile.anytls.password,
+            "tls": {
+                "enabled": true,
+                "server_name": server_name,
+                "insecure": profile.anytls.insecure,
+            },
+        }),
+        serde_json::json!({
+            "type": "direct",
+            "tag": "direct-out",
+        }),
+    ];
+
+    let route = match mode {
+        EngineMode::LocalProxy => serde_json::json!({
+            "final": "anytls-out",
+        }),
+        EngineMode::ProcessTun => {
+            let mut rules = vec![serde_json::json!({
+                "inbound": ["mixed-in"],
+                "outbound": "anytls-out",
+            })];
+
+            let ai_processes: Vec<&str> = profile
+                .rules
+                .ai_processes
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !ai_processes.is_empty() {
+                rules.push(serde_json::json!({
+                    "process_name": ai_processes,
+                    "outbound": "anytls-out",
+                }));
+            }
+
+            let ai_domains: Vec<&str> = profile
+                .rules
+                .ai_domains
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !ai_domains.is_empty() {
+                rules.push(serde_json::json!({
+                    "domain_suffix": ai_domains,
+                    "outbound": "anytls-out",
+                }));
+            }
+
+            serde_json::json!({
+                "rules": rules,
+                "final": "direct-out",
+            })
+        }
+    };
+
+    serde_json::json!({
+        "log": {
+            "level": "warn",
+            "timestamp": true,
+        },
+        "inbounds": inbounds,
+        "outbounds": outbounds,
+        "route": route,
+    })
+}
+
+/// Detect whether another VPN/proxy virtual network interface (`utun*`) already
+/// owns global IPv4 routing (`0/1`, `128.0/1`, or a non-interface-scoped `default`).
+///
+/// Returns a clear user-facing warning message when a conflict is found so
+/// `ProcessTun` mode never silently disrupts an existing VPN/proxy setup.
+pub fn detect_existing_tun_conflict() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let output = Command::new("netstat")
+            .args(["-rn", "-f", "inet"])
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        parse_netstat_tun_conflict(&text)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Pure parser for macOS `netstat -rn -f inet` output to detect non-ModelCat `utun` global route owners.
+pub fn parse_netstat_tun_conflict(netstat_stdout: &str) -> Option<String> {
+    let mut conflicting_ifaces: BTreeSet<String> = BTreeSet::new();
+
+    for raw_line in netstat_stdout.lines() {
+        let line = raw_line.trim();
+        if line.is_empty()
+            || line.starts_with("Routing")
+            || line.starts_with("Internet")
+            || line.starts_with("Destination")
+        {
+            continue;
+        }
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let dest = cols[0];
+        let gateway = cols[1];
+        let flags = cols[2];
+        let netif = cols[3];
+
+        if !netif.starts_with("utun") {
+            continue;
+        }
+        // Ignore ModelCat's own ProcessTun subnet (`172.19.0.1/30`).
+        if gateway.starts_with("172.19.0.") {
+            continue;
+        }
+
+        let is_split_default = matches!(dest, "0/1" | "128.0/1" | "0.0.0.0/1" | "128.0.0.0/1");
+        // On macOS, interface-scoped default routes carry the `I` (RTF_IFSCOPE) flag
+        // (e.g., Tailscale's per-interface default route) and do not hijack global traffic.
+        let is_global_default = dest == "default" && !flags.contains('I');
+
+        if is_split_default || is_global_default {
+            conflicting_ifaces.insert(netif.to_owned());
+        }
+    }
+
+    if conflicting_ifaces.is_empty() {
+        return None;
+    }
+
+    let joined = conflicting_ifaces
+        .into_iter()
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "检测到系统已存在其他全局代理或 VPN 虚拟网卡（{joined}），启用系统级接管可能产生路由冲突；建议先关闭现有全局虚拟网卡，或继续使用本地代理模式。"
+    ))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SingBoxKey {
+    gateway_url: String,
+    seat_id: String,
+    server: String,
+    server_port: u16,
+    password_sha256: [u8; 32],
+    mode: EngineMode,
+}
+
+impl SingBoxKey {
+    fn from_profile(gateway_url: &str, profile: &EgressProfile, mode: EngineMode) -> Self {
+        let password_sha256: [u8; 32] =
+            Sha256::digest(profile.anytls.password.as_bytes()).into();
+        Self {
+            gateway_url: gateway_url.trim().to_owned(),
+            seat_id: profile.seat_id.trim().to_owned(),
+            server: profile.anytls.server.trim().to_owned(),
+            server_port: profile.anytls.server_port,
+            password_sha256,
+            mode,
+        }
+    }
+}
+
+/// Running embedded `sing-box` child process and its private `0600` config file.
+pub struct SingBoxInstance {
+    child: Child,
+    config_path: PathBuf,
+    log_path: Option<PathBuf>,
+    listen_port: u16,
+    mode: EngineMode,
+    seat_id: String,
+    region: String,
+}
+
+impl SingBoxInstance {
+    pub fn listen_port(&self) -> u16 {
+        self.listen_port
+    }
+
+    pub fn proxy_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.listen_port)
+    }
+
+    pub fn mode(&self) -> EngineMode {
+        self.mode
+    }
+
+    pub fn seat_id(&self) -> &str {
+        &self.seat_id
+    }
+
+    pub fn region(&self) -> &str {
+        &self.region
+    }
+
+    pub fn config_path(&self) -> &Path {
+        &self.config_path
+    }
+
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    pub fn stop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        let _ = fs::remove_file(&self.config_path);
+        if let Some(ref lp) = self.log_path {
+            let _ = fs::remove_file(lp);
+        }
+    }
+}
+
+impl Drop for SingBoxInstance {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Lifecycle manager and cache for embedded `sing-box` instances.
+pub struct SingBoxManager {
+    runtime_dir: Option<PathBuf>,
+    instances: Mutex<HashMap<SingBoxKey, SingBoxInstance>>,
+    spawn_lock: tokio::sync::Mutex<()>,
+}
+
+impl Default for SingBoxManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SingBoxManager {
+    pub fn new() -> Self {
+        Self {
+            runtime_dir: None,
+            instances: Mutex::new(HashMap::new()),
+            spawn_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    pub fn with_runtime_dir(runtime_dir: PathBuf) -> Self {
+        Self {
+            runtime_dir: Some(runtime_dir),
+            instances: Mutex::new(HashMap::new()),
+            spawn_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    fn effective_runtime_dir(&self) -> PathBuf {
+        self.runtime_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(crate::state::data_dir()).join("singbox-runtime"))
+    }
+
+    /// Ensure a running `sing-box` instance for `(gateway_url, profile, mode)` using
+    /// the auto-discovered `sing-box` binary, returning `"http://127.0.0.1:<port>"`.
+    pub async fn ensure_proxy(
+        &self,
+        gateway_url: &str,
+        profile: &EgressProfile,
+        mode: EngineMode,
+    ) -> std::result::Result<String, String> {
+        let bin = find_singbox_binary()
+            .ok_or_else(|| "未找到内置代理引擎（sing-box）可执行文件".to_owned())?;
+        self.ensure_proxy_with_binary(&bin, gateway_url, profile, mode)
+            .await
+    }
+
+    /// Same as [`ensure_proxy`], using an explicit `sing-box` binary path.
+    pub async fn ensure_proxy_with_binary(
+        &self,
+        bin: &Path,
+        gateway_url: &str,
+        profile: &EgressProfile,
+        mode: EngineMode,
+    ) -> std::result::Result<String, String> {
+        let key = SingBoxKey::from_profile(gateway_url, profile, mode);
+
+        // Fast path: reuse live cached instance.
+        {
+            let mut guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(inst) = guard.get_mut(&key) {
+                if inst.is_alive() {
+                    return Ok(inst.proxy_url());
+                }
+            }
+            guard.remove(&key);
+        }
+
+        // Serialize spawns to avoid duplicate child processes for identical keys.
+        let _spawn_guard = self.spawn_lock.lock().await;
+
+        // Re-check cache after acquiring spawn lock.
+        {
+            let mut guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(inst) = guard.get_mut(&key) {
+                if inst.is_alive() {
+                    return Ok(inst.proxy_url());
+                }
+            }
+            guard.remove(&key);
+        }
+
+        if mode == EngineMode::ProcessTun {
+            if let Some(warning) = detect_existing_tun_conflict() {
+                return Err(warning);
+            }
+        }
+
+        let runtime_dir = self.effective_runtime_dir();
+        let instance = spawn_singbox_instance(bin, &runtime_dir, profile, mode).await?;
+        let proxy_url = instance.proxy_url();
+
+        let mut guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(key, instance);
+        Ok(proxy_url)
+    }
+
+    /// Check whether a previously returned proxy URL still corresponds to a live `sing-box` child.
+    pub fn is_proxy_url_alive(&self, proxy_url: &str) -> bool {
+        let mut guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .values_mut()
+            .any(|inst| inst.proxy_url() == proxy_url && inst.is_alive())
+    }
+
+    /// Number of currently live `sing-box` child instances.
+    pub fn active_count(&self) -> usize {
+        let mut guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
+        let mut count = 0;
+        for inst in guard.values_mut() {
+            if inst.is_alive() {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Return paths of active temp config files (useful for diagnostics and tests).
+    pub fn active_config_paths(&self) -> Vec<PathBuf> {
+        let mut guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
+        let mut paths = Vec::new();
+        for inst in guard.values_mut() {
+            if inst.is_alive() {
+                paths.push(inst.config_path.clone());
+            }
+        }
+        paths
+    }
+
+    /// Gracefully terminate all managed `sing-box` child processes and wipe their `0600` configs.
+    pub fn shutdown(&self) {
+        let mut guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, mut inst) in guard.drain() {
+            inst.stop();
+        }
+    }
+}
+
+impl Drop for SingBoxManager {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn ensure_private_dir(dir: &Path) -> std::result::Result<(), String> {
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("无法创建 sing-box 运行目录 {}: {e}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("无法设置运行目录权限 {}: {e}", dir.display()))?;
+    }
+    Ok(())
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::result::Result<(), String> {
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| format!("无法创建私密配置文件 {}: {e}", path.display()))?
+    };
+    #[cfg(not(unix))]
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("无法创建配置文件 {}: {e}", path.display()))?;
+
+    file.write_all(bytes)
+        .and_then(|_| file.flush())
+        .map_err(|e| {
+            let _ = fs::remove_file(path);
+            format!("写入 sing-box 配置失败：{e}")
+        })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+            let _ = fs::remove_file(path);
+            format!("设置 sing-box 配置权限 0600 失败：{e}")
+        })?;
+    }
+
+    Ok(())
+}
+
+fn create_private_log_file(path: &Path) -> std::result::Result<fs::File, String> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| format!("无法创建 sing-box 日志文件 {}: {e}", path.display()))?
+    };
+    #[cfg(not(unix))]
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("无法创建 sing-box 日志文件 {}: {e}", path.display()))?;
+
+    Ok(file)
+}
+
+fn pick_free_loopback_port() -> std::result::Result<u16, String> {
+    let listener = StdTcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("无法分配本地空闲端口：{e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("无法获取本地端口：{e}"))?
+        .port();
+    drop(listener);
+    Ok(port)
+}
+
+fn read_redacted_log_tail(log_path: &Path, secret: &str) -> String {
+    let raw = fs::read_to_string(log_path).unwrap_or_default();
+    let redacted = if !secret.is_empty() {
+        raw.replace(secret, "[REDACTED]")
+    } else {
+        raw
+    };
+    let trimmed = redacted.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        trimmed.chars().take(400).collect()
+    }
+}
+
+async fn spawn_singbox_instance(
+    bin: &Path,
+    runtime_dir: &Path,
+    profile: &EgressProfile,
+    mode: EngineMode,
+) -> std::result::Result<SingBoxInstance, String> {
+    ensure_private_dir(runtime_dir)?;
+    let port = pick_free_loopback_port()?;
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let config_path = runtime_dir.join(format!("cfg-{id}.json"));
+    let log_path = runtime_dir.join(format!("sb-{id}.log"));
+
+    let config_json = build_singbox_config(profile, port, mode);
+    let config_bytes = serde_json::to_vec_pretty(&config_json)
+        .map_err(|e| format!("序列化 sing-box 配置失败：{e}"))?;
+    write_private_file(&config_path, &config_bytes)?;
+
+    let stderr_file = match create_private_log_file(&log_path) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = fs::remove_file(&config_path);
+            return Err(e);
+        }
+    };
+
+    let child = match Command::new(bin)
+        .args(["run", "-c"])
+        .arg(&config_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = fs::remove_file(&config_path);
+            let _ = fs::remove_file(&log_path);
+            return Err(format!(
+                "启动 sing-box 进程失败（{}）：{e}",
+                bin.display()
+            ));
+        }
+    };
+
+    let mut inst = SingBoxInstance {
+        child,
+        config_path,
+        log_path: Some(log_path.clone()),
+        listen_port: port,
+        mode,
+        seat_id: profile.seat_id.clone(),
+        region: profile.region.clone(),
+    };
+
+    let deadline = Instant::now() + SINGBOX_READY_TIMEOUT;
+    loop {
+        if let Ok(Some(status)) = inst.child.try_wait() {
+            let tail = read_redacted_log_tail(&log_path, &profile.anytls.password);
+            inst.stop();
+            let detail = if tail.is_empty() {
+                format!("sing-box 启动后提前退出（{status}）")
+            } else {
+                format!("sing-box 启动后提前退出（{status}）：{tail}")
+            };
+            return Err(detail);
+        }
+
+        if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+            tracing::info!(
+                seat_id = %inst.seat_id,
+                region = %inst.region,
+                port = inst.listen_port,
+                mode = ?inst.mode,
+                "embedded sing-box instance ready"
+            );
+            return Ok(inst);
+        }
+
+        if Instant::now() >= deadline {
+            let tail = read_redacted_log_tail(&log_path, &profile.anytls.password);
+            inst.stop();
+            let detail = if tail.is_empty() {
+                format!("sing-box 未在 {}s 内就绪（127.0.0.1:{port}）", SINGBOX_READY_TIMEOUT.as_secs())
+            } else {
+                format!(
+                    "sing-box 未在 {}s 内就绪（127.0.0.1:{port}）：{tail}",
+                    SINGBOX_READY_TIMEOUT.as_secs()
+                )
+            };
+            return Err(detail);
+        }
+
+        tokio::time::sleep(SINGBOX_POLL_INTERVAL).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        extract::Query,
+        http::{HeaderMap, StatusCode},
+        routing::get,
+        Router,
+    };
+    use std::collections::HashMap as StdHashMap;
+    use tokio::net::TcpListener;
+
+    fn sample_profile() -> EgressProfile {
+        EgressProfile {
+            mode: "anytls".into(),
+            seat_id: "es_test_01".into(),
+            node_id: "en_kr_01".into(),
+            region: "kr".into(),
+            ip_type: "isp".into(),
+            tier: "dedicated".into(),
+            node_status: "online".into(),
+            anytls: AnyTlsSpec {
+                server: "kr-isp.example.net".into(),
+                server_port: 8443,
+                sni: "sni.example.net".into(),
+                username: "seat_es_test_01".into(),
+                password: "super-secret-anytls-password-9999".into(),
+                insecure: false,
+            },
+            rules: EgressRules {
+                ai_processes: vec![
+                    "Claude".into(),
+                    "claude".into(),
+                    "codex".into(),
+                    "Antigravity".into(),
+                    "agy".into(),
+                    "Cursor".into(),
+                ],
+                ai_domains: vec![
+                    "anthropic.com".into(),
+                    "claude.ai".into(),
+                    "clau.de".into(),
+                    "openai.com".into(),
+                    "googleapis.com".into(),
+                ],
+            },
+            fallback_wss_relay: true,
+        }
+    }
+
+    #[test]
+    fn debug_and_redacted_summary_never_leak_secrets() {
+        let profile = sample_profile();
+        let dbg_profile = format!("{profile:?}");
+        assert!(!dbg_profile.contains("super-secret-anytls-password-9999"));
+        assert!(dbg_profile.contains("[REDACTED]"));
+
+        let summary = profile.redacted_summary().to_string();
+        assert!(!summary.contains("super-secret-anytls-password-9999"));
+        assert!(summary.contains("password_masked"));
+
+        let auth_bearer = EgressAuth::Bearer("sk-top-secret-token-12345".into());
+        assert!(!format!("{auth_bearer:?}").contains("sk-top-secret-token-12345"));
+
+        let auth_seller = EgressAuth::SellerNode {
+            node_id: "node_42".into(),
+            node_secret: "seller-secret-xyz".into(),
+        };
+        let dbg_seller = format!("{auth_seller:?}");
+        assert!(dbg_seller.contains("node_42"));
+        assert!(!dbg_seller.contains("seller-secret-xyz"));
+    }
+
+    #[test]
+    fn build_singbox_config_local_proxy_mode() {
+        let profile = sample_profile();
+        let cfg = build_singbox_config(&profile, 18443, EngineMode::LocalProxy);
+
+        assert_eq!(cfg["log"]["level"], "warn");
+        assert_eq!(cfg["log"]["timestamp"], true);
+
+        let inbounds = cfg["inbounds"].as_array().expect("inbounds array");
+        assert_eq!(inbounds.len(), 1);
+        assert_eq!(inbounds[0]["type"], "mixed");
+        assert_eq!(inbounds[0]["tag"], "mixed-in");
+        assert_eq!(inbounds[0]["listen"], "127.0.0.1");
+        assert_eq!(inbounds[0]["listen_port"], 18443);
+
+        let outbounds = cfg["outbounds"].as_array().expect("outbounds array");
+        assert_eq!(outbounds.len(), 2);
+        assert_eq!(outbounds[0]["type"], "anytls");
+        assert_eq!(outbounds[0]["tag"], "anytls-out");
+        assert_eq!(outbounds[0]["server"], "kr-isp.example.net");
+        assert_eq!(outbounds[0]["server_port"], 8443);
+        assert_eq!(outbounds[0]["password"], "super-secret-anytls-password-9999");
+        assert_eq!(outbounds[0]["tls"]["enabled"], true);
+        assert_eq!(outbounds[0]["tls"]["server_name"], "sni.example.net");
+        assert_eq!(outbounds[0]["tls"]["insecure"], false);
+        assert_eq!(outbounds[1]["type"], "direct");
+        assert_eq!(outbounds[1]["tag"], "direct-out");
+
+        // LocalProxy mode routes 100% of traffic through anytls-out.
+        assert_eq!(cfg["route"]["final"], "anytls-out");
+        assert!(cfg["route"].get("rules").is_none());
+    }
+
+    #[test]
+    fn build_singbox_config_process_tun_mode() {
+        let profile = sample_profile();
+        let cfg = build_singbox_config(&profile, 18444, EngineMode::ProcessTun);
+
+        let inbounds = cfg["inbounds"].as_array().expect("inbounds array");
+        assert_eq!(inbounds.len(), 2);
+        assert_eq!(inbounds[0]["type"], "mixed");
+        assert_eq!(inbounds[0]["tag"], "mixed-in");
+        assert_eq!(inbounds[0]["listen_port"], 18444);
+
+        assert_eq!(inbounds[1]["type"], "tun");
+        assert_eq!(inbounds[1]["tag"], "tun-in");
+        assert_eq!(inbounds[1]["address"], serde_json::json!(["172.19.0.1/30"]));
+        assert_eq!(inbounds[1]["auto_route"], true);
+        assert_eq!(inbounds[1]["strict_route"], false);
+        assert_eq!(inbounds[1]["stack"], "system");
+
+        // ProcessTun mode routes mixed-in + ai_processes + ai_domains via anytls-out, final = direct-out.
+        assert_eq!(cfg["route"]["final"], "direct-out");
+        let rules = cfg["route"]["rules"].as_array().expect("route rules");
+        assert_eq!(rules.len(), 3);
+        assert_eq!(rules[0]["inbound"], serde_json::json!(["mixed-in"]));
+        assert_eq!(rules[0]["outbound"], "anytls-out");
+        assert_eq!(
+            rules[1]["process_name"],
+            serde_json::json!(["Claude", "claude", "codex", "Antigravity", "agy", "Cursor"])
+        );
+        assert_eq!(rules[1]["outbound"], "anytls-out");
+        assert_eq!(
+            rules[2]["domain_suffix"],
+            serde_json::json!([
+                "anthropic.com",
+                "claude.ai",
+                "clau.de",
+                "openai.com",
+                "googleapis.com"
+            ])
+        );
+        assert_eq!(rules[2]["outbound"], "anytls-out");
+    }
+
+    #[test]
+    fn parse_netstat_tun_conflict_detects_global_tun_and_ignores_scoped_or_self() {
+        // Real macOS netstat sample with Clash/sing-box TUN on utun1024 + Tailscale scoped utun6.
+        let with_clash = r#"
+Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            192.168.110.1      UGScg                 en1
+default            link#40            UCSIg               utun6
+128.0/1            198.18.0.1         UGSc             utun1024
+"#;
+        let conflict = parse_netstat_tun_conflict(with_clash).expect("should detect utun1024");
+        assert!(conflict.contains("utun1024"));
+        assert!(!conflict.contains("utun6"));
+
+        // Tailscale interface-scoped default only + ModelCat's own 172.19.0.1 -> NO conflict.
+        let clean = r#"
+Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            192.168.110.1      UGScg                 en1
+default            link#40            UCSIg               utun6
+0/1                172.19.0.1         UGSc                utun9
+128.0/1            172.19.0.1         UGSc                utun9
+"#;
+        assert_eq!(parse_netstat_tun_conflict(clean), None);
+
+        // Non-scoped global default via utun4 -> conflict.
+        let vpn_default = r#"
+Destination        Gateway            Flags               Netif Expire
+default            10.8.0.1           UGScg               utun4
+"#;
+        let vpn_conflict = parse_netstat_tun_conflict(vpn_default).expect("should detect utun4");
+        assert!(vpn_conflict.contains("utun4"));
+    }
+
+    #[tokio::test]
+    async fn fetch_egress_profile_handles_all_contract_responses() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let app = Router::new().route(
+            "/market/api/egress/profile",
+            get(
+                |headers: HeaderMap, Query(params): Query<StdHashMap<String, String>>| async move {
+                    let ua = headers
+                        .get("user-agent")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if ua != SINGBOX_PROFILE_USER_AGENT {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            r#"{"error":{"code":"bad_ua","message":"wrong user-agent"}}"#.to_owned(),
+                        );
+                    }
+
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let node_id = headers
+                        .get("x-node-id")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+
+                    if auth == "Bearer sk-anytls"
+                        || (auth == "Bearer node-sec-1" && node_id == "node-1")
+                    {
+                        let region = params
+                            .get("region")
+                            .cloned()
+                            .unwrap_or_else(|| "kr".to_owned());
+                        let payload = serde_json::json!({
+                            "mode": "anytls",
+                            "seat_id": "es_live_1",
+                            "node_id": "en_kr_1",
+                            "region": region,
+                            "ip_type": "isp",
+                            "tier": "dedicated",
+                            "node_status": "online",
+                            "anytls": {
+                                "server": "kr.cat.example",
+                                "server_port": 8443,
+                                "sni": "kr.cat.example",
+                                "username": "seat_es_live_1",
+                                "password": "pw_secret_value",
+                                "insecure": false
+                            },
+                            "rules": {
+                                "ai_processes": ["Claude", "codex"],
+                                "ai_domains": ["claude.ai", "clau.de"]
+                            },
+                            "fallback_wss_relay": true
+                        });
+                        (StatusCode::OK, payload.to_string())
+                    } else if auth == "Bearer sk-wss" {
+                        (
+                            StatusCode::OK,
+                            r#"{"mode":"wss_relay","fallback_wss_relay":true}"#.to_owned(),
+                        )
+                    } else if auth == "Bearer sk-offline" {
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            r#"{"error":{"code":"egress_node_unavailable","message":"assigned kr node is offline"}}"#.to_owned(),
+                        )
+                    } else if auth == "Bearer sk-old-cat" {
+                        (StatusCode::NOT_FOUND, r#"{"error":"not found"}"#.to_owned())
+                    } else {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            r#"{"error":{"code":"unauthorized","message":"invalid key"}}"#.to_owned(),
+                        )
+                    }
+                },
+            ),
+        );
+
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+
+        // 1) 200 anytls (Buyer Bearer + region query param)
+        let ok = fetch_egress_profile(&base, &EgressAuth::Bearer("sk-anytls".into()), Some("JP"))
+            .await
+            .expect("200 anytls");
+        match ok {
+            EgressProfileOutcome::AnyTls(p) => {
+                assert_eq!(p.seat_id, "es_live_1");
+                assert_eq!(p.region, "jp");
+                assert_eq!(p.anytls.server, "kr.cat.example");
+                assert_eq!(p.anytls.server_port, 8443);
+                assert_eq!(p.rules.ai_domains, vec!["claude.ai", "clau.de"]);
+            }
+            other => panic!("expected AnyTls, got {other:?}"),
+        }
+
+        // 2) 200 anytls (SellerNode X-Node-ID + Bearer node_secret)
+        let seller_ok = fetch_egress_profile(
+            &base,
+            &EgressAuth::SellerNode {
+                node_id: "node-1".into(),
+                node_secret: "node-sec-1".into(),
+            },
+            None,
+        )
+        .await
+        .expect("seller 200 anytls");
+        assert!(matches!(seller_ok, EgressProfileOutcome::AnyTls(_)));
+
+        // 3) 200 wss_relay -> WssRelayFallback
+        let wss = fetch_egress_profile(&base, &EgressAuth::Bearer("sk-wss".into()), None)
+            .await
+            .expect("200 wss_relay");
+        assert_eq!(wss, EgressProfileOutcome::WssRelayFallback);
+
+        // 4) 404 (older CAT server) -> WssRelayFallback
+        let legacy = fetch_egress_profile(&base, &EgressAuth::Bearer("sk-old-cat".into()), None)
+            .await
+            .expect("404 fallback");
+        assert_eq!(legacy, EgressProfileOutcome::WssRelayFallback);
+
+        // 5) 503 egress_node_unavailable -> STRICT FAIL-CLOSED Err
+        let err_503 = fetch_egress_profile(&base, &EgressAuth::Bearer("sk-offline".into()), None)
+            .await
+            .expect_err("503 must fail closed");
+        match err_503 {
+            EgressProfileError::NodeUnavailable { code, message } => {
+                assert_eq!(code, "egress_node_unavailable");
+                assert!(message.contains("offline"));
+            }
+            other => panic!("expected NodeUnavailable, got {other:?}"),
+        }
+
+        // 6) 401 -> AuthFailed Err
+        let err_401 = fetch_egress_profile(&base, &EgressAuth::Bearer("sk-bad".into()), None)
+            .await
+            .expect_err("401 must error");
+        assert!(matches!(
+            err_401,
+            EgressProfileError::AuthFailed { status: 401, .. }
+        ));
+
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn singbox_manager_enforces_0600_config_reuses_live_instance_and_cleans_up_on_shutdown() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!("mc-sb-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Create a tiny mock sing-box executable (Python 3) that parses `-c <cfg>`,
+        // binds 127.0.0.1:<listen_port>, and stays alive until killed.
+        let mock_bin = tmp.join("mock-sing-box");
+        let script = r#"#!/usr/bin/env python3
+import json, socket, sys, time
+cfg_path = sys.argv[sys.argv.index("-c") + 1]
+with open(cfg_path, "r") as f:
+    cfg = json.load(f)
+port = cfg["inbounds"][0]["listen_port"]
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", port))
+s.listen(8)
+while True:
+    try:
+        conn, _ = s.accept()
+        conn.close()
+    except Exception:
+        time.sleep(0.05)
+"#;
+        fs::write(&mock_bin, script).unwrap();
+        fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let runtime_dir = tmp.join("runtime");
+        let manager = SingBoxManager::with_runtime_dir(runtime_dir.clone());
+        let profile = sample_profile();
+
+        let proxy1 = manager
+            .ensure_proxy_with_binary(
+                &mock_bin,
+                "https://token.opendot.pro",
+                &profile,
+                EngineMode::LocalProxy,
+            )
+            .await
+            .expect("mock sing-box should start");
+        assert!(proxy1.starts_with("http://127.0.0.1:"));
+        assert_eq!(manager.active_count(), 1);
+        assert!(manager.is_proxy_url_alive(&proxy1));
+
+        // Verify strict 0700 runtime dir and 0600 config file permissions.
+        let dir_mode = fs::metadata(&runtime_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "runtime dir must be 0700");
+
+        let cfg_paths = manager.active_config_paths();
+        assert_eq!(cfg_paths.len(), 1);
+        let cfg_path = cfg_paths[0].clone();
+        let file_mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600, "sing-box config must be 0600");
+
+        // Second call with identical key reuses the exact same instance.
+        let proxy2 = manager
+            .ensure_proxy_with_binary(
+                &mock_bin,
+                "https://token.opendot.pro",
+                &profile,
+                EngineMode::LocalProxy,
+            )
+            .await
+            .expect("should reuse cached instance");
+        assert_eq!(proxy1, proxy2);
+        assert_eq!(manager.active_count(), 1);
+
+        // Shutdown terminates child and removes temp config file.
+        manager.shutdown();
+        assert_eq!(manager.active_count(), 0);
+        assert!(!cfg_path.exists(), "temp config must be deleted on shutdown");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}
