@@ -4363,3 +4363,173 @@ input, textarea { caret-color: var(--input-focus); }
         transition: none;
     }
 }
+
+/* Stage 2: Dedicated anytls Egress Seat Row inside Settings */
+.host-egress-seat-row {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: .7rem 1rem;
+    margin-top: .35rem;
+    padding: .8rem .95rem;
+    border-radius: 10px;
+    border: 1px solid color-mix(in srgb, var(--border) 86%, transparent);
+    background: color-mix(in srgb, var(--canvas) 74%, var(--surface));
+}
+.host-egress-seat-row[data-mode="anytls"] {
+    border-color: color-mix(in srgb, var(--signal) 34%, var(--border));
+    background: color-mix(in srgb, var(--signal) 6%, var(--surface));
+}
+.host-egress-seat-row[data-mode="offline"] {
+    border-color: color-mix(in srgb, var(--danger) 42%, var(--border));
+    background: color-mix(in srgb, var(--danger) 7%, var(--surface));
+}
+.host-egress-seat-main {
+    display: grid;
+    gap: .3rem;
+    min-width: 0;
+    flex: 1 1 18rem;
+}
+.host-egress-seat-head {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: .45rem .65rem;
+}
+.egress-seat-pill {
+    display: inline-flex;
+    align-items: center;
+    width: fit-content;
+    padding: .18rem .6rem;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--muted);
+    font-size: .8rem;
+    font-weight: 600;
+    line-height: 1.35;
+}
+.egress-seat-pill[data-tone="ok"] {
+    border-color: color-mix(in srgb, var(--signal) 44%, var(--border));
+    background: color-mix(in srgb, var(--signal) 12%, var(--surface));
+    color: var(--signal);
+}
+.egress-seat-pill[data-tone="error"] {
+    border-color: color-mix(in srgb, var(--danger) 48%, var(--border));
+    background: color-mix(in srgb, var(--danger) 12%, var(--surface));
+    color: var(--danger);
+}
+.egress-seat-pill[data-tone="warn"] {
+    border-color: color-mix(in srgb, var(--pending) 44%, var(--border));
+    background: color-mix(in srgb, var(--pending) 12%, var(--surface));
+    color: var(--pending);
+}
+.egress-seat-pill[data-tone="muted"],
+.egress-seat-pill[data-tone="idle"] {
+    color: var(--muted);
+}
+.host-egress-seat-summary {
+    margin: 0;
+    line-height: 1.45;
+}
+.host-egress-seat-check {
+    margin: .1rem 0 0;
+    font-size: .84rem;
+    font-weight: 540;
+    line-height: 1.4;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+}
+.host-egress-seat-check[data-tone="ok"] {
+    color: var(--signal);
+}
+.host-egress-seat-check[data-tone="error"] {
+    color: var(--danger);
+}
+.host-egress-seat-conflict {
+    margin: .12rem 0 0;
+    font-size: .8rem;
+    line-height: 1.45;
+    color: var(--pending);
+}
+.host-egress-seat-actions {
+    display: flex;
+    align-items: center;
+    flex: none;
+    margin-inline-start: auto;
+}
+
+/* Stage 2: Seller Earnings Withdrawal Button & Inline Confirmation Strip */
+.ledger-toolbar-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: .5rem;
+}
+.withdraw-confirm-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: .75rem 1rem;
+    margin: .65rem 0 .55rem;
+    padding: .85rem 1rem;
+    border-radius: 10px;
+    border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--border));
+    background: color-mix(in srgb, var(--selected) 46%, var(--surface));
+}
+.withdraw-confirm-strip[hidden] {
+    display: none;
+}
+.withdraw-confirm-copy {
+    display: grid;
+    gap: .24rem;
+    min-width: 0;
+    flex: 1 1 18rem;
+}
+.withdraw-confirm-copy strong {
+    font-size: .92rem;
+    font-weight: 640;
+    color: var(--ink);
+}
+.withdraw-confirm-copy p {
+    margin: 0;
+    font-size: .85rem;
+    line-height: 1.45;
+}
+.withdraw-confirm-payout {
+    color: var(--ink);
+    font-weight: 540;
+    overflow-wrap: anywhere;
+}
+.withdraw-confirm-payout[data-tone="warn"] {
+    color: var(--pending);
+    font-weight: 600;
+}
+.withdraw-confirm-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: .5rem;
+    flex: none;
+}
+.withdraw-feedback {
+    margin: .35rem 0 .45rem;
+    font-size: .86rem;
+    font-weight: 540;
+    line-height: 1.45;
+    color: var(--muted);
+}
+.withdraw-feedback[hidden] {
+    display: none;
+}
+.withdraw-feedback[data-tone="ok"] {
+    color: var(--signal);
+}
+.withdraw-feedback[data-tone="warn"] {
+    color: var(--pending);
+}
+.withdraw-feedback[data-tone="error"] {
+    color: var(--danger);
+}

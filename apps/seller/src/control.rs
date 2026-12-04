@@ -57,6 +57,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/warmup/run", post(run_warmup))
         .route("/api/cat-relay/config", get(cat_relay_config).put(save_cat_relay_config))
         .route("/api/cat-relay/regions", get(cat_relay_regions))
+        .route("/api/cat-relay/profile", get(cat_relay_profile))
+        .route("/api/cat-relay/check", post(cat_relay_check))
         .route("/api/bind", post(bind))
         .route("/api/import", post(import))
         .route("/api/models/discover", post(discover))
@@ -69,6 +71,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/quotes/submit", post(submit_quotes))
         .route("/api/market/pricing", get(market_pricing))
         .route("/api/earnings", get(earnings))
+        .route("/api/earnings/withdraw", post(withdraw_earnings))
         .route("/api/proxy/test", post(proxy_test))
         .route("/api/proxy/claude-oauth", post(oauth_proxy_test))
         .route("/api/probe", post(probe))
@@ -733,6 +736,277 @@ async fn cat_relay_regions(
     Json(result).into_response()
 }
 
+#[derive(serde::Deserialize, Default)]
+struct CatRelayProfileQuery {
+    region: Option<String>,
+    gateway_url: Option<String>,
+}
+
+async fn cat_relay_profile(
+    State(app): State<Arc<App>>,
+    Query(query): Query<CatRelayProfileQuery>,
+) -> Response {
+    use crate::singbox_engine::{
+        detect_existing_tun_conflict, fetch_egress_profile, find_singbox_binary, EgressAuth,
+        EgressProfileError, EgressProfileOutcome,
+    };
+
+    let singbox_ready = find_singbox_binary().is_some();
+    let tun_conflict = detect_existing_tun_conflict();
+    let cfg = app.config.read().await.clone();
+    let (default_gateway, _, _) = app.resolve_global_cat_relay(&cfg).await;
+
+    let target_gateway = match query
+        .gateway_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match crate::cat_relay::validate_gateway_url(raw) {
+            Ok(normalized) => normalized,
+            Err(reason) => {
+                return Json(json!({
+                    "ok": false,
+                    "mode": "unconfigured",
+                    "error": reason,
+                    "singbox_ready": singbox_ready,
+                    "tun_conflict": tun_conflict,
+                }))
+                .into_response();
+            }
+        },
+        None => default_gateway,
+    };
+
+    let (token, node_id) = match app.resolve_cat_relay_auth(&target_gateway, None, None).await {
+        Ok(creds) => creds,
+        Err(_) => {
+            return Json(json!({
+                "ok": false,
+                "mode": "unconfigured",
+                "error": "未配置 CAT 网关或鉴权 Key",
+                "singbox_ready": singbox_ready,
+                "tun_conflict": tun_conflict,
+            }))
+            .into_response();
+        }
+    };
+
+    let auth = match node_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(nid) => EgressAuth::SellerNode {
+            node_id: nid.to_owned(),
+            node_secret: token,
+        },
+        None => EgressAuth::Bearer(token),
+    };
+
+    match fetch_egress_profile(&target_gateway, &auth, query.region.as_deref()).await {
+        Ok(EgressProfileOutcome::AnyTls(p)) => Json(json!({
+            "ok": true,
+            "mode": "anytls",
+            "seat_id": p.seat_id,
+            "node_id": p.node_id,
+            "region": p.region,
+            "ip_type": p.ip_type,
+            "tier": p.tier,
+            "node_status": p.node_status,
+            "server": p.anytls.server,
+            "server_port": p.anytls.server_port,
+            "singbox_ready": singbox_ready,
+            "tun_conflict": tun_conflict,
+        }))
+        .into_response(),
+        Ok(EgressProfileOutcome::WssRelayFallback) => Json(json!({
+            "ok": true,
+            "mode": "wss_relay",
+            "singbox_ready": singbox_ready,
+            "tun_conflict": tun_conflict,
+        }))
+        .into_response(),
+        Err(EgressProfileError::NodeUnavailable { code, message }) => {
+            let error_code = if code.trim().is_empty() {
+                "egress_node_unavailable"
+            } else {
+                code.as_str()
+            };
+            Json(json!({
+                "ok": false,
+                "mode": "offline",
+                "error_code": error_code,
+                "error": message,
+                "singbox_ready": singbox_ready,
+                "tun_conflict": tun_conflict,
+            }))
+            .into_response()
+        }
+        Err(other) => Json(json!({
+            "ok": false,
+            "mode": "error",
+            "error": other.to_string(),
+            "singbox_ready": singbox_ready,
+            "tun_conflict": tun_conflict,
+        }))
+        .into_response(),
+    }
+}
+
+#[derive(serde::Deserialize, Default)]
+struct CatRelayCheckInput {
+    region: Option<String>,
+    gateway_url: Option<String>,
+}
+
+async fn cat_relay_check(
+    State(app): State<Arc<App>>,
+    body: Option<Json<CatRelayCheckInput>>,
+) -> Response {
+    use crate::singbox_engine::detect_existing_tun_conflict;
+
+    let input = body.map(|Json(v)| v).unwrap_or_default();
+    let tun_conflict = detect_existing_tun_conflict();
+    let cfg = app.config.read().await.clone();
+    let (default_gateway, _, _) = app.resolve_global_cat_relay(&cfg).await;
+
+    let target_gateway = match input
+        .gateway_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match crate::cat_relay::validate_gateway_url(raw) {
+            Ok(normalized) => normalized,
+            Err(reason) => {
+                return Json(json!({
+                    "ok": false,
+                    "error": reason,
+                    "tun_conflict": tun_conflict,
+                }))
+                .into_response();
+            }
+        },
+        None => default_gateway,
+    };
+
+    let normalized_region = match crate::cat_relay::normalize_region(input.region.as_deref()) {
+        Ok(r) => r,
+        Err(reason) => {
+            return Json(json!({
+                "ok": false,
+                "error": reason,
+                "tun_conflict": tun_conflict,
+            }))
+            .into_response();
+        }
+    };
+
+    let (token, node_id) = match app.resolve_cat_relay_auth(&target_gateway, None, None).await {
+        Ok(creds) => creds,
+        Err(_) => {
+            return Json(json!({
+                "ok": false,
+                "mode": "unconfigured",
+                "error": "未配置 CAT 网关或鉴权 Key",
+                "tun_conflict": tun_conflict,
+            }))
+            .into_response();
+        }
+    };
+
+    let proxy_url = match app
+        .cat_relays
+        .ensure_proxy_with_node(
+            &target_gateway,
+            &token,
+            normalized_region.as_deref(),
+            None,
+            node_id.as_deref(),
+        )
+        .await
+    {
+        Ok(url) => url,
+        Err(err) => {
+            return Json(json!({
+                "ok": false,
+                "error": err,
+                "tun_conflict": tun_conflict,
+            }))
+            .into_response();
+        }
+    };
+
+    let mode = if app.cat_relays.is_anytls_proxy_url(&proxy_url) {
+        "anytls"
+    } else {
+        "wss_relay"
+    };
+
+    let client = match app
+        .proxy_clients
+        .client_for_resolved(Some(proxy_url.clone()), false, true)
+    {
+        Ok(c) => c,
+        Err(err) => {
+            return Json(json!({
+                "ok": false,
+                "mode": mode,
+                "error": err.to_string(),
+                "tun_conflict": tun_conflict,
+            }))
+            .into_response();
+        }
+    };
+
+    let policy = crate::net_policy::AccountNetworkPolicy {
+        mode: crate::net_policy::EgressMode::CatRelay {
+            gateway_url: target_gateway,
+            region: normalized_region.clone(),
+            account_slot: None,
+            auth_key_ref: None,
+        },
+        strict_egress_lock: true,
+        ip_probe_url: None,
+    };
+
+    let started = std::time::Instant::now();
+    match app
+        .proxy_clients
+        .verify_egress_canary(
+            &policy,
+            &client,
+            "cat-relay-check",
+            "https://www.cloudflare.com/cdn-cgi/trace",
+            Some(&proxy_url),
+            normalized_region.as_deref(),
+            None,
+        )
+        .await
+    {
+        Ok(Some(canary)) => Json(json!({
+            "ok": true,
+            "mode": mode,
+            "egress_ip": canary.ip,
+            "egress_loc": canary.loc,
+            "latency_ms": started.elapsed().as_millis() as u64,
+            "tun_conflict": tun_conflict,
+        }))
+        .into_response(),
+        Ok(None) => Json(json!({
+            "ok": false,
+            "mode": mode,
+            "error": "出口探测未返回有效结果",
+            "tun_conflict": tun_conflict,
+        }))
+        .into_response(),
+        Err(err) => Json(json!({
+            "ok": false,
+            "mode": mode,
+            "error": err,
+            "tun_conflict": tun_conflict,
+        }))
+        .into_response(),
+    }
+}
+
 async fn bind(State(app): State<Arc<App>>, Json(binding): Json<Binding>) -> Response {
     if let Err(e) = binding.validate() {
         return error(e);
@@ -908,6 +1182,28 @@ async fn earnings(State(app): State<Arc<App>>) -> Response {
     match gateway::account(&app).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => error(e),
+    }
+}
+async fn withdraw_earnings(State(app): State<Arc<App>>) -> Response {
+    let Some(binding) = app.binding.read().await.clone() else {
+        return error("请先绑定卖家节点后再申请提现。");
+    };
+    match gateway::request_withdrawal(&binding).await {
+        Ok(invoice) => (StatusCode::CREATED, Json(invoice)).into_response(),
+        Err(e) => {
+            if let Some(http_err) = e.downcast_ref::<gateway::GatewayHttpError>() {
+                let status = match http_err.status {
+                    400 => StatusCode::BAD_REQUEST,
+                    404 => StatusCode::NOT_FOUND,
+                    409 => StatusCode::CONFLICT,
+                    422 => StatusCode::UNPROCESSABLE_ENTITY,
+                    s if s >= 500 => StatusCode::BAD_GATEWAY,
+                    _ => StatusCode::BAD_REQUEST,
+                };
+                return (status, Json(json!({ "error": http_err.message }))).into_response();
+            }
+            error(e)
+        }
     }
 }
 async fn proxy_test(State(app): State<Arc<App>>) -> Response {

@@ -2410,3 +2410,467 @@ fn daily_market_token_cap_halts_market_sales_preserves_local_and_resets_at_midni
         });
     });
 }
+
+#[test]
+fn cat_relay_profile_handles_anytls_redaction_wss_fallback_offline_and_unconfigured() {
+    crate::testenv::with_temp_data_dir("cat-relay-profile-api", || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            use axum::{
+                body::Body,
+                http::{HeaderMap, Request, StatusCode},
+                routing::get,
+                Json, Router,
+            };
+            use ed25519_dalek::SigningKey;
+            use serde_json::{json, Value};
+            use tower::ServiceExt;
+
+            let mock_router = Router::new().route(
+                "/market/api/egress/profile",
+                get(|headers: HeaderMap| async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let node_id = headers
+                        .get("x-node-id")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    match auth {
+                        "Bearer sk-anytls-kr" => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "mode": "anytls",
+                                "seat_id": "seat-kr-01",
+                                "node_id": "egress-kr-01",
+                                "region": "kr",
+                                "ip_type": "isp",
+                                "tier": "dedicated",
+                                "node_status": "online",
+                                "anytls": {
+                                    "server": "kr-isp.example.net",
+                                    "server_port": 8443,
+                                    "sni": "kr-isp.example.net",
+                                    "username": "seat-kr-01",
+                                    "password": "SUPER_SECRET_ANYTLS_PASSWORD_999",
+                                    "insecure": false
+                                },
+                                "fallback_wss_relay": false
+                            })),
+                        ),
+                        "Bearer seller-secret-bound" if node_id == "node-seller-kr" => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "mode": "anytls",
+                                "seat_id": "seat-seller-02",
+                                "node_id": "egress-kr-02",
+                                "region": "kr",
+                                "ip_type": "isp",
+                                "tier": "shared",
+                                "node_status": "online",
+                                "anytls": {
+                                    "server": "kr-shared.example.net",
+                                    "server_port": 9443,
+                                    "password": "SELLER_SECRET_PASSWORD_777"
+                                }
+                            })),
+                        ),
+                        "Bearer sk-wss-only" => (
+                            StatusCode::OK,
+                            Json(json!({ "mode": "wss_relay" })),
+                        ),
+                        "Bearer sk-offline-node" => (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({
+                                "error": {
+                                    "code": "egress_node_unavailable",
+                                    "message": "assigned kr egress node is offline"
+                                }
+                            })),
+                        ),
+                        _ => (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({ "error": { "message": "invalid token" } })),
+                        ),
+                    }
+                }),
+            );
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let mock_server = tokio::spawn(async move {
+                let _ = axum::serve(listener, mock_router).await;
+            });
+
+            let app = App::open().await.unwrap();
+            let router = crate::control::router(app.clone());
+
+            // 1. Unconfigured returns ok=false, mode=unconfigured.
+            let uncfg = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/cat-relay/profile")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(uncfg.status(), StatusCode::OK);
+            let uncfg_json: Value = serde_json::from_slice(
+                &axum::body::to_bytes(uncfg.into_body(), 16384).await.unwrap(),
+            )
+            .unwrap();
+            assert_eq!(uncfg_json["ok"], false);
+            assert_eq!(uncfg_json["mode"], "unconfigured");
+
+            // 2. Configure anytls key -> mode=anytls and password strictly absent.
+            let put_anytls = router
+                .clone()
+                .oneshot(
+                    Request::put("/api/cat-relay/config")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "gateway_url": base_url,
+                                "api_key": "sk-anytls-kr",
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(put_anytls.status(), StatusCode::OK);
+
+            let anytls_resp = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/cat-relay/profile?region=kr")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(anytls_resp.status(), StatusCode::OK);
+            let anytls_bytes = axum::body::to_bytes(anytls_resp.into_body(), 16384)
+                .await
+                .unwrap();
+            let anytls_text = String::from_utf8_lossy(&anytls_bytes);
+            assert!(
+                !anytls_text.contains("SUPER_SECRET_ANYTLS_PASSWORD_999"),
+                "anytls password must NEVER be leaked"
+            );
+            assert!(
+                !anytls_text.contains("\"password\""),
+                "password field must not be present in profile summary"
+            );
+            let anytls_json: Value = serde_json::from_slice(&anytls_bytes).unwrap();
+            assert_eq!(anytls_json["ok"], true);
+            assert_eq!(anytls_json["mode"], "anytls");
+            assert_eq!(anytls_json["seat_id"], "seat-kr-01");
+            assert_eq!(anytls_json["node_id"], "egress-kr-01");
+            assert_eq!(anytls_json["region"], "kr");
+            assert_eq!(anytls_json["ip_type"], "isp");
+            assert_eq!(anytls_json["tier"], "dedicated");
+            assert_eq!(anytls_json["node_status"], "online");
+            assert_eq!(anytls_json["server"], "kr-isp.example.net");
+            assert_eq!(anytls_json["server_port"], 8443);
+            assert!(anytls_json["singbox_ready"].is_boolean());
+
+            // 3. WSS relay fallback.
+            let _ = router
+                .clone()
+                .oneshot(
+                    Request::put("/api/cat-relay/config")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({ "api_key": "sk-wss-only" }).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let wss_resp = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/cat-relay/profile")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(wss_resp.status(), StatusCode::OK);
+            let wss_json: Value = serde_json::from_slice(
+                &axum::body::to_bytes(wss_resp.into_body(), 16384).await.unwrap(),
+            )
+            .unwrap();
+            assert_eq!(wss_json["ok"], true);
+            assert_eq!(wss_json["mode"], "wss_relay");
+
+            // 4. 503 fail-closed offline node.
+            let _ = router
+                .clone()
+                .oneshot(
+                    Request::put("/api/cat-relay/config")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({ "api_key": "sk-offline-node" }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let off_resp = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/cat-relay/profile")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(off_resp.status(), StatusCode::OK);
+            let off_json: Value = serde_json::from_slice(
+                &axum::body::to_bytes(off_resp.into_body(), 16384).await.unwrap(),
+            )
+            .unwrap();
+            assert_eq!(off_json["ok"], false);
+            assert_eq!(off_json["mode"], "offline");
+            assert_eq!(off_json["error_code"], "egress_node_unavailable");
+            assert!(off_json["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("offline"));
+
+            // 5. Clear global key -> falls back to bound seller node with X-Node-ID.
+            let signing = SigningKey::from_bytes(&[9u8; 32]);
+            let pubkey_b64 = base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                signing.verifying_key().as_bytes(),
+            );
+            *app.binding.write().await = Some(crate::config::Binding {
+                gateway_url: base_url.clone(),
+                node_id: "node-seller-kr".into(),
+                node_secret: "seller-secret-bound".into(),
+                gateway_public_key: pubkey_b64,
+                currency: "USD".into(),
+            });
+            let _ = router
+                .clone()
+                .oneshot(
+                    Request::put("/api/cat-relay/config")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({ "clear_api_key": true }).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let seller_resp = router
+                .oneshot(
+                    Request::get("/api/cat-relay/profile")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(seller_resp.status(), StatusCode::OK);
+            let seller_bytes = axum::body::to_bytes(seller_resp.into_body(), 16384)
+                .await
+                .unwrap();
+            assert!(!String::from_utf8_lossy(&seller_bytes).contains("SELLER_SECRET_PASSWORD_777"));
+            let seller_json: Value = serde_json::from_slice(&seller_bytes).unwrap();
+            assert_eq!(seller_json["ok"], true);
+            assert_eq!(seller_json["mode"], "anytls");
+            assert_eq!(seller_json["seat_id"], "seat-seller-02");
+            assert_eq!(seller_json["tier"], "shared");
+
+            mock_server.abort();
+        });
+    });
+}
+
+#[test]
+fn earnings_withdraw_proxies_201_and_propagates_400_409_errors() {
+    crate::testenv::with_temp_data_dir("earnings-withdraw-api", || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            use axum::{
+                body::Body,
+                http::{HeaderMap, Request, StatusCode},
+                routing::post,
+                Json, Router,
+            };
+            use ed25519_dalek::SigningKey;
+            use serde_json::{json, Value};
+            use std::sync::{
+                atomic::{AtomicUsize, Ordering},
+                Arc,
+            };
+            use tower::ServiceExt;
+
+            let call_idx = Arc::new(AtomicUsize::new(0));
+            let call_idx_srv = call_idx.clone();
+            let mock_router = Router::new().route(
+                "/market/api/node/withdraw",
+                post(move |headers: HeaderMap| {
+                    let idx = call_idx_srv.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        assert_eq!(
+                            headers.get("authorization").and_then(|v| v.to_str().ok()),
+                            Some("Bearer node-withdraw-secret")
+                        );
+                        assert_eq!(
+                            headers.get("x-node-id").and_then(|v| v.to_str().ok()),
+                            Some("node-seller-42")
+                        );
+                        assert_eq!(
+                            headers.get("user-agent").and_then(|v| v.to_str().ok()),
+                            Some("ModelCat/0.2")
+                        );
+                        match idx {
+                            0 => (
+                                StatusCode::CREATED,
+                                Json(json!({
+                                    "id": "inv-2026-0001",
+                                    "seller_id": 7,
+                                    "currency": "USD",
+                                    "amount_nanos": 12500000000_i64,
+                                    "status": "draft",
+                                    "reference": ""
+                                })),
+                            ),
+                            1 => (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({
+                                    "error": {
+                                        "message": "seller has no payout method configured",
+                                        "type": "market_error"
+                                    }
+                                })),
+                            ),
+                            _ => (
+                                StatusCode::CONFLICT,
+                                Json(json!({
+                                    "error": {
+                                        "message": "seller already has an open invoice",
+                                        "type": "market_error"
+                                    }
+                                })),
+                            ),
+                        }
+                    }
+                }),
+            );
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let mock_server = tokio::spawn(async move {
+                let _ = axum::serve(listener, mock_router).await;
+            });
+
+            let app = App::open().await.unwrap();
+            let router = crate::control::router(app.clone());
+
+            // 1. Unbound node returns 400 cleanly.
+            let unbound = router
+                .clone()
+                .oneshot(
+                    Request::post("/api/earnings/withdraw")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(unbound.status(), StatusCode::BAD_REQUEST);
+
+            // Bind seller node.
+            let signing = SigningKey::from_bytes(&[11u8; 32]);
+            let pubkey_b64 = base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                signing.verifying_key().as_bytes(),
+            );
+            *app.binding.write().await = Some(crate::config::Binding {
+                gateway_url: base_url,
+                node_id: "node-seller-42".into(),
+                node_secret: "node-withdraw-secret".into(),
+                gateway_public_key: pubkey_b64,
+                currency: "USD".into(),
+            });
+
+            // 2. 201 Created success returns created draft Invoice JSON.
+            let ok_resp = router
+                .clone()
+                .oneshot(
+                    Request::post("/api/earnings/withdraw")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ok_resp.status(), StatusCode::CREATED);
+            let ok_json: Value = serde_json::from_slice(
+                &axum::body::to_bytes(ok_resp.into_body(), 16384).await.unwrap(),
+            )
+            .unwrap();
+            assert_eq!(ok_json["id"], "inv-2026-0001");
+            assert_eq!(ok_json["status"], "draft");
+            assert_eq!(ok_json["amount_nanos"], 12500000000_i64);
+
+            // 3. 400 missing payout method propagation with localized message.
+            let bad_resp = router
+                .clone()
+                .oneshot(
+                    Request::post("/api/earnings/withdraw")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+            let bad_json: Value = serde_json::from_slice(
+                &axum::body::to_bytes(bad_resp.into_body(), 16384).await.unwrap(),
+            )
+            .unwrap();
+            assert!(
+                bad_json["error"].as_str().unwrap_or("").contains("收款账号"),
+                "expected localized payout method error, got: {bad_json}"
+            );
+
+            // 4. 409 existing open invoice propagation with localized message.
+            let conflict_resp = router
+                .oneshot(
+                    Request::post("/api/earnings/withdraw")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+            let conflict_json: Value = serde_json::from_slice(
+                &axum::body::to_bytes(conflict_resp.into_body(), 16384)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(
+                conflict_json["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("待处理的提现账单"),
+                "expected localized open invoice error, got: {conflict_json}"
+            );
+
+            mock_server.abort();
+        });
+    });
+}

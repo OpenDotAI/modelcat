@@ -690,6 +690,11 @@ impl CatRelayManager {
         .await
     }
 
+    /// Returns true if `proxy_url` is currently backed by a live embedded `sing-box` (`anytls`) child.
+    pub fn is_anytls_proxy_url(&self, proxy_url: &str) -> bool {
+        self.singbox.is_proxy_url_alive(proxy_url)
+    }
+
     /// Directly ensure a loopback WSS relay bridge without re-querying `/market/api/egress/profile`.
     pub async fn ensure_wss_proxy(
         &self,

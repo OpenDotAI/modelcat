@@ -151,6 +151,20 @@
                     </div>
                 </div>
             </form>
+            <div class="host-egress-seat-row" id="host-egress-seat-row" data-mode="idle">
+                <div class="host-egress-seat-main">
+                    <div class="host-egress-seat-head">
+                        <span class="settings-row-label">专属出口状态</span>
+                        <output id="host-egress-seat-badge" class="egress-seat-pill" data-tone="idle">尚未检测</output>
+                    </div>
+                    <p id="host-egress-seat-summary" class="field-hint host-egress-seat-summary">配置 CAT 网关与凭据后将自动识别专属出口席位。</p>
+                    <p id="host-egress-seat-check" class="host-egress-seat-check" role="status" hidden></p>
+                    <p id="host-egress-seat-conflict" class="host-egress-seat-conflict" role="note" hidden></p>
+                </div>
+                <div class="host-egress-seat-actions">
+                    <button type="button" id="host-egress-seat-check-btn" class="quiet-button" data-icon="refresh" disabled>检测出口</button>
+                </div>
+            </div>
         </div>
         <hr class="settings-divider">
         <form id="host-upstream-proxy-form" class="settings-inline-form">

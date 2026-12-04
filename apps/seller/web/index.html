@@ -765,9 +765,24 @@ window.modelcatApiUrl = (path) => {
     <section class="desk-sheet ledger">
         <header class="section-toolbar">
             <h2 class="section-title" data-icon="billing">平台待付款</h2>
-            <button class="quiet-button" data-icon="refresh" id="load-earnings">刷新账单</button>
+            <div class="ledger-toolbar-actions">
+                <button type="button" class="primary" id="withdraw-btn" disabled>申请提现</button>
+                <button type="button" class="quiet-button" data-icon="refresh" id="load-earnings">刷新账单</button>
+            </div>
         </header>
         <strong id="balance-value">—</strong>
+        <div id="withdraw-confirm-strip" class="withdraw-confirm-strip" role="region" aria-label="确认申请提现" hidden>
+            <div class="withdraw-confirm-copy">
+                <strong id="withdraw-confirm-title">确认申请提现</strong>
+                <p id="withdraw-confirm-summary" class="muted"></p>
+                <p id="withdraw-confirm-payout" class="withdraw-confirm-payout"></p>
+            </div>
+            <div class="withdraw-confirm-actions">
+                <button type="button" class="primary" id="withdraw-confirm-submit">确认提交提现</button>
+                <button type="button" class="quiet-button" id="withdraw-confirm-cancel">取消</button>
+            </div>
+        </div>
+        <p id="withdraw-feedback" class="withdraw-feedback" role="status" hidden></p>
         <p id="pending-earnings" class="muted" role="status"></p>
         <p class="ledger-note">平台按成交请求的实际用量和报价计价，出账后由平台向卖家付款。本地调试仅计入用量。</p>
         <button id="ledger-bind" class="quiet-button" hidden>前往绑定节点 ›</button>
@@ -2555,6 +2570,7 @@ function showLedgerAccount(account, binding, received) {
     }
     ledgerSnapshot = account;
     ledgerBinding = binding;
+    syncWithdrawUi(account);
     renderLedger();
 }
 
@@ -2626,7 +2642,11 @@ function renderLedger() {
     const query = search.value.trim().toLowerCase();
     const rows = entries.filter(item => [item.id, item.reference, item.model, item.invoice_id].some(value =>
         String(value ?? '').toLowerCase().includes(query)));
-    const state = { settled: '已计价', failed: '失败', running: '处理中', review: '待复核', paid: '已支付', pending: '待处理' };
+    const state = {
+        settled: '已计价', failed: '失败', running: '处理中', review: '待复核',
+        paid: '已支付', pending: '待处理', draft: '待审核', approved: '已批准',
+        paying: '付款中', void: '已作废'
+    };
     const columns = invoices ? [
         ['账单', item => item.id], ['金额', item => money(item.amount_nanos, item.currency)],
         ['状态', item => state[item.status] || item.status], ['支付凭证', item => item.reference]
@@ -2670,6 +2690,9 @@ function updateBillingOnEntry() {
         $('#balance-value').textContent = '—';
         $('#earnings').replaceChildren();
         $('#confirmed').replaceChildren();
+        closeWithdrawConfirm();
+        setWithdrawFeedback('');
+        syncWithdrawUi(null);
     }
     if (!ledgerManual) {
         selectLedger(nodeSnapshot?.binding?.node_id ? 'earnings' : 'local-usage');
@@ -2728,6 +2751,181 @@ $('#ledger-bind').onclick = () => {
 };
 $('#load-earnings').onclick = refreshEarnings;
 $('#load-quotes').onclick = () => loadGatewayAccount('quotes');
+
+// Seller Self-Service Withdrawal (Inline Confirmation — never window.confirm)
+let withdrawBusy = false;
+
+function accountHasOpenInvoice(account) {
+    if (!account || typeof account !== 'object') return false;
+    if (typeof account.has_open_invoice === 'boolean') return account.has_open_invoice;
+    const invoices = Array.isArray(account.invoices) ? account.invoices : [];
+    return invoices.some(inv => {
+        const st = String(inv?.status || '').trim().toLowerCase();
+        return st && st !== 'paid' && st !== 'void';
+    });
+}
+
+function resolvePayoutDetails(account) {
+    const seller = account?.seller || {};
+    const alipay = String(account?.alipay_account || seller.alipay_account || '').trim();
+    const usdtAddr = String(account?.usdt_address || seller.usdt_address || '').trim();
+    const usdtNet = String(account?.usdt_network || seller.usdt_network || '').trim();
+    const payoutRef = String(account?.payout_reference || seller.payout_reference || '').trim();
+    const parts = [];
+    if (alipay) parts.push('支付宝：' + alipay);
+    if (usdtAddr) parts.push('USDT' + (usdtNet ? ' (' + usdtNet + ')' : '') + '：' + usdtAddr);
+    if (!parts.length && payoutRef) parts.push('收款账号：' + payoutRef);
+    const hasMethod = typeof account?.has_payout_method === 'boolean'
+        ? account.has_payout_method
+        : parts.length > 0;
+    return {
+        hasMethod,
+        label: hasMethod
+            ? (parts.length ? '收款方式：' + parts.join(' / ') : '已配置平台收款账号')
+            : '请先在平台门户设置收款账号',
+    };
+}
+
+function setWithdrawFeedback(text, tone = '') {
+    const el = $('#withdraw-feedback');
+    if (!el) return;
+    if (!text) {
+        el.textContent = '';
+        el.removeAttribute('data-tone');
+        el.hidden = true;
+        return;
+    }
+    el.textContent = text;
+    if (tone) el.dataset.tone = tone;
+    else el.removeAttribute('data-tone');
+    el.hidden = false;
+}
+
+function closeWithdrawConfirm() {
+    const strip = $('#withdraw-confirm-strip');
+    const btn = $('#withdraw-btn');
+    if (strip) strip.hidden = true;
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+}
+
+function syncWithdrawUi(account) {
+    const btn = $('#withdraw-btn');
+    const strip = $('#withdraw-confirm-strip');
+    const submitBtn = $('#withdraw-confirm-submit');
+    const cancelBtn = $('#withdraw-confirm-cancel');
+    if (!btn) return;
+    const hasBinding = Boolean(nodeSnapshot?.binding?.node_id);
+    if (!hasBinding || !account) {
+        btn.disabled = true;
+        btn.textContent = '申请提现';
+        btn.title = hasBinding ? '正在读取账单…' : '绑定卖家节点后可申请提现';
+        closeWithdrawConfirm();
+        return;
+    }
+    const pendingNanos = Number(account.pending_nanos || 0);
+    const openInvoice = accountHasOpenInvoice(account);
+    if (withdrawBusy) {
+        btn.disabled = true;
+        btn.textContent = '提交中…';
+        if (submitBtn) submitBtn.disabled = true;
+        if (cancelBtn) cancelBtn.disabled = true;
+        return;
+    }
+    if (openInvoice) {
+        btn.disabled = true;
+        btn.textContent = '提现审核中';
+        btn.title = '已有待处理的提现账单，平台审核并打款完成后可再次申请';
+        closeWithdrawConfirm();
+        return;
+    }
+    if (!(pendingNanos > 0)) {
+        btn.disabled = true;
+        btn.textContent = '申请提现';
+        btn.title = '当前没有可提现的待付款余额';
+        closeWithdrawConfirm();
+        return;
+    }
+    btn.disabled = false;
+    btn.textContent = '申请提现';
+    btn.title = '';
+    if (strip && !strip.hidden) {
+        renderWithdrawConfirmContent(account);
+    }
+}
+
+function renderWithdrawConfirmContent(account) {
+    const summaryEl = $('#withdraw-confirm-summary');
+    const payoutEl = $('#withdraw-confirm-payout');
+    const submitBtn = $('#withdraw-confirm-submit');
+    const cancelBtn = $('#withdraw-confirm-cancel');
+    const amountText = money(account?.pending_nanos, account?.currency);
+    const payout = resolvePayoutDetails(account);
+    if (summaryEl) {
+        summaryEl.textContent = '提现金额：' + amountText + '（将汇总当前所有未出账收益生成提现账单，由平台审核后付款）。';
+    }
+    if (payoutEl) {
+        payoutEl.textContent = payout.label;
+        payoutEl.dataset.tone = payout.hasMethod ? 'ready' : 'warn';
+    }
+    if (submitBtn) {
+        submitBtn.disabled = withdrawBusy || !payout.hasMethod;
+        submitBtn.textContent = withdrawBusy ? '提交中…' : '确认提交提现';
+    }
+    if (cancelBtn) cancelBtn.disabled = withdrawBusy;
+}
+
+$('#withdraw-btn')?.addEventListener('click', () => {
+    if (withdrawBusy || !ledgerSnapshot) return;
+    const strip = $('#withdraw-confirm-strip');
+    const btn = $('#withdraw-btn');
+    if (!strip) return;
+    const opening = strip.hidden;
+    if (!opening) {
+        closeWithdrawConfirm();
+        return;
+    }
+    setWithdrawFeedback('');
+    renderWithdrawConfirmContent(ledgerSnapshot);
+    strip.hidden = false;
+    btn?.setAttribute('aria-expanded', 'true');
+    const submitBtn = $('#withdraw-confirm-submit');
+    (submitBtn && !submitBtn.disabled ? submitBtn : $('#withdraw-confirm-cancel'))?.focus();
+});
+
+$('#withdraw-confirm-cancel')?.addEventListener('click', () => {
+    if (withdrawBusy) return;
+    closeWithdrawConfirm();
+    $('#withdraw-btn')?.focus();
+});
+
+$('#withdraw-confirm-submit')?.addEventListener('click', async () => {
+    if (withdrawBusy || !ledgerSnapshot) return;
+    const payout = resolvePayoutDetails(ledgerSnapshot);
+    if (!payout.hasMethod) {
+        setWithdrawFeedback('请先在平台门户设置收款账号后再提交提现。', 'warn');
+        return;
+    }
+    withdrawBusy = true;
+    syncWithdrawUi(ledgerSnapshot);
+    renderWithdrawConfirmContent(ledgerSnapshot);
+    setWithdrawFeedback('正在提交提现申请…');
+    try {
+        const created = await api('/api/earnings/withdraw', {});
+        closeWithdrawConfirm();
+        const invoiceId = created?.id || created?.invoice?.id || '';
+        const amountNanos = created?.amount_nanos ?? created?.invoice?.amount_nanos ?? ledgerSnapshot?.pending_nanos;
+        const currency = created?.currency || created?.invoice?.currency || ledgerSnapshot?.currency;
+        const detail = [invoiceId ? ('账单 ' + invoiceId) : '', money(amountNanos, currency)].filter(Boolean).join(' · ');
+        setWithdrawFeedback('✓ 提现申请已提交' + (detail ? '（' + detail + '）' : '') + '，等待平台审核付款。', 'ok');
+        selectLedger('earnings');
+        await refreshEarnings();
+    } catch (error) {
+        setWithdrawFeedback('提现申请未完成：' + (error?.message || String(error)), 'error');
+    } finally {
+        withdrawBusy = false;
+        syncWithdrawUi(ledgerSnapshot);
+    }
+});
 
 // Seller Catalog / Platform Bid & Custom Quoting Editor
 let marketPricing = { bound: false, offline: false, loaded: false, prices: new Map(), binding: '', revision: 0 };

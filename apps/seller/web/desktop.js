@@ -1518,7 +1518,11 @@ let hostCatRelayLoading = false;
 let hostCatRelayLoaded = false;
 let hostCatRelayLoadSeq = 0;
 let hostCatRelayProbeSeq = 0;
+let hostCatRelayProfileSeq = 0;
+let hostCatRelayCheckSeq = 0;
 let hostCatRelayWasOnline = false;
+let hostEgressProfile = null;
+let hostCatRelayChecking = false;
 
 function hostCatRelayTargetKey() {
     return String(targetMode || '') + '|' + String(targetInfo?.active_url || '');
@@ -1584,6 +1588,224 @@ function setHostCatRelayControlsDisabled(disabled) {
     }
     const saveBtn = byId('host-cat-relay-save-btn');
     if (saveBtn) saveBtn.disabled = Boolean(disabled) || !isHostCatRelayDirty();
+    updateHostEgressCheckButton();
+}
+
+const EGRESS_REGION_LABELS = {
+    kr: '韩国 (KR)',
+    jp: '日本 (JP)',
+    us: '美国 (US)',
+    sg: '新加坡 (SG)',
+    tw: '台湾 (TW)',
+    de: '德国 (DE)',
+    eu: '欧洲 (EU)',
+    uk: '英国 (UK)',
+    gb: '英国 (GB)',
+    nl: '荷兰 (NL)',
+    fr: '法国 (FR)',
+    ca: '加拿大 (CA)',
+    au: '澳大利亚 (AU)',
+};
+
+function formatEgressRegionLabel(code) {
+    const raw = String(code || '').trim();
+    if (!raw) return '';
+    const lower = raw.toLowerCase();
+    return EGRESS_REGION_LABELS[lower] || raw.toUpperCase();
+}
+
+function formatEgressTierLabel(tier) {
+    const lower = String(tier || '').trim().toLowerCase();
+    if (!lower) return '';
+    if (lower === 'dedicated' || lower === 'exclusive' || lower === 'solo') return '独享';
+    if (lower === 'shared' || lower === 'pool' || lower === 'carpool' || lower === 'group') return '拼车';
+    return String(tier).trim();
+}
+
+function formatEgressIpTypeLabel(ipType) {
+    const lower = String(ipType || '').trim().toLowerCase();
+    if (!lower) return '';
+    if (lower === 'isp') return 'ISP';
+    if (lower === 'residential' || lower === 'res') return '住宅 IP';
+    if (lower === 'datacenter' || lower === 'dc') return '机房';
+    return String(ipType).trim().toUpperCase();
+}
+
+function updateHostEgressCheckButton() {
+    const btn = byId('host-egress-seat-check-btn');
+    if (!btn) return;
+    const online = isHostCatRelayOnline();
+    const ready = Boolean(hostCatRelayState?.ready);
+    const mode = hostEgressProfile?.mode || '';
+    const disabled = !online || hostCatRelayBusy || hostCatRelayChecking || !ready || mode === 'unconfigured';
+    btn.disabled = disabled;
+}
+
+function setHostEgressConflictNote(conflict) {
+    const el = byId('host-egress-seat-conflict');
+    if (!el) return;
+    const text = typeof conflict === 'string' ? conflict.trim() : '';
+    if (!text) {
+        el.textContent = '';
+        el.hidden = true;
+        return;
+    }
+    el.textContent = text.startsWith('提示') ? text : ('提示：' + text);
+    el.hidden = false;
+}
+
+function setHostEgressCheckLine(text, tone = '') {
+    const el = byId('host-egress-seat-check');
+    if (!el) return;
+    if (!text) {
+        el.textContent = '';
+        el.removeAttribute('data-tone');
+        el.hidden = true;
+        return;
+    }
+    el.textContent = text;
+    if (tone) el.dataset.tone = tone;
+    else el.removeAttribute('data-tone');
+    el.hidden = false;
+}
+
+function renderHostEgressProfile(profile) {
+    const row = byId('host-egress-seat-row');
+    const badge = byId('host-egress-seat-badge');
+    const summary = byId('host-egress-seat-summary');
+    if (!row || !badge || !summary) return;
+
+    hostEgressProfile = profile || null;
+    if (!profile) {
+        row.dataset.mode = 'idle';
+        badge.dataset.tone = 'idle';
+        badge.textContent = '尚未检测';
+        summary.textContent = '配置 CAT 网关与凭据后将自动识别专属出口席位。';
+        setHostEgressConflictNote('');
+        updateHostEgressCheckButton();
+        return;
+    }
+
+    const mode = String(profile.mode || (profile.ok ? 'wss_relay' : 'error'));
+    row.dataset.mode = mode;
+
+    if (mode === 'anytls') {
+        badge.dataset.tone = 'ok';
+        badge.textContent = '✓ 专属 anytls 出口';
+        const parts = [
+            formatEgressRegionLabel(profile.region),
+            formatEgressTierLabel(profile.tier),
+            formatEgressIpTypeLabel(profile.ip_type),
+        ].filter(Boolean);
+        let text = parts.length ? parts.join(' · ') : '已分配专属 anytls 出口席位';
+        if (profile.singbox_ready === false) {
+            text += ' · 未检测到内置 sing-box';
+        }
+        summary.textContent = text;
+    } else if (mode === 'offline') {
+        badge.dataset.tone = 'error';
+        badge.textContent = '专属节点已离线（已阻断，防漏 IP）';
+        summary.textContent = profile.error || '已分配的专属出口节点当前不可达，已按严格防漏策略阻断直连。';
+    } else if (mode === 'wss_relay') {
+        badge.dataset.tone = 'muted';
+        badge.textContent = '标准 WSS 托管中继';
+        summary.textContent = '当前未分配专属 anytls 席位，流量将通过标准 CAT WSS 托管中继转发。';
+    } else if (mode === 'unconfigured') {
+        badge.dataset.tone = 'warn';
+        badge.textContent = '未配置';
+        summary.textContent = profile.error || '未配置 CAT 网关或鉴权 Key';
+    } else {
+        badge.dataset.tone = 'error';
+        badge.textContent = '状态读取失败';
+        summary.textContent = profile.error || '无法从 CAT 网关读取专属出口状态';
+    }
+
+    setHostEgressConflictNote(profile.tun_conflict || '');
+    updateHostEgressCheckButton();
+}
+
+async function probeHostCatRelayProfile(explicitGateway = '') {
+    if (!isHostCatRelayOnline()) return null;
+    const loadSeq = hostCatRelayLoadSeq;
+    const profileSeq = ++hostCatRelayProfileSeq;
+    const targetKey = hostCatRelayTargetKey();
+    const isCurrent = () =>
+        loadSeq === hostCatRelayLoadSeq &&
+        profileSeq === hostCatRelayProfileSeq &&
+        isHostCatRelayOnline() &&
+        hostCatRelayTargetKey() === targetKey;
+
+    const badge = byId('host-egress-seat-badge');
+    const summary = byId('host-egress-seat-summary');
+    if (badge) {
+        badge.dataset.tone = 'idle';
+        badge.textContent = '正在查询…';
+    }
+    if (summary) summary.textContent = '正在向 CAT 网关查询专属出口席位状态…';
+    setHostEgressCheckLine('');
+    try {
+        const gw = explicitGateway.trim();
+        const res = await invoke('host_cat_relay_profile', gw ? { gatewayUrl: gw } : {});
+        if (!isCurrent()) return null;
+        renderHostEgressProfile(res);
+        return res;
+    } catch (error) {
+        if (!isCurrent()) return null;
+        const errProfile = { ok: false, mode: 'error', error: String(error) };
+        renderHostEgressProfile(errProfile);
+        return errProfile;
+    }
+}
+
+async function runHostCatRelayCheck() {
+    if (!isHostCatRelayOnline() || hostCatRelayBusy || hostCatRelayChecking) return;
+    const pendingKey = byId('host-cat-relay-key-input')?.value.trim() || '';
+    if (pendingKey) {
+        setHostCatRelaySaveStatus('请先点击「保存配置」保存新 Key 后再检测出口', 'warn');
+        byId('host-cat-relay-save-btn')?.focus();
+        return;
+    }
+    const loadSeq = hostCatRelayLoadSeq;
+    const checkSeq = ++hostCatRelayCheckSeq;
+    const targetKey = hostCatRelayTargetKey();
+    const isCurrent = () =>
+        loadSeq === hostCatRelayLoadSeq &&
+        checkSeq === hostCatRelayCheckSeq &&
+        isHostCatRelayOnline() &&
+        hostCatRelayTargetKey() === targetKey;
+
+    hostCatRelayChecking = true;
+    updateHostEgressCheckButton();
+    setHostEgressCheckLine('正在通过托管出口实测出口 IP 与延迟…');
+    try {
+        const args = {};
+        const region = String(hostEgressProfile?.region || '').trim();
+        if (region) args.region = region;
+        const gw = byId('host-cat-relay-gateway-input')?.value.trim() || '';
+        if (gw) args.gatewayUrl = gw;
+        const res = await invoke('host_cat_relay_check', args);
+        if (!isCurrent()) return;
+        if (res?.tun_conflict) setHostEgressConflictNote(res.tun_conflict);
+        if (res?.ok) {
+            const loc = formatEgressRegionLabel(res.egress_loc) || String(res.egress_loc || '未知');
+            const latency = Number.isFinite(Number(res.latency_ms)) ? (Math.round(Number(res.latency_ms)) + ' ms') : '—';
+            const modeTag = res.mode === 'anytls' ? 'anytls' : 'WSS';
+            setHostEgressCheckLine(
+                '✓ 实测出口 IP ' + (res.egress_ip || '—') + ' · ' + loc + ' · ' + latency + ' (' + modeTag + ')',
+                'ok'
+            );
+        } else {
+            setHostEgressCheckLine('出口检测未通过：' + (res?.error || '无法连通出口节点'), 'error');
+        }
+    } catch (error) {
+        if (!isCurrent()) return;
+        setHostEgressCheckLine('出口检测失败：' + String(error), 'error');
+    } finally {
+        if (checkSeq === hostCatRelayCheckSeq) {
+            hostCatRelayChecking = false;
+            updateHostEgressCheckButton();
+        }
+    }
 }
 
 function renderHostCatRelayConfig(cfg) {
@@ -1726,8 +1948,12 @@ async function loadHostCatRelaySettings(probeRegions = true) {
         renderHostCatRelayConfig(cfg);
         hostCatRelayLoaded = true;
         if (probeRegions) {
-            if (cfg?.ready) await probeHostCatRelayRegions();
-            else renderHostCatRelayRegionsPills({ ok: false, configured: false, error: '尚未配置全局 CAT 凭据' });
+            if (cfg?.ready) {
+                await Promise.all([probeHostCatRelayRegions(), probeHostCatRelayProfile()]);
+            } else {
+                renderHostCatRelayRegionsPills({ ok: false, configured: false, error: '尚未配置全局 CAT 凭据' });
+                renderHostEgressProfile({ ok: false, mode: 'unconfigured', error: '未配置 CAT 网关或鉴权 Key' });
+            }
         }
     } catch (error) {
         if (seq !== hostCatRelayLoadSeq) return;
@@ -1759,10 +1985,14 @@ function syncHostCatRelayPanel(forceLoad = false) {
     if (!online) {
         hostCatRelayLoadSeq++;
         hostCatRelayProbeSeq++;
+        hostCatRelayProfileSeq++;
+        hostCatRelayCheckSeq++;
         hostCatRelayWasOnline = false;
         hostCatRelayLoaded = false;
         hostCatRelayDirty = false;
         hostCatRelayState = null;
+        hostEgressProfile = null;
+        hostCatRelayChecking = false;
         setHostCatRelayKeyVisible(false);
         const gwInput = byId('host-cat-relay-gateway-input');
         if (gwInput) {
@@ -1788,6 +2018,18 @@ function syncHostCatRelayPanel(forceLoad = false) {
         }
         const clearBtn = byId('host-cat-relay-clear-key');
         if (clearBtn) clearBtn.hidden = true;
+        const seatRow = byId('host-egress-seat-row');
+        const seatBadge = byId('host-egress-seat-badge');
+        const seatSummary = byId('host-egress-seat-summary');
+        if (seatRow) seatRow.dataset.mode = 'idle';
+        if (seatBadge) {
+            seatBadge.dataset.tone = 'idle';
+            seatBadge.textContent = '工作区未启动';
+        }
+        if (seatSummary) seatSummary.textContent = '启动工作区后可查看专属出口席位并实测出口 IP。';
+        setHostEgressCheckLine('');
+        setHostEgressConflictNote('');
+        updateHostEgressCheckButton();
         setHostCatRelaySaveStatus('');
         return;
     }
@@ -1837,7 +2079,7 @@ byId('host-cat-relay-form')?.addEventListener('submit', async event => {
         renderHostCatRelayConfig(updated);
         if (guestReady) sendToGuest({ type: 'cat-relay-changed' });
         if (updated?.ready) {
-            const probe = await probeHostCatRelayRegions();
+            const [probe] = await Promise.all([probeHostCatRelayRegions(), probeHostCatRelayProfile()]);
             if (probe?.ok) {
                 const count = Array.isArray(probe.regions) ? probe.regions.length : 0;
                 setHostCatRelaySaveStatus('✓ 已保存并验证通过 · 发现 ' + count + ' 个在线区域', 'ok');
@@ -1847,6 +2089,7 @@ byId('host-cat-relay-form')?.addEventListener('submit', async event => {
             }
         } else {
             renderHostCatRelayRegionsPills({ ok: false, configured: false, error: '尚未配置全局 CAT 凭据' });
+            renderHostEgressProfile({ ok: false, mode: 'unconfigured', error: '未配置 CAT 网关或鉴权 Key' });
             setHostCatRelaySaveStatus('已保存网关地址（尚未配置 CAT 鉴权 Key）', 'warn');
         }
     } catch (error) {
@@ -1873,10 +2116,11 @@ byId('host-cat-relay-clear-key')?.addEventListener('click', async () => {
         if (guestReady) sendToGuest({ type: 'cat-relay-changed' });
         if (updated?.ready) {
             setHostCatRelaySaveStatus('已清除全局 Key，自动复用绑定节点凭据。', 'ok');
-            await probeHostCatRelayRegions();
+            await Promise.all([probeHostCatRelayRegions(), probeHostCatRelayProfile()]);
         } else {
             setHostCatRelaySaveStatus('已清除全局 CAT 鉴权 Key。');
             renderHostCatRelayRegionsPills({ ok: false, configured: false, error: '尚未配置全局 CAT 凭据' });
+            renderHostEgressProfile({ ok: false, mode: 'unconfigured', error: '未配置 CAT 网关或鉴权 Key' });
         }
     } catch (error) {
         setHostCatRelaySaveStatus('清除失败：' + String(error), 'error');
@@ -1895,7 +2139,11 @@ byId('host-cat-relay-probe-regions')?.addEventListener('click', () => {
         return;
     }
     const gw = byId('host-cat-relay-gateway-input')?.value.trim() || '';
-    void probeHostCatRelayRegions(gw);
+    void Promise.all([probeHostCatRelayRegions(gw), probeHostCatRelayProfile(gw)]);
+});
+
+byId('host-egress-seat-check-btn')?.addEventListener('click', () => {
+    void runHostCatRelayCheck();
 });
 
 // =========================================================================

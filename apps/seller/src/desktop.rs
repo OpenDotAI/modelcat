@@ -363,6 +363,83 @@ async fn host_cat_relay_regions(
     .await
 }
 
+#[tauri::command]
+async fn host_cat_relay_profile(
+    window: tauri::WebviewWindow,
+    local_host: tauri::State<'_, Arc<LocalHostState>>,
+    vm_state: tauri::State<'_, Arc<vm::VmState>>,
+    region: Option<String>,
+    gateway_url: Option<String>,
+) -> std::result::Result<serde_json::Value, String> {
+    if window.label() != "main" {
+        return Err("请在 ModelCat 主窗口查询 CAT 专属出口状态".into());
+    }
+    let mut url = reqwest::Url::parse("http://localhost/api/cat-relay/profile")
+        .expect("static path");
+    {
+        let mut pairs = url.query_pairs_mut();
+        if let Some(r) = region.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            pairs.append_pair("region", r);
+        }
+        if let Some(gw) = gateway_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            pairs.append_pair("gateway_url", gw);
+        }
+    }
+    let path = match url.query() {
+        Some(q) if !q.is_empty() => format!("/api/cat-relay/profile?{q}"),
+        _ => "/api/cat-relay/profile".to_owned(),
+    };
+    workspace_api_request(
+        local_host.inner(),
+        vm_state.inner(),
+        reqwest::Method::GET,
+        &path,
+        None,
+        std::time::Duration::from_secs(12),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn host_cat_relay_check(
+    window: tauri::WebviewWindow,
+    local_host: tauri::State<'_, Arc<LocalHostState>>,
+    vm_state: tauri::State<'_, Arc<vm::VmState>>,
+    region: Option<String>,
+    gateway_url: Option<String>,
+) -> std::result::Result<serde_json::Value, String> {
+    if window.label() != "main" {
+        return Err("请在 ModelCat 主窗口检测 CAT 托管出口".into());
+    }
+    let mut payload = serde_json::Map::new();
+    if let Some(r) = region.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        payload.insert("region".into(), serde_json::Value::String(r.to_owned()));
+    }
+    if let Some(gw) = gateway_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        payload.insert(
+            "gateway_url".into(),
+            serde_json::Value::String(gw.to_owned()),
+        );
+    }
+    workspace_api_request(
+        local_host.inner(),
+        vm_state.inner(),
+        reqwest::Method::POST,
+        "/api/cat-relay/check",
+        Some(serde_json::Value::Object(payload)),
+        std::time::Duration::from_secs(20),
+    )
+    .await
+}
+
 #[cfg(target_os = "macos")]
 fn choose_macos_project_directory(initial: Option<&str>) -> Result<Option<String>> {
     use anyhow::Context;
@@ -557,6 +634,8 @@ pub fn run() -> Result<()> {
             host_cat_relay_config_get,
             host_cat_relay_config_put,
             host_cat_relay_regions,
+            host_cat_relay_profile,
+            host_cat_relay_check,
             choose_project_directory,
             vm::vm_default_directory,
             vm::vm_workspace_directory,

@@ -248,6 +248,119 @@ pub async fn bound_account(b: &crate::config::Binding) -> Result<Value> {
     Ok(resp.json().await?)
 }
 
+/// Structured HTTP error from CAT gateway so `control.rs` can preserve status codes (e.g., 400 / 409).
+#[derive(Debug)]
+pub struct GatewayHttpError {
+    pub status: u16,
+    pub message: String,
+}
+
+impl std::fmt::Display for GatewayHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for GatewayHttpError {}
+
+fn extract_gateway_error_message(body: &str) -> Option<String> {
+    if let Ok(val) = serde_json::from_str::<Value>(body) {
+        if let Some(msg) = val
+            .get("error")
+            .and_then(|e| e.get("message").or(Some(e)))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(msg.to_owned());
+        }
+        if let Some(msg) = val
+            .get("message")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(msg.to_owned());
+        }
+    }
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(240).collect())
+    }
+}
+
+fn contains_cjk(s: &str) -> bool {
+    s.chars()
+        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+}
+
+fn localize_withdrawal_error(status: u16, raw: Option<String>) -> String {
+    match status {
+        401 => "节点凭据无效，请在卖家中心重新绑定。".to_owned(),
+        403 => "网关拒绝发起提现，请检查节点审核状态。".to_owned(),
+        404 => "当前 CAT 网关暂不支持自助提现接口，请升级网关或前往平台门户操作。".to_owned(),
+        _ => {
+            if let Some(msg) = raw {
+                if contains_cjk(&msg) {
+                    return msg;
+                }
+                let lower = msg.to_ascii_lowercase();
+                if lower.contains("payout") || lower.contains("alipay") || lower.contains("usdt") {
+                    return "请先在平台门户设置收款账号（支付宝或 USDT）后再申请提现。".to_owned();
+                }
+                if status == 409
+                    || lower.contains("open invoice")
+                    || lower.contains("existing invoice")
+                    || lower.contains("already")
+                    || lower.contains("pending invoice")
+                    || lower.contains("draft invoice")
+                {
+                    return "已有待处理的提现账单，请等待审核与付款完成后再提交。".to_owned();
+                }
+                if lower.contains("no pending")
+                    || lower.contains("nothing to withdraw")
+                    || lower.contains("no unsettled")
+                    || lower.contains("zero")
+                    || lower.contains("insufficient")
+                {
+                    return "当前没有可提现的待付款余额。".to_owned();
+                }
+                return msg;
+            }
+            match status {
+                409 => "已有待处理的提现账单，请等待审核与付款完成后再提交。".to_owned(),
+                400 => "提现参数或收款配置无效，请先在平台门户检查收款账号。".to_owned(),
+                _ => format!("网关暂时无法处理提现申请（HTTP {status}），请稍后重试。"),
+            }
+        }
+    }
+}
+
+pub async fn request_withdrawal(b: &crate::config::Binding) -> Result<Value> {
+    let resp = asale_client_core::http::plain()
+        .post(format!(
+            "{}/market/api/node/withdraw",
+            b.gateway_url.trim_end_matches('/')
+        ))
+        .bearer_auth(&b.node_secret)
+        .header("X-Node-ID", &b.node_id)
+        .header(reqwest::header::USER_AGENT, "ModelCat/0.2")
+        .timeout(Duration::from_secs(15))
+        .json(&json!({}))
+        .send()
+        .await?;
+    let status = resp.status().as_u16();
+    if !resp.status().is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        let raw = extract_gateway_error_message(&body);
+        let message = localize_withdrawal_error(status, raw);
+        return Err(anyhow::Error::new(GatewayHttpError { status, message }));
+    }
+    Ok(resp.json().await?)
+}
+
 // No provider credentials are sent. Fixture runs never contact an external service.
 async fn discover_public_ip() -> Option<String> {
     if let Ok(raw) = std::env::var("MODELCAT_PUBLIC_IP") {
