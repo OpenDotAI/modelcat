@@ -375,7 +375,11 @@ struct RunningLocalHost {
     origin: String,
     token: String,
     handle: tokio::task::JoinHandle<()>,
+    gateway_handle: tokio::task::JoinHandle<()>,
+    pricing_handle: tokio::task::JoinHandle<()>,
     warmup_handle: tokio::task::JoinHandle<()>,
+    stop_traffic: Option<tokio::sync::oneshot::Sender<()>>,
+    traffic_handle: tokio::task::JoinHandle<Result<()>>,
 }
 
 pub struct LocalHostState {
@@ -618,6 +622,13 @@ impl LocalHostState {
             stop_running_server(old).await;
         }
 
+        if let Err(err) = crate::traffic::checkpoint(&app, true).await {
+            tracing::warn!("local host initial traffic checkpoint failed: {err}");
+        }
+        let (stop_traffic, traffic_shutdown) = tokio::sync::oneshot::channel();
+        let traffic_handle = tokio::spawn(crate::traffic::collect(app.clone(), traffic_shutdown));
+        let gateway_handle = tokio::spawn(crate::gateway::supervise(app.clone()));
+        let pricing_handle = tokio::spawn(crate::pricing::maintain(app.clone()));
         let draining = app.clone();
         let warmup_handle = tokio::spawn(crate::warmup::supervise(app.clone()));
         let router = crate::control::router(app.clone());
@@ -640,7 +651,11 @@ impl LocalHostState {
             origin: origin.clone(),
             token: token.clone(),
             handle,
+            gateway_handle,
+            pricing_handle,
             warmup_handle,
+            stop_traffic: Some(stop_traffic),
+            traffic_handle,
         });
         self.set_allowed_origin(Some(origin.clone()));
 
@@ -888,8 +903,10 @@ impl LocalHostState {
     }
 }
 
-async fn stop_running_server(srv: RunningLocalHost) {
+async fn stop_running_server(mut srv: RunningLocalHost) {
+    srv.pricing_handle.abort();
     srv.warmup_handle.abort();
+    srv.gateway_handle.abort();
     srv.app.shutdown_requested.notify_one();
     let mut handle = srv.handle;
     if tokio::time::timeout(Duration::from_secs(5), &mut handle)
@@ -899,6 +916,11 @@ async fn stop_running_server(srv: RunningLocalHost) {
         handle.abort();
         let _ = handle.await;
     }
+    let _ = srv.gateway_handle.await;
+    if let Some(stop_tx) = srv.stop_traffic.take() {
+        let _ = stop_tx.send(());
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(2), srv.traffic_handle).await;
 }
 
 #[cfg(test)]

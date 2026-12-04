@@ -68,6 +68,9 @@ async fn connect(app: Arc<App>, binding: &Binding) -> Result<()> {
         "authorization",
         HeaderValue::from_str(&format!("Bearer {}", binding.node_secret))?,
     );
+    request
+        .headers_mut()
+        .insert("user-agent", HeaderValue::from_static("ModelCat/0.2"));
     let (socket, _) =
         tokio::time::timeout(Duration::from_secs(15), connect_async(request)).await??;
     let (mut writer, mut reader) = socket.split();
