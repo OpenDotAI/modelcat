@@ -2358,7 +2358,8 @@ input, textarea { caret-color: var(--input-focus); }
     text-align: right;
     background: var(--canvas);
 }
-#quota-guard-cost {
+#quota-guard-cost,
+#quota-guard-daily-m {
     width: 4.1rem;
 }
 .quota-reserve-caption {

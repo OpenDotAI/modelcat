@@ -125,10 +125,10 @@ async fn connect(app: Arc<App>, binding: &Binding) -> Result<()> {
                                 }
                                 let job:SignedJob=serde_json::from_value(frame["payload"].clone())?;
                                 match runner::verify_job(&app,&id,job).await{
-                                    Ok((payload,verifier))=>{
+                                    Ok((payload,verifier,affinity_key))=>{
                                         let (cancel,cancel_rx)=oneshot::channel();active.insert(id.clone(),Some(cancel));
                                         let app=app.clone();let tx=out.clone();let done=completed.clone();
-                                        tokio::spawn(async move{runner::execute(app,payload,verifier,tx,cancel_rx,true).await;let _=done.send(id).await;});
+                                        tokio::spawn(async move{runner::execute(app,payload,verifier,tx,cancel_rx,true,affinity_key).await;let _=done.send(id).await;});
                                     }
                                     Err(_)=>{let _=out.send(Envelope::with_id(&id,"error",json!({"code":"JOB_REJECTED","message":"invalid, replayed or unavailable job"}))).await;}
                                 }

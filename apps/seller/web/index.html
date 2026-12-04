@@ -179,7 +179,7 @@ window.modelcatApiUrl = (path) => {
     <div class="seller-quota-head">
         <div class="seller-warmup-title-wrap">
             <h3 class="seller-warmup-title">订阅自留水位线（卖闲置 · 保自用）</h3>
-            <p class="seller-warmup-desc">达到上限后仅暂停对外接单，为本机自用保留余量；窗口刷新后自动恢复。</p>
+            <p class="seller-warmup-desc">达到自留水位或每日上限后仅暂停对外接单，本机自用不受影响；窗口或次日自动恢复。</p>
         </div>
         <div class="seller-quota-controls">
             <label class="warmup-switch-label" title="开启或关闭订阅自留水位线">
@@ -205,6 +205,13 @@ window.modelcatApiUrl = (path) => {
                 <span>订阅月费 ($)</span>
                 <span class="quota-input-unit">
                     <input id="quota-guard-cost" type="number" min="0" max="10000" step="1" value="20" aria-label="订阅月费美元">
+                </span>
+            </label>
+            <label class="quota-num-field" title="0 表示不限，按百万 Token (M) 计，仅限对外接单，不影响本机调用">
+                <span>每日上限</span>
+                <span class="quota-input-unit">
+                    <input id="quota-guard-daily-m" type="number" min="0" max="100000" step="any" value="0" placeholder="0" aria-label="每日对外上限百万Token">
+                    <span>M</span>
                 </span>
             </label>
             <button type="button" id="quota-guard-save" class="quiet-button">保存</button>
@@ -2992,18 +2999,32 @@ function formatQuotaPct(val) {
     return `${Math.round(Number(val))}%`;
 }
 
+function formatDailyMInput(tokens) {
+    const n = Number(tokens);
+    if (!Number.isFinite(n) || n <= 0) return '0';
+    const m = n / 1e6;
+    return Math.abs(m - Math.round(m)) < 1e-6 ? String(Math.round(m)) : m.toFixed(3).replace(/\.?0+$/, '');
+}
+
+function formatTokensM(tokens) {
+    const n = Number(tokens);
+    if (!Number.isFinite(n) || n <= 0) return '0.00M';
+    return `${(n / 1e6).toFixed(2)}M`;
+}
+
 function renderQuotaGuardCard(snapshot) {
     const enabledEl = $('#quota-guard-enabled');
     const max5hEl = $('#quota-guard-5h');
     const max7dEl = $('#quota-guard-7d');
     const costEl = $('#quota-guard-cost');
+    const dailyMaxEl = $('#quota-guard-daily-m');
     const toggleLabel = $('#quota-guard-toggle-label');
     const statusEl = $('#quota-guard-status-text');
     const saveBtn = $('#quota-guard-save');
     const recoveryText = $('#quota-recovery-text');
     const recoveryBar = $('#quota-recovery-bar');
     const recoveryFill = $('#quota-recovery-fill');
-    if (!enabledEl || !max5hEl || !max7dEl || !costEl) return;
+    if (!enabledEl || !max5hEl || !max7dEl || !costEl || !dailyMaxEl) return;
 
     const qg = snapshot?.quota_guard || {};
     const cfgQg = snapshot?.config?.quota_guard || {};
@@ -3017,16 +3038,24 @@ function renderQuotaGuardCard(snapshot) {
     const monthlyUsd = Number.isFinite(Number(qg.monthly_subscription_usd ?? cfgQg.monthly_subscription_usd))
         ? Number(qg.monthly_subscription_usd ?? cfgQg.monthly_subscription_usd)
         : 20;
+    const dailyMaxTokens = Number.isFinite(Number(qg.daily_max_tokens ?? cfgQg.daily_max_tokens))
+        ? Math.max(0, Math.round(Number(qg.daily_max_tokens ?? cfgQg.daily_max_tokens)))
+        : 0;
+    const todayMarketTokens = Number.isFinite(Number(qg.today_market_tokens))
+        ? Math.max(0, Math.round(Number(qg.today_market_tokens)))
+        : 0;
+    const dailyCapReached = Boolean(qg.daily_cap_reached);
 
     if (!quotaGuardSaving) {
         enabledEl.checked = enabled;
         toggleLabel.textContent = enabled ? '已开启' : '未开启';
     }
-    const editingInput = [max5hEl, max7dEl, costEl].includes(document.activeElement);
+    const editingInput = [max5hEl, max7dEl, costEl, dailyMaxEl].includes(document.activeElement);
     if (!quotaGuardDirty && !editingInput) {
         max5hEl.value = String(max5h);
         max7dEl.value = String(max7d);
         costEl.value = formatUsdCompact(monthlyUsd);
+        dailyMaxEl.value = formatDailyMInput(dailyMaxTokens);
     }
     updateQuotaReserveCaption(max5hEl.value || max5h);
     enabledEl.disabled = quotaGuardSaving;
@@ -3034,10 +3063,16 @@ function renderQuotaGuardCard(snapshot) {
 
     if (!quotaGuardSaving) {
         statusEl.classList.remove('is-reserved', 'is-healthy');
+        const soldM = formatTokensM(todayMarketTokens);
+        const capM = dailyMaxTokens > 0 ? `${formatDailyMInput(dailyMaxTokens)}M` : '不限';
+        const dailyText = `今日对外已售 ${soldM} / ${capM}`;
         if (quotaGuardError) {
             statusEl.textContent = quotaGuardError;
         } else if (!enabled) {
-            statusEl.textContent = '水位线保护已关闭，将不限水位对外接单。';
+            statusEl.textContent = '水位线与每日上限保护已关闭，将不限对外接单。';
+        } else if (dailyCapReached) {
+            statusEl.classList.add('is-reserved');
+            statusEl.textContent = `已达今日对外 Token 上限，次日 0 点自动恢复，本机调用不受影响（${dailyText}）`;
         } else {
             const p5 = formatQuotaPct(qg.max_observed_5h_used_percent);
             const p7 = formatQuotaPct(qg.max_observed_7d_used_percent);
@@ -3052,13 +3087,14 @@ function renderQuotaGuardCard(snapshot) {
                 const hit7d = Number.isFinite(p7Num) && p7Num >= max7d && !(Number.isFinite(p5Num) && p5Num >= max5h);
                 const limitLabel = hit7d ? `周 ${max7d}%` : `${max5h}%`;
                 const detail = metricParts.length ? `（${metricParts.join(' · ')}）` : '';
-                statusEl.textContent = `已达 ${limitLabel} 自留水位，暂停对外接单，窗口刷新后自动恢复${detail}`;
+                statusEl.textContent = `已达 ${limitLabel} 自留水位，暂停对外接单，窗口刷新后自动恢复${detail} · ${dailyText}`;
             } else if (metricParts.length) {
                 statusEl.classList.add('is-healthy');
-                statusEl.textContent = `当前水位：${metricParts.join(' · ')}（可对外接单）`;
+                statusEl.textContent = `当前水位：${metricParts.join(' · ')} · ${dailyText}（可对外接单）`;
             } else {
                 const reserve = Math.max(0, 100 - max5h);
-                statusEl.textContent = `当前水位：待首次 Codex 调用或预热后同步（自留 ${reserve}% 给本机自用）`;
+                statusEl.classList.add('is-healthy');
+                statusEl.textContent = `${dailyText} · 水位待首次 Codex 调用或预热后同步（自留 ${reserve}% 给本机自用）`;
             }
         }
     }
@@ -3098,6 +3134,8 @@ async function saveQuotaGuardConfig(nextEnabled) {
     const max5h = Number($('#quota-guard-5h')?.value);
     const max7d = Number($('#quota-guard-7d')?.value);
     const cost = Number($('#quota-guard-cost')?.value);
+    const dailyRaw = String($('#quota-guard-daily-m')?.value ?? '').trim();
+    const dailyM = dailyRaw === '' ? 0 : Number(dailyRaw);
     if (!Number.isInteger(max5h) || max5h < 10 || max5h > 100) {
         quotaGuardError = '5h 窗口上限须为 10–100 的整数';
         revertSwitch();
@@ -3116,6 +3154,13 @@ async function saveQuotaGuardConfig(nextEnabled) {
         statusEl.textContent = quotaGuardError;
         return;
     }
+    if (!Number.isFinite(dailyM) || dailyM < 0 || dailyM > 100000) {
+        quotaGuardError = '每日上限须在 0–100000M 之间（0 表示不限）';
+        revertSwitch();
+        statusEl.textContent = quotaGuardError;
+        return;
+    }
+    const dailyMaxTokens = Math.round(dailyM * 1e6);
     quotaGuardError = '';
     quotaGuardSaving = true;
     statusEl.textContent = '正在保存自留水位设置…';
@@ -3127,14 +3172,16 @@ async function saveQuotaGuardConfig(nextEnabled) {
             max_5h_used_percent: max5h,
             max_7d_used_percent: max7d,
             monthly_subscription_usd: Number(cost.toFixed(2)),
+            daily_max_tokens: dailyMaxTokens,
         };
         await api('/api/config', fresh);
         config = fresh;
         quotaGuardDirty = false;
         $('#quota-guard-toggle-label').textContent = nextEnabled ? '已开启' : '未开启';
+        const dailySummary = dailyMaxTokens > 0 ? ` · 每日上限 ${formatDailyMInput(dailyMaxTokens)}M` : '';
         notify(
             nextEnabled
-                ? `已开启自留水位线（5h 上限 ${max5h}% · 周上限 ${max7d}%）。`
+                ? `已开启自留水位线（5h 上限 ${max5h}% · 周上限 ${max7d}%${dailySummary}）。`
                 : '已关闭自留水位线。',
             statusEl
         );
@@ -3148,7 +3195,7 @@ async function saveQuotaGuardConfig(nextEnabled) {
     }
 }
 
-for (const id of ['#quota-guard-5h', '#quota-guard-7d', '#quota-guard-cost']) {
+for (const id of ['#quota-guard-5h', '#quota-guard-7d', '#quota-guard-cost', '#quota-guard-daily-m']) {
     $(id)?.addEventListener('input', () => {
         quotaGuardDirty = true;
         quotaGuardError = '';

@@ -145,6 +145,8 @@ fn default_monthly_subscription_usd() -> f64 {
     20.0
 }
 
+pub const MAX_DAILY_MARKET_TOKENS: u64 = 100_000_000_000;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct QuotaGuardConfig {
@@ -156,6 +158,8 @@ pub struct QuotaGuardConfig {
     pub max_7d_used_percent: u8,
     #[serde(default = "default_monthly_subscription_usd")]
     pub monthly_subscription_usd: f64,
+    #[serde(default)]
+    pub daily_max_tokens: u64,
 }
 
 impl Default for QuotaGuardConfig {
@@ -165,6 +169,7 @@ impl Default for QuotaGuardConfig {
             max_5h_used_percent: default_max_5h_used_percent(),
             max_7d_used_percent: default_max_7d_used_percent(),
             monthly_subscription_usd: default_monthly_subscription_usd(),
+            daily_max_tokens: 0,
         }
     }
 }
@@ -252,6 +257,10 @@ impl Config {
             self.quota_guard.monthly_subscription_usd.is_finite()
                 && (0.0..=10000.0).contains(&self.quota_guard.monthly_subscription_usd),
             "quota_guard.monthly_subscription_usd must be 0..=10000"
+        );
+        ensure!(
+            self.quota_guard.daily_max_tokens <= MAX_DAILY_MARKET_TOKENS,
+            "quota_guard.daily_max_tokens must be 0..=100000000000"
         );
         Ok(())
     }

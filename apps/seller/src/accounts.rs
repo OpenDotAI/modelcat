@@ -275,6 +275,9 @@ impl App {
         cfg: &crate::config::Config,
         apply_market_quota_guard: bool,
     ) -> Vec<String> {
+        if apply_market_quota_guard && self.is_daily_market_cap_reached_for(&cfg.quota_guard) {
+            return vec![];
+        }
         let local = self.ollama_models.read().await;
         let claude = if self.vm_workspace { crate::claude_api::sale_models(cfg) } else { vec![] };
         let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());

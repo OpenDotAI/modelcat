@@ -17,8 +17,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-/// Sliding TTL for sticky session affinity (30 minutes).
+/// Sliding TTL for local sticky session affinity (30 minutes).
 pub const STICKY_TTL_SECS: i64 = 1800;
+/// Sliding TTL for CAT market multi-account sticky affinity (1 hour).
+pub const MARKET_STICKY_TTL_SECS: i64 = 3600;
 /// Hard upper bound on entries retained in the in-memory sticky session map.
 pub const STICKY_MAX_ENTRIES: usize = 1024;
 /// Maximum pre-stream failover attempts across distinct accounts.
@@ -297,11 +299,19 @@ struct PoolInner {
 }
 
 impl PoolInner {
-    fn put_sticky(&mut self, session_key: &str, model: &str, conn_id: &str, now: i64) {
+    fn put_sticky_with_ttl(
+        &mut self,
+        session_key: &str,
+        model: &str,
+        conn_id: &str,
+        ttl_secs: i64,
+        now: i64,
+    ) {
+        let ttl = ttl_secs.max(1);
         let key = (session_key.to_string(), model.to_string());
         let entry = StickyEntry {
             connection_id: conn_id.to_string(),
-            expires_at: now.saturating_add(STICKY_TTL_SECS),
+            expires_at: now.saturating_add(ttl),
         };
         if self.sticky.contains_key(&key) {
             self.sticky.insert(key, entry);
@@ -442,6 +452,29 @@ impl ConnectionPool {
         exclude: &HashSet<String>,
         now: i64,
     ) -> Option<(PoolCandidate, LeaseGuard)> {
+        self.acquire_with_ttl(
+            candidates,
+            model,
+            session_key,
+            pinned_conn_id,
+            exclude,
+            STICKY_TTL_SECS,
+            now,
+        )
+    }
+
+    /// Acquire a connection lease for `model` with an explicit sticky affinity TTL (`ttl_secs`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn acquire_with_ttl(
+        self: &Arc<Self>,
+        candidates: &[PoolCandidate],
+        model: &str,
+        session_key: Option<&str>,
+        pinned_conn_id: Option<&str>,
+        exclude: &HashSet<String>,
+        ttl_secs: i64,
+        now: i64,
+    ) -> Option<(PoolCandidate, LeaseGuard)> {
         let norm_model = normalize_model(model);
         let session = session_key.map(str::trim).filter(|s| !s.is_empty());
 
@@ -479,10 +512,11 @@ impl ConnectionPool {
             ));
         }
 
-        // 2. Sticky session affinity lookup.
+        // 2. Sticky session affinity lookup (automatically evicts expired or ineligible entries).
         let mut chosen_idx: Option<usize> = None;
         if let Some(sk) = session {
             let key = (sk.to_string(), norm_model.to_string());
+            let mut should_evict = false;
             if let Some(entry) = inner.sticky.get(&key) {
                 if entry.expires_at > now {
                     if let Some(idx) = candidates
@@ -490,8 +524,15 @@ impl ConnectionPool {
                         .position(|c| c.id == entry.connection_id && is_eligible(c, &inner.accounts))
                     {
                         chosen_idx = Some(idx);
+                    } else {
+                        should_evict = true;
                     }
+                } else {
+                    should_evict = true;
                 }
+            }
+            if should_evict {
+                inner.sticky.remove(&key);
             }
         }
 
@@ -526,7 +567,7 @@ impl ConnectionPool {
         acct.last_use_seq = seq;
 
         if let Some(sk) = session {
-            inner.put_sticky(sk, norm_model, &cand.id, now);
+            inner.put_sticky_with_ttl(sk, norm_model, &cand.id, ttl_secs, now);
         }
 
         Some((
@@ -543,6 +584,17 @@ impl ConnectionPool {
     /// Settle a lease as successful: release `in_use`, reset lane failure streak and
     /// transient cooldowns, and refresh sticky session affinity (if `session_key` is present).
     pub fn record_success(&self, guard: &mut LeaseGuard, session_key: Option<&str>, now: i64) {
+        self.record_success_with_ttl(guard, session_key, STICKY_TTL_SECS, now);
+    }
+
+    /// Settle a lease as successful and refresh sticky affinity with an explicit `ttl_secs`.
+    pub fn record_success_with_ttl(
+        &self,
+        guard: &mut LeaseGuard,
+        session_key: Option<&str>,
+        ttl_secs: i64,
+        now: i64,
+    ) {
         let mut inner = self.lock_inner();
         let acct = inner
             .accounts
@@ -565,7 +617,7 @@ impl ConnectionPool {
         }
 
         if let Some(sk) = session_key.map(str::trim).filter(|s| !s.is_empty()) {
-            inner.put_sticky(sk, &guard.model, &guard.connection_id, now);
+            inner.put_sticky_with_ttl(sk, &guard.model, &guard.connection_id, ttl_secs, now);
         }
     }
 
@@ -1226,6 +1278,92 @@ mod tests {
             .expect("post-expiry fallback");
         assert_eq!(c4.id, "agy-2");
         pool.record_success(&mut g4, Some("sess-alpha"), 5_001);
+    }
+
+    #[test]
+    fn market_sticky_affinity_uses_one_hour_ttl_and_evicts_ineligible_accounts() {
+        let pool = Arc::new(ConnectionPool::new());
+        let candidates = vec![
+            cand("codex-a", "responses", &["gpt-5.4"], 0),
+            cand("codex-b", "responses", &["gpt-5.4"], 0),
+        ];
+        let empty = HashSet::new();
+
+        let (c1, mut g1) = pool
+            .acquire_with_ttl(
+                &candidates,
+                "gpt-5.4",
+                Some("market:thread-1"),
+                None,
+                &empty,
+                MARKET_STICKY_TTL_SECS,
+                10_000,
+            )
+            .expect("first lease");
+        assert_eq!(c1.id, "codex-a");
+        pool.record_success_with_ttl(&mut g1, Some("market:thread-1"), MARKET_STICKY_TTL_SECS, 10_005);
+
+        // Still sticky at +3500s (beyond local 1800s TTL, within 3600s market TTL).
+        let (c2, mut g2) = pool
+            .acquire_with_ttl(
+                &candidates,
+                "gpt-5.4",
+                Some("market:thread-1"),
+                None,
+                &empty,
+                MARKET_STICKY_TTL_SECS,
+                13_505,
+            )
+            .expect("1h sticky still active");
+        assert_eq!(c2.id, "codex-a");
+        pool.record_success_with_ttl(&mut g2, Some("market:thread-1"), MARKET_STICKY_TTL_SECS, 13_506);
+
+        // If pinned account is excluded (e.g. quota watermark) and no alternate is available,
+        // stale sticky entry is evicted rather than left dangling.
+        let both_excluded: HashSet<String> = ["codex-a", "codex-b"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(pool
+            .acquire_with_ttl(
+                &candidates,
+                "gpt-5.4",
+                Some("market:thread-1"),
+                None,
+                &both_excluded,
+                MARKET_STICKY_TTL_SECS,
+                13_600,
+            )
+            .is_none());
+        assert_eq!(pool.sticky_len(), 0);
+
+        // Re-bind to codex-b, then verify expiry after > 3600s rotates back to codex-a.
+        let (c3, mut g3) = pool
+            .acquire_with_ttl(
+                &candidates,
+                "gpt-5.4",
+                Some("market:thread-1"),
+                None,
+                &empty,
+                MARKET_STICKY_TTL_SECS,
+                13_700,
+            )
+            .expect("bind codex-b via LRU");
+        assert_eq!(c3.id, "codex-b");
+        pool.record_success_with_ttl(&mut g3, Some("market:thread-1"), MARKET_STICKY_TTL_SECS, 13_701);
+
+        let (c4, _g4) = pool
+            .acquire_with_ttl(
+                &candidates,
+                "gpt-5.4",
+                Some("market:thread-1"),
+                None,
+                &empty,
+                MARKET_STICKY_TTL_SECS,
+                13_701 + MARKET_STICKY_TTL_SECS + 1,
+            )
+            .expect("post-1h-expiry rotates");
+        assert_eq!(c4.id, "codex-a");
     }
 
     #[test]

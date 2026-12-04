@@ -206,7 +206,7 @@ fn signed_job_is_bound_to_payload_model_and_persistent_replay_guard() {
             let mut cfg=Config::default();cfg.paused=false;cfg.offers.push(Offer{model:"public".into(),provider:"codex".into(),upstream_model:"vendor".into(),input_price_per_m:"1".into(),output_price_per_m:"4".into(),enabled:true,wire:String::new()});app.save_config(cfg).await.unwrap();
             let payload=json!({"id":"task1","task_id":"task1","quota_sig":"not-used-by-outer-verifier","model":"vendor","exp":crate::state::now()+120,"budget_tokens":100,"stream":true,"upstream":{"provider":"codex","method":"POST","url":"https://chatgpt.com/backend-api/codex/responses","headers":{},"body_b64":B64.encode(b"{}")}});
             let raw=serde_json::to_vec(&payload).unwrap();let signature=B64.encode(key.sign(&raw).to_bytes());
-            let job=||SignedJob{request_b64:B64.encode(&raw),signature:signature.clone(),public_model:"public".into()};
+            let job=||SignedJob{request_b64:B64.encode(&raw),signature:signature.clone(),public_model:"public".into(),affinity_key:None};
             let mut tampered=job();tampered.request_b64=B64.encode(b"{}");assert!(verify_job(&app,"task1",tampered).await.is_err());
             assert!(verify_job(&app,"task1",job()).await.is_ok());assert!(verify_job(&app,"task1",job()).await.is_err());
             let restarted=App::open().await.unwrap();assert!(verify_job(&restarted,"task1",job()).await.is_err());
@@ -1819,11 +1819,12 @@ fn market_ws_jobs_execute_native_chat_codex_gemini_and_antigravity_with_usage_me
                         request_b64: B64.encode(&raw),
                         signature: sig,
                         public_model,
+                        affinity_key: None,
                     };
-                    let (payload, verifier) = verify_job(&app, &task_id, job).await.unwrap();
+                    let (payload, verifier, affinity_key) = verify_job(&app, &task_id, job).await.unwrap();
                     let (tx, mut rx) = tokio::sync::mpsc::channel(32);
                     let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-                    crate::runner::execute(app, payload, verifier, tx, cancel_rx, true).await;
+                    crate::runner::execute(app, payload, verifier, tx, cancel_rx, true, affinity_key).await;
                     let mut events = Vec::new();
                     while let Some(ev) = rx.recv().await {
                         events.push(ev);
@@ -2061,7 +2062,7 @@ fn sale_route_hardening_guards_pool_refusal_null_gen_cfg_and_chat_stream_usage()
                 true,
                 json!({"model": "gpt-4o-mini", "stream": true, "messages": [{"role": "user", "content": "hi"}]}),
             );
-            crate::connections::sale_route(&app, &mut chat_req).await.unwrap();
+            crate::connections::sale_route(&app, &mut chat_req, None).await.unwrap();
             let chat_body: Value =
                 serde_json::from_slice(&B64.decode(&chat_req.upstream.body_b64).unwrap()).unwrap();
             assert_eq!(chat_body["stream_options"]["include_usage"], true);
@@ -2074,7 +2075,7 @@ fn sale_route_hardening_guards_pool_refusal_null_gen_cfg_and_chat_stream_usage()
                 false,
                 json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}], "generationConfig": null}),
             );
-            crate::connections::sale_route(&app, &mut gem_req).await.unwrap();
+            crate::connections::sale_route(&app, &mut gem_req, None).await.unwrap();
             let gem_body: Value =
                 serde_json::from_slice(&B64.decode(&gem_req.upstream.body_b64).unwrap()).unwrap();
             assert_eq!(gem_body["generationConfig"]["maxOutputTokens"], 256);
@@ -2087,7 +2088,7 @@ fn sale_route_hardening_guards_pool_refusal_null_gen_cfg_and_chat_stream_usage()
                 false,
                 json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}], "generationConfig": null}),
             );
-            let dispatch = crate::connections::sale_route(&app, &mut agy_req).await.unwrap();
+            let dispatch = crate::connections::sale_route(&app, &mut agy_req, None).await.unwrap();
             match dispatch {
                 crate::connections::SaleDispatch::Antigravity(sale) => {
                     let agy_body: Value = serde_json::from_slice(sale.body_bytes()).unwrap();
@@ -2145,7 +2146,7 @@ fn sale_route_hardening_guards_pool_refusal_null_gen_cfg_and_chat_stream_usage()
                 false,
                 json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}),
             );
-            let agy_err = crate::connections::sale_route(&app, &mut agy_blocked)
+            let agy_err = crate::connections::sale_route(&app, &mut agy_blocked, None)
                 .await
                 .err()
                 .expect("auth-failed AGY pool must return error");
@@ -2158,11 +2159,254 @@ fn sale_route_hardening_guards_pool_refusal_null_gen_cfg_and_chat_stream_usage()
                 true,
                 json!({"model": "gpt-5.4", "input": "hi"}),
             );
-            let codex_err = crate::connections::sale_route(&app, &mut codex_blocked)
+            let codex_err = crate::connections::sale_route(&app, &mut codex_blocked, None)
                 .await
                 .err()
                 .expect("cooling Codex pool must return error");
             assert!(codex_err.downcast_ref::<crate::connections::LaneUnusable>().is_some());
+        });
+    });
+}
+
+#[test]
+fn daily_market_token_cap_halts_market_sales_preserves_local_and_resets_at_midnight() {
+    crate::testenv::with_temp_data_dir("daily-market-cap", || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            use axum::{body::Body, http::Request, routing::post, Json, Router};
+            use tower::ServiceExt;
+
+            // Local mock OpenAI-compatible upstream for API-key seller + local inference check.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let upstream_server = tokio::spawn(async move {
+                let app = Router::new().route(
+                    "/v1/chat/completions",
+                    post(|| async {
+                        Json(json!({
+                            "id": "cmpl-local",
+                            "object": "chat.completion",
+                            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+                        }))
+                    }),
+                );
+                axum::serve(listener, app).await.unwrap();
+            });
+
+            let app = App::open_for_mode(false).await.unwrap();
+            let key = SigningKey::generate(&mut rand::rngs::OsRng);
+            let binding = Binding {
+                gateway_url: "http://127.0.0.1:3000".into(),
+                node_id: "node-cap".into(),
+                node_secret: "secret".into(),
+                gateway_public_key: B64.encode(key.verifying_key().to_bytes()),
+                currency: "USD".into(),
+            };
+            crate::keychain::set("node.binding", &serde_json::to_string(&binding).unwrap()).unwrap();
+            *app.binding.write().await = Some(binding);
+
+            let api_conn = json!([{
+                "id": "openai-api-1",
+                "label": "OpenAI API",
+                "base": format!("http://{addr}/v1/"),
+                "protocol": "chat_completions",
+                "models": ["gpt-4o-mini"],
+                "key": "sk-test",
+                "enabled": true
+            }]);
+            crate::keychain::set("node.model_connections", &api_conn.to_string()).unwrap();
+            let conns = crate::connections::saved().unwrap();
+            let model_id = conns[0].model_id(0);
+
+            let mut cfg = Config::default();
+            cfg.paused = false;
+            cfg.quota_guard.enabled = true;
+            cfg.quota_guard.daily_max_tokens = 1_000;
+            cfg.offers.push(Offer {
+                model: "gpt-4o-mini".into(),
+                provider: "custom".into(),
+                upstream_model: model_id.clone(),
+                input_price_per_m: "0.2".into(),
+                output_price_per_m: "0.6".into(),
+                enabled: true,
+                wire: "chat_completions".into(),
+            });
+            app.save_config(cfg).await.unwrap();
+
+            // 1. Local personal records (`gateway: false`) NEVER count toward daily market cap.
+            app.add_record(crate::state::LocalRecord {
+                id: "local-1".into(),
+                model: "gpt-4o-mini".into(),
+                status: "ok".into(),
+                input_tokens: 5_000,
+                output_tokens: 5_000,
+                cache_tokens: 2_000,
+                at: crate::state::now(),
+                gateway: false,
+                ..Default::default()
+            })
+            .await;
+            assert_eq!(app.today_market_tokens(), 0);
+            assert!(!app.is_daily_market_cap_reached().await);
+            assert_eq!(app.available_models().await, vec!["gpt-4o-mini"]);
+
+            // 2. Market sales (`gateway: true`) accumulate input + output + cache tokens.
+            app.add_record(crate::state::LocalRecord {
+                id: "mkt-1".into(),
+                model: "gpt-4o-mini".into(),
+                status: "ok".into(),
+                input_tokens: 400,
+                output_tokens: 200,
+                cache_tokens: 100,
+                at: crate::state::now(),
+                gateway: true,
+                ..Default::default()
+            })
+            .await;
+            assert_eq!(app.today_market_tokens(), 700);
+            assert!(!app.is_daily_market_cap_reached().await);
+            assert_eq!(app.available_models().await, vec!["gpt-4o-mini"]);
+
+            // Reaching cap (700 + 350 = 1050 >= 1000) stops market advertising & rejects market jobs.
+            app.add_record(crate::state::LocalRecord {
+                id: "mkt-2".into(),
+                model: "gpt-4o-mini".into(),
+                status: "ok".into(),
+                input_tokens: 200,
+                output_tokens: 150,
+                cache_tokens: 0,
+                at: crate::state::now(),
+                gateway: true,
+                ..Default::default()
+            })
+            .await;
+            assert_eq!(app.today_market_tokens(), 1_050);
+            assert!(app.is_daily_market_cap_reached().await);
+            assert!(
+                app.available_models().await.is_empty(),
+                "available_models must be empty once daily cap is reached"
+            );
+
+            // Restarting App reloads today's market tokens accurately from SQLite `request_history`.
+            let restarted = App::open_for_mode(false).await.unwrap();
+            assert_eq!(restarted.today_market_tokens(), 1_050);
+            assert!(restarted.is_daily_market_cap_reached().await);
+            assert!(restarted.available_models().await.is_empty());
+
+            // Verify `GET /api/status` exposes daily cap fields.
+            let router = crate::control::router(restarted.clone());
+            let status_resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/status")
+                        .header("authorization", format!("Bearer {}", restarted.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(status_resp.status(), axum::http::StatusCode::OK);
+            let status_bytes = axum::body::to_bytes(status_resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let status_json: serde_json::Value = serde_json::from_slice(&status_bytes).unwrap();
+            assert_eq!(status_json["quota_guard"]["daily_max_tokens"], 1_000);
+            assert_eq!(status_json["quota_guard"]["today_market_tokens"], 1_050);
+            assert_eq!(status_json["quota_guard"]["daily_cap_reached"], true);
+
+            // Market job via runner::execute returns LANE_UNUSABLE (retriable: true) and
+            // SignedJob.affinity_key trims whitespace + caps at 128 chars.
+            let exp = crate::state::now() + 120;
+            let quota_sig = B64.encode(
+                key.sign(format!("cap-job-1|{model_id}|256|{exp}").as_bytes())
+                    .to_bytes(),
+            );
+            let req_payload = json!({
+                "id": "cap-job-1",
+                "task_id": "cap-job-1",
+                "quota_sig": quota_sig,
+                "model": model_id,
+                "exp": exp,
+                "budget_tokens": 256,
+                "stream": false,
+                "upstream": {
+                    "provider": "custom",
+                    "method": "POST",
+                    "url": "https://placeholder.invalid/v1/chat/completions",
+                    "headers": {"content-type": "application/json"},
+                    "body_b64": B64.encode(json!({"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}]}).to_string())
+                }
+            });
+            let raw = serde_json::to_vec(&req_payload).unwrap();
+            let sig = B64.encode(key.sign(&raw).to_bytes());
+            let long_affinity = format!("  {}  ", "a".repeat(200));
+            let (payload, verifier, normalized_affinity) = verify_job(
+                &restarted,
+                "cap-job-1",
+                SignedJob {
+                    request_b64: B64.encode(&raw),
+                    signature: sig,
+                    public_model: "gpt-4o-mini".into(),
+                    affinity_key: Some(long_affinity),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(normalized_affinity.as_deref().map(str::len), Some(128));
+
+            let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+            let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+            crate::runner::execute(
+                restarted.clone(),
+                payload,
+                verifier,
+                tx,
+                cancel_rx,
+                true,
+                normalized_affinity,
+            )
+            .await;
+            let ev = rx.recv().await.expect("expected error envelope");
+            assert_eq!(ev.msg_type, "error");
+            assert_eq!(ev.payload["code"], asale_client_core::protocol::codes::LANE_UNUSABLE);
+            assert_eq!(ev.payload["retriable"], true);
+
+            // Local `/v1/chat/completions` continues working uninterrupted while capped!
+            let local_resp = router
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/chat/completions")
+                        .header("authorization", format!("Bearer {}", restarted.api_token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "local hi"}]})
+                                .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                local_resp.status(),
+                axum::http::StatusCode::OK,
+                "local /v1/chat/completions must NEVER be blocked by daily market cap"
+            );
+
+            // Simulating midnight date rollover restores market selling automatically.
+            {
+                let mut daily = restarted
+                    .daily_market_tokens
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                daily.0 = "1999-01-01".to_owned();
+            }
+            assert_eq!(restarted.today_market_tokens(), 0);
+            assert!(!restarted.is_daily_market_cap_reached().await);
+            assert_eq!(restarted.available_models().await, vec!["gpt-4o-mini"]);
+
+            upstream_server.abort();
         });
     });
 }

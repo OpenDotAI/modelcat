@@ -77,3 +77,25 @@ async fn write_recent(tx: &mut Transaction<'_, Sqlite>, recent: &str) -> Result<
         .bind(recent).execute(&mut **tx).await?;
     Ok(())
 }
+
+/// Sum total tokens (`input + output + cache`) across archived market/gateway sales
+/// (`record.gateway == true`) recorded at or after `since_ts`.
+///
+/// Local personal calls (`gateway == false`) are strictly excluded.
+pub async fn sum_market_tokens_since(pool: &SqlitePool, since_ts: i64) -> Result<u64> {
+    let rows = sqlx::query_scalar::<_, String>(
+        "SELECT payload FROM request_history WHERE at >= ?",
+    )
+    .bind(since_ts)
+    .fetch_all(pool)
+    .await?;
+    let mut total = 0u64;
+    for raw in rows {
+        if let Ok(record) = serde_json::from_str::<LocalRecord>(&raw) {
+            if record.gateway {
+                total = total.saturating_add(record.total_tokens());
+            }
+        }
+    }
+    Ok(total)
+}

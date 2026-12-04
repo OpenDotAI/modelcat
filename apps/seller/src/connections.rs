@@ -1397,6 +1397,7 @@ pub(crate) struct SaleRoute {
     pub http: Client,
     pool: Arc<ConnectionPool>,
     lease: std::sync::Mutex<Option<crate::connection_pool::LeaseGuard>>,
+    sticky_key: Option<String>,
 }
 
 impl SaleRoute {
@@ -1474,7 +1475,16 @@ impl TokenProvider for SaleRoute {
         let now_ts = crate::state::now();
         match outcome {
             TaskOutcome::Success { .. } => {
-                self.pool.record_success(&mut lease, None, now_ts);
+                if let Some(sk) = self.sticky_key.as_deref() {
+                    self.pool.record_success_with_ttl(
+                        &mut lease,
+                        Some(sk),
+                        crate::connection_pool::MARKET_STICKY_TTL_SECS,
+                        now_ts,
+                    );
+                } else {
+                    self.pool.record_success(&mut lease, None, now_ts);
+                }
             }
             TaskOutcome::RateLimited { reset_at }
             | TaskOutcome::QuotaExhausted { reset_at } => {
@@ -1536,6 +1546,7 @@ pub(crate) struct AntigravitySale {
     endpoints: crate::state::AntigravityEndpoints,
     http: Client,
     lease: Option<crate::connection_pool::LeaseGuard>,
+    sticky_key: Option<String>,
 }
 
 impl AntigravitySale {
@@ -1770,6 +1781,13 @@ impl AntigravitySale {
                     self.app
                         .connection_pool
                         .record_error(&mut lease, kind, &detail, false, now_err);
+                } else if let Some(sk) = self.sticky_key.as_deref() {
+                    self.app.connection_pool.record_success_with_ttl(
+                        &mut lease,
+                        Some(sk),
+                        crate::connection_pool::MARKET_STICKY_TTL_SECS,
+                        now_err,
+                    );
                 } else {
                     self.app.connection_pool.record_success(&mut lease, None, now_err);
                 }
@@ -1794,9 +1812,17 @@ impl AntigravitySale {
         }
 
         if let Some(mut lease) = self.lease.take() {
-            self.app
-                .connection_pool
-                .record_success(&mut lease, None, crate::state::now());
+            let now_ok = crate::state::now();
+            if let Some(sk) = self.sticky_key.as_deref() {
+                self.app.connection_pool.record_success_with_ttl(
+                    &mut lease,
+                    Some(sk),
+                    crate::connection_pool::MARKET_STICKY_TTL_SECS,
+                    now_ok,
+                );
+            } else {
+                self.app.connection_pool.record_success(&mut lease, None, now_ok);
+            }
         }
 
         if !self.is_stream {
@@ -1992,11 +2018,16 @@ fn cap_gemini_output_tokens(body: &mut Value, budget_tokens: i64) -> Result<()> 
     Ok(())
 }
 
+fn market_sticky_key(affinity_key: Option<&str>) -> Option<String> {
+    crate::runner::normalize_affinity_key(affinity_key).map(|key| format!("market:{key}"))
+}
+
 fn select_pool_connection(
     app: &App,
     pinned: Connection,
     model: &str,
     quota_guard: &crate::config::QuotaGuardConfig,
+    affinity_key: Option<&str>,
 ) -> Result<(Connection, Option<crate::connection_pool::LeaseGuard>)> {
     if pinned.oauth.is_none() && pinned.protocol != Protocol::Antigravity {
         return Ok((pinned, None));
@@ -2040,16 +2071,27 @@ fn select_pool_connection(
             }
         }
     }
-    // Prefer pinned connection when healthy and below market reserve watermark;
-    // fall back to a healthy, non-reserved sibling in the pool.
-    if let Some((cand, lease)) = app
-        .connection_pool
-        .acquire(&candidates, clean_model, None, Some(&pinned.id), &excluded, now_ts)
-        .or_else(|| {
-            app.connection_pool
-                .acquire(&candidates, clean_model, None, None, &excluded, now_ts)
-        })
-    {
+    let acquired = if let Some(sticky) = market_sticky_key(affinity_key) {
+        app.connection_pool.acquire_with_ttl(
+            &candidates,
+            clean_model,
+            Some(&sticky),
+            None,
+            &excluded,
+            crate::connection_pool::MARKET_STICKY_TTL_SECS,
+            now_ts,
+        )
+    } else {
+        // Without a market affinity key, prefer the pinned connection when healthy and
+        // below market reserve watermark, falling back to a healthy sibling in the pool.
+        app.connection_pool
+            .acquire(&candidates, clean_model, None, Some(&pinned.id), &excluded, now_ts)
+            .or_else(|| {
+                app.connection_pool
+                    .acquire(&candidates, clean_model, None, None, &excluded, now_ts)
+            })
+    };
+    if let Some((cand, lease)) = acquired {
         if let Some(conn) = matching.into_iter().find(|c| c.id == cand.id) {
             return Ok((conn, Some(lease)));
         }
@@ -2067,8 +2109,16 @@ fn select_pool_connection(
 pub(crate) async fn sale_route(
     app: &Arc<App>,
     payload: &mut HttpRequestPayload,
+    affinity_key: Option<&str>,
 ) -> Result<SaleDispatch> {
     use base64::{engine::general_purpose::STANDARD, Engine};
+    if app.is_daily_market_cap_reached().await {
+        return Err(anyhow::Error::new(LaneUnusable(
+            "已达今日对外 Token 上限，暂停对外接单（次日 0 点自动恢复，本机调用不受影响）"
+                .to_owned(),
+        )));
+    }
+    let sticky_key = market_sticky_key(affinity_key);
     let (pinned, model) = resolve(&payload.model)?;
     ensure!(pinned.enabled, "此模型连接已停用");
     ensure!(
@@ -2091,7 +2141,8 @@ pub(crate) async fn sale_route(
         cap_gemini_output_tokens(&mut body, payload.budget_tokens)?;
         let clean_model = model.trim().trim_start_matches("models/").to_owned();
         let config = app.config.read().await.clone();
-        let (chosen, lease) = select_pool_connection(app, pinned, &clean_model, &config.quota_guard)?;
+        let (chosen, lease) =
+            select_pool_connection(app, pinned, &clean_model, &config.quota_guard, affinity_key)?;
         let endpoints = app.antigravity_endpoints().await;
         let resolved_proxy = app
             .resolve_effective_proxy_url(&chosen.network_policy, &config)
@@ -2133,6 +2184,7 @@ pub(crate) async fn sale_route(
             endpoints,
             http,
             lease,
+            sticky_key,
         }));
     }
 
@@ -2167,6 +2219,7 @@ pub(crate) async fn sale_route(
             http,
             pool: Arc::clone(&app.connection_pool),
             lease: std::sync::Mutex::new(None),
+            sticky_key: None,
         }));
     }
 
@@ -2191,7 +2244,8 @@ pub(crate) async fn sale_route(
             body["instructions"] = json!("You are a helpful assistant.");
         }
         let config = app.config.read().await.clone();
-        let (chosen, lease) = select_pool_connection(app, pinned, &model, &config.quota_guard)?;
+        let (chosen, lease) =
+            select_pool_connection(app, pinned, &model, &config.quota_guard, affinity_key)?;
         let resolved_proxy = app
             .resolve_effective_proxy_url(&chosen.network_policy, &config)
             .await
@@ -2245,6 +2299,7 @@ pub(crate) async fn sale_route(
             http,
             pool: Arc::clone(&app.connection_pool),
             lease: std::sync::Mutex::new(lease),
+            sticky_key,
         };
         return Ok(SaleDispatch::Codex(CodexSale {
             route,
@@ -2337,6 +2392,7 @@ pub(crate) async fn sale_route(
         http,
         pool: Arc::clone(&app.connection_pool),
         lease: std::sync::Mutex::new(None),
+        sticky_key: None,
     }))
 }
 
@@ -4772,6 +4828,7 @@ mod tests {
                         max_5h_used_percent: 70,
                         max_7d_used_percent: 85,
                         monthly_subscription_usd: 20.0,
+                        daily_max_tokens: 0,
                     };
                     cfg.offers.push(crate::config::Offer {
                         model: "gpt-5.4".into(),
@@ -4800,7 +4857,7 @@ mod tests {
                 );
                 assert!(!app.connection_pool.is_market_quota_reserved("codex-a", &guard, now_ts));
                 assert_eq!(app.available_models().await, vec!["gpt-5.4"]);
-                assert!(select_pool_connection(&app, conn_a.clone(), "gpt-5.4", &guard).is_ok());
+                assert!(select_pool_connection(&app, conn_a.clone(), "gpt-5.4", &guard, None).is_ok());
 
                 // At/above watermark (72% >= 70%): hidden from market `available_models` and
                 // rejected with `LaneUnusable` for market dispatch, while local catalog stays open!
@@ -4819,7 +4876,7 @@ mod tests {
                     app.available_models().await.is_empty(),
                     "reserved Codex account must be withheld from market heartbeat"
                 );
-                let market_err = select_pool_connection(&app, conn_a.clone(), "gpt-5.4", &guard)
+                let market_err = select_pool_connection(&app, conn_a.clone(), "gpt-5.4", &guard, None)
                     .err()
                     .expect("market sale must be refused when all Codex accounts are reserved");
                 assert!(
@@ -4847,7 +4904,7 @@ mod tests {
                 );
                 assert_eq!(app.available_models().await, vec!["gpt-5.4"]);
                 let (picked, _lease) =
-                    select_pool_connection(&app, conn_a.clone(), "gpt-5.4", &guard)
+                    select_pool_connection(&app, conn_a.clone(), "gpt-5.4", &guard, None)
                         .expect("should route market order to healthy non-reserved sibling");
                 assert_eq!(picked.id, "codex-b");
 
@@ -4869,9 +4926,133 @@ mod tests {
                 );
                 assert_eq!(app.available_models().await, vec!["gpt-5.4"]);
                 let (resumed, _lease2) =
-                    select_pool_connection(&app, conn_a, "gpt-5.4", &guard)
+                    select_pool_connection(&app, conn_a, "gpt-5.4", &guard, None)
                         .expect("resumed account must accept market sales");
                 assert_eq!(resumed.id, "codex-a");
+            });
+        });
+    }
+
+    #[test]
+    fn codex_market_affinity_pins_same_account_distributes_different_keys_and_fails_over() {
+        crate::testenv::with_temp_data_dir("codex-market-affinity", || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let app = App::open_for_mode(false).await.unwrap();
+                let make_codex = |id: &str, label: &str| {
+                    let (key, cred) = codex::Credential::from_tokens(
+                        &json!({
+                            "access_token": format!("tok-{id}"),
+                            "refresh_token": format!("ref-{id}"),
+                            "expires_in": 3600
+                        }),
+                        None,
+                    )
+                    .unwrap();
+                    Connection {
+                        id: id.into(),
+                        label: label.into(),
+                        base: "https://chatgpt.com/backend-api/codex/".into(),
+                        protocol: Protocol::Responses,
+                        models: vec!["gpt-5.4".into()],
+                        key,
+                        oauth: Some(cred),
+                        antigravity: None,
+                        network_policy: Default::default(),
+                        enabled: true,
+                    }
+                };
+                let conn_a = make_codex("codex-a", "Codex A");
+                let conn_b = make_codex("codex-b", "Codex B");
+                persist(&[conn_a.clone(), conn_b.clone()]).unwrap();
+                let guard = crate::config::QuotaGuardConfig::default();
+
+                // 1. Two consecutive market jobs with the same affinity_key hit the exact same account.
+                let (c1, lease1) =
+                    select_pool_connection(&app, conn_a.clone(), "gpt-5.4", &guard, Some("conv-1"))
+                        .expect("first affinity lease");
+                assert_eq!(c1.id, "codex-a");
+                let mut l1 = lease1.unwrap();
+                app.connection_pool.record_success_with_ttl(
+                    &mut l1,
+                    Some("market:conv-1"),
+                    crate::connection_pool::MARKET_STICKY_TTL_SECS,
+                    crate::state::now(),
+                );
+
+                let (c2, lease2) =
+                    select_pool_connection(&app, conn_a.clone(), "gpt-5.4", &guard, Some("conv-1"))
+                        .expect("second affinity lease");
+                assert_eq!(c2.id, "codex-a", "same affinity_key must deterministically reuse codex-a");
+                let mut l2 = lease2.unwrap();
+                app.connection_pool.record_success_with_ttl(
+                    &mut l2,
+                    Some("market:conv-1"),
+                    crate::connection_pool::MARKET_STICKY_TTL_SECS,
+                    crate::state::now(),
+                );
+
+                // 2. A different affinity_key distributes across the pool via LRU (codex-b).
+                let (c_other, lease_other) =
+                    select_pool_connection(&app, conn_a.clone(), "gpt-5.4", &guard, Some("conv-2"))
+                        .expect("different affinity key distributes");
+                assert_eq!(c_other.id, "codex-b", "different affinity_key should pick LRU sibling codex-b");
+                drop(lease_other);
+
+                // 3. When codex-a hits 429 cooldown, conv-1 cleanly fails over to codex-b and rebinds.
+                let (c3, lease3) =
+                    select_pool_connection(&app, conn_a.clone(), "gpt-5.4", &guard, Some("conv-1"))
+                        .expect("third lease before 429");
+                assert_eq!(c3.id, "codex-a");
+                let mut l3 = lease3.unwrap();
+                let now_ts = crate::state::now();
+                app.connection_pool.record_error(
+                    &mut l3,
+                    asale_client_core::pool::UpstreamErrorKind::RateLimited {
+                        reset_at: Some(now_ts + 600),
+                    },
+                    "429 rate limited",
+                    false,
+                    now_ts,
+                );
+
+                let (c4, lease4) =
+                    select_pool_connection(&app, conn_a.clone(), "gpt-5.4", &guard, Some("conv-1"))
+                        .expect("failover to codex-b after 429");
+                assert_eq!(c4.id, "codex-b");
+                let mut l4 = lease4.unwrap();
+                app.connection_pool.record_success_with_ttl(
+                    &mut l4,
+                    Some("market:conv-1"),
+                    crate::connection_pool::MARKET_STICKY_TTL_SECS,
+                    now_ts + 1,
+                );
+
+                // 4. Now put codex-b above quota watermark while clearing codex-a's cooldown via watermark test:
+                //    conv-1 fails over cleanly when its pinned account reaches reserve watermark.
+                let conn_c = make_codex("codex-c", "Codex C");
+                persist(&[conn_a.clone(), conn_b.clone(), conn_c.clone()]).unwrap();
+                app.connection_pool.update_codex_quota(
+                    "codex-b",
+                    crate::connection_pool::CodexQuotaSnapshot {
+                        primary_used_percent: Some(75.0),
+                        primary_reset_at: Some(now_ts + 3600),
+                        secondary_used_percent: Some(20.0),
+                        secondary_reset_at: Some(now_ts + 86_400),
+                        observed_at: now_ts,
+                    },
+                );
+                let (c5, lease5) =
+                    select_pool_connection(&app, conn_a.clone(), "gpt-5.4", &guard, Some("conv-1"))
+                        .expect("failover to codex-c when codex-b hits reserve watermark");
+                assert_eq!(c5.id, "codex-c");
+                drop(lease5);
+
+                // Next turn for conv-1 stays pinned to codex-c.
+                let (c6, lease6) =
+                    select_pool_connection(&app, conn_a, "gpt-5.4", &guard, Some("conv-1"))
+                        .expect("conv-1 now sticky on codex-c");
+                assert_eq!(c6.id, "codex-c");
+                drop(lease6);
             });
         });
     }

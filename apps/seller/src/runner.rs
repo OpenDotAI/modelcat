@@ -21,13 +21,23 @@ pub struct SignedJob {
     pub request_b64: String,
     pub signature: String,
     pub public_model: String,
+    #[serde(default)]
+    pub affinity_key: Option<String>,
+}
+
+pub(crate) fn normalize_affinity_key(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(128).collect())
 }
 
 pub async fn verify_job(
     app: &App,
     id: &str,
     job: SignedJob,
-) -> Result<(HttpRequestPayload, QuotaVerifier)> {
+) -> Result<(HttpRequestPayload, QuotaVerifier, Option<String>)> {
     let binding = app
         .binding
         .read()
@@ -96,6 +106,7 @@ pub async fn verify_job(
     Ok((
         payload,
         QuotaVerifier::from_pubkey_b64(&binding.gateway_public_key)?,
+        normalize_affinity_key(job.affinity_key.as_deref()),
     ))
 }
 
@@ -161,6 +172,7 @@ pub async fn execute(
     out: mpsc::Sender<Envelope>,
     cancel: oneshot::Receiver<()>,
     gateway: bool,
+    affinity_key: Option<String>,
 ) {
     let id = payload.task_id.clone();
     let model = payload.model.clone();
@@ -169,12 +181,27 @@ pub async fn execute(
             json!({"code":"JOB_REJECTED","message":"offer is unavailable in this workspace"}))).await;
         return;
     }
+    if gateway && app.is_daily_market_cap_reached().await {
+        let _ = out
+            .send(Envelope::with_id(
+                &id,
+                "error",
+                json!({
+                    "task_id": id,
+                    "code": asale_client_core::protocol::codes::LANE_UNUSABLE,
+                    "message": "已达今日对外 Token 上限，暂停对外接单（次日 0 点自动恢复，本机调用不受影响）",
+                    "retriable": true
+                }),
+            ))
+            .await;
+        return;
+    }
     let body_len = B64
         .decode(&payload.upstream.body_b64)
         .map(|b| b.len())
         .unwrap_or(0) as u64;
     let connection = if crate::connections::is_model_id(&model) {
-        match crate::connections::sale_route(&app, &mut payload).await {
+        match crate::connections::sale_route(&app, &mut payload, affinity_key.as_deref()).await {
             Ok(route) => Some(route),
             Err(error) => {
                 let err_payload = if error

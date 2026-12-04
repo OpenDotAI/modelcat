@@ -626,9 +626,10 @@ mod tests {
                     runner::SignedJob {
                         public_model: "claude-public".into(), request_b64: B64.encode(&bytes),
                         signature: B64.encode(key.sign(&bytes).to_bytes()),
+                        affinity_key: None,
                     }
                 };
-                let (mut payload, verifier) = runner::verify_job(&app, "success", signed_job("success")).await.unwrap();
+                let (mut payload, verifier, _) = runner::verify_job(&app, "success", signed_job("success")).await.unwrap();
                 let route = sale_route_at(&app, &mut payload, &origin).await.unwrap();
                 let (_cancel, cancel_rx) = oneshot::channel();
                 let (out, mut events) = mpsc::unbounded_channel();
@@ -640,10 +641,10 @@ mod tests {
 
                 server.abort();
                 let _ = server.await;
-                let (payload, verifier) = runner::verify_job(&app, "failed", signed_job("failed")).await.unwrap();
+                let (payload, verifier, _) = runner::verify_job(&app, "failed", signed_job("failed")).await.unwrap();
                 let (_cancel, cancel_rx) = oneshot::channel();
                 let (out, mut events) = mpsc::channel(8);
-                runner::execute(app.clone(), payload, verifier, out, cancel_rx, false).await;
+                runner::execute(app.clone(), payload, verifier, out, cancel_rx, false, None).await;
                 assert_eq!(events.try_recv().unwrap().payload["code"], "UPSTREAM_5XX");
                 assert!(source().unwrap().unwrap().paused(&config));
                 assert!(app.available_models().await.is_empty());

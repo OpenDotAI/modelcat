@@ -463,11 +463,16 @@ async fn status(State(app): State<Arc<App>>) -> Response {
         .iter()
         .filter_map(|c| c["quota_snapshot"]["secondary_used_percent"].as_f64())
         .reduce(f64::max);
+    let today_market_tokens = app.today_market_tokens();
+    let daily_cap_reached = app.is_daily_market_cap_reached_for(&cfg.quota_guard);
     let quota_guard = json!({
         "enabled": cfg.quota_guard.enabled,
         "max_5h_used_percent": cfg.quota_guard.max_5h_used_percent,
         "max_7d_used_percent": cfg.quota_guard.max_7d_used_percent,
         "monthly_subscription_usd": cfg.quota_guard.monthly_subscription_usd,
+        "daily_max_tokens": cfg.quota_guard.daily_max_tokens,
+        "today_market_tokens": today_market_tokens,
+        "daily_cap_reached": daily_cap_reached,
         "codex_accounts_total": codex_conns.len(),
         "codex_accounts_observed": observed_count,
         "reserved_count": reserved_accounts.len(),
@@ -508,6 +513,10 @@ async fn save_config(State(app): State<Arc<App>>, Json(mut raw): Json<Value>) ->
         if !has_explicit_quota_guard {
             if let Ok(val) = serde_json::to_value(&prev_quota_guard) {
                 obj.insert("quota_guard".into(), val);
+            }
+        } else if let Some(qg_obj) = obj.get_mut("quota_guard").and_then(Value::as_object_mut) {
+            if !qg_obj.contains_key("daily_max_tokens") {
+                qg_obj.insert("daily_max_tokens".into(), json!(prev_quota_guard.daily_max_tokens));
             }
         }
     }
@@ -1439,7 +1448,7 @@ async fn local_request(
     .unwrap();
     let (tx, mut rx) = mpsc::channel(32);
     let (cancel, cancel_rx) = oneshot::channel();
-    tokio::spawn(runner::execute(app, payload, verifier, tx, cancel_rx, false));
+    tokio::spawn(runner::execute(app, payload, verifier, tx, cancel_rx, false, None));
     if stream {
         let (output, output_rx) = mpsc::channel::<Result<Vec<u8>, std::io::Error>>(32);
         tokio::spawn(async move {
@@ -1818,16 +1827,17 @@ mod compatibility_tests {
                 .unwrap()
                 .block_on(async {
                     let app = App::open_for_mode(false).await.unwrap();
-                    // Default quota_guard is enabled at 70% / 85% / $20.
+                    // Default quota_guard is enabled at 70% / 85% / $20 / unlimited daily tokens.
                     {
                         let cfg = app.config.read().await;
                         assert!(cfg.quota_guard.enabled);
                         assert_eq!(cfg.quota_guard.max_5h_used_percent, 70);
                         assert_eq!(cfg.quota_guard.max_7d_used_percent, 85);
                         assert!((cfg.quota_guard.monthly_subscription_usd - 20.0).abs() < 1e-9);
+                        assert_eq!(cfg.quota_guard.daily_max_tokens, 0);
                     }
 
-                    // Explicit update persists custom quota_guard values.
+                    // Explicit update persists custom quota_guard values including daily_max_tokens.
                     let resp = save_config(
                         State(app.clone()),
                         Json(json!({
@@ -1842,7 +1852,8 @@ mod compatibility_tests {
                                 "enabled": true,
                                 "max_5h_used_percent": 65,
                                 "max_7d_used_percent": 80,
-                                "monthly_subscription_usd": 200.0
+                                "monthly_subscription_usd": 200.0,
+                                "daily_max_tokens": 5_000_000
                             }
                         })),
                     )
@@ -1871,9 +1882,37 @@ mod compatibility_tests {
                         assert_eq!(cfg.quota_guard.max_5h_used_percent, 65);
                         assert_eq!(cfg.quota_guard.max_7d_used_percent, 80);
                         assert!((cfg.quota_guard.monthly_subscription_usd - 200.0).abs() < 1e-9);
+                        assert_eq!(cfg.quota_guard.daily_max_tokens, 5_000_000);
                     }
 
-                    // Out-of-bounds values are rejected.
+                    // Saving `quota_guard` without `daily_max_tokens` also preserves `daily_max_tokens`.
+                    let resp3 = save_config(
+                        State(app.clone()),
+                        Json(json!({
+                            "name": "Updated node",
+                            "paused": true,
+                            "concurrency": 3,
+                            "offers": [],
+                            "upstream_proxy": "auto",
+                            "proxy_mode": "rules",
+                            "claude_api_direct": false,
+                            "quota_guard": {
+                                "enabled": true,
+                                "max_5h_used_percent": 68,
+                                "max_7d_used_percent": 82,
+                                "monthly_subscription_usd": 200.0
+                            }
+                        })),
+                    )
+                    .await;
+                    assert_eq!(resp3.status(), StatusCode::OK);
+                    {
+                        let cfg = app.config.read().await;
+                        assert_eq!(cfg.quota_guard.max_5h_used_percent, 68);
+                        assert_eq!(cfg.quota_guard.daily_max_tokens, 5_000_000);
+                    }
+
+                    // Out-of-bounds values are rejected (both 5h% and daily_max_tokens > 100B).
                     let bad = save_config(
                         State(app.clone()),
                         Json(json!({
@@ -1894,6 +1933,28 @@ mod compatibility_tests {
                     )
                     .await;
                     assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+                    let bad_cap = save_config(
+                        State(app.clone()),
+                        Json(json!({
+                            "name": "Updated node",
+                            "paused": true,
+                            "concurrency": 3,
+                            "offers": [],
+                            "upstream_proxy": "auto",
+                            "proxy_mode": "rules",
+                            "claude_api_direct": false,
+                            "quota_guard": {
+                                "enabled": true,
+                                "max_5h_used_percent": 70,
+                                "max_7d_used_percent": 85,
+                                "monthly_subscription_usd": 20.0,
+                                "daily_max_tokens": 100_000_000_001u64
+                            }
+                        })),
+                    )
+                    .await;
+                    assert_eq!(bad_cap.status(), StatusCode::BAD_REQUEST);
                 });
         });
     }

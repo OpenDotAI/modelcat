@@ -37,6 +37,23 @@ pub fn now() -> i64 {
         .as_secs() as i64
 }
 
+/// Return today's local calendar date key (`YYYY-MM-DD`) and local midnight unix timestamp.
+pub fn local_date_key_and_midnight() -> (String, i64) {
+    use chrono::{Local, TimeZone};
+    let now_local = Local::now();
+    let date = now_local.date_naive();
+    let key = date.format("%Y-%m-%d").to_string();
+    let midnight = date
+        .and_hms_opt(0, 0, 0)
+        .and_then(|ndt| Local.from_local_datetime(&ndt).earliest())
+        .map(|dt| dt.timestamp())
+        .unwrap_or_else(|| {
+            let ts = now();
+            ts - ts.rem_euclid(86_400)
+        });
+    (key, midnight)
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct LocalRecord {
     pub id: String,
@@ -64,6 +81,15 @@ pub struct LocalRecord {
     pub duration_ms: Option<u64>,
     #[serde(default)]
     pub gateway: bool,
+}
+
+impl LocalRecord {
+    /// Total tokens across input, output, and cache (read + write) tokens.
+    pub fn total_tokens(&self) -> u64 {
+        (self.input_tokens.max(0) as u64)
+            .saturating_add(self.output_tokens.max(0) as u64)
+            .saturating_add(self.cache_tokens.max(0) as u64)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,6 +165,7 @@ pub struct App {
     pub network_stop: tokio::sync::Notify,
     pub warmup_state: Mutex<crate::warmup::WarmupRuntimeState>,
     pub warmup_run_lock: tokio::sync::Mutex<()>,
+    pub daily_market_tokens: Mutex<(String, u64)>,
 }
 impl App {
     pub async fn open() -> Result<Arc<Self>> {
@@ -216,6 +243,9 @@ impl App {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
         crate::token_usage::initialize(&store.pool, &records).await?;
+        let (today_key, today_midnight) = local_date_key_and_midnight();
+        let initial_market_tokens =
+            crate::token_usage::sum_market_tokens_since(&store.pool, today_midnight).await?;
         let traffic = crate::traffic::History::load(&store.pool, now()).await?;
         let (gw_bytes_in, gw_bytes_out) = traffic.totals();
         let connection_pool = Arc::new(crate::connection_pool::ConnectionPool::new());
@@ -257,6 +287,7 @@ impl App {
             network_stop: Default::default(),
             warmup_state: Default::default(),
             warmup_run_lock: Default::default(),
+            daily_market_tokens: Mutex::new((today_key, initial_market_tokens)),
         });
         app.rebuild().await;
         Ok(app)
@@ -577,6 +608,39 @@ impl App {
             .unwrap_or_else(|e| e.into_inner())
             .set_accounts(runtime);
     }
+    /// O(1) read of today's cumulative outbound market/gateway tokens (input + output + cache).
+    ///
+    /// Strictly excludes local personal calls (`gateway == false`) and automatically resets to `0`
+    /// after local midnight rollover.
+    pub fn today_market_tokens(&self) -> u64 {
+        let (today_key, _) = local_date_key_and_midnight();
+        let mut guard = self
+            .daily_market_tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.0 != today_key {
+            guard.0 = today_key;
+            guard.1 = 0;
+        }
+        guard.1
+    }
+
+    /// Whether the seller's daily outbound market token cap is currently reached under `guard`.
+    ///
+    /// Strictly for CAT market sales — NEVER used to block local user calls.
+    pub fn is_daily_market_cap_reached_for(&self, guard: &crate::config::QuotaGuardConfig) -> bool {
+        guard.enabled
+            && guard.daily_max_tokens > 0
+            && self.today_market_tokens() >= guard.daily_max_tokens
+    }
+
+    /// Async convenience wrapper checking [`Self::is_daily_market_cap_reached_for`] against
+    /// the current workspace config.
+    pub async fn is_daily_market_cap_reached(&self) -> bool {
+        let guard = self.config.read().await.quota_guard.clone();
+        self.is_daily_market_cap_reached_for(&guard)
+    }
+
     pub async fn add_record(&self, record: LocalRecord) {
         let _guard = self.mutation.lock().await;
         let mut recent = self.records.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -585,7 +649,24 @@ impl App {
         recent.drain(..excess);
         let encoded = serde_json::to_string(&recent).expect("serializable request records");
         match crate::token_usage::save(&self.store.pool, &record, &encoded).await {
-            Ok(()) => *self.records.lock().unwrap_or_else(|e| e.into_inner()) = recent,
+            Ok(()) => {
+                *self.records.lock().unwrap_or_else(|e| e.into_inner()) = recent;
+                if record.gateway {
+                    let (today_key, today_midnight) = local_date_key_and_midnight();
+                    if record.at >= today_midnight {
+                        let added = record.total_tokens();
+                        let mut daily = self
+                            .daily_market_tokens
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if daily.0 != today_key {
+                            daily.0 = today_key;
+                            daily.1 = 0;
+                        }
+                        daily.1 = daily.1.saturating_add(added);
+                    }
+                }
+            }
             Err(e) => tracing::error!("record persistence failed: {e}"),
         }
     }
