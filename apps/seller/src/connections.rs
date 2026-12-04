@@ -2821,13 +2821,15 @@ pub(crate) async fn proxy_pooled(
         };
 
         let status = upstream.status();
-        if oauth {
-            codex::observe_codex_quota_headers(
+        if oauth
+            && codex::observe_codex_quota_headers(
                 &app.connection_pool,
                 &connection.id,
                 upstream.headers(),
                 crate::state::now(),
-            );
+            )
+        {
+            pool_dirty = true;
         }
 
         if status == StatusCode::TOO_MANY_REQUESTS {
@@ -2961,13 +2963,15 @@ pub(crate) async fn proxy_pooled(
                     }
                     bytes.extend_from_slice(&chunk);
                 }
-                if oauth {
-                    codex::observe_codex_quota_sse(
+                if oauth
+                    && codex::observe_codex_quota_sse(
                         &app.connection_pool,
                         &conn_id_for_sse,
                         &bytes,
                         crate::state::now(),
-                    );
+                    )
+                {
+                    let _ = app.connection_pool.persist_state(&app.store).await;
                 }
                 return crate::control::buffered_response(&bytes)
                     .map(|value| Json(value).into_response())
@@ -3605,12 +3609,14 @@ pub(crate) async fn test_connection(
                         let code = resp.status();
                         http_status = Some(code.as_u16());
                         let headers = resp.headers().clone();
-                        codex::observe_codex_quota_headers(
+                        if codex::observe_codex_quota_headers(
                             &app.connection_pool,
                             &conn.id,
                             &headers,
                             crate::state::now(),
-                        );
+                        ) {
+                            let _ = app.connection_pool.persist_state(&app.store).await;
+                        }
                         if code.is_success() {
                             ok = true;
                             status = "healthy";

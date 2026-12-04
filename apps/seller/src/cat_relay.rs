@@ -85,18 +85,25 @@ struct RawRelayRegionsResponse {
     regions: Vec<RawRelayRegion>,
 }
 
-/// Map a CAT relay region code to a human-friendly Chinese label.
+/// Map a CAT relay region code to a human-friendly Chinese label with uppercase ISO code.
 pub fn region_label(id: &str) -> String {
     match id.trim().to_ascii_lowercase().as_str() {
-        "kr" => "韩国 (kr)".to_owned(),
-        "sg" => "新加坡 (sg)".to_owned(),
-        "my" => "马来西亚 (my)".to_owned(),
-        "us" => "美国 (us)".to_owned(),
-        "jp" => "日本 (jp)".to_owned(),
-        "hk" => "香港 (hk)".to_owned(),
-        "tw" => "台湾 (tw)".to_owned(),
-        "eu" => "欧洲 (eu)".to_owned(),
-        other => other.to_owned(),
+        "kr" => "韩国 (KR)".to_owned(),
+        "sg" => "新加坡 (SG)".to_owned(),
+        "my" => "马来西亚 (MY)".to_owned(),
+        "us" => "美国 (US)".to_owned(),
+        "jp" => "日本 (JP)".to_owned(),
+        "hk" => "香港 (HK)".to_owned(),
+        "tw" => "台湾 (TW)".to_owned(),
+        "eu" => "欧洲 (EU)".to_owned(),
+        "de" => "德国 (DE)".to_owned(),
+        "uk" => "英国 (UK)".to_owned(),
+        "gb" => "英国 (GB)".to_owned(),
+        "nl" => "荷兰 (NL)".to_owned(),
+        "fr" => "法国 (FR)".to_owned(),
+        "ca" => "加拿大 (CA)".to_owned(),
+        "au" => "澳大利亚 (AU)".to_owned(),
+        other => other.to_ascii_uppercase(),
     }
 }
 
@@ -1846,16 +1853,17 @@ mod tests {
 
     #[test]
     fn region_label_maps_known_regions_and_falls_back_cleanly() {
-        assert_eq!(region_label("kr"), "韩国 (kr)");
-        assert_eq!(region_label("KR"), "韩国 (kr)");
-        assert_eq!(region_label("sg"), "新加坡 (sg)");
-        assert_eq!(region_label("my"), "马来西亚 (my)");
-        assert_eq!(region_label("us"), "美国 (us)");
-        assert_eq!(region_label("jp"), "日本 (jp)");
-        assert_eq!(region_label("hk"), "香港 (hk)");
-        assert_eq!(region_label("tw"), "台湾 (tw)");
-        assert_eq!(region_label("eu"), "欧洲 (eu)");
-        assert_eq!(region_label("de"), "de");
+        assert_eq!(region_label("kr"), "韩国 (KR)");
+        assert_eq!(region_label("KR"), "韩国 (KR)");
+        assert_eq!(region_label("sg"), "新加坡 (SG)");
+        assert_eq!(region_label("my"), "马来西亚 (MY)");
+        assert_eq!(region_label("us"), "美国 (US)");
+        assert_eq!(region_label("jp"), "日本 (JP)");
+        assert_eq!(region_label("hk"), "香港 (HK)");
+        assert_eq!(region_label("tw"), "台湾 (TW)");
+        assert_eq!(region_label("eu"), "欧洲 (EU)");
+        assert_eq!(region_label("de"), "德国 (DE)");
+        assert_eq!(region_label("zz"), "ZZ");
     }
 
     #[test]
@@ -1942,7 +1950,7 @@ mod tests {
             vec![RelayRegionInfo {
                 id: "kr".into(),
                 count: 1,
-                label: "韩国 (kr)".into(),
+                label: "韩国 (KR)".into(),
             }]
         );
         assert!(ok.error.is_none());

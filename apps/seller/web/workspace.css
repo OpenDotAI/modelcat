@@ -515,6 +515,12 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .state-badge .glyph { width: .95rem; height: .95rem; }
 .state-badge[data-state="online"] { color: var(--signal); }
 .state-badge:is([data-state="pending"], [data-state="paused"]) { color: var(--pending); }
+.state-badge.is-master-paused {
+    color: var(--muted);
+    background: color-mix(in srgb, var(--canvas) 72%, var(--surface));
+    border-color: color-mix(in srgb, var(--border) 92%, transparent);
+    font-weight: 540;
+}
 #tool-status:empty { display: none; }
 
 .workspace-main .topology-panel {
@@ -1366,6 +1372,9 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
 .secret-toggle:hover,
 .secret-toggle[aria-pressed="true"] {
     color: var(--ink);
+}
+.secret-toggle[hidden] {
+    display: none;
 }
 .workspace-main section .form-field :is(input, select) { margin: 0; }
 .controls:has(> .form-field), .model-source-form { align-items: end; }
@@ -4451,7 +4460,7 @@ input, textarea { caret-color: var(--input-focus); }
     margin: .12rem 0 0;
     font-size: .8rem;
     line-height: 1.45;
-    color: var(--pending);
+    color: var(--muted);
 }
 .host-egress-seat-actions {
     display: flex;
@@ -4532,4 +4541,39 @@ input, textarea { caret-color: var(--input-focus); }
 }
 .withdraw-feedback[data-tone="error"] {
     color: var(--danger);
+}
+.withdraw-floor-hint {
+    margin: .2rem 0 .35rem;
+    font-size: .82rem;
+    line-height: 1.45;
+    color: var(--muted);
+}
+.withdraw-floor-hint[hidden] {
+    display: none;
+}
+.withdraw-portal-link {
+    display: inline-flex;
+    align-items: center;
+    gap: .2rem;
+    color: var(--accent);
+    font-weight: 600;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+}
+.withdraw-portal-link:hover {
+    opacity: .86;
+}
+.invoice-amount-cell {
+    display: grid;
+    gap: .12rem;
+}
+.invoice-amount-main {
+    font-weight: 560;
+    font-variant-numeric: tabular-nums;
+}
+.invoice-amount-sub {
+    font-size: .78rem;
+    line-height: 1.35;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
 }

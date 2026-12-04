@@ -319,6 +319,13 @@ fn localize_withdrawal_error(status: u16, raw: Option<String>) -> String {
                 {
                     return "已有待处理的提现账单，请等待审核与付款完成后再提交。".to_owned();
                 }
+                if lower.contains("minimum")
+                    || lower.contains("below")
+                    || lower.contains("floor")
+                    || lower.contains("threshold")
+                {
+                    return "当前可提现余额低于平台最低起提门槛，累计达标后即可提现。".to_owned();
+                }
                 if lower.contains("no pending")
                     || lower.contains("nothing to withdraw")
                     || lower.contains("no unsettled")

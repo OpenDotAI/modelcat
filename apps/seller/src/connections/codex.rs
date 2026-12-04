@@ -876,10 +876,12 @@ pub(crate) fn observe_codex_quota_headers(
     conn_id: &str,
     headers: &reqwest::header::HeaderMap,
     now_ts: i64,
-) {
+) -> bool {
     if let Some(snap) = parse_codex_quota_headers(headers, now_ts) {
         pool.update_codex_quota(conn_id, snap);
+        return true;
     }
+    false
 }
 
 pub(crate) fn observe_codex_quota_sse(
@@ -887,13 +889,14 @@ pub(crate) fn observe_codex_quota_sse(
     conn_id: &str,
     bytes: &[u8],
     now_ts: i64,
-) {
+) -> bool {
     let Ok(text) = std::str::from_utf8(bytes) else {
-        return;
+        return false;
     };
     if !text.contains("rate_limits") && !text.contains("used_percent") {
-        return;
+        return false;
     }
+    let mut observed = false;
     for line in text.lines() {
         let trimmed = line.trim();
         let Some(data) = trimmed.strip_prefix("data:") else {
@@ -905,8 +908,10 @@ pub(crate) fn observe_codex_quota_sse(
         }
         if let Some(snap) = parse_codex_rate_limits_event(payload, now_ts) {
             pool.update_codex_quota(conn_id, snap);
+            observed = true;
         }
     }
+    observed
 }
 
 // ============================================================================

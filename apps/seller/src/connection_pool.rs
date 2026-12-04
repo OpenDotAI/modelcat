@@ -137,6 +137,43 @@ impl CodexQuotaSnapshot {
         self.observed_at = self.observed_at.max(incoming.observed_at);
     }
 
+    /// Strip windows whose `reset_at` is already in the past (at or before `now`),
+    /// or whose rolling window has elapsed when no explicit `reset_at` was reported.
+    ///
+    /// Returns `None` if no fresh (non-expired) window reading remains.
+    pub fn prune_expired(mut self, now: i64) -> Option<Self> {
+        const PRIMARY_MAX_AGE_SECS: i64 = 5 * 3600;
+        const SECONDARY_MAX_AGE_SECS: i64 = 7 * 86_400;
+
+        let primary_expired = self.primary_reset_at.is_some_and(|reset| reset <= now)
+            || (self.primary_reset_at.is_none()
+                && self.observed_at > 0
+                && now.saturating_sub(self.observed_at) >= PRIMARY_MAX_AGE_SECS);
+        if primary_expired || self.primary_used_percent.is_some_and(|p| !p.is_finite()) {
+            self.primary_used_percent = None;
+            self.primary_reset_at = None;
+        }
+
+        let secondary_expired = self.secondary_reset_at.is_some_and(|reset| reset <= now)
+            || (self.secondary_reset_at.is_none()
+                && self.observed_at > 0
+                && now.saturating_sub(self.observed_at) >= SECONDARY_MAX_AGE_SECS);
+        if secondary_expired || self.secondary_used_percent.is_some_and(|p| !p.is_finite()) {
+            self.secondary_used_percent = None;
+            self.secondary_reset_at = None;
+        }
+
+        if self.primary_used_percent.is_none()
+            && self.secondary_used_percent.is_none()
+            && self.primary_reset_at.is_none()
+            && self.secondary_reset_at.is_none()
+        {
+            None
+        } else {
+            Some(self)
+        }
+    }
+
     /// JSON view with reset-expired windows automatically normalised to `0.0`.
     pub fn effective_view(&self, now: i64) -> Value {
         json!({
@@ -342,7 +379,9 @@ impl PoolInner {
 /// Multi-account connection pool with sticky session affinity, priority + LRU selection,
 /// lane/account cooldowns, and SQLite state persistence.
 pub struct ConnectionPool {
-    inner: Mutex<PoolInner>,
+    inner: Arc<Mutex<PoolInner>>,
+    store: Mutex<Option<Arc<LocalStore>>>,
+    persist_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Default for ConnectionPool {
@@ -395,16 +434,65 @@ impl ConnectionPool {
     /// Create an empty in-memory connection pool.
     pub fn new() -> Self {
         Self {
-            inner: Mutex::new(PoolInner::default()),
+            inner: Arc::new(Mutex::new(PoolInner::default())),
+            store: Mutex::new(None),
+            persist_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
+    }
+
+    /// Attach a [`LocalStore`] so quota snapshot updates automatically persist to disk.
+    pub fn attach_store(&self, store: Arc<LocalStore>) {
+        *self.store.lock().unwrap_or_else(|e| e.into_inner()) = Some(store);
     }
 
     fn lock_inner(&self) -> std::sync::MutexGuard<'_, PoolInner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Load previously persisted [`PoolAccountState`] map from SQLite `settings`.
+    async fn persist_inner_to_store(
+        inner: &Arc<Mutex<PoolInner>>,
+        persist_lock: &Arc<tokio::sync::Mutex<()>>,
+        store: &LocalStore,
+    ) -> anyhow::Result<()> {
+        let _guard = persist_lock.lock().await;
+        let snapshot = {
+            let guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.accounts.clone()
+        };
+        let encoded = serde_json::to_string(&snapshot)?;
+        store.set_setting(POOL_STATE_SETTING_KEY, &encoded).await?;
+        Ok(())
+    }
+
+    fn schedule_background_persist(&self) {
+        let store = self
+            .store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(store) = store else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let inner = Arc::clone(&self.inner);
+        let persist_lock = Arc::clone(&self.persist_lock);
+        handle.spawn(async move {
+            if let Err(err) = Self::persist_inner_to_store(&inner, &persist_lock, &store).await {
+                tracing::debug!(error = %err, "background connection_pool persist failed");
+            }
+        });
+    }
+
+    /// Load previously persisted [`PoolAccountState`] map from SQLite `settings`,
+    /// discarding stale `codex_quota` windows whose `reset_at` is already in the past.
     pub async fn load_persisted(&self, store: &LocalStore) -> anyhow::Result<()> {
+        self.load_persisted_at(store, crate::state::now()).await
+    }
+
+    /// Deterministic variant of [`Self::load_persisted`] evaluating staleness at `now`.
+    pub async fn load_persisted_at(&self, store: &LocalStore, now: i64) -> anyhow::Result<()> {
         let Some(raw) = store.get_setting(POOL_STATE_SETTING_KEY).await? else {
             return Ok(());
         };
@@ -415,6 +503,7 @@ impl ConnectionPool {
         for acct in loaded.values_mut() {
             acct.in_use = 0;
             acct.last_use_seq = 0;
+            acct.codex_quota = acct.codex_quota.take().and_then(|q| q.prune_expired(now));
         }
         let mut inner = self.lock_inner();
         inner.accounts = loaded;
@@ -423,13 +512,7 @@ impl ConnectionPool {
 
     /// Persist the current [`PoolAccountState`] map to SQLite `settings`.
     pub async fn persist_state(&self, store: &LocalStore) -> anyhow::Result<()> {
-        let snapshot = {
-            let inner = self.lock_inner();
-            inner.accounts.clone()
-        };
-        let encoded = serde_json::to_string(&snapshot)?;
-        store.set_setting(POOL_STATE_SETTING_KEY, &encoded).await?;
-        Ok(())
+        Self::persist_inner_to_store(&self.inner, &self.persist_lock, store).await
     }
 
     /// Acquire a connection lease for `model`.
@@ -816,15 +899,22 @@ impl ConnectionPool {
         {
             return;
         }
-        let mut inner = self.lock_inner();
-        let acct = inner.accounts.entry(conn_id.to_string()).or_default();
-        match acct.codex_quota.as_mut() {
-            Some(existing) => existing.merge(snapshot),
-            None => {
-                let mut fresh = CodexQuotaSnapshot::default();
-                fresh.merge(snapshot);
-                acct.codex_quota = Some(fresh);
+        let changed = {
+            let mut inner = self.lock_inner();
+            let acct = inner.accounts.entry(conn_id.to_string()).or_default();
+            let before = acct.codex_quota.clone();
+            match acct.codex_quota.as_mut() {
+                Some(existing) => existing.merge(snapshot),
+                None => {
+                    let mut fresh = CodexQuotaSnapshot::default();
+                    fresh.merge(snapshot);
+                    acct.codex_quota = Some(fresh);
+                }
             }
+            acct.codex_quota != before
+        };
+        if changed {
+            self.schedule_background_persist();
         }
     }
 
@@ -1906,5 +1996,98 @@ mod tests {
         let a2 = reloaded.account_state("agy-2").expect("agy-2 reloaded");
         assert!(a2.auth_failed);
         assert_eq!(a2.lanes[PRO].paused.as_deref(), Some("auth"));
+    }
+
+    #[tokio::test]
+    async fn codex_quota_snapshot_persists_across_restarts_and_prunes_expired_resets() {
+        let store = Arc::new(LocalStore::open_memory().await.expect("in-memory sqlite"));
+        let pool = Arc::new(ConnectionPool::new());
+        pool.attach_store(Arc::clone(&store));
+
+        let now = 1_700_000_000_i64;
+        let guard = crate::config::QuotaGuardConfig {
+            enabled: true,
+            max_5h_used_percent: 70,
+            max_7d_used_percent: 85,
+            monthly_subscription_usd: 20.0,
+            daily_max_tokens: 0,
+        };
+
+        // 1. Fresh snapshot: both 5h and 7d resets in the future (75% >= 70% -> reserved).
+        pool.update_codex_quota(
+            "codex-fresh",
+            CodexQuotaSnapshot {
+                primary_used_percent: Some(75.0),
+                primary_reset_at: Some(now + 3_600),
+                secondary_used_percent: Some(22.0),
+                secondary_reset_at: Some(now + 86_400),
+                observed_at: now - 30,
+            },
+        );
+        // 2. Partially stale snapshot: 5h reset already elapsed, 7d still active at 88% (>= 85%).
+        pool.update_codex_quota(
+            "codex-partial",
+            CodexQuotaSnapshot {
+                primary_used_percent: Some(90.0),
+                primary_reset_at: Some(now - 60),
+                secondary_used_percent: Some(88.0),
+                secondary_reset_at: Some(now + 172_800),
+                observed_at: now - 120,
+            },
+        );
+        // 3. Fully stale snapshot: both resets already in the past.
+        pool.update_codex_quota(
+            "codex-stale",
+            CodexQuotaSnapshot {
+                primary_used_percent: Some(95.0),
+                primary_reset_at: Some(now - 10),
+                secondary_used_percent: Some(92.0),
+                secondary_reset_at: Some(now - 5),
+                observed_at: now - 300,
+            },
+        );
+
+        // Flush state explicitly and reload into a fresh pool at `now`.
+        pool.persist_state(&store).await.expect("persist_state");
+
+        let reloaded = Arc::new(ConnectionPool::new());
+        reloaded
+            .load_persisted_at(&store, now)
+            .await
+            .expect("load_persisted_at");
+
+        let fresh = reloaded
+            .codex_quota("codex-fresh")
+            .expect("fresh snapshot must survive restart");
+        assert_eq!(fresh.primary_used_percent, Some(75.0));
+        assert_eq!(fresh.primary_reset_at, Some(now + 3_600));
+        assert_eq!(fresh.secondary_used_percent, Some(22.0));
+        assert_eq!(fresh.secondary_reset_at, Some(now + 86_400));
+        assert_eq!(fresh.observed_at, now - 30);
+        assert!(
+            reloaded.is_market_quota_reserved("codex-fresh", &guard, now),
+            "persisted fresh watermark must still block market sales after restart"
+        );
+
+        let partial = reloaded
+            .codex_quota("codex-partial")
+            .expect("active 7d window must survive when only 5h window expired");
+        assert_eq!(partial.primary_used_percent, None);
+        assert_eq!(partial.primary_reset_at, None);
+        assert_eq!(partial.secondary_used_percent, Some(88.0));
+        assert_eq!(partial.secondary_reset_at, Some(now + 172_800));
+        assert!(
+            reloaded.is_market_quota_reserved("codex-partial", &guard, now),
+            "active 7d watermark must remain reserved after restart"
+        );
+
+        assert!(
+            reloaded.codex_quota("codex-stale").is_none(),
+            "stale snapshot with all reset_at in the past must be ignored on load"
+        );
+        assert!(
+            !reloaded.is_market_quota_reserved("codex-stale", &guard, now),
+            "ignored stale snapshot must not reserve market sales"
+        );
     }
 }

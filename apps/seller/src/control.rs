@@ -1179,8 +1179,32 @@ async fn market_pricing(State(app): State<Arc<App>>) -> Response {
     }
 }
 async fn earnings(State(app): State<Arc<App>>) -> Response {
-    match gateway::account(&app).await {
-        Ok(v) => Json(v).into_response(),
+    let Some(binding) = app.binding.read().await.clone() else {
+        return error("bind node first");
+    };
+    match gateway::bound_account(&binding).await {
+        Ok(mut v) => {
+            if let Some(obj) = v.as_object_mut() {
+                let has_currency = obj
+                    .get("currency")
+                    .and_then(|c| c.as_str())
+                    .is_some_and(|s| !s.trim().is_empty());
+                if !has_currency && !binding.currency.trim().is_empty() {
+                    obj.insert("currency".into(), json!(binding.currency.trim()));
+                }
+                let has_withdrawable = obj
+                    .get("withdrawable_nanos")
+                    .is_some_and(|val| !val.is_null());
+                if !has_withdrawable {
+                    let fallback = obj
+                        .get("pending_nanos")
+                        .and_then(|val| val.as_i64())
+                        .unwrap_or(0);
+                    obj.insert("withdrawable_nanos".into(), json!(fallback));
+                }
+            }
+            Json(v).into_response()
+        }
         Err(e) => error(e),
     }
 }

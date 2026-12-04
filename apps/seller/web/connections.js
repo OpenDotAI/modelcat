@@ -152,14 +152,21 @@
 
     const DEFAULT_CAT_GATEWAY_URL = 'https://token.opendot.pro';
     const CAT_REGION_LABELS = {
-        kr: '韩国 (kr)',
-        sg: '新加坡 (sg)',
-        my: '马来西亚 (my)',
-        us: '美国 (us)',
-        jp: '日本 (jp)',
-        hk: '香港 (hk)',
-        tw: '台湾 (tw)',
-        eu: '欧洲 (eu)',
+        kr: '韩国 (KR)',
+        sg: '新加坡 (SG)',
+        my: '马来西亚 (MY)',
+        us: '美国 (US)',
+        jp: '日本 (JP)',
+        hk: '香港 (HK)',
+        tw: '台湾 (TW)',
+        eu: '欧洲 (EU)',
+        de: '德国 (DE)',
+        uk: '英国 (UK)',
+        gb: '英国 (GB)',
+        nl: '荷兰 (NL)',
+        fr: '法国 (FR)',
+        ca: '加拿大 (CA)',
+        au: '澳大利亚 (AU)',
     };
     const EGRESS_MODE_DESCRIPTIONS = {
         cat_relay: '经 CAT 平台按区域锁定加密出口，不依赖本机梯子',
@@ -171,7 +178,7 @@
     function formatCatRegion(region) {
         const key = String(region || '').trim().toLowerCase();
         if (!key) return '';
-        return CAT_REGION_LABELS[key] || key;
+        return CAT_REGION_LABELS[key] || key.toUpperCase();
     }
 
     function proxyChipInfo(policy) {

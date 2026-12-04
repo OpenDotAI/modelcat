@@ -650,7 +650,7 @@ window.modelcatApiUrl = (path) => {
                 <label for="cat-relay-key-input">CAT 鉴权 Key<small id="cat-relay-key-hint">加密保存在本机钥匙串，全局所有 CAT 托管账号共用，绝不以明文存储或返回。</small></label>
                 <div class="secret-input cat-key-input-wrap">
                     <input id="cat-relay-key-input" type="password" placeholder="粘贴平台 API Key (sk-...)" autocomplete="off" autocapitalize="none" spellcheck="false">
-                    <button type="button" id="cat-relay-key-toggle" class="quiet-button icon-button secret-toggle" data-icon="eye" aria-controls="cat-relay-key-input" aria-pressed="false" aria-label="显示 CAT 鉴权 Key" title="显示 CAT 鉴权 Key"></button>
+                    <button type="button" id="cat-relay-key-toggle" class="quiet-button icon-button secret-toggle" data-icon="eye" aria-controls="cat-relay-key-input" aria-pressed="false" aria-label="显示 CAT 鉴权 Key" title="显示 CAT 鉴权 Key" hidden disabled></button>
                 </div>
             </div>
             <div class="net-row cat-regions-summary-row">
@@ -771,6 +771,7 @@ window.modelcatApiUrl = (path) => {
             </div>
         </header>
         <strong id="balance-value">—</strong>
+        <p id="withdraw-floor-hint" class="withdraw-floor-hint" role="note" hidden></p>
         <div id="withdraw-confirm-strip" class="withdraw-confirm-strip" role="region" aria-label="确认申请提现" hidden>
             <div class="withdraw-confirm-copy">
                 <strong id="withdraw-confirm-title">确认申请提现</strong>
@@ -2213,22 +2214,36 @@ function setCatRelaySaveStatus(text, tone = '') {
     else statusEl.removeAttribute('data-tone');
 }
 
+function syncCatRelayKeyToggle() {
+    const input = $('#cat-relay-key-input');
+    const toggle = $('#cat-relay-key-toggle');
+    if (!input || !toggle) return;
+    const hasValue = input.value.length > 0;
+    if (!hasValue && input.type !== 'password') {
+        setCatRelayKeyVisible(false);
+    }
+    toggle.hidden = !hasValue;
+    toggle.disabled = input.disabled || !hasValue;
+}
+
 function setCatRelayKeyVisible(visible) {
     const input = $('#cat-relay-key-input');
     const toggle = $('#cat-relay-key-toggle');
     if (!input || !toggle) return;
-    input.type = visible ? 'text' : 'password';
-    const label = visible ? '隐藏 CAT 鉴权 Key' : '显示 CAT 鉴权 Key';
+    const effective = Boolean(visible) && input.value.length > 0;
+    input.type = effective ? 'text' : 'password';
+    const label = effective ? '隐藏 CAT 鉴权 Key' : '显示 CAT 鉴权 Key';
     toggle.title = label;
     toggle.setAttribute('aria-label', label);
-    toggle.setAttribute('aria-pressed', String(Boolean(visible)));
-    window.modelcatVisuals.setIcon(toggle, visible ? 'eyeOff' : 'eye');
+    toggle.setAttribute('aria-pressed', String(effective));
+    window.modelcatVisuals.setIcon(toggle, effective ? 'eyeOff' : 'eye');
 }
 
 $('#cat-relay-key-toggle')?.addEventListener('click', () => {
     const input = $('#cat-relay-key-input');
-    if (input) setCatRelayKeyVisible(input.type === 'password');
+    if (input && !input.disabled && input.value.length > 0) setCatRelayKeyVisible(input.type === 'password');
 });
+syncCatRelayKeyToggle();
 
 function isCatRelaySettingsDirty() {
     if (!catRelaySettingsState) return false;
@@ -2288,6 +2303,7 @@ function renderCatRelayConfigCard(cfg) {
             : '加密保存在本机钥匙串，全局所有 CAT 托管账号共用，绝不以明文存储或返回。';
     }
     if (clearBtn) clearBtn.hidden = !cfg.has_api_key;
+    syncCatRelayKeyToggle();
     updateCatRelaySaveButton();
 }
 
@@ -2328,7 +2344,10 @@ function renderCatRelayRegionsPills(res) {
         const isDefault = Boolean(res.default_region && region.id === res.default_region);
         const pill = document.createElement('span');
         pill.className = 'cat-region-pill' + (isDefault ? ' is-default' : '');
-        const labelText = region.label || region.id;
+        const rawLabel = String(region.label || region.id || '');
+        const labelText = rawLabel
+            ? rawLabel.replace(/\(([a-z]{2,4})\)/g, (_, code) => '(' + code.toUpperCase() + ')')
+            : '';
         const countText = Number.isFinite(region.count) ? (' · ' + region.count + ' 条可用') : '';
         pill.textContent = labelText + countText + (isDefault ? ' (默认)' : '');
         pills.append(pill);
@@ -2384,6 +2403,7 @@ $('#cat-relay-gateway-input')?.addEventListener('input', () => {
     setCatRelaySaveStatus(catRelaySettingsDirty ? '有未保存的更改' : '');
 });
 $('#cat-relay-key-input')?.addEventListener('input', () => {
+    syncCatRelayKeyToggle();
     updateCatRelaySaveButton();
     setCatRelaySaveStatus(catRelaySettingsDirty ? '有未保存的更改' : '');
 });
@@ -2408,6 +2428,7 @@ $('#cat-relay-settings-form')?.addEventListener('submit', async e => {
         catRelaySettingsDirty = false;
         keyInput.value = '';
         setCatRelayKeyVisible(false);
+        syncCatRelayKeyToggle();
         renderCatRelayConfigCard(updated);
         window.modelcatConnections?.invalidateCatRelay?.();
         if (embedded) parent.postMessage({ type: 'cat-relay-changed' }, '*');
@@ -2443,6 +2464,7 @@ $('#cat-relay-clear-key')?.addEventListener('click', async () => {
         const updated = await api.put('/api/cat-relay/config', { clear_api_key: true });
         $('#cat-relay-key-input').value = '';
         setCatRelayKeyVisible(false);
+        syncCatRelayKeyToggle();
         catRelaySettingsDirty = false;
         renderCatRelayConfigCard(updated);
         window.modelcatConnections?.invalidateCatRelay?.();
@@ -2648,7 +2670,7 @@ function renderLedger() {
         paying: '付款中', void: '已作废'
     };
     const columns = invoices ? [
-        ['账单', item => item.id], ['金额', item => money(item.amount_nanos, item.currency)],
+        ['账单', item => item.id], ['金额', item => renderInvoiceAmountCell(item)],
         ['状态', item => state[item.status] || item.status], ['支付凭证', item => item.reference]
     ] : [
         ['请求', item => window.modelcatHistory.billingLink(item)], ['状态', item => state[item.status] || item.status],
@@ -2755,6 +2777,71 @@ $('#load-quotes').onclick = () => loadGatewayAccount('quotes');
 // Seller Self-Service Withdrawal (Inline Confirmation — never window.confirm)
 let withdrawBusy = false;
 
+function accountCurrency(account) {
+    return String(account?.currency || nodeSnapshot?.binding?.currency || '').trim().toUpperCase();
+}
+
+function withdrawableNanosOf(account) {
+    if (!account || typeof account !== 'object') return 0;
+    const raw = account.withdrawable_nanos !== undefined && account.withdrawable_nanos !== null
+        ? account.withdrawable_nanos
+        : account.pending_nanos;
+    const n = Number(raw || 0);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+
+function minSettlementUnitNanos(currency) {
+    return String(currency || '').trim().toUpperCase() === 'USD' ? 1_000_000 : 1;
+}
+
+function previewSettlementNanos(withdrawableNanos, currency) {
+    const unit = minSettlementUnitNanos(currency);
+    if (!(withdrawableNanos >= unit)) return 0;
+    return Math.floor(withdrawableNanos / unit) * unit;
+}
+
+function renderInvoiceAmountCell(item) {
+    const currency = item?.currency || accountCurrency(ledgerSnapshot);
+    const amountNanos = Number(item?.amount_nanos);
+    const hasSettlement = item?.settlement_nanos !== undefined
+        && item?.settlement_nanos !== null
+        && Number.isFinite(Number(item.settlement_nanos));
+    const settlementNanos = hasSettlement ? Number(item.settlement_nanos) : null;
+    const status = String(item?.status || '').trim().toLowerCase();
+    const showPaidPrefix = hasSettlement && status !== 'void';
+    const hasCarryover = hasSettlement
+        && Number.isFinite(amountNanos)
+        && amountNanos > 0
+        && settlementNanos > 0
+        && amountNanos !== settlementNanos;
+    if (!hasCarryover) {
+        const displayNanos = hasSettlement ? settlementNanos : amountNanos;
+        return showPaidPrefix ? ('实付 ' + money(displayNanos, currency)) : money(displayNanos, currency);
+    }
+    const wrap = document.createElement('div');
+    wrap.className = 'invoice-amount-cell';
+    const main = document.createElement('span');
+    main.className = 'invoice-amount-main';
+    main.textContent = '实付 ' + money(settlementNanos, currency);
+    const sub = document.createElement('small');
+    sub.className = 'invoice-amount-sub';
+    sub.textContent = '应计 ' + money(amountNanos, '') + ' · 零头结转待付款';
+    wrap.append(main, sub);
+    return wrap;
+}
+
+function setWithdrawFloorHint(text) {
+    const el = $('#withdraw-floor-hint');
+    if (!el) return;
+    if (!text) {
+        el.textContent = '';
+        el.hidden = true;
+        return;
+    }
+    el.textContent = text;
+    el.hidden = false;
+}
+
 function accountHasOpenInvoice(account) {
     if (!account || typeof account !== 'object') return false;
     if (typeof account.has_open_invoice === 'boolean') return account.has_open_invoice;
@@ -2819,14 +2906,18 @@ function syncWithdrawUi(account) {
         btn.disabled = true;
         btn.textContent = '申请提现';
         btn.title = hasBinding ? '正在读取账单…' : '绑定卖家节点后可申请提现';
+        setWithdrawFloorHint('');
         closeWithdrawConfirm();
         return;
     }
-    const pendingNanos = Number(account.pending_nanos || 0);
+    const currency = accountCurrency(account);
+    const withdrawableNanos = withdrawableNanosOf(account);
+    const minSettlementNanos = minSettlementUnitNanos(currency);
     const openInvoice = accountHasOpenInvoice(account);
     if (withdrawBusy) {
         btn.disabled = true;
         btn.textContent = '提交中…';
+        setWithdrawFloorHint('');
         if (submitBtn) submitBtn.disabled = true;
         if (cancelBtn) cancelBtn.disabled = true;
         return;
@@ -2835,16 +2926,28 @@ function syncWithdrawUi(account) {
         btn.disabled = true;
         btn.textContent = '提现审核中';
         btn.title = '已有待处理的提现账单，平台审核并打款完成后可再次申请';
+        setWithdrawFloorHint('');
         closeWithdrawConfirm();
         return;
     }
-    if (!(pendingNanos > 0)) {
+    if (!(withdrawableNanos > 0)) {
         btn.disabled = true;
         btn.textContent = '申请提现';
         btn.title = '当前没有可提现的待付款余额';
+        setWithdrawFloorHint('');
         closeWithdrawConfirm();
         return;
     }
+    if (withdrawableNanos < minSettlementNanos) {
+        const hint = '满 ' + money(minSettlementNanos, currency) + ' 可提现（当前可提现 ' + money(withdrawableNanos, currency) + '）';
+        btn.disabled = true;
+        btn.textContent = '申请提现';
+        btn.title = hint;
+        setWithdrawFloorHint(hint);
+        closeWithdrawConfirm();
+        return;
+    }
+    setWithdrawFloorHint('');
     btn.disabled = false;
     btn.textContent = '申请提现';
     btn.title = '';
@@ -2858,14 +2961,41 @@ function renderWithdrawConfirmContent(account) {
     const payoutEl = $('#withdraw-confirm-payout');
     const submitBtn = $('#withdraw-confirm-submit');
     const cancelBtn = $('#withdraw-confirm-cancel');
-    const amountText = money(account?.pending_nanos, account?.currency);
+    const currency = accountCurrency(account);
+    const withdrawableNanos = withdrawableNanosOf(account);
+    const minUnitNanos = minSettlementUnitNanos(currency);
+    const settledNanos = previewSettlementNanos(withdrawableNanos, currency);
+    const remainderNanos = Math.max(0, withdrawableNanos - settledNanos);
+    const settledText = money(settledNanos || withdrawableNanos, currency);
     const payout = resolvePayoutDetails(account);
     if (summaryEl) {
-        summaryEl.textContent = '提现金额：' + amountText + '（将汇总当前所有未出账收益生成提现账单，由平台审核后付款）。';
+        if (currency === 'USD') {
+            const remainderNote = remainderNanos > 0
+                ? ('（当前应计 ' + money(withdrawableNanos, currency) + '，低于 ' + money(minUnitNanos, currency) + ' 的零头 ' + money(remainderNanos, currency) + ' 将自动结转待付款）')
+                : ('（按 ' + money(minUnitNanos, currency) + ' 整倍结算，不足部分将自动结转待付款）');
+            summaryEl.textContent = '预计实付：' + settledText + remainderNote + '，由平台审核后付款。';
+        } else {
+            summaryEl.textContent = '预计实付：' + settledText + '（将汇总当前所有未出账收益生成提现账单，由平台审核后付款）。';
+        }
     }
     if (payoutEl) {
-        payoutEl.textContent = payout.label;
+        payoutEl.replaceChildren();
         payoutEl.dataset.tone = payout.hasMethod ? 'ready' : 'warn';
+        if (payout.hasMethod) {
+            payoutEl.textContent = payout.label;
+        } else {
+            const gw = String(nodeSnapshot?.binding?.gateway_url || '').trim().replace(/\/+$/, '');
+            payoutEl.append(document.createTextNode(payout.label + (gw ? ' · ' : '')));
+            if (gw && /^https?:\/\//i.test(gw)) {
+                const link = document.createElement('a');
+                link.className = 'withdraw-portal-link';
+                link.href = gw + '/market';
+                link.target = '_blank';
+                link.rel = 'noopener noreferrer';
+                link.textContent = '前往平台门户设置收款账号 ↗';
+                payoutEl.append(link);
+            }
+        }
     }
     if (submitBtn) {
         submitBtn.disabled = withdrawBusy || !payout.hasMethod;
@@ -2912,11 +3042,26 @@ $('#withdraw-confirm-submit')?.addEventListener('click', async () => {
     try {
         const created = await api('/api/earnings/withdraw', {});
         closeWithdrawConfirm();
-        const invoiceId = created?.id || created?.invoice?.id || '';
-        const amountNanos = created?.amount_nanos ?? created?.invoice?.amount_nanos ?? ledgerSnapshot?.pending_nanos;
-        const currency = created?.currency || created?.invoice?.currency || ledgerSnapshot?.currency;
-        const detail = [invoiceId ? ('账单 ' + invoiceId) : '', money(amountNanos, currency)].filter(Boolean).join(' · ');
-        setWithdrawFeedback('✓ 提现申请已提交' + (detail ? '（' + detail + '）' : '') + '，等待平台审核付款。', 'ok');
+        const invoiceObj = created?.invoice || created || {};
+        const invoiceId = invoiceObj.id || '';
+        const currency = invoiceObj.currency || accountCurrency(ledgerSnapshot);
+        const hasSettlement = invoiceObj.settlement_nanos !== undefined
+            && invoiceObj.settlement_nanos !== null
+            && Number.isFinite(Number(invoiceObj.settlement_nanos));
+        const settlementNanos = hasSettlement
+            ? Number(invoiceObj.settlement_nanos)
+            : previewSettlementNanos(withdrawableNanosOf(ledgerSnapshot), currency);
+        const amountNanos = Number.isFinite(Number(invoiceObj.amount_nanos))
+            ? Number(invoiceObj.amount_nanos)
+            : withdrawableNanosOf(ledgerSnapshot);
+        const primaryText = settlementNanos > 0
+            ? ('实付 ' + money(settlementNanos, currency))
+            : money(amountNanos, currency);
+        const carryoverNote = (settlementNanos > 0 && Number.isFinite(amountNanos) && amountNanos > settlementNanos)
+            ? ('，应计 ' + money(amountNanos, '') + ' · 零头结转待付款')
+            : '';
+        const detail = [invoiceId ? ('账单 ' + invoiceId) : '', primaryText].filter(Boolean).join(' · ');
+        setWithdrawFeedback('✓ 提现申请已提交' + (detail ? '（' + detail + carryoverNote + '）' : '') + '，等待平台审核付款。', 'ok');
         selectLedger('earnings');
         await refreshEarnings();
     } catch (error) {
@@ -3170,7 +3315,7 @@ function computeMonthlyEarningsUsd(account) {
         if (inv?.status !== 'paid') continue;
         const ts = parseTimestampMs(inv?.paid_at ?? inv?.created_at ?? inv?.period_start ?? inv?.updated_at);
         if (ts !== null && ts < monthStartMs) continue;
-        const amt = Number(inv?.amount_nanos);
+        const amt = Number(inv?.settlement_nanos ?? inv?.amount_nanos);
         if (Number.isFinite(amt) && amt > 0) nanos += amt;
     }
     return Math.max(0, nanos / 1e9);
@@ -3207,6 +3352,7 @@ function formatDailyMInput(tokens) {
 function formatTokensM(tokens) {
     const n = Number(tokens);
     if (!Number.isFinite(n) || n <= 0) return '0.00M';
+    if (n < 10_000) return `${Math.round(n).toLocaleString('en-US')} tokens`;
     return `${(n / 1e6).toFixed(2)}M`;
 }
 
@@ -3637,9 +3783,11 @@ function renderDiscovered(snapshot) {
     const rows = quoteCandidates(snapshot);
     const accounts = snapshot.accounts || [];
     const binding = bindingIdentity(snapshot.binding);
+    const masterPaused = Boolean(snapshot?.config?.paused ?? config?.paused);
     const knownQuotes = gatewayAccount?.binding === binding ? (gatewayAccount?.account?.quotes || []) : [];
     const signature = JSON.stringify([
         binding,
+        masterPaused,
         rows,
         config.offers,
         accounts.map(a => a.discovery_error),
@@ -3769,18 +3917,27 @@ function renderDiscovered(snapshot) {
             if (isEnabled) {
                 const badge = document.createElement('span');
                 badge.className = 'state-badge';
-                window.modelcatVisuals.stateBadge(
-                    badge,
-                    isApproved ? 'online' : 'pending',
-                    isApproved ? '已上线接单' : isPending ? '审核中' : '已开启'
-                );
+                if (masterPaused) {
+                    window.modelcatVisuals.stateBadge(
+                        badge,
+                        isPending ? 'pending' : 'paused',
+                        isPending ? '审核中' : '已随总开关暂停'
+                    );
+                    if (!isPending) badge.classList.add('is-master-paused');
+                } else {
+                    window.modelcatVisuals.stateBadge(
+                        badge,
+                        isApproved ? 'online' : 'pending',
+                        isApproved ? '已上线接单' : isPending ? '审核中' : '已开启'
+                    );
+                }
                 const btn = document.createElement('button');
                 btn.type = 'button';
-                btn.className = 'bid-toggle-btn is-active';
+                btn.className = masterPaused ? 'quiet-button bid-toggle-btn' : 'bid-toggle-btn is-active';
                 btn.setAttribute('aria-pressed', 'true');
                 btn.disabled = busy;
-                btn.textContent = busy ? '处理中…' : '接单中';
-                btn.title = '点击暂停此模型接单';
+                btn.textContent = busy ? '处理中…' : (masterPaused ? '关闭接单' : '接单中');
+                btn.title = masterPaused ? '接单总开关已暂停；点击可关闭此模型接单' : '点击暂停此模型接单';
                 btn.onclick = () => void toggleBidSelling(r, bid, false);
                 actionWrap.append(badge, btn);
             } else {
@@ -3798,18 +3955,27 @@ function renderDiscovered(snapshot) {
             if (offer && isEnabled) {
                 const badge = document.createElement('span');
                 badge.className = 'state-badge';
-                window.modelcatVisuals.stateBadge(
-                    badge,
-                    isApproved ? 'online' : isPending ? 'pending' : 'idle',
-                    isApproved ? '已上线接单' : isPending ? '待审核' : '已保存'
-                );
+                if (masterPaused) {
+                    window.modelcatVisuals.stateBadge(
+                        badge,
+                        isPending ? 'pending' : 'paused',
+                        isPending ? '待审核' : '已随总开关暂停'
+                    );
+                    if (!isPending) badge.classList.add('is-master-paused');
+                } else {
+                    window.modelcatVisuals.stateBadge(
+                        badge,
+                        isApproved ? 'online' : isPending ? 'pending' : 'idle',
+                        isApproved ? '已上线接单' : isPending ? '待审核' : '已保存'
+                    );
+                }
                 const pauseBtn = document.createElement('button');
                 pauseBtn.type = 'button';
-                pauseBtn.className = 'bid-toggle-btn is-active';
+                pauseBtn.className = masterPaused ? 'quiet-button bid-toggle-btn' : 'bid-toggle-btn is-active';
                 pauseBtn.setAttribute('aria-pressed', 'true');
                 pauseBtn.disabled = busy;
-                pauseBtn.textContent = busy ? '处理中…' : '接单中';
-                pauseBtn.title = '点击暂停此模型接单';
+                pauseBtn.textContent = busy ? '处理中…' : (masterPaused ? '关闭接单' : '接单中');
+                pauseBtn.title = masterPaused ? '接单总开关已暂停；点击可关闭此模型接单' : '点击暂停此模型接单';
                 pauseBtn.onclick = () => void toggleOfferEnabled(r, offer, false);
                 actionWrap.append(badge, pauseBtn);
             } else if (offer && !isEnabled) {

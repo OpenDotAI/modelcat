@@ -160,6 +160,7 @@ impl RecordSink for Sink {
                 crate::connections::codex::parse_codex_quota_header_map(headers, now())
             {
                 self.app.connection_pool.update_codex_quota(account_id, snap);
+                let _ = self.app.connection_pool.persist_state(&self.app.store).await;
             }
         }
     }

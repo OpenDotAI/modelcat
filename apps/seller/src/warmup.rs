@@ -440,7 +440,7 @@ async fn warmup_single_codex(
     match send_res {
         Ok(resp) => {
             let now_ts = crate::state::now();
-            connections::codex::observe_codex_quota_headers(
+            let mut quota_observed = connections::codex::observe_codex_quota_headers(
                 &app.connection_pool,
                 &fresh.id,
                 resp.headers(),
@@ -451,12 +451,17 @@ async fn warmup_single_codex(
             if status.is_success() {
                 match tokio::time::timeout(WARMUP_TIMEOUT, resp.text()).await {
                     Ok(Ok(text)) => {
-                        connections::codex::observe_codex_quota_sse(
+                        if connections::codex::observe_codex_quota_sse(
                             &app.connection_pool,
                             &fresh.id,
                             text.as_bytes(),
                             crate::state::now(),
-                        );
+                        ) {
+                            quota_observed = true;
+                        }
+                        if quota_observed {
+                            let _ = app.connection_pool.persist_state(&app.store).await;
+                        }
                         match inspect_warmup_sse_body(&text) {
                             Ok(()) => WarmupAccountResult {
                                 id: fresh.id,
@@ -490,6 +495,9 @@ async fn warmup_single_codex(
                     },
                 }
             } else {
+                if quota_observed {
+                    let _ = app.connection_pool.persist_state(&app.store).await;
+                }
                 WarmupAccountResult {
                     id: fresh.id,
                     label: fresh.label,

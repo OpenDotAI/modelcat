@@ -1542,22 +1542,36 @@ function setHostCatRelaySaveStatus(text, tone = '') {
     else statusEl.removeAttribute('data-tone');
 }
 
+function syncHostCatRelayKeyToggle() {
+    const input = byId('host-cat-relay-key-input');
+    const toggleBtn = byId('host-cat-relay-key-toggle');
+    if (!input || !toggleBtn) return;
+    const hasValue = input.value.length > 0;
+    if (!hasValue && input.type !== 'password') {
+        setHostCatRelayKeyVisible(false);
+    }
+    toggleBtn.hidden = !hasValue;
+    toggleBtn.disabled = input.disabled || !hasValue;
+}
+
 function setHostCatRelayKeyVisible(visible) {
     const input = byId('host-cat-relay-key-input');
     const toggleBtn = byId('host-cat-relay-key-toggle');
     if (!input || !toggleBtn) return;
-    input.type = visible ? 'text' : 'password';
-    const label = visible ? '隐藏 CAT 鉴权 Key' : '显示 CAT 鉴权 Key';
+    const effective = Boolean(visible) && input.value.length > 0;
+    input.type = effective ? 'text' : 'password';
+    const label = effective ? '隐藏 CAT 鉴权 Key' : '显示 CAT 鉴权 Key';
     toggleBtn.title = label;
     toggleBtn.setAttribute('aria-label', label);
-    toggleBtn.setAttribute('aria-pressed', String(Boolean(visible)));
-    window.modelcatVisuals?.setIcon(toggleBtn, visible ? 'eyeOff' : 'eye');
+    toggleBtn.setAttribute('aria-pressed', String(effective));
+    window.modelcatVisuals?.setIcon(toggleBtn, effective ? 'eyeOff' : 'eye');
 }
 
 byId('host-cat-relay-key-toggle')?.addEventListener('click', () => {
     const input = byId('host-cat-relay-key-input');
-    if (input && !input.disabled) setHostCatRelayKeyVisible(input.type === 'password');
+    if (input && !input.disabled && input.value.length > 0) setHostCatRelayKeyVisible(input.type === 'password');
 });
+syncHostCatRelayKeyToggle();
 
 function isHostCatRelayDirty() {
     if (!hostCatRelayState) return false;
@@ -1588,6 +1602,7 @@ function setHostCatRelayControlsDisabled(disabled) {
     }
     const saveBtn = byId('host-cat-relay-save-btn');
     if (saveBtn) saveBtn.disabled = Boolean(disabled) || !isHostCatRelayDirty();
+    syncHostCatRelayKeyToggle();
     updateHostEgressCheckButton();
 }
 
@@ -1596,6 +1611,8 @@ const EGRESS_REGION_LABELS = {
     jp: '日本 (JP)',
     us: '美国 (US)',
     sg: '新加坡 (SG)',
+    my: '马来西亚 (MY)',
+    hk: '香港 (HK)',
     tw: '台湾 (TW)',
     de: '德国 (DE)',
     eu: '欧洲 (EU)',
@@ -1612,6 +1629,18 @@ function formatEgressRegionLabel(code) {
     if (!raw) return '';
     const lower = raw.toLowerCase();
     return EGRESS_REGION_LABELS[lower] || raw.toUpperCase();
+}
+
+function formatRegionPillLabel(region) {
+    const id = String(region?.id || '').trim();
+    if (id && EGRESS_REGION_LABELS[id.toLowerCase()]) {
+        return EGRESS_REGION_LABELS[id.toLowerCase()];
+    }
+    const label = String(region?.label || '').trim();
+    if (label) {
+        return label.replace(/\(([a-z]{2,4})\)/g, (_, code) => '(' + code.toUpperCase() + ')');
+    }
+    return id ? id.toUpperCase() : '';
 }
 
 function formatEgressTierLabel(tier) {
@@ -1650,7 +1679,13 @@ function setHostEgressConflictNote(conflict) {
         el.hidden = true;
         return;
     }
-    el.textContent = text.startsWith('提示') ? text : ('提示：' + text);
+    const ifaces = text.match(/utun\d+/g);
+    if (ifaces && ifaces.length) {
+        const unique = [...new Set(ifaces)].join(', ');
+        el.textContent = `当前使用本地代理模式，不受本机其他 VPN/代理虚拟网卡 (${unique}) 影响；仅在未来开启系统级接管时需先关闭。`;
+    } else {
+        el.textContent = '当前使用本地代理模式，不受本机其他 VPN/代理虚拟网卡影响；仅在未来开启系统级接管时需先关闭。';
+    }
     el.hidden = false;
 }
 
@@ -1850,6 +1885,7 @@ function renderHostCatRelayConfig(cfg) {
             : '加密保存在本机钥匙串，全局所有 CAT 托管账号共用，绝不以明文存储或返回。';
     }
     if (clearBtn) clearBtn.hidden = !cfg.has_api_key;
+    syncHostCatRelayKeyToggle();
     updateHostCatRelaySaveButton();
 }
 
@@ -1891,7 +1927,7 @@ function renderHostCatRelayRegionsPills(res) {
         const isDefault = Boolean(res.default_region && region.id === res.default_region);
         const pill = document.createElement('span');
         pill.className = 'cat-region-pill' + (isDefault ? ' is-default' : '');
-        const labelText = region.label || region.id;
+        const labelText = formatRegionPillLabel(region);
         const countText = Number.isFinite(region.count) ? (' · ' + region.count + ' 条可用') : '';
         pill.textContent = labelText + countText + (isDefault ? ' (默认)' : '');
         pills.append(pill);
@@ -2052,6 +2088,7 @@ byId('host-cat-relay-gateway-input')?.addEventListener('input', () => {
     setHostCatRelaySaveStatus(hostCatRelayDirty ? '有未保存的更改' : '');
 });
 byId('host-cat-relay-key-input')?.addEventListener('input', () => {
+    syncHostCatRelayKeyToggle();
     updateHostCatRelaySaveButton();
     setHostCatRelaySaveStatus(hostCatRelayDirty ? '有未保存的更改' : '');
 });

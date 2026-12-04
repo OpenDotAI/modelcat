@@ -886,7 +886,7 @@ fn cat_relay_regions_api_discovers_live_regions_and_inherits_global_gateway_and_
             assert_eq!(live_json["default_region"], "kr");
             assert_eq!(
                 live_json["regions"],
-                json!([{"id": "kr", "count": 1, "label": "韩国 (kr)"}])
+                json!([{"id": "kr", "count": 1, "label": "韩国 (KR)"}])
             );
 
             // 3. Account policy with empty gateway_url inherits global gateway + key and starts bridge.
@@ -2871,6 +2871,174 @@ fn earnings_withdraw_proxies_201_and_propagates_400_409_errors() {
             );
 
             mock_server.abort();
+        });
+    });
+}
+
+#[test]
+fn earnings_api_propagates_withdrawable_nanos_and_currency() {
+    crate::testenv::with_temp_data_dir("earnings-withdrawable", || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            use axum::{body::Body, http::Request, http::StatusCode, routing::get, Json, Router};
+            use ed25519_dalek::SigningKey;
+            use serde_json::{json, Value};
+            use std::sync::{
+                atomic::{AtomicUsize, Ordering},
+                Arc,
+            };
+            use tower::ServiceExt;
+
+            let call_idx = Arc::new(AtomicUsize::new(0));
+            let call_idx_srv = call_idx.clone();
+            let mock_router = Router::new().route(
+                "/market/api/node/account",
+                get(move || {
+                    let idx = call_idx_srv.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        match idx {
+                            0 => Json(json!({
+                                "currency": "USD",
+                                "pending_nanos": 709_120_i64,
+                                "withdrawable_nanos": 709_120_i64,
+                                "has_payout_method": false,
+                                "invoices": [{
+                                    "id": "inv-2026-paid",
+                                    "currency": "USD",
+                                    "amount_nanos": 1_709_120_i64,
+                                    "settlement_nanos": 1_000_000_i64,
+                                    "status": "paid",
+                                    "reference": "tx-001"
+                                }],
+                                "requests": [],
+                                "quotes": []
+                            })),
+                            _ => Json(json!({
+                                "pending_nanos": 2_500_000_i64,
+                                "invoices": [],
+                                "requests": [],
+                                "quotes": []
+                            })),
+                        }
+                    }
+                }),
+            );
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let mock_server = tokio::spawn(async move {
+                let _ = axum::serve(listener, mock_router).await;
+            });
+
+            let app = App::open().await.unwrap();
+            let signing = SigningKey::from_bytes(&[12u8; 32]);
+            let pubkey_b64 = base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                signing.verifying_key().as_bytes(),
+            );
+            *app.binding.write().await = Some(crate::config::Binding {
+                gateway_url: base_url,
+                node_id: "node-earnings-7".into(),
+                node_secret: "node-earnings-secret".into(),
+                gateway_public_key: pubkey_b64,
+                currency: "USD".into(),
+            });
+            let router = crate::control::router(app.clone());
+
+            // 1. Explicit withdrawable_nanos, currency, and settlement_nanos forwarded verbatim.
+            let resp1 = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/earnings")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp1.status(), StatusCode::OK);
+            let body1: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp1.into_body(), 16384).await.unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body1["currency"], "USD");
+            assert_eq!(body1["pending_nanos"], 709_120_i64);
+            assert_eq!(body1["withdrawable_nanos"], 709_120_i64);
+            assert_eq!(body1["has_payout_method"], false);
+            assert_eq!(body1["invoices"][0]["settlement_nanos"], 1_000_000_i64);
+
+            // 2. When legacy gateway omits withdrawable_nanos & currency, propagate fallbacks.
+            let resp2 = router
+                .oneshot(
+                    Request::get("/api/earnings")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp2.status(), StatusCode::OK);
+            let body2: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp2.into_body(), 16384).await.unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body2["currency"], "USD");
+            assert_eq!(body2["pending_nanos"], 2_500_000_i64);
+            assert_eq!(body2["withdrawable_nanos"], 2_500_000_i64);
+
+            mock_server.abort();
+        });
+    });
+}
+
+#[test]
+fn codex_quota_snapshot_survives_app_restart_and_ignores_stale_resets() {
+    crate::testenv::with_temp_data_dir("codex-quota-restart", || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let now_ts = crate::state::now();
+            {
+                let app = App::open_for_mode(false).await.unwrap();
+                app.connection_pool.update_codex_quota(
+                    "codex-live",
+                    crate::connection_pool::CodexQuotaSnapshot {
+                        primary_used_percent: Some(74.0),
+                        primary_reset_at: Some(now_ts + 3_600),
+                        secondary_used_percent: Some(30.0),
+                        secondary_reset_at: Some(now_ts + 86_400),
+                        observed_at: now_ts,
+                    },
+                );
+                app.connection_pool.update_codex_quota(
+                    "codex-expired",
+                    crate::connection_pool::CodexQuotaSnapshot {
+                        primary_used_percent: Some(95.0),
+                        primary_reset_at: Some(now_ts - 30),
+                        secondary_used_percent: Some(90.0),
+                        secondary_reset_at: Some(now_ts - 15),
+                        observed_at: now_ts - 120,
+                    },
+                );
+                app.connection_pool
+                    .persist_state(&app.store)
+                    .await
+                    .expect("persist_state");
+            }
+
+            // Simulate full ModelCat restart reading from the same data dir.
+            let restarted = App::open_for_mode(false).await.unwrap();
+            let guard = restarted.config.read().await.quota_guard.clone();
+            let live = restarted
+                .connection_pool
+                .codex_quota("codex-live")
+                .expect("fresh Codex quota snapshot must persist across App restart");
+            assert_eq!(live.primary_used_percent, Some(74.0));
+            assert_eq!(live.secondary_used_percent, Some(30.0));
+            assert!(restarted
+                .connection_pool
+                .is_market_quota_reserved("codex-live", &guard, now_ts));
+            assert!(
+                restarted.connection_pool.codex_quota("codex-expired").is_none(),
+                "expired Codex quota snapshot must be discarded on App restart"
+            );
         });
     });
 }

@@ -251,6 +251,7 @@ impl App {
         let (gw_bytes_in, gw_bytes_out) = traffic.totals();
         let connection_pool = Arc::new(crate::connection_pool::ConnectionPool::new());
         connection_pool.load_persisted(&store).await?;
+        connection_pool.attach_store(Arc::clone(&store));
         let singbox = Arc::new(crate::singbox_engine::SingBoxManager::with_runtime_dir(
             dir.join("singbox-runtime"),
         ));
@@ -578,6 +579,7 @@ impl App {
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
         self.config.write().await.paused = true;
+        let _ = self.connection_pool.persist_state(&self.store).await;
         self.shutdown_cat_relays();
         self.network_stop.notify_one();
         loop {
