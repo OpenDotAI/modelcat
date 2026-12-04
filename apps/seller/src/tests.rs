@@ -1131,29 +1131,184 @@ fn offers_candidates_unblock_codex_and_antigravity_oauth_with_canonical_ids_and_
     ];
 
     let rows = crate::offers::candidates(&cfg, &[], &connections, &[], &json!({}), true);
-    assert_eq!(rows.len(), 4, "Claude OAuth must remain excluded while Codex/AGY/Gemini are included");
+    assert_eq!(rows.len(), 3, "Claude OAuth must remain excluded and pooled Codex OAuth must deduplicate");
 
-    let codex1 = rows.iter().find(|r| r.upstream_id == "connection/codex-conn-1111/h1").unwrap();
-    assert_eq!(codex1.id, "gpt-5.4");
-    assert_eq!(codex1.provider, "codex");
-    assert_eq!(codex1.wire, "responses");
-    assert!(codex1.oauth);
-
-    let codex2 = rows.iter().find(|r| r.upstream_id == "connection/codex-conn-2222/h1").unwrap();
-    assert_eq!(codex2.id, "gpt-5.4-codex-co", "collision falls back to -shortid");
-    assert_eq!(codex2.wire, "responses");
+    let codex = rows.iter().find(|r| r.id == "gpt-5.4").unwrap();
+    assert_eq!(codex.upstream_id, "connection/codex-conn-1111/h1");
+    assert_eq!(codex.provider, "codex");
+    assert_eq!(codex.wire, "responses");
+    assert!(codex.oauth);
+    assert_eq!(codex.pool_count, 2);
+    assert_eq!(codex.label, "Codex 账号池 · 2 个账号");
 
     let agy = rows.iter().find(|r| r.upstream_id == "connection/agy-conn-1111/h2").unwrap();
     assert_eq!(agy.id, "gemini-2.5-pro");
     assert_eq!(agy.provider, "gemini");
     assert_eq!(agy.wire, "gemini");
     assert!(agy.oauth);
+    assert_eq!(agy.pool_count, 1);
+    assert_eq!(agy.label, "AGY-Pro-01");
 
     let gem = rows.iter().find(|r| r.upstream_id == "connection/gem-api-1111/h3").unwrap();
     assert_eq!(gem.id, "gemini-2.5-flash");
     assert_eq!(gem.provider, "gemini");
     assert_eq!(gem.wire, "gemini");
     assert!(!gem.oauth);
+    assert_eq!(gem.pool_count, 1);
+    assert_eq!(gem.label, "Gemini Key");
+}
+
+#[test]
+fn offers_candidates_deduplicates_pooled_oauth_models_and_keeps_api_keys_separate() {
+    let codex_connections = vec![
+        json!({
+            "id": "1111aaaa-test",
+            "label": "test",
+            "protocol": "responses",
+            "wire": "responses",
+            "oauth": true,
+            "enabled": true,
+            "offer_provider": "codex",
+            "pool_health": {"status": "healthy"},
+            "models": [
+                {"id": "connection/1111aaaa-test/luna", "name": "gpt-5.6-luna"},
+                {"id": "connection/1111aaaa-test/terra", "name": "gpt-5.6-terra"}
+            ]
+        }),
+        json!({
+            "id": "a1c6220c-test1",
+            "label": "Test1",
+            "protocol": "responses",
+            "wire": "responses",
+            "oauth": true,
+            "enabled": true,
+            "offer_provider": "codex",
+            "pool_health": {"status": "healthy"},
+            "models": [
+                {"id": "connection/a1c6220c-test1/luna", "name": "gpt-5.6-luna"},
+                {"id": "connection/a1c6220c-test1/terra", "name": "gpt-5.6-terra"}
+            ]
+        }),
+    ];
+
+    // 1. Two Codex OAuth accounts exposing 2 models each -> 2 deduplicated canonical candidates, no -shortid suffix.
+    let rows = crate::offers::candidates(&Config::default(), &[], &codex_connections, &[], &json!({}), true);
+    assert_eq!(rows.len(), 2, "two Codex OAuth accounts sharing 2 models must produce 2 candidates, not 4");
+    for (idx, model) in ["gpt-5.6-luna", "gpt-5.6-terra"].iter().enumerate() {
+        assert_eq!(rows[idx].id, *model);
+        assert_eq!(rows[idx].pool_count, 2);
+        assert_eq!(rows[idx].label, "Codex 账号池 · 2 个账号");
+        assert!(rows[idx].oauth);
+        assert!(rows[idx].enabled);
+    }
+
+    // 2. Existing saved offer bound to account #2's upstream_id stays bound to account #2.
+    let mut cfg_with_saved = Config::default();
+    cfg_with_saved.offers.push(Offer {
+        model: "gpt-5.6-luna".into(),
+        provider: "codex".into(),
+        upstream_model: "connection/a1c6220c-test1/luna".into(),
+        input_price_per_m: "1.5".into(),
+        output_price_per_m: "6.0".into(),
+        enabled: true,
+        wire: "responses".into(),
+    });
+    let saved_rows = crate::offers::candidates(&cfg_with_saved, &[], &codex_connections, &[], &json!({}), true);
+    assert_eq!(saved_rows.len(), 2);
+    let luna = saved_rows.iter().find(|r| r.id == "gpt-5.6-luna").unwrap();
+    assert_eq!(luna.upstream_id, "connection/a1c6220c-test1/luna");
+    assert_eq!(luna.pool_count, 2);
+    assert_eq!(luna.label, "Codex 账号池 · 2 个账号");
+
+    // 3. When account #1 is cooling/unhealthy and no saved offer exists, prefer healthy enabled account #2.
+    let cooling_connections = vec![
+        json!({
+            "id": "1111aaaa-test",
+            "label": "test",
+            "protocol": "responses",
+            "wire": "responses",
+            "oauth": true,
+            "enabled": true,
+            "offer_provider": "codex",
+            "pool_health": {"status": "cooldown"},
+            "models": [{"id": "connection/1111aaaa-test/luna", "name": "gpt-5.6-luna"}]
+        }),
+        json!({
+            "id": "a1c6220c-test1",
+            "label": "Test1",
+            "protocol": "responses",
+            "wire": "responses",
+            "oauth": true,
+            "enabled": true,
+            "offer_provider": "codex",
+            "pool_health": {"status": "healthy"},
+            "models": [{"id": "connection/a1c6220c-test1/luna", "name": "gpt-5.6-luna"}]
+        }),
+    ];
+    let healthy_rows = crate::offers::candidates(&Config::default(), &[], &cooling_connections, &[], &json!({}), true);
+    assert_eq!(healthy_rows.len(), 1);
+    assert_eq!(healthy_rows[0].upstream_id, "connection/a1c6220c-test1/luna");
+    assert_eq!(healthy_rows[0].pool_count, 2);
+    assert!(healthy_rows[0].enabled);
+
+    // 4. Two Antigravity OAuth accounts deduplicate with Gemini OAuth pool label, while two non-OAuth API keys stay separate.
+    let mixed_connections = vec![
+        json!({
+            "id": "agy-acct-1",
+            "label": "AGY 1",
+            "protocol": "antigravity",
+            "wire": "gemini",
+            "oauth": true,
+            "enabled": true,
+            "offer_provider": "gemini",
+            "models": [{"id": "connection/agy-acct-1/g25", "name": "gemini-2.5-pro"}]
+        }),
+        json!({
+            "id": "agy-acct-2",
+            "label": "AGY 2",
+            "protocol": "antigravity",
+            "wire": "gemini",
+            "oauth": true,
+            "enabled": true,
+            "offer_provider": "gemini",
+            "models": [{"id": "connection/agy-acct-2/g25", "name": "gemini-2.5-pro"}]
+        }),
+        json!({
+            "id": "apikey11-openai",
+            "label": "OpenAI Key A",
+            "protocol": "chat_completions",
+            "wire": "chat_completions",
+            "oauth": false,
+            "enabled": true,
+            "offer_provider": "custom",
+            "models": [{"id": "connection/apikey11-openai/m1", "name": "gpt-4o"}]
+        }),
+        json!({
+            "id": "apikey22-openai",
+            "label": "OpenAI Key B",
+            "protocol": "chat_completions",
+            "wire": "chat_completions",
+            "oauth": false,
+            "enabled": true,
+            "offer_provider": "custom",
+            "models": [{"id": "connection/apikey22-openai/m1", "name": "gpt-4o"}]
+        }),
+    ];
+    let mixed_rows = crate::offers::candidates(&Config::default(), &[], &mixed_connections, &[], &json!({}), true);
+    assert_eq!(mixed_rows.len(), 3, "2 AGY OAuth accounts merge to 1, while 2 API-key connections stay 2");
+    assert_eq!(mixed_rows[0].id, "gemini-2.5-pro");
+    assert_eq!(mixed_rows[0].pool_count, 2);
+    assert_eq!(mixed_rows[0].label, "Gemini OAuth 账号池 · 2 个账号");
+
+    assert_eq!(mixed_rows[1].id, "gpt-4o");
+    assert_eq!(mixed_rows[1].pool_count, 1);
+    assert_eq!(mixed_rows[1].label, "OpenAI Key A");
+    assert!(!mixed_rows[1].oauth);
+
+    assert_eq!(mixed_rows[2].id, "gpt-4o-apikey22");
+    assert_eq!(mixed_rows[2].pool_count, 1);
+    assert_eq!(mixed_rows[2].label, "OpenAI Key B");
+    assert!(!mixed_rows[2].oauth);
 }
 
 #[test]

@@ -3164,6 +3164,7 @@ $('#quota-guard-save')?.addEventListener('click', () => {
 
 function sourceLabelText(row) {
     const base = row.label || row.provider || '';
+    if (Number(row.poolCount) > 1 && row.oauth) return base;
     if (row.protocol === 'antigravity') return base + ' · Gemini OAuth';
     if (row.protocol === 'gemini_api_key') return base + ' · Gemini API Key';
     if (row.protocol === 'responses' && row.oauth) return base + ' · Codex 订阅';

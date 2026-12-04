@@ -337,10 +337,6 @@ impl Connection {
         format!("connection/{}/{:x}", self.id, digest)
     }
 
-    pub(crate) fn view(&self) -> Value {
-        self.view_with_context(None, None, None, crate::state::now())
-    }
-
     pub(crate) fn view_with_pool(&self, pool: Option<&ConnectionPool>, now: i64) -> Value {
         self.view_with_context(pool, None, None, now)
     }
@@ -590,10 +586,6 @@ impl Connection {
         ensure!(!models.is_empty(), "此连接未返回可用模型");
         Ok(models)
     }
-}
-
-pub(crate) fn views() -> Result<Vec<Value>> {
-    Ok(saved()?.iter().map(Connection::view).collect())
 }
 
 pub(crate) fn views_with_context(
