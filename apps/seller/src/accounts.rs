@@ -65,24 +65,132 @@ impl App {
         &self,
         provider: &str,
         upstream_model: &str,
-    ) -> std::result::Result<crate::connections::MarketSourceMeta, &'static str> {
+    ) -> std::result::Result<
+        crate::connections::MarketSourceMeta,
+        crate::connections::MarketEligibilityError,
+    > {
+        self.market_source_allowed_with_wire(provider, upstream_model, None)
+            .await
+    }
+
+    pub(crate) async fn market_source_allowed_for_offer(
+        &self,
+        offer: &crate::config::Offer,
+    ) -> std::result::Result<
+        crate::connections::MarketSourceMeta,
+        crate::connections::MarketEligibilityError,
+    > {
+        self.market_source_allowed_with_wire(
+            &offer.provider,
+            &offer.upstream_model,
+            Some(&offer.wire),
+        )
+        .await
+    }
+
+    pub(crate) async fn market_source_allowed_with_wire(
+        &self,
+        provider: &str,
+        upstream_model: &str,
+        wire: Option<&str>,
+    ) -> std::result::Result<
+        crate::connections::MarketSourceMeta,
+        crate::connections::MarketEligibilityError,
+    > {
+        if crate::connections::is_model_id(upstream_model) {
+            let empty_cfg = crate::config::Config::default();
+            return self.market_source_allowed_with_snapshots(
+                provider,
+                upstream_model,
+                wire,
+                &empty_cfg,
+                &[],
+                &[],
+            );
+        }
+        let cfg = self.config.read().await.clone();
+        let ollama = self.ollama_models.read().await.clone();
+        let accounts = if self.vm_workspace {
+            Vec::new()
+        } else {
+            self.accounts.read().await.clone()
+        };
+        self.market_source_allowed_with_snapshots(
+            provider,
+            upstream_model,
+            wire,
+            &cfg,
+            &ollama,
+            &accounts,
+        )
+    }
+
+    /// Pure snapshot-based market eligibility classifier (NEVER acquires any async lock,
+    /// avoiding Tokio RwLock writer-starvation deadlocks when called from `available_offers`).
+    pub(crate) fn market_source_allowed_with_snapshots(
+        &self,
+        provider: &str,
+        upstream_model: &str,
+        wire: Option<&str>,
+        cfg: &crate::config::Config,
+        ollama_models: &[crate::ollama::Model],
+        accounts: &[Account],
+    ) -> std::result::Result<
+        crate::connections::MarketSourceMeta,
+        crate::connections::MarketEligibilityError,
+    > {
         use crate::connections::{
-            MarketSourceKind, MarketSourceMeta, ERR_CUSTOM_LOCAL_ONLY, ERR_OAUTH_LOCAL_ONLY,
+            MarketEligibilityError, MarketSourceKind, MarketSourceMeta, ERR_CUSTOM_LOCAL_ONLY,
+            ERR_OAUTH_LOCAL_ONLY,
         };
 
         let allow_oauth = self.oauth_market_allowed();
 
         if crate::connections::is_model_id(upstream_model) {
-            let (conn, model) = crate::connections::resolve_connection_model(upstream_model)
-                .map_err(|_| "模型连接不存在或已移除")?;
+            let connections = crate::connections::saved().map_err(|_| {
+                MarketEligibilityError::TemporarilyUnavailable("无法读取模型连接配置")
+            })?;
+            let suffix = upstream_model.strip_prefix("connection/").ok_or(
+                MarketEligibilityError::PolicyLocalOnly("模型来源无效"),
+            )?;
+            let (connection_id, _) = suffix.split_once('/').ok_or(
+                MarketEligibilityError::PolicyLocalOnly("模型来源无效"),
+            )?;
+            let conn = connections
+                .into_iter()
+                .find(|entry| entry.id == connection_id)
+                .ok_or(MarketEligibilityError::TemporarilyUnavailable(
+                    "模型连接不存在或已移除",
+                ))?;
+            let model = conn
+                .models
+                .iter()
+                .enumerate()
+                .find(|(index, _)| conn.model_id(*index) == upstream_model)
+                .map(|(_, m)| m.clone())
+                .ok_or(MarketEligibilityError::TemporarilyUnavailable(
+                    "此连接已不提供该模型",
+                ))?;
             let kind = conn
                 .market_source_kind()
-                .check_market_allowed(allow_oauth)?;
+                .check_market_allowed(allow_oauth)
+                .map_err(MarketEligibilityError::PolicyLocalOnly)?;
             if !conn.enabled {
-                return Err("此模型连接已停用");
+                return Err(MarketEligibilityError::TemporarilyUnavailable(
+                    "此模型连接已停用",
+                ));
             }
             if conn.offer_provider() != provider {
-                return Err("模型来源与提供商不匹配");
+                return Err(MarketEligibilityError::PolicyLocalOnly(
+                    "模型来源与提供商不匹配",
+                ));
+            }
+            if let Some(w) = wire.map(str::trim).filter(|s| !s.is_empty()) {
+                if w != conn.protocol.wire() {
+                    return Err(MarketEligibilityError::PolicyLocalOnly(
+                        "模型协议与连接配置不匹配",
+                    ));
+                }
             }
             let source_model = model.trim().trim_start_matches("models/").to_owned();
             return Ok(MarketSourceMeta {
@@ -94,19 +202,31 @@ impl App {
 
         if provider == "claude" {
             if let Some(bare) = upstream_model.strip_prefix("claude-api/") {
-                let source = crate::claude_api::source()
-                    .ok()
-                    .flatten()
-                    .ok_or("未配置可用的官方 Claude API Key")?;
+                let source = match crate::claude_api::source() {
+                    Ok(Some(s)) => s,
+                    Ok(None) => {
+                        return Err(MarketEligibilityError::TemporarilyUnavailable(
+                            "未配置可用的官方 Claude API Key",
+                        ));
+                    }
+                    Err(_) => {
+                        return Err(MarketEligibilityError::TemporarilyUnavailable(
+                            "无法读取 Claude API Key 配置",
+                        ));
+                    }
+                };
                 if source.base_url.is_some() {
-                    return Err(ERR_CUSTOM_LOCAL_ONLY);
+                    return Err(MarketEligibilityError::PolicyLocalOnly(ERR_CUSTOM_LOCAL_ONLY));
                 }
                 if !source.models.iter().any(|m| m == bare) {
-                    return Err("此 Claude API Key 不包含该模型");
+                    return Err(MarketEligibilityError::TemporarilyUnavailable(
+                        "此 Claude API Key 不包含该模型",
+                    ));
                 }
-                let cfg = self.config.read().await;
-                if source.paused(&cfg) {
-                    return Err("Claude API Key 路由已暂停，请重新检测后再接单");
+                if source.paused(cfg) {
+                    return Err(MarketEligibilityError::TemporarilyUnavailable(
+                        "Claude API Key 路由已暂停，请重新检测后再接单",
+                    ));
                 }
                 return Ok(MarketSourceMeta {
                     source_kind: MarketSourceKind::AnthropicApi,
@@ -114,20 +234,18 @@ impl App {
                     source_model: bare.to_owned(),
                 });
             }
-            return Err(ERR_OAUTH_LOCAL_ONLY);
+            return Err(MarketEligibilityError::PolicyLocalOnly(ERR_OAUTH_LOCAL_ONLY));
         }
 
         if provider == "custom"
             && (upstream_model.starts_with("ollama/")
-                || crate::ollama::sale_model(self, provider, upstream_model)
-                    .await
-                    .is_some())
+                || ollama_models.iter().any(|m| m.id() == upstream_model))
         {
-            return Err(ERR_CUSTOM_LOCAL_ONLY);
+            return Err(MarketEligibilityError::PolicyLocalOnly(ERR_CUSTOM_LOCAL_ONLY));
         }
 
         if self.vm_workspace {
-            return Err(ERR_CUSTOM_LOCAL_ONLY);
+            return Err(MarketEligibilityError::PolicyLocalOnly(ERR_CUSTOM_LOCAL_ONLY));
         }
 
         match provider {
@@ -139,7 +257,7 @@ impl App {
                         source_model: upstream_model.to_owned(),
                     })
                 } else {
-                    Err(ERR_OAUTH_LOCAL_ONLY)
+                    Err(MarketEligibilityError::PolicyLocalOnly(ERR_OAUTH_LOCAL_ONLY))
                 }
             }
             "kiro" => {
@@ -150,14 +268,12 @@ impl App {
                         source_model: upstream_model.to_owned(),
                     })
                 } else {
-                    Err(ERR_OAUTH_LOCAL_ONLY)
+                    Err(MarketEligibilityError::PolicyLocalOnly(ERR_OAUTH_LOCAL_ONLY))
                 }
             }
             "custom" => {
-                let accounts = self.accounts.read().await;
-                let official = accounts.iter().any(|a| {
-                    a.enabled
-                        && a.provider == "custom"
+                let matching_official = |a: &&Account| {
+                    a.provider == "custom"
                         && (a.models_checked_at.is_none()
                             || a.models.iter().any(|m| m == upstream_model))
                         && a.upstream_base
@@ -165,18 +281,22 @@ impl App {
                             .and_then(crate::connections::normalize_origin)
                             .as_deref()
                             == Some("https://api.openai.com")
-                });
-                if official {
+                };
+                if accounts.iter().any(|a| a.enabled && matching_official(&a)) {
                     Ok(MarketSourceMeta {
                         source_kind: MarketSourceKind::OpenAiApi,
                         upstream_origin: "https://api.openai.com".to_owned(),
                         source_model: upstream_model.to_owned(),
                     })
+                } else if accounts.iter().any(|a| matching_official(&a)) {
+                    Err(MarketEligibilityError::TemporarilyUnavailable(
+                        "此模型账号已停用",
+                    ))
                 } else {
-                    Err(ERR_CUSTOM_LOCAL_ONLY)
+                    Err(MarketEligibilityError::PolicyLocalOnly(ERR_CUSTOM_LOCAL_ONLY))
                 }
             }
-            _ => Err(ERR_CUSTOM_LOCAL_ONLY),
+            _ => Err(MarketEligibilityError::PolicyLocalOnly(ERR_CUSTOM_LOCAL_ONLY)),
         }
     }
 
@@ -363,7 +483,7 @@ impl App {
         }
     }
     pub async fn available_models(&self) -> Vec<String> {
-        let cfg = self.config.read().await;
+        let cfg = self.config.read().await.clone();
         if cfg.paused {
             return vec![];
         }
@@ -376,13 +496,27 @@ impl App {
             models.extend(source.models);
         }
         models.extend(self.ollama_models.read().await.iter().map(|model| model.id()));
+        if !self.vm_workspace {
+            let accounts = self.accounts.read().await.clone();
+            let now_ts = now();
+            let local_pool = self.local_pool.lock().unwrap_or_else(|e| e.into_inner());
+            for a in accounts.iter().filter(|a| a.enabled) {
+                for m in &a.models {
+                    if local_pool.any_sellable(&a.provider, m, now_ts) {
+                        models.push(m.clone());
+                    }
+                }
+            }
+        }
         #[cfg(feature = "oauth-preview")]
         if crate::claude_oauth_preview::model_ready(self).await {
             models.push(crate::claude_oauth_preview::MODEL.into());
         }
         let mut reserved: std::collections::HashSet<&str> = models.iter().map(String::as_str).collect();
-        for offer in cfg.offers.iter().filter(|offer| offer.enabled) {
-            reserved.extend([offer.model.as_str(), offer.upstream_model.as_str()]);
+        for offer in cfg.offers.iter() {
+            if offer.enabled || reserved.contains(offer.model.as_str()) {
+                reserved.extend([offer.model.as_str(), offer.upstream_model.as_str()]);
+            }
         }
         let (ids, aliases) = crate::connections::local_ids(&reserved);
         models.extend(ids);
@@ -401,7 +535,12 @@ impl App {
         if for_market && self.is_daily_market_cap_reached_for(&cfg.quota_guard) {
             return vec![];
         }
-        let local = self.ollama_models.read().await;
+        let local = self.ollama_models.read().await.clone();
+        let accounts = if self.vm_workspace {
+            Vec::new()
+        } else {
+            self.accounts.read().await.clone()
+        };
         let claude = if self.vm_workspace {
             crate::claude_api::sale_models(cfg)
         } else {
@@ -411,11 +550,20 @@ impl App {
         let quota_guard = for_market.then_some(&cfg.quota_guard);
         let oauth_market_allowed = self.oauth_market_allowed();
         let mut out = Vec::new();
-        for o in cfg.offers.iter().filter(|o| o.enabled) {
+        for o in cfg.offers.iter() {
+            if for_market && !o.enabled {
+                continue;
+            }
             if for_market
                 && self
-                    .market_source_allowed(&o.provider, &o.upstream_model)
-                    .await
+                    .market_source_allowed_with_snapshots(
+                        &o.provider,
+                        &o.upstream_model,
+                        Some(&o.wire),
+                        cfg,
+                        &local,
+                        &accounts,
+                    )
                     .is_err()
             {
                 continue;
@@ -438,17 +586,12 @@ impl App {
                     now_ts,
                 )
             };
-            let pool_ready = {
+            let pool_ready = if for_market {
                 let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-                if for_market {
-                    pool.any_sellable(&o.provider, &o.upstream_model, now_ts)
-                } else {
-                    pool.any_sellable(&o.provider, &o.upstream_model, now_ts)
-                        || pool
-                            .statuses(now_ts)
-                            .iter()
-                            .any(|s| s.provider == o.provider && s.status == "available")
-                }
+                pool.any_sellable(&o.provider, &o.upstream_model, now_ts)
+            } else {
+                let local_pool = self.local_pool.lock().unwrap_or_else(|e| e.into_inner());
+                local_pool.any_sellable(&o.provider, &o.upstream_model, now_ts)
             };
             let ready = conn_ready
                 || (!for_market
@@ -471,11 +614,7 @@ pub struct Tokens {
 impl TokenProvider for Tokens {
     fn acquire(&self, provider: &str, model: &str) -> Option<LeasedToken> {
         let mut pool = self.pool.lock().ok()?;
-        let account = if self.gateway {
-            pool.pick_for_sale(provider, model, None, now())?
-        } else {
-            pool.pick_local(provider, model, now())?
-        };
+        let account = pool.pick_for_sale(provider, model, None, now())?;
         let token = match keychain::get(&account.keychain_ref).ok().flatten() {
             Some(t) => t,
             None => {

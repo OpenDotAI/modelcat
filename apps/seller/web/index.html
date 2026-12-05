@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ModelCat · 渠道节点</title>
-<link rel="stylesheet" href="workspace.css?v=ux11">
+<link rel="stylesheet" href="workspace.css?v=ux12">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <script>
 window.MODELCAT_BASE_PATH = (() => {
@@ -227,6 +227,23 @@ window.modelcatApiUrl = (path) => {
                 <span class="quota-recovery-fill" id="quota-recovery-fill" style="width:0%"></span>
             </div>
         </div>
+    </div>
+</section>
+<section class="seller-daily-cap-bar" id="seller-daily-cap-bar" hidden>
+    <div class="seller-daily-cap-main">
+        <span class="seller-daily-cap-title">每日对外 Token 上限</span>
+        <label class="warmup-switch-label" title="开启或关闭每日对外 Token 上限保护">
+            <span id="daily-cap-toggle-label">已开启</span>
+            <input id="daily-cap-enabled" type="checkbox" role="switch" checked aria-label="开启每日对外 Token 上限">
+        </label>
+        <label class="quota-num-field" title="0 表示不限，按百万 Token (M) 计，仅限对外接单，不影响本机调用">
+            <span class="quota-input-unit">
+                <input id="daily-cap-m" type="number" min="0" max="100000" step="any" value="0" placeholder="0" aria-label="每日对外上限百万Token">
+                <span>M</span>
+            </span>
+        </label>
+        <button type="button" id="daily-cap-save" class="quiet-button">保存</button>
+        <small id="daily-cap-status-text" class="muted seller-quota-status" role="status"></small>
     </div>
 </section>
 <div class="desk-tabs" data-tab-pane="seller" role="group" aria-label="卖家管理" hidden>
@@ -1039,7 +1056,7 @@ window.modelcatApiUrl = (path) => {
 <script src="drawer.js?v=ux3"></script>
 <script src="request-history.js"></script>
 <script src="visuals.js?v=ux6"></script>
-<script src="connections.js?v=ux8"></script>
+<script src="connections.js?v=ux9"></script>
 <script src="launcher.js?v=ux4"></script>
 <script>
 const $ = s => document.querySelector(s);
@@ -1268,6 +1285,7 @@ function reviewedModels(binding) {
     const key = bindingIdentity(binding);
     if (!orderReviews || orderReviews.key !== key) {
         window.modelcatVisuals.setPanelOpen($('#order-model-list-action'), false);
+        sessionAutoApproved.clear();
         orderReviews = { key, approved: null, pending: null, checked: 0, failed: false };
     }
     return orderReviews;
@@ -1320,7 +1338,12 @@ function updateOrderCount(s) {
 
 function cacheOrderApprovals(reviews, account, nodeId) {
     if (!Array.isArray(account.quotes)) throw Error('未能读取平台报价');
-    reviews.approved = new Set(account.quotes.filter(q => q.node_id === nodeId && q.enabled && q.approved).map(q => q.model));
+    const approvedQuotes = account.quotes.filter(q => q.node_id === nodeId && q.enabled && q.approved);
+    reviews.approved = new Set(approvedQuotes.map(q => q.model));
+    const approvedBidModels = new Set(approvedQuotes.filter(q => quoteUsesPlatformBid(q)).map(q => q.model));
+    for (const model of [...sessionAutoApproved]) {
+        if (!approvedBidModels.has(model)) sessionAutoApproved.delete(model);
+    }
     reviews.failed = false;
     reviews.checked = Date.now();
 }
@@ -1614,10 +1637,14 @@ async function refresh() {
 
     const bindingEditor = $('#binding-editor');
     const identity = bindingIdentity(s.binding);
-    if (gatewayAccount && gatewayAccount.binding !== identity) gatewayAccount = undefined;
+    if (gatewayAccount && gatewayAccount.binding !== identity) {
+        gatewayAccount = undefined;
+        sessionAutoApproved.clear();
+    }
     if (bindingEditor.dataset.binding !== identity) {
         const firstSnapshot = bindingEditor.dataset.binding === undefined;
         bindingEditor.dataset.binding = identity;
+        sessionAutoApproved.clear();
         if (firstSnapshot && !s.binding) {
             sellerView = 'catalog';
             if (currentPage === 'seller') showSellerView(sellerView);
@@ -1654,6 +1681,7 @@ async function refresh() {
     syncWarmupAndQuotaPlacement(s);
     renderWarmupCard(s);
     if (s.oauth_market_allowed) renderQuotaGuardCard(s);
+    else renderDailyCapBar(s);
     renderDiscovered(s);
     renderReferencePrices(s.reference_prices);
 
@@ -1672,7 +1700,9 @@ async function refresh() {
     }
     renderProxyMode();
 
-    window.modelcatConnections.sync(s.connections || [], s.records || []);
+    window.modelcatConnections.sync(s.connections || [], s.records || [], {
+        oauthMarketAllowed: Boolean(s.oauth_market_allowed),
+    });
     renderLocalModels(s.local_models || [], s.local_aliases || {});
     window.modelcatLauncher?.sync(s);
 }
@@ -1828,6 +1858,7 @@ function syncWarmupAndQuotaPlacement(s) {
     const sellerWarmupSlot = $('#seller-warmup-slot');
     const modelsWarmupSlot = $('#models-warmup-slot');
     const quotaCard = $('#seller-quota-guard');
+    const dailyCapBar = $('#seller-daily-cap-bar');
     const oauthMarket = Boolean(s?.oauth_market_allowed);
     const hasCodexOauth = (s?.connections || []).some(
         c => c.source_kind === 'oauth_codex' || (c.oauth && c.protocol === 'responses')
@@ -1835,6 +1866,9 @@ function syncWarmupAndQuotaPlacement(s) {
 
     if (quotaCard) {
         quotaCard.hidden = !oauthMarket || currentPage !== 'seller';
+    }
+    if (dailyCapBar) {
+        dailyCapBar.hidden = oauthMarket || currentPage !== 'seller';
     }
     if (!warmupCard) return;
 
@@ -2444,7 +2478,11 @@ function readGatewayAccount() {
         entry.pending = api('/api/earnings', undefined, AbortSignal.timeout(16000)).then(account => {
             entry.account = account;
             entry.received = Date.now();
-            if (nodeSnapshot) renderQuotaGuardCard(nodeSnapshot);
+            if (nodeSnapshot) {
+                if (nodeSnapshot.oauth_market_allowed) renderQuotaGuardCard(nodeSnapshot);
+                else renderDailyCapBar(nodeSnapshot);
+                if (currentPage === 'seller') renderDiscovered(nodeSnapshot);
+            }
             return account;
         }).finally(() => { entry.pending = null; });
     }
@@ -2945,6 +2983,17 @@ function formatBidDisplay(value) {
     return n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 6, useGrouping: false });
 }
 
+function formatBidPrice(value, currency) {
+    const code = String(currency || nodeSnapshot?.binding?.currency || 'USD').trim().toUpperCase();
+    const num = formatBidDisplay(value);
+    if (num === '—') return num;
+    return code === 'USD' ? ('$' + num) : (num + ' ' + code);
+}
+
+function quoteUsesPlatformBid(q) {
+    return Boolean(q && (q.use_platform_bid === true || q.pricing_mode === 'platform_bid'));
+}
+
 function protocolBadgeInfo(row) {
     const wire = row.wire || (row.protocol === 'responses' ? 'responses' : (row.protocol === 'gemini_api_key' || row.protocol === 'antigravity') ? 'gemini' : row.protocol === 'messages' ? 'messages' : (row.protocol === 'chat_completions' || row.protocol === 'ollama') ? 'chat_completions' : '');
     if (wire === 'responses') {
@@ -3289,19 +3338,139 @@ function renderQuotaGuardCard(snapshot) {
         ? gatewayAccount?.account
         : ledgerSnapshot;
     const earnedUsd = computeMonthlyEarningsUsd(activeAccount);
+    const cur = accountCurrency(activeAccount) || 'USD';
+    const fmtEarned = cur === 'USD' ? `$${earnedUsd.toFixed(2)}` : `${earnedUsd.toFixed(2)} ${cur}`;
+    const fmtTarget = cur === 'USD' ? `$${formatUsdCompact(monthlyUsd)}` : `${formatUsdCompact(monthlyUsd)} ${cur}`;
     if (monthlyUsd > 0) {
         const rawPct = Math.round((earnedUsd / monthlyUsd) * 100);
         const barPct = Math.max(0, Math.min(100, rawPct));
-        recoveryText.textContent = `本月已回血 $${earnedUsd.toFixed(2)} / $${formatUsdCompact(monthlyUsd)}（${rawPct}%）`;
+        recoveryText.textContent = `本月已回血 ${fmtEarned} / ${fmtTarget}（${rawPct}%）`;
         recoveryBar.hidden = false;
         recoveryBar.setAttribute('aria-valuenow', String(barPct));
         recoveryFill.style.width = `${barPct}%`;
         recoveryFill.classList.toggle('is-complete', rawPct >= 100);
     } else {
-        recoveryText.textContent = `本月累计收益 $${earnedUsd.toFixed(2)}`;
+        recoveryText.textContent = `本月累计收益 ${fmtEarned}`;
         recoveryBar.hidden = true;
     }
 }
+
+let dailyCapDirty = false;
+let dailyCapSaving = false;
+let dailyCapError = '';
+
+function renderDailyCapBar(snapshot) {
+    const enabledEl = $('#daily-cap-enabled');
+    const dailyMaxEl = $('#daily-cap-m');
+    const toggleLabel = $('#daily-cap-toggle-label');
+    const statusEl = $('#daily-cap-status-text');
+    const saveBtn = $('#daily-cap-save');
+    if (!enabledEl || !dailyMaxEl || !statusEl) return;
+
+    const qg = snapshot?.quota_guard || {};
+    const cfgQg = snapshot?.config?.quota_guard || {};
+    const enabled = Boolean(qg.enabled ?? cfgQg.enabled ?? true);
+    const dailyMaxTokens = Number.isFinite(Number(qg.daily_max_tokens ?? cfgQg.daily_max_tokens))
+        ? Math.max(0, Math.round(Number(qg.daily_max_tokens ?? cfgQg.daily_max_tokens)))
+        : 0;
+    const todayMarketTokens = Number.isFinite(Number(qg.today_market_tokens))
+        ? Math.max(0, Math.round(Number(qg.today_market_tokens)))
+        : 0;
+    const dailyCapReached = Boolean(qg.daily_cap_reached);
+
+    if (!dailyCapSaving) {
+        enabledEl.checked = enabled;
+        toggleLabel.textContent = enabled ? '已开启' : '未开启';
+    }
+    if (!dailyCapDirty && document.activeElement !== dailyMaxEl) {
+        dailyMaxEl.value = formatDailyMInput(dailyMaxTokens);
+    }
+    enabledEl.disabled = dailyCapSaving;
+    saveBtn.disabled = dailyCapSaving;
+
+    if (!dailyCapSaving) {
+        statusEl.classList.remove('is-reserved', 'is-healthy');
+        const soldM = formatTokensM(todayMarketTokens);
+        const capM = dailyMaxTokens > 0 ? `${formatDailyMInput(dailyMaxTokens)}M` : '不限';
+        if (dailyCapError) {
+            statusEl.textContent = dailyCapError;
+        } else if (!enabled) {
+            statusEl.textContent = `上限保护已关闭 · 今日对外已售 ${soldM}`;
+        } else if (dailyCapReached) {
+            statusEl.classList.add('is-reserved');
+            statusEl.textContent = `已达今日对外上限（${soldM} / ${capM}），次日 0 点自动恢复，本机自用不受影响`;
+        } else {
+            statusEl.classList.add('is-healthy');
+            statusEl.textContent = `今日对外已售 ${soldM} / ${capM}（0 表示不限，不影响本机调用）`;
+        }
+    }
+}
+
+async function saveDailyCapConfig(nextEnabled) {
+    const statusEl = $('#daily-cap-status-text');
+    const dailyRaw = String($('#daily-cap-m')?.value ?? '').trim();
+    const dailyM = dailyRaw === '' ? 0 : Number(dailyRaw);
+    if (!Number.isFinite(dailyM) || dailyM < 0 || dailyM > 100000) {
+        dailyCapError = '每日上限须在 0–100000M 之间（0 表示不限）';
+        const savedEnabled = Boolean(
+            nodeSnapshot?.quota_guard?.enabled
+                ?? nodeSnapshot?.config?.quota_guard?.enabled
+                ?? config?.quota_guard?.enabled
+                ?? true
+        );
+        const enabledEl = $('#daily-cap-enabled');
+        if (enabledEl) enabledEl.checked = savedEnabled;
+        const toggleLabel = $('#daily-cap-toggle-label');
+        if (toggleLabel) toggleLabel.textContent = savedEnabled ? '已开启' : '未开启';
+        if (statusEl) statusEl.textContent = dailyCapError;
+        return;
+    }
+    const dailyMaxTokens = Math.round(dailyM * 1e6);
+    dailyCapError = '';
+    dailyCapSaving = true;
+    if (statusEl) statusEl.textContent = '正在保存每日上限…';
+    try {
+        const fresh = await api('/api/config');
+        delete fresh.cat_relay;
+        const prevQg = fresh.quota_guard || {};
+        fresh.quota_guard = {
+            enabled: Boolean(nextEnabled),
+            max_5h_used_percent: Number.isInteger(prevQg.max_5h_used_percent) ? prevQg.max_5h_used_percent : 70,
+            max_7d_used_percent: Number.isInteger(prevQg.max_7d_used_percent) ? prevQg.max_7d_used_percent : 85,
+            monthly_subscription_usd: Number.isFinite(Number(prevQg.monthly_subscription_usd)) ? Number(prevQg.monthly_subscription_usd) : 20,
+            daily_max_tokens: dailyMaxTokens,
+        };
+        await api('/api/config', fresh);
+        config = fresh;
+        dailyCapDirty = false;
+        $('#daily-cap-toggle-label').textContent = nextEnabled ? '已开启' : '未开启';
+        const capDesc = dailyMaxTokens > 0 ? `${formatDailyMInput(dailyMaxTokens)}M` : '不限';
+        notify(
+            nextEnabled
+                ? `已保存每日对外 Token 上限（${capDesc}）。`
+                : '已关闭每日对外 Token 上限保护。',
+            statusEl
+        );
+        await refresh();
+    } catch (error) {
+        dailyCapError = error.message || '保存每日上限失败';
+        if (statusEl) statusEl.textContent = dailyCapError;
+    } finally {
+        dailyCapSaving = false;
+        if (nodeSnapshot) renderDailyCapBar(nodeSnapshot);
+    }
+}
+
+$('#daily-cap-m')?.addEventListener('input', () => {
+    dailyCapDirty = true;
+    dailyCapError = '';
+});
+$('#daily-cap-enabled')?.addEventListener('change', event => {
+    void saveDailyCapConfig(event.target.checked);
+});
+$('#daily-cap-save')?.addEventListener('click', () => {
+    void saveDailyCapConfig($('#daily-cap-enabled')?.checked);
+});
 
 async function saveQuotaGuardConfig(nextEnabled) {
     const statusEl = $('#quota-guard-status-text');
@@ -3515,7 +3684,7 @@ function gatewayQuoteFor(row, offer) {
     return matches.find(q => q.approved) || matches[0] || null;
 }
 
-async function toggleBidSelling(row, bid, enable) {
+async function toggleBidSelling(row, bid, enable, opts = {}) {
     if (bidTogglingModels.has(row.id)) return;
     const feedback = $('#quote-feedback');
     if (enable && !nodeSnapshot?.binding) {
@@ -3540,8 +3709,19 @@ async function toggleBidSelling(row, bid, enable) {
                     use_platform_bid: true
                 }]);
                 let result;
+                let submitted = [];
+                let skippedCount = 0;
                 try {
                     result = await api('/api/quotes/submit', { models: [row.id], use_platform_bid: true });
+                    submitted = Array.isArray(result?.quotes) ? result.quotes : [];
+                    skippedCount = Number(result?.skipped || 0);
+                    if (submitted.length === 0 && skippedCount === 0) {
+                        const blockedList = Array.isArray(result?.blocked) ? result.blocked : [];
+                        const pendingList = Array.isArray(result?.pending_models) ? result.pending_models : [];
+                        const reason = blockedList[0]?.reason
+                            || (pendingList.length ? '该模型已有待审核报价，请等待审核完成' : '未提交任何有效报价，请检查连接状态后重试');
+                        throw Error(reason);
+                    }
                 } catch (submitError) {
                     try {
                         await updateSingleOfferConfig(
@@ -3563,12 +3743,15 @@ async function toggleBidSelling(row, bid, enable) {
                     await refresh().catch(() => {});
                     throw submitError;
                 }
-                const submitted = Array.isArray(result?.quotes) ? result.quotes : [];
-                const autoApproved = submitted.some(q => q.approved === true || q.status === 'approved') || (result?.skipped > 0);
+                const autoApproved = submitted.some(q => q.approved === true || q.status === 'approved') || skippedCount > 0;
                 if (autoApproved) sessionAutoApproved.add(row.id);
                 await loadGatewayAccount('quotes');
                 const label = row.sourceModel || row.id;
-                notify(autoApproved ? `已开启 ${label} 接单，平台统一收购价已自动生效。` : `已按平台统一收购价开启 ${label}。`, feedback);
+                if (opts.upgrade) {
+                    notify(autoApproved ? `已将 ${label} 切换为平台统一收购价并生效。` : `已提交 ${label} 切换统一收购价申请。`, feedback);
+                } else {
+                    notify(autoApproved ? `已开启 ${label} 接单，平台统一收购价已自动生效。` : `已按平台统一收购价开启 ${label}。`, feedback);
+                }
             } else {
                 await updateSingleOfferConfig(
                     o => (o.provider === row.provider && o.upstream_model === row.upstreamId) || o.model === row.id,
@@ -3595,16 +3778,18 @@ async function toggleBidSelling(row, bid, enable) {
 function renderDiscovered(snapshot) {
     const rows = quoteCandidates(snapshot);
     const binding = bindingIdentity(snapshot.binding);
+    const bindingCurrency = String(snapshot?.binding?.currency || 'USD').trim().toUpperCase();
     const masterPaused = Boolean(snapshot?.config?.paused ?? config?.paused);
     const knownQuotes = gatewayAccount?.binding === binding ? (gatewayAccount?.account?.quotes || []) : [];
     const signature = JSON.stringify([
         binding,
+        bindingCurrency,
         masterPaused,
         Boolean(snapshot.oauth_market_allowed),
         rows,
         config.offers,
         marketPricing.revision,
-        knownQuotes.map(q => [q.model, q.approved, q.enabled]),
+        knownQuotes.map(q => [q.model, q.approved, q.enabled, quoteUsesPlatformBid(q)]),
         [...bidTogglingModels],
         [...sessionAutoApproved]
     ]);
@@ -3652,7 +3837,9 @@ function renderDiscovered(snapshot) {
         const bid = lookupPlatformBid(r);
         const gwQuote = gatewayQuoteFor(r, offer);
         const isEnabled = Boolean(offer && offer.enabled);
-        const isApproved = Boolean((gwQuote && gwQuote.approved) || sessionAutoApproved.has(r.id));
+        const connDisabled = r.enabled === false;
+        const isLegacyFixed = isEnabled && (!offer.use_platform_bid || (gwQuote ? !quoteUsesPlatformBid(gwQuote) : false));
+        const isApproved = Boolean((gwQuote && gwQuote.approved) || (!isLegacyFixed && sessionAutoApproved.has(r.id)));
         const busy = bidTogglingModels.has(r.id);
 
         // Col 1: Model + Protocol badge + Account source
@@ -3671,19 +3858,25 @@ function renderDiscovered(snapshot) {
         head.append(name, pill);
         const meta = document.createElement('small');
         meta.className = 'bid-source-meta';
-        meta.textContent = sourceLabelText(r) + (r.enabled === false ? ' · 连接已停用' : '');
+        meta.textContent = sourceLabelText(r) + (connDisabled ? ' · 连接已停用' : '');
         tdModel.append(head, meta);
 
-        // Col 2: Unified Platform Bid
+        // Col 2: Unified Platform Bid (or Legacy Fixed Quote notice)
         const tdPrice = document.createElement('td');
         tdPrice.className = 'bid-price-col';
         if (bid) {
             const rateLine = document.createElement('span');
             rateLine.className = 'bid-rate-line';
-            rateLine.textContent = `平台统一收购价：输入 $${formatBidDisplay(bid.input)} / 输出 $${formatBidDisplay(bid.output)} / 1M`;
+            rateLine.textContent = `平台统一收购价：输入 ${formatBidPrice(bid.input, bid.currency)} / 输出 ${formatBidPrice(bid.output, bid.currency)} / 1M`;
             const rateSub = document.createElement('small');
-            rateSub.className = 'bid-rate-sub';
-            rateSub.textContent = '随平台调价自动生效';
+            rateSub.className = 'bid-rate-sub' + (isLegacyFixed ? ' is-legacy-fixed' : '');
+            if (isLegacyFixed) {
+                const fixedIn = formatBidPrice(offer.input_price_per_m, bindingCurrency);
+                const fixedOut = formatBidPrice(offer.output_price_per_m, bindingCurrency);
+                rateSub.textContent = `当前固定报价：输入 ${fixedIn} / 输出 ${fixedOut} / 1M · 未随平台调价`;
+            } else {
+                rateSub.textContent = '随平台调价自动生效';
+            }
             tdPrice.append(rateLine, rateSub);
         } else {
             const label = document.createElement('span');
@@ -3694,9 +3887,17 @@ function renderDiscovered(snapshot) {
                     ? '平台收购价同步失败，请刷新重试'
                     : '平台暂未开放此模型收购价';
             tdPrice.append(label);
+            if (isLegacyFixed) {
+                const fixedSub = document.createElement('small');
+                fixedSub.className = 'bid-rate-sub is-legacy-fixed';
+                const fixedIn = formatBidPrice(offer.input_price_per_m, bindingCurrency);
+                const fixedOut = formatBidPrice(offer.output_price_per_m, bindingCurrency);
+                fixedSub.textContent = `当前固定报价：输入 ${fixedIn} / 输出 ${fixedOut} / 1M`;
+                tdPrice.append(fixedSub);
+            }
         }
 
-        // Col 3: Single 1-Click Toggle
+        // Col 3: Single 1-Click Toggle (plus explicit upgrade CTA for legacy fixed-price quotes)
         const tdAction = document.createElement('td');
         tdAction.className = 'bid-action-col';
         const actionWrap = document.createElement('div');
@@ -3705,9 +3906,15 @@ function renderDiscovered(snapshot) {
         if (isEnabled) {
             const badge = document.createElement('span');
             badge.className = 'state-badge';
-            if (masterPaused) {
+            if (connDisabled) {
+                window.modelcatVisuals.stateBadge(badge, 'paused', '连接已停用');
+                badge.title = '关联模型连接已停用，暂停对外接单';
+            } else if (masterPaused) {
                 window.modelcatVisuals.stateBadge(badge, 'paused', '已随总开关暂停');
                 badge.classList.add('is-master-paused');
+            } else if (isLegacyFixed) {
+                window.modelcatVisuals.stateBadge(badge, 'pending', '固定报价接单中');
+                badge.title = '当前仍按历史固定报价接单，点击「切换统一收购价」即可跟随平台实时调价';
             } else {
                 window.modelcatVisuals.stateBadge(
                     badge,
@@ -3715,25 +3922,44 @@ function renderDiscovered(snapshot) {
                     isApproved ? '接单中' : '已开启'
                 );
             }
+            actionWrap.append(badge);
+
+            if (isLegacyFixed && !connDisabled) {
+                const upgradeBtn = document.createElement('button');
+                upgradeBtn.type = 'button';
+                upgradeBtn.className = 'primary bid-toggle-btn';
+                upgradeBtn.disabled = busy || !bid || !snapshot.binding;
+                upgradeBtn.textContent = busy ? '切换中…' : '切换统一收购价';
+                upgradeBtn.title = !snapshot.binding
+                    ? '请先前往「节点绑定」绑定平台节点'
+                    : !bid
+                        ? '平台暂未公布此模型的统一收购价'
+                        : '将此历史固定报价升级为平台统一收购价并自动随平台调价生效';
+                upgradeBtn.onclick = () => void toggleBidSelling(r, bid, true, { upgrade: true });
+                actionWrap.append(upgradeBtn);
+            }
+
             const btn = document.createElement('button');
             btn.type = 'button';
-            btn.className = masterPaused ? 'quiet-button bid-toggle-btn' : 'bid-toggle-btn is-active';
+            btn.className = (masterPaused || connDisabled || isLegacyFixed)
+                ? 'quiet-button bid-toggle-btn'
+                : 'bid-toggle-btn is-active';
             btn.setAttribute('aria-pressed', 'true');
             btn.disabled = busy;
             btn.textContent = busy ? '处理中…' : '关闭接单';
             btn.title = masterPaused ? '接单总开关已暂停；点击可关闭此模型接单' : '点击关闭此模型对外接单';
             btn.onclick = () => void toggleBidSelling(r, bid, false);
-            actionWrap.append(badge, btn);
+            actionWrap.append(btn);
         } else {
             const btn = document.createElement('button');
             btn.type = 'button';
             btn.className = 'primary bid-toggle-btn';
             btn.setAttribute('aria-pressed', 'false');
-            btn.disabled = busy || r.enabled === false || !bid || !snapshot.binding;
+            btn.disabled = busy || connDisabled || !bid || !snapshot.binding;
             btn.textContent = busy ? '开启中…' : '开启接单';
             btn.title = !snapshot.binding
                 ? '请先前往「节点绑定」绑定平台节点'
-                : r.enabled === false
+                : connDisabled
                     ? '请先在「模型配置」启用此连接'
                     : !bid
                         ? '平台暂未公布此模型的统一收购价'
@@ -3850,7 +4076,7 @@ function showPage(tab, focus = false, fromHost = false, traceReturn = false, pre
     if (tab === 'network' && token) void loadCatRelaySettings(true);
     if (tab === 'seller' && token) {
         void loadMarketPricing();
-        if (nodeSnapshot?.binding?.node_id && gatewayAccount?.binding !== bindingIdentity(nodeSnapshot.binding)) {
+        if (nodeSnapshot?.binding?.node_id && (gatewayAccount?.binding !== bindingIdentity(nodeSnapshot.binding) || !gatewayAccount?.account)) {
             void loadGatewayAccount('quotes');
         }
     }

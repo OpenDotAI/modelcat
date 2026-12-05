@@ -143,6 +143,7 @@ pub struct App {
     pub accounts: RwLock<Vec<Account>>,
     pub ollama_models: RwLock<Vec<crate::ollama::Model>>,
     pub pool: Arc<Mutex<AccountPool>>,
+    pub local_pool: Arc<Mutex<AccountPool>>,
     pub proxy_clients: Arc<crate::net_policy::ProxyClientCache>,
     pub singbox: Arc<crate::singbox_engine::SingBoxManager>,
     pub cat_relays: Arc<crate::cat_relay::CatRelayManager>,
@@ -173,6 +174,7 @@ pub struct App {
     pub warmup_state: Mutex<crate::warmup::WarmupRuntimeState>,
     pub warmup_run_lock: tokio::sync::Mutex<()>,
     pub daily_market_tokens: Mutex<(String, u64)>,
+    pub(crate) pending_quote_disables: Mutex<std::collections::BTreeSet<String>>,
 }
 impl App {
     pub async fn open() -> Result<Arc<Self>> {
@@ -273,6 +275,7 @@ impl App {
             accounts: RwLock::new(accounts),
             ollama_models: RwLock::new(ollama_models),
             pool: Arc::new(Mutex::new(AccountPool::new(Strategy::RoundRobin))),
+            local_pool: Arc::new(Mutex::new(AccountPool::new(Strategy::RoundRobin))),
             proxy_clients: Arc::new(crate::net_policy::ProxyClientCache::new()),
             singbox,
             cat_relays,
@@ -303,6 +306,7 @@ impl App {
             warmup_state: Default::default(),
             warmup_run_lock: Default::default(),
             daily_market_tokens: Mutex::new((today_key, initial_market_tokens)),
+            pending_quote_disables: Default::default(),
         });
         let _ = app.sanitize_ineligible_market_offers().await?;
         app.rebuild().await;
@@ -313,27 +317,48 @@ impl App {
         oauth_market_env_allowed()
     }
 
-    /// Disable any saved enabled market offers whose source is ineligible for public market
-    /// selling (while keeping `local_catalog()` and all local connections 100% intact).
+    /// Disable any saved enabled market offers whose source is permanently ineligible for public
+    /// market selling (while preserving transiently unavailable official API offers and keeping
+    /// `local_catalog()` and all local connections 100% intact).
     pub(crate) async fn sanitize_ineligible_market_offers(&self) -> Result<usize> {
-        let mut cfg = self.config.read().await.clone();
+        let cfg_snapshot = self.config.read().await.clone();
+        let ollama_snapshot = self.ollama_models.read().await.clone();
+        let accounts_snapshot = if self.vm_workspace {
+            Vec::new()
+        } else {
+            self.accounts.read().await.clone()
+        };
+        let mut cfg = cfg_snapshot.clone();
         let mut disabled = 0usize;
         for offer in &mut cfg.offers {
             if !offer.enabled {
                 continue;
             }
-            if let Err(reason) = self
-                .market_source_allowed(&offer.provider, &offer.upstream_model)
-                .await
-            {
-                tracing::info!(
-                    model = %offer.model,
-                    provider = %offer.provider,
-                    reason,
-                    "disabling ineligible saved market offer"
-                );
-                offer.enabled = false;
-                disabled += 1;
+            if let Err(err) = self.market_source_allowed_with_snapshots(
+                &offer.provider,
+                &offer.upstream_model,
+                Some(&offer.wire),
+                &cfg_snapshot,
+                &ollama_snapshot,
+                &accounts_snapshot,
+            ) {
+                if err.is_policy_local_only() {
+                    tracing::info!(
+                        model = %offer.model,
+                        provider = %offer.provider,
+                        reason = err.message(),
+                        "disabling policy-ineligible saved market offer"
+                    );
+                    offer.enabled = false;
+                    disabled += 1;
+                } else {
+                    tracing::debug!(
+                        model = %offer.model,
+                        provider = %offer.provider,
+                        reason = err.message(),
+                        "preserving transiently unavailable market offer on startup"
+                    );
+                }
             }
         }
         if disabled > 0 {
@@ -343,6 +368,95 @@ impl App {
             *self.config.write().await = cfg;
         }
         Ok(disabled)
+    }
+
+    pub(crate) fn clear_pending_quote_disable(&self, model: &str) {
+        self.pending_quote_disables
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(model);
+    }
+
+    pub(crate) fn clear_all_pending_quote_disables(&self) {
+        self.pending_quote_disables
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    pub(crate) fn has_pending_quote_disables(&self) -> bool {
+        !self
+            .pending_quote_disables
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
+    /// Notify CAT gateway to disable quotes, serialized with `quote_submission` so a concurrent
+    /// `submit_quotes` cannot race with or overwrite the disable. Any transient failure is logged
+    /// at `warn!` and queued in `pending_quote_disables` for retry on next WS reconnect / status sync.
+    pub(crate) async fn disable_gateway_quotes(
+        &self,
+        models: Vec<String>,
+        context: &'static str,
+    ) -> Vec<String> {
+        if models.is_empty() {
+            return Vec::new();
+        }
+        let _batch = self.quote_submission.lock().await;
+        let Some(binding) = self.binding.read().await.clone() else {
+            return Vec::new();
+        };
+        let mut failed = Vec::new();
+        for model in models {
+            let re_enabled = self
+                .config
+                .read()
+                .await
+                .offers
+                .iter()
+                .any(|o| o.model == model && o.enabled);
+            if re_enabled {
+                self.clear_pending_quote_disable(&model);
+                continue;
+            }
+            match crate::gateway::disable_quote(&binding, &model).await {
+                Ok(()) => {
+                    self.clear_pending_quote_disable(&model);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        model = %model,
+                        context,
+                        error = %err,
+                        "CAT quote disable failed; queued for retry"
+                    );
+                    self.pending_quote_disables
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(model.clone());
+                    failed.push(model);
+                }
+            }
+        }
+        failed
+    }
+
+    /// Retry any previously failed CAT quote disables (invoked on WS reconnect and status sync).
+    pub(crate) async fn flush_pending_quote_disables(&self) {
+        let pending: Vec<String> = self
+            .pending_quote_disables
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        let _ = self
+            .disable_gateway_quotes(pending, "retry_pending_disable")
+            .await;
     }
     pub fn data_dir_path(&self) -> PathBuf {
         self.data_dir.clone()
@@ -643,53 +757,86 @@ impl App {
         Ok(())
     }
     pub async fn rebuild(&self) {
-        let cfg = self.config.read().await;
-        let accounts = self.accounts.read().await;
+        let cfg = self.config.read().await.clone();
+        let accounts = self.accounts.read().await.clone();
         let allow_oauth_market = self.oauth_market_allowed();
-        let runtime = accounts
-            .iter()
-            .filter(|_| !self.vm_workspace)
-            .map(|a| {
-                let models: Vec<_> = cfg
+        let mut market_runtime = Vec::new();
+        let mut local_runtime = Vec::new();
+        for a in accounts.iter().filter(|a| !self.vm_workspace && a.enabled) {
+            let market_models: Vec<_> = cfg
+                .offers
+                .iter()
+                .filter(|o| {
+                    o.enabled
+                        && o.provider == a.provider
+                        && (a.models_checked_at.is_none()
+                            || a.models.contains(&o.upstream_model))
+                })
+                .map(|o| o.upstream_model.clone())
+                .collect();
+            let market_eligible = match a.provider.as_str() {
+                "claude" => false,
+                "codex" | "kiro" => allow_oauth_market,
+                "custom" => a
+                    .upstream_base
+                    .as_deref()
+                    .and_then(crate::connections::normalize_origin)
+                    .as_deref()
+                    == Some("https://api.openai.com"),
+                _ => false,
+            };
+            let mut m =
+                asale_client_core::pool::AccountRuntime::new(&a.provider, &a.id, &a.token_ref)
+                    .with_models(&market_models);
+            m.sell_enabled = market_eligible && !market_models.is_empty();
+            m.sell_models = if market_eligible {
+                market_models
+            } else {
+                Vec::new()
+            };
+            m.expires_at = a.expires_at;
+            m.upstream_account_id = a.upstream_account_id.clone();
+            m.upstream_base = a.upstream_base.clone();
+            m.upstream_wire = Some(asale_protocol::ids::Wire::Responses);
+            m.upstream_responses = true;
+            m.concurrency_max = cfg.concurrency as u32;
+            market_runtime.push(m);
+
+            let mut local_models: Vec<String> = if a.models_checked_at.is_some() {
+                a.models.clone()
+            } else {
+                let mut ms: Vec<String> = cfg
                     .offers
                     .iter()
-                    .filter(|o| {
-                        o.enabled
-                            && o.provider == a.provider
-                            && (a.models_checked_at.is_none()
-                                || a.models.contains(&o.upstream_model))
-                    })
+                    .filter(|o| o.provider == a.provider)
                     .map(|o| o.upstream_model.clone())
                     .collect();
-                let market_eligible = match a.provider.as_str() {
-                    "claude" => false,
-                    "codex" | "kiro" => allow_oauth_market,
-                    "custom" => a
-                        .upstream_base
-                        .as_deref()
-                        .and_then(crate::connections::normalize_origin)
-                        .as_deref()
-                        == Some("https://api.openai.com"),
-                    _ => false,
-                };
-                let mut r =
-                    asale_client_core::pool::AccountRuntime::new(&a.provider, &a.id, &a.token_ref)
-                        .with_models(&models);
-                r.sell_enabled = a.enabled && market_eligible;
-                r.sell_models = if market_eligible { models } else { Vec::new() };
-                r.expires_at = a.expires_at;
-                r.upstream_account_id = a.upstream_account_id.clone();
-                r.upstream_base = a.upstream_base.clone();
-                r.upstream_wire = Some(asale_protocol::ids::Wire::Responses);
-                r.upstream_responses = true;
-                r.concurrency_max = cfg.concurrency as u32;
-                r
-            })
-            .collect();
+                ms.extend(a.models.iter().cloned());
+                ms
+            };
+            local_models.sort_unstable();
+            local_models.dedup();
+            let mut l =
+                asale_client_core::pool::AccountRuntime::new(&a.provider, &a.id, &a.token_ref)
+                    .with_models(&local_models);
+            l.sell_enabled = !local_models.is_empty();
+            l.sell_models = local_models;
+            l.expires_at = a.expires_at;
+            l.upstream_account_id = a.upstream_account_id.clone();
+            l.upstream_base = a.upstream_base.clone();
+            l.upstream_wire = Some(asale_protocol::ids::Wire::Responses);
+            l.upstream_responses = true;
+            l.concurrency_max = cfg.concurrency as u32;
+            local_runtime.push(l);
+        }
         self.pool
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .set_accounts(runtime);
+            .set_accounts(market_runtime);
+        self.local_pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_accounts(local_runtime);
     }
     /// O(1) read of today's cumulative outbound market/gateway tokens (input + output + cache).
     ///

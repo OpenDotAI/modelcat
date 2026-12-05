@@ -404,6 +404,12 @@ pub(crate) fn claude_view(cfg: &Config) -> Value {
 }
 
 async fn status(State(app): State<Arc<App>>) -> Response {
+    if app.has_pending_quote_disables() && app.binding.read().await.is_some() {
+        let retry_app = app.clone();
+        tokio::spawn(async move {
+            retry_app.flush_pending_quote_disables().await;
+        });
+    }
     let accounts = if app.vm_workspace { vec![] } else { app.accounts.read().await.clone() };
     let cfg = app.config.read().await.clone();
     let binding = app.binding.read().await.clone();
@@ -553,15 +559,16 @@ async fn save_config(State(app): State<Arc<App>>, Json(mut raw): Json<Value>) ->
         if !offer.enabled {
             continue;
         }
-        match app
-            .market_source_allowed(&offer.provider, &offer.upstream_model)
-            .await
-        {
+        match app.market_source_allowed_for_offer(offer).await {
             Ok(meta) => {
                 offer.source_kind = meta.source_kind.as_str().to_owned();
             }
-            Err(_) => {
+            Err(err) if err.is_policy_local_only() => {
                 offer.enabled = false;
+            }
+            Err(_) => {
+                // Preserve valid official API offers when their connection or Claude API is
+                // only transiently paused/unavailable.
             }
         }
     }
@@ -587,16 +594,17 @@ async fn save_config(State(app): State<Arc<App>>, Json(mut raw): Json<Value>) ->
             } else if prev_proxy != next_proxy {
                 app.proxy_clients.clear_canaries();
             }
-            if !newly_disabled.is_empty() {
-                if let Some(binding) = app.binding.read().await.clone() {
-                    for model in newly_disabled {
-                        if let Err(err) = gateway::disable_quote(&binding, &model).await {
-                            tracing::debug!(model = %model, error = %err, "best-effort CAT quote disable failed");
-                        }
-                    }
-                }
+            for model in &next_enabled_models {
+                app.clear_pending_quote_disable(model);
             }
-            Json(json!({"ok":true})).into_response()
+            let disable_warnings = app
+                .disable_gateway_quotes(newly_disabled, "save_config")
+                .await;
+            if disable_warnings.is_empty() {
+                Json(json!({"ok":true})).into_response()
+            } else {
+                Json(json!({"ok":true,"disable_warnings":disable_warnings})).into_response()
+            }
         }
         Err(e) => error(e),
     }
@@ -1076,6 +1084,7 @@ async fn bind(State(app): State<Arc<App>>, Json(binding): Json<Binding>) -> Resp
     {
         Ok(()) => {
             *app.binding.write().await = Some(binding);
+            app.clear_all_pending_quote_disables();
             app.shutdown_cat_relays();
             Json(json!({"ok":true})).into_response()
         }
@@ -1159,6 +1168,20 @@ async fn save_quotes(State(app): State<Arc<App>>, Json(edits): Json<Vec<crate::o
     }
 }
 async fn submit_quotes(State(app): State<Arc<App>>, Json(selection): Json<Value>) -> Response {
+    let selected_models: Option<Vec<String>> = match selection.get("models") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return error("models 参数须为字符串数组");
+                };
+                out.push(s.to_owned());
+            }
+            Some(out)
+        }
+        Some(_) => return error("models 参数须为数组"),
+    };
     let _batch = app.quote_submission.lock().await;
     let Some(binding) = app.binding.read().await.clone() else { return error("请先绑定节点"); };
     let account = match gateway::bound_account(&binding).await {
@@ -1172,48 +1195,72 @@ async fn submit_quotes(State(app): State<Arc<App>>, Json(selection): Json<Value>
     };
     let requested_platform_bid = selection["use_platform_bid"].as_bool();
     let mut skipped = 0;
-    let offers = app.config.read().await.offers.clone();
+    let target_models: Vec<String> = app
+        .config
+        .read()
+        .await
+        .offers
+        .iter()
+        .filter(|o| {
+            o.enabled
+                && selected_models
+                    .as_ref()
+                    .is_none_or(|models| models.iter().any(|m| m == &o.model))
+        })
+        .map(|o| o.model.clone())
+        .collect();
     let mut results = vec![];
     let mut pending = Vec::new();
     let mut blocked: Vec<(String, &'static str)> = Vec::new();
-    for o in offers.iter().filter(|o| {
-        o.enabled
-            && selection["models"]
-                .as_array()
-                .is_none_or(|models| models.iter().any(|m| m.as_str() == Some(o.model.as_str())))
-    }) {
-        let meta = match app
-            .market_source_allowed(&o.provider, &o.upstream_model)
+    for target_model in target_models {
+        // Re-read current config.offers before each HTTP submission so a concurrent disable
+        // can never be overwritten by a stale submit snapshot.
+        let Some(o) = app
+            .config
+            .read()
             .await
-        {
+            .offers
+            .iter()
+            .find(|offer| offer.model == target_model && offer.enabled)
+            .cloned()
+        else {
+            continue;
+        };
+        let meta = match app.market_source_allowed_for_offer(&o).await {
             Ok(meta) => meta,
-            Err(reason) => {
-                blocked.push((o.model.clone(), reason));
+            Err(err) => {
+                blocked.push((o.model.clone(), err.message()));
                 continue;
             }
         };
         let use_platform_bid = requested_platform_bid.unwrap_or(o.use_platform_bid);
         let micros = |price: &str| price.parse::<f64>().ok().map(|n| (n * 1e6).round() as i64);
+        fn norm_wire(raw: &str) -> &str {
+            raw.trim()
+        }
         let active = existing.iter().filter(|q| {
-            q["node_id"] == binding.node_id && q["enabled"] == true && q["model"] == o.model
+            q["node_id"] == binding.node_id
+                && q["enabled"].as_bool() != Some(false)
+                && q["model"] == o.model
         });
-        let same_quote = |q: &Value| {
-            q["currency"] == binding.currency && q["provider"] == o.provider &&
-            q["upstream_model"] == o.upstream_model &&
-            q["wire"].as_str().unwrap_or("") == o.wire &&
-            q["input_micros_per_m"].as_i64() == micros(&o.input_price_per_m) &&
-            q["output_micros_per_m"].as_i64() == micros(&o.output_price_per_m)
-        };
         let existing_uses_platform_bid = |q: &Value| {
             q["use_platform_bid"].as_bool() == Some(true)
                 || q["pricing_mode"].as_str() == Some("platform_bid")
+        };
+        let same_quote = |q: &Value| {
+            !existing_uses_platform_bid(q)
+                && q["currency"] == binding.currency
+                && q["provider"] == o.provider
+                && q["upstream_model"] == o.upstream_model
+                && norm_wire(q["wire"].as_str().unwrap_or("")) == norm_wire(&o.wire)
+                && q["input_micros_per_m"].as_i64() == micros(&o.input_price_per_m)
+                && q["output_micros_per_m"].as_i64() == micros(&o.output_price_per_m)
         };
         let same_platform_bid_quote = |q: &Value| {
             q["currency"] == binding.currency
                 && q["provider"] == o.provider
                 && q["upstream_model"] == o.upstream_model
-                && q["wire"].as_str().unwrap_or("") == o.wire
-                && q["approved"] == true
+                && norm_wire(q["wire"].as_str().unwrap_or("")) == norm_wire(&o.wire)
                 && existing_uses_platform_bid(q)
                 && q["source_kind"].as_str() == Some(meta.source_kind.as_str())
         };
@@ -1228,18 +1275,32 @@ async fn submit_quotes(State(app): State<Arc<App>>, Json(selection): Json<Value>
                 same_quote(q)
             }
         }) {
+            app.clear_pending_quote_disable(&o.model);
             skipped += 1;
             continue;
         }
-        match gateway::submit_quote_with_bid(&binding, o, use_platform_bid, Some(&meta)).await {
-            Ok(v) => results.push(v),
+        match gateway::submit_quote_with_bid(&binding, &o, use_platform_bid, Some(&meta)).await {
+            Ok(v) => {
+                app.clear_pending_quote_disable(&o.model);
+                results.push(v);
+            }
             Err(e) => return error(format!("报价 {} 提交失败（已提交 {} 项）：{e}", o.model, results.len())),
         }
     }
     if results.is_empty() && skipped == 0 && pending.is_empty() && !blocked.is_empty() {
         return error(blocked[0].1);
     }
-    Json(json!({"quotes":results,"skipped":skipped,"pending_models":pending})).into_response()
+    let blocked_json: Vec<Value> = blocked
+        .into_iter()
+        .map(|(model, reason)| json!({"model": model, "reason": reason}))
+        .collect();
+    Json(json!({
+        "quotes": results,
+        "skipped": skipped,
+        "pending_models": pending,
+        "blocked": blocked_json,
+    }))
+    .into_response()
 }
 async fn market_pricing(State(app): State<Arc<App>>) -> Response {
     let Some(binding) = app.binding.read().await.clone() else {
@@ -1635,9 +1696,20 @@ async fn local_proxy_with_trace(
         )
         .await;
     }
-    let connection_alias = app.config.read().await.offers.iter()
-        .find(|offer| offer.enabled && offer.model == model && connections::is_model_id(&offer.upstream_model))
-        .map(|offer| offer.upstream_model.clone());
+    let connection_alias = {
+        let cfg = app.config.read().await;
+        cfg.offers
+            .iter()
+            .find(|offer| offer.enabled && offer.model == model && connections::is_model_id(&offer.upstream_model))
+            .or_else(|| {
+                cfg.offers.iter().find(|offer| {
+                    offer.model == model
+                        && connections::is_model_id(&offer.upstream_model)
+                        && connections::can_serve(&offer.provider, &offer.upstream_model)
+                })
+            })
+            .map(|offer| offer.upstream_model.clone())
+    };
     if let Some(id) = connection_alias {
         return connections::proxy(app, &id, uri.path(), request).await;
     }
@@ -1699,8 +1771,14 @@ fn claude_error(status: StatusCode, error: impl std::fmt::Display) -> Response {
 }
 
 pub(crate) async fn trial_saved_model(app: Arc<App>, model: &str, prompt: &str, trace: Option<uuid::Uuid>, stream: bool) -> Response {
-    let offer = app.config.read().await.offers.iter()
-        .find(|offer| offer.enabled && offer.model == model).cloned();
+    let offer = {
+        let cfg = app.config.read().await;
+        cfg.offers
+            .iter()
+            .find(|offer| offer.enabled && offer.model == model)
+            .or_else(|| cfg.offers.iter().find(|offer| offer.model == model))
+            .cloned()
+    };
     if let Some(offer) = &offer {
         if connections::is_model_id(&offer.upstream_model) {
             return connections::run_trial_with_trace(app, &offer.upstream_model, prompt, trace, stream).await;
@@ -1767,30 +1845,44 @@ async fn local_request(
         return claude_error(StatusCode::NOT_FOUND, "token counting is unavailable for this model");
     }
     let cfg = app.config.read().await.clone();
-    let Some(offer) = cfg
+    let resolved_pair: Option<(String, String)> = cfg
         .offers
         .iter()
         .find(|o| o.enabled && (o.model == model || o.upstream_model == model))
-        .cloned()
-    else {
-        if app.vm_workspace
-            && cfg.offers.iter().any(|o| {
-                (o.model == model || o.upstream_model == model)
-                    && !connections::is_model_id(&o.upstream_model)
-            })
-        {
-            return claude_error(
-                StatusCode::FORBIDDEN,
-                "请在「模型配置」连接 Claude API Key 或登记 Ollama 模型。",
-            );
+        .or_else(|| {
+            cfg.offers
+                .iter()
+                .find(|o| o.model == model || o.upstream_model == model)
+        })
+        .map(|o| (o.provider.clone(), o.upstream_model.clone()))
+        .or_else(|| None);
+    let (offer_provider, offer_upstream_model) = match resolved_pair {
+        Some(pair) => pair,
+        None => {
+            let legacy_match = if !app.vm_workspace {
+                app.accounts
+                    .read()
+                    .await
+                    .iter()
+                    .find(|a| a.enabled && a.models.iter().any(|m| m == &model))
+                    .map(|a| (a.provider.clone(), model.clone()))
+            } else {
+                None
+            };
+            match legacy_match {
+                Some(pair) => pair,
+                None => return error("model is not configured"),
+            }
         }
-        return error("model is not configured");
     };
-    if !app.local_source_allowed(&offer.provider, &offer.upstream_model).await {
+    if !app
+        .local_source_allowed(&offer_provider, &offer_upstream_model)
+        .await
+    {
         return claude_error(StatusCode::FORBIDDEN, "请在「模型配置」连接 Claude API Key 或登记 Ollama 模型。");
     }
-    if (uri.path() == "/v1/messages") != (offer.provider == "claude") {
-        if offer.provider != "custom" && offer.provider != "kiro" {
+    if (uri.path() == "/v1/messages") != (offer_provider == "claude") {
+        if offer_provider != "custom" && offer_provider != "kiro" {
             return error("request protocol does not match model provider");
         }
     }
@@ -1799,19 +1891,19 @@ async fn local_request(
         .as_i64()
         .or(body["max_tokens"].as_i64())
         .unwrap_or(4096);
-    if !(1..=crate::model_capabilities::local_output_limit(&offer.upstream_model)).contains(&budget)
+    if !(1..=crate::model_capabilities::local_output_limit(&offer_upstream_model)).contains(&budget)
     {
         return error("invalid output budget");
     }
-    body["model"] = json!(offer.upstream_model);
+    body["model"] = json!(offer_upstream_model);
     let path = if uri.path() == "/v1/messages" {
         "messages"
     } else {
         "responses"
     };
-    let url = if offer.provider == "claude" {
+    let url = if offer_provider == "claude" {
         "https://api.anthropic.com/v1/messages"
-    } else if offer.provider == "custom" {
+    } else if offer_provider == "custom" {
         if path == "messages" {
             "https://placeholder.invalid/v1/messages"
         } else {
@@ -1828,26 +1920,26 @@ async fn local_request(
             body["instructions"] = json!("You are a helpful assistant.")
         }
     }
-    if offer.provider == "codex" {
+    if offer_provider == "codex" {
         prepare_codex_body(&mut body);
     }
     let id = format!("local_{}", uuid::Uuid::new_v4().simple());
     let exp = crate::state::now() + 120;
     let key = SigningKey::generate(&mut rand::rngs::OsRng);
     let sig = B64.encode(
-        key.sign(format!("{id}|{}|{budget}|{exp}", offer.upstream_model).as_bytes())
+        key.sign(format!("{id}|{}|{budget}|{exp}", offer_upstream_model).as_bytes())
             .to_bytes(),
     );
     let payload = asale_client_core::protocol::HttpRequestPayload {
         id: id.clone(),
         task_id: id.clone(),
         quota_sig: sig,
-        model: offer.upstream_model,
+        model: offer_upstream_model,
         exp,
         budget_tokens: budget,
         stream,
         upstream: asale_client_core::protocol::UpstreamPayload {
-            provider: offer.provider,
+            provider: offer_provider,
             method: "POST".into(),
             url: url.into(),
             headers: serde_json::from_value(

@@ -69,17 +69,21 @@ pub async fn verify_job(
     let _guard = app.mutation.lock().await;
     let cfg = app.config.read().await;
     ensure!(!cfg.paused, "node paused");
-    ensure!(
-        cfg.offers.iter().any(|o| o.enabled
-            && o.model == job.public_model
-            && o.provider == payload.upstream.provider
-            && o.upstream_model == payload.model),
-        "task is not an enabled model offer"
-    );
+    let matched_offer = cfg
+        .offers
+        .iter()
+        .find(|o| {
+            o.enabled
+                && o.model == job.public_model
+                && o.provider == payload.upstream.provider
+                && o.upstream_model == payload.model
+        })
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("task is not an enabled model offer"))?;
     drop(cfg);
-    app.market_source_allowed(&payload.upstream.provider, &payload.model)
+    app.market_source_allowed_for_offer(&matched_offer)
         .await
-        .map_err(|reason| anyhow::anyhow!(reason))?;
+        .map_err(|err| anyhow::anyhow!(err.message()))?;
     if crate::ollama::sale_model(app, &payload.upstream.provider, &payload.model).await.is_some() {
         crate::ollama::prepare_sale(&mut payload)?;
     }
@@ -167,26 +171,55 @@ impl RecordSink for Sink {
 
 pub async fn execute(
     app: Arc<App>,
-    mut payload: HttpRequestPayload,
+    payload: HttpRequestPayload,
     verifier: QuotaVerifier,
     out: mpsc::Sender<Envelope>,
     cancel: oneshot::Receiver<()>,
     gateway: bool,
     affinity_key: Option<String>,
 ) {
+    execute_for_public_model(
+        app,
+        payload,
+        verifier,
+        out,
+        cancel,
+        gateway,
+        affinity_key,
+        None,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_for_public_model(
+    app: Arc<App>,
+    mut payload: HttpRequestPayload,
+    verifier: QuotaVerifier,
+    out: mpsc::Sender<Envelope>,
+    cancel: oneshot::Receiver<()>,
+    gateway: bool,
+    affinity_key: Option<String>,
+    public_model: Option<String>,
+) {
     let id = payload.task_id.clone();
     let model = payload.model.clone();
     if gateway {
-        let (paused, offer_enabled) = {
+        let (paused, matched_offer) = {
             let cfg = app.config.read().await;
-            let enabled = cfg.offers.iter().any(|o| {
-                o.enabled
-                    && o.provider == payload.upstream.provider
-                    && o.upstream_model == model
-            });
-            (cfg.paused, enabled)
+            let offer = cfg
+                .offers
+                .iter()
+                .find(|o| {
+                    o.enabled
+                        && public_model.as_deref().is_none_or(|pm| o.model == pm)
+                        && o.provider == payload.upstream.provider
+                        && o.upstream_model == model
+                })
+                .cloned();
+            (cfg.paused, offer)
         };
-        if paused || !offer_enabled {
+        let Some(matched_offer) = matched_offer.filter(|_| !paused) else {
             let _ = out
                 .send(Envelope::with_id(
                     &id,
@@ -195,16 +228,13 @@ pub async fn execute(
                 ))
                 .await;
             return;
-        }
-        if let Err(reason) = app
-            .market_source_allowed(&payload.upstream.provider, &model)
-            .await
-        {
+        };
+        if let Err(err) = app.market_source_allowed_for_offer(&matched_offer).await {
             let _ = out
                 .send(Envelope::with_id(
                     &id,
                     "error",
-                    json!({"code":"JOB_REJECTED","message":reason}),
+                    json!({"code":"JOB_REJECTED","message":err.message()}),
                 ))
                 .await;
             return;
@@ -292,7 +322,11 @@ pub async fn execute(
         runtime.active += 1;
     }
     let tokens = Arc::new(Tokens {
-        pool: app.pool.clone(),
+        pool: if gateway {
+            app.pool.clone()
+        } else {
+            app.local_pool.clone()
+        },
         gateway,
     });
     let (tx, mut rx) = mpsc::unbounded_channel();

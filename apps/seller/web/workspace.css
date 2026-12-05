@@ -2470,8 +2470,37 @@ input, textarea { caret-color: var(--input-focus); }
 .quota-recovery-fill.is-complete {
     background: var(--ok, #1a9e66);
 }
+.workspace-main .seller-daily-cap-bar {
+    margin: .5rem 0 .35rem;
+    padding: .62rem 1rem;
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    background: var(--surface);
+}
+.workspace-main .seller-daily-cap-bar :is(button, input) {
+    margin: 0;
+}
+.seller-daily-cap-main {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: .45rem .8rem;
+}
+.seller-daily-cap-title {
+    font-size: .88rem;
+    font-weight: 600;
+    color: var(--ink);
+    white-space: nowrap;
+}
+#daily-cap-m {
+    width: 4.1rem;
+}
+.seller-daily-cap-main .seller-quota-status {
+    margin-left: auto;
+}
 .bid-rate-line { display:block; font-weight:600; color:var(--ink); font-variant-numeric:tabular-nums; font-size:.9rem; }
 .bid-rate-sub { display:block; margin-top:.18rem; font-size:.76rem; color:var(--muted); }
+.bid-rate-sub.is-legacy-fixed { color:var(--pending); font-weight:520; }
 .bid-none-wrap { display:flex; flex-direction:column; gap:.35rem; }
 .bid-none-label { font-size:.83rem; color:var(--muted); }
 .bid-custom-panel { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:.5rem; margin-top:.4rem; padding:.55rem .65rem; border:1px solid var(--border); border-radius:10px; background:color-mix(in srgb, var(--ink) 2.5%, var(--surface)); }
@@ -2614,7 +2643,6 @@ input, textarea { caret-color: var(--input-focus); }
 .workspace-main .usage-views button:hover { color:var(--ink); background:var(--canvas); }
 .workspace-main .usage-views button[aria-pressed=true] { background:var(--selected); color:var(--ink); font-weight:650; }
 #usage-period span { white-space:nowrap; }
-#quote-changes[aria-pressed=true] { background:var(--selected); color:var(--ink); }
 #usage-breakdown { overflow-x:auto; }
 .model-usage-chart { width:100%; table-layout:fixed; border-collapse:collapse; font-variant-numeric:tabular-nums; }
 .model-usage-chart th, .model-usage-chart td { padding:.48rem .6rem; vertical-align:middle; text-align:right; }
@@ -2665,11 +2693,6 @@ input, textarea { caret-color: var(--input-focus); }
 
 .quote-result { color: var(--muted); }
 .quote-result:empty { display: none; }
-:is(#submit-quotes,#submit-edits)[aria-busy=true] { cursor: progress; opacity: 1; }
-@media (prefers-reduced-motion: no-preference) {
-    :is(#submit-quotes,#submit-edits)[aria-busy=true] .glyph { animation: quote-spin 1.2s linear infinite; }
-    @keyframes quote-spin { to { transform: rotate(1turn); } }
-}
 
 
 #vm-free:not(:empty)::before { content:" · "; }

@@ -116,7 +116,7 @@ mod tests {
  let accounts=app.accounts.read().await.clone();assert_eq!(accounts[0].models,vec!["fixture-a","fixture-b"]);
  let mut cfg=app.config.read().await.clone();cfg.paused=false;for model in ["fixture-a","absent"]{cfg.offers.push(crate::config::Offer{model:model.into(),provider:"custom".into(),upstream_model:model.into(),input_price_per_m:"1".into(),output_price_per_m:"2".into(),enabled:true,wire:String::new(),use_platform_bid:false,source_kind:String::new()})};app.save_config(cfg).await.unwrap();
  assert!(app.available_models().await.is_empty(), "custom localhost upstream must not advertise on public market");
- assert_eq!(app.local_models().await,vec!["absent","fixture-a"]);
+ assert_eq!(app.local_models().await,vec!["fixture-a","fixture-b"]);
  let restarted=App::open().await.unwrap();assert_eq!(restarted.accounts.read().await[0].models,vec!["fixture-a","fixture-b"]);
  })
         });

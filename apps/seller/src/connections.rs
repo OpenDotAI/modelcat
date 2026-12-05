@@ -40,6 +40,30 @@ pub(crate) const ERR_OAUTH_LOCAL_ONLY: &str =
 pub(crate) const ERR_CUSTOM_LOCAL_ONLY: &str =
     "自定义端点与本地模型仅限本机自用，不支持公开市场自动接单";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MarketEligibilityError {
+    PolicyLocalOnly(&'static str),
+    TemporarilyUnavailable(&'static str),
+}
+
+impl MarketEligibilityError {
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::PolicyLocalOnly(msg) | Self::TemporarilyUnavailable(msg) => msg,
+        }
+    }
+
+    pub(crate) fn is_policy_local_only(self) -> bool {
+        matches!(self, Self::PolicyLocalOnly(_))
+    }
+}
+
+impl std::fmt::Display for MarketEligibilityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum MarketSourceKind {
     #[serde(rename = "openai_api")]
@@ -1011,6 +1035,7 @@ async fn save_connection(
         let _ = keychain::delete(&crate::cat_relay::cat_relay_key_ref(&connection.id));
     }
     let mut endpoint_changed = false;
+    let mut became_disabled = false;
     if let Some(original) = original {
         let prior = connections
             .iter_mut()
@@ -1021,6 +1046,7 @@ async fn save_connection(
             "连接已变更，请重新打开编辑页"
         );
         endpoint_changed = prior.base != connection.base || prior.protocol != connection.protocol;
+        became_disabled = prior.enabled && !connection.enabled;
         *prior = connection.clone();
     } else {
         ensure!(connections.len() < 128, "最多保存 128 个模型连接");
@@ -1028,17 +1054,14 @@ async fn save_connection(
     }
     persist(&connections)?;
     drop(_guard);
-    if endpoint_changed {
+    if endpoint_changed || became_disabled {
         let disabled_models = disable_offers_for_connection(app, &connection.id).await?;
-        if !disabled_models.is_empty() {
-            if let Some(binding) = app.binding.read().await.clone() {
-                for model in disabled_models {
-                    if let Err(err) = crate::gateway::disable_quote(&binding, &model).await {
-                        tracing::debug!(model = %model, error = %err, "best-effort CAT quote disable failed after connection edit");
-                    }
-                }
-            }
-        }
+        let ctx = if became_disabled {
+            "disable_connection"
+        } else {
+            "edit_connection"
+        };
+        app.disable_gateway_quotes(disabled_models, ctx).await;
     }
     Ok(connection)
 }
@@ -1182,16 +1205,30 @@ fn same_settings(a: &Connection, b: &Connection) -> bool {
 }
 
 pub(crate) async fn remove(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
-    let _guard = app.connection_setup.lock().await;
-    let result = saved().and_then(|mut entries| {
-        entries.retain(|entry| entry.id != id);
-        persist(&entries)
-    });
-    if result.is_ok() {
-        let _ = keychain::delete(&crate::cat_relay::cat_relay_key_ref(&id));
-    }
+    let result = {
+        let _guard = app.connection_setup.lock().await;
+        let result = saved().and_then(|mut entries| {
+            entries.retain(|entry| entry.id != id);
+            persist(&entries)
+        });
+        if result.is_ok() {
+            let _ = keychain::delete(&crate::cat_relay::cat_relay_key_ref(&id));
+        }
+        result
+    };
     match result {
-        Ok(()) => Json(json!({"ok":true})).into_response(),
+        Ok(()) => {
+            match disable_offers_for_connection(&app, &id).await {
+                Ok(disabled_models) => {
+                    app.disable_gateway_quotes(disabled_models, "remove_connection")
+                        .await;
+                }
+                Err(err) => {
+                    tracing::warn!(connection_id = %id, error = %err, "failed to disable offers after connection removal");
+                }
+            }
+            Json(json!({"ok":true})).into_response()
+        }
         Err(error) => failure(StatusCode::INTERNAL_SERVER_ERROR, error),
     }
 }

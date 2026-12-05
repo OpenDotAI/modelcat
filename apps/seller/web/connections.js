@@ -91,6 +91,7 @@
 
     // State
     let connections = [];
+    let oauthMarketAllowed = false;
     let source = 'all'; // 'all' | 'agy' | 'codex'
     let editing = '';
     let drawerCategory = 'agy'; // 'agy' | 'codex' | 'custom'
@@ -169,11 +170,16 @@
                 }
             }
         }
-        if (kind === 'openai_api' || kind === 'anthropic_api' || kind === 'gemini_api') {
+        if (
+            kind === 'openai_api' || kind === 'anthropic_api' || kind === 'gemini_api'
+            || (oauthMarketAllowed && (kind === 'oauth_codex' || kind === 'oauth_antigravity'))
+        ) {
             return {
                 label: '支持平台接单',
                 scope: 'market',
-                title: '官方 API Key 端点，支持本机自用，也可在「卖家中心」按平台统一收购价一键接单'
+                title: (kind === 'oauth_codex' || kind === 'oauth_antigravity')
+                    ? '已开启受控云端账号池模式，支持本机自用与平台接单'
+                    : '官方 API Key 端点，支持本机自用，也可在「卖家中心」按平台统一收购价一键接单'
             };
         }
         return {
@@ -2637,9 +2643,11 @@
             if (wizard.open) connectionPanel.close(false);
             if (trialDrawer.open) trialPanel.close(false);
         },
-        sync(items, records) {
-            const next = JSON.stringify(items);
+        sync(items, records, opts = {}) {
+            const nextOauthMarket = Boolean(opts?.oauthMarketAllowed);
+            const next = JSON.stringify([nextOauthMarket, items]);
             if (next !== signature) {
+                oauthMarketAllowed = nextOauthMarket;
                 connections = items;
                 renderConnections();
                 signature = next;

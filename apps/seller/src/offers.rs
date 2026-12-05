@@ -388,11 +388,11 @@ async fn ineligible_reason_for_edit(app: &App, edit: &Edit, connections: &[Value
     if let Some(upstream) = edit.upstream.as_deref() {
         if crate::connections::is_model_id(upstream) {
             if let Ok((conn, _)) = crate::connections::resolve_connection_model(upstream) {
-                if let Err(reason) = app
+                if let Err(err) = app
                     .market_source_allowed(conn.offer_provider(), upstream)
                     .await
                 {
-                    return Some(reason);
+                    return Some(err.message());
                 }
             }
         }
@@ -478,9 +478,9 @@ pub(crate) async fn save(app: &App, edits: Vec<Edit>) -> Result<()> {
             };
             ensure!(matches.next().is_none(), "请指定上游模型 ID");
             let meta = app
-                .market_source_allowed(&row.provider, &row.upstream_id)
+                .market_source_allowed_with_wire(&row.provider, &row.upstream_id, Some(&row.wire))
                 .await
-                .map_err(|reason| anyhow::anyhow!(reason))?;
+                .map_err(|err| anyhow::anyhow!(err.message()))?;
             let reference = if row.local_pricing {
                 None
             } else {
@@ -501,6 +501,8 @@ pub(crate) async fn save(app: &App, edits: Vec<Edit>) -> Result<()> {
                 .unwrap_or_else(|| existing.as_ref().is_some_and(|old| old.use_platform_bid));
             if existing.as_ref().is_some_and(|old| old.enabled) && !next_enabled {
                 newly_disabled.push(row.id.clone());
+            } else if next_enabled {
+                app.clear_pending_quote_disable(&row.id);
             }
             let offer = Offer {
                 model: row.id.clone(),
@@ -524,13 +526,8 @@ pub(crate) async fn save(app: &App, edits: Vec<Edit>) -> Result<()> {
         newly_disabled
     };
     if !disabled_models.is_empty() {
-        if let Some(binding) = app.binding.read().await.clone() {
-            for model in disabled_models {
-                if let Err(err) = crate::gateway::disable_quote(&binding, &model).await {
-                    tracing::debug!(model = %model, error = %err, "best-effort CAT quote disable failed");
-                }
-            }
-        }
+        app.disable_gateway_quotes(disabled_models, "save_quotes")
+            .await;
     }
     Ok(())
 }
