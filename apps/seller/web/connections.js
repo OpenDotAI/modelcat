@@ -213,7 +213,7 @@
         cat_relay: '经 CAT 平台按区域锁定加密出口，不依赖本机梯子',
         dedicated_proxy: '为当前账号绑定专属代理地址（如独立住宅 IP 或本地代理端口），绝不读取系统代理',
         inherit_workspace: '自动跟随「设置」中的全局代理或本机系统代理；未开启代理时自动直连（适合海外合规区或已开本机代理）',
-        direct: '当前账号使用「强制直连」模式（点击上方任一模式可切换）',
+        direct: '跳过全局工作区代理与系统代理，此账号始终直连上游接口（适合海外节点或无需代理的端点）',
     };
 
     function formatCatRegion(region) {
@@ -720,6 +720,7 @@
                     });
                 };
                 dialog.showModal();
+                dialog.querySelector('button[value="cancel"]')?.focus();
             }, 'trash');
             removeBtn.className = 'icon-action remove-action';
             removeBtn.title = '移除账号';
@@ -1211,7 +1212,7 @@
     });
     proxyUrlInput.addEventListener('invalid', () => {
         if (proxyUrlInput.required && !proxyUrlInput.value.trim()) {
-            const msg = '选择「自定义代理」时请填写代理地址（如 socks5://127.0.0.1:10801），或改选「CAT 托管 / 跟随系统」';
+            const msg = '选择「自定义代理」时请填写代理地址（如 socks5://127.0.0.1:10801），或改选「CAT 托管 / 跟随系统 / 直连」';
             proxyUrlInput.setCustomValidity(msg);
             formError.textContent = msg;
         }
@@ -1221,7 +1222,7 @@
         if (networkPolicyBox.hidden) return true;
         const mode = egressModeSelect.value;
         if (mode === 'dedicated_proxy' && !proxyUrlInput.value.trim()) {
-            const msg = '选择「自定义代理」时请填写代理地址（如 socks5://127.0.0.1:10801），或改选「CAT 托管 / 跟随系统」';
+            const msg = '选择「自定义代理」时请填写代理地址（如 socks5://127.0.0.1:10801），或改选「CAT 托管 / 跟随系统 / 直连」';
             formError.textContent = msg;
             proxyUrlInput.focus();
             return false;

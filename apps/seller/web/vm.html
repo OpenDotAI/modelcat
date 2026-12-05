@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ModelCat</title>
-<link rel="stylesheet" href="workspace.css?v=ux11">
+<link rel="stylesheet" href="workspace.css?v=ux13">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <body class="workspace desktop" data-entry="loading">
 <aside class="sidebar" data-shell="host"></aside>
@@ -218,7 +218,7 @@
                         <label for="target-remote-token">远程管理令牌（control.token）</label>
                         <div class="secret-input">
                             <input id="target-remote-token" type="password" placeholder="输入远程节点的 control.token" autocomplete="off" spellcheck="false">
-                            <button type="button" id="target-remote-token-toggle" class="quiet-button icon-button secret-toggle" data-icon="eye" aria-controls="target-remote-token" aria-pressed="false" aria-label="显示远程管理令牌" title="显示远程管理令牌"></button>
+                            <button type="button" id="target-remote-token-toggle" class="quiet-button icon-button secret-toggle" data-icon="eye" aria-controls="target-remote-token" aria-pressed="false" aria-label="显示远程管理令牌" title="显示远程管理令牌" hidden disabled></button>
                         </div>
                     </div>
                     <div class="form-field">
@@ -400,7 +400,7 @@
 <script src="visuals.js?v=ux6"></script>
 <script src="desktop-account.js"></script>
 <script src="vm-monitor.js?v=axes2"></script>
-<script src="desktop.js?v=ux7"></script>
+<script src="desktop.js?v=ux8"></script>
 <script>
 {
     const $ = id => document.getElementById(id);

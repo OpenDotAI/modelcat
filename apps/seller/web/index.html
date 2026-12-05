@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ModelCat · 渠道节点</title>
-<link rel="stylesheet" href="workspace.css?v=ux12">
+<link rel="stylesheet" href="workspace.css?v=ux13">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <script>
 window.MODELCAT_BASE_PATH = (() => {
@@ -411,6 +411,7 @@ window.modelcatApiUrl = (path) => {
                     <button type="button" data-mode="cat_relay" aria-pressed="false">CAT 托管</button>
                     <button type="button" data-mode="dedicated_proxy" aria-pressed="true">自定义代理</button>
                     <button type="button" data-mode="inherit_workspace" aria-pressed="false">跟随系统</button>
+                    <button type="button" data-mode="direct" aria-pressed="false">直连</button>
                 </div>
                 <p id="egress-mode-desc" class="egress-mode-desc"></p>
                 <select id="connection-egress-mode" name="egressMode" hidden>
@@ -604,7 +605,7 @@ window.modelcatApiUrl = (path) => {
         <h3 id="remove-title">移除连接？</h3>
         <p id="remove-description"></p>
         <form method="dialog" class="controls">
-            <button value="cancel" autofocus>取消</button>
+            <button value="cancel">取消</button>
             <button class="destructive" value="remove">移除连接</button>
         </form>
     </dialog>
@@ -1035,7 +1036,7 @@ window.modelcatApiUrl = (path) => {
 
 <!-- Request Detail Slide-Over Drawer -->
 <dialog id="request-detail" class="app-drawer" aria-labelledby="request-detail-title">
-    <header><h2 id="request-detail-title" tabindex="-1" autofocus class="section-title" data-icon="activity">请求详情</h2><button id="detail-close" aria-label="关闭请求详情">关闭</button></header>
+    <header><h2 id="request-detail-title" tabindex="-1" class="section-title" data-icon="activity">请求详情</h2><button id="detail-close" aria-label="关闭请求详情">关闭</button></header>
     <h3 id="detail-model"></h3><p id="detail-route"></p>
     <section id="detail-diagnosis" aria-labelledby="detail-diagnosis-title" hidden>
         <h4 id="detail-diagnosis-title">请求路由</h4>
@@ -1054,9 +1055,9 @@ window.modelcatApiUrl = (path) => {
 </dialog>
 
 <script src="drawer.js?v=ux3"></script>
-<script src="request-history.js"></script>
+<script src="request-history.js?v=ux2"></script>
 <script src="visuals.js?v=ux6"></script>
-<script src="connections.js?v=ux9"></script>
+<script src="connections.js?v=ux10"></script>
 <script src="launcher.js?v=ux4"></script>
 <script>
 const $ = s => document.querySelector(s);
@@ -2063,6 +2064,41 @@ $('#settings').oninput = () => {
     $('#network-settings-status').textContent = '有未保存的更改';
     renderProxyMode();
 };
+function localizeProxyError(raw) {
+    const msg = String(raw?.message ?? raw ?? '').trim();
+    const lower = msg.toLowerCase();
+    if (lower.includes('proxy address must start with http://, https:// or socks5://')) {
+        return '代理地址必须以 http://、https:// 或 socks5:// 开头';
+    }
+    if (lower.includes('proxy address is empty')) {
+        return '代理地址不能为空';
+    }
+    if (lower.includes('workspace-wide proxy mode requires an explicit proxy address')) {
+        return '全局代理模式需要填写明确的代理地址';
+    }
+    if (lower.includes('invalid proxy url') || lower.includes('builder error') || lower.includes('empty host') || lower.includes('invalid port') || lower.includes('relative url without a base')) {
+        return '代理地址格式无效，请检查协议、主机名与端口（如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080）';
+    }
+    return msg || '代理地址无效';
+}
+
+function validateProxyInputValue(raw) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed || trimmed === 'auto' || trimmed === 'off') return '';
+    if (!/^(https?|socks5h?):\/\//i.test(trimmed)) {
+        return '代理地址必须以 http://、https:// 或 socks5:// 开头';
+    }
+    try {
+        const parsed = new URL(trimmed);
+        if (!parsed.hostname) {
+            return '代理地址格式无效，请检查主机名与端口（如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080）';
+        }
+    } catch {
+        return '代理地址格式无效，请检查主机名与端口（如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080）';
+    }
+    return '';
+}
+
 $('#settings').onsubmit = async e => {
     e.preventDefault();
     const choice = $('#proxy-choice input:checked').value;
@@ -2073,6 +2109,14 @@ $('#settings').onsubmit = async e => {
         status.textContent = '请输入工作区代理地址。';
         $('#proxy').focus();
         return;
+    }
+    if (choice === 'manual') {
+        const proxyErr = validateProxyInputValue(proxy);
+        if (proxyErr) {
+            status.textContent = proxyErr;
+            $('#proxy').focus();
+            return;
+        }
     }
     const { cat_relay: _ignoredCatRelay, ...restConfig } = config || {};
     const next = {
@@ -2092,7 +2136,7 @@ $('#settings').onsubmit = async e => {
         notify('工作区网络设置已保存。', status);
     } catch (error) {
         settingsDirty = true;
-        status.textContent = error.message;
+        status.textContent = localizeProxyError(error);
     } finally {
         settingsSaving = false;
         button.disabled = false;
@@ -3136,10 +3180,10 @@ $('#warmup-hours')?.addEventListener('input', () => {
     warmupError = '';
 });
 $('#warmup-enabled')?.addEventListener('change', event => {
-    void saveWarmupConfig(event.target.checked, $('#warmup-hours')?.value || '8, 13, 18');
+    void saveWarmupConfig(event.target.checked, $('#warmup-hours')?.value ?? '');
 });
 $('#warmup-save')?.addEventListener('click', () => {
-    void saveWarmupConfig($('#warmup-enabled')?.checked, $('#warmup-hours')?.value || '8, 13, 18');
+    void saveWarmupConfig($('#warmup-enabled')?.checked, $('#warmup-hours')?.value ?? '');
 });
 $('#warmup-run')?.addEventListener('click', async () => {
     if (warmupRunning) return;
@@ -3393,6 +3437,7 @@ function renderDailyCapBar(snapshot) {
         const soldM = formatTokensM(todayMarketTokens);
         const capM = dailyMaxTokens > 0 ? `${formatDailyMInput(dailyMaxTokens)}M` : '不限';
         if (dailyCapError) {
+            statusEl.classList.add('is-reserved');
             statusEl.textContent = dailyCapError;
         } else if (!enabled) {
             statusEl.textContent = `上限保护已关闭 · 今日对外已售 ${soldM}`;
@@ -3408,10 +3453,14 @@ function renderDailyCapBar(snapshot) {
 
 async function saveDailyCapConfig(nextEnabled) {
     const statusEl = $('#daily-cap-status-text');
-    const dailyRaw = String($('#daily-cap-m')?.value ?? '').trim();
-    const dailyM = dailyRaw === '' ? 0 : Number(dailyRaw);
-    if (!Number.isFinite(dailyM) || dailyM < 0 || dailyM > 100000) {
-        dailyCapError = '每日上限须在 0–100000M 之间（0 表示不限）';
+    const dailyInput = $('#daily-cap-m');
+    const dailyRaw = String(dailyInput?.value ?? '').trim();
+    const dailyM = Number(dailyRaw);
+    const badDaily = Boolean(dailyInput?.validity?.badInput) || dailyRaw === '' || !Number.isFinite(dailyM) || dailyM < 0;
+    if (badDaily || dailyM > 100000) {
+        dailyCapError = badDaily
+            ? '请输入 0 或正数（0 表示不限）'
+            : '每日上限须在 0–100000M 之间（0 表示不限）';
         const savedEnabled = Boolean(
             nodeSnapshot?.quota_guard?.enabled
                 ?? nodeSnapshot?.config?.quota_guard?.enabled
@@ -3422,7 +3471,11 @@ async function saveDailyCapConfig(nextEnabled) {
         if (enabledEl) enabledEl.checked = savedEnabled;
         const toggleLabel = $('#daily-cap-toggle-label');
         if (toggleLabel) toggleLabel.textContent = savedEnabled ? '已开启' : '未开启';
-        if (statusEl) statusEl.textContent = dailyCapError;
+        if (statusEl) {
+            statusEl.classList.remove('is-healthy');
+            statusEl.classList.add('is-reserved');
+            statusEl.textContent = dailyCapError;
+        }
         return;
     }
     const dailyMaxTokens = Math.round(dailyM * 1e6);
@@ -3486,31 +3539,41 @@ async function saveQuotaGuardConfig(nextEnabled) {
         const toggleLabel = $('#quota-guard-toggle-label');
         if (toggleLabel) toggleLabel.textContent = savedEnabled ? '已开启' : '未开启';
     };
-    const max5h = Number($('#quota-guard-5h')?.value);
-    const max7d = Number($('#quota-guard-7d')?.value);
-    const cost = Number($('#quota-guard-cost')?.value);
-    const dailyRaw = String($('#quota-guard-daily-m')?.value ?? '').trim();
-    const dailyM = dailyRaw === '' ? 0 : Number(dailyRaw);
-    if (!Number.isInteger(max5h) || max5h < 10 || max5h > 100) {
+    const max5hEl = $('#quota-guard-5h');
+    const max7dEl = $('#quota-guard-7d');
+    const costEl = $('#quota-guard-cost');
+    const dailyEl = $('#quota-guard-daily-m');
+    const max5hRaw = String(max5hEl?.value ?? '').trim();
+    const max7dRaw = String(max7dEl?.value ?? '').trim();
+    const costRaw = String(costEl?.value ?? '').trim();
+    const dailyRaw = String(dailyEl?.value ?? '').trim();
+    const max5h = Number(max5hRaw);
+    const max7d = Number(max7dRaw);
+    const cost = Number(costRaw);
+    const dailyM = Number(dailyRaw);
+    if (max5hEl?.validity?.badInput || max5hRaw === '' || !Number.isInteger(max5h) || max5h < 10 || max5h > 100) {
         quotaGuardError = '5h 窗口上限须为 10–100 的整数';
         revertSwitch();
         statusEl.textContent = quotaGuardError;
         return;
     }
-    if (!Number.isInteger(max7d) || max7d < 10 || max7d > 100) {
+    if (max7dEl?.validity?.badInput || max7dRaw === '' || !Number.isInteger(max7d) || max7d < 10 || max7d > 100) {
         quotaGuardError = '周窗口上限须为 10–100 的整数';
         revertSwitch();
         statusEl.textContent = quotaGuardError;
         return;
     }
-    if (!Number.isFinite(cost) || cost < 0 || cost > 10000) {
+    if (costEl?.validity?.badInput || costRaw === '' || !Number.isFinite(cost) || cost < 0 || cost > 10000) {
         quotaGuardError = '订阅月费须在 0–10000 美元之间';
         revertSwitch();
         statusEl.textContent = quotaGuardError;
         return;
     }
-    if (!Number.isFinite(dailyM) || dailyM < 0 || dailyM > 100000) {
-        quotaGuardError = '每日上限须在 0–100000M 之间（0 表示不限）';
+    const badDaily = Boolean(dailyEl?.validity?.badInput) || dailyRaw === '' || !Number.isFinite(dailyM) || dailyM < 0;
+    if (badDaily || dailyM > 100000) {
+        quotaGuardError = badDaily
+            ? '请输入 0 或正数（0 表示不限）'
+            : '每日上限须在 0–100000M 之间（0 表示不限）';
         revertSwitch();
         statusEl.textContent = quotaGuardError;
         return;

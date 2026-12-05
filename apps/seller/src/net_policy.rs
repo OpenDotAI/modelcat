@@ -294,6 +294,7 @@ pub struct ProxyClientCache {
     clients: RwLock<HashMap<ClientKey, reqwest::Client>>,
     canaries: RwLock<HashMap<String, EgressCanary>>,
     canary_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    canary_generation: std::sync::atomic::AtomicU64,
 }
 
 impl Default for ProxyClientCache {
@@ -308,6 +309,7 @@ impl ProxyClientCache {
             clients: RwLock::new(HashMap::new()),
             canaries: RwLock::new(HashMap::new()),
             canary_locks: Mutex::new(HashMap::new()),
+            canary_generation: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -324,10 +326,10 @@ impl ProxyClientCache {
     /// Clear all cached pre-flight egress canary results (e.g. after CAT relay bridge
     /// shutdown or workspace proxy reconfiguration).
     pub fn clear_canaries(&self) {
-        self.canaries
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        let mut guard = self.canaries.write().unwrap_or_else(|e| e.into_inner());
+        self.canary_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        guard.clear();
     }
 
     /// Pre-flight fail-closed egress canary (`/cdn-cgi/trace`), cached for [`CANARY_TTL`] (30s).
@@ -352,6 +354,60 @@ impl ProxyClientCache {
         expected_country: Option<&str>,
         override_probe_url: Option<&str>,
     ) -> std::result::Result<Option<EgressCanary>, String> {
+        self.verify_egress_canary_inner(
+            policy,
+            client,
+            provider,
+            target_url,
+            resolved_proxy,
+            expected_country,
+            override_probe_url,
+            false,
+        )
+        .await
+    }
+
+    /// Same as [`verify_egress_canary`], but ALWAYS bypasses the 30s canary cache
+    /// to run a live real-time probe (used by manual `POST /api/cat-relay/check`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn verify_egress_canary_fresh(
+        &self,
+        policy: &AccountNetworkPolicy,
+        client: &reqwest::Client,
+        provider: &str,
+        target_url: &str,
+        resolved_proxy: Option<&str>,
+        expected_country: Option<&str>,
+        override_probe_url: Option<&str>,
+    ) -> std::result::Result<Option<EgressCanary>, String> {
+        self.verify_egress_canary_inner(
+            policy,
+            client,
+            provider,
+            target_url,
+            resolved_proxy,
+            expected_country,
+            override_probe_url,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn verify_egress_canary_inner(
+        &self,
+        policy: &AccountNetworkPolicy,
+        client: &reqwest::Client,
+        provider: &str,
+        target_url: &str,
+        resolved_proxy: Option<&str>,
+        expected_country: Option<&str>,
+        override_probe_url: Option<&str>,
+        bypass_cache: bool,
+    ) -> std::result::Result<Option<EgressCanary>, String> {
+        let start_canary_gen = self
+            .canary_generation
+            .load(std::sync::atomic::Ordering::Acquire);
         let env_probe = std::env::var("MODELCAT_CANARY_URL")
             .ok()
             .map(|s| s.trim().to_owned())
@@ -389,16 +445,18 @@ impl ProxyClientCache {
             None => format!("resolved:{resolved_tag}@{probe_url}"),
         };
 
-        if let Some(cached) = self
-            .canaries
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&cache_key)
-            .filter(|entry| entry.checked_at.elapsed() < CANARY_TTL)
-            .cloned()
-        {
-            validate_canary_region(provider, &cached, expected_cc.as_deref())?;
-            return Ok(Some(cached));
+        if !bypass_cache {
+            if let Some(cached) = self
+                .canaries
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&cache_key)
+                .filter(|entry| entry.checked_at.elapsed() < CANARY_TTL)
+                .cloned()
+            {
+                validate_canary_region(provider, &cached, expected_cc.as_deref())?;
+                return Ok(Some(cached));
+            }
         }
 
         let lock = {
@@ -410,37 +468,59 @@ impl ProxyClientCache {
         };
         let _inflight = lock.lock().await;
 
-        if let Some(cached) = self
-            .canaries
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&cache_key)
-            .filter(|entry| entry.checked_at.elapsed() < CANARY_TTL)
-            .cloned()
-        {
-            validate_canary_region(provider, &cached, expected_cc.as_deref())?;
-            return Ok(Some(cached));
+        if !bypass_cache {
+            if let Some(cached) = self
+                .canaries
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&cache_key)
+                .filter(|entry| entry.checked_at.elapsed() < CANARY_TTL)
+                .cloned()
+            {
+                validate_canary_region(provider, &cached, expected_cc.as_deref())?;
+                return Ok(Some(cached));
+            }
         }
 
-        let resp = client
-            .get(&probe_url)
-            .timeout(CANARY_TIMEOUT)
-            .send()
-            .await
-            .map_err(|err| format!("egress canary probe failed: {err}"))?;
+        let clear_stale_on_err = || {
+            if bypass_cache {
+                let mut guard = self.canaries.write().unwrap_or_else(|e| e.into_inner());
+                guard.remove(&cache_key);
+                if let Some(base) = base_key.as_deref() {
+                    guard.remove(base);
+                }
+            }
+        };
+
+        let resp = match client.get(&probe_url).timeout(CANARY_TIMEOUT).send().await {
+            Ok(resp) => resp,
+            Err(err) => {
+                clear_stale_on_err();
+                return Err(format!("egress canary probe failed: {err}"));
+            }
+        };
         let status = resp.status();
         if !status.is_success() {
+            clear_stale_on_err();
             return Err(format!(
                 "egress canary probe failed: HTTP {}",
                 status.as_u16()
             ));
         }
-        let body = resp
-            .text()
-            .await
-            .map_err(|err| format!("egress canary probe read failed: {err}"))?;
-        let (ip, loc) = parse_cdn_cgi_trace(&body)
-            .map_err(|err| format!("egress canary parse failed: {err}"))?;
+        let body = match resp.text().await {
+            Ok(body) => body,
+            Err(err) => {
+                clear_stale_on_err();
+                return Err(format!("egress canary probe read failed: {err}"));
+            }
+        };
+        let (ip, loc) = match parse_cdn_cgi_trace(&body) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                clear_stale_on_err();
+                return Err(format!("egress canary parse failed: {err}"));
+            }
+        };
 
         let canary = EgressCanary {
             ip,
@@ -450,9 +530,15 @@ impl ProxyClientCache {
         };
         {
             let mut guard = self.canaries.write().unwrap_or_else(|e| e.into_inner());
-            guard.insert(cache_key, canary.clone());
-            if let Some(base) = base_key {
-                guard.insert(base, canary.clone());
+            if self
+                .canary_generation
+                .load(std::sync::atomic::Ordering::Acquire)
+                == start_canary_gen
+            {
+                guard.insert(cache_key, canary.clone());
+                if let Some(base) = base_key {
+                    guard.insert(base, canary.clone());
+                }
             }
         }
 
@@ -1137,6 +1223,21 @@ mod tests {
 
     #[tokio::test]
     async fn verify_egress_canary_caches_30s_and_fails_closed_on_restricted_or_dead_proxy() {
+        let _lock = crate::codex_catalog::HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct RestoreCanaryEnv(Option<std::ffi::OsString>);
+        impl Drop for RestoreCanaryEnv {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("MODELCAT_CANARY_URL", v),
+                    None => std::env::remove_var("MODELCAT_CANARY_URL"),
+                }
+            }
+        }
+        let _canary_env = RestoreCanaryEnv(std::env::var_os("MODELCAT_CANARY_URL"));
+        std::env::remove_var("MODELCAT_CANARY_URL");
+
         let kr_trace = "fl=10f1\nip=198.51.100.77\nloc=KR\n";
         let cn_trace = "fl=10f2\nip=198.51.100.88\nloc=CN\n";
 

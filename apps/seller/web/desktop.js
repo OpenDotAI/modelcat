@@ -214,22 +214,36 @@ function selectedTargetRadio() {
     return byId('target-mode-selector')?.querySelector('input[name="target-mode"]:checked')?.value || 'local_host';
 }
 
+function syncTargetRemoteTokenToggle() {
+    const input = byId('target-remote-token');
+    const toggleBtn = byId('target-remote-token-toggle');
+    if (!input || !toggleBtn) return;
+    const hasValue = input.value.length > 0;
+    if (!hasValue && input.type !== 'password') {
+        setTargetRemoteTokenVisible(false);
+    }
+    toggleBtn.hidden = !hasValue;
+    toggleBtn.disabled = input.disabled || !hasValue;
+}
+
 function setTargetRemoteTokenVisible(visible) {
     const input = byId('target-remote-token');
     const toggleBtn = byId('target-remote-token-toggle');
     if (!input || !toggleBtn) return;
-    input.type = visible ? 'text' : 'password';
-    const label = visible ? '隐藏远程管理令牌' : '显示远程管理令牌';
+    const effective = Boolean(visible) && input.value.length > 0;
+    input.type = effective ? 'text' : 'password';
+    const label = effective ? '隐藏远程管理令牌' : '显示远程管理令牌';
     toggleBtn.title = label;
     toggleBtn.setAttribute('aria-label', label);
-    toggleBtn.setAttribute('aria-pressed', String(Boolean(visible)));
-    window.modelcatVisuals?.setIcon(toggleBtn, visible ? 'eyeOff' : 'eye');
+    toggleBtn.setAttribute('aria-pressed', String(effective));
+    window.modelcatVisuals?.setIcon(toggleBtn, effective ? 'eyeOff' : 'eye');
 }
 
 byId('target-remote-token-toggle')?.addEventListener('click', () => {
     const input = byId('target-remote-token');
-    if (input && !input.disabled) setTargetRemoteTokenVisible(input.type === 'password');
+    if (input && !input.disabled && input.value.length > 0) setTargetRemoteTokenVisible(input.type === 'password');
 });
+syncTargetRemoteTokenToggle();
 
 function isTargetModeDirty() {
     const selected = selectedTargetRadio();
@@ -273,11 +287,12 @@ function updateTargetFormFields(selected) {
         remoteUrl.disabled = !isRemote;
         remoteUrl.required = isRemote;
     }
-    for (const id of ['target-remote-token', 'target-remote-label', 'target-remote-token-toggle']) {
+    for (const id of ['target-remote-token', 'target-remote-label']) {
         const el = byId(id);
         if (el) el.disabled = !isRemote;
     }
     if (!isRemote) setTargetRemoteTokenVisible(false);
+    syncTargetRemoteTokenToggle();
     updateTargetApplyButton();
 }
 
@@ -1253,6 +1268,7 @@ byId('target-mode-selector')?.addEventListener('change', () => {
 
 for (const id of ['target-local-bind', 'target-remote-url', 'target-remote-token', 'target-remote-label']) {
     byId(id)?.addEventListener('input', () => {
+        if (id === 'target-remote-token') syncTargetRemoteTokenToggle();
         updateTargetApplyButton();
         const feedback = byId('target-mode-status');
         if (feedback) feedback.textContent = '';
@@ -1290,6 +1306,7 @@ byId('target-mode-form')?.addEventListener('submit', async event => {
         const tokenField = byId('target-remote-token');
         if (tokenField) tokenField.value = '';
         setTargetRemoteTokenVisible(false);
+        syncTargetRemoteTokenToggle();
         guestReady = false;
         guestOrigin = '';
         guest.removeAttribute('src');
@@ -2220,15 +2237,59 @@ function isHostProxyDirty() {
     return current !== saved;
 }
 
+function localizeHostProxyError(raw) {
+    const msg = String(raw?.message ?? raw ?? '').trim();
+    const lower = msg.toLowerCase();
+    if (lower.includes('proxy address must start with http://, https:// or socks5://')) {
+        return '代理地址必须以 http://、https:// 或 socks5:// 开头';
+    }
+    if (lower.includes('proxy address is empty')) {
+        return '代理地址不能为空';
+    }
+    if (lower.includes('workspace-wide proxy mode requires an explicit proxy address')) {
+        return '全局代理模式需要填写明确的代理地址';
+    }
+    if (lower.includes('invalid proxy url') || lower.includes('builder error') || lower.includes('empty host') || lower.includes('invalid port') || lower.includes('relative url without a base')) {
+        return '代理地址格式无效，请检查协议、主机名与端口（如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080）';
+    }
+    return msg || '代理地址无效';
+}
+
+function validateHostProxyInput(normalized) {
+    if (!normalized || normalized === 'auto' || normalized === 'off') return '';
+    if (!/^(https?|socks5h?):\/\//i.test(normalized)) {
+        return '代理地址必须以 http://、https:// 或 socks5:// 开头';
+    }
+    try {
+        const parsed = new URL(normalized);
+        if (!parsed.hostname) {
+            return '代理地址格式无效，请检查主机名与端口（如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080）';
+        }
+    } catch {
+        return '代理地址格式无效，请检查主机名与端口（如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080）';
+    }
+    return '';
+}
+
+function validateHostConcurrencyInput() {
+    const input = byId('host-max-concurrent');
+    if (!input) return { ok: false, dirty: false, value: NaN, error: '' };
+    const raw = input.value.trim();
+    if (input.validity?.badInput || raw === '') {
+        return { ok: false, dirty: false, value: NaN, error: '请输入 1–32 之间的整数' };
+    }
+    const num = Number(raw);
+    if (!Number.isInteger(num) || num < 1 || num > 32) {
+        return { ok: false, dirty: false, value: num, error: '请输入 1–32 之间的整数' };
+    }
+    const saved = Number(hostWorkspaceConfig?.concurrency ?? 2);
+    return { ok: true, dirty: num !== saved, value: num, error: '' };
+}
+
 function isHostConcurrencyDirty() {
     if (!hostWorkspaceConfig) return false;
-    const input = byId('host-max-concurrent');
-    if (!input) return false;
-    const raw = input.value.trim();
-    if (!raw) return false;
-    const num = Number(raw);
-    if (!Number.isInteger(num)) return true;
-    return num !== Number(hostWorkspaceConfig.concurrency || 2);
+    const check = validateHostConcurrencyInput();
+    return check.ok && check.dirty;
 }
 
 function updateHostProxyButtons() {
@@ -2253,16 +2314,17 @@ function updateHostConcurrencyButtons() {
     if (saveBtn) saveBtn.disabled = !online || hostConcurrencyBusy || !hostConcurrencyDirty;
 }
 
-function renderHostWorkspaceConfig(cfg) {
+function renderHostWorkspaceConfig(cfg, forceReset = false) {
     if (!cfg || typeof cfg !== 'object') return;
     hostWorkspaceConfig = cfg;
     const proxyInput = byId('host-upstream-proxy');
-    if (proxyInput && !hostProxyDirty) {
+    if (proxyInput && (forceReset || !hostProxyDirty)) {
         proxyInput.value = cfg.upstream_proxy || 'auto';
     }
     const concInput = byId('host-max-concurrent');
-    if (concInput && !hostConcurrencyDirty) {
+    if (concInput && (forceReset || (!hostConcurrencyDirty && document.activeElement !== concInput && validateHostConcurrencyInput().ok))) {
         concInput.value = String(cfg.concurrency ?? 2);
+        if (forceReset) setInlineSettingsStatus('host-max-concurrent-status', '');
     }
     updateHostProxyButtons();
     updateHostConcurrencyButtons();
@@ -2274,10 +2336,11 @@ async function loadHostWorkspaceConfig(force = false) {
     const seq = ++hostWorkspaceConfigLoadSeq;
     hostWorkspaceConfigLoading = true;
     try {
+        const isInitialOnlineLoad = !hostWorkspaceConfigLoaded;
         const cfg = await invoke('host_workspace_config_get');
         if (seq !== hostWorkspaceConfigLoadSeq || !isHostCatRelayOnline()) return null;
         hostWorkspaceConfigLoaded = true;
-        renderHostWorkspaceConfig(cfg);
+        renderHostWorkspaceConfig(cfg, isInitialOnlineLoad);
         return cfg;
     } catch (error) {
         if (seq !== hostWorkspaceConfigLoadSeq) return null;
@@ -2294,6 +2357,7 @@ function syncHostWorkspaceConfigPanel(forceLoad = false) {
     if (jsonOpenBtn) jsonOpenBtn.disabled = !online;
     if (!online) {
         hostWorkspaceConfigLoadSeq++;
+        hostWorkspaceConfigLoading = false;
         hostWorkspaceConfigWasOnline = false;
         hostWorkspaceConfigLoaded = false;
         hostWorkspaceConfig = null;
@@ -2332,6 +2396,12 @@ byId('host-upstream-proxy-form')?.addEventListener('submit', async event => {
     if (hostProxyBusy || !isHostCatRelayOnline() || !isHostProxyDirty()) return;
     const input = byId('host-upstream-proxy');
     const normalized = normalizedHostProxyValue(input?.value);
+    const validationErr = validateHostProxyInput(normalized);
+    if (validationErr) {
+        setInlineSettingsStatus('host-upstream-proxy-status', validationErr, 'error');
+        input?.focus();
+        return;
+    }
     hostProxyBusy = true;
     updateHostProxyButtons();
     setInlineSettingsStatus('host-upstream-proxy-status', '正在保存…');
@@ -2350,7 +2420,7 @@ byId('host-upstream-proxy-form')?.addEventListener('submit', async event => {
         renderHostWorkspaceConfig(fresh);
         setInlineSettingsStatus('host-upstream-proxy-status', '✓ 已保存默认上游代理', 'ok');
     } catch (error) {
-        setInlineSettingsStatus('host-upstream-proxy-status', '保存失败：' + String(error), 'error');
+        setInlineSettingsStatus('host-upstream-proxy-status', '保存失败：' + localizeHostProxyError(error), 'error');
     } finally {
         hostProxyBusy = false;
         updateHostProxyButtons();
@@ -2359,20 +2429,28 @@ byId('host-upstream-proxy-form')?.addEventListener('submit', async event => {
 
 byId('host-max-concurrent')?.addEventListener('input', () => {
     updateHostConcurrencyButtons();
-    setInlineSettingsStatus('host-max-concurrent-status', hostConcurrencyDirty ? '有未保存的更改' : '');
+    const check = validateHostConcurrencyInput();
+    if (!check.ok) {
+        setInlineSettingsStatus('host-max-concurrent-status', check.error, 'error');
+    } else if (hostConcurrencyDirty) {
+        setInlineSettingsStatus('host-max-concurrent-status', '有未保存的更改');
+    } else {
+        setInlineSettingsStatus('host-max-concurrent-status', '');
+    }
 });
 
 byId('host-concurrency-form')?.addEventListener('submit', async event => {
     event.preventDefault();
-    if (hostConcurrencyBusy || !isHostCatRelayOnline() || !isHostConcurrencyDirty()) return;
+    if (hostConcurrencyBusy || !isHostCatRelayOnline()) return;
     const input = byId('host-max-concurrent');
-    const raw = (input?.value || '').trim();
-    const val = Number(raw);
-    if (!Number.isInteger(val) || val < 1 || val > 32) {
-        setInlineSettingsStatus('host-max-concurrent-status', '请输入 1 到 32 之间的整数', 'error');
+    const check = validateHostConcurrencyInput();
+    if (!check.ok) {
+        setInlineSettingsStatus('host-max-concurrent-status', check.error || '请输入 1–32 之间的整数', 'error');
         input?.focus();
         return;
     }
+    if (!check.dirty) return;
+    const val = check.value;
     hostConcurrencyBusy = true;
     updateHostConcurrencyButtons();
     setInlineSettingsStatus('host-max-concurrent-status', '正在保存…');
@@ -2521,7 +2599,7 @@ byId('host-config-save')?.addEventListener('click', async () => {
         hostConcurrencyDirty = false;
         hostCatRelayDirty = false;
         hostCatRelayLoaded = false;
-        renderHostWorkspaceConfig(fresh);
+        renderHostWorkspaceConfig(fresh, true);
         void loadHostCatRelaySettings(true);
         if (guestReady) sendToGuest({ type: 'cat-relay-changed' });
         hostConfigJsonBase = JSON.stringify(fresh);
@@ -2530,7 +2608,7 @@ byId('host-config-save')?.addEventListener('click', async () => {
         if (discardBtn) discardBtn.hidden = true;
         setInlineSettingsStatus('host-config-status', '✓ 完整配置已保存，已同步刷新 CAT / 代理 / 并发状态', 'ok');
     } catch (error) {
-        setInlineSettingsStatus('host-config-status', '保存失败：' + String(error), 'error');
+        setInlineSettingsStatus('host-config-status', '保存失败：' + localizeHostProxyError(error), 'error');
     } finally {
         hostConfigJsonBusy = false;
         if (field) field.readOnly = false;

@@ -115,6 +115,7 @@
         el('detail-feedback').textContent = '';
         showDetail(r);
         detailPanel.open();
+        el('request-detail-title')?.focus({ preventScroll: true });
     }
     const detailPanel = window.modelcatDrawer(dialog, el('detail-close'), {afterClose(restoreFocus) {
         if (restoreFocus) {

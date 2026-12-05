@@ -405,9 +405,11 @@ struct AnyTlsCacheEntry {
 pub struct CatRelayManager {
     bridges: Mutex<HashMap<RelayKey, BridgeEntry>>,
     anytls_cache: Mutex<HashMap<RelayKey, AnyTlsCacheEntry>>,
+    invalidated_tokens: Mutex<HashMap<(String, [u8; 32]), u64>>,
     singbox: Arc<crate::singbox_engine::SingBoxManager>,
     profile_ttl: Duration,
     generation: AtomicU64,
+    invalidation_seq: AtomicU64,
 }
 
 impl Default for CatRelayManager {
@@ -432,9 +434,11 @@ impl CatRelayManager {
         Self {
             bridges: Mutex::new(HashMap::new()),
             anytls_cache: Mutex::new(HashMap::new()),
+            invalidated_tokens: Mutex::new(HashMap::new()),
             singbox,
             profile_ttl: PROFILE_CACHE_TTL,
             generation: AtomicU64::new(0),
+            invalidation_seq: AtomicU64::new(0),
         }
     }
 
@@ -446,10 +450,21 @@ impl CatRelayManager {
         Self {
             bridges: Mutex::new(HashMap::new()),
             anytls_cache: Mutex::new(HashMap::new()),
+            invalidated_tokens: Mutex::new(HashMap::new()),
             singbox,
             profile_ttl,
             generation: AtomicU64::new(0),
+            invalidation_seq: AtomicU64::new(0),
         }
+    }
+
+    fn token_invalidation_epoch(&self, normalized_gateway: &str, token_sha256: &[u8; 32]) -> u64 {
+        self.invalidated_tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(normalized_gateway.to_owned(), *token_sha256))
+            .copied()
+            .unwrap_or(0)
     }
 
     fn stop_wss_bridge(&self, key: &RelayKey) {
@@ -495,6 +510,73 @@ impl CatRelayManager {
         }
     }
 
+    /// Immediately stop and evict cached WSS bridges and `anytls` seats matching
+    /// `(gateway_url, token)` and `region` (across all `account_slot` values).
+    ///
+    /// When `region` is `None`, evicts all cached entries for `(gateway_url, token)`.
+    /// When `region` is `Some(r)`, evicts entries matching region `Some(r)` as well as
+    /// region-unspecified (`None`) entries for `(gateway_url, token)`.
+    pub fn invalidate_region(&self, gateway_url: &str, token: &str, region: Option<&str>) {
+        let Ok(normalized_gateway) = validate_gateway_url(gateway_url) else {
+            return;
+        };
+        let Ok(normalized_region) = normalize_region(region) else {
+            return;
+        };
+        let token_trimmed = token.trim();
+        if token_trimmed.is_empty() {
+            return;
+        }
+        let token_sha256: [u8; 32] = Sha256::digest(token_trimmed.as_bytes()).into();
+        let next_epoch = self.invalidation_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        {
+            let mut inv = self
+                .invalidated_tokens
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            inv.insert((normalized_gateway.clone(), token_sha256), next_epoch);
+        }
+        let matches_key = |key: &RelayKey| -> bool {
+            if key.gateway_url != normalized_gateway || key.token_sha256 != token_sha256 {
+                return false;
+            }
+            match normalized_region.as_deref() {
+                None => true,
+                Some(reg) => key.region.is_none() || key.region.as_deref() == Some(reg),
+            }
+        };
+
+        {
+            let mut guard = self.bridges.lock().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<RelayKey> = guard.keys().filter(|k| matches_key(k)).cloned().collect();
+            for key in keys {
+                if let Some(entry) = guard.remove(&key) {
+                    let _ = entry.shutdown.send(true);
+                    entry.accept_task.abort();
+                }
+            }
+        }
+
+        let mut seats_to_stop = Vec::new();
+        {
+            let mut guard = self.anytls_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<RelayKey> = guard.keys().filter(|k| matches_key(k)).cloned().collect();
+            for key in keys {
+                if let Some(removed) = guard.remove(&key) {
+                    if !seats_to_stop.contains(&removed.seat_key) {
+                        seats_to_stop.push(removed.seat_key);
+                    }
+                }
+            }
+            if !seats_to_stop.is_empty() {
+                guard.retain(|_, entry| !seats_to_stop.contains(&entry.seat_key));
+            }
+        }
+        for seat_key in seats_to_stop {
+            self.singbox.stop_by_key(&seat_key);
+        }
+    }
+
     /// Return a cached (or newly bound) loopback proxy URL (`http://127.0.0.1:<port>`)
     /// keyed by `(gateway_url, token_sha256, region, account_slot)`.
     ///
@@ -523,15 +605,57 @@ impl CatRelayManager {
         account_slot: Option<&str>,
         node_id: Option<&str>,
     ) -> Result<String, String> {
+        self.ensure_proxy_with_node_inner(
+            gateway_url,
+            token,
+            region,
+            account_slot,
+            node_id,
+            false,
+        )
+        .await
+    }
+
+    /// Same as [`ensure_proxy_with_node`], but ALWAYS bypasses the 60s profile cache
+    /// to perform a fresh live `/market/api/egress/profile` probe (used by manual checks).
+    pub async fn ensure_proxy_with_node_fresh(
+        &self,
+        gateway_url: &str,
+        token: &str,
+        region: Option<&str>,
+        account_slot: Option<&str>,
+        node_id: Option<&str>,
+    ) -> Result<String, String> {
+        self.ensure_proxy_with_node_inner(
+            gateway_url,
+            token,
+            region,
+            account_slot,
+            node_id,
+            true,
+        )
+        .await
+    }
+
+    async fn ensure_proxy_with_node_inner(
+        &self,
+        gateway_url: &str,
+        token: &str,
+        region: Option<&str>,
+        account_slot: Option<&str>,
+        node_id: Option<&str>,
+        force_refresh: bool,
+    ) -> Result<String, String> {
         let start_gen = self.generation.load(Ordering::Acquire);
         let (key, normalized_gateway, normalized_region, token_trimmed, normalized_slot) =
             Self::prepare_key(gateway_url, token, region, account_slot)?;
+        let start_inv = self.token_invalidation_epoch(&normalized_gateway, &key.token_sha256);
 
         let anytls_disabled = is_anytls_disabled();
 
         // Fast path 1: reuse live cached WSS bridge while within profile revalidation TTL
-        // (or unconditionally when MODELCAT_DISABLE_ANYTLS=1).
-        {
+        // (or unconditionally when MODELCAT_DISABLE_ANYTLS=1), unless force_refresh is set.
+        if !force_refresh {
             let guard = self.bridges.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = guard.get(&key) {
                 if !entry.accept_task.is_finished() {
@@ -546,17 +670,18 @@ impl CatRelayManager {
             }
         }
 
-        // Fast path 2: reuse live cached embedded sing-box (`anytls`) instance while within TTL.
+        // Fast path 2: reuse live cached embedded sing-box (`anytls`) instance while within TTL
+        // (skipped when force_refresh is set, while preserving prev_anytls_seat for clean reuse/stop).
         let mut prev_anytls_seat: Option<crate::singbox_engine::SingBoxKey> = None;
         if !anytls_disabled {
             let mut guard = self.anytls_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(cached) = guard.get(&key).cloned() {
                 let alive = self.singbox.is_proxy_url_alive(&cached.proxy_url);
-                if alive && cached.checked_at.elapsed() < self.profile_ttl {
+                if alive && !force_refresh && cached.checked_at.elapsed() < self.profile_ttl {
                     return Ok(cached.proxy_url);
                 }
                 if alive {
-                    // TTL expired: remember the existing seat key so we can seamlessly
+                    // TTL expired or force_refresh: remember the existing seat key so we can seamlessly
                     // reuse it if unchanged, rotate cleanly if changed, or stop it on error/revocation.
                     prev_anytls_seat = Some(cached.seat_key);
                 } else {
@@ -565,8 +690,9 @@ impl CatRelayManager {
             }
         }
 
-        // Probe CAT `/market/api/egress/profile` unless explicitly disabled.
-        let profile_checked_at = if !anytls_disabled {
+        // Probe CAT `/market/api/egress/profile` unless disabled (manual `force_refresh`
+        // always probes so 503/401/403 fail-closed takes effect even when `MODELCAT_DISABLE_ANYTLS=1`).
+        let profile_checked_at = if !anytls_disabled || force_refresh {
             use crate::singbox_engine::{
                 fetch_egress_profile, find_singbox_binary, EgressAuth, EgressProfileError,
                 EgressProfileOutcome, EngineMode, SingBoxKey,
@@ -584,7 +710,7 @@ impl CatRelayManager {
                 .await
             {
                 Ok(EgressProfileOutcome::AnyTls(profile)) => {
-                    if find_singbox_binary().is_some() {
+                    if !anytls_disabled && find_singbox_binary().is_some() {
                         let new_seat_key = SingBoxKey::from_profile(
                             &normalized_gateway,
                             &profile,
@@ -607,10 +733,19 @@ impl CatRelayManager {
                         {
                             let mut guard =
                                 self.anytls_cache.lock().unwrap_or_else(|e| e.into_inner());
-                            if self.generation.load(Ordering::Acquire) != start_gen {
+                            let invalidated = self.generation.load(Ordering::Acquire) != start_gen
+                                || self.token_invalidation_epoch(
+                                    &normalized_gateway,
+                                    &key.token_sha256,
+                                ) != start_inv;
+                            if invalidated {
+                                let seat_still_used =
+                                    guard.values().any(|e| e.seat_key == new_seat_key);
+                                if !seat_still_used {
+                                    self.singbox.stop_by_key(&new_seat_key);
+                                }
                                 drop(guard);
-                                self.singbox.stop_by_key(&new_seat_key);
-                                return Err("CAT 中继管理器已关闭".into());
+                                return Err("CAT 出口配置已变更，请重试".into());
                             }
                             let replaced = guard.insert(
                                 key.clone(),
@@ -663,14 +798,20 @@ impl CatRelayManager {
                     Some(Instant::now())
                 }
                 Err(EgressProfileError::NodeUnavailable { code, message }) => {
-                    // STRICT FAIL-CLOSED: stop any cached child/bridge immediately!
+                    // STRICT FAIL-CLOSED: stop any cached child/bridge immediately across the region!
                     self.evict_anytls_and_stop(&key, prev_anytls_seat.as_ref(), true);
                     self.stop_wss_bridge(&key);
+                    self.invalidate_region(
+                        &normalized_gateway,
+                        &token_trimmed,
+                        normalized_region.as_deref(),
+                    );
                     return Err(format!("CAT 专属出口节点离线（{code}）：{message}"));
                 }
                 Err(EgressProfileError::AuthFailed { status, message }) => {
-                    self.evict_anytls_and_stop(&key, prev_anytls_seat.as_ref(), false);
+                    self.evict_anytls_and_stop(&key, prev_anytls_seat.as_ref(), true);
                     self.stop_wss_bridge(&key);
+                    self.invalidate_region(&normalized_gateway, &token_trimmed, None);
                     return Err(format!(
                         "CAT 出口配置鉴权失败（HTTP {status}）：{message}"
                     ));
@@ -687,6 +828,7 @@ impl CatRelayManager {
 
         self.ensure_wss_bridge_inner(
             start_gen,
+            start_inv,
             key,
             normalized_gateway,
             token_trimmed,
@@ -713,8 +855,10 @@ impl CatRelayManager {
         let start_gen = self.generation.load(Ordering::Acquire);
         let (key, normalized_gateway, normalized_region, token_trimmed, normalized_slot) =
             Self::prepare_key(gateway_url, token, region, account_slot)?;
+        let start_inv = self.token_invalidation_epoch(&normalized_gateway, &key.token_sha256);
         self.ensure_wss_bridge_inner(
             start_gen,
+            start_inv,
             key,
             normalized_gateway,
             token_trimmed,
@@ -764,6 +908,7 @@ impl CatRelayManager {
     async fn ensure_wss_bridge_inner(
         &self,
         start_gen: u64,
+        start_inv: u64,
         key: RelayKey,
         normalized_gateway: String,
         token_trimmed: String,
@@ -773,8 +918,11 @@ impl CatRelayManager {
     ) -> Result<String, String> {
         {
             let mut guard = self.bridges.lock().unwrap_or_else(|e| e.into_inner());
-            if self.generation.load(Ordering::Acquire) != start_gen {
-                return Err("CAT 中继管理器已关闭".into());
+            if self.generation.load(Ordering::Acquire) != start_gen
+                || self.token_invalidation_epoch(&normalized_gateway, &key.token_sha256)
+                    != start_inv
+            {
+                return Err("CAT 出口配置已变更，请重试".into());
             }
             if let Some(entry) = guard.get_mut(&key) {
                 if !entry.accept_task.is_finished() {
@@ -795,9 +943,11 @@ impl CatRelayManager {
         let proxy_url = format!("http://{local_addr}");
 
         let mut guard = self.bridges.lock().unwrap_or_else(|e| e.into_inner());
-        if self.generation.load(Ordering::Acquire) != start_gen {
+        if self.generation.load(Ordering::Acquire) != start_gen
+            || self.token_invalidation_epoch(&normalized_gateway, &key.token_sha256) != start_inv
+        {
             drop(listener);
-            return Err("CAT 中继管理器已关闭".into());
+            return Err("CAT 出口配置已变更，请重试".into());
         }
         if let Some(entry) = guard.get_mut(&key) {
             if !entry.accept_task.is_finished() {
@@ -850,6 +1000,10 @@ impl CatRelayManager {
             entry.accept_task.abort();
         }
         self.anytls_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.invalidated_tokens
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();

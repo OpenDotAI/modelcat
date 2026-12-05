@@ -856,6 +856,7 @@ async fn cat_relay_profile(
         }
     };
 
+    let token_for_cache = token.clone();
     let auth = match node_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(nid) => EgressAuth::SellerNode {
             node_id: nid.to_owned(),
@@ -888,6 +889,12 @@ async fn cat_relay_profile(
         }))
         .into_response(),
         Err(EgressProfileError::NodeUnavailable { code, message }) => {
+            app.cat_relays.invalidate_region(
+                &target_gateway,
+                &token_for_cache,
+                query.region.as_deref(),
+            );
+            app.proxy_clients.clear_canaries();
             let error_code = if code.trim().is_empty() {
                 "egress_node_unavailable"
             } else {
@@ -898,6 +905,19 @@ async fn cat_relay_profile(
                 "mode": "offline",
                 "error_code": error_code,
                 "error": message,
+                "singbox_ready": singbox_ready,
+                "tun_conflict": tun_conflict,
+            }))
+            .into_response()
+        }
+        Err(err @ EgressProfileError::AuthFailed { .. }) => {
+            app.cat_relays
+                .invalidate_region(&target_gateway, &token_for_cache, None);
+            app.proxy_clients.clear_canaries();
+            Json(json!({
+                "ok": false,
+                "mode": "error",
+                "error": err.to_string(),
                 "singbox_ready": singbox_ready,
                 "tun_conflict": tun_conflict,
             }))
@@ -978,7 +998,7 @@ async fn cat_relay_check(
 
     let proxy_url = match app
         .cat_relays
-        .ensure_proxy_with_node(
+        .ensure_proxy_with_node_fresh(
             &target_gateway,
             &token,
             normalized_region.as_deref(),
@@ -989,6 +1009,7 @@ async fn cat_relay_check(
     {
         Ok(url) => url,
         Err(err) => {
+            app.proxy_clients.clear_canaries();
             return Json(json!({
                 "ok": false,
                 "error": err,
@@ -1034,7 +1055,7 @@ async fn cat_relay_check(
     let started = std::time::Instant::now();
     match app
         .proxy_clients
-        .verify_egress_canary(
+        .verify_egress_canary_fresh(
             &policy,
             &client,
             "cat-relay-check",
@@ -2476,6 +2497,241 @@ mod compatibility_tests {
                     )
                     .await;
                     assert_eq!(bad_cap.status(), StatusCode::BAD_REQUEST);
+                });
+        });
+    }
+
+    #[test]
+    fn cat_relay_check_and_profile_fail_closed_immediately_on_503() {
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        struct RestoreEnv {
+            prev_canary: Option<std::ffi::OsString>,
+            prev_disable: Option<std::ffi::OsString>,
+        }
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match &self.prev_canary {
+                    Some(v) => std::env::set_var("MODELCAT_CANARY_URL", v),
+                    None => std::env::remove_var("MODELCAT_CANARY_URL"),
+                }
+                match &self.prev_disable {
+                    Some(v) => std::env::set_var("MODELCAT_DISABLE_ANYTLS", v),
+                    None => std::env::remove_var("MODELCAT_DISABLE_ANYTLS"),
+                }
+            }
+        }
+
+        crate::testenv::with_temp_data_dir("cat-relay-fail-closed-503", || {
+            let _env_guard = RestoreEnv {
+                prev_canary: std::env::var_os("MODELCAT_CANARY_URL"),
+                prev_disable: std::env::var_os("MODELCAT_DISABLE_ANYTLS"),
+            };
+            std::env::set_var(
+                "MODELCAT_CANARY_URL",
+                "http://canary.fixture.invalid/cdn-cgi/trace",
+            );
+            std::env::remove_var("MODELCAT_DISABLE_ANYTLS");
+
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let offline = Arc::new(AtomicBool::new(false));
+                    let profile_hits = Arc::new(AtomicUsize::new(0));
+                    let tunnel_hits = Arc::new(AtomicUsize::new(0));
+
+                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let gw_addr = listener.local_addr().unwrap();
+
+                    let offline_srv = Arc::clone(&offline);
+                    let profile_hits_srv = Arc::clone(&profile_hits);
+                    let tunnel_hits_srv = Arc::clone(&tunnel_hits);
+
+                    let gw_server = tokio::spawn(async move {
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+                        loop {
+                            let Ok((mut stream, _)) = listener.accept().await else {
+                                break;
+                            };
+                            let offline_srv = Arc::clone(&offline_srv);
+                            let profile_hits_srv = Arc::clone(&profile_hits_srv);
+                            let tunnel_hits_srv = Arc::clone(&tunnel_hits_srv);
+                            tokio::spawn(async move {
+                                let mut peek_buf = [0u8; 512];
+                                let Ok(n) = stream.peek(&mut peek_buf).await else {
+                                    return;
+                                };
+                                let head = String::from_utf8_lossy(&peek_buf[..n]);
+                                if head.starts_with("GET /market/api/egress/profile") {
+                                    let mut req_buf = [0u8; 4096];
+                                    let _ = stream.read(&mut req_buf).await;
+                                    profile_hits_srv.fetch_add(1, Ordering::SeqCst);
+                                    let (status_line, body) = if offline_srv.load(Ordering::SeqCst)
+                                    {
+                                        (
+                                            "HTTP/1.1 503 Service Unavailable",
+                                            r#"{"error":{"code":"egress_node_unavailable","message":"KR node offline"}}"#,
+                                        )
+                                    } else {
+                                        (
+                                            "HTTP/1.1 200 OK",
+                                            r#"{"mode":"wss_relay","fallback_wss_relay":true}"#,
+                                        )
+                                    };
+                                    let resp = format!(
+                                        "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        body.len(),
+                                        body
+                                    );
+                                    let _ = stream.write_all(resp.as_bytes()).await;
+                                    let _ = stream.shutdown().await;
+                                } else if head.starts_with("GET /market/relay/tunnel") {
+                                    tunnel_hits_srv.fetch_add(1, Ordering::SeqCst);
+                                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await
+                                    else {
+                                        return;
+                                    };
+                                    let _ = ws.next().await;
+                                    let trace = "fl=10f1\nip=198.51.100.77\nloc=KR\n";
+                                    let http_resp = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        trace.len(),
+                                        trace
+                                    );
+                                    let _ = ws.send(WsMsg::Binary(http_resp.into_bytes())).await;
+                                    let _ = ws.send(WsMsg::Close(None)).await;
+                                }
+                            });
+                        }
+                    });
+
+                    let app = App::open_for_mode(false).await.unwrap();
+                    let gw_url = format!("http://{gw_addr}");
+                    let save_resp = save_cat_relay_config(
+                        State(app.clone()),
+                        Json(CatRelayConfigUpdate {
+                            gateway_url: Some(gw_url.clone()),
+                            api_key: Some("sk-test-relay-key-123456".into()),
+                            clear_api_key: false,
+                        }),
+                    )
+                    .await;
+                    assert_eq!(save_resp.status(), StatusCode::OK);
+
+                    // 1) Initial check succeeds via wss_relay and warms bridge + canary caches.
+                    let resp1 = cat_relay_check(
+                        State(app.clone()),
+                        Some(Json(CatRelayCheckInput {
+                            region: Some("kr".into()),
+                            gateway_url: None,
+                        })),
+                    )
+                    .await;
+                    let body1: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(resp1.into_body(), 16384).await.unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(body1["ok"], true, "body1={body1}");
+                    assert_eq!(body1["mode"], "wss_relay");
+                    assert_eq!(body1["egress_ip"], "198.51.100.77");
+                    assert_eq!(body1["egress_loc"], "KR");
+                    assert_eq!(app.cat_relays.active_bridge_count(), 1);
+                    assert_eq!(profile_hits.load(Ordering::SeqCst), 1);
+                    assert_eq!(tunnel_hits.load(Ordering::SeqCst), 1);
+
+                    // 2) Second immediate check while online still bypasses both 60s profile & 30s canary caches.
+                    let resp2 = cat_relay_check(
+                        State(app.clone()),
+                        Some(Json(CatRelayCheckInput {
+                            region: Some("kr".into()),
+                            gateway_url: None,
+                        })),
+                    )
+                    .await;
+                    let body2: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(resp2.into_body(), 16384).await.unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(body2["ok"], true, "body2={body2}");
+                    assert_eq!(profile_hits.load(Ordering::SeqCst), 2);
+                    assert_eq!(tunnel_hits.load(Ordering::SeqCst), 2);
+
+                    // 3) Gateway switches to 503 -> immediate POST /api/cat-relay/check (0s!) fails closed & evicts bridge!
+                    offline.store(true, Ordering::SeqCst);
+                    let resp3 = cat_relay_check(
+                        State(app.clone()),
+                        Some(Json(CatRelayCheckInput {
+                            region: Some("kr".into()),
+                            gateway_url: None,
+                        })),
+                    )
+                    .await;
+                    let body3: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(resp3.into_body(), 16384).await.unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(body3["ok"], false, "503 must immediately return ok:false: {body3}");
+                    assert!(
+                        body3["error"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("egress_node_unavailable"),
+                        "body3={body3}"
+                    );
+                    assert_eq!(
+                        app.cat_relays.active_bridge_count(),
+                        0,
+                        "cached bridge must be evicted immediately on 503 check"
+                    );
+
+                    // 4) Re-warm bridge while online, then switch to 503 and call GET /api/cat-relay/profile -> evicts bridge immediately!
+                    offline.store(false, Ordering::SeqCst);
+                    let resp4 = cat_relay_check(
+                        State(app.clone()),
+                        Some(Json(CatRelayCheckInput {
+                            region: Some("kr".into()),
+                            gateway_url: None,
+                        })),
+                    )
+                    .await;
+                    let body4: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(resp4.into_body(), 16384).await.unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(body4["ok"], true, "re-warm failed: {body4}");
+                    assert_eq!(app.cat_relays.active_bridge_count(), 1);
+
+                    offline.store(true, Ordering::SeqCst);
+                    let prof_resp = cat_relay_profile(
+                        State(app.clone()),
+                        Query(CatRelayProfileQuery {
+                            region: Some("kr".into()),
+                            gateway_url: None,
+                        }),
+                    )
+                    .await;
+                    let prof_body: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(prof_resp.into_body(), 16384)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(prof_body["ok"], false, "prof_body={prof_body}");
+                    assert_eq!(prof_body["mode"], "offline");
+                    assert_eq!(
+                        app.cat_relays.active_bridge_count(),
+                        0,
+                        "GET /api/cat-relay/profile 503 must evict cached bridge immediately"
+                    );
+
+                    app.shutdown_cat_relays();
+                    gw_server.abort();
                 });
         });
     }
