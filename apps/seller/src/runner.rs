@@ -77,10 +77,9 @@ pub async fn verify_job(
         "task is not an enabled model offer"
     );
     drop(cfg);
-    ensure!(
-        app.offer_source_allowed(&payload.upstream.provider, &payload.model).await,
-        "offer is unavailable in this workspace"
-    );
+    app.market_source_allowed(&payload.upstream.provider, &payload.model)
+        .await
+        .map_err(|reason| anyhow::anyhow!(reason))?;
     if crate::ollama::sale_model(app, &payload.upstream.provider, &payload.model).await.is_some() {
         crate::ollama::prepare_sale(&mut payload)?;
     }
@@ -177,9 +176,50 @@ pub async fn execute(
 ) {
     let id = payload.task_id.clone();
     let model = payload.model.clone();
-    if !app.offer_source_allowed(&payload.upstream.provider, &model).await {
-        let _ = out.send(Envelope::with_id(&id, "error",
-            json!({"code":"JOB_REJECTED","message":"offer is unavailable in this workspace"}))).await;
+    if gateway {
+        let (paused, offer_enabled) = {
+            let cfg = app.config.read().await;
+            let enabled = cfg.offers.iter().any(|o| {
+                o.enabled
+                    && o.provider == payload.upstream.provider
+                    && o.upstream_model == model
+            });
+            (cfg.paused, enabled)
+        };
+        if paused || !offer_enabled {
+            let _ = out
+                .send(Envelope::with_id(
+                    &id,
+                    "error",
+                    json!({"code":"JOB_REJECTED","message":"node paused or offer disabled"}),
+                ))
+                .await;
+            return;
+        }
+        if let Err(reason) = app
+            .market_source_allowed(&payload.upstream.provider, &model)
+            .await
+        {
+            let _ = out
+                .send(Envelope::with_id(
+                    &id,
+                    "error",
+                    json!({"code":"JOB_REJECTED","message":reason}),
+                ))
+                .await;
+            return;
+        }
+    } else if !app
+        .local_source_allowed(&payload.upstream.provider, &model)
+        .await
+    {
+        let _ = out
+            .send(Envelope::with_id(
+                &id,
+                "error",
+                json!({"code":"JOB_REJECTED","message":"offer is unavailable in this workspace"}),
+            ))
+            .await;
         return;
     }
     if gateway && app.is_daily_market_cap_reached().await {
@@ -253,6 +293,7 @@ pub async fn execute(
     }
     let tokens = Arc::new(Tokens {
         pool: app.pool.clone(),
+        gateway,
     });
     let (tx, mut rx) = mpsc::unbounded_channel();
     let ollama = crate::ollama::sale_model(&app, &payload.upstream.provider, &payload.model).await;

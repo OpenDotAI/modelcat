@@ -435,8 +435,20 @@ async fn status(State(app): State<Arc<App>>) -> Response {
             .chain(claude["models"].as_array().into_iter().flatten().filter_map(Value::as_str));
         catalog.view(names)
     };
+    let oauth_market_allowed = app.oauth_market_allowed();
+    let local_only_oauth_count = connections
+        .iter()
+        .filter(|c| {
+            matches!(c["source_kind"].as_str(), Some("oauth_claude"))
+                || (!oauth_market_allowed
+                    && matches!(
+                        c["source_kind"].as_str(),
+                        Some("oauth_codex" | "oauth_antigravity")
+                    ))
+        })
+        .count();
     let ollama_models: Vec<_> = app.ollama_models.read().await.iter().map(|model| model.id()).collect();
-    let candidates = crate::offers::candidates(&cfg, &accounts, &connections, &ollama_models, &claude, workspace);
+    let candidates = crate::offers::candidates(&cfg, &connections, &claude, workspace, oauth_market_allowed);
     let (local_models, local_aliases) = app.local_catalog().await;
     let warmup_status = crate::warmup::status_view(&app, &cfg);
     let codex_conns: Vec<&Value> = connections
@@ -483,20 +495,27 @@ async fn status(State(app): State<Arc<App>>) -> Response {
         "max_observed_5h_used_percent": max_observed_5h,
         "max_observed_7d_used_percent": max_observed_7d,
     });
-    Json(json!({"version":env!("CARGO_PKG_VERSION"),"runtime":app.runtime.read().await.clone(),"config":cfg,"accounts":accounts,"account_status":pool,"records":records,"binding":binding.map(|b|json!({"gateway_url":b.gateway_url,"node_id":b.node_id,"currency":b.currency})),"available_models":app.available_models().await,"local_models":local_models,"local_aliases":local_aliases,"connections":connections,"quote_candidates":candidates,"reference_prices":pricing,"ollama_models":ollama_models,"claude_api":claude,"vm_workspace":workspace,"oauth_preview":workspace&&cfg!(feature="oauth-preview"),"warmup_status":warmup_status,"quota_guard":quota_guard})).into_response()
+    Json(json!({"version":env!("CARGO_PKG_VERSION"),"runtime":app.runtime.read().await.clone(),"config":cfg,"accounts":accounts,"account_status":pool,"records":records,"binding":binding.map(|b|json!({"gateway_url":b.gateway_url,"node_id":b.node_id,"currency":b.currency})),"available_models":app.available_models().await,"local_models":local_models,"local_aliases":local_aliases,"connections":connections,"quote_candidates":candidates,"oauth_market_allowed":oauth_market_allowed,"local_only_oauth_count":local_only_oauth_count,"reference_prices":pricing,"ollama_models":ollama_models,"claude_api":claude,"vm_workspace":workspace,"oauth_preview":workspace&&cfg!(feature="oauth-preview"),"warmup_status":warmup_status,"quota_guard":quota_guard})).into_response()
 }
 async fn config(State(app): State<Arc<App>>) -> Response {
     Json(json!(app.config.read().await.clone())).into_response()
 }
 async fn save_config(State(app): State<Arc<App>>, Json(mut raw): Json<Value>) -> Response {
     let _guard = app.mutation.lock().await;
-    let (prev_cat_relay, prev_warmup, prev_quota_guard, prev_proxy) = {
+    let (prev_cat_relay, prev_warmup, prev_quota_guard, prev_proxy, prev_enabled_models) = {
         let current = app.config.read().await;
+        let enabled_models: std::collections::HashSet<String> = current
+            .offers
+            .iter()
+            .filter(|o| o.enabled)
+            .map(|o| o.model.clone())
+            .collect();
         (
             current.cat_relay.clone(),
             current.warmup.clone(),
             current.quota_guard.clone(),
             current.upstream_proxy.clone(),
+            enabled_models,
         )
     };
     let has_explicit_cat_relay = raw.get("cat_relay").is_some_and(|v| !v.is_null());
@@ -530,15 +549,52 @@ async fn save_config(State(app): State<Arc<App>>, Json(mut raw): Json<Value>) ->
     if let Err(e) = cfg.validate() {
         return error(e);
     }
+    for offer in &mut cfg.offers {
+        if !offer.enabled {
+            continue;
+        }
+        match app
+            .market_source_allowed(&offer.provider, &offer.upstream_model)
+            .await
+        {
+            Ok(meta) => {
+                offer.source_kind = meta.source_kind.as_str().to_owned();
+            }
+            Err(_) => {
+                offer.enabled = false;
+            }
+        }
+    }
+    let next_enabled_models: std::collections::HashSet<String> = cfg
+        .offers
+        .iter()
+        .filter(|o| o.enabled)
+        .map(|o| o.model.clone())
+        .collect();
+    let newly_disabled: Vec<String> = prev_enabled_models
+        .into_iter()
+        .filter(|m| !next_enabled_models.contains(m))
+        .collect();
     cfg.warmup.hours = crate::warmup::normalize_hours(&cfg.warmup.hours);
     let next_cat_relay = cfg.cat_relay.clone();
     let next_proxy = cfg.upstream_proxy.clone();
-    match app.save_config_locked(cfg).await {
+    let saved = app.save_config_locked(cfg).await;
+    drop(_guard);
+    match saved {
         Ok(()) => {
             if prev_cat_relay != next_cat_relay {
                 app.shutdown_cat_relays();
             } else if prev_proxy != next_proxy {
                 app.proxy_clients.clear_canaries();
+            }
+            if !newly_disabled.is_empty() {
+                if let Some(binding) = app.binding.read().await.clone() {
+                    for model in newly_disabled {
+                        if let Err(err) = gateway::disable_quote(&binding, &model).await {
+                            tracing::debug!(model = %model, error = %err, "best-effort CAT quote disable failed");
+                        }
+                    }
+                }
             }
             Json(json!({"ok":true})).into_response()
         }
@@ -1114,20 +1170,29 @@ async fn submit_quotes(State(app): State<Arc<App>>, Json(selection): Json<Value>
         Some(Value::Null) => &[],
         _ => return error("无法读取已有报价"),
     };
-    let use_platform_bid = selection["use_platform_bid"].as_bool().unwrap_or(false);
+    let requested_platform_bid = selection["use_platform_bid"].as_bool();
     let mut skipped = 0;
     let offers = app.config.read().await.offers.clone();
     let mut results = vec![];
     let mut pending = Vec::new();
+    let mut blocked: Vec<(String, &'static str)> = Vec::new();
     for o in offers.iter().filter(|o| {
         o.enabled
             && selection["models"]
                 .as_array()
                 .is_none_or(|models| models.iter().any(|m| m.as_str() == Some(o.model.as_str())))
     }) {
-        if !app.offer_source_allowed(&o.provider, &o.upstream_model).await {
-            continue;
-        }
+        let meta = match app
+            .market_source_allowed(&o.provider, &o.upstream_model)
+            .await
+        {
+            Ok(meta) => meta,
+            Err(reason) => {
+                blocked.push((o.model.clone(), reason));
+                continue;
+            }
+        };
+        let use_platform_bid = requested_platform_bid.unwrap_or(o.use_platform_bid);
         let micros = |price: &str| price.parse::<f64>().ok().map(|n| (n * 1e6).round() as i64);
         let active = existing.iter().filter(|q| {
             q["node_id"] == binding.node_id && q["enabled"] == true && q["model"] == o.model
@@ -1139,21 +1204,40 @@ async fn submit_quotes(State(app): State<Arc<App>>, Json(selection): Json<Value>
             q["input_micros_per_m"].as_i64() == micros(&o.input_price_per_m) &&
             q["output_micros_per_m"].as_i64() == micros(&o.output_price_per_m)
         };
+        let existing_uses_platform_bid = |q: &Value| {
+            q["use_platform_bid"].as_bool() == Some(true)
+                || q["pricing_mode"].as_str() == Some("platform_bid")
+        };
+        let same_platform_bid_quote = |q: &Value| {
+            q["currency"] == binding.currency
+                && q["provider"] == o.provider
+                && q["upstream_model"] == o.upstream_model
+                && q["wire"].as_str().unwrap_or("") == o.wire
+                && q["approved"] == true
+                && existing_uses_platform_bid(q)
+                && q["source_kind"].as_str() == Some(meta.source_kind.as_str())
+        };
         if !use_platform_bid && active.clone().any(|q| q["approved"] == false && !same_quote(q)) {
             pending.push(o.model.clone());
             continue;
         }
-        if active
-            .clone()
-            .any(|q| same_quote(q) && (!use_platform_bid || q["approved"] == true))
-        {
+        if active.clone().any(|q| {
+            if use_platform_bid {
+                same_platform_bid_quote(q)
+            } else {
+                same_quote(q)
+            }
+        }) {
             skipped += 1;
             continue;
         }
-        match gateway::submit_quote_with_bid(&binding, o, use_platform_bid).await {
+        match gateway::submit_quote_with_bid(&binding, o, use_platform_bid, Some(&meta)).await {
             Ok(v) => results.push(v),
             Err(e) => return error(format!("报价 {} 提交失败（已提交 {} 项）：{e}", o.model, results.len())),
         }
+    }
+    if results.is_empty() && skipped == 0 && pending.is_empty() && !blocked.is_empty() {
+        return error(blocked[0].1);
     }
     Json(json!({"quotes":results,"skipped":skipped,"pending_models":pending})).into_response()
 }
@@ -1689,9 +1773,20 @@ async fn local_request(
         .find(|o| o.enabled && (o.model == model || o.upstream_model == model))
         .cloned()
     else {
+        if app.vm_workspace
+            && cfg.offers.iter().any(|o| {
+                (o.model == model || o.upstream_model == model)
+                    && !connections::is_model_id(&o.upstream_model)
+            })
+        {
+            return claude_error(
+                StatusCode::FORBIDDEN,
+                "请在「模型配置」连接 Claude API Key 或登记 Ollama 模型。",
+            );
+        }
         return error("model is not configured");
     };
-    if !app.offer_source_allowed(&offer.provider, &offer.upstream_model).await {
+    if !app.local_source_allowed(&offer.provider, &offer.upstream_model).await {
         return claude_error(StatusCode::FORBIDDEN, "请在「模型配置」连接 Claude API Key 或登记 Ollama 模型。");
     }
     if (uri.path() == "/v1/messages") != (offer.provider == "claude") {
@@ -1956,9 +2051,23 @@ mod compatibility_tests {
                 let app = App::open_for_mode(false).await.unwrap();
                 *app.binding.write().await = Some(Binding { gateway_url:endpoint, node_id:"test".into(),
                     currency:"USD".into(), ..Default::default() });
+                crate::keychain::set(
+                    "node.model_connections",
+                    &json!([{
+                        "id": "openai-official-retry",
+                        "label": "OpenAI Official",
+                        "base": "https://api.openai.com/v1/",
+                        "protocol": "responses",
+                        "models": ["test-model"],
+                        "key": "sk-test",
+                        "enabled": true
+                    }]).to_string(),
+                ).unwrap();
+                let upstream_id = crate::connections::saved().unwrap()[0].model_id(0);
                 app.config.write().await.offers = vec![crate::config::Offer {
-                    model:"test-model".into(), provider:"custom".into(), upstream_model:"test-model".into(),
+                    model:"test-model".into(), provider:"custom".into(), upstream_model:upstream_id,
                     input_price_per_m:"0.150000".into(), output_price_per_m:"0.60".into(), enabled:true, wire:String::new(),
+                    use_platform_bid:false, source_kind:"openai_api".into(),
                 }];
                 let submit = || submit_quotes(State(app.clone()), Json(json!({})));
                 let (first, second) = tokio::join!(submit(),submit());

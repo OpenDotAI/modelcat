@@ -157,13 +157,14 @@ async fn connect(app: Arc<App>, binding: &Binding) -> Result<()> {
 }
 
 pub async fn submit_quote(b: &crate::config::Binding, offer: &crate::config::Offer) -> Result<Value> {
-    submit_quote_with_bid(b, offer, false).await
+    submit_quote_with_bid(b, offer, offer.use_platform_bid, None).await
 }
 
-pub async fn submit_quote_with_bid(
+pub(crate) async fn submit_quote_with_bid(
     b: &crate::config::Binding,
     offer: &crate::config::Offer,
     use_platform_bid: bool,
+    meta: Option<&crate::connections::MarketSourceMeta>,
 ) -> Result<Value> {
     offer.validate()?;
     let mut body = json!({
@@ -178,6 +179,11 @@ pub async fn submit_quote_with_bid(
     }
     if use_platform_bid {
         body["use_platform_bid"] = json!(true);
+    }
+    if let Some(meta) = meta {
+        body["source_kind"] = json!(meta.source_kind.as_str());
+        body["upstream_origin"] = json!(meta.upstream_origin);
+        body["source_model"] = json!(meta.source_model);
     }
     let resp = asale_client_core::http::plain()
         .post(format!(
@@ -195,6 +201,26 @@ pub async fn submit_quote_with_bid(
         "GW rejected quote; check node binding and price"
     );
     Ok(resp.json().await?)
+}
+
+pub async fn disable_quote(b: &crate::config::Binding, model: &str) -> Result<()> {
+    let resp = asale_client_core::http::plain()
+        .post(format!(
+            "{}/market/api/node/quotes/disable",
+            b.gateway_url.trim_end_matches('/')
+        ))
+        .bearer_auth(&b.node_secret)
+        .header("X-Node-ID", &b.node_id)
+        .timeout(Duration::from_secs(5))
+        .json(&json!({ "model": model }))
+        .send()
+        .await?;
+    ensure!(
+        resp.status().is_success(),
+        "GW rejected quote disable (HTTP {})",
+        resp.status().as_u16()
+    );
+    Ok(())
 }
 
 pub async fn market_pricing(b: &crate::config::Binding) -> Result<Value> {

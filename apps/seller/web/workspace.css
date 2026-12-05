@@ -2217,6 +2217,48 @@ input, textarea { caret-color: var(--input-focus); }
     color:var(--pending);
 }
 
+.seller-info-banner {
+    display: flex;
+    align-items: flex-start;
+    gap: .65rem;
+    margin: .5rem 0 .85rem;
+    padding: .72rem .95rem;
+    border-radius: 10px;
+    border: 1px solid color-mix(in srgb, var(--chart-cool) 34%, var(--border));
+    background: color-mix(in srgb, var(--chart-cool) 7%, var(--surface));
+    color: var(--ink);
+    font-size: .84rem;
+    line-height: 1.5;
+}
+.seller-info-banner[hidden] {
+    display: none;
+}
+.seller-info-banner-icon {
+    flex: 0 0 auto;
+    margin-top: .12rem;
+    color: var(--chart-cool);
+}
+.seller-info-banner p {
+    margin: 0;
+    color: var(--ink);
+}
+.seller-empty-state {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: .6rem;
+    padding: 1rem .25rem .4rem;
+}
+.seller-empty-state p {
+    margin: 0;
+}
+.models-warmup-slot:empty {
+    display: none;
+}
+.models-warmup-slot .seller-warmup-card {
+    margin: 0 0 .85rem;
+}
+
 /* Seller Scheduled Window Warm-up Card */
 .workspace-main .seller-warmup-card {
     margin: .75rem 0 .25rem;
@@ -3367,6 +3409,26 @@ input, textarea { caret-color: var(--input-focus); }
     color: var(--signal);
     border-color: color-mix(in srgb, var(--signal) 42%, var(--border));
     background: color-mix(in srgb, var(--signal) 8%, var(--surface));
+}
+.scope-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: .08rem .5rem;
+    border-radius: 99px;
+    font-size: .73rem;
+    font-weight: 560;
+    line-height: 1.4;
+    white-space: nowrap;
+}
+.scope-pill[data-scope="market"] {
+    color: var(--signal);
+    border: 1px solid color-mix(in srgb, var(--signal) 36%, var(--border));
+    background: color-mix(in srgb, var(--signal) 8%, var(--surface));
+}
+.scope-pill[data-scope="local-only"] {
+    color: var(--muted);
+    border: 1px solid var(--border);
+    background: color-mix(in srgb, var(--ink) 4%, var(--surface));
 }
 .connection-health { font-size: .82rem; font-weight: 580; font-variant-numeric: tabular-nums; }
 .connection-health[data-state="ok"] { color: var(--signal); }

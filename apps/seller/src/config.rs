@@ -52,6 +52,10 @@ pub struct Offer {
     pub enabled: bool,
     #[serde(default)]
     pub wire: String,
+    #[serde(default)]
+    pub use_platform_bid: bool,
+    #[serde(default)]
+    pub source_kind: String,
 }
 fn yes() -> bool {
     true
@@ -75,6 +79,20 @@ impl Offer {
                 "" | "responses" | "chat_completions" | "gemini" | "messages"
             ),
             "unsupported wire protocol"
+        );
+        ensure!(
+            matches!(
+                self.source_kind.as_str(),
+                "" | "openai_api"
+                    | "anthropic_api"
+                    | "gemini_api"
+                    | "oauth_codex"
+                    | "oauth_antigravity"
+                    | "oauth_claude"
+                    | "custom_url"
+                    | "ollama"
+            ),
+            "unsupported source_kind"
         );
         for price in [&self.input_price_per_m, &self.output_price_per_m] {
             let parts: Vec<_> = price.split('.').collect();

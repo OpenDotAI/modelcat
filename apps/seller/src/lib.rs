@@ -49,20 +49,51 @@ pub mod codex_catalog {
 }
 #[cfg(test)]
 pub mod testenv {
+    struct EnvRestore {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            if let Some(value) = &self.prev {
+                std::env::set_var(self.key, value);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
+
     pub fn with_temp_data_dir<T>(prefix: &str, f: impl FnOnce() -> T) -> T {
         let _lock = crate::codex_catalog::HOME_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let path = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
-        let original = std::env::var_os("CHANNEL_NODE_DATA");
+        let _data_restore = EnvRestore {
+            key: "CHANNEL_NODE_DATA",
+            prev: std::env::var_os("CHANNEL_NODE_DATA"),
+        };
+        let _oauth_restore = EnvRestore {
+            key: "MODELCAT_ALLOW_OAUTH_MARKET",
+            prev: std::env::var_os("MODELCAT_ALLOW_OAUTH_MARKET"),
+        };
         std::env::set_var("CHANNEL_NODE_DATA", &path);
+        std::env::remove_var("MODELCAT_ALLOW_OAUTH_MARKET");
         let result = f();
-        if let Some(value) = original {
-            std::env::set_var("CHANNEL_NODE_DATA", value);
-        } else {
-            std::env::remove_var("CHANNEL_NODE_DATA");
-        }
         let _ = std::fs::remove_dir_all(path);
         result
+    }
+
+    /// Temporarily set `MODELCAT_ALLOW_OAUTH_MARKET` inside a `with_temp_data_dir` test closure.
+    pub fn with_oauth_market_env<T>(val: Option<&str>, f: impl FnOnce() -> T) -> T {
+        let _restore = EnvRestore {
+            key: "MODELCAT_ALLOW_OAUTH_MARKET",
+            prev: std::env::var_os("MODELCAT_ALLOW_OAUTH_MARKET"),
+        };
+        match val {
+            Some(v) => std::env::set_var("MODELCAT_ALLOW_OAUTH_MARKET", v),
+            None => std::env::remove_var("MODELCAT_ALLOW_OAUTH_MARKET"),
+        }
+        f()
     }
 }

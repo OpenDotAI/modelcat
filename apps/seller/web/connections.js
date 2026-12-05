@@ -150,6 +150,41 @@
         return { badge: 'OpenAI API', tone: 'cloud', icon: 'cloud' };
     }
 
+    function connectionScopeInfo(connection) {
+        let kind = String(connection?.source_kind || '');
+        if (!kind) {
+            if (isAntigravity(connection)) kind = 'oauth_antigravity';
+            else if (isCodexOauth(connection)) kind = connection?.protocol === 'messages' ? 'oauth_claude' : 'oauth_codex';
+            else if (connection?.protocol === 'ollama') kind = 'ollama';
+            else {
+                const host = formatHost(connection?.base || '').toLowerCase();
+                if (connection?.protocol === 'gemini_api_key' && (!connection?.base || host === 'generativelanguage.googleapis.com')) {
+                    kind = 'gemini_api';
+                } else if (connection?.protocol === 'messages' && host === 'api.anthropic.com') {
+                    kind = 'anthropic_api';
+                } else if ((connection?.protocol === 'responses' || connection?.protocol === 'chat_completions') && host === 'api.openai.com') {
+                    kind = 'openai_api';
+                } else {
+                    kind = 'custom_url';
+                }
+            }
+        }
+        if (kind === 'openai_api' || kind === 'anthropic_api' || kind === 'gemini_api') {
+            return {
+                label: '支持平台接单',
+                scope: 'market',
+                title: '官方 API Key 端点，支持本机自用，也可在「卖家中心」按平台统一收购价一键接单'
+            };
+        }
+        return {
+            label: '仅本机自用',
+            scope: 'local-only',
+            title: kind === 'oauth_codex' || kind === 'oauth_antigravity' || kind === 'oauth_claude'
+                ? '本地 OAuth 订阅账号仅用于本机自用与专属防封出口，不向公开市场流通'
+                : '本地模型或自定义端点仅用于本机自用，不支持公开市场自动接单'
+        };
+    }
+
     const DEFAULT_CAT_GATEWAY_URL = 'https://token.opendot.pro';
     const CAT_REGION_LABELS = {
         kr: '韩国 (KR)',
@@ -499,14 +534,14 @@
                             ? '暂无自定义 API 接口'
                             : '尚未添加模型连接');
             const desc = node('p', source === 'agy'
-                ? '支持 Google OAuth 登录或 Gemini API Key，可选 CAT 托管或自定义代理出口锁。'
+                ? '支持 Google OAuth（仅本机自用）或官方 Gemini API Key（支持平台接单），可选 CAT 托管防封出口。'
                 : source === 'codex'
-                    ? '连接你的 ChatGPT / Codex 订阅账号，支持多账号池化与定向测试。'
+                    ? '连接你的 ChatGPT / Codex 订阅账号，支持多账号池化、专属防封出口与定时预热（仅本机自用）。'
                     : source === 'local'
-                        ? '连接本机或局域网内的本地模型服务（如 Ollama / LM Studio / vLLM），自动发现模型并可用于本地调用或卖家中心报价。'
+                        ? '连接本机或局域网内的本地模型服务（如 Ollama / LM Studio / vLLM），自动发现模型供本机自用。'
                         : source === 'custom'
-                            ? '接入 OpenAI Chat / Responses、Anthropic Messages 等兼容 API 接口，可用于本地调试或卖家中心对外报价。'
-                            : '添加 AGY、Codex、本地模型或兼容 API 后，即可在「本地调用」一键启动托管会话与调试，或在「卖家中心」提交报价。');
+                            ? '接入官方 OpenAI / Anthropic API Key（支持平台接单）或自定义兼容接口（仅本机自用）。'
+                            : '添加 AGY、Codex、本地模型或官方 API Key 后，即可在「本地调用」一键启动托管会话；官方 API Key 还可在「卖家中心」一键接单。');
             const actions = document.createElement('div');
             actions.className = 'controls';
             if (source === 'all') {
@@ -573,6 +608,12 @@
             protoPill.className = 'connection-pill';
             protoPill.dataset.tone = proto.tone;
 
+            const scope = connectionScopeInfo(connection);
+            const scopePill = node('span', scope.label);
+            scopePill.className = 'scope-pill';
+            scopePill.dataset.scope = scope.scope;
+            scopePill.title = scope.title;
+
             const health = node('span', isChecking ? '检测中…' : ph.label);
             health.className = 'connection-health';
             health.dataset.state = isChecking ? 'pending' : ph.state;
@@ -581,7 +622,7 @@
                 health.title = '冷却至 ' + formatTimestamp(ph.cooldownUntil);
             }
 
-            caption.append(node('strong', connection.label), protoPill, health);
+            caption.append(node('strong', connection.label), protoPill, scopePill, health);
 
             // Monospace metadata pills
             const metaRow = document.createElement('span');

@@ -592,6 +592,7 @@ mod tests {
                 let offer = Offer {
                     model: "claude-public".into(), provider: "claude".into(), upstream_model: model.into(),
                     input_price_per_m: "1".into(), output_price_per_m: "2".into(), enabled: true, wire: String::new(),
+                    use_platform_bid: false, source_kind: String::new(),
                 };
                 let config = Config {
                     upstream_proxy: proxy.clone(),

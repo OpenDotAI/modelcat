@@ -35,6 +35,97 @@ pub(crate) const TRIAL_OUTPUT_TOKENS: i64 = 4096;
 const CONNECTIONS: &str = "node.model_connections";
 const MAX_CATALOG_BYTES: usize = 2 << 20;
 
+pub(crate) const ERR_OAUTH_LOCAL_ONLY: &str =
+    "本地 OAuth 订阅账号仅限本机自用与防封专线，不向公开市场流通";
+pub(crate) const ERR_CUSTOM_LOCAL_ONLY: &str =
+    "自定义端点与本地模型仅限本机自用，不支持公开市场自动接单";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum MarketSourceKind {
+    #[serde(rename = "openai_api")]
+    OpenAiApi,
+    #[serde(rename = "anthropic_api")]
+    AnthropicApi,
+    #[serde(rename = "gemini_api")]
+    GeminiApi,
+    #[serde(rename = "oauth_codex")]
+    OauthCodex,
+    #[serde(rename = "oauth_antigravity")]
+    OauthAntigravity,
+    #[serde(rename = "oauth_claude")]
+    OauthClaude,
+    #[serde(rename = "custom_url")]
+    CustomUrl,
+    #[serde(rename = "ollama")]
+    Ollama,
+}
+
+impl MarketSourceKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAiApi => "openai_api",
+            Self::AnthropicApi => "anthropic_api",
+            Self::GeminiApi => "gemini_api",
+            Self::OauthCodex => "oauth_codex",
+            Self::OauthAntigravity => "oauth_antigravity",
+            Self::OauthClaude => "oauth_claude",
+            Self::CustomUrl => "custom_url",
+            Self::Ollama => "ollama",
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "openai_api" => Some(Self::OpenAiApi),
+            "anthropic_api" => Some(Self::AnthropicApi),
+            "gemini_api" => Some(Self::GeminiApi),
+            "oauth_codex" => Some(Self::OauthCodex),
+            "oauth_antigravity" => Some(Self::OauthAntigravity),
+            "oauth_claude" => Some(Self::OauthClaude),
+            "custom_url" => Some(Self::CustomUrl),
+            "ollama" => Some(Self::Ollama),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn check_market_allowed(
+        self,
+        oauth_market_allowed: bool,
+    ) -> std::result::Result<Self, &'static str> {
+        match self {
+            Self::OpenAiApi | Self::AnthropicApi | Self::GeminiApi => Ok(self),
+            Self::OauthCodex | Self::OauthAntigravity => {
+                if oauth_market_allowed {
+                    Ok(self)
+                } else {
+                    Err(ERR_OAUTH_LOCAL_ONLY)
+                }
+            }
+            Self::OauthClaude => Err(ERR_OAUTH_LOCAL_ONLY),
+            Self::CustomUrl | Self::Ollama => Err(ERR_CUSTOM_LOCAL_ONLY),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct MarketSourceMeta {
+    pub source_kind: MarketSourceKind,
+    pub upstream_origin: String,
+    pub source_model: String,
+}
+
+pub(crate) fn normalize_origin(raw: &str) -> Option<String> {
+    let parsed = Url::parse(raw.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    parsed.host_str()?;
+    Some(parsed.origin().ascii_serialization())
+}
+
 fn default_true() -> bool {
     true
 }
@@ -331,6 +422,65 @@ impl Connection {
         self.oauth.is_some()
     }
 
+    pub(crate) fn normalized_origin(&self) -> String {
+        if self.oauth.is_some() {
+            if self.protocol == Protocol::Messages {
+                return normalize_origin(&self.base)
+                    .unwrap_or_else(|| "https://api.anthropic.com".to_owned());
+            }
+            return normalize_origin(&self.base)
+                .unwrap_or_else(|| "https://chatgpt.com".to_owned());
+        }
+        if self.protocol == Protocol::Antigravity || self.antigravity.is_some() {
+            return "https://cloudcode-pa.googleapis.com".to_owned();
+        }
+        if self.protocol == Protocol::GeminiApiKey {
+            let normalized = gemini::normalize_base(&self.base)
+                .unwrap_or_else(|_| self.base.trim().to_owned());
+            return normalize_origin(&normalized).unwrap_or(normalized);
+        }
+        normalize_origin(&self.base).unwrap_or_else(|| self.base.trim().to_owned())
+    }
+
+    pub(crate) fn market_source_kind(&self) -> MarketSourceKind {
+        if self.oauth.is_some() {
+            return if self.protocol == Protocol::Messages {
+                MarketSourceKind::OauthClaude
+            } else {
+                MarketSourceKind::OauthCodex
+            };
+        }
+        if self.protocol == Protocol::Antigravity || self.antigravity.is_some() {
+            return MarketSourceKind::OauthAntigravity;
+        }
+        let origin = self.normalized_origin();
+        match self.protocol {
+            Protocol::Ollama => MarketSourceKind::Ollama,
+            Protocol::GeminiApiKey => {
+                if origin == "https://generativelanguage.googleapis.com" {
+                    MarketSourceKind::GeminiApi
+                } else {
+                    MarketSourceKind::CustomUrl
+                }
+            }
+            Protocol::Messages => {
+                if origin == "https://api.anthropic.com" {
+                    MarketSourceKind::AnthropicApi
+                } else {
+                    MarketSourceKind::CustomUrl
+                }
+            }
+            Protocol::Responses | Protocol::ChatCompletions => {
+                if origin == "https://api.openai.com" {
+                    MarketSourceKind::OpenAiApi
+                } else {
+                    MarketSourceKind::CustomUrl
+                }
+            }
+            Protocol::Antigravity => MarketSourceKind::OauthAntigravity,
+        }
+    }
+
     pub(crate) fn model_id(&self, index: usize) -> String {
         use sha2::{Digest, Sha256};
         let digest = Sha256::digest(self.models[index].as_bytes());
@@ -433,6 +583,9 @@ impl Connection {
                 .zip(quota_guard)
                 .is_some_and(|(p, g)| p.is_market_quota_reserved(&self.id, g, now));
 
+        let source_kind = self.market_source_kind();
+        let upstream_origin = self.normalized_origin();
+
         json!({
             "plan": plan,
             "id": self.id,
@@ -442,6 +595,8 @@ impl Connection {
             "wire": self.protocol.wire(),
             "oauth": self.oauth.is_some() || self.antigravity.is_some(),
             "offer_provider": self.offer_provider(),
+            "source_kind": source_kind.as_str(),
+            "upstream_origin": upstream_origin,
             "models": models,
             "network_policy": redacted_network_policy(&self.network_policy),
             "has_cat_relay_key": has_cat_relay_key,
@@ -456,7 +611,7 @@ impl Connection {
     }
 
     pub(crate) fn offer_provider(&self) -> &'static str {
-        if self.oauth.is_some() {
+        if self.oauth.is_some() && self.protocol != Protocol::Messages {
             "codex"
         } else {
             self.protocol.offer_provider()
@@ -855,6 +1010,7 @@ async fn save_connection(
     } else {
         let _ = keychain::delete(&crate::cat_relay::cat_relay_key_ref(&connection.id));
     }
+    let mut endpoint_changed = false;
     if let Some(original) = original {
         let prior = connections
             .iter_mut()
@@ -864,13 +1020,47 @@ async fn save_connection(
             same_settings(prior, &original),
             "连接已变更，请重新打开编辑页"
         );
+        endpoint_changed = prior.base != connection.base || prior.protocol != connection.protocol;
         *prior = connection.clone();
     } else {
         ensure!(connections.len() < 128, "最多保存 128 个模型连接");
         connections.push(connection.clone());
     }
     persist(&connections)?;
+    drop(_guard);
+    if endpoint_changed {
+        let disabled_models = disable_offers_for_connection(app, &connection.id).await?;
+        if !disabled_models.is_empty() {
+            if let Some(binding) = app.binding.read().await.clone() {
+                for model in disabled_models {
+                    if let Err(err) = crate::gateway::disable_quote(&binding, &model).await {
+                        tracing::debug!(model = %model, error = %err, "best-effort CAT quote disable failed after connection edit");
+                    }
+                }
+            }
+        }
+    }
     Ok(connection)
+}
+
+pub(crate) async fn disable_offers_for_connection(
+    app: &App,
+    connection_id: &str,
+) -> Result<Vec<String>> {
+    let _guard = app.mutation.lock().await;
+    let mut cfg = app.config.read().await.clone();
+    let prefix = format!("connection/{connection_id}/");
+    let mut disabled = Vec::new();
+    for offer in &mut cfg.offers {
+        if offer.enabled && offer.upstream_model.starts_with(&prefix) {
+            offer.enabled = false;
+            disabled.push(offer.model.clone());
+        }
+    }
+    if !disabled.is_empty() {
+        app.save_config_locked(cfg).await?;
+    }
+    Ok(disabled)
 }
 
 #[derive(Deserialize)]
@@ -1073,12 +1263,51 @@ pub(crate) fn can_serve_healthy(
     quota_guard: Option<&crate::config::QuotaGuardConfig>,
     now: i64,
 ) -> bool {
+    can_serve_healthy_inner(pool, provider, id, quota_guard, false, false, now)
+}
+
+pub(crate) fn can_serve_market_healthy(
+    pool: &ConnectionPool,
+    provider: &str,
+    id: &str,
+    quota_guard: Option<&crate::config::QuotaGuardConfig>,
+    oauth_market_allowed: bool,
+    now: i64,
+) -> bool {
+    can_serve_healthy_inner(
+        pool,
+        provider,
+        id,
+        quota_guard,
+        true,
+        oauth_market_allowed,
+        now,
+    )
+}
+
+fn can_serve_healthy_inner(
+    pool: &ConnectionPool,
+    provider: &str,
+    id: &str,
+    quota_guard: Option<&crate::config::QuotaGuardConfig>,
+    for_market: bool,
+    oauth_market_allowed: bool,
+    now: i64,
+) -> bool {
     let Ok((connection, model)) = resolve(id) else {
         return false;
     };
     if !connection.enabled
         || connection.offer_provider() != provider
         || (connection.protocol == Protocol::Messages && connection.oauth.is_some())
+    {
+        return false;
+    }
+    if for_market
+        && connection
+            .market_source_kind()
+            .check_market_allowed(oauth_market_allowed)
+            .is_err()
     {
         return false;
     }
@@ -1120,6 +1349,10 @@ pub(crate) fn can_serve_healthy(
                     && c.offer_provider() == provider
                     && c.protocol == connection.protocol
                     && c.oauth.is_some() == connection.oauth.is_some()
+                    && (!for_market
+                        || c.market_source_kind()
+                            .check_market_allowed(oauth_market_allowed)
+                            .is_ok())
                     && c.models.iter().any(|m| {
                         m == &model || m.trim().trim_start_matches("models/") == clean_model
                     })
@@ -2029,6 +2262,11 @@ fn select_pool_connection(
     quota_guard: &crate::config::QuotaGuardConfig,
     affinity_key: Option<&str>,
 ) -> Result<(Connection, Option<crate::connection_pool::LeaseGuard>)> {
+    let allow_oauth_market = app.oauth_market_allowed();
+    pinned
+        .market_source_kind()
+        .check_market_allowed(allow_oauth_market)
+        .map_err(|reason| anyhow!(reason))?;
     if pinned.oauth.is_none() && pinned.protocol != Protocol::Antigravity {
         return Ok((pinned, None));
     }
@@ -2040,12 +2278,21 @@ fn select_pool_connection(
             c.enabled
                 && c.protocol == pinned.protocol
                 && c.oauth.is_some() == pinned.oauth.is_some()
+                && c.market_source_kind()
+                    .check_market_allowed(allow_oauth_market)
+                    .is_ok()
                 && c.models.iter().any(|m| {
                     m == model || m.trim().trim_start_matches("models/") == clean_model
                 })
         })
         .collect();
-    if pinned.enabled && !matching.iter().any(|c| c.id == pinned.id) {
+    if pinned.enabled
+        && pinned
+            .market_source_kind()
+            .check_market_allowed(allow_oauth_market)
+            .is_ok()
+        && !matching.iter().any(|c| c.id == pinned.id)
+    {
         matching.push(pinned.clone());
     }
     let candidates: Vec<PoolCandidate> = matching
@@ -2121,10 +2368,10 @@ pub(crate) async fn sale_route(
     let sticky_key = market_sticky_key(affinity_key);
     let (pinned, model) = resolve(&payload.model)?;
     ensure!(pinned.enabled, "此模型连接已停用");
-    ensure!(
-        !(pinned.protocol == Protocol::Messages && pinned.oauth.is_some()),
-        "此账号暂不支持对外接单"
-    );
+    pinned
+        .market_source_kind()
+        .check_market_allowed(app.oauth_market_allowed())
+        .map_err(|reason| anyhow!(reason))?;
     let protocol = pinned.protocol;
     ensure!(
         payload.upstream.provider == pinned.offer_provider(),
@@ -4802,6 +5049,7 @@ mod tests {
     #[test]
     fn codex_quota_guard_enforces_market_watermark_auto_resumes_and_never_blocks_local() {
         crate::testenv::with_temp_data_dir("codex-quota-guard", || {
+            crate::testenv::with_oauth_market_env(Some("1"), || {
             tokio::runtime::Runtime::new().unwrap().block_on(async {
                 let app = App::open_for_mode(false).await.unwrap();
                 let make_codex = |id: &str, label: &str| {
@@ -4849,6 +5097,8 @@ mod tests {
                         output_price_per_m: "10.50".into(),
                         enabled: true,
                         wire: "responses".into(),
+                        use_platform_bid: false,
+                        source_kind: "oauth_codex".into(),
                     });
                 }
 
@@ -4941,12 +5191,14 @@ mod tests {
                         .expect("resumed account must accept market sales");
                 assert_eq!(resumed.id, "codex-a");
             });
+            });
         });
     }
 
     #[test]
     fn codex_market_affinity_pins_same_account_distributes_different_keys_and_fails_over() {
         crate::testenv::with_temp_data_dir("codex-market-affinity", || {
+            crate::testenv::with_oauth_market_env(Some("1"), || {
             tokio::runtime::Runtime::new().unwrap().block_on(async {
                 let app = App::open_for_mode(false).await.unwrap();
                 let make_codex = |id: &str, label: &str| {
@@ -5064,6 +5316,7 @@ mod tests {
                         .expect("conv-1 now sticky on codex-c");
                 assert_eq!(c6.id, "codex-c");
                 drop(lease6);
+            });
             });
         });
     }

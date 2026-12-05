@@ -1,6 +1,6 @@
 use crate::{
-    accounts::Account,
     config::{Config, Offer},
+    connections::{normalize_origin, MarketSourceKind},
     state::App,
 };
 use anyhow::{ensure, Context, Result};
@@ -23,6 +23,8 @@ pub(crate) struct Candidate {
     pub(crate) enabled: bool,
     pub(crate) label: String,
     pub(crate) source_model: Option<String>,
+    #[serde(default)]
+    pub(crate) source_kind: String,
     pub(crate) local_pricing: bool,
     #[serde(default = "default_pool_count")]
     pub(crate) pool_count: usize,
@@ -38,6 +40,7 @@ impl Candidate {
         wire: &str,
         protocol: &str,
         label: &str,
+        source_kind: MarketSourceKind,
     ) -> Self {
         Self {
             id: id.into(),
@@ -49,10 +52,64 @@ impl Candidate {
             enabled: true,
             label: label.into(),
             source_model: None,
+            source_kind: source_kind.as_str().into(),
             local_pricing: provider == "custom" && protocol == "ollama",
             pool_count: 1,
             pool_upstreams: Vec::new(),
         }
+    }
+}
+
+fn connection_view_source_kind(connection: &Value) -> MarketSourceKind {
+    if let Some(kind) = connection["source_kind"]
+        .as_str()
+        .and_then(MarketSourceKind::parse)
+    {
+        return kind;
+    }
+    let is_oauth = connection["oauth"] == true;
+    let protocol = connection["protocol"].as_str().unwrap_or("");
+    let offer_provider = connection["offer_provider"].as_str().unwrap_or("");
+    if is_oauth {
+        if protocol == "messages" || offer_provider == "claude" {
+            return MarketSourceKind::OauthClaude;
+        }
+        if protocol == "antigravity" {
+            return MarketSourceKind::OauthAntigravity;
+        }
+        return MarketSourceKind::OauthCodex;
+    }
+    if protocol == "antigravity" {
+        return MarketSourceKind::OauthAntigravity;
+    }
+    let base = connection["base"].as_str().unwrap_or("").trim();
+    match protocol {
+        "ollama" => MarketSourceKind::Ollama,
+        "gemini_api_key" => {
+            if base.is_empty()
+                || normalize_origin(base).as_deref()
+                    == Some("https://generativelanguage.googleapis.com")
+            {
+                MarketSourceKind::GeminiApi
+            } else {
+                MarketSourceKind::CustomUrl
+            }
+        }
+        "messages" => {
+            if normalize_origin(base).as_deref() == Some("https://api.anthropic.com") {
+                MarketSourceKind::AnthropicApi
+            } else {
+                MarketSourceKind::CustomUrl
+            }
+        }
+        "responses" | "chat_completions" => {
+            if normalize_origin(base).as_deref() == Some("https://api.openai.com") {
+                MarketSourceKind::OpenAiApi
+            } else {
+                MarketSourceKind::CustomUrl
+            }
+        }
+        _ => MarketSourceKind::CustomUrl,
     }
 }
 
@@ -84,27 +141,14 @@ fn wire_for_protocol(protocol: &str) -> &'static str {
     }
 }
 
-fn wire_for_account_provider(provider: &str) -> &'static str {
-    match provider {
-        "codex" => "responses",
-        "claude" => "messages",
-        "gemini" => "gemini",
-        _ => "chat_completions",
-    }
-}
-
 pub(crate) fn candidates(
     config: &Config,
-    accounts: &[Account],
     connections: &[Value],
-    ollama: &[String],
     claude: &Value,
     workspace: bool,
+    oauth_market_allowed: bool,
 ) -> Vec<Candidate> {
-    let mut rows: Vec<_> = ollama
-        .iter()
-        .map(|id| Candidate::new(id, id, "custom", "chat_completions", "ollama", "Ollama"))
-        .collect();
+    let mut rows: Vec<Candidate> = Vec::new();
     if workspace
         && claude["paused"] == false
         && claude["base_url"].as_str().unwrap_or("").is_empty()
@@ -122,26 +166,8 @@ pub(crate) fn candidates(
                 "messages",
                 "messages",
                 "Claude API Key",
+                MarketSourceKind::AnthropicApi,
             ));
-        }
-    }
-    for account in accounts {
-        for id in &account.models {
-            if !rows
-                .iter()
-                .any(|r| r.id == *id && r.provider == account.provider)
-            {
-                let mut row = Candidate::new(
-                    id,
-                    id,
-                    &account.provider,
-                    wire_for_account_provider(&account.provider),
-                    &account.provider,
-                    &account.provider,
-                );
-                row.local_pricing = account.provider == "custom";
-                rows.push(row);
-            }
         }
     }
     let mut oauth_groups: std::collections::HashMap<
@@ -149,16 +175,18 @@ pub(crate) fn candidates(
         Vec<OauthPoolMember<'_>>,
     > = std::collections::HashMap::new();
     for connection in connections {
-        let is_oauth = connection["oauth"] == true;
+        let source_kind = connection_view_source_kind(connection);
+        if source_kind.check_market_allowed(oauth_market_allowed).is_err() {
+            continue;
+        }
+        let is_oauth = matches!(
+            source_kind,
+            MarketSourceKind::OauthCodex | MarketSourceKind::OauthAntigravity
+        );
         if !is_oauth {
             continue;
         }
         let protocol = connection["protocol"].as_str().unwrap_or("");
-        let offer_provider = connection["offer_provider"].as_str().unwrap_or("");
-        // Claude OAuth stays deferred/excluded; Codex OAuth and Antigravity (Gemini) OAuth are sellable.
-        if offer_provider == "claude" || protocol == "messages" {
-            continue;
-        }
         let wire = connection["wire"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -197,13 +225,15 @@ pub(crate) fn candidates(
         std::collections::HashSet::new();
 
     for connection in connections {
-        let is_oauth = connection["oauth"] == true;
-        let protocol = connection["protocol"].as_str().unwrap_or("");
-        let offer_provider = connection["offer_provider"].as_str().unwrap_or("");
-        // Claude OAuth stays deferred/excluded; Codex OAuth and Antigravity (Gemini) OAuth are sellable.
-        if is_oauth && (offer_provider == "claude" || protocol == "messages") {
+        let source_kind = connection_view_source_kind(connection);
+        if source_kind.check_market_allowed(oauth_market_allowed).is_err() {
             continue;
         }
+        let is_oauth = matches!(
+            source_kind,
+            MarketSourceKind::OauthCodex | MarketSourceKind::OauthAntigravity
+        );
+        let protocol = connection["protocol"].as_str().unwrap_or("");
         let wire = connection["wire"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -283,8 +313,15 @@ pub(crate) fn candidates(
                 } else {
                     rep.label.to_owned()
                 };
-                let mut row =
-                    Candidate::new(&id, rep.upstream_id, provider, wire, protocol, &label);
+                let mut row = Candidate::new(
+                    &id,
+                    rep.upstream_id,
+                    provider,
+                    wire,
+                    protocol,
+                    &label,
+                    source_kind,
+                );
                 row.oauth = true;
                 row.enabled = group.iter().any(|m| m.enabled);
                 row.source_model = Some(canonical.into());
@@ -323,11 +360,12 @@ pub(crate) fn candidates(
                 wire,
                 protocol,
                 connection["label"].as_str().unwrap_or(""),
+                source_kind,
             );
             row.oauth = false;
             row.enabled = enabled;
             row.source_model = Some(canonical.into());
-            row.local_pricing = protocol == "ollama";
+            row.local_pricing = false;
             rows.push(row);
         }
     }
@@ -342,6 +380,57 @@ pub(crate) struct Edit {
     output: Option<String>,
     #[serde(default)]
     enabled: Option<bool>,
+    #[serde(default)]
+    use_platform_bid: Option<bool>,
+}
+
+async fn ineligible_reason_for_edit(app: &App, edit: &Edit, connections: &[Value]) -> Option<&'static str> {
+    if let Some(upstream) = edit.upstream.as_deref() {
+        if crate::connections::is_model_id(upstream) {
+            if let Ok((conn, _)) = crate::connections::resolve_connection_model(upstream) {
+                if let Err(reason) = app
+                    .market_source_allowed(conn.offer_provider(), upstream)
+                    .await
+                {
+                    return Some(reason);
+                }
+            }
+        }
+        if upstream.starts_with("ollama/") {
+            return Some(crate::connections::ERR_CUSTOM_LOCAL_ONLY);
+        }
+    }
+    let clean_model = edit.model.trim().trim_start_matches("models/");
+    for connection in connections {
+        let source_kind = connection_view_source_kind(connection);
+        let Err(reason) = source_kind.check_market_allowed(app.oauth_market_allowed()) else {
+            continue;
+        };
+        let matches = connection["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|m| {
+                let name = m["name"].as_str().unwrap_or("").trim().trim_start_matches("models/");
+                let id = m["id"].as_str().unwrap_or("");
+                name == clean_model
+                    || id == edit.model
+                    || edit.upstream.as_deref() == Some(id)
+            });
+        if matches {
+            return Some(reason);
+        }
+    }
+    if app
+        .ollama_models
+        .read()
+        .await
+        .iter()
+        .any(|m| m.id() == edit.model || m.name == edit.model)
+    {
+        return Some(crate::connections::ERR_CUSTOM_LOCAL_ONLY);
+    }
+    None
 }
 
 pub(crate) async fn save(app: &App, edits: Vec<Edit>) -> Result<()> {
@@ -349,77 +438,99 @@ pub(crate) async fn save(app: &App, edits: Vec<Edit>) -> Result<()> {
         !edits.is_empty() && edits.len() <= 128,
         "请选择 1 至 128 个模型"
     );
-    let _guard = app.mutation.lock().await;
-    let mut cfg = app.config.read().await.clone();
-    let accounts = if app.vm_workspace {
-        vec![]
-    } else {
-        app.accounts.read().await.clone()
+    let disabled_models: Vec<String> = {
+        let _guard = app.mutation.lock().await;
+        let mut cfg = app.config.read().await.clone();
+        let now_ts = crate::state::now();
+        let connections = crate::connections::views_with_context(
+            &app.connection_pool,
+            Some(&app.proxy_clients),
+            Some(&cfg.quota_guard),
+            now_ts,
+        )?;
+        let claude = super::control::claude_view(&cfg);
+        let rows = candidates(
+            &cfg,
+            &connections,
+            &claude,
+            app.vm_workspace,
+            app.oauth_market_allowed(),
+        );
+        let catalog = app.pricing.read().await;
+        let mut seen = std::collections::HashSet::new();
+        let mut newly_disabled = Vec::new();
+        for edit in edits {
+            ensure!(seen.insert(edit.model.clone()), "一个模型只能提交一项报价");
+            let mut matches = rows.iter().filter(|r| {
+                r.id == edit.model
+                    && edit.upstream.as_ref().is_none_or(|id| {
+                        *id == r.upstream_id || r.pool_upstreams.iter().any(|u| u == id)
+                    })
+            });
+            let row = match matches.next() {
+                Some(row) => row,
+                None => {
+                    if let Some(reason) = ineligible_reason_for_edit(app, &edit, &connections).await {
+                        anyhow::bail!(reason);
+                    }
+                    anyhow::bail!("找不到可报价的模型，请刷新模型列表");
+                }
+            };
+            ensure!(matches.next().is_none(), "请指定上游模型 ID");
+            let meta = app
+                .market_source_allowed(&row.provider, &row.upstream_id)
+                .await
+                .map_err(|reason| anyhow::anyhow!(reason))?;
+            let reference = if row.local_pricing {
+                None
+            } else {
+                catalog.price(row.source_model.as_ref().unwrap_or(&row.id))
+            };
+            let price = |value: Option<String>, fallback: Option<f64>| {
+                value
+                    .filter(|v| !v.trim().is_empty())
+                    .or_else(|| fallback.map(|v| v.to_string()))
+                    .context("缺少参考价，请填写单价")
+            };
+            let existing = cfg.offers.iter().find(|o| o.model == row.id).cloned();
+            let next_enabled = edit
+                .enabled
+                .unwrap_or_else(|| existing.as_ref().map_or(true, |old| old.enabled));
+            let next_use_platform_bid = edit
+                .use_platform_bid
+                .unwrap_or_else(|| existing.as_ref().is_some_and(|old| old.use_platform_bid));
+            if existing.as_ref().is_some_and(|old| old.enabled) && !next_enabled {
+                newly_disabled.push(row.id.clone());
+            }
+            let offer = Offer {
+                model: row.id.clone(),
+                provider: row.provider.clone(),
+                upstream_model: row.upstream_id.clone(),
+                input_price_per_m: price(edit.input, reference.map(|pair| pair.0))?,
+                output_price_per_m: price(edit.output, reference.map(|pair| pair.1))?,
+                enabled: next_enabled,
+                wire: row.wire.clone(),
+                use_platform_bid: next_use_platform_bid,
+                source_kind: meta.source_kind.as_str().to_owned(),
+            };
+            if let Some(old) = cfg.offers.iter_mut().find(|o| o.model == offer.model) {
+                *old = offer;
+            } else {
+                cfg.offers.push(offer);
+            }
+        }
+        drop(catalog);
+        app.save_config_locked(cfg).await?;
+        newly_disabled
     };
-    let now_ts = crate::state::now();
-    let connections = crate::connections::views_with_context(
-        &app.connection_pool,
-        Some(&app.proxy_clients),
-        Some(&cfg.quota_guard),
-        now_ts,
-    )?;
-    let ollama: Vec<_> = app
-        .ollama_models
-        .read()
-        .await
-        .iter()
-        .map(|m| m.id())
-        .collect();
-    let claude = super::control::claude_view(&cfg);
-    let rows = candidates(
-        &cfg,
-        &accounts,
-        &connections,
-        &ollama,
-        &claude,
-        app.vm_workspace,
-    );
-    let catalog = app.pricing.read().await;
-    let mut seen = std::collections::HashSet::new();
-    for edit in edits {
-        ensure!(seen.insert(edit.model.clone()), "一个模型只能提交一项报价");
-        let mut matches = rows.iter().filter(|r| {
-            r.id == edit.model
-                && edit.upstream.as_ref().is_none_or(|id| {
-                    *id == r.upstream_id || r.pool_upstreams.iter().any(|u| u == id)
-                })
-        });
-        let row = matches
-            .next()
-            .context("找不到可报价的模型，请刷新模型列表")?;
-        ensure!(matches.next().is_none(), "请指定上游模型 ID");
-        let reference = if row.local_pricing {
-            None
-        } else {
-            catalog.price(row.source_model.as_ref().unwrap_or(&row.id))
-        };
-        let price = |value: Option<String>, fallback: Option<f64>| {
-            value
-                .filter(|v| !v.trim().is_empty())
-                .or_else(|| fallback.map(|v| v.to_string()))
-                .context("缺少参考价，请填写单价")
-        };
-        let mut offer = Offer {
-            model: row.id.clone(),
-            provider: row.provider.clone(),
-            upstream_model: row.upstream_id.clone(),
-            input_price_per_m: price(edit.input, reference.map(|pair| pair.0))?,
-            output_price_per_m: price(edit.output, reference.map(|pair| pair.1))?,
-            enabled: edit.enabled.unwrap_or(true),
-            wire: row.wire.clone(),
-        };
-        if let Some(old) = cfg.offers.iter_mut().find(|o| o.model == offer.model) {
-            offer.enabled = edit.enabled.unwrap_or(old.enabled);
-            *old = offer;
-        } else {
-            cfg.offers.push(offer);
+    if !disabled_models.is_empty() {
+        if let Some(binding) = app.binding.read().await.clone() {
+            for model in disabled_models {
+                if let Err(err) = crate::gateway::disable_quote(&binding, &model).await {
+                    tracing::debug!(model = %model, error = %err, "best-effort CAT quote disable failed");
+                }
+            }
         }
     }
-    drop(catalog);
-    app.save_config_locked(cfg).await
+    Ok(())
 }

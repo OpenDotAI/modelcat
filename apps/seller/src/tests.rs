@@ -1,5 +1,5 @@
 use crate::{
-    config::{Binding, Config, Offer, ProxyMode},
+    config::{Binding, Config, Offer},
     runner::{verify_job, SignedJob},
     state::App,
 };
@@ -31,6 +31,8 @@ fn config_rejects_unsafe_gateway_and_invalid_quotes() {
         output_price_per_m: "2".into(),
         enabled: true,
         wire: String::new(),
+        use_platform_bid: false,
+        source_kind: String::new(),
     });
     assert!(cfg.validate().is_err());
     cfg.offers[0].input_price_per_m = "1.5".into();
@@ -56,17 +58,16 @@ fn seller_quote_uses_persisted_binding_and_selected_offer() {
                     if quote["model"] == "rejected-model" {
                         return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"error":"rejected"})));
                     }
-                    assert_eq!(quote, json!({
-                        "model": "listed-model",
-                        "provider": "custom",
-                        "upstream_model": "ollama/fixture-model",
-                        "input_price_per_m": "1.25",
-                        "output_price_per_m": "5.75"
-                    }));
+                    assert_eq!(quote["model"], "listed-model");
+                    assert_eq!(quote["provider"], "custom");
+                    assert_eq!(quote["input_price_per_m"], "1.25");
+                    assert_eq!(quote["output_price_per_m"], "5.75");
+                    assert_eq!(quote["source_kind"], "openai_api");
+                    assert_eq!(quote["upstream_origin"], "https://api.openai.com");
+                    assert_eq!(quote["source_model"], "fixture-model");
                     (StatusCode::CREATED, Json(json!({"id":"fixture-quote","status":"pending"})))
                 }
-            )).route("/market/api/node/account", get(|| async { Json(json!({"quotes":[]})) }))
-                .route("/api/tags", get(|| async { Json(json!({"models":[{"name":"fixture-model"}]})) }));
+            )).route("/market/api/node/account", get(|| async { Json(json!({"quotes":[]})) }));
             let server = tokio::spawn(async move { axum::serve(gateway, fixture).await.unwrap() });
             let app = App::open_for_mode(true).await.unwrap();
             let post_json = |path: &str, token: &str, body: Value| {
@@ -85,14 +86,24 @@ fn seller_quote_uses_persisted_binding_and_selected_offer() {
                 "currency": "USD"
             }))).await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);
-            let registered = crate::control::router(app.clone()).oneshot(post_json(
-                "/api/ollama/register", &app.token, json!({"origin":origin,"model":"fixture-model"}),
-            )).await.unwrap();
-            assert_eq!(registered.status(), StatusCode::OK);
+            crate::keychain::set(
+                "node.model_connections",
+                &json!([{
+                    "id": "openai-fixture",
+                    "label": "OpenAI Official",
+                    "base": "https://api.openai.com/v1/",
+                    "protocol": "chat_completions",
+                    "models": ["fixture-model"],
+                    "key": "sk-fixture",
+                    "enabled": true
+                }]).to_string(),
+            ).unwrap();
+            let upstream_id = crate::connections::saved().unwrap()[0].model_id(0);
             let offer = Offer {
                 model: "listed-model".into(), provider: "custom".into(),
-                upstream_model: "ollama/fixture-model".into(), input_price_per_m: "1.25".into(),
-                output_price_per_m: "5.75".into(), enabled: true, wire: String::new(),
+                upstream_model: upstream_id, input_price_per_m: "1.25".into(),
+                output_price_per_m: "5.75".into(), enabled: true, wire: "chat_completions".into(),
+                use_platform_bid: false, source_kind: "openai_api".into(),
             };
             let other = Offer { model: "unselected-model".into(), ..offer.clone() };
             let disabled = Offer { model: "disabled-model".into(), enabled: false, ..offer.clone() };
@@ -158,10 +169,12 @@ fn vm_workspace_keeps_legacy_cloud_accounts_inactive() {
                     model: "fixture-legacy-model".into(), provider: "claude".into(),
                     upstream_model: "fixture-legacy-model".into(), input_price_per_m: "1".into(),
                     output_price_per_m: "2".into(), enabled: true, wire: String::new(),
+                    use_platform_bid: false, source_kind: String::new(),
                 }],
                 ..Config::default()
             }).await.unwrap();
-            assert_eq!(legacy.available_models().await, ["fixture-legacy-model"]);
+            assert!(legacy.available_models().await.is_empty(), "legacy Claude OAuth must never advertise on market");
+            assert_eq!(legacy.local_models().await, ["fixture-legacy-model"]);
             drop(legacy);
 
             let app = App::open_for_mode(true).await.unwrap();
@@ -203,8 +216,10 @@ fn signed_job_is_bound_to_payload_model_and_persistent_replay_guard() {
             let app=App::open().await.unwrap();let key=SigningKey::generate(&mut rand::rngs::OsRng);
             let binding=Binding{gateway_url:"http://127.0.0.1:3000".into(),node_id:"n1".into(),node_secret:"secret".into(),gateway_public_key:B64.encode(key.verifying_key().to_bytes()),currency:"USDT".into()};
             crate::keychain::set("node.binding",&serde_json::to_string(&binding).unwrap()).unwrap();*app.binding.write().await=Some(binding);
-            let mut cfg=Config::default();cfg.paused=false;cfg.offers.push(Offer{model:"public".into(),provider:"codex".into(),upstream_model:"vendor".into(),input_price_per_m:"1".into(),output_price_per_m:"4".into(),enabled:true,wire:String::new()});app.save_config(cfg).await.unwrap();
-            let payload=json!({"id":"task1","task_id":"task1","quota_sig":"not-used-by-outer-verifier","model":"vendor","exp":crate::state::now()+120,"budget_tokens":100,"stream":true,"upstream":{"provider":"codex","method":"POST","url":"https://chatgpt.com/backend-api/codex/responses","headers":{},"body_b64":B64.encode(b"{}")}});
+            crate::keychain::set("node.model_connections",&json!([{"id":"sig-openai","label":"OpenAI Official","base":"https://api.openai.com/v1/","protocol":"responses","models":["vendor"],"key":"sk-sig","enabled":true}]).to_string()).unwrap();
+            let upstream_id = crate::connections::saved().unwrap()[0].model_id(0);
+            let mut cfg=Config::default();cfg.paused=false;cfg.offers.push(Offer{model:"public".into(),provider:"custom".into(),upstream_model:upstream_id.clone(),input_price_per_m:"1".into(),output_price_per_m:"4".into(),enabled:true,wire:"responses".into(),use_platform_bid:true,source_kind:"openai_api".into()});app.save_config(cfg).await.unwrap();
+            let payload=json!({"id":"task1","task_id":"task1","quota_sig":"not-used-by-outer-verifier","model":upstream_id,"exp":crate::state::now()+120,"budget_tokens":100,"stream":true,"upstream":{"provider":"custom","method":"POST","url":"https://api.openai.com/v1/responses","headers":{},"body_b64":B64.encode(b"{}")}});
             let raw=serde_json::to_vec(&payload).unwrap();let signature=B64.encode(key.sign(&raw).to_bytes());
             let job=||SignedJob{request_b64:B64.encode(&raw),signature:signature.clone(),public_model:"public".into(),affinity_key:None};
             let mut tampered=job();tampered.request_b64=B64.encode(b"{}");assert!(verify_job(&app,"task1",tampered).await.is_err());
@@ -270,6 +285,8 @@ fn local_inference_remains_available_while_platform_orders_are_paused() {
                     output_price_per_m: "0".into(),
                     enabled: true,
                     wire: String::new(),
+                    use_platform_bid: false,
+                    source_kind: String::new(),
                 }],
                 ..Config::default()
             };
@@ -298,12 +315,67 @@ fn local_inference_remains_available_while_platform_orders_are_paused() {
 
 #[test]
 fn pausing_rejects_new_gateway_jobs_and_preserves_the_inflight_response() {
-    assert_gateway_pause_and_drain("legacy");
+    assert_gateway_pause_and_drain("codex_cloud_pool");
 }
 
 #[test]
-fn ollama_gateway_jobs_use_registered_origin_and_obey_pause() {
-    assert_gateway_pause_and_drain("ollama");
+fn ollama_gateway_jobs_are_blocked_from_public_market_while_local_stays_open() {
+    use axum::{routing::get, Json, Router};
+
+    crate::testenv::with_temp_data_dir("ollama-market-blocked", || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    Router::new().route(
+                        "/api/tags",
+                        get(|| async { Json(json!({"models": [{"name": "fixture-model"}]})) }),
+                    ),
+                )
+                .await
+                .unwrap();
+            });
+            let app = App::open_for_mode(true).await.unwrap();
+            crate::ollama::register(
+                &app,
+                crate::ollama::Model {
+                    origin,
+                    name: "fixture-model".into(),
+                },
+            )
+            .await
+            .unwrap();
+            app.save_config(Config {
+                paused: false,
+                offers: vec![Offer {
+                    model: "public-fixture".into(),
+                    upstream_model: "ollama/fixture-model".into(),
+                    provider: "custom".into(),
+                    input_price_per_m: "1".into(),
+                    output_price_per_m: "1".into(),
+                    enabled: true,
+                    wire: "chat_completions".into(),
+                    use_platform_bid: false,
+                    source_kind: String::new(),
+                }],
+                ..Config::default()
+            })
+            .await
+            .unwrap();
+            assert!(app.available_models().await.is_empty());
+            assert!(app
+                .local_models()
+                .await
+                .contains(&"ollama/fixture-model".to_owned()));
+            assert!(app
+                .market_source_allowed("custom", "ollama/fixture-model")
+                .await
+                .is_err());
+            server.abort();
+        });
+    });
 }
 
 #[test]
@@ -312,7 +384,7 @@ fn saved_connection_gateway_jobs_record_the_selected_route() {
 }
 
 fn assert_gateway_pause_and_drain(kind: &str) {
-    use axum::{body::Body, http::{HeaderMap, Request}, routing::{get, post}, Json, Router};
+    use axum::{body::Body, http::{HeaderMap, Request, StatusCode}, routing::post, Json, Router};
     use futures_util::{SinkExt, StreamExt};
     use std::{sync::Arc, time::Duration};
     use tokio::{net::TcpListener, sync::{Notify, Semaphore}, time::timeout};
@@ -323,89 +395,63 @@ fn assert_gateway_pause_and_drain(kind: &str) {
     use tower::ServiceExt;
 
     crate::testenv::with_temp_data_dir("gateway-pause-drain", || {
+        crate::testenv::with_oauth_market_env(Some("1"), || {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             timeout(Duration::from_secs(10), async {
-                let ollama = kind != "legacy";
-                let connection = kind == "connection";
-                let path = if connection { "/v1/chat/completions" } else { "/v1/messages" };
+                let record_route = kind == "connection";
                 let arrived = Arc::new(Notify::new());
                 let release = Arc::new(Semaphore::new(0));
                 let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let upstream_address = upstream.local_addr().unwrap().to_string();
                 let origin = format!("http://{upstream_address}");
-                let fixture = Router::new().route(path, post({
+                let fixture = Router::new().route("/backend-api/codex/responses", post({
                     let arrived = arrived.clone();
                     let release = release.clone();
-                    move |headers: HeaderMap, Json(request): Json<serde_json::Value>| {
+                    move |_headers: HeaderMap, Json(request): Json<serde_json::Value>| {
                         let arrived = arrived.clone();
                         let release = release.clone();
                         async move {
                             assert_eq!(request["model"], "fixture-model");
-                            if ollama {
-                                assert!(!headers.contains_key("authorization"));
-                                assert!(!headers.contains_key("x-api-key"));
-                                if !connection {
-                                    assert_eq!(headers["anthropic-version"], "2023-06-01");
-                                }
-                            }
                             arrived.notify_one();
                             release.acquire().await.unwrap().forget();
-                            if connection {
-                                return Json(json!({
-                                    "id":"chat_fixture","object":"chat.completion","model":"fixture-model",
-                                    "choices":[{"message":{"role":"assistant","content":"completed"}}],
-                                    "usage":{"prompt_tokens":2,"completion_tokens":1}
-                                }));
-                            }
-                            Json(json!({
-                                "id":"msg_fixture","type":"message","role":"assistant",
-                                "model":"fixture-model","stop_reason":"end_turn",
-                                "content":[{"type":"text","text":"completed"}],
-                                "usage":{"input_tokens":2,"output_tokens":1}
-                            }))
+                            let sse = concat!(
+                                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"completed\"}\n\n",
+                                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_fixture\",\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}\n\n"
+                            );
+                            (
+                                StatusCode::OK,
+                                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                                sse,
+                            )
                         }
                     }
-                })).route("/api/tags", get(|| async { Json(json!({"models":[{"name":"fixture-model"}]})) }));
+                }));
                 let upstream_task = tokio::spawn(async move { axum::serve(upstream, fixture).await.unwrap() });
 
-                let app = App::open_for_mode(ollama).await.unwrap();
-                let upstream_model = if connection {
-                    let response = crate::control::router(app.clone())
-                        .oneshot(Request::post("/api/connections")
-                            .header("authorization", format!("Bearer {}", app.token))
-                            .header("content-type", "application/json")
-                            .body(Body::from(json!({"label":"Fixture connection","base":origin,"key":"",
-                                "protocol":"ollama"}).to_string())).unwrap())
-                        .await.unwrap();
-                    assert_eq!(response.status(), axum::http::StatusCode::OK);
-                    let body = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
-                    let connection: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                    connection["models"][0]["id"].as_str().unwrap().to_owned()
-                } else if ollama {
-                    crate::ollama::register(&app, crate::ollama::Model {
-                        origin, name: "fixture-model".into(),
-                    }).await.unwrap();
-                    "ollama/fixture-model".to_string()
-                } else {
-                    app.persist_credential(
-                    asale_client_core::cli_import::CliCred {
-                        provider: "custom".into(), access_token: "fixture-key".into(),
-                        refresh_token: None, expires_at: None, account_hint: Some("fixture".into()),
-                        plan: None, upstream_account_id: None,
-                    },
-                    "fixture",
-                    Some(format!("{origin}/v1")),
-                    ).await.unwrap();
-                    "fixture-model".to_string()
-                };
+                let app = App::open_for_mode(true).await.unwrap();
+                let expires = crate::state::now() + 3600;
+                crate::keychain::set(
+                    "node.model_connections",
+                    &json!([{
+                        "id": "codex-drain-1",
+                        "label": "Fixture connection",
+                        "base": format!("{origin}/backend-api/codex/"),
+                        "protocol": "responses",
+                        "models": ["fixture-model"],
+                        "key": "codex-drain-tok",
+                        "oauth": {"refresh": "ref", "expires": expires, "account": "acct-drain"},
+                        "network_policy": { "mode": "direct" },
+                        "enabled": true
+                    }]).to_string(),
+                ).unwrap();
+                let upstream_model = crate::connections::saved().unwrap()[0].model_id(0);
                 app.save_config(Config {
                     paused: false,
-                    upstream_proxy: if ollama { "http://127.0.0.1:1" } else { "auto" }.into(),
-                    proxy_mode: if ollama { ProxyMode::Global } else { ProxyMode::Rules },
                     offers: vec![Offer {
                         model: "public-fixture".into(), upstream_model: upstream_model.clone(),
-                        provider: "custom".into(), input_price_per_m: "1".into(),
-                        output_price_per_m: "1".into(), enabled: true, wire: String::new(),
+                        provider: "codex".into(), input_price_per_m: "1".into(),
+                        output_price_per_m: "1".into(), enabled: true, wire: "responses".into(),
+                        use_platform_bid: true, source_kind: "oauth_codex".into(),
                     }],
                     ..Config::default()
                 }).await.unwrap();
@@ -435,17 +481,12 @@ fn assert_gateway_pause_and_drain(kind: &str) {
                 let job = |id: &str| {
                     let expiry = crate::state::now() + 60;
                     let quota = signer.sign(format!("{id}|{upstream_model}|32|{expiry}").as_bytes());
-                    let headers = if ollama {
-                        json!({"authorization":"Bearer gateway-fixture","x-api-key":"gateway-fixture","content-type":"application/json"})
-                    } else {
-                        json!({"content-type":"application/json"})
-                    };
-                    let body = json!({"model":upstream_model,"messages":[{"role":"user","content":"hi"}],"max_tokens":32});
+                    let body = json!({"model":upstream_model,"input":"hi","max_output_tokens":32,"stream":true});
                     let request = json!({
                         "id":id, "task_id":id, "quota_sig":B64.encode(quota.to_bytes()),
-                        "model":upstream_model, "exp":expiry, "budget_tokens":32, "stream":false,
-                        "upstream":{"provider":"custom","method":"POST","url":format!("https://placeholder.invalid{path}"),
-                            "headers":headers,"body_b64":B64.encode(body.to_string())}
+                        "model":upstream_model, "exp":expiry, "budget_tokens":32, "stream":true,
+                        "upstream":{"provider":"codex","method":"POST","url":"https://chatgpt.com/backend-api/codex/responses",
+                            "headers":{"content-type":"application/json"},"body_b64":B64.encode(body.to_string())}
                     });
                     let bytes = serde_json::to_vec(&request).unwrap();
                     Message::Text(json!({"id":id,"type":"job","payload":{
@@ -453,12 +494,14 @@ fn assert_gateway_pause_and_drain(kind: &str) {
                         "public_model":"public-fixture"
                     }}).to_string())
                 };
-                let next_job = async |peer: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>| {
+                let next_job = async |peer: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>, want_id: &str| {
                     loop {
                         let frame = peer.next().await.unwrap().unwrap();
                         if let Message::Text(source) = frame {
                             let value: serde_json::Value = serde_json::from_str(&source).unwrap();
-                            if value["id"].as_str().is_some_and(|id| !id.is_empty()) {
+                            if value["id"].as_str() == Some(want_id)
+                                && matches!(value["type"].as_str(), Some("stream_end" | "http_response" | "error"))
+                            {
                                 return value;
                             }
                         }
@@ -468,7 +511,7 @@ fn assert_gateway_pause_and_drain(kind: &str) {
                 peer.send(job("accepted-before-pause")).await.unwrap();
                 arrived.notified().await;
                 assert_eq!(app.runtime.read().await.active, 1);
-                if connection {
+                if record_route {
                     let response = crate::control::router(app.clone())
                         .oneshot(Request::get("/api/activity")
                             .header("authorization", format!("Bearer {}", app.token))
@@ -486,18 +529,15 @@ fn assert_gateway_pause_and_drain(kind: &str) {
                 }
                 assert!(post("/api/pause", json!({"paused":true})).await.unwrap().status().is_success());
                 peer.send(job("arrived-after-pause")).await.unwrap();
-                let rejected = next_job(&mut peer).await;
+                let rejected = next_job(&mut peer, "arrived-after-pause").await;
                 assert_eq!(rejected["id"], "arrived-after-pause");
                 assert_eq!(rejected["payload"]["code"], "JOB_REJECTED");
 
                 release.add_permits(1);
-                let completed = next_job(&mut peer).await;
+                let completed = next_job(&mut peer, "accepted-before-pause").await;
                 assert_eq!(completed["id"], "accepted-before-pause");
-                assert_eq!(completed["type"], "http_response");
-                let body = B64.decode(completed["payload"]["body_b64"].as_str().unwrap()).unwrap();
-                let body = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
-                if connection {
-                    assert_eq!(body["choices"][0]["message"]["content"], "completed");
+                assert_eq!(completed["type"], "stream_end");
+                if record_route {
                     while app.runtime.read().await.active > 0 {
                         tokio::task::yield_now().await;
                     }
@@ -509,20 +549,19 @@ fn assert_gateway_pause_and_drain(kind: &str) {
                     assert_eq!(record.endpoint.as_deref(), Some(upstream_address.as_str()));
                     assert_eq!((record.input_tokens, record.output_tokens), (2, 1));
                     assert_eq!(record.http_status, Some(200));
-                } else {
-                    assert_eq!(body["content"][0]["text"], "completed");
                 }
 
                 assert!(post("/api/pause", json!({"paused":false})).await.unwrap().status().is_success());
                 peer.send(job("accepted-after-resume")).await.unwrap();
                 arrived.notified().await;
                 release.add_permits(1);
-                let resumed = next_job(&mut peer).await;
+                let resumed = next_job(&mut peer, "accepted-after-resume").await;
                 assert_eq!(resumed["id"], "accepted-after-resume");
-                assert_eq!(resumed["type"], "http_response");
+                assert_eq!(resumed["type"], "stream_end");
                 gateway_task.abort();
                 upstream_task.abort();
             }).await.expect("local gateway integration did not finish");
+        });
         });
     });
 }
@@ -1056,6 +1095,8 @@ fn offer_validate_accepts_gemini_provider_and_wire_values() {
         output_price_per_m: "10.0".into(),
         enabled: true,
         wire: "gemini".into(),
+        use_platform_bid: false,
+        source_kind: String::new(),
     };
     assert!(base.validate().is_ok());
 
@@ -1130,7 +1171,14 @@ fn offers_candidates_unblock_codex_and_antigravity_oauth_with_canonical_ids_and_
         }),
     ];
 
-    let rows = crate::offers::candidates(&cfg, &[], &connections, &[], &json!({}), true);
+    // Default (oauth_market_allowed = false): ONLY official Gemini API Key appears; OAuth is local-only!
+    let default_rows = crate::offers::candidates(&cfg, &connections, &json!({}), true, false);
+    assert_eq!(default_rows.len(), 1, "by default only official API Keys appear in market candidates");
+    assert_eq!(default_rows[0].upstream_id, "connection/gem-api-1111/h3");
+    assert_eq!(default_rows[0].source_kind, "gemini_api");
+
+    // Opt-in cloud-pool mode (oauth_market_allowed = true): Codex & AGY OAuth join, Claude OAuth stays excluded!
+    let rows = crate::offers::candidates(&cfg, &connections, &json!({}), true, true);
     assert_eq!(rows.len(), 3, "Claude OAuth must remain excluded and pooled Codex OAuth must deduplicate");
 
     let codex = rows.iter().find(|r| r.id == "gpt-5.4").unwrap();
@@ -1191,8 +1239,8 @@ fn offers_candidates_deduplicates_pooled_oauth_models_and_keeps_api_keys_separat
         }),
     ];
 
-    // 1. Two Codex OAuth accounts exposing 2 models each -> 2 deduplicated canonical candidates, no -shortid suffix.
-    let rows = crate::offers::candidates(&Config::default(), &[], &codex_connections, &[], &json!({}), true);
+    // 1. Two Codex OAuth accounts exposing 2 models each -> 2 deduplicated canonical candidates when oauth_market_allowed = true.
+    let rows = crate::offers::candidates(&Config::default(), &codex_connections, &json!({}), true, true);
     assert_eq!(rows.len(), 2, "two Codex OAuth accounts sharing 2 models must produce 2 candidates, not 4");
     for (idx, model) in ["gpt-5.6-luna", "gpt-5.6-terra"].iter().enumerate() {
         assert_eq!(rows[idx].id, *model);
@@ -1212,8 +1260,10 @@ fn offers_candidates_deduplicates_pooled_oauth_models_and_keeps_api_keys_separat
         output_price_per_m: "6.0".into(),
         enabled: true,
         wire: "responses".into(),
+        use_platform_bid: true,
+        source_kind: "oauth_codex".into(),
     });
-    let saved_rows = crate::offers::candidates(&cfg_with_saved, &[], &codex_connections, &[], &json!({}), true);
+    let saved_rows = crate::offers::candidates(&cfg_with_saved, &codex_connections, &json!({}), true, true);
     assert_eq!(saved_rows.len(), 2);
     let luna = saved_rows.iter().find(|r| r.id == "gpt-5.6-luna").unwrap();
     assert_eq!(luna.upstream_id, "connection/a1c6220c-test1/luna");
@@ -1245,13 +1295,13 @@ fn offers_candidates_deduplicates_pooled_oauth_models_and_keeps_api_keys_separat
             "models": [{"id": "connection/a1c6220c-test1/luna", "name": "gpt-5.6-luna"}]
         }),
     ];
-    let healthy_rows = crate::offers::candidates(&Config::default(), &[], &cooling_connections, &[], &json!({}), true);
+    let healthy_rows = crate::offers::candidates(&Config::default(), &cooling_connections, &json!({}), true, true);
     assert_eq!(healthy_rows.len(), 1);
     assert_eq!(healthy_rows[0].upstream_id, "connection/a1c6220c-test1/luna");
     assert_eq!(healthy_rows[0].pool_count, 2);
     assert!(healthy_rows[0].enabled);
 
-    // 4. Two Antigravity OAuth accounts deduplicate with Gemini OAuth pool label, while two non-OAuth API keys stay separate.
+    // 4. Two Antigravity OAuth accounts deduplicate with Gemini OAuth pool label, while two official OpenAI API keys stay separate.
     let mixed_connections = vec![
         json!({
             "id": "agy-acct-1",
@@ -1276,6 +1326,7 @@ fn offers_candidates_deduplicates_pooled_oauth_models_and_keeps_api_keys_separat
         json!({
             "id": "apikey11-openai",
             "label": "OpenAI Key A",
+            "base": "https://api.openai.com/v1/",
             "protocol": "chat_completions",
             "wire": "chat_completions",
             "oauth": false,
@@ -1286,6 +1337,7 @@ fn offers_candidates_deduplicates_pooled_oauth_models_and_keeps_api_keys_separat
         json!({
             "id": "apikey22-openai",
             "label": "OpenAI Key B",
+            "base": "https://api.openai.com/v1/",
             "protocol": "chat_completions",
             "wire": "chat_completions",
             "oauth": false,
@@ -1294,7 +1346,7 @@ fn offers_candidates_deduplicates_pooled_oauth_models_and_keeps_api_keys_separat
             "models": [{"id": "connection/apikey22-openai/m1", "name": "gpt-4o"}]
         }),
     ];
-    let mixed_rows = crate::offers::candidates(&Config::default(), &[], &mixed_connections, &[], &json!({}), true);
+    let mixed_rows = crate::offers::candidates(&Config::default(), &mixed_connections, &json!({}), true, true);
     assert_eq!(mixed_rows.len(), 3, "2 AGY OAuth accounts merge to 1, while 2 API-key connections stay 2");
     assert_eq!(mixed_rows[0].id, "gemini-2.5-pro");
     assert_eq!(mixed_rows[0].pool_count, 2);
@@ -1363,6 +1415,7 @@ fn market_pricing_endpoint_and_platform_bid_quote_submission_work_offline() {
     use tower::ServiceExt;
 
     crate::testenv::with_temp_data_dir("market-bid-pricing", || {
+        crate::testenv::with_oauth_market_env(Some("1"), || {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let received_quote = Arc::new(tokio::sync::Mutex::new(None::<Value>));
             let received_srv = Arc::clone(&received_quote);
@@ -1524,6 +1577,7 @@ fn market_pricing_endpoint_and_platform_bid_quote_submission_work_offline() {
 
             server.abort();
         });
+        });
     });
 }
 
@@ -1538,6 +1592,7 @@ fn market_ws_jobs_execute_native_chat_codex_gemini_and_antigravity_with_usage_me
     use std::sync::Arc;
 
     crate::testenv::with_temp_data_dir("market-ws-native-passthrough", || {
+        crate::testenv::with_oauth_market_env(Some("1"), || {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
@@ -1738,6 +1793,8 @@ fn market_ws_jobs_execute_native_chat_codex_gemini_and_antigravity_with_usage_me
                         output_price_per_m: "0.60".into(),
                         enabled: true,
                         wire: "chat_completions".into(),
+                        use_platform_bid: false,
+                        source_kind: String::new(),
                     },
                     Offer {
                         model: "gpt-5.4".into(),
@@ -1747,6 +1804,8 @@ fn market_ws_jobs_execute_native_chat_codex_gemini_and_antigravity_with_usage_me
                         output_price_per_m: "12.00".into(),
                         enabled: true,
                         wire: "responses".into(),
+                        use_platform_bid: true,
+                        source_kind: "oauth_codex".into(),
                     },
                     Offer {
                         model: "gemini-2.5-flash".into(),
@@ -1756,6 +1815,8 @@ fn market_ws_jobs_execute_native_chat_codex_gemini_and_antigravity_with_usage_me
                         output_price_per_m: "2.50".into(),
                         enabled: true,
                         wire: "gemini".into(),
+                        use_platform_bid: false,
+                        source_kind: String::new(),
                     },
                     Offer {
                         model: "gemini-2.5-pro".into(),
@@ -1765,6 +1826,8 @@ fn market_ws_jobs_execute_native_chat_codex_gemini_and_antigravity_with_usage_me
                         output_price_per_m: "10.00".into(),
                         enabled: true,
                         wire: "gemini".into(),
+                        use_platform_bid: true,
+                        source_kind: "oauth_antigravity".into(),
                     },
                 ],
                 ..Config::default()
@@ -1773,7 +1836,8 @@ fn market_ws_jobs_execute_native_chat_codex_gemini_and_antigravity_with_usage_me
             .unwrap();
 
             let avail = app.available_models().await;
-            assert_eq!(avail, vec!["gpt-4o-mini", "gpt-5.4", "gemini-2.5-flash", "gemini-2.5-pro"]);
+            // Custom localhost chat-conn & gem-api-conn are classified as CustomUrl and strictly withheld from market!
+            assert_eq!(avail, vec!["gpt-5.4", "gemini-2.5-pro"]);
 
             let run_job = |task_id: &str,
                            public_model: &str,
@@ -1833,24 +1897,44 @@ fn market_ws_jobs_execute_native_chat_codex_gemini_and_antigravity_with_usage_me
                 }
             };
 
-            // A. /v1/chat/completions
-            let evs = run_job(
-                "job-chat",
-                "gpt-4o-mini",
-                "custom",
-                &chat_up,
-                "https://placeholder.invalid/v1/chat/completions",
-                false,
-                json!({"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 500}),
-            )
-            .await;
-            let resp = evs.iter().find(|e| e.msg_type == "http_response").unwrap();
-            assert_eq!(resp.payload["usage_known"], true);
-            assert_eq!(resp.payload["usage"]["input_tokens"], 60);
-            assert_eq!(resp.payload["usage"]["cache_read_tokens"], 40);
-            assert_eq!(resp.payload["usage"]["output_tokens"], 25);
+            // A. Custom localhost chat-conn & gem-api-conn are blocked at Gate 5 (`verify_job`)!
+            {
+                let exp = crate::state::now() + 120;
+                let make_blocked_job = |task_id: &str, public_model: &str, provider: &str, upstream_model: &str, url: &str| {
+                    let req_payload = json!({
+                        "id": task_id,
+                        "task_id": task_id,
+                        "quota_sig": "",
+                        "model": upstream_model,
+                        "exp": exp,
+                        "budget_tokens": 256,
+                        "stream": false,
+                        "upstream": {
+                            "provider": provider,
+                            "method": "POST",
+                            "url": url,
+                            "headers": {"content-type": "application/json"},
+                            "body_b64": B64.encode("{}")
+                        }
+                    });
+                    let raw = serde_json::to_vec(&req_payload).unwrap();
+                    let sig = B64.encode(signer.sign(&raw).to_bytes());
+                    SignedJob {
+                        request_b64: B64.encode(&raw),
+                        signature: sig,
+                        public_model: public_model.into(),
+                        affinity_key: None,
+                    }
+                };
+                assert!(verify_job(&app, "job-chat", make_blocked_job(
+                    "job-chat", "gpt-4o-mini", "custom", &chat_up, "https://placeholder.invalid/v1/chat/completions"
+                )).await.is_err());
+                assert!(verify_job(&app, "job-gem-unary", make_blocked_job(
+                    "job-gem-unary", "gemini-2.5-flash", "gemini", &gem_up, "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+                )).await.is_err());
+            }
 
-            // B. /v1/responses via Codex OAuth
+            // B. /v1/responses via Codex OAuth (cloud-pool opt-in)
             let evs = run_job(
                 "job-codex",
                 "gpt-5.4",
@@ -1869,43 +1953,6 @@ fn market_ws_jobs_execute_native_chat_codex_gemini_and_antigravity_with_usage_me
             assert_eq!(end.payload["usage"]["input_tokens"], 300);
             assert_eq!(end.payload["usage"]["cache_read_tokens"], 200);
             assert_eq!(end.payload["usage"]["output_tokens"], 45);
-
-            // C. /v1beta/models/gemini-2.5-flash:generateContent (Gemini API Key unary)
-            let evs = run_job(
-                "job-gem-unary",
-                "gemini-2.5-flash",
-                "gemini",
-                &gem_up,
-                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
-                false,
-                json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}),
-            )
-            .await;
-            let resp = evs.iter().find(|e| e.msg_type == "http_response").unwrap();
-            assert_eq!(resp.payload["usage_known"], true);
-            assert_eq!(resp.payload["usage"]["input_tokens"], 300);
-            assert_eq!(resp.payload["usage"]["cache_read_tokens"], 100);
-            assert_eq!(resp.payload["usage"]["output_tokens"], 100);
-
-            // D. /v1beta/models/gemini-2.5-flash:streamGenerateContent (Gemini API Key SSE)
-            let evs = run_job(
-                "job-gem-stream",
-                "gemini-2.5-flash",
-                "gemini",
-                &gem_up,
-                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
-                true,
-                json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}),
-            )
-            .await;
-            let end = evs
-                .iter()
-                .find(|e| e.msg_type == "stream_end")
-                .unwrap_or_else(|| panic!("expected stream_end for codex, got: {evs:?}"));
-            assert_eq!(end.payload["usage_known"], true);
-            assert_eq!(end.payload["usage"]["input_tokens"], 200);
-            assert_eq!(end.payload["usage"]["cache_read_tokens"], 20);
-            assert_eq!(end.payload["usage"]["output_tokens"], 50);
 
             // E. /v1beta/models/gemini-2.5-pro:generateContent (Antigravity OAuth unary)
             let evs = run_job(
@@ -1961,6 +2008,7 @@ fn market_ws_jobs_execute_native_chat_codex_gemini_and_antigravity_with_usage_me
 
             upstream_srv.abort();
         });
+        });
     });
 }
 
@@ -1973,6 +2021,7 @@ fn sale_route_hardening_guards_pool_refusal_null_gen_cfg_and_chat_stream_usage()
     use std::{collections::HashSet, sync::Arc};
 
     crate::testenv::with_temp_data_dir("sale-route-hardening", || {
+        crate::testenv::with_oauth_market_env(Some("1"), || {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let app = Arc::new(App::open_for_mode(true).await.unwrap());
             let now = crate::state::now();
@@ -1980,7 +2029,7 @@ fn sale_route_hardening_guards_pool_refusal_null_gen_cfg_and_chat_stream_usage()
                 {
                     "id": "chat-conn",
                     "label": "OpenAI Chat",
-                    "base": "http://127.0.0.1:1/v1",
+                    "base": "https://api.openai.com/v1/",
                     "protocol": "chat_completions",
                     "models": ["gpt-4o-mini"],
                     "key": "sk-chat",
@@ -1989,7 +2038,7 @@ fn sale_route_hardening_guards_pool_refusal_null_gen_cfg_and_chat_stream_usage()
                 {
                     "id": "gem-api-conn",
                     "label": "Gemini Key",
-                    "base": "http://127.0.0.1:1/v1beta",
+                    "base": "https://generativelanguage.googleapis.com",
                     "protocol": "gemini_api_key",
                     "models": ["gemini-2.5-flash"],
                     "key": "AIza-test",
@@ -2165,6 +2214,7 @@ fn sale_route_hardening_guards_pool_refusal_null_gen_cfg_and_chat_stream_usage()
                 .expect("cooling Codex pool must return error");
             assert!(codex_err.downcast_ref::<crate::connections::LaneUnusable>().is_some());
         });
+        });
     });
 }
 
@@ -2205,18 +2255,30 @@ fn daily_market_token_cap_halts_market_sales_preserves_local_and_resets_at_midni
             crate::keychain::set("node.binding", &serde_json::to_string(&binding).unwrap()).unwrap();
             *app.binding.write().await = Some(binding);
 
-            let api_conn = json!([{
-                "id": "openai-api-1",
-                "label": "OpenAI API",
-                "base": format!("http://{addr}/v1/"),
-                "protocol": "chat_completions",
-                "models": ["gpt-4o-mini"],
-                "key": "sk-test",
-                "enabled": true
-            }]);
+            let api_conn = json!([
+                {
+                    "id": "openai-api-1",
+                    "label": "OpenAI API Official",
+                    "base": "https://api.openai.com/v1/",
+                    "protocol": "chat_completions",
+                    "models": ["gpt-4o-mini"],
+                    "key": "sk-test",
+                    "enabled": true
+                },
+                {
+                    "id": "local-mock-1",
+                    "label": "Local Mock API",
+                    "base": format!("http://{addr}/v1/"),
+                    "protocol": "chat_completions",
+                    "models": ["local-chat-model"],
+                    "key": "sk-local",
+                    "enabled": true
+                }
+            ]);
             crate::keychain::set("node.model_connections", &api_conn.to_string()).unwrap();
             let conns = crate::connections::saved().unwrap();
             let model_id = conns[0].model_id(0);
+            let local_model_id = conns[1].model_id(0);
 
             let mut cfg = Config::default();
             cfg.paused = false;
@@ -2230,6 +2292,8 @@ fn daily_market_token_cap_halts_market_sales_preserves_local_and_resets_at_midni
                 output_price_per_m: "0.6".into(),
                 enabled: true,
                 wire: "chat_completions".into(),
+                use_platform_bid: true,
+                source_kind: "openai_api".into(),
             });
             app.save_config(cfg).await.unwrap();
 
@@ -2381,7 +2445,7 @@ fn daily_market_token_cap_halts_market_sales_preserves_local_and_resets_at_midni
                         .header("authorization", format!("Bearer {}", restarted.api_token))
                         .header("content-type", "application/json")
                         .body(Body::from(
-                            json!({"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "local hi"}]})
+                            json!({"model": local_model_id, "messages": [{"role": "user", "content": "local hi"}]})
                                 .to_string(),
                         ))
                         .unwrap(),
@@ -3039,6 +3103,845 @@ fn codex_quota_snapshot_survives_app_restart_and_ignores_stale_resets() {
                 restarted.connection_pool.codex_quota("codex-expired").is_none(),
                 "expired Codex quota snapshot must be discarded on App restart"
             );
+        });
+    });
+}
+
+#[test]
+fn default_local_only_oauth_custom_and_ollama_allowed_locally_but_blocked_at_all_5_market_gates() {
+    use axum::{
+        body::{to_bytes, Body},
+        http::{Request, StatusCode},
+        routing::{get, post},
+        Json, Router,
+    };
+    use serde_json::Value;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tower::ServiceExt;
+
+    crate::testenv::with_temp_data_dir("local-only-5-gates", || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let quote_posts = Arc::new(AtomicUsize::new(0));
+            let quote_posts_srv = Arc::clone(&quote_posts);
+            let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let gw_origin = format!("http://{}", gw_listener.local_addr().unwrap());
+            let gw_router = Router::new()
+                .route("/market/api/node/account", get(|| async { Json(json!({"quotes": []})) }))
+                .route("/api/tags", get(|| async { Json(json!({"models": [{"name": "llama3.3"}]})) }))
+                .route(
+                    "/market/api/node/quotes",
+                    post(move || {
+                        let c = Arc::clone(&quote_posts_srv);
+                        async move {
+                            c.fetch_add(1, Ordering::SeqCst);
+                            (StatusCode::CREATED, Json(json!({"id": "unexpected"})))
+                        }
+                    }),
+                );
+            let gw_server = tokio::spawn(async move { axum::serve(gw_listener, gw_router).await.unwrap() });
+
+            let app = App::open_for_mode(false).await.unwrap();
+            assert!(!app.oauth_market_allowed(), "MODELCAT_ALLOW_OAUTH_MARKET must default to false");
+
+            let signer = SigningKey::generate(&mut rand::rngs::OsRng);
+            let binding = Binding {
+                gateway_url: gw_origin.clone(),
+                node_id: "node-local-only".into(),
+                node_secret: "sec-local-only".into(),
+                gateway_public_key: B64.encode(signer.verifying_key().to_bytes()),
+                currency: "USD".into(),
+            };
+            crate::keychain::set("node.binding", &serde_json::to_string(&binding).unwrap()).unwrap();
+            *app.binding.write().await = Some(binding);
+
+            let now_ts = crate::state::now();
+            let conns_json = json!([
+                {
+                    "id": "codex-local",
+                    "label": "Codex Sub",
+                    "base": "https://chatgpt.com/backend-api/codex/",
+                    "protocol": "responses",
+                    "models": ["gpt-5.4"],
+                    "key": "tok-codex",
+                    "oauth": {"refresh": "ref-codex", "expires": now_ts + 3600, "account": "acct-1"},
+                    "enabled": true
+                },
+                {
+                    "id": "agy-local",
+                    "label": "AGY Sub",
+                    "base": "https://cloudcode-pa.googleapis.com",
+                    "protocol": "antigravity",
+                    "models": ["gemini-2.5-pro"],
+                    "key": "tok-agy",
+                    "antigravity": {"refresh_token": "ref-agy", "expires_at": now_ts + 3600, "email": "u@example.com", "project": "p1"},
+                    "enabled": true
+                },
+                {
+                    "id": "custom-local",
+                    "label": "Custom Relay",
+                    "base": "https://relay.example.com/v1/",
+                    "protocol": "chat_completions",
+                    "models": ["deepseek-r1"],
+                    "key": "sk-relay",
+                    "enabled": true
+                },
+                {
+                    "id": "ollama-local",
+                    "label": "Local Ollama",
+                    "base": "http://127.0.0.1:11434",
+                    "protocol": "ollama",
+                    "models": ["qwen2.5:14b"],
+                    "key": "",
+                    "enabled": true
+                }
+            ]);
+            crate::keychain::set("node.model_connections", &conns_json.to_string()).unwrap();
+            crate::ollama::register(
+                &app,
+                crate::ollama::Model {
+                    origin: gw_origin.clone(),
+                    name: "llama3.3".into(),
+                },
+            )
+            .await
+            .unwrap();
+            app.persist_credential(
+                asale_client_core::cli_import::CliCred {
+                    provider: "codex".into(),
+                    access_token: "legacy-codex-tok".into(),
+                    refresh_token: Some("legacy-codex-ref".into()),
+                    expires_at: Some(now_ts + 3600),
+                    account_hint: Some("legacy-codex".into()),
+                    plan: None,
+                    upstream_account_id: None,
+                },
+                "oauth",
+                None,
+            )
+            .await
+            .unwrap();
+
+            let conns = crate::connections::saved().unwrap();
+            let id_of = |cid: &str| conns.iter().find(|c| c.id == cid).unwrap().model_id(0);
+            let codex_up = id_of("codex-local");
+            let agy_up = id_of("agy-local");
+            let custom_up = id_of("custom-local");
+            let ollama_up = id_of("ollama-local");
+
+            // Local self-use: 100% allowed!
+            assert!(app.local_source_allowed("codex", &codex_up).await);
+            assert!(app.local_source_allowed("gemini", &agy_up).await);
+            assert!(app.local_source_allowed("custom", &custom_up).await);
+            assert!(app.local_source_allowed("custom", &ollama_up).await);
+            assert!(app.local_source_allowed("custom", "ollama/llama3.3").await);
+            let (local_models, local_aliases) = app.local_catalog().await;
+            for expected in [&codex_up, &agy_up, &custom_up, &ollama_up] {
+                assert!(local_models.contains(expected), "local_catalog must keep {expected}");
+            }
+            assert!(local_models.contains(&"ollama/llama3.3".to_owned()));
+            assert_eq!(local_aliases.get("gpt-5.4").map(String::as_str), Some(codex_up.as_str()));
+            assert_eq!(local_aliases.get("gemini-2.5-pro").map(String::as_str), Some(agy_up.as_str()));
+
+            // Gate 1: /api/status emits 0 quote_candidates and exposes local_only_oauth_count = 2.
+            let router = crate::control::router(app.clone());
+            let status_resp = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/status")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(status_resp.status(), StatusCode::OK);
+            let status_json: Value =
+                serde_json::from_slice(&to_bytes(status_resp.into_body(), 1 << 20).await.unwrap()).unwrap();
+            assert_eq!(status_json["oauth_market_allowed"], false);
+            assert_eq!(status_json["local_only_oauth_count"], 2);
+            assert_eq!(status_json["quote_candidates"], json!([]));
+
+            // Gate 2a: /api/quotes/save rejects every ineligible source with 400 + exact Chinese reason.
+            for (model, upstream, expected_reason) in [
+                ("gpt-5.4", codex_up.as_str(), crate::connections::ERR_OAUTH_LOCAL_ONLY),
+                ("gemini-2.5-pro", agy_up.as_str(), crate::connections::ERR_OAUTH_LOCAL_ONLY),
+                ("deepseek-r1", custom_up.as_str(), crate::connections::ERR_CUSTOM_LOCAL_ONLY),
+                ("qwen2.5:14b", ollama_up.as_str(), crate::connections::ERR_CUSTOM_LOCAL_ONLY),
+                ("ollama/llama3.3", "ollama/llama3.3", crate::connections::ERR_CUSTOM_LOCAL_ONLY),
+            ] {
+                let save_resp = router
+                    .clone()
+                    .oneshot(
+                        Request::post("/api/quotes/save")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!([{"model": model, "upstream": upstream, "input": "1.0", "output": "2.0", "enabled": true}]).to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(save_resp.status(), StatusCode::BAD_REQUEST, "expected 400 for {model}");
+                let body: Value =
+                    serde_json::from_slice(&to_bytes(save_resp.into_body(), 8192).await.unwrap()).unwrap();
+                assert_eq!(body["error"].as_str(), Some(expected_reason));
+            }
+
+            // Gate 2b: POST /api/config sanitizes/disables ineligible offers automatically.
+            let cfg_with_ineligible = Config {
+                paused: false,
+                offers: vec![
+                    Offer {
+                        model: "gpt-5.4".into(), provider: "codex".into(), upstream_model: codex_up.clone(),
+                        input_price_per_m: "2".into(), output_price_per_m: "12".into(), enabled: true,
+                        wire: "responses".into(), use_platform_bid: true, source_kind: String::new(),
+                    },
+                    Offer {
+                        model: "gemini-2.5-pro".into(), provider: "gemini".into(), upstream_model: agy_up.clone(),
+                        input_price_per_m: "1".into(), output_price_per_m: "8".into(), enabled: true,
+                        wire: "gemini".into(), use_platform_bid: true, source_kind: String::new(),
+                    },
+                    Offer {
+                        model: "deepseek-r1".into(), provider: "custom".into(), upstream_model: custom_up.clone(),
+                        input_price_per_m: "1".into(), output_price_per_m: "2".into(), enabled: true,
+                        wire: "chat_completions".into(), use_platform_bid: false, source_kind: String::new(),
+                    },
+                    Offer {
+                        model: "qwen2.5:14b".into(), provider: "custom".into(), upstream_model: ollama_up.clone(),
+                        input_price_per_m: "0.1".into(), output_price_per_m: "0.2".into(), enabled: true,
+                        wire: "chat_completions".into(), use_platform_bid: false, source_kind: String::new(),
+                    },
+                ],
+                ..Config::default()
+            };
+            let save_cfg_resp = router
+                .clone()
+                .oneshot(
+                    Request::post("/api/config")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_string(&cfg_with_ineligible).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(save_cfg_resp.status(), StatusCode::OK);
+            assert!(
+                app.config.read().await.offers.iter().all(|o| !o.enabled),
+                "POST /api/config must sanitize/disable all ineligible offers"
+            );
+
+            // Gate 2c: Startup open_for_mode sanitizes legacy enabled offers persisted in SQLite!
+            app.store
+                .set_setting("node.config", &serde_json::to_string(&cfg_with_ineligible).unwrap())
+                .await
+                .unwrap();
+            drop(app);
+            let restarted = App::open_for_mode(false).await.unwrap();
+            assert!(
+                restarted.config.read().await.offers.iter().all(|o| !o.enabled),
+                "open_for_mode must disable legacy ineligible offers on startup"
+            );
+            // Local catalog stays 100% intact after startup sanitization!
+            let (restarted_local, _) = restarted.local_catalog().await;
+            assert!(restarted_local.contains(&codex_up));
+            assert!(restarted_local.contains(&agy_up));
+            assert!(restarted_local.contains(&custom_up));
+            assert!(restarted_local.contains(&ollama_up));
+
+            // Force-enable offers in memory to directly verify Gates 3, 4, and 5 in isolation!
+            {
+                let mut cfg = restarted.config.write().await;
+                cfg.paused = false;
+                for o in &mut cfg.offers {
+                    o.enabled = true;
+                }
+            }
+            restarted.rebuild().await;
+
+            // Gate 3: POST /api/quotes/submit blocks ineligible offers with 400 and sends 0 CAT posts.
+            let router2 = crate::control::router(restarted.clone());
+            let submit_resp = router2
+                .clone()
+                .oneshot(
+                    Request::post("/api/quotes/submit")
+                        .header("authorization", format!("Bearer {}", restarted.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({"models": ["gpt-5.4"], "use_platform_bid": true}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(submit_resp.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(quote_posts.load(Ordering::SeqCst), 0);
+
+            // Gate 4: available_models() (WS heartbeat) is empty even with force-enabled offers!
+            assert!(restarted.available_models().await.is_empty());
+
+            // Gate 5: runner::verify_job and runner::execute(gateway=true) both reject ineligible jobs!
+            for (task_id, public_model, provider, upstream_model, url) in [
+                ("g5-codex", "gpt-5.4", "codex", codex_up.as_str(), "https://chatgpt.com/backend-api/codex/responses"),
+                ("g5-agy", "gemini-2.5-pro", "gemini", agy_up.as_str(), "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent"),
+                ("g5-custom", "deepseek-r1", "custom", custom_up.as_str(), "https://placeholder.invalid/v1/chat/completions"),
+                ("g5-ollama", "qwen2.5:14b", "custom", ollama_up.as_str(), "https://placeholder.invalid/v1/chat/completions"),
+            ] {
+                let exp = crate::state::now() + 120;
+                let req_payload = json!({
+                    "id": task_id,
+                    "task_id": task_id,
+                    "quota_sig": "",
+                    "model": upstream_model,
+                    "exp": exp,
+                    "budget_tokens": 128,
+                    "stream": false,
+                    "upstream": {
+                        "provider": provider,
+                        "method": "POST",
+                        "url": url,
+                        "headers": {"content-type": "application/json"},
+                        "body_b64": B64.encode("{}")
+                    }
+                });
+                let raw = serde_json::to_vec(&req_payload).unwrap();
+                let sig = B64.encode(signer.sign(&raw).to_bytes());
+                assert!(
+                    verify_job(
+                        &restarted,
+                        task_id,
+                        SignedJob {
+                            request_b64: B64.encode(&raw),
+                            signature: sig,
+                            public_model: public_model.into(),
+                            affinity_key: None,
+                        },
+                    )
+                    .await
+                    .is_err(),
+                    "verify_job must reject ineligible source {task_id}"
+                );
+
+                // Also test runner::execute(gateway=true) directly!
+                let payload: asale_client_core::protocol::HttpRequestPayload =
+                    serde_json::from_slice(&raw).unwrap();
+                let verifier = asale_client_core::security::QuotaVerifier::from_pubkey_b64(
+                    &B64.encode(signer.verifying_key().to_bytes()),
+                )
+                .unwrap();
+                let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+                let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+                crate::runner::execute(restarted.clone(), payload, verifier, tx, cancel_rx, true, None).await;
+                let ev = rx.recv().await.expect("expected JOB_REJECTED error envelope");
+                assert_eq!(ev.msg_type, "error");
+                assert_eq!(ev.payload["code"], "JOB_REJECTED");
+            }
+
+            gw_server.abort();
+        });
+    });
+}
+
+#[test]
+fn official_api_keys_are_market_eligible_submit_platform_bid_metadata_upgrade_legacy_fixed_and_disable_on_off() {
+    use axum::{
+        body::{to_bytes, Body},
+        http::{Request, StatusCode},
+        routing::{get, post},
+        Json, Router,
+    };
+    use serde_json::Value;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    crate::testenv::with_temp_data_dir("official-api-keys-bid", || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let submitted_quotes = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+            let existing_quotes = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+            let disabled_models = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+
+            let sub_srv = Arc::clone(&submitted_quotes);
+            let ex_srv = Arc::clone(&existing_quotes);
+            let dis_srv = Arc::clone(&disabled_models);
+
+            let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let gw_origin = format!("http://{}", gw_listener.local_addr().unwrap());
+            let gw_router = Router::new()
+                .route(
+                    "/market/api/node/account",
+                    get(move || {
+                        let ex = Arc::clone(&ex_srv);
+                        async move { Json(json!({"quotes": *ex.lock().await})) }
+                    }),
+                )
+                .route(
+                    "/market/api/node/quotes",
+                    post(move |Json(body): Json<Value>| {
+                        let sub = Arc::clone(&sub_srv);
+                        async move {
+                            sub.lock().await.push(body.clone());
+                            (
+                                StatusCode::CREATED,
+                                Json(json!({
+                                    "id": "q-bid-1",
+                                    "model": body["model"],
+                                    "approved": true,
+                                    "enabled": true,
+                                    "use_platform_bid": body["use_platform_bid"],
+                                    "source_kind": body["source_kind"],
+                                })),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/market/api/node/quotes/disable",
+                    post(move |Json(body): Json<Value>| {
+                        let dis = Arc::clone(&dis_srv);
+                        async move {
+                            if let Some(m) = body["model"].as_str() {
+                                dis.lock().await.push(m.to_owned());
+                            }
+                            Json(json!({"ok": true}))
+                        }
+                    }),
+                );
+            let gw_server = tokio::spawn(async move { axum::serve(gw_listener, gw_router).await.unwrap() });
+
+            let app = App::open_for_mode(false).await.unwrap();
+            let signer = SigningKey::generate(&mut rand::rngs::OsRng);
+            *app.binding.write().await = Some(Binding {
+                gateway_url: gw_origin.clone(),
+                node_id: "node-official".into(),
+                node_secret: "sec-official".into(),
+                gateway_public_key: B64.encode(signer.verifying_key().to_bytes()),
+                currency: "USD".into(),
+            });
+
+            // Official API Keys + spoofed origins to verify anti-spoofing classifier.
+            let conns_json = json!([
+                {
+                    "id": "openai-off",
+                    "label": "OpenAI Official",
+                    "base": "https://api.openai.com/v1/",
+                    "protocol": "responses",
+                    "models": ["gpt-4o"],
+                    "key": "sk-openai",
+                    "enabled": true
+                },
+                {
+                    "id": "gemini-off",
+                    "label": "Gemini Official",
+                    "base": "https://generativelanguage.googleapis.com",
+                    "protocol": "gemini_api_key",
+                    "models": ["gemini-2.5-flash"],
+                    "key": "AIza-gem",
+                    "enabled": true
+                },
+                {
+                    "id": "anthropic-off",
+                    "label": "Anthropic Official",
+                    "base": "https://api.anthropic.com/v1/",
+                    "protocol": "messages",
+                    "models": ["claude-sonnet-4-5"],
+                    "key": "sk-ant",
+                    "enabled": true
+                },
+                {
+                    "id": "spoof-port",
+                    "label": "Spoof Port",
+                    "base": "https://api.openai.com:8443/v1/",
+                    "protocol": "responses",
+                    "models": ["gpt-4o-spoof-port"],
+                    "key": "sk-spoof",
+                    "enabled": true
+                },
+                {
+                    "id": "spoof-subdomain",
+                    "label": "Spoof Subdomain",
+                    "base": "https://api.openai.com.evil.example/v1/",
+                    "protocol": "chat_completions",
+                    "models": ["gpt-4o-spoof-sub"],
+                    "key": "sk-spoof2",
+                    "enabled": true
+                }
+            ]);
+            crate::keychain::set("node.model_connections", &conns_json.to_string()).unwrap();
+
+            let conns = crate::connections::saved().unwrap();
+            let by_id = |id: &str| conns.iter().find(|c| c.id == id).unwrap();
+            assert_eq!(by_id("openai-off").market_source_kind(), crate::connections::MarketSourceKind::OpenAiApi);
+            assert_eq!(by_id("gemini-off").market_source_kind(), crate::connections::MarketSourceKind::GeminiApi);
+            assert_eq!(by_id("anthropic-off").market_source_kind(), crate::connections::MarketSourceKind::AnthropicApi);
+            assert_eq!(by_id("spoof-port").market_source_kind(), crate::connections::MarketSourceKind::CustomUrl);
+            assert_eq!(by_id("spoof-subdomain").market_source_kind(), crate::connections::MarketSourceKind::CustomUrl);
+
+            let router = crate::control::router(app.clone());
+            // Gate 1: /api/status returns ONLY the 3 official API Keys in quote_candidates.
+            let status_resp = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/status")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status_json: Value =
+                serde_json::from_slice(&to_bytes(status_resp.into_body(), 1 << 20).await.unwrap()).unwrap();
+            let cands = status_json["quote_candidates"].as_array().unwrap();
+            assert_eq!(cands.len(), 3);
+            assert!(cands.iter().any(|c| c["id"] == "gpt-4o" && c["sourceKind"] == "openai_api"));
+            assert!(cands.iter().any(|c| c["id"] == "gemini-2.5-flash" && c["sourceKind"] == "gemini_api"));
+            assert!(cands.iter().any(|c| c["id"] == "claude-sonnet-4-5" && c["sourceKind"] == "anthropic_api"));
+
+            // Gate 2 + 3: Save & submit all 3 with use_platform_bid = true.
+            let save_resp = router
+                .clone()
+                .oneshot(
+                    Request::post("/api/quotes/save")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!([
+                                {"model": "gpt-4o", "input": "2.50", "output": "10.00", "enabled": true, "use_platform_bid": true},
+                                {"model": "gemini-2.5-flash", "input": "0.30", "output": "2.50", "enabled": true, "use_platform_bid": true},
+                                {"model": "claude-sonnet-4-5", "input": "3.00", "output": "15.00", "enabled": true, "use_platform_bid": true}
+                            ])
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(save_resp.status(), StatusCode::OK);
+
+            // Seed a legacy approved FIXED quote (use_platform_bid omitted/false) on CAT for gpt-4o:
+            // submitting with use_platform_bid: true MUST NOT skip it!
+            let openai_up = by_id("openai-off").model_id(0);
+            existing_quotes.lock().await.push(json!({
+                "node_id": "node-official",
+                "model": "gpt-4o",
+                "provider": "custom",
+                "upstream_model": openai_up,
+                "wire": "responses",
+                "currency": "USD",
+                "input_micros_per_m": 2_500_000,
+                "output_micros_per_m": 10_000_000,
+                "enabled": true,
+                "approved": true
+            }));
+
+            let submit_resp = router
+                .clone()
+                .oneshot(
+                    Request::post("/api/quotes/submit")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({"models": ["gpt-4o", "gemini-2.5-flash", "claude-sonnet-4-5"], "use_platform_bid": true}).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(submit_resp.status(), StatusCode::OK);
+            let submit_json: Value =
+                serde_json::from_slice(&to_bytes(submit_resp.into_body(), 16384).await.unwrap()).unwrap();
+            assert_eq!(submit_json["skipped"], 0, "legacy fixed quote without use_platform_bid must NOT skip upgrade");
+            assert_eq!(submit_json["quotes"].as_array().unwrap().len(), 3);
+
+            let sent = submitted_quotes.lock().await.clone();
+            assert_eq!(sent.len(), 3);
+            let sent_openai = sent.iter().find(|q| q["model"] == "gpt-4o").unwrap();
+            assert_eq!(sent_openai["use_platform_bid"], true);
+            assert_eq!(sent_openai["source_kind"], "openai_api");
+            assert_eq!(sent_openai["upstream_origin"], "https://api.openai.com");
+            assert_eq!(sent_openai["source_model"], "gpt-4o");
+
+            let sent_gem = sent.iter().find(|q| q["model"] == "gemini-2.5-flash").unwrap();
+            assert_eq!(sent_gem["use_platform_bid"], true);
+            assert_eq!(sent_gem["source_kind"], "gemini_api");
+            assert_eq!(sent_gem["upstream_origin"], "https://generativelanguage.googleapis.com");
+            assert_eq!(sent_gem["source_model"], "gemini-2.5-flash");
+
+            let sent_ant = sent.iter().find(|q| q["model"] == "claude-sonnet-4-5").unwrap();
+            assert_eq!(sent_ant["use_platform_bid"], true);
+            assert_eq!(sent_ant["source_kind"], "anthropic_api");
+            assert_eq!(sent_ant["upstream_origin"], "https://api.anthropic.com");
+            assert_eq!(sent_ant["source_model"], "claude-sonnet-4-5");
+
+            // Now update CAT existing quote to approved + use_platform_bid: true + source_kind: "openai_api":
+            // re-submitting gpt-4o now deduplicates cleanly!
+            existing_quotes.lock().await[0]["use_platform_bid"] = json!(true);
+            existing_quotes.lock().await[0]["source_kind"] = json!("openai_api");
+            let dedup_resp = router
+                .clone()
+                .oneshot(
+                    Request::post("/api/quotes/submit")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({"models": ["gpt-4o"], "use_platform_bid": true}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(dedup_resp.status(), StatusCode::OK);
+            let dedup_json: Value =
+                serde_json::from_slice(&to_bytes(dedup_resp.into_body(), 8192).await.unwrap()).unwrap();
+            assert_eq!(dedup_json["skipped"], 1);
+            assert_eq!(submitted_quotes.lock().await.len(), 3);
+
+            // Gate 4: unpaused available_models lists all 3 official API Keys.
+            app.set_paused(false).await.unwrap();
+            let avail = app.available_models().await;
+            assert_eq!(avail, vec!["gpt-4o", "gemini-2.5-flash", "claude-sonnet-4-5"]);
+
+            // Toggling gpt-4o OFF via POST /api/config triggers best-effort CAT /market/api/node/quotes/disable!
+            let mut next_cfg = app.config.read().await.clone();
+            next_cfg
+                .offers
+                .iter_mut()
+                .find(|o| o.model == "gpt-4o")
+                .unwrap()
+                .enabled = false;
+            let toggle_off = router
+                .clone()
+                .oneshot(
+                    Request::post("/api/config")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_string(&next_cfg).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(toggle_off.status(), StatusCode::OK);
+            assert_eq!(*disabled_models.lock().await, vec!["gpt-4o".to_owned()]);
+
+            gw_server.abort();
+        });
+    });
+}
+
+#[test]
+fn editing_official_api_key_connection_base_to_custom_url_disables_saved_market_offers() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+        routing::{get, post},
+        Json, Router,
+    };
+    use serde_json::Value;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    crate::testenv::with_temp_data_dir("conn-edit-origin-guard", || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let disabled_models = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+            let dis_srv = Arc::clone(&disabled_models);
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mock_origin = format!("http://{}", listener.local_addr().unwrap());
+            let mock_router = Router::new()
+                .route(
+                    "/v1/models",
+                    get(|| async { Json(json!({"data": [{"id": "gpt-4o"}]})) }),
+                )
+                .route(
+                    "/market/api/node/quotes/disable",
+                    post(move |Json(body): Json<Value>| {
+                        let dis = Arc::clone(&dis_srv);
+                        async move {
+                            if let Some(m) = body["model"].as_str() {
+                                dis.lock().await.push(m.to_owned());
+                            }
+                            Json(json!({"ok": true}))
+                        }
+                    }),
+                );
+            let server = tokio::spawn(async move { axum::serve(listener, mock_router).await.unwrap() });
+
+            let app = App::open_for_mode(false).await.unwrap();
+            let signer = SigningKey::generate(&mut rand::rngs::OsRng);
+            *app.binding.write().await = Some(Binding {
+                gateway_url: mock_origin.clone(),
+                node_id: "node-edit-guard".into(),
+                node_secret: "sec-edit-guard".into(),
+                gateway_public_key: B64.encode(signer.verifying_key().to_bytes()),
+                currency: "USD".into(),
+            });
+
+            crate::keychain::set(
+                "node.model_connections",
+                &json!([{
+                    "id": "openai-edit-1",
+                    "label": "OpenAI Official",
+                    "base": "https://api.openai.com/v1/",
+                    "protocol": "chat_completions",
+                    "models": ["gpt-4o"],
+                    "key": "sk-official",
+                    "enabled": true
+                }])
+                .to_string(),
+            )
+            .unwrap();
+            let upstream_id = crate::connections::saved().unwrap()[0].model_id(0);
+            app.save_config(Config {
+                paused: false,
+                offers: vec![Offer {
+                    model: "gpt-4o".into(),
+                    provider: "custom".into(),
+                    upstream_model: upstream_id.clone(),
+                    input_price_per_m: "2.50".into(),
+                    output_price_per_m: "10.00".into(),
+                    enabled: true,
+                    wire: "chat_completions".into(),
+                    use_platform_bid: true,
+                    source_kind: "openai_api".into(),
+                }],
+                ..Config::default()
+            })
+            .await
+            .unwrap();
+            assert_eq!(app.available_models().await, vec!["gpt-4o"]);
+
+            // Edit the connection's base URL from official https://api.openai.com/v1/ to custom localhost URL.
+            let router = crate::control::router(app.clone());
+            let edit_resp = router
+                .oneshot(
+                    Request::post("/api/connections/openai-edit-1")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "label": "OpenAI Official",
+                                "base": format!("{mock_origin}/v1/"),
+                                "protocol": "chat_completions",
+                                "key": "sk-custom-relay"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(edit_resp.status(), StatusCode::OK);
+
+            // Saved market offer MUST be automatically disabled, CAT notified, and market_source_allowed blocked!
+            assert!(
+                !app.config.read().await.offers[0].enabled,
+                "changing connection base URL must automatically disable saved market offers"
+            );
+            assert_eq!(*disabled_models.lock().await, vec!["gpt-4o".to_owned()]);
+            assert!(app.available_models().await.is_empty());
+            assert_eq!(
+                app.market_source_allowed("custom", &upstream_id).await,
+                Err(crate::connections::ERR_CUSTOM_LOCAL_ONLY)
+            );
+            // Local self-use still works!
+            assert!(app.local_source_allowed("custom", &upstream_id).await);
+
+            server.abort();
+        });
+    });
+}
+
+#[test]
+fn oauth_market_env_opt_in_unlocks_codex_and_agy_while_keeping_claude_oauth_and_custom_blocked() {
+    crate::testenv::with_temp_data_dir("oauth-market-env-optin", || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let app = App::open_for_mode(false).await.unwrap();
+            let now_ts = crate::state::now();
+            crate::keychain::set(
+                "node.model_connections",
+                &json!([
+                    {
+                        "id": "codex-pool",
+                        "label": "Codex Pool",
+                        "base": "https://chatgpt.com/backend-api/codex/",
+                        "protocol": "responses",
+                        "models": ["gpt-5.4"],
+                        "key": "tok-codex",
+                        "oauth": {"refresh": "ref-c", "expires": now_ts + 3600, "account": "acct-c"},
+                        "enabled": true
+                    },
+                    {
+                        "id": "agy-pool",
+                        "label": "AGY Pool",
+                        "base": "https://cloudcode-pa.googleapis.com",
+                        "protocol": "antigravity",
+                        "models": ["gemini-2.5-pro"],
+                        "key": "tok-agy",
+                        "antigravity": {"refresh_token": "ref-a", "expires_at": now_ts + 3600, "email": "a@example.com", "project": "pa"},
+                        "enabled": true
+                    },
+                    {
+                        "id": "claude-oauth-blocked",
+                        "label": "Claude OAuth",
+                        "base": "https://api.anthropic.com/v1/",
+                        "protocol": "messages",
+                        "models": ["claude-sonnet-4"],
+                        "key": "tok-claude",
+                        "oauth": {"refresh": "ref-cl", "expires": now_ts + 3600, "account": "acct-cl"},
+                        "enabled": true
+                    },
+                    {
+                        "id": "custom-blocked",
+                        "label": "Custom Relay",
+                        "base": "https://custom-relay.example/v1/",
+                        "protocol": "chat_completions",
+                        "models": ["deepseek-chat"],
+                        "key": "sk-custom",
+                        "enabled": true
+                    }
+                ])
+                .to_string(),
+            )
+            .unwrap();
+            let conns = crate::connections::saved().unwrap();
+            let id_of = |cid: &str| conns.iter().find(|c| c.id == cid).unwrap().model_id(0);
+            let codex_up = id_of("codex-pool");
+            let agy_up = id_of("agy-pool");
+            let claude_up = id_of("claude-oauth-blocked");
+            let custom_up = id_of("custom-blocked");
+
+            // False-y values keep OAuth blocked.
+            for bad in ["0", "false", "yes", ""] {
+                crate::testenv::with_oauth_market_env(Some(bad), || {
+                    assert!(!app.oauth_market_allowed(), "value {bad:?} must NOT enable OAuth market");
+                });
+            }
+
+            // "1" and "true" unlock Codex & AGY OAuth, while Claude OAuth and Custom URL stay blocked!
+            for opt_in in ["1", "true"] {
+                std::env::set_var("MODELCAT_ALLOW_OAUTH_MARKET", opt_in);
+                assert!(app.oauth_market_allowed());
+                let codex_meta = app.market_source_allowed("codex", &codex_up).await.unwrap();
+                assert_eq!(codex_meta.source_kind, crate::connections::MarketSourceKind::OauthCodex);
+                assert_eq!(codex_meta.upstream_origin, "https://chatgpt.com");
+                assert_eq!(codex_meta.source_model, "gpt-5.4");
+
+                let agy_meta = app.market_source_allowed("gemini", &agy_up).await.unwrap();
+                assert_eq!(agy_meta.source_kind, crate::connections::MarketSourceKind::OauthAntigravity);
+                assert_eq!(agy_meta.upstream_origin, "https://cloudcode-pa.googleapis.com");
+                assert_eq!(agy_meta.source_model, "gemini-2.5-pro");
+
+                // Claude OAuth is ALWAYS blocked!
+                assert_eq!(
+                    app.market_source_allowed("claude", &claude_up).await,
+                    Err(crate::connections::ERR_OAUTH_LOCAL_ONLY)
+                );
+                // Custom URL is ALWAYS blocked!
+                assert_eq!(
+                    app.market_source_allowed("custom", &custom_up).await,
+                    Err(crate::connections::ERR_CUSTOM_LOCAL_ONLY)
+                );
+                std::env::remove_var("MODELCAT_ALLOW_OAUTH_MARKET");
+            }
         });
     });
 }

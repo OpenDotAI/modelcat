@@ -37,6 +37,12 @@ pub fn now() -> i64 {
         .as_secs() as i64
 }
 
+pub(crate) fn oauth_market_env_allowed() -> bool {
+    std::env::var("MODELCAT_ALLOW_OAUTH_MARKET")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+}
+
 /// Return today's local calendar date key (`YYYY-MM-DD`) and local midnight unix timestamp.
 pub fn local_date_key_and_midnight() -> (String, i64) {
     use chrono::{Local, TimeZone};
@@ -298,8 +304,45 @@ impl App {
             warmup_run_lock: Default::default(),
             daily_market_tokens: Mutex::new((today_key, initial_market_tokens)),
         });
+        let _ = app.sanitize_ineligible_market_offers().await?;
         app.rebuild().await;
         Ok(app)
+    }
+
+    pub fn oauth_market_allowed(&self) -> bool {
+        oauth_market_env_allowed()
+    }
+
+    /// Disable any saved enabled market offers whose source is ineligible for public market
+    /// selling (while keeping `local_catalog()` and all local connections 100% intact).
+    pub(crate) async fn sanitize_ineligible_market_offers(&self) -> Result<usize> {
+        let mut cfg = self.config.read().await.clone();
+        let mut disabled = 0usize;
+        for offer in &mut cfg.offers {
+            if !offer.enabled {
+                continue;
+            }
+            if let Err(reason) = self
+                .market_source_allowed(&offer.provider, &offer.upstream_model)
+                .await
+            {
+                tracing::info!(
+                    model = %offer.model,
+                    provider = %offer.provider,
+                    reason,
+                    "disabling ineligible saved market offer"
+                );
+                offer.enabled = false;
+                disabled += 1;
+            }
+        }
+        if disabled > 0 {
+            self.store
+                .set_setting("node.config", &serde_json::to_string(&cfg)?)
+                .await?;
+            *self.config.write().await = cfg;
+        }
+        Ok(disabled)
     }
     pub fn data_dir_path(&self) -> PathBuf {
         self.data_dir.clone()
@@ -602,6 +645,7 @@ impl App {
     pub async fn rebuild(&self) {
         let cfg = self.config.read().await;
         let accounts = self.accounts.read().await;
+        let allow_oauth_market = self.oauth_market_allowed();
         let runtime = accounts
             .iter()
             .filter(|_| !self.vm_workspace)
@@ -617,11 +661,22 @@ impl App {
                     })
                     .map(|o| o.upstream_model.clone())
                     .collect();
+                let market_eligible = match a.provider.as_str() {
+                    "claude" => false,
+                    "codex" | "kiro" => allow_oauth_market,
+                    "custom" => a
+                        .upstream_base
+                        .as_deref()
+                        .and_then(crate::connections::normalize_origin)
+                        .as_deref()
+                        == Some("https://api.openai.com"),
+                    _ => false,
+                };
                 let mut r =
                     asale_client_core::pool::AccountRuntime::new(&a.provider, &a.id, &a.token_ref)
                         .with_models(&models);
-                r.sell_enabled = a.enabled;
-                r.sell_models = models;
+                r.sell_enabled = a.enabled && market_eligible;
+                r.sell_models = if market_eligible { models } else { Vec::new() };
                 r.expires_at = a.expires_at;
                 r.upstream_account_id = a.upstream_account_id.clone();
                 r.upstream_base = a.upstream_base.clone();

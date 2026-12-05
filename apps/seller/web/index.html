@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ModelCat · 渠道节点</title>
-<link rel="stylesheet" href="workspace.css?v=ux10">
+<link rel="stylesheet" href="workspace.css?v=ux11">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <script>
 window.MODELCAT_BASE_PATH = (() => {
@@ -41,7 +41,7 @@ window.modelcatApiUrl = (path) => {
         </div>
         <button class="primary" type="submit">解锁</button>
     </form>
-    <p class="muted">使用终端的 channel-node open，或读取节点数据目录中的 control.token。</p>
+    <p class="muted">使用终端的 modelcat open，或读取节点数据目录中的 control.token。</p>
 </section>
 
 <div id="app" class="hidden">
@@ -149,14 +149,15 @@ window.modelcatApiUrl = (path) => {
 </div>
 
 <!-- ======================================================================
-     TAB 2: 卖家中心 (Full Quoting, Saved Offers, Reviews & Node Binding)
+     TAB 2: 卖家中心 (Unified Platform Bid 1-Click Selling & Node Binding)
      ====================================================================== -->
 <div id="seller-service-slot" data-tab-pane="seller" hidden></div>
-<section class="seller-warmup-card" id="seller-warmup" data-tab-pane="seller" hidden>
+<div id="seller-warmup-slot" data-tab-pane="seller" hidden>
+<section class="seller-warmup-card" id="seller-warmup" hidden>
     <div class="seller-warmup-head">
         <div class="seller-warmup-title-wrap">
             <h3 class="seller-warmup-title">定时预热（5h 窗口唤醒）</h3>
-            <p class="seller-warmup-desc">按设定时段发送极小探测请求，提前启动 5 小时配额刷新窗口，提升每日可售额度。</p>
+            <p class="seller-warmup-desc" id="warmup-desc">按设定时段发送极小探测请求，提前启动 5 小时配额刷新窗口，提升本机 Codex 可用额度。</p>
         </div>
         <div class="seller-warmup-controls">
             <label class="warmup-switch-label" title="开启或关闭 Codex 定时预热">
@@ -175,7 +176,8 @@ window.modelcatApiUrl = (path) => {
         <small id="warmup-status-text" class="muted" role="status"></small>
     </div>
 </section>
-<section class="seller-quota-card" id="seller-quota-guard" data-tab-pane="seller" hidden>
+</div>
+<section class="seller-quota-card" id="seller-quota-guard" hidden>
     <div class="seller-quota-head">
         <div class="seller-warmup-title-wrap">
             <h3 class="seller-warmup-title">订阅自留水位线（卖闲置 · 保自用）</h3>
@@ -228,9 +230,7 @@ window.modelcatApiUrl = (path) => {
     </div>
 </section>
 <div class="desk-tabs" data-tab-pane="seller" role="group" aria-label="卖家管理" hidden>
-    <button data-icon="tag" data-seller-view="catalog" aria-controls="seller-catalog" aria-pressed="true">模型报价</button>
-    <button data-icon="draft" data-seller-view="saved" aria-controls="saved-offers" aria-pressed="false">已保存报价 <span id="saved-count">0</span></button>
-    <button data-icon="shield" data-seller-view="review" aria-controls="seller-review" aria-pressed="false">审核记录</button>
+    <button data-icon="tag" data-seller-view="catalog" aria-controls="seller-catalog" aria-pressed="true">一键接单</button>
     <button data-icon="link" data-seller-view="node" aria-controls="seller-node" aria-pressed="false">节点绑定</button>
 </div>
 <section class="desk-sheet" id="seller-node" data-tab-pane="seller" hidden>
@@ -258,57 +258,21 @@ window.modelcatApiUrl = (path) => {
 </section>
 <section class="desk-sheet" id="seller-catalog" data-tab-pane="seller" hidden>
     <header class="section-toolbar">
-        <h2 class="section-title" id="quote-title" tabindex="-1" data-icon="tag">模型报价</h2>
+        <h2 class="section-title" id="quote-title" tabindex="-1" data-icon="tag">一键接单</h2>
         <small class="muted" id="quote-price-source"></small>
         <button class="quiet-button" data-icon="refresh" id="discover-models">刷新可用模型</button>
     </header>
-    <p class="ledger-note" id="quote-policy-note">已接入的 Codex、Gemini / AGY、API Key 与本地模型均可开启平台接单；采用平台收购价将自动通过审核并立即上线。</p>
+    <div id="seller-oauth-local-banner" class="seller-info-banner" role="note" hidden>
+        <span class="seller-info-banner-icon" data-icon="shield" aria-hidden="true"></span>
+        <p>您的本地 OAuth 订阅账号（Codex / AGY）仅用于本机自用与专属防封出口，不向公开市场流通。如需对外接单收益，请在「模型配置」中接入官方 API Key（OpenAI / Gemini / Anthropic）。</p>
+    </div>
+    <p class="ledger-note" id="quote-policy-note">仅官方 API Key（OpenAI / Gemini / Anthropic）支持公开市场接单；开启后按平台统一收购价实时生效，随平台调价自动更新。</p>
     <div class="quote-actions controls">
         <label class="quote-search-field"><span data-icon="search" aria-hidden="true"></span><input id="quote-search" type="search" placeholder="搜索模型、协议或来源" aria-label="搜索模型、协议或来源"></label>
-        <small id="quote-autosaved" role="status"></small><small id="quote-feedback" class="quote-result" role="status"></small>
-        <button id="quote-changes" type="button" aria-pressed="false" disabled>只看改动</button>
-        <button id="reset-quotes" class="quiet-button" title="恢复所有改动模型的平台已批准报价，没有已批准报价时清空手填价格" disabled>重置报价</button>
-        <button class="primary" data-icon="send" id="submit-edits" title="将所有已修改的自定义报价提交审核" disabled><span>提交审核</span></button>
+        <small id="quote-feedback" class="quote-result" role="status"></small>
     </div>
     <div id="discovered-models" class="scroll"></div>
     <p id="quote-no-match" class="muted" hidden>没有匹配的模型</p>
-    <div id="manual-offer">
-        <button type="button" class="panel-action" data-panel-label="手动添加模型" data-panel-close="收起" aria-controls="offer-form" aria-expanded="false">手动添加模型</button>
-        <form id="offer-form" hidden>
-            <input name="model" placeholder="对外模型 ID" required>
-            <select name="provider" id="manual-provider">
-                <option value="custom">已配置 API / 本地模型</option>
-                <option value="codex">Codex</option>
-                <option value="gemini">Gemini / AGY</option>
-            </select>
-            <input name="upstream_model" placeholder="上游模型 ID" required>
-            <input name="input_price_per_m" placeholder="输入单价 / M" required>
-            <input name="output_price_per_m" placeholder="输出单价 / M" required>
-            <button type="submit" class="primary">保存</button>
-        </form>
-    </div>
-</section>
-<section id="saved-offers" class="desk-sheet" data-tab-pane="seller" hidden>
-    <header class="section-toolbar">
-        <h2 class="section-title" data-icon="draft">已保存报价</h2>
-        <div class="controls">
-            <small id="saved-quote-feedback" class="quote-result" role="status"></small>
-            <button class="primary" data-icon="send" id="submit-quotes" disabled><span>提交审核</span></button>
-        </div>
-    </header>
-    <div id="offers" class="scroll"></div>
-    <div id="saved-empty" hidden>
-        <p class="muted">还没有保存的报价</p>
-        <button id="start-quote" data-icon="tag">去报价</button>
-    </div>
-</section>
-<section class="desk-sheet" id="seller-review" data-tab-pane="seller" hidden>
-    <header class="section-toolbar">
-        <h2 class="section-title" data-icon="shield">审核状态</h2>
-        <button class="quiet-button" data-icon="refresh" id="load-quotes">刷新</button>
-    </header>
-    <p class="muted" id="step-quotes" role="status"></p>
-    <div id="quote-reviews" class="scroll"></div>
 </section>
 
 <!-- ======================================================================
@@ -628,6 +592,7 @@ window.modelcatApiUrl = (path) => {
         </form>
     </dialog>
 
+    <div id="models-warmup-slot" class="models-warmup-slot" hidden></div>
     <div id="connection-list"></div>
 </section>
 
@@ -1074,7 +1039,7 @@ window.modelcatApiUrl = (path) => {
 <script src="drawer.js?v=ux3"></script>
 <script src="request-history.js"></script>
 <script src="visuals.js?v=ux6"></script>
-<script src="connections.js?v=ux7"></script>
+<script src="connections.js?v=ux8"></script>
 <script src="launcher.js?v=ux4"></script>
 <script>
 const $ = s => document.querySelector(s);
@@ -1361,21 +1326,18 @@ function cacheOrderApprovals(reviews, account, nodeId) {
 }
 
 let sellerView = 'catalog';
-let savedModelIds = [];
-let submittingQuotes = false;
-
-$('#start-quote').onclick = () => { showSellerView('catalog'); $('#quote-search').focus(); };
 
 function showSellerView(view) {
-    sellerView = view;
+    const normalized = view === 'node' ? 'node' : 'catalog';
+    sellerView = normalized;
     for (const button of document.querySelectorAll('[data-seller-view]')) {
-        const active = button.dataset.sellerView === view;
+        const active = button.dataset.sellerView === normalized;
         button.setAttribute('aria-pressed', String(active));
-        document.getElementById(button.getAttribute('aria-controls')).hidden = !active;
+        const panel = document.getElementById(button.getAttribute('aria-controls'));
+        if (panel) panel.hidden = !active;
     }
     const bindNodeLink = $('#open-bind-node');
     if (bindNodeLink) bindNodeLink.hidden = !nodeSnapshot || Boolean(nodeSnapshot.binding) || (currentPage === 'seller' && sellerView === 'node');
-    if ((view === 'review' || view === 'saved') && nodeSnapshot?.binding) void loadGatewayAccount('quotes');
 }
 document.querySelectorAll('[data-seller-view]').forEach(button => {
     button.onclick = () => showSellerView(button.dataset.sellerView);
@@ -1576,24 +1538,24 @@ function renderWorkspaceRuntime() {
     updateStopCoreLink();
 
     const unquoted = s ? quoteCandidates(s).filter(row =>
-        !s.config.offers.some(offer => offer.provider === row.provider && offer.upstream_model === row.upstreamId)
+        !s.config.offers.some(offer => offer.enabled && offer.provider === row.provider && offer.upstream_model === row.upstreamId)
     ).length : 0;
     const quoteLink = $('#open-quote');
     quoteLink.hidden = !unquoted || currentPage === 'seller';
-    const quoteLabel = unquoted + ' 个模型可报价 ›';
+    const quoteLabel = unquoted + ' 个模型可接单 ›';
     if (quoteLink.textContent !== quoteLabel) quoteLink.textContent = quoteLabel;
 
     const orderModels = updateOrderCount(s);
     let summary = '正在读取接单状态';
     if (s) {
         if (s.config.paused) summary = '已暂停接收新请求';
-        else if (seller === '未绑定') summary = '绑定平台后即可提交报价';
+        else if (seller === '未绑定') summary = '绑定平台后即可一键开启接单';
         else if (seller === '等待网关') {
             summary = { connecting: '正在连接平台网关', reconnecting: '网关连接中断，将自动重试', drained: '网关连接已停止' }[s.runtime.connection] || '等待网关就绪';
         } else if (seller === '可接单') {
-            if (!orderModels) summary = orderReviews.failed ? '暂时无法读取平台审核状态' : '正在核对平台审核状态';
-            else summary = orderModels.length ? '可接收平台新请求' : '暂无已审核通过且可用的模型';
-        } else if (!s.config.offers.length && unquoted) summary = '可直接按参考价提交审核，也可以自行填写报价。';
+            if (!orderModels) summary = orderReviews.failed ? '暂时无法读取平台接单状态' : '正在核对平台接单状态';
+            else summary = orderModels.length ? '可接收平台新请求' : '暂无已开启接单的可用模型';
+        } else if (!s.config.offers.length && unquoted) summary = '前往「一键接单」按平台统一收购价开启接单。';
         else summary = '暂无可接单的模型';
         if (s.runtime.active) summary += ' · ' + s.runtime.active + ' 个请求处理中';
         if (s.runtime.last_error) summary += ' · ' + s.runtime.last_error;
@@ -1646,14 +1608,6 @@ async function refresh() {
     finishStandaloneDocking();
 
     window.modelcatVisuals.stateBadge($('#step-binding'), s.binding ? 'online' : 'idle', s.binding ? '已绑定' : '待绑定');
-    const nodeId = s.binding?.node_id || '';
-    $('#load-quotes').disabled = !nodeId;
-    if ($('#step-quotes').dataset.node !== nodeId) {
-        $('#step-quotes').dataset.node = nodeId;
-        $('#quote-reviews').replaceChildren();
-        $('#step-quotes').textContent = nodeId ? '可查询平台审核记录' : '绑定节点后可查看审核记录';
-        if (currentPage === 'seller' && sellerView === 'review' && nodeId) void loadGatewayAccount('quotes');
-    }
     $('#binding').textContent = s.binding?.gateway_url || '尚未绑定';
     $('#seller-node-id').textContent = s.binding?.node_id || '—';
     $('#seller-currency').textContent = s.binding?.currency || '—';
@@ -1684,77 +1638,24 @@ async function refresh() {
     }
     window.modelcatVisuals.renderCharts(s);
 
-    const isOllamaOffer = offer => offer.provider === 'custom' && (s.ollama_models || []).includes(offer.upstream_model);
-    const isClaudeApiOffer = offer => offer.provider === 'claude' && offer.upstream_model.startsWith('claude-api/');
-    const connectionFor = id => (s.connections || []).find(connection => (connection.models || []).some(model => model.id === id));
-
-    const manualProvider = $('#manual-provider');
-    if (manualProvider) {
-        if (!manualProvider.querySelector('option[value="codex"]')) manualProvider.append(new Option('Codex', 'codex'));
-        if (!manualProvider.querySelector('option[value="gemini"]')) manualProvider.append(new Option('Gemini / AGY', 'gemini'));
-    }
-
     if (currentPage === 'seller' && marketPricing.binding !== identity) {
         void loadMarketPricing(true);
     }
+    const oauthBanner = $('#seller-oauth-local-banner');
+    if (oauthBanner) {
+        oauthBanner.hidden = Boolean(s.oauth_market_allowed) || Number(s.local_only_oauth_count || 0) <= 0;
+    }
+    const policyNote = $('#quote-policy-note');
+    if (policyNote) {
+        policyNote.textContent = s.oauth_market_allowed
+            ? '当前已启用受控云端账号池模式；开启后按平台统一收购价实时生效，随平台调价自动更新。'
+            : '仅官方 API Key（OpenAI / Gemini / Anthropic）支持公开市场接单；开启后按平台统一收购价实时生效，随平台调价自动更新。';
+    }
+    syncWarmupAndQuotaPlacement(s);
     renderWarmupCard(s);
-    renderQuotaGuardCard(s);
+    if (s.oauth_market_allowed) renderQuotaGuardCard(s);
     renderDiscovered(s);
     renderReferencePrices(s.reference_prices);
-    renderQuoteActions();
-
-    const savedOffers = (config.offers || []).filter(offer => !s.vm_workspace || isOllamaOffer(offer) || isClaudeApiOffer(offer) || offer.upstream_model.startsWith('connection/'));
-    savedModelIds = savedOffers.filter(offer => offer.enabled).map(offer => offer.model);
-    $('#saved-count').textContent = savedOffers.length;
-    $('#saved-empty').hidden = savedOffers.length > 0;
-    $('#offers').hidden = !savedOffers.length;
-    $('#submit-quotes').hidden = !savedOffers.length;
-    renderSavedSubmit();
-    table('#offers', [
-        ['模型', quoteModelLabel],
-        ['来源与协议', r => {
-            const wrap = document.createElement('div');
-            wrap.className = 'bid-model-head';
-            const src = document.createElement('span');
-            src.textContent = isOllamaOffer(r) ? 'Ollama' : isClaudeApiOffer(r) ? 'Claude API Key' : connectionFor(r.upstream_model)?.label || r.provider;
-            const connObj = connectionFor(r.upstream_model);
-            const proto = protocolBadgeInfo({
-                wire: r.wire,
-                provider: r.provider,
-                protocol: connObj?.protocol || '',
-                oauth: Boolean(connObj?.oauth)
-            });
-            const pill = document.createElement('span');
-            pill.className = 'protocol-pill';
-            if (proto.wire) pill.dataset.wire = proto.wire;
-            pill.textContent = proto.label;
-            wrap.append(src, pill);
-            if (connObj?.protocol === 'antigravity') {
-                const riskPill = document.createElement('span');
-                riskPill.className = 'risk-pill risk-pill-warn';
-                riskPill.textContent = '高风险 · 建议改用 API Key';
-                wrap.append(riskPill);
-            }
-            return wrap;
-        }],
-        ['输入（美元 / 百万 Token）', r => Number(r.input_price_per_m).toFixed(2)],
-        ['输出（美元 / 百万 Token）', r => Number(r.output_price_per_m).toFixed(2)],
-        ['本节点启用', r => {
-            const toggle = action('', async () => {
-                const next = structuredClone(config);
-                delete next.cat_relay;
-                next.offers.find(x => x.model === r.model).enabled = !r.enabled;
-                await api('/api/config', next);
-            });
-            toggle.title = r.enabled ? '在本节点停用这条报价' : '在本节点启用这条报价，平台审核通过且模型可用时可接单';
-            toggle.className = 'quote-switch';
-            toggle.setAttribute('role', 'switch');
-            toggle.setAttribute('aria-checked', String(r.enabled));
-            const label = quoteModelLabel(r);
-            toggle.setAttribute('aria-label', '启用本节点报价：' + (label.textContent ?? label));
-            return toggle;
-        }]
-    ], savedOffers);
 
     if (configEditBase === null && !configEditSaving) $('#config-json').value = JSON.stringify(config, null, 2);
     if (!settingsDirty && !settingsSaving) {
@@ -1921,55 +1822,43 @@ function quoteModelLabel(quote) {
     return quote.model;
 }
 
-function renderSavedSubmit() {
-    const button = $('#submit-quotes');
-    const binding = nodeSnapshot?.binding;
-    const known = gatewayAccount?.binding === bindingIdentity(binding) ? gatewayAccount?.account?.quotes : null;
-    let needsReview = false;
-    let waiting = false;
-    for (const id of savedModelIds) {
-        const offer = config.offers.find(item => item.model === id);
-        if (!offer) continue;
-        const active = (known || []).filter(q => q.enabled && q.node_id === binding?.node_id && q.model === id);
-        const matches = q => q.currency === binding.currency && q.provider === offer.provider &&
-            q.upstream_model === offer.upstream_model &&
-            q.input_micros_per_m === Math.round(Number(offer.input_price_per_m) * 1e6) &&
-            q.output_micros_per_m === Math.round(Number(offer.output_price_per_m) * 1e6);
-        if (active.some(q => !q.approved && !matches(q))) waiting = true;
-        else if (!active.some(matches)) needsReview = true;
-    }
-    if (button.getAttribute('aria-busy') === 'true') return;
-    const allHandled = savedModelIds.length > 0 && !needsReview;
-    button.querySelector('span').textContent = allHandled ? (waiting ? '等待已有报价审核' : '已提交审核') : '提交审核';
-    window.modelcatVisuals.setIcon(button, allHandled ? (waiting ? 'clock' : 'check') : 'send');
-    button.disabled = submittingQuotes || !binding || !savedModelIds.length || allHandled;
-}
+function syncWarmupAndQuotaPlacement(s) {
+    const warmupCard = $('#seller-warmup');
+    const warmupDesc = $('#warmup-desc');
+    const sellerWarmupSlot = $('#seller-warmup-slot');
+    const modelsWarmupSlot = $('#models-warmup-slot');
+    const quotaCard = $('#seller-quota-guard');
+    const oauthMarket = Boolean(s?.oauth_market_allowed);
+    const hasCodexOauth = (s?.connections || []).some(
+        c => c.source_kind === 'oauth_codex' || (c.oauth && c.protocol === 'responses')
+    );
 
-async function submitQuotes(prepareModels, onSubmitted, button = $('#submit-quotes')) {
-    if (submittingQuotes) return;
-    submittingQuotes = true;
-    button.setAttribute('aria-busy', 'true');
-    button.querySelector('span').textContent = '提交中…';
-    window.modelcatVisuals.setIcon(button, 'refresh');
-    $('#submit-quotes').disabled = $('#submit-edits').disabled = true;
-    try {
-        const models = await prepareModels();
-        const { quotes = [], skipped = 0, pending_models = [] } = await api('/api/quotes/submit', { models });
-        if (quotes.length || skipped || pending_models.length) {
-            if (quotes.length || skipped) onSubmitted?.(quotes.length + skipped);
-            await loadGatewayAccount('quotes');
+    if (quotaCard) {
+        quotaCard.hidden = !oauthMarket || currentPage !== 'seller';
+    }
+    if (!warmupCard) return;
+
+    if (oauthMarket) {
+        if (sellerWarmupSlot && warmupCard.parentElement !== sellerWarmupSlot) {
+            sellerWarmupSlot.append(warmupCard);
         }
-        const messages = [];
-        if (quotes.length) messages.push(`已提交 ${quotes.length} 项`);
-        if (skipped) messages.push(`${skipped} 项相同报价已送审`);
-        if (pending_models.length) messages.push(`${pending_models.length} 个模型已有报价待审核，审核结束后可提交改价`);
-        return messages.join('，') || '没有可提交的报价';
-    } finally {
-        submittingQuotes = false;
-        button.removeAttribute('aria-busy');
-        window.modelcatVisuals.setIcon(button, 'send');
-        renderSavedSubmit();
-        renderQuoteActions();
+        if (warmupDesc) {
+            warmupDesc.textContent = '按设定时段发送极小探测请求，提前启动 5 小时配额刷新窗口，提升每日可售额度。';
+        }
+        if (modelsWarmupSlot) modelsWarmupSlot.hidden = true;
+        warmupCard.hidden = currentPage !== 'seller';
+    } else if (hasCodexOauth) {
+        if (modelsWarmupSlot && warmupCard.parentElement !== modelsWarmupSlot) {
+            modelsWarmupSlot.append(warmupCard);
+        }
+        if (warmupDesc) {
+            warmupDesc.textContent = '按设定时段发送极小探测请求，提前启动 5 小时配额刷新窗口，提升本机 Codex 可用额度。';
+        }
+        if (modelsWarmupSlot) modelsWarmupSlot.hidden = currentPage !== 'models';
+        warmupCard.hidden = currentPage !== 'models';
+    } else {
+        if (modelsWarmupSlot) modelsWarmupSlot.hidden = true;
+        warmupCard.hidden = true;
     }
 }
 
@@ -2107,7 +1996,7 @@ $('#bind').onclick = async () => {
     try {
         await api('/api/bind', bindingCandidate);
         clearBindingSelection();
-        for (const id of ['#quote-reviews', '#earnings', '#confirmed', '#pending-earnings']) $(id).replaceChildren();
+        for (const id of ['#earnings', '#confirmed', '#pending-earnings']) $(id)?.replaceChildren();
         notify('节点绑定已更新');
         await refresh();
     } catch (error) {
@@ -2118,28 +2007,6 @@ $('#bind').onclick = async () => {
         bindingBusy = false;
         renderBindingSelection();
     }
-};
-
-$('#offer-form').onsubmit = e => {
-    e.preventDefault();
-    perform(async () => {
-        const offer = { ...Object.fromEntries(new FormData(e.target)), enabled: true };
-        const next = structuredClone(config);
-        delete next.cat_relay;
-        const i = next.offers.findIndex(o => o.model === offer.model);
-        if (i >= 0) next.offers[i] = offer;
-        else next.offers.push(offer);
-        await api('/api/config', next);
-        e.target.reset();
-        return '报价已保存';
-    });
-};
-
-$('#submit-quotes').onclick = async () => {
-    const feedback = $('#saved-quote-feedback');
-    feedback.textContent = '';
-    try { notify(await submitQuotes(() => savedModelIds), feedback); }
-    catch (error) { feedback.textContent = error.message; }
 };
 
 $('#proxy-choice').onchange = () => {
@@ -2598,9 +2465,9 @@ function showLedgerAccount(account, binding, received) {
 
 async function loadGatewayAccount(destination) {
     const quotes = destination === 'quotes';
-    const button = $(quotes ? '#load-quotes' : '#load-earnings');
-    if (button.disabled) return;
-    button.disabled = true;
+    const button = quotes ? null : $('#load-earnings');
+    if (button?.disabled) return;
+    if (button) button.disabled = true;
     try {
         const binding = nodeSnapshot?.binding;
         const nodeId = binding?.node_id;
@@ -2610,38 +2477,15 @@ async function loadGatewayAccount(destination) {
         if (quotes) {
             cacheOrderApprovals(reviewedModels(binding), account, nodeId);
             renderWorkspaceRuntime();
-            renderSavedSubmit();
-            const seen = new Set();
-            const items = (account.quotes || []).filter(q => {
-                if (q.node_id !== nodeId) return false;
-                const key = JSON.stringify([q.model, q.provider, q.upstream_model, q.currency, q.input_micros_per_m, q.output_micros_per_m, q.enabled, q.approved]);
-                if (seen.has(key)) return false;
-                seen.add(key);
-                return true;
-            });
-            const waiting = items.filter(quote => quote.enabled && !quote.approved).length;
-            const approved = items.filter(quote => quote.enabled && quote.approved).length;
-            $('#step-quotes').textContent = waiting + ' 条待审核 · ' + approved + ' 条已批准';
-            table('#quote-reviews', [
-                ['模型', quoteModelLabel],
-                ['输入 / M', q => (q.input_micros_per_m / 1e6).toFixed(2) + ' ' + q.currency],
-                ['输出 / M', q => (q.output_micros_per_m / 1e6).toFixed(2) + ' ' + q.currency],
-                ['状态', q => {
-                    const badge = Object.assign(document.createElement('span'), { className: 'state-badge' });
-                    if (!q.enabled) badge.title = '平台已停用这条报价记录，新订单不会使用这条报价。';
-                    return window.modelcatVisuals.stateBadge(badge, !q.enabled ? 'paused' : q.approved ? 'online' : 'pending',
-                        !q.enabled ? '报价已停用' : q.approved ? '已批准' : '待审核');
-                }]
-            ], items);
+            if (nodeSnapshot) renderDiscovered(nodeSnapshot);
             return;
         }
         showLedgerAccount(account, bindingIdentity(binding), gatewayAccount.received);
         return account;
     } catch (error) {
-        if (quotes) $('#step-quotes').textContent = error.message;
-        else throw error;
+        if (!quotes) throw error;
     } finally {
-        button.disabled = !nodeSnapshot?.binding?.node_id;
+        if (button) button.disabled = !nodeSnapshot?.binding?.node_id;
     }
 }
 
@@ -2772,7 +2616,6 @@ $('#ledger-bind').onclick = () => {
     $('#choose-binding').focus();
 };
 $('#load-earnings').onclick = refreshEarnings;
-$('#load-quotes').onclick = () => loadGatewayAccount('quotes');
 
 // Seller Self-Service Withdrawal (Inline Confirmation — never window.confirm)
 let withdrawBusy = false;
@@ -3072,10 +2915,9 @@ $('#withdraw-confirm-submit')?.addEventListener('click', async () => {
     }
 });
 
-// Seller Catalog / Platform Bid & Custom Quoting Editor
+// Seller Catalog / Unified Platform Bid 1-Click Selling
 let marketPricing = { bound: false, offline: false, loaded: false, prices: new Map(), binding: '', revision: 0 };
 let marketPricingInFlight = null;
-const customPriceExpanded = new Set();
 const bidTogglingModels = new Set();
 const sessionAutoApproved = new Set();
 
@@ -3653,7 +3495,6 @@ async function loadMarketPricing(force = false) {
             if (nodeSnapshot) {
                 renderReferencePrices(nodeSnapshot.reference_prices);
                 renderDiscovered(nodeSnapshot);
-                renderQuoteActions();
             }
         }
     })();
@@ -3695,7 +3536,8 @@ async function toggleBidSelling(row, bid, enable) {
                     upstream: row.upstreamId,
                     input: formatBidDecimal(bid.input),
                     output: formatBidDecimal(bid.output),
-                    enabled: true
+                    enabled: true,
+                    use_platform_bid: true
                 }]);
                 let result;
                 try {
@@ -3726,7 +3568,7 @@ async function toggleBidSelling(row, bid, enable) {
                 if (autoApproved) sessionAutoApproved.add(row.id);
                 await loadGatewayAccount('quotes');
                 const label = row.sourceModel || row.id;
-                notify(autoApproved ? `已开启 ${label} 接单，平台收购价已自动审核上线。` : `已按平台收购价提交 ${label}。`, feedback);
+                notify(autoApproved ? `已开启 ${label} 接单，平台统一收购价已自动生效。` : `已按平台统一收购价开启 ${label}。`, feedback);
             } else {
                 await updateSingleOfferConfig(
                     o => (o.provider === row.provider && o.upstream_model === row.upstreamId) || o.model === row.id,
@@ -3736,37 +3578,8 @@ async function toggleBidSelling(row, bid, enable) {
                     }
                 );
                 sessionAutoApproved.delete(row.id);
-                notify(`已暂停 ${row.sourceModel || row.id} 接单。`, feedback);
+                notify(`已关闭 ${row.sourceModel || row.id} 接单。`, feedback);
             }
-            discoveredSignature = '';
-            await refresh();
-        });
-    } catch (error) {
-        feedback.textContent = error.message || '操作失败，请稍后重试';
-    } finally {
-        bidTogglingModels.delete(row.id);
-        discoveredSignature = '';
-        if (nodeSnapshot) renderDiscovered(nodeSnapshot);
-    }
-}
-
-async function toggleOfferEnabled(row, offer, enable) {
-    if (bidTogglingModels.has(row.id)) return;
-    const feedback = $('#quote-feedback');
-    bidTogglingModels.add(row.id);
-    discoveredSignature = '';
-    if (nodeSnapshot) renderDiscovered(nodeSnapshot);
-    try {
-        await enqueueOfferMutation(async () => {
-            await updateSingleOfferConfig(
-                o => o.model === offer.model,
-                (offers, idx) => {
-                    if (idx < 0) return false;
-                    offers[idx].enabled = enable;
-                }
-            );
-            if (!enable) sessionAutoApproved.delete(row.id);
-            notify(enable ? `已启用 ${row.sourceModel || row.id} 报价。` : `已暂停 ${row.sourceModel || row.id} 接单。`, feedback);
             discoveredSignature = '';
             await refresh();
         });
@@ -3781,32 +3594,48 @@ async function toggleOfferEnabled(row, offer, enable) {
 
 function renderDiscovered(snapshot) {
     const rows = quoteCandidates(snapshot);
-    const accounts = snapshot.accounts || [];
     const binding = bindingIdentity(snapshot.binding);
     const masterPaused = Boolean(snapshot?.config?.paused ?? config?.paused);
     const knownQuotes = gatewayAccount?.binding === binding ? (gatewayAccount?.account?.quotes || []) : [];
     const signature = JSON.stringify([
         binding,
         masterPaused,
+        Boolean(snapshot.oauth_market_allowed),
         rows,
         config.offers,
-        accounts.map(a => a.discovery_error),
         marketPricing.revision,
         knownQuotes.map(q => [q.model, q.approved, q.enabled]),
-        [...customPriceExpanded],
         [...bidTogglingModels],
         [...sessionAutoApproved]
     ]);
     if (discoveredSignature === signature) return;
     const container = $('#discovered-models');
-    if (container.dataset.binding !== binding) $('#quote-changes').setAttribute('aria-pressed', 'false');
     container.dataset.binding = binding;
     discoveredSignature = signature;
+
+    if (!rows.length) {
+        const emptyWrap = document.createElement('div');
+        emptyWrap.className = 'seller-empty-state';
+        const empty = document.createElement('p');
+        empty.className = 'muted';
+        empty.textContent = snapshot.oauth_market_allowed
+            ? '暂无可接单的模型，请先前往「模型配置」添加模型连接。'
+            : '暂无可对外接单的官方 API Key 模型。请在「模型配置」中接入官方 OpenAI、Gemini 或 Anthropic API Key。';
+        const cta = document.createElement('button');
+        cta.type = 'button';
+        cta.className = 'quiet-button';
+        cta.textContent = '前往模型配置 →';
+        cta.onclick = () => showPage('models', true);
+        emptyWrap.append(empty, cta);
+        container.replaceChildren(emptyWrap);
+        filterQuoteRows();
+        return;
+    }
 
     const tbl = document.createElement('table');
     const thead = document.createElement('thead');
     const headRow = document.createElement('tr');
-    for (const [cls, text] of [['col-model', '模型与来源'], ['col-bid', '平台收购价'], ['col-action', '接单操作']]) {
+    for (const [cls, text] of [['col-model', '模型与来源'], ['col-bid', '平台统一收购价'], ['col-action', '一键接单']]) {
         const th = document.createElement('th');
         th.scope = 'col';
         th.className = cls;
@@ -3824,7 +3653,6 @@ function renderDiscovered(snapshot) {
         const gwQuote = gatewayQuoteFor(r, offer);
         const isEnabled = Boolean(offer && offer.enabled);
         const isApproved = Boolean((gwQuote && gwQuote.approved) || sessionAutoApproved.has(r.id));
-        const isPending = Boolean(gwQuote && !gwQuote.approved);
         const busy = bidTogglingModels.has(r.id);
 
         // Col 1: Model + Protocol badge + Account source
@@ -3841,445 +3669,107 @@ function renderDiscovered(snapshot) {
         if (proto.wire) pill.dataset.wire = proto.wire;
         pill.textContent = proto.label;
         head.append(name, pill);
-        const isAgyOauth = r.protocol === 'antigravity';
-        if (isAgyOauth) {
-            const sourceRow = document.createElement('div');
-            sourceRow.className = 'bid-source-row';
-            const meta = document.createElement('small');
-            meta.className = 'bid-source-meta';
-            meta.textContent = sourceLabelText(r) + (r.enabled === false ? ' · 连接已停用' : '');
-            const riskPill = document.createElement('span');
-            riskPill.className = 'risk-pill risk-pill-warn';
-            riskPill.textContent = '高风险 · 建议改用 API Key';
-            sourceRow.append(meta, riskPill);
-            const advisory = document.createElement('small');
-            advisory.className = 'bid-risk-advisory';
-            advisory.textContent = 'Google 正在主动限制 Antigravity OAuth 共享调用，长期稳定接单建议改用 Gemini API Key。';
-            tdModel.append(head, sourceRow, advisory);
-        } else {
-            const meta = document.createElement('small');
-            meta.className = 'bid-source-meta';
-            meta.textContent = sourceLabelText(r) + (r.enabled === false ? ' · 连接已停用' : '');
-            tdModel.append(head, meta);
-        }
+        const meta = document.createElement('small');
+        meta.className = 'bid-source-meta';
+        meta.textContent = sourceLabelText(r) + (r.enabled === false ? ' · 连接已停用' : '');
+        tdModel.append(head, meta);
 
-        // Col 2: Platform Bid price OR custom price fallback disclosure
+        // Col 2: Unified Platform Bid
         const tdPrice = document.createElement('td');
         tdPrice.className = 'bid-price-col';
         if (bid) {
             const rateLine = document.createElement('span');
             rateLine.className = 'bid-rate-line';
-            rateLine.textContent = `输入 $${formatBidDisplay(bid.input)} / 输出 $${formatBidDisplay(bid.output)}`;
+            rateLine.textContent = `平台统一收购价：输入 $${formatBidDisplay(bid.input)} / 输出 $${formatBidDisplay(bid.output)} / 1M`;
             const rateSub = document.createElement('small');
             rateSub.className = 'bid-rate-sub';
-            rateSub.textContent = '/ 1M tokens · 平台收购价，自动审核上线';
+            rateSub.textContent = '随平台调价自动生效';
             tdPrice.append(rateLine, rateSub);
         } else {
-            const wrap = document.createElement('div');
-            wrap.className = 'bid-none-wrap';
             const label = document.createElement('span');
             label.className = 'bid-none-label';
-            if (offer) {
-                label.textContent = `自报价：输入 $${formatBidDisplay(offer.input_price_per_m)} / 输出 $${formatBidDisplay(offer.output_price_per_m)}`;
-            } else {
-                label.textContent = '暂未公布平台收购价';
-            }
-            const expanded = customPriceExpanded.has(r.upstreamId);
-            const panel = document.createElement('div');
-            panel.className = 'bid-custom-panel';
-            panel.hidden = !expanded;
-            const inWrap = document.createElement('label');
-            inWrap.className = 'bid-custom-field';
-            const inLabel = document.createElement('span');
-            inLabel.textContent = '输入 ($/1M)';
-            inWrap.append(inLabel, priceInput(r, 'input'));
-            const outWrap = document.createElement('label');
-            outWrap.className = 'bid-custom-field';
-            const outLabel = document.createElement('span');
-            outLabel.textContent = '输出 ($/1M)';
-            outWrap.append(outLabel, priceInput(r, 'output'));
-            panel.append(inWrap, outWrap);
-            if (panel.querySelector('[data-edited="true"]')) {
-                panel.hidden = false;
-                customPriceExpanded.add(r.upstreamId);
-            }
-            wrap.append(label, panel);
-            tdPrice.append(wrap);
+            label.textContent = !snapshot.binding
+                ? '绑定平台节点后显示实时收购价'
+                : marketPricing.offline
+                    ? '平台收购价同步失败，请刷新重试'
+                    : '平台暂未开放此模型收购价';
+            tdPrice.append(label);
         }
 
-        // Col 3: 1-Click Bid toggle OR custom disclosure action
+        // Col 3: Single 1-Click Toggle
         const tdAction = document.createElement('td');
         tdAction.className = 'bid-action-col';
         const actionWrap = document.createElement('div');
         actionWrap.className = 'bid-action-wrap';
 
-        if (bid) {
-            if (isEnabled) {
-                const badge = document.createElement('span');
-                badge.className = 'state-badge';
-                if (masterPaused) {
-                    window.modelcatVisuals.stateBadge(
-                        badge,
-                        isPending ? 'pending' : 'paused',
-                        isPending ? '审核中' : '已随总开关暂停'
-                    );
-                    if (!isPending) badge.classList.add('is-master-paused');
-                } else {
-                    window.modelcatVisuals.stateBadge(
-                        badge,
-                        isApproved ? 'online' : 'pending',
-                        isApproved ? '已上线接单' : isPending ? '审核中' : '已开启'
-                    );
-                }
-                const btn = document.createElement('button');
-                btn.type = 'button';
-                btn.className = masterPaused ? 'quiet-button bid-toggle-btn' : 'bid-toggle-btn is-active';
-                btn.setAttribute('aria-pressed', 'true');
-                btn.disabled = busy;
-                btn.textContent = busy ? '处理中…' : (masterPaused ? '关闭接单' : '接单中');
-                btn.title = masterPaused ? '接单总开关已暂停；点击可关闭此模型接单' : '点击暂停此模型接单';
-                btn.onclick = () => void toggleBidSelling(r, bid, false);
-                actionWrap.append(badge, btn);
+        if (isEnabled) {
+            const badge = document.createElement('span');
+            badge.className = 'state-badge';
+            if (masterPaused) {
+                window.modelcatVisuals.stateBadge(badge, 'paused', '已随总开关暂停');
+                badge.classList.add('is-master-paused');
             } else {
-                const btn = document.createElement('button');
-                btn.type = 'button';
-                btn.className = 'primary bid-toggle-btn';
-                btn.setAttribute('aria-pressed', 'false');
-                btn.disabled = busy || r.enabled === false;
-                btn.textContent = busy ? '开启中…' : '一键开启接单';
-                btn.title = r.enabled === false ? '请先在「模型配置」启用此连接' : '按平台收购价一键开启并自动审核上线';
-                btn.onclick = () => void toggleBidSelling(r, bid, true);
-                actionWrap.append(btn);
+                window.modelcatVisuals.stateBadge(
+                    badge,
+                    isApproved ? 'online' : 'pending',
+                    isApproved ? '接单中' : '已开启'
+                );
             }
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = masterPaused ? 'quiet-button bid-toggle-btn' : 'bid-toggle-btn is-active';
+            btn.setAttribute('aria-pressed', 'true');
+            btn.disabled = busy;
+            btn.textContent = busy ? '处理中…' : '关闭接单';
+            btn.title = masterPaused ? '接单总开关已暂停；点击可关闭此模型接单' : '点击关闭此模型对外接单';
+            btn.onclick = () => void toggleBidSelling(r, bid, false);
+            actionWrap.append(badge, btn);
         } else {
-            if (offer && isEnabled) {
-                const badge = document.createElement('span');
-                badge.className = 'state-badge';
-                if (masterPaused) {
-                    window.modelcatVisuals.stateBadge(
-                        badge,
-                        isPending ? 'pending' : 'paused',
-                        isPending ? '待审核' : '已随总开关暂停'
-                    );
-                    if (!isPending) badge.classList.add('is-master-paused');
-                } else {
-                    window.modelcatVisuals.stateBadge(
-                        badge,
-                        isApproved ? 'online' : isPending ? 'pending' : 'idle',
-                        isApproved ? '已上线接单' : isPending ? '待审核' : '已保存'
-                    );
-                }
-                const pauseBtn = document.createElement('button');
-                pauseBtn.type = 'button';
-                pauseBtn.className = masterPaused ? 'quiet-button bid-toggle-btn' : 'bid-toggle-btn is-active';
-                pauseBtn.setAttribute('aria-pressed', 'true');
-                pauseBtn.disabled = busy;
-                pauseBtn.textContent = busy ? '处理中…' : (masterPaused ? '关闭接单' : '接单中');
-                pauseBtn.title = masterPaused ? '接单总开关已暂停；点击可关闭此模型接单' : '点击暂停此模型接单';
-                pauseBtn.onclick = () => void toggleOfferEnabled(r, offer, false);
-                actionWrap.append(badge, pauseBtn);
-            } else if (offer && !isEnabled) {
-                const resumeBtn = document.createElement('button');
-                resumeBtn.type = 'button';
-                resumeBtn.className = 'quiet-button bid-toggle-btn';
-                resumeBtn.disabled = busy || r.enabled === false;
-                resumeBtn.textContent = busy ? '处理中…' : '恢复接单';
-                resumeBtn.onclick = () => void toggleOfferEnabled(r, offer, true);
-                actionWrap.append(resumeBtn);
-            }
-            const expanded = customPriceExpanded.has(r.upstreamId);
-            const disc = document.createElement('button');
-            disc.type = 'button';
-            disc.className = 'quiet-button custom-price-disclosure';
-            disc.setAttribute('aria-expanded', String(expanded));
-            disc.textContent = expanded ? '收起报价' : offer ? '改价' : '自定义报价';
-            disc.onclick = () => {
-                if (customPriceExpanded.has(r.upstreamId)) customPriceExpanded.delete(r.upstreamId);
-                else customPriceExpanded.add(r.upstreamId);
-                discoveredSignature = '';
-                renderDiscovered(nodeSnapshot || snapshot);
-                renderReferencePrices(nodeSnapshot?.reference_prices);
-                renderQuoteActions();
-            };
-            actionWrap.append(disc);
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'primary bid-toggle-btn';
+            btn.setAttribute('aria-pressed', 'false');
+            btn.disabled = busy || r.enabled === false || !bid || !snapshot.binding;
+            btn.textContent = busy ? '开启中…' : '开启接单';
+            btn.title = !snapshot.binding
+                ? '请先前往「节点绑定」绑定平台节点'
+                : r.enabled === false
+                    ? '请先在「模型配置」启用此连接'
+                    : !bid
+                        ? '平台暂未公布此模型的统一收购价'
+                        : '按平台统一收购价一键开启接单';
+            btn.onclick = () => void toggleBidSelling(r, bid, true);
+            actionWrap.append(btn);
         }
         tdAction.append(actionWrap);
 
         tr.append(tdModel, tdPrice, tdAction);
-        tr.classList.toggle('quote-edited', Boolean(tr.querySelector('[data-edited="true"]')));
         tbody.append(tr);
     }
 
     tbl.append(thead, tbody);
     container.replaceChildren(tbl);
-    if (!rows.length) {
-        const empty = document.createElement('p');
-        empty.className = 'muted';
-        empty.textContent = '暂无可上架的模型，请先前往「模型配置」添加 Codex、Gemini / AGY 或 API 连接。';
-        container.replaceChildren(empty);
-    }
-    for (const a of accounts) {
-        if (a.discovery_error) {
-            const message = document.createElement('p');
-            message.className = 'muted';
-            message.textContent = a.provider + ' · ' + a.discovery_error;
-            container.append(message);
-        }
-    }
     filterQuoteRows();
-}
-
-function priceInput(row, kind) {
-    const cell = document.createElement('div');
-    cell.className = 'quote-price-cell';
-    const input = document.createElement('input');
-    input.type = 'text';
-    input.inputMode = 'decimal';
-    input.placeholder = '—';
-    let beforeEdit = '';
-    input.onfocus = () => { beforeEdit = input.value; };
-    input.onkeydown = event => {
-        if (event.isComposing || !['Escape', 'Enter'].includes(event.key)) return;
-        event.preventDefault();
-        if (event.key === 'Escape') {
-            input.value = beforeEdit;
-            input.dispatchEvent(new Event('input', { bubbles: true }));
-        }
-        input.blur();
-    };
-    input.setAttribute('aria-label', row.id + ' ' + (kind === 'input' ? '输入价' : '输出价') + '，美元 / 百万 Token');
-    input.dataset.price = kind;
-    const offer = (config.offers || []).find(o => o.provider === row.provider && o.upstream_model === row.upstreamId);
-    input.dataset.config = offer?.[kind + '_price_per_m'] ?? '';
-    input.dataset.key = 'quote-v1/' + JSON.stringify([bindingIdentity(nodeSnapshot?.binding), row.provider, row.upstreamId, row.id, kind]);
-    let stored = {};
-    try { stored = JSON.parse(localStorage.getItem(input.dataset.key) || '{}') || {}; } catch {}
-    input.defaultValue = (stored.draft !== undefined || stored.config === input.dataset.config) ? stored.base : input.dataset.config;
-    input.value = stored.draft ?? input.defaultValue;
-    input.dataset.edited = String(input.value !== input.defaultValue);
-    const reference = document.createElement('small');
-    reference.className = 'quote-reference';
-    reference.dataset.reference = kind;
-    reference.id = 'quote-ref-' + row.provider + '-' + encodeURIComponent(row.upstreamId) + '-' + kind;
-    const difference = document.createElement('small');
-    difference.className = 'quote-difference';
-    difference.id = reference.id + '-diff';
-    difference.hidden = true;
-    input.setAttribute('aria-describedby', reference.id + ' ' + difference.id);
-    if (!row.localPricing && (row.sourceModel || row.provider !== 'custom')) reference.dataset.lookup = row.sourceModel || row.id;
-    const display = document.createElement('span');
-    display.className = 'quote-display';
-    display.setAttribute('aria-hidden', 'true');
-    cell.append(input, reference, difference, display);
-    updateQuoteDifference(input);
-    return cell;
-}
-
-function validQuote(value) {
-    return /^\d+(?:\.\d{1,6})?$/.test(value) && Number(value) <= 1000;
-}
-
-function updateQuoteDifference(field) {
-    const cell = field.parentElement;
-    const display = cell.querySelector('.quote-display');
-    display.textContent = validQuote(field.value) ? Number(field.value).toFixed(2) : field.value || field.placeholder;
-    display.classList.toggle('reference-value', !field.value);
-    const badge = cell.querySelector('.quote-difference');
-    const reference = Number(field.dataset.referencePrice);
-    const quote = field.value.trim();
-    if (!quote && validQuote(field.dataset.referencePrice)) {
-        badge.hidden = false;
-        badge.textContent = '用参考价';
-        badge.title = '留空时按此参考价提交';
-        badge.setAttribute('aria-label', badge.title);
-        return;
-    }
-    badge.hidden = !Number.isFinite(reference) || !validQuote(quote);
-    if (badge.hidden) {
-        badge.textContent = '';
-        return;
-    }
-    const delta = Number(quote) - reference;
-    const amount = Math.abs(delta).toLocaleString('zh-CN', { maximumSignificantDigits: 12 });
-    badge.textContent = delta === 0 ? '持平' : (delta > 0 ? '↑ $' : '↓ $') + amount;
-    badge.title = delta === 0 ? '与参考价相同' : (delta > 0 ? '高于参考价 $' : '低于参考价 $') + amount;
-    badge.setAttribute('aria-label', badge.title);
 }
 
 function renderReferencePrices(catalog) {
-    const checked = catalog?.checked;
     const source = $('#quote-price-source');
+    if (!source) return;
     if (marketPricing.loaded && marketPricing.bound && !marketPricing.offline && marketPricing.count > 0) {
-        source.textContent = `平台收购价 · 已同步（${marketPricing.count} 个模型）`;
-        source.title = '已从平台网关同步实时收购价，一键开启即自动审核上线';
+        source.textContent = `平台统一收购价 · 已同步（${marketPricing.count} 个模型）`;
+        source.title = '已从平台网关同步实时统一收购价，开启接单后随平台调价自动生效';
     } else if (marketPricing.loaded && marketPricing.bound && marketPricing.offline) {
-        source.textContent = '平台收购价暂不可用';
-        source.title = '暂时无法连接平台网关获取收购价，请稍后刷新或使用自定义报价';
+        source.textContent = '平台统一收购价暂不可用';
+        source.title = '暂时无法连接平台网关获取统一收购价，请稍后刷新重试';
     } else if (marketPricing.loaded && !marketPricing.bound) {
         source.textContent = '绑定平台节点后同步收购价';
-        source.title = '前往「节点绑定」绑定平台节点后即可获取平台收购价';
+        source.title = '前往「节点绑定」绑定平台节点后即可同步实时统一收购价';
     } else {
-        source.title = checked ? '参考价 · 最近核对 ' + new Date(checked * 1000).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) + (catalog.failed ? ' · 暂用缓存' : '')
-            : catalog?.failed ? '参考价暂不可用，后台将重试。' : '平台收购价同步中…';
-        source.textContent = checked && !catalog.failed ? '平台收购价同步中' : '平台收购价同步中';
+        source.title = catalog?.failed ? '平台收购价同步失败，请稍后重试。' : '平台统一收购价同步中…';
+        source.textContent = '平台统一收购价同步中';
     }
     source.setAttribute('aria-label', source.title);
-    for (const label of document.querySelectorAll('#discovered-models [data-reference]')) {
-        const model = label.dataset.lookup;
-        const price = model && catalog?.prices?.[model];
-        const value = price?.[label.dataset.reference];
-        const text = Number.isFinite(value) ? '参考 $' + value : !model ? '本地定价' : checked ? '暂无参考价' : '参考 —';
-        const field = label.previousElementSibling;
-        field.placeholder = Number.isFinite(value) ? value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 12, useGrouping: false }) : '待填写';
-        if (validQuote(String(value))) field.dataset.referencePrice = String(value);
-        else delete field.dataset.referencePrice;
-        if (!validQuote(field.dataset.referencePrice)) field.placeholder = '待填写';
-        updateQuoteDifference(field);
-        label.textContent = validQuote(field.dataset.referencePrice) ? text + ' · 留空采用' : '请填写单价后送审';
-        field.title = (price ? price.vendor + ' · ' + text : text) + ' · 点击编辑报价';
-    }
 }
-
-function referenceQuoteRows() {
-    return [...document.querySelectorAll('#discovered-models tr[data-model]')].filter(row => {
-        if (row.hidden || config.offers.some(offer => offer.model === row.dataset.model)) return false;
-        const fields = [...row.querySelectorAll('[data-price]')];
-        if (!fields.length) return false;
-        return fields.every(field => !field.value && validQuote(field.dataset.referencePrice));
-    });
-}
-
-async function saveCatalogQuotes(rows) {
-    if (!rows.length) throw Error('没有可提交的报价');
-    const edits = [];
-    for (const row of rows) {
-        const { model, upstream } = row.dataset;
-        const edit = { model, upstream };
-        for (const field of row.querySelectorAll('[data-price]')) {
-            const value = field.value.trim() || field.dataset.referencePrice;
-            if (!validQuote(value)) {
-                if (row.hidden) {
-                    $('#quote-search').value = '';
-                    $('#quote-changes').setAttribute('aria-pressed', 'false');
-                    filterQuoteRows();
-                }
-                field.setAttribute('aria-invalid', 'true');
-                $('#discovered-models').inert = false;
-                field.focus();
-                throw Error(model + ' 的' + (field.dataset.price === 'input' ? '输入' : '输出') + '单价须在 0 到 1000 之间，最多 6 位小数。');
-            }
-            edit[field.dataset.price] = field.value.trim() || null;
-        }
-        edits.push(edit);
-    }
-    for (let i = 0; i < edits.length; i += 128) {
-        await api('/api/quotes/save', edits.slice(i, i + 128));
-    }
-    return rows.map(row => row.dataset.model);
-}
-
-function storeQuoteField(field) {
-    const edited = field.value !== field.defaultValue;
-    field.dataset.edited = String(edited);
-    const key = field.dataset.key;
-    try {
-        if (edited || field.defaultValue !== field.dataset.config) {
-            localStorage.setItem(key, JSON.stringify({ base: field.defaultValue, config: field.dataset.config, draft: edited ? field.value : undefined }));
-        } else localStorage.removeItem(key);
-        delete field.dataset.unsaved;
-    } catch {
-        field.dataset.unsaved = 'true';
-    }
-    updateQuoteDifference(field);
-    const row = field.closest('tr');
-    row.classList.toggle('quote-edited', Boolean(row.querySelector('[data-edited="true"]')));
-}
-
-$('#discovered-models').oninput = event => {
-    const field = event.target;
-    if (!field.matches('[data-price]')) return;
-    field.removeAttribute('aria-invalid');
-    storeQuoteField(field);
-    renderQuoteActions();
-};
-
-function renderQuoteActions() {
-    const changed = document.querySelectorAll('#discovered-models .quote-edited').length;
-    $('#quote-autosaved').textContent = $('#discovered-models [data-unsaved]') ? '本机保存失败' : changed ? '已自动保存到本机' : '';
-    const filter = $('#quote-changes');
-    filter.disabled = !changed && filter.getAttribute('aria-pressed') !== 'true';
-    $('#reset-quotes').disabled = !changed || quotePending;
-    const references = changed ? 0 : referenceQuoteRows().length;
-    const button = $('#submit-edits');
-    if (button.getAttribute('aria-busy') === 'true') return;
-    button.querySelector('span').textContent = changed ? '提交 ' + changed + ' 项审核'
-        : references ? '按参考价提交 ' + references + ' 项' : '提交审核';
-    button.title = !nodeSnapshot?.binding
-        ? '请先前往「节点绑定」绑定节点后提交审核'
-        : changed ? '提交所有已修改的模型报价' : '提交当前列表中参考价完整、尚未保存的模型报价';
-    button.disabled = !(changed || references) || !nodeSnapshot?.binding || quotePending || submittingQuotes;
-}
-
-$('#quote-changes').onclick = event => {
-    const button = event.currentTarget;
-    button.setAttribute('aria-pressed', String(button.getAttribute('aria-pressed') !== 'true'));
-    filterQuoteRows();
-};
-
-let quotePending = false;
-function lockQuoteEditor(locked) {
-    quotePending = locked;
-    $('#discovered-models').inert = locked;
-    renderQuoteActions();
-}
-
-$('#reset-quotes').onclick = async () => {
-    const binding = bindingIdentity(nodeSnapshot?.binding);
-    const fields = [...document.querySelectorAll('#discovered-models .quote-edited [data-price]')];
-    lockQuoteEditor(true);
-    try {
-        const account = binding ? await readGatewayAccount() : { quotes: [] };
-        if (binding !== bindingIdentity(nodeSnapshot?.binding)) return;
-        if (!Array.isArray(account.quotes)) throw Error('无法读取正式报价，请重试');
-        const official = new Map(account.quotes.filter(q => q.node_id === nodeSnapshot?.binding?.node_id && q.approved && q.enabled).map(q => [q.model, q]));
-        for (const field of fields) {
-            if (!field.isConnected) throw Error('模型列表已更新，请重试');
-            const quote = official.get(field.closest('tr').dataset.model);
-            const micros = quote?.[field.dataset.price + '_micros_per_m'];
-            field.defaultValue = Number.isFinite(micros) ? String(micros / 1e6) : '';
-            field.value = field.defaultValue;
-            field.removeAttribute('aria-invalid');
-            storeQuoteField(field);
-        }
-        $('#quote-changes').setAttribute('aria-pressed', 'false');
-        filterQuoteRows();
-        notify('已恢复平台已批准的报价。无已批准报价的模型已清空。', $('#quote-feedback'));
-    } catch (error) { notify(error.message, $('#quote-feedback')); }
-    finally { lockQuoteEditor(false); }
-};
-
-$('#submit-edits').onclick = async () => {
-    if (quotePending) return;
-    const binding = bindingIdentity(nodeSnapshot?.binding);
-    const edits = [...document.querySelectorAll('#discovered-models .quote-edited')];
-    const useReference = edits.length === 0;
-    const rows = useReference ? referenceQuoteRows() : edits;
-    const fields = rows.flatMap(row => [...row.querySelectorAll('[data-price]')]);
-    lockQuoteEditor(true);
-    const feedback = $('#quote-feedback');
-    feedback.textContent = '';
-    try {
-        const message = await submitQuotes(() => saveCatalogQuotes(rows), submitted => {
-            if (submitted !== rows.length || binding !== bindingIdentity(nodeSnapshot?.binding)) return;
-            for (const field of fields) localStorage.removeItem(field.dataset.key);
-            discoveredSignature = '';
-            $('#quote-changes').setAttribute('aria-pressed', 'false');
-        }, $('#submit-edits'));
-        notify(message, feedback);
-        await refresh();
-    } catch (error) { feedback.textContent = error.message; }
-    finally { lockQuoteEditor(false); }
-};
 
 $('#discover-models').onclick = () => perform(async () => {
     discoveredSignature = '';
@@ -4288,20 +3778,15 @@ $('#discover-models').onclick = () => perform(async () => {
 });
 
 function filterQuoteRows() {
-    const query = $('#quote-search').value.trim().toLocaleLowerCase();
-    const onlyChanges = $('#quote-changes').getAttribute('aria-pressed') === 'true';
+    const query = ($('#quote-search')?.value || '').trim().toLocaleLowerCase();
     const rows = [...document.querySelectorAll('#discovered-models tr[data-model]')];
     for (const row of rows) {
         const name = [row.dataset.model, row.cells[0]?.textContent, row.cells[1]?.textContent, row.cells[2]?.textContent].join(' ').toLocaleLowerCase();
-        row.hidden = (onlyChanges && !row.classList.contains('quote-edited')) || !name.includes(query);
+        row.hidden = Boolean(query) && !name.includes(query);
     }
     $('#quote-no-match').hidden = !rows.length || rows.some(row => !row.hidden);
-    renderQuoteActions();
 }
 $('#quote-search').oninput = filterQuoteRows;
-$('#discovered-models').onfocusout = event => {
-    if (event.target.matches('[data-price]')) filterQuoteRows();
-};
 
 // Navigation & Page Router
 const navigation = window.modelcatNavigation;
@@ -4347,6 +3832,7 @@ function showPage(tab, focus = false, fromHost = false, traceReturn = false, pre
     if (tab === 'overview') $('.workspace-summary').after(service);
     document.querySelectorAll('[data-tab-pane]').forEach(pane => pane.hidden = pane.dataset.tabPane !== tab);
     if (tab === 'seller') showSellerView(sellerView);
+    syncWarmupAndQuotaPlacement(nodeSnapshot);
     $('#request-billing').hidden = tab !== 'billing' || !billingRequest;
     $('#connection').hidden = tab !== 'seller' && tab !== 'overview';
     if (nodeSnapshot) renderWorkspaceRuntime();
