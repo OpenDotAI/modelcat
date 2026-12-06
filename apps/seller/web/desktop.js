@@ -1783,16 +1783,17 @@ function renderHostEgressProfile(profile) {
     row.dataset.mode = mode;
 
     if (mode === 'anytls') {
-        badge.dataset.tone = 'ok';
-        badge.textContent = '✓ 专属 anytls 出口';
+        const ready = profile.singbox_ready !== false;
+        badge.dataset.tone = ready ? 'ok' : 'warn';
+        badge.textContent = ready ? '✓ 专属防封出口' : '专属防封出口（组件未就绪）';
         const parts = [
             formatEgressRegionLabel(profile.region),
             formatEgressTierLabel(profile.tier),
             formatEgressIpTypeLabel(profile.ip_type),
         ].filter(Boolean);
-        let text = parts.length ? parts.join(' · ') : '已分配专属 anytls 出口席位';
-        if (profile.singbox_ready === false) {
-            text += ' · 未检测到内置 sing-box';
+        let text = parts.length ? parts.join(' · ') : '已分配专属防封出口席位';
+        if (!ready) {
+            text += ' · 内置出口组件未就绪';
         }
         summary.textContent = text;
     } else if (mode === 'offline') {
@@ -1801,8 +1802,8 @@ function renderHostEgressProfile(profile) {
         summary.textContent = profile.error || '已分配的专属出口节点当前不可达，已按严格防漏策略阻断直连。';
     } else if (mode === 'wss_relay') {
         badge.dataset.tone = 'muted';
-        badge.textContent = '标准 WSS 托管中继';
-        summary.textContent = '当前未分配专属 anytls 席位，流量将通过标准 CAT WSS 托管中继转发。';
+        badge.textContent = '标准托管出口';
+        summary.textContent = '当前未分配专属防封出口席位，流量将通过标准 CAT 托管出口转发。';
     } else if (mode === 'unconfigured') {
         badge.dataset.tone = 'warn';
         badge.textContent = '未配置';
@@ -1882,7 +1883,7 @@ async function runHostCatRelayCheck() {
         if (res?.ok) {
             const loc = formatEgressRegionLabel(res.egress_loc) || String(res.egress_loc || '未知');
             const latency = Number.isFinite(Number(res.latency_ms)) ? (Math.round(Number(res.latency_ms)) + ' ms') : '—';
-            const modeTag = res.mode === 'anytls' ? 'anytls' : 'WSS';
+            const modeTag = res.mode === 'anytls' ? '专属防封出口' : '标准托管出口';
             setHostEgressCheckLine(
                 '✓ 实测出口 IP ' + (res.egress_ip || '—') + ' · ' + loc + ' · ' + latency + ' (' + modeTag + ')',
                 'ok'
@@ -2266,13 +2267,30 @@ let hostBindingCandidate = null;
 
 function formatHostCatBalanceAmount(amount, currency) {
     const cur = String(currency || 'USD').trim().toUpperCase() || 'USD';
-    const rounded = Math.round(amount * 100) / 100;
-    const sign = rounded < 0 ? '-' : '';
-    const abs = Math.abs(rounded).toFixed(2);
-    if (cur === 'USD') {
-        return sign + '$' + abs + ' USD';
+    const val = Number(amount);
+    if (!Number.isFinite(val)) return '—';
+    const rounded = Math.round(val * 100) / 100;
+    const normalized = Object.is(rounded, -0) ? 0 : rounded;
+    const formatted = normalized.toLocaleString('en-US', {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+    });
+    return formatted + ' ' + cur;
+}
+
+function hostBindingRebindWarning(candidate, currentLocal) {
+    if (!candidate || !currentLocal?.bound) return '';
+    const count = Number(currentLocal.private_bridge_enabled_count || 0);
+    if (count <= 0) return '';
+    const normalizeUrl = u => String(u || '').trim().replace(/\/+$/, '');
+    const nextNodeId = String(candidate.node_id || '').trim();
+    const prevNodeId = String(currentLocal.bound_node_id || '').trim();
+    const nextGw = normalizeUrl(candidate.gateway_url);
+    const prevGw = normalizeUrl(currentLocal.bound_gateway_url);
+    if (nextNodeId !== prevNodeId || nextGw !== prevGw) {
+        return `注意：更换节点将关闭当前 ${count} 个连接的私有桥接开关`;
     }
-    return sign + abs + ' ' + cur;
+    return '';
 }
 
 function renderHostLocalCatBridgeState(local) {
@@ -2289,12 +2307,29 @@ function renderHostLocalCatBridgeState(local) {
     const bridgeToggle = byId('host-private-bridge-toggle');
     const bindStatus = byId('host-node-binding-status');
 
+    const bound = hostLocalCatBridgeState.bound;
     const paused = hostLocalCatBridgeState.private_bridge_paused;
     const enabledCount = hostLocalCatBridgeState.private_bridge_enabled_count;
-    if (bridgeToggle) bridgeToggle.checked = !paused;
-    if (bridgeLabel) bridgeLabel.textContent = paused ? '已暂停' : '已开启';
-    if (bridgeSummary) {
-        bridgeSummary.textContent = (paused ? '已暂停 · ' : '') + '已开启 ' + enabledCount + ' 个连接的私有桥接';
+    if (!bound) {
+        if (bridgeToggle) bridgeToggle.checked = false;
+        if (bridgeLabel) bridgeLabel.textContent = '未绑定节点';
+        if (bridgeSummary) bridgeSummary.textContent = '请先在下方导入或粘贴节点绑定证书，再为连接开启私有桥接。';
+    } else if (paused) {
+        if (bridgeToggle) bridgeToggle.checked = false;
+        if (bridgeLabel) bridgeLabel.textContent = '已暂停';
+        if (bridgeSummary) {
+            bridgeSummary.textContent = enabledCount > 0
+                ? ('已暂停 · 待命 ' + enabledCount + ' 个连接的私有桥接')
+                : '私有桥接总开关已暂停（不影响公开接单）。';
+        }
+    } else if (enabledCount === 0) {
+        if (bridgeToggle) bridgeToggle.checked = true;
+        if (bridgeLabel) bridgeLabel.textContent = '就绪（0 个连接）';
+        if (bridgeSummary) bridgeSummary.textContent = '私有桥接总开关已就绪；请在「模型配置」中为需要的连接开启私有桥接。';
+    } else {
+        if (bridgeToggle) bridgeToggle.checked = true;
+        if (bridgeLabel) bridgeLabel.textContent = '运行中（' + enabledCount + ' 个连接）';
+        if (bridgeSummary) bridgeSummary.textContent = '已开启 ' + enabledCount + ' 个连接的私有桥接，仅限本人 CAT OpenAPI 专属调用。';
     }
     if (bindStatus) {
         if (hostLocalCatBridgeState.bound && hostLocalCatBridgeState.bound_node_id) {
@@ -2356,7 +2391,8 @@ function syncHostCatAccountControlsDisabled() {
     const refreshBtn = byId('host-cat-account-refresh');
     if (refreshBtn) refreshBtn.disabled = !online || hostCatAccountBusy;
     const toggle = byId('host-private-bridge-toggle');
-    if (toggle) toggle.disabled = !online || hostPrivateBridgeBusy || (!hostLocalCatBridgeState && !hostCatAccountSummary);
+    const bound = Boolean(hostLocalCatBridgeState?.bound);
+    if (toggle) toggle.disabled = !online || hostPrivateBridgeBusy || !bound;
     const importBtn = byId('host-node-binding-import');
     const pasteBtn = byId('host-node-binding-paste-btn');
     if (importBtn) importBtn.disabled = !online || hostBindingBusy;
@@ -2554,7 +2590,7 @@ byId('host-cat-account-refresh')?.addEventListener('click', () => {
 
 byId('host-private-bridge-toggle')?.addEventListener('change', async event => {
     const toggle = event.currentTarget;
-    if (!isHostCatRelayOnline() || hostPrivateBridgeBusy) return;
+    if (!isHostCatRelayOnline() || hostPrivateBridgeBusy || !hostLocalCatBridgeState?.bound) return;
     const nextPaused = !toggle.checked;
     const targetKey = hostCatRelayTargetKey();
     const loadSeq = hostCatRelayLoadSeq;
@@ -2623,7 +2659,11 @@ byId('host-node-binding-file')?.addEventListener('change', async event => {
         const parsed = parseBindingCertificateJson(text);
         if (parsed.ok) {
             hostBindingCandidate = parsed.data;
-            setHostBindingPreview('待绑定文件：' + file.name + ' · ' + parsed.preview, 'ok');
+            const warn = hostBindingRebindWarning(parsed.data, hostLocalCatBridgeState);
+            setHostBindingPreview(
+                '待绑定文件：' + file.name + ' · ' + parsed.preview + (warn ? ' · ' + warn : ''),
+                warn ? 'warn' : 'ok'
+            );
         } else {
             setHostBindingPreview(parsed.error || '文件格式有误，请重新选择节点绑定 JSON。', 'error');
         }
@@ -2666,7 +2706,11 @@ byId('host-node-binding-textarea')?.addEventListener('input', event => {
     } else if (parsed.ok) {
         hostBindingCandidate = parsed.data;
         textarea.removeAttribute('aria-invalid');
-        setHostBindingPreview('校验通过：' + parsed.preview, 'ok');
+        const warn = hostBindingRebindWarning(parsed.data, hostLocalCatBridgeState);
+        setHostBindingPreview(
+            '校验通过：' + parsed.preview + (warn ? ' · ' + warn : ''),
+            warn ? 'warn' : 'ok'
+        );
     } else {
         hostBindingCandidate = null;
         textarea.setAttribute('aria-invalid', 'true');
@@ -3103,6 +3147,20 @@ byId('host-config-save')?.addEventListener('click', async () => {
     if (discardBtn) discardBtn.disabled = true;
     setInlineSettingsStatus('host-config-status', '正在保存完整配置…');
     try {
+        const current = await invoke('host_workspace_config_get');
+        if (hostConfigJsonBase !== null && JSON.stringify(current) !== hostConfigJsonBase) {
+            hostWorkspaceConfig = current;
+            hostWorkspaceConfigLoaded = true;
+            hostConfigJsonBase = JSON.stringify(current);
+            hostConfigJsonBasePretty = JSON.stringify(current, null, 2);
+            renderHostWorkspaceConfig(current, false);
+            setInlineSettingsStatus(
+                'host-config-status',
+                '配置已发生变化。请先复制要保留的修改，再点击「撤销修改」载入当前配置。',
+                'warn'
+            );
+            return;
+        }
         await invoke('host_workspace_config_put', { payload: parsed });
         const fresh = await invoke('host_workspace_config_get').catch(() => parsed);
         hostWorkspaceConfig = fresh;

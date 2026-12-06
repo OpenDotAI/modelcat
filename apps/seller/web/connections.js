@@ -257,8 +257,18 @@
         ca: '加拿大 (CA)',
         au: '澳大利亚 (AU)',
     };
+    const isEmbeddedDesktop = () => typeof embedded !== 'undefined' && Boolean(embedded);
+    const settingsPageName = () => isEmbeddedDesktop() ? '「设置」' : '「网络设置」';
+
+    function formatPlanLabel(plan) {
+        const raw = String(plan || '').trim();
+        if (!raw) return '';
+        const map = { free: 'Free', plus: 'Plus', pro: 'Pro', team: 'Team', enterprise: 'Enterprise', edu: 'Edu' };
+        return map[raw.toLowerCase()] || (raw.charAt(0).toUpperCase() + raw.slice(1));
+    }
+
     const EGRESS_MODE_DESCRIPTIONS = {
-        cat_relay: '经 CAT 平台按区域锁定加密出口，不依赖本机梯子',
+        cat_relay: '经 CAT 平台按区域锁定加密出口，不依赖本机代理 / VPN',
         dedicated_proxy: '为当前账号绑定专属代理地址（如独立住宅 IP 或本地代理端口），绝不读取系统代理',
         inherit_workspace: '自动跟随「设置」中的全局代理或本机系统代理；未开启代理时自动直连（适合海外合规区或已开本机代理）',
         direct: '跳过全局工作区代理与系统代理，此账号始终直连上游接口（适合海外节点或无需代理的端点）',
@@ -517,13 +527,20 @@
 
     function formatCatBalanceAmount(amount, currency, includeCodeForUsd = false) {
         const cur = String(currency || 'USD').trim().toUpperCase() || 'USD';
-        const rounded = Math.round(amount * 100) / 100;
-        const sign = rounded < 0 ? '-' : '';
-        const abs = Math.abs(rounded).toFixed(2);
-        if (cur === 'USD') {
-            return sign + '$' + abs + (includeCodeForUsd ? ' USD' : '');
+        const val = Number(amount);
+        if (!Number.isFinite(val)) return '—';
+        const rounded = Math.round(val * 100) / 100;
+        const normalized = Object.is(rounded, -0) ? 0 : rounded;
+        if (cur === 'USD' && !includeCodeForUsd) {
+            return (normalized < 0 ? '-$' : '$') + Math.abs(normalized).toLocaleString('en-US', {
+                minimumFractionDigits: 2,
+                maximumFractionDigits: 2,
+            });
         }
-        return sign + abs + ' ' + cur;
+        return normalized.toLocaleString('en-US', {
+            minimumFractionDigits: 2,
+            maximumFractionDigits: 2,
+        }) + ' ' + cur;
     }
 
     function populateCatSummaryPills(container, summary) {
@@ -730,7 +747,7 @@
                     : source === 'local'
                         ? '连接本机或局域网内的本地模型服务（如 Ollama / LM Studio / vLLM），自动发现模型供本机自用。'
                         : source === 'cat'
-                            ? '接入 CAT 平台获取自有免费桥接与市场付费模型，明确区分免费与计费条目，绝不触发意外计费。'
+                            ? '接入 CAT 平台获取自有免费桥接与市场付费模型，明确区分免费与计费条目，默认开启防误扣，仅在明确允许时才使用付费池。'
                             : source === 'custom'
                                 ? '接入官方 OpenAI / Anthropic API Key（支持平台接单）或自定义兼容接口（仅本机自用）。'
                                 : '添加 AGY、Codex、本地模型、CAT 平台或官方 API Key 后，即可在「本地调用」一键启动托管会话；官方 API Key 还可在「卖家中心」一键接单。');
@@ -806,10 +823,10 @@
             protoPill.dataset.tone = proto.tone;
 
             const scope = connectionScopeInfo(connection);
-            const scopePill = node('span', scope.label);
-            scopePill.className = 'scope-pill';
-            scopePill.dataset.scope = scope.scope;
-            scopePill.title = scope.title;
+            const bridgeActive = !isCatPlatform(connection)
+                && Boolean(connection.private_bridge_enabled)
+                && connection.private_bridge_eligible !== false;
+            const isLocalOnlyScope = scope.scope === 'local-only';
 
             const health = node('span', isChecking ? '检测中…' : ph.label);
             health.className = 'connection-health';
@@ -819,13 +836,26 @@
                 health.title = '冷却至 ' + formatTimestamp(ph.cooldownUntil);
             }
 
-            caption.append(node('strong', connection.label), protoPill, scopePill);
-            if (!isCatPlatform(connection) && connection.private_bridge_enabled && connection.private_bridge_eligible !== false) {
-                const bridgePill = node('span', '仅本人 OpenAPI');
+            caption.append(node('strong', connection.label), protoPill);
+            if (bridgeActive && isLocalOnlyScope) {
+                const bridgePill = node('span', '私有桥接 · 仅本人');
                 bridgePill.className = 'scope-pill';
                 bridgePill.dataset.scope = 'private-bridge';
-                bridgePill.title = '已开启私有桥接：仅可通过你本人的 CAT OpenAPI 远程调用，不进入公开市场';
+                bridgePill.title = '已开启私有桥接：支持本机自用及本人 CAT OpenAPI 远程调用，不进入公开市场';
                 caption.append(bridgePill);
+            } else {
+                const scopePill = node('span', scope.label);
+                scopePill.className = 'scope-pill';
+                scopePill.dataset.scope = scope.scope;
+                scopePill.title = scope.title;
+                caption.append(scopePill);
+                if (bridgeActive) {
+                    const bridgePill = node('span', '私有桥接 · 仅本人');
+                    bridgePill.className = 'scope-pill';
+                    bridgePill.dataset.scope = 'private-bridge';
+                    bridgePill.title = '已开启私有桥接：支持通过你本人的 CAT OpenAPI 远程调用';
+                    caption.append(bridgePill);
+                }
             }
             caption.append(health);
 
@@ -865,8 +895,9 @@
                     metaRow.append(Object.assign(node('span', 'project:' + connection.antigravity_meta.project), { className: 'meta-chip' }));
                 }
             } else if (isCodexOauth(connection)) {
-                if (connection.plan) {
-                    metaRow.append(Object.assign(node('span', connection.plan), { className: 'meta-chip' }));
+                const planLabel = formatPlanLabel(connection.plan);
+                if (planLabel) {
+                    metaRow.append(Object.assign(node('span', planLabel), { className: 'meta-chip' }));
                 }
             } else {
                 const host = formatHost(connection.base);
@@ -1524,7 +1555,7 @@
                 return false;
             }
             if (!catRelayConfig?.ready && !editingHasLegacyCatKey) {
-                formError.textContent = '尚未配置全局 CAT 凭据，请先在上方快速配置或前往「网络设置」配置';
+                formError.textContent = '尚未配置全局 CAT 凭据，请先在上方快速配置或前往' + settingsPageName() + '配置';
                 drawerCatQuickOpen = true;
                 renderDrawerCatStatusAndRegions();
                 drawerCatQuickKey.focus();
@@ -1663,7 +1694,6 @@
     const codexSubmitCallback = byId('codex-submit-callback');
     const codexPendingHint = byId('codex-pending-hint');
     const agyWindowHint = byId('agy-window-hint');
-    const isEmbeddedDesktop = () => typeof embedded !== 'undefined' && Boolean(embedded);
 
     function syncOAuthPendingVisibility() {
         const waiting = !codexPendingBox.hidden || !agyPendingBox.hidden;
@@ -1839,7 +1869,8 @@
             if (connection.antigravity_meta?.project) parts.push(connection.antigravity_meta.project);
             byId('connection-saved-plan').textContent = parts.join(' · ');
         } else {
-            byId('connection-saved-plan').textContent = connection.plan ? 'Codex · ' + connection.plan : 'Codex OAuth';
+            const planLabel = formatPlanLabel(connection.plan);
+            byId('connection-saved-plan').textContent = planLabel ? 'Codex · ' + planLabel : 'Codex OAuth';
         }
         byId('connection-saved-list').replaceChildren(...(connection.models || []).map(m => node('li', m.name)));
         byId('connection-saved').hidden = false;
@@ -2119,9 +2150,10 @@
         if (catKeyModeHint && catPlatform) {
             if (drawerCatKeyMode === 'global') {
                 const masked = catRelayConfig?.api_key_masked ? ('（' + catRelayConfig.api_key_masked + '）') : '';
+                const settingsLabel = settingsPageName();
                 catKeyModeHint.textContent = catRelayConfig?.has_api_key
-                    ? ('将复用「网络设置」中的全局 CAT Key' + masked + '；仅限已配置的全局 CAT 网关使用。')
-                    : '尚未在「网络设置」配置全局 CAT API Key；可先前往配置，或切换为「单独填写买家 Key」。';
+                    ? ('将复用' + settingsLabel + '中的全局 CAT Key' + masked + '；仅限已配置的全局 CAT 网关使用。')
+                    : ('尚未在' + settingsLabel + '配置全局 CAT API Key；可先前往配置，或切换为「单独填写买家 Key」。');
             } else {
                 catKeyModeHint.textContent = '加密保存在本机凭据库（cat_platform_key），绝不回退到全局 Key 或节点密钥。';
             }

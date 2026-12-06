@@ -2615,7 +2615,9 @@ input, textarea { caret-color: var(--input-focus); }
 .bid-toggle-btn.is-active:hover { background:color-mix(in srgb, var(--ok, #1a9e66) 20%, var(--surface)); }
 .custom-price-disclosure { min-height:28px; padding:.22rem .6rem; font-size:.78rem; }
 #seller-catalog > header { justify-content:flex-start; }
-#discover-models { margin-inline-start:auto; }
+.workspace-main #seller-catalog > header #discover-models { margin-inline-start:auto; }
+#seller-catalog .quote-actions[hidden],
+.quote-search-field[hidden] { display:none; }
 .desk-sheet .quote-actions { justify-content:flex-end; padding-block:.7rem; }
 #seller-node-id { overflow-wrap:anywhere; }
 .workspace-main .ledger { background:linear-gradient(125deg,color-mix(in srgb,var(--chart-cool) 7%,var(--surface)),var(--surface) 68%); }
@@ -4831,6 +4833,26 @@ input, textarea { caret-color: var(--input-focus); }
 .withdraw-portal-link:hover {
     opacity: .86;
 }
+.ledger-payout-link {
+    font-size: .82rem;
+    font-weight: 520;
+    color: var(--muted);
+    text-decoration: none;
+    white-space: nowrap;
+}
+.ledger-payout-link:hover {
+    color: var(--accent);
+    text-decoration: underline;
+    opacity: 1;
+}
+.ledger-payout-link[hidden] {
+    display: none;
+}
+.invoice-id-code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: .84em;
+    font-variant-numeric: tabular-nums;
+}
 .invoice-amount-cell {
     display: grid;
     gap: .12rem;
@@ -5021,6 +5043,10 @@ input, textarea { caret-color: var(--input-focus); }
 }
 .cat-binding-preview-line[data-tone="ok"] {
     color: var(--signal);
+}
+.cat-binding-preview-line[data-tone="warn"] {
+    color: var(--pending);
+    font-weight: 540;
 }
 .cat-binding-preview-line[data-tone="error"] {
     color: var(--danger);

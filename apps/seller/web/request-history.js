@@ -24,7 +24,7 @@
         if (kind === 'cat_buyer_market_paid') return 'CAT 平台（市场付费）';
         if (kind === 'public_market') return '公开市场售卖';
         if (kind === 'local') return '本地调用';
-        return r.gateway ? '公开市场售卖' : '本地调用';
+        return r.gateway ? '网关调用' : '本地调用';
     }
     function label(r) { return r.source_label || r.source || connections.find(c => c.id === r.source_id)?.label || '连接未记录'; }
     function state(r) {
@@ -74,11 +74,31 @@
         el('detail-diagnosis').hidden = !hasRoute;
         el('detail-route').hidden = hasRoute;
         el('detail-route').textContent = origin(r);
-        const isPublicMarket = r.use_kind ? r.use_kind === 'public_market' : Boolean(r.gateway);
-        el('trace-billing').hidden = !isPublicMarket || !r.status || r.billingOnly || el('history-page').hidden;
+        const isPublicMarket = r.use_kind === 'public_market';
+        const isPrivateSelf = r.use_kind === 'private_self';
+        const hasSettlementEvidence = Boolean(
+            isPublicMarket
+            || r.invoice_id
+            || r.settlement_status
+            || r.cost_nanos != null
+            || r.billed
+        );
+        el('trace-billing').hidden = !hasSettlementEvidence || !r.status || r.billingOnly || el('history-page').hidden;
         if (hasRoute) {
+            const ingressBtn = el('trace-ingress');
+            const ingressIcon = ingressBtn?.querySelector('[data-icon]');
             el('trace-ingress-label').textContent = origin(r);
-            el('trace-ingress').dataset.openTab = isPublicMarket ? 'seller' : 'local';
+            ingressBtn.dataset.openTab = isPublicMarket
+                ? 'seller'
+                : isPrivateSelf
+                    ? 'binding-settings'
+                    : (r.gateway && !r.use_kind ? 'network' : 'local');
+            if (ingressIcon) {
+                window.modelcatVisuals?.setIcon?.(
+                    ingressIcon,
+                    isPublicMarket ? 'seller' : isPrivateSelf ? 'shield' : 'terminal'
+                );
+            }
             el('trace-source').textContent = label(r);
             el('trace-model-settings').dataset.sourceId = r.source_id || '';
             path.dataset.failure = r.failure_at || '';
@@ -268,7 +288,7 @@
             const b = text('button',item.id);
             b.onclick = async () => {
                 const cached = recent.concat(archive).find(r => r.id === item.id);
-                open(cached || {...item, billingOnly:true, gateway:true}, b);
+                open(cached || {...item, billingOnly:true, gateway:true, use_kind:'public_market'}, b);
                 if (!cached) {
                     try {
                         const record = await api('/api/request-history/' + encodeURIComponent(item.id));

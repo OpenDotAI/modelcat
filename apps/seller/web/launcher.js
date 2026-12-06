@@ -48,6 +48,8 @@
     let hostTargetMode = '';
 
     let activeTool = readStorage(STORAGE_TOOL_KEY) === 'codex' ? 'codex' : 'agy';
+    let userPickedTool = false;
+    let smartDefaultApplied = false;
     let terminals = [];
     let selectedTerminal = '';
     let terminalsLoaded = false;
@@ -58,6 +60,7 @@
     let previewController = null;
     let previewLoading = false;
     let previewError = '';
+    let previewErrorIsDir = false;
     let lastValidPlan = false;
     let hasUsableAccount = false;
     let hasAnyToolAccount = false;
@@ -165,9 +168,21 @@
         return parts.join(' ');
     }
 
+    function isDirectoryPreviewError(error) {
+        if (!error || error.status === 404) return false;
+        const msg = String(error.message || error || '').toLowerCase();
+        return msg.includes('project_dir')
+            || msg.includes('not a directory')
+            || msg.includes('does not exist')
+            || msg.includes('no such file')
+            || msg.includes('目录')
+            || msg.includes('路径');
+    }
+
     function invalidatePlan() {
         lastValidPlan = false;
         previewError = '';
+        previewErrorIsDir = false;
         updateActionButtons();
     }
 
@@ -194,9 +209,22 @@
         const terminalReady = hasDetectedAvailableTerminal();
         const hasCommand = Boolean(previewCode?.textContent?.trim());
 
+        const allAuthFailed = hasUsableAccount
+            && latestAccountStats.healthy === 0
+            && latestAccountStats.cooling === 0
+            && latestAccountStats.authFailed > 0;
+
         // Node 1: 账号池
         if (!latestSnapshot) {
             setReadinessNode(readinessAccountBtn, readinessAccountValue, 'todo', '检查中', '正在读取账号池');
+        } else if (allAuthFailed) {
+            setReadinessNode(
+                readinessAccountBtn,
+                readinessAccountValue,
+                'error',
+                '需要重新授权',
+                '所有已启用的 ' + toolLabel() + ' 账号均需重新授权，点击管理账号池'
+            );
         } else if (hasUsableAccount) {
             setReadinessNode(
                 readinessAccountBtn,
@@ -237,7 +265,11 @@
         } else if (hasDir && previewLoading) {
             setReadinessNode(readinessDirBtn, readinessDirValue, 'todo', '校验中…', dir);
         } else if (hasDir && previewError) {
-            setReadinessNode(readinessDirBtn, readinessDirValue, 'error', '目录无效', previewError);
+            if (previewErrorIsDir) {
+                setReadinessNode(readinessDirBtn, readinessDirValue, 'error', '目录无效', previewError);
+            } else {
+                setReadinessNode(readinessDirBtn, readinessDirValue, 'warn', pathBasename(dir), previewError);
+            }
         } else {
             setReadinessNode(readinessDirBtn, readinessDirValue, 'todo', '选择目录', '点击选择或输入项目目录');
         }
@@ -257,9 +289,10 @@
         if (readinessConn1) readinessConn1.dataset.done = String(readinessAccountBtn?.dataset.state === 'ready');
         if (readinessConn2) readinessConn2.dataset.done = String(readinessDirBtn?.dataset.state === 'ready');
 
+        const accountReady = hasUsableAccount && !allAuthFailed;
         const readyForTerminalBar = remote
-            ? (hasUsableAccount && hasCommand)
-            : (hasUsableAccount && hasDir && lastValidPlan && terminalReady && hasCommand);
+            ? (accountReady && hasCommand)
+            : (accountReady && hasDir && lastValidPlan && terminalReady && hasCommand);
 
         if (readinessStrip) readinessStrip.hidden = readyForTerminalBar;
         if (cmdStrip) cmdStrip.hidden = !readyForTerminalBar;
@@ -522,6 +555,7 @@
         previewController = null;
         previewLoading = false;
         previewError = '';
+        previewErrorIsDir = false;
 
         if (isRemoteTarget()) {
             lastValidPlan = hasUsableAccount;
@@ -549,6 +583,7 @@
             if (previewController !== controller) return;
             previewLoading = false;
             previewError = '';
+            previewErrorIsDir = false;
             lastValidPlan = true;
             previewCode.textContent = plan.display_command || '';
             rememberRecentDir(dir);
@@ -557,6 +592,7 @@
             previewLoading = false;
             lastValidPlan = false;
             previewCode.textContent = '';
+            previewErrorIsDir = isDirectoryPreviewError(error);
             previewError = error.status === 404
                 ? '当前节点尚未启用 ' + toolLabel() + ' 启动接口，请升级/重启节点后重试'
                 : '无法生成启动命令：' + error.message;
@@ -744,17 +780,30 @@
     function sync(snapshot) {
         const wasRemote = isRemoteTarget();
         latestSnapshot = snapshot;
+        if (!smartDefaultApplied && !userPickedTool && snapshot) {
+            smartDefaultApplied = true;
+            if (activeTool === 'agy') {
+                const agyStats = computeToolStats(snapshot, 'agy');
+                const codexStats = computeToolStats(snapshot, 'codex');
+                if (agyStats.enabled === 0 && codexStats.enabled >= 1) {
+                    setActiveTool('codex', { persist: false });
+                    return;
+                }
+            }
+        }
         syncModelsForTool(false);
         if (wasRemote !== isRemoteTarget()) {
             void refreshPreview();
         }
     }
 
-    function setActiveTool(tool) {
+    function setActiveTool(tool, opts = {}) {
         const next = tool === 'codex' ? 'codex' : 'agy';
         if (next === activeTool) return;
         activeTool = next;
-        writeStorage(STORAGE_TOOL_KEY, activeTool);
+        if (opts.persist !== false) {
+            writeStorage(STORAGE_TOOL_KEY, activeTool);
+        }
         for (const btn of toolSwitcher.querySelectorAll('button[data-tool]')) {
             btn.setAttribute('aria-pressed', String(btn.dataset.tool === activeTool));
         }
@@ -877,7 +926,10 @@
     // Event bindings
     for (const btn of toolSwitcher.querySelectorAll('button[data-tool]')) {
         btn.setAttribute('aria-pressed', String(btn.dataset.tool === activeTool));
-        btn.addEventListener('click', () => setActiveTool(btn.dataset.tool));
+        btn.addEventListener('click', () => {
+            userPickedTool = true;
+            setActiveTool(btn.dataset.tool, { persist: true });
+        });
     }
 
     emptyBtn.addEventListener('click', () => {
