@@ -221,6 +221,15 @@ impl Protocol {
     }
 
     fn authenticate(self, request: reqwest::RequestBuilder, key: &str) -> reqwest::RequestBuilder {
+        self.authenticate_with_headers(request, key, None)
+    }
+
+    fn authenticate_with_headers(
+        self,
+        request: reqwest::RequestBuilder,
+        key: &str,
+        incoming: Option<&axum::http::HeaderMap>,
+    ) -> reqwest::RequestBuilder {
         match self {
             Self::ChatCompletions | Self::Responses | Self::Antigravity | Self::CatPlatform => {
                 let mut value = HeaderValue::from_str(&format!("Bearer {}", key))
@@ -232,9 +241,7 @@ impl Protocol {
             Self::Messages => {
                 let mut value = HeaderValue::from_str(key).expect("validated API key");
                 value.set_sensitive(true);
-                request
-                    .header("x-api-key", value)
-                    .header("anthropic-version", "2023-06-01")
+                apply_anthropic_headers(request.header("x-api-key", value), incoming)
             }
             Self::GeminiApiKey => {
                 let mut value = HeaderValue::from_str(key).expect("validated Gemini API key");
@@ -4384,7 +4391,7 @@ pub(crate) async fn run_trial_with_trace(app: Arc<App>, id: &str, prompt: &str, 
                     .as_i64()
                     .or(body["max_tokens"].as_i64());
                 let mut response =
-                    forward_cat_platform(app, connection, cat_model, path, body, trace).await;
+                    forward_cat_platform(app, connection, cat_model, path, None, body, trace).await;
                 if let Some(limit) = limit {
                     response
                         .headers_mut()
@@ -4404,7 +4411,7 @@ pub(crate) async fn run_trial_with_trace(app: Arc<App>, id: &str, prompt: &str, 
             }
             let limit = body["max_output_tokens"].as_i64().or(body["max_tokens"].as_i64());
             let resource = connection.protocol.resource();
-            let mut response = forward(app, connection, model, resource, body, trace).await;
+            let mut response = forward(app, connection, model, resource, None, body, trace).await;
             if let Some(limit) = limit {
                 response.headers_mut().insert("x-modelcat-output-limit", limit.into());
             }
@@ -4414,7 +4421,13 @@ pub(crate) async fn run_trial_with_trace(app: Arc<App>, id: &str, prompt: &str, 
     }
 }
 
-pub(crate) async fn proxy(app: Arc<App>, id: &str, path: &str, body: Value) -> Response {
+pub(crate) async fn proxy(
+    app: Arc<App>,
+    id: &str,
+    path: &str,
+    headers: Option<&axum::http::HeaderMap>,
+    body: Value,
+) -> Response {
     match resolve(id) {
         Ok((connection, model)) => {
             if !connection.enabled {
@@ -4424,7 +4437,8 @@ pub(crate) async fn proxy(app: Arc<App>, id: &str, path: &str, body: Value) -> R
                 let Ok((_, cat_model)) = resolve_cat_model(id) else {
                     return failure(StatusCode::NOT_FOUND, "此 CAT 连接已不提供该模型");
                 };
-                return forward_cat_platform(app, connection, cat_model, path, body, None).await;
+                return forward_cat_platform(app, connection, cat_model, path, headers, body, None)
+                    .await;
             }
             let resource = match path.strip_prefix("/v1/") {
                 Some("messages") if connection.protocol == Protocol::Ollama => "messages",
@@ -4436,7 +4450,7 @@ pub(crate) async fn proxy(app: Arc<App>, id: &str, path: &str, body: Value) -> R
                 Some(path) if path == connection.protocol.resource() => connection.protocol.resource(),
                 _ => return failure(StatusCode::BAD_REQUEST, "请求接口与模型连接协议不匹配"),
             };
-            forward(app, connection, model, resource, body, None).await
+            forward(app, connection, model, resource, headers, body, None).await
         }
         Err(error) => failure(StatusCode::NOT_FOUND, error),
     }
@@ -4733,10 +4747,13 @@ pub(crate) async fn proxy_pooled(
             let mut req = if oauth {
                 codex::authorize(conn, http.post(endpoint.clone()))
             } else {
-                conn.protocol.authenticate(http.post(endpoint.clone()), &conn.key)
+                conn.protocol
+                    .authenticate_with_headers(http.post(endpoint.clone()), &conn.key, headers)
             };
-            if conn.protocol == Protocol::Ollama && resource == "messages" {
-                req = req.header("anthropic-version", "2023-06-01");
+            if conn.protocol == Protocol::Ollama
+                && matches!(resource, "messages" | "messages/count_tokens")
+            {
+                req = apply_anthropic_headers(req, headers);
             }
             req = req
                 .header(header::CONTENT_TYPE, "application/json")
@@ -5899,11 +5916,32 @@ impl Drop for InFlight {
     }
 }
 
+fn apply_anthropic_headers(
+    mut request: reqwest::RequestBuilder,
+    incoming: Option<&axum::http::HeaderMap>,
+) -> reqwest::RequestBuilder {
+    let version = incoming
+        .and_then(|h| h.get("anthropic-version"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    request = request.header("anthropic-version", version.unwrap_or("2023-06-01"));
+    if let Some(h) = incoming {
+        for value in h.get_all("anthropic-beta") {
+            if value.to_str().is_ok_and(|s| !s.trim().is_empty()) {
+                request = request.header("anthropic-beta", value);
+            }
+        }
+    }
+    request
+}
+
 pub(crate) async fn forward_cat_platform(
     app: Arc<App>,
     connection: Connection,
     cat_model: CatModel,
     path: &str,
+    headers: Option<&axum::http::HeaderMap>,
     mut body: Value,
     trace: Option<Uuid>,
 ) -> Response {
@@ -5966,13 +6004,12 @@ pub(crate) async fn forward_cat_platform(
         .header(header::AUTHORIZATION, auth_val)
         .header(header::USER_AGENT, "ModelCat/0.2")
         .header(header::CONTENT_TYPE, "application/json");
-    if path == "/v1/messages" {
+    if matches!(path, "/v1/messages" | "/v1/messages/count_tokens") {
         if let Ok(mut key_hdr) = HeaderValue::from_str(&api_key) {
             key_hdr.set_sensitive(true);
-            request = request
-                .header("x-api-key", key_hdr)
-                .header("anthropic-version", "2023-06-01");
+            request = request.header("x-api-key", key_hdr);
         }
+        request = apply_anthropic_headers(request, headers);
     }
     let mut request = request.body(bytes);
     if !is_stream {
@@ -6110,6 +6147,7 @@ async fn forward(
     connection: Connection,
     model: String,
     resource: &'static str,
+    headers: Option<&axum::http::HeaderMap>,
     mut body: Value,
     trace: Option<Uuid>,
 ) -> Response {
@@ -6185,9 +6223,11 @@ async fn forward(
     let request = if oauth {
         codex::authorize(&connection, client.post(endpoint.clone()))
     } else {
-        connection
-            .protocol
-            .authenticate(client.post(endpoint.clone()), &connection.key)
+        connection.protocol.authenticate_with_headers(
+            client.post(endpoint.clone()),
+            &connection.key,
+            headers,
+        )
     };
     body["model"] = json!(model);
     let bytes = body.to_string().into_bytes();
@@ -6210,8 +6250,10 @@ async fn forward(
     let ws_conn_id = connection.id.clone();
     let ws_pool = Arc::clone(&app.connection_pool);
     let mut request = request;
-    if connection.protocol == Protocol::Ollama && resource == "messages" {
-        request = request.header("anthropic-version", "2023-06-01");
+    if connection.protocol == Protocol::Ollama
+        && matches!(resource, "messages" | "messages/count_tokens")
+    {
+        request = apply_anthropic_headers(request, headers);
     }
     let mut request = request
         .header(header::CONTENT_TYPE, "application/json")
@@ -6601,7 +6643,7 @@ mod tests {
                     let body = json!({"messages":[{"role":"user","content":"ping"}]});
                     let app = app.clone();
                     async move {
-                        let response = proxy(app, &id, path, body).await;
+                        let response = proxy(app, &id, path, None, body).await;
                         assert_eq!(response.status(), StatusCode::OK);
                         let request_id = response.headers()["x-modelcat-request-id"]
                             .to_str()
@@ -6671,11 +6713,11 @@ mod tests {
                     }
                 };
                 let path = "/v1/chat/completions";
-                call(proxy(app.clone(), &model, path, request.clone()).await,
+                call(proxy(app.clone(), &model, path, None, request.clone()).await,
                     StatusCode::UNAUTHORIZED, FailureAt::Model).await;
                 worker.abort();
                 assert!(worker.await.unwrap_err().is_cancelled());
-                call(proxy(app.clone(), &model, path, request).await,
+                call(proxy(app.clone(), &model, path, None, request).await,
                     StatusCode::BAD_GATEWAY, FailureAt::ModelRoute).await;
             });
         });
@@ -7078,6 +7120,7 @@ mod tests {
                     conn,
                     "gpt-5.4".into(),
                     "responses",
+                    None,
                     json!({"model": "gpt-5.4", "input": "hi", "stream": false}),
                     None,
                 )

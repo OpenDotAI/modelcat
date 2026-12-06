@@ -425,7 +425,8 @@ pub fn build_codex_launch_plan(
 }
 
 /// Construct an ephemeral Claude Code CLI launch plan using session-scoped
-/// `ANTHROPIC_BASE_URL` / `ANTHROPIC_API_KEY` environment variables.
+/// `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` environment variables (with
+/// `ANTHROPIC_API_KEY` explicitly unset to prevent auth conflicts).
 ///
 /// This function NEVER opens, reads, or modifies `~/.claude/`.
 pub fn build_claude_launch_plan(
@@ -439,7 +440,7 @@ pub fn build_claude_launch_plan(
 
     let settings = EphemeralClaudeSettings {
         base_url: validated.base_url.clone(),
-        env_key: "ANTHROPIC_API_KEY",
+        env_key: "ANTHROPIC_AUTH_TOKEN",
         wire_api: "messages",
         model: validated.model,
     };
@@ -447,14 +448,22 @@ pub fn build_claude_launch_plan(
         serde_json::to_string(&settings).context("failed to serialize ephemeral Claude settings")?;
 
     let mut env = BTreeMap::new();
-    env.insert("ANTHROPIC_API_KEY".to_string(), api_key.to_string());
+    env.insert("ANTHROPIC_AUTH_TOKEN".to_string(), api_key.to_string());
     env.insert("ANTHROPIC_BASE_URL".to_string(), validated.base_url.clone());
+    env.insert(
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_string(),
+        "1".to_string(),
+    );
     if let Some(m) = validated.model {
         env.insert("ANTHROPIC_MODEL".to_string(), m.to_string());
+        if m.starts_with("connection/") {
+            env.insert("ANTHROPIC_DEFAULT_HAIKU_MODEL".to_string(), m.to_string());
+            env.insert("ANTHROPIC_SMALL_FAST_MODEL".to_string(), m.to_string());
+        }
     }
 
     let mut masked_env = env.clone();
-    masked_env.insert("ANTHROPIC_API_KEY".to_string(), "••••".to_string());
+    masked_env.insert("ANTHROPIC_AUTH_TOKEN".to_string(), "••••".to_string());
 
     let mut argv = Vec::with_capacity(1 + usize::from(validated.model.is_some()) * 2 + extra_args.len());
     argv.push("claude".to_string());
@@ -550,12 +559,18 @@ pub fn write_ephemeral_script(launchers_dir: &Path, plan: &AgyLaunchPlan) -> Res
             launchers_dir.display()
         )
     })?;
+    let launchers_dir = fs::canonicalize(launchers_dir).with_context(|| {
+        format!(
+            "failed to canonicalize launchers directory: {}",
+            launchers_dir.display()
+        )
+    })?;
     #[cfg(unix)]
     {
-        let _ = fs::set_permissions(launchers_dir, fs::Permissions::from_mode(0o700));
+        let _ = fs::set_permissions(&launchers_dir, fs::Permissions::from_mode(0o700));
     }
 
-    sweep_stale_ephemeral_scripts(launchers_dir, STALE_EPHEMERAL_SCRIPT_MAX_AGE);
+    sweep_stale_ephemeral_scripts(&launchers_dir, STALE_EPHEMERAL_SCRIPT_MAX_AGE);
 
     let prefix = plan
         .argv
@@ -577,6 +592,9 @@ pub fn write_ephemeral_script(launchers_dir: &Path, plan: &AgyLaunchPlan) -> Res
          cd {project_dir}\n",
         project_dir = posix_shell_quote(&plan.project_dir),
     );
+    if plan.argv.first().map(String::as_str) == Some("claude") {
+        script_body.push_str("unset ANTHROPIC_API_KEY\n");
+    }
     for (key, value) in &plan.env {
         script_body.push_str(&format!("export {key}={}\n", posix_shell_quote(value)));
     }
@@ -1075,6 +1093,9 @@ fn format_plan_shell_command(
     argv: &[String],
 ) -> String {
     let mut cmd = format!("cd {} &&", posix_shell_quote(project_dir));
+    if argv.first().map(String::as_str) == Some("claude") {
+        cmd.push_str(" env -u ANTHROPIC_API_KEY");
+    }
     for (key, value) in env {
         cmd.push(' ');
         cmd.push_str(key);
@@ -2102,9 +2123,10 @@ mod tests {
 
         assert_eq!(plan.base_url, "http://127.0.0.1:19701");
         assert_eq!(plan.project_dir, project.to_str().unwrap());
-        assert_eq!(plan.env.len(), 3);
+        assert_eq!(plan.env.len(), 4);
+        assert!(!plan.env.contains_key("ANTHROPIC_API_KEY"));
         assert_eq!(
-            plan.env.get("ANTHROPIC_API_KEY").map(String::as_str),
+            plan.env.get("ANTHROPIC_AUTH_TOKEN").map(String::as_str),
             Some(secret)
         );
         assert_eq!(
@@ -2115,6 +2137,14 @@ mod tests {
             plan.env.get("ANTHROPIC_MODEL").map(String::as_str),
             Some("my/claude-sonnet-4-5")
         );
+        assert_eq!(
+            plan.env
+                .get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert!(!plan.env.contains_key("ANTHROPIC_DEFAULT_HAIKU_MODEL"));
+        assert!(!plan.env.contains_key("ANTHROPIC_SMALL_FAST_MODEL"));
         assert_eq!(
             plan.argv,
             vec![
@@ -2127,31 +2157,72 @@ mod tests {
         );
 
         let expected_dir = posix_shell_quote(project.to_str().unwrap());
-        assert!(plan.shell_command.starts_with(&format!("cd {expected_dir} && ")));
         assert!(plan
             .shell_command
-            .contains("ANTHROPIC_API_KEY='mc-claude-'\\''secret'\\''-54321'"));
+            .starts_with(&format!("cd {expected_dir} && env -u ANTHROPIC_API_KEY ")));
+        assert!(plan
+            .shell_command
+            .contains("ANTHROPIC_AUTH_TOKEN='mc-claude-'\\''secret'\\''-54321'"));
         assert!(plan
             .shell_command
             .contains("ANTHROPIC_BASE_URL='http://127.0.0.1:19701'"));
         assert!(plan
             .shell_command
             .contains("ANTHROPIC_MODEL='my/claude-sonnet-4-5'"));
+        assert!(plan
+            .shell_command
+            .contains("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1'"));
         assert!(plan.shell_command.contains(
             "claude --model 'my/claude-sonnet-4-5' '--print' 'explain '\\''diff'\\'''"
         ));
 
         // Display command masks the secret and NEVER leaks any part of api_key.
-        assert!(plan.display_command.contains("ANTHROPIC_API_KEY='••••'"));
+        assert!(plan
+            .display_command
+            .contains("env -u ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN='••••'"));
         assert!(plan
             .display_command
             .contains("ANTHROPIC_BASE_URL='http://127.0.0.1:19701'"));
         assert!(plan
             .display_command
             .contains("ANTHROPIC_MODEL='my/claude-sonnet-4-5'"));
+        assert!(plan
+            .display_command
+            .contains("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1'"));
         assert!(!plan.display_command.contains(secret));
         assert!(!plan.display_command.contains("mc-claude"));
         assert!(!plan.settings_json.contains(secret));
+
+        // Pinned connection/* models also route background Haiku / small-fast helper calls.
+        let pinned_model = "connection/cat1/deadbeef";
+        let pinned_plan = build_claude_launch_plan(
+            &project,
+            "http://127.0.0.1:19701",
+            secret,
+            Some(pinned_model),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            pinned_plan
+                .env
+                .get("ANTHROPIC_DEFAULT_HAIKU_MODEL")
+                .map(String::as_str),
+            Some(pinned_model)
+        );
+        assert_eq!(
+            pinned_plan
+                .env
+                .get("ANTHROPIC_SMALL_FAST_MODEL")
+                .map(String::as_str),
+            Some(pinned_model)
+        );
+        assert!(pinned_plan
+            .shell_command
+            .contains("ANTHROPIC_DEFAULT_HAIKU_MODEL='connection/cat1/deadbeef'"));
+        assert!(pinned_plan
+            .shell_command
+            .contains("ANTHROPIC_SMALL_FAST_MODEL='connection/cat1/deadbeef'"));
     }
 
     #[test]
@@ -2167,14 +2238,21 @@ mod tests {
             )
             .unwrap();
             assert_eq!(plan.base_url, "https://gateway.example.com");
-            assert_eq!(plan.env.len(), 2);
+            assert_eq!(plan.env.len(), 3);
             assert!(!plan.env.contains_key("ANTHROPIC_MODEL"));
+            assert!(!plan.env.contains_key("ANTHROPIC_API_KEY"));
             assert_eq!(plan.argv, vec!["claude"]);
             assert!(plan
                 .shell_command
+                .contains("env -u ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN='claude-key'"));
+            assert!(plan
+                .shell_command
                 .contains("ANTHROPIC_BASE_URL='https://gateway.example.com'"));
+            assert!(plan
+                .shell_command
+                .contains("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1'"));
             assert!(plan.shell_command.ends_with(" claude"));
-            assert!(plan.display_command.contains("ANTHROPIC_API_KEY='••••'"));
+            assert!(plan.display_command.contains("ANTHROPIC_AUTH_TOKEN='••••'"));
             assert!(!plan.display_command.contains("claude-key"));
         }
 
@@ -2215,9 +2293,13 @@ mod tests {
             "#!/bin/sh\n\
              {{\n\
                printf 'PWD=%s\\n' \"$PWD\"\n\
-               printf 'KEY=%s\\n' \"$ANTHROPIC_API_KEY\"\n\
+               printf 'API_KEY=%s\\n' \"${{ANTHROPIC_API_KEY:-UNSET}}\"\n\
+               printf 'TOKEN=%s\\n' \"$ANTHROPIC_AUTH_TOKEN\"\n\
                printf 'URL=%s\\n' \"$ANTHROPIC_BASE_URL\"\n\
                printf 'MODEL=%s\\n' \"$ANTHROPIC_MODEL\"\n\
+               printf 'HAIKU=%s\\n' \"$ANTHROPIC_DEFAULT_HAIKU_MODEL\"\n\
+               printf 'SMALL=%s\\n' \"$ANTHROPIC_SMALL_FAST_MODEL\"\n\
+               printf 'NONESS=%s\\n' \"$CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC\"\n\
                printf 'ARGC=%s\\n' \"$#\"\n\
                for arg in \"$@\"; do\n\
                  printf 'ARG=%s\\n' \"$arg\"\n\
@@ -2237,10 +2319,11 @@ mod tests {
                 &project,
                 "http://127.0.0.1:19701/",
                 secret,
-                Some("my/claude-sonnet-4-5"),
+                Some("connection/cat1/abc"),
                 &["--verbose".to_string()],
             )?;
             let script = write_ephemeral_script(&launchers, &plan)?;
+            assert!(script.is_absolute(), "ephemeral script path must be canonicalized absolute");
             let mode = fs::metadata(&script)?.permissions().mode() & 0o777;
             assert_eq!(mode, 0o700);
             assert!(
@@ -2249,6 +2332,8 @@ mod tests {
                     .and_then(|s| s.to_str())
                     .is_some_and(|n| n.starts_with("claude-") && n.ends_with(".command"))
             );
+            let script_text = fs::read_to_string(&script)?;
+            assert!(script_text.contains("unset ANTHROPIC_API_KEY\n"));
             let syntax = Command::new("/bin/sh").arg("-n").arg(&script).status()?;
             assert!(syntax.success());
 
@@ -2260,6 +2345,7 @@ mod tests {
             let status = Command::new("/bin/sh")
                 .arg(&script)
                 .env("PATH", path_env)
+                .env("ANTHROPIC_API_KEY", "stale-shell-key-must-be-unset")
                 .status()?;
             Ok((script, status))
         })();
@@ -2286,12 +2372,40 @@ mod tests {
         let captured = fs::read_to_string(&capture).unwrap();
         let canonical_project = fs::canonicalize(&project).unwrap();
         assert!(captured.contains(&format!("PWD={}\n", canonical_project.display())));
-        assert!(captured.contains(&format!("KEY={secret}\n")));
+        assert!(captured.contains("API_KEY=UNSET\n"));
+        assert!(captured.contains(&format!("TOKEN={secret}\n")));
         assert!(captured.contains("URL=http://127.0.0.1:19701\n"));
-        assert!(captured.contains("MODEL=my/claude-sonnet-4-5\n"));
+        assert!(captured.contains("MODEL=connection/cat1/abc\n"));
+        assert!(captured.contains("HAIKU=connection/cat1/abc\n"));
+        assert!(captured.contains("SMALL=connection/cat1/abc\n"));
+        assert!(captured.contains("NONESS=1\n"));
         assert!(captured.contains("ARGC=3\n"));
         assert!(captured.contains("ARG=--model\n"));
-        assert!(captured.contains("ARG=my/claude-sonnet-4-5\n"));
+        assert!(captured.contains("ARG=connection/cat1/abc\n"));
         assert!(captured.contains("ARG=--verbose\n"));
+    }
+
+    #[test]
+    fn write_ephemeral_script_canonicalizes_relative_launchers_dir() {
+        let root = TempDirGuard::new("agy-relative-dir");
+        let project = root.path().join("proj");
+        fs::create_dir_all(&project).unwrap();
+        let plan = build_launch_plan(
+            &project,
+            "http://127.0.0.1:19701",
+            "sk-rel-test",
+            None,
+            &[],
+        )
+        .unwrap();
+
+        let rel_dir = PathBuf::from(".").join("target-rel-launchers-test");
+        // Use a non-canonical path with `..` components so we don't mutate process CWD across parallel tests.
+        let non_canonical = root.path().join("sub").join("..").join("launchers");
+        let _ = rel_dir;
+        let script = write_ephemeral_script(&non_canonical, &plan).unwrap();
+        assert!(script.is_absolute());
+        assert!(!script.to_string_lossy().contains(".."));
+        assert!(script.is_file());
     }
 }

@@ -493,7 +493,9 @@ impl App {
         let cfg = self.config.read().await.clone();
         let mut models = self.available_offers(&cfg, false).await;
         if let Ok(Some(source)) = crate::claude_api::source() {
-            models.extend(source.models);
+            if !source.paused(&cfg) {
+                models.extend(source.models);
+            }
         }
         models.extend(self.ollama_models.read().await.iter().map(|model| model.id()));
         if !self.vm_workspace {

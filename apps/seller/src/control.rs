@@ -2004,7 +2004,7 @@ async fn local_proxy_with_trace(
         ..Default::default()
     };
     if connections::is_model_id(model) {
-        return connections::proxy(app, model, uri.path(), request.clone()).await;
+        return connections::proxy(app, model, uri.path(), Some(&headers), request.clone()).await;
     }
     if let Some(pooled) = model.strip_prefix("pool/") {
         return connections::proxy_pooled(
@@ -2031,7 +2031,7 @@ async fn local_proxy_with_trace(
             .map(|offer| offer.upstream_model.clone())
     };
     if let Some(id) = connection_alias {
-        return connections::proxy(app, &id, uri.path(), request).await;
+        return connections::proxy(app, &id, uri.path(), Some(&headers), request).await;
     }
     let (_, aliases) = app.local_catalog().await;
     if let Some(id) = aliases.get(model) {
@@ -2045,7 +2045,7 @@ async fn local_proxy_with_trace(
             )
             .await;
         }
-        return connections::proxy(app, id, uri.path(), request).await;
+        return connections::proxy(app, id, uri.path(), Some(&headers), request).await;
     }
     if uri.path() == "/v1/chat/completions" {
         return claude_error(StatusCode::NOT_FOUND, "select a Chat Completions connection");
@@ -2070,11 +2070,14 @@ async fn local_proxy_with_trace(
         }).await;
     }
     if matches!(uri.path(), "/v1/messages" | "/v1/messages/count_tokens") {
+        let cfg = app.config.read().await.clone();
         let source = match claude_api::source() {
             Ok(source) => source,
             Err(e) => return claude_error(StatusCode::INTERNAL_SERVER_ERROR, e),
         };
-        if let Some(source) = source.filter(|source| source.models.iter().any(|id| id == model)) {
+        if let Some(source) = source.filter(|source| {
+            !source.paused(&cfg) && source.models.iter().any(|id| id == model)
+        }) {
             let record = snapshot("Claude API Key", source.origin().ok().map(|url| url.authority().to_owned()));
             return connections::trace_response(app.clone(), record, trace, async {
                 claude_api::forward(&app, source, uri, headers, body).await
@@ -2120,9 +2123,14 @@ pub(crate) async fn trial_saved_model(app: Arc<App>, model: &str, prompt: &str, 
             return connections::run_trial_with_trace(app, &offer.upstream_model, prompt, trace, stream).await;
         }
     }
-    let claude_key_model = claude_api::source().is_ok_and(|source| {
-        source.is_some_and(|source| source.models.iter().any(|id| id == model))
-    });
+    let claude_key_model = {
+        let cfg = app.config.read().await;
+        claude_api::source().is_ok_and(|source| {
+            source.is_some_and(|source| {
+                !source.paused(&cfg) && source.models.iter().any(|id| id == model)
+            })
+        })
+    };
     let claude_preview = {
         #[cfg(feature = "oauth-preview")]
         { model == crate::claude_oauth_preview::MODEL }
@@ -2673,7 +2681,18 @@ mod compatibility_tests {
                         serde_json::from_slice(&bytes).unwrap();
                     assert_eq!(plan.base_url, "http://127.0.0.1:19701");
                     assert!(plan.shell_command.contains(&app.api_token));
-                    assert!(plan.display_command.contains("ANTHROPIC_API_KEY='••••'"));
+                    assert!(plan
+                        .shell_command
+                        .contains("env -u ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN="));
+                    assert!(plan
+                        .shell_command
+                        .contains("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1'"));
+                    assert!(plan
+                        .display_command
+                        .contains("env -u ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN='••••'"));
+                    assert!(plan
+                        .display_command
+                        .contains("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1'"));
                     assert!(!plan.display_command.contains(&app.api_token));
                     assert!(plan
                         .shell_command
@@ -2684,6 +2703,144 @@ mod compatibility_tests {
                     assert!(plan
                         .shell_command
                         .contains("claude --model 'my/claude-sonnet-4-5' '--print'"));
+                });
+        });
+    }
+
+    #[test]
+    fn messages_proxy_forwards_anthropic_beta_and_version_headers() {
+        crate::testenv::with_temp_data_dir("messages-anthropic-headers", || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    use std::sync::Mutex as StdMutex;
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+                    let captured: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    let captured_srv = captured.clone();
+                    let server = tokio::spawn(async move {
+                        loop {
+                            let Ok((mut stream, _)) = listener.accept().await else {
+                                break;
+                            };
+                            let captured_srv = captured_srv.clone();
+                            tokio::spawn(async move {
+                                let mut buf = vec![0u8; 8192];
+                                let n = stream.read(&mut buf).await.unwrap_or(0);
+                                let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+                                captured_srv.lock().unwrap().push(raw);
+                                let body = r#"{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}]}"#;
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                                let _ = stream.shutdown().await;
+                            });
+                        }
+                    });
+
+                    let app = App::open_for_mode(false).await.unwrap();
+                    let conn_id = "msg-hdr-conn".to_string();
+                    let base = format!("http://{addr}/v1/");
+                    let conn: crate::connections::Connection = serde_json::from_value(json!({
+                        "id": conn_id,
+                        "label": "Claude Test",
+                        "base": base,
+                        "protocol": "messages",
+                        "models": ["claude-sonnet-4-5"],
+                        "key": "sk-ant-test-key",
+                        "network_policy": {
+                            "mode": "direct",
+                            "strict_egress_lock": false
+                        },
+                        "enabled": true
+                    }))
+                    .unwrap();
+                    let pinned_id = conn.model_id(0);
+                    crate::connections::persist(&[conn]).unwrap();
+
+                    // 1) Pinned /v1/messages forwards custom anthropic-version & anthropic-beta cleanly.
+                    let mut headers = HeaderMap::new();
+                    headers.insert(
+                        "anthropic-version",
+                        axum::http::HeaderValue::from_static("2024-10-22"),
+                    );
+                    headers.insert(
+                        "anthropic-beta",
+                        axum::http::HeaderValue::from_static(
+                            "prompt-caching-2024-07-31,interleaved-thinking-2025-05-14",
+                        ),
+                    );
+                    let resp = local_proxy_with_trace(
+                        app.clone(),
+                        "/v1/messages".parse().unwrap(),
+                        headers.clone(),
+                        axum::body::Bytes::from(
+                            json!({"model": pinned_id, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]})
+                                .to_string(),
+                        ),
+                        None,
+                    )
+                    .await;
+                    assert_eq!(resp.status(), StatusCode::OK);
+
+                    // 2) Pooled pool/<model> on /v1/messages forwards the same headers cleanly.
+                    let resp_pool = local_proxy_with_trace(
+                        app.clone(),
+                        "/v1/messages".parse().unwrap(),
+                        headers,
+                        axum::body::Bytes::from(
+                            json!({"model": "pool/claude-sonnet-4-5", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]})
+                                .to_string(),
+                        ),
+                        None,
+                    )
+                    .await;
+                    assert_eq!(resp_pool.status(), StatusCode::OK);
+
+                    // 3) Omitting anthropic-version falls back to 2023-06-01 (single header).
+                    let resp_default = local_proxy_with_trace(
+                        app.clone(),
+                        "/v1/messages".parse().unwrap(),
+                        HeaderMap::new(),
+                        axum::body::Bytes::from(
+                            json!({"model": "pool/claude-sonnet-4-5", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]})
+                                .to_string(),
+                        ),
+                        None,
+                    )
+                    .await;
+                    assert_eq!(resp_default.status(), StatusCode::OK);
+
+                    let seen = captured.lock().unwrap().clone();
+                    assert_eq!(seen.len(), 3, "expected 3 upstream hits");
+                    for idx in [0, 1] {
+                        let lower = seen[idx].to_ascii_lowercase();
+                        assert_eq!(
+                            lower.matches("anthropic-version:").count(),
+                            1,
+                            "must send exactly one anthropic-version header: {}",
+                            seen[idx]
+                        );
+                        assert!(lower.contains("anthropic-version: 2024-10-22\r\n"), "req={}", seen[idx]);
+                        assert!(
+                            lower.contains("anthropic-beta: prompt-caching-2024-07-31,interleaved-thinking-2025-05-14\r\n"),
+                            "req={}",
+                            seen[idx]
+                        );
+                    }
+                    let lower_def = seen[2].to_ascii_lowercase();
+                    assert_eq!(lower_def.matches("anthropic-version:").count(), 1);
+                    assert!(lower_def.contains("anthropic-version: 2023-06-01\r\n"));
+                    assert!(!lower_def.contains("anthropic-beta:"));
+
+                    server.abort();
                 });
         });
     }
