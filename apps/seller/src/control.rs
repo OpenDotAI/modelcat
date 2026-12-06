@@ -54,6 +54,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/launcher/agy/launch", post(launcher_agy_launch))
         .route("/api/launcher/codex/preview", post(launcher_codex_preview))
         .route("/api/launcher/codex/launch", post(launcher_codex_launch))
+        .route("/api/launcher/claude/preview", post(launcher_claude_preview))
+        .route("/api/launcher/claude/launch", post(launcher_claude_launch))
         .route("/api/inference/test", post(connections::trial))
         .route("/api/config", get(config).post(save_config))
         .route("/api/warmup/run", post(run_warmup))
@@ -1865,6 +1867,54 @@ async fn launcher_codex_launch(
     }
 }
 
+async fn launcher_claude_preview(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(req): Json<crate::agy_launcher::AgyLaunchRequest>,
+) -> Response {
+    let base_url = launcher_base_url(&headers);
+    match crate::agy_launcher::build_claude_launch_plan(
+        std::path::Path::new(&req.project_dir),
+        &base_url,
+        &app.api_token,
+        req.model.as_deref(),
+        &req.extra_args,
+    ) {
+        Ok(plan) => ([("cache-control", "no-store")], Json(plan)).into_response(),
+        Err(err) => error(err),
+    }
+}
+
+async fn launcher_claude_launch(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(req): Json<crate::agy_launcher::AgyLaunchRequest>,
+) -> Response {
+    let base_url = launcher_base_url(&headers);
+    let plan = match crate::agy_launcher::build_claude_launch_plan(
+        std::path::Path::new(&req.project_dir),
+        &base_url,
+        &app.api_token,
+        req.model.as_deref(),
+        &req.extra_args,
+    ) {
+        Ok(plan) => plan,
+        Err(err) => return error(err),
+    };
+    let terminal = match req.terminal {
+        Some(term) => term,
+        None => {
+            let detected = crate::agy_launcher::detect_terminals();
+            resolve_preferred_terminal(&app, &detected).await
+        }
+    };
+    let launchers_dir = app.data_dir_path().join("launchers");
+    match crate::agy_launcher::launch_in_terminal(terminal, &plan, &launchers_dir) {
+        Ok(()) => Json(json!({"ok": true, "terminal": terminal})).into_response(),
+        Err(err) => error(err),
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct ClaudeKey {
     key: String,
@@ -2579,6 +2629,61 @@ mod compatibility_tests {
                         .shell_command
                         .contains("base_url=\"http://127.0.0.1:19701/v1\""));
                     assert!(plan.shell_command.contains("-m 'gpt-5.4'"));
+                });
+        });
+    }
+
+    #[test]
+    fn claude_launcher_preview_route_returns_no_store_and_masked_command() {
+        crate::testenv::with_temp_data_dir("claude-launcher-preview", || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let app = App::open_for_mode(false).await.unwrap();
+                    let project_dir = app.data_dir_path().join("proj");
+                    std::fs::create_dir_all(&project_dir).unwrap();
+
+                    let mut headers = HeaderMap::new();
+                    headers.insert(
+                        axum::http::header::HOST,
+                        axum::http::HeaderValue::from_static("127.0.0.1:19701"),
+                    );
+                    let resp = launcher_claude_preview(
+                        State(app.clone()),
+                        headers,
+                        Json(crate::agy_launcher::AgyLaunchRequest {
+                            project_dir: project_dir.display().to_string(),
+                            model: Some("my/claude-sonnet-4-5".into()),
+                            terminal: None,
+                            extra_args: vec!["--print".into()],
+                        }),
+                    )
+                    .await;
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    assert_eq!(
+                        resp.headers()
+                            .get(axum::http::header::CACHE_CONTROL)
+                            .and_then(|v| v.to_str().ok()),
+                        Some("no-store")
+                    );
+                    let bytes = axum::body::to_bytes(resp.into_body(), 8192).await.unwrap();
+                    let plan: crate::agy_launcher::AgyLaunchPlan =
+                        serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(plan.base_url, "http://127.0.0.1:19701");
+                    assert!(plan.shell_command.contains(&app.api_token));
+                    assert!(plan.display_command.contains("ANTHROPIC_API_KEY='••••'"));
+                    assert!(!plan.display_command.contains(&app.api_token));
+                    assert!(plan
+                        .shell_command
+                        .contains("ANTHROPIC_BASE_URL='http://127.0.0.1:19701'"));
+                    assert!(plan
+                        .shell_command
+                        .contains("ANTHROPIC_MODEL='my/claude-sonnet-4-5'"));
+                    assert!(plan
+                        .shell_command
+                        .contains("claude --model 'my/claude-sonnet-4-5' '--print'"));
                 });
         });
     }

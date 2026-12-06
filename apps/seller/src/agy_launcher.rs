@@ -155,7 +155,7 @@ pub struct AgyLaunchRequest {
 }
 
 /// Fully constructed, zero-config-mutation ephemeral CLI launch specification
-/// (shared by AGY and Codex managed launchers).
+/// (shared by AGY, Codex, and Claude Code managed launchers).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgyLaunchPlan {
     pub project_dir: String,
@@ -180,6 +180,15 @@ struct EphemeralAgySettings<'a> {
 #[derive(Serialize)]
 struct EphemeralCodexSettings<'a> {
     model_provider: &'static str,
+    base_url: String,
+    env_key: &'static str,
+    wire_api: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct EphemeralClaudeSettings<'a> {
     base_url: String,
     env_key: &'static str,
     wire_api: &'static str,
@@ -415,6 +424,60 @@ pub fn build_codex_launch_plan(
     })
 }
 
+/// Construct an ephemeral Claude Code CLI launch plan using session-scoped
+/// `ANTHROPIC_BASE_URL` / `ANTHROPIC_API_KEY` environment variables.
+///
+/// This function NEVER opens, reads, or modifies `~/.claude/`.
+pub fn build_claude_launch_plan(
+    project_dir: &Path,
+    base_url: &str,
+    api_key: &str,
+    model: Option<&str>,
+    extra_args: &[String],
+) -> Result<AgyLaunchPlan> {
+    let validated = validate_launch_inputs(project_dir, base_url, api_key, model, extra_args)?;
+
+    let settings = EphemeralClaudeSettings {
+        base_url: validated.base_url.clone(),
+        env_key: "ANTHROPIC_API_KEY",
+        wire_api: "messages",
+        model: validated.model,
+    };
+    let settings_json =
+        serde_json::to_string(&settings).context("failed to serialize ephemeral Claude settings")?;
+
+    let mut env = BTreeMap::new();
+    env.insert("ANTHROPIC_API_KEY".to_string(), api_key.to_string());
+    env.insert("ANTHROPIC_BASE_URL".to_string(), validated.base_url.clone());
+    if let Some(m) = validated.model {
+        env.insert("ANTHROPIC_MODEL".to_string(), m.to_string());
+    }
+
+    let mut masked_env = env.clone();
+    masked_env.insert("ANTHROPIC_API_KEY".to_string(), "••••".to_string());
+
+    let mut argv = Vec::with_capacity(1 + usize::from(validated.model.is_some()) * 2 + extra_args.len());
+    argv.push("claude".to_string());
+    if let Some(m) = validated.model {
+        argv.push("--model".to_string());
+        argv.push(m.to_string());
+    }
+    argv.extend(extra_args.iter().cloned());
+
+    let shell_command = format_plan_shell_command(validated.project_dir, &env, &argv);
+    let display_command = format_plan_shell_command(validated.project_dir, &masked_env, &argv);
+
+    Ok(AgyLaunchPlan {
+        project_dir: validated.project_dir.to_string(),
+        base_url: validated.base_url,
+        settings_json,
+        env,
+        argv,
+        shell_command,
+        display_command,
+    })
+}
+
 const STALE_EPHEMERAL_SCRIPT_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 const CMUX_BOOT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const CMUX_BOOT_POLL_ATTEMPTS: usize = 20;
@@ -469,7 +532,7 @@ pub fn write_ephemeral_script(launchers_dir: &Path, plan: &AgyLaunchPlan) -> Res
         if value.trim().is_empty() {
             bail!("launch plan env {key} must not be empty");
         }
-        if key == "GOOGLE_GEMINI_BASE_URL" {
+        if key == "GOOGLE_GEMINI_BASE_URL" || key == "ANTHROPIC_BASE_URL" {
             let _ = normalize_base_url(value)?;
         }
     }
@@ -662,6 +725,8 @@ fn cmux_workspace_name(project_dir: &str, script_path: &Path) -> String {
                 Some("Codex")
             } else if lower.starts_with("agy-") || lower == "agy.command" {
                 Some("AGY")
+            } else if lower.starts_with("claude-") || lower == "claude.command" {
+                Some("Claude")
             } else {
                 None
             }
@@ -1039,6 +1104,18 @@ fn format_exec_argv(argv: &[String]) -> String {
         if argv.len() >= 7 && argv[5] == "-m" {
             out.push_str(&format!(" -m {}", posix_shell_quote(&argv[6])));
             idx = 7;
+        }
+        for arg in &argv[idx..] {
+            out.push(' ');
+            out.push_str(&posix_shell_quote(arg));
+        }
+        out
+    } else if argv.first().map(String::as_str) == Some("claude") {
+        let mut out = String::from("claude");
+        let mut idx = 1;
+        if argv.len() >= 3 && argv[1] == "--model" {
+            out.push_str(&format!(" --model {}", posix_shell_quote(&argv[2])));
+            idx = 3;
         }
         for arg in &argv[idx..] {
             out.push(' ');
@@ -1962,6 +2039,17 @@ mod tests {
             ["new-workspace", "--name", "AGY · repo"]
         );
 
+        let claude_spec = build_cmux_cli_spec(
+            cmux_bin,
+            "/Volumes/Lexar SSD/Dev/modelcat/repo",
+            Path::new("/tmp/claude-4321.command"),
+        )
+        .unwrap();
+        assert_eq!(
+            claude_spec.args[0..3],
+            ["new-workspace", "--name", "Claude · repo"]
+        );
+
         let generic_spec = build_cmux_cli_spec(
             cmux_bin,
             "/Users/creek/workspace",
@@ -1994,5 +2082,216 @@ mod tests {
             empty_spec.args[0..3],
             ["new-workspace", "--name", "ModelCat"]
         );
+    }
+
+    #[test]
+    fn build_claude_launch_plan_escapes_masks_key_and_includes_base_url_and_model() {
+        let root = TempDirGuard::new("claude-plan");
+        let project = root.path().join("my 'claude' repo");
+        fs::create_dir_all(&project).unwrap();
+
+        let secret = "mc-claude-'secret'-54321";
+        let plan = build_claude_launch_plan(
+            &project,
+            "http://127.0.0.1:19701///",
+            secret,
+            Some("my/claude-sonnet-4-5"),
+            &["--print".to_string(), "explain 'diff'".to_string()],
+        )
+        .unwrap();
+
+        assert_eq!(plan.base_url, "http://127.0.0.1:19701");
+        assert_eq!(plan.project_dir, project.to_str().unwrap());
+        assert_eq!(plan.env.len(), 3);
+        assert_eq!(
+            plan.env.get("ANTHROPIC_API_KEY").map(String::as_str),
+            Some(secret)
+        );
+        assert_eq!(
+            plan.env.get("ANTHROPIC_BASE_URL").map(String::as_str),
+            Some("http://127.0.0.1:19701")
+        );
+        assert_eq!(
+            plan.env.get("ANTHROPIC_MODEL").map(String::as_str),
+            Some("my/claude-sonnet-4-5")
+        );
+        assert_eq!(
+            plan.argv,
+            vec![
+                "claude",
+                "--model",
+                "my/claude-sonnet-4-5",
+                "--print",
+                "explain 'diff'",
+            ]
+        );
+
+        let expected_dir = posix_shell_quote(project.to_str().unwrap());
+        assert!(plan.shell_command.starts_with(&format!("cd {expected_dir} && ")));
+        assert!(plan
+            .shell_command
+            .contains("ANTHROPIC_API_KEY='mc-claude-'\\''secret'\\''-54321'"));
+        assert!(plan
+            .shell_command
+            .contains("ANTHROPIC_BASE_URL='http://127.0.0.1:19701'"));
+        assert!(plan
+            .shell_command
+            .contains("ANTHROPIC_MODEL='my/claude-sonnet-4-5'"));
+        assert!(plan.shell_command.contains(
+            "claude --model 'my/claude-sonnet-4-5' '--print' 'explain '\\''diff'\\'''"
+        ));
+
+        // Display command masks the secret and NEVER leaks any part of api_key.
+        assert!(plan.display_command.contains("ANTHROPIC_API_KEY='••••'"));
+        assert!(plan
+            .display_command
+            .contains("ANTHROPIC_BASE_URL='http://127.0.0.1:19701'"));
+        assert!(plan
+            .display_command
+            .contains("ANTHROPIC_MODEL='my/claude-sonnet-4-5'"));
+        assert!(!plan.display_command.contains(secret));
+        assert!(!plan.display_command.contains("mc-claude"));
+        assert!(!plan.settings_json.contains(secret));
+    }
+
+    #[test]
+    fn build_claude_launch_plan_omits_model_when_none_or_blank_and_rejects_invalid_inputs() {
+        let root = TempDirGuard::new("claude-plan-nomodel");
+        for model in [None, Some(""), Some("   ")] {
+            let plan = build_claude_launch_plan(
+                root.path(),
+                "https://gateway.example.com/",
+                "claude-key",
+                model,
+                &[],
+            )
+            .unwrap();
+            assert_eq!(plan.base_url, "https://gateway.example.com");
+            assert_eq!(plan.env.len(), 2);
+            assert!(!plan.env.contains_key("ANTHROPIC_MODEL"));
+            assert_eq!(plan.argv, vec!["claude"]);
+            assert!(plan
+                .shell_command
+                .contains("ANTHROPIC_BASE_URL='https://gateway.example.com'"));
+            assert!(plan.shell_command.ends_with(" claude"));
+            assert!(plan.display_command.contains("ANTHROPIC_API_KEY='••••'"));
+            assert!(!plan.display_command.contains("claude-key"));
+        }
+
+        let missing = root.path().join("nope");
+        let file = root.path().join("not-a-dir.txt");
+        fs::write(&file, b"hello").unwrap();
+        assert!(build_claude_launch_plan(&missing, "http://127.0.0.1:19701", "k", None, &[]).is_err());
+        assert!(build_claude_launch_plan(&file, "http://127.0.0.1:19701", "k", None, &[]).is_err());
+        assert!(build_claude_launch_plan(root.path(), "http://127.0.0.1:19701", "  ", None, &[]).is_err());
+        assert!(build_claude_launch_plan(root.path(), "ftp://127.0.0.1:19701", "k", None, &[]).is_err());
+        assert!(build_claude_launch_plan(root.path(), "http://127.0.0.1:19701", "k\n", None, &[]).is_err());
+        assert!(build_claude_launch_plan(root.path(), "http://127.0.0.1:19701", "k", Some("bad\0model"), &[]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ephemeral_script_executes_claude_plan_and_never_touches_claude_settings() {
+        let _home_lock = crate::codex_catalog::HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = TempDirGuard::new("claude-exec-e2e");
+        let fake_home = root.path().join("home");
+        let claude_dir = fake_home.join(".claude");
+        let settings_file = claude_dir.join("settings.json");
+        let project = root.path().join("claude 'proj'");
+        let launchers = root.path().join("launchers");
+        let fake_bin = root.path().join("fake-bin");
+        let capture = root.path().join("captured.txt");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&fake_bin).unwrap();
+
+        let sentinel = br#"{"sentinel":true,"model":"original"}"#;
+        fs::write(&settings_file, sentinel).unwrap();
+
+        let fake_claude = fake_bin.join("claude");
+        let fake_claude_body = format!(
+            "#!/bin/sh\n\
+             {{\n\
+               printf 'PWD=%s\\n' \"$PWD\"\n\
+               printf 'KEY=%s\\n' \"$ANTHROPIC_API_KEY\"\n\
+               printf 'URL=%s\\n' \"$ANTHROPIC_BASE_URL\"\n\
+               printf 'MODEL=%s\\n' \"$ANTHROPIC_MODEL\"\n\
+               printf 'ARGC=%s\\n' \"$#\"\n\
+               for arg in \"$@\"; do\n\
+                 printf 'ARG=%s\\n' \"$arg\"\n\
+               done\n\
+             }} > {out}\n",
+            out = posix_shell_quote(capture.to_str().unwrap())
+        );
+        fs::write(&fake_claude, fake_claude_body).unwrap();
+        fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let original_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &fake_home);
+
+        let secret = "sk-claude-'quote'-77";
+        let run_res = (|| -> Result<(PathBuf, std::process::ExitStatus)> {
+            let plan = build_claude_launch_plan(
+                &project,
+                "http://127.0.0.1:19701/",
+                secret,
+                Some("my/claude-sonnet-4-5"),
+                &["--verbose".to_string()],
+            )?;
+            let script = write_ephemeral_script(&launchers, &plan)?;
+            let mode = fs::metadata(&script)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+            assert!(
+                script
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.starts_with("claude-") && n.ends_with(".command"))
+            );
+            let syntax = Command::new("/bin/sh").arg("-n").arg(&script).status()?;
+            assert!(syntax.success());
+
+            let path_env = format!(
+                "{}:{}",
+                fake_bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let status = Command::new("/bin/sh")
+                .arg(&script)
+                .env("PATH", path_env)
+                .status()?;
+            Ok((script, status))
+        })();
+
+        if let Some(prev) = original_home {
+            std::env::set_var("HOME", prev);
+        } else {
+            std::env::remove_var("HOME");
+        }
+
+        let (script, status) = run_res.unwrap();
+        assert!(status.success());
+        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        while script.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(!script.exists(), "ephemeral claude script must self-delete");
+        assert_eq!(
+            fs::read(&settings_file).unwrap().as_slice(),
+            sentinel,
+            "~/.claude/settings.json must remain untouched"
+        );
+
+        let captured = fs::read_to_string(&capture).unwrap();
+        let canonical_project = fs::canonicalize(&project).unwrap();
+        assert!(captured.contains(&format!("PWD={}\n", canonical_project.display())));
+        assert!(captured.contains(&format!("KEY={secret}\n")));
+        assert!(captured.contains("URL=http://127.0.0.1:19701\n"));
+        assert!(captured.contains("MODEL=my/claude-sonnet-4-5\n"));
+        assert!(captured.contains("ARGC=3\n"));
+        assert!(captured.contains("ARG=--model\n"));
+        assert!(captured.contains("ARG=my/claude-sonnet-4-5\n"));
+        assert!(captured.contains("ARG=--verbose\n"));
     }
 }

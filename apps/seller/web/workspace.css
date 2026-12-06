@@ -2939,9 +2939,10 @@ input, textarea { caret-color: var(--input-focus); }
 }
 .tool-switcher {
     background: var(--canvas);
-    min-width: min(100%, 22rem);
+    grid-template-columns: repeat(3, minmax(0, auto));
+    min-width: min(100%, 28rem);
 }
-.tool-switcher > button { padding: .38rem .95rem; font-size: .92rem; }
+.tool-switcher > button { padding: .38rem .85rem; font-size: .9rem; white-space: nowrap; }
 .tool-badge-sub {
     font-size: .75rem;
     font-weight: 500;
@@ -3366,6 +3367,11 @@ input, textarea { caret-color: var(--input-focus); }
 
 @media (max-width: 780px) {
     .launcher-fields { grid-template-columns: minmax(0, 1fr); }
+    .tool-switcher { min-width: 0; width: 100%; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .tool-switcher > button { padding: .38rem .5rem; font-size: .85rem; }
+}
+@media (max-width: 560px) {
+    .tool-switcher .tool-badge-sub { display: none; }
 }
 
 /* ==========================================================================

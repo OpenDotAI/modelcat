@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ModelCat</title>
-<link rel="stylesheet" href="workspace.css?v=ux18">
+<link rel="stylesheet" href="workspace.css?v=ux19">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <script>
 window.MODELCAT_BASE_PATH = (() => {
@@ -932,10 +932,10 @@ window.modelcatApiUrl = (path) => {
 </section>
 
 <!-- ======================================================================
-     TAB 7: 本地调用 (Compact AGY / Codex 启动台 + Original 客户端接入 & 调试)
+     TAB 7: 本地调用 (Compact AGY / Codex / Claude Code 启动台 + Original 客户端接入 & 调试)
      ====================================================================== -->
 <div class="launcher-stack" id="agy-launcher" data-tab-pane="local" hidden>
-    <section class="launcher-hero" aria-label="AGY / Codex 一体化启动台">
+    <section class="launcher-hero" aria-label="AGY / Codex / Claude Code 一体化启动台">
         <div class="launcher-hero-head">
             <div class="segments tool-switcher" id="launcher-tool-switcher" role="group" aria-label="选择开发工具">
                 <button type="button" data-tool="agy" aria-pressed="true">
@@ -944,8 +944,11 @@ window.modelcatApiUrl = (path) => {
                 <button type="button" data-tool="codex" aria-pressed="false">
                     Codex <span class="tool-badge-sub">OpenAI</span>
                 </button>
+                <button type="button" data-tool="claude" aria-pressed="false">
+                    Claude Code <span class="tool-badge-sub">Anthropic</span>
+                </button>
             </div>
-            <span class="zero-mutation-tag" data-icon="shield" title="仅在本次终端会话中通过环境变量注入 ModelCat 端点与会话凭据，绝不修改本机 ~/.codex 或 ~/.gemini 全局配置">零配置入侵 · 会话级注入</span>
+            <span class="zero-mutation-tag" data-icon="shield" title="仅在本次终端会话中通过环境变量注入 ModelCat 端点与会话凭据，绝不修改本机 ~/.gemini、~/.codex 或 ~/.claude 全局配置">零配置入侵 · 会话级注入</span>
         </div>
 
         <p id="launcher-remote-notice" class="launcher-remote-notice" role="status" hidden>当前连接远程节点：请点击「复制托管命令」并在本机终端运行</p>
@@ -995,7 +998,7 @@ window.modelcatApiUrl = (path) => {
             <div id="launcher-readiness" class="launcher-readiness" aria-label="启动就绪检查">
                 <button type="button" class="readiness-node" id="readiness-account" data-state="todo">
                     <span class="readiness-dot" aria-hidden="true"></span>
-                    <span class="readiness-label">账号池</span>
+                    <span class="readiness-label">模型来源</span>
                     <span class="readiness-value" id="readiness-account-value">检查中</span>
                 </button>
                 <span class="readiness-connector" id="readiness-conn-1" aria-hidden="true"></span>
@@ -1145,7 +1148,7 @@ window.modelcatApiUrl = (path) => {
 <script src="request-history.js?v=ux5"></script>
 <script src="visuals.js?v=ux6"></script>
 <script src="connections.js?v=ux15"></script>
-<script src="launcher.js?v=ux6"></script>
+<script src="launcher.js?v=ux7"></script>
 <script>
 const $ = s => document.querySelector(s);
 let token = sessionStorage.getItem('node-token') || '';

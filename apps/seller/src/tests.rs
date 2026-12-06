@@ -7420,3 +7420,216 @@ fn cat_platform_account_summary_hardening_disabled_parsing_and_config_origin_cle
         });
     });
 }
+
+#[test]
+fn claude_messages_and_count_tokens_route_to_messages_and_cat_platform_self_free() {
+    crate::testenv::with_temp_data_dir("claude-messages-routing", || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            use axum::{body::Body, extract::Request, http::{HeaderMap, StatusCode}, routing::{get, post}, Json, Router};
+            use serde_json::Value;
+            use std::sync::Arc;
+            use tokio::sync::Mutex;
+            use tower::ServiceExt;
+
+            let hits: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+            let h1 = hits.clone();
+            let h2 = hits.clone();
+
+            let upstream_router = Router::new()
+                .route(
+                    "/v1/models",
+                    get(|| async { Json(json!({"data": [{"id": "claude-sonnet-4-5"}]})) }),
+                )
+                .route(
+                    "/v1/messages",
+                    post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                        let hits = h1.clone();
+                        async move {
+                            assert!(headers.get("x-api-key").is_some(), "expected x-api-key header");
+                            hits.lock()
+                                .await
+                                .push(("/v1/messages".into(), body["model"].as_str().map(str::to_owned)));
+                            Json(json!({
+                                "id": "msg_1",
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [{"type": "text", "text": "OK"}],
+                                "usage": {"input_tokens": 5, "output_tokens": 2}
+                            }))
+                        }
+                    }),
+                )
+                .route(
+                    "/v1/messages/count_tokens",
+                    post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                        let hits = h2.clone();
+                        async move {
+                            assert!(headers.get("x-api-key").is_some(), "expected x-api-key header");
+                            hits.lock().await.push((
+                                "/v1/messages/count_tokens".into(),
+                                body["model"].as_str().map(str::to_owned),
+                            ));
+                            Json(json!({"input_tokens": 12}))
+                        }
+                    }),
+                )
+                .route(
+                    "/market/api/buyer/models",
+                    get(|| async {
+                        Json(json!({
+                            "currency": "USD",
+                            "self_free": [{
+                                "id": "my/claude-sonnet-4-5",
+                                "canonical_model": "claude-sonnet-4-5",
+                                "lane": "self_free",
+                                "wires": ["messages"],
+                                "online": true
+                            }],
+                            "market_paid": []
+                        }))
+                    }),
+                );
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, upstream_router).await.unwrap();
+            });
+            let origin = format!("http://{addr}");
+
+            let app = App::open_for_mode(false).await.unwrap();
+            let router = crate::control::router(app.clone());
+
+            // 1. Add a Protocol::Messages connection
+            let resp_msg_conn = router
+                .clone()
+                .oneshot(
+                    Request::post("/api/connections")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "label": "Anthropic Direct",
+                                "protocol": "messages",
+                                "base": format!("{origin}/v1"),
+                                "key": "sk-ant-test-key"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp_msg_conn.status(), StatusCode::OK);
+
+            // 2. Add a CatPlatform connection with self_free my/claude-sonnet-4-5 on wire=messages
+            let resp_cat_conn = router
+                .clone()
+                .oneshot(
+                    Request::post("/api/connections")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "label": "CAT 平台",
+                                "protocol": "cat_platform",
+                                "base": origin,
+                                "key": "sk-cat-override-claude",
+                                "cat_key_mode": "override"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp_cat_conn.status(), StatusCode::OK);
+            let cat_view: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp_cat_conn.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let cat_claude_pin = cat_view["models"][0]["id"].as_str().unwrap().to_owned();
+
+            // 3. Call /v1/messages & /v1/messages/count_tokens with bare model name (Protocol::Messages)
+            let r1 = router
+                .clone()
+                .oneshot(
+                    Request::post("/v1/messages")
+                        .header("x-api-key", &app.api_token)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({"model": "claude-sonnet-4-5", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]}).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r1.status(), StatusCode::OK);
+
+            let r2 = router
+                .clone()
+                .oneshot(
+                    Request::post("/v1/messages/count_tokens")
+                        .header("x-api-key", &app.api_token)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({"model": "claude-sonnet-4-5", "messages": [{"role": "user", "content": "hi"}]}).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r2.status(), StatusCode::OK);
+
+            // 4. Call /v1/messages with pinned CAT self_free my/claude-sonnet-4-5 -> 200 & model rewritten to my/claude-sonnet-4-5
+            let r3 = router
+                .clone()
+                .oneshot(
+                    Request::post("/v1/messages")
+                        .header("x-api-key", &app.api_token)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({"model": cat_claude_pin, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]}).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r3.status(), StatusCode::OK);
+
+            // 5. Call /v1/messages/count_tokens with pinned CAT model -> clean 404 (not 400 protocol mismatch)
+            let r4 = router
+                .clone()
+                .oneshot(
+                    Request::post("/v1/messages/count_tokens")
+                        .header("x-api-key", &app.api_token)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({"model": cat_claude_pin, "messages": [{"role": "user", "content": "hi"}]}).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r4.status(), StatusCode::NOT_FOUND);
+
+            let recorded = hits.lock().await.clone();
+            assert_eq!(
+                recorded,
+                vec![
+                    ("/v1/messages".into(), Some("claude-sonnet-4-5".into())),
+                    ("/v1/messages/count_tokens".into(), Some("claude-sonnet-4-5".into())),
+                    ("/v1/messages".into(), Some("my/claude-sonnet-4-5".into())),
+                ]
+            );
+
+            server.abort();
+        });
+    });
+}

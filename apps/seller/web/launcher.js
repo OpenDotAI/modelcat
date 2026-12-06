@@ -40,6 +40,7 @@
     const STORAGE_RECENT_KEY = 'modelcat.launcher.recentDirs';
     const STORAGE_MODEL_PREFIX = 'modelcat.launcher.model.';
     const AUTO_MODEL_SENTINEL = '__auto__';
+    const VALID_TOOLS = ['agy', 'codex', 'claude'];
 
     let api = null;
     let notify = () => {};
@@ -48,8 +49,8 @@
     let hostTargetMode = '';
 
     const storedTool = readStorage(STORAGE_TOOL_KEY);
-    let activeTool = storedTool === 'codex' ? 'codex' : 'agy';
-    let userPickedTool = storedTool === 'agy' || storedTool === 'codex';
+    let activeTool = VALID_TOOLS.includes(storedTool) ? storedTool : 'agy';
+    let userPickedTool = VALID_TOOLS.includes(storedTool);
     let smartDefaultApplied = false;
     let terminals = [];
     let selectedTerminal = '';
@@ -65,16 +66,90 @@
     let lastValidPlan = false;
     let hasUsableAccount = false;
     let hasAnyToolAccount = false;
-    let latestAccountStats = { total: 0, enabled: 0, disabled: 0, healthy: 0, cooling: 0, authFailed: 0, issues: 0 };
+    let latestAccountStats = {
+        total: 0,
+        enabled: 0,
+        disabled: 0,
+        healthy: 0,
+        cooling: 0,
+        authFailed: 0,
+        issues: 0,
+        oauthCount: 0,
+        apiCount: 0,
+        catCount: 0,
+        catSelfFreeCount: 0,
+        catPaidCount: 0,
+        hasDirect: false,
+    };
     let cmdExpanded = false;
     let launching = false;
     let copying = false;
     let statusTimer = 0;
     let copyTimer = 0;
 
-    const isAgyConn = conn => conn?.protocol === 'antigravity' || conn?.protocol === 'gemini_api_key';
-    const isCodexConn = conn => conn?.source_kind === 'oauth_codex'
-        || (!conn?.source_kind && Boolean(conn?.oauth && conn?.protocol === 'responses'));
+    const isCatConn = conn => conn?.protocol === 'cat_platform';
+    const isOAuthConn = conn => Boolean(
+        conn?.oauth
+        || conn?.protocol === 'antigravity'
+        || conn?.source_kind === 'oauth_codex'
+        || conn?.source_kind === 'oauth_antigravity'
+        || conn?.source_kind === 'oauth_claude'
+    );
+    const isOfficialApiConn = conn => !isOAuthConn(conn) && (
+        conn?.source_kind === 'openai_api'
+        || conn?.source_kind === 'anthropic_api'
+        || conn?.source_kind === 'gemini_api'
+        || conn?.protocol === 'gemini_api_key'
+    );
+
+    function isDirectToolConn(conn, tool) {
+        if (!conn || isCatConn(conn)) return false;
+        if (tool === 'agy') {
+            return conn.protocol === 'antigravity' || conn.protocol === 'gemini_api_key';
+        }
+        if (tool === 'codex') {
+            return conn.source_kind === 'oauth_codex' || conn.protocol === 'responses';
+        }
+        if (tool === 'claude') {
+            return conn.source_kind === 'oauth_claude' || conn.protocol === 'messages';
+        }
+        return false;
+    }
+
+    function catModelMatchesTool(model, tool) {
+        const wires = Array.isArray(model?.wires)
+            ? model.wires.map(w => String(w || '').toLowerCase()).filter(Boolean)
+            : (model?.wire ? [String(model.wire).toLowerCase()] : []);
+        const expectedWire = tool === 'agy' ? 'gemini' : (tool === 'codex' ? 'responses' : 'messages');
+        if (wires.length > 0) return wires.includes(expectedWire);
+        const raw = String(model?.name || model?.invoke_model || '').toLowerCase();
+        if (!raw) return false;
+        if (tool === 'agy') return raw.includes('gemini');
+        if (tool === 'codex') return /(^|\/)(gpt-|codex|o[134](-|$))/.test(raw);
+        if (tool === 'claude') return raw.includes('claude');
+        return false;
+    }
+
+    function isCatModelUsable(model) {
+        return model?.available !== false && model?.online !== false;
+    }
+
+    function isCatSelfFree(model) {
+        return model?.source === 'self_free'
+            || String(model?.invoke_model || model?.name || '').startsWith('my/');
+    }
+
+    function getClaudeApiInfo(snapshot) {
+        const raw = snapshot?.claude_api;
+        const models = (raw && !raw.error && Array.isArray(raw.models))
+            ? raw.models.map(m => String(m || '').trim()).filter(Boolean)
+            : [];
+        return {
+            exists: models.length > 0,
+            active: models.length > 0 && !raw.paused,
+            models,
+        };
+    }
 
     function isAllAuthFailed() {
         return hasUsableAccount
@@ -96,11 +171,24 @@
     }
 
     function toolLabel(tool = activeTool) {
-        return tool === 'codex' ? 'Codex' : 'AGY';
+        if (tool === 'codex') return 'Codex';
+        if (tool === 'claude') return 'Claude Code';
+        return 'AGY';
     }
 
     function endpointBase(tool = activeTool) {
-        return tool === 'codex' ? '/api/launcher/codex' : '/api/launcher/agy';
+        if (tool === 'codex') return '/api/launcher/codex';
+        if (tool === 'claude') return '/api/launcher/claude';
+        return '/api/launcher/agy';
+    }
+
+    function openModelConfig(forAdd = false) {
+        if (forAdd) {
+            callbacks.openPool?.('all', 'picker');
+            return;
+        }
+        const filter = (activeTool === 'claude' || !latestAccountStats.hasDirect) ? 'all' : activeTool;
+        callbacks.openPool?.(filter, null);
     }
 
     function readStorage(key) {
@@ -167,6 +255,15 @@
             ];
             if (model) cmd.push('-m', shellQuote(model));
             parts.push(cmd.join(' '));
+        } else if (activeTool === 'claude') {
+            const cmd = [
+                'ANTHROPIC_API_KEY=' + shellQuote(apiKey),
+                'ANTHROPIC_BASE_URL=' + shellQuote(origin),
+            ];
+            if (model) cmd.push('ANTHROPIC_MODEL=' + shellQuote(model));
+            cmd.push('claude');
+            if (model) cmd.push('--model', shellQuote(model));
+            parts.push(cmd.join(' '));
         } else {
             const settings = { model_provider: 'gemini' };
             if (model) settings.model = model;
@@ -224,32 +321,35 @@
 
         const allAuthFailed = isAllAuthFailed();
 
-        // Node 1: 账号池
+        // Node 1: 模型来源
         if (!latestSnapshot) {
-            setReadinessNode(readinessAccountBtn, readinessAccountValue, 'todo', '检查中', '正在读取账号池');
+            setReadinessNode(readinessAccountBtn, readinessAccountValue, 'todo', '检查中', '正在读取模型来源');
         } else if (allAuthFailed) {
             setReadinessNode(
                 readinessAccountBtn,
                 readinessAccountValue,
                 'error',
                 '需要重新授权',
-                '所有已启用的 ' + toolLabel() + ' 账号均需重新授权，点击管理账号池'
+                '所有已启用的 ' + toolLabel() + ' 来源均需重新授权，点击管理模型配置'
             );
         } else if (hasUsableAccount) {
-            setReadinessNode(
-                readinessAccountBtn,
-                readinessAccountValue,
-                'ready',
-                latestAccountStats.enabled + ' 个可用',
-                '已启用 ' + latestAccountStats.enabled + ' 个 ' + toolLabel() + ' 账号，点击管理账号池'
-            );
+            let readyText = latestAccountStats.enabled + ' 个可用';
+            let readyTitle = '已启用 ' + latestAccountStats.enabled + ' 个 ' + toolLabel() + ' 模型来源，点击管理';
+            if (latestAccountStats.oauthCount === 0 && latestAccountStats.apiCount === 0 && latestAccountStats.catCount > 0) {
+                readyText = latestAccountStats.catSelfFreeCount > 0 ? 'CAT 私有可用' : 'CAT 平台可用';
+                readyTitle = '已就绪 CAT 平台 ' + toolLabel() + ' 模型，点击管理连接';
+            } else if (latestAccountStats.oauthCount === 0 && latestAccountStats.apiCount > 0 && latestAccountStats.catCount === 0) {
+                readyText = latestAccountStats.apiCount > 1 ? (latestAccountStats.apiCount + ' 个 API 可用') : 'API 已就绪';
+                readyTitle = '已启用 ' + latestAccountStats.apiCount + ' 个 ' + toolLabel() + ' API 来源，点击管理';
+            }
+            setReadinessNode(readinessAccountBtn, readinessAccountValue, 'ready', readyText, readyTitle);
         } else if (hasAnyToolAccount) {
             setReadinessNode(
                 readinessAccountBtn,
                 readinessAccountValue,
                 'warn',
                 '已停用',
-                '所有 ' + toolLabel() + ' 账号已停用，点击前往启用'
+                '所有 ' + toolLabel() + ' 模型来源已停用或暂停，点击前往启用'
             );
         } else {
             setReadinessNode(
@@ -257,7 +357,7 @@
                 readinessAccountValue,
                 'warn',
                 '未配置',
-                '尚未配置 ' + toolLabel() + ' 账号，点击前往添加'
+                '尚未配置 ' + toolLabel() + ' 模型来源，点击前往添加'
             );
         }
 
@@ -414,14 +514,14 @@
             launchBtn.title = '当前连接远程节点：请点击「复制托管命令」并在本机终端运行';
             copyBtn.disabled = !api || !accountReady || copying;
             copyBtn.title = allAuthFailed
-                ? '所有已启用账号均需重新授权'
-                : (!hasUsableAccount ? ('请先配置可用的 ' + toolLabel() + ' 账号') : '复制托管命令到本机终端运行');
+                ? '所有已启用模型来源均需重新授权'
+                : (!hasUsableAccount ? ('请先配置可用的 ' + toolLabel() + ' 模型来源') : '复制托管命令到本机终端运行');
         } else {
             launchBtn.disabled = !api || !accountReady || !hasDir || !lastValidPlan || !terminalReady || launching;
             if (allAuthFailed) {
-                launchBtn.title = '所有已启用账号均需重新授权';
+                launchBtn.title = '所有已启用模型来源均需重新授权';
             } else if (!hasUsableAccount) {
-                launchBtn.title = '请先配置并启用至少一个 ' + toolLabel() + ' 账号';
+                launchBtn.title = '请先配置并启用至少一个 ' + toolLabel() + ' 模型来源';
             } else if (!terminalReady) {
                 launchBtn.title = terminalsError || '尚未检测到可用终端，请点击刷新重试';
             } else if (!hasDir) {
@@ -433,8 +533,8 @@
             }
             copyBtn.disabled = !api || !accountReady || !hasDir || !lastValidPlan || copying;
             copyBtn.title = allAuthFailed
-                ? '所有已启用账号均需重新授权'
-                : (!hasUsableAccount ? ('请先配置可用的 ' + toolLabel() + ' 账号') : '');
+                ? '所有已启用模型来源均需重新授权'
+                : (!hasUsableAccount ? ('请先配置可用的 ' + toolLabel() + ' 模型来源') : '');
         }
         updatePrimaryButtonLabel();
         renderReadinessAndCommandBar();
@@ -625,42 +725,111 @@
 
     function computeToolStats(snapshot, tool) {
         const connections = Array.isArray(snapshot?.connections) ? snapshot.connections : [];
-        const predicate = tool === 'codex' ? isCodexConn : isAgyConn;
-        const allTool = connections.filter(predicate);
-        const enabled = allTool.filter(conn => conn.enabled !== false);
+        const directAll = connections.filter(conn => isDirectToolConn(conn, tool));
+        const directEnabled = directAll.filter(conn => conn.enabled !== false);
+
+        const claudeApi = tool === 'claude'
+            ? getClaudeApiInfo(snapshot)
+            : { exists: false, active: false, models: [] };
+
+        const catConns = connections.filter(isCatConn);
+        const catAllForTool = [];
+        const catEnabledForTool = [];
+        let catSelfFreeCount = 0;
+        let catPaidCount = 0;
+
+        for (const conn of catConns) {
+            const matching = (conn.models || []).filter(model => catModelMatchesTool(model, tool));
+            if (!matching.length) continue;
+            catAllForTool.push(conn);
+            if (conn.enabled === false) continue;
+            const usable = matching.filter(isCatModelUsable);
+            if (!usable.length) continue;
+            catEnabledForTool.push(conn);
+            for (const model of usable) {
+                if (isCatSelfFree(model)) catSelfFreeCount += 1;
+                else catPaidCount += 1;
+            }
+        }
+
         let healthy = 0;
         let cooling = 0;
         let authFailed = 0;
-        for (const conn of enabled) {
+        let oauthCount = 0;
+        let apiCount = 0;
+
+        for (const conn of directEnabled) {
+            if (isOAuthConn(conn)) oauthCount += 1;
+            else apiCount += 1;
             const st = conn.pool_health?.status || 'healthy';
             if (st === 'cooldown') cooling += 1;
             else if (st === 'auth_failed') authFailed += 1;
             else healthy += 1;
         }
+
+        if (claudeApi.active) {
+            apiCount += 1;
+            healthy += 1;
+        }
+
+        for (const conn of catEnabledForTool) {
+            const st = conn.pool_health?.status || 'healthy';
+            if (st === 'cooldown') cooling += 1;
+            else if (st === 'auth_failed') authFailed += 1;
+            else healthy += 1;
+        }
+
+        const total = directAll.length + (claudeApi.exists ? 1 : 0) + catAllForTool.length;
+        const enabled = directEnabled.length + (claudeApi.active ? 1 : 0) + catEnabledForTool.length;
+
         return {
-            total: allTool.length,
-            enabled: enabled.length,
-            disabled: allTool.length - enabled.length,
+            total,
+            enabled,
+            disabled: total - enabled,
             healthy,
             cooling,
             authFailed,
             issues: cooling + authFailed,
+            oauthCount,
+            apiCount,
+            catCount: catEnabledForTool.length,
+            catSelfFreeCount,
+            catPaidCount,
+            hasDirect: directAll.length > 0,
         };
     }
 
     function buildModelGroups(snapshot, tool) {
         const connections = Array.isArray(snapshot?.connections) ? snapshot.connections : [];
-        const predicate = tool === 'codex' ? isCodexConn : isAgyConn;
-        const matching = connections.filter(conn => conn.enabled !== false && predicate(conn));
+        const matchingDirect = connections.filter(conn => conn.enabled !== false && isDirectToolConn(conn, tool));
 
-        const pooledCounts = new Map();
+        const pooledMap = new Map();
         const pinnedItems = [];
 
-        for (const conn of matching) {
+        for (const conn of matchingDirect) {
+            const oauth = isOAuthConn(conn);
+            const officialApi = isOfficialApiConn(conn);
+            const customApi = !oauth && !officialApi;
+            const healthyConn = (conn.pool_health?.status || 'healthy') !== 'auth_failed';
             for (const model of conn.models || []) {
                 const rawName = String(model.name || '').replace(/^models\//, '').trim();
                 if (!rawName) continue;
-                pooledCounts.set(rawName, (pooledCounts.get(rawName) || 0) + 1);
+                const entry = pooledMap.get(rawName) || {
+                    count: 0,
+                    hasOAuth: false,
+                    hasOfficialApi: false,
+                    hasCustomApi: false,
+                    hasHealthy: false,
+                    singleLabel: conn.label || '',
+                };
+                entry.count += 1;
+                if (oauth) entry.hasOAuth = true;
+                if (officialApi) entry.hasOfficialApi = true;
+                if (customApi) entry.hasCustomApi = true;
+                if (healthyConn) entry.hasHealthy = true;
+                if (entry.count === 1) entry.singleLabel = conn.label || '';
+                pooledMap.set(rawName, entry);
+
                 pinnedItems.push({
                     value: model.id,
                     label: rawName + ' · ' + conn.label + '（固定单号）',
@@ -668,16 +837,96 @@
             }
         }
 
-        const pooledItems = [...pooledCounts.entries()]
+        if (tool === 'claude') {
+            const claudeApi = getClaudeApiInfo(snapshot);
+            if (claudeApi.active) {
+                for (const rawName of claudeApi.models) {
+                    const entry = pooledMap.get(rawName);
+                    if (entry) {
+                        entry.hasOfficialApi = true;
+                        entry.hasHealthy = true;
+                    } else {
+                        pooledMap.set(rawName, {
+                            count: 1,
+                            hasOAuth: false,
+                            hasOfficialApi: true,
+                            hasCustomApi: false,
+                            hasHealthy: true,
+                            singleLabel: '官方 API',
+                        });
+                    }
+                }
+            }
+        }
+
+        const pooledItems = [...pooledMap.entries()]
             .sort((a, b) => a[0].localeCompare(b[0]))
-            .map(([name, count]) => ({
-                value: name,
-                label: count > 1 ? name + '（多号池 · ' + count + ' 个账号）' : name,
-            }));
+            .map(([name, info]) => {
+                let label = name;
+                if (info.count > 1) {
+                    label = name + '（多号池 · ' + info.count + ' 个账号）';
+                } else if (info.hasOfficialApi && !info.hasOAuth) {
+                    label = name + ' · 官方 API';
+                } else if (info.hasCustomApi && !info.hasOAuth) {
+                    label = name + ' · ' + (info.singleLabel || '自定义 API');
+                }
+                return { value: name, label, count: info.count, hasHealthy: info.hasHealthy };
+            });
+
+        const catSelfFreeRaw = [];
+        const catPaidRaw = [];
+        const selfFreeNameCounts = new Map();
+        const paidNameCounts = new Map();
+
+        for (const conn of connections) {
+            if (!isCatConn(conn) || conn.enabled === false) continue;
+            for (const model of conn.models || []) {
+                if (!catModelMatchesTool(model, tool) || !isCatModelUsable(model)) continue;
+                const id = String(model.id || '').trim();
+                if (!id) continue;
+                if (isCatSelfFree(model)) {
+                    const displayName = String(model.invoke_model || model.name || '').trim();
+                    if (!displayName) continue;
+                    selfFreeNameCounts.set(displayName, (selfFreeNameCounts.get(displayName) || 0) + 1);
+                    catSelfFreeRaw.push({ value: id, displayName, connLabel: conn.label || 'CAT 平台' });
+                } else {
+                    const displayName = String(model.name || model.invoke_model || '').trim();
+                    if (!displayName) continue;
+                    paidNameCounts.set(displayName, (paidNameCounts.get(displayName) || 0) + 1);
+                    catPaidRaw.push({ value: id, displayName, connLabel: conn.label || 'CAT 平台' });
+                }
+            }
+        }
+
+        const catSelfFreeItems = catSelfFreeRaw
+            .sort((a, b) => a.displayName.localeCompare(b.displayName))
+            .map(item => {
+                const dup = (selfFreeNameCounts.get(item.displayName) || 0) > 1;
+                return {
+                    value: item.value,
+                    label: dup
+                        ? item.displayName + ' · ' + item.connLabel + '（CAT 私有 · $0）'
+                        : item.displayName + '（CAT 私有 · $0）',
+                };
+            });
+
+        const catPaidItems = catPaidRaw
+            .sort((a, b) => a.displayName.localeCompare(b.displayName))
+            .map(item => {
+                const dup = (paidNameCounts.get(item.displayName) || 0) > 1;
+                return {
+                    value: item.value,
+                    label: dup
+                        ? item.displayName + ' · ' + item.connLabel + '（CAT 平台）'
+                        : item.displayName + '（CAT 平台）',
+                };
+            });
 
         return {
             stats: computeToolStats(snapshot, tool),
             pooledItems,
+            catSelfFreeItems,
+            catPaidItems,
             pinnedItems,
         };
     }
@@ -685,7 +934,7 @@
     function renderModelHintLine(stats, pooledItems) {
         modelHint.replaceChildren();
         if (!latestSnapshot || stats.total === 0) {
-            modelHint.textContent = '未配置账号';
+            modelHint.textContent = '未配置模型来源';
             return;
         }
         const badge = document.createElement('span');
@@ -701,10 +950,19 @@
             badge.textContent = stats.issues + ' 异常 / 冷却';
         } else if (stats.issues > 0) {
             badge.dataset.tone = 'warn';
-            badge.textContent = stats.healthy + ' 健康 · ' + stats.issues + (stats.authFailed > 0 ? ' 异常' : ' 冷却');
-        } else if (pooledItems.some(i => i.label.includes('多号池'))) {
+            badge.textContent = stats.healthy + ' 可用 · ' + stats.issues + (stats.authFailed > 0 ? ' 异常' : ' 冷却');
+        } else if (pooledItems.some(i => i.count > 1)) {
             badge.dataset.tone = 'ok';
             badge.textContent = stats.healthy + ' 健康 · 多号池切换';
+        } else if (stats.catCount > 0 && stats.oauthCount === 0 && stats.apiCount === 0) {
+            badge.dataset.tone = 'ok';
+            badge.textContent = stats.catSelfFreeCount > 0 ? 'CAT 私有 $0 就绪' : 'CAT 平台就绪';
+        } else if (stats.catCount > 0) {
+            badge.dataset.tone = 'ok';
+            badge.textContent = stats.healthy + ' 来源就绪（含 CAT）';
+        } else if (stats.apiCount > 0 && stats.oauthCount === 0) {
+            badge.dataset.tone = 'ok';
+            badge.textContent = stats.apiCount > 1 ? (stats.apiCount + ' 个 API 就绪') : '官方 API 就绪';
         } else {
             badge.dataset.tone = 'ok';
             badge.textContent = stats.healthy + ' 健康 · 单号托管';
@@ -713,21 +971,36 @@
         const manageLink = document.createElement('button');
         manageLink.type = 'button';
         manageLink.className = 'launcher-pool-link';
-        manageLink.textContent = '管理账号池 ›';
+        manageLink.textContent = (stats.oauthCount > 0 && stats.catCount === 0 && stats.apiCount === 0)
+            ? '管理账号池 ›'
+            : '管理模型来源 ›';
         manageLink.addEventListener('click', () => {
-            callbacks.openPool?.(activeTool, null);
+            openModelConfig(false);
         });
 
         modelHint.append(badge, manageLink);
     }
 
     function syncModelsForTool(force = false) {
-        const { stats, pooledItems, pinnedItems } = buildModelGroups(latestSnapshot, activeTool);
+        const {
+            stats,
+            pooledItems,
+            catSelfFreeItems,
+            catPaidItems,
+            pinnedItems,
+        } = buildModelGroups(latestSnapshot, activeTool);
         latestAccountStats = stats;
         hasAnyToolAccount = stats.total > 0;
         hasUsableAccount = stats.enabled > 0;
 
-        const nextSignature = JSON.stringify([activeTool, stats, pooledItems, pinnedItems]);
+        const nextSignature = JSON.stringify([
+            activeTool,
+            stats,
+            pooledItems,
+            catSelfFreeItems,
+            catPaidItems,
+            pinnedItems,
+        ]);
         if (!force && nextSignature === modelSignature) {
             updateActionButtons();
             return;
@@ -737,15 +1010,42 @@
         const storageKey = STORAGE_MODEL_PREFIX + activeTool;
         const previous = force ? null : modelSelect.value;
         const saved = readStorage(storageKey);
-        const allValues = new Set(['']);
+        const allValues = new Set();
+        const hasCatModels = catSelfFreeItems.length > 0 || catPaidItems.length > 0;
+        const includeAuto = pooledItems.length > 0 || !hasCatModels;
 
         const fragment = document.createDocumentFragment();
-        fragment.append(new Option('自动（使用 ' + toolLabel() + ' 默认模型）', ''));
+        if (includeAuto) {
+            allValues.add('');
+            fragment.append(new Option('自动（使用 ' + toolLabel() + ' 默认模型）', ''));
+        }
 
         if (pooledItems.length) {
             const group = document.createElement('optgroup');
-            group.label = '多号池路由（推荐 · 429 自动切换）';
+            group.label = pooledItems.some(i => i.count > 1)
+                ? '本地号池 / 官方 API（推荐 · 429 自动切换）'
+                : '本地号池 / 官方 API';
             for (const item of pooledItems) {
+                allValues.add(item.value);
+                group.append(new Option(item.label, item.value));
+            }
+            fragment.append(group);
+        }
+
+        if (catSelfFreeItems.length) {
+            const group = document.createElement('optgroup');
+            group.label = 'CAT 私有桥接（$0 Token）';
+            for (const item of catSelfFreeItems) {
+                allValues.add(item.value);
+                group.append(new Option(item.label, item.value));
+            }
+            fragment.append(group);
+        }
+
+        if (catPaidItems.length) {
+            const group = document.createElement('optgroup');
+            group.label = 'CAT 平台市场（按量计费）';
+            for (const item of catPaidItems) {
                 allValues.add(item.value);
                 group.append(new Option(item.label, item.value));
             }
@@ -764,14 +1064,23 @@
 
         modelSelect.replaceChildren(fragment);
 
-        if (previous !== null && allValues.has(previous)) {
+        const firstHealthyPooled = pooledItems.find(item => item.hasHealthy);
+        if (previous && allValues.has(previous)) {
             modelSelect.value = previous;
-        } else if (saved === AUTO_MODEL_SENTINEL) {
+        } else if (saved === AUTO_MODEL_SENTINEL && allValues.has('')) {
             modelSelect.value = '';
         } else if (saved && allValues.has(saved)) {
             modelSelect.value = saved;
+        } else if (firstHealthyPooled) {
+            modelSelect.value = firstHealthyPooled.value;
+        } else if (catSelfFreeItems.length) {
+            modelSelect.value = catSelfFreeItems[0].value;
+        } else if (catPaidItems.length) {
+            modelSelect.value = catPaidItems[0].value;
         } else if (pooledItems.length) {
             modelSelect.value = pooledItems[0].value;
+        } else if (pinnedItems.length) {
+            modelSelect.value = pinnedItems[0].value;
         } else {
             modelSelect.value = '';
         }
@@ -780,17 +1089,25 @@
         emptyCta.hidden = !showEmpty;
         if (showEmpty) {
             if (hasAnyToolAccount) {
-                emptyText.textContent = '所有 ' + toolLabel() + ' 账号已停用，前往模型配置重新启用后即可启动';
-                emptyBtn.textContent = '去启用 ' + toolLabel() + ' 账号 →';
+                emptyText.textContent = '所有 ' + toolLabel() + ' 模型来源已停用或暂停，前往模型配置重新启用后即可启动';
+                emptyBtn.textContent = '去启用连接 →';
+            } else if (activeTool === 'claude') {
+                emptyText.textContent = '尚未配置 Claude / CAT 平台模型';
+                emptyBtn.textContent = '去添加连接 →';
+            } else if (activeTool === 'codex') {
+                emptyText.textContent = '尚未配置 Codex / OpenAI API / CAT 平台模型';
+                emptyBtn.textContent = '去添加连接 →';
             } else {
-                emptyText.textContent = '尚未配置 ' + toolLabel() + ' 账号，添加后可自动池化路由';
-                emptyBtn.textContent = '去添加 ' + toolLabel() + ' 账号 →';
+                emptyText.textContent = '尚未配置 AGY / Gemini API / CAT 平台模型';
+                emptyBtn.textContent = '去添加连接 →';
             }
         }
         renderModelHintLine(stats, pooledItems);
         updateActionButtons();
 
-        if (isRemoteTarget() || projectDirInput.value.trim()) {
+        if (isRemoteTarget()) {
+            void refreshPreview();
+        } else if (projectDirInput.value.trim()) {
             schedulePreview(60);
         }
     }
@@ -800,13 +1117,13 @@
         latestSnapshot = snapshot;
         if (!smartDefaultApplied && !userPickedTool && snapshot) {
             smartDefaultApplied = true;
-            if (activeTool === 'agy') {
-                const agyStats = computeToolStats(snapshot, 'agy');
-                const codexStats = computeToolStats(snapshot, 'codex');
-                if (agyStats.enabled === 0 && codexStats.enabled >= 1) {
-                    setActiveTool('codex', { persist: false });
-                    return;
-                }
+            const readyTool = VALID_TOOLS.find(tool => {
+                const st = computeToolStats(snapshot, tool);
+                return st.enabled > 0 && !(st.healthy === 0 && st.cooling === 0 && st.authFailed > 0);
+            });
+            if (readyTool && readyTool !== activeTool) {
+                setActiveTool(readyTool, { persist: false });
+                return;
             }
         }
         syncModelsForTool(false);
@@ -816,7 +1133,7 @@
     }
 
     function setActiveTool(tool, opts = {}) {
-        const next = tool === 'codex' ? 'codex' : 'agy';
+        const next = VALID_TOOLS.includes(tool) ? tool : 'agy';
         if (opts.persist !== false) {
             writeStorage(STORAGE_TOOL_KEY, next);
         }
@@ -837,8 +1154,8 @@
         if (!isAccountReady()) {
             setStatus(
                 isAllAuthFailed()
-                    ? '所有已启用账号均需重新授权'
-                    : ('请先配置并启用至少一个 ' + toolLabel() + ' 账号'),
+                    ? '所有已启用模型来源均需重新授权'
+                    : ('请先配置并启用至少一个 ' + toolLabel() + ' 模型来源'),
                 'error'
             );
             return;
@@ -915,8 +1232,8 @@
         if (!isAccountReady()) {
             setStatus(
                 isAllAuthFailed()
-                    ? '所有已启用账号均需重新授权'
-                    : ('请先配置并启用至少一个 ' + toolLabel() + ' 账号'),
+                    ? '所有已启用模型来源均需重新授权'
+                    : ('请先配置并启用至少一个 ' + toolLabel() + ' 模型来源'),
                 'error'
             );
             return;
@@ -961,7 +1278,7 @@
     }
 
     emptyBtn.addEventListener('click', () => {
-        callbacks.openPool?.(activeTool, hasAnyToolAccount ? null : activeTool);
+        openModelConfig(!hasAnyToolAccount);
     });
 
     chooseDirBtn.addEventListener('click', async () => {
@@ -1016,7 +1333,7 @@
     expandBtn?.addEventListener('click', () => setCmdExpanded(!cmdExpanded));
 
     readinessAccountBtn?.addEventListener('click', () => {
-        callbacks.openPool?.(activeTool, hasAnyToolAccount ? null : activeTool);
+        openModelConfig(!hasAnyToolAccount);
     });
     readinessDirBtn?.addEventListener('click', () => {
         const canPick = Boolean(window.modelcatNavigation?.canPickProjectDir?.()) && !chooseDirBtn.hidden;

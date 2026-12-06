@@ -4428,6 +4428,11 @@ pub(crate) async fn proxy(app: Arc<App>, id: &str, path: &str, body: Value) -> R
             }
             let resource = match path.strip_prefix("/v1/") {
                 Some("messages") if connection.protocol == Protocol::Ollama => "messages",
+                Some("messages/count_tokens")
+                    if matches!(connection.protocol, Protocol::Messages | Protocol::Ollama) =>
+                {
+                    "messages/count_tokens"
+                }
                 Some(path) if path == connection.protocol.resource() => connection.protocol.resource(),
                 _ => return failure(StatusCode::BAD_REQUEST, "请求接口与模型连接协议不匹配"),
             };
@@ -4530,7 +4535,9 @@ pub(crate) async fn proxy_pooled(
                 && !c.protocol.is_gemini_family()
                 && c.models.iter().any(|m| m == model)
                 && (c.protocol.resource() == wanted_suffix
-                    || (c.protocol == Protocol::Ollama && wanted_suffix == "messages"))
+                    || (c.protocol == Protocol::Ollama && wanted_suffix == "messages")
+                    || (matches!(c.protocol, Protocol::Messages | Protocol::Ollama)
+                        && wanted_suffix == "messages/count_tokens"))
         })
         .collect();
     if matching.is_empty() {
@@ -4584,7 +4591,11 @@ pub(crate) async fn proxy_pooled(
                 .iter()
                 .any(|c| c.enabled && !tried.contains(&c.id) && c.serves_model(model));
 
-        let resource = if connection.protocol == Protocol::Ollama && wanted_suffix == "messages" {
+        let resource = if matches!(connection.protocol, Protocol::Messages | Protocol::Ollama)
+            && wanted_suffix == "messages/count_tokens"
+        {
+            "messages/count_tokens"
+        } else if connection.protocol == Protocol::Ollama && wanted_suffix == "messages" {
             "messages"
         } else {
             connection.protocol.resource()
@@ -5901,6 +5912,9 @@ pub(crate) async fn forward_cat_platform(
     }
     if !connection.enabled {
         return failure(StatusCode::SERVICE_UNAVAILABLE, "该模型连接已停用");
+    }
+    if cat_model.wire == "messages" && path == "/v1/messages/count_tokens" {
+        return failure(StatusCode::NOT_FOUND, "token counting is unavailable for this model");
     }
     let wire_matches = matches!(
         (cat_model.wire.as_str(), path),
