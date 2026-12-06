@@ -144,6 +144,12 @@ pub async fn verify_job(app: &App, id: &str, job: SignedJob) -> Result<VerifiedG
             target.node_id == binding.node_id,
             "private target node mismatch"
         );
+        if let Some(expected_owner) = binding.owner_user_id {
+            ensure!(
+                target.owner_user_id.trim() == expected_owner.to_string(),
+                "private target owner_user_id mismatch"
+            );
+        }
         ensure!(
             !target.connection_ref.trim().is_empty(),
             "missing private connection_ref"

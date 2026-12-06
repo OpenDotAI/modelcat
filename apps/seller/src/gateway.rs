@@ -378,7 +378,12 @@ pub async fn bound_account(b: &crate::config::Binding) -> Result<Value> {
         .await?;
     match resp.status().as_u16() {
         401 => anyhow::bail!("节点凭据无效，请在卖家中心重新绑定。"),
-        403 => anyhow::bail!("网关拒绝读取账单，请检查节点所属卖家的审核状态。"),
+        403 => {
+            return Err(anyhow::Error::new(GatewayHttpError {
+                status: 403,
+                message: "网关拒绝读取账单，请检查节点所属卖家的审核状态。".into(),
+            }));
+        }
         _ => ensure!(resp.status().is_success(), "网关暂时无法提供账单，请稍后重试。"),
     }
     Ok(resp.json().await?)

@@ -609,6 +609,7 @@ mod tests {
                 *app.binding.write().await = Some(Binding {
                     gateway_url: proxy, node_id: "fixture-node".into(), node_secret: "fixture-node-secret".into(),
                     gateway_public_key: B64.encode(key.verifying_key().to_bytes()), currency: "USD".into(),
+                    owner_user_id: None,
                 });
                 let quote = crate::gateway::submit_quote(app.binding.read().await.as_ref().unwrap(), &config.offers[0]).await.unwrap();
                 assert_eq!(quote["status"], "pending");

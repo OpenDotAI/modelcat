@@ -1419,6 +1419,27 @@ async fn earnings(State(app): State<Arc<App>>) -> Response {
             }
             Json(v).into_response()
         }
+        Err(e)
+            if e.downcast_ref::<gateway::GatewayHttpError>()
+                .is_some_and(|http_err| http_err.status == 403) =>
+        {
+            let currency = if binding.currency.trim().is_empty() {
+                "USD"
+            } else {
+                binding.currency.trim()
+            };
+            Json(json!({
+                "private_only": true,
+                "currency": currency,
+                "pending_nanos": 0,
+                "withdrawable_nanos": 0,
+                "has_payout_method": false,
+                "invoices": [],
+                "requests": [],
+                "quotes": []
+            }))
+            .into_response()
+        }
         Err(e) => error(e),
     }
 }

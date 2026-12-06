@@ -144,6 +144,13 @@
         return { text: '平台计费', kind: 'market-paid' };
     }
 
+    function displayModelName(connection, model) {
+        if (isCatPlatform(connection) && model?.source === 'self_free') {
+            return model.invoke_model || model.model || model.name || '';
+        }
+        return model?.name || model?.model || '';
+    }
+
     function formatCatWireLabel(wire) {
         const map = {
             responses: 'Responses',
@@ -855,7 +862,7 @@
                 const entry = document.createElement('li');
                 const info = document.createElement('span');
                 info.className = 'model-entry';
-                const mName = node('span', model.name);
+                const mName = node('span', displayModelName(connection, model));
                 info.append(mName);
                 if (isCatPlatform(connection)) {
                     const badges = document.createElement('span');
@@ -1971,6 +1978,7 @@
         const hideKey = local || codexOauth || agy || (catPlatform && drawerCatKeyMode === 'global');
         byId('connection-key-label').hidden = hideKey;
         form.elements.key.disabled = hideKey;
+        syncKeyToggle();
 
         byId('connection-device').hidden = !codexOauth;
         agySection.hidden = !agy;
@@ -2044,16 +2052,40 @@
 
     const keyInput = form.elements.key;
     const keyToggle = byId('connection-key-toggle');
-    function showKey(visible) {
-        keyInput.type = visible ? 'text' : 'password';
-        keyToggle.title = visible ? '隐藏 API Key' : '显示 API Key';
-        keyToggle.setAttribute('aria-label', keyToggle.title);
-        keyToggle.setAttribute('aria-pressed', String(Boolean(visible)));
-        window.modelcatVisuals.setIcon(keyToggle, visible ? 'eyeOff' : 'eye');
+    function syncKeyToggle() {
+        const input = form.elements.key;
+        const toggle = byId('connection-key-toggle');
+        if (!input || !toggle) return;
+        const hasValue = input.value.length > 0;
+        if (!hasValue && input.type !== 'password') {
+            showKey(false);
+        }
+        toggle.hidden = !hasValue;
+        toggle.disabled = input.disabled || !hasValue;
     }
-    keyToggle.onclick = () => showKey(keyInput.type === 'password');
+    function showKey(visible) {
+        const input = form.elements.key;
+        const toggle = byId('connection-key-toggle');
+        if (!input || !toggle) return;
+        const effective = Boolean(visible) && input.value.length > 0;
+        input.type = effective ? 'text' : 'password';
+        toggle.title = effective ? '隐藏 API Key' : '显示 API Key';
+        toggle.setAttribute('aria-label', toggle.title);
+        toggle.setAttribute('aria-pressed', String(effective));
+        window.modelcatVisuals.setIcon(toggle, effective ? 'eyeOff' : 'eye');
+    }
+    keyInput.addEventListener('input', syncKeyToggle);
+    keyToggle.onclick = () => {
+        if (!keyInput.disabled && keyInput.value.length > 0) showKey(keyInput.type === 'password');
+    };
+    syncKeyToggle();
     form.addEventListener('reset', () => {
         showKey(false);
+        if (keyToggle) {
+            keyToggle.hidden = true;
+            keyToggle.disabled = true;
+        }
+        queueMicrotask(syncKeyToggle);
         showAgyCallback(false);
         showCodexCallback(false);
         showDrawerCatQuickKey(false);
@@ -2205,7 +2237,7 @@
         byId('detected-models').hidden = !connection.models?.length;
         if (connection.models?.length) {
             byId('detected-count').textContent = '(' + connection.models.length + ')';
-            byId('detected-list').replaceChildren(...connection.models.map(m => node('li', m.name)));
+            byId('detected-list').replaceChildren(...connection.models.map(m => node('li', displayModelName(connection, m))));
         }
         wizardTitle.textContent = '编辑 · ' + connection.label;
         window.modelcatVisuals.setIcon(wizardTitle, protocolInfo(connection).icon);
@@ -2267,6 +2299,7 @@
             cancelWaitSave();
             cancelActiveOAuth();
             showKey(false);
+            syncKeyToggle();
             showAgyCallback(false);
             showCodexCallback(false);
             showDrawerCatQuickKey(false);
@@ -2893,10 +2926,11 @@
                 if (model) {
                     if (isCatPlatform(connection)) {
                         const tag = model.source === 'self_free' ? 'CAT · 自有免费' : 'CAT · 平台计费';
+                        const shownName = displayModelName(connection, model);
                         return {
-                            name: model.name + ' [' + tag + ']',
+                            name: shownName + ' [' + tag + ']',
                             source: connection.label,
-                            label: model.name + ' · ' + tag + ' · ' + connection.label,
+                            label: shownName + ' · ' + tag + ' · ' + connection.label,
                             protocol: connection.protocol,
                             wire: model.wire || 'chat_completions',
                             catSource: model.source || 'market_paid',

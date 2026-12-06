@@ -16,6 +16,7 @@ fn config_rejects_unsafe_gateway_and_invalid_quotes() {
         node_secret: "secret".into(),
         gateway_public_key: B64.encode(key.verifying_key().to_bytes()),
         currency: "USDT".into(),
+        owner_user_id: None,
     };
     assert!(b.validate().is_err());
     b.gateway_url = "http://127.0.0.1:3000".into();
@@ -214,7 +215,7 @@ fn signed_job_is_bound_to_payload_model_and_persistent_replay_guard() {
     crate::testenv::with_temp_data_dir("channel-signature", || {
         tokio::runtime::Runtime::new().unwrap().block_on(async{
             let app=App::open().await.unwrap();let key=SigningKey::generate(&mut rand::rngs::OsRng);
-            let binding=Binding{gateway_url:"http://127.0.0.1:3000".into(),node_id:"n1".into(),node_secret:"secret".into(),gateway_public_key:B64.encode(key.verifying_key().to_bytes()),currency:"USDT".into()};
+            let binding=Binding{gateway_url:"http://127.0.0.1:3000".into(),node_id:"n1".into(),node_secret:"secret".into(),gateway_public_key:B64.encode(key.verifying_key().to_bytes()),currency:"USDT".into(),owner_user_id:None};
             crate::keychain::set("node.binding",&serde_json::to_string(&binding).unwrap()).unwrap();*app.binding.write().await=Some(binding);
             crate::keychain::set("node.model_connections",&json!([{"id":"sig-openai","label":"OpenAI Official","base":"https://api.openai.com/v1/","protocol":"responses","models":["vendor"],"key":"sk-sig","enabled":true}]).to_string()).unwrap();
             let upstream_id = crate::connections::saved().unwrap()[0].model_id(0);
@@ -802,6 +803,7 @@ fn cat_relay_global_config_api_persists_encrypted_key_and_supports_bound_node_fa
                 node_secret: "bound-node-secret-xyz".into(),
                 gateway_public_key: pubkey_b64,
                 currency: "USD".into(),
+                owner_user_id: None,
             });
 
             let clear_resp = router
@@ -1482,6 +1484,7 @@ fn market_pricing_endpoint_and_platform_bid_quote_submission_work_offline() {
                 node_secret: "bid-secret".into(),
                 gateway_public_key: B64.encode(signer.verifying_key().to_bytes()),
                 currency: "USD".into(),
+                owner_user_id: None,
             });
             let expires = crate::state::now() + 3600;
             crate::keychain::set(
@@ -1783,6 +1786,7 @@ fn market_ws_jobs_execute_native_chat_codex_gemini_and_antigravity_with_usage_me
                 node_secret: "secret".into(),
                 gateway_public_key: B64.encode(signer.verifying_key().to_bytes()),
                 currency: "USD".into(),
+                owner_user_id: None,
             });
             app.save_config(Config {
                 paused: false,
@@ -2253,6 +2257,7 @@ fn daily_market_token_cap_halts_market_sales_preserves_local_and_resets_at_midni
                 node_secret: "secret".into(),
                 gateway_public_key: B64.encode(key.verifying_key().to_bytes()),
                 currency: "USD".into(),
+                owner_user_id: None,
             };
             crate::keychain::set("node.binding", &serde_json::to_string(&binding).unwrap()).unwrap();
             *app.binding.write().await = Some(binding);
@@ -2727,6 +2732,7 @@ fn cat_relay_profile_handles_anytls_redaction_wss_fallback_offline_and_unconfigu
                 node_secret: "seller-secret-bound".into(),
                 gateway_public_key: pubkey_b64,
                 currency: "USD".into(),
+                owner_user_id: None,
             });
             let _ = router
                 .clone()
@@ -2870,6 +2876,7 @@ fn earnings_withdraw_proxies_201_and_propagates_400_409_errors() {
                 node_secret: "node-withdraw-secret".into(),
                 gateway_public_key: pubkey_b64,
                 currency: "USD".into(),
+                owner_user_id: None,
             });
 
             // 2. 201 Created success returns created draft Invoice JSON.
@@ -3009,6 +3016,7 @@ fn earnings_api_propagates_withdrawable_nanos_and_currency() {
                 node_secret: "node-earnings-secret".into(),
                 gateway_public_key: pubkey_b64,
                 currency: "USD".into(),
+                owner_user_id: None,
             });
             let router = crate::control::router(app.clone());
 
@@ -3157,6 +3165,7 @@ fn default_local_only_oauth_custom_and_ollama_allowed_locally_but_blocked_at_all
                 node_secret: "sec-local-only".into(),
                 gateway_public_key: B64.encode(signer.verifying_key().to_bytes()),
                 currency: "USD".into(),
+                owner_user_id: None,
             };
             crate::keychain::set("node.binding", &serde_json::to_string(&binding).unwrap()).unwrap();
             *app.binding.write().await = Some(binding);
@@ -3522,6 +3531,7 @@ fn official_api_keys_are_market_eligible_submit_platform_bid_metadata_upgrade_le
                 node_secret: "sec-official".into(),
                 gateway_public_key: B64.encode(signer.verifying_key().to_bytes()),
                 currency: "USD".into(),
+                owner_user_id: None,
             });
 
             // Official API Keys + spoofed origins to verify anti-spoofing classifier.
@@ -3777,6 +3787,7 @@ fn editing_official_api_key_connection_base_to_custom_url_disables_saved_market_
                 node_secret: "sec-edit-guard".into(),
                 gateway_public_key: B64.encode(signer.verifying_key().to_bytes()),
                 currency: "USD".into(),
+                owner_user_id: None,
             });
 
             crate::keychain::set(
@@ -4344,6 +4355,7 @@ fn connection_disable_delete_retry_disable_quote_and_submit_validation_and_tocto
                 node_secret: "sec-hardening".into(),
                 gateway_public_key: B64.encode(signer.verifying_key().to_bytes()),
                 currency: "USD".into(),
+                owner_user_id: None,
             });
 
             crate::keychain::set(
@@ -4788,6 +4800,7 @@ fn cat_platform_discovery_readonly_test_all_four_wires_and_unique_pins() {
                 node_secret: "secret-node-should-never-be-buyer-key".into(),
                 gateway_public_key: B64.encode(key.verifying_key().to_bytes()),
                 currency: "USD".into(),
+                owner_user_id: None,
             });
 
             // 1. Origin-binding on cat_relay_regions: requesting `cat_origin` != `legacy_origin` must NOT send global key!
@@ -5478,6 +5491,7 @@ fn cat_platform_and_private_bridge_anti_loop_guardrails() {
                 node_secret: "sec-old".into(),
                 gateway_public_key: pub_b64.clone(),
                 currency: "USD".into(),
+                owner_user_id: None,
             });
             let rebind_resp = router
                 .clone()
@@ -5592,6 +5606,7 @@ fn private_bridge_signed_private_self_verification_exact_pin_and_spoof_rejection
                 node_secret: "node-sec-1".into(),
                 gateway_public_key: B64.encode(key.verifying_key().to_bytes()),
                 currency: "USD".into(),
+                owner_user_id: None,
             };
             *app.binding.write().await = Some(binding);
 
@@ -6195,6 +6210,7 @@ fn m1_m2_p1_security_and_hardening_invariants() {
                 node_secret: "sec-a".into(),
                 gateway_public_key: pub_b64.clone(),
                 currency: "USD".into(),
+                owner_user_id: None,
             };
             *app.binding.write().await = Some(b1);
             let _ = router
@@ -6545,6 +6561,202 @@ fn m1_m2_p1_security_and_hardening_invariants() {
             );
 
             cat_srv.abort();
+        });
+    });
+}
+
+#[test]
+fn bind_accepts_owner_user_id_and_enforces_owner_check_and_private_only_earnings() {
+    crate::testenv::with_temp_data_dir("bind-owner-user-id-and-private-earnings", || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            use axum::{body::Body, http::Request, http::StatusCode, routing::get, Router};
+            use ed25519_dalek::{Signer, SigningKey};
+            use serde_json::{json, Value};
+            use tower::ServiceExt;
+
+            // Mock CAT gateway returning 403 on /market/api/node/account (private-only non-MSP node).
+            let mock_router = Router::new().route(
+                "/market/api/node/account",
+                get(|| async { StatusCode::FORBIDDEN }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let mock_server = tokio::spawn(async move {
+                let _ = axum::serve(listener, mock_router).await;
+            });
+
+            let app = App::open().await.unwrap();
+            let signing = SigningKey::from_bytes(&[77u8; 32]);
+            let pub_b64 = B64.encode(signing.verifying_key().as_bytes());
+            let router = crate::control::router(app.clone());
+
+            // 1. Real CAT-downloaded binding JSON with integer "owner_user_id": 2 binds with 200 OK.
+            let bind_resp = router
+                .clone()
+                .oneshot(
+                    Request::post("/api/bind")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "gateway_url": base_url,
+                                "node_id": "node-private-2",
+                                "node_secret": "sec-private-2",
+                                "gateway_public_key": pub_b64,
+                                "currency": "USD",
+                                "owner_user_id": 2
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                bind_resp.status(),
+                StatusCode::OK,
+                "CAT binding JSON with owner_user_id must return 200 OK"
+            );
+            assert_eq!(
+                app.binding.read().await.as_ref().unwrap().owner_user_id,
+                Some(2)
+            );
+
+            // 2. String "owner_user_id": "2" is also accepted cleanly.
+            let bind_str_resp = router
+                .clone()
+                .oneshot(
+                    Request::post("/api/bind")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "gateway_url": base_url,
+                                "node_id": "node-private-2",
+                                "node_secret": "sec-private-2",
+                                "gateway_public_key": pub_b64,
+                                "currency": "USD",
+                                "owner_user_id": "2"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bind_str_resp.status(), StatusCode::OK);
+            assert_eq!(
+                app.binding.read().await.as_ref().unwrap().owner_user_id,
+                Some(2)
+            );
+
+            // 3. Defense-in-depth in verify_job: owner_user_id mismatch rejected, match accepted.
+            crate::keychain::set(
+                "node.model_connections",
+                &json!([{
+                    "id": "priv-owner-conn",
+                    "label": "Private Owner Conn",
+                    "base": "https://api.openai.com/v1/",
+                    "protocol": "chat_completions",
+                    "models": ["gpt-4o"],
+                    "key": "sk-priv",
+                    "enabled": true,
+                    "private_bridge_enabled": true
+                }])
+                .to_string(),
+            )
+            .unwrap();
+            let pinned_model = crate::connections::saved().unwrap()[0].model_id(0);
+            let make_private_job = |task_id: &str, owner_id: &str| {
+                let exp = crate::state::now() + 120;
+                let quota_sig = B64.encode(
+                    signing
+                        .sign(format!("{task_id}|{pinned_model}|256|{exp}").as_bytes())
+                        .to_bytes(),
+                );
+                let payload = json!({
+                    "id": task_id,
+                    "task_id": task_id,
+                    "quota_sig": quota_sig,
+                    "model": pinned_model,
+                    "exp": exp,
+                    "budget_tokens": 256,
+                    "stream": false,
+                    "private_self": true,
+                    "private_target": {
+                        "node_id": "node-private-2",
+                        "owner_user_id": owner_id,
+                        "connection_ref": "priv-owner-conn",
+                        "offer_id": "po-1",
+                        "offer_revision": 1,
+                        "wire": "chat_completions",
+                        "model": "my/gpt-4o",
+                        "upstream_model": pinned_model,
+                        "provider": "custom",
+                        "source_kind": "openai_api"
+                    },
+                    "upstream": {
+                        "provider": "custom",
+                        "method": "POST",
+                        "url": "https://api.openai.com/v1/chat/completions",
+                        "headers": {},
+                        "body_b64": B64.encode(b"{}")
+                    }
+                });
+                let raw = serde_json::to_vec(&payload).unwrap();
+                let sig = B64.encode(signing.sign(&raw).to_bytes());
+                crate::runner::SignedJob {
+                    request_b64: B64.encode(&raw),
+                    signature: sig,
+                    public_model: "my/gpt-4o".into(),
+                    affinity_key: None,
+                }
+            };
+
+            let err = crate::runner::verify_job(&app, "task-owner-bad", make_private_job("task-owner-bad", "999"))
+                .await
+                .err()
+                .expect("mismatched owner_user_id must be rejected");
+            assert!(
+                err.to_string().contains("owner_user_id"),
+                "expected owner_user_id mismatch error, got: {err:#}"
+            );
+
+            let ok_job = crate::runner::verify_job(&app, "task-owner-ok", make_private_job("task-owner-ok", "2"))
+                .await
+                .expect("matching owner_user_id must pass verify_job");
+            assert!(matches!(ok_job, crate::runner::VerifiedGatewayJob::PrivateSelf { .. }));
+
+            // 4. GET /api/earnings on a private-only (403) node returns clean 200 OK JSON.
+            let earnings_resp = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/earnings")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                earnings_resp.status(),
+                StatusCode::OK,
+                "GET /api/earnings must return 200 OK when gateway returns 403 for private-only node"
+            );
+            let body_bytes = axum::body::to_bytes(earnings_resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let earnings_json: Value = serde_json::from_slice(&body_bytes).unwrap();
+            assert_eq!(earnings_json["private_only"], json!(true));
+            assert_eq!(earnings_json["currency"], json!("USD"));
+            assert_eq!(earnings_json["pending_nanos"], json!(0));
+            assert_eq!(earnings_json["withdrawable_nanos"], json!(0));
+            assert_eq!(earnings_json["has_payout_method"], json!(false));
+            assert_eq!(earnings_json["invoices"], json!([]));
+            assert_eq!(earnings_json["requests"], json!([]));
+            assert_eq!(earnings_json["quotes"], json!([]));
+
+            mock_server.abort();
         });
     });
 }

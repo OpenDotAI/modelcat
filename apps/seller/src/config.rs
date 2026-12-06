@@ -1,6 +1,34 @@
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 
+fn deserialize_optional_u64<'de, D>(deserializer: D) -> std::result::Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum U64OrString {
+        Num(u64),
+        Str(String),
+    }
+    let opt = Option::<U64OrString>::deserialize(deserializer)?;
+    match opt {
+        None => Ok(None),
+        Some(U64OrString::Num(n)) => Ok(Some(n)),
+        Some(U64OrString::Str(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                trimmed
+                    .parse::<u64>()
+                    .map(Some)
+                    .map_err(serde::de::Error::custom)
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Binding {
@@ -9,6 +37,12 @@ pub struct Binding {
     pub node_secret: String,
     pub gateway_public_key: String,
     pub currency: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_u64"
+    )]
+    pub owner_user_id: Option<u64>,
 }
 impl Binding {
     pub fn validate(&self) -> Result<()> {
