@@ -282,7 +282,7 @@ window.modelcatApiUrl = (path) => {
         <div><dt>结算币种</dt><dd id="seller-currency"></dd></div>
     </dl>
     <div id="binding-editor" class="binding-redirect-box">
-        <p class="binding-redirect-copy muted" id="seller-binding-hint">节点绑定证书已在设置中统一管理，支持导入 JSON 文件或直接粘贴配置，同时用于平台接单与私有桥接。</p>
+        <p class="binding-redirect-copy muted" id="seller-binding-hint">节点绑定证书已在「网络设置」中统一管理，支持导入 JSON 文件或直接粘贴配置，同时用于平台接单与私有桥接。</p>
         <div class="controls">
             <button type="button" class="primary" data-icon="link" id="seller-open-binding-settings">前往「网络设置」导入或粘贴绑定证书 →</button>
         </div>
@@ -1207,6 +1207,15 @@ if (embedded) {
     });
     const backLink = $('[data-tab-pane="network"] a[data-host-link]');
     if (backLink) backLink.hidden = true;
+    const sellerBindingHint = $('#seller-binding-hint');
+    if (sellerBindingHint) {
+        sellerBindingHint.textContent = '节点绑定证书已在「设置」中统一管理，支持导入 JSON 文件或直接粘贴配置，同时用于平台接单与私有桥接。';
+    }
+    const sellerOpenBindingBtn = $('#seller-open-binding-settings');
+    if (sellerOpenBindingBtn) {
+        sellerOpenBindingBtn.replaceChildren('前往「设置」导入或粘贴绑定证书 →');
+        window.modelcatVisuals.setIcon(sellerOpenBindingBtn, 'link');
+    }
 }
 const stopCoreLink = $('.stop-workspace');
 let stopCoreArmed = false;
@@ -4796,7 +4805,6 @@ $('#open-quote').onclick = () => {
 };
 function openBindingSettings() {
     if (embedded) {
-        parent.postMessage({ type: 'navigate-settings', section: 'cat-account' }, '*');
         parent.postMessage({ type: 'host', action: 'settings', section: 'cat-account' }, '*');
         return;
     }
