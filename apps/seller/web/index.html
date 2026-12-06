@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ModelCat · 渠道节点</title>
-<link rel="stylesheet" href="workspace.css?v=ux16">
+<link rel="stylesheet" href="workspace.css?v=ux17">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <script>
 window.MODELCAT_BASE_PATH = (() => {
@@ -88,6 +88,19 @@ window.modelcatApiUrl = (path) => {
         <ul id="order-models" aria-label="当前可接单的模型" hidden></ul>
     </section>
 
+    <section class="service home-cat-strip" id="home-cat-status" hidden>
+        <div class="home-cat-main">
+            <div class="home-cat-heading">
+                <h2 class="section-title" data-icon="shield">CAT 私有桥接与托管出口</h2>
+                <output id="home-cat-badge" class="state-badge" data-state="idle">未连接 CAT 平台</output>
+            </div>
+            <p id="home-cat-summary" class="home-cat-summary muted">未连接 CAT 平台 · 当前专注本机模型与工具调用，随时可在设置中配置 CAT 托管出口或私有桥接。</p>
+        </div>
+        <div class="home-cat-actions">
+            <button type="button" id="home-cat-open-settings" class="quiet-button" data-icon="sliders">前往设置配置 →</button>
+        </div>
+    </section>
+
     <section class="chart-panel traffic-panel">
         <div class="usage-tabs" role="group" aria-label="统计视图">
             <label><input type="radio" name="usage-view" value="network" checked><span>网络流量</span></label>
@@ -154,27 +167,38 @@ window.modelcatApiUrl = (path) => {
 <div id="seller-service-slot" data-tab-pane="seller" hidden></div>
 <div id="seller-warmup-slot" data-tab-pane="seller" hidden>
 <section class="seller-warmup-card" id="seller-warmup" hidden>
-    <div class="seller-warmup-head">
-        <div class="seller-warmup-title-wrap">
-            <h3 class="seller-warmup-title">定时预热（5h 窗口唤醒）</h3>
+    <details id="warmup-details" class="warmup-compact">
+        <summary class="warmup-compact-summary">
+            <span class="warmup-compact-main">
+                <span class="warmup-compact-title">定时预热（5h 窗口唤醒）</span>
+                <span class="warmup-compact-dot" aria-hidden="true">·</span>
+                <span id="warmup-summary-state" class="warmup-compact-state" data-state="off">未开启</span>
+            </span>
+            <span class="warmup-compact-hint" aria-hidden="true">
+                <span class="warmup-hint-closed">展开设置</span>
+                <span class="warmup-hint-open">收起设置</span>
+                <span class="warmup-compact-chevron"></span>
+            </span>
+        </summary>
+        <div class="warmup-compact-body">
             <p class="seller-warmup-desc" id="warmup-desc">按设定时段发送极小探测请求，提前启动 5 小时配额刷新窗口，提升本机 Codex 可用额度。</p>
+            <div class="seller-warmup-controls">
+                <label class="warmup-switch-label" title="开启或关闭 Codex 定时预热">
+                    <span id="warmup-toggle-label">未开启</span>
+                    <input id="warmup-enabled" type="checkbox" role="switch" aria-label="开启定时预热">
+                </label>
+                <label class="warmup-hours-field">
+                    <span>时段 (0–23)</span>
+                    <input id="warmup-hours" type="text" inputmode="numeric" value="8, 13, 18" placeholder="8, 13, 18" aria-label="定时预热小时列表">
+                </label>
+                <button type="button" id="warmup-save" class="quiet-button">保存时段</button>
+                <button type="button" id="warmup-run" class="primary">立即预热</button>
+            </div>
+            <div class="seller-warmup-meta">
+                <small id="warmup-status-text" class="muted" role="status"></small>
+            </div>
         </div>
-        <div class="seller-warmup-controls">
-            <label class="warmup-switch-label" title="开启或关闭 Codex 定时预热">
-                <span id="warmup-toggle-label">未开启</span>
-                <input id="warmup-enabled" type="checkbox" role="switch" aria-label="开启定时预热">
-            </label>
-            <label class="warmup-hours-field">
-                <span>时段 (0–23)</span>
-                <input id="warmup-hours" type="text" inputmode="numeric" value="8, 13, 18" placeholder="8, 13, 18" aria-label="定时预热小时列表">
-            </label>
-            <button type="button" id="warmup-save" class="quiet-button">保存时段</button>
-            <button type="button" id="warmup-run" class="primary">立即预热</button>
-        </div>
-    </div>
-    <div class="seller-warmup-meta">
-        <small id="warmup-status-text" class="muted" role="status"></small>
-    </div>
+    </details>
 </section>
 </div>
 <section class="seller-quota-card" id="seller-quota-guard" hidden>
@@ -257,30 +281,10 @@ window.modelcatApiUrl = (path) => {
         <div><dt>节点 ID</dt><dd><code id="seller-node-id"></code></dd></div>
         <div><dt>结算币种</dt><dd id="seller-currency"></dd></div>
     </dl>
-    <div id="binding-editor">
-        <div class="section-toolbar">
-            <small class="muted">使用 CAT 门户导出的节点绑定 JSON 文件或粘贴配置</small>
-            <input type="file" id="binding-file" accept="application/json,.json" hidden>
-            <div class="controls">
-                <button type="button" data-icon="folder" id="choose-binding"><span>选择绑定文件…</span></button>
-                <button type="button" class="quiet-button" data-icon="link" id="paste-binding-btn"><span>粘贴绑定配置</span></button>
-            </div>
-        </div>
-        <div id="binding-paste-panel" class="binding-paste-panel" hidden>
-            <textarea id="binding-paste-input" class="cat-binding-textarea" placeholder="粘贴从 CAT 门户复制的节点绑定 JSON…" spellcheck="false" autocomplete="off"></textarea>
-            <p id="binding-paste-preview" class="cat-binding-preview-line" role="status"></p>
-            <div class="controls">
-                <button type="button" class="primary" data-icon="link" id="bind-pasted" disabled><span>确认绑定</span></button>
-                <button type="button" class="quiet-button" id="cancel-paste-binding">取消</button>
-            </div>
-        </div>
-        <div id="binding-selection" hidden>
-            <strong id="binding-name"></strong>
-            <p id="binding-preview" class="muted" role="status"></p>
-            <div class="controls">
-                <button type="button" class="primary" data-icon="link" id="bind"><span>确认绑定</span></button>
-                <button type="button" class="quiet-button" id="cancel-binding">取消</button>
-            </div>
+    <div id="binding-editor" class="binding-redirect-box">
+        <p class="binding-redirect-copy muted" id="seller-binding-hint">节点绑定证书已在设置中统一管理，支持导入 JSON 文件或直接粘贴配置，同时用于平台接单与私有桥接。</p>
+        <div class="controls">
+            <button type="button" class="primary" data-icon="link" id="seller-open-binding-settings">前往「网络设置」导入或粘贴绑定证书 →</button>
         </div>
     </div>
 </section>
@@ -1345,8 +1349,6 @@ async function apiRequest(method, path, body, signal, readResponse) {
     if (r.status === 401 && path === '/api/status') {
         maskLocalKey();
         closeCatNodeBindingPanel();
-        closeBindingPastePanel();
-        clearBindingSelection();
         catAccountSummary = null;
         catLocalBridgeState = null;
         syncCatAccountControlsDisabled();
@@ -1488,9 +1490,6 @@ let sellerView = 'catalog';
 
 function showSellerView(view) {
     const normalized = view === 'node' ? 'node' : 'catalog';
-    if (sellerView === 'node' && normalized !== 'node') {
-        closeBindingPastePanel();
-    }
     sellerView = normalized;
     for (const button of document.querySelectorAll('[data-seller-view]')) {
         const active = button.dataset.sellerView === normalized;
@@ -1633,6 +1632,66 @@ window.addEventListener('modelcat-runtime', event => {
 
 function healthText(value, up, down) { return value == null ? '未知' : value ? up : down; }
 
+function isPrivateOnlyNode(s) {
+    if (!s?.binding) return false;
+    const identity = bindingIdentity(s.binding);
+    return Boolean(
+        gatewayAccount
+        && gatewayAccount.binding === identity
+        && gatewayAccount.account?.private_only === true
+    );
+}
+
+function renderHomeCatStatus(s) {
+    const strip = $('#home-cat-status');
+    const sellerCard = $('#seller-service');
+    if (!strip || !sellerCard) return;
+
+    const onOverview = currentPage === 'overview';
+    if (!s) {
+        sellerCard.hidden = false;
+        strip.hidden = true;
+        return;
+    }
+    const bound = Boolean(s.binding);
+    const privateOnly = isPrivateOnlyNode(s);
+    const showCalmCatStrip = onOverview && (!bound || privateOnly);
+
+    sellerCard.hidden = onOverview && showCalmCatStrip;
+    strip.hidden = !showCalmCatStrip;
+    if (!showCalmCatStrip) return;
+
+    const badge = $('#home-cat-badge');
+    const summaryEl = $('#home-cat-summary');
+    const visuals = window.modelcatVisuals;
+    const bridgePaused = Boolean(s.config?.private_bridge_paused);
+    const bridgeCount = Number(s.private_bridge_enabled_count || 0);
+    const catRelayConfigured = Boolean(s.config?.cat_relay?.gateway_url)
+        || (s.connections || []).some(c => c.protocol === 'cat_platform' || c.network_policy?.mode === 'cat_relay');
+
+    if (bound && privateOnly) {
+        const nodeId = s.binding.node_id || '私有节点';
+        if (bridgePaused) {
+            visuals?.stateBadge?.(badge, 'idle', '私有桥接已暂停');
+            summaryEl.textContent = bridgeCount > 0
+                ? `已绑定私有节点 ${nodeId} · 私有桥接已暂停（${bridgeCount} 个连接待命）`
+                : `已绑定私有节点 ${nodeId} · 私有桥接已暂停`;
+        } else if (bridgeCount > 0) {
+            visuals?.stateBadge?.(badge, 'online', `私有桥接已开启 ${bridgeCount} 个连接`);
+            summaryEl.textContent = `已绑定私有节点 ${nodeId} · 私有桥接已开启 ${bridgeCount} 个连接，仅限本人 CAT OpenAPI 专属调用。`;
+        } else {
+            visuals?.stateBadge?.(badge, 'online', '私有节点已绑定');
+            summaryEl.textContent = `已绑定私有节点 ${nodeId} · 可在「模型配置」中为连接开启私有桥接。`;
+        }
+    } else if (catRelayConfigured) {
+        visuals?.stateBadge?.(badge, 'online', '已配置 CAT 出口');
+        summaryEl.textContent = '已配置 CAT 托管出口或平台模型；如需开启私有桥接或平台接单，可在设置中导入绑定证书。';
+    } else {
+        visuals?.stateBadge?.(badge, 'idle', '未连接 CAT 平台');
+        summaryEl.textContent = '未连接 CAT 平台 · 当前专注本机模型与工具调用，随时可在设置中配置 CAT 托管出口或导入节点绑定证书。';
+    }
+}
+
 function renderWorkspaceRuntime() {
     syncRemoteTargetCopy();
     const s = nodeSnapshot;
@@ -1746,6 +1805,7 @@ function renderWorkspaceRuntime() {
         if (label.textContent !== state) label.textContent = state;
         label.closest('label').title = !s ? '' : !s.binding ? '请先前往「节点绑定」绑定节点' : s.config.paused ? '开启接单' : '暂停接单';
     }
+    renderHomeCatStatus(s);
 }
 
 async function refresh() {
@@ -1782,7 +1842,19 @@ async function refresh() {
         gatewayAccount = undefined;
         sessionAutoApproved.clear();
     }
-    if (bindingEditor.dataset.binding !== identity) {
+    if (s.binding?.node_id && !document.hidden) {
+        const now = Date.now();
+        const needsProbe = !gatewayAccount
+            || gatewayAccount.binding !== identity
+            || (!gatewayAccount.pending && !gatewayAccount.account && now - (gatewayAccount.lastProbeAt || 0) >= 30000)
+            || (!gatewayAccount.pending && currentPage === 'overview' && gatewayAccount.account && now - (gatewayAccount.received || 0) >= 60000);
+        if (needsProbe) {
+            if (!gatewayAccount || gatewayAccount.binding !== identity) gatewayAccount = { binding: identity };
+            gatewayAccount.lastProbeAt = now;
+            void readGatewayAccount().catch(() => {});
+        }
+    }
+    if (bindingEditor && bindingEditor.dataset.binding !== identity) {
         const firstSnapshot = bindingEditor.dataset.binding === undefined;
         bindingEditor.dataset.binding = identity;
         sessionAutoApproved.clear();
@@ -1795,13 +1867,8 @@ async function refresh() {
             if (currentPage === 'seller') showSellerView(sellerView);
         }
         bindingEditor.toggleAttribute('data-bound', Boolean(s.binding));
-        clearBindingSelection();
-        closeBindingPastePanel();
         closeCatNodeBindingPanel();
-        $('#choose-binding span').textContent = s.binding ? '更换绑定文件…' : '选择绑定文件…';
-        $('#bind span').textContent = s.binding ? '确认更换' : '确认绑定';
     }
-    renderBindingSelection();
     updateBillingOnEntry();
     if (billingRequest && billingRequest.binding !== bindingIdentity(s.binding)) {
         renderRequestSettlement(null, '节点绑定已变更，请从线路重新查看结算。');
@@ -2133,12 +2200,6 @@ $('.usage-tabs').onchange = $('.traffic-ranges').onchange = refreshTraffic;
 document.addEventListener('visibilitychange', refreshTraffic);
 setInterval(refreshTraffic, 2000);
 
-const bindingPicker = $('#binding-file');
-let bindingCandidate = null;
-let bindingMessage = '';
-let bindingBusy = false;
-let bindingPasteCandidate = null;
-
 function parseBindingCertificateJson(rawText) {
     const trimmed = String(rawText || '').trim();
     if (!trimmed) return { ok: false, empty: true, error: '' };
@@ -2161,181 +2222,6 @@ function parseBindingCertificateJson(rawText) {
         preview: [data.gateway_url.trim(), data.node_id.trim(), data.currency.trim()].filter(Boolean).join(' · '),
     };
 }
-
-function clearBindingSelection() {
-    bindingPicker.value = '';
-    bindingCandidate = null;
-    bindingMessage = '';
-    renderBindingSelection();
-}
-function closeBindingPastePanel() {
-    bindingPasteCandidate = null;
-    const panel = $('#binding-paste-panel');
-    const input = $('#binding-paste-input');
-    const preview = $('#binding-paste-preview');
-    const confirmBtn = $('#bind-pasted');
-    if (panel) panel.hidden = true;
-    if (input) {
-        input.value = '';
-        input.removeAttribute('aria-invalid');
-    }
-    if (preview) {
-        preview.textContent = '';
-        preview.removeAttribute('data-tone');
-    }
-    if (confirmBtn) confirmBtn.disabled = true;
-}
-function renderBindingPasteState() {
-    const active = nodeSnapshot?.runtime.active || 0;
-    const confirmBtn = $('#bind-pasted');
-    const cancelBtn = $('#cancel-paste-binding');
-    const input = $('#binding-paste-input');
-    if (confirmBtn) confirmBtn.disabled = bindingBusy || active > 0 || !bindingPasteCandidate;
-    if (cancelBtn) cancelBtn.disabled = bindingBusy;
-    if (input) input.disabled = bindingBusy;
-}
-function renderBindingSelection() {
-    const file = bindingPicker.files[0];
-    const active = nodeSnapshot?.runtime.active || 0;
-    $('#binding-selection').hidden = !file;
-    $('#binding-name').textContent = file?.name || '';
-    $('#binding-preview').textContent = bindingMessage || (bindingCandidate ?
-        [bindingCandidate.gateway_url, bindingCandidate.node_id, bindingCandidate.currency,
-            active ? '请暂停接单，等待 ' + active + ' 个请求完成' : ''].filter(Boolean).join(' · ') : '');
-    $('#bind').hidden = !bindingCandidate;
-    $('#bind').disabled = bindingBusy || active > 0;
-    $('#cancel-binding').disabled = bindingBusy;
-    $('#choose-binding').disabled = bindingBusy;
-    const pasteBtn = $('#paste-binding-btn');
-    if (pasteBtn) pasteBtn.disabled = bindingBusy;
-    renderBindingPasteState();
-}
-$('#choose-binding').onclick = () => { closeBindingPastePanel(); bindingPicker.click(); };
-$('#cancel-binding').onclick = () => { clearBindingSelection(); $('#choose-binding').focus(); };
-$('#paste-binding-btn')?.addEventListener('click', () => {
-    const panel = $('#binding-paste-panel');
-    const input = $('#binding-paste-input');
-    const preview = $('#binding-paste-preview');
-    if (!panel || !input) return;
-    if (!panel.hidden) {
-        closeBindingPastePanel();
-        return;
-    }
-    clearBindingSelection();
-    panel.hidden = false;
-    input.value = '';
-    input.removeAttribute('aria-invalid');
-    if (preview) {
-        preview.textContent = '请粘贴从 CAT 门户复制的节点绑定 JSON，校验通过后点击「确认绑定」。';
-        preview.removeAttribute('data-tone');
-    }
-    renderBindingPasteState();
-    input.focus();
-});
-$('#binding-paste-input')?.addEventListener('input', event => {
-    const input = event.currentTarget;
-    const preview = $('#binding-paste-preview');
-    const active = nodeSnapshot?.runtime.active || 0;
-    const parsed = parseBindingCertificateJson(input.value);
-    if (parsed.empty) {
-        bindingPasteCandidate = null;
-        input.removeAttribute('aria-invalid');
-        if (preview) {
-            preview.textContent = '请粘贴从 CAT 门户复制的节点绑定 JSON。';
-            preview.removeAttribute('data-tone');
-        }
-    } else if (parsed.ok) {
-        bindingPasteCandidate = parsed.data;
-        input.removeAttribute('aria-invalid');
-        if (preview) {
-            preview.textContent = '校验通过：' + parsed.preview + (active ? (' · 请暂停接单，等待 ' + active + ' 个请求完成') : '');
-            preview.dataset.tone = active ? '' : 'ok';
-        }
-    } else {
-        bindingPasteCandidate = null;
-        input.setAttribute('aria-invalid', 'true');
-        if (preview) {
-            preview.textContent = parsed.error;
-            preview.dataset.tone = 'error';
-        }
-    }
-    renderBindingPasteState();
-});
-$('#cancel-paste-binding')?.addEventListener('click', () => {
-    closeBindingPastePanel();
-    $('#paste-binding-btn')?.focus();
-});
-$('#bind-pasted')?.addEventListener('click', async () => {
-    if (!bindingPasteCandidate || bindingBusy) return;
-    const preview = $('#binding-paste-preview');
-    bindingBusy = true;
-    if (preview) {
-        preview.textContent = '正在绑定…';
-        preview.removeAttribute('data-tone');
-    }
-    renderBindingSelection();
-    try {
-        await api('/api/bind', bindingPasteCandidate);
-        closeBindingPastePanel();
-        for (const id of ['#earnings', '#confirmed', '#pending-earnings']) $(id)?.replaceChildren();
-        notify('节点绑定已更新');
-        window.modelcatConnections?.invalidateCatRelay?.();
-        if (embedded) parent.postMessage({ type: 'cat-relay-changed', kind: 'binding' }, '*');
-        await refresh();
-        if (currentPage === 'network' && token) void loadCatRelaySettings(true);
-    } catch (error) {
-        if (preview) {
-            preview.textContent = error.message.includes('drain active requests')
-                ? '请暂停接单，等待当前请求完成后重试。'
-                : '绑定失败，请核对绑定配置后重试。';
-            preview.dataset.tone = 'error';
-        }
-    } finally {
-        bindingBusy = false;
-        renderBindingSelection();
-    }
-});
-bindingPicker.onchange = async () => {
-    const file = bindingPicker.files[0];
-    bindingCandidate = null;
-    bindingMessage = file ? '正在读取…' : '';
-    renderBindingSelection();
-    if (!file) return;
-    try {
-        const parsed = parseBindingCertificateJson(await file.text());
-        if (bindingPicker.files[0] !== file) return;
-        if (!parsed.ok) throw Error();
-        bindingCandidate = parsed.data;
-        bindingMessage = '';
-    } catch {
-        if (bindingPicker.files[0] !== file) return;
-        bindingMessage = '文件格式有误，请重新选择节点绑定 JSON。';
-    }
-    renderBindingSelection();
-};
-$('#bind').onclick = async () => {
-    if (!bindingCandidate || bindingBusy) return;
-    bindingBusy = true;
-    bindingMessage = '正在绑定…';
-    renderBindingSelection();
-    try {
-        await api('/api/bind', bindingCandidate);
-        clearBindingSelection();
-        for (const id of ['#earnings', '#confirmed', '#pending-earnings']) $(id)?.replaceChildren();
-        notify('节点绑定已更新');
-        window.modelcatConnections?.invalidateCatRelay?.();
-        if (embedded) parent.postMessage({ type: 'cat-relay-changed', kind: 'binding' }, '*');
-        await refresh();
-        if (currentPage === 'network' && token) void loadCatRelaySettings(true);
-    } catch (error) {
-        bindingMessage = error.message.includes('drain active requests')
-            ? '请暂停接单，等待当前请求完成后重试。' : '绑定失败，请核对绑定文件后重试。';
-        if (!bindingCandidate) notify(error.message);
-    } finally {
-        bindingBusy = false;
-        renderBindingSelection();
-    }
-};
 
 $('#proxy-choice').onchange = () => {
     if ($('#proxy-choice input:checked').value !== 'manual') {
@@ -3203,6 +3089,7 @@ function readGatewayAccount() {
             entry.account = account;
             entry.received = Date.now();
             if (nodeSnapshot) {
+                renderWorkspaceRuntime();
                 if (nodeSnapshot.oauth_market_allowed) renderQuotaGuardCard(nodeSnapshot);
                 else renderDailyCapBar(nodeSnapshot);
                 if (currentPage === 'seller') renderDiscovered(nodeSnapshot);
@@ -3383,9 +3270,7 @@ document.querySelectorAll('[data-ledger-view]').forEach(button => {
     };
 });
 $('#ledger-bind').onclick = () => {
-    showPage('seller', true);
-    showSellerView('node');
-    $('#choose-binding').focus();
+    openBindingSettings();
 };
 $('#load-earnings').onclick = refreshEarnings;
 
@@ -3775,6 +3660,22 @@ function formatWarmupSchedule(hours) {
     return hours.map(h => String(h).padStart(2, '0') + ':00').join(' / ');
 }
 
+function syncWarmupSummaryState(enabled, hours, busy = false) {
+    const summaryEl = $('#warmup-summary-state');
+    if (!summaryEl) return;
+    if (busy) {
+        summaryEl.textContent = '预热中…';
+        summaryEl.dataset.state = 'busy';
+    } else if (enabled) {
+        const list = Array.isArray(hours) && hours.length ? hours.join(', ') : '未设置时段';
+        summaryEl.textContent = `已开启（${list}）`;
+        summaryEl.dataset.state = 'on';
+    } else {
+        summaryEl.textContent = '未开启';
+        summaryEl.dataset.state = 'off';
+    }
+}
+
 function renderWarmupCard(snapshot) {
     const enabledEl = $('#warmup-enabled');
     const hoursEl = $('#warmup-hours');
@@ -3793,6 +3694,9 @@ function renderWarmupCard(snapshot) {
     if (!warmupSaving) {
         enabledEl.checked = enabled;
         toggleLabel.textContent = enabled ? '已开启' : '未开启';
+        syncWarmupSummaryState(enabled, hours, busy);
+    } else {
+        syncWarmupSummaryState(enabledEl.checked, hours, busy);
     }
     if (!warmupDirty && document.activeElement !== hoursEl) {
         hoursEl.value = hours.join(', ');
@@ -3851,6 +3755,7 @@ async function saveWarmupConfig(nextEnabled, rawHours) {
         warmupDirty = false;
         $('#warmup-hours').value = parsed.hours.join(', ');
         $('#warmup-toggle-label').textContent = nextEnabled ? '已开启' : '未开启';
+        syncWarmupSummaryState(Boolean(nextEnabled), parsed.hours, warmupRunning);
         notify(
             nextEnabled
                 ? `已开启定时预热（${formatWarmupSchedule(parsed.hours)}）。`
@@ -4802,10 +4707,6 @@ function showPage(tab, focus = false, fromHost = false, traceReturn = false, pre
         const configDialog = $('#config-editor');
         if (configDialog?.open) configDialog.close();
     }
-    if (currentPage === 'seller') {
-        closeBindingPastePanel();
-        clearBindingSelection();
-    }
     window.modelcatHistory.dismissDetail();
     if (currentPage === 'models' || currentPage === 'local') window.modelcatConnections.dismissEditor();
     if (currentPage === 'billing') displayedBillingBinding = undefined;
@@ -4821,6 +4722,7 @@ function showPage(tab, focus = false, fromHost = false, traceReturn = false, pre
     syncWarmupAndQuotaPlacement(nodeSnapshot);
     $('#request-billing').hidden = tab !== 'billing' || !billingRequest;
     $('#connection').hidden = tab !== 'seller' && tab !== 'overview';
+    renderHomeCatStatus(nodeSnapshot);
     if (nodeSnapshot) renderWorkspaceRuntime();
 
     navigation.select(tab, focus);
@@ -4892,11 +4794,30 @@ $('#open-quote').onclick = () => {
     title.focus({ preventScroll: true });
     title.scrollIntoView({ block: 'start' });
 };
+function openBindingSettings() {
+    if (embedded) {
+        parent.postMessage({ type: 'navigate-settings', section: 'cat-account' }, '*');
+        parent.postMessage({ type: 'host', action: 'settings', section: 'cat-account' }, '*');
+        return;
+    }
+    const alreadyNetwork = currentPage === 'network';
+    showPage('network', true);
+    if (alreadyNetwork && token) void loadCatRelaySettings(true);
+    const card = $('#cat-account-card');
+    if (card) card.scrollIntoView({ block: 'start' });
+    const targetBtn = $('#cat-node-binding-import');
+    if (targetBtn && !targetBtn.disabled) targetBtn.focus({ preventScroll: true });
+    else $('#cat-node-binding-paste-btn')?.focus({ preventScroll: true });
+}
 $('#open-bind-node').onclick = () => {
-    showPage('seller', true);
-    showSellerView('node');
-    $('#choose-binding')?.focus();
+    openBindingSettings();
 };
+$('#seller-open-binding-settings')?.addEventListener('click', () => {
+    openBindingSettings();
+});
+$('#home-cat-open-settings')?.addEventListener('click', () => {
+    openBindingSettings();
+});
 
 window.modelcatConnections.configure(api, refresh, {
     openCatRelaySettings() {
@@ -5021,8 +4942,6 @@ if (embedded) {
             setUnlockTokenVisible(false);
             setCatRelayKeyVisible(false);
             closeCatNodeBindingPanel();
-            closeBindingPastePanel();
-            clearBindingSelection();
             const configDialog = $('#config-editor');
             if (configDialog?.open) configDialog.close();
             window.modelcatConnections?.dismissEditor?.();

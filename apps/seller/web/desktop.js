@@ -760,6 +760,9 @@ window.addEventListener('message', event => {
             savePage();
             renderNavigation();
         }
+    } else if (guestReady && usesGuest(page) && message?.type === 'navigate-settings') {
+        const section = typeof message.section === 'string' && message.section ? message.section : 'cat-account';
+        void openPage('settings', true, undefined, { section });
     } else if (guestReady && usesGuest(page) && message?.type === 'host') {
         if (message.action === 'stop') {
             if (isLegacyVm() || isLocalHost()) void stopWorkspace();
@@ -798,6 +801,15 @@ function focusSettingsSection(section) {
                 ? keyInput
                 : (gwInput && !gwInput.disabled ? gwInput : null);
             targetInput?.focus({ preventScroll: true });
+        } else if (section === 'cat-account') {
+            const card = byId('host-cat-account-card');
+            card?.scrollIntoView({ behavior, block: 'start' });
+            const importBtn = byId('host-node-binding-import');
+            const pasteBtn = byId('host-node-binding-paste-btn');
+            const targetBtn = (importBtn && !importBtn.disabled)
+                ? importBtn
+                : (pasteBtn && !pasteBtn.disabled ? pasteBtn : null);
+            targetBtn?.focus({ preventScroll: true });
         } else if (section === 'runtime') {
             setTargetModeEditorOpen(true);
             const panel = byId('host-runtime-panel');
