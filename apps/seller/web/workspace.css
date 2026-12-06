@@ -4734,7 +4734,6 @@ input, textarea { caret-color: var(--input-focus); }
 
 /* JSON config modal spacing */
 #config-editor .net-content .controls,
-#json-editor + .controls,
 .net-content textarea + .controls {
     margin-top: 12px;
 }

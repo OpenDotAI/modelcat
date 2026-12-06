@@ -511,7 +511,20 @@
     }
 
     const CAT_SUMMARY_TTL_MS = 60_000;
+    const CAT_SUMMARY_ERROR_BACKOFF_MS = 5_000;
     const catAccountSummaries = new Map();
+    let catSummarySeq = 0;
+
+    function formatCatBalanceAmount(amount, currency, includeCodeForUsd = false) {
+        const cur = String(currency || 'USD').trim().toUpperCase() || 'USD';
+        const rounded = Math.round(amount * 100) / 100;
+        const sign = rounded < 0 ? '-' : '';
+        const abs = Math.abs(rounded).toFixed(2);
+        if (cur === 'USD') {
+            return sign + '$' + abs + (includeCodeForUsd ? ' USD' : '');
+        }
+        return sign + abs + ' ' + cur;
+    }
 
     function populateCatSummaryPills(container, summary) {
         if (!container) return;
@@ -526,10 +539,10 @@
                     : null);
             const currency = String(summary.currency || 'USD').trim() || 'USD';
             if (eff !== null) {
-                const pill = node('span', '余额 $' + eff.toFixed(2));
+                const pill = node('span', '余额 ' + formatCatBalanceAmount(eff, currency, false));
                 pill.className = 'cat-summary-pill';
                 pill.dataset.kind = 'balance';
-                pill.title = 'CAT 账户可用余额：$' + eff.toFixed(2) + ' ' + currency;
+                pill.title = 'CAT 账户可用余额：' + formatCatBalanceAmount(eff, currency, true);
                 container.append(pill);
             } else if (summary.unlimited) {
                 const pill = node('span', '不限额');
@@ -552,35 +565,56 @@
         }
     }
 
+    function clearRenderedCatSummaryPills(connectionId = '') {
+        const selector = connectionId
+            ? '.cat-summary-pills[data-cat-summary-id="' + CSS.escape(connectionId) + '"]'
+            : '.cat-summary-pills';
+        for (const el of list.querySelectorAll(selector)) {
+            el.replaceChildren();
+        }
+    }
+
     function updateRenderedCatSummaryPills(connectionId) {
         const entry = catAccountSummaries.get(connectionId);
-        if (!entry?.data) return;
         const selector = '.cat-summary-pills[data-cat-summary-id="' + CSS.escape(connectionId) + '"]';
         for (const el of list.querySelectorAll(selector)) {
-            populateCatSummaryPills(el, entry.data);
+            populateCatSummaryPills(el, entry?.data || null);
         }
     }
 
     async function ensureCatAccountSummary(connectionId, force = false) {
         if (!api || !connectionId) return null;
+        const conn = connections.find(c => c.id === connectionId);
+        if (conn && conn.enabled === false) {
+            catAccountSummaries.delete(connectionId);
+            clearRenderedCatSummaryPills(connectionId);
+            return null;
+        }
         const prev = catAccountSummaries.get(connectionId);
-        if (!force && prev && (prev.pending || (Date.now() - prev.fetchedAt < CAT_SUMMARY_TTL_MS))) {
+        if (!force && prev && (prev.pending || Date.now() < prev.expiresAt)) {
             return prev.data || null;
         }
-        const seq = (prev?.seq || 0) + 1;
+        const seq = ++catSummarySeq;
         catAccountSummaries.set(connectionId, {
-            data: prev?.data || null,
-            fetchedAt: prev?.fetchedAt || 0,
+            data: force ? null : (prev?.data || null),
+            expiresAt: prev?.expiresAt || 0,
             pending: true,
             seq,
         });
+        if (force) clearRenderedCatSummaryPills(connectionId);
         try {
             const data = await api('/api/cat-platform/account-summary?connection_id=' + encodeURIComponent(connectionId));
             const cur = catAccountSummaries.get(connectionId);
             if (!cur || cur.seq !== seq) return data;
+            const latestConn = connections.find(c => c.id === connectionId);
+            if (latestConn && latestConn.enabled === false) {
+                catAccountSummaries.delete(connectionId);
+                clearRenderedCatSummaryPills(connectionId);
+                return null;
+            }
             catAccountSummaries.set(connectionId, {
                 data,
-                fetchedAt: Date.now(),
+                expiresAt: Date.now() + CAT_SUMMARY_TTL_MS,
                 pending: false,
                 seq,
             });
@@ -590,11 +624,12 @@
             const cur = catAccountSummaries.get(connectionId);
             if (cur && cur.seq === seq) {
                 catAccountSummaries.set(connectionId, {
-                    data: cur.data || null,
-                    fetchedAt: Date.now(),
+                    data: null,
+                    expiresAt: Date.now() + CAT_SUMMARY_ERROR_BACKOFF_MS,
                     pending: false,
                     seq,
                 });
+                clearRenderedCatSummaryPills(connectionId);
             }
             return null;
         }
@@ -610,7 +645,7 @@
             if (result.ok) {
                 confirmChange(connection.label + ' 测试通过' + (result.ttft_ms != null ? ' · TTFT ' + duration(result.ttft_ms) : ''));
             }
-            if (isCatPlatform(connection)) {
+            if (isCatPlatform(connection) && connection.enabled !== false) {
                 void ensureCatAccountSummary(connection.id, true);
             }
         } catch (error) {
@@ -815,9 +850,13 @@
                 const summaryPills = document.createElement('span');
                 summaryPills.className = 'cat-summary-pills';
                 summaryPills.dataset.catSummaryId = connection.id;
-                populateCatSummaryPills(summaryPills, catAccountSummaries.get(connection.id)?.data);
+                if (connection.enabled === false) {
+                    catAccountSummaries.delete(connection.id);
+                } else {
+                    populateCatSummaryPills(summaryPills, catAccountSummaries.get(connection.id)?.data);
+                    void ensureCatAccountSummary(connection.id, false);
+                }
                 metaRow.append(summaryPills);
-                void ensureCatAccountSummary(connection.id, false);
             } else if (isAntigravity(connection)) {
                 if (connection.antigravity_meta?.email) {
                     metaRow.append(Object.assign(node('span', connection.antigravity_meta.email), { className: 'meta-chip' }));
@@ -868,6 +907,7 @@
                         const nextEnabled = !bridgeOn;
                         await api.put('/api/connections/' + connection.id + '/private-bridge', { enabled: nextEnabled });
                         await refresh();
+                        onCatRelayConfigChangedCb?.({ kind: 'bridge' });
                         confirmChange(
                             connection.label + (nextEnabled
                                 ? ' 已开启私有桥接（仅本人 CAT OpenAPI）'
@@ -901,7 +941,7 @@
                 renderConnections();
                 try {
                     await api('/api/connections/' + connection.id + '/check', {});
-                    if (isCatPlatform(connection)) {
+                    if (isCatPlatform(connection) && connection.enabled !== false) {
                         void ensureCatAccountSummary(connection.id, true);
                     }
                     await refresh();
@@ -925,6 +965,9 @@
                     void run(removeBtn, feedback, async () => {
                         await api('/api/connections/' + connection.id + '/remove', {});
                         testResults.delete(connection.id);
+                        catSummarySeq++;
+                        catAccountSummaries.delete(connection.id);
+                        clearRenderedCatSummaryPills(connection.id);
                         await refresh();
                         confirmChange('已移除 ' + connection.label);
                     });
@@ -1382,7 +1425,7 @@
             syncDrawerCatQuickKeyToggle();
             formError.textContent = '';
             drawerCatQuickOpen = true;
-            onCatRelayConfigChangedCb?.();
+            onCatRelayConfigChangedCb?.({ kind: 'config' });
 
             if (updated?.ready) {
                 const seq = ++catRelayLoadSeq;
@@ -2584,7 +2627,11 @@
                     value = await saveWhenReachable(endpoint, payload, sessionSeq);
                 }
                 if (!value) return;
-                if (value.id) catAccountSummaries.delete(value.id);
+                if (value.id) {
+                    catSummarySeq++;
+                    catAccountSummaries.delete(value.id);
+                    clearRenderedCatSummaryPills(value.id);
+                }
                 if (sessionSeq !== formSessionSeq) {
                     await refresh();
                     confirmChange((wasEditing ? '已保存 ' : '已添加 ') + value.label + ' · ' + (value.models?.length || 0) + ' 个模型');
@@ -2999,9 +3046,11 @@
         invalidateCatRelay() {
             catRelayLoaded = false;
             catRelayPrefetched = false;
+            catSummarySeq++;
             catAccountSummaries.clear();
+            clearRenderedCatSummaryPills();
             for (const conn of connections) {
-                if (isCatPlatform(conn)) void ensureCatAccountSummary(conn.id, true);
+                if (isCatPlatform(conn) && conn.enabled !== false) void ensureCatAccountSummary(conn.id, true);
             }
             if (wizard.open && egressModeSelect.value === 'cat_relay') {
                 void loadDrawerCatRelay(true);

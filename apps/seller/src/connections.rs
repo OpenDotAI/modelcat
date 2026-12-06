@@ -464,74 +464,46 @@ async fn read_bounded_json_response(response: reqwest::Response, max_bytes: usiz
     serde_json::from_slice(&data).ok()
 }
 
-pub(crate) async fn fetch_cat_platform_remote_summary(
-    origin: &str,
-    api_key: &str,
-) -> Result<CatPlatformRemoteSummary> {
-    let normalized_origin = crate::cat_relay::validate_gateway_url(origin)
-        .map_err(anyhow::Error::msg)?;
-    let http = cat_platform_summary_client(&normalized_origin)?;
-    let balance_url = format!("{normalized_origin}/market/api/balance");
-    let models_url = format!("{normalized_origin}/market/api/buyer/models");
+fn parse_finite_f64(v: &Value, key: &str) -> Option<f64> {
+    v.get(key).and_then(Value::as_f64).filter(|n| n.is_finite())
+}
 
-    let balance_fut = async {
-        let resp = http
-            .get(&balance_url)
-            .bearer_auth(api_key)
-            .header(header::USER_AGENT, "ModelCat/0.2")
-            .timeout(Duration::from_secs(8))
-            .send()
-            .await
-            .ok()?;
-        read_bounded_json_response(resp, 256 * 1024).await
-    };
-    let models_fut = async {
-        let resp = http
-            .get(&models_url)
-            .bearer_auth(api_key)
-            .header(header::USER_AGENT, "ModelCat/0.2")
-            .timeout(Duration::from_secs(8))
-            .send()
-            .await
-            .ok()?;
-        read_bounded_json_response(resp, MAX_CATALOG_BYTES).await
-    };
+fn parse_valid_currency(v: &Value) -> Option<String> {
+    let raw = v.get("currency").and_then(Value::as_str)?.trim();
+    if (1..=12).contains(&raw.len()) && raw.bytes().all(|b| b.is_ascii_uppercase()) {
+        Some(raw.to_owned())
+    } else {
+        None
+    }
+}
 
-    let (balance_json, models_json) = tokio::join!(balance_fut, models_fut);
-
+pub(crate) fn parse_cat_platform_remote_summary(
+    balance_json: Option<&Value>,
+    models_json: Option<&Value>,
+) -> CatPlatformRemoteSummary {
     let mut summary = CatPlatformRemoteSummary {
         currency: "USD".to_owned(),
         ..Default::default()
     };
 
     let mut balance_currency: Option<String> = None;
-    if let Some(v) = balance_json.as_ref().filter(|v| v.is_object()) {
-        summary.balance_ok = true;
-        summary.balance_usd = v
-            .get("balance_usd")
-            .or_else(|| v.get("total_available"))
-            .and_then(Value::as_f64)
-            .filter(|n| n.is_finite());
-        summary.remaining_usd = v
-            .get("remaining")
-            .or_else(|| v.get("remaining_usd"))
-            .and_then(Value::as_f64)
-            .filter(|n| n.is_finite());
+    if let Some(v) = balance_json.filter(|v| v.is_object()) {
+        summary.balance_usd =
+            parse_finite_f64(v, "balance_usd").or_else(|| parse_finite_f64(v, "total_available"));
+        summary.remaining_usd =
+            parse_finite_f64(v, "remaining").or_else(|| parse_finite_f64(v, "remaining_usd"));
         summary.unlimited = v
             .get("unlimited")
-            .or_else(|| v.get("token_unlimited"))
             .and_then(Value::as_bool)
+            .or_else(|| v.get("token_unlimited").and_then(Value::as_bool))
             .unwrap_or(false);
-        balance_currency = v
-            .get("currency")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+        summary.balance_ok =
+            summary.remaining_usd.is_some() || summary.balance_usd.is_some() || summary.unlimited;
+        balance_currency = parse_valid_currency(v);
     }
 
     let mut models_currency: Option<String> = None;
-    if let Some(v) = models_json.as_ref().filter(|v| v.is_object()) {
+    if let Some(v) = models_json.filter(|v| v.is_object()) {
         summary.allow_paid_fallback = v.get("allow_paid_fallback").and_then(Value::as_bool);
         summary.preferences_ok = summary.allow_paid_fallback.is_some();
         if v.get("self_free").is_some() || v.get("market_paid").is_some() {
@@ -574,19 +546,54 @@ pub(crate) async fn fetch_cat_platform_remote_summary(
                 }
             }
         }
-        models_currency = v
-            .get("currency")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+        models_currency = parse_valid_currency(v);
     }
 
     if let Some(cur) = balance_currency.or(models_currency) {
         summary.currency = cur;
     }
 
-    Ok(summary)
+    summary
+}
+
+pub(crate) async fn fetch_cat_platform_remote_summary(
+    origin: &str,
+    api_key: &str,
+) -> Result<CatPlatformRemoteSummary> {
+    let normalized_origin = crate::cat_relay::validate_gateway_url(origin)
+        .map_err(anyhow::Error::msg)?;
+    let http = cat_platform_summary_client(&normalized_origin)?;
+    let balance_url = format!("{normalized_origin}/market/api/balance");
+    let models_url = format!("{normalized_origin}/market/api/buyer/models");
+
+    let balance_fut = async {
+        let resp = http
+            .get(&balance_url)
+            .bearer_auth(api_key)
+            .header(header::USER_AGENT, "ModelCat/0.2")
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+            .ok()?;
+        read_bounded_json_response(resp, 256 * 1024).await
+    };
+    let models_fut = async {
+        let resp = http
+            .get(&models_url)
+            .bearer_auth(api_key)
+            .header(header::USER_AGENT, "ModelCat/0.2")
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+            .ok()?;
+        read_bounded_json_response(resp, MAX_CATALOG_BYTES).await
+    };
+
+    let (balance_json, models_json) = tokio::join!(balance_fut, models_fut);
+    Ok(parse_cat_platform_remote_summary(
+        balance_json.as_ref(),
+        models_json.as_ref(),
+    ))
 }
 
 pub(crate) fn cat_model_use_kind(model: &CatModel) -> UseKind {

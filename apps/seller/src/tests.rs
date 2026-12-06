@@ -7201,3 +7201,222 @@ fn cat_platform_account_summary_covers_global_override_isolation_and_bridge_stat
         });
     });
 }
+
+#[test]
+fn cat_platform_account_summary_hardening_disabled_parsing_and_config_origin_clear() {
+    crate::testenv::with_temp_data_dir("cat-summary-hardening", || {
+        use crate::state::App;
+        use axum::{
+            body::Body,
+            http::{Request, StatusCode},
+            Json, Router,
+        };
+        use serde_json::{json, Value};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tower::ServiceExt;
+
+        // 1. Unit-test parse_cat_platform_remote_summary edge cases (null primary fields, empty obj, currency validation).
+        let fallback_parsed = crate::connections::parse_cat_platform_remote_summary(
+            Some(&json!({
+                "balance_usd": null,
+                "total_available": 18.5,
+                "remaining": null,
+                "remaining_usd": 9.25,
+                "unlimited": null,
+                "token_unlimited": true,
+                "currency": "USDT",
+            })),
+            None,
+        );
+        assert!(fallback_parsed.balance_ok);
+        assert_eq!(fallback_parsed.balance_usd, Some(18.5));
+        assert_eq!(fallback_parsed.remaining_usd, Some(9.25));
+        assert!(fallback_parsed.unlimited);
+        assert_eq!(fallback_parsed.currency, "USDT");
+
+        let empty_parsed = crate::connections::parse_cat_platform_remote_summary(
+            Some(&json!({})),
+            Some(&json!({"currency": "usd"})),
+        );
+        assert!(!empty_parsed.balance_ok);
+        assert_eq!(empty_parsed.currency, "USD");
+
+        let bad_cur_parsed = crate::connections::parse_cat_platform_remote_summary(
+            Some(&json!({
+                "balance_usd": "not-a-number",
+                "remaining": 4.0,
+                "currency": "ABCDEFGHIJKLM",
+            })),
+            Some(&json!({"currency": "$USD"})),
+        );
+        assert!(bad_cur_parsed.balance_ok);
+        assert_eq!(bad_cur_parsed.balance_usd, None);
+        assert_eq!(bad_cur_parsed.remaining_usd, Some(4.0));
+        assert_eq!(bad_cur_parsed.currency, "USD");
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let upstream_hits = Arc::new(AtomicUsize::new(0));
+            let hits_clone = Arc::clone(&upstream_hits);
+            let mock_router = Router::new().fallback(move || {
+                let hits = Arc::clone(&hits_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"balance_usd": 99.0, "currency": "USD"}))
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, mock_router).await;
+            });
+
+            let app = App::open().await.unwrap();
+            {
+                let mut cfg = app.config.write().await;
+                cfg.private_bridge_paused = true;
+                cfg.cat_relay.gateway_url = origin.clone();
+            }
+
+            crate::keychain::set(
+                crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF,
+                "sk-global-origin-bound",
+            )
+            .unwrap();
+            crate::keychain::set(
+                crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF,
+                &origin,
+            )
+            .unwrap();
+
+            crate::keychain::set(
+                "node.model_connections",
+                &json!([
+                    {
+                        "id": "cat-disabled-1",
+                        "label": "Disabled CAT",
+                        "base": origin,
+                        "protocol": "cat_platform",
+                        "models": ["gpt-4o"],
+                        "key": "",
+                        "cat_key_mode": "global",
+                        "enabled": false,
+                        "private_bridge_enabled": false
+                    },
+                    {
+                        "id": "pb-enabled-1",
+                        "label": "Local OpenAI",
+                        "base": "https://api.openai.com/v1/",
+                        "protocol": "responses",
+                        "models": ["gpt-5"],
+                        "key": "sk-openai",
+                        "enabled": true,
+                        "private_bridge_enabled": true
+                    }
+                ])
+                .to_string(),
+            )
+            .unwrap();
+
+            let router = crate::control::router(Arc::clone(&app));
+
+            // 2. Disabled CAT platform connection MUST skip remote fetch.
+            let resp_disabled = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/cat-platform/account-summary?connection_id=cat-disabled-1")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp_disabled.status(), StatusCode::OK);
+            let v_disabled: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp_disabled.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(v_disabled["configured"], json!(false));
+            assert_eq!(v_disabled["balance_ok"], json!(false));
+            assert_eq!(
+                upstream_hits.load(Ordering::SeqCst),
+                0,
+                "disabled CAT connection must not query remote CAT endpoints"
+            );
+
+            // 3. GET /api/cat-relay/config & /api/status return local bridge state immediately.
+            let resp_relay_cfg = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/cat-relay/config")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp_relay_cfg.status(), StatusCode::OK);
+            let v_relay_cfg: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp_relay_cfg.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(v_relay_cfg["bound"], json!(false));
+            assert_eq!(v_relay_cfg["private_bridge_paused"], json!(true));
+            assert_eq!(v_relay_cfg["private_bridge_enabled_count"], json!(1));
+
+            let resp_status = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/status")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp_status.status(), StatusCode::OK);
+            let v_status: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp_status.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(v_status["private_bridge_enabled_count"], json!(1));
+
+            // 4. POST /api/config changing effective cat_relay.gateway_url origin clears global key + origin ref.
+            let mut next_cfg = app.config.read().await.clone();
+            next_cfg.cat_relay.gateway_url = "https://other-cat.example.com".to_owned();
+            let resp_save_cfg = router
+                .clone()
+                .oneshot(
+                    Request::post("/api/config")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_string(&next_cfg).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp_save_cfg.status(), StatusCode::OK);
+            assert_eq!(
+                crate::keychain::get(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF).unwrap(),
+                None,
+                "changing effective cat_relay.gateway_url via POST /api/config must clear global CAT key"
+            );
+            assert_eq!(
+                crate::keychain::get(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF).unwrap(),
+                None,
+                "changing effective cat_relay.gateway_url via POST /api/config must clear global CAT key origin"
+            );
+
+            server.abort();
+        });
+    });
+}

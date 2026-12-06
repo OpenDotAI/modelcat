@@ -501,14 +501,16 @@ async fn status(State(app): State<Arc<App>>) -> Response {
         "max_observed_5h_used_percent": max_observed_5h,
         "max_observed_7d_used_percent": max_observed_7d,
     });
-    Json(json!({"version":env!("CARGO_PKG_VERSION"),"runtime":app.runtime.read().await.clone(),"config":cfg,"accounts":accounts,"account_status":pool,"records":records,"binding":binding.map(|b|json!({"gateway_url":b.gateway_url,"node_id":b.node_id,"currency":b.currency})),"available_models":app.available_models().await,"local_models":local_models,"local_aliases":local_aliases,"connections":connections,"quote_candidates":candidates,"oauth_market_allowed":oauth_market_allowed,"local_only_oauth_count":local_only_oauth_count,"reference_prices":pricing,"ollama_models":ollama_models,"claude_api":claude,"vm_workspace":workspace,"oauth_preview":workspace&&cfg!(feature="oauth-preview"),"warmup_status":warmup_status,"quota_guard":quota_guard})).into_response()
+    let private_bridge_enabled_count = connections::private_bridge_enabled_count(&app, &cfg).await;
+    Json(json!({"version":env!("CARGO_PKG_VERSION"),"runtime":app.runtime.read().await.clone(),"config":cfg,"accounts":accounts,"account_status":pool,"records":records,"binding":binding.map(|b|json!({"gateway_url":b.gateway_url,"node_id":b.node_id,"currency":b.currency})),"available_models":app.available_models().await,"local_models":local_models,"local_aliases":local_aliases,"connections":connections,"quote_candidates":candidates,"oauth_market_allowed":oauth_market_allowed,"local_only_oauth_count":local_only_oauth_count,"reference_prices":pricing,"ollama_models":ollama_models,"claude_api":claude,"vm_workspace":workspace,"oauth_preview":workspace&&cfg!(feature="oauth-preview"),"warmup_status":warmup_status,"quota_guard":quota_guard,"private_bridge_enabled_count":private_bridge_enabled_count})).into_response()
 }
 async fn config(State(app): State<Arc<App>>) -> Response {
     Json(json!(app.config.read().await.clone())).into_response()
 }
 async fn save_config(State(app): State<Arc<App>>, Json(mut raw): Json<Value>) -> Response {
     let _guard = app.mutation.lock().await;
-    let (prev_cat_relay, prev_warmup, prev_quota_guard, prev_proxy, prev_private_bridge_paused, prev_enabled_models) = {
+    let binding = app.binding.read().await.clone();
+    let (prev_cfg, prev_cat_relay, prev_warmup, prev_quota_guard, prev_proxy, prev_private_bridge_paused, prev_enabled_models) = {
         let current = app.config.read().await;
         let enabled_models: std::collections::HashSet<String> = current
             .offers
@@ -517,6 +519,7 @@ async fn save_config(State(app): State<Arc<App>>, Json(mut raw): Json<Value>) ->
             .map(|o| o.model.clone())
             .collect();
         (
+            current.clone(),
             current.cat_relay.clone(),
             current.warmup.clone(),
             current.quota_guard.clone(),
@@ -525,6 +528,7 @@ async fn save_config(State(app): State<Arc<App>>, Json(mut raw): Json<Value>) ->
             enabled_models,
         )
     };
+    let old_effective_gw = app.effective_global_cat_gateway(&prev_cfg, binding.as_ref());
     let has_explicit_cat_relay = raw.get("cat_relay").is_some_and(|v| !v.is_null());
     let has_explicit_warmup = raw.get("warmup").is_some_and(|v| !v.is_null());
     let has_explicit_quota_guard = raw.get("quota_guard").is_some_and(|v| !v.is_null());
@@ -593,11 +597,17 @@ async fn save_config(State(app): State<Arc<App>>, Json(mut raw): Json<Value>) ->
     cfg.warmup.hours = crate::warmup::normalize_hours(&cfg.warmup.hours);
     let next_cat_relay = cfg.cat_relay.clone();
     let next_proxy = cfg.upstream_proxy.clone();
+    let new_effective_gw = app.effective_global_cat_gateway(&cfg, binding.as_ref());
+    let effective_gw_changed = old_effective_gw != new_effective_gw;
     let saved = app.save_config_locked(cfg).await;
+    if saved.is_ok() && effective_gw_changed {
+        let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF);
+        let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF);
+    }
     drop(_guard);
     match saved {
         Ok(()) => {
-            if prev_cat_relay != next_cat_relay {
+            if prev_cat_relay != next_cat_relay || effective_gw_changed {
                 app.shutdown_cat_relays();
             } else if prev_proxy != next_proxy {
                 app.proxy_clients.clear_canaries();
@@ -650,6 +660,10 @@ async fn cat_relay_config_view(app: &App) -> Value {
                 .map(|b| b.gateway_url.trim().to_owned())
                 .filter(|s| !s.is_empty())
         });
+    let bound = binding.is_some();
+    let bound_node_id = binding.as_ref().map(|b| b.node_id.clone());
+    let private_bridge_paused = cfg.private_bridge_paused;
+    let private_bridge_enabled_count = connections::private_bridge_enabled_count(app, &cfg).await;
     json!({
         "gateway_url": cfg.cat_relay.gateway_url,
         "effective_gateway_url": effective_gateway_url,
@@ -657,6 +671,11 @@ async fn cat_relay_config_view(app: &App) -> Value {
         "api_key_masked": api_key_masked,
         "using_bound_node": token_source == "bound_node",
         "bound_gateway": bound_gateway,
+        "bound": bound,
+        "bound_node_id": bound_node_id,
+        "bound_gateway_url": bound_gateway,
+        "private_bridge_paused": private_bridge_paused,
+        "private_bridge_enabled_count": private_bridge_enabled_count,
         "token_source": token_source,
         "ready": token.is_some(),
     })
@@ -836,27 +855,39 @@ async fn cat_platform_account_summary(
     State(app): State<Arc<App>>,
     Query(query): Query<CatPlatformAccountSummaryQuery>,
 ) -> Response {
-    let cfg = app.config.read().await.clone();
-    let binding = app.binding.read().await.clone();
-    let bound = binding.is_some();
-    let bound_node_id = binding.as_ref().map(|b| b.node_id.clone());
-    let bound_gateway_url = binding.as_ref().and_then(|b| {
-        crate::cat_relay::validate_gateway_url(&b.gateway_url)
-            .ok()
-            .or_else(|| {
-                let s = b.gateway_url.trim();
-                (!s.is_empty()).then(|| s.to_owned())
-            })
-    });
-    let private_bridge_paused = cfg.private_bridge_paused;
-    let private_bridge_enabled_count = connections::private_bridge_enabled_count(&app, &cfg).await;
-
-    let (gateway_url, maybe_key) = if let Some(conn_id) = query
+    // Atomically snapshot (origin, key, local_state) under lock and drop locks BEFORE any network await.
+    let (
+        bound,
+        bound_node_id,
+        bound_gateway_url,
+        private_bridge_paused,
+        private_bridge_enabled_count,
+        gateway_url,
+        maybe_key,
+    ) = if let Some(conn_id) = query
         .connection_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        let _mut_guard = app.mutation.lock().await;
+        let _setup_guard = app.connection_setup.lock().await;
+        let cfg = app.config.read().await.clone();
+        let binding = app.binding.read().await.clone();
+        let bound = binding.is_some();
+        let bound_node_id = binding.as_ref().map(|b| b.node_id.clone());
+        let bound_gateway_url = binding.as_ref().and_then(|b| {
+            crate::cat_relay::validate_gateway_url(&b.gateway_url)
+                .ok()
+                .or_else(|| {
+                    let s = b.gateway_url.trim();
+                    (!s.is_empty()).then(|| s.to_owned())
+                })
+        });
+        let private_bridge_paused = cfg.private_bridge_paused;
+        let private_bridge_enabled_count =
+            connections::private_bridge_enabled_count(&app, &cfg).await;
+
         let conn = match connections::find_by_id(conn_id) {
             Ok(c) => c,
             Err(_) => {
@@ -874,19 +905,56 @@ async fn cat_platform_account_summary(
             Ok(normalized) => normalized,
             Err(reason) => return error(reason),
         };
-        // Strictly honors Global vs Override and origin isolation; never falls back to binding.node_secret.
-        let key = connections::resolve_cat_platform_key(&app, &conn, &cfg, None)
-            .await
-            .ok();
-        (origin, key)
+        // Skip remote CAT fetch when connection is disabled.
+        let key = if conn.enabled {
+            // Strictly honors Global vs Override and origin isolation; never falls back to binding.node_secret.
+            connections::resolve_cat_platform_key(&app, &conn, &cfg, None)
+                .await
+                .ok()
+        } else {
+            None
+        };
+        (
+            bound,
+            bound_node_id,
+            bound_gateway_url,
+            private_bridge_paused,
+            private_bridge_enabled_count,
+            origin,
+            key,
+        )
     } else {
+        let _mut_guard = app.mutation.lock().await;
+        let cfg = app.config.read().await.clone();
+        let binding = app.binding.read().await.clone();
+        let bound = binding.is_some();
+        let bound_node_id = binding.as_ref().map(|b| b.node_id.clone());
+        let bound_gateway_url = binding.as_ref().and_then(|b| {
+            crate::cat_relay::validate_gateway_url(&b.gateway_url)
+                .ok()
+                .or_else(|| {
+                    let s = b.gateway_url.trim();
+                    (!s.is_empty()).then(|| s.to_owned())
+                })
+        });
+        let private_bridge_paused = cfg.private_bridge_paused;
+        let private_bridge_enabled_count =
+            connections::private_bridge_enabled_count(&app, &cfg).await;
         let effective_gateway = app.effective_global_cat_gateway(&cfg, binding.as_ref());
         // Strictly uses buyer global key for this origin; NEVER falls back to binding.node_secret.
         let key = app
             .global_cat_key_for_origin(&effective_gateway, &effective_gateway)
             .ok()
             .flatten();
-        (effective_gateway, key)
+        (
+            bound,
+            bound_node_id,
+            bound_gateway_url,
+            private_bridge_paused,
+            private_bridge_enabled_count,
+            effective_gateway,
+            key,
+        )
     };
 
     let (configured, remote) = if let Some(api_key) = maybe_key {
