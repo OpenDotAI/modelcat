@@ -62,12 +62,12 @@ pub async fn save(pool: &SqlitePool, record: &LocalRecord, recent: &str) -> Resu
     let inserted = archive(&mut tx, record).await?;
     if inserted {
         accumulate(&mut tx, record).await?;
+        write_recent(&mut tx, recent).await?;
     }
     sqlx::query("DELETE FROM token_minutes WHERE minute < ?")
         .bind(crate::state::now() - 86460)
         .execute(&mut *tx)
         .await?;
-    write_recent(&mut tx, recent).await?;
     tx.commit().await?;
     Ok(inserted)
 }

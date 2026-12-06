@@ -4587,54 +4587,54 @@ fn cat_platform_discovery_readonly_test_all_four_wires_and_unique_pins() {
                             return StatusCode::UNAUTHORIZED.into_response();
                         }
                         Json(json!({
-                            "models": [
+                            "currency": "USDT",
+                            "allow_paid_fallback": false,
+                            "self_free": [
                                 {
-                                    "route_id": "self:n1/c1/gpt-5.4:responses",
-                                    "model": "gpt-5.4",
-                                    "invoke_model": "self:n1/c1/gpt-5.4",
-                                    "wire": "responses",
-                                    "source": "self_free",
+                                    "id": "my/gpt-5.4",
+                                    "canonical_model": "gpt-5.4",
+                                    "lane": "self_free",
+                                    "wires": ["responses"],
                                     "online": true,
-                                    "available": true,
-                                    "ask_input_micros_per_m": 0,
-                                    "ask_output_micros_per_m": 0,
-                                    "currency": "USD"
+                                    "paused": false
                                 },
                                 {
-                                    "route_id": "market:gpt-5.4:chat_completions",
-                                    "model": "gpt-5.4",
-                                    "invoke_model": "market:gpt-5.4",
-                                    "wire": "chat_completions",
-                                    "source": "market_paid",
+                                    "id": "my/gemini-2.5-pro",
+                                    "canonical_model": "gemini-2.5-pro",
+                                    "lane": "self_free",
+                                    "wires": ["gemini"],
                                     "online": true,
-                                    "available": true,
-                                    "ask_input_micros_per_m": 1500000,
-                                    "ask_output_micros_per_m": 6000000,
-                                    "currency": "USD"
+                                    "paused": false
                                 },
                                 {
-                                    "route_id": "market:claude-sonnet-4:messages",
-                                    "model": "claude-sonnet-4",
-                                    "invoke_model": "market:claude-sonnet-4",
-                                    "wire": "messages",
-                                    "source": "market_paid",
+                                    "id": "my/paused-model",
+                                    "canonical_model": "paused-model",
+                                    "lane": "self_free",
+                                    "wires": ["chat_completions"],
                                     "online": true,
-                                    "available": true,
-                                    "ask_input_micros_per_m": 3000000,
-                                    "ask_output_micros_per_m": 15000000,
-                                    "currency": "USD"
+                                    "paused": true
+                                }
+                            ],
+                            "market_paid": [
+                                {
+                                    "id": "gpt-5.4",
+                                    "canonical_model": "gpt-5.4",
+                                    "lane": "market_paid",
+                                    "wires": ["chat_completions"],
+                                    "online": true,
+                                    "paused": false,
+                                    "input_price_per_m": 1.5,
+                                    "output_price_per_m": 6.0
                                 },
                                 {
-                                    "route_id": "self:n1/c2/gemini-2.5-pro:gemini",
-                                    "model": "gemini-2.5-pro",
-                                    "invoke_model": "self:n1/c2/gemini-2.5-pro",
-                                    "wire": "gemini",
-                                    "source": "self_free",
+                                    "id": "claude-sonnet-4",
+                                    "canonical_model": "claude-sonnet-4",
+                                    "lane": "market_paid",
+                                    "wires": ["messages"],
                                     "online": true,
-                                    "available": true,
-                                    "ask_input_micros_per_m": 0,
-                                    "ask_output_micros_per_m": 0,
-                                    "currency": "USD"
+                                    "paused": false,
+                                    "input_price_per_m": 3.0,
+                                    "output_price_per_m": 15.0
                                 }
                             ]
                         }))
@@ -4754,7 +4754,14 @@ fn cat_platform_discovery_readonly_test_all_four_wires_and_unique_pins() {
                 .route("/market/api/buyer/models", get(|| async { StatusCode::NOT_FOUND }))
                 .route(
                     "/v1/models",
-                    get(|| async { Json(json!({"data": [{"id": "legacy-paid-model"}]})) }),
+                    get(|| async {
+                        Json(json!({
+                            "data": [
+                                {"id": "legacy-paid-model"},
+                                {"id": "my/self-fallback-model", "wires": ["responses", "chat_completions"]}
+                            ]
+                        }))
+                    }),
                 );
             let legacy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let legacy_origin = format!("http://{}", legacy_listener.local_addr().unwrap());
@@ -4865,14 +4872,58 @@ fn cat_platform_discovery_readonly_test_all_four_wires_and_unique_pins() {
                 Some("sk-cat-override-secret-9988")
             );
 
-            // Verify unique pin IDs for same-named self_free vs market_paid models!
+            // Verify CAT's real nested schema parsing: self_free (my/...), market_paid (float prices -> micros, top currency), paused -> !available!
             let models_arr = created["models"].as_array().unwrap();
-            assert_eq!(models_arr.len(), 4);
+            assert_eq!(models_arr.len(), 5);
             let pin_self_resp = models_arr[0]["id"].as_str().unwrap().to_owned();
-            let pin_paid_chat = models_arr[1]["id"].as_str().unwrap().to_owned();
-            let pin_paid_msg = models_arr[2]["id"].as_str().unwrap().to_owned();
-            let pin_self_gem = models_arr[3]["id"].as_str().unwrap().to_owned();
+            assert_eq!(models_arr[0]["route_id"], "self_free:my/gpt-5.4:responses");
+            assert_eq!(models_arr[0]["invoke_model"], "my/gpt-5.4");
+            assert_eq!(models_arr[0]["name"], "gpt-5.4");
+            assert_eq!(models_arr[0]["source"], "self_free");
+            assert_eq!(models_arr[0]["currency"], "USDT");
+            let pin_self_gem = models_arr[1]["id"].as_str().unwrap().to_owned();
+            assert_eq!(models_arr[1]["invoke_model"], "my/gemini-2.5-pro");
+            assert_eq!(models_arr[2]["name"], "paused-model");
+            assert_eq!(models_arr[2]["available"], false, "paused CAT self_free row must have available=false");
+            let pin_paid_chat = models_arr[3]["id"].as_str().unwrap().to_owned();
+            assert_eq!(models_arr[3]["ask_input_micros_per_m"], 1_500_000);
+            assert_eq!(models_arr[3]["ask_output_micros_per_m"], 6_000_000);
+            assert_eq!(models_arr[3]["currency"], "USDT");
+            let pin_paid_msg = models_arr[4]["id"].as_str().unwrap().to_owned();
             assert_ne!(pin_self_resp, pin_paid_chat, "same-named self_free vs market_paid must have distinct pin IDs");
+
+            // Verify CAT Gemini pin metadata does NOT advertise unsupported countTokens & rejects countTokens!
+            let gem_meta = router
+                .clone()
+                .oneshot(
+                    Request::get(format!("/v1beta/models/{pin_self_gem}"))
+                        .header("x-goog-api-key", &app.api_token)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(gem_meta.status(), StatusCode::OK);
+            let gem_meta_json: Value =
+                serde_json::from_slice(&to_bytes(gem_meta.into_body(), 16384).await.unwrap())
+                    .unwrap();
+            let methods = gem_meta_json["supportedGenerationMethods"].as_array().unwrap();
+            assert!(
+                !methods.iter().any(|m| m.as_str() == Some("countTokens")),
+                "CAT Gemini pin must NOT advertise unsupported countTokens"
+            );
+            let count_rej = router
+                .clone()
+                .oneshot(
+                    Request::post(format!("/v1beta/models/{pin_self_gem}:countTokens"))
+                        .header("x-goog-api-key", &app.api_token)
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({"contents": []}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(count_rej.status(), StatusCode::NOT_FOUND);
 
             // Verify /api/status never leaks plaintext CAT key!
             let status_resp = router
@@ -5000,13 +5051,13 @@ fn cat_platform_discovery_readonly_test_all_four_wires_and_unique_pins() {
             assert_eq!(inference_hits.load(Ordering::SeqCst), 4);
 
             let sent = received_auth.lock().await.clone();
-            assert_eq!(sent[0], ("/v1/responses".into(), "Bearer sk-cat-override-secret-9988".into(), Some("self:n1/c1/gpt-5.4".into())));
-            assert_eq!(sent[1], ("/v1/chat/completions".into(), "Bearer sk-cat-override-secret-9988".into(), Some("market:gpt-5.4".into())));
-            assert_eq!(sent[2], ("/v1/messages".into(), "Bearer sk-cat-override-secret-9988".into(), Some("market:claude-sonnet-4".into())));
+            assert_eq!(sent[0], ("/v1/responses".into(), "Bearer sk-cat-override-secret-9988".into(), Some("my/gpt-5.4".into())));
+            assert_eq!(sent[1], ("/v1/chat/completions".into(), "Bearer sk-cat-override-secret-9988".into(), Some("gpt-5.4".into())));
+            assert_eq!(sent[2], ("/v1/messages".into(), "Bearer sk-cat-override-secret-9988".into(), Some("claude-sonnet-4".into())));
             assert_eq!(
                 sent[3].0,
-                "/v1beta/models/self%3An1%2Fc2%2Fgemini-2.5-pro:generateContent",
-                "Gemini invoke_model must be percent-encoded cleanly"
+                "/v1beta/models/my/gemini-2.5-pro:generateContent",
+                "Gemini my/ namespace prefix must stay literal while canonical segment is encoded"
             );
             assert_eq!(sent[3].1, "Bearer sk-cat-override-secret-9988");
 
@@ -5050,6 +5101,12 @@ fn cat_platform_discovery_readonly_test_all_four_wires_and_unique_pins() {
                     .unwrap();
             assert_eq!(legacy_json["models"][0]["name"], "legacy-paid-model");
             assert_eq!(legacy_json["models"][0]["source"], "market_paid");
+            assert_eq!(legacy_json["models"][1]["invoke_model"], "my/self-fallback-model");
+            assert_eq!(legacy_json["models"][1]["source"], "self_free", "my/ in /v1/models fallback must be tagged self_free");
+            assert_eq!(legacy_json["models"][1]["wire"], "responses");
+            assert_eq!(legacy_json["models"][2]["invoke_model"], "my/self-fallback-model");
+            assert_eq!(legacy_json["models"][2]["source"], "self_free");
+            assert_eq!(legacy_json["models"][2]["wire"], "chat_completions");
 
             // 8. Removing Override CatPlatform connection deletes cat_platform_key.<id> from keychain!
             let rm_resp = router
@@ -5605,20 +5662,61 @@ fn private_bridge_signed_private_self_verification_exact_pin_and_spoof_rejection
                 .unwrap();
             assert_eq!(toggle.status(), StatusCode::OK);
             tokio::time::sleep(std::time::Duration::from_millis(60)).await;
-            assert!(
-                !synced_offers.lock().await.is_empty(),
-                "toggling private-bridge should sync PUT /market/api/node/private-offers"
-            );
+            {
+                let synced = synced_offers.lock().await;
+                assert!(
+                    !synced.is_empty(),
+                    "toggling private-bridge should sync PUT /market/api/node/private-offers"
+                );
+                let body = synced.last().unwrap().as_object().unwrap();
+                assert_eq!(
+                    body.len(),
+                    1,
+                    "PUT /market/api/node/private-offers must contain ONLY top-level 'offers' (CAT DisallowUnknownFields): {body:?}"
+                );
+                assert!(body.contains_key("offers"));
+                assert!(!body.contains_key("private_paused"));
+                let offers_arr = body["offers"].as_array().unwrap();
+                assert_eq!(offers_arr.len(), 1);
+                let offer_obj = offers_arr[0].as_object().unwrap();
+                let mut keys: Vec<&str> = offer_obj.keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                assert_eq!(
+                    keys,
+                    vec![
+                        "connection_ref",
+                        "context_window",
+                        "max_output_tokens",
+                        "model",
+                        "paused",
+                        "provider",
+                        "source_kind",
+                        "upstream_model",
+                        "wire",
+                    ],
+                    "PrivateBridgeOffer JSON keys must exactly match CAT DisallowUnknownFields schema"
+                );
+                assert_eq!(offer_obj["paused"], false);
+            }
+            // Verify WS heartbeat private_offers key format: Vec<String> "connection_ref|model|wire"
+            {
+                let cfg = app.config.read().await.clone();
+                let list = crate::connections::private_bridge_offers(&app, &cfg).await.unwrap();
+                let ws_keys = crate::gateway::format_private_offer_keys(&list);
+                assert_eq!(ws_keys, vec!["conn-a|gpt-5.4|chat_completions".to_owned()]);
+            }
 
             let pin_a = crate::connections::find_by_id("conn-a").unwrap().model_id(0);
             let pin_b = crate::connections::find_by_id("conn-b").unwrap().model_id(0);
 
-            let make_private_job = |task_id: &str,
-                                    model_pin: &str,
-                                    node_id: &str,
-                                    conn_ref: &str,
-                                    wire: &str,
-                                    valid_quota_sig: bool| {
+            let make_private_job_full = |task_id: &str,
+                                         model_pin: &str,
+                                         node_id: &str,
+                                         conn_ref: &str,
+                                         wire: &str,
+                                         target_upstream: &str,
+                                         target_provider: &str,
+                                         valid_quota_sig: bool| {
                 let exp = crate::state::now() + 120;
                 let quota_sig = if valid_quota_sig {
                     B64.encode(
@@ -5639,11 +5737,15 @@ fn private_bridge_signed_private_self_verification_exact_pin_and_spoof_rejection
                     "private_self": true,
                     "private_target": {
                         "node_id": node_id,
-                        "owner_user_id": "owner-1",
+                        "owner_user_id": 42,
                         "connection_ref": conn_ref,
                         "offer_id": "po-1",
                         "offer_revision": 1,
-                        "wire": wire
+                        "wire": wire,
+                        "model": "gpt-5.4",
+                        "upstream_model": target_upstream,
+                        "provider": target_provider,
+                        "source_kind": "custom_url"
                     },
                     "upstream": {
                         "provider": "custom",
@@ -5661,6 +5763,23 @@ fn private_bridge_signed_private_self_verification_exact_pin_and_spoof_rejection
                     public_model: "gpt-5.4".into(),
                     affinity_key: None,
                 }
+            };
+            let make_private_job = |task_id: &str,
+                                    model_pin: &str,
+                                    node_id: &str,
+                                    conn_ref: &str,
+                                    wire: &str,
+                                    valid_quota_sig: bool| {
+                make_private_job_full(
+                    task_id,
+                    model_pin,
+                    node_id,
+                    conn_ref,
+                    wire,
+                    model_pin,
+                    "custom",
+                    valid_quota_sig,
+                )
             };
 
             // 1. Valid signed private_self succeeds EVEN WHILE cfg.paused == true and daily market cap reached!
@@ -5748,6 +5867,21 @@ fn private_bridge_signed_private_self_verification_exact_pin_and_spoof_rejection
                 &app,
                 "priv-disabled-conn",
                 make_private_job("priv-disabled-conn", &pin_b, "node-priv-1", "conn-b", "chat_completions", true),
+            )
+            .await
+            .is_err());
+            // 3g. Mismatched signed target.upstream_model or target.provider rejected!
+            assert!(verify_job(
+                &app,
+                "priv-wrong-upstream",
+                make_private_job_full("priv-wrong-upstream", &pin_a, "node-priv-1", "conn-a", "chat_completions", &pin_b, "custom", true),
+            )
+            .await
+            .is_err());
+            assert!(verify_job(
+                &app,
+                "priv-wrong-provider",
+                make_private_job_full("priv-wrong-provider", &pin_a, "node-priv-1", "conn-a", "chat_completions", &pin_a, "claude", true),
             )
             .await
             .is_err());
@@ -5895,6 +6029,522 @@ fn use_kind_accounting_purity_and_token_minutes_idempotency() {
             assert_eq!(after_reqs, before_reqs, "duplicate record ID must not double-increment token_minutes.requests");
             assert_eq!(after_in, before_in, "duplicate record ID must not double-increment token_minutes.input");
             assert_eq!(app.today_market_tokens(), 900, "duplicate record ID must not double-increment today_market_tokens");
+            let dup_count = app
+                .records
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.id == "rec-pub-mkt")
+                .count();
+            assert_eq!(dup_count, 1, "duplicate record ID must not be pushed twice into in-memory recent records");
+        });
+    });
+}
+
+#[test]
+fn m1_m2_p1_security_and_hardening_invariants() {
+    use axum::{
+        body::{to_bytes, Body},
+        http::{HeaderMap, Request, StatusCode},
+        routing::{get, post},
+        Json, Router,
+    };
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    use ed25519_dalek::SigningKey;
+    use serde_json::Value;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tower::ServiceExt;
+
+    crate::testenv::with_temp_data_dir("m1-m2-p1-hardening", || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let cat_hits = Arc::new(AtomicUsize::new(0));
+            let cat_hits_1 = Arc::clone(&cat_hits);
+            let cat_hits_2 = Arc::clone(&cat_hits);
+            let leaked_keys = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+            let lk1 = Arc::clone(&leaked_keys);
+
+            let cat_router = Router::new()
+                .route(
+                    "/market/api/buyer/models",
+                    get(|| async {
+                        Json(json!({
+                            "currency": "USD",
+                            "market_paid": [
+                                {"id": "gpt-5.4", "canonical_model": "gpt-5.4", "lane": "market_paid", "wires": ["responses"], "online": true, "input_price_per_m": 2.0, "output_price_per_m": 8.0},
+                                {"id": "gemini-2.5-pro", "canonical_model": "gemini-2.5-pro", "lane": "market_paid", "wires": ["gemini"], "online": true}
+                            ]
+                        }))
+                    }),
+                )
+                .route(
+                    "/v1/responses",
+                    post(move || {
+                        let hits = Arc::clone(&cat_hits_1);
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            (
+                                [("x-cat-lane", "private-self")],
+                                Json(json!({
+                                    "id": "resp-lane-1",
+                                    "output_text": "ok",
+                                    "usage": {"input_tokens": 5, "output_tokens": 3}
+                                })),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/v1beta/models/*rest",
+                    post(move || {
+                        let hits = Arc::clone(&cat_hits_2);
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            Json(json!({"candidates": []}))
+                        }
+                    }),
+                )
+                .route(
+                    "/market/api/egress/profile",
+                    get(move |headers: HeaderMap| {
+                        let lk = Arc::clone(&lk1);
+                        async move {
+                            if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
+                                lk.lock().await.push(auth.to_owned());
+                            }
+                            StatusCode::UNAUTHORIZED
+                        }
+                    }),
+                );
+
+            let cat_lis = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let cat_origin = format!("http://{}", cat_lis.local_addr().unwrap());
+            let cat_srv = tokio::spawn(async move { axum::serve(cat_lis, cat_router).await.unwrap() });
+
+            let app = App::open_for_mode(false).await.unwrap();
+            app.set_local_listen_port(19701);
+            let router = crate::control::router(app.clone());
+
+            // P1 #6: Global CAT key bound to origin & cleared on gateway change!
+            let save_gw1 = router
+                .clone()
+                .oneshot(
+                    Request::put("/api/cat-relay/config")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({"gateway_url": "http://127.0.0.1:18999", "api_key": "sk-origin-bound-secret"}).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(save_gw1.status(), StatusCode::OK);
+            // Calling profile for a DIFFERENT gateway_url must NOT send sk-origin-bound-secret!
+            let prof_other = router
+                .clone()
+                .oneshot(
+                    Request::get(format!("/api/cat-relay/profile?gateway_url={cat_origin}"))
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(prof_other.status(), StatusCode::OK);
+            let prof_json: Value =
+                serde_json::from_slice(&to_bytes(prof_other.into_body(), 16384).await.unwrap())
+                    .unwrap();
+            assert_eq!(prof_json["mode"], "unconfigured");
+            assert!(
+                leaked_keys.lock().await.is_empty(),
+                "resolve_cat_relay_auth must NEVER send global_key to a different origin"
+            );
+            // Changing gateway_url without supplying a new api_key clears global_key!
+            let switch_gw = router
+                .clone()
+                .oneshot(
+                    Request::put("/api/cat-relay/config")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({"gateway_url": cat_origin}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(switch_gw.status(), StatusCode::OK);
+            assert_eq!(
+                crate::keychain::get(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF).unwrap(),
+                None,
+                "changing CAT gateway without new api_key must clear global_key"
+            );
+
+            // Bind switches gateway when cat_relay.gateway_url is blank -> clears global_key!
+            {
+                let mut cfg = app.config.read().await.clone();
+                cfg.cat_relay.gateway_url.clear();
+                app.save_config(cfg).await.unwrap();
+            }
+            let key = SigningKey::generate(&mut rand::rngs::OsRng);
+            let pub_b64 = B64.encode(key.verifying_key().to_bytes());
+            let b1 = Binding {
+                gateway_url: "http://127.0.0.1:4100".into(),
+                node_id: "node-a".into(),
+                node_secret: "sec-a".into(),
+                gateway_public_key: pub_b64.clone(),
+                currency: "USD".into(),
+            };
+            *app.binding.write().await = Some(b1);
+            let _ = router
+                .clone()
+                .oneshot(
+                    Request::put("/api/cat-relay/config")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({"api_key": "sk-bound-gw-key"}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                crate::keychain::get(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF).unwrap().as_deref(),
+                Some("sk-bound-gw-key")
+            );
+            let rebind_gw = router
+                .clone()
+                .oneshot(
+                    Request::post("/api/bind")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "gateway_url": "http://127.0.0.1:4101",
+                                "node_id": "node-b",
+                                "node_secret": "sec-b",
+                                "gateway_public_key": pub_b64,
+                                "currency": "USD"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(rebind_gw.status(), StatusCode::OK);
+            assert_eq!(
+                crate::keychain::get(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF).unwrap(),
+                None,
+                "bind switching gateways with blank cat_relay.gateway_url must clear global_key"
+            );
+
+            // P1 #5 & P2 X-CAT-Lane: Create enabled CatPlatform conn, verify X-CAT-Lane: private-self updates UseKind, then disable & verify blocked!
+            let add_cat = router
+                .clone()
+                .oneshot(
+                    Request::post("/api/connections")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "label": "CAT Disabled Check",
+                                "base": cat_origin,
+                                "protocol": "cat_platform",
+                                "cat_key_mode": "override",
+                                "key": "sk-cat-override-1"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(add_cat.status(), StatusCode::OK);
+            let cat_json: Value =
+                serde_json::from_slice(&to_bytes(add_cat.into_body(), 16384).await.unwrap())
+                    .unwrap();
+            let cat_id = cat_json["id"].as_str().unwrap().to_owned();
+            let cat_resp_pin = cat_json["models"][0]["id"].as_str().unwrap().to_owned();
+            let cat_gem_pin = cat_json["models"][1]["id"].as_str().unwrap().to_owned();
+
+            // Enabled call gets X-CAT-Lane: private-self -> recorded as CatBuyerSelfFree even though catalog listed market_paid!
+            let lane_ok = router
+                .clone()
+                .oneshot(
+                    Request::post("/v1/responses")
+                        .header("authorization", format!("Bearer {}", app.api_token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({"model": cat_resp_pin, "input": "hi"}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(lane_ok.status(), StatusCode::OK);
+            let _ = to_bytes(lane_ok.into_body(), 8192).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            assert!(
+                app.records
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r.use_kind == Some(crate::state::UseKind::CatBuyerSelfFree)),
+                "X-CAT-Lane: private-self must record UseKind::CatBuyerSelfFree"
+            );
+
+            // Disable connection -> trial & forward_cat_platform & forward_cat_platform_gemini MUST return 503!
+            {
+                let mut conns = crate::connections::saved().unwrap();
+                let c = conns.iter_mut().find(|c| c.id == cat_id).unwrap();
+                c.enabled = false;
+                crate::connections::persist(&conns).unwrap();
+            }
+            let hits_before = cat_hits.load(Ordering::SeqCst);
+            let trial_disabled = router
+                .clone()
+                .oneshot(
+                    Request::post("/api/inference/test")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({"model": cat_resp_pin, "prompt": "hi"}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(trial_disabled.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let trial_gem_disabled = router
+                .clone()
+                .oneshot(
+                    Request::post("/api/inference/test")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({"model": cat_gem_pin, "prompt": "hi"}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(trial_gem_disabled.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(cat_hits.load(Ordering::SeqCst), hits_before, "disabled CatPlatform must not dispatch upstream");
+
+            // Reject CatPlatform offer in trial_saved_model!
+            {
+                let mut cfg = app.config.read().await.clone();
+                cfg.offers.push(crate::config::Offer {
+                    model: "bad-cat-offer".into(),
+                    provider: "custom".into(),
+                    upstream_model: cat_resp_pin.clone(),
+                    input_price_per_m: "1.0".into(),
+                    output_price_per_m: "2.0".into(),
+                    enabled: true,
+                    wire: "responses".into(),
+                    use_platform_bid: false,
+                    source_kind: "".into(),
+                });
+                app.save_config(cfg).await.unwrap();
+            }
+            let trial_cat_offer = crate::control::trial_saved_model(
+                app.clone(),
+                "bad-cat-offer",
+                "hi",
+                None,
+                false,
+            )
+            .await;
+            assert_eq!(trial_cat_offer.status(), StatusCode::BAD_REQUEST);
+
+            // P1 #10 & P2 .localhost anti-loop & private_bridge_eligible:
+            // Build 265 valid models + invalid models (my/, /, |, space, >128 chars, duplicates with models/ prefix) + .localhost subdomain!
+            let mut models_many: Vec<String> = vec![
+                "my/bad-prefix".into(),
+                "bad/slash".into(),
+                "bad|pipe".into(),
+                "bad space".into(),
+                "a".repeat(129),
+                "models/gemini-2.5-pro".into(),
+                "gemini-2.5-pro".into(),
+            ];
+            for i in 0..265 {
+                models_many.push(format!("model-{i:03}"));
+            }
+            crate::keychain::set(
+                "node.model_connections",
+                &json!([
+                    {
+                        "id": "conn-cap",
+                        "label": "Many Models",
+                        "base": "https://api.example.com/v1/",
+                        "protocol": "chat_completions",
+                        "models": models_many,
+                        "key": "sk-many",
+                        "enabled": true,
+                        "private_bridge_enabled": true
+                    },
+                    {
+                        "id": "conn-sub-localhost",
+                        "label": "Sub Localhost Loop",
+                        "base": "http://api.localhost:19701/v1/",
+                        "protocol": "responses",
+                        "models": ["gpt-5.4"],
+                        "key": "sk-sub",
+                        "enabled": true,
+                        "private_bridge_enabled": false
+                    },
+                    {
+                        "id": "conn-canary-test",
+                        "label": "Dedicated Proxy Private",
+                        "base": "https://api.example.com/v1/",
+                        "protocol": "chat_completions",
+                        "models": ["gpt-5.4"],
+                        "key": "sk-canary",
+                        "enabled": true,
+                        "private_bridge_enabled": true,
+                        "network_policy": {
+                            "mode": "dedicated_proxy",
+                            "proxy_url": "http://127.0.0.1:1",
+                            "strict_egress_lock": true
+                        }
+                    }
+                ])
+                .to_string(),
+            )
+            .unwrap();
+
+            // .localhost subdomain rejected for private bridge & reflected in GET /api/connections!
+            let sub_loop_resp = router
+                .clone()
+                .oneshot(
+                    Request::put("/api/connections/conn-sub-localhost/private-bridge")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({"enabled": true}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(sub_loop_resp.status(), StatusCode::BAD_REQUEST);
+            let list_resp = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/connections")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let list_json: Value =
+                serde_json::from_slice(&to_bytes(list_resp.into_body(), 65536).await.unwrap())
+                    .unwrap();
+            let sub_view = list_json["connections"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["id"] == "conn-sub-localhost")
+                .unwrap();
+            assert_eq!(
+                sub_view["private_bridge_eligible"], false,
+                "anti-loop ineligible connection must report private_bridge_eligible=false"
+            );
+
+            // P1 #10: private_bridge_offers filters invalid names, dedupes models/gemini-2.5-pro, and caps at 256!
+            let cfg_now = app.config.read().await.clone();
+            let offers = crate::connections::private_bridge_offers(&app, &cfg_now)
+                .await
+                .unwrap();
+            assert_eq!(offers.len(), 256);
+            assert!(offers.iter().all(|o| !o.model.starts_with("my/")
+                && !o.model.contains('/')
+                && !o.model.contains('|')
+                && !o.model.contains(' ')
+                && o.model.len() <= 128));
+            assert_eq!(
+                offers
+                    .iter()
+                    .filter(|o| o.connection_ref == "conn-cap" && o.model == "gemini-2.5-pro")
+                    .count(),
+                1,
+                "models/gemini-2.5-pro and gemini-2.5-pro must deduplicate"
+            );
+            assert_eq!(crate::gateway::format_private_offer_keys(&offers).len(), 256);
+
+            // P1 #8: private_route runs verify_egress_canary on ChatCompletions with DedicatedProxy -> fails closed with LaneUnusable!
+            let canary_pin = crate::connections::find_by_id("conn-canary-test")
+                .unwrap()
+                .model_id(0);
+            let mut canary_payload = asale_client_core::protocol::HttpRequestPayload {
+                id: "canary-priv-1".into(),
+                task_id: "canary-priv-1".into(),
+                quota_sig: "sig".into(),
+                model: canary_pin.clone(),
+                exp: crate::state::now() + 60,
+                budget_tokens: 128,
+                stream: false,
+                private_self: true,
+                private_target: None,
+                upstream: asale_client_core::protocol::UpstreamPayload {
+                    provider: "custom".into(),
+                    method: "POST".into(),
+                    url: "https://placeholder.invalid/v1/chat/completions".into(),
+                    headers: serde_json::Map::new(),
+                    body_b64: B64.encode(
+                        json!({"model": "gpt-5.4", "messages": [{"role": "user", "content": "hi"}]})
+                            .to_string(),
+                    ),
+                },
+            };
+            let canary_target = asale_client_core::protocol::PrivateTarget {
+                node_id: "node-b".into(),
+                owner_user_id: "42".into(),
+                connection_ref: "conn-canary-test".into(),
+                offer_id: "po-c".into(),
+                offer_revision: 1,
+                wire: "chat_completions".into(),
+                model: "gpt-5.4".into(),
+                upstream_model: canary_pin,
+                provider: "custom".into(),
+                source_kind: "custom_url".into(),
+            };
+            let canary_err = crate::connections::private_route(&app, &mut canary_payload, &canary_target)
+                .await
+                .err()
+                .expect("dead dedicated proxy must fail closed via verify_egress_canary in private_route");
+            assert!(
+                canary_err
+                    .downcast_ref::<crate::connections::LaneUnusable>()
+                    .is_some(),
+                "canary failure in private_route must return LaneUnusable, got: {canary_err:#}"
+            );
+
+            // P1 #9: Corrupt connections store causes bind reset_all_private_bridges to fail BEFORE committing new binding!
+            crate::keychain::set("node.model_connections", "{corrupt-json").unwrap();
+            let bad_rebind = router
+                .clone()
+                .oneshot(
+                    Request::post("/api/bind")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "gateway_url": "http://127.0.0.1:4102",
+                                "node_id": "node-c",
+                                "node_secret": "sec-c",
+                                "gateway_public_key": pub_b64,
+                                "currency": "USD"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad_rebind.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                app.binding.read().await.as_ref().unwrap().node_id,
+                "node-b",
+                "failed private-bridge reset must abort bind BEFORE updating app.binding"
+            );
+
+            cat_srv.abort();
         });
     });
 }

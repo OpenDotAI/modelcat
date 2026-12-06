@@ -9,7 +9,7 @@ use serde_json::Value;
 pub struct PrivateTarget {
     #[serde(default)]
     pub node_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_int")]
     pub owner_user_id: String,
     #[serde(default)]
     pub connection_ref: String,
@@ -19,6 +19,33 @@ pub struct PrivateTarget {
     pub offer_revision: i64,
     #[serde(default)]
     pub wire: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub upstream_model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source_kind: String,
+}
+
+fn deserialize_string_or_int<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrInt {
+        Str(String),
+        UInt(u64),
+        Int(i64),
+    }
+    match Option::<StringOrInt>::deserialize(deserializer)? {
+        None => Ok(String::new()),
+        Some(StringOrInt::Str(s)) => Ok(s),
+        Some(StringOrInt::UInt(v)) => Ok(v.to_string()),
+        Some(StringOrInt::Int(v)) => Ok(v.to_string()),
+    }
 }
 
 fn deserialize_i64_or_string<'de, D>(deserializer: D) -> Result<i64, D::Error>
@@ -428,5 +455,39 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(item.declared_wire(), None);
+    }
+
+    #[test]
+    fn private_target_accepts_int_or_string_owner_user_id_and_optional_signed_fields() {
+        let from_int: PrivateTarget = serde_json::from_value(serde_json::json!({
+            "node_id": "node-1",
+            "owner_user_id": 42,
+            "connection_ref": "conn-a",
+            "offer_id": "po-1",
+            "offer_revision": 7,
+            "wire": "responses",
+            "model": "gpt-5.4",
+            "upstream_model": "connection/conn-a/abc",
+            "provider": "custom",
+            "source_kind": "openai_api"
+        }))
+        .unwrap();
+        assert_eq!(from_int.owner_user_id, "42");
+        assert_eq!(from_int.offer_revision, 7);
+        assert_eq!(from_int.model, "gpt-5.4");
+        assert_eq!(from_int.upstream_model, "connection/conn-a/abc");
+        assert_eq!(from_int.provider, "custom");
+        assert_eq!(from_int.source_kind, "openai_api");
+
+        let from_str: PrivateTarget = serde_json::from_value(serde_json::json!({
+            "node_id": "node-1",
+            "owner_user_id": "user-99",
+            "connection_ref": "conn-a",
+            "wire": "chat_completions"
+        }))
+        .unwrap();
+        assert_eq!(from_str.owner_user_id, "user-99");
+        assert_eq!(from_str.upstream_model, "");
+        assert_eq!(from_str.provider, "");
     }
 }

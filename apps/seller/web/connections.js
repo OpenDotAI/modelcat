@@ -122,18 +122,25 @@
     const isCatPlatform = c => c?.protocol === 'cat_platform';
     const isCustomApi = c => !isAgyFamily(c) && !isCodexOauth(c) && !isLocalOllama(c) && !isCatPlatform(c);
 
-    function formatMicrosPrice(micros) {
+    function formatMicrosPrice(micros, currency = 'USD') {
         if (!Number.isFinite(micros) || micros < 0) return null;
-        const usd = micros / 1_000_000;
-        if (usd === 0) return '$0';
-        return '$' + (usd >= 1 ? usd.toFixed(2).replace(/\.00$/, '') : usd.toFixed(3).replace(/0+$/, '').replace(/\.$/, ''));
+        const cur = String(currency || 'USD').trim().toUpperCase();
+        const sym = cur === 'USD' ? '$' : (cur === 'CNY' || cur === 'RMB' ? '¥' : '');
+        const suffix = sym ? '' : (' ' + cur);
+        const amount = micros / 1_000_000;
+        if (amount === 0) return sym + '0' + suffix;
+        const formatted = amount >= 1
+            ? amount.toFixed(2).replace(/\.00$/, '')
+            : amount.toFixed(6).replace(/0+$/, '').replace(/\.$/, '');
+        return sym + formatted + suffix;
     }
 
     function formatCatModelPriceTag(model) {
-        if (model?.source === 'self_free') return { text: '自有免费 · $0', kind: 'self-free' };
-        const inp = formatMicrosPrice(model?.ask_input_micros_per_m);
-        const out = formatMicrosPrice(model?.ask_output_micros_per_m);
-        if (inp && out) return { text: '平台计费 · ' + inp + '/' + out, kind: 'market-paid' };
+        if (model?.source === 'self_free') return { text: '自有免费 · $0 Token（仅流量费）', kind: 'self-free' };
+        const cur = model?.currency || 'USD';
+        const inp = formatMicrosPrice(model?.ask_input_micros_per_m, cur);
+        const out = formatMicrosPrice(model?.ask_output_micros_per_m, cur);
+        if (inp && out) return { text: '平台计费 · ' + inp + '/' + out + ' /M', kind: 'market-paid' };
         return { text: '平台计费', kind: 'market-paid' };
     }
 
@@ -678,7 +685,7 @@
             }
 
             caption.append(node('strong', connection.label), protoPill, scopePill);
-            if (!isCatPlatform(connection) && connection.private_bridge_enabled) {
+            if (!isCatPlatform(connection) && connection.private_bridge_enabled && connection.private_bridge_eligible !== false) {
                 const bridgePill = node('span', '仅本人 OpenAPI');
                 bridgePill.className = 'scope-pill';
                 bridgePill.dataset.scope = 'private-bridge';
@@ -746,9 +753,10 @@
             toolbar.className = 'connection-toolbar';
 
             if (!isCatPlatform(connection)) {
-                const bridgeOn = Boolean(connection.private_bridge_enabled);
+                const bridgeEligible = connection.private_bridge_eligible !== false;
+                const bridgeOn = Boolean(connection.private_bridge_enabled) && bridgeEligible;
                 const bridgeBtn = button(
-                    bridgeOn ? '私有桥接 · 已开' : '私有桥接',
+                    bridgeOn ? '私有桥接 · 已开' : (bridgeEligible ? '私有桥接' : '私有桥接 · 防回环'),
                     () => run(bridgeBtn, feedback, async () => {
                         if (!api?.put) throw new Error('当前客户端不支持私有桥接切换');
                         const nextEnabled = !bridgeOn;
@@ -764,7 +772,13 @@
                 );
                 bridgeBtn.className = 'private-bridge-toggle';
                 bridgeBtn.setAttribute('aria-pressed', String(bridgeOn));
-                bridgeBtn.title = '私有桥接（仅本人 CAT OpenAPI）：允许通过你本人的 CAT OpenAPI 远程调用此连接，不向公开市场流通';
+                if (!bridgeEligible && !bridgeOn) {
+                    bridgeBtn.disabled = true;
+                    bridgeBtn.title = connection.private_bridge_ineligible_reason
+                        || '此连接指向防回环受限地址，禁止开启私有桥接';
+                } else {
+                    bridgeBtn.title = '私有桥接（仅本人 CAT OpenAPI）：允许通过你本人的 CAT OpenAPI 远程调用此连接，不向公开市场流通';
+                }
                 toolbar.append(bridgeBtn);
             }
 
@@ -795,7 +809,7 @@
 
             const removeBtn = button('', () => {
                 const dialog = byId('remove-connection');
-                byId('remove-description').textContent = '将移除「' + connection.label + '」及其保存在本机钥匙串中的凭据。';
+                byId('remove-description').textContent = '将移除「' + connection.label + '」及其保存在本机凭据库中的凭据。';
                 dialog.returnValue = '';
                 dialog.onclose = () => {
                     if (dialog.returnValue !== 'remove') return;
@@ -1939,7 +1953,7 @@
                     ? ('将复用「网络设置」中的全局 CAT Key' + masked + '；仅限已配置的全局 CAT 网关使用。')
                     : '尚未在「网络设置」配置全局 CAT API Key；可先前往配置，或切换为「单独填写买家 Key」。';
             } else {
-                catKeyModeHint.textContent = '仅保存在本机钥匙串（cat_platform_key），绝不回退到全局 Key 或节点密钥。';
+                catKeyModeHint.textContent = '加密保存在本机凭据库（cat_platform_key），绝不回退到全局 Key 或节点密钥。';
             }
         }
         byId('connection-protocol-label').hidden = !(drawerCategory === 'custom' && (customKey || geminiKey || local));
@@ -2110,12 +2124,16 @@
             authSelect.value = 'cat_platform';
             form.elements.protocol.value = 'cat_platform';
             form.elements.label.value = 'CAT 平台';
-            form.elements.base.value = catRelayConfig?.effective_gateway_url || DEFAULT_CAT_GATEWAY_URL;
+            const initialCatBase = catRelayConfig?.effective_gateway_url || DEFAULT_CAT_GATEWAY_URL;
+            form.elements.base.value = initialCatBase;
             populateNetworkPolicy(null, 'direct', false);
             setCatKeyMode('global');
+            const seq = formSessionSeq;
             void prefetchCatRelayReady(false).then(() => {
-                if (wizard.open && !editing && drawerCategory === 'cat_platform') {
-                    if (!form.elements.base.value.trim() && catRelayConfig?.effective_gateway_url) {
+                if (wizard.open && !editing && drawerCategory === 'cat_platform' && formSessionSeq === seq) {
+                    const currentBase = form.elements.base.value.trim();
+                    if ((!currentBase || currentBase === initialCatBase || currentBase === DEFAULT_CAT_GATEWAY_URL)
+                        && catRelayConfig?.effective_gateway_url) {
                         form.elements.base.value = catRelayConfig.effective_gateway_url;
                     }
                     updateProtocol();

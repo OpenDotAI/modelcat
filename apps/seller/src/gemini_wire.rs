@@ -26,6 +26,7 @@ use uuid::Uuid;
 pub use crate::state::AntigravityEndpoints;
 
 const SUPPORTED_METHODS: [&str; 3] = ["generateContent", "streamGenerateContent", "countTokens"];
+const CAT_GEMINI_SUPPORTED_METHODS: [&str; 2] = ["generateContent", "streamGenerateContent"];
 
 fn gemini_error(status: StatusCode, rpc_status: &str, message: impl Into<String>) -> Response {
     (
@@ -51,14 +52,18 @@ fn gemini_rate_limited(retry_after_secs: Option<i64>, message: impl Into<String>
     resp
 }
 
-fn model_descriptor(id: &str) -> Value {
+fn model_descriptor_with_methods(id: &str, methods: &[&str]) -> Value {
     let clean = id.trim_start_matches("models/");
     json!({
         "name": format!("models/{clean}"),
         "baseModelId": clean,
         "displayName": clean,
-        "supportedGenerationMethods": SUPPORTED_METHODS,
+        "supportedGenerationMethods": methods,
     })
+}
+
+fn model_descriptor(id: &str) -> Value {
+    model_descriptor_with_methods(id, &SUPPORTED_METHODS)
 }
 
 /// `GET /v1beta/models` — exposes deduplicated raw pooled model names from all
@@ -93,7 +98,11 @@ pub async fn get_model(State(_app): State<Arc<App>>, Path(model): Path<String>) 
     if connections::is_model_id(clean) {
         if let Ok((conn, cat_model)) = connections::resolve_cat_model(clean) {
             if conn.enabled && cat_model.wire == "gemini" {
-                return Json(model_descriptor(&cat_model.model)).into_response();
+                return Json(model_descriptor_with_methods(
+                    &cat_model.model,
+                    &CAT_GEMINI_SUPPORTED_METHODS,
+                ))
+                .into_response();
             }
             return gemini_error(
                 StatusCode::NOT_FOUND,
@@ -313,6 +322,13 @@ async fn dispatch_model_action_inner(
                     StatusCode::BAD_REQUEST,
                     "INVALID_ARGUMENT",
                     "Pinned CAT model does not support Gemini /v1beta wire protocol",
+                );
+            }
+            if !CAT_GEMINI_SUPPORTED_METHODS.contains(&method) {
+                return gemini_error(
+                    StatusCode::NOT_FOUND,
+                    "NOT_FOUND",
+                    format!("Unsupported CAT Gemini method: {method}"),
                 );
             }
             return connections::forward_cat_platform_gemini(

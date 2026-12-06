@@ -427,14 +427,9 @@ async fn status(State(app): State<Arc<App>>) -> Response {
         .clone();
     let claude = claude_view(&cfg);
     let workspace = app.vm_workspace;
-    let now_ts = crate::state::now();
-    let connections = connections::views_with_context(
-        &app.connection_pool,
-        Some(&app.proxy_clients),
-        Some(&cfg.quota_guard),
-        now_ts,
-    )
-    .unwrap_or_default();
+    let connections = connections::views_for_app(&app, None)
+        .await
+        .unwrap_or_default();
     let pricing = {
         let catalog = app.pricing.read().await;
         let connection_names = connections
@@ -637,11 +632,10 @@ async fn cat_relay_config_view(app: &App) -> Value {
     let cfg = app.config.read().await.clone();
     let binding = app.binding.read().await.clone();
     let (effective_gateway_url, token, token_source) = app.resolve_global_cat_relay(&cfg).await;
-    let global_key = keychain::get(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF)
+    let global_key = app
+        .global_cat_key_for_origin(&effective_gateway_url, &effective_gateway_url)
         .ok()
-        .flatten()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+        .flatten();
     let has_api_key = global_key.is_some();
     let api_key_masked = global_key
         .as_deref()
@@ -685,6 +679,8 @@ async fn save_cat_relay_config(
 ) -> Response {
     let _guard = app.mutation.lock().await;
     let mut cfg = app.config.read().await.clone();
+    let binding = app.binding.read().await.clone();
+    let old_effective_gw = app.effective_global_cat_gateway(&cfg, binding.as_ref());
     let mut changed = false;
 
     if let Some(raw_gw) = input.gateway_url {
@@ -699,17 +695,21 @@ async fn save_cat_relay_config(
         };
         if cfg.cat_relay.gateway_url != next_gw {
             cfg.cat_relay.gateway_url = next_gw;
-            if let Err(e) = app.save_config_locked(cfg).await {
+            if let Err(e) = app.save_config_locked(cfg.clone()).await {
                 return error(e);
             }
             changed = true;
         }
     }
+    let new_effective_gw = app.effective_global_cat_gateway(&cfg, binding.as_ref());
+    let effective_gw_changed = old_effective_gw != new_effective_gw;
 
+    let mut key_supplied = false;
     if input.clear_api_key {
         if let Err(e) = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF) {
             return error(format!("无法清除全局 CAT 鉴权 Key：{e}"));
         }
+        let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF);
         changed = true;
     } else if let Some(raw_key) = input.api_key.as_deref() {
         let trimmed = raw_key.trim();
@@ -725,9 +725,22 @@ async fn save_cat_relay_config(
                 {
                     return error(format!("无法保存全局 CAT 鉴权 Key：{e}"));
                 }
+                if let Err(e) = keychain::set(
+                    crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF,
+                    &new_effective_gw,
+                ) {
+                    return error(format!("无法保存全局 CAT 网关绑定：{e}"));
+                }
+                key_supplied = true;
                 changed = true;
             }
         }
+    }
+
+    if effective_gw_changed && !input.clear_api_key && !key_supplied {
+        let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF);
+        let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF);
+        changed = true;
     }
 
     if changed {
@@ -775,16 +788,11 @@ async fn cat_relay_regions(
     };
 
     // Origin-binding guard: only send `cat_relay.global_key` when `target_gateway` matches
-    // the configured effective CAT gateway origin!
-    let global_token = if target_gateway == default_gateway {
-        keychain::get(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF)
-            .ok()
-            .flatten()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-    } else {
-        None
-    };
+    // the key's bound CAT gateway origin!
+    let global_token = app
+        .global_cat_key_for_origin(&target_gateway, &default_gateway)
+        .ok()
+        .flatten();
 
     let effective_token = match global_token {
         Some(secret) => Some(secret),
@@ -1114,22 +1122,35 @@ async fn bind(State(app): State<Arc<App>>, Json(binding): Json<Binding>) -> Resp
     if let Err(e) = binding.validate() {
         return error(e);
     }
+    let _guard = app.mutation.lock().await;
     if app.runtime.read().await.active > 0 {
         return error("pause and drain active requests before rebinding");
     }
+    let prev = app.binding.read().await.clone();
+    let is_rebind = prev.as_ref().is_some_and(|old| {
+        old.gateway_url != binding.gateway_url || old.node_id != binding.node_id
+    });
+    if is_rebind {
+        if let Err(e) = connections::reset_all_private_bridges(&app).await {
+            return error(format!("重置私有桥接失败，已取消重新绑定：{e}"));
+        }
+    }
+    let cfg = app.config.read().await.clone();
+    let old_effective_gw = app.effective_global_cat_gateway(&cfg, prev.as_ref());
+    let new_effective_gw = app.effective_global_cat_gateway(&cfg, Some(&binding));
+    let clear_global_cat_key =
+        cfg.cat_relay.gateway_url.trim().is_empty() && old_effective_gw != new_effective_gw;
     match serde_json::to_string(&binding)
         .map_err(anyhow::Error::from)
         .and_then(|s| keychain::set("node.binding", &s))
     {
         Ok(()) => {
-            let prev = app.binding.read().await.clone();
-            let is_rebind = prev.as_ref().is_some_and(|old| {
-                old.gateway_url != binding.gateway_url || old.node_id != binding.node_id
-            });
-            *app.binding.write().await = Some(binding);
-            if is_rebind {
-                let _ = connections::reset_all_private_bridges(&app).await;
+            if clear_global_cat_key {
+                let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF);
+                let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF);
             }
+            *app.binding.write().await = Some(binding);
+            drop(_guard);
             app.clear_all_pending_quote_disables();
             app.shutdown_cat_relays();
             app.private_offers_changed.notify_one();
@@ -1838,7 +1859,23 @@ pub(crate) async fn trial_saved_model(app: Arc<App>, model: &str, prompt: &str, 
             .cloned()
     };
     if let Some(offer) = &offer {
+        if offer.provider == "cat_platform" {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":{"message": connections::ERR_CAT_PLATFORM_LOCAL_ONLY}})),
+            )
+                .into_response();
+        }
         if connections::is_model_id(&offer.upstream_model) {
+            if let Ok((conn, _)) = connections::resolve_connection_model(&offer.upstream_model) {
+                if conn.protocol == connections::Protocol::CatPlatform {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error":{"message": connections::ERR_CAT_PLATFORM_LOCAL_ONLY}})),
+                    )
+                        .into_response();
+                }
+            }
             return connections::run_trial_with_trace(app, &offer.upstream_model, prompt, trace, stream).await;
         }
     }
@@ -1877,7 +1914,15 @@ async fn probe(State(app): State<Arc<App>>, Json(v): Json<Value>) -> Response {
     let Some(offer) = cfg.offers.iter().find(|o| o.model == model && o.enabled) else {
         return error("unknown enabled model");
     };
+    if offer.provider == "cat_platform" {
+        return error(connections::ERR_CAT_PLATFORM_LOCAL_ONLY);
+    }
     if connections::is_model_id(&offer.upstream_model) {
+        if let Ok((conn, _)) = connections::resolve_connection_model(&offer.upstream_model) {
+            if conn.protocol == connections::Protocol::CatPlatform {
+                return error(connections::ERR_CAT_PLATFORM_LOCAL_ONLY);
+            }
+        }
         return connections::run_trial(app, &offer.upstream_model, "Reply with OK.").await;
     }
     let uri = if offer.provider == "claude" {

@@ -152,7 +152,7 @@ pub async fn verify_job(app: &App, id: &str, job: SignedJob) -> Result<VerifiedG
             crate::connections::is_model_id(&payload.model),
             "private_self requires pinned connection model id"
         );
-        let (conn, _model) = crate::connections::resolve_connection_model(&payload.model)?;
+        let (conn, resolved_model) = crate::connections::resolve_connection_model(&payload.model)?;
         ensure!(
             conn.id == target.connection_ref,
             "private target connection mismatch"
@@ -170,6 +170,31 @@ pub async fn verify_job(app: &App, id: &str, job: SignedJob) -> Result<VerifiedG
             payload.upstream.provider == conn.offer_provider(),
             "private target provider mismatch"
         );
+        if !target.upstream_model.trim().is_empty() {
+            ensure!(
+                target.upstream_model == payload.model,
+                "private target upstream_model mismatch"
+            );
+        }
+        if !target.provider.trim().is_empty() {
+            ensure!(
+                target.provider == payload.upstream.provider,
+                "private target provider mismatch"
+            );
+        }
+        if !target.model.trim().is_empty() {
+            let target_canonical = target
+                .model
+                .trim()
+                .strip_prefix("my/")
+                .unwrap_or(target.model.trim())
+                .trim_start_matches("models/");
+            let resolved_canonical = resolved_model.trim().trim_start_matches("models/");
+            ensure!(
+                target_canonical == resolved_canonical,
+                "private target model mismatch"
+            );
+        }
         ensure!(
             !target.wire.is_empty() && target.wire == conn.protocol.wire(),
             "private target wire mismatch"

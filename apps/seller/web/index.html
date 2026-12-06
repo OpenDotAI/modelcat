@@ -649,7 +649,7 @@ window.modelcatApiUrl = (path) => {
                 <input id="cat-relay-gateway-input" type="url" placeholder="https://token.opendot.pro" autocomplete="off" autocapitalize="none" spellcheck="false">
             </label>
             <div class="net-row">
-                <label for="cat-relay-key-input">CAT 鉴权 Key<small id="cat-relay-key-hint">加密保存在本机钥匙串，全局所有 CAT 托管账号共用，绝不以明文存储或返回。</small></label>
+                <label for="cat-relay-key-input">CAT 鉴权 Key<small id="cat-relay-key-hint">加密保存在本机凭据库，全局所有 CAT 托管账号共用，绝不以明文存储或返回。</small></label>
                 <div class="secret-input cat-key-input-wrap">
                     <input id="cat-relay-key-input" type="password" placeholder="粘贴平台 API Key (sk-...)" autocomplete="off" autocapitalize="none" spellcheck="false">
                     <button type="button" id="cat-relay-key-toggle" class="quiet-button icon-button secret-toggle" data-icon="eye" aria-controls="cat-relay-key-input" aria-pressed="false" aria-label="显示 CAT 鉴权 Key" title="显示 CAT 鉴权 Key" hidden disabled></button>
@@ -2267,8 +2267,8 @@ function renderCatRelayConfigCard(cfg) {
     }
     if (keyHint) {
         keyHint.textContent = cfg.has_api_key && masked
-            ? ('已配置 · ' + masked + '（加密保存在本机钥匙串，留空保持不变，绝不返回明文）。')
-            : '加密保存在本机钥匙串，全局所有 CAT 托管账号共用，绝不以明文存储或返回。';
+            ? ('已配置 · ' + masked + '（加密保存在本机凭据库，留空保持不变，绝不返回明文）。')
+            : '加密保存在本机凭据库，全局所有 CAT 托管账号共用，绝不以明文存储或返回。';
     }
     if (clearBtn) clearBtn.hidden = !cfg.has_api_key;
     syncCatRelayKeyToggle();

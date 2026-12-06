@@ -184,6 +184,7 @@ pub struct App {
     pub traffic: RwLock<crate::traffic::History>,
     pub(crate) codex_device: tokio::sync::Mutex<Option<crate::connections::codex::Pending>>,
     pub(crate) quote_submission: tokio::sync::Mutex<()>,
+    pub(crate) private_offers_sync: tokio::sync::Mutex<()>,
     pub(crate) connection_setup: tokio::sync::Mutex<()>,
     pub(crate) connection_requests: Mutex<std::collections::HashMap<String, crate::connections::ActiveRequest>>,
     pub token: String,
@@ -318,6 +319,7 @@ impl App {
             traffic: RwLock::new(traffic),
             codex_device: Default::default(),
             quote_submission: Default::default(),
+            private_offers_sync: Default::default(),
             connection_setup: Default::default(),
             connection_requests: Default::default(),
             token,
@@ -512,10 +514,52 @@ impl App {
         *self.antigravity_endpoints.write().await = endpoints;
     }
 
+    /// Compute the effective workspace-global CAT gateway origin given `cfg` and `binding`.
+    pub(crate) fn effective_global_cat_gateway(
+        &self,
+        cfg: &Config,
+        binding: Option<&Binding>,
+    ) -> String {
+        if !cfg.cat_relay.gateway_url.trim().is_empty() {
+            crate::cat_relay::validate_gateway_url(&cfg.cat_relay.gateway_url)
+                .unwrap_or_else(|_| crate::cat_relay::DEFAULT_CAT_GATEWAY_URL.to_owned())
+        } else if let Some(bound_gw) =
+            binding.and_then(|b| crate::cat_relay::validate_gateway_url(&b.gateway_url).ok())
+        {
+            bound_gw
+        } else {
+            crate::cat_relay::DEFAULT_CAT_GATEWAY_URL.to_owned()
+        }
+    }
+
+    /// Return the stored global CAT key ONLY if it is bound to `target_origin`.
+    /// When `CAT_RELAY_GLOBAL_KEY_ORIGIN_REF` is present, its normalized origin must match
+    /// `target_origin`; when absent (legacy key), `effective_global_origin` must match `target_origin`.
+    pub(crate) fn global_cat_key_for_origin(
+        &self,
+        target_origin: &str,
+        effective_global_origin: &str,
+    ) -> Result<Option<String>> {
+        let Some(secret) = keychain::get(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF)?
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(None);
+        };
+        let bound_origin = keychain::get(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF)?
+            .and_then(|s| crate::cat_relay::validate_gateway_url(&s).ok());
+        let allowed_origin = bound_origin.as_deref().unwrap_or(effective_global_origin);
+        if allowed_origin == target_origin {
+            Ok(Some(secret))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Resolve the workspace-global CAT relay gateway URL, effective Bearer token, and token source:
     /// - `effective_gateway_url`: `cfg.cat_relay.gateway_url` (if non-empty & valid)
     ///   -> `Binding.gateway_url` (if bound & valid) -> `"https://token.opendot.pro"`.
-    /// - `effective_token`: `keychain[CAT_RELAY_GLOBAL_KEY_REF]` (`"global_key"`)
+    /// - `effective_token`: `keychain[CAT_RELAY_GLOBAL_KEY_REF]` bound to `effective_gateway_url` (`"global_key"`)
     ///   -> `Binding.node_secret` when `Binding.gateway_url` matches `effective_gateway_url` (`"bound_node"`)
     ///   -> `None` (`"none"`).
     pub(crate) async fn resolve_global_cat_relay(
@@ -523,23 +567,12 @@ impl App {
         cfg: &Config,
     ) -> (String, Option<String>, &'static str) {
         let binding = self.binding.read().await.clone();
-        let effective_gateway_url = if !cfg.cat_relay.gateway_url.trim().is_empty() {
-            crate::cat_relay::validate_gateway_url(&cfg.cat_relay.gateway_url)
-                .unwrap_or_else(|_| crate::cat_relay::DEFAULT_CAT_GATEWAY_URL.to_owned())
-        } else if let Some(bound_gw) = binding
-            .as_ref()
-            .and_then(|b| crate::cat_relay::validate_gateway_url(&b.gateway_url).ok())
-        {
-            bound_gw
-        } else {
-            crate::cat_relay::DEFAULT_CAT_GATEWAY_URL.to_owned()
-        };
+        let effective_gateway_url = self.effective_global_cat_gateway(cfg, binding.as_ref());
 
-        if let Ok(Some(secret)) = keychain::get(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF) {
-            let trimmed = secret.trim();
-            if !trimmed.is_empty() {
-                return (effective_gateway_url, Some(trimmed.to_owned()), "global_key");
-            }
+        if let Ok(Some(secret)) =
+            self.global_cat_key_for_origin(&effective_gateway_url, &effective_gateway_url)
+        {
+            return (effective_gateway_url, Some(secret), "global_key");
         }
 
         if let Some(bound) = binding {
@@ -606,16 +639,17 @@ impl App {
             }
         }
 
-        let global_stored = keychain::get(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF)
-            .map_err(|e| EgressError::CatRelayBridgeFailed(format!("无法读取钥匙串：{e}")))?;
-        if let Some(secret) = global_stored
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-        {
+        let cfg = self.config.read().await.clone();
+        let binding = self.binding.read().await.clone();
+        let effective_global_gw = self.effective_global_cat_gateway(&cfg, binding.as_ref());
+
+        let global_stored = self
+            .global_cat_key_for_origin(&normalized_gateway, &effective_global_gw)
+            .map_err(|e| EgressError::CatRelayBridgeFailed(format!("无法读取凭据库：{e}")))?;
+        if let Some(secret) = global_stored {
             return Ok((secret, None));
         }
 
-        let binding = self.binding.read().await.clone();
         if let Some(bound) = binding {
             if crate::cat_relay::validate_gateway_url(&bound.gateway_url)
                 .ok()
@@ -925,26 +959,30 @@ impl App {
     pub async fn add_record(&self, record: LocalRecord) {
         let _guard = self.mutation.lock().await;
         let mut recent = self.records.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        recent.push(record.clone());
-        let excess = recent.len().saturating_sub(1000);
-        recent.drain(..excess);
+        if !recent.iter().any(|r| r.id == record.id) {
+            recent.push(record.clone());
+            let excess = recent.len().saturating_sub(1000);
+            recent.drain(..excess);
+        }
         let encoded = serde_json::to_string(&recent).expect("serializable request records");
         match crate::token_usage::save(&self.store.pool, &record, &encoded).await {
             Ok(inserted) => {
-                *self.records.lock().unwrap_or_else(|e| e.into_inner()) = recent;
-                if inserted && record.counts_toward_market_cap() {
-                    let (today_key, today_midnight) = local_date_key_and_midnight();
-                    if record.at >= today_midnight {
-                        let added = record.total_tokens();
-                        let mut daily = self
-                            .daily_market_tokens
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        if daily.0 != today_key {
-                            daily.0 = today_key;
-                            daily.1 = 0;
+                if inserted {
+                    *self.records.lock().unwrap_or_else(|e| e.into_inner()) = recent;
+                    if record.counts_toward_market_cap() {
+                        let (today_key, today_midnight) = local_date_key_and_midnight();
+                        if record.at >= today_midnight {
+                            let added = record.total_tokens();
+                            let mut daily = self
+                                .daily_market_tokens
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if daily.0 != today_key {
+                                daily.0 = today_key;
+                                daily.1 = 0;
+                            }
+                            daily.1 = daily.1.saturating_add(added);
                         }
-                        daily.1 = daily.1.saturating_add(added);
                     }
                 }
             }

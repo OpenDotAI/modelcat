@@ -1898,8 +1898,8 @@ function renderHostCatRelayConfig(cfg) {
     }
     if (keyHint) {
         keyHint.textContent = cfg.has_api_key && masked
-            ? ('已配置 · ' + masked + '（加密保存在本机钥匙串，留空保持不变，绝不返回明文）。')
-            : '加密保存在本机钥匙串，全局所有 CAT 托管账号共用，绝不以明文存储或返回。';
+            ? ('已配置 · ' + masked + '（加密保存在本机凭据库，留空保持不变，绝不返回明文）。')
+            : '加密保存在本机凭据库，全局所有 CAT 托管账号共用，绝不以明文存储或返回。';
     }
     if (clearBtn) clearBtn.hidden = !cfg.has_api_key;
     syncHostCatRelayKeyToggle();
@@ -2058,7 +2058,7 @@ function syncHostCatRelayPanel(forceLoad = false) {
             keyInput.placeholder = '粘贴平台 API Key (sk-...)';
         }
         const keyHint = byId('host-cat-relay-key-hint');
-        if (keyHint) keyHint.textContent = '加密保存在本机钥匙串，全局所有 CAT 托管账号共用，绝不以明文存储或返回。';
+        if (keyHint) keyHint.textContent = '加密保存在本机凭据库，全局所有 CAT 托管账号共用，绝不以明文存储或返回。';
         setHostCatRelayControlsDisabled(true);
         const badge = byId('host-cat-relay-status-badge');
         if (badge && window.modelcatVisuals) window.modelcatVisuals.stateBadge(badge, 'idle', '工作区未启动');

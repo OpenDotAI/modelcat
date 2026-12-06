@@ -1018,6 +1018,35 @@ async fn resolve_egress_cli_credentials(
         .flatten()
         .and_then(|s| serde_json::from_str::<Binding>(&s).ok());
 
+    let mut configured_from_db = None;
+    let db_path = PathBuf::from(state::data_dir()).join("node.db");
+    if db_path.is_file() {
+        if let Ok(store) =
+            asale_client_core::store::LocalStore::open(&db_path.display().to_string()).await
+        {
+            if let Ok(Some(cfg_str)) = store.get_setting("node.config").await {
+                if let Ok(cfg) = serde_json::from_str::<Config>(&cfg_str) {
+                    let gw = cfg.cat_relay.gateway_url.trim();
+                    if !gw.is_empty() {
+                        configured_from_db = Some(gw.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    let configured_origin = if let Some(gw) = configured_from_db.as_deref() {
+        cat_relay::validate_gateway_url(gw)
+            .unwrap_or_else(|_| cat_relay::DEFAULT_CAT_GATEWAY_URL.to_owned())
+    } else if let Some(b) = binding
+        .as_ref()
+        .and_then(|b| cat_relay::validate_gateway_url(&b.gateway_url).ok())
+    {
+        b
+    } else {
+        cat_relay::DEFAULT_CAT_GATEWAY_URL.to_owned()
+    };
+
     let raw_gateway = if let Some(gw) = gateway.map(str::trim).filter(|s| !s.is_empty()) {
         gw.to_owned()
     } else if let Some(env_gw) = std::env::var("MODELCAT_CAT_GATEWAY")
@@ -1027,33 +1056,7 @@ async fn resolve_egress_cli_credentials(
     {
         env_gw
     } else {
-        let mut from_db = None;
-        let db_path = PathBuf::from(state::data_dir()).join("node.db");
-        if db_path.is_file() {
-            if let Ok(store) =
-                asale_client_core::store::LocalStore::open(&db_path.display().to_string()).await
-            {
-                if let Ok(Some(cfg_str)) = store.get_setting("node.config").await {
-                    if let Ok(cfg) = serde_json::from_str::<Config>(&cfg_str) {
-                        let gw = cfg.cat_relay.gateway_url.trim();
-                        if !gw.is_empty() {
-                            from_db = Some(gw.to_owned());
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(gw) = from_db {
-            gw
-        } else if let Some(bound_gw) = binding
-            .as_ref()
-            .map(|b| b.gateway_url.trim())
-            .filter(|s| !s.is_empty())
-        {
-            bound_gw.to_owned()
-        } else {
-            cat_relay::DEFAULT_CAT_GATEWAY_URL.to_owned()
-        }
+        configured_origin.clone()
     };
 
     let normalized_gateway =
@@ -1069,10 +1072,30 @@ async fn resolve_egress_cli_credentials(
         EgressAuth::Bearer(env_key)
     } else if let Ok(Some(stored)) = keychain::get(cat_relay::CAT_RELAY_GLOBAL_KEY_REF) {
         let trimmed = stored.trim();
-        if !trimmed.is_empty() {
+        let bound_origin = keychain::get(cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF)
+            .ok()
+            .flatten()
+            .and_then(|s| cat_relay::validate_gateway_url(&s).ok());
+        let allowed_origin = bound_origin.as_deref().unwrap_or(&configured_origin);
+        if !trimmed.is_empty() && allowed_origin == normalized_gateway {
             EgressAuth::Bearer(trimmed.to_owned())
+        } else if let Some(bound) = binding.filter(|b| {
+            cat_relay::validate_gateway_url(&b.gateway_url)
+                .ok()
+                .as_deref()
+                == Some(normalized_gateway.as_str())
+                && !b.node_secret.trim().is_empty()
+        }) {
+            if !bound.node_id.trim().is_empty() {
+                EgressAuth::SellerNode {
+                    node_id: bound.node_id.trim().to_owned(),
+                    node_secret: bound.node_secret.trim().to_owned(),
+                }
+            } else {
+                EgressAuth::Bearer(bound.node_secret.trim().to_owned())
+            }
         } else {
-            anyhow::bail!("missing CAT API key: pass --key, set MODELCAT_CAT_KEY, or configure a global CAT key");
+            anyhow::bail!("missing CAT API key for {normalized_gateway}: pass --key, set MODELCAT_CAT_KEY, or configure a matching global CAT key");
         }
     } else if let Some(bound) = binding.filter(|b| {
         cat_relay::validate_gateway_url(&b.gateway_url)

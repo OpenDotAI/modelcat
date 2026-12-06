@@ -40,6 +40,7 @@ use tokio_tungstenite::{
 pub const DEFAULT_CAT_GATEWAY_URL: &str = "https://token.opendot.pro";
 pub const CAT_RELAY_KEY_PREFIX: &str = "cat_relay_key.";
 pub const CAT_RELAY_GLOBAL_KEY_REF: &str = "cat_relay.global_key";
+pub const CAT_RELAY_GLOBAL_KEY_ORIGIN_REF: &str = "cat_relay.global_key_origin";
 pub const MODELCAT_USER_AGENT: &str = "ModelCat/0.2.0";
 
 const MAX_HEAD_BYTES: usize = 16 * 1024;

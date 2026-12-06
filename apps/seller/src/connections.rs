@@ -32,6 +32,7 @@ use std::{
 use uuid::Uuid;
 
 pub(crate) const TRIAL_OUTPUT_TOKENS: i64 = 4096;
+pub(crate) const MAX_PRIVATE_BRIDGE_OFFERS: usize = 256;
 const CONNECTIONS: &str = "node.model_connections";
 const MAX_CATALOG_BYTES: usize = 2 << 20;
 
@@ -314,7 +315,9 @@ pub(crate) struct PrivateBridgeOffer {
     pub(crate) provider: String,
     pub(crate) wire: String,
     pub(crate) source_kind: String,
-    pub(crate) revision: i64,
+    pub(crate) context_window: i64,
+    pub(crate) max_output_tokens: i64,
+    pub(crate) paused: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -377,6 +380,17 @@ pub(crate) fn encode_path_segment(raw: &str) -> String {
     out
 }
 
+/// Encode a CAT Gemini invoke_model for `/v1beta/models/<encoded>:<method>`,
+/// keeping the `my/` private-self namespace prefix literal while percent-encoding
+/// only the canonical model segment.
+pub(crate) fn encode_cat_gemini_model_path(invoke_model: &str) -> String {
+    if let Some(rest) = invoke_model.strip_prefix("my/") {
+        format!("my/{}", encode_path_segment(rest))
+    } else {
+        encode_path_segment(invoke_model)
+    }
+}
+
 pub(crate) fn normalize_cat_wire(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "responses" => "responses",
@@ -426,9 +440,8 @@ pub(crate) async fn resolve_cat_platform_key(
                 origin == effective_gateway,
                 "全局 CAT Key 仅限已配置的 CAT 网关地址使用；若连接其他 CAT 网关请切换为「单独填写买家 Key」"
             );
-            let secret = keychain::get(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF)?
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
+            let secret = app
+                .global_cat_key_for_origin(&origin, &effective_gateway)?
                 .ok_or_else(|| {
                     anyhow!("尚未配置全局 CAT API Key，请先在「网络设置」配置全局 CAT Key，或切换为「单独填写买家 Key」")
                 })?;
@@ -453,20 +466,107 @@ pub(crate) async fn resolve_cat_platform_key(
     }
 }
 
+fn parse_cat_price_micros(row: &Value, micros_keys: &[&str], per_m_keys: &[&str]) -> Option<i64> {
+    for key in micros_keys {
+        if let Some(v) = row.get(*key).and_then(Value::as_i64) {
+            if v >= 0 {
+                return Some(v);
+            }
+        }
+    }
+    for key in per_m_keys {
+        let Some(raw) = row.get(*key) else {
+            continue;
+        };
+        let parsed = raw
+            .as_f64()
+            .or_else(|| raw.as_str().and_then(|s| s.trim().parse::<f64>().ok()));
+        if let Some(f) = parsed {
+            if f.is_finite() && f >= 0.0 {
+                return Some((f * 1_000_000.0).round() as i64);
+            }
+        }
+    }
+    None
+}
+
+fn extract_cat_wires(row: &Value) -> Vec<String> {
+    let mut wires = Vec::new();
+    if let Some(arr) = row.get("wires").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(raw) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                let norm = normalize_cat_wire(raw).to_owned();
+                if !wires.contains(&norm) {
+                    wires.push(norm);
+                }
+            }
+        }
+    }
+    if wires.is_empty() {
+        if let Some(raw) = row.get("wire").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            wires.push(normalize_cat_wire(raw).to_owned());
+        } else {
+            wires.push("chat_completions".to_owned());
+        }
+    }
+    wires
+}
+
 fn parse_buyer_models_payload(data: &[u8]) -> Result<Vec<CatModel>> {
     let listing: Value = serde_json::from_slice(data)
         .map_err(|_| anyhow!("CAT 平台返回的模型目录格式不受支持"))?;
-    let rows = listing
+    let top_currency = listing
+        .get("currency")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("USD");
+
+    let mut tagged_rows: Vec<(&Value, Option<CatModelSource>)> = Vec::new();
+    let has_native_lanes =
+        listing.get("self_free").is_some() || listing.get("market_paid").is_some();
+    if has_native_lanes {
+        if let Some(arr) = listing.get("self_free").and_then(Value::as_array) {
+            for row in arr {
+                tagged_rows.push((row, Some(CatModelSource::SelfFree)));
+            }
+        }
+        if let Some(arr) = listing.get("market_paid").and_then(Value::as_array) {
+            for row in arr {
+                tagged_rows.push((row, Some(CatModelSource::MarketPaid)));
+            }
+        }
+    } else if let Some(rows) = listing
         .get("models")
         .and_then(Value::as_array)
         .or_else(|| listing.get("data").and_then(Value::as_array))
-        .ok_or_else(|| anyhow!("CAT 平台模型目录缺少 models 字段"))?;
+    {
+        for row in rows {
+            tagged_rows.push((row, None));
+        }
+    } else {
+        return Err(anyhow!("CAT 平台模型目录缺少 self_free/market_paid 或 models 字段"));
+    }
+
     let mut out = Vec::new();
     let mut seen_routes = std::collections::HashSet::new();
-    for row in rows {
-        let Some(model) = row
-            .get("model")
+    for (row, default_source) in tagged_rows {
+        let Some(invoke_model) = row
+            .get("invoke_model")
+            .or_else(|| row.get("id"))
+            .or_else(|| row.get("model"))
             .or_else(|| row.get("canonical_model"))
+            .or_else(|| row.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 512)
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let Some(model) = row
+            .get("canonical_model")
+            .or_else(|| row.get("model"))
             .or_else(|| row.get("id"))
             .or_else(|| row.get("name"))
             .and_then(Value::as_str)
@@ -475,29 +575,22 @@ fn parse_buyer_models_payload(data: &[u8]) -> Result<Vec<CatModel>> {
         else {
             continue;
         };
-        let invoke_model = row
-            .get("invoke_model")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 512)
-            .unwrap_or(model)
-            .to_owned();
-        let wire = normalize_cat_wire(
-            row.get("wire")
-                .and_then(Value::as_str)
-                .unwrap_or("chat_completions"),
-        )
-        .to_owned();
         let source = match row
-            .get("source")
+            .get("lane")
+            .or_else(|| row.get("source"))
             .and_then(Value::as_str)
             .map(|s| s.trim().to_ascii_lowercase())
             .as_deref()
         {
-            Some("self_free" | "private_self" | "self") => CatModelSource::SelfFree,
-            Some("market_paid" | "market") => CatModelSource::MarketPaid,
+            Some("self_free" | "private_self" | "private-self" | "self") => {
+                CatModelSource::SelfFree
+            }
+            Some("market_paid" | "market-paid" | "market") => CatModelSource::MarketPaid,
             _ => {
-                if row.get("self_free").and_then(Value::as_bool) == Some(true)
+                if let Some(src) = default_source {
+                    src
+                } else if invoke_model.starts_with("my/")
+                    || row.get("self_free").and_then(Value::as_bool) == Some(true)
                     || row.get("free").and_then(Value::as_bool) == Some(true)
                 {
                     CatModelSource::SelfFree
@@ -506,48 +599,59 @@ fn parse_buyer_models_payload(data: &[u8]) -> Result<Vec<CatModel>> {
                 }
             }
         };
-        let route_id = row
-            .get("route_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 512)
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("{}:{}:{}", source.as_str(), wire, invoke_model));
-        if !seen_routes.insert(route_id.clone()) {
-            continue;
-        }
         let online = row.get("online").and_then(Value::as_bool).unwrap_or(true);
+        let paused = row.get("paused").and_then(Value::as_bool).unwrap_or(false);
         let available = row
             .get("available")
             .and_then(Value::as_bool)
-            .unwrap_or(online);
-        let ask_input_micros_per_m = row
-            .get("ask_input_micros_per_m")
-            .or_else(|| row.get("input_micros_per_m"))
-            .and_then(Value::as_i64);
-        let ask_output_micros_per_m = row
-            .get("ask_output_micros_per_m")
-            .or_else(|| row.get("output_micros_per_m"))
-            .and_then(Value::as_i64);
+            .map(|a| a && online && !paused)
+            .unwrap_or(online && !paused);
+        let ask_input_micros_per_m = parse_cat_price_micros(
+            row,
+            &["ask_input_micros_per_m", "input_micros_per_m"],
+            &["input_price_per_m"],
+        );
+        let ask_output_micros_per_m = parse_cat_price_micros(
+            row,
+            &["ask_output_micros_per_m", "output_micros_per_m"],
+            &["output_price_per_m"],
+        );
         let currency = row
             .get("currency")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("USD")
+            .unwrap_or(top_currency)
             .to_owned();
-        out.push(CatModel {
-            route_id,
-            model: model.to_owned(),
-            invoke_model,
-            wire,
-            source,
-            online,
-            available,
-            ask_input_micros_per_m,
-            ask_output_micros_per_m,
-            currency,
-        });
+        let server_route_id = row
+            .get("route_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 512);
+        let wires = extract_cat_wires(row);
+        let multi_wire = wires.len() > 1;
+        for wire in wires {
+            let route_id = match (server_route_id, multi_wire) {
+                (Some(rid), false) => rid.to_owned(),
+                (Some(rid), true) => format!("{rid}:{wire}"),
+                (None, _) => format!("{}:{}:{}", source.as_str(), invoke_model, wire),
+            };
+            if !seen_routes.insert(route_id.clone()) {
+                continue;
+            }
+            out.push(CatModel {
+                route_id,
+                model: model.to_owned(),
+                invoke_model: invoke_model.clone(),
+                wire,
+                source,
+                online,
+                available,
+                ask_input_micros_per_m,
+                ask_output_micros_per_m,
+                currency: currency.clone(),
+            });
+        }
     }
     Ok(out)
 }
@@ -612,32 +716,55 @@ pub(crate) async fn discover_cat_models(origin: &str, api_key: &str) -> Result<(
             let Some(id) = row["id"]
                 .as_str()
                 .map(str::trim)
-                .filter(|s| !s.is_empty() && s.len() <= 256)
+                .filter(|s| !s.is_empty() && s.len() <= 512)
             else {
                 continue;
             };
-            let wire = normalize_cat_wire(
-                row.get("wire")
-                    .and_then(Value::as_str)
-                    .unwrap_or("chat_completions"),
-            )
-            .to_owned();
-            let route_id = format!("fallback:{wire}:{id}");
-            if !seen.insert(route_id.clone()) {
-                continue;
+            let lane_str = row
+                .get("lane")
+                .or_else(|| row.get("source"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase());
+            let source = if matches!(
+                lane_str.as_deref(),
+                Some("self_free" | "private_self" | "private-self" | "self")
+            ) || id.starts_with("my/")
+            {
+                CatModelSource::SelfFree
+            } else {
+                CatModelSource::MarketPaid
+            };
+            let model_name = row
+                .get("canonical_model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 256)
+                .unwrap_or(id);
+            let currency = row
+                .get("currency")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("USD")
+                .to_owned();
+            for wire in extract_cat_wires(row) {
+                let route_id = format!("fallback:{}:{}:{}", source.as_str(), id, wire);
+                if !seen.insert(route_id.clone()) {
+                    continue;
+                }
+                out.push(CatModel {
+                    route_id,
+                    model: model_name.to_owned(),
+                    invoke_model: id.to_owned(),
+                    wire,
+                    source,
+                    online: true,
+                    available: true,
+                    ask_input_micros_per_m: None,
+                    ask_output_micros_per_m: None,
+                    currency: currency.clone(),
+                });
             }
-            out.push(CatModel {
-                route_id,
-                model: id.to_owned(),
-                invoke_model: id.to_owned(),
-                wire,
-                source: CatModelSource::MarketPaid,
-                online: true,
-                available: true,
-                ask_input_micros_per_m: None,
-                ask_output_micros_per_m: None,
-                currency: "USD".to_owned(),
-            });
         }
         return Ok((out, fb_status.as_u16()));
     }
@@ -908,24 +1035,8 @@ impl Connection {
         format!("connection/{}/{:x}", self.id, digest)
     }
 
-    pub(crate) fn private_offer_revision(&self, raw_model: &str) -> i64 {
-        use sha2::{Digest, Sha256};
-        let mut hasher = Sha256::new();
-        hasher.update(self.id.as_bytes());
-        hasher.update(b"|");
-        hasher.update(self.base.as_bytes());
-        hasher.update(b"|");
-        hasher.update(self.protocol.as_str().as_bytes());
-        hasher.update(b"|");
-        hasher.update(raw_model.as_bytes());
-        let digest = hasher.finalize();
-        let raw = u64::from_be_bytes(digest[..8].try_into().expect("8 bytes"));
-        let positive = (raw & 0x7FFF_FFFF_FFFF_FFFF) as i64;
-        if positive == 0 { 1 } else { positive }
-    }
-
     pub(crate) fn view_with_pool(&self, pool: Option<&ConnectionPool>, now: i64) -> Value {
-        self.view_with_context(pool, None, None, now)
+        self.view_with_context_and_origin(pool, None, None, None, now)
     }
 
     pub(crate) fn view_with_context(
@@ -933,6 +1044,17 @@ impl Connection {
         pool: Option<&ConnectionPool>,
         proxy_clients: Option<&ProxyClientCache>,
         quota_guard: Option<&crate::config::QuotaGuardConfig>,
+        now: i64,
+    ) -> Value {
+        self.view_with_context_and_origin(pool, proxy_clients, quota_guard, None, now)
+    }
+
+    pub(crate) fn view_with_context_and_origin(
+        &self,
+        pool: Option<&ConnectionPool>,
+        proxy_clients: Option<&ProxyClientCache>,
+        quota_guard: Option<&crate::config::QuotaGuardConfig>,
+        origin_ctx: Option<&PrivateBridgeOriginCtx>,
         now: i64,
     ) -> Value {
         let models: Vec<_> = if self.protocol == Protocol::CatPlatform {
@@ -1061,7 +1183,16 @@ impl Connection {
             (false, None)
         };
 
-        let private_bridge_eligible = self.protocol != Protocol::CatPlatform;
+        let private_bridge_ineligible_reason = if let Some(ctx) = origin_ctx {
+            check_private_bridge_origin_with_ctx(self, ctx)
+                .err()
+                .map(|e| e.to_string())
+        } else if self.protocol == Protocol::CatPlatform {
+            Some(ERR_CAT_PLATFORM_LOCAL_ONLY.to_owned())
+        } else {
+            None
+        };
+        let private_bridge_eligible = private_bridge_ineligible_reason.is_none();
 
         json!({
             "plan": plan,
@@ -1082,6 +1213,7 @@ impl Connection {
             "cat_key_masked": cat_key_masked,
             "private_bridge_enabled": self.private_bridge_enabled && private_bridge_eligible,
             "private_bridge_eligible": private_bridge_eligible,
+            "private_bridge_ineligible_reason": private_bridge_ineligible_reason,
             "enabled": self.enabled,
             "antigravity_meta": antigravity_meta,
             "pool_health": pool_health,
@@ -1237,14 +1369,33 @@ pub(crate) fn views_with_context(
         .collect())
 }
 
-pub(crate) async fn list(State(app): State<Arc<App>>) -> Response {
-    let quota_guard = app.config.read().await.quota_guard.clone();
-    match views_with_context(
-        &app.connection_pool,
-        Some(&app.proxy_clients),
-        Some(&quota_guard),
-        crate::state::now(),
-    ) {
+pub(crate) async fn views_for_app(app: &App, host_header: Option<&str>) -> Result<Vec<Value>> {
+    let cfg = app.config.read().await.clone();
+    let origin_ctx = build_private_bridge_origin_ctx(app, &cfg, host_header).await;
+    let now_ts = crate::state::now();
+    Ok(saved()?
+        .iter()
+        .map(|c| {
+            c.view_with_context_and_origin(
+                Some(&app.connection_pool),
+                Some(&app.proxy_clients),
+                Some(&cfg.quota_guard),
+                Some(&origin_ctx),
+                now_ts,
+            )
+        })
+        .collect())
+}
+
+pub(crate) async fn list(
+    State(app): State<Arc<App>>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let host_header = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    match views_for_app(&app, host_header.as_deref()).await {
         Ok(connections) => Json(json!({"connections":connections})).into_response(),
         Err(error) => failure(StatusCode::INTERNAL_SERVER_ERROR, error),
     }
@@ -1571,18 +1722,20 @@ async fn save_connection(
     let (mut connection, original, extra_secret) = tested_connection(app, id, input).await?;
     let _guard = app.connection_setup.lock().await;
     let mut connections = saved()?;
+    let mut staged_secret: Option<(String, String)> = None;
+    let mut cleanup_keys: Vec<String> = Vec::new();
     if connection.protocol == Protocol::CatPlatform {
         connection.key.clear();
         connection.private_bridge_enabled = false;
-        let _ = keychain::delete(&crate::cat_relay::cat_relay_key_ref(&connection.id));
+        cleanup_keys.push(crate::cat_relay::cat_relay_key_ref(&connection.id));
         match connection.cat_key_mode {
             CatKeyMode::Override => {
                 if let Some(secret) = extra_secret {
-                    keychain::set(&cat_platform_key_ref(&connection.id), &secret)?;
+                    staged_secret = Some((cat_platform_key_ref(&connection.id), secret));
                 }
             }
             CatKeyMode::Global => {
-                let _ = keychain::delete(&cat_platform_key_ref(&connection.id));
+                cleanup_keys.push(cat_platform_key_ref(&connection.id));
             }
         }
     } else if let EgressMode::CatRelay {
@@ -1592,11 +1745,11 @@ async fn save_connection(
     {
         if let Some(secret) = extra_secret {
             let key_ref = crate::cat_relay::cat_relay_key_ref(&connection.id);
-            keychain::set(&key_ref, &secret)?;
-            *auth_key_ref = Some(key_ref);
+            *auth_key_ref = Some(key_ref.clone());
+            staged_secret = Some((key_ref, secret));
         }
     } else {
-        let _ = keychain::delete(&crate::cat_relay::cat_relay_key_ref(&connection.id));
+        cleanup_keys.push(crate::cat_relay::cat_relay_key_ref(&connection.id));
     }
     let mut endpoint_changed = false;
     let mut became_disabled = false;
@@ -1622,7 +1775,29 @@ async fn save_connection(
         ensure!(connections.len() < 128, "最多保存 128 个模型连接");
         connections.push(connection.clone());
     }
-    persist(&connections)?;
+    let prior_secret = if let Some((ref key_ref, ref secret)) = staged_secret {
+        let prev = keychain::get(key_ref).ok().flatten();
+        keychain::set(key_ref, secret)?;
+        Some((key_ref.clone(), prev))
+    } else {
+        None
+    };
+    if let Err(err) = persist(&connections) {
+        if let Some((key_ref, prev)) = prior_secret {
+            match prev {
+                Some(old) => {
+                    let _ = keychain::set(&key_ref, &old);
+                }
+                None => {
+                    let _ = keychain::delete(&key_ref);
+                }
+            }
+        }
+        return Err(err);
+    }
+    for key_ref in cleanup_keys {
+        let _ = keychain::delete(&key_ref);
+    }
     drop(_guard);
     if endpoint_changed || became_disabled {
         let disabled_models = disable_offers_for_connection(app, &connection.id).await?;
@@ -1771,8 +1946,13 @@ async fn check_saved(app: &App, id: String) -> Result<Connection> {
             cred.quota_snapshot = Some(snapshot.clone());
             app.connection_pool.update_quota_snapshot(&id, snapshot);
         }
+        let was_private = entry.private_bridge_enabled;
         let updated = entry.clone();
         persist(&entries)?;
+        drop(_guard);
+        if was_private {
+            app.private_offers_changed.notify_one();
+        }
         return Ok(updated);
     }
     if connection.oauth.is_some() {
@@ -3334,8 +3514,12 @@ pub(crate) async fn sale_route(
 }
 
 fn is_loopback_host(host: &str) -> bool {
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let bare = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
     bare.eq_ignore_ascii_case("localhost")
+        || bare.to_ascii_lowercase().ends_with(".localhost")
         || bare
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback())
@@ -3354,49 +3538,68 @@ fn parse_loopback_host_port(raw_host: &str) -> Option<u16> {
     url.port_or_known_default()
 }
 
-pub(crate) async fn validate_private_bridge_origin(
+pub(crate) struct PrivateBridgeOriginCtx {
+    effective_cat_origin: Option<String>,
+    bound_cat_origin: Option<String>,
+    own_loopback_ports: Vec<u16>,
+}
+
+pub(crate) async fn build_private_bridge_origin_ctx(
     app: &App,
-    conn: &Connection,
     cfg: &Config,
     host_header: Option<&str>,
+) -> PrivateBridgeOriginCtx {
+    let (effective_gw, _, _) = app.resolve_global_cat_relay(cfg).await;
+    let effective_cat_origin = normalize_origin(&effective_gw);
+    let bound_cat_origin = app
+        .binding
+        .read()
+        .await
+        .as_ref()
+        .and_then(|b| normalize_origin(&b.gateway_url));
+    let mut own_loopback_ports = Vec::new();
+    if let Some(p) = app.local_listen_port() {
+        own_loopback_ports.push(p);
+    }
+    if let Some(p) = host_header.and_then(parse_loopback_host_port) {
+        if !own_loopback_ports.contains(&p) {
+            own_loopback_ports.push(p);
+        }
+    }
+    PrivateBridgeOriginCtx {
+        effective_cat_origin,
+        bound_cat_origin,
+        own_loopback_ports,
+    }
+}
+
+pub(crate) fn check_private_bridge_origin_with_ctx(
+    conn: &Connection,
+    ctx: &PrivateBridgeOriginCtx,
 ) -> Result<()> {
     ensure!(
         conn.protocol != Protocol::CatPlatform,
         ERR_CAT_PLATFORM_LOCAL_ONLY
     );
     let conn_origin = normalize_origin(&conn.normalized_origin());
-    let (effective_gw, _, _) = app.resolve_global_cat_relay(cfg).await;
-    if let (Some(co), Some(gw)) = (conn_origin.as_deref(), normalize_origin(&effective_gw).as_deref()) {
+    if let (Some(co), Some(gw)) = (conn_origin.as_deref(), ctx.effective_cat_origin.as_deref()) {
         ensure!(
             !co.eq_ignore_ascii_case(gw),
             "此连接指向当前 CAT 网关地址，禁止开启私有桥接以防回环"
         );
     }
-    if let Some(bound) = app.binding.read().await.clone() {
-        if let (Some(co), Some(bgw)) = (
-            conn_origin.as_deref(),
-            normalize_origin(&bound.gateway_url).as_deref(),
-        ) {
-            ensure!(
-                !co.eq_ignore_ascii_case(bgw),
-                "此连接指向已绑定的 CAT 网关地址，禁止开启私有桥接以防回环"
-            );
-        }
+    if let (Some(co), Some(bgw)) = (conn_origin.as_deref(), ctx.bound_cat_origin.as_deref()) {
+        ensure!(
+            !co.eq_ignore_ascii_case(bgw),
+            "此连接指向已绑定的 CAT 网关地址，禁止开启私有桥接以防回环"
+        );
     }
     if let Ok(parsed) = Url::parse(conn.base.trim()) {
         if let Some(host) = parsed.host_str() {
             if is_loopback_host(host) {
-                let target_port = parsed.port_or_known_default();
-                let mut own_ports = Vec::new();
-                if let Some(p) = app.local_listen_port() {
-                    own_ports.push(p);
-                }
-                if let Some(p) = host_header.and_then(parse_loopback_host_port) {
-                    own_ports.push(p);
-                }
-                if let Some(tp) = target_port {
+                if let Some(tp) = parsed.port_or_known_default() {
                     ensure!(
-                        !own_ports.contains(&tp),
+                        !ctx.own_loopback_ports.contains(&tp),
                         "此连接指向 ModelCat 本机端口，禁止开启私有桥接以防回环"
                     );
                 }
@@ -3404,6 +3607,16 @@ pub(crate) async fn validate_private_bridge_origin(
         }
     }
     Ok(())
+}
+
+pub(crate) async fn validate_private_bridge_origin(
+    app: &App,
+    conn: &Connection,
+    cfg: &Config,
+    host_header: Option<&str>,
+) -> Result<()> {
+    let ctx = build_private_bridge_origin_ctx(app, cfg, host_header).await;
+    check_private_bridge_origin_with_ctx(conn, &ctx)
 }
 
 #[derive(Deserialize)]
@@ -3449,10 +3662,12 @@ pub(crate) async fn set_private_bridge(
     if let Err(err) = persist(&entries) {
         return failure(StatusCode::INTERNAL_SERVER_ERROR, err);
     }
-    let view = entries[idx].view_with_context(
+    let origin_ctx = build_private_bridge_origin_ctx(&app, &cfg, host_header.as_deref()).await;
+    let view = entries[idx].view_with_context_and_origin(
         Some(&app.connection_pool),
         Some(&app.proxy_clients),
         Some(&cfg.quota_guard),
+        Some(&origin_ctx),
         crate::state::now(),
     );
     drop(_guard);
@@ -3477,17 +3692,31 @@ pub(crate) async fn reset_all_private_bridges(app: &App) -> Result<usize> {
     Ok(changed)
 }
 
-pub(crate) async fn private_bridge_offers(app: &App, cfg: &Config) -> Vec<PrivateBridgeOffer> {
-    let entries = saved().unwrap_or_default();
+fn is_valid_private_bridge_model_name(canonical: &str) -> bool {
+    !canonical.is_empty()
+        && canonical.len() <= 128
+        && !canonical.starts_with("my/")
+        && !canonical.contains('/')
+        && !canonical.contains('|')
+        && !canonical
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+}
+
+pub(crate) async fn private_bridge_offers(
+    app: &App,
+    cfg: &Config,
+) -> Result<Vec<PrivateBridgeOffer>> {
+    let entries = saved()?;
+    let origin_ctx = build_private_bridge_origin_ctx(app, cfg, None).await;
     let mut out = Vec::new();
-    for conn in entries {
+    let mut seen: std::collections::HashSet<(String, String, String)> =
+        std::collections::HashSet::new();
+    'outer: for conn in entries {
         if !conn.enabled || !conn.private_bridge_enabled || conn.protocol == Protocol::CatPlatform {
             continue;
         }
-        if validate_private_bridge_origin(app, &conn, cfg, None)
-            .await
-            .is_err()
-        {
+        if check_private_bridge_origin_with_ctx(&conn, &origin_ctx).is_err() {
             continue;
         }
         let provider = conn.offer_provider().to_owned();
@@ -3498,9 +3727,14 @@ pub(crate) async fn private_bridge_offers(app: &App, cfg: &Config) -> Vec<Privat
         let source_kind = conn.market_source_kind().as_str().to_owned();
         for (index, raw_model) in conn.models.iter().enumerate() {
             let canonical = raw_model.trim().trim_start_matches("models/");
-            if canonical.is_empty() {
+            if !is_valid_private_bridge_model_name(canonical) {
                 continue;
             }
+            if !seen.insert((conn.id.clone(), canonical.to_owned(), wire.clone())) {
+                continue;
+            }
+            let (context_window, max_output_tokens) =
+                crate::model_capabilities::local_limits(canonical);
             out.push(PrivateBridgeOffer {
                 connection_ref: conn.id.clone(),
                 model: canonical.to_owned(),
@@ -3508,11 +3742,58 @@ pub(crate) async fn private_bridge_offers(app: &App, cfg: &Config) -> Vec<Privat
                 provider: provider.clone(),
                 wire: wire.clone(),
                 source_kind: source_kind.clone(),
-                revision: conn.private_offer_revision(raw_model),
+                context_window,
+                max_output_tokens,
+                paused: cfg.private_bridge_paused,
             });
+            if out.len() >= MAX_PRIVATE_BRIDGE_OFFERS {
+                break 'outer;
+            }
         }
     }
-    out
+    Ok(out)
+}
+
+async fn resolve_private_route_proxy_and_canary(
+    app: &App,
+    pinned: &Connection,
+    config: &Config,
+    provider: &str,
+    target_url: &str,
+) -> Result<Option<String>> {
+    let resolved_proxy = app
+        .resolve_effective_proxy_url(&pinned.network_policy, config)
+        .await
+        .map_err(|e| anyhow::Error::new(LaneUnusable(format!("出口代理策略错误：{e}"))))?;
+    let is_oauth = pinned.protocol == Protocol::Antigravity || pinned.oauth.is_some();
+    let needs_canary = matches!(
+        pinned.network_policy.mode,
+        EgressMode::DedicatedProxy { .. } | EgressMode::CatRelay { .. }
+    ) || (is_oauth
+        && matches!(pinned.network_policy.mode, EgressMode::InheritWorkspace)
+        && resolved_proxy.is_some());
+    if needs_canary {
+        let canary_client = app
+            .proxy_clients
+            .client_for_resolved(resolved_proxy.clone(), false, true)
+            .map_err(|e| anyhow::Error::new(LaneUnusable(format!("出口代理策略错误：{e}"))))?;
+        if let Err(err) = app
+            .proxy_clients
+            .verify_egress_canary(
+                &pinned.network_policy,
+                &canary_client,
+                provider,
+                target_url,
+                resolved_proxy.as_deref(),
+                None,
+                None,
+            )
+            .await
+        {
+            return Err(anyhow::Error::new(LaneUnusable(err)));
+        }
+    }
+    Ok(resolved_proxy)
 }
 
 /// Dedicated exact-pin dispatch for signed `private_self` jobs.
@@ -3522,7 +3803,8 @@ pub(crate) async fn private_bridge_offers(app: &App, cfg: &Config) -> Vec<Privat
 /// - Bypasses `cfg.paused`, `daily_market_cap`, `quota_guard`, and public market checks.
 /// - Enforces `!cfg.private_bridge_paused`, exact `conn.id == target.connection_ref`,
 ///   `conn.enabled && conn.private_bridge_enabled`, non-`CatPlatform`, provider & wire match,
-///   anti-loop origin validation, and preserves `conn.network_policy` + `verify_egress_canary`.
+///   anti-loop origin validation, and preserves `conn.network_policy` + `verify_egress_canary`
+///   consistently across all connection types.
 pub(crate) async fn private_route(
     app: &Arc<App>,
     payload: &mut HttpRequestPayload,
@@ -3547,6 +3829,31 @@ pub(crate) async fn private_route(
         payload.upstream.provider == pinned.offer_provider(),
         "私有桥接任务与连接提供商不符"
     );
+    if !target.upstream_model.trim().is_empty() {
+        ensure!(
+            target.upstream_model == payload.model,
+            "私有桥接任务上游模型与签名目标不符"
+        );
+    }
+    if !target.provider.trim().is_empty() {
+        ensure!(
+            target.provider == payload.upstream.provider,
+            "私有桥接任务提供商与签名目标不符"
+        );
+    }
+    if !target.model.trim().is_empty() {
+        let target_canonical = target
+            .model
+            .trim()
+            .strip_prefix("my/")
+            .unwrap_or(target.model.trim())
+            .trim_start_matches("models/");
+        let resolved_canonical = model.trim().trim_start_matches("models/");
+        ensure!(
+            target_canonical == resolved_canonical,
+            "私有桥接任务模型与签名目标不符"
+        );
+    }
     ensure!(
         !target.wire.is_empty() && target.wire == pinned.protocol.wire(),
         "私有桥接任务与连接协议不符"
@@ -3565,29 +3872,14 @@ pub(crate) async fn private_route(
         cap_gemini_output_tokens(&mut body, payload.budget_tokens)?;
         let clean_model = model.trim().trim_start_matches("models/").to_owned();
         let endpoints = app.antigravity_endpoints().await;
-        let resolved_proxy = app
-            .resolve_effective_proxy_url(&pinned.network_policy, &config)
-            .await
-            .map_err(|e| anyhow::Error::new(LaneUnusable(format!("出口代理策略错误：{e}"))))?;
-        let canary_client = app
-            .proxy_clients
-            .client_for_resolved(resolved_proxy.clone(), false, true)
-            .map_err(|e| anyhow::Error::new(LaneUnusable(format!("出口代理策略错误：{e}"))))?;
-        if let Err(err) = app
-            .proxy_clients
-            .verify_egress_canary(
-                &pinned.network_policy,
-                &canary_client,
-                "antigravity",
-                &endpoints.inference_base,
-                resolved_proxy.as_deref(),
-                None,
-                None,
-            )
-            .await
-        {
-            return Err(anyhow::Error::new(LaneUnusable(err)));
-        }
+        let resolved_proxy = resolve_private_route_proxy_and_canary(
+            app,
+            &pinned,
+            &config,
+            "antigravity",
+            &endpoints.inference_base,
+        )
+        .await?;
         let chosen = antigravity::ensure_fresh(app, &pinned.id, false, &endpoints).await?;
         let (chosen, project) = antigravity::ensure_project(app, &chosen.id, &endpoints).await?;
         let http = app
@@ -3616,6 +3908,16 @@ pub(crate) async fn private_route(
         ensure!(body.is_object(), "任务消息格式无效");
         cap_gemini_output_tokens(&mut body, payload.budget_tokens)?;
         let clean_model = model.trim().trim_start_matches("models/").to_owned();
+        let gemini_base = gemini::normalize_base(&pinned.base)
+            .unwrap_or_else(|_| gemini::DEFAULT_GEMINI_BASE.to_owned());
+        let resolved_proxy = resolve_private_route_proxy_and_canary(
+            app,
+            &pinned,
+            &config,
+            pinned.offer_provider(),
+            &gemini_base,
+        )
+        .await?;
         payload.stream = is_stream;
         payload.upstream.body_b64 = STANDARD.encode(serde_json::to_vec(&body)?);
         payload.upstream.url = if is_stream {
@@ -3632,7 +3934,10 @@ pub(crate) async fn private_route(
             .upstream
             .headers
             .insert("content-type".into(), json!("application/json"));
-        let http = pinned.http_client(app, &config, is_stream).await?;
+        let http = app
+            .proxy_clients
+            .client_for_resolved(resolved_proxy, is_stream, true)
+            .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
         return Ok(SaleDispatch::Executor(SaleRoute {
             connection: pinned,
             model: clean_model,
@@ -3663,35 +3968,20 @@ pub(crate) async fn private_route(
         if !body["instructions"].is_string() {
             body["instructions"] = json!("You are a helpful assistant.");
         }
-        let resolved_proxy = app
-            .resolve_effective_proxy_url(&pinned.network_policy, &config)
-            .await
-            .map_err(|e| anyhow::Error::new(LaneUnusable(format!("出口代理策略错误：{e}"))))?;
-        let canary_client = app
-            .proxy_clients
-            .client_for_resolved(resolved_proxy.clone(), false, true)
-            .map_err(|e| anyhow::Error::new(LaneUnusable(format!("出口代理策略错误：{e}"))))?;
         let codex_endpoint = Url::parse(&pinned.base)
             .and_then(|base| base.join("responses"))
             .unwrap_or_else(|_| {
                 Url::parse("https://chatgpt.com/backend-api/codex/responses")
                     .expect("static codex responses url")
             });
-        if let Err(err) = app
-            .proxy_clients
-            .verify_egress_canary(
-                &pinned.network_policy,
-                &canary_client,
-                "codex",
-                codex_endpoint.as_str(),
-                resolved_proxy.as_deref(),
-                None,
-                None,
-            )
-            .await
-        {
-            return Err(anyhow::Error::new(LaneUnusable(err)));
-        }
+        let resolved_proxy = resolve_private_route_proxy_and_canary(
+            app,
+            &pinned,
+            &config,
+            "codex",
+            codex_endpoint.as_str(),
+        )
+        .await?;
         let chosen = codex::refresh_if_needed(app, &pinned.id, false).await?;
         let mut ws_body = body.clone();
         ws_body["model"] = json!(model);
@@ -3797,10 +4087,35 @@ pub(crate) async fn private_route(
             .headers
             .insert("anthropic-version".into(), json!(version));
     }
-    let http = if matches!(protocol, Protocol::Ollama) {
+    let http = if matches!(protocol, Protocol::Ollama)
+        && !matches!(
+            pinned.network_policy.mode,
+            EgressMode::DedicatedProxy { .. } | EgressMode::CatRelay { .. }
+        )
+    {
         crate::ollama::client().clone()
     } else {
-        pinned.http_client(app, &config, payload.stream).await?
+        let resolved_proxy = resolve_private_route_proxy_and_canary(
+            app,
+            &pinned,
+            &config,
+            pinned.offer_provider(),
+            &pinned.base,
+        )
+        .await?;
+        if matches!(protocol, Protocol::Ollama) {
+            app.proxy_clients
+                .client_for_resolved(resolved_proxy, payload.stream, true)
+                .map_err(|e| anyhow!("出口代理策略错误：{e}"))?
+        } else if matches!(pinned.network_policy.mode, EgressMode::InheritWorkspace)
+            && resolved_proxy.is_none()
+        {
+            pinned.http_client(app, &config, payload.stream).await?
+        } else {
+            app.proxy_clients
+                .client_for_resolved(resolved_proxy, payload.stream, true)
+                .map_err(|e| anyhow!("出口代理策略错误：{e}"))?
+        }
     };
     Ok(SaleDispatch::Executor(SaleRoute {
         connection: pinned,
@@ -5389,6 +5704,9 @@ pub(crate) async fn forward_cat_platform(
     if app.stopping.load(std::sync::atomic::Ordering::Relaxed) {
         return failure(StatusCode::SERVICE_UNAVAILABLE, "工作区正在停止");
     }
+    if !connection.enabled {
+        return failure(StatusCode::SERVICE_UNAVAILABLE, "该模型连接已停用");
+    }
     let wire_matches = matches!(
         (cat_model.wire.as_str(), path),
         ("responses", "/v1/responses")
@@ -5458,12 +5776,16 @@ pub(crate) async fn forward_cat_platform(
                     return Ok(failure(StatusCode::BAD_GATEWAY, "CAT 平台返回了重定向"));
                 }
                 let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
+                let cat_lane = upstream.headers().get("x-cat-lane").cloned();
                 let mut response =
                     (upstream.status(), Body::from_stream(upstream.bytes_stream())).into_response();
                 if let Some(content_type) = content_type {
                     response
                         .headers_mut()
                         .insert(header::CONTENT_TYPE, content_type);
+                }
+                if let Some(cat_lane) = cat_lane {
+                    response.headers_mut().insert("x-cat-lane", cat_lane);
                 }
                 Ok(response)
             }
@@ -5488,6 +5810,9 @@ pub(crate) async fn forward_cat_platform_gemini(
     if app.stopping.load(std::sync::atomic::Ordering::Relaxed) {
         return failure(StatusCode::SERVICE_UNAVAILABLE, "工作区正在停止");
     }
+    if !connection.enabled {
+        return failure(StatusCode::SERVICE_UNAVAILABLE, "该模型连接已停用");
+    }
     let config = app.config.read().await.clone();
     let api_key = match resolve_cat_platform_key(&app, &connection, &config, None).await {
         Ok(k) => k,
@@ -5502,7 +5827,7 @@ pub(crate) async fn forward_cat_platform_gemini(
         Ok(c) => c,
         Err(err) => return failure(StatusCode::BAD_GATEWAY, err),
     };
-    let encoded_model = encode_path_segment(&cat_model.invoke_model);
+    let encoded_model = encode_cat_gemini_model_path(&cat_model.invoke_model);
     let url_str = if is_stream || want_sse {
         format!("{origin}/v1beta/models/{encoded_model}:{method}?alt=sse")
     } else {
@@ -5549,12 +5874,16 @@ pub(crate) async fn forward_cat_platform_gemini(
                     return Ok(failure(StatusCode::BAD_GATEWAY, "CAT 平台返回了重定向"));
                 }
                 let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
+                let cat_lane = upstream.headers().get("x-cat-lane").cloned();
                 let mut response =
                     (upstream.status(), Body::from_stream(upstream.bytes_stream())).into_response();
                 if let Some(content_type) = content_type {
                     response
                         .headers_mut()
                         .insert(header::CONTENT_TYPE, content_type);
+                }
+                if let Some(cat_lane) = cat_lane {
+                    response.headers_mut().insert("x-cat-lane", cat_lane);
                 }
                 Ok(response)
             }
@@ -5803,6 +6132,29 @@ pub(crate) async fn trace_response(
         Err(response) => (response, Some(FailureAt::ModelRoute)),
     };
     let (parts, body) = response.into_parts();
+    if matches!(
+        record.use_kind,
+        Some(UseKind::CatBuyerSelfFree | UseKind::CatBuyerMarketPaid)
+    ) {
+        if let Some(lane) = parts
+            .headers
+            .get("x-cat-lane")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+        {
+            if lane.eq_ignore_ascii_case("private-self")
+                || lane.eq_ignore_ascii_case("self_free")
+                || lane.eq_ignore_ascii_case("private_self")
+            {
+                record.use_kind = Some(UseKind::CatBuyerSelfFree);
+            } else if lane.eq_ignore_ascii_case("market")
+                || lane.eq_ignore_ascii_case("market-paid")
+                || lane.eq_ignore_ascii_case("market_paid")
+            {
+                record.use_kind = Some(UseKind::CatBuyerMarketPaid);
+            }
+        }
+    }
     record.http_status = Some(parts.status.as_u16());
     record.status = if parts.status.is_success() { "ok" } else { "upstream_error" }.into();
     record.failure_at = failure_at;
@@ -6810,6 +7162,109 @@ mod tests {
                 assert_eq!(c6.id, "codex-c");
                 drop(lease6);
             });
+            });
+        });
+    }
+
+    #[test]
+    fn save_connection_does_not_mutate_cat_platform_key_on_same_settings_conflict() {
+        crate::testenv::with_temp_data_dir("save-conn-cat-key-conflict", || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let (hit_tx, hit_rx) = tokio::sync::oneshot::channel::<()>();
+                let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+                let hit_tx = Arc::new(tokio::sync::Mutex::new(Some(hit_tx)));
+                let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+
+                let router = Router::new().route(
+                    "/market/api/buyer/models",
+                    get(move || {
+                        let hit_tx = Arc::clone(&hit_tx);
+                        let release_rx = Arc::clone(&release_rx);
+                        async move {
+                            if let Some(tx) = hit_tx.lock().await.take() {
+                                let _ = tx.send(());
+                            }
+                            if let Some(rx) = release_rx.lock().await.take() {
+                                let _ = rx.await;
+                            }
+                            Json(json!({
+                                "currency": "USD",
+                                "market_paid": [{"id": "gpt-5.4", "canonical_model": "gpt-5.4", "wires": ["responses"]}]
+                            }))
+                        }
+                    }),
+                );
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let origin = format!("http://{}", listener.local_addr().unwrap());
+                let srv = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+                let app = App::open_for_mode(false).await.unwrap();
+                let conn_id = "cat-conflict-1".to_owned();
+                keychain::set(&cat_platform_key_ref(&conn_id), "sk-original-cat-key").unwrap();
+                persist(&[Connection {
+                    id: conn_id.clone(),
+                    label: "CAT Initial".into(),
+                    base: origin.clone(),
+                    protocol: Protocol::CatPlatform,
+                    models: vec!["gpt-5.4".into()],
+                    key: String::new(),
+                    oauth: None,
+                    antigravity: None,
+                    network_policy: AccountNetworkPolicy {
+                        mode: EgressMode::Direct,
+                        strict_egress_lock: false,
+                        ip_probe_url: None,
+                    },
+                    enabled: true,
+                    private_bridge_enabled: false,
+                    cat_models: vec![],
+                    cat_key_mode: CatKeyMode::Override,
+                }])
+                .unwrap();
+
+                // Launch save_connection trying to overwrite cat_platform_key with a new secret
+                let app_clone = Arc::clone(&app);
+                let cid = conn_id.clone();
+                let orig_url = origin.clone();
+                let save_handle = tokio::spawn(async move {
+                    save_connection(
+                        &app_clone,
+                        Some(cid),
+                        ConnectionInput {
+                            label: "CAT Edited".into(),
+                            base: orig_url,
+                            protocol: Protocol::CatPlatform,
+                            key: "sk-new-should-not-stick".into(),
+                            network_policy: None,
+                            cat_relay_key: None,
+                            enabled: Some(true),
+                            cat_key_mode: Some(CatKeyMode::Override),
+                        },
+                    )
+                    .await
+                });
+
+                // Wait until tested_connection is mid-flight, then concurrently mutate label on disk!
+                let _ = hit_rx.await;
+                {
+                    let mut list = saved().unwrap();
+                    list[0].label = "CAT Concurrently Renamed".into();
+                    persist(&list).unwrap();
+                }
+                let _ = release_tx.send(());
+
+                let err = save_handle
+                    .await
+                    .unwrap()
+                    .err()
+                    .expect("concurrent edit must fail same_settings check");
+                assert!(err.to_string().contains("连接已变更"), "got: {err}");
+                assert_eq!(
+                    keychain::get(&cat_platform_key_ref(&conn_id)).unwrap().as_deref(),
+                    Some("sk-original-cat-key"),
+                    "failed same_settings save_connection must NOT mutate or delete cat_platform_key"
+                );
+                srv.abort();
             });
         });
     }

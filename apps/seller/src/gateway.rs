@@ -95,6 +95,7 @@ async fn connect(app: Arc<App>, binding: &Binding) -> Result<()> {
     let (out, mut rx) = mpsc::channel::<Envelope>(64);
     let (completed, mut done) = mpsc::channel::<String>(64);
     let mut active: HashMap<String, Option<oneshot::Sender<()>>> = HashMap::new();
+    let mut last_private_offers: Vec<String> = Vec::new();
     let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
     let result:Result<()>=async {
         loop{tokio::select!{
@@ -108,9 +109,20 @@ async fn connect(app: Arc<App>, binding: &Binding) -> Result<()> {
                 if current.as_ref().is_some_and(|b|b.node_id==binding.node_id&&b.gateway_url==binding.gateway_url&&b.node_secret==binding.node_secret) {
                     let cfg=app.config.read().await.clone();
                     let private_offers=if cfg.private_bridge_paused {
+                        last_private_offers.clear();
                         Vec::new()
                     } else {
-                        crate::connections::private_bridge_offers(&app,&cfg).await
+                        match crate::connections::private_bridge_offers(&app,&cfg).await {
+                            Ok(list) => {
+                                let keys = format_private_offer_keys(&list);
+                                last_private_offers = keys.clone();
+                                keys
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %err, "failed to load private bridge offers for heartbeat");
+                                last_private_offers.clone()
+                            }
+                        }
                     };
                     let data=json!({"id":"","type":"heartbeat","payload":{"protocol_version":2,"models":app.available_models().await,"paused":cfg.paused,"private_paused":cfg.private_bridge_paused,"private_offers":private_offers,"version":option_env!("MODELCAT_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),"public_ip":public_ip,"output_budget_ceiling":1048576}}).to_string();
                     app.runtime.write().await.gw_bytes_out+=data.len()as u64;
@@ -122,9 +134,20 @@ async fn connect(app: Arc<App>, binding: &Binding) -> Result<()> {
                 ensure!(current.as_ref().is_some_and(|b|b.node_id==binding.node_id&&b.gateway_url==binding.gateway_url&&b.node_secret==binding.node_secret),"binding changed");
                 let cfg=app.config.read().await.clone();
                 let private_offers=if cfg.private_bridge_paused {
+                    last_private_offers.clear();
                     Vec::new()
                 } else {
-                    crate::connections::private_bridge_offers(&app,&cfg).await
+                    match crate::connections::private_bridge_offers(&app,&cfg).await {
+                        Ok(list) => {
+                            let keys = format_private_offer_keys(&list);
+                            last_private_offers = keys.clone();
+                            keys
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "failed to load private bridge offers for heartbeat");
+                            last_private_offers.clone()
+                        }
+                    }
                 };
                 let data=json!({"id":"","type":"heartbeat","payload":{"protocol_version":2,"models":app.available_models().await,"paused":cfg.paused,"private_paused":cfg.private_bridge_paused,"private_offers":private_offers,"version":option_env!("MODELCAT_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),"public_ip":public_ip,"output_budget_ceiling":1048576}}).to_string();
                 app.runtime.write().await.gw_bytes_out+=data.len()as u64;
@@ -182,10 +205,20 @@ async fn connect(app: Arc<App>, binding: &Binding) -> Result<()> {
     result
 }
 
+pub(crate) fn format_private_offer_keys(
+    offers: &[crate::connections::PrivateBridgeOffer],
+) -> Vec<String> {
+    offers
+        .iter()
+        .filter(|o| !o.paused)
+        .take(crate::connections::MAX_PRIVATE_BRIDGE_OFFERS)
+        .map(|o| format!("{}|{}|{}", o.connection_ref, o.model, o.wire))
+        .collect()
+}
+
 pub(crate) async fn sync_private_offers(
     b: &crate::config::Binding,
     offers: &[crate::connections::PrivateBridgeOffer],
-    private_paused: bool,
 ) -> Result<()> {
     let resp = asale_client_core::http::plain()
         .put(format!(
@@ -198,7 +231,6 @@ pub(crate) async fn sync_private_offers(
         .timeout(Duration::from_secs(10))
         .json(&json!({
             "offers": offers,
-            "private_paused": private_paused,
         }))
         .send()
         .await?;
@@ -211,13 +243,20 @@ pub(crate) async fn sync_private_offers(
 }
 
 pub(crate) async fn sync_private_offers_now(app: &App) {
+    let _sync_guard = app.private_offers_sync.lock().await;
     let Some(binding) = app.binding.read().await.clone() else {
         return;
     };
     let cfg = app.config.read().await.clone();
-    let offers = crate::connections::private_bridge_offers(app, &cfg).await;
-    if let Err(err) = sync_private_offers(&binding, &offers, cfg.private_bridge_paused).await {
-        tracing::debug!(error = %err, "CAT private-offers sync failed");
+    let offers = match crate::connections::private_bridge_offers(app, &cfg).await {
+        Ok(list) => list,
+        Err(err) => {
+            tracing::warn!(error = %err, "skipping CAT private-offers sync because saved connections could not be read");
+            return;
+        }
+    };
+    if let Err(err) = sync_private_offers(&binding, &offers).await {
+        tracing::warn!(error = %err, "CAT private-offers sync failed");
     }
 }
 
