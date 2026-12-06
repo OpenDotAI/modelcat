@@ -2280,13 +2280,15 @@ function formatHostCatBalanceAmount(amount, currency) {
 
 function hostBindingRebindWarning(candidate, currentLocal) {
     if (!candidate || !currentLocal?.bound) return '';
-    const count = Number(currentLocal.private_bridge_enabled_count || 0);
+    const configCount = Array.isArray(hostWorkspaceConfig?.connections)
+        ? hostWorkspaceConfig.connections.filter(c => c?.private_bridge_enabled).length
+        : 0;
+    const count = Math.max(Number(currentLocal.private_bridge_enabled_count || 0), configCount);
     if (count <= 0) return '';
-    const normalizeUrl = u => String(u || '').trim().replace(/\/+$/, '');
     const nextNodeId = String(candidate.node_id || '').trim();
     const prevNodeId = String(currentLocal.bound_node_id || '').trim();
-    const nextGw = normalizeUrl(candidate.gateway_url);
-    const prevGw = normalizeUrl(currentLocal.bound_gateway_url);
+    const nextGw = String(candidate.gateway_url || '').trim();
+    const prevGw = String(currentLocal.bound_gateway_url || '').trim();
     if (nextNodeId !== prevNodeId || nextGw !== prevGw) {
         return `注意：更换节点将关闭当前 ${count} 个连接的私有桥接开关`;
     }
@@ -2770,6 +2772,9 @@ let hostConcurrencyDirty = false;
 let hostConcurrencyBusy = false;
 let hostConfigJsonBase = null;
 let hostConfigJsonBasePretty = '';
+let hostConfigJsonLatestRaw = null;
+let hostConfigJsonLatestPretty = null;
+let hostConfigConflict = false;
 let hostConfigJsonBusy = false;
 let hostConfigJsonLoading = false;
 
@@ -3067,12 +3072,21 @@ function validateHostConfigJson() {
     const serialized = JSON.stringify(parsed);
     const dirty = hostConfigJsonBase !== null && serialized !== hostConfigJsonBase;
     if (discardBtn) {
-        discardBtn.hidden = !dirty;
+        discardBtn.hidden = !dirty && !hostConfigConflict;
         discardBtn.disabled = false;
     }
     if (!isHostCatRelayOnline()) {
         saveBtn.disabled = true;
         setInlineSettingsStatus('host-config-status', '工作区未启动，暂无法保存配置', 'warn');
+        return parsed;
+    }
+    if (hostConfigConflict) {
+        saveBtn.disabled = true;
+        setInlineSettingsStatus(
+            'host-config-status',
+            '配置已发生变化。请先复制要保留的修改，再点击「撤销修改」载入当前配置。',
+            'warn'
+        );
         return parsed;
     }
     saveBtn.disabled = !dirty;
@@ -3092,6 +3106,9 @@ byId('host-open-config-json')?.addEventListener('click', async () => {
     const discardBtn = byId('host-config-discard');
     if (!dialog || !field) return;
     hostConfigJsonLoading = true;
+    hostConfigConflict = false;
+    hostConfigJsonLatestRaw = null;
+    hostConfigJsonLatestPretty = null;
     field.readOnly = true;
     field.removeAttribute('aria-invalid');
     field.value = '';
@@ -3124,15 +3141,22 @@ byId('host-config-json')?.addEventListener('input', () => {
 byId('host-config-discard')?.addEventListener('click', () => {
     const field = byId('host-config-json');
     if (!field || hostConfigJsonBusy) return;
-    field.value = hostConfigJsonBasePretty;
+    const wasConflict = hostConfigConflict;
+    const targetPretty = hostConfigJsonLatestPretty ?? hostConfigJsonBasePretty;
+    hostConfigJsonBase = hostConfigJsonLatestRaw ?? hostConfigJsonBase;
+    hostConfigJsonBasePretty = targetPretty;
+    hostConfigConflict = false;
+    hostConfigJsonLatestRaw = null;
+    hostConfigJsonLatestPretty = null;
+    field.value = targetPretty;
     field.removeAttribute('aria-invalid');
     validateHostConfigJson();
-    setInlineSettingsStatus('host-config-status', '已恢复当前配置');
+    setInlineSettingsStatus('host-config-status', wasConflict ? '已载入最新配置' : '已恢复当前配置');
     field.focus();
 });
 
 byId('host-config-save')?.addEventListener('click', async () => {
-    if (hostConfigJsonBusy || hostConfigJsonLoading || !isHostCatRelayOnline()) return;
+    if (hostConfigJsonBusy || hostConfigJsonLoading || hostConfigConflict || !isHostCatRelayOnline()) return;
     const parsed = validateHostConfigJson();
     if (!parsed) {
         byId('host-config-json')?.focus();
@@ -3151,9 +3175,11 @@ byId('host-config-save')?.addEventListener('click', async () => {
         if (hostConfigJsonBase !== null && JSON.stringify(current) !== hostConfigJsonBase) {
             hostWorkspaceConfig = current;
             hostWorkspaceConfigLoaded = true;
-            hostConfigJsonBase = JSON.stringify(current);
-            hostConfigJsonBasePretty = JSON.stringify(current, null, 2);
+            hostConfigConflict = true;
+            hostConfigJsonLatestRaw = JSON.stringify(current);
+            hostConfigJsonLatestPretty = JSON.stringify(current, null, 2);
             renderHostWorkspaceConfig(current, false);
+            if (discardBtn) discardBtn.hidden = false;
             setInlineSettingsStatus(
                 'host-config-status',
                 '配置已发生变化。请先复制要保留的修改，再点击「撤销修改」载入当前配置。',
@@ -3172,6 +3198,9 @@ byId('host-config-save')?.addEventListener('click', async () => {
         renderHostWorkspaceConfig(fresh, true);
         void loadHostCatRelaySettings(true);
         if (guestReady) sendToGuest({ type: 'cat-relay-changed', kind: 'config' });
+        hostConfigConflict = false;
+        hostConfigJsonLatestRaw = null;
+        hostConfigJsonLatestPretty = null;
         hostConfigJsonBase = JSON.stringify(fresh);
         hostConfigJsonBasePretty = JSON.stringify(fresh, null, 2);
         if (field) field.value = hostConfigJsonBasePretty;
@@ -3183,7 +3212,10 @@ byId('host-config-save')?.addEventListener('click', async () => {
         hostConfigJsonBusy = false;
         if (field) field.readOnly = false;
         if (discardBtn) discardBtn.disabled = false;
-        if (hostConfigJsonBase !== null) {
+        if (hostConfigConflict) {
+            if (saveBtn) saveBtn.disabled = true;
+            if (discardBtn) discardBtn.hidden = false;
+        } else if (hostConfigJsonBase !== null) {
             const currentValid = (() => {
                 try {
                     const obj = JSON.parse(field?.value || '');

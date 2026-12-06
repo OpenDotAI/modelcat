@@ -1142,10 +1142,10 @@ window.modelcatApiUrl = (path) => {
 </dialog>
 
 <script src="drawer.js?v=ux3"></script>
-<script src="request-history.js?v=ux4"></script>
+<script src="request-history.js?v=ux5"></script>
 <script src="visuals.js?v=ux6"></script>
 <script src="connections.js?v=ux15"></script>
-<script src="launcher.js?v=ux5"></script>
+<script src="launcher.js?v=ux6"></script>
 <script>
 const $ = s => document.querySelector(s);
 let token = sessionStorage.getItem('node-token') || '';
@@ -1221,6 +1221,7 @@ if (embedded) {
 const stopCoreLink = $('.stop-workspace');
 let stopCoreArmed = false;
 let stopCoreArmTimer = 0;
+let stopCoreChecking = false;
 function clearStopCoreArm() {
     if (stopCoreArmTimer) {
         clearTimeout(stopCoreArmTimer);
@@ -1248,7 +1249,7 @@ if (stopCoreLink) {
         stopCoreLink.title = '命令行独立运行中（请在终端按 Ctrl+C 停止）';
         stopCoreLink.setAttribute('aria-label', stopCoreLink.title);
     }
-    const handleCoreStop = event => {
+    const handleCoreStop = async event => {
         event.preventDefault();
         if (embedded) {
             if (runtimeHealth?.target_mode === 'remote_vps') {
@@ -1256,13 +1257,34 @@ if (stopCoreLink) {
                 parent.postMessage({ type: 'host', action: 'settings', section: 'runtime' }, '*');
                 return;
             }
-            const inflight = Number(activeRequests ?? nodeSnapshot?.runtime?.active ?? 0);
-            if (inflight > 0 && !stopCoreArmed) {
-                stopCoreArmed = true;
-                updateStopCoreLink();
-                notify(`当前有 ${inflight} 个进行中的请求，再次点击猫头确认停止工作区`);
-                stopCoreArmTimer = setTimeout(clearStopCoreArm, 4000);
-                return;
+            if (!stopCoreArmed) {
+                if (stopCoreChecking) return;
+                stopCoreChecking = true;
+                let fresh = null;
+                let probeFailed = false;
+                try {
+                    fresh = await api('/api/activity', undefined, AbortSignal.timeout(1200));
+                } catch {
+                    probeFailed = true;
+                } finally {
+                    stopCoreChecking = false;
+                }
+                const activeCount = Math.max(
+                    Number(fresh?.active ?? 0),
+                    Number(activeRequests || 0),
+                    Number(nodeSnapshot?.runtime?.active || 0)
+                );
+                if (activeCount > 0 || probeFailed) {
+                    stopCoreArmed = true;
+                    updateStopCoreLink();
+                    notify(
+                        activeCount > 0
+                            ? `当前有 ${activeCount} 个进行中的请求，再次点击猫头确认停止工作区`
+                            : '无法确认当前是否有进行中的请求，再次点击猫头确认停止工作区'
+                    );
+                    stopCoreArmTimer = setTimeout(clearStopCoreArm, 4000);
+                    return;
+                }
             }
             clearStopCoreArm();
             parent.postMessage({ type: 'host', action: 'stop' }, '*');
@@ -1270,9 +1292,9 @@ if (stopCoreLink) {
             notify('当前为命令行独立运行模式，请在终端按 Ctrl+C 停止节点');
         }
     };
-    stopCoreLink.addEventListener('click', handleCoreStop);
+    stopCoreLink.addEventListener('click', event => { void handleCoreStop(event); });
     stopCoreLink.addEventListener('keydown', event => {
-        if (!embedded && (event.key === 'Enter' || event.key === ' ')) handleCoreStop(event);
+        if (!embedded && (event.key === 'Enter' || event.key === ' ')) void handleCoreStop(event);
     });
 }
 
@@ -2674,13 +2696,15 @@ function formatCatBalanceAmount(amount, currency) {
 
 function bindingRebindWarning(candidate, currentLocal) {
     if (!candidate || !currentLocal?.bound) return '';
-    const count = Number(currentLocal.private_bridge_enabled_count || 0);
+    const snapshotCount = Array.isArray(nodeSnapshot?.connections)
+        ? nodeSnapshot.connections.filter(c => c?.private_bridge_enabled).length
+        : 0;
+    const count = Math.max(Number(currentLocal.private_bridge_enabled_count || 0), snapshotCount);
     if (count <= 0) return '';
-    const normalizeUrl = u => String(u || '').trim().replace(/\/+$/, '');
     const nextNodeId = String(candidate.node_id || '').trim();
     const prevNodeId = String(currentLocal.bound_node_id || '').trim();
-    const nextGw = normalizeUrl(candidate.gateway_url);
-    const prevGw = normalizeUrl(currentLocal.bound_gateway_url);
+    const nextGw = String(candidate.gateway_url || '').trim();
+    const prevGw = String(currentLocal.bound_gateway_url || '').trim();
     if (nextNodeId !== prevNodeId || nextGw !== prevGw) {
         return `注意：更换节点将关闭当前 ${count} 个连接的私有桥接开关`;
     }
@@ -3164,6 +3188,9 @@ function readGatewayAccount() {
     const entry = gatewayAccount;
     if (!entry.pending) {
         entry.pending = api('/api/earnings', undefined, AbortSignal.timeout(16000)).then(account => {
+            if (entry !== gatewayAccount || entry.binding !== bindingIdentity(nodeSnapshot?.binding)) {
+                return account;
+            }
             entry.account = account;
             entry.received = Date.now();
             if (nodeSnapshot) {
@@ -3978,8 +4005,7 @@ function formatQuotaPct(val) {
 function formatDailyMInput(tokens) {
     const n = Number(tokens);
     if (!Number.isFinite(n) || n <= 0) return '0';
-    const m = n / 1e6;
-    return Math.abs(m - Math.round(m)) < 1e-6 ? String(Math.round(m)) : m.toFixed(3).replace(/\.?0+$/, '');
+    return (n / 1e6).toFixed(6).replace(/\.?0+$/, '');
 }
 
 function formatTokensM(tokens) {
@@ -4100,6 +4126,7 @@ function renderQuotaGuardCard(snapshot) {
 let dailyCapDirty = false;
 let dailyCapSaving = false;
 let dailyCapError = '';
+let lastPositiveDailyCapM = '';
 
 function renderDailyCapBar(snapshot) {
     const enabledEl = $('#daily-cap-enabled');
@@ -4120,6 +4147,9 @@ function renderDailyCapBar(snapshot) {
         : 0;
     const dailyCapReached = Boolean(qg.daily_cap_reached);
     const capActive = enabled && dailyMaxTokens > 0;
+    if (dailyMaxTokens > 0) {
+        lastPositiveDailyCapM = formatDailyMInput(dailyMaxTokens);
+    }
 
     if (!dailyCapSaving) {
         enabledEl.checked = capActive;
@@ -4129,6 +4159,7 @@ function renderDailyCapBar(snapshot) {
         dailyMaxEl.value = formatDailyMInput(dailyMaxTokens);
     }
     enabledEl.disabled = dailyCapSaving;
+    dailyMaxEl.disabled = dailyCapSaving;
     saveBtn.disabled = dailyCapSaving;
 
     if (!dailyCapSaving) {
@@ -4151,8 +4182,11 @@ function renderDailyCapBar(snapshot) {
 }
 
 async function saveDailyCapConfig(nextEnabled, opts = {}) {
+    if (dailyCapSaving) return;
     const statusEl = $('#daily-cap-status-text');
     const dailyInput = $('#daily-cap-m');
+    const enabledEl = $('#daily-cap-enabled');
+    const saveBtn = $('#daily-cap-save');
     const dailyRaw = String(dailyInput?.value ?? '').trim();
     const dailyM = Number(dailyRaw);
     const badDaily = Boolean(dailyInput?.validity?.badInput) || dailyRaw === '' || !Number.isFinite(dailyM) || dailyM < 0;
@@ -4173,7 +4207,6 @@ async function saveDailyCapConfig(nextEnabled, opts = {}) {
                 ?? 0
         );
         const savedActive = savedEnabled && savedDailyMax > 0;
-        const enabledEl = $('#daily-cap-enabled');
         if (enabledEl) enabledEl.checked = savedActive;
         const toggleLabel = $('#daily-cap-toggle-label');
         if (toggleLabel) toggleLabel.textContent = savedActive ? '已开启' : '未限制';
@@ -4184,17 +4217,22 @@ async function saveDailyCapConfig(nextEnabled, opts = {}) {
         }
         return;
     }
-    const effectiveEnabled = Boolean(nextEnabled) && dailyM > 0;
-    const dailyMaxTokens = effectiveEnabled ? Math.round(dailyM * 1e6) : 0;
+    const roundedDailyTokens = Math.round(dailyM * 1e6);
+    const effectiveEnabled = Boolean(nextEnabled) && roundedDailyTokens > 0;
+    const dailyMaxTokens = effectiveEnabled ? roundedDailyTokens : 0;
     dailyCapError = '';
     dailyCapSaving = true;
+    if (enabledEl) enabledEl.disabled = true;
+    if (dailyInput) dailyInput.disabled = true;
+    if (saveBtn) saveBtn.disabled = true;
     if (statusEl) statusEl.textContent = '正在保存每日上限…';
     try {
         const fresh = await api('/api/config');
         delete fresh.cat_relay;
         const prevQg = fresh.quota_guard || {};
+        const prevEnabled = typeof prevQg.enabled === 'boolean' ? prevQg.enabled : true;
         fresh.quota_guard = {
-            enabled: effectiveEnabled,
+            enabled: dailyMaxTokens > 0 ? true : prevEnabled,
             max_5h_used_percent: Number.isInteger(prevQg.max_5h_used_percent) ? prevQg.max_5h_used_percent : 70,
             max_7d_used_percent: Number.isInteger(prevQg.max_7d_used_percent) ? prevQg.max_7d_used_percent : 85,
             monthly_subscription_usd: Number.isFinite(Number(prevQg.monthly_subscription_usd)) ? Number(prevQg.monthly_subscription_usd) : 20,
@@ -4203,7 +4241,9 @@ async function saveDailyCapConfig(nextEnabled, opts = {}) {
         await api('/api/config', fresh);
         config = fresh;
         dailyCapDirty = false;
-        const enabledEl = $('#daily-cap-enabled');
+        if (dailyMaxTokens > 0) {
+            lastPositiveDailyCapM = formatDailyMInput(dailyMaxTokens);
+        }
         if (enabledEl) enabledEl.checked = effectiveEnabled;
         $('#daily-cap-toggle-label').textContent = effectiveEnabled ? '已开启' : '未限制';
         if (!effectiveEnabled && dailyInput) dailyInput.value = '0';
@@ -4221,9 +4261,18 @@ async function saveDailyCapConfig(nextEnabled, opts = {}) {
         }
     } catch (error) {
         dailyCapError = error.message || '保存每日上限失败';
+        if (opts.fromToggle) {
+            if (dailyInput && typeof opts.prevInputValue === 'string') {
+                dailyInput.value = opts.prevInputValue;
+            }
+            dailyCapDirty = false;
+        }
         if (statusEl) statusEl.textContent = dailyCapError;
     } finally {
         dailyCapSaving = false;
+        if (enabledEl) enabledEl.disabled = false;
+        if (dailyInput) dailyInput.disabled = false;
+        if (saveBtn) saveBtn.disabled = false;
         if (nodeSnapshot) renderDailyCapBar(nodeSnapshot);
     }
 }
@@ -4235,24 +4284,29 @@ $('#daily-cap-m')?.addEventListener('input', () => {
 $('#daily-cap-enabled')?.addEventListener('change', event => {
     const checked = Boolean(event.target.checked);
     const dailyInput = $('#daily-cap-m');
+    const prevInputValue = dailyInput ? dailyInput.value : '';
+    const currentVal = Number(String(prevInputValue).trim());
     if (checked) {
-        const currentVal = Number(String(dailyInput?.value ?? '').trim());
-        const needsDefault = !Number.isFinite(currentVal) || currentVal <= 0;
+        const needsDefault = !Number.isFinite(currentVal) || Math.round(currentVal * 1e6) <= 0;
         if (needsDefault && dailyInput) {
-            dailyInput.value = '50';
+            dailyInput.value = lastPositiveDailyCapM || '50';
             dailyCapDirty = true;
         }
-        void saveDailyCapConfig(true, { focusInput: needsDefault });
+        void saveDailyCapConfig(true, { focusInput: needsDefault, fromToggle: true, prevInputValue });
     } else {
+        if (Number.isFinite(currentVal) && currentVal > 0 && currentVal <= 100000) {
+            const rounded = Math.round(currentVal * 1e6);
+            if (rounded > 0) lastPositiveDailyCapM = formatDailyMInput(rounded);
+        }
         if (dailyInput) dailyInput.value = '0';
         dailyCapDirty = true;
-        void saveDailyCapConfig(false);
+        void saveDailyCapConfig(false, { fromToggle: true, prevInputValue });
     }
 });
 $('#daily-cap-save')?.addEventListener('click', () => {
     const dailyRaw = String($('#daily-cap-m')?.value ?? '').trim();
     const dailyM = Number(dailyRaw);
-    const shouldEnable = Number.isFinite(dailyM) && dailyM > 0;
+    const shouldEnable = Number.isFinite(dailyM) && Math.round(dailyM * 1e6) > 0;
     void saveDailyCapConfig(shouldEnable);
 });
 
@@ -5033,6 +5087,15 @@ $('.topology-panel .topology').addEventListener('click', event => {
     showPage('models', true);
     window.modelcatConnections.showSource(node.dataset.node === 'localModel' ? 'local' : 'all');
 });
+
+window.modelcatHasBillingRecord = id => {
+    if (!id) return false;
+    const activeBinding = bindingIdentity(nodeSnapshot?.binding);
+    const gwReqs = gatewayAccount?.binding === activeBinding ? gatewayAccount?.account?.requests : null;
+    if (Array.isArray(gwReqs) && gwReqs.some(x => x.id === id)) return true;
+    const ledgerReqs = ledgerBinding === activeBinding ? ledgerSnapshot?.requests : null;
+    return Array.isArray(ledgerReqs) && ledgerReqs.some(x => x.id === id);
+};
 
 window.modelcatOpenBilling = record => {
     billingOrigin = currentPage;

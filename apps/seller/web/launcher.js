@@ -47,8 +47,9 @@
     let latestSnapshot = null;
     let hostTargetMode = '';
 
-    let activeTool = readStorage(STORAGE_TOOL_KEY) === 'codex' ? 'codex' : 'agy';
-    let userPickedTool = false;
+    const storedTool = readStorage(STORAGE_TOOL_KEY);
+    let activeTool = storedTool === 'codex' ? 'codex' : 'agy';
+    let userPickedTool = storedTool === 'agy' || storedTool === 'codex';
     let smartDefaultApplied = false;
     let terminals = [];
     let selectedTerminal = '';
@@ -72,7 +73,19 @@
     let copyTimer = 0;
 
     const isAgyConn = conn => conn?.protocol === 'antigravity' || conn?.protocol === 'gemini_api_key';
-    const isCodexConn = conn => Boolean(conn?.oauth && conn?.protocol !== 'antigravity');
+    const isCodexConn = conn => conn?.source_kind === 'oauth_codex'
+        || (!conn?.source_kind && Boolean(conn?.oauth && conn?.protocol === 'responses'));
+
+    function isAllAuthFailed() {
+        return hasUsableAccount
+            && latestAccountStats.healthy === 0
+            && latestAccountStats.cooling === 0
+            && latestAccountStats.authFailed > 0;
+    }
+
+    function isAccountReady() {
+        return hasUsableAccount && !isAllAuthFailed();
+    }
 
     function isRemoteTarget() {
         if (hostTargetMode === 'remote_vps' || hostTargetMode === 'legacy_vm') return true;
@@ -209,10 +222,7 @@
         const terminalReady = hasDetectedAvailableTerminal();
         const hasCommand = Boolean(previewCode?.textContent?.trim());
 
-        const allAuthFailed = hasUsableAccount
-            && latestAccountStats.healthy === 0
-            && latestAccountStats.cooling === 0
-            && latestAccountStats.authFailed > 0;
+        const allAuthFailed = isAllAuthFailed();
 
         // Node 1: 账号池
         if (!latestSnapshot) {
@@ -289,7 +299,7 @@
         if (readinessConn1) readinessConn1.dataset.done = String(readinessAccountBtn?.dataset.state === 'ready');
         if (readinessConn2) readinessConn2.dataset.done = String(readinessDirBtn?.dataset.state === 'ready');
 
-        const accountReady = hasUsableAccount && !allAuthFailed;
+        const accountReady = isAccountReady();
         const readyForTerminalBar = remote
             ? (accountReady && hasCommand)
             : (accountReady && hasDir && lastValidPlan && terminalReady && hasCommand);
@@ -396,15 +406,21 @@
         const remote = isRemoteTarget();
         const hasDir = Boolean(projectDirInput.value.trim());
         const terminalReady = hasDetectedAvailableTerminal();
+        const allAuthFailed = isAllAuthFailed();
+        const accountReady = isAccountReady();
 
         if (remote) {
             launchBtn.disabled = true;
             launchBtn.title = '当前连接远程节点：请点击「复制托管命令」并在本机终端运行';
-            copyBtn.disabled = !api || !hasUsableAccount || copying;
-            copyBtn.title = !hasUsableAccount ? ('请先配置可用的 ' + toolLabel() + ' 账号') : '复制托管命令到本机终端运行';
+            copyBtn.disabled = !api || !accountReady || copying;
+            copyBtn.title = allAuthFailed
+                ? '所有已启用账号均需重新授权'
+                : (!hasUsableAccount ? ('请先配置可用的 ' + toolLabel() + ' 账号') : '复制托管命令到本机终端运行');
         } else {
-            launchBtn.disabled = !api || !hasUsableAccount || !hasDir || !lastValidPlan || !terminalReady || launching;
-            if (!hasUsableAccount) {
+            launchBtn.disabled = !api || !accountReady || !hasDir || !lastValidPlan || !terminalReady || launching;
+            if (allAuthFailed) {
+                launchBtn.title = '所有已启用账号均需重新授权';
+            } else if (!hasUsableAccount) {
                 launchBtn.title = '请先配置并启用至少一个 ' + toolLabel() + ' 账号';
             } else if (!terminalReady) {
                 launchBtn.title = terminalsError || '尚未检测到可用终端，请点击刷新重试';
@@ -415,8 +431,10 @@
             } else {
                 launchBtn.title = '';
             }
-            copyBtn.disabled = !api || !hasUsableAccount || !hasDir || !lastValidPlan || copying;
-            copyBtn.title = !hasUsableAccount ? ('请先配置可用的 ' + toolLabel() + ' 账号') : '';
+            copyBtn.disabled = !api || !accountReady || !hasDir || !lastValidPlan || copying;
+            copyBtn.title = allAuthFailed
+                ? '所有已启用账号均需重新授权'
+                : (!hasUsableAccount ? ('请先配置可用的 ' + toolLabel() + ' 账号') : '');
         }
         updatePrimaryButtonLabel();
         renderReadinessAndCommandBar();
@@ -558,7 +576,7 @@
         previewErrorIsDir = false;
 
         if (isRemoteTarget()) {
-            lastValidPlan = hasUsableAccount;
+            lastValidPlan = isAccountReady();
             previewCode.textContent = buildRemoteShellCommand('••••');
             updateActionButtons();
             return;
@@ -799,11 +817,11 @@
 
     function setActiveTool(tool, opts = {}) {
         const next = tool === 'codex' ? 'codex' : 'agy';
+        if (opts.persist !== false) {
+            writeStorage(STORAGE_TOOL_KEY, next);
+        }
         if (next === activeTool) return;
         activeTool = next;
-        if (opts.persist !== false) {
-            writeStorage(STORAGE_TOOL_KEY, activeTool);
-        }
         for (const btn of toolSwitcher.querySelectorAll('button[data-tool]')) {
             btn.setAttribute('aria-pressed', String(btn.dataset.tool === activeTool));
         }
@@ -816,8 +834,13 @@
 
     async function copyShellCommand() {
         if (!api || copying) return;
-        if (!hasUsableAccount) {
-            setStatus('请先配置并启用至少一个 ' + toolLabel() + ' 账号', 'error');
+        if (!isAccountReady()) {
+            setStatus(
+                isAllAuthFailed()
+                    ? '所有已启用账号均需重新授权'
+                    : ('请先配置并启用至少一个 ' + toolLabel() + ' 账号'),
+                'error'
+            );
             return;
         }
         const remote = isRemoteTarget();
@@ -889,8 +912,13 @@
 
     async function launchTerminal() {
         if (!api || launching || isRemoteTarget()) return;
-        if (!hasUsableAccount) {
-            setStatus('请先配置并启用至少一个 ' + toolLabel() + ' 账号', 'error');
+        if (!isAccountReady()) {
+            setStatus(
+                isAllAuthFailed()
+                    ? '所有已启用账号均需重新授权'
+                    : ('请先配置并启用至少一个 ' + toolLabel() + ' 账号'),
+                'error'
+            );
             return;
         }
         if (!hasDetectedAvailableTerminal()) {

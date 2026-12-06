@@ -82,6 +82,7 @@
             || r.settlement_status
             || r.cost_nanos != null
             || r.billed
+            || window.modelcatHasBillingRecord?.(r.id)
         );
         el('trace-billing').hidden = !hasSettlementEvidence || !r.status || r.billingOnly || el('history-page').hidden;
         if (hasRoute) {
