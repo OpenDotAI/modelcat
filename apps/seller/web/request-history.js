@@ -17,7 +17,15 @@
         return node;
     }
     function when(r) { return r.at ? date.format(r.at * 1000) : '—'; }
-    function origin(r) { return r.gateway ? '平台网关' : '本地调用'; }
+    function origin(r) {
+        const kind = r.use_kind;
+        if (kind === 'private_self') return '私有桥接自用';
+        if (kind === 'cat_buyer_self_free') return 'CAT 平台（自用免费）';
+        if (kind === 'cat_buyer_market_paid') return 'CAT 平台（市场付费）';
+        if (kind === 'public_market') return '公开市场售卖';
+        if (kind === 'local') return '本地调用';
+        return r.gateway ? '公开市场售卖' : '本地调用';
+    }
     function label(r) { return r.source_label || r.source || connections.find(c => c.id === r.source_id)?.label || '连接未记录'; }
     function state(r) {
         if (r.billingOnly) return '仅有账单记录';
@@ -66,10 +74,11 @@
         el('detail-diagnosis').hidden = !hasRoute;
         el('detail-route').hidden = hasRoute;
         el('detail-route').textContent = origin(r);
-        el('trace-billing').hidden = !r.gateway || !r.status || r.billingOnly || el('history-page').hidden;
+        const isPublicMarket = r.use_kind ? r.use_kind === 'public_market' : Boolean(r.gateway);
+        el('trace-billing').hidden = !isPublicMarket || !r.status || r.billingOnly || el('history-page').hidden;
         if (hasRoute) {
             el('trace-ingress-label').textContent = origin(r);
-            el('trace-ingress').dataset.openTab = r.gateway ? 'seller' : 'local';
+            el('trace-ingress').dataset.openTab = isPublicMarket ? 'seller' : 'local';
             el('trace-source').textContent = label(r);
             el('trace-model-settings').dataset.sourceId = r.source_id || '';
             path.dataset.failure = r.failure_at || '';

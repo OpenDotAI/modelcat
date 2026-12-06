@@ -615,6 +615,7 @@ impl LocalHostState {
         let origin = format!("http://{actual_addr}");
 
         let app = crate::state::App::open_for_mode(false).await?;
+        app.set_local_listen_port(actual_addr.port());
         app.runtime.write().await.connection = "unbound".into();
         let token = app.token.clone();
 

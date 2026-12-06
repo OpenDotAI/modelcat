@@ -851,6 +851,9 @@ async fn serve(bind: &str) -> Result<()> {
         .init();
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let app = App::open().await?;
+    if let Ok(local_addr) = listener.local_addr() {
+        app.set_local_listen_port(local_addr.port());
+    }
     #[cfg(unix)]
     let (stop_tools, tool_shutdown) = tokio::sync::watch::channel(false);
     #[cfg(unix)]

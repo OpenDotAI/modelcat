@@ -225,6 +225,9 @@ mod tests {
             antigravity: None,
             network_policy: AccountNetworkPolicy::default(),
             enabled: true,
+            private_bridge_enabled: false,
+            cat_models: vec![],
+            cat_key_mode: crate::connections::CatKeyMode::Global,
         };
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
         let models = discover(&conn, &http).await.unwrap();

@@ -60,6 +60,16 @@ pub fn local_date_key_and_midnight() -> (String, i64) {
     (key, midnight)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UseKind {
+    Local,
+    CatBuyerSelfFree,
+    CatBuyerMarketPaid,
+    PrivateSelf,
+    PublicMarket,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct LocalRecord {
     pub id: String,
@@ -87,6 +97,8 @@ pub struct LocalRecord {
     pub duration_ms: Option<u64>,
     #[serde(default)]
     pub gateway: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_kind: Option<UseKind>,
 }
 
 impl LocalRecord {
@@ -95,6 +107,23 @@ impl LocalRecord {
         (self.input_tokens.max(0) as u64)
             .saturating_add(self.output_tokens.max(0) as u64)
             .saturating_add(self.cache_tokens.max(0) as u64)
+    }
+
+    /// Resolve effective accounting classification with backward-compatible fallback
+    /// from legacy `gateway` boolean for archived records created before `use_kind`.
+    pub fn effective_use_kind(&self) -> UseKind {
+        self.use_kind.unwrap_or(if self.gateway {
+            UseKind::PublicMarket
+        } else {
+            UseKind::Local
+        })
+    }
+
+    /// Strictly true ONLY for public market selling (`UseKind::PublicMarket`).
+    /// Local calls, CAT platform buyer calls (`CatBuyerSelfFree`/`CatBuyerMarketPaid`),
+    /// and private bridge self-use (`PrivateSelf`) NEVER count toward the daily market cap.
+    pub fn counts_toward_market_cap(&self) -> bool {
+        self.effective_use_kind() == UseKind::PublicMarket
     }
 }
 
@@ -171,6 +200,8 @@ pub struct App {
     pub stopping: std::sync::atomic::AtomicBool,
     pub shutdown_requested: tokio::sync::Notify,
     pub network_stop: tokio::sync::Notify,
+    pub private_offers_changed: tokio::sync::Notify,
+    pub local_listen_port: std::sync::atomic::AtomicU16,
     pub warmup_state: Mutex<crate::warmup::WarmupRuntimeState>,
     pub warmup_run_lock: tokio::sync::Mutex<()>,
     pub daily_market_tokens: Mutex<(String, u64)>,
@@ -303,6 +334,8 @@ impl App {
             stopping: Default::default(),
             shutdown_requested: Default::default(),
             network_stop: Default::default(),
+            private_offers_changed: Default::default(),
+            local_listen_port: std::sync::atomic::AtomicU16::new(0),
             warmup_state: Default::default(),
             warmup_run_lock: Default::default(),
             daily_market_tokens: Mutex::new((today_key, initial_market_tokens)),
@@ -715,6 +748,24 @@ impl App {
         cfg.paused = paused;
         self.persist_config(cfg).await
     }
+    pub async fn set_private_bridge_paused(&self, paused: bool) -> Result<()> {
+        let _guard = self.mutation.lock().await;
+        let mut cfg = self.config.read().await.clone();
+        cfg.private_bridge_paused = paused;
+        self.persist_config(cfg).await?;
+        self.private_offers_changed.notify_one();
+        Ok(())
+    }
+    pub fn set_local_listen_port(&self, port: u16) {
+        self.local_listen_port
+            .store(port, std::sync::atomic::Ordering::Relaxed);
+    }
+    pub fn local_listen_port(&self) -> Option<u16> {
+        let port = self
+            .local_listen_port
+            .load(std::sync::atomic::Ordering::Relaxed);
+        (port != 0).then_some(port)
+    }
     async fn persist_config(&self, cfg: Config) -> Result<()> {
         self.store
             .set_setting("node.config", &serde_json::to_string(&cfg)?)
@@ -879,9 +930,9 @@ impl App {
         recent.drain(..excess);
         let encoded = serde_json::to_string(&recent).expect("serializable request records");
         match crate::token_usage::save(&self.store.pool, &record, &encoded).await {
-            Ok(()) => {
+            Ok(inserted) => {
                 *self.records.lock().unwrap_or_else(|e| e.into_inner()) = recent;
-                if record.gateway {
+                if inserted && record.counts_toward_market_cap() {
                     let (today_key, today_midnight) = local_date_key_and_midnight();
                     if record.at >= today_midnight {
                         let added = record.total_tokens();

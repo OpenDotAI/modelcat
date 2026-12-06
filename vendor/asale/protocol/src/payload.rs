@@ -4,6 +4,47 @@ use crate::ids::{Provider, TokenType, Wire};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Exact local target authorized by CAT for a signed `private_self` job.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivateTarget {
+    #[serde(default)]
+    pub node_id: String,
+    #[serde(default)]
+    pub owner_user_id: String,
+    #[serde(default)]
+    pub connection_ref: String,
+    #[serde(default)]
+    pub offer_id: String,
+    #[serde(default, deserialize_with = "deserialize_i64_or_string")]
+    pub offer_revision: i64,
+    #[serde(default)]
+    pub wire: String,
+}
+
+fn deserialize_i64_or_string<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum IntOrString {
+        Int(i64),
+        Str(String),
+    }
+    match Option::<IntOrString>::deserialize(deserializer)? {
+        None => Ok(0),
+        Some(IntOrString::Int(v)) => Ok(v),
+        Some(IntOrString::Str(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(0)
+            } else {
+                trimmed.parse::<i64>().map_err(serde::de::Error::custom)
+            }
+        }
+    }
+}
+
 /// The `http_request` payload downstreamed to a publisher.
 ///
 /// `model` and `exp` complete the quota_sig verification inputs on the client —
@@ -25,6 +66,12 @@ pub struct HttpRequestPayload {
     /// Quota signature expiry, unix seconds (part of the quota_sig body).
     #[serde(default)]
     pub exp: i64,
+    /// True when this job is a signed self-use private-bridge invocation from the owner's CAT API key.
+    #[serde(default)]
+    pub private_self: bool,
+    /// Exact local target authorized by CAT for a `private_self` job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_target: Option<PrivateTarget>,
 }
 
 /// The upstream call a publisher is asked to make. Authorization is injected by

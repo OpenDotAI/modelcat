@@ -119,7 +119,33 @@
     const isAgyFamily = c => isAntigravity(c) || isGeminiKey(c);
     const isCodexOauth = c => Boolean(c?.oauth && c?.protocol !== 'antigravity');
     const isLocalOllama = c => c?.protocol === 'ollama';
-    const isCustomApi = c => !isAgyFamily(c) && !isCodexOauth(c) && !isLocalOllama(c);
+    const isCatPlatform = c => c?.protocol === 'cat_platform';
+    const isCustomApi = c => !isAgyFamily(c) && !isCodexOauth(c) && !isLocalOllama(c) && !isCatPlatform(c);
+
+    function formatMicrosPrice(micros) {
+        if (!Number.isFinite(micros) || micros < 0) return null;
+        const usd = micros / 1_000_000;
+        if (usd === 0) return '$0';
+        return '$' + (usd >= 1 ? usd.toFixed(2).replace(/\.00$/, '') : usd.toFixed(3).replace(/0+$/, '').replace(/\.$/, ''));
+    }
+
+    function formatCatModelPriceTag(model) {
+        if (model?.source === 'self_free') return { text: '自有免费 · $0', kind: 'self-free' };
+        const inp = formatMicrosPrice(model?.ask_input_micros_per_m);
+        const out = formatMicrosPrice(model?.ask_output_micros_per_m);
+        if (inp && out) return { text: '平台计费 · ' + inp + '/' + out, kind: 'market-paid' };
+        return { text: '平台计费', kind: 'market-paid' };
+    }
+
+    function formatCatWireLabel(wire) {
+        const map = {
+            responses: 'Responses',
+            chat_completions: 'Chat',
+            messages: 'Messages',
+            gemini: 'Gemini',
+        };
+        return map[String(wire || '').toLowerCase()] || (wire || 'Chat');
+    }
 
     function normalizeProxyUrl(raw) {
         const trimmed = String(raw || '').trim();
@@ -142,6 +168,7 @@
     }
 
     function protocolInfo(connection) {
+        if (isCatPlatform(connection)) return { badge: 'CAT 平台', tone: 'cat', icon: 'gateway' };
         if (isAntigravity(connection)) return { badge: 'AGY OAuth', tone: 'antigravity', icon: 'shield' };
         if (isGeminiKey(connection)) return { badge: 'Gemini Key', tone: 'gemini', icon: 'key' };
         if (isCodexOauth(connection)) return { badge: 'Codex OAuth', tone: 'oauth', icon: 'terminal' };
@@ -152,6 +179,13 @@
     }
 
     function connectionScopeInfo(connection) {
+        if (isCatPlatform(connection)) {
+            return {
+                label: '仅本机自用',
+                scope: 'local-only',
+                title: 'CAT 平台连接仅限本机调用，禁止回流平台市场或私有桥接'
+            };
+        }
         let kind = String(connection?.source_kind || '');
         if (!kind) {
             if (isAntigravity(connection)) kind = 'oauth_antigravity';
@@ -336,7 +370,7 @@
     }
 
     function showSource(next, focus = false) {
-        const normalized = ['all', 'agy', 'codex', 'local', 'custom'].includes(next) ? next : 'all';
+        const normalized = ['all', 'agy', 'codex', 'local', 'cat', 'custom'].includes(next) ? next : 'all';
         const option = sources.querySelector('input[value="' + normalized + '"]');
         if (option) option.checked = true;
         if (source !== normalized) {
@@ -487,6 +521,7 @@
         agy: { label: '添加 AGY 账号', icon: 'plus', category: 'agy' },
         codex: { label: '添加 Codex 账号', icon: 'plus', category: 'codex' },
         local: { label: '添加本地模型', icon: 'plus', category: 'ollama' },
+        cat: { label: '添加 CAT 平台', icon: 'plus', category: 'cat_platform' },
         custom: { label: '添加自定义接口', icon: 'plus', category: 'custom' },
     };
 
@@ -501,16 +536,19 @@
         const agyCount = connections.filter(isAgyFamily).length;
         const codexCount = connections.filter(isCodexOauth).length;
         const localCount = connections.filter(isLocalOllama).length;
+        const catCount = connections.filter(isCatPlatform).length;
         const customCount = connections.filter(isCustomApi).length;
         const allEl = byId('filter-count-all');
         const agyEl = byId('filter-count-agy');
         const codexEl = byId('filter-count-codex');
         const localEl = byId('filter-count-local');
+        const catEl = byId('filter-count-cat');
         const customEl = byId('filter-count-custom');
         if (allEl) allEl.textContent = String(connections.length);
         if (agyEl) agyEl.textContent = String(agyCount);
         if (codexEl) codexEl.textContent = String(codexCount);
         if (localEl) localEl.textContent = String(localCount);
+        if (catEl) catEl.textContent = String(catCount);
         if (customEl) customEl.textContent = String(customCount);
     }
 
@@ -525,7 +563,9 @@
                     ? connections.filter(isCodexOauth)
                     : source === 'local'
                         ? connections.filter(isLocalOllama)
-                        : connections.filter(isCustomApi);
+                        : source === 'cat'
+                            ? connections.filter(isCatPlatform)
+                            : connections.filter(isCustomApi);
 
         if (!visible.length) {
             const card = document.createElement('div');
@@ -536,18 +576,22 @@
                     ? '暂无 Codex 账号'
                     : source === 'local'
                         ? '暂无本地模型'
-                        : source === 'custom'
-                            ? '暂无自定义 API 接口'
-                            : '尚未添加模型连接');
+                        : source === 'cat'
+                            ? '暂无 CAT 平台连接'
+                            : source === 'custom'
+                                ? '暂无自定义 API 接口'
+                                : '尚未添加模型连接');
             const desc = node('p', source === 'agy'
                 ? '支持 Google OAuth（仅本机自用）或官方 Gemini API Key（支持平台接单），可选 CAT 托管防封出口。'
                 : source === 'codex'
                     ? '连接你的 ChatGPT / Codex 订阅账号，支持多账号池化、专属防封出口与定时预热（仅本机自用）。'
                     : source === 'local'
                         ? '连接本机或局域网内的本地模型服务（如 Ollama / LM Studio / vLLM），自动发现模型供本机自用。'
-                        : source === 'custom'
-                            ? '接入官方 OpenAI / Anthropic API Key（支持平台接单）或自定义兼容接口（仅本机自用）。'
-                            : '添加 AGY、Codex、本地模型或官方 API Key 后，即可在「本地调用」一键启动托管会话；官方 API Key 还可在「卖家中心」一键接单。');
+                        : source === 'cat'
+                            ? '接入 CAT 平台获取自有免费桥接与市场付费模型，明确区分免费与计费条目，绝不触发意外计费。'
+                            : source === 'custom'
+                                ? '接入官方 OpenAI / Anthropic API Key（支持平台接单）或自定义兼容接口（仅本机自用）。'
+                                : '添加 AGY、Codex、本地模型、CAT 平台或官方 API Key 后，即可在「本地调用」一键启动托管会话；官方 API Key 还可在「卖家中心」一键接单。');
             const actions = document.createElement('div');
             actions.className = 'controls';
             if (source === 'all') {
@@ -555,8 +599,9 @@
                 agyBtn.className = 'primary';
                 const codexBtn = button('添加 Codex 账号', () => openAdd('codex', codexBtn), 'plus');
                 const ollamaBtn = button('本地模型', () => openAdd('ollama', ollamaBtn), 'chip');
+                const catBtn = button('CAT 平台', () => openAdd('cat_platform', catBtn), 'gateway');
                 const customBtn = button('自定义接口', () => openAdd('custom', customBtn), 'cloud');
-                actions.append(agyBtn, codexBtn, ollamaBtn, customBtn);
+                actions.append(agyBtn, codexBtn, ollamaBtn, catBtn, customBtn);
             } else if (source === 'agy') {
                 const btn = button('添加 AGY 账号', () => openAdd('agy', btn), 'plus');
                 btn.className = 'primary';
@@ -567,6 +612,10 @@
                 actions.append(btn);
             } else if (source === 'local') {
                 const btn = button('添加本地模型', () => openAdd('ollama', btn), 'plus');
+                btn.className = 'primary';
+                actions.append(btn);
+            } else if (source === 'cat') {
+                const btn = button('添加 CAT 平台', () => openAdd('cat_platform', btn), 'gateway');
                 btn.className = 'primary';
                 actions.append(btn);
             } else if (source === 'custom') {
@@ -628,20 +677,35 @@
                 health.title = '冷却至 ' + formatTimestamp(ph.cooldownUntil);
             }
 
-            caption.append(node('strong', connection.label), protoPill, scopePill, health);
+            caption.append(node('strong', connection.label), protoPill, scopePill);
+            if (!isCatPlatform(connection) && connection.private_bridge_enabled) {
+                const bridgePill = node('span', '仅本人 OpenAPI');
+                bridgePill.className = 'scope-pill';
+                bridgePill.dataset.scope = 'private-bridge';
+                bridgePill.title = '已开启私有桥接：仅可通过你本人的 CAT OpenAPI 远程调用，不进入公开市场';
+                caption.append(bridgePill);
+            }
+            caption.append(health);
 
             // Monospace metadata pills
             const metaRow = document.createElement('span');
             metaRow.className = 'connection-meta-pills';
 
-            if (connection.protocol !== 'ollama') {
+            if (connection.protocol !== 'ollama' && !isCatPlatform(connection)) {
                 const proxy = proxyChipInfo(connection.network_policy);
                 const chip = node('span', proxy.text);
                 chip.className = 'meta-chip';
                 if (proxy.strict) chip.dataset.lock = 'strict';
                 metaRow.append(chip);
             }
-            if (isAntigravity(connection)) {
+            if (isCatPlatform(connection)) {
+                const host = formatHost(connection.base);
+                if (host) metaRow.append(Object.assign(node('span', host), { className: 'meta-chip' }));
+                const keyModeLabel = connection.cat_key_mode === 'override'
+                    ? ('独立买家 Key' + (connection.cat_key_masked ? ' · ' + connection.cat_key_masked : ''))
+                    : ('复用全局 Key' + (connection.cat_key_masked ? ' · ' + connection.cat_key_masked : ''));
+                metaRow.append(Object.assign(node('span', keyModeLabel), { className: 'meta-chip' }));
+            } else if (isAntigravity(connection)) {
                 if (connection.antigravity_meta?.email) {
                     metaRow.append(Object.assign(node('span', connection.antigravity_meta.email), { className: 'meta-chip' }));
                 }
@@ -680,6 +744,29 @@
 
             const toolbar = document.createElement('div');
             toolbar.className = 'connection-toolbar';
+
+            if (!isCatPlatform(connection)) {
+                const bridgeOn = Boolean(connection.private_bridge_enabled);
+                const bridgeBtn = button(
+                    bridgeOn ? '私有桥接 · 已开' : '私有桥接',
+                    () => run(bridgeBtn, feedback, async () => {
+                        if (!api?.put) throw new Error('当前客户端不支持私有桥接切换');
+                        const nextEnabled = !bridgeOn;
+                        await api.put('/api/connections/' + connection.id + '/private-bridge', { enabled: nextEnabled });
+                        await refresh();
+                        confirmChange(
+                            connection.label + (nextEnabled
+                                ? ' 已开启私有桥接（仅本人 CAT OpenAPI）'
+                                : ' 已关闭私有桥接')
+                        );
+                    }),
+                    'link'
+                );
+                bridgeBtn.className = 'private-bridge-toggle';
+                bridgeBtn.setAttribute('aria-pressed', String(bridgeOn));
+                bridgeBtn.title = '私有桥接（仅本人 CAT OpenAPI）：允许通过你本人的 CAT OpenAPI 远程调用此连接，不向公开市场流通';
+                toolbar.append(bridgeBtn);
+            }
 
             const testBtn = button(isTesting ? '测试中…' : '测试', () => {
                 void runConnectionTest(connection, testBtn);
@@ -755,9 +842,26 @@
                 const info = document.createElement('span');
                 info.className = 'model-entry';
                 const mName = node('span', model.name);
+                info.append(mName);
+                if (isCatPlatform(connection)) {
+                    const badges = document.createElement('span');
+                    badges.className = 'cat-model-badges';
+                    const priceTag = formatCatModelPriceTag(model);
+                    const pricePill = node('span', priceTag.text);
+                    pricePill.className = 'cat-model-badge';
+                    pricePill.dataset.kind = priceTag.kind;
+                    const wirePill = node('span', formatCatWireLabel(model.wire));
+                    wirePill.className = 'cat-model-badge';
+                    const isOnline = model.online !== false && model.available !== false;
+                    const onlinePill = node('span', isOnline ? '在线' : '离线');
+                    onlinePill.className = 'cat-model-badge';
+                    if (!isOnline) onlinePill.dataset.kind = 'offline';
+                    badges.append(pricePill, wirePill, onlinePill);
+                    info.append(badges);
+                }
                 const mRes = node('small', '');
                 mRes.dataset.modelResult = model.name;
-                info.append(mName, mRes);
+                info.append(mRes);
                 const useModel = button('调试', () => openModelTest(model.id, useModel), 'play');
                 useModel.className = 'model-try';
                 useModel.dataset.model = model.id;
@@ -791,6 +895,10 @@
     const authSelect = byId('connection-auth');
     const agyAuthGroup = byId('agy-auth-group');
     const agyAuthSegmented = byId('agy-auth-segmented');
+    const catKeyModeGroup = byId('cat-key-mode-group');
+    const catKeyModeSegmented = byId('cat-key-mode-segmented');
+    const catKeyModeHint = byId('cat-key-mode-hint');
+    let drawerCatKeyMode = 'global';
     const submitConnection = form.querySelector('button[type="submit"]');
     const reauthorize = byId('connection-reauthorize');
     const networkPolicyBox = byId('connection-network-policy');
@@ -1309,6 +1417,22 @@
         });
     }
 
+    function setCatKeyMode(mode) {
+        drawerCatKeyMode = mode === 'override' ? 'override' : 'global';
+        if (catKeyModeSegmented) {
+            for (const btn of catKeyModeSegmented.querySelectorAll('button[data-cat-key-mode]')) {
+                btn.setAttribute('aria-pressed', String(btn.dataset.catKeyMode === drawerCatKeyMode));
+            }
+        }
+        updateProtocol();
+    }
+
+    if (catKeyModeSegmented) {
+        for (const btn of catKeyModeSegmented.querySelectorAll('button[data-cat-key-mode]')) {
+            btn.addEventListener('click', () => setCatKeyMode(btn.dataset.catKeyMode));
+        }
+    }
+
     function renderAntigravityMeta(connection) {
         const meta = connection?.antigravity_meta;
         if (!meta) {
@@ -1794,29 +1918,43 @@
     byId('codex-login-method').onchange = updateProtocol;
 
     function updateProtocol() {
-        const local = form.elements.protocol.value === 'ollama';
-        const agy = !local && authSelect.value === 'antigravity';
-        const geminiKey = !local && (authSelect.value === 'gemini_api_key' || form.elements.protocol.value === 'gemini_api_key');
-        const codexOauth = !local && authSelect.value === 'oauth';
-        const customKey = !local && !agy && !geminiKey && !codexOauth;
+        const catPlatform = authSelect.value === 'cat_platform' || form.elements.protocol.value === 'cat_platform';
+        const local = !catPlatform && form.elements.protocol.value === 'ollama';
+        const agy = !catPlatform && !local && authSelect.value === 'antigravity';
+        const geminiKey = !catPlatform && !local && (authSelect.value === 'gemini_api_key' || form.elements.protocol.value === 'gemini_api_key');
+        const codexOauth = !catPlatform && !local && authSelect.value === 'oauth';
+        const customKey = !catPlatform && !local && !agy && !geminiKey && !codexOauth;
         const busyOAuth = Boolean(deviceAttempt || antigravityAttempt);
 
-        if (agy) form.elements.protocol.value = 'antigravity';
+        if (catPlatform) form.elements.protocol.value = 'cat_platform';
+        else if (agy) form.elements.protocol.value = 'antigravity';
         else if (geminiKey) form.elements.protocol.value = 'gemini_api_key';
 
         agyAuthGroup.hidden = Boolean(editing) || drawerCategory !== 'agy';
+        if (catKeyModeGroup) catKeyModeGroup.hidden = !catPlatform;
+        if (catKeyModeHint && catPlatform) {
+            if (drawerCatKeyMode === 'global') {
+                const masked = catRelayConfig?.api_key_masked ? ('（' + catRelayConfig.api_key_masked + '）') : '';
+                catKeyModeHint.textContent = catRelayConfig?.has_api_key
+                    ? ('将复用「网络设置」中的全局 CAT Key' + masked + '；仅限已配置的全局 CAT 网关使用。')
+                    : '尚未在「网络设置」配置全局 CAT API Key；可先前往配置，或切换为「单独填写买家 Key」。';
+            } else {
+                catKeyModeHint.textContent = '仅保存在本机钥匙串（cat_platform_key），绝不回退到全局 Key 或节点密钥。';
+            }
+        }
         byId('connection-protocol-label').hidden = !(drawerCategory === 'custom' && (customKey || geminiKey || local));
 
         const hideBase = codexOauth || agy;
         byId('connection-base-field').hidden = hideBase;
         form.elements.base.disabled = hideBase;
-        form.elements.base.required = !hideBase && !geminiKey;
+        form.elements.base.required = !hideBase && !geminiKey && !catPlatform;
         const baseNote = byId('connection-base-note');
-        if (geminiKey) baseNote.textContent = '留空默认使用官方地址 https://generativelanguage.googleapis.com';
+        if (catPlatform) baseNote.textContent = '留空默认使用全局 CAT 网关地址（' + (catRelayConfig?.effective_gateway_url || DEFAULT_CAT_GATEWAY_URL) + '）';
+        else if (geminiKey) baseNote.textContent = '留空默认使用官方地址 https://generativelanguage.googleapis.com';
         else if (local) baseNote.textContent = '例如 http://127.0.0.1:11434（支持 Ollama / LM Studio / vLLM 等本地服务）';
         else baseNote.textContent = '只填主机地址将自动补齐 /v1';
 
-        const hideKey = local || codexOauth || agy;
+        const hideKey = local || codexOauth || agy || (catPlatform && drawerCatKeyMode === 'global');
         byId('connection-key-label').hidden = hideKey;
         form.elements.key.disabled = hideKey;
 
@@ -1824,8 +1962,8 @@
         agySection.hidden = !agy;
         if (!agy) agySecretHint.hidden = true;
 
-        // Export network policy shown for AGY, Gemini Key, Codex OAuth, and custom cloud APIs!
-        const showPolicy = !local;
+        // Export network policy shown for AGY, Gemini Key, Codex OAuth, and custom cloud APIs (hidden for Ollama & CAT Platform anti-loop).
+        const showPolicy = !local && !catPlatform;
         networkPolicyBox.hidden = !showPolicy;
         setPolicyDisabled(busyOAuth);
         updateNetworkPolicyFields();
@@ -1835,7 +1973,9 @@
         reauthorize.hidden = !(codexOauth || agy) || !editing || waitingOAuth;
         reauthorize.disabled = busyOAuth;
 
-        if (agy) {
+        if (catPlatform) {
+            submitConnection.textContent = editing ? '检测目录并保存' : '检测目录并添加';
+        } else if (agy) {
             submitConnection.textContent = editing ? '保存配置' : '发起 Google OAuth 登录';
         } else if (codexOauth) {
             submitConnection.textContent = editing
@@ -1852,16 +1992,34 @@
         const original = connections.find(c => c.id === editing);
         const normalizedBase = form.elements.base.value.trim();
         const sameGeminiBase = geminiKey && (!normalizedBase || normalizedBase === original?.base);
-        const canReuse = Boolean(original) && original.protocol === form.elements.protocol.value &&
-            (sameGeminiBase || original.base === normalizedBase);
+        const defaultCatBase = catRelayConfig?.effective_gateway_url || DEFAULT_CAT_GATEWAY_URL;
+        const effectiveCatBase = (normalizedBase || defaultCatBase).replace(/\/+$/, '');
+        const originalCatBase = String(original?.base || '').replace(/\/+$/, '');
+        const canReuseCatKey = catPlatform
+            && drawerCatKeyMode === 'override'
+            && Boolean(original?.has_cat_key)
+            && original?.cat_key_mode === 'override'
+            && effectiveCatBase === originalCatBase;
+        const canReuse = catPlatform
+            ? canReuseCatKey
+            : (Boolean(original) && original.protocol === form.elements.protocol.value &&
+                (sameGeminiBase || original.base === normalizedBase));
         form.elements.key.required = !hideKey && !canReuse;
-        form.elements.key.placeholder = canReuse ? '留空以保留现有密钥' : (geminiKey ? 'AIzaSy...' : 'sk-...');
-        form.elements.base.placeholder = local
-            ? 'http://127.0.0.1:11434'
-            : geminiKey
-                ? 'https://generativelanguage.googleapis.com（可选）'
-                : 'https://api.example.com';
-        form.elements.label.placeholder = agy ? 'AGY-US-01' : geminiKey ? 'Gemini-Key-01' : codexOauth ? 'Codex-01' : local ? '本地模型' : '自定义接口';
+        form.elements.key.placeholder = canReuseCatKey
+            ? ('已保存（' + (original?.cat_key_masked || '••••') + '），留空保持不变')
+            : canReuse
+                ? '留空以保留现有密钥'
+                : (geminiKey ? 'AIzaSy...' : 'sk-...');
+        form.elements.base.placeholder = catPlatform
+            ? (catRelayConfig?.effective_gateway_url || DEFAULT_CAT_GATEWAY_URL)
+            : local
+                ? 'http://127.0.0.1:11434'
+                : geminiKey
+                    ? 'https://generativelanguage.googleapis.com（可选）'
+                    : 'https://api.example.com';
+        form.elements.label.placeholder = catPlatform
+            ? 'CAT 平台'
+            : agy ? 'AGY-US-01' : geminiKey ? 'Gemini-Key-01' : codexOauth ? 'Codex-01' : local ? '本地模型' : '自定义接口';
 
         if (agy && editing) renderAntigravityMeta(original);
         else renderAntigravityMeta(null);
@@ -1946,6 +2104,23 @@
             populateNetworkPolicy(null, defaultEgressModeForOAuthAccount(), true);
             updateProtocol();
             if (!catRelayPrefetched) void prefetchCatRelayReady(true);
+        } else if (category === 'cat_platform') {
+            wizardTitle.textContent = '添加 CAT 平台连接';
+            window.modelcatVisuals.setIcon(wizardTitle, 'gateway');
+            authSelect.value = 'cat_platform';
+            form.elements.protocol.value = 'cat_platform';
+            form.elements.label.value = 'CAT 平台';
+            form.elements.base.value = catRelayConfig?.effective_gateway_url || DEFAULT_CAT_GATEWAY_URL;
+            populateNetworkPolicy(null, 'direct', false);
+            setCatKeyMode('global');
+            void prefetchCatRelayReady(false).then(() => {
+                if (wizard.open && !editing && drawerCategory === 'cat_platform') {
+                    if (!form.elements.base.value.trim() && catRelayConfig?.effective_gateway_url) {
+                        form.elements.base.value = catRelayConfig.effective_gateway_url;
+                    }
+                    updateProtocol();
+                }
+            });
         } else if (category === 'ollama') {
             wizardTitle.textContent = '添加本地模型';
             window.modelcatVisuals.setIcon(wizardTitle, 'chip');
@@ -1973,7 +2148,16 @@
         if (backToPickerBtn) backToPickerBtn.hidden = true;
         form.reset();
         editing = connection.id;
-        if (isAntigravity(connection)) {
+        if (isCatPlatform(connection)) {
+            drawerCategory = 'cat_platform';
+            authSelect.value = 'cat_platform';
+            drawerCatKeyMode = connection.cat_key_mode === 'override' ? 'override' : 'global';
+            if (catKeyModeSegmented) {
+                for (const btn of catKeyModeSegmented.querySelectorAll('button[data-cat-key-mode]')) {
+                    btn.setAttribute('aria-pressed', String(btn.dataset.catKeyMode === drawerCatKeyMode));
+                }
+            }
+        } else if (isAntigravity(connection)) {
             drawerCategory = 'agy';
             authSelect.value = 'antigravity';
         } else if (isGeminiKey(connection)) {
@@ -2159,9 +2343,10 @@
         event.preventDefault();
         if (deviceAttempt || antigravityAttempt) return;
         if (!validatePolicyBeforeSubmit()) return;
-        const local = form.elements.protocol.value === 'ollama';
-        const agy = !local && authSelect.value === 'antigravity';
-        const codexOauth = !local && authSelect.value === 'oauth';
+        const catPlatform = authSelect.value === 'cat_platform' || form.elements.protocol.value === 'cat_platform';
+        const local = !catPlatform && form.elements.protocol.value === 'ollama';
+        const agy = !catPlatform && !local && authSelect.value === 'antigravity';
+        const codexOauth = !catPlatform && !local && authSelect.value === 'oauth';
 
         if (agy && !editing) { void authorizeAntigravity(); return; }
         if (codexOauth && !editing) { void authorizeDevice(); return; }
@@ -2172,12 +2357,22 @@
         void run(submit, formError, async () => {
             const endpoint = editing ? '/api/connections/' + editing : '/api/connections';
             const label = form.elements.label.value.trim();
-            const protocol = agy ? 'antigravity' : authSelect.value === 'gemini_api_key' ? 'gemini_api_key' : form.elements.protocol.value;
+            const protocol = catPlatform ? 'cat_platform' : agy ? 'antigravity' : authSelect.value === 'gemini_api_key' ? 'gemini_api_key' : form.elements.protocol.value;
             const initialLabel = submit.textContent;
-            submit.textContent = (codexOauth || agy) ? '正在保存…' : '正在验证并保存…';
+            submit.textContent = (codexOauth || agy) ? '正在保存…' : (catPlatform ? '正在读取目录并保存…' : '正在验证并保存…');
             try {
                 let value;
-                if (codexOauth) {
+                if (catPlatform) {
+                    const payload = {
+                        label,
+                        base: form.elements.base.value.trim(),
+                        protocol: 'cat_platform',
+                        cat_key_mode: drawerCatKeyMode,
+                        key: drawerCatKeyMode === 'override' ? form.elements.key.value : '',
+                    };
+                    if (editing) payload.enabled = enabledInput.checked;
+                    value = await api(endpoint, payload);
+                } else if (codexOauth) {
                     const nextPolicy = readNetworkPolicy();
                     const orig = connections.find(c => c.id === editing);
                     const policyChanged = JSON.stringify(orig?.network_policy || {}) !== JSON.stringify(nextPolicy)
@@ -2335,7 +2530,7 @@
             return { label: '接口地址', url: origin + '/v1' };
         }
         const selectedChoice = window.modelcatConnections.choice(modelId);
-        const protocol = String(selectedChoice?.protocol || '').toLowerCase();
+        const protocol = String(selectedChoice?.wire || selectedChoice?.protocol || '').toLowerCase();
         if (protocol === 'antigravity' || protocol === 'gemini_api_key' || protocol === 'gemini') {
             return { label: '接口地址 (Gemini)', url: origin + '/v1beta' };
         }
@@ -2678,11 +2873,23 @@
             for (const connection of connections) {
                 const model = (connection.models || []).find(item => item.id === id);
                 if (model) {
+                    if (isCatPlatform(connection)) {
+                        const tag = model.source === 'self_free' ? 'CAT · 自有免费' : 'CAT · 平台计费';
+                        return {
+                            name: model.name + ' [' + tag + ']',
+                            source: connection.label,
+                            label: model.name + ' · ' + tag + ' · ' + connection.label,
+                            protocol: connection.protocol,
+                            wire: model.wire || 'chat_completions',
+                            catSource: model.source || 'market_paid',
+                        };
+                    }
                     return {
                         name: model.name,
                         source: connection.label,
                         label: model.name + ' · ' + connection.label,
-                        protocol: connection.protocol
+                        protocol: connection.protocol,
+                        wire: connection.wire || '',
                     };
                 }
             }

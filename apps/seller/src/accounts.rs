@@ -162,6 +162,10 @@ impl App {
                 .ok_or(MarketEligibilityError::TemporarilyUnavailable(
                     "模型连接不存在或已移除",
                 ))?;
+            let kind = conn
+                .market_source_kind()
+                .check_market_allowed(allow_oauth)
+                .map_err(MarketEligibilityError::PolicyLocalOnly)?;
             let model = conn
                 .models
                 .iter()
@@ -171,10 +175,6 @@ impl App {
                 .ok_or(MarketEligibilityError::TemporarilyUnavailable(
                     "此连接已不提供该模型",
                 ))?;
-            let kind = conn
-                .market_source_kind()
-                .check_market_allowed(allow_oauth)
-                .map_err(MarketEligibilityError::PolicyLocalOnly)?;
             if !conn.enabled {
                 return Err(MarketEligibilityError::TemporarilyUnavailable(
                     "此模型连接已停用",

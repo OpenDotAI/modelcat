@@ -91,6 +91,16 @@ pub async fn list_models(State(_app): State<Arc<App>>) -> Response {
 pub async fn get_model(State(_app): State<Arc<App>>, Path(model): Path<String>) -> Response {
     let clean = model.trim().trim_start_matches('/').trim_start_matches("models/");
     if connections::is_model_id(clean) {
+        if let Ok((conn, cat_model)) = connections::resolve_cat_model(clean) {
+            if conn.enabled && cat_model.wire == "gemini" {
+                return Json(model_descriptor(&cat_model.model)).into_response();
+            }
+            return gemini_error(
+                StatusCode::NOT_FOUND,
+                "NOT_FOUND",
+                format!("Model not found: models/{clean}"),
+            );
+        }
         return match connections::resolve_connection_model(clean) {
             Ok((conn, resolved)) if conn.enabled && conn.protocol.is_gemini_family() => {
                 Json(model_descriptor(&resolved)).into_response()
@@ -285,7 +295,32 @@ async fn dispatch_model_action_inner(
         }
     };
 
+    let is_stream = method == "streamGenerateContent";
+    let want_sse = is_stream || query_has_alt_sse(query);
+
     let stripped = raw_model_part.trim().trim_start_matches("models/");
+    if connections::is_model_id(stripped) {
+        if let Ok((conn, cat_model)) = connections::resolve_cat_model(stripped) {
+            if !conn.enabled {
+                return gemini_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "UNAVAILABLE",
+                    "Pinned connection is disabled",
+                );
+            }
+            if cat_model.wire != "gemini" {
+                return gemini_error(
+                    StatusCode::BAD_REQUEST,
+                    "INVALID_ARGUMENT",
+                    "Pinned CAT model does not support Gemini /v1beta wire protocol",
+                );
+            }
+            return connections::forward_cat_platform_gemini(
+                app, conn, cat_model, method, want_sse, body, trace,
+            )
+            .await;
+        }
+    }
     let (pinned_conn_id, target_model) = if connections::is_model_id(stripped) {
         match connections::resolve_connection_model(stripped) {
             Ok((conn, model)) => {
@@ -315,8 +350,6 @@ async fn dispatch_model_action_inner(
         (None, stripped.to_owned())
     };
 
-    let is_stream = method == "streamGenerateContent";
-    let want_sse = is_stream || query_has_alt_sse(query);
     let session_key = extract_session_key(headers, &body_json);
 
     let all_gemini = match connections::gemini_connections() {

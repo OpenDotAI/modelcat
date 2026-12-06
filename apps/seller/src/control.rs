@@ -10,7 +10,7 @@ use axum::{
     http::{HeaderMap, StatusCode, Uri},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
     Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -44,7 +44,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/connections/:id/refresh", post(connections::refresh))
         .route("/api/connections/:id/rename", post(connections::rename))
         .route("/api/connections/:id/check", post(connections::recheck))
+        .route("/api/connections/:id/private-bridge", put(connections::set_private_bridge))
         .route("/api/connections/:id/remove", post(connections::remove))
+        .route("/api/private-bridge/pause", put(set_private_bridge_pause))
         .route("/api/pool/status", get(pool_status))
         .route("/api/launcher/terminals", get(launcher_terminals))
         .route("/api/launcher/terminals/preferred", post(launcher_set_preferred))
@@ -435,7 +437,9 @@ async fn status(State(app): State<Arc<App>>) -> Response {
     .unwrap_or_default();
     let pricing = {
         let catalog = app.pricing.read().await;
-        let connection_names = connections.iter().filter(|c| c["protocol"] != "ollama" && c["oauth"] != true)
+        let connection_names = connections
+            .iter()
+            .filter(|c| c["protocol"] != "ollama" && c["protocol"] != "cat_platform" && c["oauth"] != true)
             .filter_map(|c| c["models"].as_array()).flatten().filter_map(|m| m["name"].as_str());
         let names = connection_names.chain(accounts.iter().flat_map(|a| a.models.iter().map(String::as_str)))
             .chain(claude["models"].as_array().into_iter().flatten().filter_map(Value::as_str));
@@ -508,7 +512,7 @@ async fn config(State(app): State<Arc<App>>) -> Response {
 }
 async fn save_config(State(app): State<Arc<App>>, Json(mut raw): Json<Value>) -> Response {
     let _guard = app.mutation.lock().await;
-    let (prev_cat_relay, prev_warmup, prev_quota_guard, prev_proxy, prev_enabled_models) = {
+    let (prev_cat_relay, prev_warmup, prev_quota_guard, prev_proxy, prev_private_bridge_paused, prev_enabled_models) = {
         let current = app.config.read().await;
         let enabled_models: std::collections::HashSet<String> = current
             .offers
@@ -521,13 +525,21 @@ async fn save_config(State(app): State<Arc<App>>, Json(mut raw): Json<Value>) ->
             current.warmup.clone(),
             current.quota_guard.clone(),
             current.upstream_proxy.clone(),
+            current.private_bridge_paused,
             enabled_models,
         )
     };
     let has_explicit_cat_relay = raw.get("cat_relay").is_some_and(|v| !v.is_null());
     let has_explicit_warmup = raw.get("warmup").is_some_and(|v| !v.is_null());
     let has_explicit_quota_guard = raw.get("quota_guard").is_some_and(|v| !v.is_null());
+    let has_explicit_private_paused = raw.get("private_bridge_paused").is_some_and(|v| !v.is_null());
     if let Some(obj) = raw.as_object_mut() {
+        if !has_explicit_private_paused {
+            obj.insert(
+                "private_bridge_paused".into(),
+                json!(prev_private_bridge_paused),
+            );
+        }
         if !has_explicit_cat_relay {
             if let Ok(val) = serde_json::to_value(&prev_cat_relay) {
                 obj.insert("cat_relay".into(), val);
@@ -759,14 +771,20 @@ async fn cat_relay_regions(
                 .into_response();
             }
         },
-        None => default_gateway,
+        None => default_gateway.clone(),
     };
 
-    let global_token = keychain::get(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF)
-        .ok()
-        .flatten()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+    // Origin-binding guard: only send `cat_relay.global_key` when `target_gateway` matches
+    // the configured effective CAT gateway origin!
+    let global_token = if target_gateway == default_gateway {
+        keychain::get(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF)
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
 
     let effective_token = match global_token {
         Some(secret) => Some(secret),
@@ -1104,9 +1122,18 @@ async fn bind(State(app): State<Arc<App>>, Json(binding): Json<Binding>) -> Resp
         .and_then(|s| keychain::set("node.binding", &s))
     {
         Ok(()) => {
+            let prev = app.binding.read().await.clone();
+            let is_rebind = prev.as_ref().is_some_and(|old| {
+                old.gateway_url != binding.gateway_url || old.node_id != binding.node_id
+            });
             *app.binding.write().await = Some(binding);
+            if is_rebind {
+                let _ = connections::reset_all_private_bridges(&app).await;
+            }
             app.clear_all_pending_quote_disables();
             app.shutdown_cat_relays();
+            app.private_offers_changed.notify_one();
+            gateway::sync_private_offers_best_effort(Arc::clone(&app));
             Json(json!({"ok":true})).into_response()
         }
         Err(e) => error(e),
@@ -1425,6 +1452,16 @@ async fn oauth_proxy_test(State(app): State<Arc<App>>) -> Response {
 async fn pause(State(app): State<Arc<App>>, Json(v): Json<Value>) -> Response {
     match app.set_paused(v["paused"].as_bool().unwrap_or(true)).await {
         Ok(()) => Json(json!({"ok":true})).into_response(),
+        Err(e) => error(e),
+    }
+}
+async fn set_private_bridge_pause(State(app): State<Arc<App>>, Json(v): Json<Value>) -> Response {
+    let paused = v["paused"].as_bool().unwrap_or(true);
+    match app.set_private_bridge_paused(paused).await {
+        Ok(()) => {
+            gateway::sync_private_offers_best_effort(Arc::clone(&app));
+            Json(json!({"ok": true, "private_bridge_paused": paused})).into_response()
+        }
         Err(e) => error(e),
     }
 }
@@ -1959,6 +1996,8 @@ async fn local_request(
         exp,
         budget_tokens: budget,
         stream,
+        private_self: false,
+        private_target: None,
         upstream: asale_client_core::protocol::UpstreamPayload {
             provider: offer_provider,
             method: "POST".into(),

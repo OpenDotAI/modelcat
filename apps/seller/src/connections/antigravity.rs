@@ -655,7 +655,7 @@ async fn complete_exchange(app: &App, params: &FlowParams, code: String) -> Resu
         let _ = crate::keychain::delete(&crate::cat_relay::cat_relay_key_ref(&conn_id));
     }
 
-    let connection = Connection {
+    let mut connection = Connection {
         id: conn_id.clone(),
         label: params.label.clone(),
         base: params.endpoints.inference_base.clone(),
@@ -666,6 +666,9 @@ async fn complete_exchange(app: &App, params: &FlowParams, code: String) -> Resu
         antigravity: Some(cred),
         network_policy: final_policy,
         enabled: true,
+        private_bridge_enabled: false,
+        cat_models: vec![],
+        cat_key_mode: super::CatKeyMode::Global,
     };
 
     let guard = app.connection_setup.lock().await;
@@ -675,6 +678,7 @@ async fn complete_exchange(app: &App, params: &FlowParams, code: String) -> Resu
             .iter_mut()
             .find(|c| c.id == *target_id && c.protocol == Protocol::Antigravity)
             .context("原 Antigravity 连接已删除")?;
+        connection.private_bridge_enabled = prev.private_bridge_enabled;
         *prev = connection.clone();
     } else {
         ensure!(entries.len() < 128, "最多保存 128 个模型连接");
@@ -1050,6 +1054,9 @@ mod tests {
                         ip_probe_url: None,
                     },
                     enabled: true,
+                    private_bridge_enabled: false,
+                    cat_models: vec![],
+                    cat_key_mode: crate::connections::CatKeyMode::Global,
                 };
                 persist(&[conn]).unwrap();
 

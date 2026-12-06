@@ -2872,6 +2872,8 @@ data: {"type":"response.completed","response":{"usage":{"input_tokens":13,"outpu
             stream: true,
             model: model.to_string(),
             exp,
+            private_self: false,
+            private_target: None,
             upstream: UpstreamPayload {
                 provider: "claude".into(),
                 method: "POST".into(),

@@ -14,5 +14,5 @@ pub use asale_protocol::frame::{
     T_SUPPLY_RESUME, T_SUPPLY_UPDATE, WS_CHALLENGE_PATH,
 };
 pub use asale_protocol::payload::{
-    ControlPayload, HttpRequestPayload, SupplyItem, UpstreamPayload, Usage,
+    ControlPayload, HttpRequestPayload, PrivateTarget, SupplyItem, UpstreamPayload, Usage,
 };

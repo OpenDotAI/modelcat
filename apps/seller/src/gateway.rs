@@ -91,6 +91,7 @@ async fn connect(app: Arc<App>, binding: &Binding) -> Result<()> {
             retry_app.flush_pending_quote_disables().await;
         });
     }
+    sync_private_offers_best_effort(app.clone());
     let (out, mut rx) = mpsc::channel::<Envelope>(64);
     let (completed, mut done) = mpsc::channel::<String>(64);
     let mut active: HashMap<String, Option<oneshot::Sender<()>>> = HashMap::new();
@@ -102,11 +103,30 @@ async fn connect(app: Arc<App>, binding: &Binding) -> Result<()> {
                 lookup_pending = false;
             }
             _=app.network_stop.notified()=>{}
+            _=app.private_offers_changed.notified()=>{
+                let current=app.binding.read().await.clone();
+                if current.as_ref().is_some_and(|b|b.node_id==binding.node_id&&b.gateway_url==binding.gateway_url&&b.node_secret==binding.node_secret) {
+                    let cfg=app.config.read().await.clone();
+                    let private_offers=if cfg.private_bridge_paused {
+                        Vec::new()
+                    } else {
+                        crate::connections::private_bridge_offers(&app,&cfg).await
+                    };
+                    let data=json!({"id":"","type":"heartbeat","payload":{"protocol_version":2,"models":app.available_models().await,"paused":cfg.paused,"private_paused":cfg.private_bridge_paused,"private_offers":private_offers,"version":option_env!("MODELCAT_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),"public_ip":public_ip,"output_budget_ceiling":1048576}}).to_string();
+                    app.runtime.write().await.gw_bytes_out+=data.len()as u64;
+                    writer.send(Message::Text(data)).await?;
+                }
+            }
             _=heartbeat.tick()=>{
                 let current=app.binding.read().await.clone();
                 ensure!(current.as_ref().is_some_and(|b|b.node_id==binding.node_id&&b.gateway_url==binding.gateway_url&&b.node_secret==binding.node_secret),"binding changed");
                 let cfg=app.config.read().await.clone();
-                let data=json!({"id":"","type":"heartbeat","payload":{"models":app.available_models().await,"paused":cfg.paused,"version":option_env!("MODELCAT_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),"public_ip":public_ip,"output_budget_ceiling":1048576}}).to_string();
+                let private_offers=if cfg.private_bridge_paused {
+                    Vec::new()
+                } else {
+                    crate::connections::private_bridge_offers(&app,&cfg).await
+                };
+                let data=json!({"id":"","type":"heartbeat","payload":{"protocol_version":2,"models":app.available_models().await,"paused":cfg.paused,"private_paused":cfg.private_bridge_paused,"private_offers":private_offers,"version":option_env!("MODELCAT_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),"public_ip":public_ip,"output_budget_ceiling":1048576}}).to_string();
                 app.runtime.write().await.gw_bytes_out+=data.len()as u64;
                 writer.send(Message::Text(data)).await?;
             }
@@ -130,12 +150,11 @@ async fn connect(app: Arc<App>, binding: &Binding) -> Result<()> {
                                     let _=out.send(Envelope::with_id(&id,"error",json!({"code":"JOB_REJECTED","message":"node busy"}))).await;continue
                                 }
                                 let job:SignedJob=serde_json::from_value(frame["payload"].clone())?;
-                                let public_model = job.public_model.clone();
                                 match runner::verify_job(&app,&id,job).await{
-                                    Ok((payload,verifier,affinity_key))=>{
+                                    Ok(verified)=>{
                                         let (cancel,cancel_rx)=oneshot::channel();active.insert(id.clone(),Some(cancel));
                                         let app=app.clone();let tx=out.clone();let done=completed.clone();
-                                        tokio::spawn(async move{runner::execute_for_public_model(app,payload,verifier,tx,cancel_rx,true,affinity_key,Some(public_model)).await;let _=done.send(id).await;});
+                                        tokio::spawn(async move{runner::execute_verified_job(app,verified,tx,cancel_rx).await;let _=done.send(id).await;});
                                     }
                                     Err(_)=>{let _=out.send(Envelope::with_id(&id,"error",json!({"code":"JOB_REJECTED","message":"invalid, replayed or unavailable job"}))).await;}
                                 }
@@ -161,6 +180,51 @@ async fn connect(app: Arc<App>, binding: &Binding) -> Result<()> {
         }
     }
     result
+}
+
+pub(crate) async fn sync_private_offers(
+    b: &crate::config::Binding,
+    offers: &[crate::connections::PrivateBridgeOffer],
+    private_paused: bool,
+) -> Result<()> {
+    let resp = asale_client_core::http::plain()
+        .put(format!(
+            "{}/market/api/node/private-offers",
+            b.gateway_url.trim_end_matches('/')
+        ))
+        .bearer_auth(&b.node_secret)
+        .header("X-Node-ID", &b.node_id)
+        .header(reqwest::header::USER_AGENT, "ModelCat/0.2")
+        .timeout(Duration::from_secs(10))
+        .json(&json!({
+            "offers": offers,
+            "private_paused": private_paused,
+        }))
+        .send()
+        .await?;
+    ensure!(
+        resp.status().is_success(),
+        "GW rejected private-offers sync (HTTP {})",
+        resp.status().as_u16()
+    );
+    Ok(())
+}
+
+pub(crate) async fn sync_private_offers_now(app: &App) {
+    let Some(binding) = app.binding.read().await.clone() else {
+        return;
+    };
+    let cfg = app.config.read().await.clone();
+    let offers = crate::connections::private_bridge_offers(app, &cfg).await;
+    if let Err(err) = sync_private_offers(&binding, &offers, cfg.private_bridge_paused).await {
+        tracing::debug!(error = %err, "CAT private-offers sync failed");
+    }
+}
+
+pub(crate) fn sync_private_offers_best_effort(app: Arc<App>) {
+    tokio::spawn(async move {
+        sync_private_offers_now(&app).await;
+    });
 }
 
 pub async fn submit_quote(b: &crate::config::Binding, offer: &crate::config::Offer) -> Result<Value> {

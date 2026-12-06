@@ -197,6 +197,8 @@ impl Default for QuotaGuardConfig {
 pub struct Config {
     pub name: String,
     pub paused: bool,
+    #[serde(default)]
+    pub private_bridge_paused: bool,
     pub concurrency: usize,
     pub offers: Vec<Offer>,
     pub upstream_proxy: String,
@@ -211,6 +213,7 @@ impl Default for Config {
         Self {
             name: "MSP node".into(),
             paused: true,
+            private_bridge_paused: false,
             concurrency: 2,
             offers: vec![],
             upstream_proxy: "auto".into(),

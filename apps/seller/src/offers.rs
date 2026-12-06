@@ -70,6 +70,9 @@ fn connection_view_source_kind(connection: &Value) -> MarketSourceKind {
     let is_oauth = connection["oauth"] == true;
     let protocol = connection["protocol"].as_str().unwrap_or("");
     let offer_provider = connection["offer_provider"].as_str().unwrap_or("");
+    if protocol == "cat_platform" {
+        return MarketSourceKind::CatPlatform;
+    }
     if is_oauth {
         if protocol == "messages" || offer_provider == "claude" {
             return MarketSourceKind::OauthClaude;

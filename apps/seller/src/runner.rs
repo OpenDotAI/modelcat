@@ -1,12 +1,12 @@
 use crate::{
     accounts::Tokens,
     connections::InFlight,
-    state::{now, App, FailureAt, LocalRecord},
+    state::{now, App, FailureAt, LocalRecord, UseKind},
 };
 use anyhow::{ensure, Result};
 use asale_client_core::{
     executor::{self, RecordSink},
-    protocol::{Envelope, HttpRequestPayload, Usage},
+    protocol::{Envelope, HttpRequestPayload, PrivateTarget, Usage},
     security::QuotaVerifier,
 };
 use async_trait::async_trait;
@@ -33,11 +33,59 @@ pub(crate) fn normalize_affinity_key(raw: Option<&str>) -> Option<String> {
     Some(trimmed.chars().take(128).collect())
 }
 
-pub async fn verify_job(
-    app: &App,
-    id: &str,
-    job: SignedJob,
-) -> Result<(HttpRequestPayload, QuotaVerifier, Option<String>)> {
+pub enum VerifiedGatewayJob {
+    PublicMarket {
+        payload: HttpRequestPayload,
+        verifier: QuotaVerifier,
+        affinity_key: Option<String>,
+        public_model: String,
+    },
+    PrivateSelf {
+        payload: HttpRequestPayload,
+        verifier: QuotaVerifier,
+        target: PrivateTarget,
+    },
+}
+
+impl std::fmt::Debug for VerifiedGatewayJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PublicMarket {
+                payload,
+                public_model,
+                ..
+            } => f
+                .debug_struct("PublicMarket")
+                .field("task_id", &payload.task_id)
+                .field("public_model", public_model)
+                .finish(),
+            Self::PrivateSelf {
+                payload, target, ..
+            } => f
+                .debug_struct("PrivateSelf")
+                .field("task_id", &payload.task_id)
+                .field("target", target)
+                .finish(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl VerifiedGatewayJob {
+    pub(crate) fn into_public_parts(self) -> Result<(HttpRequestPayload, QuotaVerifier, Option<String>)> {
+        match self {
+            Self::PublicMarket {
+                payload,
+                verifier,
+                affinity_key,
+                ..
+            } => Ok((payload, verifier, affinity_key)),
+            Self::PrivateSelf { .. } => anyhow::bail!("expected PublicMarket job, got PrivateSelf"),
+        }
+    }
+}
+
+pub async fn verify_job(app: &App, id: &str, job: SignedJob) -> Result<VerifiedGatewayJob> {
     let binding = app
         .binding
         .read()
@@ -55,49 +103,121 @@ pub async fn verify_job(
         &Signature::from_slice(&B64.decode(&job.signature)?)?,
     )?;
     let mut payload: HttpRequestPayload = serde_json::from_slice(&request)?;
+    let now_ts = now();
     ensure!(
         payload.task_id == id
             && payload.id == id
-            && payload.exp >= now()
-            && payload.exp <= now() + 300,
+            && payload.exp >= now_ts
+            && payload.exp <= now_ts + 300,
         "invalid task identity or expiry"
     );
     ensure!(
         payload.budget_tokens > 0 && payload.budget_tokens <= 1048576,
         "invalid budget"
     );
+    let verifier = QuotaVerifier::from_pubkey_b64(&binding.gateway_public_key)?;
+    ensure!(
+        !payload.quota_sig.trim().is_empty(),
+        "missing quota grant signature"
+    );
+    verifier
+        .verify(
+            &payload.task_id,
+            &payload.model,
+            payload.budget_tokens,
+            payload.exp,
+            &payload.quota_sig,
+            now_ts,
+        )
+        .map_err(|err| anyhow::anyhow!("quota_sig invalid: {err}"))?;
+
     let _guard = app.mutation.lock().await;
-    let cfg = app.config.read().await;
-    ensure!(!cfg.paused, "node paused");
-    let matched_offer = cfg
-        .offers
-        .iter()
-        .find(|o| {
-            o.enabled
-                && o.model == job.public_model
-                && o.provider == payload.upstream.provider
-                && o.upstream_model == payload.model
-        })
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("task is not an enabled model offer"))?;
-    drop(cfg);
-    app.market_source_allowed_for_offer(&matched_offer)
-        .await
-        .map_err(|err| anyhow::anyhow!(err.message()))?;
-    if crate::ollama::sale_model(app, &payload.upstream.provider, &payload.model).await.is_some() {
-        crate::ollama::prepare_sale(&mut payload)?;
-    }
-    if app.vm_workspace && payload.upstream.provider == "claude" && !crate::connections::is_model_id(&payload.model) {
-        crate::claude_api::prepare_sale(&mut payload)?;
-    }
-    // SQLite survives restarts; checking only in-memory IDs would permit a replay after restart.
-    let mut accepted: std::collections::HashMap<String, i64> = app
+    let cfg = app.config.read().await.clone();
+
+    let private_target = if payload.private_self {
+        ensure!(!cfg.private_bridge_paused, "private bridge paused");
+        let target = payload
+            .private_target
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("missing private_target"))?;
+        ensure!(
+            target.node_id == binding.node_id,
+            "private target node mismatch"
+        );
+        ensure!(
+            !target.connection_ref.trim().is_empty(),
+            "missing private connection_ref"
+        );
+        ensure!(
+            crate::connections::is_model_id(&payload.model),
+            "private_self requires pinned connection model id"
+        );
+        let (conn, _model) = crate::connections::resolve_connection_model(&payload.model)?;
+        ensure!(
+            conn.id == target.connection_ref,
+            "private target connection mismatch"
+        );
+        ensure!(conn.enabled, "private connection disabled");
+        ensure!(
+            conn.private_bridge_enabled,
+            "private bridge not enabled for connection"
+        );
+        ensure!(
+            conn.protocol != crate::connections::Protocol::CatPlatform,
+            crate::connections::ERR_CAT_PLATFORM_LOCAL_ONLY
+        );
+        ensure!(
+            payload.upstream.provider == conn.offer_provider(),
+            "private target provider mismatch"
+        );
+        ensure!(
+            !target.wire.is_empty() && target.wire == conn.protocol.wire(),
+            "private target wire mismatch"
+        );
+        crate::connections::validate_private_bridge_origin(app, &conn, &cfg, None).await?;
+        Some(target)
+    } else {
+        ensure!(!cfg.paused, "node paused");
+        let matched_offer = cfg
+            .offers
+            .iter()
+            .find(|o| {
+                o.enabled
+                    && o.model == job.public_model
+                    && o.provider == payload.upstream.provider
+                    && o.upstream_model == payload.model
+            })
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("task is not an enabled model offer"))?;
+        app.market_source_allowed_for_offer(&matched_offer)
+            .await
+            .map_err(|err| anyhow::anyhow!(err.message()))?;
+        if crate::ollama::sale_model(app, &payload.upstream.provider, &payload.model)
+            .await
+            .is_some()
+        {
+            crate::ollama::prepare_sale(&mut payload)?;
+        }
+        if app.vm_workspace
+            && payload.upstream.provider == "claude"
+            && !crate::connections::is_model_id(&payload.model)
+        {
+            crate::claude_api::prepare_sale(&mut payload)?;
+        }
+        None
+    };
+
+    // SQLite survives restarts; fail closed on corrupt JSON so replay protection cannot silently reset.
+    let mut accepted: std::collections::HashMap<String, i64> = match app
         .store
         .get_setting("node.accepted")
         .await?
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    accepted.retain(|_, exp| *exp >= now());
+    {
+        Some(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw)
+            .map_err(|e| anyhow::anyhow!("corrupt node.accepted replay store: {e}"))?,
+        _ => std::collections::HashMap::new(),
+    };
+    accepted.retain(|_, exp| *exp >= now_ts);
     ensure!(
         !accepted.contains_key(&payload.task_id),
         "task already accepted"
@@ -106,11 +226,256 @@ pub async fn verify_job(
     app.store
         .set_setting("node.accepted", &serde_json::to_string(&accepted)?)
         .await?;
-    Ok((
-        payload,
-        QuotaVerifier::from_pubkey_b64(&binding.gateway_public_key)?,
-        normalize_affinity_key(job.affinity_key.as_deref()),
-    ))
+
+    if let Some(target) = private_target {
+        Ok(VerifiedGatewayJob::PrivateSelf {
+            payload,
+            verifier,
+            target,
+        })
+    } else {
+        Ok(VerifiedGatewayJob::PublicMarket {
+            payload,
+            verifier,
+            affinity_key: normalize_affinity_key(job.affinity_key.as_deref()),
+            public_model: job.public_model,
+        })
+    }
+}
+
+pub async fn execute_verified_job(
+    app: Arc<App>,
+    verified: VerifiedGatewayJob,
+    out: mpsc::Sender<Envelope>,
+    cancel: oneshot::Receiver<()>,
+) {
+    match verified {
+        VerifiedGatewayJob::PublicMarket {
+            payload,
+            verifier,
+            affinity_key,
+            public_model,
+        } => {
+            execute_for_public_model(
+                app,
+                payload,
+                verifier,
+                out,
+                cancel,
+                true,
+                affinity_key,
+                Some(public_model),
+            )
+            .await;
+        }
+        VerifiedGatewayJob::PrivateSelf {
+            payload,
+            verifier,
+            target,
+        } => {
+            execute_private_self(app, payload, verifier, target, out, cancel).await;
+        }
+    }
+}
+
+pub async fn execute_private_self(
+    app: Arc<App>,
+    mut payload: HttpRequestPayload,
+    verifier: QuotaVerifier,
+    target: PrivateTarget,
+    out: mpsc::Sender<Envelope>,
+    cancel: oneshot::Receiver<()>,
+) {
+    let id = payload.task_id.clone();
+    if app.config.read().await.private_bridge_paused {
+        let _ = out
+            .send(Envelope::with_id(
+                &id,
+                "error",
+                json!({"code": "JOB_REJECTED", "message": "private bridge paused"}),
+            ))
+            .await;
+        return;
+    }
+    let body_len = B64
+        .decode(&payload.upstream.body_b64)
+        .map(|b| b.len())
+        .unwrap_or(0) as u64;
+    let dispatch = match crate::connections::private_route(&app, &mut payload, &target).await {
+        Ok(route) => route,
+        Err(error) => {
+            let err_payload = if error
+                .downcast_ref::<crate::connections::LaneUnusable>()
+                .is_some()
+            {
+                json!({
+                    "task_id": id,
+                    "code": asale_client_core::protocol::codes::LANE_UNUSABLE,
+                    "message": error.to_string(),
+                    "retriable": true
+                })
+            } else {
+                json!({"code": "JOB_REJECTED", "message": error.to_string()})
+            };
+            let _ = out.send(Envelope::with_id(&id, "error", err_payload)).await;
+            return;
+        }
+    };
+    let capacity = app.config.read().await.concurrency;
+    {
+        let mut runtime = app.runtime.write().await;
+        if runtime.active >= capacity || app.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+            drop(runtime);
+            let _ = out
+                .send(Envelope::with_id(
+                    &id,
+                    "error",
+                    json!({"code": "JOB_REJECTED", "message": "node at capacity"}),
+                ))
+                .await;
+            return;
+        }
+        runtime.active += 1;
+    }
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let route = LocalRecord {
+        id: id.clone(),
+        model: dispatch.model().to_owned(),
+        upstream_bytes_out: body_len,
+        gateway: true,
+        use_kind: Some(UseKind::PrivateSelf),
+        source_id: Some(dispatch.id().to_owned()),
+        source_label: Some(dispatch.label().to_owned()),
+        endpoint: dispatch.endpoint(),
+        ..Default::default()
+    };
+    let flight = route
+        .endpoint
+        .is_some()
+        .then(|| InFlight::start(&app, &route, None));
+    let sink = Arc::new(Sink {
+        app: app.clone(),
+        route,
+        claude_revision: None,
+        started: std::time::Instant::now(),
+    });
+    let worker = tokio::spawn(async move {
+        match dispatch {
+            crate::connections::SaleDispatch::Executor(route) => {
+                executor::execute(
+                    &route.http,
+                    &route,
+                    payload,
+                    &tx,
+                    Some(sink.as_ref()),
+                    &verifier,
+                    cancel,
+                )
+                .await;
+            }
+            crate::connections::SaleDispatch::Codex(sale) => {
+                sale.execute(payload, &tx, Some(sink.as_ref()), &verifier, cancel)
+                    .await;
+            }
+            crate::connections::SaleDispatch::Antigravity(sale) => {
+                sale.execute(payload, &tx, Some(sink.as_ref()), &verifier, cancel)
+                    .await;
+            }
+        }
+    });
+    let mut had_terminal = false;
+    let mut bytes_in = 0u64;
+    let mut http_status = None;
+    let mut usage_known = false;
+    let mut tracker = Vec::new();
+    while let Some(mut event) = rx.recv().await {
+        if matches!(event.msg_type.as_str(), "http_response" | "stream_start") {
+            http_status = event.payload["status"]
+                .as_u64()
+                .and_then(|value| u16::try_from(value).ok());
+            if let Some(flight) = &flight {
+                flight.receiving();
+            }
+        }
+        if event.msg_type == "stream_chunk" {
+            if let Some(raw) = event.payload["data_b64"]
+                .as_str()
+                .and_then(|s| B64.decode(s).ok())
+            {
+                bytes_in += raw.len() as u64;
+                tracker.extend_from_slice(&raw);
+                if chunk_has_usage(&tracker) {
+                    usage_known = true;
+                }
+                if tracker.len() > 64 {
+                    let from = tracker.len() - 64;
+                    tracker = tracker[from..].to_vec();
+                }
+            }
+        }
+        if event.msg_type == "http_response" {
+            if let Some(raw) = event.payload["body_b64"]
+                .as_str()
+                .and_then(|s| B64.decode(s).ok())
+            {
+                bytes_in += raw.len() as u64;
+                usage_known = body_has_usage(&raw);
+            }
+        }
+        if matches!(event.msg_type.as_str(), "stream_end" | "http_response") {
+            event.payload["usage_known"] = json!(usage_known);
+            had_terminal = true;
+        }
+        if out.send(event).await.is_err() {
+            break;
+        }
+    }
+    let _ = worker.await;
+    if !had_terminal {
+        let record = app
+            .records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .rev()
+            .find(|r| r.id == id)
+            .cloned();
+        if let Some(r) = record {
+            let event = Envelope::with_id(
+                &id,
+                "completion",
+                json!({"usage":{"input_tokens":r.input_tokens,"output_tokens":r.output_tokens,"cache_read_tokens":r.cache_tokens,"cache_write_tokens":0},"usage_known":usage_known}),
+            );
+            let _ = out.send(event).await;
+        }
+    }
+    {
+        let _guard = app.mutation.lock().await;
+        let encoded = {
+            let mut records = app.records.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(record) = records.iter_mut().rev().find(|record| record.id == id) {
+                record.upstream_bytes_in = bytes_in;
+                record.http_status = http_status;
+                record.failure_at = match (record.status.as_str(), http_status) {
+                    ("stream_error", _) => Some(FailureAt::ModelRoute),
+                    ("upstream_error", Some(400..=599)) => Some(FailureAt::Model),
+                    _ => None,
+                };
+                let detail = record.clone();
+                serde_json::to_string(&*records).ok().map(|raw| (raw, detail))
+            } else {
+                None
+            }
+        };
+        if let Some((raw, detail)) = encoded {
+            if let Err(error) = crate::token_usage::update_detail(&app.store.pool, &detail, &raw).await {
+                tracing::error!("record persistence failed: {error}");
+            }
+        }
+    }
+    drop(flight);
+    let mut runtime = app.runtime.write().await;
+    runtime.active = runtime.active.saturating_sub(1);
 }
 
 struct Sink {
@@ -336,6 +701,11 @@ pub async fn execute_for_public_model(
         model: connection.as_ref().map_or(model, |route| route.model().to_owned()),
         upstream_bytes_out: body_len,
         gateway,
+        use_kind: Some(if gateway {
+            UseKind::PublicMarket
+        } else {
+            UseKind::Local
+        }),
         source_id: connection.as_ref().map(|route| route.id().to_owned()),
         source_label: connection.as_ref().map(|route| route.label().to_owned())
             .or_else(|| ollama.as_ref().map(|_| "Ollama".into()))

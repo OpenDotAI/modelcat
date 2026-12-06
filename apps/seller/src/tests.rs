@@ -219,7 +219,9 @@ fn signed_job_is_bound_to_payload_model_and_persistent_replay_guard() {
             crate::keychain::set("node.model_connections",&json!([{"id":"sig-openai","label":"OpenAI Official","base":"https://api.openai.com/v1/","protocol":"responses","models":["vendor"],"key":"sk-sig","enabled":true}]).to_string()).unwrap();
             let upstream_id = crate::connections::saved().unwrap()[0].model_id(0);
             let mut cfg=Config::default();cfg.paused=false;cfg.offers.push(Offer{model:"public".into(),provider:"custom".into(),upstream_model:upstream_id.clone(),input_price_per_m:"1".into(),output_price_per_m:"4".into(),enabled:true,wire:"responses".into(),use_platform_bid:true,source_kind:"openai_api".into()});app.save_config(cfg).await.unwrap();
-            let payload=json!({"id":"task1","task_id":"task1","quota_sig":"not-used-by-outer-verifier","model":upstream_id,"exp":crate::state::now()+120,"budget_tokens":100,"stream":true,"upstream":{"provider":"custom","method":"POST","url":"https://api.openai.com/v1/responses","headers":{},"body_b64":B64.encode(b"{}")}});
+            let exp = crate::state::now()+120;
+            let quota_sig = B64.encode(key.sign(format!("task1|{upstream_id}|100|{exp}").as_bytes()).to_bytes());
+            let payload=json!({"id":"task1","task_id":"task1","quota_sig":quota_sig,"model":upstream_id,"exp":exp,"budget_tokens":100,"stream":true,"upstream":{"provider":"custom","method":"POST","url":"https://api.openai.com/v1/responses","headers":{},"body_b64":B64.encode(b"{}")}});
             let raw=serde_json::to_vec(&payload).unwrap();let signature=B64.encode(key.sign(&raw).to_bytes());
             let job=||SignedJob{request_b64:B64.encode(&raw),signature:signature.clone(),public_model:"public".into(),affinity_key:None};
             let mut tampered=job();tampered.request_b64=B64.encode(b"{}");assert!(verify_job(&app,"task1",tampered).await.is_err());
@@ -1885,7 +1887,7 @@ fn market_ws_jobs_execute_native_chat_codex_gemini_and_antigravity_with_usage_me
                         public_model,
                         affinity_key: None,
                     };
-                    let (payload, verifier, affinity_key) = verify_job(&app, &task_id, job).await.unwrap();
+                    let (payload, verifier, affinity_key) = verify_job(&app, &task_id, job).await.unwrap().into_public_parts().unwrap();
                     let (tx, mut rx) = tokio::sync::mpsc::channel(32);
                     let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
                     crate::runner::execute(app, payload, verifier, tx, cancel_rx, true, affinity_key).await;
@@ -2416,6 +2418,8 @@ fn daily_market_token_cap_halts_market_sales_preserves_local_and_resets_at_midni
                 },
             )
             .await
+            .unwrap()
+            .into_public_parts()
             .unwrap();
             assert_eq!(normalized_affinity.as_deref().map(str::len), Some(128));
 
@@ -4533,6 +4537,1364 @@ fn connection_disable_delete_retry_disable_quote_and_submit_validation_and_tocto
             assert_eq!(*disabled_calls.lock().await, vec!["gpt-4.1".to_owned()]);
 
             server.abort();
+        });
+    });
+}
+
+#[test]
+fn cat_platform_discovery_readonly_test_all_four_wires_and_unique_pins() {
+    use axum::{
+        body::{to_bytes, Body},
+        http::{HeaderMap, Request, StatusCode, Uri},
+        response::IntoResponse,
+        routing::{get, post},
+        Json, Router,
+    };
+    use serde_json::Value;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tower::ServiceExt;
+
+    crate::testenv::with_temp_data_dir("cat-platform-m1-all-wires", || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let inference_hits = Arc::new(AtomicUsize::new(0));
+            let received_auth = Arc::new(tokio::sync::Mutex::new(Vec::<(String, String, Option<String>)>::new()));
+            let regions_auth = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+
+            let inf_h1 = Arc::clone(&inference_hits);
+            let inf_h2 = Arc::clone(&inference_hits);
+            let inf_h3 = Arc::clone(&inference_hits);
+            let inf_h4 = Arc::clone(&inference_hits);
+            let ra1 = Arc::clone(&received_auth);
+            let ra2 = Arc::clone(&received_auth);
+            let ra3 = Arc::clone(&received_auth);
+            let ra4 = Arc::clone(&received_auth);
+            let reg_a = Arc::clone(&regions_auth);
+
+            let cat_router = Router::new()
+                .route(
+                    "/market/api/buyer/models",
+                    get(|headers: HeaderMap| async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if auth != "Bearer sk-cat-override-secret-9988"
+                            && auth != "Bearer sk-cat-global-secret-1122"
+                        {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        Json(json!({
+                            "models": [
+                                {
+                                    "route_id": "self:n1/c1/gpt-5.4:responses",
+                                    "model": "gpt-5.4",
+                                    "invoke_model": "self:n1/c1/gpt-5.4",
+                                    "wire": "responses",
+                                    "source": "self_free",
+                                    "online": true,
+                                    "available": true,
+                                    "ask_input_micros_per_m": 0,
+                                    "ask_output_micros_per_m": 0,
+                                    "currency": "USD"
+                                },
+                                {
+                                    "route_id": "market:gpt-5.4:chat_completions",
+                                    "model": "gpt-5.4",
+                                    "invoke_model": "market:gpt-5.4",
+                                    "wire": "chat_completions",
+                                    "source": "market_paid",
+                                    "online": true,
+                                    "available": true,
+                                    "ask_input_micros_per_m": 1500000,
+                                    "ask_output_micros_per_m": 6000000,
+                                    "currency": "USD"
+                                },
+                                {
+                                    "route_id": "market:claude-sonnet-4:messages",
+                                    "model": "claude-sonnet-4",
+                                    "invoke_model": "market:claude-sonnet-4",
+                                    "wire": "messages",
+                                    "source": "market_paid",
+                                    "online": true,
+                                    "available": true,
+                                    "ask_input_micros_per_m": 3000000,
+                                    "ask_output_micros_per_m": 15000000,
+                                    "currency": "USD"
+                                },
+                                {
+                                    "route_id": "self:n1/c2/gemini-2.5-pro:gemini",
+                                    "model": "gemini-2.5-pro",
+                                    "invoke_model": "self:n1/c2/gemini-2.5-pro",
+                                    "wire": "gemini",
+                                    "source": "self_free",
+                                    "online": true,
+                                    "available": true,
+                                    "ask_input_micros_per_m": 0,
+                                    "ask_output_micros_per_m": 0,
+                                    "currency": "USD"
+                                }
+                            ]
+                        }))
+                        .into_response()
+                    }),
+                )
+                .route(
+                    "/v1/responses",
+                    post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                        let inf = Arc::clone(&inf_h1);
+                        let ra = Arc::clone(&ra1);
+                        async move {
+                            inf.fetch_add(1, Ordering::SeqCst);
+                            let auth = headers
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
+                            ra.lock().await.push(("/v1/responses".into(), auth, body["model"].as_str().map(str::to_owned)));
+                            Json(json!({
+                                "id": "resp_cat_1",
+                                "output_text": "ok-responses",
+                                "usage": {"input_tokens": 11, "output_tokens": 7}
+                            }))
+                        }
+                    }),
+                )
+                .route(
+                    "/v1/chat/completions",
+                    post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                        let inf = Arc::clone(&inf_h2);
+                        let ra = Arc::clone(&ra2);
+                        async move {
+                            inf.fetch_add(1, Ordering::SeqCst);
+                            let auth = headers
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
+                            ra.lock().await.push(("/v1/chat/completions".into(), auth, body["model"].as_str().map(str::to_owned)));
+                            Json(json!({
+                                "id": "chat_cat_1",
+                                "choices": [{"message": {"content": "ok-chat"}}],
+                                "usage": {"prompt_tokens": 13, "completion_tokens": 5}
+                            }))
+                        }
+                    }),
+                )
+                .route(
+                    "/v1/messages",
+                    post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                        let inf = Arc::clone(&inf_h3);
+                        let ra = Arc::clone(&ra3);
+                        async move {
+                            inf.fetch_add(1, Ordering::SeqCst);
+                            let auth = headers
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
+                            ra.lock().await.push(("/v1/messages".into(), auth, body["model"].as_str().map(str::to_owned)));
+                            Json(json!({
+                                "id": "msg_cat_1",
+                                "content": [{"type": "text", "text": "ok-messages"}],
+                                "usage": {"input_tokens": 17, "output_tokens": 9}
+                            }))
+                        }
+                    }),
+                )
+                .route(
+                    "/v1beta/models/*rest",
+                    post(move |uri: Uri, headers: HeaderMap| {
+                        let inf = Arc::clone(&inf_h4);
+                        let ra = Arc::clone(&ra4);
+                        async move {
+                            inf.fetch_add(1, Ordering::SeqCst);
+                            let auth = headers
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
+                            // Inbound local ?key= must be stripped!
+                            assert!(
+                                !uri.query().unwrap_or("").contains("key="),
+                                "inbound query key leaked to CAT gateway: {uri}"
+                            );
+                            ra.lock().await.push((uri.to_string(), auth, None));
+                            Json(json!({
+                                "candidates": [{"content": {"parts": [{"text": "ok-gemini"}]}}],
+                                "usageMetadata": {"promptTokenCount": 19, "candidatesTokenCount": 4}
+                            }))
+                        }
+                    }),
+                )
+                .route(
+                    "/market/api/relay/regions",
+                    get(move |headers: HeaderMap| {
+                        let reg_a = Arc::clone(&reg_a);
+                        async move {
+                            let auth = headers
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
+                            reg_a.lock().await.push(auth);
+                            Json(json!({"enabled": true, "default_region": "kr", "regions": []}))
+                        }
+                    }),
+                );
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let cat_origin = format!("http://{}", listener.local_addr().unwrap());
+            let cat_server = tokio::spawn(async move { axum::serve(listener, cat_router).await.unwrap() });
+
+            // Secondary mock older CAT gateway returning 404 on /market/api/buyer/models -> fallback /v1/models
+            let legacy_router = Router::new()
+                .route("/market/api/buyer/models", get(|| async { StatusCode::NOT_FOUND }))
+                .route(
+                    "/v1/models",
+                    get(|| async { Json(json!({"data": [{"id": "legacy-paid-model"}]})) }),
+                );
+            let legacy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let legacy_origin = format!("http://{}", legacy_listener.local_addr().unwrap());
+            let legacy_server = tokio::spawn(async move { axum::serve(legacy_listener, legacy_router).await.unwrap() });
+
+            let app = App::open_for_mode(false).await.unwrap();
+            let router = crate::control::router(app.clone());
+
+            // Configure global CAT gateway to a DIFFERENT origin + set global key + binding node_secret
+            {
+                let mut cfg = app.config.read().await.clone();
+                cfg.cat_relay.gateway_url = legacy_origin.clone();
+                app.save_config(cfg).await.unwrap();
+            }
+            crate::keychain::set(
+                crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF,
+                "sk-cat-global-secret-1122",
+            )
+            .unwrap();
+            let key = SigningKey::generate(&mut rand::rngs::OsRng);
+            *app.binding.write().await = Some(Binding {
+                gateway_url: cat_origin.clone(),
+                node_id: "node-cat-test".into(),
+                node_secret: "secret-node-should-never-be-buyer-key".into(),
+                gateway_public_key: B64.encode(key.verifying_key().to_bytes()),
+                currency: "USD".into(),
+            });
+
+            // 1. Origin-binding on cat_relay_regions: requesting `cat_origin` != `legacy_origin` must NOT send global key!
+            let reg_resp = router
+                .clone()
+                .oneshot(
+                    Request::get(format!("/api/cat-relay/regions?gateway_url={cat_origin}"))
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(reg_resp.status(), StatusCode::OK);
+            assert!(
+                !regions_auth
+                    .lock()
+                    .await
+                    .iter()
+                    .any(|a| a.contains("sk-cat-global-secret-1122")),
+                "cat_relay_regions must NEVER send global key to a different gateway origin"
+            );
+
+            // 2. Global key mode on mismatched origin MUST fail closed (never fall back to binding.node_secret)!
+            let mismatched_resp = router
+                .clone()
+                .oneshot(
+                    Request::post("/api/connections")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "label": "CAT Mismatch",
+                                "base": cat_origin,
+                                "protocol": "cat_platform",
+                                "cat_key_mode": "global"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(mismatched_resp.status(), StatusCode::BAD_REQUEST);
+
+            // 3. Create CatPlatform connection with Override key -> saved in cat_platform_key.<id>, NEVER plaintext!
+            let create_resp = router
+                .clone()
+                .oneshot(
+                    Request::post("/api/connections")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "label": "CAT Platform",
+                                "base": cat_origin,
+                                "protocol": "cat_platform",
+                                "cat_key_mode": "override",
+                                "key": "sk-cat-override-secret-9988"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(create_resp.status(), StatusCode::OK);
+            let create_body = to_bytes(create_resp.into_body(), 65536).await.unwrap();
+            let create_str = String::from_utf8_lossy(&create_body);
+            assert!(
+                !create_str.contains("sk-cat-override-secret-9988"),
+                "plaintext CAT key must NEVER appear in CRUD response"
+            );
+            let created: Value = serde_json::from_slice(&create_body).unwrap();
+            let conn_id = created["id"].as_str().unwrap().to_owned();
+            assert_eq!(created["has_cat_key"], true);
+            assert!(created["cat_key_masked"].as_str().unwrap().contains("9988"));
+            let saved_conn = crate::connections::find_by_id(&conn_id).unwrap();
+            assert!(saved_conn.key.is_empty(), "Connection.key must stay empty for CatPlatform");
+            assert_eq!(
+                crate::keychain::get(&crate::connections::cat_platform_key_ref(&conn_id)).unwrap().as_deref(),
+                Some("sk-cat-override-secret-9988")
+            );
+
+            // Verify unique pin IDs for same-named self_free vs market_paid models!
+            let models_arr = created["models"].as_array().unwrap();
+            assert_eq!(models_arr.len(), 4);
+            let pin_self_resp = models_arr[0]["id"].as_str().unwrap().to_owned();
+            let pin_paid_chat = models_arr[1]["id"].as_str().unwrap().to_owned();
+            let pin_paid_msg = models_arr[2]["id"].as_str().unwrap().to_owned();
+            let pin_self_gem = models_arr[3]["id"].as_str().unwrap().to_owned();
+            assert_ne!(pin_self_resp, pin_paid_chat, "same-named self_free vs market_paid must have distinct pin IDs");
+
+            // Verify /api/status never leaks plaintext CAT key!
+            let status_resp = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/status")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status_bytes = to_bytes(status_resp.into_body(), 1 << 20).await.unwrap();
+            let status_text = String::from_utf8_lossy(&status_bytes);
+            assert!(!status_text.contains("sk-cat-override-secret-9988"));
+            assert!(!status_text.contains("sk-cat-global-secret-1122"));
+
+            // 4. Read-only test_connection MUST perform 0 inference requests!
+            let test_resp = router
+                .clone()
+                .oneshot(
+                    Request::post(format!("/api/connections/{conn_id}/test"))
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(test_resp.status(), StatusCode::OK);
+            let test_json: Value =
+                serde_json::from_slice(&to_bytes(test_resp.into_body(), 16384).await.unwrap())
+                    .unwrap();
+            assert_eq!(test_json["ok"], true);
+            assert_eq!(test_json["status"], "healthy");
+            assert_eq!(
+                inference_hits.load(Ordering::SeqCst),
+                0,
+                "CatPlatform test_connection must be strictly read-only (0 inference requests)"
+            );
+
+            // 5. Wire mismatch rejected (400)!
+            let wrong_wire = router
+                .clone()
+                .oneshot(
+                    Request::post("/v1/chat/completions")
+                        .header("authorization", format!("Bearer {}", app.api_token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({"model": pin_self_resp, "messages": [{"role": "user", "content": "hi"}]}).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(wrong_wire.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(inference_hits.load(Ordering::SeqCst), 0);
+
+            // 6. Dispatch all 4 wires & verify invoke_model, auth isolation, percent-encoding, and UseKind!
+            let r1 = router
+                .clone()
+                .oneshot(
+                    Request::post("/v1/responses")
+                        .header("authorization", format!("Bearer {}", app.api_token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({"model": pin_self_resp, "input": "hi"}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r1.status(), StatusCode::OK);
+            let _ = to_bytes(r1.into_body(), 8192).await.unwrap();
+
+            let r2 = router
+                .clone()
+                .oneshot(
+                    Request::post("/v1/chat/completions")
+                        .header("authorization", format!("Bearer {}", app.api_token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({"model": pin_paid_chat, "messages": [{"role": "user", "content": "hi"}]}).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r2.status(), StatusCode::OK);
+            let _ = to_bytes(r2.into_body(), 8192).await.unwrap();
+
+            let r3 = router
+                .clone()
+                .oneshot(
+                    Request::post("/v1/messages")
+                        .header("x-api-key", &app.api_token)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({"model": pin_paid_msg, "max_tokens": 32, "messages": [{"role": "user", "content": "hi"}]}).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r3.status(), StatusCode::OK);
+            let _ = to_bytes(r3.into_body(), 8192).await.unwrap();
+
+            let r4 = router
+                .clone()
+                .oneshot(
+                    Request::post(format!(
+                        "/v1beta/models/{pin_self_gem}:generateContent?key={}",
+                        app.api_token
+                    ))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}).to_string(),
+                    ))
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r4.status(), StatusCode::OK);
+            let _ = to_bytes(r4.into_body(), 8192).await.unwrap();
+
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert_eq!(inference_hits.load(Ordering::SeqCst), 4);
+
+            let sent = received_auth.lock().await.clone();
+            assert_eq!(sent[0], ("/v1/responses".into(), "Bearer sk-cat-override-secret-9988".into(), Some("self:n1/c1/gpt-5.4".into())));
+            assert_eq!(sent[1], ("/v1/chat/completions".into(), "Bearer sk-cat-override-secret-9988".into(), Some("market:gpt-5.4".into())));
+            assert_eq!(sent[2], ("/v1/messages".into(), "Bearer sk-cat-override-secret-9988".into(), Some("market:claude-sonnet-4".into())));
+            assert_eq!(
+                sent[3].0,
+                "/v1beta/models/self%3An1%2Fc2%2Fgemini-2.5-pro:generateContent",
+                "Gemini invoke_model must be percent-encoded cleanly"
+            );
+            assert_eq!(sent[3].1, "Bearer sk-cat-override-secret-9988");
+
+            // Check recorded UseKind values: 2 CatBuyerSelfFree + 2 CatBuyerMarketPaid, 0 daily_market_tokens!
+            let records = app.records.lock().unwrap().clone();
+            let self_free_count = records
+                .iter()
+                .filter(|r| r.use_kind == Some(crate::state::UseKind::CatBuyerSelfFree))
+                .count();
+            let market_paid_count = records
+                .iter()
+                .filter(|r| r.use_kind == Some(crate::state::UseKind::CatBuyerMarketPaid))
+                .count();
+            assert_eq!(self_free_count, 2);
+            assert_eq!(market_paid_count, 2);
+            assert_eq!(app.today_market_tokens(), 0);
+
+            // 7. Older CAT gateway 404 -> graceful /v1/models fallback tagged as MarketPaid (using Global key on matching origin!)
+            let legacy_resp = router
+                .clone()
+                .oneshot(
+                    Request::post("/api/connections")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "label": "CAT Legacy",
+                                "base": legacy_origin,
+                                "protocol": "cat_platform",
+                                "cat_key_mode": "global"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(legacy_resp.status(), StatusCode::OK);
+            let legacy_json: Value =
+                serde_json::from_slice(&to_bytes(legacy_resp.into_body(), 16384).await.unwrap())
+                    .unwrap();
+            assert_eq!(legacy_json["models"][0]["name"], "legacy-paid-model");
+            assert_eq!(legacy_json["models"][0]["source"], "market_paid");
+
+            // 8. Removing Override CatPlatform connection deletes cat_platform_key.<id> from keychain!
+            let rm_resp = router
+                .clone()
+                .oneshot(
+                    Request::post(format!("/api/connections/{conn_id}/remove"))
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(rm_resp.status(), StatusCode::OK);
+            assert_eq!(
+                crate::keychain::get(&crate::connections::cat_platform_key_ref(&conn_id)).unwrap(),
+                None
+            );
+
+            cat_server.abort();
+            legacy_server.abort();
+        });
+    });
+}
+
+#[test]
+fn cat_platform_strict_zero_surprise_local_isolation() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+        routing::{get, post},
+        Json, Router,
+    };
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tower::ServiceExt;
+
+    crate::testenv::with_temp_data_dir("cat-platform-zero-surprise", || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let cat_hits = Arc::new(AtomicUsize::new(0));
+            let local_hits = Arc::new(AtomicUsize::new(0));
+            let cat_h1 = Arc::clone(&cat_hits);
+            let cat_h2 = Arc::clone(&cat_hits);
+            let loc_h1 = Arc::clone(&local_hits);
+            let loc_h2 = Arc::clone(&local_hits);
+
+            let cat_router = Router::new()
+                .route(
+                    "/market/api/buyer/models",
+                    get(|| async {
+                        Json(json!({
+                            "models": [
+                                {"route_id": "paid:gpt-5.4", "model": "gpt-5.4", "invoke_model": "gpt-5.4", "wire": "responses", "source": "market_paid"},
+                                {"route_id": "paid:gemini-2.5-pro", "model": "gemini-2.5-pro", "invoke_model": "gemini-2.5-pro", "wire": "gemini", "source": "market_paid"}
+                            ]
+                        }))
+                    }),
+                )
+                .route(
+                    "/v1/responses",
+                    post(move || {
+                        let c = Arc::clone(&cat_h1);
+                        async move {
+                            c.fetch_add(1, Ordering::SeqCst);
+                            Json(json!({"id": "should-never-be-called"}))
+                        }
+                    }),
+                )
+                .route(
+                    "/v1beta/models/*rest",
+                    post(move || {
+                        let c = Arc::clone(&cat_h2);
+                        async move {
+                            c.fetch_add(1, Ordering::SeqCst);
+                            Json(json!({"candidates": []}))
+                        }
+                    }),
+                );
+            let cat_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let cat_origin = format!("http://{}", cat_listener.local_addr().unwrap());
+            let cat_srv = tokio::spawn(async move { axum::serve(cat_listener, cat_router).await.unwrap() });
+
+            let local_router = Router::new()
+                .route("/v1/models", get(|| async { Json(json!({"data": [{"id": "gpt-5.4"}]})) }))
+                .route(
+                    "/v1/responses",
+                    post(move || {
+                        let l = Arc::clone(&loc_h1);
+                        async move {
+                            l.fetch_add(1, Ordering::SeqCst);
+                            (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error": "local 429"})))
+                        }
+                    }),
+                )
+                .route(
+                    "/v1beta/models",
+                    get(|| async { Json(json!({"models": [{"name": "models/gemini-2.5-pro"}]})) }),
+                )
+                .route(
+                    "/v1beta/models/*rest",
+                    post(move || {
+                        let l = Arc::clone(&loc_h2);
+                        async move {
+                            l.fetch_add(1, Ordering::SeqCst);
+                            (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error": {"message": "local gemini 429"}})))
+                        }
+                    }),
+                );
+            let local_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let local_origin = format!("http://{}", local_listener.local_addr().unwrap());
+            let local_srv = tokio::spawn(async move { axum::serve(local_listener, local_router).await.unwrap() });
+
+            let app = App::open_for_mode(false).await.unwrap();
+            let router = crate::control::router(app.clone());
+
+            // Add CatPlatform connection ONLY first: bare names MUST NOT alias to CatPlatform!
+            let add_cat = router
+                .clone()
+                .oneshot(
+                    Request::post("/api/connections")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "label": "CAT Paid",
+                                "base": cat_origin,
+                                "protocol": "cat_platform",
+                                "cat_key_mode": "override",
+                                "key": "sk-cat-paid-key"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(add_cat.status(), StatusCode::OK);
+
+            let (models_only_cat, aliases_only_cat) = app.local_catalog().await;
+            assert_eq!(models_only_cat.len(), 2, "pinned CAT IDs appear in local_catalog");
+            assert!(
+                !aliases_only_cat.contains_key("gpt-5.4") && !aliases_only_cat.contains_key("gemini-2.5-pro"),
+                "CatPlatform must NEVER register bare-name aliases"
+            );
+
+            // Add local free Responses + Gemini connections returning 429
+            for body in [
+                json!({"label": "Local Free OpenAI", "base": local_origin, "protocol": "responses", "key": "sk-loc"}),
+                json!({"label": "Local Free Gemini", "base": local_origin, "protocol": "gemini_api_key", "key": "gem-loc"}),
+            ] {
+                let r = router
+                    .clone()
+                    .oneshot(
+                        Request::post("/api/connections")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .header("content-type", "application/json")
+                            .body(Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), StatusCode::OK);
+            }
+
+            // Bare & pooled OpenAI Responses calls fail on local 429 -> ZERO spillover to CAT!
+            for model in ["gpt-5.4", "pool/gpt-5.4"] {
+                let r = router
+                    .clone()
+                    .oneshot(
+                        Request::post("/v1/responses")
+                            .header("authorization", format!("Bearer {}", app.api_token))
+                            .header("content-type", "application/json")
+                            .body(Body::from(json!({"model": model, "input": "ping"}).to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+            }
+
+            // Bare & pooled Gemini calls fail on local 429 -> ZERO spillover to CAT!
+            for path in [
+                "/v1beta/models/gemini-2.5-pro:generateContent",
+                "/v1beta/models/pool/gemini-2.5-pro:generateContent",
+            ] {
+                let r = router
+                    .clone()
+                    .oneshot(
+                        Request::post(path)
+                            .header("x-goog-api-key", &app.api_token)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({"contents": [{"role": "user", "parts": [{"text": "ping"}]}]}).to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+            }
+
+            assert!(local_hits.load(Ordering::SeqCst) >= 2);
+            assert_eq!(
+                cat_hits.load(Ordering::SeqCst),
+                0,
+                "Local 429/exhaustion must NEVER fail over into CatPlatform market_paid!"
+            );
+
+            cat_srv.abort();
+            local_srv.abort();
+        });
+    });
+}
+
+#[test]
+fn cat_platform_and_private_bridge_anti_loop_guardrails() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+        routing::get,
+        Json, Router,
+    };
+    use tower::ServiceExt;
+
+    crate::testenv::with_temp_data_dir("anti-loop-guardrails", || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let mock_router = Router::new()
+                .route(
+                    "/market/api/buyer/models",
+                    get(|| async {
+                        Json(json!({"models": [{"route_id": "r1", "model": "gpt-5.4", "invoke_model": "gpt-5.4", "wire": "responses", "source": "market_paid"}]}))
+                    }),
+                )
+                .route("/v1/models", get(|| async { Json(json!({"data": [{"id": "gpt-5.4"}]})) }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mock_origin = format!("http://{}", listener.local_addr().unwrap());
+            let srv = tokio::spawn(async move { axum::serve(listener, mock_router).await.unwrap() });
+
+            let app = App::open_for_mode(false).await.unwrap();
+            app.set_local_listen_port(19701);
+            {
+                let mut cfg = app.config.read().await.clone();
+                cfg.cat_relay.gateway_url = mock_origin.clone();
+                app.save_config(cfg).await.unwrap();
+            }
+            let router = crate::control::router(app.clone());
+
+            // 1. CatPlatform with CatRelay egress rejected (anti-loop)
+            let bad_egress = router
+                .clone()
+                .oneshot(
+                    Request::post("/api/connections")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "label": "CAT Loop",
+                                "base": mock_origin,
+                                "protocol": "cat_platform",
+                                "cat_key_mode": "override",
+                                "key": "sk-cat",
+                                "network_policy": {"mode": "cat_relay", "gateway_url": mock_origin, "region": "kr", "strict_egress_lock": true}
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad_egress.status(), StatusCode::BAD_REQUEST);
+
+            // 2. MarketSourceKind::CatPlatform ALWAYS rejected from public market (even when oauth_market_allowed == true)
+            assert!(crate::connections::MarketSourceKind::CatPlatform
+                .check_market_allowed(true)
+                .is_err());
+
+            // 3. Persist test connections: CatPlatform, custom-to-CAT-origin, custom-to-own-loopback, valid-custom
+            crate::keychain::set(
+                "node.model_connections",
+                &json!([
+                    {
+                        "id": "cat-conn",
+                        "label": "CAT",
+                        "base": mock_origin,
+                        "protocol": "cat_platform",
+                        "models": ["gpt-5.4"],
+                        "cat_models": [{"route_id": "r1", "model": "gpt-5.4", "invoke_model": "gpt-5.4", "wire": "responses", "source": "market_paid", "online": true, "available": true, "currency": "USD"}],
+                        "key": "",
+                        "enabled": true
+                    },
+                    {
+                        "id": "loop-cat-gw",
+                        "label": "Custom To CAT",
+                        "base": format!("{mock_origin}/v1/"),
+                        "protocol": "responses",
+                        "models": ["gpt-5.4"],
+                        "key": "sk-test",
+                        "enabled": true
+                    },
+                    {
+                        "id": "loop-self-port",
+                        "label": "Custom To Own Port",
+                        "base": "http://127.0.0.1:19701/v1/",
+                        "protocol": "responses",
+                        "models": ["gpt-5.4"],
+                        "key": "sk-test",
+                        "enabled": true
+                    },
+                    {
+                        "id": "valid-custom",
+                        "label": "Valid Custom",
+                        "base": "https://api.example.com/v1/",
+                        "protocol": "responses",
+                        "models": ["gpt-5.4"],
+                        "key": "sk-test",
+                        "enabled": true
+                    }
+                ])
+                .to_string(),
+            )
+            .unwrap();
+
+            // CatPlatform pin rejected from market_source_allowed with PolicyLocalOnly!
+            let cat_pin = crate::connections::find_by_id("cat-conn").unwrap().model_id(0);
+            let market_err = app
+                .market_source_allowed("cat_platform", &cat_pin)
+                .await
+                .unwrap_err();
+            assert!(market_err.is_policy_local_only());
+
+            // Private bridge rejected for CatPlatform, CAT gateway origin, and ModelCat own port!
+            for id in ["cat-conn", "loop-cat-gw", "loop-self-port"] {
+                let r = router
+                    .clone()
+                    .oneshot(
+                        Request::put(format!("/api/connections/{id}/private-bridge"))
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .header("content-type", "application/json")
+                            .body(Body::from(json!({"enabled": true}).to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), StatusCode::BAD_REQUEST, "expected anti-loop 400 for {id}");
+            }
+
+            // Valid custom connection allowed!
+            let ok_r = router
+                .clone()
+                .oneshot(
+                    Request::put("/api/connections/valid-custom/private-bridge")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({"enabled": true}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ok_r.status(), StatusCode::OK);
+            assert!(crate::connections::find_by_id("valid-custom").unwrap().private_bridge_enabled);
+
+            // Gateway rebind resets private_bridge_enabled = false!
+            let key = SigningKey::generate(&mut rand::rngs::OsRng);
+            let pub_b64 = B64.encode(key.verifying_key().to_bytes());
+            *app.binding.write().await = Some(Binding {
+                gateway_url: "http://127.0.0.1:4000".into(),
+                node_id: "node-old".into(),
+                node_secret: "sec-old".into(),
+                gateway_public_key: pub_b64.clone(),
+                currency: "USD".into(),
+            });
+            let rebind_resp = router
+                .clone()
+                .oneshot(
+                    Request::post("/api/bind")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "gateway_url": "http://127.0.0.1:4001",
+                                "node_id": "node-new",
+                                "node_secret": "sec-new",
+                                "gateway_public_key": pub_b64,
+                                "currency": "USD"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(rebind_resp.status(), StatusCode::OK);
+            assert!(
+                !crate::connections::find_by_id("valid-custom").unwrap().private_bridge_enabled,
+                "gateway rebind must reset private_bridge_enabled to false"
+            );
+
+            srv.abort();
+        });
+    });
+}
+
+#[test]
+fn private_bridge_signed_private_self_verification_exact_pin_and_spoof_rejection() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+        routing::{post, put},
+        Json, Router,
+    };
+    use serde_json::Value;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tower::ServiceExt;
+
+    crate::testenv::with_temp_data_dir("private-bridge-m2-signed", || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let hits_a = Arc::new(AtomicUsize::new(0));
+            let hits_b = Arc::new(AtomicUsize::new(0));
+            let synced_offers = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+
+            let ha = Arc::clone(&hits_a);
+            let srv_a_router = Router::new().route(
+                "/v1/chat/completions",
+                post(move |Json(body): Json<Value>| {
+                    let ha = Arc::clone(&ha);
+                    async move {
+                        ha.fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(body["model"], "gpt-5.4");
+                        Json(json!({
+                            "id": "chat-from-a",
+                            "choices": [{"message": {"content": "private-a-ok"}}],
+                            "usage": {"prompt_tokens": 20, "completion_tokens": 10}
+                        }))
+                    }
+                }),
+            );
+            let lis_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin_a = format!("http://{}", lis_a.local_addr().unwrap());
+            let srv_a = tokio::spawn(async move { axum::serve(lis_a, srv_a_router).await.unwrap() });
+
+            let hb = Arc::clone(&hits_b);
+            let srv_b_router = Router::new().route(
+                "/v1/chat/completions",
+                post(move || {
+                    let hb = Arc::clone(&hb);
+                    async move {
+                        hb.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({
+                            "id": "chat-from-b",
+                            "choices": [{"message": {"content": "should-never-hit-b"}}]
+                        }))
+                    }
+                }),
+            );
+            let lis_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin_b = format!("http://{}", lis_b.local_addr().unwrap());
+            let srv_b = tokio::spawn(async move { axum::serve(lis_b, srv_b_router).await.unwrap() });
+
+            let sync_log = Arc::clone(&synced_offers);
+            let gw_router = Router::new().route(
+                "/market/api/node/private-offers",
+                put(move |Json(body): Json<Value>| {
+                    let sync_log = Arc::clone(&sync_log);
+                    async move {
+                        sync_log.lock().await.push(body);
+                        Json(json!({"ok": true}))
+                    }
+                }),
+            );
+            let lis_gw = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let gw_origin = format!("http://{}", lis_gw.local_addr().unwrap());
+            let srv_gw = tokio::spawn(async move { axum::serve(lis_gw, gw_router).await.unwrap() });
+
+            let app = App::open_for_mode(false).await.unwrap();
+            let key = SigningKey::generate(&mut rand::rngs::OsRng);
+            let binding = Binding {
+                gateway_url: gw_origin.clone(),
+                node_id: "node-priv-1".into(),
+                node_secret: "node-sec-1".into(),
+                gateway_public_key: B64.encode(key.verifying_key().to_bytes()),
+                currency: "USD".into(),
+            };
+            *app.binding.write().await = Some(binding);
+
+            // Public selling is PAUSED and daily market cap is ALREADY EXCEEDED (1 token cap)!
+            {
+                let mut cfg = app.config.read().await.clone();
+                cfg.paused = true;
+                cfg.private_bridge_paused = false;
+                cfg.quota_guard.enabled = true;
+                cfg.quota_guard.daily_max_tokens = 1;
+                app.save_config(cfg).await.unwrap();
+            }
+            app.add_record(crate::state::LocalRecord {
+                id: "prev-market-sale".into(),
+                model: "gpt-4o".into(),
+                status: "ok".into(),
+                input_tokens: 5,
+                output_tokens: 5,
+                at: crate::state::now(),
+                gateway: true,
+                use_kind: Some(crate::state::UseKind::PublicMarket),
+                ..Default::default()
+            })
+            .await;
+            assert!(app.is_daily_market_cap_reached().await);
+
+            // Persist two sibling connections: conn-a & conn-b
+            crate::keychain::set(
+                "node.model_connections",
+                &json!([
+                    {
+                        "id": "conn-a",
+                        "label": "Sibling A",
+                        "base": format!("{origin_a}/v1/"),
+                        "protocol": "chat_completions",
+                        "models": ["gpt-5.4"],
+                        "key": "sk-a",
+                        "enabled": true,
+                        "private_bridge_enabled": false
+                    },
+                    {
+                        "id": "conn-b",
+                        "label": "Sibling B",
+                        "base": format!("{origin_b}/v1/"),
+                        "protocol": "chat_completions",
+                        "models": ["gpt-5.4"],
+                        "key": "sk-b",
+                        "enabled": true,
+                        "private_bridge_enabled": false
+                    }
+                ])
+                .to_string(),
+            )
+            .unwrap();
+
+            let router = crate::control::router(app.clone());
+            // Enable private bridge on conn-a ONLY
+            let toggle = router
+                .clone()
+                .oneshot(
+                    Request::put("/api/connections/conn-a/private-bridge")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({"enabled": true}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(toggle.status(), StatusCode::OK);
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            assert!(
+                !synced_offers.lock().await.is_empty(),
+                "toggling private-bridge should sync PUT /market/api/node/private-offers"
+            );
+
+            let pin_a = crate::connections::find_by_id("conn-a").unwrap().model_id(0);
+            let pin_b = crate::connections::find_by_id("conn-b").unwrap().model_id(0);
+
+            let make_private_job = |task_id: &str,
+                                    model_pin: &str,
+                                    node_id: &str,
+                                    conn_ref: &str,
+                                    wire: &str,
+                                    valid_quota_sig: bool| {
+                let exp = crate::state::now() + 120;
+                let quota_sig = if valid_quota_sig {
+                    B64.encode(
+                        key.sign(format!("{task_id}|{model_pin}|256|{exp}").as_bytes())
+                            .to_bytes(),
+                    )
+                } else {
+                    "invalid-quota-sig".into()
+                };
+                let req = json!({
+                    "id": task_id,
+                    "task_id": task_id,
+                    "quota_sig": quota_sig,
+                    "model": model_pin,
+                    "exp": exp,
+                    "budget_tokens": 256,
+                    "stream": false,
+                    "private_self": true,
+                    "private_target": {
+                        "node_id": node_id,
+                        "owner_user_id": "owner-1",
+                        "connection_ref": conn_ref,
+                        "offer_id": "po-1",
+                        "offer_revision": 1,
+                        "wire": wire
+                    },
+                    "upstream": {
+                        "provider": "custom",
+                        "method": "POST",
+                        "url": "https://placeholder.invalid/v1/chat/completions",
+                        "headers": {"content-type": "application/json"},
+                        "body_b64": B64.encode(json!({"model": "gpt-5.4", "messages": [{"role": "user", "content": "hi"}]}).to_string())
+                    }
+                });
+                let raw = serde_json::to_vec(&req).unwrap();
+                let sig = B64.encode(key.sign(&raw).to_bytes());
+                SignedJob {
+                    request_b64: B64.encode(&raw),
+                    signature: sig,
+                    public_model: "gpt-5.4".into(),
+                    affinity_key: None,
+                }
+            };
+
+            // 1. Valid signed private_self succeeds EVEN WHILE cfg.paused == true and daily market cap reached!
+            let verified = verify_job(
+                &app,
+                "priv-ok-1",
+                make_private_job("priv-ok-1", &pin_a, "node-priv-1", "conn-a", "chat_completions", true),
+            )
+            .await
+            .expect("valid signed private_self job must verify while public paused");
+            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+            let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+            crate::runner::execute_verified_job(app.clone(), verified, tx, cancel_rx).await;
+            let mut got_http_ok = false;
+            while let Some(ev) = rx.recv().await {
+                if ev.msg_type == "http_response" {
+                    assert_eq!(ev.payload["status"], 200);
+                    got_http_ok = true;
+                }
+            }
+            assert!(got_http_ok, "expected 200 http_response from conn-a");
+            assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+            assert_eq!(hits_b.load(Ordering::SeqCst), 0, "sibling conn-b must NEVER be hit");
+
+            // Check PrivateSelf accounting: today_market_tokens unchanged (still 10 from prev-market-sale)!
+            let priv_rec = app
+                .records
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|r| r.id == "priv-ok-1")
+                .cloned()
+                .expect("private_self record persisted");
+            assert_eq!(priv_rec.use_kind, Some(crate::state::UseKind::PrivateSelf));
+            assert_eq!(app.today_market_tokens(), 10, "PrivateSelf must NOT increment daily_market_tokens");
+
+            // 2. Replay rejected!
+            assert!(verify_job(
+                &app,
+                "priv-ok-1",
+                make_private_job("priv-ok-1", &pin_a, "node-priv-1", "conn-a", "chat_completions", true),
+            )
+            .await
+            .is_err());
+
+            // 3. Spoof / tamper cases ALL rejected!
+            // 3a. Bad quota_sig rejected upfront
+            assert!(verify_job(
+                &app,
+                "priv-bad-qsig",
+                make_private_job("priv-bad-qsig", &pin_a, "node-priv-1", "conn-a", "chat_completions", false),
+            )
+            .await
+            .is_err());
+            // 3b. Tampered request_b64 (unsigned private_self flip)
+            let mut tampered = make_private_job("priv-tamper", &pin_a, "node-priv-1", "conn-a", "chat_completions", true);
+            tampered.request_b64 = B64.encode(b"{\"tampered\":true}");
+            assert!(verify_job(&app, "priv-tamper", tampered).await.is_err());
+            // 3c. Wrong node_id
+            assert!(verify_job(
+                &app,
+                "priv-wrong-node",
+                make_private_job("priv-wrong-node", &pin_a, "node-other", "conn-a", "chat_completions", true),
+            )
+            .await
+            .is_err());
+            // 3d. Wrong connection_ref (mismatch with pin_a)
+            assert!(verify_job(
+                &app,
+                "priv-wrong-ref",
+                make_private_job("priv-wrong-ref", &pin_a, "node-priv-1", "conn-b", "chat_completions", true),
+            )
+            .await
+            .is_err());
+            // 3e. Wrong wire
+            assert!(verify_job(
+                &app,
+                "priv-wrong-wire",
+                make_private_job("priv-wrong-wire", &pin_a, "node-priv-1", "conn-a", "responses", true),
+            )
+            .await
+            .is_err());
+            // 3f. Target conn-b has private_bridge_enabled = false
+            assert!(verify_job(
+                &app,
+                "priv-disabled-conn",
+                make_private_job("priv-disabled-conn", &pin_b, "node-priv-1", "conn-b", "chat_completions", true),
+            )
+            .await
+            .is_err());
+
+            // 4. Pausing private bridge independently via PUT /api/private-bridge/pause blocks private_self!
+            let pause_resp = router
+                .clone()
+                .oneshot(
+                    Request::put("/api/private-bridge/pause")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({"paused": true}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(pause_resp.status(), StatusCode::OK);
+            assert!(verify_job(
+                &app,
+                "priv-when-paused",
+                make_private_job("priv-when-paused", &pin_a, "node-priv-1", "conn-a", "chat_completions", true),
+            )
+            .await
+            .is_err());
+
+            // Unpause private bridge, then disable conn-a while conn-b is enabled -> exact-pin fails closed (0 hits on conn-b)!
+            let unpause_resp = router
+                .clone()
+                .oneshot(
+                    Request::put("/api/private-bridge/pause")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({"paused": false}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(unpause_resp.status(), StatusCode::OK);
+            {
+                let mut conns = crate::connections::saved().unwrap();
+                conns[0].enabled = false;
+                conns[1].private_bridge_enabled = true;
+                crate::connections::persist(&conns).unwrap();
+            }
+            assert!(verify_job(
+                &app,
+                "priv-exact-pin-disabled",
+                make_private_job("priv-exact-pin-disabled", &pin_a, "node-priv-1", "conn-a", "chat_completions", true),
+            )
+            .await
+            .is_err());
+            assert_eq!(hits_b.load(Ordering::SeqCst), 0);
+
+            // 5. Corrupt node.accepted replay store fails closed!
+            {
+                let mut conns = crate::connections::saved().unwrap();
+                conns[0].enabled = true;
+                crate::connections::persist(&conns).unwrap();
+            }
+            app.store
+                .set_setting("node.accepted", "{not-valid-json")
+                .await
+                .unwrap();
+            assert!(verify_job(
+                &app,
+                "priv-corrupt-replay",
+                make_private_job("priv-corrupt-replay", &pin_a, "node-priv-1", "conn-a", "chat_completions", true),
+            )
+            .await
+            .is_err());
+
+            srv_a.abort();
+            srv_b.abort();
+            srv_gw.abort();
+        });
+    });
+}
+
+#[test]
+fn use_kind_accounting_purity_and_token_minutes_idempotency() {
+    crate::testenv::with_temp_data_dir("use-kind-accounting-purity", || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let app = App::open_for_mode(false).await.unwrap();
+            let ts = crate::state::now();
+
+            let cases = [
+                ("rec-local", false, Some(crate::state::UseKind::Local), 100, 50),
+                ("rec-cat-free", false, Some(crate::state::UseKind::CatBuyerSelfFree), 200, 100),
+                ("rec-cat-paid", false, Some(crate::state::UseKind::CatBuyerMarketPaid), 300, 150),
+                ("rec-priv-self", true, Some(crate::state::UseKind::PrivateSelf), 400, 200),
+                ("rec-pub-mkt", true, Some(crate::state::UseKind::PublicMarket), 500, 250),
+                ("rec-legacy-mkt", true, None, 100, 50),
+                ("rec-legacy-loc", false, None, 900, 900),
+            ];
+            for (id, gateway, use_kind, inp, out) in cases {
+                app.add_record(crate::state::LocalRecord {
+                    id: id.into(),
+                    model: "gpt-5.4".into(),
+                    status: "ok".into(),
+                    input_tokens: inp,
+                    output_tokens: out,
+                    at: ts,
+                    gateway,
+                    use_kind,
+                    ..Default::default()
+                })
+                .await;
+            }
+
+            // ONLY PublicMarket (750) + legacy gateway=true (150) = 900!
+            assert_eq!(app.today_market_tokens(), 900);
+            let (_, midnight) = crate::state::local_date_key_and_midnight();
+            let db_sum = crate::token_usage::sum_market_tokens_since(&app.store.pool, midnight)
+                .await
+                .unwrap();
+            assert_eq!(db_sum, 900);
+
+            // Re-saving duplicate record ID must NOT double-increment token_minutes or daily_market_tokens!
+            let (before_reqs, before_in): (i64, i64) = sqlx::query_as(
+                "SELECT SUM(requests), SUM(input) FROM token_minutes",
+            )
+            .fetch_one(&app.store.pool)
+            .await
+            .unwrap();
+
+            app.add_record(crate::state::LocalRecord {
+                id: "rec-pub-mkt".into(),
+                model: "gpt-5.4".into(),
+                status: "ok".into(),
+                input_tokens: 500,
+                output_tokens: 250,
+                at: ts,
+                gateway: true,
+                use_kind: Some(crate::state::UseKind::PublicMarket),
+                ..Default::default()
+            })
+            .await;
+
+            let (after_reqs, after_in): (i64, i64) = sqlx::query_as(
+                "SELECT SUM(requests), SUM(input) FROM token_minutes",
+            )
+            .fetch_one(&app.store.pool)
+            .await
+            .unwrap();
+            assert_eq!(after_reqs, before_reqs, "duplicate record ID must not double-increment token_minutes.requests");
+            assert_eq!(after_in, before_in, "duplicate record ID must not double-increment token_minutes.input");
+            assert_eq!(app.today_market_tokens(), 900, "duplicate record ID must not double-increment today_market_tokens");
         });
     });
 }

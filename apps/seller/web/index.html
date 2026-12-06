@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ModelCat · 渠道节点</title>
-<link rel="stylesheet" href="workspace.css?v=ux13">
+<link rel="stylesheet" href="workspace.css?v=ux14">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <script>
 window.MODELCAT_BASE_PATH = (() => {
@@ -302,6 +302,7 @@ window.modelcatApiUrl = (path) => {
             <label><input type="radio" name="connection-source" value="agy"><span>AGY <em class="filter-count" id="filter-count-agy">0</em></span></label>
             <label><input type="radio" name="connection-source" value="codex"><span>Codex <em class="filter-count" id="filter-count-codex">0</em></span></label>
             <label><input type="radio" name="connection-source" value="local"><span>本地 <em class="filter-count" id="filter-count-local">0</em></span></label>
+            <label><input type="radio" name="connection-source" value="cat"><span>CAT 平台 <em class="filter-count" id="filter-count-cat">0</em></span></label>
             <label><input type="radio" name="connection-source" value="custom"><span>自定义 API <em class="filter-count" id="filter-count-custom">0</em></span></label>
         </div>
         <div class="pool-toolbar-actions">
@@ -338,6 +339,13 @@ window.modelcatApiUrl = (path) => {
                         <small>连接本机或局域网本地推理服务（如 Ollama / LM Studio / vLLM），自动发现可用模型</small>
                     </span>
                 </button>
+                <button type="button" class="connection-type-card" data-pick-category="cat_platform">
+                    <span class="connection-type-icon" data-icon="gateway" aria-hidden="true"></span>
+                    <span class="connection-type-copy">
+                        <strong>CAT 平台</strong>
+                        <small>接入 CAT 平台自有免费桥接与市场付费模型，支持多协议直连且不参与本地自动回退</small>
+                    </span>
+                </button>
                 <button type="button" class="connection-type-card" data-pick-category="custom">
                     <span class="connection-type-icon" data-icon="cloud" aria-hidden="true"></span>
                     <span class="connection-type-copy">
@@ -357,10 +365,20 @@ window.modelcatApiUrl = (path) => {
                 </div>
             </div>
 
+            <div class="form-field" id="cat-key-mode-group" hidden>
+                <span class="field-label">CAT 买家凭据</span>
+                <div class="segments segments-full" id="cat-key-mode-segmented" role="group" aria-label="CAT 买家凭据方式">
+                    <button type="button" data-cat-key-mode="global" aria-pressed="true">复用全局 CAT Key</button>
+                    <button type="button" data-cat-key-mode="override" aria-pressed="false">单独填写买家 Key</button>
+                </div>
+                <small id="cat-key-mode-hint" class="field-hint"></small>
+            </div>
+
             <select id="connection-auth" name="auth" hidden>
                 <option value="antigravity">Antigravity (Google OAuth)</option>
                 <option value="gemini_api_key">Gemini API Key</option>
                 <option value="oauth">Codex OAuth</option>
+                <option value="cat_platform">CAT 平台</option>
                 <option value="key">自定义兼容 API Key</option>
             </select>
 
@@ -378,6 +396,7 @@ window.modelcatApiUrl = (path) => {
                         <option value="messages">Anthropic · Messages</option>
                         <option value="gemini_api_key">Google · Gemini API (v1beta)</option>
                         <option value="antigravity" hidden>Google · Antigravity (OAuth)</option>
+                        <option value="cat_platform" hidden>CAT 平台（多协议）</option>
                         <option value="ollama">Ollama (本机 / 内网)</option>
                     </select>
                 </span>
@@ -1055,9 +1074,9 @@ window.modelcatApiUrl = (path) => {
 </dialog>
 
 <script src="drawer.js?v=ux3"></script>
-<script src="request-history.js?v=ux2"></script>
+<script src="request-history.js?v=ux3"></script>
 <script src="visuals.js?v=ux6"></script>
-<script src="connections.js?v=ux10"></script>
+<script src="connections.js?v=ux11"></script>
 <script src="launcher.js?v=ux4"></script>
 <script>
 const $ = s => document.querySelector(s);
@@ -1760,8 +1779,12 @@ function renderLocalModels(models, aliases = {}) {
     );
     for (const option of list.options) {
         const choice = window.modelcatConnections.choice(option.value);
-        option.dataset.clientId = publicIds.get(option.value)
-            || (choice?.name && pooledNames.has(choice.name) ? choice.name : option.value);
+        if (choice?.protocol === 'cat_platform') {
+            option.dataset.clientId = option.value;
+        } else {
+            option.dataset.clientId = publicIds.get(option.value)
+                || (choice?.name && pooledNames.has(choice.name) ? choice.name : option.value);
+        }
     }
     window.modelcatConnections.updateTrialModel();
 }

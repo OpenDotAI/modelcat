@@ -484,6 +484,9 @@ async fn finish(app: &App, s: &mut Pending) -> Result<Value> {
         network_policy: final_policy,
         enabled: true,
         models: vec![],
+        private_bridge_enabled: false,
+        cat_models: vec![],
+        cat_key_mode: super::CatKeyMode::Global,
     };
     save_authorized(app, connection, s.target.as_deref())
         .await
@@ -503,6 +506,7 @@ async fn save_authorized(
             .find(|c| c.id == *id && c.oauth.is_some())
             .context("原连接已删除")?;
         connection.models.clone_from(&previous.models);
+        connection.private_bridge_enabled = previous.private_bridge_enabled;
         *previous = connection.clone();
     } else {
         ensure!(entries.len() < 128, "最多保存 128 个模型连接");
@@ -1530,6 +1534,9 @@ mod tests {
                     protocol: Protocol::Responses, key, oauth: Some(credential),
                     antigravity: None, network_policy: Default::default(), enabled: true,
                     models: vec![],
+                    private_bridge_enabled: false,
+                    cat_models: vec![],
+                    cat_key_mode: super::CatKeyMode::Global,
                 };
                 let view = save_authorized(&app, connection.clone(), None).await.unwrap();
                 assert_eq!(view["model_check_failed"], true);
@@ -1703,6 +1710,9 @@ mod tests {
                             ip_probe_url: None,
                         },
                         enabled: true,
+                        private_bridge_enabled: false,
+                        cat_models: vec![],
+                        cat_key_mode: super::CatKeyMode::Global,
                     }
                 };
 

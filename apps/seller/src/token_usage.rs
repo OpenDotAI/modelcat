@@ -18,11 +18,18 @@ async fn accumulate(tx: &mut Transaction<'_, Sqlite>, record: &LocalRecord) -> R
     Ok(())
 }
 
-async fn archive(tx: &mut Transaction<'_, Sqlite>, record: &LocalRecord) -> Result<()> {
-    sqlx::query("INSERT OR IGNORE INTO request_history (id, at, source, status, payload) VALUES (?, ?, ?, ?, ?)")
-        .bind(&record.id).bind(record.at).bind(record.source_id.as_deref().unwrap_or(""))
-        .bind(&record.status).bind(serde_json::to_string(record)?).execute(&mut **tx).await?;
-    Ok(())
+async fn archive(tx: &mut Transaction<'_, Sqlite>, record: &LocalRecord) -> Result<bool> {
+    let res = sqlx::query(
+        "INSERT OR IGNORE INTO request_history (id, at, source, status, payload) VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(&record.id)
+    .bind(record.at)
+    .bind(record.source_id.as_deref().unwrap_or(""))
+    .bind(&record.status)
+    .bind(serde_json::to_string(record)?)
+    .execute(&mut **tx)
+    .await?;
+    Ok(res.rows_affected() > 0)
 }
 
 pub async fn initialize(pool: &SqlitePool, records: &[LocalRecord]) -> Result<()> {
@@ -50,17 +57,19 @@ pub async fn initialize(pool: &SqlitePool, records: &[LocalRecord]) -> Result<()
     Ok(())
 }
 
-pub async fn save(pool: &SqlitePool, record: &LocalRecord, recent: &str) -> Result<()> {
+pub async fn save(pool: &SqlitePool, record: &LocalRecord, recent: &str) -> Result<bool> {
     let mut tx = pool.begin().await?;
-    archive(&mut tx, record).await?;
-    accumulate(&mut tx, record).await?;
+    let inserted = archive(&mut tx, record).await?;
+    if inserted {
+        accumulate(&mut tx, record).await?;
+    }
     sqlx::query("DELETE FROM token_minutes WHERE minute < ?")
         .bind(crate::state::now() - 86460)
         .execute(&mut *tx)
         .await?;
     write_recent(&mut tx, recent).await?;
     tx.commit().await?;
-    Ok(())
+    Ok(inserted)
 }
 
 pub async fn update_detail(pool: &SqlitePool, record: &LocalRecord, recent: &str) -> Result<()> {
@@ -78,10 +87,11 @@ async fn write_recent(tx: &mut Transaction<'_, Sqlite>, recent: &str) -> Result<
     Ok(())
 }
 
-/// Sum total tokens (`input + output + cache`) across archived market/gateway sales
-/// (`record.gateway == true`) recorded at or after `since_ts`.
+/// Sum total tokens (`input + output + cache`) across archived public market sales
+/// (`record.counts_toward_market_cap() == true`) recorded at or after `since_ts`.
 ///
-/// Local personal calls (`gateway == false`) are strictly excluded.
+/// Local personal calls, CAT platform buyer calls, and private bridge self-use calls
+/// are strictly excluded.
 pub async fn sum_market_tokens_since(pool: &SqlitePool, since_ts: i64) -> Result<u64> {
     let rows = sqlx::query_scalar::<_, String>(
         "SELECT payload FROM request_history WHERE at >= ?",
@@ -92,7 +102,7 @@ pub async fn sum_market_tokens_since(pool: &SqlitePool, since_ts: i64) -> Result
     let mut total = 0u64;
     for raw in rows {
         if let Ok(record) = serde_json::from_str::<LocalRecord>(&raw) {
-            if record.gateway {
+            if record.counts_toward_market_cap() {
                 total = total.saturating_add(record.total_tokens());
             }
         }

@@ -630,7 +630,7 @@ mod tests {
                         affinity_key: None,
                     }
                 };
-                let (mut payload, verifier, _) = runner::verify_job(&app, "success", signed_job("success")).await.unwrap();
+                let (mut payload, verifier, _) = runner::verify_job(&app, "success", signed_job("success")).await.unwrap().into_public_parts().unwrap();
                 let route = sale_route_at(&app, &mut payload, &origin).await.unwrap();
                 let (_cancel, cancel_rx) = oneshot::channel();
                 let (out, mut events) = mpsc::unbounded_channel();
@@ -642,7 +642,7 @@ mod tests {
 
                 server.abort();
                 let _ = server.await;
-                let (payload, verifier, _) = runner::verify_job(&app, "failed", signed_job("failed")).await.unwrap();
+                let (payload, verifier, _) = runner::verify_job(&app, "failed", signed_job("failed")).await.unwrap().into_public_parts().unwrap();
                 let (_cancel, cancel_rx) = oneshot::channel();
                 let (out, mut events) = mpsc::channel(8);
                 runner::execute(app.clone(), payload, verifier, out, cancel_rx, false, None).await;

@@ -7,7 +7,7 @@ use crate::{
     connection_pool::{ConnectionPool, PoolCandidate},
     keychain,
     net_policy::{AccountNetworkPolicy, EgressMode, ProxyClientCache},
-    state::{App, FailureAt, LocalRecord},
+    state::{App, FailureAt, LocalRecord, UseKind},
 };
 use anyhow::{anyhow, ensure, Context, Result};
 use asale_client_core::{
@@ -39,6 +39,8 @@ pub(crate) const ERR_OAUTH_LOCAL_ONLY: &str =
     "本地 OAuth 订阅账号仅限本机自用与防封专线，不向公开市场流通";
 pub(crate) const ERR_CUSTOM_LOCAL_ONLY: &str =
     "自定义端点与本地模型仅限本机自用，不支持公开市场自动接单";
+pub(crate) const ERR_CAT_PLATFORM_LOCAL_ONLY: &str =
+    "CAT 平台连接仅限本机调用，禁止回流平台市场或私有桥接";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MarketEligibilityError {
@@ -82,6 +84,8 @@ pub(crate) enum MarketSourceKind {
     CustomUrl,
     #[serde(rename = "ollama")]
     Ollama,
+    #[serde(rename = "cat_platform")]
+    CatPlatform,
 }
 
 impl MarketSourceKind {
@@ -95,6 +99,7 @@ impl MarketSourceKind {
             Self::OauthClaude => "oauth_claude",
             Self::CustomUrl => "custom_url",
             Self::Ollama => "ollama",
+            Self::CatPlatform => "cat_platform",
         }
     }
 
@@ -108,6 +113,7 @@ impl MarketSourceKind {
             "oauth_claude" => Some(Self::OauthClaude),
             "custom_url" => Some(Self::CustomUrl),
             "ollama" => Some(Self::Ollama),
+            "cat_platform" => Some(Self::CatPlatform),
             _ => None,
         }
     }
@@ -127,6 +133,7 @@ impl MarketSourceKind {
             }
             Self::OauthClaude => Err(ERR_OAUTH_LOCAL_ONLY),
             Self::CustomUrl | Self::Ollama => Err(ERR_CUSTOM_LOCAL_ONLY),
+            Self::CatPlatform => Err(ERR_CAT_PLATFORM_LOCAL_ONLY),
         }
     }
 }
@@ -163,6 +170,7 @@ pub(crate) enum Protocol {
     Ollama,
     GeminiApiKey,
     Antigravity,
+    CatPlatform,
 }
 
 impl Protocol {
@@ -174,6 +182,7 @@ impl Protocol {
             Self::Ollama => "ollama",
             Self::GeminiApiKey => "gemini_api_key",
             Self::Antigravity => "antigravity",
+            Self::CatPlatform => "cat_platform",
         }
     }
 
@@ -186,6 +195,7 @@ impl Protocol {
             Self::Messages => "claude",
             Self::GeminiApiKey | Self::Antigravity => "gemini",
             Self::ChatCompletions | Self::Responses | Self::Ollama => "custom",
+            Self::CatPlatform => "cat_platform",
         }
     }
 
@@ -195,6 +205,7 @@ impl Protocol {
             Self::ChatCompletions | Self::Ollama => "chat_completions",
             Self::GeminiApiKey | Self::Antigravity => "gemini",
             Self::Messages => "messages",
+            Self::CatPlatform => "",
         }
     }
 
@@ -204,12 +215,13 @@ impl Protocol {
             Self::Messages => "messages",
             Self::Responses => "responses",
             Self::GeminiApiKey | Self::Antigravity => "generateContent",
+            Self::CatPlatform => "",
         }
     }
 
     fn authenticate(self, request: reqwest::RequestBuilder, key: &str) -> reqwest::RequestBuilder {
         match self {
-            Self::ChatCompletions | Self::Responses | Self::Antigravity => {
+            Self::ChatCompletions | Self::Responses | Self::Antigravity | Self::CatPlatform => {
                 let mut value = HeaderValue::from_str(&format!("Bearer {}", key))
                     .expect("valid authorization header");
                 value.set_sensitive(true);
@@ -249,6 +261,62 @@ impl Protocol {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CatKeyMode {
+    #[default]
+    Global,
+    Override,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CatModelSource {
+    SelfFree,
+    #[default]
+    MarketPaid,
+}
+
+impl CatModelSource {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::SelfFree => "self_free",
+            Self::MarketPaid => "market_paid",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CatModel {
+    pub(crate) route_id: String,
+    pub(crate) model: String,
+    pub(crate) invoke_model: String,
+    pub(crate) wire: String,
+    #[serde(default)]
+    pub(crate) source: CatModelSource,
+    #[serde(default = "default_true")]
+    pub(crate) online: bool,
+    #[serde(default = "default_true")]
+    pub(crate) available: bool,
+    #[serde(default)]
+    pub(crate) ask_input_micros_per_m: Option<i64>,
+    #[serde(default)]
+    pub(crate) ask_output_micros_per_m: Option<i64>,
+    #[serde(default)]
+    pub(crate) currency: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PrivateBridgeOffer {
+    pub(crate) connection_ref: String,
+    pub(crate) model: String,
+    pub(crate) upstream_model: String,
+    pub(crate) provider: String,
+    pub(crate) wire: String,
+    pub(crate) source_kind: String,
+    pub(crate) revision: i64,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Connection {
     pub(crate) id: String,
@@ -265,22 +333,329 @@ pub(crate) struct Connection {
     pub(crate) network_policy: AccountNetworkPolicy,
     #[serde(default = "default_true")]
     pub(crate) enabled: bool,
+    #[serde(default)]
+    pub(crate) private_bridge_enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) cat_models: Vec<CatModel>,
+    #[serde(default)]
+    pub(crate) cat_key_mode: CatKeyMode,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct ConnectionInput {
-    label: String,
+    pub(crate) label: String,
     #[serde(default)]
-    base: String,
-    protocol: Protocol,
+    pub(crate) base: String,
+    pub(crate) protocol: Protocol,
     #[serde(default)]
-    key: String,
+    pub(crate) key: String,
     #[serde(default)]
-    network_policy: Option<AccountNetworkPolicy>,
+    pub(crate) network_policy: Option<AccountNetworkPolicy>,
     #[serde(default)]
-    cat_relay_key: Option<String>,
+    pub(crate) cat_relay_key: Option<String>,
     #[serde(default)]
-    enabled: Option<bool>,
+    pub(crate) enabled: Option<bool>,
+    #[serde(default)]
+    pub(crate) cat_key_mode: Option<CatKeyMode>,
+}
+
+pub(crate) fn cat_platform_key_ref(conn_id: &str) -> String {
+    format!("cat_platform_key.{conn_id}")
+}
+
+pub(crate) fn encode_path_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.as_bytes() {
+        let unreserved = byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'.' | b'_' | b'~');
+        if unreserved {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    out
+}
+
+pub(crate) fn normalize_cat_wire(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "responses" => "responses",
+        "chat_completions" | "chat" | "openai" => "chat_completions",
+        "messages" | "claude" | "anthropic" => "messages",
+        "gemini" | "gemini_api_key" | "antigravity" => "gemini",
+        _ => "chat_completions",
+    }
+}
+
+pub(crate) fn cat_platform_client(origin: &str, streaming: bool) -> Result<Client> {
+    let parsed = Url::parse(origin.trim()).map_err(|_| anyhow!("CAT 网关地址无效"))?;
+    let loopback = matches!(
+        parsed.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]")
+    );
+    let mut builder = Client::builder()
+        .https_only(!loopback)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10));
+    if !streaming {
+        builder = builder.timeout(Duration::from_secs(120));
+    }
+    Ok(builder.build()?)
+}
+
+pub(crate) fn cat_model_use_kind(model: &CatModel) -> UseKind {
+    match model.source {
+        CatModelSource::SelfFree => UseKind::CatBuyerSelfFree,
+        CatModelSource::MarketPaid => UseKind::CatBuyerMarketPaid,
+    }
+}
+
+pub(crate) async fn resolve_cat_platform_key(
+    app: &App,
+    conn: &Connection,
+    config: &Config,
+    override_input: Option<&str>,
+) -> Result<String> {
+    let origin = crate::cat_relay::validate_gateway_url(&conn.base)
+        .map_err(anyhow::Error::msg)?;
+    match conn.cat_key_mode {
+        CatKeyMode::Global => {
+            let (effective_gateway, _, _) = app.resolve_global_cat_relay(config).await;
+            ensure!(
+                origin == effective_gateway,
+                "全局 CAT Key 仅限已配置的 CAT 网关地址使用；若连接其他 CAT 网关请切换为「单独填写买家 Key」"
+            );
+            let secret = keychain::get(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF)?
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    anyhow!("尚未配置全局 CAT API Key，请先在「网络设置」配置全局 CAT Key，或切换为「单独填写买家 Key」")
+                })?;
+            Ok(secret)
+        }
+        CatKeyMode::Override => {
+            if let Some(raw) = override_input.map(str::trim).filter(|s| !s.is_empty()) {
+                ensure!(
+                    raw.len() <= 4096 && raw.bytes().all(|b| b.is_ascii_graphic()),
+                    "CAT 买家 API Key 格式无效"
+                );
+                return Ok(raw.to_owned());
+            }
+            let secret = keychain::get(&cat_platform_key_ref(&conn.id))?
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    anyhow!("此 CAT 连接未配置买家 API Key，请编辑连接并填写有效 Key")
+                })?;
+            Ok(secret)
+        }
+    }
+}
+
+fn parse_buyer_models_payload(data: &[u8]) -> Result<Vec<CatModel>> {
+    let listing: Value = serde_json::from_slice(data)
+        .map_err(|_| anyhow!("CAT 平台返回的模型目录格式不受支持"))?;
+    let rows = listing
+        .get("models")
+        .and_then(Value::as_array)
+        .or_else(|| listing.get("data").and_then(Value::as_array))
+        .ok_or_else(|| anyhow!("CAT 平台模型目录缺少 models 字段"))?;
+    let mut out = Vec::new();
+    let mut seen_routes = std::collections::HashSet::new();
+    for row in rows {
+        let Some(model) = row
+            .get("model")
+            .or_else(|| row.get("canonical_model"))
+            .or_else(|| row.get("id"))
+            .or_else(|| row.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+        else {
+            continue;
+        };
+        let invoke_model = row
+            .get("invoke_model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 512)
+            .unwrap_or(model)
+            .to_owned();
+        let wire = normalize_cat_wire(
+            row.get("wire")
+                .and_then(Value::as_str)
+                .unwrap_or("chat_completions"),
+        )
+        .to_owned();
+        let source = match row
+            .get("source")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("self_free" | "private_self" | "self") => CatModelSource::SelfFree,
+            Some("market_paid" | "market") => CatModelSource::MarketPaid,
+            _ => {
+                if row.get("self_free").and_then(Value::as_bool) == Some(true)
+                    || row.get("free").and_then(Value::as_bool) == Some(true)
+                {
+                    CatModelSource::SelfFree
+                } else {
+                    CatModelSource::MarketPaid
+                }
+            }
+        };
+        let route_id = row
+            .get("route_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 512)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{}:{}:{}", source.as_str(), wire, invoke_model));
+        if !seen_routes.insert(route_id.clone()) {
+            continue;
+        }
+        let online = row.get("online").and_then(Value::as_bool).unwrap_or(true);
+        let available = row
+            .get("available")
+            .and_then(Value::as_bool)
+            .unwrap_or(online);
+        let ask_input_micros_per_m = row
+            .get("ask_input_micros_per_m")
+            .or_else(|| row.get("input_micros_per_m"))
+            .and_then(Value::as_i64);
+        let ask_output_micros_per_m = row
+            .get("ask_output_micros_per_m")
+            .or_else(|| row.get("output_micros_per_m"))
+            .and_then(Value::as_i64);
+        let currency = row
+            .get("currency")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("USD")
+            .to_owned();
+        out.push(CatModel {
+            route_id,
+            model: model.to_owned(),
+            invoke_model,
+            wire,
+            source,
+            online,
+            available,
+            ask_input_micros_per_m,
+            ask_output_micros_per_m,
+            currency,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) async fn discover_cat_models(origin: &str, api_key: &str) -> Result<(Vec<CatModel>, u16)> {
+    let normalized_origin = crate::cat_relay::validate_gateway_url(origin)
+        .map_err(anyhow::Error::msg)?;
+    let http = cat_platform_client(&normalized_origin, false)?;
+    let buyer_url = format!("{normalized_origin}/market/api/buyer/models");
+    let response = http
+        .get(&buyer_url)
+        .bearer_auth(api_key)
+        .header(header::USER_AGENT, "ModelCat/0.2")
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .context("无法连接 CAT 平台网关，请检查地址与网络")?;
+
+    let status = response.status();
+    if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        return Err(anyhow!(
+            "CAT 平台拒绝了该 API Key（HTTP {}），请检查买家 Key 是否有效",
+            status.as_u16()
+        ));
+    }
+
+    if status == StatusCode::NOT_FOUND {
+        // Graceful fallback for older CAT gateways without `/market/api/buyer/models`.
+        let fallback_url = format!("{normalized_origin}/v1/models");
+        let fb_resp = http
+            .get(&fallback_url)
+            .bearer_auth(api_key)
+            .header(header::USER_AGENT, "ModelCat/0.2")
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .context("无法连接 CAT 平台 /v1/models 接口")?;
+        let fb_status = fb_resp.status();
+        if matches!(fb_status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            return Err(anyhow!(
+                "CAT 平台拒绝了该 API Key（HTTP {}），请检查买家 Key 是否有效",
+                fb_status.as_u16()
+            ));
+        }
+        ensure!(
+            fb_status.is_success(),
+            "读取 CAT 平台模型列表失败（HTTP {}）",
+            fb_status.as_u16()
+        );
+        let mut stream = fb_resp.bytes_stream();
+        let mut data = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| anyhow!("读取 CAT 模型列表失败"))?;
+            ensure!(data.len() + chunk.len() <= MAX_CATALOG_BYTES, "模型列表过大");
+            data.extend_from_slice(&chunk);
+        }
+        let listing: Value = serde_json::from_slice(&data)
+            .map_err(|_| anyhow!("CAT 平台返回的 /v1/models 格式不受支持"))?;
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for row in listing["data"].as_array().into_iter().flatten() {
+            let Some(id) = row["id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 256)
+            else {
+                continue;
+            };
+            let wire = normalize_cat_wire(
+                row.get("wire")
+                    .and_then(Value::as_str)
+                    .unwrap_or("chat_completions"),
+            )
+            .to_owned();
+            let route_id = format!("fallback:{wire}:{id}");
+            if !seen.insert(route_id.clone()) {
+                continue;
+            }
+            out.push(CatModel {
+                route_id,
+                model: id.to_owned(),
+                invoke_model: id.to_owned(),
+                wire,
+                source: CatModelSource::MarketPaid,
+                online: true,
+                available: true,
+                ask_input_micros_per_m: None,
+                ask_output_micros_per_m: None,
+                currency: "USD".to_owned(),
+            });
+        }
+        return Ok((out, fb_status.as_u16()));
+    }
+
+    ensure!(
+        status.is_success(),
+        "读取 CAT 平台模型列表失败（HTTP {}）",
+        status.as_u16()
+    );
+    let mut stream = response.bytes_stream();
+    let mut data = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| anyhow!("读取 CAT 模型列表失败"))?;
+        ensure!(data.len() + chunk.len() <= MAX_CATALOG_BYTES, "模型列表过大");
+        data.extend_from_slice(&chunk);
+    }
+    let models = parse_buyer_models_payload(&data)?;
+    Ok((models, status.as_u16()))
 }
 
 pub(crate) fn saved() -> Result<Vec<Connection>> {
@@ -311,6 +686,7 @@ pub(crate) fn gemini_connections() -> Result<Vec<Connection>> {
 pub(crate) fn pool_candidates() -> Result<Vec<PoolCandidate>> {
     Ok(saved()?
         .into_iter()
+        .filter(|c| c.protocol != Protocol::CatPlatform)
         .map(|c| {
             let priority = if c.oauth.is_some() {
                 0
@@ -447,6 +823,9 @@ impl Connection {
     }
 
     pub(crate) fn normalized_origin(&self) -> String {
+        if self.protocol == Protocol::CatPlatform {
+            return normalize_origin(&self.base).unwrap_or_else(|| self.base.trim().to_owned());
+        }
         if self.oauth.is_some() {
             if self.protocol == Protocol::Messages {
                 return normalize_origin(&self.base)
@@ -467,6 +846,9 @@ impl Connection {
     }
 
     pub(crate) fn market_source_kind(&self) -> MarketSourceKind {
+        if self.protocol == Protocol::CatPlatform {
+            return MarketSourceKind::CatPlatform;
+        }
         if self.oauth.is_some() {
             return if self.protocol == Protocol::Messages {
                 MarketSourceKind::OauthClaude
@@ -479,6 +861,7 @@ impl Connection {
         }
         let origin = self.normalized_origin();
         match self.protocol {
+            Protocol::CatPlatform => MarketSourceKind::CatPlatform,
             Protocol::Ollama => MarketSourceKind::Ollama,
             Protocol::GeminiApiKey => {
                 if origin == "https://generativelanguage.googleapis.com" {
@@ -505,10 +888,40 @@ impl Connection {
         }
     }
 
+    pub(crate) fn cat_model_id(&self, route_id: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(route_id.as_bytes());
+        format!("connection/{}/{:x}", self.id, digest)
+    }
+
     pub(crate) fn model_id(&self, index: usize) -> String {
         use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(self.models[index].as_bytes());
+        let seed = if self.protocol == Protocol::CatPlatform {
+            self.cat_models
+                .get(index)
+                .map(|m| m.route_id.as_str())
+                .unwrap_or_else(|| self.models[index].as_str())
+        } else {
+            self.models[index].as_str()
+        };
+        let digest = Sha256::digest(seed.as_bytes());
         format!("connection/{}/{:x}", self.id, digest)
+    }
+
+    pub(crate) fn private_offer_revision(&self, raw_model: &str) -> i64 {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(self.id.as_bytes());
+        hasher.update(b"|");
+        hasher.update(self.base.as_bytes());
+        hasher.update(b"|");
+        hasher.update(self.protocol.as_str().as_bytes());
+        hasher.update(b"|");
+        hasher.update(raw_model.as_bytes());
+        let digest = hasher.finalize();
+        let raw = u64::from_be_bytes(digest[..8].try_into().expect("8 bytes"));
+        let positive = (raw & 0x7FFF_FFFF_FFFF_FFFF) as i64;
+        if positive == 0 { 1 } else { positive }
     }
 
     pub(crate) fn view_with_pool(&self, pool: Option<&ConnectionPool>, now: i64) -> Value {
@@ -522,12 +935,32 @@ impl Connection {
         quota_guard: Option<&crate::config::QuotaGuardConfig>,
         now: i64,
     ) -> Value {
-        let models: Vec<_> = self
-            .models
-            .iter()
-            .enumerate()
-            .map(|(index, name)| json!({"id": self.model_id(index), "name": name}))
-            .collect();
+        let models: Vec<_> = if self.protocol == Protocol::CatPlatform {
+            self.cat_models
+                .iter()
+                .map(|m| {
+                    json!({
+                        "id": self.cat_model_id(&m.route_id),
+                        "name": m.model,
+                        "route_id": m.route_id,
+                        "invoke_model": m.invoke_model,
+                        "wire": m.wire,
+                        "source": m.source.as_str(),
+                        "online": m.online,
+                        "available": m.available,
+                        "ask_input_micros_per_m": m.ask_input_micros_per_m,
+                        "ask_output_micros_per_m": m.ask_output_micros_per_m,
+                        "currency": m.currency,
+                    })
+                })
+                .collect()
+        } else {
+            self.models
+                .iter()
+                .enumerate()
+                .map(|(index, name)| json!({"id": self.model_id(index), "name": name}))
+                .collect()
+        };
         let plan = self
             .oauth
             .as_ref()
@@ -610,6 +1043,26 @@ impl Connection {
         let source_kind = self.market_source_kind();
         let upstream_origin = self.normalized_origin();
 
+        let (has_cat_key, cat_key_masked) = if self.protocol == Protocol::CatPlatform {
+            let key_ref = match self.cat_key_mode {
+                CatKeyMode::Global => crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF.to_owned(),
+                CatKeyMode::Override => cat_platform_key_ref(&self.id),
+            };
+            let stored = keychain::get(&key_ref)
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let masked = stored
+                .as_deref()
+                .and_then(crate::cat_relay::mask_api_key);
+            (stored.is_some(), masked)
+        } else {
+            (false, None)
+        };
+
+        let private_bridge_eligible = self.protocol != Protocol::CatPlatform;
+
         json!({
             "plan": plan,
             "id": self.id,
@@ -624,6 +1077,11 @@ impl Connection {
             "models": models,
             "network_policy": redacted_network_policy(&self.network_policy),
             "has_cat_relay_key": has_cat_relay_key,
+            "cat_key_mode": self.cat_key_mode,
+            "has_cat_key": has_cat_key,
+            "cat_key_masked": cat_key_masked,
+            "private_bridge_enabled": self.private_bridge_enabled && private_bridge_eligible,
+            "private_bridge_eligible": private_bridge_eligible,
             "enabled": self.enabled,
             "antigravity_meta": antigravity_meta,
             "pool_health": pool_health,
@@ -834,7 +1292,12 @@ async fn test_and_save(app: &App, id: Option<String>, input: ConnectionInput, te
     } else {
         save_connection(app, id, input).await
     } {
-        Ok(connection) => Json(connection.view_with_pool(Some(&app.connection_pool), crate::state::now())).into_response(),
+        Ok(connection) => {
+            if !test.probe_only && connection.protocol != Protocol::CatPlatform {
+                crate::gateway::sync_private_offers_now(app).await;
+            }
+            Json(connection.view_with_pool(Some(&app.connection_pool), crate::state::now())).into_response()
+        }
         Err(error) if error.is::<LocalServiceUnavailable>() => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"error":{"code":"local_service_unreachable","message":error.to_string()}})),
@@ -924,6 +1387,87 @@ async fn tested_connection(
     let config = app.config.read().await.clone();
     let network_policy = merge_network_policy(input.network_policy, original.as_ref());
     let cat_relay_key = validate_cat_relay_key_input(input.cat_relay_key.as_deref())?;
+
+    if input.protocol == Protocol::CatPlatform {
+        ensure!(
+            original
+                .as_ref()
+                .is_none_or(|c| c.protocol == Protocol::CatPlatform),
+            "无法将已有连接修改为 CAT 平台类型，请直接添加新的 CAT 平台连接"
+        );
+        ensure!(
+            !matches!(network_policy.mode, EgressMode::CatRelay { .. }),
+            "CAT 平台连接禁止使用 CAT 托管出口（防止回环）"
+        );
+        let (default_gw, _, _) = app.resolve_global_cat_relay(&config).await;
+        let base_raw = input.base.trim();
+        let origin = if base_raw.is_empty() {
+            default_gw
+        } else {
+            crate::cat_relay::validate_gateway_url(base_raw).map_err(anyhow::Error::msg)?
+        };
+        let cat_key_mode = input
+            .cat_key_mode
+            .or_else(|| original.as_ref().map(|c| c.cat_key_mode))
+            .unwrap_or(CatKeyMode::Global);
+        let override_secret = if cat_key_mode == CatKeyMode::Override {
+            let trimmed = input.key.trim();
+            if !trimmed.is_empty() {
+                ensure!(
+                    trimmed.len() <= 4096 && trimmed.bytes().all(|b| b.is_ascii_graphic()),
+                    "CAT 买家 API Key 格式无效"
+                );
+                Some(trimmed.to_owned())
+            } else {
+                ensure!(
+                    original
+                        .as_ref()
+                        .is_some_and(|old| old.base == origin && old.cat_key_mode == CatKeyMode::Override),
+                    "新建 CAT 平台连接或更换网关地址时请填写有效的买家 API Key"
+                );
+                None
+            }
+        } else {
+            None
+        };
+        let enabled = input
+            .enabled
+            .or_else(|| original.as_ref().map(|c| c.enabled))
+            .unwrap_or(true);
+        let mut connection = Connection {
+            id: id.unwrap_or_else(|| Uuid::new_v4().simple().to_string()),
+            label: label.to_owned(),
+            base: origin.clone(),
+            protocol: Protocol::CatPlatform,
+            models: vec![],
+            // NEVER store plaintext CAT buyer key in Connection.key!
+            key: String::new(),
+            oauth: None,
+            antigravity: None,
+            network_policy: AccountNetworkPolicy {
+                mode: EgressMode::Direct,
+                strict_egress_lock: false,
+                ip_probe_url: None,
+            },
+            enabled,
+            private_bridge_enabled: false,
+            cat_models: vec![],
+            cat_key_mode,
+        };
+        let api_key =
+            resolve_cat_platform_key(app, &connection, &config, override_secret.as_deref()).await?;
+        let (cat_models, _) = discover_cat_models(&origin, &api_key).await?;
+        connection.models = cat_models.iter().map(|m| m.model.clone()).collect();
+        connection.cat_models = cat_models;
+        return Ok((connection, original, override_secret));
+    }
+    ensure!(
+        original
+            .as_ref()
+            .is_none_or(|c| c.protocol != Protocol::CatPlatform),
+        "无法更改 CAT 平台连接的协议类型"
+    );
+
     app.resolve_effective_proxy_url_with_token(&network_policy, &config, cat_relay_key.as_deref())
         .await
         .map_err(|e| anyhow!("出口代理配置无效：{e}"))?;
@@ -995,6 +1539,9 @@ async fn tested_connection(
         .enabled
         .or_else(|| original.as_ref().map(|c| c.enabled))
         .unwrap_or(true);
+    let preserve_private_bridge = original
+        .as_ref()
+        .is_some_and(|old| old.private_bridge_enabled && old.base == base && old.protocol == input.protocol);
     let mut connection = Connection {
         id: id.unwrap_or_else(|| Uuid::new_v4().simple().to_string()),
         label: label.to_owned(),
@@ -1006,6 +1553,9 @@ async fn tested_connection(
         antigravity: None,
         network_policy,
         enabled,
+        private_bridge_enabled: preserve_private_bridge,
+        cat_models: vec![],
+        cat_key_mode: CatKeyMode::Global,
     };
     connection.models = connection
         .discover_with_token(app, &config, cat_relay_key.as_deref())
@@ -1018,15 +1568,29 @@ async fn save_connection(
     id: Option<String>,
     input: ConnectionInput,
 ) -> Result<Connection> {
-    let (mut connection, original, cat_relay_key) = tested_connection(app, id, input).await?;
+    let (mut connection, original, extra_secret) = tested_connection(app, id, input).await?;
     let _guard = app.connection_setup.lock().await;
     let mut connections = saved()?;
-    if let EgressMode::CatRelay {
+    if connection.protocol == Protocol::CatPlatform {
+        connection.key.clear();
+        connection.private_bridge_enabled = false;
+        let _ = keychain::delete(&crate::cat_relay::cat_relay_key_ref(&connection.id));
+        match connection.cat_key_mode {
+            CatKeyMode::Override => {
+                if let Some(secret) = extra_secret {
+                    keychain::set(&cat_platform_key_ref(&connection.id), &secret)?;
+                }
+            }
+            CatKeyMode::Global => {
+                let _ = keychain::delete(&cat_platform_key_ref(&connection.id));
+            }
+        }
+    } else if let EgressMode::CatRelay {
         ref mut auth_key_ref,
         ..
     } = connection.network_policy.mode
     {
-        if let Some(secret) = cat_relay_key {
+        if let Some(secret) = extra_secret {
             let key_ref = crate::cat_relay::cat_relay_key_ref(&connection.id);
             keychain::set(&key_ref, &secret)?;
             *auth_key_ref = Some(key_ref);
@@ -1036,6 +1600,7 @@ async fn save_connection(
     }
     let mut endpoint_changed = false;
     let mut became_disabled = false;
+    let mut private_bridge_affected = connection.private_bridge_enabled;
     if let Some(original) = original {
         let prior = connections
             .iter_mut()
@@ -1047,6 +1612,11 @@ async fn save_connection(
         );
         endpoint_changed = prior.base != connection.base || prior.protocol != connection.protocol;
         became_disabled = prior.enabled && !connection.enabled;
+        if endpoint_changed {
+            connection.private_bridge_enabled = false;
+        }
+        private_bridge_affected =
+            prior.private_bridge_enabled || connection.private_bridge_enabled;
         *prior = connection.clone();
     } else {
         ensure!(connections.len() < 128, "最多保存 128 个模型连接");
@@ -1062,6 +1632,9 @@ async fn save_connection(
             "edit_connection"
         };
         app.disable_gateway_quotes(disabled_models, ctx).await;
+    }
+    if private_bridge_affected {
+        app.private_offers_changed.notify_one();
     }
     Ok(connection)
 }
@@ -1119,6 +1692,9 @@ pub(crate) async fn refresh(State(app): State<Arc<App>>, Path(id): Path<String>)
         Ok(c) => c,
         Err(err) => return failure(StatusCode::NOT_FOUND, err),
     };
+    if conn.protocol == Protocol::CatPlatform {
+        return recheck(State(app), Path(id)).await;
+    }
     if conn.protocol == Protocol::Antigravity {
         let endpoints = app.antigravity_endpoints().await;
         return match antigravity::ensure_fresh(&app, &id, true, &endpoints).await {
@@ -1131,7 +1707,12 @@ pub(crate) async fn refresh(State(app): State<Arc<App>>, Path(id): Path<String>)
 
 pub(crate) async fn recheck(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
     match check_saved(&app, id).await {
-        Ok(connection) => Json(connection.view_with_pool(Some(&app.connection_pool), crate::state::now())).into_response(),
+        Ok(connection) => {
+            if connection.private_bridge_enabled {
+                crate::gateway::sync_private_offers_best_effort(Arc::clone(&app));
+            }
+            Json(connection.view_with_pool(Some(&app.connection_pool), crate::state::now())).into_response()
+        }
         Err(error) => failure(StatusCode::BAD_REQUEST, error),
     }
 }
@@ -1142,6 +1723,22 @@ async fn check_saved(app: &App, id: String) -> Result<Connection> {
         .find(|entry| entry.id == id)
         .context("连接已删除")?;
     let config = app.config.read().await.clone();
+    if connection.protocol == Protocol::CatPlatform {
+        let api_key = resolve_cat_platform_key(app, &connection, &config, None).await?;
+        let (cat_models, _) = discover_cat_models(&connection.base, &api_key).await?;
+        let _guard = app.connection_setup.lock().await;
+        let mut entries = saved()?;
+        let entry = entries
+            .iter_mut()
+            .find(|entry| entry.id == id)
+            .context("连接已删除")?;
+        ensure!(same_settings(entry, &connection), "连接已变更，请重新检测");
+        connection.models = cat_models.iter().map(|m| m.model.clone()).collect();
+        connection.cat_models = cat_models;
+        *entry = connection.clone();
+        persist(&entries)?;
+        return Ok(connection);
+    }
     if connection.protocol == Protocol::Antigravity {
         let endpoints = app.antigravity_endpoints().await;
         let catalog = antigravity::discover_catalog(app, &connection, &endpoints).await?;
@@ -1189,9 +1786,14 @@ async fn check_saved(app: &App, id: String) -> Result<Connection> {
         .find(|entry| entry.id == id)
         .context("连接已删除")?;
     ensure!(same_settings(entry, &connection), "连接已变更，请重新检测");
+    let was_private = entry.private_bridge_enabled;
     connection.models = models;
     *entry = connection.clone();
     persist(&entries)?;
+    drop(_guard);
+    if was_private {
+        app.private_offers_changed.notify_one();
+    }
     Ok(connection)
 }
 
@@ -1202,22 +1804,28 @@ fn same_settings(a: &Connection, b: &Connection) -> bool {
         && a.key == b.key
         && a.network_policy == b.network_policy
         && a.enabled == b.enabled
+        && a.private_bridge_enabled == b.private_bridge_enabled
+        && a.cat_key_mode == b.cat_key_mode
 }
 
 pub(crate) async fn remove(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
     let result = {
         let _guard = app.connection_setup.lock().await;
         let result = saved().and_then(|mut entries| {
+            let had_private = entries
+                .iter()
+                .any(|entry| entry.id == id && entry.private_bridge_enabled);
             entries.retain(|entry| entry.id != id);
-            persist(&entries)
+            persist(&entries).map(|()| had_private)
         });
         if result.is_ok() {
             let _ = keychain::delete(&crate::cat_relay::cat_relay_key_ref(&id));
+            let _ = keychain::delete(&cat_platform_key_ref(&id));
         }
         result
     };
     match result {
-        Ok(()) => {
+        Ok(had_private) => {
             match disable_offers_for_connection(&app, &id).await {
                 Ok(disabled_models) => {
                     app.disable_gateway_quotes(disabled_models, "remove_connection")
@@ -1227,6 +1835,10 @@ pub(crate) async fn remove(State(app): State<Arc<App>>, Path(id): Path<String>) 
                     tracing::warn!(connection_id = %id, error = %err, "failed to disable offers after connection removal");
                 }
             }
+            if had_private {
+                app.private_offers_changed.notify_one();
+                crate::gateway::sync_private_offers_best_effort(Arc::clone(&app));
+            }
             Json(json!({"ok":true})).into_response()
         }
         Err(error) => failure(StatusCode::INTERNAL_SERVER_ERROR, error),
@@ -1235,6 +1847,10 @@ pub(crate) async fn remove(State(app): State<Arc<App>>, Path(id): Path<String>) 
 
 /// Map upstream model names to pinned IDs (when unique) or `pool/<name>` aliases (when offered
 /// by 2+ enabled connections) while keeping every pinned `connection/<id>/<hash>` route intact.
+///
+/// Zero-surprise-billing invariant: `Protocol::CatPlatform` models are emitted ONLY as explicit
+/// pinned IDs (`connection/<conn_id>/<sha256(route_id)>`) and NEVER registered as bare names or
+/// `pool/<name>` aliases.
 pub(crate) fn local_ids(reserved: &std::collections::HashSet<&str>)
     -> (Vec<String>, std::collections::BTreeMap<String, String>)
 {
@@ -1243,6 +1859,12 @@ pub(crate) fn local_ids(reserved: &std::collections::HashSet<&str>)
     let mut aliases = std::collections::BTreeMap::new();
     let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for connection in entries.iter().filter(|c| c.enabled) {
+        if connection.protocol == Protocol::CatPlatform {
+            for cat_model in &connection.cat_models {
+                ids.push(connection.cat_model_id(&cat_model.route_id));
+            }
+            continue;
+        }
         for (index, name) in connection.models.iter().enumerate() {
             let id = connection.model_id(index);
             if !is_model_id(name) && !reserved.contains(name.as_str()) {
@@ -1260,6 +1882,26 @@ pub(crate) fn local_ids(reserved: &std::collections::HashSet<&str>)
     (ids, aliases)
 }
 
+pub(crate) fn resolve_cat_model(id: &str) -> Result<(Connection, CatModel)> {
+    let suffix = id.strip_prefix("connection/").context("模型来源无效")?;
+    let (connection_id, _) = suffix.split_once('/').context("模型来源无效")?;
+    let connection = saved()?
+        .into_iter()
+        .find(|entry| entry.id == connection_id)
+        .context("模型连接已删除")?;
+    ensure!(
+        connection.protocol == Protocol::CatPlatform,
+        "此模型连接不是 CAT 平台连接"
+    );
+    let model = connection
+        .cat_models
+        .iter()
+        .find(|m| connection.cat_model_id(&m.route_id) == id)
+        .cloned()
+        .context("此 CAT 连接已不提供该模型")?;
+    Ok((connection, model))
+}
+
 pub(crate) fn resolve_connection_model(id: &str) -> Result<(Connection, String)> {
     resolve(id)
 }
@@ -1271,6 +1913,15 @@ fn resolve(id: &str) -> Result<(Connection, String)> {
         .into_iter()
         .find(|entry| entry.id == connection_id)
         .context("模型连接已删除")?;
+    if connection.protocol == Protocol::CatPlatform {
+        let model = connection
+            .cat_models
+            .iter()
+            .find(|m| connection.cat_model_id(&m.route_id) == id)
+            .map(|m| m.model.clone())
+            .context("此 CAT 连接已不提供该模型")?;
+        return Ok((connection, model));
+    }
     let model = connection
         .models
         .iter()
@@ -1288,6 +1939,7 @@ pub(crate) fn is_model_id(id: &str) -> bool {
 pub(crate) fn can_serve(provider: &str, id: &str) -> bool {
     resolve(id).is_ok_and(|(connection, _)| {
         connection.enabled
+            && connection.protocol != Protocol::CatPlatform
             && connection.offer_provider() == provider
             && !(connection.protocol == Protocol::Messages && connection.oauth.is_some())
     })
@@ -1335,6 +1987,7 @@ fn can_serve_healthy_inner(
         return false;
     };
     if !connection.enabled
+        || connection.protocol == Protocol::CatPlatform
         || connection.offer_provider() != provider
         || (connection.protocol == Protocol::Messages && connection.oauth.is_some())
     {
@@ -2680,6 +3333,485 @@ pub(crate) async fn sale_route(
     }))
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    bare.eq_ignore_ascii_case("localhost")
+        || bare
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn parse_loopback_host_port(raw_host: &str) -> Option<u16> {
+    let trimmed = raw_host.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let url = Url::parse(&format!("http://{trimmed}")).ok()?;
+    let host = url.host_str()?;
+    if !is_loopback_host(host) {
+        return None;
+    }
+    url.port_or_known_default()
+}
+
+pub(crate) async fn validate_private_bridge_origin(
+    app: &App,
+    conn: &Connection,
+    cfg: &Config,
+    host_header: Option<&str>,
+) -> Result<()> {
+    ensure!(
+        conn.protocol != Protocol::CatPlatform,
+        ERR_CAT_PLATFORM_LOCAL_ONLY
+    );
+    let conn_origin = normalize_origin(&conn.normalized_origin());
+    let (effective_gw, _, _) = app.resolve_global_cat_relay(cfg).await;
+    if let (Some(co), Some(gw)) = (conn_origin.as_deref(), normalize_origin(&effective_gw).as_deref()) {
+        ensure!(
+            !co.eq_ignore_ascii_case(gw),
+            "此连接指向当前 CAT 网关地址，禁止开启私有桥接以防回环"
+        );
+    }
+    if let Some(bound) = app.binding.read().await.clone() {
+        if let (Some(co), Some(bgw)) = (
+            conn_origin.as_deref(),
+            normalize_origin(&bound.gateway_url).as_deref(),
+        ) {
+            ensure!(
+                !co.eq_ignore_ascii_case(bgw),
+                "此连接指向已绑定的 CAT 网关地址，禁止开启私有桥接以防回环"
+            );
+        }
+    }
+    if let Ok(parsed) = Url::parse(conn.base.trim()) {
+        if let Some(host) = parsed.host_str() {
+            if is_loopback_host(host) {
+                let target_port = parsed.port_or_known_default();
+                let mut own_ports = Vec::new();
+                if let Some(p) = app.local_listen_port() {
+                    own_ports.push(p);
+                }
+                if let Some(p) = host_header.and_then(parse_loopback_host_port) {
+                    own_ports.push(p);
+                }
+                if let Some(tp) = target_port {
+                    ensure!(
+                        !own_ports.contains(&tp),
+                        "此连接指向 ModelCat 本机端口，禁止开启私有桥接以防回环"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PrivateBridgeToggle {
+    enabled: bool,
+}
+
+pub(crate) async fn set_private_bridge(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(input): Json<PrivateBridgeToggle>,
+) -> Response {
+    let host_header = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let _guard = app.connection_setup.lock().await;
+    let mut entries = match saved() {
+        Ok(list) => list,
+        Err(err) => return failure(StatusCode::INTERNAL_SERVER_ERROR, err),
+    };
+    let Some(idx) = entries.iter().position(|e| e.id == id) else {
+        return failure(StatusCode::NOT_FOUND, "连接不存在");
+    };
+    if entries[idx].protocol == Protocol::CatPlatform {
+        return failure(StatusCode::BAD_REQUEST, ERR_CAT_PLATFORM_LOCAL_ONLY);
+    }
+    let cfg = app.config.read().await.clone();
+    if input.enabled {
+        if let Err(err) = validate_private_bridge_origin(
+            &app,
+            &entries[idx],
+            &cfg,
+            host_header.as_deref(),
+        )
+        .await
+        {
+            return failure(StatusCode::BAD_REQUEST, err);
+        }
+    }
+    entries[idx].private_bridge_enabled = input.enabled;
+    if let Err(err) = persist(&entries) {
+        return failure(StatusCode::INTERNAL_SERVER_ERROR, err);
+    }
+    let view = entries[idx].view_with_context(
+        Some(&app.connection_pool),
+        Some(&app.proxy_clients),
+        Some(&cfg.quota_guard),
+        crate::state::now(),
+    );
+    drop(_guard);
+    app.private_offers_changed.notify_one();
+    crate::gateway::sync_private_offers_best_effort(Arc::clone(&app));
+    Json(view).into_response()
+}
+
+pub(crate) async fn reset_all_private_bridges(app: &App) -> Result<usize> {
+    let _guard = app.connection_setup.lock().await;
+    let mut entries = saved()?;
+    let mut changed = 0usize;
+    for entry in &mut entries {
+        if entry.private_bridge_enabled {
+            entry.private_bridge_enabled = false;
+            changed += 1;
+        }
+    }
+    if changed > 0 {
+        persist(&entries)?;
+    }
+    Ok(changed)
+}
+
+pub(crate) async fn private_bridge_offers(app: &App, cfg: &Config) -> Vec<PrivateBridgeOffer> {
+    let entries = saved().unwrap_or_default();
+    let mut out = Vec::new();
+    for conn in entries {
+        if !conn.enabled || !conn.private_bridge_enabled || conn.protocol == Protocol::CatPlatform {
+            continue;
+        }
+        if validate_private_bridge_origin(app, &conn, cfg, None)
+            .await
+            .is_err()
+        {
+            continue;
+        }
+        let provider = conn.offer_provider().to_owned();
+        let wire = conn.protocol.wire().to_owned();
+        if wire.is_empty() {
+            continue;
+        }
+        let source_kind = conn.market_source_kind().as_str().to_owned();
+        for (index, raw_model) in conn.models.iter().enumerate() {
+            let canonical = raw_model.trim().trim_start_matches("models/");
+            if canonical.is_empty() {
+                continue;
+            }
+            out.push(PrivateBridgeOffer {
+                connection_ref: conn.id.clone(),
+                model: canonical.to_owned(),
+                upstream_model: conn.model_id(index),
+                provider: provider.clone(),
+                wire: wire.clone(),
+                source_kind: source_kind.clone(),
+                revision: conn.private_offer_revision(raw_model),
+            });
+        }
+    }
+    out
+}
+
+/// Dedicated exact-pin dispatch for signed `private_self` jobs.
+///
+/// Security invariants:
+/// - NEVER calls `sale_route` or `select_pool_connection` (zero sibling substitution).
+/// - Bypasses `cfg.paused`, `daily_market_cap`, `quota_guard`, and public market checks.
+/// - Enforces `!cfg.private_bridge_paused`, exact `conn.id == target.connection_ref`,
+///   `conn.enabled && conn.private_bridge_enabled`, non-`CatPlatform`, provider & wire match,
+///   anti-loop origin validation, and preserves `conn.network_policy` + `verify_egress_canary`.
+pub(crate) async fn private_route(
+    app: &Arc<App>,
+    payload: &mut HttpRequestPayload,
+    target: &asale_client_core::protocol::PrivateTarget,
+) -> Result<SaleDispatch> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let config = app.config.read().await.clone();
+    ensure!(!config.private_bridge_paused, "私有桥接已暂停");
+    ensure!(is_model_id(&payload.model), "私有桥接任务缺少精确模型路由 ID");
+    let (pinned, model) = resolve(&payload.model)?;
+    ensure!(
+        pinned.id == target.connection_ref,
+        "私有桥接目标连接不匹配"
+    );
+    ensure!(pinned.enabled, "此模型连接已停用");
+    ensure!(pinned.private_bridge_enabled, "此连接未开启私有桥接");
+    ensure!(
+        pinned.protocol != Protocol::CatPlatform,
+        ERR_CAT_PLATFORM_LOCAL_ONLY
+    );
+    ensure!(
+        payload.upstream.provider == pinned.offer_provider(),
+        "私有桥接任务与连接提供商不符"
+    );
+    ensure!(
+        !target.wire.is_empty() && target.wire == pinned.protocol.wire(),
+        "私有桥接任务与连接协议不符"
+    );
+    ensure!(payload.upstream.method == "POST", "私有桥接请求方法无效");
+    validate_private_bridge_origin(app, &pinned, &config, None).await?;
+
+    let protocol = pinned.protocol;
+    let path = Url::parse(&payload.upstream.url)?.path().to_owned();
+
+    if protocol == Protocol::Antigravity {
+        let method = parse_gemini_sale_path(&path).context("任务协议与连接来源不符")?;
+        let is_stream = method == "streamGenerateContent";
+        let mut body: Value = serde_json::from_slice(&STANDARD.decode(&payload.upstream.body_b64)?)?;
+        ensure!(body.is_object(), "任务消息格式无效");
+        cap_gemini_output_tokens(&mut body, payload.budget_tokens)?;
+        let clean_model = model.trim().trim_start_matches("models/").to_owned();
+        let endpoints = app.antigravity_endpoints().await;
+        let resolved_proxy = app
+            .resolve_effective_proxy_url(&pinned.network_policy, &config)
+            .await
+            .map_err(|e| anyhow::Error::new(LaneUnusable(format!("出口代理策略错误：{e}"))))?;
+        let canary_client = app
+            .proxy_clients
+            .client_for_resolved(resolved_proxy.clone(), false, true)
+            .map_err(|e| anyhow::Error::new(LaneUnusable(format!("出口代理策略错误：{e}"))))?;
+        if let Err(err) = app
+            .proxy_clients
+            .verify_egress_canary(
+                &pinned.network_policy,
+                &canary_client,
+                "antigravity",
+                &endpoints.inference_base,
+                resolved_proxy.as_deref(),
+                None,
+                None,
+            )
+            .await
+        {
+            return Err(anyhow::Error::new(LaneUnusable(err)));
+        }
+        let chosen = antigravity::ensure_fresh(app, &pinned.id, false, &endpoints).await?;
+        let (chosen, project) = antigravity::ensure_project(app, &chosen.id, &endpoints).await?;
+        let http = app
+            .proxy_clients
+            .client_for_resolved(resolved_proxy, is_stream, true)
+            .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+        let body_bytes = serde_json::to_vec(&body)?;
+        return Ok(SaleDispatch::Antigravity(AntigravitySale {
+            app: Arc::clone(app),
+            connection: chosen,
+            model: clean_model,
+            is_stream,
+            body_bytes,
+            project,
+            endpoints,
+            http,
+            lease: None,
+            sticky_key: None,
+        }));
+    }
+
+    if protocol == Protocol::GeminiApiKey {
+        let method = parse_gemini_sale_path(&path).context("任务协议与连接来源不符")?;
+        let is_stream = method == "streamGenerateContent";
+        let mut body: Value = serde_json::from_slice(&STANDARD.decode(&payload.upstream.body_b64)?)?;
+        ensure!(body.is_object(), "任务消息格式无效");
+        cap_gemini_output_tokens(&mut body, payload.budget_tokens)?;
+        let clean_model = model.trim().trim_start_matches("models/").to_owned();
+        payload.stream = is_stream;
+        payload.upstream.body_b64 = STANDARD.encode(serde_json::to_vec(&body)?);
+        payload.upstream.url = if is_stream {
+            format!(
+                "https://generativelanguage.googleapis.com/v1beta/models/{clean_model}:streamGenerateContent?alt=sse"
+            )
+        } else {
+            format!(
+                "https://generativelanguage.googleapis.com/v1beta/models/{clean_model}:generateContent"
+            )
+        };
+        payload.upstream.headers.clear();
+        payload
+            .upstream
+            .headers
+            .insert("content-type".into(), json!("application/json"));
+        let http = pinned.http_client(app, &config, is_stream).await?;
+        return Ok(SaleDispatch::Executor(SaleRoute {
+            connection: pinned,
+            model: clean_model,
+            http,
+            pool: Arc::clone(&app.connection_pool),
+            lease: std::sync::Mutex::new(None),
+            sticky_key: None,
+        }));
+    }
+
+    let path_ok = if protocol == Protocol::Responses {
+        path == "/v1/responses" || path == "/backend-api/codex/responses"
+    } else {
+        path == format!("/v1/{}", protocol.resource())
+    };
+    ensure!(path_ok, "任务协议与连接来源不符");
+    let mut body: Value = serde_json::from_slice(&STANDARD.decode(&payload.upstream.body_b64)?)?;
+    ensure!(body.is_object(), "任务消息格式无效");
+
+    if pinned.oauth.is_some() {
+        if let Some(limit) = body["max_output_tokens"].as_i64() {
+            ensure!(limit > 0, "任务输出上限无效");
+            body["max_output_tokens"] = json!(limit.min(payload.budget_tokens));
+        }
+        crate::control::prepare_codex_body(&mut body);
+        body["stream"] = json!(true);
+        body["store"] = json!(false);
+        if !body["instructions"].is_string() {
+            body["instructions"] = json!("You are a helpful assistant.");
+        }
+        let resolved_proxy = app
+            .resolve_effective_proxy_url(&pinned.network_policy, &config)
+            .await
+            .map_err(|e| anyhow::Error::new(LaneUnusable(format!("出口代理策略错误：{e}"))))?;
+        let canary_client = app
+            .proxy_clients
+            .client_for_resolved(resolved_proxy.clone(), false, true)
+            .map_err(|e| anyhow::Error::new(LaneUnusable(format!("出口代理策略错误：{e}"))))?;
+        let codex_endpoint = Url::parse(&pinned.base)
+            .and_then(|base| base.join("responses"))
+            .unwrap_or_else(|_| {
+                Url::parse("https://chatgpt.com/backend-api/codex/responses")
+                    .expect("static codex responses url")
+            });
+        if let Err(err) = app
+            .proxy_clients
+            .verify_egress_canary(
+                &pinned.network_policy,
+                &canary_client,
+                "codex",
+                codex_endpoint.as_str(),
+                resolved_proxy.as_deref(),
+                None,
+                None,
+            )
+            .await
+        {
+            return Err(anyhow::Error::new(LaneUnusable(err)));
+        }
+        let chosen = codex::refresh_if_needed(app, &pinned.id, false).await?;
+        let mut ws_body = body.clone();
+        ws_body["model"] = json!(model);
+        payload.upstream.body_b64 = STANDARD.encode(serde_json::to_vec(&body)?);
+        payload.upstream.url = "https://chatgpt.com/backend-api/codex/responses".into();
+        payload.upstream.headers.clear();
+        payload
+            .upstream
+            .headers
+            .insert("content-type".into(), json!("application/json"));
+        payload.upstream.headers.insert(
+            "user-agent".into(),
+            json!(asale_client_core::executor::codex_user_agent()),
+        );
+        let http = app
+            .proxy_clients
+            .client_for_resolved(resolved_proxy.clone(), true, true)
+            .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+        let route = SaleRoute {
+            connection: chosen,
+            model,
+            http,
+            pool: Arc::clone(&app.connection_pool),
+            lease: std::sync::Mutex::new(None),
+            sticky_key: None,
+        };
+        return Ok(SaleDispatch::Codex(CodexSale {
+            route,
+            endpoint: codex_endpoint,
+            body: ws_body,
+            resolved_proxy,
+        }));
+    }
+
+    let limit_key = if protocol == Protocol::Responses {
+        "max_output_tokens"
+    } else if body.get("max_completion_tokens").is_some() {
+        "max_completion_tokens"
+    } else {
+        "max_tokens"
+    };
+    let limit = body[limit_key].as_i64().unwrap_or(payload.budget_tokens);
+    ensure!(limit > 0, "任务输出上限无效");
+    body[limit_key] = json!(limit.min(payload.budget_tokens));
+    if path == "/v1/chat/completions"
+        && (payload.stream || body.get("stream").and_then(Value::as_bool) == Some(true))
+    {
+        let opts = body
+            .as_object_mut()
+            .expect("verified object")
+            .entry("stream_options")
+            .or_insert_with(|| json!({}));
+        if !opts.is_object() {
+            *opts = json!({});
+        }
+        let obj = opts.as_object_mut().expect("verified object");
+        if obj.get("include_usage").is_none_or(Value::is_null) {
+            obj.insert("include_usage".into(), json!(true));
+        }
+    }
+    let preserved_beta = if protocol == Protocol::Messages {
+        payload
+            .upstream
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("anthropic-beta"))
+            .and_then(|(_, v)| v.as_str())
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    let preserved_version = if protocol == Protocol::Messages {
+        payload
+            .upstream
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("anthropic-version"))
+            .and_then(|(_, v)| v.as_str())
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    payload.upstream.body_b64 = STANDARD.encode(serde_json::to_vec(&body)?);
+    payload.upstream.url = if protocol == Protocol::Messages {
+        "https://api.anthropic.com/v1/messages".into()
+    } else {
+        format!("https://placeholder.invalid{path}")
+    };
+    payload.upstream.headers.clear();
+    payload
+        .upstream
+        .headers
+        .insert("content-type".into(), json!("application/json"));
+    if let Some(beta) = preserved_beta {
+        payload
+            .upstream
+            .headers
+            .insert("anthropic-beta".into(), json!(beta));
+    }
+    if let Some(version) = preserved_version {
+        payload
+            .upstream
+            .headers
+            .insert("anthropic-version".into(), json!(version));
+    }
+    let http = if matches!(protocol, Protocol::Ollama) {
+        crate::ollama::client().clone()
+    } else {
+        pinned.http_client(app, &config, payload.stream).await?
+    };
+    Ok(SaleDispatch::Executor(SaleRoute {
+        connection: pinned,
+        model,
+        http,
+        pool: Arc::clone(&app.connection_pool),
+        lease: std::sync::Mutex::new(None),
+        sticky_key: None,
+    }))
+}
+
 #[derive(Deserialize)]
 pub(crate) struct Trial {
     model: String,
@@ -2710,6 +3842,46 @@ pub(crate) async fn run_trial(app: Arc<App>, id: &str, prompt: &str) -> Response
 pub(crate) async fn run_trial_with_trace(app: Arc<App>, id: &str, prompt: &str, trace: Option<Uuid>, stream: bool) -> Response {
     match resolve(id) {
         Ok((connection, model)) => {
+            if connection.protocol == Protocol::CatPlatform {
+                let Ok((_, cat_model)) = resolve_cat_model(id) else {
+                    return failure(StatusCode::NOT_FOUND, "此 CAT 连接已不提供该模型");
+                };
+                if cat_model.wire == "gemini" {
+                    let body = Protocol::GeminiApiKey.test_body(prompt.to_owned());
+                    let limit = body["generationConfig"]["maxOutputTokens"].as_i64();
+                    return crate::gemini_wire::dispatch_trial(app, id, body, trace, stream, limit)
+                        .await;
+                }
+                let (path, mut body) = match cat_model.wire.as_str() {
+                    "responses" => (
+                        "/v1/responses",
+                        Protocol::Responses.test_body(prompt.to_owned()),
+                    ),
+                    "messages" => (
+                        "/v1/messages",
+                        Protocol::Messages.test_body(prompt.to_owned()),
+                    ),
+                    _ => (
+                        "/v1/chat/completions",
+                        Protocol::ChatCompletions.test_body(prompt.to_owned()),
+                    ),
+                };
+                body["stream"] = json!(stream);
+                if stream && cat_model.wire == "chat_completions" {
+                    body["stream_options"] = json!({"include_usage": true});
+                }
+                let limit = body["max_output_tokens"]
+                    .as_i64()
+                    .or(body["max_tokens"].as_i64());
+                let mut response =
+                    forward_cat_platform(app, connection, cat_model, path, body, trace).await;
+                if let Some(limit) = limit {
+                    response
+                        .headers_mut()
+                        .insert("x-modelcat-output-limit", limit.into());
+                }
+                return response;
+            }
             if connection.protocol.is_gemini_family() {
                 let body = connection.protocol.test_body(prompt.to_owned());
                 let limit = body["generationConfig"]["maxOutputTokens"].as_i64();
@@ -2737,6 +3909,12 @@ pub(crate) async fn proxy(app: Arc<App>, id: &str, path: &str, body: Value) -> R
         Ok((connection, model)) => {
             if !connection.enabled {
                 return failure(StatusCode::SERVICE_UNAVAILABLE, "该模型连接已停用");
+            }
+            if connection.protocol == Protocol::CatPlatform {
+                let Ok((_, cat_model)) = resolve_cat_model(id) else {
+                    return failure(StatusCode::NOT_FOUND, "此 CAT 连接已不提供该模型");
+                };
+                return forward_cat_platform(app, connection, cat_model, path, body, None).await;
             }
             let resource = match path.strip_prefix("/v1/") {
                 Some("messages") if connection.protocol == Protocol::Ollama => "messages",
@@ -2838,6 +4016,7 @@ pub(crate) async fn proxy_pooled(
         .into_iter()
         .filter(|c| {
             c.enabled
+                && c.protocol != Protocol::CatPlatform
                 && !c.protocol.is_gemini_family()
                 && c.models.iter().any(|m| m == model)
                 && (c.protocol.resource() == wanted_suffix
@@ -3431,6 +4610,73 @@ pub(crate) async fn test_connection(
     };
 
     // Step 1: Resolve strict per-account proxy client (fail-closed, AB-2), including CatRelay bridge.
+    if conn.protocol == Protocol::CatPlatform {
+        // Read-only catalog discovery probe — NEVER executes paid inference tokens!
+        let req_start = Instant::now();
+        let api_key = match resolve_cat_platform_key(&app, &conn, &cfg, None).await {
+            Ok(k) => k,
+            Err(err) => {
+                return build_report(
+                    false,
+                    "auth_expired",
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(false),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    cooldown_until,
+                    retry_after_secs,
+                    Some(err.to_string()),
+                );
+            }
+        };
+        return match discover_cat_models(&conn.base, &api_key).await {
+            Ok((models, code)) => build_report(
+                true,
+                "healthy",
+                None,
+                Some(true),
+                None,
+                None,
+                Some(true),
+                None,
+                None,
+                Some(format!("目录发现（{} 个模型 · 只读）", models.len())),
+                Some(code),
+                Some(req_start.elapsed().as_millis() as u64),
+                cooldown_until,
+                retry_after_secs,
+                None,
+            ),
+            Err(err) => {
+                let msg = err.to_string();
+                let is_auth = msg.contains("HTTP 401") || msg.contains("HTTP 403") || msg.contains("拒绝");
+                build_report(
+                    false,
+                    if is_auth { "auth_expired" } else { "upstream_error" },
+                    None,
+                    Some(!is_auth),
+                    None,
+                    None,
+                    Some(!is_auth),
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(req_start.elapsed().as_millis() as u64),
+                    cooldown_until,
+                    retry_after_secs,
+                    Some(msg),
+                )
+            }
+        };
+    }
+
     let resolved_proxy = match app
         .resolve_effective_proxy_url(&conn.network_policy, &cfg)
         .await
@@ -4081,6 +5327,8 @@ pub(crate) struct ActiveRequest {
     phase: &'static str,
     pub(crate) gateway: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) use_kind: Option<UseKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     trace: Option<String>,
 }
 
@@ -4105,6 +5353,7 @@ impl InFlight {
                     endpoint: record.endpoint.clone().unwrap_or_default(),
                     phase: "sending",
                     gateway: record.gateway,
+                    use_kind: record.use_kind,
                     trace: trace.map(|trace| trace.to_string()),
                 },
             );
@@ -4127,6 +5376,195 @@ impl Drop for InFlight {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.id);
     }
+}
+
+pub(crate) async fn forward_cat_platform(
+    app: Arc<App>,
+    connection: Connection,
+    cat_model: CatModel,
+    path: &str,
+    mut body: Value,
+    trace: Option<Uuid>,
+) -> Response {
+    if app.stopping.load(std::sync::atomic::Ordering::Relaxed) {
+        return failure(StatusCode::SERVICE_UNAVAILABLE, "工作区正在停止");
+    }
+    let wire_matches = matches!(
+        (cat_model.wire.as_str(), path),
+        ("responses", "/v1/responses")
+            | ("chat_completions", "/v1/chat/completions")
+            | ("messages", "/v1/messages")
+    );
+    if !wire_matches {
+        return failure(StatusCode::BAD_REQUEST, "请求接口与该 CAT 模型协议不匹配");
+    }
+    let config = app.config.read().await.clone();
+    let api_key = match resolve_cat_platform_key(&app, &connection, &config, None).await {
+        Ok(k) => k,
+        Err(err) => return failure(StatusCode::UNAUTHORIZED, err),
+    };
+    let origin = match crate::cat_relay::validate_gateway_url(&connection.base) {
+        Ok(o) => o,
+        Err(err) => return failure(StatusCode::BAD_GATEWAY, err),
+    };
+    let is_stream = body["stream"] == true;
+    let http = match cat_platform_client(&origin, is_stream) {
+        Ok(c) => c,
+        Err(err) => return failure(StatusCode::BAD_GATEWAY, err),
+    };
+    let endpoint_str = format!("{origin}{path}");
+    let endpoint = match Url::parse(&endpoint_str) {
+        Ok(u) => u,
+        Err(err) => return failure(StatusCode::BAD_GATEWAY, err),
+    };
+    body["model"] = json!(cat_model.invoke_model);
+    let bytes = body.to_string().into_bytes();
+    let record = LocalRecord {
+        model: cat_model.model.clone(),
+        source_id: Some(connection.id.clone()),
+        source_label: Some(connection.label.clone()),
+        endpoint: Some(endpoint.authority().to_owned()),
+        upstream_bytes_out: bytes.len() as u64,
+        gateway: false,
+        use_kind: Some(cat_model_use_kind(&cat_model)),
+        ..Default::default()
+    };
+    let mut auth_val = match HeaderValue::from_str(&format!("Bearer {api_key}")) {
+        Ok(v) => v,
+        Err(_) => return failure(StatusCode::BAD_REQUEST, "CAT 买家 API Key 格式无效"),
+    };
+    auth_val.set_sensitive(true);
+    let mut request = http
+        .post(endpoint)
+        .header(header::AUTHORIZATION, auth_val)
+        .header(header::USER_AGENT, "ModelCat/0.2")
+        .header(header::CONTENT_TYPE, "application/json");
+    if path == "/v1/messages" {
+        if let Ok(mut key_hdr) = HeaderValue::from_str(&api_key) {
+            key_hdr.set_sensitive(true);
+            request = request
+                .header("x-api-key", key_hdr)
+                .header("anthropic-version", "2023-06-01");
+        }
+    }
+    let mut request = request.body(bytes);
+    if !is_stream {
+        request = request.timeout(Duration::from_secs(120));
+    }
+    trace_response(app, record, trace, async move {
+        match request.send().await {
+            Ok(upstream) => {
+                if upstream.status().is_redirection() {
+                    return Ok(failure(StatusCode::BAD_GATEWAY, "CAT 平台返回了重定向"));
+                }
+                let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
+                let mut response =
+                    (upstream.status(), Body::from_stream(upstream.bytes_stream())).into_response();
+                if let Some(content_type) = content_type {
+                    response
+                        .headers_mut()
+                        .insert(header::CONTENT_TYPE, content_type);
+                }
+                Ok(response)
+            }
+            Err(err) if err.is_timeout() => {
+                Err(failure(StatusCode::GATEWAY_TIMEOUT, "等待 CAT 平台响应超时"))
+            }
+            Err(_) => Err(failure(StatusCode::BAD_GATEWAY, "无法连接 CAT 平台")),
+        }
+    })
+    .await
+}
+
+pub(crate) async fn forward_cat_platform_gemini(
+    app: Arc<App>,
+    connection: Connection,
+    cat_model: CatModel,
+    method: &str,
+    want_sse: bool,
+    body: Bytes,
+    trace: Option<Uuid>,
+) -> Response {
+    if app.stopping.load(std::sync::atomic::Ordering::Relaxed) {
+        return failure(StatusCode::SERVICE_UNAVAILABLE, "工作区正在停止");
+    }
+    let config = app.config.read().await.clone();
+    let api_key = match resolve_cat_platform_key(&app, &connection, &config, None).await {
+        Ok(k) => k,
+        Err(err) => return failure(StatusCode::UNAUTHORIZED, err),
+    };
+    let origin = match crate::cat_relay::validate_gateway_url(&connection.base) {
+        Ok(o) => o,
+        Err(err) => return failure(StatusCode::BAD_GATEWAY, err),
+    };
+    let is_stream = method == "streamGenerateContent";
+    let http = match cat_platform_client(&origin, is_stream || want_sse) {
+        Ok(c) => c,
+        Err(err) => return failure(StatusCode::BAD_GATEWAY, err),
+    };
+    let encoded_model = encode_path_segment(&cat_model.invoke_model);
+    let url_str = if is_stream || want_sse {
+        format!("{origin}/v1beta/models/{encoded_model}:{method}?alt=sse")
+    } else {
+        format!("{origin}/v1beta/models/{encoded_model}:{method}")
+    };
+    let endpoint = match Url::parse(&url_str) {
+        Ok(u) => u,
+        Err(err) => return failure(StatusCode::BAD_GATEWAY, err),
+    };
+    let record = LocalRecord {
+        model: cat_model.model.clone(),
+        source_id: Some(connection.id.clone()),
+        source_label: Some(connection.label.clone()),
+        endpoint: Some(endpoint.authority().to_owned()),
+        upstream_bytes_out: body.len() as u64,
+        gateway: false,
+        use_kind: Some(cat_model_use_kind(&cat_model)),
+        ..Default::default()
+    };
+    let mut auth_val = match HeaderValue::from_str(&format!("Bearer {api_key}")) {
+        Ok(v) => v,
+        Err(_) => return failure(StatusCode::BAD_REQUEST, "CAT 买家 API Key 格式无效"),
+    };
+    auth_val.set_sensitive(true);
+    let mut goog_val = match HeaderValue::from_str(&api_key) {
+        Ok(v) => v,
+        Err(_) => return failure(StatusCode::BAD_REQUEST, "CAT 买家 API Key 格式无效"),
+    };
+    goog_val.set_sensitive(true);
+    let mut request = http
+        .post(endpoint)
+        .header(header::AUTHORIZATION, auth_val)
+        .header("x-goog-api-key", goog_val)
+        .header(header::USER_AGENT, "ModelCat/0.2")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body);
+    if !is_stream && !want_sse {
+        request = request.timeout(Duration::from_secs(120));
+    }
+    trace_response(app, record, trace, async move {
+        match request.send().await {
+            Ok(upstream) => {
+                if upstream.status().is_redirection() {
+                    return Ok(failure(StatusCode::BAD_GATEWAY, "CAT 平台返回了重定向"));
+                }
+                let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
+                let mut response =
+                    (upstream.status(), Body::from_stream(upstream.bytes_stream())).into_response();
+                if let Some(content_type) = content_type {
+                    response
+                        .headers_mut()
+                        .insert(header::CONTENT_TYPE, content_type);
+                }
+                Ok(response)
+            }
+            Err(err) if err.is_timeout() => {
+                Err(failure(StatusCode::GATEWAY_TIMEOUT, "等待 CAT 平台响应超时"))
+            }
+            Err(_) => Err(failure(StatusCode::BAD_GATEWAY, "无法连接 CAT 平台")),
+        }
+    })
+    .await
 }
 
 async fn forward(
@@ -4492,7 +5930,7 @@ mod tests {
                 let input = |key: &str| ConnectionInput {
                     label: "test".into(), base: format!("http://{address}"),
                     protocol: Protocol::Responses, key: key.into(),
-                    network_policy: None, cat_relay_key: None, enabled: None,
+                    network_policy: None, cat_relay_key: None, enabled: None, cat_key_mode: None,
                 };
                 let save = |key: &str, probe_only| test_and_save(&app, None, input(key), ConnectionTest { probe_only });
                 let response = save("fixture", false).await;
@@ -4534,7 +5972,7 @@ mod tests {
                 let app = App::open_for_mode(true).await.unwrap();
                 let connection = save_connection(&app, None, ConnectionInput { label:"local".into(),
                     base, protocol:Protocol::Responses, key:"fixture".into(),
-                    network_policy: None, cat_relay_key: None, enabled: None }).await.unwrap();
+                    network_policy: None, cat_relay_key: None, enabled: None, cat_key_mode: None }).await.unwrap();
                 let reply = run_trial_with_trace(app, &connection.model_id(0), "long answer", None, false).await;
                 assert_eq!(reply.status(), StatusCode::OK);
                 let body = axum::body::to_bytes(reply.into_body(), 65536).await.unwrap();
@@ -4559,6 +5997,7 @@ mod tests {
                     network_policy: None,
                     cat_relay_key: None,
                     enabled: None,
+                    cat_key_mode: None,
                 };
                 let app = App::open_for_mode(true).await.unwrap();
                 let a = save_connection(&app, None, input("First", &first))
@@ -4655,6 +6094,7 @@ mod tests {
                     network_policy: None,
                     cat_relay_key: None,
                     enabled: None,
+                    cat_key_mode: None,
                 }).await.unwrap();
                 let model = connection.model_id(0);
                 let request = json!({"messages":[{"role":"user","content":"ping"}]});
@@ -4808,6 +6248,9 @@ mod tests {
                             ip_probe_url: Some("http://probe.fixture.invalid/ip".into()),
                         },
                         enabled: true,
+                        private_bridge_enabled: false,
+                        cat_models: vec![],
+                        cat_key_mode: CatKeyMode::Global,
                     }
                 };
 
@@ -4912,6 +6355,7 @@ mod tests {
                         }),
                         cat_relay_key: None,
                         enabled: Some(true),
+                        cat_key_mode: None,
                     },
                 )
                 .await
@@ -4969,6 +6413,9 @@ mod tests {
                             ip_probe_url: None,
                         },
                         enabled: true,
+                        private_bridge_enabled: false,
+                        cat_models: vec![],
+                        cat_key_mode: CatKeyMode::Global,
                     }
                 };
 
@@ -5059,6 +6506,9 @@ mod tests {
                         ip_probe_url: None,
                     },
                     enabled: true,
+                    private_bridge_enabled: false,
+                    cat_models: vec![],
+                    cat_key_mode: CatKeyMode::Global,
                 };
                 persist(&[conn.clone()]).unwrap();
 
@@ -5110,6 +6560,9 @@ mod tests {
                         antigravity: None,
                         network_policy: Default::default(),
                         enabled: true,
+                        private_bridge_enabled: false,
+                        cat_models: vec![],
+                        cat_key_mode: CatKeyMode::Global,
                     }
                 };
                 let conn_a = make_codex("codex-a", "Codex A");
@@ -5259,6 +6712,9 @@ mod tests {
                         antigravity: None,
                         network_policy: Default::default(),
                         enabled: true,
+                        private_bridge_enabled: false,
+                        cat_models: vec![],
+                        cat_key_mode: CatKeyMode::Global,
                     }
                 };
                 let conn_a = make_codex("codex-a", "Codex A");
