@@ -2000,13 +2000,17 @@ async function loadHostCatRelaySettings(probeRegions = true) {
         if (seq !== hostCatRelayLoadSeq || !isHostCatRelayOnline()) return;
         renderHostCatRelayConfig(cfg);
         hostCatRelayLoaded = true;
+        const summaryPromise = loadHostCatAccountSummary();
         if (probeRegions) {
             if (cfg?.ready) {
-                await Promise.all([probeHostCatRelayRegions(), probeHostCatRelayProfile()]);
+                await Promise.all([probeHostCatRelayRegions(), probeHostCatRelayProfile(), summaryPromise]);
             } else {
                 renderHostCatRelayRegionsPills({ ok: false, configured: false, error: '尚未配置全局 CAT 凭据' });
                 renderHostEgressProfile({ ok: false, mode: 'unconfigured', error: '未配置 CAT 网关或鉴权 Key' });
+                await summaryPromise;
             }
+        } else {
+            await summaryPromise;
         }
     } catch (error) {
         if (seq !== hostCatRelayLoadSeq) return;
@@ -2084,9 +2088,11 @@ function syncHostCatRelayPanel(forceLoad = false) {
         setHostEgressConflictNote('');
         updateHostEgressCheckButton();
         setHostCatRelaySaveStatus('');
+        resetHostCatAccountCardOffline();
         return;
     }
     setHostCatRelayControlsDisabled(hostCatRelayBusy);
+    syncHostCatAccountControlsDisabled();
     if (!hostCatRelayWasOnline) {
         hostCatRelayWasOnline = true;
         hostCatRelayLoaded = false;
@@ -2133,7 +2139,7 @@ byId('host-cat-relay-form')?.addEventListener('submit', async event => {
         renderHostCatRelayConfig(updated);
         if (guestReady) sendToGuest({ type: 'cat-relay-changed' });
         if (updated?.ready) {
-            const [probe] = await Promise.all([probeHostCatRelayRegions(), probeHostCatRelayProfile()]);
+            const [probe] = await Promise.all([probeHostCatRelayRegions(), probeHostCatRelayProfile(), loadHostCatAccountSummary()]);
             if (probe?.ok) {
                 const count = Array.isArray(probe.regions) ? probe.regions.length : 0;
                 setHostCatRelaySaveStatus('✓ 已保存并验证通过 · 发现 ' + count + ' 个在线区域', 'ok');
@@ -2144,6 +2150,7 @@ byId('host-cat-relay-form')?.addEventListener('submit', async event => {
         } else {
             renderHostCatRelayRegionsPills({ ok: false, configured: false, error: '尚未配置全局 CAT 凭据' });
             renderHostEgressProfile({ ok: false, mode: 'unconfigured', error: '未配置 CAT 网关或鉴权 Key' });
+            await loadHostCatAccountSummary();
             setHostCatRelaySaveStatus('已保存网关地址（尚未配置 CAT 鉴权 Key）', 'warn');
         }
     } catch (error) {
@@ -2170,11 +2177,12 @@ byId('host-cat-relay-clear-key')?.addEventListener('click', async () => {
         if (guestReady) sendToGuest({ type: 'cat-relay-changed' });
         if (updated?.ready) {
             setHostCatRelaySaveStatus('已清除全局 Key，自动复用绑定节点凭据。', 'ok');
-            await Promise.all([probeHostCatRelayRegions(), probeHostCatRelayProfile()]);
+            await Promise.all([probeHostCatRelayRegions(), probeHostCatRelayProfile(), loadHostCatAccountSummary()]);
         } else {
             setHostCatRelaySaveStatus('已清除全局 CAT 鉴权 Key。');
             renderHostCatRelayRegionsPills({ ok: false, configured: false, error: '尚未配置全局 CAT 凭据' });
             renderHostEgressProfile({ ok: false, mode: 'unconfigured', error: '未配置 CAT 网关或鉴权 Key' });
+            await loadHostCatAccountSummary();
         }
     } catch (error) {
         setHostCatRelaySaveStatus('清除失败：' + String(error), 'error');
@@ -2198,6 +2206,396 @@ byId('host-cat-relay-probe-regions')?.addEventListener('click', () => {
 
 byId('host-egress-seat-check-btn')?.addEventListener('click', () => {
     void runHostCatRelayCheck();
+});
+
+// =========================================================================
+// UNIFIED SETTINGS: CAT ACCOUNT SUMMARY, PRIVATE BRIDGE & NODE BINDING
+// =========================================================================
+let hostCatAccountSummary = null;
+let hostCatAccountSeq = 0;
+let hostCatAccountBusy = false;
+let hostPrivateBridgeBusy = false;
+let hostBindingBusy = false;
+let hostBindingMode = ''; // '' | 'file' | 'paste'
+let hostBindingCandidate = null;
+
+function parseBindingCertificateJson(rawText) {
+    const trimmed = String(rawText || '').trim();
+    if (!trimmed) return { ok: false, empty: true, error: '' };
+    let data;
+    try {
+        data = JSON.parse(trimmed);
+    } catch {
+        return { ok: false, empty: false, error: 'JSON 格式有误，请粘贴完整的节点绑定配置 JSON。' };
+    }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        return { ok: false, empty: false, error: '节点绑定配置必须是 JSON 对象。' };
+    }
+    const required = ['gateway_url', 'node_id', 'node_secret', 'gateway_public_key', 'currency'];
+    if (!required.every(k => typeof data[k] === 'string' && data[k].trim())) {
+        return { ok: false, empty: false, error: '绑定配置缺少必要字段（gateway_url / node_id / node_secret / gateway_public_key / currency）。' };
+    }
+    return {
+        ok: true,
+        data,
+        preview: [data.gateway_url.trim(), data.node_id.trim(), data.currency.trim()].filter(Boolean).join(' · '),
+    };
+}
+
+function setHostCatAccountStatus(text, tone = '') {
+    const el = byId('host-cat-account-status');
+    if (!el) return;
+    const clean = String(text || '').trim();
+    el.textContent = clean;
+    if (tone) el.dataset.tone = tone;
+    else el.removeAttribute('data-tone');
+    el.hidden = !clean;
+}
+
+function setHostBindingPreview(text, tone = '') {
+    const el = byId('host-node-binding-preview');
+    if (!el) return;
+    el.textContent = String(text || '').trim();
+    if (tone) el.dataset.tone = tone;
+    else el.removeAttribute('data-tone');
+}
+
+function syncHostCatAccountControlsDisabled() {
+    const card = byId('host-cat-account-card');
+    if (!card) return;
+    const online = isHostCatRelayOnline();
+    card.dataset.offline = String(!online);
+    const refreshBtn = byId('host-cat-account-refresh');
+    if (refreshBtn) refreshBtn.disabled = !online || hostCatAccountBusy;
+    const toggle = byId('host-private-bridge-toggle');
+    if (toggle) toggle.disabled = !online || hostPrivateBridgeBusy || !hostCatAccountSummary;
+    const importBtn = byId('host-node-binding-import');
+    const pasteBtn = byId('host-node-binding-paste-btn');
+    if (importBtn) importBtn.disabled = !online || hostBindingBusy;
+    if (pasteBtn) pasteBtn.disabled = !online || hostBindingBusy;
+    const confirmBtn = byId('host-node-binding-confirm');
+    const cancelBtn = byId('host-node-binding-cancel');
+    const textarea = byId('host-node-binding-textarea');
+    if (confirmBtn) confirmBtn.disabled = !online || hostBindingBusy || !hostBindingCandidate;
+    if (cancelBtn) cancelBtn.disabled = hostBindingBusy;
+    if (textarea) textarea.disabled = !online || hostBindingBusy;
+}
+
+function closeHostBindingPanel() {
+    hostBindingMode = '';
+    hostBindingCandidate = null;
+    const panel = byId('host-node-binding-panel');
+    const textarea = byId('host-node-binding-textarea');
+    const fileInput = byId('host-node-binding-file');
+    if (panel) panel.hidden = true;
+    if (textarea) {
+        textarea.value = '';
+        textarea.hidden = true;
+        textarea.removeAttribute('aria-invalid');
+    }
+    if (fileInput) fileInput.value = '';
+    setHostBindingPreview('');
+    syncHostCatAccountControlsDisabled();
+}
+
+function resetHostCatAccountCardOffline() {
+    hostCatAccountSeq++;
+    hostCatAccountSummary = null;
+    hostCatAccountBusy = false;
+    hostPrivateBridgeBusy = false;
+    hostBindingBusy = false;
+    closeHostBindingPanel();
+    const balanceEl = byId('host-cat-account-balance');
+    const pillEl = byId('host-cat-account-fallback-pill');
+    const subhint = byId('host-cat-account-subhint');
+    const portalLink = byId('host-cat-account-portal-link');
+    const bridgeSummary = byId('host-private-bridge-summary');
+    const bridgeLabel = byId('host-private-bridge-toggle-label');
+    const bridgeToggle = byId('host-private-bridge-toggle');
+    const bindStatus = byId('host-node-binding-status');
+    if (balanceEl) {
+        balanceEl.textContent = '工作区未启动';
+        balanceEl.dataset.tone = 'muted';
+    }
+    if (pillEl) pillEl.hidden = true;
+    if (subhint) subhint.textContent = '启动工作区后可查看 CAT 余额、防误扣偏好与私有桥接状态。';
+    if (portalLink) portalLink.hidden = true;
+    if (bridgeSummary) bridgeSummary.textContent = '工作区未启动';
+    if (bridgeLabel) bridgeLabel.textContent = '已停止';
+    if (bridgeToggle) bridgeToggle.checked = false;
+    if (bindStatus) bindStatus.textContent = '工作区未启动';
+    setHostCatAccountStatus('');
+    syncHostCatAccountControlsDisabled();
+}
+
+function renderHostCatAccountSummary(summary) {
+    hostCatAccountSummary = summary || null;
+    const balanceEl = byId('host-cat-account-balance');
+    const pillEl = byId('host-cat-account-fallback-pill');
+    const subhint = byId('host-cat-account-subhint');
+    const portalLink = byId('host-cat-account-portal-link');
+    const bridgeSummary = byId('host-private-bridge-summary');
+    const bridgeLabel = byId('host-private-bridge-toggle-label');
+    const bridgeToggle = byId('host-private-bridge-toggle');
+    const bindStatus = byId('host-node-binding-status');
+
+    if (!summary) {
+        if (balanceEl) {
+            balanceEl.textContent = '无法读取 CAT 账户状态';
+            balanceEl.dataset.tone = 'muted';
+        }
+        if (pillEl) pillEl.hidden = true;
+        syncHostCatAccountControlsDisabled();
+        return;
+    }
+
+    const currency = String(summary.currency || 'USD').trim() || 'USD';
+    const gw = String(summary.gateway_url || '').trim().replace(/\/+$/, '');
+    if (portalLink) {
+        if (gw && /^https?:\/\//i.test(gw)) {
+            portalLink.href = gw + '/market';
+            portalLink.hidden = false;
+        } else {
+            portalLink.hidden = true;
+        }
+    }
+
+    if (balanceEl) {
+        if (!summary.configured) {
+            balanceEl.textContent = '未配置买家 Key';
+            balanceEl.dataset.tone = 'muted';
+        } else if (summary.balance_ok) {
+            const eff = typeof summary.remaining_usd === 'number' && Number.isFinite(summary.remaining_usd)
+                ? summary.remaining_usd
+                : (typeof summary.balance_usd === 'number' && Number.isFinite(summary.balance_usd)
+                    ? summary.balance_usd
+                    : null);
+            if (eff !== null) {
+                balanceEl.textContent = '余额 $' + eff.toFixed(2) + ' ' + currency;
+                balanceEl.dataset.tone = '';
+            } else if (summary.unlimited) {
+                balanceEl.textContent = '不限额';
+                balanceEl.dataset.tone = '';
+            } else {
+                balanceEl.textContent = '余额暂时不可用';
+                balanceEl.dataset.tone = 'muted';
+            }
+        } else {
+            balanceEl.textContent = '余额查询失败';
+            balanceEl.dataset.tone = 'muted';
+        }
+    }
+
+    if (pillEl) {
+        if (summary.configured && summary.preferences_ok && summary.allow_paid_fallback === false) {
+            pillEl.textContent = '防误扣已开启（默认）';
+            pillEl.dataset.tone = 'ok';
+            pillEl.hidden = false;
+        } else if (summary.configured && summary.preferences_ok && summary.allow_paid_fallback === true) {
+            pillEl.textContent = '已允许付费兜底';
+            pillEl.dataset.tone = 'warn';
+            pillEl.hidden = false;
+        } else {
+            pillEl.hidden = true;
+        }
+    }
+
+    if (subhint) {
+        if (!summary.configured) {
+            subhint.textContent = '在上方填写并保存全局 CAT 买家 Key 后，即可实时同步余额与防误扣状态。';
+        } else if (summary.preferences_ok) {
+            const parts = [];
+            if (Number.isFinite(summary.self_free_count)) parts.push('自有免费模型 ' + summary.self_free_count + ' 个');
+            if (Number.isFinite(summary.market_paid_count)) parts.push('市场付费模型 ' + summary.market_paid_count + ' 个');
+            subhint.textContent = parts.length
+                ? (parts.join(' · ') + (summary.allow_paid_fallback ? '（自有离线时允许回退付费）' : '（默认仅走自有免费，不自动扣费）'))
+                : '可在 CAT 门户管理余额、API Key 与防误扣兜底策略。';
+        } else {
+            subhint.textContent = '网关未返回防误扣偏好，可点击右侧链接前往 CAT 门户查看。';
+        }
+    }
+
+    const paused = Boolean(summary.private_bridge_paused);
+    const enabledCount = Number(summary.private_bridge_enabled_count || 0);
+    if (bridgeToggle) bridgeToggle.checked = !paused;
+    if (bridgeLabel) bridgeLabel.textContent = paused ? '已暂停' : '已开启';
+    if (bridgeSummary) {
+        bridgeSummary.textContent = (paused ? '已暂停 · ' : '') + '已开启 ' + enabledCount + ' 个连接的私有桥接';
+    }
+
+    if (bindStatus) {
+        if (summary.bound && summary.bound_node_id) {
+            bindStatus.textContent = '已绑定 · ' + summary.bound_node_id + (summary.bound_gateway_url ? ('（' + summary.bound_gateway_url + '）') : '');
+        } else {
+            bindStatus.textContent = '未绑定节点（私有桥接与平台接单需先绑定节点证书）';
+        }
+    }
+
+    syncHostCatAccountControlsDisabled();
+}
+
+async function loadHostCatAccountSummary() {
+    if (!isHostCatRelayOnline()) return null;
+    const seq = ++hostCatAccountSeq;
+    const loadSeq = hostCatRelayLoadSeq;
+    const targetKey = hostCatRelayTargetKey();
+    hostCatAccountBusy = true;
+    syncHostCatAccountControlsDisabled();
+    try {
+        const res = await invoke('host_cat_account_summary', {});
+        if (seq !== hostCatAccountSeq || loadSeq !== hostCatRelayLoadSeq || !isHostCatRelayOnline() || hostCatRelayTargetKey() !== targetKey) {
+            return null;
+        }
+        renderHostCatAccountSummary(res);
+        return res;
+    } catch (error) {
+        if (seq !== hostCatAccountSeq) return null;
+        renderHostCatAccountSummary(null);
+        setHostCatAccountStatus('读取 CAT 账户摘要失败：' + String(error), 'error');
+        return null;
+    } finally {
+        if (seq === hostCatAccountSeq) {
+            hostCatAccountBusy = false;
+            syncHostCatAccountControlsDisabled();
+        }
+    }
+}
+
+byId('host-cat-account-refresh')?.addEventListener('click', () => {
+    if (!isHostCatRelayOnline() || hostCatAccountBusy) return;
+    setHostCatAccountStatus('');
+    void loadHostCatAccountSummary();
+});
+
+byId('host-private-bridge-toggle')?.addEventListener('change', async event => {
+    const toggle = event.currentTarget;
+    if (!isHostCatRelayOnline() || hostPrivateBridgeBusy) return;
+    const nextPaused = !toggle.checked;
+    hostPrivateBridgeBusy = true;
+    syncHostCatAccountControlsDisabled();
+    setHostCatAccountStatus(nextPaused ? '正在暂停私有桥接…' : '正在恢复私有桥接…');
+    try {
+        await invoke('host_private_bridge_pause', { paused: nextPaused });
+        if (hostCatAccountSummary) {
+            hostCatAccountSummary = { ...hostCatAccountSummary, private_bridge_paused: nextPaused };
+            renderHostCatAccountSummary(hostCatAccountSummary);
+        }
+        setHostCatAccountStatus(nextPaused ? '✓ 已暂停私有桥接（不影响公开接单）' : '✓ 已开启私有桥接', 'ok');
+        if (guestReady) sendToGuest({ type: 'cat-relay-changed' });
+        void loadHostCatAccountSummary();
+    } catch (error) {
+        toggle.checked = nextPaused;
+        setHostCatAccountStatus('切换私有桥接失败：' + String(error), 'error');
+    } finally {
+        hostPrivateBridgeBusy = false;
+        syncHostCatAccountControlsDisabled();
+    }
+});
+
+byId('host-node-binding-import')?.addEventListener('click', () => {
+    if (!isHostCatRelayOnline() || hostBindingBusy) return;
+    byId('host-node-binding-file')?.click();
+});
+
+byId('host-node-binding-file')?.addEventListener('change', async event => {
+    const input = event.currentTarget;
+    const file = input.files?.[0];
+    if (!file) return;
+    hostBindingMode = 'file';
+    hostBindingCandidate = null;
+    const panel = byId('host-node-binding-panel');
+    const textarea = byId('host-node-binding-textarea');
+    if (panel) panel.hidden = false;
+    if (textarea) {
+        textarea.hidden = true;
+        textarea.value = '';
+    }
+    setHostBindingPreview('正在读取 ' + file.name + '…');
+    syncHostCatAccountControlsDisabled();
+    try {
+        const text = await file.text();
+        if (input.files?.[0] !== file) return;
+        const parsed = parseBindingCertificateJson(text);
+        if (parsed.ok) {
+            hostBindingCandidate = parsed.data;
+            setHostBindingPreview('待绑定文件：' + file.name + ' · ' + parsed.preview, 'ok');
+        } else {
+            setHostBindingPreview(parsed.error || '文件格式有误，请重新选择节点绑定 JSON。', 'error');
+        }
+    } catch {
+        setHostBindingPreview('无法读取绑定文件，请重试。', 'error');
+    }
+    syncHostCatAccountControlsDisabled();
+});
+
+byId('host-node-binding-paste-btn')?.addEventListener('click', () => {
+    if (!isHostCatRelayOnline() || hostBindingBusy) return;
+    const panel = byId('host-node-binding-panel');
+    const textarea = byId('host-node-binding-textarea');
+    if (!panel || !textarea) return;
+    if (!panel.hidden && hostBindingMode === 'paste') {
+        closeHostBindingPanel();
+        return;
+    }
+    hostBindingMode = 'paste';
+    hostBindingCandidate = null;
+    const fileInput = byId('host-node-binding-file');
+    if (fileInput) fileInput.value = '';
+    panel.hidden = false;
+    textarea.hidden = false;
+    textarea.value = '';
+    textarea.removeAttribute('aria-invalid');
+    setHostBindingPreview('请粘贴从 CAT 门户复制的节点绑定 JSON，校验通过后点击「确认绑定」。');
+    syncHostCatAccountControlsDisabled();
+    textarea.focus();
+});
+
+byId('host-node-binding-textarea')?.addEventListener('input', event => {
+    const textarea = event.currentTarget;
+    const parsed = parseBindingCertificateJson(textarea.value);
+    if (parsed.empty) {
+        hostBindingCandidate = null;
+        textarea.removeAttribute('aria-invalid');
+        setHostBindingPreview('请粘贴从 CAT 门户复制的节点绑定 JSON。');
+    } else if (parsed.ok) {
+        hostBindingCandidate = parsed.data;
+        textarea.removeAttribute('aria-invalid');
+        setHostBindingPreview('校验通过：' + parsed.preview, 'ok');
+    } else {
+        hostBindingCandidate = null;
+        textarea.setAttribute('aria-invalid', 'true');
+        setHostBindingPreview(parsed.error, 'error');
+    }
+    syncHostCatAccountControlsDisabled();
+});
+
+byId('host-node-binding-cancel')?.addEventListener('click', () => {
+    closeHostBindingPanel();
+});
+
+byId('host-node-binding-confirm')?.addEventListener('click', async () => {
+    if (!hostBindingCandidate || hostBindingBusy || !isHostCatRelayOnline()) return;
+    hostBindingBusy = true;
+    setHostBindingPreview('正在绑定节点…');
+    syncHostCatAccountControlsDisabled();
+    try {
+        await invoke('host_bind_node', { binding: hostBindingCandidate });
+        closeHostBindingPanel();
+        setHostCatAccountStatus('✓ 节点绑定已更新', 'ok');
+        if (guestReady) sendToGuest({ type: 'cat-relay-changed' });
+        await loadHostCatRelaySettings(true);
+    } catch (error) {
+        const msg = String(error || '');
+        setHostBindingPreview(
+            msg.includes('drain active requests')
+                ? '请先暂停接单，等待当前请求完成后再重新绑定。'
+                : ('绑定失败：' + (msg || '请核对绑定配置后重试。')),
+            'error'
+        );
+    } finally {
+        hostBindingBusy = false;
+        syncHostCatAccountControlsDisabled();
+    }
 });
 
 // =========================================================================

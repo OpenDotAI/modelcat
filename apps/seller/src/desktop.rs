@@ -440,6 +440,86 @@ async fn host_cat_relay_check(
     .await
 }
 
+#[tauri::command]
+async fn host_cat_account_summary(
+    window: tauri::WebviewWindow,
+    local_host: tauri::State<'_, Arc<LocalHostState>>,
+    vm_state: tauri::State<'_, Arc<vm::VmState>>,
+    connection_id: Option<String>,
+) -> std::result::Result<serde_json::Value, String> {
+    if window.label() != "main" {
+        return Err("请在 ModelCat 主窗口查询 CAT 账户摘要".into());
+    }
+    let path = match connection_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => {
+            let mut url =
+                reqwest::Url::parse("http://localhost/api/cat-platform/account-summary")
+                    .expect("static path");
+            url.query_pairs_mut().append_pair("connection_id", id);
+            match url.query() {
+                Some(q) => format!("/api/cat-platform/account-summary?{q}"),
+                None => "/api/cat-platform/account-summary".to_owned(),
+            }
+        }
+        None => "/api/cat-platform/account-summary".to_owned(),
+    };
+    workspace_api_request(
+        local_host.inner(),
+        vm_state.inner(),
+        reqwest::Method::GET,
+        &path,
+        None,
+        std::time::Duration::from_secs(12),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn host_private_bridge_pause(
+    window: tauri::WebviewWindow,
+    local_host: tauri::State<'_, Arc<LocalHostState>>,
+    vm_state: tauri::State<'_, Arc<vm::VmState>>,
+    paused: bool,
+) -> std::result::Result<serde_json::Value, String> {
+    if window.label() != "main" {
+        return Err("请在 ModelCat 主窗口控制私有桥接开关".into());
+    }
+    workspace_api_request(
+        local_host.inner(),
+        vm_state.inner(),
+        reqwest::Method::PUT,
+        "/api/private-bridge/pause",
+        Some(serde_json::json!({ "paused": paused })),
+        std::time::Duration::from_secs(5),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn host_bind_node(
+    window: tauri::WebviewWindow,
+    local_host: tauri::State<'_, Arc<LocalHostState>>,
+    vm_state: tauri::State<'_, Arc<vm::VmState>>,
+    binding: serde_json::Value,
+) -> std::result::Result<serde_json::Value, String> {
+    if window.label() != "main" {
+        return Err("请在 ModelCat 主窗口绑定节点".into());
+    }
+    workspace_api_request(
+        local_host.inner(),
+        vm_state.inner(),
+        reqwest::Method::POST,
+        "/api/bind",
+        Some(binding),
+        std::time::Duration::from_secs(8),
+    )
+    .await
+}
+
 #[cfg(target_os = "macos")]
 fn choose_macos_project_directory(initial: Option<&str>) -> Result<Option<String>> {
     use anyhow::Context;
@@ -636,6 +716,9 @@ pub fn run() -> Result<()> {
             host_cat_relay_regions,
             host_cat_relay_profile,
             host_cat_relay_check,
+            host_cat_account_summary,
+            host_private_bridge_pause,
+            host_bind_node,
             choose_project_directory,
             vm::vm_default_directory,
             vm::vm_workspace_directory,

@@ -3,11 +3,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ModelCat</title>
-<link rel="stylesheet" href="workspace.css?v=ux14">
+<link rel="stylesheet" href="workspace.css?v=ux15">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <body class="workspace desktop" data-entry="loading">
 <aside class="sidebar" data-shell="host"></aside>
-<script src="navigation.js"></script>
+<script src="navigation.js?v=ux1"></script>
 <div class="desktop-content">
 <nav id="return-bar" aria-label="返回来源页" hidden><button id="context-back" class="quiet-button" type="button" data-icon="back"><span></span></button></nav>
 <div class="desktop-stage">
@@ -164,6 +164,57 @@
                 <div class="host-egress-seat-actions">
                     <button type="button" id="host-egress-seat-check-btn" class="quiet-button" data-icon="refresh" disabled>检测出口</button>
                 </div>
+            </div>
+            <div class="cat-account-card" id="host-cat-account-card" data-offline="true">
+                <div class="cat-account-card-head">
+                    <span class="cat-account-card-title">CAT 账户与私有桥接</span>
+                    <button type="button" id="host-cat-account-refresh" class="quiet-button" data-icon="refresh" disabled>刷新状态</button>
+                </div>
+                <div class="cat-account-row">
+                    <div class="cat-account-row-main">
+                        <div class="cat-account-row-head">
+                            <span class="settings-row-label">CAT 账户</span>
+                            <span id="host-cat-account-balance" class="cat-account-balance" data-tone="muted">尚未读取</span>
+                            <output id="host-cat-account-fallback-pill" class="cat-account-pill" data-tone="idle" hidden></output>
+                        </div>
+                        <small id="host-cat-account-subhint" class="field-hint">配置全局 CAT 买家 Key 后显示实时余额与防误扣路由偏好。</small>
+                    </div>
+                    <div class="cat-account-row-actions">
+                        <a id="host-cat-account-portal-link" class="cat-portal-link" href="https://token.opendot.pro/market" target="_blank" rel="noopener noreferrer" hidden>前往 CAT 门户管理 ↗</a>
+                    </div>
+                </div>
+                <div class="cat-account-row">
+                    <div class="cat-account-row-main">
+                        <span class="settings-row-label">私有桥接（仅本人 OpenAPI）</span>
+                        <small id="host-private-bridge-summary" class="field-hint">工作区未启动</small>
+                    </div>
+                    <div class="cat-account-row-actions">
+                        <label class="cat-account-switch-label" for="host-private-bridge-toggle">
+                            <span id="host-private-bridge-toggle-label">读取中</span>
+                            <input id="host-private-bridge-toggle" type="checkbox" switch role="switch" aria-label="开启私有桥接" disabled>
+                        </label>
+                    </div>
+                </div>
+                <div class="cat-account-row">
+                    <div class="cat-account-row-main">
+                        <span class="settings-row-label">节点绑定</span>
+                        <small id="host-node-binding-status" class="field-hint">未绑定节点</small>
+                    </div>
+                    <div class="cat-account-row-actions">
+                        <input type="file" id="host-node-binding-file" accept="application/json,.json" hidden>
+                        <button type="button" id="host-node-binding-import" class="quiet-button" data-icon="folder" disabled>导入绑定文件</button>
+                        <button type="button" id="host-node-binding-paste-btn" class="quiet-button" data-icon="link" disabled>粘贴绑定配置</button>
+                    </div>
+                    <div id="host-node-binding-panel" class="cat-binding-inline-panel" hidden>
+                        <textarea id="host-node-binding-textarea" class="cat-binding-textarea" placeholder="粘贴从 CAT 门户复制的节点绑定 JSON…" spellcheck="false" autocomplete="off" hidden></textarea>
+                        <p id="host-node-binding-preview" class="cat-binding-preview-line" role="status"></p>
+                        <div class="controls">
+                            <button type="button" id="host-node-binding-confirm" class="primary" data-icon="link" disabled>确认绑定</button>
+                            <button type="button" id="host-node-binding-cancel" class="quiet-button">取消</button>
+                        </div>
+                    </div>
+                </div>
+                <p id="host-cat-account-status" class="cat-account-status-line" role="status" hidden></p>
             </div>
         </div>
         <hr class="settings-divider">
@@ -400,7 +451,7 @@
 <script src="visuals.js?v=ux6"></script>
 <script src="desktop-account.js"></script>
 <script src="vm-monitor.js?v=axes2"></script>
-<script src="desktop.js?v=ux8"></script>
+<script src="desktop.js?v=ux9"></script>
 <script>
 {
     const $ = id => document.getElementById(id);

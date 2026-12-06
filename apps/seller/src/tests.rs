@@ -6760,3 +6760,444 @@ fn bind_accepts_owner_user_id_and_enforces_owner_check_and_private_only_earnings
         });
     });
 }
+
+#[test]
+fn cat_platform_account_summary_covers_global_override_isolation_and_bridge_state() {
+    crate::testenv::with_temp_data_dir("cat-platform-account-summary", || {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            use crate::config::Binding;
+            use crate::state::App;
+            use axum::{
+                body::Body,
+                http::{HeaderMap, Request, StatusCode},
+                response::IntoResponse,
+                routing::get,
+                Json, Router,
+            };
+            use base64::{engine::general_purpose::STANDARD as B64, Engine};
+            use ed25519_dalek::SigningKey;
+            use serde_json::{json, Value};
+            use std::sync::{Arc, Mutex};
+            use tower::ServiceExt;
+
+            let gw_a_auths: Arc<Mutex<Vec<(String, String, String)>>> =
+                Arc::new(Mutex::new(Vec::new()));
+            let gw_a_log_bal = Arc::clone(&gw_a_auths);
+            let gw_a_log_mod = Arc::clone(&gw_a_auths);
+
+            let gw_a_router = Router::new()
+                .route(
+                    "/market/api/balance",
+                    get(move |headers: HeaderMap| {
+                        let log = Arc::clone(&gw_a_log_bal);
+                        async move {
+                            let auth = headers
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
+                            let ua = headers
+                                .get("user-agent")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
+                            log.lock().unwrap().push(("/market/api/balance".into(), auth.clone(), ua));
+                            if auth != "Bearer sk-buyer-global-7788" {
+                                return StatusCode::UNAUTHORIZED.into_response();
+                            }
+                            Json(json!({
+                                "currency": "USD",
+                                "balance_usd": 18.75,
+                                "remaining": 12.5,
+                                "token_unlimited": false
+                            }))
+                            .into_response()
+                        }
+                    }),
+                )
+                .route(
+                    "/market/api/buyer/models",
+                    get(move |headers: HeaderMap| {
+                        let log = Arc::clone(&gw_a_log_mod);
+                        async move {
+                            let auth = headers
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
+                            let ua = headers
+                                .get("user-agent")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
+                            log.lock().unwrap().push(("/market/api/buyer/models".into(), auth.clone(), ua));
+                            if auth != "Bearer sk-buyer-global-7788" {
+                                return StatusCode::UNAUTHORIZED.into_response();
+                            }
+                            Json(json!({
+                                "currency": "USD",
+                                "allow_paid_fallback": false,
+                                "self_free": [
+                                    {"id": "my/gpt-5.4", "canonical_model": "gpt-5.4"},
+                                    {"id": "my/claude-sonnet", "canonical_model": "claude-sonnet"}
+                                ],
+                                "market_paid": [
+                                    {"id": "gpt-5.4", "canonical_model": "gpt-5.4"}
+                                ]
+                            }))
+                            .into_response()
+                        }
+                    }),
+                );
+
+            let gw_a_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let gw_a_origin = format!("http://{}", gw_a_listener.local_addr().unwrap());
+            let gw_a_server = tokio::spawn(async move {
+                let _ = axum::serve(gw_a_listener, gw_a_router).await;
+            });
+
+            let gw_b_auths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let gw_b_log_bal = Arc::clone(&gw_b_auths);
+            let gw_b_log_mod = Arc::clone(&gw_b_auths);
+
+            let gw_b_router = Router::new()
+                .route(
+                    "/market/api/balance",
+                    get(move |headers: HeaderMap| {
+                        let log = Arc::clone(&gw_b_log_bal);
+                        async move {
+                            let auth = headers
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
+                            log.lock().unwrap().push(auth.clone());
+                            if auth != "Bearer sk-buyer-override-4455" {
+                                return StatusCode::UNAUTHORIZED.into_response();
+                            }
+                            Json(json!({
+                                "currency": "USDT",
+                                "unlimited": true
+                            }))
+                            .into_response()
+                        }
+                    }),
+                )
+                .route(
+                    "/market/api/buyer/models",
+                    get(move |headers: HeaderMap| {
+                        let log = Arc::clone(&gw_b_log_mod);
+                        async move {
+                            let auth = headers
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
+                            log.lock().unwrap().push(auth.clone());
+                            if auth != "Bearer sk-buyer-override-4455" {
+                                return StatusCode::UNAUTHORIZED.into_response();
+                            }
+                            Json(json!({
+                                "currency": "USDT",
+                                "allow_paid_fallback": true,
+                                "self_free": [],
+                                "market_paid": [
+                                    {"id": "gpt-5.4"},
+                                    {"id": "claude-sonnet-4"},
+                                    {"id": "gemini-2.5-pro"}
+                                ]
+                            }))
+                            .into_response()
+                        }
+                    }),
+                );
+
+            let gw_b_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let gw_b_origin = format!("http://{}", gw_b_listener.local_addr().unwrap());
+            let gw_b_server = tokio::spawn(async move {
+                let _ = axum::serve(gw_b_listener, gw_b_router).await;
+            });
+
+            let app = App::open().await.unwrap();
+            let signing = SigningKey::from_bytes(&[73u8; 32]);
+            let pubkey_b64 = B64.encode(signing.verifying_key().to_bytes());
+            *app.binding.write().await = Some(Binding {
+                gateway_url: gw_a_origin.clone(),
+                node_id: "node-summary-1".into(),
+                node_secret: "secret-node-only-do-not-leak".into(),
+                gateway_public_key: pubkey_b64,
+                currency: "USD".into(),
+                owner_user_id: Some(7),
+            });
+            {
+                let mut cfg = app.config.write().await;
+                cfg.private_bridge_paused = true;
+                cfg.cat_relay.gateway_url = gw_a_origin.clone();
+            }
+
+            // Seed connections: 2 enabled private-bridge, 1 disabled private-bridge, 1 regular,
+            // plus 2 CatPlatform connections (override on gw_b, and global on gw_b for origin isolation).
+            crate::keychain::set(
+                "node.model_connections",
+                &json!([
+                    {
+                        "id": "pb-conn-1",
+                        "label": "PB One",
+                        "base": "https://api.openai.com/v1/",
+                        "protocol": "chat_completions",
+                        "models": ["gpt-4o"],
+                        "key": "sk-1",
+                        "enabled": true,
+                        "private_bridge_enabled": true
+                    },
+                    {
+                        "id": "pb-conn-2",
+                        "label": "PB Two",
+                        "base": "https://api.anthropic.com/",
+                        "protocol": "messages",
+                        "models": ["claude-sonnet-4-5"],
+                        "key": "sk-2",
+                        "enabled": true,
+                        "private_bridge_enabled": true
+                    },
+                    {
+                        "id": "pb-conn-disabled",
+                        "label": "PB Disabled",
+                        "base": "https://api.openai.com/v1/",
+                        "protocol": "chat_completions",
+                        "models": ["gpt-4o-mini"],
+                        "key": "sk-3",
+                        "enabled": false,
+                        "private_bridge_enabled": true
+                    },
+                    {
+                        "id": "cat-override-b",
+                        "label": "CAT B Override",
+                        "base": gw_b_origin,
+                        "protocol": "cat_platform",
+                        "models": ["gpt-5.4"],
+                        "key": "",
+                        "cat_key_mode": "override",
+                        "enabled": true,
+                        "private_bridge_enabled": false
+                    },
+                    {
+                        "id": "cat-global-wrong-origin",
+                        "label": "CAT B Global",
+                        "base": gw_b_origin,
+                        "protocol": "cat_platform",
+                        "models": ["gpt-5.4"],
+                        "key": "",
+                        "cat_key_mode": "global",
+                        "enabled": true,
+                        "private_bridge_enabled": false
+                    }
+                ])
+                .to_string(),
+            )
+            .unwrap();
+            crate::keychain::set(
+                &crate::connections::cat_platform_key_ref("cat-override-b"),
+                "sk-buyer-override-4455",
+            )
+            .unwrap();
+
+            let router = crate::control::router(Arc::clone(&app));
+
+            // 1. No global buyer key configured -> MUST NOT fall back to binding.node_secret!
+            let resp1 = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/cat-platform/account-summary")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp1.status(), StatusCode::OK);
+            let raw1 = String::from_utf8(
+                axum::body::to_bytes(resp1.into_body(), usize::MAX)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert!(!raw1.contains("secret-node-only-do-not-leak"));
+            let v1: Value = serde_json::from_str(&raw1).unwrap();
+            assert_eq!(v1["configured"], json!(false));
+            assert_eq!(v1["gateway_url"], json!(gw_a_origin));
+            assert_eq!(v1["balance_ok"], json!(false));
+            assert_eq!(v1["preferences_ok"], json!(false));
+            assert_eq!(v1["bound"], json!(true));
+            assert_eq!(v1["bound_node_id"], json!("node-summary-1"));
+            assert_eq!(v1["bound_gateway_url"], json!(gw_a_origin));
+            assert_eq!(v1["private_bridge_paused"], json!(true));
+            assert_eq!(v1["private_bridge_enabled_count"], json!(2));
+            assert!(
+                gw_a_auths.lock().unwrap().is_empty(),
+                "account-summary must NEVER call upstream with binding.node_secret"
+            );
+
+            // 2. Configure global buyer key for gw_a and unpause private bridge.
+            crate::keychain::set(
+                crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF,
+                "sk-buyer-global-7788",
+            )
+            .unwrap();
+            crate::keychain::set(
+                crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF,
+                &gw_a_origin,
+            )
+            .unwrap();
+            let unpause = router
+                .clone()
+                .oneshot(
+                    Request::put("/api/private-bridge/pause")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({"paused": false}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(unpause.status(), StatusCode::OK);
+
+            let resp2 = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/cat-platform/account-summary")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp2.status(), StatusCode::OK);
+            let raw2 = String::from_utf8(
+                axum::body::to_bytes(resp2.into_body(), usize::MAX)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert!(!raw2.contains("sk-buyer-global-7788"));
+            assert!(!raw2.contains("secret-node-only-do-not-leak"));
+            let v2: Value = serde_json::from_str(&raw2).unwrap();
+            assert_eq!(v2["configured"], json!(true));
+            assert_eq!(v2["balance_ok"], json!(true));
+            assert_eq!(v2["balance_usd"], json!(18.75));
+            assert_eq!(v2["remaining_usd"], json!(12.5));
+            assert_eq!(v2["unlimited"], json!(false));
+            assert_eq!(v2["currency"], json!("USD"));
+            assert_eq!(v2["preferences_ok"], json!(true));
+            assert_eq!(v2["allow_paid_fallback"], json!(false));
+            assert_eq!(v2["self_free_count"], json!(2));
+            assert_eq!(v2["market_paid_count"], json!(1));
+            assert_eq!(v2["private_bridge_paused"], json!(false));
+            assert_eq!(v2["private_bridge_enabled_count"], json!(2));
+            {
+                let calls = gw_a_auths.lock().unwrap();
+                assert_eq!(calls.len(), 2);
+                assert!(calls.iter().all(|(_, auth, ua)| {
+                    auth == "Bearer sk-buyer-global-7788" && ua == "ModelCat/0.2"
+                }));
+            }
+
+            // 3. Per-connection Override key on gw_b.
+            let resp3 = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/cat-platform/account-summary?connection_id=cat-override-b")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp3.status(), StatusCode::OK);
+            let raw3 = String::from_utf8(
+                axum::body::to_bytes(resp3.into_body(), usize::MAX)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert!(!raw3.contains("sk-buyer-override-4455"));
+            assert!(!raw3.contains("sk-buyer-global-7788"));
+            let v3: Value = serde_json::from_str(&raw3).unwrap();
+            assert_eq!(v3["configured"], json!(true));
+            assert_eq!(v3["gateway_url"], json!(gw_b_origin));
+            assert_eq!(v3["balance_ok"], json!(true));
+            assert_eq!(v3["unlimited"], json!(true));
+            assert_eq!(v3["currency"], json!("USDT"));
+            assert_eq!(v3["preferences_ok"], json!(true));
+            assert_eq!(v3["allow_paid_fallback"], json!(true));
+            assert_eq!(v3["self_free_count"], json!(0));
+            assert_eq!(v3["market_paid_count"], json!(3));
+            {
+                let calls = gw_b_auths.lock().unwrap();
+                assert_eq!(calls.len(), 2);
+                assert!(calls.iter().all(|a| a == "Bearer sk-buyer-override-4455"));
+            }
+
+            // 4. Origin isolation: Global mode connection targeting gw_b MUST NOT send gw_a global key!
+            gw_b_auths.lock().unwrap().clear();
+            let resp4 = router
+                .clone()
+                .oneshot(
+                    Request::get(
+                        "/api/cat-platform/account-summary?connection_id=cat-global-wrong-origin",
+                    )
+                    .header("authorization", format!("Bearer {}", app.token))
+                    .body(Body::empty())
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp4.status(), StatusCode::OK);
+            let v4: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp4.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(v4["configured"], json!(false));
+            assert_eq!(v4["gateway_url"], json!(gw_b_origin));
+            assert_eq!(v4["balance_ok"], json!(false));
+            assert!(
+                gw_b_auths.lock().unwrap().is_empty(),
+                "origin-mismatched global CAT key must NEVER be sent to gw_b"
+            );
+
+            // 5. Unknown & non-CAT connection IDs return 404 / 400.
+            let resp_missing = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/cat-platform/account-summary?connection_id=does-not-exist")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp_missing.status(), StatusCode::NOT_FOUND);
+
+            let resp_non_cat = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/cat-platform/account-summary?connection_id=pb-conn-1")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp_non_cat.status(), StatusCode::BAD_REQUEST);
+
+            gw_a_server.abort();
+            gw_b_server.abort();
+        });
+    });
+}

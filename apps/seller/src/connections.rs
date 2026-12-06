@@ -418,6 +418,177 @@ pub(crate) fn cat_platform_client(origin: &str, streaming: bool) -> Result<Clien
     Ok(builder.build()?)
 }
 
+pub(crate) fn cat_platform_summary_client(origin: &str) -> Result<Client> {
+    let parsed = Url::parse(origin.trim()).map_err(|_| anyhow!("CAT 网关地址无效"))?;
+    let loopback = matches!(
+        parsed.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]")
+    );
+    Ok(Client::builder()
+        .https_only(!loopback)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(8))
+        .build()?)
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct CatPlatformRemoteSummary {
+    pub(crate) balance_ok: bool,
+    pub(crate) balance_usd: Option<f64>,
+    pub(crate) remaining_usd: Option<f64>,
+    pub(crate) unlimited: bool,
+    pub(crate) currency: String,
+    pub(crate) preferences_ok: bool,
+    pub(crate) allow_paid_fallback: Option<bool>,
+    pub(crate) self_free_count: usize,
+    pub(crate) market_paid_count: usize,
+}
+
+async fn read_bounded_json_response(response: reqwest::Response, max_bytes: usize) -> Option<Value> {
+    if !response.status().is_success() {
+        return None;
+    }
+    let mut stream = response.bytes_stream();
+    let mut data = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else {
+            return None;
+        };
+        if data.len().saturating_add(chunk.len()) > max_bytes {
+            return None;
+        }
+        data.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&data).ok()
+}
+
+pub(crate) async fn fetch_cat_platform_remote_summary(
+    origin: &str,
+    api_key: &str,
+) -> Result<CatPlatformRemoteSummary> {
+    let normalized_origin = crate::cat_relay::validate_gateway_url(origin)
+        .map_err(anyhow::Error::msg)?;
+    let http = cat_platform_summary_client(&normalized_origin)?;
+    let balance_url = format!("{normalized_origin}/market/api/balance");
+    let models_url = format!("{normalized_origin}/market/api/buyer/models");
+
+    let balance_fut = async {
+        let resp = http
+            .get(&balance_url)
+            .bearer_auth(api_key)
+            .header(header::USER_AGENT, "ModelCat/0.2")
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+            .ok()?;
+        read_bounded_json_response(resp, 256 * 1024).await
+    };
+    let models_fut = async {
+        let resp = http
+            .get(&models_url)
+            .bearer_auth(api_key)
+            .header(header::USER_AGENT, "ModelCat/0.2")
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+            .ok()?;
+        read_bounded_json_response(resp, MAX_CATALOG_BYTES).await
+    };
+
+    let (balance_json, models_json) = tokio::join!(balance_fut, models_fut);
+
+    let mut summary = CatPlatformRemoteSummary {
+        currency: "USD".to_owned(),
+        ..Default::default()
+    };
+
+    let mut balance_currency: Option<String> = None;
+    if let Some(v) = balance_json.as_ref().filter(|v| v.is_object()) {
+        summary.balance_ok = true;
+        summary.balance_usd = v
+            .get("balance_usd")
+            .or_else(|| v.get("total_available"))
+            .and_then(Value::as_f64)
+            .filter(|n| n.is_finite());
+        summary.remaining_usd = v
+            .get("remaining")
+            .or_else(|| v.get("remaining_usd"))
+            .and_then(Value::as_f64)
+            .filter(|n| n.is_finite());
+        summary.unlimited = v
+            .get("unlimited")
+            .or_else(|| v.get("token_unlimited"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        balance_currency = v
+            .get("currency")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
+
+    let mut models_currency: Option<String> = None;
+    if let Some(v) = models_json.as_ref().filter(|v| v.is_object()) {
+        summary.allow_paid_fallback = v.get("allow_paid_fallback").and_then(Value::as_bool);
+        summary.preferences_ok = summary.allow_paid_fallback.is_some();
+        if v.get("self_free").is_some() || v.get("market_paid").is_some() {
+            summary.self_free_count = v
+                .get("self_free")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            summary.market_paid_count = v
+                .get("market_paid")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+        } else if let Some(rows) = v
+            .get("models")
+            .and_then(Value::as_array)
+            .or_else(|| v.get("data").and_then(Value::as_array))
+        {
+            for row in rows {
+                let lane = row
+                    .get("lane")
+                    .or_else(|| row.get("source"))
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase());
+                let invoke = row
+                    .get("invoke_model")
+                    .or_else(|| row.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let is_self_free = matches!(
+                    lane.as_deref(),
+                    Some("self_free" | "private_self" | "private-self" | "self")
+                ) || invoke.starts_with("my/")
+                    || row.get("self_free").and_then(Value::as_bool) == Some(true)
+                    || row.get("free").and_then(Value::as_bool) == Some(true);
+                if is_self_free {
+                    summary.self_free_count += 1;
+                } else {
+                    summary.market_paid_count += 1;
+                }
+            }
+        }
+        models_currency = v
+            .get("currency")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
+
+    if let Some(cur) = balance_currency.or(models_currency) {
+        summary.currency = cur;
+    }
+
+    Ok(summary)
+}
+
 pub(crate) fn cat_model_use_kind(model: &CatModel) -> UseKind {
     match model.source {
         CatModelSource::SelfFree => UseKind::CatBuyerSelfFree,
@@ -3690,6 +3861,23 @@ pub(crate) async fn reset_all_private_bridges(app: &App) -> Result<usize> {
         persist(&entries)?;
     }
     Ok(changed)
+}
+
+pub(crate) async fn private_bridge_enabled_count(app: &App, cfg: &Config) -> usize {
+    let entries = match saved() {
+        Ok(list) => list,
+        Err(_) => return 0,
+    };
+    let origin_ctx = build_private_bridge_origin_ctx(app, cfg, None).await;
+    entries
+        .into_iter()
+        .filter(|conn| {
+            conn.enabled
+                && conn.private_bridge_enabled
+                && conn.protocol != Protocol::CatPlatform
+                && check_private_bridge_origin_with_ctx(conn, &origin_ctx).is_ok()
+        })
+        .count()
 }
 
 fn is_valid_private_bridge_model_name(canonical: &str) -> bool {

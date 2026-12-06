@@ -510,6 +510,96 @@
         return box;
     }
 
+    const CAT_SUMMARY_TTL_MS = 60_000;
+    const catAccountSummaries = new Map();
+
+    function populateCatSummaryPills(container, summary) {
+        if (!container) return;
+        container.replaceChildren();
+        if (!summary || !summary.configured) return;
+
+        if (summary.balance_ok) {
+            const eff = typeof summary.remaining_usd === 'number' && Number.isFinite(summary.remaining_usd)
+                ? summary.remaining_usd
+                : (typeof summary.balance_usd === 'number' && Number.isFinite(summary.balance_usd)
+                    ? summary.balance_usd
+                    : null);
+            const currency = String(summary.currency || 'USD').trim() || 'USD';
+            if (eff !== null) {
+                const pill = node('span', '余额 $' + eff.toFixed(2));
+                pill.className = 'cat-summary-pill';
+                pill.dataset.kind = 'balance';
+                pill.title = 'CAT 账户可用余额：$' + eff.toFixed(2) + ' ' + currency;
+                container.append(pill);
+            } else if (summary.unlimited) {
+                const pill = node('span', '不限额');
+                pill.className = 'cat-summary-pill';
+                pill.dataset.kind = 'balance';
+                pill.title = 'CAT 账户当前不限额';
+                container.append(pill);
+            }
+        }
+
+        if (summary.preferences_ok && typeof summary.allow_paid_fallback === 'boolean') {
+            const allowPaid = summary.allow_paid_fallback;
+            const pill = node('span', allowPaid ? '允许付费兜底' : '防误扣已开启');
+            pill.className = 'cat-summary-pill';
+            pill.dataset.kind = allowPaid ? 'fallback-paid' : 'fallback-safe';
+            pill.title = allowPaid
+                ? '自有通道不可用时允许自动回退到 CAT 付费市场并扣费'
+                : '默认仅使用自有免费通道，不自动回退付费市场';
+            container.append(pill);
+        }
+    }
+
+    function updateRenderedCatSummaryPills(connectionId) {
+        const entry = catAccountSummaries.get(connectionId);
+        if (!entry?.data) return;
+        const selector = '.cat-summary-pills[data-cat-summary-id="' + CSS.escape(connectionId) + '"]';
+        for (const el of list.querySelectorAll(selector)) {
+            populateCatSummaryPills(el, entry.data);
+        }
+    }
+
+    async function ensureCatAccountSummary(connectionId, force = false) {
+        if (!api || !connectionId) return null;
+        const prev = catAccountSummaries.get(connectionId);
+        if (!force && prev && (prev.pending || (Date.now() - prev.fetchedAt < CAT_SUMMARY_TTL_MS))) {
+            return prev.data || null;
+        }
+        const seq = (prev?.seq || 0) + 1;
+        catAccountSummaries.set(connectionId, {
+            data: prev?.data || null,
+            fetchedAt: prev?.fetchedAt || 0,
+            pending: true,
+            seq,
+        });
+        try {
+            const data = await api('/api/cat-platform/account-summary?connection_id=' + encodeURIComponent(connectionId));
+            const cur = catAccountSummaries.get(connectionId);
+            if (!cur || cur.seq !== seq) return data;
+            catAccountSummaries.set(connectionId, {
+                data,
+                fetchedAt: Date.now(),
+                pending: false,
+                seq,
+            });
+            updateRenderedCatSummaryPills(connectionId);
+            return data;
+        } catch {
+            const cur = catAccountSummaries.get(connectionId);
+            if (cur && cur.seq === seq) {
+                catAccountSummaries.set(connectionId, {
+                    data: cur.data || null,
+                    fetchedAt: Date.now(),
+                    pending: false,
+                    seq,
+                });
+            }
+            return null;
+        }
+    }
+
     async function runConnectionTest(connection, control) {
         if (testingConnections.has(connection.id)) return;
         testingConnections.add(connection.id);
@@ -519,6 +609,9 @@
             testResults.set(connection.id, { result, at: Date.now() });
             if (result.ok) {
                 confirmChange(connection.label + ' 测试通过' + (result.ttft_ms != null ? ' · TTFT ' + duration(result.ttft_ms) : ''));
+            }
+            if (isCatPlatform(connection)) {
+                void ensureCatAccountSummary(connection.id, true);
             }
         } catch (error) {
             testResults.set(connection.id, { error: error.message, at: Date.now() });
@@ -719,6 +812,12 @@
                     ? ('独立买家 Key' + (connection.cat_key_masked ? ' · ' + connection.cat_key_masked : ''))
                     : ('复用全局 Key' + (connection.cat_key_masked ? ' · ' + connection.cat_key_masked : ''));
                 metaRow.append(Object.assign(node('span', keyModeLabel), { className: 'meta-chip' }));
+                const summaryPills = document.createElement('span');
+                summaryPills.className = 'cat-summary-pills';
+                summaryPills.dataset.catSummaryId = connection.id;
+                populateCatSummaryPills(summaryPills, catAccountSummaries.get(connection.id)?.data);
+                metaRow.append(summaryPills);
+                void ensureCatAccountSummary(connection.id, false);
             } else if (isAntigravity(connection)) {
                 if (connection.antigravity_meta?.email) {
                     metaRow.append(Object.assign(node('span', connection.antigravity_meta.email), { className: 'meta-chip' }));
@@ -802,6 +901,9 @@
                 renderConnections();
                 try {
                     await api('/api/connections/' + connection.id + '/check', {});
+                    if (isCatPlatform(connection)) {
+                        void ensureCatAccountSummary(connection.id, true);
+                    }
                     await refresh();
                     confirmChange(connection.label + ' 模型列表已刷新');
                 } finally {
@@ -1017,18 +1119,33 @@
         else drawerCatQuickFeedback.removeAttribute('data-tone');
     }
 
+    function syncDrawerCatQuickKeyToggle() {
+        if (!drawerCatQuickKey || !drawerCatQuickKeyToggle) return;
+        const hasValue = drawerCatQuickKey.value.length > 0;
+        if (!hasValue && drawerCatQuickKey.type !== 'password') {
+            showDrawerCatQuickKey(false);
+        }
+        drawerCatQuickKeyToggle.hidden = !hasValue;
+        drawerCatQuickKeyToggle.disabled = drawerCatQuickKey.disabled || !hasValue;
+    }
+
     function showDrawerCatQuickKey(visible) {
         if (!drawerCatQuickKey || !drawerCatQuickKeyToggle) return;
-        drawerCatQuickKey.type = visible ? 'text' : 'password';
-        const label = visible ? '隐藏 CAT 鉴权 Key' : '显示 CAT 鉴权 Key';
+        const effective = Boolean(visible) && drawerCatQuickKey.value.length > 0;
+        drawerCatQuickKey.type = effective ? 'text' : 'password';
+        const label = effective ? '隐藏 CAT 鉴权 Key' : '显示 CAT 鉴权 Key';
         drawerCatQuickKeyToggle.title = label;
         drawerCatQuickKeyToggle.setAttribute('aria-label', label);
-        drawerCatQuickKeyToggle.setAttribute('aria-pressed', String(Boolean(visible)));
-        window.modelcatVisuals.setIcon(drawerCatQuickKeyToggle, visible ? 'eyeOff' : 'eye');
+        drawerCatQuickKeyToggle.setAttribute('aria-pressed', String(effective));
+        window.modelcatVisuals.setIcon(drawerCatQuickKeyToggle, effective ? 'eyeOff' : 'eye');
     }
+    drawerCatQuickKey?.addEventListener('input', syncDrawerCatQuickKeyToggle);
     drawerCatQuickKeyToggle?.addEventListener('click', () => {
-        showDrawerCatQuickKey(drawerCatQuickKey.type === 'password');
+        if (drawerCatQuickKey && !drawerCatQuickKey.disabled && drawerCatQuickKey.value.length > 0) {
+            showDrawerCatQuickKey(drawerCatQuickKey.type === 'password');
+        }
     });
+    syncDrawerCatQuickKeyToggle();
 
     function setPolicyDisabled(disabled) {
         networkPolicyBox.dataset.disabled = String(Boolean(disabled));
@@ -1039,6 +1156,7 @@
             const hasRealRegion = [...catRegionSelect.options].some(opt => !opt.disabled && opt.value);
             catRegionSelect.disabled = !hasRealRegion;
         }
+        syncDrawerCatQuickKeyToggle();
     }
 
     function renderDrawerCatStatusAndRegions() {
@@ -1261,6 +1379,7 @@
             catRelayConfig = updated;
             drawerCatQuickKey.value = '';
             showDrawerCatQuickKey(false);
+            syncDrawerCatQuickKeyToggle();
             formError.textContent = '';
             drawerCatQuickOpen = true;
             onCatRelayConfigChangedCb?.();
@@ -1386,6 +1505,7 @@
         drawerCatQuickConfig.hidden = true;
         drawerCatQuickKey.value = '';
         showDrawerCatQuickKey(false);
+        syncDrawerCatQuickKeyToggle();
         setDrawerCatQuickFeedback('');
         proxyUrlInput.value = mode === 'dedicated_proxy' ? (policy?.proxy_url || '') : '';
         strictLockInput.checked = policy?.strict_egress_lock ?? defaultStrict;
@@ -2303,6 +2423,7 @@
             showAgyCallback(false);
             showCodexCallback(false);
             showDrawerCatQuickKey(false);
+            syncDrawerCatQuickKeyToggle();
         },
         afterClose: finishForm
     });
@@ -2318,6 +2439,8 @@
     function finishForm(restoreFocus) {
         const origin = wizardTrigger?.isConnected ? wizardTrigger : (rowSummary(editing) || addConnectionBtn);
         form.reset();
+        syncKeyToggle();
+        syncDrawerCatQuickKeyToggle();
         editing = '';
         agySecretHint.hidden = true;
         if (typePicker) typePicker.hidden = true;
@@ -2461,6 +2584,7 @@
                     value = await saveWhenReachable(endpoint, payload, sessionSeq);
                 }
                 if (!value) return;
+                if (value.id) catAccountSummaries.delete(value.id);
                 if (sessionSeq !== formSessionSeq) {
                     await refresh();
                     confirmChange((wasEditing ? '已保存 ' : '已添加 ') + value.label + ' · ' + (value.models?.length || 0) + ' 个模型');
@@ -2875,6 +2999,10 @@
         invalidateCatRelay() {
             catRelayLoaded = false;
             catRelayPrefetched = false;
+            catAccountSummaries.clear();
+            for (const conn of connections) {
+                if (isCatPlatform(conn)) void ensureCatAccountSummary(conn.id, true);
+            }
             if (wizard.open && egressModeSelect.value === 'cat_relay') {
                 void loadDrawerCatRelay(true);
             }

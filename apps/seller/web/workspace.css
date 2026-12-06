@@ -4731,3 +4731,261 @@ input, textarea { caret-color: var(--input-focus); }
     color: var(--muted);
     font-variant-numeric: tabular-nums;
 }
+
+/* JSON config modal spacing */
+#config-editor .net-content .controls,
+#json-editor + .controls,
+.net-content textarea + .controls {
+    margin-top: 12px;
+}
+
+/* Billing unbound helper text next to disabled withdraw button */
+.withdraw-unbound-hint {
+    font-size: .8rem;
+    font-weight: 520;
+    color: var(--muted);
+    white-space: nowrap;
+}
+.withdraw-unbound-hint[hidden] {
+    display: none;
+}
+
+/* Unified CAT Account & Private Bridge inset card (Settings: vm.html & index.html) */
+.cat-account-card {
+    display: grid;
+    gap: 0;
+    margin-top: .7rem;
+    border-radius: 10px;
+    border: 1px solid color-mix(in srgb, var(--border) 88%, transparent);
+    background: color-mix(in srgb, var(--canvas) 74%, var(--surface));
+    overflow: hidden;
+}
+.cat-account-card[data-offline="true"] {
+    opacity: .72;
+}
+.cat-account-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: .5rem;
+    padding: .62rem .95rem;
+    border-bottom: 1px solid color-mix(in srgb, var(--border) 78%, transparent);
+    background: color-mix(in srgb, var(--surface) 60%, transparent);
+}
+.cat-account-card-title {
+    font-size: .84rem;
+    font-weight: 620;
+    color: var(--ink);
+    letter-spacing: .01em;
+}
+.cat-account-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: .55rem .9rem;
+    padding: .72rem .95rem;
+}
+.cat-account-row + .cat-account-row {
+    border-top: 1px solid color-mix(in srgb, var(--border) 72%, transparent);
+}
+.cat-account-row-main {
+    display: grid;
+    gap: .22rem;
+    min-width: 0;
+    flex: 1 1 16rem;
+}
+.cat-account-row-head {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: .4rem .55rem;
+}
+.cat-account-balance {
+    font-size: .92rem;
+    font-weight: 620;
+    color: var(--ink);
+    font-variant-numeric: tabular-nums;
+}
+.cat-account-balance[data-tone="muted"] {
+    color: var(--muted);
+    font-weight: 540;
+}
+.cat-account-pill {
+    display: inline-flex;
+    align-items: center;
+    width: fit-content;
+    padding: .14rem .56rem;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--muted);
+    font-size: .76rem;
+    font-weight: 600;
+    line-height: 1.35;
+    white-space: nowrap;
+}
+.cat-account-pill[data-tone="ok"] {
+    border-color: color-mix(in srgb, var(--signal) 44%, var(--border));
+    background: color-mix(in srgb, var(--signal) 12%, var(--surface));
+    color: var(--signal);
+}
+.cat-account-pill[data-tone="warn"] {
+    border-color: color-mix(in srgb, var(--pending) 48%, var(--border));
+    background: color-mix(in srgb, var(--pending) 13%, var(--surface));
+    color: var(--pending);
+}
+.cat-account-pill[hidden] {
+    display: none;
+}
+.cat-portal-link {
+    display: inline-flex;
+    align-items: center;
+    gap: .2rem;
+    font-size: .82rem;
+    font-weight: 580;
+    color: var(--accent);
+    text-decoration: none;
+    white-space: nowrap;
+}
+.cat-portal-link:hover {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+}
+.cat-portal-link[hidden] {
+    display: none;
+}
+.cat-account-row-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: .45rem;
+    flex: none;
+    margin-inline-start: auto;
+}
+.cat-account-switch-label {
+    display: inline-flex;
+    align-items: center;
+    gap: .5rem;
+    font-size: .82rem;
+    font-weight: 540;
+    color: var(--muted);
+    cursor: pointer;
+}
+.cat-binding-inline-panel {
+    width: 100%;
+    display: grid;
+    gap: .55rem;
+    padding-top: .5rem;
+    margin-top: .25rem;
+    border-top: 1px dashed color-mix(in srgb, var(--border) 82%, transparent);
+}
+.cat-binding-inline-panel[hidden] {
+    display: none;
+}
+.cat-binding-textarea {
+    width: 100%;
+    min-height: 6.4rem;
+    resize: vertical;
+    padding: .65rem .78rem;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: .78rem;
+    line-height: 1.48;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--ink);
+}
+.cat-binding-textarea[aria-invalid="true"] {
+    border-color: var(--danger);
+}
+.cat-binding-preview-line {
+    margin: 0;
+    font-size: .81rem;
+    line-height: 1.42;
+    color: var(--muted);
+    overflow-wrap: anywhere;
+}
+.cat-binding-preview-line[data-tone="ok"] {
+    color: var(--signal);
+}
+.cat-binding-preview-line[data-tone="error"] {
+    color: var(--danger);
+}
+.cat-binding-preview-line:empty {
+    display: none;
+}
+.cat-account-status-line {
+    margin: 0;
+    padding: 0 .95rem .72rem;
+    font-size: .82rem;
+    line-height: 1.4;
+    color: var(--muted);
+}
+.cat-account-status-line[data-tone="ok"] {
+    color: var(--signal);
+}
+.cat-account-status-line[data-tone="warn"] {
+    color: var(--pending);
+}
+.cat-account-status-line[data-tone="error"] {
+    color: var(--danger);
+}
+.cat-account-status-line:empty,
+.cat-account-status-line[hidden] {
+    display: none;
+}
+
+/* CAT Platform connection card live balance & anti-surprise-billing pills */
+.cat-summary-pills {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: .32rem;
+}
+.cat-summary-pills:empty {
+    display: none;
+}
+.cat-summary-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: .08rem .48rem;
+    border-radius: 999px;
+    font-size: .73rem;
+    font-weight: 580;
+    line-height: 1.38;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+    border: 1px solid var(--border);
+    background: color-mix(in srgb, var(--ink) 4%, var(--surface));
+    color: var(--ink);
+}
+.cat-summary-pill[data-kind="balance"] {
+    color: var(--ink);
+    border-color: color-mix(in srgb, var(--accent) 32%, var(--border));
+    background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+}
+.cat-summary-pill[data-kind="fallback-safe"] {
+    color: var(--signal);
+    border-color: color-mix(in srgb, var(--signal) 42%, var(--border));
+    background: color-mix(in srgb, var(--signal) 10%, var(--surface));
+}
+.cat-summary-pill[data-kind="fallback-paid"] {
+    color: var(--pending);
+    border-color: color-mix(in srgb, var(--pending) 46%, var(--border));
+    background: color-mix(in srgb, var(--pending) 12%, var(--surface));
+}
+
+/* Seller Node Binding inline paste panel */
+.binding-paste-panel {
+    display: grid;
+    gap: .55rem;
+    margin-top: .75rem;
+    padding: .75rem .85rem;
+    border-radius: 10px;
+    border: 1px solid color-mix(in srgb, var(--border) 86%, transparent);
+    background: color-mix(in srgb, var(--canvas) 70%, var(--surface));
+}
+.binding-paste-panel[hidden] {
+    display: none;
+}

@@ -61,6 +61,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/cat-relay/regions", get(cat_relay_regions))
         .route("/api/cat-relay/profile", get(cat_relay_profile))
         .route("/api/cat-relay/check", post(cat_relay_check))
+        .route("/api/cat-platform/account-summary", get(cat_platform_account_summary))
         .route("/api/bind", post(bind))
         .route("/api/import", post(import))
         .route("/api/models/discover", post(discover))
@@ -824,6 +825,107 @@ async fn cat_relay_regions(
 
     let result = crate::cat_relay::fetch_live_regions(&target_gateway, &token).await;
     Json(result).into_response()
+}
+
+#[derive(serde::Deserialize, Default)]
+struct CatPlatformAccountSummaryQuery {
+    connection_id: Option<String>,
+}
+
+async fn cat_platform_account_summary(
+    State(app): State<Arc<App>>,
+    Query(query): Query<CatPlatformAccountSummaryQuery>,
+) -> Response {
+    let cfg = app.config.read().await.clone();
+    let binding = app.binding.read().await.clone();
+    let bound = binding.is_some();
+    let bound_node_id = binding.as_ref().map(|b| b.node_id.clone());
+    let bound_gateway_url = binding.as_ref().and_then(|b| {
+        crate::cat_relay::validate_gateway_url(&b.gateway_url)
+            .ok()
+            .or_else(|| {
+                let s = b.gateway_url.trim();
+                (!s.is_empty()).then(|| s.to_owned())
+            })
+    });
+    let private_bridge_paused = cfg.private_bridge_paused;
+    let private_bridge_enabled_count = connections::private_bridge_enabled_count(&app, &cfg).await;
+
+    let (gateway_url, maybe_key) = if let Some(conn_id) = query
+        .connection_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let conn = match connections::find_by_id(conn_id) {
+            Ok(c) => c,
+            Err(_) => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({"error": "连接不存在"})),
+                )
+                    .into_response();
+            }
+        };
+        if conn.protocol != connections::Protocol::CatPlatform {
+            return error("此连接不是 CAT 平台连接");
+        }
+        let origin = match crate::cat_relay::validate_gateway_url(&conn.base) {
+            Ok(normalized) => normalized,
+            Err(reason) => return error(reason),
+        };
+        // Strictly honors Global vs Override and origin isolation; never falls back to binding.node_secret.
+        let key = connections::resolve_cat_platform_key(&app, &conn, &cfg, None)
+            .await
+            .ok();
+        (origin, key)
+    } else {
+        let effective_gateway = app.effective_global_cat_gateway(&cfg, binding.as_ref());
+        // Strictly uses buyer global key for this origin; NEVER falls back to binding.node_secret.
+        let key = app
+            .global_cat_key_for_origin(&effective_gateway, &effective_gateway)
+            .ok()
+            .flatten();
+        (effective_gateway, key)
+    };
+
+    let (configured, remote) = if let Some(api_key) = maybe_key {
+        let fetched = connections::fetch_cat_platform_remote_summary(&gateway_url, &api_key)
+            .await
+            .unwrap_or_else(|_| connections::CatPlatformRemoteSummary {
+                currency: "USD".to_owned(),
+                ..Default::default()
+            });
+        (true, fetched)
+    } else {
+        (
+            false,
+            connections::CatPlatformRemoteSummary {
+                currency: "USD".to_owned(),
+                ..Default::default()
+            },
+        )
+    };
+
+    Json(json!({
+        "configured": configured,
+        "gateway_url": gateway_url,
+        "balance_ok": remote.balance_ok,
+        "balance_usd": remote.balance_usd,
+        "remaining_usd": remote.remaining_usd,
+        "unlimited": remote.unlimited,
+        "currency": remote.currency,
+        "preferences_ok": remote.preferences_ok,
+        "allow_paid_fallback": remote.allow_paid_fallback,
+        "self_free_count": remote.self_free_count,
+        "market_paid_count": remote.market_paid_count,
+        "bound": bound,
+        "bound_node_id": bound_node_id,
+        "bound_gateway_url": bound_gateway_url,
+        "private_bridge_paused": private_bridge_paused,
+        "private_bridge_enabled_count": private_bridge_enabled_count,
+    }))
+    .into_response()
 }
 
 #[derive(serde::Deserialize, Default)]
