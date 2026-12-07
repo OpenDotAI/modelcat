@@ -853,6 +853,7 @@
 
             const scope = connectionScopeInfo(connection);
             const bridgeActive = !isCatPlatform(connection)
+                && connection.enabled !== false
                 && Boolean(connection.private_bridge_enabled)
                 && connection.private_bridge_eligible !== false;
             const isLocalOnlyScope = scope.scope === 'local-only';
@@ -960,11 +961,8 @@
                     copyPill.setAttribute('aria-label', '复制私有模型名 ' + primary);
                     copyPill.addEventListener('click', async event => {
                         event.stopPropagation();
-                        try {
-                            if (!navigator.clipboard?.writeText) {
-                                throw new Error('当前环境不支持剪贴板写入');
-                            }
-                            await navigator.clipboard.writeText(primary);
+                        const copied = await copyTextWithFallback(primary);
+                        if (copied) {
                             clearTimeout(copyResetTimer);
                             copyPill.dataset.copied = 'true';
                             copyText.textContent = '已复制 ' + primary;
@@ -976,8 +974,8 @@
                                 copyText.textContent = defaultLabel;
                                 window.modelcatVisuals.setIcon(copyPill, 'copy');
                             }, 2000);
-                        } catch (error) {
-                            confirmChange('复制失败：' + (error?.message || '请手动复制 ' + primary));
+                        } else {
+                            confirmChange('复制失败，请手动复制 ' + primary);
                         }
                     });
                     metaRow.append(copyPill);
@@ -1202,6 +1200,35 @@
     };
     const OFFICIAL_API_DEFAULT_LABELS = new Set(Object.values(OFFICIAL_API_PRESETS).map(p => p.defaultLabel));
     let drawerOfficialProvider = 'openai';
+    let savingConnection = false;
+
+    async function copyTextWithFallback(text) {
+        if (navigator.clipboard?.writeText) {
+            try {
+                await navigator.clipboard.writeText(text);
+                return true;
+            } catch {
+                // Fall back to execCommand copy below.
+            }
+        }
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.top = '-9999px';
+        ta.style.left = '-9999px';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        try {
+            ta.focus();
+            ta.select();
+            return Boolean(document.execCommand?.('copy'));
+        } catch {
+            return false;
+        } finally {
+            ta.remove();
+        }
+    }
     const agyAuthGroup = byId('agy-auth-group');
     const agyAuthSegmented = byId('agy-auth-segmented');
     const catKeyModeGroup = byId('cat-key-mode-group');
@@ -1724,6 +1751,7 @@
     function applyOfficialProvider(provider) {
         const key = Object.prototype.hasOwnProperty.call(OFFICIAL_API_PRESETS, provider) ? provider : 'openai';
         const preset = OFFICIAL_API_PRESETS[key];
+        const providerChanged = key !== drawerOfficialProvider;
         drawerOfficialProvider = key;
         if (officialApiProviderSegmented) {
             for (const btn of officialApiProviderSegmented.querySelectorAll('button[data-official-provider]')) {
@@ -1733,6 +1761,11 @@
         authSelect.value = preset.auth;
         form.elements.protocol.value = preset.protocol;
         form.elements.base.value = preset.base;
+        if (providerChanged) {
+            form.elements.key.value = '';
+            showKey(false);
+            syncKeyToggle();
+        }
         if (!editing) {
             const curLabel = form.elements.label.value.trim();
             if (!curLabel || OFFICIAL_API_DEFAULT_LABELS.has(curLabel)) {
@@ -1746,7 +1779,7 @@
     if (officialApiProviderSegmented) {
         for (const btn of officialApiProviderSegmented.querySelectorAll('button[data-official-provider]')) {
             btn.addEventListener('click', () => {
-                if (!editing) {
+                if (!editing && !savingConnection) {
                     applyOfficialProvider(btn.dataset.officialProvider);
                     form.elements.key?.focus();
                 }
@@ -2293,6 +2326,11 @@
         const officialApi = drawerCategory === 'official_api';
         const officialPreset = OFFICIAL_API_PRESETS[drawerOfficialProvider] || OFFICIAL_API_PRESETS.openai;
         if (officialApiProviderGroup) officialApiProviderGroup.hidden = Boolean(editing) || !officialApi;
+        if (officialApiProviderSegmented) {
+            for (const btn of officialApiProviderSegmented.querySelectorAll('button[data-official-provider]')) {
+                btn.disabled = savingConnection || busyOAuth;
+            }
+        }
         if (officialApiProviderHint && officialApi) {
             officialApiProviderHint.textContent = officialPreset.hint;
         }
@@ -2357,7 +2395,7 @@
             submitConnection.textContent = '测试并保存';
         }
         submitConnection.hidden = waitingOAuth;
-        submitConnection.disabled = busyOAuth;
+        submitConnection.disabled = busyOAuth || savingConnection;
 
         const original = connections.find(c => c.id === editing);
         const normalizedBase = form.elements.base.value.trim();
@@ -2448,6 +2486,7 @@
 
     function openWizard(trigger) {
         cancelWaitSave();
+        savingConnection = false;
         formSessionSeq++;
         wizardTrigger = trigger;
         byId('connection-saved').hidden = true;
@@ -2679,6 +2718,7 @@
 
     function finishForm(restoreFocus) {
         const origin = wizardTrigger?.isConnected ? wizardTrigger : (rowSummary(editing) || addConnectionBtn);
+        savingConnection = false;
         form.elements.base.readOnly = false;
         form.reset();
         syncKeyToggle();
@@ -2757,7 +2797,7 @@
 
     form.onsubmit = event => {
         event.preventDefault();
-        if (deviceAttempt || antigravityAttempt) return;
+        if (deviceAttempt || antigravityAttempt || savingConnection) return;
         if (!validatePolicyBeforeSubmit()) return;
         const catPlatform = authSelect.value === 'cat_platform' || form.elements.protocol.value === 'cat_platform';
         const local = !catPlatform && form.elements.protocol.value === 'ollama';
@@ -2775,6 +2815,8 @@
             const label = form.elements.label.value.trim();
             const protocol = catPlatform ? 'cat_platform' : agy ? 'antigravity' : authSelect.value === 'gemini_api_key' ? 'gemini_api_key' : form.elements.protocol.value;
             const initialLabel = submit.textContent;
+            savingConnection = true;
+            updateProtocol();
             submit.textContent = (codexOauth || agy) ? '正在保存…' : (catPlatform ? '正在读取目录并保存…' : '正在验证并保存…');
             try {
                 let value;
@@ -2842,6 +2884,7 @@
                 (rowSummary(value.id) || addConnectionBtn).focus();
             } finally {
                 if (sessionSeq === formSessionSeq) {
+                    savingConnection = false;
                     submit.textContent = initialLabel;
                     updateProtocol();
                 }

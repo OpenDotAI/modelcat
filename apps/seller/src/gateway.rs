@@ -14,6 +14,12 @@ use tokio_tungstenite::{
     tungstenite::{client::IntoClientRequest, http::HeaderValue, Message},
 };
 
+fn same_binding(a: &Binding, b: &Binding) -> bool {
+    a.node_id == b.node_id
+        && a.gateway_url == b.gateway_url
+        && a.node_secret == b.node_secret
+}
+
 pub async fn supervise(app: Arc<App>) {
     let mut backoff = 1;
     loop {
@@ -61,11 +67,7 @@ pub async fn supervise(app: Arc<App>) {
             backoff = 1;
             continue;
         }
-        if !current_binding.as_ref().is_some_and(|b| {
-            b.node_id == binding.node_id
-                && b.gateway_url == binding.gateway_url
-                && b.node_secret == binding.node_secret
-        }) {
+        if !current_binding.as_ref().is_some_and(|b| same_binding(b, &binding)) {
             backoff = 1;
             continue;
         }
@@ -78,7 +80,22 @@ pub async fn supervise(app: Arc<App>) {
                     "请检查网络和平台绑定".into();
             }
         }
-        tokio::time::sleep(Duration::from_secs(backoff)).await;
+        let woke_early = tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(backoff)) => false,
+            _ = app.network_stop.notified() => true,
+            _ = app.private_offers_changed.notified() => true,
+        };
+        if app.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+            app.runtime.write().await.connection = "drained".into();
+            return;
+        }
+        if woke_early {
+            let latest = app.binding.read().await.clone();
+            if !latest.as_ref().is_some_and(|b| same_binding(b, &binding)) {
+                backoff = 1;
+                continue;
+            }
+        }
         backoff = (backoff * 2).min(15);
         if result.is_ok() {
             backoff = 1;
@@ -101,9 +118,21 @@ async fn connect(app: Arc<App>, binding: &Binding) -> Result<()> {
     request
         .headers_mut()
         .insert("user-agent", HeaderValue::from_static("ModelCat/0.2"));
-    let (socket, _) = tokio::select! {
-        res = tokio::time::timeout(Duration::from_secs(15), connect_async(request)) => res??,
-        _ = app.network_stop.notified() => return Ok(()),
+    let handshake = tokio::time::timeout(Duration::from_secs(15), connect_async(request));
+    tokio::pin!(handshake);
+    let (socket, _) = loop {
+        tokio::select! {
+            res = &mut handshake => break res??,
+            _ = app.network_stop.notified() => {
+                if app.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Ok(());
+                }
+                let current = app.binding.read().await.clone();
+                if !current.as_ref().is_some_and(|b| same_binding(b, binding)) {
+                    return Ok(());
+                }
+            }
+        }
     };
     let (mut writer, mut reader) = socket.split();
     let discover_ip = !matches!(url.host_str(), Some("127.0.0.1" | "[::1]"));
@@ -136,15 +165,19 @@ async fn connect(app: Arc<App>, binding: &Binding) -> Result<()> {
                 lookup_pending = false;
             }
             _=app.network_stop.notified()=>{
+                if app.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                    let _=writer.close().await;
+                    break;
+                }
                 let current=app.binding.read().await.clone();
-                if !current.as_ref().is_some_and(|b|b.node_id==binding.node_id&&b.gateway_url==binding.gateway_url&&b.node_secret==binding.node_secret) {
+                if !current.as_ref().is_some_and(|b| same_binding(b, binding)) {
                     let _=writer.close().await;
                     break;
                 }
             }
             _=app.private_offers_changed.notified()=>{
                 let current=app.binding.read().await.clone();
-                if current.as_ref().is_some_and(|b|b.node_id==binding.node_id&&b.gateway_url==binding.gateway_url&&b.node_secret==binding.node_secret) {
+                if current.as_ref().is_some_and(|b| same_binding(b, binding)) {
                     let cfg=app.config.read().await.clone();
                     let private_offers=if cfg.private_bridge_paused {
                         last_private_offers.clear();

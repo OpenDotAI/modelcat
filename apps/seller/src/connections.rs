@@ -3823,6 +3823,7 @@ pub(crate) async fn set_private_bridge(
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
+    let _mutation_guard = app.mutation.lock().await;
     let _guard = app.connection_setup.lock().await;
     let mut entries = match saved() {
         Ok(list) => list,
@@ -3860,6 +3861,7 @@ pub(crate) async fn set_private_bridge(
         crate::state::now(),
     );
     drop(_guard);
+    drop(_mutation_guard);
     app.private_offers_changed.notify_one();
     crate::gateway::sync_private_offers_best_effort(Arc::clone(&app));
     Json(view).into_response()

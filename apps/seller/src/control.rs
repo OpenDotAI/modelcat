@@ -1321,8 +1321,14 @@ async fn bind(State(app): State<Arc<App>>, Json(binding): Json<Binding>) -> Resp
     {
         Ok(()) => {
             if clear_global_cat_key {
-                let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF);
-                let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF);
+                match keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF) {
+                    Ok(()) => {
+                        let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF);
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "failed to delete global CAT relay key during rebind; keeping origin ref");
+                    }
+                }
             }
             *app.binding.write().await = Some(binding);
             drop(_guard);
@@ -1363,17 +1369,22 @@ async fn unbind(State(app): State<Arc<App>>) -> Response {
     let new_effective_gw = app.effective_global_cat_gateway(&cfg, None);
     let clear_global_cat_key =
         cfg.cat_relay.gateway_url.trim().is_empty() && old_effective_gw != new_effective_gw;
+    if !cfg.paused {
+        if let Err(e) = app.set_paused_locked(true).await {
+            return error(format!("暂停节点接单状态持久化失败，已取消解绑：{e}"));
+        }
+    }
     if let Err(e) = keychain::delete("node.binding") {
         return error(format!("移除节点绑定失败：{e}"));
     }
     if clear_global_cat_key {
-        let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF);
-        let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF);
-    }
-    if !cfg.paused {
-        if let Err(e) = app.set_paused_locked(true).await {
-            tracing::warn!(error = %e, "failed to persist paused=true during unbind");
-            app.config.write().await.paused = true;
+        match keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF) {
+            Ok(()) => {
+                let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to delete global CAT relay key during unbind; keeping origin ref");
+            }
         }
     }
     *app.binding.write().await = None;

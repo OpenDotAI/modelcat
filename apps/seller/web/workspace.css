@@ -1717,7 +1717,7 @@ button.oauth-cancel-btn:hover:not(:disabled) {
 #connection-list { margin-top: .65rem; }
 .connection-row { container-type: inline-size; margin-top: .7rem; border: 1px solid var(--border); border-radius: 14px; background: var(--surface); }
 .connection-head { display: flex; align-items: center; gap: .8rem; padding: 1.1rem 1.25rem; background: color-mix(in srgb, var(--chart-cool) 5%, var(--surface)); border-radius: 13px 13px 0 0; }
-.connection-main { flex: 1; min-width: 0; display: grid; gap: .26rem; }
+.connection-main { flex: 1; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: .26rem; }
 .connection-heading { width: 100%; min-width: 0; display: flex; align-items: center; gap: .85rem; background: transparent; border: 0; padding: .15rem; text-align: start; }
 .connection-head .connection-heading:hover { background: transparent; }
 .connection-mark { flex: none; display: grid; place-items: center; width: 3rem; height: 3rem; border-radius: .8rem; color: var(--chart-cool); background: color-mix(in srgb, var(--chart-cool) 11%, var(--surface)); }
@@ -3516,6 +3516,7 @@ input, textarea { caret-color: var(--input-focus); }
     flex-wrap: wrap;
     align-items: center;
     gap: .3rem .4rem;
+    min-width: 0;
     padding-inline-start: calc(1.1rem + .85rem + .15rem);
 }
 .meta-chip {
@@ -3548,6 +3549,7 @@ input, textarea { caret-color: var(--input-focus); }
     background: var(--surface);
 }
 .meta-chip-private-copy {
+    min-width: 0;
     min-height: 0;
     max-width: min(22rem, 100%);
     font-weight: 540;

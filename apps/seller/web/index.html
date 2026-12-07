@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ModelCat</title>
-<link rel="stylesheet" href="workspace.css?v=ux21">
+<link rel="stylesheet" href="workspace.css?v=ux22">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <script>
 window.MODELCAT_BASE_PATH = (() => {
@@ -1178,7 +1178,7 @@ window.modelcatApiUrl = (path) => {
 <script src="drawer.js?v=ux3"></script>
 <script src="request-history.js?v=ux5"></script>
 <script src="visuals.js?v=ux6"></script>
-<script src="connections.js?v=ux17"></script>
+<script src="connections.js?v=ux18"></script>
 <script src="launcher.js?v=ux8"></script>
 <script>
 const $ = s => document.querySelector(s);
@@ -3224,7 +3224,18 @@ $('#cat-node-binding-unbind')?.addEventListener('click', async () => {
     setCatAccountStatus('正在解绑节点…');
     syncCatAccountControlsDisabled();
     try {
-        await api('/api/unbind', {});
+        try {
+            await api('/api/unbind', {});
+        } catch (error) {
+            const msg = String(error?.message || '');
+            setCatAccountStatus(
+                msg.includes('drain active requests')
+                    ? '请先暂停接单，等待当前请求完成后再解绑节点。'
+                    : ('解绑失败：' + (msg || '请稍后重试')),
+                'error'
+            );
+            return;
+        }
         gatewayAccount = undefined;
         gatewayAccountLoadSeq++;
         catLocalBridgeState = {
@@ -3241,16 +3252,12 @@ $('#cat-node-binding-unbind')?.addEventListener('click', async () => {
         notify('已解绑节点');
         window.modelcatConnections?.invalidateCatRelay?.();
         if (embedded) parent.postMessage({ type: 'cat-relay-changed', kind: 'binding' }, '*');
-        await refresh();
-        await loadCatRelaySettings(true);
-    } catch (error) {
-        const msg = String(error?.message || '');
-        setCatAccountStatus(
-            msg.includes('drain active requests')
-                ? '请先暂停接单，等待当前请求完成后再解绑节点。'
-                : ('解绑失败：' + (msg || '请稍后重试')),
-            'error'
-        );
+        try {
+            await refresh();
+            await loadCatRelaySettings(true);
+        } catch {
+            setCatAccountStatus('✓ 已解绑节点（状态刷新稍后自动同步）', 'ok');
+        }
     } finally {
         catNodeBindingBusy = false;
         syncCatAccountControlsDisabled();
@@ -3945,6 +3952,8 @@ $('#withdraw-confirm-submit')?.addEventListener('click', async () => {
 // Seller Catalog / Unified Platform Bid 1-Click Selling
 let marketPricing = { bound: false, offline: false, loaded: false, prices: new Map(), binding: '', revision: 0 };
 let marketPricingInFlight = null;
+let marketPricingInFlightBinding = null;
+let marketPricingReqSeq = 0;
 const bidTogglingModels = new Set();
 const sessionAutoApproved = new Set();
 
@@ -4696,12 +4705,15 @@ function lookupPlatformBid(row) {
 
 async function loadMarketPricing(force = false) {
     if (!token) return;
-    const binding = bindingIdentity(nodeSnapshot?.binding);
-    if (!force && marketPricing.loaded && marketPricing.binding === binding) return;
-    if (marketPricingInFlight) return marketPricingInFlight;
-    marketPricingInFlight = (async () => {
+    const requestBinding = bindingIdentity(nodeSnapshot?.binding);
+    if (!force && marketPricing.loaded && marketPricing.binding === requestBinding) return;
+    if (marketPricingInFlight && marketPricingInFlightBinding === requestBinding) return marketPricingInFlight;
+    const reqSeq = ++marketPricingReqSeq;
+    marketPricingInFlightBinding = requestBinding;
+    const pending = (async () => {
         try {
             const data = await api('/api/market/pricing', undefined, AbortSignal.timeout(8000));
+            if (reqSeq !== marketPricingReqSeq || bindingIdentity(nodeSnapshot?.binding) !== requestBinding) return;
             const map = new Map();
             const list = Array.isArray(data?.prices) ? data.prices : Array.isArray(data?.models) ? data.models : [];
             let validCount = 0;
@@ -4734,28 +4746,33 @@ async function loadMarketPricing(force = false) {
                 loaded: true,
                 prices: map,
                 count: validCount,
-                binding: bindingIdentity(nodeSnapshot?.binding) || binding,
+                binding: requestBinding,
                 revision: marketPricing.revision + 1
             };
         } catch {
+            if (reqSeq !== marketPricingReqSeq || bindingIdentity(nodeSnapshot?.binding) !== requestBinding) return;
             marketPricing = {
                 bound: Boolean(nodeSnapshot?.binding),
                 offline: true,
                 loaded: true,
                 prices: new Map(),
                 count: 0,
-                binding,
+                binding: requestBinding,
                 revision: marketPricing.revision + 1
             };
         } finally {
-            marketPricingInFlight = null;
-            if (nodeSnapshot) {
+            if (reqSeq === marketPricingReqSeq) {
+                marketPricingInFlight = null;
+                marketPricingInFlightBinding = null;
+            }
+            if (nodeSnapshot && bindingIdentity(nodeSnapshot?.binding) === requestBinding) {
                 renderReferencePrices(nodeSnapshot.reference_prices);
                 renderDiscovered(nodeSnapshot);
             }
         }
     })();
-    return marketPricingInFlight;
+    marketPricingInFlight = pending;
+    return pending;
 }
 
 function quoteCandidates(snapshot) {

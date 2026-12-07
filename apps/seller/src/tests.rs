@@ -7927,18 +7927,41 @@ fn unbind_disconnects_active_gateway_websocket_immediately() {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let (ws_closed_tx, ws_closed_rx) = tokio::sync::oneshot::channel::<()>();
+            let ws_closed_tx = std::sync::Arc::new(tokio::sync::Mutex::new(Some(ws_closed_tx)));
 
             let server = tokio::spawn(async move {
-                if let Ok((stream, _)) = listener.accept().await {
-                    if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
-                        while let Some(msg) = ws.next().await {
-                            match msg {
-                                Ok(tokio_tungstenite::tungstenite::Message::Close(_)) | Err(_) => break,
-                                Ok(_) => {}
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let ws_closed_tx = std::sync::Arc::clone(&ws_closed_tx);
+                    tokio::spawn(async move {
+                        let mut peek_buf = [0u8; 1024];
+                        let n = match stream.peek(&mut peek_buf).await {
+                            Ok(n) if n > 0 => n,
+                            _ => return,
+                        };
+                        let head = String::from_utf8_lossy(&peek_buf[..n]).to_ascii_lowercase();
+                        if head.contains("upgrade: websocket") {
+                            if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                                while let Some(msg) = ws.next().await {
+                                    match msg {
+                                        Ok(tokio_tungstenite::tungstenite::Message::Close(_))
+                                        | Err(_) => break,
+                                        Ok(_) => {}
+                                    }
+                                }
+                                if let Some(tx) = ws_closed_tx.lock().await.take() {
+                                    let _ = tx.send(());
+                                }
                             }
+                        } else {
+                            let mut req_buf = [0u8; 4096];
+                            let _ = stream.read(&mut req_buf).await;
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                                .await;
+                            let _ = stream.shutdown().await;
                         }
-                        let _ = ws_closed_tx.send(());
-                    }
+                    });
                 }
             });
 

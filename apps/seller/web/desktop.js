@@ -1356,6 +1356,7 @@ byId('target-mode-form')?.addEventListener('submit', async event => {
         hostLocalCatBridgeState = null;
         hostCatAccountBusy = false;
         hostPrivateBridgeBusy = false;
+        hostBindingOpSeq++;
         hostBindingBusy = false;
         closeHostBindingPanel();
         resetHostCatAccountWalletDom('尚未读取', '正在同步目标节点的 CAT 余额与路由偏好…');
@@ -2266,6 +2267,7 @@ let hostCatAccountSeq = 0;
 let hostCatAccountBusy = false;
 let hostPrivateBridgeBusy = false;
 let hostBindingBusy = false;
+let hostBindingOpSeq = 0;
 let hostBindingMode = ''; // '' | 'file' | 'paste'
 let hostBindingCandidate = null;
 let hostNodeUnbindArmed = false;
@@ -2484,6 +2486,7 @@ function resetHostCatAccountCardOffline() {
     hostLocalCatBridgeState = null;
     hostCatAccountBusy = false;
     hostPrivateBridgeBusy = false;
+    hostBindingOpSeq++;
     hostBindingBusy = false;
     closeHostBindingPanel();
     resetHostCatAccountWalletDom('工作区未启动', '启动工作区后可查看 CAT 余额、路由偏好与私有桥接状态。');
@@ -2798,13 +2801,13 @@ byId('host-node-binding-cancel')?.addEventListener('click', () => {
 byId('host-node-binding-confirm')?.addEventListener('click', async () => {
     if (!hostBindingCandidate || hostBindingBusy || !isHostCatRelayOnline()) return;
     const targetKey = hostCatRelayTargetKey();
-    const loadSeq = hostCatRelayLoadSeq;
+    const opSeq = ++hostBindingOpSeq;
     hostBindingBusy = true;
     setHostBindingPreview('正在绑定节点…');
     syncHostCatAccountControlsDisabled();
     try {
         await invoke('host_bind_node', { binding: hostBindingCandidate });
-        if (hostCatRelayTargetKey() !== targetKey || loadSeq !== hostCatRelayLoadSeq || !isHostCatRelayOnline()) {
+        if (hostCatRelayTargetKey() !== targetKey || opSeq !== hostBindingOpSeq || !isHostCatRelayOnline()) {
             return;
         }
         closeHostBindingPanel();
@@ -2812,7 +2815,7 @@ byId('host-node-binding-confirm')?.addEventListener('click', async () => {
         if (guestReady) sendToGuest({ type: 'cat-relay-changed', kind: 'binding' });
         await loadHostCatRelaySettings(true);
     } catch (error) {
-        if (hostCatRelayTargetKey() !== targetKey || loadSeq !== hostCatRelayLoadSeq) return;
+        if (hostCatRelayTargetKey() !== targetKey || opSeq !== hostBindingOpSeq) return;
         const msg = String(error || '');
         setHostBindingPreview(
             msg.includes('drain active requests')
@@ -2821,7 +2824,7 @@ byId('host-node-binding-confirm')?.addEventListener('click', async () => {
             'error'
         );
     } finally {
-        if (hostCatRelayTargetKey() === targetKey && loadSeq === hostCatRelayLoadSeq) {
+        if (hostCatRelayTargetKey() === targetKey && opSeq === hostBindingOpSeq) {
             hostBindingBusy = false;
             syncHostCatAccountControlsDisabled();
         }
@@ -2860,14 +2863,14 @@ byId('host-node-binding-unbind')?.addEventListener('click', async () => {
     }
 
     const targetKey = hostCatRelayTargetKey();
-    const loadSeq = hostCatRelayLoadSeq;
+    const opSeq = ++hostBindingOpSeq;
     disarmHostNodeUnbind();
     hostBindingBusy = true;
     setHostCatAccountStatus('正在解绑节点…');
     syncHostCatAccountControlsDisabled();
     try {
         await invoke('host_node_unbind');
-        if (hostCatRelayTargetKey() !== targetKey || loadSeq !== hostCatRelayLoadSeq || !isHostCatRelayOnline()) {
+        if (hostCatRelayTargetKey() !== targetKey || opSeq !== hostBindingOpSeq || !isHostCatRelayOnline()) {
             return;
         }
         hostLocalCatBridgeState = {
@@ -2882,7 +2885,7 @@ byId('host-node-binding-unbind')?.addEventListener('click', async () => {
         if (guestReady) sendToGuest({ type: 'cat-relay-changed', kind: 'binding' });
         await loadHostCatRelaySettings(true);
     } catch (error) {
-        if (hostCatRelayTargetKey() !== targetKey || loadSeq !== hostCatRelayLoadSeq) return;
+        if (hostCatRelayTargetKey() !== targetKey || opSeq !== hostBindingOpSeq) return;
         const msg = String(error || '');
         setHostCatAccountStatus(
             msg.includes('drain active requests')
@@ -2891,7 +2894,7 @@ byId('host-node-binding-unbind')?.addEventListener('click', async () => {
             'error'
         );
     } finally {
-        if (hostCatRelayTargetKey() === targetKey && loadSeq === hostCatRelayLoadSeq) {
+        if (hostCatRelayTargetKey() === targetKey && opSeq === hostBindingOpSeq) {
             hostBindingBusy = false;
             syncHostCatAccountControlsDisabled();
         }
