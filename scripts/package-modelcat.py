@@ -32,14 +32,10 @@ def package(binary, target, version, output, identity=None, notary=None, desktop
         if desktop:
             instructions = (
                 'ModelCat ' + version + '\n'
-                'Extract the app into a writable folder and open ModelCat.app.\n'
-                'The first workspace startup downloads and verifies the Ubuntu image.\n'
-                'The default workspace is stored in ModelCatVMData next to the app.\n'
-                'If macOS restricts access to the workspace, choose its ModelCatVMData folder '
-                'in the system folder picker under 存储位置 (Storage Location).\n'
-                'Closing the main window or quitting ModelCat stops the workspace by default.\n'
-                'Open 设置… (Settings) in the ModelCat menu to change this behavior.\n'
-                'To stop the workspace manually, choose 停止工作区 (Stop Workspace) in the workspace menu.\n'
+                'Drag ModelCat.app into Applications and open it.\n'
+                'Closing the window hides ModelCat to the background so local proxy & private bridge stay online.\n'
+                'Click the ModelCat Dock icon to restore the window, or press Cmd+Q to quit cleanly.\n'
+                'The first unsigned/ad-hoc release requires macOS Gatekeeper approval.\n'
             )
         else:
             instructions = (
@@ -69,23 +65,25 @@ def package(binary, target, version, output, identity=None, notary=None, desktop
             (macos / 'modelcat').chmod(0o755)
             resources = app / 'Contents/Resources'
             if desktop:
-                shutil.copyfile(project / 'CLI.md', stage / 'CLI.md')
+                if (project / 'CLI.md').is_file():
+                    shutil.copyfile(project / 'CLI.md', stage / 'CLI.md')
                 runtime = project / '.vm-tools'
-                # ModelCat uses the built-in VZ driver and invokes limactl directly.
-                unused = shutil.ignore_patterns('lima-driver-krunkit', 'limactl-menu', 'limactl-mcp')
-                shutil.copytree(runtime / 'lima', resources / 'vm-runtime/lima', symlinks=True, ignore=unused)
-                shutil.copytree(runtime / 'guest', resources / 'vm-runtime/guest')
+                if (runtime / 'lima').is_dir() and (runtime / 'guest').is_dir():
+                    # ModelCat uses the built-in VZ driver and invokes limactl directly when VM tools are bundled.
+                    unused = shutil.ignore_patterns('lima-driver-krunkit', 'limactl-menu', 'limactl-mcp')
+                    shutil.copytree(runtime / 'lima', resources / 'vm-runtime/lima', symlinks=True, ignore=unused)
+                    shutil.copytree(runtime / 'guest', resources / 'vm-runtime/guest')
             shutil.copytree(licenses, resources / 'licenses')
             shutil.copyfile(stage / 'THIRD_PARTY_NOTICES.md', resources / 'THIRD_PARTY_NOTICES.md')
             shutil.copyfile(project / 'apps/seller/icons/ModelCat.icns', resources / 'ModelCat.icns')
-            plist = {'CFBundleIdentifier': ('ai.opendot.modelcat.experiment' if desktop else 'ai.opendot.modelcat'), 'CFBundleName': app_name, 'CFBundleDisplayName': app_name, 'CFBundleExecutable': 'modelcat', 'CFBundlePackageType': 'APPL', 'CFBundleShortVersionString': version.split('-')[0].split('+')[0], 'CFBundleVersion': version.split('-')[0].split('+')[0], 'LSMinimumSystemVersion': ('13.5' if desktop else '12.0'), 'LSUIElement': not desktop, 'NSHighResolutionCapable': True}
+            plist = {'CFBundleIdentifier': 'ai.opendot.modelcat', 'CFBundleName': app_name, 'CFBundleDisplayName': app_name, 'CFBundleExecutable': 'modelcat', 'CFBundlePackageType': 'APPL', 'CFBundleShortVersionString': version.split('-')[0].split('+')[0], 'CFBundleVersion': version.split('-')[0].split('+')[0], 'LSMinimumSystemVersion': ('13.0' if desktop else '12.0'), 'LSUIElement': not desktop, 'NSHighResolutionCapable': True}
             plist['CFBundleIconFile'] = 'ModelCat.icns'
             (app / 'Contents/Info.plist').write_bytes(plistlib.dumps(plist))
-            sign_args = ['codesign', '--force', '--sign', identity or '-']
+            sign_args = ['codesign', '--force', '--deep', '--sign', identity or '-']
             if identity:
                 sign_args += ['--options', 'runtime', '--timestamp']
             subprocess.run(sign_args + [str(app)], check=True)
-            subprocess.run(['codesign', '--verify', '--strict', str(app)], check=True)
+            subprocess.run(['codesign', '--verify', '--deep', '--strict', str(app)], check=True)
             signing = 'developer-id' if identity else 'ad-hoc; not notarized'
             if notary:
                 if not identity:
@@ -105,9 +103,10 @@ def package(binary, target, version, output, identity=None, notary=None, desktop
             shutil.copytree(app, dmg_root / app.name, symlinks=True)
             if desktop:
                 shutil.copyfile(stage / 'README.txt', dmg_root / 'README.txt')
-                shutil.copyfile(stage / 'CLI.md', dmg_root / 'CLI.md')
+                if (stage / 'CLI.md').is_file():
+                    shutil.copyfile(stage / 'CLI.md', dmg_root / 'CLI.md')
             (dmg_root / 'Applications').symlink_to('/Applications')
-            subprocess.run(['codesign', '--verify', '--strict', str(dmg_root / app.name)], check=True)
+            subprocess.run(['codesign', '--verify', '--deep', '--strict', str(dmg_root / app.name)], check=True)
             dmg = output / f'modelcat-{target}.dmg'
             subprocess.run(['hdiutil', 'create', '-quiet', '-volname', 'ModelCat', '-srcfolder', str(dmg_root), '-ov', '-format', 'UDZO', str(dmg)], check=True)
             if identity:

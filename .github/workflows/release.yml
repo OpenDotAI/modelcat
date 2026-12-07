@@ -40,12 +40,16 @@ jobs:
         include:
           - os: macos-15
             target: aarch64-apple-darwin
+            desktop: true
           - os: macos-15-intel
             target: x86_64-apple-darwin
+            desktop: true
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
+            desktop: false
           - os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
+            desktop: false
     runs-on: ${{ matrix.os }}
     env:
       ASALE_DISABLE_OS_KEYCHAIN_SCAN: '1'
@@ -64,7 +68,14 @@ jobs:
         with:
           workspaces: apps/seller -> target
       - run: cargo test --locked --manifest-path apps/seller/Cargo.toml
-      - run: cargo build --release --locked --manifest-path apps/seller/Cargo.toml --target ${{ matrix.target }}
+      - name: Build release binary
+        shell: bash
+        run: |
+          if [ "${{ matrix.desktop }}" = "true" ]; then
+            cargo build --release --locked --manifest-path apps/seller/Cargo.toml --features desktop --target ${{ matrix.target }}
+          else
+            cargo build --release --locked --manifest-path apps/seller/Cargo.toml --target ${{ matrix.target }}
+          fi
       - name: Buyer profile acceptance (local fixture only)
         env:
           MODELCAT_TEST_BINARY: ${{ github.workspace }}/apps/seller/target/${{ matrix.target }}/release/modelcat
@@ -72,7 +83,13 @@ jobs:
       - name: DSH launcher acceptance (local fixture only)
         run: node baseline/scenarios/dsh_launcher.cjs
       - name: Package client (signature status recorded in metadata)
-        run: python3 scripts/package-modelcat.py --binary apps/seller/target/${{ matrix.target }}/release/modelcat --target ${{ matrix.target }} --version "$MODELCAT_VERSION" --output release
+        shell: bash
+        run: |
+          DESKTOP_FLAG=""
+          if [ "${{ matrix.desktop }}" = "true" ]; then
+            DESKTOP_FLAG="--desktop"
+          fi
+          python3 scripts/package-modelcat.py $DESKTOP_FLAG --binary apps/seller/target/${{ matrix.target }}/release/modelcat --target ${{ matrix.target }} --version "$MODELCAT_VERSION" --output release
       - uses: actions/upload-artifact@v4
         with:
           name: modelcat-${{ matrix.target }}
