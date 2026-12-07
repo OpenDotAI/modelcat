@@ -572,12 +572,12 @@
 
         if (summary.preferences_ok && typeof summary.allow_paid_fallback === 'boolean') {
             const allowPaid = summary.allow_paid_fallback;
-            const pill = node('span', allowPaid ? '允许付费兜底' : '防误扣已开启');
+            const pill = node('span', allowPaid ? '⚠ 离线切付费' : '✓ 零误扣');
             pill.className = 'cat-summary-pill';
             pill.dataset.kind = allowPaid ? 'fallback-paid' : 'fallback-safe';
             pill.title = allowPaid
-                ? '自有通道不可用时允许自动回退到 CAT 付费市场并扣费'
-                : '默认仅使用自有免费通道，不自动回退付费市场';
+                ? '自有模型离线时允许自动回退到 CAT 付费池并扣费'
+                : '默认仅走自有免费模型，不自动回退付费池';
             container.append(pill);
         }
     }

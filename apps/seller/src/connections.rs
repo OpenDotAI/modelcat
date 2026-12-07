@@ -445,6 +445,8 @@ pub(crate) struct CatPlatformRemoteSummary {
     pub(crate) balance_ok: bool,
     pub(crate) balance_usd: Option<f64>,
     pub(crate) remaining_usd: Option<f64>,
+    pub(crate) used_usd: Option<f64>,
+    pub(crate) total_recharged_usd: Option<f64>,
     pub(crate) unlimited: bool,
     pub(crate) currency: String,
     pub(crate) preferences_ok: bool,
@@ -499,6 +501,10 @@ pub(crate) fn parse_cat_platform_remote_summary(
             parse_finite_f64(v, "balance_usd").or_else(|| parse_finite_f64(v, "total_available"));
         summary.remaining_usd =
             parse_finite_f64(v, "remaining").or_else(|| parse_finite_f64(v, "remaining_usd"));
+        summary.used_usd =
+            parse_finite_f64(v, "used_usd").or_else(|| parse_finite_f64(v, "total_used"));
+        summary.total_recharged_usd = parse_finite_f64(v, "total_recharged_usd")
+            .or_else(|| parse_finite_f64(v, "total_granted"));
         summary.unlimited = v
             .get("unlimited")
             .and_then(Value::as_bool)

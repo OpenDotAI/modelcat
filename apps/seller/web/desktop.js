@@ -2445,7 +2445,7 @@ function resetHostCatAccountCardOffline() {
         balanceEl.dataset.tone = 'muted';
     }
     if (pillEl) pillEl.hidden = true;
-    if (subhint) subhint.textContent = '启动工作区后可查看 CAT 余额、防误扣偏好与私有桥接状态。';
+    if (subhint) subhint.textContent = '启动工作区后可查看 CAT 余额、路由偏好与私有桥接状态。';
     if (portalLink) portalLink.hidden = true;
     if (bridgeSummary) bridgeSummary.textContent = '工作区未启动';
     if (bridgeLabel) bridgeLabel.textContent = '已停止';
@@ -2510,7 +2510,7 @@ function renderHostCatAccountSummary(summary) {
                     ? summary.balance_usd
                     : null);
             if (eff !== null) {
-                balanceEl.textContent = '余额 ' + formatHostCatBalanceAmount(eff, currency);
+                balanceEl.textContent = '买家余额 ' + formatHostCatBalanceAmount(eff, currency);
                 balanceEl.dataset.tone = '';
             } else if (summary.unlimited) {
                 balanceEl.textContent = '不限额';
@@ -2527,30 +2527,43 @@ function renderHostCatAccountSummary(summary) {
 
     if (pillEl) {
         if (summary.configured && summary.preferences_ok && summary.allow_paid_fallback === false) {
-            pillEl.textContent = '防误扣已开启（默认）';
+            pillEl.textContent = '✓ 零误扣';
+            pillEl.title = '默认仅走自有免费模型，不自动回退付费池';
             pillEl.dataset.tone = 'ok';
             pillEl.hidden = false;
         } else if (summary.configured && summary.preferences_ok && summary.allow_paid_fallback === true) {
-            pillEl.textContent = '已允许付费兜底';
+            pillEl.textContent = '⚠ 离线切付费';
+            pillEl.title = '自有模型离线时允许自动回退到 CAT 付费池并扣费';
             pillEl.dataset.tone = 'warn';
             pillEl.hidden = false;
         } else {
+            pillEl.title = '';
             pillEl.hidden = true;
         }
     }
 
     if (subhint) {
         if (!summary.configured) {
-            subhint.textContent = '在上方填写并保存全局 CAT 买家 Key 后，即可实时同步余额与防误扣状态。';
-        } else if (summary.preferences_ok) {
-            const parts = [];
-            if (Number.isFinite(summary.self_free_count)) parts.push('自有免费模型 ' + summary.self_free_count + ' 个');
-            if (Number.isFinite(summary.market_paid_count)) parts.push('市场付费模型 ' + summary.market_paid_count + ' 个');
-            subhint.textContent = parts.length
-                ? (parts.join(' · ') + (summary.allow_paid_fallback ? '（自有离线时允许回退付费）' : '（默认仅走自有免费，不自动扣费）'))
-                : '可在 CAT 门户管理余额、API Key 与防误扣兜底策略。';
+            subhint.textContent = '配置全局 CAT 买家 Key 后同步余额与路由偏好。';
         } else {
-            subhint.textContent = '网关未返回防误扣偏好，可点击右侧链接前往 CAT 门户查看。';
+            const parts = [];
+            if (typeof summary.total_recharged_usd === 'number' && Number.isFinite(summary.total_recharged_usd)) {
+                parts.push('已充值 ' + formatHostCatBalanceAmount(summary.total_recharged_usd, currency));
+            }
+            if (typeof summary.used_usd === 'number' && Number.isFinite(summary.used_usd)) {
+                parts.push('已消费 ' + formatHostCatBalanceAmount(summary.used_usd, currency));
+            }
+            if (summary.preferences_ok) {
+                if (Number.isFinite(summary.self_free_count)) parts.push('自有模型 ' + summary.self_free_count);
+                if (Number.isFinite(summary.market_paid_count)) parts.push('平台模型 ' + summary.market_paid_count);
+            }
+            if (parts.length) {
+                subhint.textContent = parts.join(' · ');
+            } else if (summary.preferences_ok) {
+                subhint.textContent = '可在 CAT 门户管理余额、API Key 与路由偏好。';
+            } else {
+                subhint.textContent = '网关未返回路由偏好，可前往 CAT 门户查看。';
+            }
         }
     }
 

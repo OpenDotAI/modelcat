@@ -2975,6 +2975,8 @@ fn earnings_api_propagates_withdrawable_nanos_and_currency() {
                                 "currency": "USD",
                                 "pending_nanos": 709_120_i64,
                                 "withdrawable_nanos": 709_120_i64,
+                                "in_payout_nanos": 500_000_i64,
+                                "total_paid_nanos": 1_000_000_i64,
                                 "has_payout_method": false,
                                 "invoices": [{
                                     "id": "inv-2026-paid",
@@ -3039,6 +3041,8 @@ fn earnings_api_propagates_withdrawable_nanos_and_currency() {
             assert_eq!(body1["currency"], "USD");
             assert_eq!(body1["pending_nanos"], 709_120_i64);
             assert_eq!(body1["withdrawable_nanos"], 709_120_i64);
+            assert_eq!(body1["in_payout_nanos"], 500_000_i64);
+            assert_eq!(body1["total_paid_nanos"], 1_000_000_i64);
             assert_eq!(body1["has_payout_method"], false);
             assert_eq!(body1["invoices"][0]["settlement_nanos"], 1_000_000_i64);
 
@@ -6810,6 +6814,8 @@ fn cat_platform_account_summary_covers_global_override_isolation_and_bridge_stat
                                 "currency": "USD",
                                 "balance_usd": 18.75,
                                 "remaining": 12.5,
+                                "used_usd": 31.25,
+                                "total_recharged_usd": 50.0,
                                 "token_unlimited": false
                             }))
                             .into_response()
@@ -7089,6 +7095,8 @@ fn cat_platform_account_summary_covers_global_override_isolation_and_bridge_stat
             assert_eq!(v2["balance_ok"], json!(true));
             assert_eq!(v2["balance_usd"], json!(18.75));
             assert_eq!(v2["remaining_usd"], json!(12.5));
+            assert_eq!(v2["used_usd"], json!(31.25));
+            assert_eq!(v2["total_recharged_usd"], json!(50.0));
             assert_eq!(v2["unlimited"], json!(false));
             assert_eq!(v2["currency"], json!("USD"));
             assert_eq!(v2["preferences_ok"], json!(true));
@@ -7130,6 +7138,8 @@ fn cat_platform_account_summary_covers_global_override_isolation_and_bridge_stat
             assert_eq!(v3["configured"], json!(true));
             assert_eq!(v3["gateway_url"], json!(gw_b_origin));
             assert_eq!(v3["balance_ok"], json!(true));
+            assert_eq!(v3["used_usd"], json!(null));
+            assert_eq!(v3["total_recharged_usd"], json!(null));
             assert_eq!(v3["unlimited"], json!(true));
             assert_eq!(v3["currency"], json!("USDT"));
             assert_eq!(v3["preferences_ok"], json!(true));
@@ -7225,6 +7235,10 @@ fn cat_platform_account_summary_hardening_disabled_parsing_and_config_origin_cle
                 "total_available": 18.5,
                 "remaining": null,
                 "remaining_usd": 9.25,
+                "used_usd": null,
+                "total_used": 6.75,
+                "total_recharged_usd": null,
+                "total_granted": 25.25,
                 "unlimited": null,
                 "token_unlimited": true,
                 "currency": "USDT",
@@ -7234,6 +7248,8 @@ fn cat_platform_account_summary_hardening_disabled_parsing_and_config_origin_cle
         assert!(fallback_parsed.balance_ok);
         assert_eq!(fallback_parsed.balance_usd, Some(18.5));
         assert_eq!(fallback_parsed.remaining_usd, Some(9.25));
+        assert_eq!(fallback_parsed.used_usd, Some(6.75));
+        assert_eq!(fallback_parsed.total_recharged_usd, Some(25.25));
         assert!(fallback_parsed.unlimited);
         assert_eq!(fallback_parsed.currency, "USDT");
 
@@ -7242,6 +7258,8 @@ fn cat_platform_account_summary_hardening_disabled_parsing_and_config_origin_cle
             Some(&json!({"currency": "usd"})),
         );
         assert!(!empty_parsed.balance_ok);
+        assert_eq!(empty_parsed.used_usd, None);
+        assert_eq!(empty_parsed.total_recharged_usd, None);
         assert_eq!(empty_parsed.currency, "USD");
 
         let bad_cur_parsed = crate::connections::parse_cat_platform_remote_summary(

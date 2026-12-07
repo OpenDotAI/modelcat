@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ModelCat</title>
-<link rel="stylesheet" href="workspace.css?v=ux19">
+<link rel="stylesheet" href="workspace.css?v=ux20">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <script>
 window.MODELCAT_BASE_PATH = (() => {
@@ -700,7 +700,7 @@ window.modelcatApiUrl = (path) => {
                         <span id="cat-account-balance" class="cat-account-balance" data-tone="muted">尚未读取</span>
                         <output id="cat-account-fallback-pill" class="cat-account-pill" data-tone="idle" hidden></output>
                     </div>
-                    <small id="cat-account-subhint" class="field-hint">配置全局 CAT 买家 Key 后显示实时余额与防误扣路由偏好。</small>
+                    <small id="cat-account-subhint" class="field-hint">配置全局 CAT 买家 Key 后同步余额与路由偏好。</small>
                 </div>
                 <div class="cat-account-row-actions">
                     <a id="cat-account-portal-link" class="cat-portal-link" href="https://token.opendot.pro/market" target="_blank" rel="noopener noreferrer" hidden>前往 CAT 门户管理 ↗</a>
@@ -832,7 +832,7 @@ window.modelcatApiUrl = (path) => {
     </div>
     <section class="desk-sheet ledger">
         <header class="section-toolbar">
-            <h2 class="section-title" data-icon="billing">平台待付款</h2>
+            <h2 class="section-title" data-icon="billing">卖家钱包</h2>
             <div class="ledger-toolbar-actions">
                 <span id="withdraw-unbound-hint" class="withdraw-unbound-hint muted" hidden>未绑定</span>
                 <a id="manage-payout-link" class="withdraw-portal-link ledger-payout-link" href="https://token.opendot.pro/market" target="_blank" rel="noopener noreferrer" hidden>管理收款方式 ↗</a>
@@ -840,7 +840,20 @@ window.modelcatApiUrl = (path) => {
                 <button type="button" class="quiet-button" data-icon="refresh" id="load-earnings">刷新账单</button>
             </div>
         </header>
-        <strong id="balance-value">—</strong>
+        <div class="seller-wallet-metrics" aria-label="卖家钱包概览">
+            <div class="seller-wallet-metric seller-wallet-metric-primary">
+                <span class="seller-wallet-label">可提现</span>
+                <strong id="balance-value">—</strong>
+            </div>
+            <div class="seller-wallet-metric">
+                <span class="seller-wallet-label">提现处理中</span>
+                <strong id="in-payout-value">—</strong>
+            </div>
+            <div class="seller-wallet-metric">
+                <span class="seller-wallet-label">累计已提现</span>
+                <strong id="total-paid-value">—</strong>
+            </div>
+        </div>
         <p id="withdraw-floor-hint" class="withdraw-floor-hint" role="note" hidden></p>
         <div id="withdraw-confirm-strip" class="withdraw-confirm-strip" role="region" aria-label="确认申请提现" hidden>
             <div class="withdraw-confirm-copy">
@@ -855,7 +868,7 @@ window.modelcatApiUrl = (path) => {
         </div>
         <p id="withdraw-feedback" class="withdraw-feedback" role="status" hidden></p>
         <p id="pending-earnings" class="muted" role="status"></p>
-        <p class="ledger-note">平台按成交请求的实际用量和报价计价，出账后由平台向卖家付款。本地调试仅计入用量。</p>
+        <p class="ledger-note">按实际成交结算，本地调用不计费。</p>
         <button id="ledger-bind" class="quiet-button" hidden>前往绑定节点 ›</button>
         <div class="catalog-tools">
             <input id="ledger-search" type="search" aria-label="搜索收益明细" placeholder="搜索账单或支付凭证">
@@ -1147,7 +1160,7 @@ window.modelcatApiUrl = (path) => {
 <script src="drawer.js?v=ux3"></script>
 <script src="request-history.js?v=ux5"></script>
 <script src="visuals.js?v=ux6"></script>
-<script src="connections.js?v=ux15"></script>
+<script src="connections.js?v=ux16"></script>
 <script src="launcher.js?v=ux8"></script>
 <script>
 const $ = s => document.querySelector(s);
@@ -2872,7 +2885,7 @@ function renderCatAccountSummary(summary) {
                     ? summary.balance_usd
                     : null);
             if (eff !== null) {
-                balanceEl.textContent = '余额 ' + formatCatBalanceAmount(eff, currency);
+                balanceEl.textContent = '买家余额 ' + formatCatBalanceAmount(eff, currency);
                 balanceEl.dataset.tone = '';
             } else if (summary.unlimited) {
                 balanceEl.textContent = '不限额';
@@ -2889,30 +2902,43 @@ function renderCatAccountSummary(summary) {
 
     if (pillEl) {
         if (summary.configured && summary.preferences_ok && summary.allow_paid_fallback === false) {
-            pillEl.textContent = '防误扣已开启（默认）';
+            pillEl.textContent = '✓ 零误扣';
+            pillEl.title = '默认仅走自有免费模型，不自动回退付费池';
             pillEl.dataset.tone = 'ok';
             pillEl.hidden = false;
         } else if (summary.configured && summary.preferences_ok && summary.allow_paid_fallback === true) {
-            pillEl.textContent = '已允许付费兜底';
+            pillEl.textContent = '⚠ 离线切付费';
+            pillEl.title = '自有模型离线时允许自动回退到 CAT 付费池并扣费';
             pillEl.dataset.tone = 'warn';
             pillEl.hidden = false;
         } else {
+            pillEl.title = '';
             pillEl.hidden = true;
         }
     }
 
     if (subhint) {
         if (!summary.configured) {
-            subhint.textContent = '在上方填写并保存全局 CAT 买家 Key 后，即可实时同步余额与防误扣状态。';
-        } else if (summary.preferences_ok) {
-            const parts = [];
-            if (Number.isFinite(summary.self_free_count)) parts.push('自有免费模型 ' + summary.self_free_count + ' 个');
-            if (Number.isFinite(summary.market_paid_count)) parts.push('市场付费模型 ' + summary.market_paid_count + ' 个');
-            subhint.textContent = parts.length
-                ? (parts.join(' · ') + (summary.allow_paid_fallback ? '（自有离线时允许回退付费）' : '（默认仅走自有免费，不自动扣费）'))
-                : '可在 CAT 门户管理余额、API Key 与防误扣兜底策略。';
+            subhint.textContent = '配置全局 CAT 买家 Key 后同步余额与路由偏好。';
         } else {
-            subhint.textContent = '网关未返回防误扣偏好，可点击右侧链接前往 CAT 门户查看。';
+            const parts = [];
+            if (typeof summary.total_recharged_usd === 'number' && Number.isFinite(summary.total_recharged_usd)) {
+                parts.push('已充值 ' + formatCatBalanceAmount(summary.total_recharged_usd, currency));
+            }
+            if (typeof summary.used_usd === 'number' && Number.isFinite(summary.used_usd)) {
+                parts.push('已消费 ' + formatCatBalanceAmount(summary.used_usd, currency));
+            }
+            if (summary.preferences_ok) {
+                if (Number.isFinite(summary.self_free_count)) parts.push('自有模型 ' + summary.self_free_count);
+                if (Number.isFinite(summary.market_paid_count)) parts.push('平台模型 ' + summary.market_paid_count);
+            }
+            if (parts.length) {
+                subhint.textContent = parts.join(' · ');
+            } else if (summary.preferences_ok) {
+                subhint.textContent = '可在 CAT 门户管理余额、API Key 与路由偏好。';
+            } else {
+                subhint.textContent = '网关未返回路由偏好，可前往 CAT 门户查看。';
+            }
         }
     }
 
@@ -3076,6 +3102,7 @@ $('#cat-node-binding-confirm')?.addEventListener('click', async () => {
         await api('/api/bind', catNodeBindingCandidate);
         closeCatNodeBindingPanel();
         for (const id of ['#earnings', '#confirmed', '#pending-earnings']) $(id)?.replaceChildren();
+        resetSellerWalletMetrics();
         setCatAccountStatus('✓ 节点绑定已更新', 'ok');
         notify('节点绑定已更新');
         window.modelcatConnections?.invalidateCatRelay?.();
@@ -3211,8 +3238,20 @@ function readGatewayAccount() {
     return entry.pending;
 }
 
+function resetSellerWalletMetrics() {
+    for (const id of ['#balance-value', '#in-payout-value', '#total-paid-value']) {
+        const el = $(id);
+        if (el) el.textContent = '—';
+    }
+}
+
 function showLedgerAccount(account, binding, received) {
-    $('#balance-value').textContent = money(account.pending_nanos, account.currency);
+    const currency = accountCurrency(account);
+    $('#balance-value').textContent = money(withdrawableNanosOf(account), currency);
+    const inPayoutEl = $('#in-payout-value');
+    if (inPayoutEl) inPayoutEl.textContent = money(inPayoutNanosOf(account), currency);
+    const totalPaidEl = $('#total-paid-value');
+    if (totalPaidEl) totalPaidEl.textContent = money(totalPaidNanosOf(account), currency);
     $('#pending-earnings').textContent = '网关更新于 ' + new Date(received).toLocaleTimeString('zh-CN');
     if (!ledgerManual && !$('#ledger-search').value) {
         if (account?.private_only === true && !billingRequest) {
@@ -3324,7 +3363,7 @@ function updateBillingOnEntry() {
         ledgerBinding = binding;
         ledgerSnapshot = undefined;
         $('#ledger-search').value = '';
-        $('#balance-value').textContent = '—';
+        resetSellerWalletMetrics();
         $('#earnings').replaceChildren();
         $('#confirmed').replaceChildren();
         closeWithdrawConfirm();
@@ -3405,6 +3444,44 @@ function withdrawableNanosOf(account) {
         : account.pending_nanos;
     const n = Number(raw || 0);
     return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+
+function invoiceEffectiveNanos(inv) {
+    if (!inv || typeof inv !== 'object') return 0;
+    const hasSettlement = inv.settlement_nanos !== undefined
+        && inv.settlement_nanos !== null
+        && Number.isFinite(Number(inv.settlement_nanos));
+    const raw = hasSettlement ? Number(inv.settlement_nanos) : Number(inv.amount_nanos);
+    return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
+}
+
+function inPayoutNanosOf(account) {
+    if (!account || typeof account !== 'object') return 0;
+    if (account.in_payout_nanos !== undefined && account.in_payout_nanos !== null && Number.isFinite(Number(account.in_payout_nanos))) {
+        const n = Number(account.in_payout_nanos);
+        return n > 0 ? Math.floor(n) : 0;
+    }
+    const invoices = Array.isArray(account.invoices) ? account.invoices : [];
+    return invoices.reduce((sum, inv) => {
+        const st = String(inv?.status || '').trim().toLowerCase();
+        if (st === 'draft' || st === 'approved' || st === 'pending' || st === 'paying') {
+            return sum + invoiceEffectiveNanos(inv);
+        }
+        return sum;
+    }, 0);
+}
+
+function totalPaidNanosOf(account) {
+    if (!account || typeof account !== 'object') return 0;
+    if (account.total_paid_nanos !== undefined && account.total_paid_nanos !== null && Number.isFinite(Number(account.total_paid_nanos))) {
+        const n = Number(account.total_paid_nanos);
+        return n > 0 ? Math.floor(n) : 0;
+    }
+    const invoices = Array.isArray(account.invoices) ? account.invoices : [];
+    return invoices.reduce((sum, inv) => {
+        const st = String(inv?.status || '').trim().toLowerCase();
+        return st === 'paid' ? sum + invoiceEffectiveNanos(inv) : sum;
+    }, 0);
 }
 
 function minSettlementUnitNanos(currency) {

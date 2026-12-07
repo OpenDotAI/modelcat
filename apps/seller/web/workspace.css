@@ -4752,6 +4752,52 @@ input, textarea { caret-color: var(--input-focus); }
     flex-wrap: wrap;
     gap: .5rem;
 }
+.seller-wallet-metrics {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: .75rem;
+    margin: .7rem 0 .55rem;
+}
+.seller-wallet-metric {
+    display: grid;
+    gap: .24rem;
+    align-content: start;
+    padding: .75rem .9rem;
+    border-radius: 10px;
+    border: 1px solid color-mix(in srgb, var(--border) 84%, transparent);
+    background: color-mix(in srgb, var(--surface) 84%, var(--canvas));
+    min-width: 0;
+}
+.seller-wallet-metric-primary {
+    border-color: color-mix(in srgb, var(--chart-cool) 38%, var(--border));
+    background: color-mix(in srgb, var(--chart-cool) 7%, var(--surface));
+}
+.seller-wallet-label {
+    font-size: .78rem;
+    font-weight: 560;
+    color: var(--muted);
+    line-height: 1.3;
+}
+.seller-wallet-metric strong {
+    display: block;
+    font-size: clamp(1.16rem, 2.2vw, 1.52rem);
+    font-weight: 650;
+    line-height: 1.25;
+    color: var(--ink);
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+}
+.seller-wallet-metric-primary #balance-value {
+    margin: 0;
+    font-size: clamp(1.32rem, 2.5vw, 1.82rem);
+    font-weight: 680;
+    line-height: 1.2;
+}
+@media (max-width: 620px) {
+    .seller-wallet-metrics {
+        grid-template-columns: 1fr;
+    }
+}
 .withdraw-confirm-strip {
     display: flex;
     align-items: center;
