@@ -23,8 +23,19 @@ pub async fn supervise(app: Arc<App>) {
         }
         let binding = app.binding.read().await.clone();
         let Some(binding) = binding else {
-            app.runtime.write().await.connection = "unbound".into();
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            {
+                let mut rt = app.runtime.write().await;
+                rt.connection = "unbound".into();
+                rt.connected_at = 0;
+                rt.connecting_since = 0;
+                rt.retry_at = 0;
+                rt.last_error.clear();
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                _ = app.private_offers_changed.notified() => {}
+                _ = app.network_stop.notified() => {}
+            }
             continue;
         };
         {
@@ -38,6 +49,25 @@ pub async fn supervise(app: Arc<App>) {
         if app.stopping.load(std::sync::atomic::Ordering::SeqCst) {
             app.runtime.write().await.connection = "drained".into();
             return;
+        }
+        let current_binding = app.binding.read().await.clone();
+        if current_binding.is_none() {
+            let mut rt = app.runtime.write().await;
+            rt.connection = "unbound".into();
+            rt.connected_at = 0;
+            rt.connecting_since = 0;
+            rt.retry_at = 0;
+            rt.last_error.clear();
+            backoff = 1;
+            continue;
+        }
+        if !current_binding.as_ref().is_some_and(|b| {
+            b.node_id == binding.node_id
+                && b.gateway_url == binding.gateway_url
+                && b.node_secret == binding.node_secret
+        }) {
+            backoff = 1;
+            continue;
         }
         {
             let mut rt = app.runtime.write().await;
@@ -71,8 +101,10 @@ async fn connect(app: Arc<App>, binding: &Binding) -> Result<()> {
     request
         .headers_mut()
         .insert("user-agent", HeaderValue::from_static("ModelCat/0.2"));
-    let (socket, _) =
-        tokio::time::timeout(Duration::from_secs(15), connect_async(request)).await??;
+    let (socket, _) = tokio::select! {
+        res = tokio::time::timeout(Duration::from_secs(15), connect_async(request)) => res??,
+        _ = app.network_stop.notified() => return Ok(()),
+    };
     let (mut writer, mut reader) = socket.split();
     let discover_ip = !matches!(url.host_str(), Some("127.0.0.1" | "[::1]"));
     let ip_lookup = discover_public_ip();
@@ -103,7 +135,13 @@ async fn connect(app: Arc<App>, binding: &Binding) -> Result<()> {
                 public_ip = ip;
                 lookup_pending = false;
             }
-            _=app.network_stop.notified()=>{}
+            _=app.network_stop.notified()=>{
+                let current=app.binding.read().await.clone();
+                if !current.as_ref().is_some_and(|b|b.node_id==binding.node_id&&b.gateway_url==binding.gateway_url&&b.node_secret==binding.node_secret) {
+                    let _=writer.close().await;
+                    break;
+                }
+            }
             _=app.private_offers_changed.notified()=>{
                 let current=app.binding.read().await.clone();
                 if current.as_ref().is_some_and(|b|b.node_id==binding.node_id&&b.gateway_url==binding.gateway_url&&b.node_secret==binding.node_secret) {
@@ -127,6 +165,9 @@ async fn connect(app: Arc<App>, binding: &Binding) -> Result<()> {
                     let data=json!({"id":"","type":"heartbeat","payload":{"protocol_version":2,"models":app.available_models().await,"paused":cfg.paused,"private_paused":cfg.private_bridge_paused,"private_offers":private_offers,"version":option_env!("MODELCAT_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),"public_ip":public_ip,"output_budget_ceiling":1048576}}).to_string();
                     app.runtime.write().await.gw_bytes_out+=data.len()as u64;
                     writer.send(Message::Text(data)).await?;
+                } else {
+                    let _=writer.close().await;
+                    break;
                 }
             }
             _=heartbeat.tick()=>{

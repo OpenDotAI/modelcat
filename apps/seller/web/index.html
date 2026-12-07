@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ModelCat</title>
-<link rel="stylesheet" href="workspace.css?v=ux20">
+<link rel="stylesheet" href="workspace.css?v=ux21">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <script>
 window.MODELCAT_BASE_PATH = (() => {
@@ -333,6 +333,13 @@ window.modelcatApiUrl = (path) => {
         <div id="connection-type-picker" class="connection-type-picker" hidden>
             <p class="muted">选择要添加的模型连接类型：</p>
             <div class="connection-type-grid">
+                <button type="button" class="connection-type-card" data-pick-category="official_api">
+                    <span class="connection-type-icon" data-icon="key" aria-hidden="true"></span>
+                    <span class="connection-type-copy">
+                        <strong>官方 API Key</strong>
+                        <small>OpenAI / Anthropic / Google 官方 Key，支持自用与一键接单</small>
+                    </span>
+                </button>
                 <button type="button" class="connection-type-card" data-pick-category="agy">
                     <span class="connection-type-icon" data-icon="shield" aria-hidden="true"></span>
                     <span class="connection-type-copy">
@@ -347,18 +354,18 @@ window.modelcatApiUrl = (path) => {
                         <small>ChatGPT / Codex 订阅 OAuth 接入，支持多号池轮换</small>
                     </span>
                 </button>
-                <button type="button" class="connection-type-card" data-pick-category="ollama">
-                    <span class="connection-type-icon" data-icon="chip" aria-hidden="true"></span>
-                    <span class="connection-type-copy">
-                        <strong>本地模型</strong>
-                        <small>连接本机或局域网本地推理服务（如 Ollama / LM Studio / vLLM），自动发现可用模型</small>
-                    </span>
-                </button>
                 <button type="button" class="connection-type-card" data-pick-category="cat_platform">
                     <span class="connection-type-icon" data-icon="gateway" aria-hidden="true"></span>
                     <span class="connection-type-copy">
                         <strong>CAT 平台</strong>
                         <small>接入 CAT 平台自有免费桥接与市场付费模型，支持多协议直连且不参与本地自动回退</small>
+                    </span>
+                </button>
+                <button type="button" class="connection-type-card" data-pick-category="ollama">
+                    <span class="connection-type-icon" data-icon="chip" aria-hidden="true"></span>
+                    <span class="connection-type-copy">
+                        <strong>本地模型</strong>
+                        <small>连接本机或局域网本地推理服务（如 Ollama / LM Studio / vLLM），自动发现可用模型</small>
                     </span>
                 </button>
                 <button type="button" class="connection-type-card" data-pick-category="custom">
@@ -372,6 +379,15 @@ window.modelcatApiUrl = (path) => {
         </div>
         <form id="connection-form" class="connection-form" hidden>
             <button type="button" id="connection-back-to-picker" class="quiet-button picker-back-btn" data-icon="back" hidden>更换连接类型</button>
+            <div class="form-field" id="official-api-provider-group" hidden>
+                <span class="field-label">官方服务商</span>
+                <div class="segments segments-full" id="official-api-provider-segmented" role="group" aria-label="官方 API 服务商">
+                    <button type="button" data-official-provider="openai" aria-pressed="true">OpenAI</button>
+                    <button type="button" data-official-provider="anthropic" aria-pressed="false">Anthropic</button>
+                    <button type="button" data-official-provider="gemini" aria-pressed="false">Google Gemini</button>
+                </div>
+                <small id="official-api-provider-hint" class="field-hint">使用官方 API 端点，接入后支持本机自用，也可在「卖家中心」按平台统一收购价一键接单。</small>
+            </div>
             <div class="form-field" id="agy-auth-group" hidden>
                 <span class="field-label">接入方式</span>
                 <div class="segments segments-full" id="agy-auth-segmented" role="group" aria-label="AGY 接入方式">
@@ -727,7 +743,9 @@ window.modelcatApiUrl = (path) => {
                     <input type="file" id="cat-node-binding-file" accept="application/json,.json" hidden>
                     <button type="button" id="cat-node-binding-import" class="quiet-button" data-icon="folder">导入绑定文件</button>
                     <button type="button" id="cat-node-binding-paste-btn" class="quiet-button" data-icon="link">粘贴绑定配置</button>
+                    <button type="button" id="cat-node-binding-unbind" class="quiet-button cat-unbind-button" hidden>解绑节点</button>
                 </div>
+                <p id="cat-node-binding-unbind-hint" class="cat-binding-preview-line cat-unbind-hint" role="status" hidden></p>
                 <div id="cat-node-binding-panel" class="cat-binding-inline-panel" hidden>
                     <textarea id="cat-node-binding-textarea" class="cat-binding-textarea" placeholder="粘贴从 CAT 门户复制的节点绑定 JSON…" spellcheck="false" autocomplete="off" hidden></textarea>
                     <p id="cat-node-binding-preview" class="cat-binding-preview-line" role="status"></p>
@@ -1160,7 +1178,7 @@ window.modelcatApiUrl = (path) => {
 <script src="drawer.js?v=ux3"></script>
 <script src="request-history.js?v=ux5"></script>
 <script src="visuals.js?v=ux6"></script>
-<script src="connections.js?v=ux16"></script>
+<script src="connections.js?v=ux17"></script>
 <script src="launcher.js?v=ux8"></script>
 <script>
 const $ = s => document.querySelector(s);
@@ -2696,6 +2714,25 @@ let catPrivateBridgeBusy = false;
 let catNodeBindingBusy = false;
 let catNodeBindingMode = '';
 let catNodeBindingCandidate = null;
+let catNodeUnbindArmed = false;
+let catNodeUnbindTimer = 0;
+
+function disarmCatNodeUnbind() {
+    clearTimeout(catNodeUnbindTimer);
+    catNodeUnbindTimer = 0;
+    catNodeUnbindArmed = false;
+    const unbindBtn = $('#cat-node-binding-unbind');
+    if (unbindBtn) {
+        unbindBtn.removeAttribute('data-armed');
+        unbindBtn.textContent = '解绑节点';
+    }
+    const hint = $('#cat-node-binding-unbind-hint');
+    if (hint) {
+        hint.textContent = '';
+        hint.removeAttribute('data-tone');
+        hint.hidden = true;
+    }
+}
 
 function formatCatBalanceAmount(amount, currency) {
     const cur = String(currency || 'USD').trim().toUpperCase() || 'USD';
@@ -2804,16 +2841,26 @@ function syncCatAccountControlsDisabled() {
     const pasteBtn = $('#cat-node-binding-paste-btn');
     if (importBtn) importBtn.disabled = !token || catNodeBindingBusy;
     if (pasteBtn) pasteBtn.disabled = !token || catNodeBindingBusy;
+    const active = nodeSnapshot?.runtime?.active || 0;
+    const unbindBtn = $('#cat-node-binding-unbind');
+    if (unbindBtn) {
+        if ((!bound || !token) && catNodeUnbindArmed) disarmCatNodeUnbind();
+        unbindBtn.hidden = !bound;
+        unbindBtn.disabled = !token || catNodeBindingBusy || !bound || active > 0;
+        unbindBtn.title = active > 0
+            ? '请先等待当前进行中的请求完成后再解绑'
+            : (catNodeUnbindArmed ? '再次点击确认解绑当前节点' : '解除当前节点绑定并断开网关连接');
+    }
     const confirmBtn = $('#cat-node-binding-confirm');
     const cancelBtn = $('#cat-node-binding-cancel');
     const textarea = $('#cat-node-binding-textarea');
-    const active = nodeSnapshot?.runtime?.active || 0;
     if (confirmBtn) confirmBtn.disabled = !token || catNodeBindingBusy || active > 0 || !catNodeBindingCandidate;
     if (cancelBtn) cancelBtn.disabled = catNodeBindingBusy;
     if (textarea) textarea.disabled = !token || catNodeBindingBusy;
 }
 
 function closeCatNodeBindingPanel() {
+    disarmCatNodeUnbind();
     catNodeBindingMode = '';
     catNodeBindingCandidate = null;
     const panel = $('#cat-node-binding-panel');
@@ -3017,6 +3064,7 @@ $('#cat-private-bridge-toggle')?.addEventListener('change', async event => {
 
 $('#cat-node-binding-import')?.addEventListener('click', () => {
     if (!token || catNodeBindingBusy) return;
+    disarmCatNodeUnbind();
     $('#cat-node-binding-file')?.click();
 });
 
@@ -3057,6 +3105,7 @@ $('#cat-node-binding-file')?.addEventListener('change', async event => {
 
 $('#cat-node-binding-paste-btn')?.addEventListener('click', () => {
     if (!token || catNodeBindingBusy) return;
+    disarmCatNodeUnbind();
     const panel = $('#cat-node-binding-panel');
     const textarea = $('#cat-node-binding-textarea');
     if (!panel || !textarea) return;
@@ -3125,6 +3174,81 @@ $('#cat-node-binding-confirm')?.addEventListener('click', async () => {
             error.message.includes('drain active requests')
                 ? '请先暂停接单，等待当前请求完成后再重新绑定。'
                 : ('绑定失败：' + (error.message || '请核对绑定配置后重试。')),
+            'error'
+        );
+    } finally {
+        catNodeBindingBusy = false;
+        syncCatAccountControlsDisabled();
+    }
+});
+
+$('#cat-node-binding-unbind')?.addEventListener('click', async () => {
+    if (!token || catNodeBindingBusy || !catLocalBridgeState?.bound) return;
+    const active = nodeSnapshot?.runtime?.active || 0;
+    if (active > 0) {
+        setCatAccountStatus('请先暂停接单，等待当前请求完成后再解绑节点。', 'warn');
+        syncCatAccountControlsDisabled();
+        return;
+    }
+    const unbindBtn = $('#cat-node-binding-unbind');
+    const hint = $('#cat-node-binding-unbind-hint');
+    if (!catNodeUnbindArmed) {
+        closeCatNodeBindingPanel();
+        catNodeUnbindArmed = true;
+        if (unbindBtn) {
+            unbindBtn.dataset.armed = 'true';
+            unbindBtn.textContent = '再次点击确认解绑';
+        }
+        const snapshotCount = Array.isArray(nodeSnapshot?.connections)
+            ? nodeSnapshot.connections.filter(c => c?.private_bridge_enabled).length
+            : 0;
+        const bridgeCount = Math.max(Number(catLocalBridgeState?.private_bridge_enabled_count || 0), snapshotCount);
+        if (hint) {
+            hint.textContent = bridgeCount > 0
+                ? ('解绑将断开网关并关闭 ' + bridgeCount + ' 个连接的私有桥接')
+                : '再次点击将断开网关并清除本机节点绑定证书';
+            hint.dataset.tone = 'warn';
+            hint.hidden = false;
+        }
+        clearTimeout(catNodeUnbindTimer);
+        catNodeUnbindTimer = setTimeout(() => {
+            disarmCatNodeUnbind();
+            syncCatAccountControlsDisabled();
+        }, 6000);
+        syncCatAccountControlsDisabled();
+        return;
+    }
+
+    disarmCatNodeUnbind();
+    catNodeBindingBusy = true;
+    setCatAccountStatus('正在解绑节点…');
+    syncCatAccountControlsDisabled();
+    try {
+        await api('/api/unbind', {});
+        gatewayAccount = undefined;
+        gatewayAccountLoadSeq++;
+        catLocalBridgeState = {
+            bound: false,
+            bound_node_id: null,
+            bound_gateway_url: null,
+            private_bridge_paused: Boolean(catLocalBridgeState?.private_bridge_paused),
+            private_bridge_enabled_count: 0,
+        };
+        renderCatLocalBridgeState(catLocalBridgeState);
+        for (const id of ['#earnings', '#confirmed', '#pending-earnings']) $(id)?.replaceChildren();
+        resetSellerWalletMetrics();
+        setCatAccountStatus('✓ 已解绑节点', 'ok');
+        notify('已解绑节点');
+        window.modelcatConnections?.invalidateCatRelay?.();
+        if (embedded) parent.postMessage({ type: 'cat-relay-changed', kind: 'binding' }, '*');
+        await refresh();
+        await loadCatRelaySettings(true);
+    } catch (error) {
+        const msg = String(error?.message || '');
+        setCatAccountStatus(
+            msg.includes('drain active requests')
+                ? '请先暂停接单，等待当前请求完成后再解绑节点。'
+                : ('解绑失败：' + (msg || '请稍后重试')),
             'error'
         );
     } finally {
@@ -4784,12 +4908,27 @@ function renderDiscovered(snapshot) {
             : hasLocalOauthBanner
                 ? '尚未接入官方 API Key（OpenAI / Gemini / Anthropic），接入后即可在此按平台统一收购价一键接单。'
                 : '仅官方 API Key（OpenAI / Gemini / Anthropic）支持公开市场接单；接入后即可按平台统一收购价实时生效。';
+        const emptyActions = document.createElement('div');
+        emptyActions.className = 'controls';
+        if (!snapshot.oauth_market_allowed) {
+            const addOfficialBtn = document.createElement('button');
+            addOfficialBtn.type = 'button';
+            addOfficialBtn.className = 'primary';
+            addOfficialBtn.textContent = '添加官方 API Key';
+            window.modelcatVisuals?.setIcon?.(addOfficialBtn, 'key');
+            addOfficialBtn.onclick = () => {
+                showPage('models', false);
+                window.modelcatConnections?.openAdd?.('official_api', addOfficialBtn);
+            };
+            emptyActions.append(addOfficialBtn);
+        }
         const cta = document.createElement('button');
         cta.type = 'button';
         cta.className = 'quiet-button';
         cta.textContent = '前往模型配置 →';
         cta.onclick = () => showPage('models', true);
-        emptyWrap.append(empty, cta);
+        emptyActions.append(cta);
+        emptyWrap.append(empty, emptyActions);
         container.replaceChildren(emptyWrap);
         filterQuoteRows();
         return;
@@ -5293,7 +5432,13 @@ if (embedded) {
         } else if (message?.type === 'cat-relay-changed') {
             const kind = message.kind || 'config';
             if (kind === 'bridge' || kind === 'binding') {
-                if (kind === 'binding') window.modelcatConnections?.invalidateCatRelay?.();
+                if (kind === 'binding') {
+                    gatewayAccount = undefined;
+                    gatewayAccountLoadSeq++;
+                    for (const id of ['#earnings', '#confirmed', '#pending-earnings']) $(id)?.replaceChildren();
+                    resetSellerWalletMetrics();
+                    window.modelcatConnections?.invalidateCatRelay?.();
+                }
                 if (token) void refresh().catch(() => {});
                 if (currentPage === 'network' && token) {
                     if (kind === 'binding') void loadCatRelaySettings(true);

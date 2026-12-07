@@ -7729,3 +7729,289 @@ fn claude_messages_and_count_tokens_route_to_messages_and_cat_platform_self_free
         });
     });
 }
+
+#[test]
+fn unbind_clears_binding_resets_private_bridges_pauses_and_guards_active_requests() {
+    crate::testenv::with_temp_data_dir("node-unbind-flow", || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            use axum::{body::Body, http::Request, http::StatusCode};
+            use ed25519_dalek::SigningKey;
+            use serde_json::{json, Value};
+            use tower::ServiceExt;
+
+            let app = App::open().await.unwrap();
+            let router = crate::control::router(app.clone());
+            let signing = SigningKey::from_bytes(&[88u8; 32]);
+            let pub_b64 = B64.encode(signing.verifying_key().as_bytes());
+
+            // 1. Idempotent when already unbound.
+            let already_unbound = router
+                .clone()
+                .oneshot(
+                    Request::post("/api/unbind")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(already_unbound.status(), StatusCode::OK);
+            let body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(already_unbound.into_body(), 1 << 20)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body, json!({ "ok": true, "unbound": true }));
+
+            // 2. Bind node, unpause, and enable private bridge on a connection.
+            let bind_resp = router
+                .clone()
+                .oneshot(
+                    Request::post("/api/bind")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "gateway_url": "http://127.0.0.1:4199",
+                                "node_id": "node-unbind-test",
+                                "node_secret": "sec-unbind-test",
+                                "gateway_public_key": pub_b64,
+                                "currency": "USD"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bind_resp.status(), StatusCode::OK);
+            assert!(crate::keychain::get("node.binding").unwrap().is_some());
+            app.set_paused(false).await.unwrap();
+            assert!(!app.config.read().await.paused);
+
+            crate::keychain::set(
+                "node.model_connections",
+                &json!([{
+                    "id": "unbind-priv-conn",
+                    "label": "OpenAI Official",
+                    "base": "https://api.openai.com/v1/",
+                    "protocol": "responses",
+                    "models": ["gpt-5.3-codex"],
+                    "key": "sk-test-official",
+                    "enabled": true,
+                    "private_bridge_enabled": true
+                }])
+                .to_string(),
+            )
+            .unwrap();
+
+            // 3. Reject unbind with 409 Conflict while active requests are in flight.
+            {
+                let mut rt = app.runtime.write().await;
+                rt.active = 2;
+                rt.connection = "online".into();
+            }
+            let conflict_resp = router
+                .clone()
+                .oneshot(
+                    Request::post("/api/unbind")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+            let conflict_body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(conflict_resp.into_body(), 1 << 20)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(
+                conflict_body["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("drain active requests before unbinding"),
+                "expected active-request drain message, got: {conflict_body}"
+            );
+            assert!(app.binding.read().await.is_some());
+            assert!(crate::keychain::get("node.binding").unwrap().is_some());
+            assert!(crate::connections::saved().unwrap()[0].private_bridge_enabled);
+
+            // 4. Drain active requests -> unbind succeeds, clears persisted binding, resets private bridge, sets paused=true.
+            app.runtime.write().await.active = 0;
+            let unbind_resp = router
+                .clone()
+                .oneshot(
+                    Request::post("/api/unbind")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(unbind_resp.status(), StatusCode::OK);
+            let unbind_body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(unbind_resp.into_body(), 1 << 20)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(unbind_body, json!({ "ok": true, "unbound": true }));
+            assert!(app.binding.read().await.is_none());
+            assert!(crate::keychain::get("node.binding").unwrap().is_none());
+            assert!(app.config.read().await.paused);
+            assert_eq!(app.runtime.read().await.connection, "unbound");
+            assert!(
+                !crate::connections::saved().unwrap()[0].private_bridge_enabled,
+                "unbind must reset private_bridge_enabled flags on all connections"
+            );
+
+            // 5. Verify /api/status reflects unbound state cleanly.
+            let status_resp = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/status")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(status_resp.status(), StatusCode::OK);
+            let status_json: Value = serde_json::from_slice(
+                &axum::body::to_bytes(status_resp.into_body(), 1 << 20)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(status_json["binding"].is_null());
+            assert_eq!(status_json["runtime"]["connection"], "unbound");
+            assert_eq!(status_json["config"]["paused"], true);
+            assert_eq!(status_json["private_bridge_enabled_count"], 0);
+
+            // 6. Calling /api/unbind again is idempotent.
+            let second_unbind = router
+                .clone()
+                .oneshot(
+                    Request::post("/api/unbind")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(second_unbind.status(), StatusCode::OK);
+
+            // 7. Reopening App confirms persisted state survived restart.
+            let reopened = App::open().await.unwrap();
+            assert!(reopened.binding.read().await.is_none());
+            assert!(reopened.config.read().await.paused);
+        });
+    });
+}
+
+#[test]
+fn unbind_disconnects_active_gateway_websocket_immediately() {
+    crate::testenv::with_temp_data_dir("node-unbind-ws-disconnect", || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            use axum::{body::Body, http::Request, http::StatusCode};
+            use ed25519_dalek::SigningKey;
+            use futures_util::StreamExt;
+            use serde_json::json;
+            use std::time::Duration;
+            use tower::ServiceExt;
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (ws_closed_tx, ws_closed_rx) = tokio::sync::oneshot::channel::<()>();
+
+            let server = tokio::spawn(async move {
+                if let Ok((stream, _)) = listener.accept().await {
+                    if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                        while let Some(msg) = ws.next().await {
+                            match msg {
+                                Ok(tokio_tungstenite::tungstenite::Message::Close(_)) | Err(_) => break,
+                                Ok(_) => {}
+                            }
+                        }
+                        let _ = ws_closed_tx.send(());
+                    }
+                }
+            });
+
+            let app = App::open().await.unwrap();
+            let router = crate::control::router(app.clone());
+            let signing = SigningKey::from_bytes(&[91u8; 32]);
+            let pub_b64 = B64.encode(signing.verifying_key().as_bytes());
+
+            let bind_resp = router
+                .clone()
+                .oneshot(
+                    Request::post("/api/bind")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "gateway_url": format!("http://{addr}"),
+                                "node_id": "node-ws-unbind",
+                                "node_secret": "sec-ws-unbind",
+                                "gateway_public_key": pub_b64,
+                                "currency": "USD"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bind_resp.status(), StatusCode::OK);
+
+            let supervisor = tokio::spawn(crate::gateway::supervise(app.clone()));
+
+            // Wait for supervisor to reach online state.
+            let online_ok = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if app.runtime.read().await.connection == "online" {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .is_ok();
+            assert!(online_ok, "gateway supervisor did not reach online state");
+
+            // Trigger /api/unbind -> active WS must close promptly and transition to unbound with no error.
+            let unbind_resp = router
+                .clone()
+                .oneshot(
+                    Request::post("/api/unbind")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(unbind_resp.status(), StatusCode::OK);
+
+            tokio::time::timeout(Duration::from_secs(3), ws_closed_rx)
+                .await
+                .expect("WS server did not observe prompt disconnect after /api/unbind")
+                .expect("ws_closed channel dropped");
+
+            // Give supervisor loop a brief moment to settle in unbound state.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            {
+                let rt = app.runtime.read().await;
+                assert_eq!(rt.connection, "unbound");
+                assert!(rt.last_error.is_empty(), "unexpected last_error: {}", rt.last_error);
+            }
+
+            supervisor.abort();
+            server.abort();
+        });
+    });
+}

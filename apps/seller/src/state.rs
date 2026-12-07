@@ -778,6 +778,9 @@ impl App {
     }
     pub async fn set_paused(&self, paused: bool) -> Result<()> {
         let _guard = self.mutation.lock().await;
+        self.set_paused_locked(paused).await
+    }
+    pub(crate) async fn set_paused_locked(&self, paused: bool) -> Result<()> {
         let mut cfg = self.config.read().await.clone();
         cfg.paused = paused;
         self.persist_config(cfg).await

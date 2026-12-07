@@ -65,6 +65,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/cat-relay/check", post(cat_relay_check))
         .route("/api/cat-platform/account-summary", get(cat_platform_account_summary))
         .route("/api/bind", post(bind))
+        .route("/api/unbind", post(unbind))
         .route("/api/import", post(import))
         .route("/api/models/discover", post(discover))
         .route("/api/import/kiro", post(import_kiro))
@@ -1328,11 +1329,70 @@ async fn bind(State(app): State<Arc<App>>, Json(binding): Json<Binding>) -> Resp
             app.clear_all_pending_quote_disables();
             app.shutdown_cat_relays();
             app.private_offers_changed.notify_one();
+            if is_rebind {
+                app.network_stop.notify_one();
+            }
             gateway::sync_private_offers_best_effort(Arc::clone(&app));
             Json(json!({"ok":true})).into_response()
         }
         Err(e) => error(e),
     }
+}
+async fn unbind(State(app): State<Arc<App>>) -> Response {
+    let _guard = app.mutation.lock().await;
+    if app.runtime.read().await.active > 0 {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "pause and drain active requests before unbinding" })),
+        )
+            .into_response();
+    }
+    let prev = app.binding.read().await.clone();
+    let persisted_present = match keychain::get("node.binding") {
+        Ok(v) => v.is_some(),
+        Err(e) => return error(format!("读取节点绑定失败：{e}")),
+    };
+    if prev.is_none() && !persisted_present {
+        return Json(json!({ "ok": true, "unbound": true })).into_response();
+    }
+    if let Err(e) = connections::reset_all_private_bridges(&app).await {
+        return error(format!("重置私有桥接失败，已取消解绑：{e}"));
+    }
+    let cfg = app.config.read().await.clone();
+    let old_effective_gw = app.effective_global_cat_gateway(&cfg, prev.as_ref());
+    let new_effective_gw = app.effective_global_cat_gateway(&cfg, None);
+    let clear_global_cat_key =
+        cfg.cat_relay.gateway_url.trim().is_empty() && old_effective_gw != new_effective_gw;
+    if let Err(e) = keychain::delete("node.binding") {
+        return error(format!("移除节点绑定失败：{e}"));
+    }
+    if clear_global_cat_key {
+        let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF);
+        let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF);
+    }
+    if !cfg.paused {
+        if let Err(e) = app.set_paused_locked(true).await {
+            tracing::warn!(error = %e, "failed to persist paused=true during unbind");
+            app.config.write().await.paused = true;
+        }
+    }
+    *app.binding.write().await = None;
+    {
+        let mut rt = app.runtime.write().await;
+        if rt.connection != "drained" {
+            rt.connection = "unbound".into();
+            rt.connected_at = 0;
+            rt.connecting_since = 0;
+            rt.retry_at = 0;
+            rt.last_error.clear();
+        }
+    }
+    drop(_guard);
+    app.clear_all_pending_quote_disables();
+    app.shutdown_cat_relays();
+    app.private_offers_changed.notify_one();
+    app.network_stop.notify_one();
+    Json(json!({ "ok": true, "unbound": true })).into_response()
 }
 async fn import(State(app): State<Arc<App>>, Json(v): Json<Value>) -> Response {
     match app.import_cli(v["provider"].as_str().unwrap_or("")).await {

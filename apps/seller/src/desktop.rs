@@ -528,6 +528,26 @@ async fn host_bind_node(
     .await
 }
 
+#[tauri::command]
+async fn host_node_unbind(
+    window: tauri::WebviewWindow,
+    local_host: tauri::State<'_, Arc<LocalHostState>>,
+    vm_state: tauri::State<'_, Arc<vm::VmState>>,
+) -> std::result::Result<serde_json::Value, String> {
+    if window.label() != "main" {
+        return Err("请在 ModelCat 主窗口解绑节点".into());
+    }
+    workspace_api_request(
+        local_host.inner(),
+        vm_state.inner(),
+        reqwest::Method::POST,
+        "/api/unbind",
+        None,
+        std::time::Duration::from_secs(8),
+    )
+    .await
+}
+
 #[cfg(target_os = "macos")]
 fn choose_macos_project_directory(initial: Option<&str>) -> Result<Option<String>> {
     use anyhow::Context;
@@ -727,6 +747,7 @@ pub fn run() -> Result<()> {
             host_cat_account_summary,
             host_private_bridge_pause,
             host_bind_node,
+            host_node_unbind,
             choose_project_directory,
             vm::vm_default_directory,
             vm::vm_workspace_directory,

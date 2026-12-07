@@ -2268,6 +2268,25 @@ let hostPrivateBridgeBusy = false;
 let hostBindingBusy = false;
 let hostBindingMode = ''; // '' | 'file' | 'paste'
 let hostBindingCandidate = null;
+let hostNodeUnbindArmed = false;
+let hostNodeUnbindTimer = 0;
+
+function disarmHostNodeUnbind() {
+    clearTimeout(hostNodeUnbindTimer);
+    hostNodeUnbindTimer = 0;
+    hostNodeUnbindArmed = false;
+    const unbindBtn = byId('host-node-binding-unbind');
+    if (unbindBtn) {
+        unbindBtn.removeAttribute('data-armed');
+        unbindBtn.textContent = '解绑节点';
+    }
+    const hint = byId('host-node-binding-unbind-hint');
+    if (hint) {
+        hint.textContent = '';
+        hint.removeAttribute('data-tone');
+        hint.hidden = true;
+    }
+}
 
 function formatHostCatBalanceAmount(amount, currency) {
     const cur = String(currency || 'USD').trim().toUpperCase() || 'USD';
@@ -2403,6 +2422,13 @@ function syncHostCatAccountControlsDisabled() {
     const pasteBtn = byId('host-node-binding-paste-btn');
     if (importBtn) importBtn.disabled = !online || hostBindingBusy;
     if (pasteBtn) pasteBtn.disabled = !online || hostBindingBusy;
+    const unbindBtn = byId('host-node-binding-unbind');
+    if (unbindBtn) {
+        if ((!online || !bound) && hostNodeUnbindArmed) disarmHostNodeUnbind();
+        unbindBtn.hidden = !bound;
+        unbindBtn.disabled = !online || hostBindingBusy || !bound;
+        unbindBtn.title = hostNodeUnbindArmed ? '再次点击确认解绑当前节点' : '解除当前节点绑定并断开网关连接';
+    }
     const confirmBtn = byId('host-node-binding-confirm');
     const cancelBtn = byId('host-node-binding-cancel');
     const textarea = byId('host-node-binding-textarea');
@@ -2412,6 +2438,7 @@ function syncHostCatAccountControlsDisabled() {
 }
 
 function closeHostBindingPanel() {
+    disarmHostNodeUnbind();
     hostBindingMode = '';
     hostBindingCandidate = null;
     const panel = byId('host-node-binding-panel');
@@ -2676,6 +2703,7 @@ byId('host-private-bridge-toggle')?.addEventListener('change', async event => {
 
 byId('host-node-binding-import')?.addEventListener('click', () => {
     if (!isHostCatRelayOnline() || hostBindingBusy) return;
+    disarmHostNodeUnbind();
     byId('host-node-binding-file')?.click();
 });
 
@@ -2719,6 +2747,7 @@ byId('host-node-binding-file')?.addEventListener('change', async event => {
 
 byId('host-node-binding-paste-btn')?.addEventListener('click', () => {
     if (!isHostCatRelayOnline() || hostBindingBusy) return;
+    disarmHostNodeUnbind();
     const panel = byId('host-node-binding-panel');
     const textarea = byId('host-node-binding-textarea');
     if (!panel || !textarea) return;
@@ -2789,6 +2818,76 @@ byId('host-node-binding-confirm')?.addEventListener('click', async () => {
             msg.includes('drain active requests')
                 ? '请先暂停接单，等待当前请求完成后再重新绑定。'
                 : ('绑定失败：' + (msg || '请核对绑定配置后重试。')),
+            'error'
+        );
+    } finally {
+        if (hostCatRelayTargetKey() === targetKey && loadSeq === hostCatRelayLoadSeq) {
+            hostBindingBusy = false;
+            syncHostCatAccountControlsDisabled();
+        }
+    }
+});
+
+byId('host-node-binding-unbind')?.addEventListener('click', async () => {
+    if (!isHostCatRelayOnline() || hostBindingBusy || !hostLocalCatBridgeState?.bound) return;
+    const unbindBtn = byId('host-node-binding-unbind');
+    const hint = byId('host-node-binding-unbind-hint');
+    if (!hostNodeUnbindArmed) {
+        closeHostBindingPanel();
+        hostNodeUnbindArmed = true;
+        if (unbindBtn) {
+            unbindBtn.dataset.armed = 'true';
+            unbindBtn.textContent = '再次点击确认解绑';
+        }
+        const configCount = Array.isArray(hostWorkspaceConfig?.connections)
+            ? hostWorkspaceConfig.connections.filter(c => c?.private_bridge_enabled).length
+            : 0;
+        const bridgeCount = Math.max(Number(hostLocalCatBridgeState?.private_bridge_enabled_count || 0), configCount);
+        if (hint) {
+            hint.textContent = bridgeCount > 0
+                ? ('解绑将断开网关并关闭 ' + bridgeCount + ' 个连接的私有桥接')
+                : '再次点击将断开网关并清除本机节点绑定证书';
+            hint.dataset.tone = 'warn';
+            hint.hidden = false;
+        }
+        clearTimeout(hostNodeUnbindTimer);
+        hostNodeUnbindTimer = setTimeout(() => {
+            disarmHostNodeUnbind();
+            syncHostCatAccountControlsDisabled();
+        }, 6000);
+        syncHostCatAccountControlsDisabled();
+        return;
+    }
+
+    const targetKey = hostCatRelayTargetKey();
+    const loadSeq = hostCatRelayLoadSeq;
+    disarmHostNodeUnbind();
+    hostBindingBusy = true;
+    setHostCatAccountStatus('正在解绑节点…');
+    syncHostCatAccountControlsDisabled();
+    try {
+        await invoke('host_node_unbind');
+        if (hostCatRelayTargetKey() !== targetKey || loadSeq !== hostCatRelayLoadSeq || !isHostCatRelayOnline()) {
+            return;
+        }
+        hostLocalCatBridgeState = {
+            bound: false,
+            bound_node_id: null,
+            bound_gateway_url: null,
+            private_bridge_paused: Boolean(hostLocalCatBridgeState?.private_bridge_paused),
+            private_bridge_enabled_count: 0,
+        };
+        renderHostLocalCatBridgeState(hostLocalCatBridgeState);
+        setHostCatAccountStatus('✓ 已解绑节点', 'ok');
+        if (guestReady) sendToGuest({ type: 'cat-relay-changed', kind: 'binding' });
+        await loadHostCatRelaySettings(true);
+    } catch (error) {
+        if (hostCatRelayTargetKey() !== targetKey || loadSeq !== hostCatRelayLoadSeq) return;
+        const msg = String(error || '');
+        setHostCatAccountStatus(
+            msg.includes('drain active requests')
+                ? '请先暂停接单，等待当前请求完成后再解绑节点。'
+                : ('解绑失败：' + (msg || '请稍后重试')),
             'error'
         );
     } finally {

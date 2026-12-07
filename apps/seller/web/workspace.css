@@ -1717,8 +1717,9 @@ button.oauth-cancel-btn:hover:not(:disabled) {
 #connection-list { margin-top: .65rem; }
 .connection-row { container-type: inline-size; margin-top: .7rem; border: 1px solid var(--border); border-radius: 14px; background: var(--surface); }
 .connection-head { display: flex; align-items: center; gap: .8rem; padding: 1.1rem 1.25rem; background: color-mix(in srgb, var(--chart-cool) 5%, var(--surface)); border-radius: 13px 13px 0 0; }
-.connection-heading { flex: 1; min-width: 0; display: flex; align-items: center; gap: .85rem; background: transparent; border: 0; padding: .15rem; text-align: start; }
-.connection-head > .connection-heading:hover { background:transparent; }
+.connection-main { flex: 1; min-width: 0; display: grid; gap: .26rem; }
+.connection-heading { width: 100%; min-width: 0; display: flex; align-items: center; gap: .85rem; background: transparent; border: 0; padding: .15rem; text-align: start; }
+.connection-head .connection-heading:hover { background: transparent; }
 .connection-mark { flex: none; display: grid; place-items: center; width: 3rem; height: 3rem; border-radius: .8rem; color: var(--chart-cool); background: color-mix(in srgb, var(--chart-cool) 11%, var(--surface)); }
 .connection-mark .glyph { width: 1.65rem; height: 1.65rem; }
 .connection-identity { min-width: 0; gap: .25rem; font-weight: 400; }
@@ -1748,7 +1749,7 @@ button.oauth-cancel-btn:hover:not(:disabled) {
 
 @container (max-width: 32rem) {
     .connection-head { flex-wrap: wrap; }
-    .connection-heading { flex-basis: 100%; }
+    .connection-main, .connection-heading { flex-basis: 100%; }
     .connection-toolbar { margin-left: 1.6rem; }
 }
 #model-trial-drawer { width: min(36rem, 100%); }
@@ -3404,14 +3405,16 @@ input, textarea { caret-color: var(--input-focus); }
 }
 .connection-type-grid {
     display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: .6rem;
 }
 .connection-type-card {
     display: flex;
+    flex-direction: column;
     align-items: flex-start;
-    gap: .8rem;
+    gap: .55rem;
     width: 100%;
-    padding: .9rem 1rem;
+    padding: .85rem .9rem;
     text-align: left;
     border: 1px solid var(--border);
     border-radius: 12px;
@@ -3419,6 +3422,16 @@ input, textarea { caret-color: var(--input-focus); }
     color: var(--ink);
     cursor: pointer;
     transition: border-color 140ms ease, background 140ms ease;
+}
+@media (max-width: 460px) {
+    .connection-type-grid {
+        grid-template-columns: minmax(0, 1fr);
+    }
+    .connection-type-card {
+        flex-direction: row;
+        gap: .8rem;
+        padding: .9rem 1rem;
+    }
 }
 .connection-type-card:hover {
     border-color: var(--accent);
@@ -3503,11 +3516,12 @@ input, textarea { caret-color: var(--input-focus); }
     flex-wrap: wrap;
     align-items: center;
     gap: .3rem .4rem;
-    margin-top: .28rem;
+    padding-inline-start: calc(1.1rem + .85rem + .15rem);
 }
 .meta-chip {
     display: inline-flex;
     align-items: center;
+    gap: .28rem;
     padding: .1rem .48rem;
     border-radius: 6px;
     border: 1px solid var(--border);
@@ -3522,7 +3536,50 @@ input, textarea { caret-color: var(--input-focus); }
     border-color: color-mix(in srgb, var(--signal) 35%, var(--border));
     background: color-mix(in srgb, var(--signal) 7%, var(--surface));
 }
-.meta-chip-models { font-family: inherit; }
+.meta-chip-models {
+    font-family: inherit;
+    min-height: 0;
+    font-weight: 450;
+    cursor: pointer;
+}
+.meta-chip-models:hover {
+    color: var(--ink);
+    border-color: color-mix(in srgb, var(--ink) 26%, var(--border));
+    background: var(--surface);
+}
+.meta-chip-private-copy {
+    min-height: 0;
+    max-width: min(22rem, 100%);
+    font-weight: 540;
+    color: var(--accent);
+    border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+    background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+    cursor: pointer;
+    transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+}
+.meta-chip-private-copy:hover {
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 15%, var(--surface));
+}
+.meta-chip-private-copy .glyph {
+    width: .78rem;
+    height: .78rem;
+    flex: none;
+}
+.meta-chip-copy-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.meta-chip-private-copy[data-copied="true"] {
+    color: var(--signal);
+    border-color: color-mix(in srgb, var(--signal) 48%, var(--border));
+    background: color-mix(in srgb, var(--signal) 12%, var(--surface));
+}
+#connection-base[readonly] {
+    color: var(--muted);
+    background: var(--canvas);
+}
 
 .connection-pill {
     display: inline-flex;
@@ -5049,6 +5106,37 @@ input, textarea { caret-color: var(--input-focus); }
     gap: .45rem;
     flex: none;
     margin-inline-start: auto;
+}
+.cat-unbind-button {
+    color: var(--danger);
+    border-color: color-mix(in srgb, var(--danger) 36%, var(--border));
+    background: color-mix(in srgb, var(--danger) 6%, var(--surface));
+}
+.cat-unbind-button:hover:not(:disabled) {
+    color: var(--danger);
+    border-color: color-mix(in srgb, var(--danger) 60%, var(--border));
+    background: color-mix(in srgb, var(--danger) 12%, var(--surface));
+}
+.cat-unbind-button[data-armed="true"] {
+    color: var(--on-accent);
+    border-color: var(--danger);
+    background: var(--danger);
+    font-weight: 600;
+}
+.cat-unbind-button[data-armed="true"]:hover:not(:disabled) {
+    color: var(--on-accent);
+    border-color: color-mix(in srgb, var(--danger) 85%, var(--ink));
+    background: color-mix(in srgb, var(--danger) 88%, var(--ink));
+}
+.cat-unbind-button[hidden] {
+    display: none;
+}
+.cat-unbind-hint {
+    width: 100%;
+    padding-top: .15rem;
+}
+.cat-unbind-hint[hidden] {
+    display: none;
 }
 .cat-account-switch-label {
     display: inline-flex;
