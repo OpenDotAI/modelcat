@@ -195,12 +195,20 @@ pub fn response(body: &[u8]) -> io::Result<Vec<u8>> {
         .filter(|v| v.is_object())
         .cloned()
         .ok_or_else(|| io::Error::other("Code Assist returned no response object"))?;
+    let obj = response.as_object_mut().unwrap();
     if let Some(trace) = envelope.get("traceId") {
-        response
-            .as_object_mut()
-            .unwrap()
-            .entry("responseId")
-            .or_insert_with(|| trace.clone());
+        obj.entry("responseId").or_insert_with(|| trace.clone());
+    }
+    if let Some(usage) = envelope
+        .get("usageMetadata")
+        .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+    {
+        if !obj
+            .get("usageMetadata")
+            .is_some_and(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+        {
+            obj.insert("usageMetadata".to_owned(), usage.clone());
+        }
     }
     Ok(serde_json::to_vec(&response)?)
 }
@@ -450,5 +458,26 @@ mod tests {
             .is_empty());
         assert!(!decoder.push(&[], true).unwrap().is_empty());
         assert!(response(b"{}").is_err());
+    }
+    #[test]
+    fn unwrap_preserves_top_level_usage_metadata_without_clobbering_inner() {
+        let outer_only = br#"{"response":{"candidates":[]},"usageMetadata":{"promptTokenCount":15,"candidatesTokenCount":4}}"#;
+        let unwrapped: Value = serde_json::from_slice(&response(outer_only).unwrap()).unwrap();
+        assert_eq!(unwrapped["usageMetadata"]["promptTokenCount"], 15);
+        assert_eq!(unwrapped["usageMetadata"]["candidatesTokenCount"], 4);
+
+        let mut decoder = SseDecoder::default();
+        let sse = decoder
+            .push(&[b"data: ".as_slice(), outer_only, b"\n\n"].concat(), true)
+            .unwrap();
+        let mut scanner = crate::executor::UsageScanner::new();
+        scanner.push(&sse);
+        let usage = scanner.flush();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (15, 4));
+
+        let both = br#"{"response":{"candidates":[],"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":8}},"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1}}"#;
+        let unwrapped_both: Value = serde_json::from_slice(&response(both).unwrap()).unwrap();
+        assert_eq!(unwrapped_both["usageMetadata"]["promptTokenCount"], 20);
+        assert_eq!(unwrapped_both["usageMetadata"]["candidatesTokenCount"], 8);
     }
 }

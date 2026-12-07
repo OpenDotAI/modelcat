@@ -1,15 +1,16 @@
 use crate::{
+    claude_api, connections,
     config::{Binding, Config},
     gateway, keychain, runner,
     state::App,
 };
 use axum::{
     body::Body,
-    extract::{Path, State},
-    http::{HeaderMap, StatusCode},
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode, Uri},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
     Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -22,8 +23,49 @@ use tokio_stream::wrappers::ReceiverStream;
 pub fn router(app: Arc<App>) -> Router {
     let protected = Router::new()
         .route("/api/status", get(status))
+        .route("/api/activity", get(activity))
+        .route("/api/request-history", get(request_history))
+        .route("/api/request-history/:id", get(request_detail))
+        .route("/api/traffic/:range", get(traffic))
+        .route("/api/token-usage/:range", get(token_usage))
+        .route("/api/connections", get(connections::list).post(connections::connect))
+        .route("/api/connections/:id", post(connections::update))
+        .route("/api/connections/codex/start", post(connections::codex::start))
+        .route("/api/connections/codex/:id/browser", get(connections::codex::browser_launch))
+        .route("/api/connections/codex/:id/callback", post(connections::codex::callback))
+        .route("/api/connections/codex/:id/poll", post(connections::codex::poll))
+        .route("/api/connections/codex/:id/cancel", post(connections::codex::cancel))
+        .route("/api/connections/antigravity/start", post(connections::antigravity::start))
+        .route("/api/connections/antigravity/:id/browser", get(connections::antigravity::browser_launch))
+        .route("/api/connections/antigravity/:id/callback", post(connections::antigravity::callback))
+        .route("/api/connections/antigravity/:id/poll", post(connections::antigravity::poll))
+        .route("/api/connections/antigravity/:id/cancel", post(connections::antigravity::cancel))
+        .route("/api/connections/:id/test", post(connections::test_connection))
+        .route("/api/connections/:id/refresh", post(connections::refresh))
+        .route("/api/connections/:id/rename", post(connections::rename))
+        .route("/api/connections/:id/check", post(connections::recheck))
+        .route("/api/connections/:id/private-bridge", put(connections::set_private_bridge))
+        .route("/api/connections/:id/remove", post(connections::remove))
+        .route("/api/private-bridge/pause", put(set_private_bridge_pause))
+        .route("/api/pool/status", get(pool_status))
+        .route("/api/launcher/terminals", get(launcher_terminals))
+        .route("/api/launcher/terminals/preferred", post(launcher_set_preferred))
+        .route("/api/launcher/agy/preview", post(launcher_agy_preview))
+        .route("/api/launcher/agy/launch", post(launcher_agy_launch))
+        .route("/api/launcher/codex/preview", post(launcher_codex_preview))
+        .route("/api/launcher/codex/launch", post(launcher_codex_launch))
+        .route("/api/launcher/claude/preview", post(launcher_claude_preview))
+        .route("/api/launcher/claude/launch", post(launcher_claude_launch))
+        .route("/api/inference/test", post(connections::trial))
         .route("/api/config", get(config).post(save_config))
+        .route("/api/warmup/run", post(run_warmup))
+        .route("/api/cat-relay/config", get(cat_relay_config).put(save_cat_relay_config))
+        .route("/api/cat-relay/regions", get(cat_relay_regions))
+        .route("/api/cat-relay/profile", get(cat_relay_profile))
+        .route("/api/cat-relay/check", post(cat_relay_check))
+        .route("/api/cat-platform/account-summary", get(cat_platform_account_summary))
         .route("/api/bind", post(bind))
+        .route("/api/unbind", post(unbind))
         .route("/api/import", post(import))
         .route("/api/models/discover", post(discover))
         .route("/api/import/kiro", post(import_kiro))
@@ -31,29 +73,150 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/oauth/start", post(oauth_start))
         .route("/api/oauth/:id", get(oauth_result))
         .route("/api/oauth/:id/code", post(oauth_code))
+        .route("/api/quotes/save", post(save_quotes))
         .route("/api/quotes/submit", post(submit_quotes))
+        .route("/api/market/pricing", get(market_pricing))
         .route("/api/earnings", get(earnings))
+        .route("/api/earnings/withdraw", post(withdraw_earnings))
         .route("/api/proxy/test", post(proxy_test))
+        .route("/api/proxy/claude-oauth", post(oauth_proxy_test))
         .route("/api/probe", post(probe))
+        .route("/api/local-key", get(local_key))
+        .route("/api/claude-key", post(connect_claude))
+        .route("/api/claude-key/recheck", post(recheck_claude))
+        .route("/api/claude-key/disconnect", post(disconnect_claude))
+        .route("/api/ollama/discover", post(discover_ollama))
+        .route("/api/ollama/register", post(register_ollama))
         .route("/api/pause", post(pause))
-        .route("/api/shutdown", post(shutdown))
-        .route("/v1/models", get(models))
-        .route("/v1/responses", post(local_proxy))
-        .route("/v1/messages", post(local_proxy))
-        .layer(middleware::from_fn_with_state(app.clone(), auth));
-    Router::new()
+        .route("/api/shutdown", post(shutdown));
+    #[cfg(feature = "oauth-preview")]
+    let protected = protected.merge(crate::claude_oauth_preview::management());
+    let protected = protected.layer(middleware::from_fn_with_state(app.clone(), auth));
+    let public = Router::new()
         .route(
             "/",
             get(|| async { Html(include_str!("../web/index.html")) }),
         )
         .route(
+            "/modelcat.svg",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "image/svg+xml")],
+                    include_str!("../web/modelcat.svg"),
+                )
+            }),
+        )
+        .route(
+            "/grain.png",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "image/png")],
+                    include_bytes!("../web/grain.png").as_slice(),
+                )
+            }),
+        )
+        .route(
+            "/workspace.css",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                    include_str!("../web/workspace.css"),
+                )
+            }),
+        )
+        .route(
+            "/navigation.js",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../web/navigation.js"),
+                )
+            }),
+        )
+        .route(
+            "/visuals.js",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../web/visuals.js"),
+                )
+            }),
+        )
+        .route(
+            "/drawer.js",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../web/drawer.js"),
+                )
+            }),
+        )
+        .route(
+            "/request-history.js",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../web/request-history.js"),
+                )
+            }),
+        )
+        .route(
+            "/connections.js",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../web/connections.js"),
+                )
+            }),
+        )
+        .route(
+            "/launcher.js",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../web/launcher.js"),
+                )
+            }),
+        )
+        .route(
             "/healthz",
             get(|| async { Json(json!({"ok":true,"name":"channel-node"})) }),
-        )
+        );
+    #[cfg(feature = "oauth-preview")]
+    let public = public.merge(crate::claude_oauth_preview::browser());
+    public
         .merge(protected)
+        .layer(axum::extract::DefaultBodyLimit::max(8 << 20))
+        .with_state(app.clone())
+        .merge(local_router(app))
+}
+
+pub fn local_router(app: Arc<App>) -> Router {
+    Router::new()
+        .route("/v1/models", get(models))
+        .route("/v1/responses", post(local_proxy))
+        .route("/v1/chat/completions", post(local_proxy))
+        .route("/v1/messages", post(local_proxy))
+        .route("/v1/messages/count_tokens", post(local_proxy))
+        .route("/v1beta/models", get(crate::gemini_wire::list_models))
+        .route(
+            "/v1beta/models/*rest",
+            get(crate::gemini_wire::get_model).post(crate::gemini_wire::dispatch_model_action),
+        )
+        .route_layer(middleware::from_fn_with_state(app.clone(), auth))
         .layer(axum::extract::DefaultBodyLimit::max(8 << 20))
         .with_state(app)
 }
+
+fn extract_query_key(query: Option<&str>) -> Option<String> {
+    let q = query?;
+    let parsed = reqwest::Url::parse(&format!("http://localhost/?{q}")).ok()?;
+    parsed
+        .query_pairs()
+        .find(|(k, _)| k == "key")
+        .map(|(_, v)| v.into_owned())
+}
+
 async fn auth(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
@@ -82,14 +245,44 @@ async fn auth(
             return StatusCode::FORBIDDEN.into_response();
         }
     }
-    let presented = headers
+    let path = request.uri().path();
+    let local_api = path.starts_with("/v1/") || path.starts_with("/v1beta/");
+    let presented: String = headers
         .get("authorization")
-        .and_then(|h| h.to_str().ok())
+        .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .unwrap_or("");
+        .map(str::to_owned)
+        .or_else(|| {
+            local_api
+                .then(|| {
+                    headers
+                        .get("x-goog-api-key")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned)
+                })
+                .flatten()
+        })
+        .or_else(|| {
+            local_api
+                .then(|| {
+                    headers
+                        .get("x-api-key")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned)
+                })
+                .flatten()
+        })
+        .or_else(|| {
+            if local_api {
+                extract_query_key(request.uri().query())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default();
     use sha2::{Digest, Sha256};
     let a = Sha256::digest(presented.as_bytes());
-    let expected = if request.uri().path().starts_with("/v1/") {
+    let expected = if local_api {
         &app.api_token
     } else {
         &app.token
@@ -111,8 +304,119 @@ fn error(e: impl std::fmt::Display) -> Response {
     )
         .into_response()
 }
+#[derive(serde::Deserialize, Default)]
+struct HistoryFilter {
+    since: Option<i64>,
+    before: Option<i64>,
+    source: Option<String>,
+    status: Option<String>,
+}
+
+async fn request_history(State(app): State<Arc<App>>, axum::extract::Query(filter): axum::extract::Query<HistoryFilter>) -> Response {
+    use sqlx::Row;
+    let result: anyhow::Result<Value> = async {
+        let since = filter.since.unwrap_or(0);
+        let mut tx = app.store.pool.begin().await?;
+        let groups = sqlx::query("SELECT source, count(*) AS n, SUM(status NOT IN ('ok','cancelled')) AS failed FROM request_history WHERE at >= ? GROUP BY source")
+            .bind(since).fetch_all(&mut *tx).await?;
+        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new("SELECT rowid,payload FROM request_history WHERE at >= ");
+        query.push_bind(since);
+        if let Some(before) = filter.before {
+            query.push(" AND rowid < ").push_bind(before);
+        }
+        if let Some(source) = filter.source {
+            query.push(" AND source = ").push_bind(source);
+        }
+        match filter.status.as_deref() {
+            Some("failed") => { query.push(" AND status NOT IN ('ok','cancelled')"); }
+            Some("ok") => { query.push(" AND status = 'ok'"); }
+            Some("cancelled") => { query.push(" AND status = 'cancelled'"); }
+            _ => {}
+        }
+        query.push(" ORDER BY rowid DESC LIMIT 51");
+        let rows = query.build().fetch_all(&mut *tx).await?;
+        let next = (rows.len() > 50).then(|| rows[49].get::<i64,_>("rowid"));
+        let mut items = Vec::new();
+        for row in rows.iter().take(50) {
+            items.push(serde_json::from_str::<Value>(row.get("payload"))?);
+        }
+        tx.commit().await?;
+        let counts: Vec<_> = groups.iter().map(|r| json!({"source":r.get::<String,_>("source"),"count":r.get::<i64,_>("n"),"failed":r.get::<i64,_>("failed")})).collect();
+        Ok(json!({"items":items,"next":next,"counts":counts}))
+    }.await;
+    match result { Ok(data) => Json(data).into_response(), Err(err) => error(err) }
+}
+
+async fn request_detail(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
+    match sqlx::query_scalar::<_, String>("SELECT payload FROM request_history WHERE id = ?")
+        .bind(id).fetch_optional(&app.store.pool).await {
+        Ok(Some(payload)) => ([(axum::http::header::CONTENT_TYPE,"application/json")],payload).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({"error":"本机未保存这笔请求的明细"}))).into_response(),
+        Err(err) => error(err),
+    }
+}
+
+async fn activity(State(app): State<Arc<App>>) -> Json<Value> {
+    let runtime = app.runtime.read().await.clone();
+    let requests: Vec<_> = app.connection_requests.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+    let records: Vec<_> = app.records.lock().unwrap_or_else(|e| e.into_inner()).iter().rev()
+        .take(24).cloned().collect();
+    let local_active = requests.iter().filter(|request| !request.gateway).count();
+    Json(json!({"active": runtime.active + local_active, "requests": requests, "recent": records,
+        "gateway": {"connection": runtime.connection, "last_error": runtime.last_error,
+                    "connecting_since": runtime.connecting_since, "retry_at": runtime.retry_at,
+                    "now": crate::state::now()}}))
+}
+
+async fn token_usage(State(app): State<Arc<App>>, Path(range): Path<String>) -> Response {
+    let (window, step) = match range.as_str() {
+        "5m" => (300, 60), "1h" => (3600, 60), "24h" => (86400, 900),
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    // Include the current (partial) bucket and whole preceding buckets.
+    let now = crate::state::now();
+    let end = now / 60 * 60 + 60;
+    let start = end - window;
+    let rows = sqlx::query_as::<_, (i64,i64,i64,i64,i64)>(
+        "SELECT (minute - ?) / ? * ? + ?, SUM(requests), SUM(input), SUM(output), SUM(cache)
+         FROM token_minutes WHERE minute >= ? AND minute <= ? GROUP BY 1 ORDER BY 1"
+    ).bind(start).bind(step).bind(step).bind(start).bind(start).bind(now).fetch_all(&app.store.pool).await;
+    match rows {
+        Ok(rows) => Json(json!({"now": now, "start": start, "end": end, "step": step, "rows": rows})).into_response(),
+        Err(e) => error(e),
+    }
+}
+
+async fn traffic(State(app): State<Arc<App>>, Path(range): Path<String>) -> Response {
+    let window = match range.as_str() {
+        "5m" => 300,
+        "1h" => 3600,
+        "24h" => 86400,
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let history = app.traffic.read().await;
+    let now = crate::state::now();
+    let samples = history.rates(now, window);
+    let latest = history.latest(now);
+    Json(json!({"now": now, "samples": samples, "latest": latest})).into_response()
+}
+
+pub(crate) fn claude_view(cfg: &Config) -> Value {
+    match claude_api::source() {
+        Ok(Some(source)) => json!({"models":source.models,"paused":source.paused(cfg),"workspace_id":source.workspace_id,"base_url":source.base_url}),
+        Ok(None) => Value::Null,
+        Err(e) => json!({"error":e.to_string()}),
+    }
+}
+
 async fn status(State(app): State<Arc<App>>) -> Response {
-    let accounts = app.accounts.read().await.clone();
+    if app.has_pending_quote_disables() && app.binding.read().await.is_some() {
+        let retry_app = app.clone();
+        tokio::spawn(async move {
+            retry_app.flush_pending_quote_disables().await;
+        });
+    }
+    let accounts = if app.vm_workspace { vec![] } else { app.accounts.read().await.clone() };
     let cfg = app.config.read().await.clone();
     let binding = app.binding.read().await.clone();
     let pool = app
@@ -125,34 +429,981 @@ async fn status(State(app): State<Arc<App>>) -> Response {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    Json(json!({"version":env!("CARGO_PKG_VERSION"),"runtime":app.runtime.read().await.clone(),"config":cfg,"accounts":accounts,"account_status":pool,"records":records,"binding":binding.map(|b|json!({"gateway_url":b.gateway_url,"node_id":b.node_id,"currency":b.currency})),"available_models":app.available_models().await})).into_response()
+    let claude = claude_view(&cfg);
+    let workspace = app.vm_workspace;
+    let connections = connections::views_for_app(&app, None)
+        .await
+        .unwrap_or_default();
+    let pricing = {
+        let catalog = app.pricing.read().await;
+        let connection_names = connections
+            .iter()
+            .filter(|c| c["protocol"] != "ollama" && c["protocol"] != "cat_platform" && c["oauth"] != true)
+            .filter_map(|c| c["models"].as_array()).flatten().filter_map(|m| m["name"].as_str());
+        let names = connection_names.chain(accounts.iter().flat_map(|a| a.models.iter().map(String::as_str)))
+            .chain(claude["models"].as_array().into_iter().flatten().filter_map(Value::as_str));
+        catalog.view(names)
+    };
+    let oauth_market_allowed = app.oauth_market_allowed();
+    let local_only_oauth_count = connections
+        .iter()
+        .filter(|c| {
+            matches!(c["source_kind"].as_str(), Some("oauth_claude"))
+                || (!oauth_market_allowed
+                    && matches!(
+                        c["source_kind"].as_str(),
+                        Some("oauth_codex" | "oauth_antigravity")
+                    ))
+        })
+        .count();
+    let ollama_models: Vec<_> = app.ollama_models.read().await.iter().map(|model| model.id()).collect();
+    let candidates = crate::offers::candidates(&cfg, &connections, &claude, workspace, oauth_market_allowed);
+    let (local_models, local_aliases) = app.local_catalog().await;
+    let warmup_status = crate::warmup::status_view(&app, &cfg);
+    let codex_conns: Vec<&Value> = connections
+        .iter()
+        .filter(|c| c["offer_provider"] == "codex" && c["oauth"] == true && c["enabled"] == true)
+        .collect();
+    let reserved_accounts: Vec<Value> = codex_conns
+        .iter()
+        .filter(|c| c["market_quota_reserved"] == true)
+        .map(|c| {
+            json!({
+                "id": c["id"],
+                "label": c["label"],
+                "quota_snapshot": c["quota_snapshot"],
+            })
+        })
+        .collect();
+    let observed_count = codex_conns
+        .iter()
+        .filter(|c| c["quota_snapshot"].is_object())
+        .count();
+    let max_observed_5h = codex_conns
+        .iter()
+        .filter_map(|c| c["quota_snapshot"]["primary_used_percent"].as_f64())
+        .reduce(f64::max);
+    let max_observed_7d = codex_conns
+        .iter()
+        .filter_map(|c| c["quota_snapshot"]["secondary_used_percent"].as_f64())
+        .reduce(f64::max);
+    let today_market_tokens = app.today_market_tokens();
+    let daily_cap_reached = app.is_daily_market_cap_reached_for(&cfg.quota_guard);
+    let quota_guard = json!({
+        "enabled": cfg.quota_guard.enabled,
+        "max_5h_used_percent": cfg.quota_guard.max_5h_used_percent,
+        "max_7d_used_percent": cfg.quota_guard.max_7d_used_percent,
+        "monthly_subscription_usd": cfg.quota_guard.monthly_subscription_usd,
+        "daily_max_tokens": cfg.quota_guard.daily_max_tokens,
+        "today_market_tokens": today_market_tokens,
+        "daily_cap_reached": daily_cap_reached,
+        "codex_accounts_total": codex_conns.len(),
+        "codex_accounts_observed": observed_count,
+        "reserved_count": reserved_accounts.len(),
+        "reserved_accounts": reserved_accounts,
+        "max_observed_5h_used_percent": max_observed_5h,
+        "max_observed_7d_used_percent": max_observed_7d,
+    });
+    let private_bridge_enabled_count = connections::private_bridge_enabled_count(&app, &cfg).await;
+    Json(json!({"version":env!("CARGO_PKG_VERSION"),"runtime":app.runtime.read().await.clone(),"config":cfg,"accounts":accounts,"account_status":pool,"records":records,"binding":binding.map(|b|json!({"gateway_url":b.gateway_url,"node_id":b.node_id,"currency":b.currency})),"available_models":app.available_models().await,"local_models":local_models,"local_aliases":local_aliases,"connections":connections,"quote_candidates":candidates,"oauth_market_allowed":oauth_market_allowed,"local_only_oauth_count":local_only_oauth_count,"reference_prices":pricing,"ollama_models":ollama_models,"claude_api":claude,"vm_workspace":workspace,"oauth_preview":workspace&&cfg!(feature="oauth-preview"),"warmup_status":warmup_status,"quota_guard":quota_guard,"private_bridge_enabled_count":private_bridge_enabled_count})).into_response()
 }
 async fn config(State(app): State<Arc<App>>) -> Response {
     Json(json!(app.config.read().await.clone())).into_response()
 }
-async fn save_config(State(app): State<Arc<App>>, Json(cfg): Json<Config>) -> Response {
-    match app.save_config(cfg).await {
-        Ok(()) => Json(json!({"ok":true})).into_response(),
+async fn save_config(State(app): State<Arc<App>>, Json(mut raw): Json<Value>) -> Response {
+    let _guard = app.mutation.lock().await;
+    let binding = app.binding.read().await.clone();
+    let (prev_cfg, prev_cat_relay, prev_warmup, prev_quota_guard, prev_proxy, prev_private_bridge_paused, prev_enabled_models) = {
+        let current = app.config.read().await;
+        let enabled_models: std::collections::HashSet<String> = current
+            .offers
+            .iter()
+            .filter(|o| o.enabled)
+            .map(|o| o.model.clone())
+            .collect();
+        (
+            current.clone(),
+            current.cat_relay.clone(),
+            current.warmup.clone(),
+            current.quota_guard.clone(),
+            current.upstream_proxy.clone(),
+            current.private_bridge_paused,
+            enabled_models,
+        )
+    };
+    let old_effective_gw = app.effective_global_cat_gateway(&prev_cfg, binding.as_ref());
+    let has_explicit_cat_relay = raw.get("cat_relay").is_some_and(|v| !v.is_null());
+    let has_explicit_warmup = raw.get("warmup").is_some_and(|v| !v.is_null());
+    let has_explicit_quota_guard = raw.get("quota_guard").is_some_and(|v| !v.is_null());
+    let has_explicit_private_paused = raw.get("private_bridge_paused").is_some_and(|v| !v.is_null());
+    if let Some(obj) = raw.as_object_mut() {
+        if !has_explicit_private_paused {
+            obj.insert(
+                "private_bridge_paused".into(),
+                json!(prev_private_bridge_paused),
+            );
+        }
+        if !has_explicit_cat_relay {
+            if let Ok(val) = serde_json::to_value(&prev_cat_relay) {
+                obj.insert("cat_relay".into(), val);
+            }
+        }
+        if !has_explicit_warmup {
+            if let Ok(val) = serde_json::to_value(&prev_warmup) {
+                obj.insert("warmup".into(), val);
+            }
+        }
+        if !has_explicit_quota_guard {
+            if let Ok(val) = serde_json::to_value(&prev_quota_guard) {
+                obj.insert("quota_guard".into(), val);
+            }
+        } else if let Some(qg_obj) = obj.get_mut("quota_guard").and_then(Value::as_object_mut) {
+            if !qg_obj.contains_key("daily_max_tokens") {
+                qg_obj.insert("daily_max_tokens".into(), json!(prev_quota_guard.daily_max_tokens));
+            }
+        }
+    }
+    let mut cfg: Config = match serde_json::from_value(raw) {
+        Ok(cfg) => cfg,
+        Err(e) => return error(format!("配置格式无效：{e}")),
+    };
+    if let Err(e) = cfg.validate() {
+        return error(e);
+    }
+    for offer in &mut cfg.offers {
+        if !offer.enabled {
+            continue;
+        }
+        match app.market_source_allowed_for_offer(offer).await {
+            Ok(meta) => {
+                offer.source_kind = meta.source_kind.as_str().to_owned();
+            }
+            Err(err) if err.is_policy_local_only() => {
+                offer.enabled = false;
+            }
+            Err(_) => {
+                // Preserve valid official API offers when their connection or Claude API is
+                // only transiently paused/unavailable.
+            }
+        }
+    }
+    let next_enabled_models: std::collections::HashSet<String> = cfg
+        .offers
+        .iter()
+        .filter(|o| o.enabled)
+        .map(|o| o.model.clone())
+        .collect();
+    let newly_disabled: Vec<String> = prev_enabled_models
+        .into_iter()
+        .filter(|m| !next_enabled_models.contains(m))
+        .collect();
+    cfg.warmup.hours = crate::warmup::normalize_hours(&cfg.warmup.hours);
+    let next_cat_relay = cfg.cat_relay.clone();
+    let next_proxy = cfg.upstream_proxy.clone();
+    let new_effective_gw = app.effective_global_cat_gateway(&cfg, binding.as_ref());
+    let effective_gw_changed = old_effective_gw != new_effective_gw;
+    let saved = app.save_config_locked(cfg).await;
+    if saved.is_ok() && effective_gw_changed {
+        let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF);
+        let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF);
+    }
+    drop(_guard);
+    match saved {
+        Ok(()) => {
+            if prev_cat_relay != next_cat_relay || effective_gw_changed {
+                app.shutdown_cat_relays();
+            } else if prev_proxy != next_proxy {
+                app.proxy_clients.clear_canaries();
+            }
+            for model in &next_enabled_models {
+                app.clear_pending_quote_disable(model);
+            }
+            let disable_warnings = app
+                .disable_gateway_quotes(newly_disabled, "save_config")
+                .await;
+            if disable_warnings.is_empty() {
+                Json(json!({"ok":true})).into_response()
+            } else {
+                Json(json!({"ok":true,"disable_warnings":disable_warnings})).into_response()
+            }
+        }
         Err(e) => error(e),
     }
 }
+
+async fn run_warmup(State(app): State<Arc<App>>) -> Response {
+    let summary = crate::warmup::run_once(&app, "manual").await;
+    let cfg = app.config.read().await.clone();
+    let mut view = crate::warmup::status_view(&app, &cfg);
+    if let Some(obj) = view.as_object_mut() {
+        obj.insert("ok".into(), json!(summary.ok));
+        obj.insert("result".into(), json!(summary));
+    }
+    Json(view).into_response()
+}
+
+async fn cat_relay_config_view(app: &App) -> Value {
+    let cfg = app.config.read().await.clone();
+    let binding = app.binding.read().await.clone();
+    let (effective_gateway_url, token, token_source) = app.resolve_global_cat_relay(&cfg).await;
+    let global_key = app
+        .global_cat_key_for_origin(&effective_gateway_url, &effective_gateway_url)
+        .ok()
+        .flatten();
+    let has_api_key = global_key.is_some();
+    let api_key_masked = global_key
+        .as_deref()
+        .and_then(crate::cat_relay::mask_api_key);
+    let bound_gateway = binding
+        .as_ref()
+        .and_then(|b| crate::cat_relay::validate_gateway_url(&b.gateway_url).ok())
+        .or_else(|| {
+            binding
+                .as_ref()
+                .map(|b| b.gateway_url.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        });
+    let bound = binding.is_some();
+    let bound_node_id = binding.as_ref().map(|b| b.node_id.clone());
+    let private_bridge_paused = cfg.private_bridge_paused;
+    let private_bridge_enabled_count = connections::private_bridge_enabled_count(app, &cfg).await;
+    json!({
+        "gateway_url": cfg.cat_relay.gateway_url,
+        "effective_gateway_url": effective_gateway_url,
+        "has_api_key": has_api_key,
+        "api_key_masked": api_key_masked,
+        "using_bound_node": token_source == "bound_node",
+        "bound_gateway": bound_gateway,
+        "bound": bound,
+        "bound_node_id": bound_node_id,
+        "bound_gateway_url": bound_gateway,
+        "private_bridge_paused": private_bridge_paused,
+        "private_bridge_enabled_count": private_bridge_enabled_count,
+        "token_source": token_source,
+        "ready": token.is_some(),
+    })
+}
+
+async fn cat_relay_config(State(app): State<Arc<App>>) -> Response {
+    Json(cat_relay_config_view(&app).await).into_response()
+}
+
+#[derive(serde::Deserialize, Default)]
+struct CatRelayConfigUpdate {
+    gateway_url: Option<String>,
+    api_key: Option<String>,
+    #[serde(default)]
+    clear_api_key: bool,
+}
+
+async fn save_cat_relay_config(
+    State(app): State<Arc<App>>,
+    Json(input): Json<CatRelayConfigUpdate>,
+) -> Response {
+    let _guard = app.mutation.lock().await;
+    let mut cfg = app.config.read().await.clone();
+    let binding = app.binding.read().await.clone();
+    let old_effective_gw = app.effective_global_cat_gateway(&cfg, binding.as_ref());
+    let mut changed = false;
+
+    if let Some(raw_gw) = input.gateway_url {
+        let trimmed = raw_gw.trim();
+        let next_gw = if trimmed.is_empty() {
+            String::new()
+        } else {
+            match crate::cat_relay::validate_gateway_url(trimmed) {
+                Ok(normalized) => normalized,
+                Err(reason) => return error(reason),
+            }
+        };
+        if cfg.cat_relay.gateway_url != next_gw {
+            cfg.cat_relay.gateway_url = next_gw;
+            if let Err(e) = app.save_config_locked(cfg.clone()).await {
+                return error(e);
+            }
+            changed = true;
+        }
+    }
+    let new_effective_gw = app.effective_global_cat_gateway(&cfg, binding.as_ref());
+    let effective_gw_changed = old_effective_gw != new_effective_gw;
+
+    let mut key_supplied = false;
+    if input.clear_api_key {
+        if let Err(e) = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF) {
+            return error(format!("无法清除全局 CAT 鉴权 Key：{e}"));
+        }
+        let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF);
+        changed = true;
+    } else if let Some(raw_key) = input.api_key.as_deref() {
+        let trimmed = raw_key.trim();
+        if !trimmed.is_empty() {
+            let validated = match connections::validate_cat_relay_key_input(Some(trimmed)) {
+                Ok(Some(secret)) => secret,
+                Ok(None) => String::new(),
+                Err(e) => return error(e),
+            };
+            if !validated.is_empty() {
+                if let Err(e) =
+                    keychain::set(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF, &validated)
+                {
+                    return error(format!("无法保存全局 CAT 鉴权 Key：{e}"));
+                }
+                if let Err(e) = keychain::set(
+                    crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF,
+                    &new_effective_gw,
+                ) {
+                    return error(format!("无法保存全局 CAT 网关绑定：{e}"));
+                }
+                key_supplied = true;
+                changed = true;
+            }
+        }
+    }
+
+    if effective_gw_changed && !input.clear_api_key && !key_supplied {
+        let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF);
+        let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF);
+        changed = true;
+    }
+
+    if changed {
+        app.shutdown_cat_relays();
+    }
+
+    drop(_guard);
+    Json(cat_relay_config_view(&app).await).into_response()
+}
+
+#[derive(serde::Deserialize, Default)]
+struct CatRelayRegionsQuery {
+    gateway_url: Option<String>,
+}
+
+async fn cat_relay_regions(
+    State(app): State<Arc<App>>,
+    Query(query): Query<CatRelayRegionsQuery>,
+) -> Response {
+    let cfg = app.config.read().await.clone();
+    let (default_gateway, _, _) = app.resolve_global_cat_relay(&cfg).await;
+
+    let target_gateway = match query
+        .gateway_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match crate::cat_relay::validate_gateway_url(raw) {
+            Ok(normalized) => normalized,
+            Err(reason) => {
+                return Json(crate::cat_relay::RelayRegionsResult {
+                    ok: false,
+                    configured: false,
+                    gateway_url: raw.to_owned(),
+                    enabled: false,
+                    default_region: String::new(),
+                    regions: Vec::new(),
+                    error: Some(reason),
+                })
+                .into_response();
+            }
+        },
+        None => default_gateway.clone(),
+    };
+
+    // Origin-binding guard: only send `cat_relay.global_key` when `target_gateway` matches
+    // the key's bound CAT gateway origin!
+    let global_token = app
+        .global_cat_key_for_origin(&target_gateway, &default_gateway)
+        .ok()
+        .flatten();
+
+    let effective_token = match global_token {
+        Some(secret) => Some(secret),
+        None => {
+            let binding = app.binding.read().await.clone();
+            binding.and_then(|bound| {
+                let matches = crate::cat_relay::validate_gateway_url(&bound.gateway_url)
+                    .ok()
+                    .as_deref()
+                    == Some(target_gateway.as_str());
+                let secret = bound.node_secret.trim().to_owned();
+                (matches && !secret.is_empty()).then_some(secret)
+            })
+        }
+    };
+
+    let Some(token) = effective_token else {
+        return Json(crate::cat_relay::RelayRegionsResult {
+            ok: false,
+            configured: false,
+            gateway_url: target_gateway,
+            enabled: false,
+            default_region: String::new(),
+            regions: Vec::new(),
+            error: Some("尚未配置全局 CAT 凭据".to_owned()),
+        })
+        .into_response();
+    };
+
+    let result = crate::cat_relay::fetch_live_regions(&target_gateway, &token).await;
+    Json(result).into_response()
+}
+
+#[derive(serde::Deserialize, Default)]
+struct CatPlatformAccountSummaryQuery {
+    connection_id: Option<String>,
+}
+
+async fn cat_platform_account_summary(
+    State(app): State<Arc<App>>,
+    Query(query): Query<CatPlatformAccountSummaryQuery>,
+) -> Response {
+    // Atomically snapshot (origin, key, local_state) under lock and drop locks BEFORE any network await.
+    let (
+        bound,
+        bound_node_id,
+        bound_gateway_url,
+        private_bridge_paused,
+        private_bridge_enabled_count,
+        gateway_url,
+        maybe_key,
+    ) = if let Some(conn_id) = query
+        .connection_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _mut_guard = app.mutation.lock().await;
+        let _setup_guard = app.connection_setup.lock().await;
+        let cfg = app.config.read().await.clone();
+        let binding = app.binding.read().await.clone();
+        let bound = binding.is_some();
+        let bound_node_id = binding.as_ref().map(|b| b.node_id.clone());
+        let bound_gateway_url = binding.as_ref().and_then(|b| {
+            crate::cat_relay::validate_gateway_url(&b.gateway_url)
+                .ok()
+                .or_else(|| {
+                    let s = b.gateway_url.trim();
+                    (!s.is_empty()).then(|| s.to_owned())
+                })
+        });
+        let private_bridge_paused = cfg.private_bridge_paused;
+        let private_bridge_enabled_count =
+            connections::private_bridge_enabled_count(&app, &cfg).await;
+
+        let conn = match connections::find_by_id(conn_id) {
+            Ok(c) => c,
+            Err(_) => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({"error": "连接不存在"})),
+                )
+                    .into_response();
+            }
+        };
+        if conn.protocol != connections::Protocol::CatPlatform {
+            return error("此连接不是 CAT 平台连接");
+        }
+        let origin = match crate::cat_relay::validate_gateway_url(&conn.base) {
+            Ok(normalized) => normalized,
+            Err(reason) => return error(reason),
+        };
+        // Skip remote CAT fetch when connection is disabled.
+        let key = if conn.enabled {
+            // Strictly honors Global vs Override and origin isolation; never falls back to binding.node_secret.
+            connections::resolve_cat_platform_key(&app, &conn, &cfg, None)
+                .await
+                .ok()
+        } else {
+            None
+        };
+        (
+            bound,
+            bound_node_id,
+            bound_gateway_url,
+            private_bridge_paused,
+            private_bridge_enabled_count,
+            origin,
+            key,
+        )
+    } else {
+        let _mut_guard = app.mutation.lock().await;
+        let cfg = app.config.read().await.clone();
+        let binding = app.binding.read().await.clone();
+        let bound = binding.is_some();
+        let bound_node_id = binding.as_ref().map(|b| b.node_id.clone());
+        let bound_gateway_url = binding.as_ref().and_then(|b| {
+            crate::cat_relay::validate_gateway_url(&b.gateway_url)
+                .ok()
+                .or_else(|| {
+                    let s = b.gateway_url.trim();
+                    (!s.is_empty()).then(|| s.to_owned())
+                })
+        });
+        let private_bridge_paused = cfg.private_bridge_paused;
+        let private_bridge_enabled_count =
+            connections::private_bridge_enabled_count(&app, &cfg).await;
+        let effective_gateway = app.effective_global_cat_gateway(&cfg, binding.as_ref());
+        // Strictly uses buyer global key for this origin; NEVER falls back to binding.node_secret.
+        let key = app
+            .global_cat_key_for_origin(&effective_gateway, &effective_gateway)
+            .ok()
+            .flatten();
+        (
+            bound,
+            bound_node_id,
+            bound_gateway_url,
+            private_bridge_paused,
+            private_bridge_enabled_count,
+            effective_gateway,
+            key,
+        )
+    };
+
+    let (configured, remote) = if let Some(api_key) = maybe_key {
+        let fetched = connections::fetch_cat_platform_remote_summary(&gateway_url, &api_key)
+            .await
+            .unwrap_or_else(|_| connections::CatPlatformRemoteSummary {
+                currency: "USD".to_owned(),
+                ..Default::default()
+            });
+        (true, fetched)
+    } else {
+        (
+            false,
+            connections::CatPlatformRemoteSummary {
+                currency: "USD".to_owned(),
+                ..Default::default()
+            },
+        )
+    };
+
+    Json(json!({
+        "configured": configured,
+        "gateway_url": gateway_url,
+        "balance_ok": remote.balance_ok,
+        "balance_usd": remote.balance_usd,
+        "remaining_usd": remote.remaining_usd,
+        "used_usd": remote.used_usd,
+        "total_recharged_usd": remote.total_recharged_usd,
+        "unlimited": remote.unlimited,
+        "currency": remote.currency,
+        "preferences_ok": remote.preferences_ok,
+        "allow_paid_fallback": remote.allow_paid_fallback,
+        "self_free_count": remote.self_free_count,
+        "market_paid_count": remote.market_paid_count,
+        "bound": bound,
+        "bound_node_id": bound_node_id,
+        "bound_gateway_url": bound_gateway_url,
+        "private_bridge_paused": private_bridge_paused,
+        "private_bridge_enabled_count": private_bridge_enabled_count,
+    }))
+    .into_response()
+}
+
+#[derive(serde::Deserialize, Default)]
+struct CatRelayProfileQuery {
+    region: Option<String>,
+    gateway_url: Option<String>,
+}
+
+async fn cat_relay_profile(
+    State(app): State<Arc<App>>,
+    Query(query): Query<CatRelayProfileQuery>,
+) -> Response {
+    use crate::singbox_engine::{
+        detect_existing_tun_conflict, fetch_egress_profile, find_singbox_binary, EgressAuth,
+        EgressProfileError, EgressProfileOutcome,
+    };
+
+    let singbox_ready = find_singbox_binary().is_some();
+    let tun_conflict = detect_existing_tun_conflict();
+    let cfg = app.config.read().await.clone();
+    let (default_gateway, _, _) = app.resolve_global_cat_relay(&cfg).await;
+
+    let target_gateway = match query
+        .gateway_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match crate::cat_relay::validate_gateway_url(raw) {
+            Ok(normalized) => normalized,
+            Err(reason) => {
+                return Json(json!({
+                    "ok": false,
+                    "mode": "unconfigured",
+                    "error": reason,
+                    "singbox_ready": singbox_ready,
+                    "tun_conflict": tun_conflict,
+                }))
+                .into_response();
+            }
+        },
+        None => default_gateway,
+    };
+
+    let (token, node_id) = match app.resolve_cat_relay_auth(&target_gateway, None, None).await {
+        Ok(creds) => creds,
+        Err(_) => {
+            return Json(json!({
+                "ok": false,
+                "mode": "unconfigured",
+                "error": "未配置 CAT 网关或鉴权 Key",
+                "singbox_ready": singbox_ready,
+                "tun_conflict": tun_conflict,
+            }))
+            .into_response();
+        }
+    };
+
+    let token_for_cache = token.clone();
+    let auth = match node_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(nid) => EgressAuth::SellerNode {
+            node_id: nid.to_owned(),
+            node_secret: token,
+        },
+        None => EgressAuth::Bearer(token),
+    };
+
+    match fetch_egress_profile(&target_gateway, &auth, query.region.as_deref()).await {
+        Ok(EgressProfileOutcome::AnyTls(p)) => Json(json!({
+            "ok": true,
+            "mode": "anytls",
+            "seat_id": p.seat_id,
+            "node_id": p.node_id,
+            "region": p.region,
+            "ip_type": p.ip_type,
+            "tier": p.tier,
+            "node_status": p.node_status,
+            "server": p.anytls.server,
+            "server_port": p.anytls.server_port,
+            "singbox_ready": singbox_ready,
+            "tun_conflict": tun_conflict,
+        }))
+        .into_response(),
+        Ok(EgressProfileOutcome::WssRelayFallback) => Json(json!({
+            "ok": true,
+            "mode": "wss_relay",
+            "singbox_ready": singbox_ready,
+            "tun_conflict": tun_conflict,
+        }))
+        .into_response(),
+        Err(EgressProfileError::NodeUnavailable { code, message }) => {
+            app.cat_relays.invalidate_region(
+                &target_gateway,
+                &token_for_cache,
+                query.region.as_deref(),
+            );
+            app.proxy_clients.clear_canaries();
+            let error_code = if code.trim().is_empty() {
+                "egress_node_unavailable"
+            } else {
+                code.as_str()
+            };
+            Json(json!({
+                "ok": false,
+                "mode": "offline",
+                "error_code": error_code,
+                "error": message,
+                "singbox_ready": singbox_ready,
+                "tun_conflict": tun_conflict,
+            }))
+            .into_response()
+        }
+        Err(err @ EgressProfileError::AuthFailed { .. }) => {
+            app.cat_relays
+                .invalidate_region(&target_gateway, &token_for_cache, None);
+            app.proxy_clients.clear_canaries();
+            Json(json!({
+                "ok": false,
+                "mode": "error",
+                "error": err.to_string(),
+                "singbox_ready": singbox_ready,
+                "tun_conflict": tun_conflict,
+            }))
+            .into_response()
+        }
+        Err(other) => Json(json!({
+            "ok": false,
+            "mode": "error",
+            "error": other.to_string(),
+            "singbox_ready": singbox_ready,
+            "tun_conflict": tun_conflict,
+        }))
+        .into_response(),
+    }
+}
+
+#[derive(serde::Deserialize, Default)]
+struct CatRelayCheckInput {
+    region: Option<String>,
+    gateway_url: Option<String>,
+}
+
+async fn cat_relay_check(
+    State(app): State<Arc<App>>,
+    body: Option<Json<CatRelayCheckInput>>,
+) -> Response {
+    use crate::singbox_engine::detect_existing_tun_conflict;
+
+    let input = body.map(|Json(v)| v).unwrap_or_default();
+    let tun_conflict = detect_existing_tun_conflict();
+    let cfg = app.config.read().await.clone();
+    let (default_gateway, _, _) = app.resolve_global_cat_relay(&cfg).await;
+
+    let target_gateway = match input
+        .gateway_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match crate::cat_relay::validate_gateway_url(raw) {
+            Ok(normalized) => normalized,
+            Err(reason) => {
+                return Json(json!({
+                    "ok": false,
+                    "error": reason,
+                    "tun_conflict": tun_conflict,
+                }))
+                .into_response();
+            }
+        },
+        None => default_gateway,
+    };
+
+    let normalized_region = match crate::cat_relay::normalize_region(input.region.as_deref()) {
+        Ok(r) => r,
+        Err(reason) => {
+            return Json(json!({
+                "ok": false,
+                "error": reason,
+                "tun_conflict": tun_conflict,
+            }))
+            .into_response();
+        }
+    };
+
+    let (token, node_id) = match app.resolve_cat_relay_auth(&target_gateway, None, None).await {
+        Ok(creds) => creds,
+        Err(_) => {
+            return Json(json!({
+                "ok": false,
+                "mode": "unconfigured",
+                "error": "未配置 CAT 网关或鉴权 Key",
+                "tun_conflict": tun_conflict,
+            }))
+            .into_response();
+        }
+    };
+
+    let proxy_url = match app
+        .cat_relays
+        .ensure_proxy_with_node_fresh(
+            &target_gateway,
+            &token,
+            normalized_region.as_deref(),
+            None,
+            node_id.as_deref(),
+        )
+        .await
+    {
+        Ok(url) => url,
+        Err(err) => {
+            app.proxy_clients.clear_canaries();
+            return Json(json!({
+                "ok": false,
+                "error": err,
+                "tun_conflict": tun_conflict,
+            }))
+            .into_response();
+        }
+    };
+
+    let mode = if app.cat_relays.is_anytls_proxy_url(&proxy_url) {
+        "anytls"
+    } else {
+        "wss_relay"
+    };
+
+    let client = match app
+        .proxy_clients
+        .client_for_resolved(Some(proxy_url.clone()), false, true)
+    {
+        Ok(c) => c,
+        Err(err) => {
+            return Json(json!({
+                "ok": false,
+                "mode": mode,
+                "error": err.to_string(),
+                "tun_conflict": tun_conflict,
+            }))
+            .into_response();
+        }
+    };
+
+    let policy = crate::net_policy::AccountNetworkPolicy {
+        mode: crate::net_policy::EgressMode::CatRelay {
+            gateway_url: target_gateway,
+            region: normalized_region.clone(),
+            account_slot: None,
+            auth_key_ref: None,
+        },
+        strict_egress_lock: true,
+        ip_probe_url: None,
+    };
+
+    let started = std::time::Instant::now();
+    match app
+        .proxy_clients
+        .verify_egress_canary_fresh(
+            &policy,
+            &client,
+            "cat-relay-check",
+            "https://www.cloudflare.com/cdn-cgi/trace",
+            Some(&proxy_url),
+            normalized_region.as_deref(),
+            None,
+        )
+        .await
+    {
+        Ok(Some(canary)) => Json(json!({
+            "ok": true,
+            "mode": mode,
+            "egress_ip": canary.ip,
+            "egress_loc": canary.loc,
+            "latency_ms": started.elapsed().as_millis() as u64,
+            "tun_conflict": tun_conflict,
+        }))
+        .into_response(),
+        Ok(None) => Json(json!({
+            "ok": false,
+            "mode": mode,
+            "error": "出口探测未返回有效结果",
+            "tun_conflict": tun_conflict,
+        }))
+        .into_response(),
+        Err(err) => Json(json!({
+            "ok": false,
+            "mode": mode,
+            "error": err,
+            "tun_conflict": tun_conflict,
+        }))
+        .into_response(),
+    }
+}
+
 async fn bind(State(app): State<Arc<App>>, Json(binding): Json<Binding>) -> Response {
     if let Err(e) = binding.validate() {
         return error(e);
     }
+    let _guard = app.mutation.lock().await;
     if app.runtime.read().await.active > 0 {
         return error("pause and drain active requests before rebinding");
     }
+    let prev = app.binding.read().await.clone();
+    let is_rebind = prev.as_ref().is_some_and(|old| {
+        old.gateway_url != binding.gateway_url || old.node_id != binding.node_id
+    });
+    if is_rebind {
+        if let Err(e) = connections::reset_all_private_bridges(&app).await {
+            return error(format!("重置私有桥接失败，已取消重新绑定：{e}"));
+        }
+    }
+    let cfg = app.config.read().await.clone();
+    let old_effective_gw = app.effective_global_cat_gateway(&cfg, prev.as_ref());
+    let new_effective_gw = app.effective_global_cat_gateway(&cfg, Some(&binding));
+    let clear_global_cat_key =
+        cfg.cat_relay.gateway_url.trim().is_empty() && old_effective_gw != new_effective_gw;
     match serde_json::to_string(&binding)
         .map_err(anyhow::Error::from)
         .and_then(|s| keychain::set("node.binding", &s))
     {
         Ok(()) => {
+            if clear_global_cat_key {
+                match keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF) {
+                    Ok(()) => {
+                        let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF);
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "failed to delete global CAT relay key during rebind; keeping origin ref");
+                    }
+                }
+            }
             *app.binding.write().await = Some(binding);
+            drop(_guard);
+            app.clear_all_pending_quote_disables();
+            app.shutdown_cat_relays();
+            app.private_offers_changed.notify_one();
+            if is_rebind {
+                app.network_stop.notify_one();
+            }
+            gateway::sync_private_offers_best_effort(Arc::clone(&app));
             Json(json!({"ok":true})).into_response()
         }
         Err(e) => error(e),
     }
+}
+async fn unbind(State(app): State<Arc<App>>) -> Response {
+    let _guard = app.mutation.lock().await;
+    if app.runtime.read().await.active > 0 {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "pause and drain active requests before unbinding" })),
+        )
+            .into_response();
+    }
+    let prev = app.binding.read().await.clone();
+    let persisted_present = match keychain::get("node.binding") {
+        Ok(v) => v.is_some(),
+        Err(e) => return error(format!("读取节点绑定失败：{e}")),
+    };
+    if prev.is_none() && !persisted_present {
+        return Json(json!({ "ok": true, "unbound": true })).into_response();
+    }
+    if let Err(e) = connections::reset_all_private_bridges(&app).await {
+        return error(format!("重置私有桥接失败，已取消解绑：{e}"));
+    }
+    let cfg = app.config.read().await.clone();
+    let old_effective_gw = app.effective_global_cat_gateway(&cfg, prev.as_ref());
+    let new_effective_gw = app.effective_global_cat_gateway(&cfg, None);
+    let clear_global_cat_key =
+        cfg.cat_relay.gateway_url.trim().is_empty() && old_effective_gw != new_effective_gw;
+    if !cfg.paused {
+        if let Err(e) = app.set_paused_locked(true).await {
+            return error(format!("暂停节点接单状态持久化失败，已取消解绑：{e}"));
+        }
+    }
+    if let Err(e) = keychain::delete("node.binding") {
+        return error(format!("移除节点绑定失败：{e}"));
+    }
+    if clear_global_cat_key {
+        match keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF) {
+            Ok(()) => {
+                let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to delete global CAT relay key during unbind; keeping origin ref");
+            }
+        }
+    }
+    *app.binding.write().await = None;
+    {
+        let mut rt = app.runtime.write().await;
+        if rt.connection != "drained" {
+            rt.connection = "unbound".into();
+            rt.connected_at = 0;
+            rt.connecting_since = 0;
+            rt.retry_at = 0;
+            rt.last_error.clear();
+        }
+    }
+    drop(_guard);
+    app.clear_all_pending_quote_disables();
+    app.shutdown_cat_relays();
+    app.private_offers_changed.notify_one();
+    app.network_stop.notify_one();
+    Json(json!({ "ok": true, "unbound": true })).into_response()
 }
 async fn import(State(app): State<Arc<App>>, Json(v): Json<Value>) -> Response {
     match app.import_cli(v["provider"].as_str().unwrap_or("")).await {
@@ -192,7 +1443,8 @@ async fn account_state(State(app): State<Arc<App>>, Json(v): Json<Value>) -> Res
     }
 }
 async fn oauth_start(State(app): State<Arc<App>>, Json(v): Json<Value>) -> Response {
-    match app.begin_oauth(v["provider"].as_str().unwrap_or("")).await {
+    let provider = v["provider"].as_str().unwrap_or("");
+    match app.begin_oauth(provider).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => error(e),
     }
@@ -223,40 +1475,310 @@ async fn oauth_code(
     }
     error("unknown or expired OAuth flow")
 }
-async fn submit_quotes(State(app): State<Arc<App>>, Json(selection): Json<Value>) -> Response {
-    let offers = app.config.read().await.offers.clone();
-    let mut results = vec![];
-    for o in offers.iter().filter(|o| {
-        o.enabled
-            && selection["models"]
-                .as_array()
-                .is_none_or(|models| models.iter().any(|m| m.as_str() == Some(o.model.as_str())))
-    }) {
-        match gateway::submit_quote(&app, o).await {
-            Ok(v) => results.push(v),
-            Err(e) => return error(e),
-        }
-    }
-    Json(json!({"quotes":results})).into_response()
-}
-async fn earnings(State(app): State<Arc<App>>) -> Response {
-    match gateway::account(&app).await {
-        Ok(v) => Json(v).into_response(),
+async fn save_quotes(State(app): State<Arc<App>>, Json(edits): Json<Vec<crate::offers::Edit>>) -> Response {
+    match crate::offers::save(&app, edits).await {
+        Ok(()) => Json(json!({"ok":true})).into_response(),
         Err(e) => error(e),
     }
 }
-async fn proxy_test() -> Response {
+async fn submit_quotes(State(app): State<Arc<App>>, Json(selection): Json<Value>) -> Response {
+    let selected_models: Option<Vec<String>> = match selection.get("models") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return error("models 参数须为字符串数组");
+                };
+                out.push(s.to_owned());
+            }
+            Some(out)
+        }
+        Some(_) => return error("models 参数须为数组"),
+    };
+    let _batch = app.quote_submission.lock().await;
+    let Some(binding) = app.binding.read().await.clone() else { return error("请先绑定节点"); };
+    let account = match gateway::bound_account(&binding).await {
+        Ok(account) => account,
+        Err(err) => return error(format!("无法核对已有报价：{err}")),
+    };
+    let existing = match account.get("quotes") {
+        Some(Value::Array(rows)) => rows.as_slice(),
+        Some(Value::Null) => &[],
+        _ => return error("无法读取已有报价"),
+    };
+    let requested_platform_bid = selection["use_platform_bid"].as_bool();
+    let mut skipped = 0;
+    let target_models: Vec<String> = app
+        .config
+        .read()
+        .await
+        .offers
+        .iter()
+        .filter(|o| {
+            o.enabled
+                && selected_models
+                    .as_ref()
+                    .is_none_or(|models| models.iter().any(|m| m == &o.model))
+        })
+        .map(|o| o.model.clone())
+        .collect();
+    let mut results = vec![];
+    let mut pending = Vec::new();
+    let mut blocked: Vec<(String, &'static str)> = Vec::new();
+    for target_model in target_models {
+        // Re-read current config.offers before each HTTP submission so a concurrent disable
+        // can never be overwritten by a stale submit snapshot.
+        let Some(o) = app
+            .config
+            .read()
+            .await
+            .offers
+            .iter()
+            .find(|offer| offer.model == target_model && offer.enabled)
+            .cloned()
+        else {
+            continue;
+        };
+        let meta = match app.market_source_allowed_for_offer(&o).await {
+            Ok(meta) => meta,
+            Err(err) => {
+                blocked.push((o.model.clone(), err.message()));
+                continue;
+            }
+        };
+        let use_platform_bid = requested_platform_bid.unwrap_or(o.use_platform_bid);
+        let micros = |price: &str| price.parse::<f64>().ok().map(|n| (n * 1e6).round() as i64);
+        fn norm_wire(raw: &str) -> &str {
+            raw.trim()
+        }
+        let active = existing.iter().filter(|q| {
+            q["node_id"] == binding.node_id
+                && q["enabled"].as_bool() != Some(false)
+                && q["model"] == o.model
+        });
+        let existing_uses_platform_bid = |q: &Value| {
+            q["use_platform_bid"].as_bool() == Some(true)
+                || q["pricing_mode"].as_str() == Some("platform_bid")
+        };
+        let same_quote = |q: &Value| {
+            !existing_uses_platform_bid(q)
+                && q["currency"] == binding.currency
+                && q["provider"] == o.provider
+                && q["upstream_model"] == o.upstream_model
+                && norm_wire(q["wire"].as_str().unwrap_or("")) == norm_wire(&o.wire)
+                && q["input_micros_per_m"].as_i64() == micros(&o.input_price_per_m)
+                && q["output_micros_per_m"].as_i64() == micros(&o.output_price_per_m)
+        };
+        let same_platform_bid_quote = |q: &Value| {
+            q["currency"] == binding.currency
+                && q["provider"] == o.provider
+                && q["upstream_model"] == o.upstream_model
+                && norm_wire(q["wire"].as_str().unwrap_or("")) == norm_wire(&o.wire)
+                && existing_uses_platform_bid(q)
+                && q["source_kind"].as_str() == Some(meta.source_kind.as_str())
+        };
+        if !use_platform_bid && active.clone().any(|q| q["approved"] == false && !same_quote(q)) {
+            pending.push(o.model.clone());
+            continue;
+        }
+        if active.clone().any(|q| {
+            if use_platform_bid {
+                same_platform_bid_quote(q)
+            } else {
+                same_quote(q)
+            }
+        }) {
+            app.clear_pending_quote_disable(&o.model);
+            skipped += 1;
+            continue;
+        }
+        match gateway::submit_quote_with_bid(&binding, &o, use_platform_bid, Some(&meta)).await {
+            Ok(v) => {
+                app.clear_pending_quote_disable(&o.model);
+                results.push(v);
+            }
+            Err(e) => return error(format!("报价 {} 提交失败（已提交 {} 项）：{e}", o.model, results.len())),
+        }
+    }
+    if results.is_empty() && skipped == 0 && pending.is_empty() && !blocked.is_empty() {
+        return error(blocked[0].1);
+    }
+    let blocked_json: Vec<Value> = blocked
+        .into_iter()
+        .map(|(model, reason)| json!({"model": model, "reason": reason}))
+        .collect();
+    Json(json!({
+        "quotes": results,
+        "skipped": skipped,
+        "pending_models": pending,
+        "blocked": blocked_json,
+    }))
+    .into_response()
+}
+async fn market_pricing(State(app): State<Arc<App>>) -> Response {
+    let Some(binding) = app.binding.read().await.clone() else {
+        return Json(json!({"bound": false, "prices": []})).into_response();
+    };
+    match gateway::market_pricing(&binding).await {
+        Ok(mut value) => {
+            if let Some(obj) = value.as_object_mut() {
+                obj.entry("bound".to_owned()).or_insert(json!(true));
+                obj.entry("prices".to_owned()).or_insert(json!([]));
+            }
+            Json(value).into_response()
+        }
+        Err(err) => Json(json!({
+            "bound": true,
+            "offline": true,
+            "error": err.to_string(),
+            "prices": []
+        }))
+        .into_response(),
+    }
+}
+async fn earnings(State(app): State<Arc<App>>) -> Response {
+    let Some(binding) = app.binding.read().await.clone() else {
+        return error("bind node first");
+    };
+    match gateway::bound_account(&binding).await {
+        Ok(mut v) => {
+            if let Some(obj) = v.as_object_mut() {
+                let has_currency = obj
+                    .get("currency")
+                    .and_then(|c| c.as_str())
+                    .is_some_and(|s| !s.trim().is_empty());
+                if !has_currency && !binding.currency.trim().is_empty() {
+                    obj.insert("currency".into(), json!(binding.currency.trim()));
+                }
+                let has_withdrawable = obj
+                    .get("withdrawable_nanos")
+                    .is_some_and(|val| !val.is_null());
+                if !has_withdrawable {
+                    let pending_nanos = obj
+                        .get("pending_nanos")
+                        .and_then(|val| val.as_i64())
+                        .unwrap_or(0)
+                        .max(0);
+                    let open_invoice_amount_nanos: i64 = obj
+                        .get("invoices")
+                        .and_then(|val| val.as_array())
+                        .map(|invoices| {
+                            invoices
+                                .iter()
+                                .filter(|inv| {
+                                    inv.get("status")
+                                        .and_then(|s| s.as_str())
+                                        .map(|s| s.trim().to_ascii_lowercase())
+                                        .is_some_and(|st| {
+                                            matches!(
+                                                st.as_str(),
+                                                "draft" | "approved" | "pending" | "paying"
+                                            )
+                                        })
+                                })
+                                .filter_map(|inv| {
+                                    inv.get("amount_nanos").and_then(|val| val.as_i64())
+                                })
+                                .filter(|&amt| amt > 0)
+                                .fold(0_i64, |acc, amt| acc.saturating_add(amt))
+                        })
+                        .unwrap_or(0);
+                    let fallback = pending_nanos
+                        .saturating_sub(open_invoice_amount_nanos)
+                        .max(0);
+                    obj.insert("withdrawable_nanos".into(), json!(fallback));
+                }
+            }
+            Json(v).into_response()
+        }
+        Err(e)
+            if e.downcast_ref::<gateway::GatewayHttpError>()
+                .is_some_and(|http_err| http_err.status == 403) =>
+        {
+            let currency = if binding.currency.trim().is_empty() {
+                "USD"
+            } else {
+                binding.currency.trim()
+            };
+            Json(json!({
+                "private_only": true,
+                "currency": currency,
+                "pending_nanos": 0,
+                "withdrawable_nanos": 0,
+                "in_payout_nanos": 0,
+                "total_paid_nanos": 0,
+                "has_payout_method": false,
+                "invoices": [],
+                "requests": [],
+                "quotes": []
+            }))
+            .into_response()
+        }
+        Err(e) => error(e),
+    }
+}
+async fn withdraw_earnings(State(app): State<Arc<App>>) -> Response {
+    let Some(binding) = app.binding.read().await.clone() else {
+        return error("请先绑定卖家节点后再申请提现。");
+    };
+    match gateway::request_withdrawal(&binding).await {
+        Ok(invoice) => (StatusCode::CREATED, Json(invoice)).into_response(),
+        Err(e) => {
+            if let Some(http_err) = e.downcast_ref::<gateway::GatewayHttpError>() {
+                let status = match http_err.status {
+                    400 => StatusCode::BAD_REQUEST,
+                    404 => StatusCode::NOT_FOUND,
+                    409 => StatusCode::CONFLICT,
+                    422 => StatusCode::UNPROCESSABLE_ENTITY,
+                    s if s >= 500 => StatusCode::BAD_GATEWAY,
+                    _ => StatusCode::BAD_REQUEST,
+                };
+                return (status, Json(json!({ "error": http_err.message }))).into_response();
+            }
+            error(e)
+        }
+    }
+}
+async fn proxy_test(State(app): State<Arc<App>>) -> Response {
     let started = std::time::Instant::now();
-    // A fixed host avoids turning the settings panel into a general URL fetch endpoint.
-    match asale_client_core::http::upstream().get("https://api.anthropic.com").timeout(std::time::Duration::from_secs(10)).send().await{
-        Ok(r)=>Json(json!({"reachable":true,"http_status":r.status().as_u16(),"elapsed_ms":started.elapsed().as_millis()})).into_response(),Err(_)=>error("upstream connectivity test failed; check proxy and network")
+    match claude_api::check_network(&app).await {
+        Ok(status) => Json(json!({
+            "reachable": true,
+            "http_status": status.as_u16(),
+            "elapsed_ms": started.elapsed().as_millis()
+        })).into_response(),
+        Err(e) => error(e),
+    }
+}
+
+async fn oauth_proxy_test(State(app): State<Arc<App>>) -> Response {
+    let config = app.config.read().await.clone();
+    match claude_api::check_oauth_network(&config).await {
+        Ok((authorization_status, token_status)) => Json(json!({
+            "node_reachable":true,
+            "metadata_verified":true,
+            "authorization_http_status":authorization_status.as_u16(),
+            "token_probe_http_status":token_status.as_u16(),
+            "proxy_configured":true,
+            "browser_route_verified":false,
+        })).into_response(),
+        Err(e) => error(e),
     }
 }
 async fn pause(State(app): State<Arc<App>>, Json(v): Json<Value>) -> Response {
-    let mut cfg = app.config.read().await.clone();
-    cfg.paused = v["paused"].as_bool().unwrap_or(true);
-    match app.save_config(cfg).await {
+    match app.set_paused(v["paused"].as_bool().unwrap_or(true)).await {
         Ok(()) => Json(json!({"ok":true})).into_response(),
+        Err(e) => error(e),
+    }
+}
+async fn set_private_bridge_pause(State(app): State<Arc<App>>, Json(v): Json<Value>) -> Response {
+    let paused = v["paused"].as_bool().unwrap_or(true);
+    match app.set_private_bridge_paused(paused).await {
+        Ok(()) => {
+            gateway::sync_private_offers_best_effort(Arc::clone(&app));
+            Json(json!({"ok": true, "private_bridge_paused": paused})).into_response()
+        }
         Err(e) => error(e),
     }
 }
@@ -265,21 +1787,477 @@ async fn shutdown(State(app): State<Arc<App>>) -> Response {
     Json(json!({"draining":true})).into_response()
 }
 async fn models(State(app): State<Arc<App>>) -> Response {
-    let models: Vec<_> = app
-        .available_models()
-        .await
-        .into_iter()
+    let (ids, aliases) = app.local_catalog().await;
+    let mut public_ids: std::collections::BTreeSet<_> = ids.into_iter().collect();
+    for (name, route) in aliases {
+        public_ids.remove(&route);
+        public_ids.insert(name);
+    }
+    let models: Vec<_> = public_ids.into_iter()
         .map(|id| json!({"id":id,"object":"model","owned_by":"local"}))
         .collect();
     Json(json!({"object":"list","data":models})).into_response()
 }
 
+async fn local_key(State(app): State<Arc<App>>) -> Response {
+    ([ ("cache-control", "no-store") ], Json(json!({"key":app.api_token}))).into_response()
+}
+
+const PREFERRED_TERMINAL_SETTING_KEY: &str = "node.preferred_terminal";
+
+async fn pool_status(State(app): State<Arc<App>>) -> Response {
+    let candidates = match connections::pool_candidates() {
+        Ok(list) => list,
+        Err(err) => return error(err),
+    };
+    Json(
+        app.connection_pool
+            .status_snapshot(&candidates, crate::state::now()),
+    )
+    .into_response()
+}
+
+async fn resolve_preferred_terminal(
+    app: &App,
+    detected: &[crate::agy_launcher::DetectedTerminal],
+) -> crate::agy_launcher::TerminalApp {
+    if let Ok(Some(saved)) = app.store.get_setting(PREFERRED_TERMINAL_SETTING_KEY).await {
+        if let Ok(term) = saved.parse::<crate::agy_launcher::TerminalApp>() {
+            return term;
+        }
+    }
+    crate::agy_launcher::default_preferred_terminal(detected)
+}
+
+fn launcher_base_url(headers: &HeaderMap) -> String {
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| matches!(*s, "http" | "https"))
+        .unwrap_or("http");
+    let host = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        .unwrap_or("127.0.0.1:19701");
+    format!("{proto}://{host}")
+}
+
+async fn launcher_terminals(State(app): State<Arc<App>>) -> Response {
+    let terminals = crate::agy_launcher::detect_terminals();
+    let preferred = resolve_preferred_terminal(&app, &terminals).await;
+    Json(json!({
+        "terminals": terminals,
+        "preferred": preferred,
+    }))
+    .into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct PreferredTerminalInput {
+    terminal: crate::agy_launcher::TerminalApp,
+}
+
+async fn launcher_set_preferred(
+    State(app): State<Arc<App>>,
+    Json(input): Json<PreferredTerminalInput>,
+) -> Response {
+    match app
+        .store
+        .set_setting(PREFERRED_TERMINAL_SETTING_KEY, input.terminal.as_str())
+        .await
+    {
+        Ok(()) => Json(json!({"ok": true, "preferred": input.terminal})).into_response(),
+        Err(err) => error(err),
+    }
+}
+
+async fn launcher_agy_preview(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(req): Json<crate::agy_launcher::AgyLaunchRequest>,
+) -> Response {
+    let base_url = launcher_base_url(&headers);
+    match crate::agy_launcher::build_launch_plan(
+        std::path::Path::new(&req.project_dir),
+        &base_url,
+        &app.api_token,
+        req.model.as_deref(),
+        &req.extra_args,
+    ) {
+        Ok(plan) => ([("cache-control", "no-store")], Json(plan)).into_response(),
+        Err(err) => error(err),
+    }
+}
+
+async fn launcher_agy_launch(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(req): Json<crate::agy_launcher::AgyLaunchRequest>,
+) -> Response {
+    let base_url = launcher_base_url(&headers);
+    let plan = match crate::agy_launcher::build_launch_plan(
+        std::path::Path::new(&req.project_dir),
+        &base_url,
+        &app.api_token,
+        req.model.as_deref(),
+        &req.extra_args,
+    ) {
+        Ok(plan) => plan,
+        Err(err) => return error(err),
+    };
+    let terminal = match req.terminal {
+        Some(term) => term,
+        None => {
+            let detected = crate::agy_launcher::detect_terminals();
+            resolve_preferred_terminal(&app, &detected).await
+        }
+    };
+    let launchers_dir = app.data_dir_path().join("launchers");
+    match crate::agy_launcher::launch_in_terminal(terminal, &plan, &launchers_dir) {
+        Ok(()) => Json(json!({"ok": true, "terminal": terminal})).into_response(),
+        Err(err) => error(err),
+    }
+}
+
+async fn launcher_codex_preview(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(req): Json<crate::agy_launcher::AgyLaunchRequest>,
+) -> Response {
+    let base_url = launcher_base_url(&headers);
+    match crate::agy_launcher::build_codex_launch_plan(
+        std::path::Path::new(&req.project_dir),
+        &base_url,
+        &app.api_token,
+        req.model.as_deref(),
+        &req.extra_args,
+    ) {
+        Ok(plan) => ([("cache-control", "no-store")], Json(plan)).into_response(),
+        Err(err) => error(err),
+    }
+}
+
+async fn launcher_codex_launch(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(req): Json<crate::agy_launcher::AgyLaunchRequest>,
+) -> Response {
+    let base_url = launcher_base_url(&headers);
+    let plan = match crate::agy_launcher::build_codex_launch_plan(
+        std::path::Path::new(&req.project_dir),
+        &base_url,
+        &app.api_token,
+        req.model.as_deref(),
+        &req.extra_args,
+    ) {
+        Ok(plan) => plan,
+        Err(err) => return error(err),
+    };
+    let terminal = match req.terminal {
+        Some(term) => term,
+        None => {
+            let detected = crate::agy_launcher::detect_terminals();
+            resolve_preferred_terminal(&app, &detected).await
+        }
+    };
+    let launchers_dir = app.data_dir_path().join("launchers");
+    match crate::agy_launcher::launch_in_terminal(terminal, &plan, &launchers_dir) {
+        Ok(()) => Json(json!({"ok": true, "terminal": terminal})).into_response(),
+        Err(err) => error(err),
+    }
+}
+
+async fn launcher_claude_preview(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(req): Json<crate::agy_launcher::AgyLaunchRequest>,
+) -> Response {
+    let base_url = launcher_base_url(&headers);
+    match crate::agy_launcher::build_claude_launch_plan(
+        std::path::Path::new(&req.project_dir),
+        &base_url,
+        &app.api_token,
+        req.model.as_deref(),
+        &req.extra_args,
+    ) {
+        Ok(plan) => ([("cache-control", "no-store")], Json(plan)).into_response(),
+        Err(err) => error(err),
+    }
+}
+
+async fn launcher_claude_launch(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(req): Json<crate::agy_launcher::AgyLaunchRequest>,
+) -> Response {
+    let base_url = launcher_base_url(&headers);
+    let plan = match crate::agy_launcher::build_claude_launch_plan(
+        std::path::Path::new(&req.project_dir),
+        &base_url,
+        &app.api_token,
+        req.model.as_deref(),
+        &req.extra_args,
+    ) {
+        Ok(plan) => plan,
+        Err(err) => return error(err),
+    };
+    let terminal = match req.terminal {
+        Some(term) => term,
+        None => {
+            let detected = crate::agy_launcher::detect_terminals();
+            resolve_preferred_terminal(&app, &detected).await
+        }
+    };
+    let launchers_dir = app.data_dir_path().join("launchers");
+    match crate::agy_launcher::launch_in_terminal(terminal, &plan, &launchers_dir) {
+        Ok(()) => Json(json!({"ok": true, "terminal": terminal})).into_response(),
+        Err(err) => error(err),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ClaudeKey {
+    key: String,
+    workspace_id: Option<String>,
+    base_url: Option<String>,
+}
+
+async fn connect_claude(State(app): State<Arc<App>>, Json(body): Json<ClaudeKey>) -> Response {
+    let _guard = app.claude_setup.lock().await;
+    let config = app.config.read().await.clone();
+    match claude_api::connect(&config, &body.key, body.workspace_id.as_deref(), body.base_url.as_deref()).await {
+        Ok(models) => Json(json!({"models":models})).into_response(),
+        Err(e) => error(e),
+    }
+}
+
+async fn disconnect_claude(State(app): State<Arc<App>>) -> Response {
+    let _guard = app.claude_setup.lock().await;
+    match claude_api::disconnect() {
+        Ok(()) => Json(json!({"ok":true})).into_response(),
+        Err(e) => error(e),
+    }
+}
+
+async fn recheck_claude(State(app): State<Arc<App>>) -> Response {
+    let _guard = app.claude_setup.lock().await;
+    let config = app.config.read().await.clone();
+    match claude_api::recheck(&config).await {
+        Ok(models) => Json(json!({"models":models})).into_response(),
+        Err(e) => error(e),
+    }
+}
+
+async fn discover_ollama(Json(body): Json<Value>) -> Response {
+    let origin = match crate::ollama::origin(body["origin"].as_str().unwrap_or_default()) {
+        Ok(origin) => origin,
+        Err(e) => return error(e),
+    };
+    match crate::ollama::discover(&origin).await {
+        Ok(models) => Json(json!({"models":models})).into_response(),
+        Err(e) => error(e),
+    }
+}
+
+async fn register_ollama(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Response {
+    let origin = match crate::ollama::origin(body["origin"].as_str().unwrap_or_default()) {
+        Ok(origin) => origin,
+        Err(e) => return error(e),
+    };
+    let name = body["model"].as_str().unwrap_or_default().to_owned();
+    let model = crate::ollama::Model { origin: origin.to_string(), name };
+    let model_id = model.id();
+    match crate::ollama::register(&app, model).await {
+        Ok(()) => Json(json!({"ok":true,"model_id":model_id})).into_response(),
+        Err(e) => error(e),
+    }
+}
+
 async fn local_proxy(
     State(app): State<Arc<App>>,
-    uri: axum::http::Uri,
-    Json(body): Json<Value>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
 ) -> Response {
-    local_request(app, uri, body, false).await
+    local_proxy_with_trace(app, uri, headers, body, None).await
+}
+
+async fn local_proxy_with_trace(
+    app: Arc<App>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+    trace: Option<uuid::Uuid>,
+) -> Response {
+    if app.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+        return claude_error(StatusCode::SERVICE_UNAVAILABLE, "workspace is stopping");
+    }
+    let Ok(request) = serde_json::from_slice::<Value>(&body) else {
+        return error("request body must be valid JSON");
+    };
+    let model = request["model"].as_str().unwrap_or_default();
+    let snapshot = |source: &str, host: Option<String>| crate::state::LocalRecord {
+        model: model.to_owned(),
+        source_label: Some(source.to_owned()),
+        endpoint: host,
+        upstream_bytes_out: body.len() as u64,
+        ..Default::default()
+    };
+    if connections::is_model_id(model) {
+        return connections::proxy(app, model, uri.path(), Some(&headers), request.clone()).await;
+    }
+    if let Some(pooled) = model.strip_prefix("pool/") {
+        return connections::proxy_pooled(
+            app,
+            pooled,
+            uri.path(),
+            Some(&headers),
+            request.clone(),
+        )
+        .await;
+    }
+    let connection_alias = {
+        let cfg = app.config.read().await;
+        cfg.offers
+            .iter()
+            .find(|offer| offer.enabled && offer.model == model && connections::is_model_id(&offer.upstream_model))
+            .or_else(|| {
+                cfg.offers.iter().find(|offer| {
+                    offer.model == model
+                        && connections::is_model_id(&offer.upstream_model)
+                        && connections::can_serve(&offer.provider, &offer.upstream_model)
+                })
+            })
+            .map(|offer| offer.upstream_model.clone())
+    };
+    if let Some(id) = connection_alias {
+        return connections::proxy(app, &id, uri.path(), Some(&headers), request).await;
+    }
+    let (_, aliases) = app.local_catalog().await;
+    if let Some(id) = aliases.get(model) {
+        if let Some(pooled) = id.strip_prefix("pool/") {
+            return connections::proxy_pooled(
+                app,
+                pooled,
+                uri.path(),
+                Some(&headers),
+                request,
+            )
+            .await;
+        }
+        return connections::proxy(app, id, uri.path(), Some(&headers), request).await;
+    }
+    if uri.path() == "/v1/chat/completions" {
+        return claude_error(StatusCode::NOT_FOUND, "select a Chat Completions connection");
+    }
+    #[cfg(feature = "oauth-preview")]
+    if app.vm_workspace && model == crate::claude_oauth_preview::MODEL
+        && matches!(uri.path(), "/v1/messages" | "/v1/messages/count_tokens")
+    {
+        let record = snapshot("Claude 模拟授权", Some(crate::claude_oauth_preview::HOST.into()));
+        return connections::trace_response(app.clone(), record, trace, async {
+            crate::claude_oauth_preview::forward(&app, &uri, body).await
+                .map_err(|error| claude_error(StatusCode::BAD_GATEWAY, error))
+        }).await;
+    }
+    let ollama_model = app.ollama_models.read().await.iter()
+        .find(|entry| entry.id() == model).cloned();
+    if let Some(ollama_model) = ollama_model {
+        let record = snapshot("Ollama", crate::ollama::origin(&ollama_model.origin).ok().map(|url| url.authority().to_owned()));
+        return connections::trace_response(app, record, trace, async {
+            crate::ollama::forward(ollama_model, &uri, request).await
+                .map_err(|error| claude_error(StatusCode::BAD_GATEWAY, error))
+        }).await;
+    }
+    if matches!(uri.path(), "/v1/messages" | "/v1/messages/count_tokens") {
+        let cfg = app.config.read().await.clone();
+        let source = match claude_api::source() {
+            Ok(source) => source,
+            Err(e) => return claude_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        };
+        if let Some(source) = source.filter(|source| {
+            !source.paused(&cfg) && source.models.iter().any(|id| id == model)
+        }) {
+            let record = snapshot("Claude API Key", source.origin().ok().map(|url| url.authority().to_owned()));
+            return connections::trace_response(app.clone(), record, trace, async {
+                claude_api::forward(&app, source, uri, headers, body).await
+                    .map_err(|error| claude_error(StatusCode::BAD_GATEWAY, error))
+            }).await;
+        }
+    }
+    local_request(app, uri, request).await
+}
+
+fn claude_error(status: StatusCode, error: impl std::fmt::Display) -> Response {
+    let error_type = if status == StatusCode::NOT_FOUND { "not_found_error" } else { "api_error" };
+    (status, Json(json!({"type":"error","error":{"type":error_type,"message":error.to_string()}}))).into_response()
+}
+
+pub(crate) async fn trial_saved_model(app: Arc<App>, model: &str, prompt: &str, trace: Option<uuid::Uuid>, stream: bool) -> Response {
+    let offer = {
+        let cfg = app.config.read().await;
+        cfg.offers
+            .iter()
+            .find(|offer| offer.enabled && offer.model == model)
+            .or_else(|| cfg.offers.iter().find(|offer| offer.model == model))
+            .cloned()
+    };
+    if let Some(offer) = &offer {
+        if offer.provider == "cat_platform" {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":{"message": connections::ERR_CAT_PLATFORM_LOCAL_ONLY}})),
+            )
+                .into_response();
+        }
+        if connections::is_model_id(&offer.upstream_model) {
+            if let Ok((conn, _)) = connections::resolve_connection_model(&offer.upstream_model) {
+                if conn.protocol == connections::Protocol::CatPlatform {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error":{"message": connections::ERR_CAT_PLATFORM_LOCAL_ONLY}})),
+                    )
+                        .into_response();
+                }
+            }
+            return connections::run_trial_with_trace(app, &offer.upstream_model, prompt, trace, stream).await;
+        }
+    }
+    let claude_key_model = {
+        let cfg = app.config.read().await;
+        claude_api::source().is_ok_and(|source| {
+            source.is_some_and(|source| {
+                !source.paused(&cfg) && source.models.iter().any(|id| id == model)
+            })
+        })
+    };
+    let claude_preview = {
+        #[cfg(feature = "oauth-preview")]
+        { model == crate::claude_oauth_preview::MODEL }
+        #[cfg(not(feature = "oauth-preview"))]
+        { false }
+    };
+    let upstream = offer.as_ref().map_or(model, |o| o.upstream_model.as_str());
+    let limit = connections::TRIAL_OUTPUT_TOKENS.min(crate::model_capabilities::local_output_limit(upstream));
+    let is_messages = claude_key_model || claude_preview
+        || offer.is_some_and(|offer| offer.provider == "claude");
+    let (uri, request) = if is_messages {
+        ("/v1/messages", json!({"model":model, "messages":[{"role":"user","content":prompt}], "max_tokens":limit,"stream":stream}))
+    } else {
+        ("/v1/responses", json!({"model":model,"input":prompt,"max_output_tokens":limit,"stream":stream}))
+    };
+    let mut response = local_proxy_with_trace(
+        app,
+        uri.parse().expect("static local route"),
+        HeaderMap::new(),
+        axum::body::Bytes::from(request.to_string()),
+        trace,
+    ).await;
+    response.headers_mut().insert("x-modelcat-output-limit", limit.into());
+    response
 }
 
 async fn probe(State(app): State<Arc<App>>, Json(v): Json<Value>) -> Response {
@@ -288,6 +2266,17 @@ async fn probe(State(app): State<Arc<App>>, Json(v): Json<Value>) -> Response {
     let Some(offer) = cfg.offers.iter().find(|o| o.model == model && o.enabled) else {
         return error("unknown enabled model");
     };
+    if offer.provider == "cat_platform" {
+        return error(connections::ERR_CAT_PLATFORM_LOCAL_ONLY);
+    }
+    if connections::is_model_id(&offer.upstream_model) {
+        if let Ok((conn, _)) = connections::resolve_connection_model(&offer.upstream_model) {
+            if conn.protocol == connections::Protocol::CatPlatform {
+                return error(connections::ERR_CAT_PLATFORM_LOCAL_ONLY);
+            }
+        }
+        return connections::run_trial(app, &offer.upstream_model, "Reply with OK.").await;
+    }
     let uri = if offer.provider == "claude" {
         "/v1/messages"
     } else {
@@ -298,30 +2287,57 @@ async fn probe(State(app): State<Arc<App>>, Json(v): Json<Value>) -> Response {
     } else {
         json!({"model":model,"max_output_tokens":32,"input":"Reply with OK.","stream":false})
     };
-    local_request(app, uri.parse().unwrap(), body, true).await
+    local_request(app, uri.parse().unwrap(), body).await
 }
 
 async fn local_request(
     app: Arc<App>,
     uri: axum::http::Uri,
     mut body: Value,
-    probe: bool,
 ) -> Response {
     let model = body["model"].as_str().unwrap_or("").to_string();
+    if uri.path() == "/v1/messages/count_tokens" {
+        return claude_error(StatusCode::NOT_FOUND, "token counting is unavailable for this model");
+    }
     let cfg = app.config.read().await.clone();
-    let Some(offer) = cfg
+    let resolved_pair: Option<(String, String)> = cfg
         .offers
         .iter()
         .find(|o| o.enabled && (o.model == model || o.upstream_model == model))
-        .cloned()
-    else {
-        return error("model is not configured");
+        .or_else(|| {
+            cfg.offers
+                .iter()
+                .find(|o| o.model == model || o.upstream_model == model)
+        })
+        .map(|o| (o.provider.clone(), o.upstream_model.clone()))
+        .or_else(|| None);
+    let (offer_provider, offer_upstream_model) = match resolved_pair {
+        Some(pair) => pair,
+        None => {
+            let legacy_match = if !app.vm_workspace {
+                app.accounts
+                    .read()
+                    .await
+                    .iter()
+                    .find(|a| a.enabled && a.models.iter().any(|m| m == &model))
+                    .map(|a| (a.provider.clone(), model.clone()))
+            } else {
+                None
+            };
+            match legacy_match {
+                Some(pair) => pair,
+                None => return error("model is not configured"),
+            }
+        }
     };
-    if cfg.paused && !probe {
-        return error("node is paused");
+    if !app
+        .local_source_allowed(&offer_provider, &offer_upstream_model)
+        .await
+    {
+        return claude_error(StatusCode::FORBIDDEN, "请在「模型配置」连接 Claude API Key 或登记 Ollama 模型。");
     }
-    if (uri.path() == "/v1/messages") != (offer.provider == "claude") {
-        if offer.provider != "custom" && offer.provider != "kiro" {
+    if (uri.path() == "/v1/messages") != (offer_provider == "claude") {
+        if offer_provider != "custom" && offer_provider != "kiro" {
             return error("request protocol does not match model provider");
         }
     }
@@ -330,19 +2346,19 @@ async fn local_request(
         .as_i64()
         .or(body["max_tokens"].as_i64())
         .unwrap_or(4096);
-    if !(1..=crate::model_capabilities::local_output_limit(&offer.upstream_model)).contains(&budget)
+    if !(1..=crate::model_capabilities::local_output_limit(&offer_upstream_model)).contains(&budget)
     {
         return error("invalid output budget");
     }
-    body["model"] = json!(offer.upstream_model);
+    body["model"] = json!(offer_upstream_model);
     let path = if uri.path() == "/v1/messages" {
         "messages"
     } else {
         "responses"
     };
-    let url = if offer.provider == "claude" {
+    let url = if offer_provider == "claude" {
         "https://api.anthropic.com/v1/messages"
-    } else if offer.provider == "custom" {
+    } else if offer_provider == "custom" {
         if path == "messages" {
             "https://placeholder.invalid/v1/messages"
         } else {
@@ -359,26 +2375,28 @@ async fn local_request(
             body["instructions"] = json!("You are a helpful assistant.")
         }
     }
-    if offer.provider == "codex" {
+    if offer_provider == "codex" {
         prepare_codex_body(&mut body);
     }
     let id = format!("local_{}", uuid::Uuid::new_v4().simple());
     let exp = crate::state::now() + 120;
     let key = SigningKey::generate(&mut rand::rngs::OsRng);
     let sig = B64.encode(
-        key.sign(format!("{id}|{}|{budget}|{exp}", offer.upstream_model).as_bytes())
+        key.sign(format!("{id}|{}|{budget}|{exp}", offer_upstream_model).as_bytes())
             .to_bytes(),
     );
     let payload = asale_client_core::protocol::HttpRequestPayload {
         id: id.clone(),
         task_id: id.clone(),
         quota_sig: sig,
-        model: offer.upstream_model,
+        model: offer_upstream_model,
         exp,
         budget_tokens: budget,
         stream,
+        private_self: false,
+        private_target: None,
         upstream: asale_client_core::protocol::UpstreamPayload {
-            provider: offer.provider,
+            provider: offer_provider,
             method: "POST".into(),
             url: url.into(),
             headers: serde_json::from_value(
@@ -394,7 +2412,7 @@ async fn local_request(
     .unwrap();
     let (tx, mut rx) = mpsc::channel(32);
     let (cancel, cancel_rx) = oneshot::channel();
-    tokio::spawn(runner::execute(app, payload, verifier, tx, cancel_rx));
+    tokio::spawn(runner::execute(app, payload, verifier, tx, cancel_rx, false, None));
     if stream {
         let (output, output_rx) = mpsc::channel::<Result<Vec<u8>, std::io::Error>>(32);
         tokio::spawn(async move {
@@ -478,7 +2496,7 @@ async fn local_request(
     }
 }
 
-fn buffered_response(bytes: &[u8]) -> Option<Value> {
+pub(crate) fn buffered_response(bytes: &[u8]) -> Option<Value> {
     let mut items = std::collections::BTreeMap::new();
     for line in bytes.split(|b| *b == b'\n') {
         let Some(raw) = line.strip_prefix(b"data:") else {
@@ -511,11 +2529,9 @@ fn buffered_response(bytes: &[u8]) -> Option<Value> {
     None
 }
 
-// Subscription Responses differs from the public API. Keep the signed budget
-// in HttpRequestPayload; the Codex backend rejects it as a JSON parameter.
-fn prepare_codex_body(body: &mut Value) {
+pub(crate) fn prepare_codex_body(body: &mut Value) {
     if let Some(fields) = body.as_object_mut() {
-        for key in ["max_output_tokens", "max_tokens", "max_completion_tokens"] {
+        for key in ["max_tokens", "max_completion_tokens"] {
             fields.remove(key);
         }
         if let Some(text) = fields.get("input").and_then(Value::as_str) {
@@ -557,6 +2573,79 @@ mod compatibility_tests {
     use super::*;
 
     #[test]
+    fn concurrent_quote_retries_and_pending_price_changes_do_not_duplicate_reviews() {
+        crate::testenv::with_temp_data_dir("quote-retry", || {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                let rows = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+                let gateway = Router::new()
+                    .route("/market/api/node/account", get({
+                        let rows = rows.clone();
+                        move || async move { Json(json!({"quotes":*rows.lock().await})) }
+                    }))
+                    .route("/market/api/node/quotes", post({
+                        let rows = rows.clone();
+                        move |Json(body): Json<Value>| async move {
+                            let rate = body["input_price_per_m"].as_str().unwrap().parse::<f64>().unwrap();
+                            let quote = json!({"node_id":"test","currency":"USD","enabled":true,"approved":false,
+                                "model":body["model"],"provider":body["provider"],"upstream_model":body["upstream_model"],
+                                "wire":body.get("wire").and_then(Value::as_str).unwrap_or(""),
+                                "input_micros_per_m":(rate * 1e6).round() as i64,"output_micros_per_m":600000});
+                            rows.lock().await.push(quote.clone());
+                            Json(quote)
+                        }
+                    }));
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let endpoint = format!("http://{}", listener.local_addr().unwrap());
+                let server = tokio::spawn(async move { axum::serve(listener, gateway).await.unwrap(); });
+                let app = App::open_for_mode(false).await.unwrap();
+                *app.binding.write().await = Some(Binding { gateway_url:endpoint, node_id:"test".into(),
+                    currency:"USD".into(), ..Default::default() });
+                crate::keychain::set(
+                    "node.model_connections",
+                    &json!([{
+                        "id": "openai-official-retry",
+                        "label": "OpenAI Official",
+                        "base": "https://api.openai.com/v1/",
+                        "protocol": "responses",
+                        "models": ["test-model"],
+                        "key": "sk-test",
+                        "enabled": true
+                    }]).to_string(),
+                ).unwrap();
+                let upstream_id = crate::connections::saved().unwrap()[0].model_id(0);
+                app.config.write().await.offers = vec![crate::config::Offer {
+                    model:"test-model".into(), provider:"custom".into(), upstream_model:upstream_id,
+                    input_price_per_m:"0.150000".into(), output_price_per_m:"0.60".into(), enabled:true, wire:String::new(),
+                    use_platform_bid:false, source_kind:"openai_api".into(),
+                }];
+                let submit = || submit_quotes(State(app.clone()), Json(json!({})));
+                let (first, second) = tokio::join!(submit(),submit());
+                assert_eq!(first.status(), StatusCode::OK);
+                assert_eq!(second.status(), StatusCode::OK);
+                assert_eq!(rows.lock().await.len(),1);
+                app.config.write().await.offers[0].input_price_per_m = "0.150001".into();
+                let blocked = submit().await;
+                let body = axum::body::to_bytes(blocked.into_body(), 4096).await.unwrap();
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["pending_models"], json!(["test-model"]));
+                assert_eq!(body["quotes"], json!([]));
+                assert_eq!(rows.lock().await.len(),1);
+                rows.lock().await[0]["approved"] = json!(true);
+                assert_eq!(submit().await.status(), StatusCode::OK);
+                assert_eq!(rows.lock().await.len(),2);
+                // Updating wire must not be skipped by dedup; matching wire is deduplicated.
+                rows.lock().await[1]["approved"] = json!(true);
+                app.config.write().await.offers[0].wire = "responses".into();
+                assert_eq!(submit().await.status(), StatusCode::OK);
+                assert_eq!(rows.lock().await.len(), 3);
+                assert_eq!(submit().await.status(), StatusCode::OK);
+                assert_eq!(rows.lock().await.len(), 3);
+                server.abort();
+            });
+        });
+    }
+
+    #[test]
     fn completed_response_keeps_items_when_terminal_event_omits_output() {
         let events = [
             json!({"type":"response.output_item.done","output_index":1,"item":{"type":"message","content":[{"type":"output_text","text":"OK"}]}}),
@@ -574,12 +2663,13 @@ mod compatibility_tests {
     }
 
     #[test]
-    fn codex_probe_uses_message_input_without_api_token_limits() {
+    fn codex_probe_preserves_responses_output_limit_and_normalizes_input() {
         let mut body = json!({"input":"Reply with OK.","max_output_tokens":32,"max_tokens":32,"max_completion_tokens":32,"stream":true,"store":false,"instructions":"rules"});
         prepare_codex_body(&mut body);
         assert_eq!(body["input"][0]["content"][0]["text"], "Reply with OK.");
         assert_eq!(body["input"][0]["role"], "user");
-        for key in ["max_output_tokens", "max_tokens", "max_completion_tokens"] {
+        assert_eq!(body["max_output_tokens"], 32);
+        for key in ["max_tokens", "max_completion_tokens"] {
             assert!(body.get(key).is_none());
         }
         assert_eq!(body["stream"], true);
@@ -601,5 +2691,688 @@ mod compatibility_tests {
         let text = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(text.contains("HTTP 400"));
         assert!(!text.contains("secret"));
+    }
+
+    #[test]
+    fn codex_launcher_preview_route_returns_no_store_and_masked_command() {
+        crate::testenv::with_temp_data_dir("codex-launcher-preview", || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let app = App::open_for_mode(false).await.unwrap();
+                    let project_dir = app.data_dir_path().join("proj");
+                    std::fs::create_dir_all(&project_dir).unwrap();
+
+                    let mut headers = HeaderMap::new();
+                    headers.insert(
+                        axum::http::header::HOST,
+                        axum::http::HeaderValue::from_static("127.0.0.1:19701"),
+                    );
+                    let resp = launcher_codex_preview(
+                        State(app.clone()),
+                        headers,
+                        Json(crate::agy_launcher::AgyLaunchRequest {
+                            project_dir: project_dir.display().to_string(),
+                            model: Some("gpt-5.4".into()),
+                            terminal: None,
+                            extra_args: vec!["--search".into()],
+                        }),
+                    )
+                    .await;
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    assert_eq!(
+                        resp.headers()
+                            .get(axum::http::header::CACHE_CONTROL)
+                            .and_then(|v| v.to_str().ok()),
+                        Some("no-store")
+                    );
+                    let bytes = axum::body::to_bytes(resp.into_body(), 8192).await.unwrap();
+                    let plan: crate::agy_launcher::AgyLaunchPlan =
+                        serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(plan.base_url, "http://127.0.0.1:19701");
+                    assert!(plan.shell_command.contains(&app.api_token));
+                    assert!(plan.display_command.contains("MODELCAT_API_KEY='••••'"));
+                    assert!(!plan.display_command.contains(&app.api_token));
+                    assert!(plan.shell_command.contains("model_provider=\"modelcat\""));
+                    assert!(plan
+                        .shell_command
+                        .contains("base_url=\"http://127.0.0.1:19701/v1\""));
+                    assert!(plan.shell_command.contains("-m 'gpt-5.4'"));
+                });
+        });
+    }
+
+    #[test]
+    fn claude_launcher_preview_route_returns_no_store_and_masked_command() {
+        crate::testenv::with_temp_data_dir("claude-launcher-preview", || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let app = App::open_for_mode(false).await.unwrap();
+                    let project_dir = app.data_dir_path().join("proj");
+                    std::fs::create_dir_all(&project_dir).unwrap();
+
+                    let mut headers = HeaderMap::new();
+                    headers.insert(
+                        axum::http::header::HOST,
+                        axum::http::HeaderValue::from_static("127.0.0.1:19701"),
+                    );
+                    let resp = launcher_claude_preview(
+                        State(app.clone()),
+                        headers,
+                        Json(crate::agy_launcher::AgyLaunchRequest {
+                            project_dir: project_dir.display().to_string(),
+                            model: Some("my/claude-sonnet-4-5".into()),
+                            terminal: None,
+                            extra_args: vec!["--print".into()],
+                        }),
+                    )
+                    .await;
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    assert_eq!(
+                        resp.headers()
+                            .get(axum::http::header::CACHE_CONTROL)
+                            .and_then(|v| v.to_str().ok()),
+                        Some("no-store")
+                    );
+                    let bytes = axum::body::to_bytes(resp.into_body(), 8192).await.unwrap();
+                    let plan: crate::agy_launcher::AgyLaunchPlan =
+                        serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(plan.base_url, "http://127.0.0.1:19701");
+                    assert!(plan.shell_command.contains(&app.api_token));
+                    assert!(plan
+                        .shell_command
+                        .contains("env -u ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN="));
+                    assert!(plan
+                        .shell_command
+                        .contains("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1'"));
+                    assert!(plan
+                        .display_command
+                        .contains("env -u ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN='••••'"));
+                    assert!(plan
+                        .display_command
+                        .contains("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1'"));
+                    assert!(!plan.display_command.contains(&app.api_token));
+                    assert!(plan
+                        .shell_command
+                        .contains("ANTHROPIC_BASE_URL='http://127.0.0.1:19701'"));
+                    assert!(plan
+                        .shell_command
+                        .contains("ANTHROPIC_MODEL='my/claude-sonnet-4-5'"));
+                    assert!(plan
+                        .shell_command
+                        .contains("claude --model 'my/claude-sonnet-4-5' '--print'"));
+                });
+        });
+    }
+
+    #[test]
+    fn messages_proxy_forwards_anthropic_beta_and_version_headers() {
+        crate::testenv::with_temp_data_dir("messages-anthropic-headers", || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    use std::sync::Mutex as StdMutex;
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+                    let captured: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    let captured_srv = captured.clone();
+                    let server = tokio::spawn(async move {
+                        loop {
+                            let Ok((mut stream, _)) = listener.accept().await else {
+                                break;
+                            };
+                            let captured_srv = captured_srv.clone();
+                            tokio::spawn(async move {
+                                let mut buf = vec![0u8; 8192];
+                                let n = stream.read(&mut buf).await.unwrap_or(0);
+                                let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+                                captured_srv.lock().unwrap().push(raw);
+                                let body = r#"{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}]}"#;
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                                let _ = stream.shutdown().await;
+                            });
+                        }
+                    });
+
+                    let app = App::open_for_mode(false).await.unwrap();
+                    let conn_id = "msg-hdr-conn".to_string();
+                    let base = format!("http://{addr}/v1/");
+                    let conn: crate::connections::Connection = serde_json::from_value(json!({
+                        "id": conn_id,
+                        "label": "Claude Test",
+                        "base": base,
+                        "protocol": "messages",
+                        "models": ["claude-sonnet-4-5"],
+                        "key": "sk-ant-test-key",
+                        "network_policy": {
+                            "mode": "direct",
+                            "strict_egress_lock": false
+                        },
+                        "enabled": true
+                    }))
+                    .unwrap();
+                    let pinned_id = conn.model_id(0);
+                    crate::connections::persist(&[conn]).unwrap();
+
+                    // 1) Pinned /v1/messages forwards custom anthropic-version & anthropic-beta cleanly.
+                    let mut headers = HeaderMap::new();
+                    headers.insert(
+                        "anthropic-version",
+                        axum::http::HeaderValue::from_static("2024-10-22"),
+                    );
+                    headers.insert(
+                        "anthropic-beta",
+                        axum::http::HeaderValue::from_static(
+                            "prompt-caching-2024-07-31,interleaved-thinking-2025-05-14",
+                        ),
+                    );
+                    let resp = local_proxy_with_trace(
+                        app.clone(),
+                        "/v1/messages".parse().unwrap(),
+                        headers.clone(),
+                        axum::body::Bytes::from(
+                            json!({"model": pinned_id, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]})
+                                .to_string(),
+                        ),
+                        None,
+                    )
+                    .await;
+                    assert_eq!(resp.status(), StatusCode::OK);
+
+                    // 2) Pooled pool/<model> on /v1/messages forwards the same headers cleanly.
+                    let resp_pool = local_proxy_with_trace(
+                        app.clone(),
+                        "/v1/messages".parse().unwrap(),
+                        headers,
+                        axum::body::Bytes::from(
+                            json!({"model": "pool/claude-sonnet-4-5", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]})
+                                .to_string(),
+                        ),
+                        None,
+                    )
+                    .await;
+                    assert_eq!(resp_pool.status(), StatusCode::OK);
+
+                    // 3) Omitting anthropic-version falls back to 2023-06-01 (single header).
+                    let resp_default = local_proxy_with_trace(
+                        app.clone(),
+                        "/v1/messages".parse().unwrap(),
+                        HeaderMap::new(),
+                        axum::body::Bytes::from(
+                            json!({"model": "pool/claude-sonnet-4-5", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]})
+                                .to_string(),
+                        ),
+                        None,
+                    )
+                    .await;
+                    assert_eq!(resp_default.status(), StatusCode::OK);
+
+                    let seen = captured.lock().unwrap().clone();
+                    assert_eq!(seen.len(), 3, "expected 3 upstream hits");
+                    for idx in [0, 1] {
+                        let lower = seen[idx].to_ascii_lowercase();
+                        assert_eq!(
+                            lower.matches("anthropic-version:").count(),
+                            1,
+                            "must send exactly one anthropic-version header: {}",
+                            seen[idx]
+                        );
+                        assert!(lower.contains("anthropic-version: 2024-10-22\r\n"), "req={}", seen[idx]);
+                        assert!(
+                            lower.contains("anthropic-beta: prompt-caching-2024-07-31,interleaved-thinking-2025-05-14\r\n"),
+                            "req={}",
+                            seen[idx]
+                        );
+                    }
+                    let lower_def = seen[2].to_ascii_lowercase();
+                    assert_eq!(lower_def.matches("anthropic-version:").count(), 1);
+                    assert!(lower_def.contains("anthropic-version: 2023-06-01\r\n"));
+                    assert!(!lower_def.contains("anthropic-beta:"));
+
+                    server.abort();
+                });
+        });
+    }
+
+    #[test]
+    fn save_config_preserves_warmup_when_omitted_and_normalizes_hours() {
+        crate::testenv::with_temp_data_dir("save-config-warmup", || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let app = App::open_for_mode(false).await.unwrap();
+                    let resp = save_config(
+                        State(app.clone()),
+                        Json(json!({
+                            "name": "MSP node",
+                            "paused": true,
+                            "concurrency": 2,
+                            "offers": [],
+                            "upstream_proxy": "auto",
+                            "proxy_mode": "rules",
+                            "claude_api_direct": false,
+                            "warmup": { "enabled": true, "hours": [18, 8, 13, 8] }
+                        })),
+                    )
+                    .await;
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    {
+                        let cfg = app.config.read().await;
+                        assert!(cfg.warmup.enabled);
+                        assert_eq!(cfg.warmup.hours, vec![8, 13, 18]);
+                    }
+                    // Saving config without `warmup` preserves previously saved warmup config.
+                    let resp2 = save_config(
+                        State(app.clone()),
+                        Json(json!({
+                            "name": "Renamed node",
+                            "paused": true,
+                            "concurrency": 3,
+                            "offers": [],
+                            "upstream_proxy": "auto",
+                            "proxy_mode": "rules",
+                            "claude_api_direct": false
+                        })),
+                    )
+                    .await;
+                    assert_eq!(resp2.status(), StatusCode::OK);
+                    let cfg = app.config.read().await;
+                    assert_eq!(cfg.name, "Renamed node");
+                    assert!(cfg.warmup.enabled);
+                    assert_eq!(cfg.warmup.hours, vec![8, 13, 18]);
+                });
+        });
+    }
+
+    #[test]
+    fn save_config_preserves_quota_guard_when_omitted_and_validates_bounds() {
+        crate::testenv::with_temp_data_dir("save-config-quota-guard", || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let app = App::open_for_mode(false).await.unwrap();
+                    // Default quota_guard is enabled at 70% / 85% / $20 / unlimited daily tokens.
+                    {
+                        let cfg = app.config.read().await;
+                        assert!(cfg.quota_guard.enabled);
+                        assert_eq!(cfg.quota_guard.max_5h_used_percent, 70);
+                        assert_eq!(cfg.quota_guard.max_7d_used_percent, 85);
+                        assert!((cfg.quota_guard.monthly_subscription_usd - 20.0).abs() < 1e-9);
+                        assert_eq!(cfg.quota_guard.daily_max_tokens, 0);
+                    }
+
+                    // Explicit update persists custom quota_guard values including daily_max_tokens.
+                    let resp = save_config(
+                        State(app.clone()),
+                        Json(json!({
+                            "name": "MSP node",
+                            "paused": true,
+                            "concurrency": 2,
+                            "offers": [],
+                            "upstream_proxy": "auto",
+                            "proxy_mode": "rules",
+                            "claude_api_direct": false,
+                            "quota_guard": {
+                                "enabled": true,
+                                "max_5h_used_percent": 65,
+                                "max_7d_used_percent": 80,
+                                "monthly_subscription_usd": 200.0,
+                                "daily_max_tokens": 5_000_000
+                            }
+                        })),
+                    )
+                    .await;
+                    assert_eq!(resp.status(), StatusCode::OK);
+
+                    // Saving config without `quota_guard` preserves previously saved settings.
+                    let resp2 = save_config(
+                        State(app.clone()),
+                        Json(json!({
+                            "name": "Updated node",
+                            "paused": true,
+                            "concurrency": 3,
+                            "offers": [],
+                            "upstream_proxy": "auto",
+                            "proxy_mode": "rules",
+                            "claude_api_direct": false
+                        })),
+                    )
+                    .await;
+                    assert_eq!(resp2.status(), StatusCode::OK);
+                    {
+                        let cfg = app.config.read().await;
+                        assert_eq!(cfg.name, "Updated node");
+                        assert!(cfg.quota_guard.enabled);
+                        assert_eq!(cfg.quota_guard.max_5h_used_percent, 65);
+                        assert_eq!(cfg.quota_guard.max_7d_used_percent, 80);
+                        assert!((cfg.quota_guard.monthly_subscription_usd - 200.0).abs() < 1e-9);
+                        assert_eq!(cfg.quota_guard.daily_max_tokens, 5_000_000);
+                    }
+
+                    // Saving `quota_guard` without `daily_max_tokens` also preserves `daily_max_tokens`.
+                    let resp3 = save_config(
+                        State(app.clone()),
+                        Json(json!({
+                            "name": "Updated node",
+                            "paused": true,
+                            "concurrency": 3,
+                            "offers": [],
+                            "upstream_proxy": "auto",
+                            "proxy_mode": "rules",
+                            "claude_api_direct": false,
+                            "quota_guard": {
+                                "enabled": true,
+                                "max_5h_used_percent": 68,
+                                "max_7d_used_percent": 82,
+                                "monthly_subscription_usd": 200.0
+                            }
+                        })),
+                    )
+                    .await;
+                    assert_eq!(resp3.status(), StatusCode::OK);
+                    {
+                        let cfg = app.config.read().await;
+                        assert_eq!(cfg.quota_guard.max_5h_used_percent, 68);
+                        assert_eq!(cfg.quota_guard.daily_max_tokens, 5_000_000);
+                    }
+
+                    // Out-of-bounds values are rejected (both 5h% and daily_max_tokens > 100B).
+                    let bad = save_config(
+                        State(app.clone()),
+                        Json(json!({
+                            "name": "Updated node",
+                            "paused": true,
+                            "concurrency": 3,
+                            "offers": [],
+                            "upstream_proxy": "auto",
+                            "proxy_mode": "rules",
+                            "claude_api_direct": false,
+                            "quota_guard": {
+                                "enabled": true,
+                                "max_5h_used_percent": 5,
+                                "max_7d_used_percent": 80,
+                                "monthly_subscription_usd": 20.0
+                            }
+                        })),
+                    )
+                    .await;
+                    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+                    let bad_cap = save_config(
+                        State(app.clone()),
+                        Json(json!({
+                            "name": "Updated node",
+                            "paused": true,
+                            "concurrency": 3,
+                            "offers": [],
+                            "upstream_proxy": "auto",
+                            "proxy_mode": "rules",
+                            "claude_api_direct": false,
+                            "quota_guard": {
+                                "enabled": true,
+                                "max_5h_used_percent": 70,
+                                "max_7d_used_percent": 85,
+                                "monthly_subscription_usd": 20.0,
+                                "daily_max_tokens": 100_000_000_001u64
+                            }
+                        })),
+                    )
+                    .await;
+                    assert_eq!(bad_cap.status(), StatusCode::BAD_REQUEST);
+                });
+        });
+    }
+
+    #[test]
+    fn cat_relay_check_and_profile_fail_closed_immediately_on_503() {
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        struct RestoreEnv {
+            prev_canary: Option<std::ffi::OsString>,
+            prev_disable: Option<std::ffi::OsString>,
+        }
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match &self.prev_canary {
+                    Some(v) => std::env::set_var("MODELCAT_CANARY_URL", v),
+                    None => std::env::remove_var("MODELCAT_CANARY_URL"),
+                }
+                match &self.prev_disable {
+                    Some(v) => std::env::set_var("MODELCAT_DISABLE_ANYTLS", v),
+                    None => std::env::remove_var("MODELCAT_DISABLE_ANYTLS"),
+                }
+            }
+        }
+
+        crate::testenv::with_temp_data_dir("cat-relay-fail-closed-503", || {
+            let _env_guard = RestoreEnv {
+                prev_canary: std::env::var_os("MODELCAT_CANARY_URL"),
+                prev_disable: std::env::var_os("MODELCAT_DISABLE_ANYTLS"),
+            };
+            std::env::set_var(
+                "MODELCAT_CANARY_URL",
+                "http://canary.fixture.invalid/cdn-cgi/trace",
+            );
+            std::env::remove_var("MODELCAT_DISABLE_ANYTLS");
+
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let offline = Arc::new(AtomicBool::new(false));
+                    let profile_hits = Arc::new(AtomicUsize::new(0));
+                    let tunnel_hits = Arc::new(AtomicUsize::new(0));
+
+                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let gw_addr = listener.local_addr().unwrap();
+
+                    let offline_srv = Arc::clone(&offline);
+                    let profile_hits_srv = Arc::clone(&profile_hits);
+                    let tunnel_hits_srv = Arc::clone(&tunnel_hits);
+
+                    let gw_server = tokio::spawn(async move {
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+                        loop {
+                            let Ok((mut stream, _)) = listener.accept().await else {
+                                break;
+                            };
+                            let offline_srv = Arc::clone(&offline_srv);
+                            let profile_hits_srv = Arc::clone(&profile_hits_srv);
+                            let tunnel_hits_srv = Arc::clone(&tunnel_hits_srv);
+                            tokio::spawn(async move {
+                                let mut peek_buf = [0u8; 512];
+                                let Ok(n) = stream.peek(&mut peek_buf).await else {
+                                    return;
+                                };
+                                let head = String::from_utf8_lossy(&peek_buf[..n]);
+                                if head.starts_with("GET /market/api/egress/profile") {
+                                    let mut req_buf = [0u8; 4096];
+                                    let _ = stream.read(&mut req_buf).await;
+                                    profile_hits_srv.fetch_add(1, Ordering::SeqCst);
+                                    let (status_line, body) = if offline_srv.load(Ordering::SeqCst)
+                                    {
+                                        (
+                                            "HTTP/1.1 503 Service Unavailable",
+                                            r#"{"error":{"code":"egress_node_unavailable","message":"KR node offline"}}"#,
+                                        )
+                                    } else {
+                                        (
+                                            "HTTP/1.1 200 OK",
+                                            r#"{"mode":"wss_relay","fallback_wss_relay":true}"#,
+                                        )
+                                    };
+                                    let resp = format!(
+                                        "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        body.len(),
+                                        body
+                                    );
+                                    let _ = stream.write_all(resp.as_bytes()).await;
+                                    let _ = stream.shutdown().await;
+                                } else if head.starts_with("GET /market/relay/tunnel") {
+                                    tunnel_hits_srv.fetch_add(1, Ordering::SeqCst);
+                                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await
+                                    else {
+                                        return;
+                                    };
+                                    let _ = ws.next().await;
+                                    let trace = "fl=10f1\nip=198.51.100.77\nloc=KR\n";
+                                    let http_resp = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        trace.len(),
+                                        trace
+                                    );
+                                    let _ = ws.send(WsMsg::Binary(http_resp.into_bytes())).await;
+                                    let _ = ws.send(WsMsg::Close(None)).await;
+                                }
+                            });
+                        }
+                    });
+
+                    let app = App::open_for_mode(false).await.unwrap();
+                    let gw_url = format!("http://{gw_addr}");
+                    let save_resp = save_cat_relay_config(
+                        State(app.clone()),
+                        Json(CatRelayConfigUpdate {
+                            gateway_url: Some(gw_url.clone()),
+                            api_key: Some("sk-test-relay-key-123456".into()),
+                            clear_api_key: false,
+                        }),
+                    )
+                    .await;
+                    assert_eq!(save_resp.status(), StatusCode::OK);
+
+                    // 1) Initial check succeeds via wss_relay and warms bridge + canary caches.
+                    let resp1 = cat_relay_check(
+                        State(app.clone()),
+                        Some(Json(CatRelayCheckInput {
+                            region: Some("kr".into()),
+                            gateway_url: None,
+                        })),
+                    )
+                    .await;
+                    let body1: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(resp1.into_body(), 16384).await.unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(body1["ok"], true, "body1={body1}");
+                    assert_eq!(body1["mode"], "wss_relay");
+                    assert_eq!(body1["egress_ip"], "198.51.100.77");
+                    assert_eq!(body1["egress_loc"], "KR");
+                    assert_eq!(app.cat_relays.active_bridge_count(), 1);
+                    assert_eq!(profile_hits.load(Ordering::SeqCst), 1);
+                    assert_eq!(tunnel_hits.load(Ordering::SeqCst), 1);
+
+                    // 2) Second immediate check while online still bypasses both 60s profile & 30s canary caches.
+                    let resp2 = cat_relay_check(
+                        State(app.clone()),
+                        Some(Json(CatRelayCheckInput {
+                            region: Some("kr".into()),
+                            gateway_url: None,
+                        })),
+                    )
+                    .await;
+                    let body2: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(resp2.into_body(), 16384).await.unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(body2["ok"], true, "body2={body2}");
+                    assert_eq!(profile_hits.load(Ordering::SeqCst), 2);
+                    assert_eq!(tunnel_hits.load(Ordering::SeqCst), 2);
+
+                    // 3) Gateway switches to 503 -> immediate POST /api/cat-relay/check (0s!) fails closed & evicts bridge!
+                    offline.store(true, Ordering::SeqCst);
+                    let resp3 = cat_relay_check(
+                        State(app.clone()),
+                        Some(Json(CatRelayCheckInput {
+                            region: Some("kr".into()),
+                            gateway_url: None,
+                        })),
+                    )
+                    .await;
+                    let body3: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(resp3.into_body(), 16384).await.unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(body3["ok"], false, "503 must immediately return ok:false: {body3}");
+                    assert!(
+                        body3["error"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("egress_node_unavailable"),
+                        "body3={body3}"
+                    );
+                    assert_eq!(
+                        app.cat_relays.active_bridge_count(),
+                        0,
+                        "cached bridge must be evicted immediately on 503 check"
+                    );
+
+                    // 4) Re-warm bridge while online, then switch to 503 and call GET /api/cat-relay/profile -> evicts bridge immediately!
+                    offline.store(false, Ordering::SeqCst);
+                    let resp4 = cat_relay_check(
+                        State(app.clone()),
+                        Some(Json(CatRelayCheckInput {
+                            region: Some("kr".into()),
+                            gateway_url: None,
+                        })),
+                    )
+                    .await;
+                    let body4: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(resp4.into_body(), 16384).await.unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(body4["ok"], true, "re-warm failed: {body4}");
+                    assert_eq!(app.cat_relays.active_bridge_count(), 1);
+
+                    offline.store(true, Ordering::SeqCst);
+                    let prof_resp = cat_relay_profile(
+                        State(app.clone()),
+                        Query(CatRelayProfileQuery {
+                            region: Some("kr".into()),
+                            gateway_url: None,
+                        }),
+                    )
+                    .await;
+                    let prof_body: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(prof_resp.into_body(), 16384)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(prof_body["ok"], false, "prof_body={prof_body}");
+                    assert_eq!(prof_body["mode"], "offline");
+                    assert_eq!(
+                        app.cat_relays.active_bridge_count(),
+                        0,
+                        "GET /api/cat-relay/profile 503 must evict cached bridge immediately"
+                    );
+
+                    app.shutdown_cat_relays();
+                    gw_server.abort();
+                });
+        });
     }
 }

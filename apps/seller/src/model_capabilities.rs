@@ -92,6 +92,14 @@ pub fn local_output_limit(id: &str) -> i64 {
         .as_i64()
         .unwrap_or(32768)
 }
+
+pub fn local_limits(id: &str) -> (i64, i64) {
+    let reg = catalog();
+    let entry = &reg["models"][base_id(id)];
+    let context_window = entry["context_window"].as_i64().unwrap_or(0).max(0);
+    let max_output_tokens = entry["max_output_tokens"].as_i64().unwrap_or(0).max(0);
+    (context_window, max_output_tokens)
+}
 #[cfg(test)]
 mod tests {
     use super::*;

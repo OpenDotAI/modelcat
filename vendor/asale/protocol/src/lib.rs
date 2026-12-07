@@ -29,4 +29,6 @@ pub use frame::{
 };
 pub use ids::{Modality, Provider, TokenType, Vendor};
 pub use providers::{spec, spec_of, Credential, ProviderSpec, QuotaSource, WindowCap, PROVIDERS};
-pub use payload::{ControlPayload, HttpRequestPayload, SupplyItem, UpstreamPayload, Usage};
+pub use payload::{
+    ControlPayload, HttpRequestPayload, PrivateTarget, SupplyItem, UpstreamPayload, Usage,
+};

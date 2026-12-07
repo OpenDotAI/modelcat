@@ -8,6 +8,9 @@ use anyhow::{ensure, Result};
 use serde_json::{json, Value};
 impl App {
     pub async fn discover_models(&self) -> Result<Value> {
+        if self.vm_workspace {
+            return Ok(json!({"accounts":[]}));
+        }
         let snapshot = self.accounts.read().await.clone();
         let mut results = vec![];
         for a in snapshot.iter().filter(|a| a.enabled) {
@@ -111,7 +114,9 @@ mod tests {
  let app=App::open().await.unwrap();app.persist_credential(asale_client_core::cli_import::CliCred{provider:"custom".into(),access_token:"fixture-only".into(),refresh_token:None,expires_at:None,account_hint:Some("fixture".into()),plan:None,upstream_account_id:None},"fixture",Some(format!("http://{address}/v1"))).await.unwrap();
  app.discover_models().await.unwrap();task.await.unwrap();
  let accounts=app.accounts.read().await.clone();assert_eq!(accounts[0].models,vec!["fixture-a","fixture-b"]);
- let mut cfg=app.config.read().await.clone();cfg.paused=false;for model in ["fixture-a","absent"]{cfg.offers.push(crate::config::Offer{model:model.into(),provider:"custom".into(),upstream_model:model.into(),input_price_per_m:"1".into(),output_price_per_m:"2".into(),enabled:true})};app.save_config(cfg).await.unwrap();assert_eq!(app.available_models().await,vec!["fixture-a"]);
+ let mut cfg=app.config.read().await.clone();cfg.paused=false;for model in ["fixture-a","absent"]{cfg.offers.push(crate::config::Offer{model:model.into(),provider:"custom".into(),upstream_model:model.into(),input_price_per_m:"1".into(),output_price_per_m:"2".into(),enabled:true,wire:String::new(),use_platform_bid:false,source_kind:String::new()})};app.save_config(cfg).await.unwrap();
+ assert!(app.available_models().await.is_empty(), "custom localhost upstream must not advertise on public market");
+ assert_eq!(app.local_models().await,vec!["fixture-a","fixture-b"]);
  let restarted=App::open().await.unwrap();assert_eq!(restarted.accounts.read().await[0].models,vec!["fixture-a","fixture-b"]);
  })
         });

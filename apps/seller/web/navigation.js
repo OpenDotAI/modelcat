@@ -1,0 +1,146 @@
+(() => {
+    const root = document.documentElement;
+    document.addEventListener('pointerdown', () => root.removeAttribute('data-keyboard-navigation'), true);
+    document.addEventListener('keydown', event => {
+        if (event.key === 'Tab' || event.key.startsWith('Arrow')) {
+            root.setAttribute('data-keyboard-navigation', '');
+        }
+    }, true);
+
+    const sidebar = document.querySelector('.sidebar');
+    if (!sidebar) return;
+    const host = sidebar.dataset.shell === 'host';
+    const desktop = host || new URLSearchParams(location.search).get('desktop') === '1';
+
+    const pages = [
+        { id: 'overview', group: 'run', label: desktop ? '首页' : '工作区', icon: 'overview', host: desktop },
+        { id: 'requests', group: 'run', label: '请求记录', icon: 'activity' },
+        { id: 'models', group: 'models', label: '模型配置', icon: 'models' },
+        { id: 'local', group: 'models', label: '本地调用', icon: 'terminal' },
+        { id: 'tools', group: 'models', label: '工具管理', icon: 'tools', host: true, legacyVmOnly: true },
+        { id: 'seller', group: 'seller', label: '卖家中心', icon: 'seller' },
+        { id: 'billing', group: 'seller', label: '收益与记录', icon: 'billing' },
+        { id: 'account', label: '账号', icon: 'account', host: true, footer: true, legacyVmOnly: true },
+        { id: 'settings', label: '设置', icon: 'settings', host: true, footer: true },
+        { id: 'network', label: '网络设置', icon: 'network', footer: true }
+    ];
+
+    const logo = document.createElement('img');
+    logo.src = 'modelcat.svg';
+    logo.width = logo.height = 36;
+    logo.alt = '';
+    const brand = document.createElement('div');
+    brand.className = 'brand';
+    brand.append(logo, 'ModelCat');
+
+    const primary = document.createElement('nav');
+    primary.className = 'sidebar-primary';
+    primary.setAttribute('aria-label', '主导航');
+    const footer = document.createElement('nav');
+    footer.className = 'sidebar-footer';
+    footer.setAttribute('aria-label', desktop ? '账号与设置' : '设置');
+
+    const groups = new Map([
+        ['run', '运行'],
+        ['models', '模型与工具'],
+        ['seller', '平台接单']
+    ].map(([id, name]) => {
+        const group = document.createElement('div');
+        group.className = 'sidebar-group';
+        group.setAttribute('role', 'group');
+        const label = document.createElement('p');
+        label.id = 'nav-' + id;
+        label.textContent = name;
+        group.setAttribute('aria-labelledby', label.id);
+        group.append(label);
+        return [id, group];
+    }));
+
+    const controls = new Map();
+    for (const page of pages) {
+        if ((!desktop && page.host) || (desktop && page.id === 'network')) continue;
+        const forwardsToHost = !host && page.host && page.id !== 'overview';
+        const control = document.createElement(forwardsToHost ? 'a' : 'button');
+        if (forwardsToHost) control.href = 'tauri://localhost/vm.html?page=' + page.id;
+        else control.type = 'button';
+        control.className = 'sidebar-entry';
+        control.dataset.icon = page.icon;
+        control.dataset.navId = page.id;
+        control.textContent = page.label;
+        if (page.legacyVmOnly) {
+            control.dataset.legacyVmOnly = 'true';
+            control.hidden = true;
+        }
+        const parent = page.footer ? footer : groups.get(page.group) || primary;
+        if (page.group && !parent.parentNode) primary.append(parent);
+        parent.append(control);
+        controls.set(page.id, control);
+    }
+    sidebar.replaceChildren(brand, primary, footer);
+
+    function pageFor(id) {
+        return pages.find(page => page.id === id) || null;
+    }
+
+    function select(id, focus = false, networkOrigin = 'settings') {
+        const page = pageFor(id) || pageFor('overview');
+        const current = desktop && page.id === 'network' && controls.has(networkOrigin)
+            ? networkOrigin
+            : page.id;
+        for (const [key, control] of controls) {
+            if (key === current) control.setAttribute('aria-current', 'page');
+            else control.removeAttribute('aria-current');
+        }
+        const title = document.getElementById('page-title');
+        if (title) {
+            if (title.textContent !== page.label) title.textContent = page.label;
+            if (page.id === 'overview') {
+                title.querySelector(':scope > .glyph')?.remove();
+                delete title.dataset.glyph;
+            } else {
+                window.modelcatVisuals?.setIcon?.(title, page.icon);
+            }
+            if (focus) title.focus({ preventScroll: true });
+        }
+    }
+
+    function onNavigate(handler) {
+        for (const [id, control] of controls) {
+            if (control.tagName === 'BUTTON') control.addEventListener('click', () => handler(id));
+        }
+    }
+
+    function canPickProjectDir() {
+        return Boolean(window.__TAURI__?.core?.invoke || (desktop && window.parent !== window));
+    }
+
+    function chooseProjectDir(initial = null) {
+        const normalized = typeof initial === 'string' && initial.trim() ? initial.trim() : null;
+        if (window.__TAURI__?.core?.invoke) {
+            return window.__TAURI__.core.invoke('choose_project_directory', { initial: normalized });
+        }
+        if (window.parent !== window) {
+            return new Promise((resolve, reject) => {
+                const channel = new MessageChannel();
+                channel.port1.onmessage = event => {
+                    channel.port1.close();
+                    if (event.data?.error) reject(new Error(String(event.data.error)));
+                    else resolve(event.data?.path ?? null);
+                };
+                channel.port1.onmessageerror = () => {
+                    channel.port1.close();
+                    reject(new Error('无法读取桌面目录选择结果'));
+                };
+                window.parent.postMessage(
+                    { type: 'modelcat:choose-project-dir', initial: normalized },
+                    '*',
+                    [channel.port2]
+                );
+            });
+        }
+        return Promise.reject(new Error('仅 ModelCat 桌面应用支持原生目录选择，请手动输入项目路径'));
+    }
+
+    window.modelcatChooseProjectDir = chooseProjectDir;
+    window.modelcatNavigation = { pageFor, select, onNavigate, chooseProjectDir, canPickProjectDir };
+})();

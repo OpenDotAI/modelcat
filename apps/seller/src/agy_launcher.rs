@@ -1,0 +1,2411 @@
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::str::FromStr;
+use std::time::{Duration, SystemTime};
+
+use anyhow::{anyhow, bail, Context, Result};
+use reqwest::Url;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+/// Supported macOS terminal emulators ordered by auto-detection preference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TerminalApp {
+    Cmux,
+    Ghostty,
+    #[serde(rename = "iterm2", alias = "i-term2", alias = "iterm")]
+    ITerm2,
+    Warp,
+    #[serde(rename = "wezterm", alias = "wez-term")]
+    WezTerm,
+    Kitty,
+    Terminal,
+}
+
+impl TerminalApp {
+    /// Priority order for terminal auto-detection and default selection.
+    pub const ALL: [TerminalApp; 7] = [
+        TerminalApp::Cmux,
+        TerminalApp::Ghostty,
+        TerminalApp::ITerm2,
+        TerminalApp::Warp,
+        TerminalApp::WezTerm,
+        TerminalApp::Kitty,
+        TerminalApp::Terminal,
+    ];
+
+    /// Canonical identifier matching serde / HTTP API / CLI representations.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            TerminalApp::Cmux => "cmux",
+            TerminalApp::Ghostty => "ghostty",
+            TerminalApp::ITerm2 => "iterm2",
+            TerminalApp::Warp => "warp",
+            TerminalApp::WezTerm => "wezterm",
+            TerminalApp::Kitty => "kitty",
+            TerminalApp::Terminal => "terminal",
+        }
+    }
+
+    /// Human-readable display name for UI pickers and diagnostics.
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            TerminalApp::Cmux => "cmux",
+            TerminalApp::Ghostty => "Ghostty",
+            TerminalApp::ITerm2 => "iTerm2",
+            TerminalApp::Warp => "Warp",
+            TerminalApp::WezTerm => "WezTerm",
+            TerminalApp::Kitty => "Kitty",
+            TerminalApp::Terminal => "Terminal.app",
+        }
+    }
+
+    const fn app_bundle_names(self) -> &'static [&'static str] {
+        match self {
+            TerminalApp::Cmux => &["cmux.app", "Cmux.app"],
+            TerminalApp::Ghostty => &["Ghostty.app", "ghostty.app"],
+            TerminalApp::ITerm2 => &["iTerm.app", "iTerm2.app"],
+            TerminalApp::Warp => &["Warp.app", "warp.app"],
+            TerminalApp::WezTerm => &["WezTerm.app", "wezterm.app"],
+            TerminalApp::Kitty => &["kitty.app", "Kitty.app"],
+            TerminalApp::Terminal => &["Terminal.app"],
+        }
+    }
+
+    const fn cli_binary_names(self) -> &'static [&'static str] {
+        match self {
+            TerminalApp::Cmux => &["cmux"],
+            TerminalApp::Ghostty => &["ghostty"],
+            TerminalApp::ITerm2 => &[],
+            TerminalApp::Warp => &[],
+            TerminalApp::WezTerm => &["wezterm"],
+            TerminalApp::Kitty => &["kitty"],
+            TerminalApp::Terminal => &[],
+        }
+    }
+
+    /// App-bundle-internal binary directories owned exclusively by this terminal.
+    /// Scoped per terminal so another app's bundled binary (e.g., `cmux.app`'s
+    /// internal `ghostty` binary) never causes a false-positive detection.
+    const fn bundle_bin_dirs(self) -> &'static [&'static str] {
+        match self {
+            TerminalApp::Cmux => &["/Applications/cmux.app/Contents/Resources/bin"],
+            TerminalApp::Ghostty => &["/Applications/Ghostty.app/Contents/MacOS"],
+            TerminalApp::ITerm2 => &[],
+            TerminalApp::Warp => &[],
+            TerminalApp::WezTerm => &["/Applications/WezTerm.app/Contents/MacOS"],
+            TerminalApp::Kitty => &["/Applications/kitty.app/Contents/MacOS"],
+            TerminalApp::Terminal => &[],
+        }
+    }
+}
+
+impl fmt::Display for TerminalApp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for TerminalApp {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let normalized = s.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "cmux" | "cmux.app" => Ok(TerminalApp::Cmux),
+            "ghostty" | "ghostty.app" => Ok(TerminalApp::Ghostty),
+            "iterm2" | "iterm" | "i-term2" | "iterm.app" | "iterm2.app" => Ok(TerminalApp::ITerm2),
+            "warp" | "warp.app" => Ok(TerminalApp::Warp),
+            "wezterm" | "wez-term" | "wezterm.app" => Ok(TerminalApp::WezTerm),
+            "kitty" | "kitty.app" => Ok(TerminalApp::Kitty),
+            "terminal" | "terminal.app" | "apple-terminal" => Ok(TerminalApp::Terminal),
+            _ => bail!("unsupported terminal app: {s}"),
+        }
+    }
+}
+
+/// Detection result for a single macOS terminal candidate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedTerminal {
+    pub id: TerminalApp,
+    pub name: String,
+    pub available: bool,
+    pub path: Option<String>,
+    pub supports_direct_launch: bool,
+}
+
+/// Request payload for building or executing an ephemeral AGY launch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgyLaunchRequest {
+    pub project_dir: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub terminal: Option<TerminalApp>,
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+}
+
+/// Fully constructed, zero-config-mutation ephemeral CLI launch specification
+/// (shared by AGY, Codex, and Claude Code managed launchers).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgyLaunchPlan {
+    pub project_dir: String,
+    pub base_url: String,
+    pub settings_json: String,
+    pub env: BTreeMap<String, String>,
+    pub argv: Vec<String>,
+    /// Ready-to-paste POSIX single-line command containing the real API key.
+    pub shell_command: String,
+    /// Display-safe POSIX command with secret API key values masked as `'••••'`.
+    pub display_command: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EphemeralAgySettings<'a> {
+    model_provider: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct EphemeralCodexSettings<'a> {
+    model_provider: &'static str,
+    base_url: String,
+    env_key: &'static str,
+    wire_api: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct EphemeralClaudeSettings<'a> {
+    base_url: String,
+    env_key: &'static str,
+    wire_api: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
+}
+
+/// Pure filesystem terminal detector with injectable search roots for offline tests.
+/// Results are returned in strict preference order:
+/// `cmux`, `Ghostty`, `iTerm2`, `Warp`, `WezTerm`, `Kitty`, `Terminal.app`.
+pub fn detect_terminals_in(app_dirs: &[&Path], bin_dirs: &[&Path]) -> Vec<DetectedTerminal> {
+    TerminalApp::ALL
+        .iter()
+        .copied()
+        .map(|id| {
+            let found = find_app_bundle(id, app_dirs)
+                .or_else(|| find_cli_binary(id, bin_dirs));
+            DetectedTerminal {
+                id,
+                name: id.display_name().to_string(),
+                available: found.is_some(),
+                path: found.map(|p| p.to_string_lossy().into_owned()),
+                supports_direct_launch: true,
+            }
+        })
+        .collect()
+}
+
+/// Detect installed macOS terminals using standard `/Applications` and `PATH` locations.
+pub fn detect_terminals() -> Vec<DetectedTerminal> {
+    let app_dirs = default_app_dirs();
+    let shared_bin_dirs = default_bin_dirs();
+    let app_refs: Vec<&Path> = app_dirs.iter().map(PathBuf::as_path).collect();
+    TerminalApp::ALL
+        .iter()
+        .copied()
+        .map(|id| {
+            let mut term_bin_dirs: Vec<&Path> =
+                shared_bin_dirs.iter().map(PathBuf::as_path).collect();
+            for owned in id.bundle_bin_dirs() {
+                let p = Path::new(owned);
+                if !term_bin_dirs.contains(&p) {
+                    term_bin_dirs.push(p);
+                }
+            }
+            let found = find_app_bundle(id, &app_refs)
+                .or_else(|| find_cli_binary(id, &term_bin_dirs));
+            DetectedTerminal {
+                id,
+                name: id.display_name().to_string(),
+                available: found.is_some(),
+                path: found.map(|p| p.to_string_lossy().into_owned()),
+                supports_direct_launch: true,
+            }
+        })
+        .collect()
+}
+
+/// Pick the highest-priority available terminal, falling back to `Terminal.app`.
+pub fn default_preferred_terminal(detected: &[DetectedTerminal]) -> TerminalApp {
+    detected
+        .iter()
+        .find(|entry| entry.available)
+        .map(|entry| entry.id)
+        .unwrap_or(TerminalApp::Terminal)
+}
+
+struct ValidatedLaunchInputs<'a> {
+    project_dir: &'a str,
+    base_url: String,
+    model: Option<&'a str>,
+}
+
+fn validate_launch_inputs<'a>(
+    project_dir: &'a Path,
+    base_url: &str,
+    api_key: &str,
+    model: Option<&'a str>,
+    extra_args: &[String],
+) -> Result<ValidatedLaunchInputs<'a>> {
+    let project_dir_str = project_dir
+        .to_str()
+        .ok_or_else(|| anyhow!("project_dir must be valid UTF-8"))?;
+    validate_no_control_chars("project_dir", project_dir_str)?;
+    if project_dir_str.is_empty() {
+        bail!("project_dir must not be empty");
+    }
+    if !project_dir.exists() {
+        bail!("project_dir does not exist: {project_dir_str}");
+    }
+    if !project_dir.is_dir() {
+        bail!("project_dir is not a directory: {project_dir_str}");
+    }
+
+    validate_no_control_chars("base_url", base_url)?;
+    let normalized_base_url = normalize_base_url(base_url)?;
+
+    validate_no_control_chars("api_key", api_key)?;
+    if api_key.trim().is_empty() {
+        bail!("api_key must not be empty");
+    }
+
+    let normalized_model = match model {
+        Some(raw) => {
+            validate_no_control_chars("model", raw)?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }
+        None => None,
+    };
+
+    for (idx, arg) in extra_args.iter().enumerate() {
+        validate_no_control_chars(&format!("extra_args[{idx}]"), arg)?;
+    }
+
+    Ok(ValidatedLaunchInputs {
+        project_dir: project_dir_str,
+        base_url: normalized_base_url,
+        model: normalized_model,
+    })
+}
+
+/// Construct an ephemeral AGY launch plan.
+///
+/// This function NEVER opens, reads, or modifies `~/.gemini/antigravity-cli/settings.json`.
+pub fn build_launch_plan(
+    project_dir: &Path,
+    base_url: &str,
+    api_key: &str,
+    model: Option<&str>,
+    extra_args: &[String],
+) -> Result<AgyLaunchPlan> {
+    let validated = validate_launch_inputs(project_dir, base_url, api_key, model, extra_args)?;
+
+    let settings = EphemeralAgySettings {
+        model_provider: "gemini",
+        model: validated.model,
+    };
+    let settings_json =
+        serde_json::to_string(&settings).context("failed to serialize ephemeral AGY settings")?;
+
+    let mut env = BTreeMap::new();
+    env.insert("GEMINI_API_KEY".to_string(), api_key.to_string());
+    env.insert(
+        "GOOGLE_GEMINI_BASE_URL".to_string(),
+        validated.base_url.clone(),
+    );
+
+    let mut masked_env = env.clone();
+    masked_env.insert("GEMINI_API_KEY".to_string(), "••••".to_string());
+
+    let mut argv = Vec::with_capacity(3 + extra_args.len());
+    argv.push("agy".to_string());
+    argv.push("--settings".to_string());
+    argv.push(settings_json.clone());
+    argv.extend(extra_args.iter().cloned());
+
+    let shell_command = format_plan_shell_command(validated.project_dir, &env, &argv);
+    let display_command = format_plan_shell_command(validated.project_dir, &masked_env, &argv);
+
+    Ok(AgyLaunchPlan {
+        project_dir: validated.project_dir.to_string(),
+        base_url: validated.base_url,
+        settings_json,
+        env,
+        argv,
+        shell_command,
+        display_command,
+    })
+}
+
+/// Construct an ephemeral Codex CLI launch plan using `-c` overrides.
+///
+/// This function NEVER opens, reads, or modifies `~/.codex/config.toml`.
+pub fn build_codex_launch_plan(
+    project_dir: &Path,
+    base_url: &str,
+    api_key: &str,
+    model: Option<&str>,
+    extra_args: &[String],
+) -> Result<AgyLaunchPlan> {
+    let validated = validate_launch_inputs(project_dir, base_url, api_key, model, extra_args)?;
+
+    let codex_base_url = format!("{}/v1", validated.base_url);
+    let settings = EphemeralCodexSettings {
+        model_provider: "modelcat",
+        base_url: codex_base_url.clone(),
+        env_key: "MODELCAT_API_KEY",
+        wire_api: "responses",
+        model: validated.model,
+    };
+    let settings_json =
+        serde_json::to_string(&settings).context("failed to serialize ephemeral Codex settings")?;
+
+    let mut env = BTreeMap::new();
+    env.insert("MODELCAT_API_KEY".to_string(), api_key.to_string());
+
+    let mut masked_env = BTreeMap::new();
+    masked_env.insert("MODELCAT_API_KEY".to_string(), "••••".to_string());
+
+    let provider_table = format!(
+        "model_providers.modelcat={{ name=\"ModelCat\", base_url=\"{}\", env_key=\"MODELCAT_API_KEY\", wire_api=\"responses\" }}",
+        toml_escape_basic(&codex_base_url),
+    );
+
+    let mut argv = Vec::with_capacity(5 + usize::from(validated.model.is_some()) * 2 + extra_args.len());
+    argv.push("codex".to_string());
+    argv.push("-c".to_string());
+    argv.push("model_provider=\"modelcat\"".to_string());
+    argv.push("-c".to_string());
+    argv.push(provider_table);
+    if let Some(m) = validated.model {
+        argv.push("-m".to_string());
+        argv.push(m.to_string());
+    }
+    argv.extend(extra_args.iter().cloned());
+
+    let shell_command = format_plan_shell_command(validated.project_dir, &env, &argv);
+    let display_command = format_plan_shell_command(validated.project_dir, &masked_env, &argv);
+
+    Ok(AgyLaunchPlan {
+        project_dir: validated.project_dir.to_string(),
+        base_url: validated.base_url,
+        settings_json,
+        env,
+        argv,
+        shell_command,
+        display_command,
+    })
+}
+
+/// Construct an ephemeral Claude Code CLI launch plan using session-scoped
+/// `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` environment variables (with
+/// `ANTHROPIC_API_KEY` explicitly unset to prevent auth conflicts).
+///
+/// This function NEVER opens, reads, or modifies `~/.claude/`.
+pub fn build_claude_launch_plan(
+    project_dir: &Path,
+    base_url: &str,
+    api_key: &str,
+    model: Option<&str>,
+    extra_args: &[String],
+) -> Result<AgyLaunchPlan> {
+    let validated = validate_launch_inputs(project_dir, base_url, api_key, model, extra_args)?;
+
+    let settings = EphemeralClaudeSettings {
+        base_url: validated.base_url.clone(),
+        env_key: "ANTHROPIC_AUTH_TOKEN",
+        wire_api: "messages",
+        model: validated.model,
+    };
+    let settings_json =
+        serde_json::to_string(&settings).context("failed to serialize ephemeral Claude settings")?;
+
+    let mut env = BTreeMap::new();
+    env.insert("ANTHROPIC_AUTH_TOKEN".to_string(), api_key.to_string());
+    env.insert("ANTHROPIC_BASE_URL".to_string(), validated.base_url.clone());
+    env.insert(
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_string(),
+        "1".to_string(),
+    );
+    if let Some(m) = validated.model {
+        env.insert("ANTHROPIC_MODEL".to_string(), m.to_string());
+        if m.starts_with("connection/") {
+            env.insert("ANTHROPIC_DEFAULT_HAIKU_MODEL".to_string(), m.to_string());
+            env.insert("ANTHROPIC_SMALL_FAST_MODEL".to_string(), m.to_string());
+        }
+    }
+
+    let mut masked_env = env.clone();
+    masked_env.insert("ANTHROPIC_AUTH_TOKEN".to_string(), "••••".to_string());
+
+    let mut argv = Vec::with_capacity(1 + usize::from(validated.model.is_some()) * 2 + extra_args.len());
+    argv.push("claude".to_string());
+    if let Some(m) = validated.model {
+        argv.push("--model".to_string());
+        argv.push(m.to_string());
+    }
+    argv.extend(extra_args.iter().cloned());
+
+    let shell_command = format_plan_shell_command(validated.project_dir, &env, &argv);
+    let display_command = format_plan_shell_command(validated.project_dir, &masked_env, &argv);
+
+    Ok(AgyLaunchPlan {
+        project_dir: validated.project_dir.to_string(),
+        base_url: validated.base_url,
+        settings_json,
+        env,
+        argv,
+        shell_command,
+        display_command,
+    })
+}
+
+const STALE_EPHEMERAL_SCRIPT_MAX_AGE: Duration = Duration::from_secs(60 * 60);
+const CMUX_BOOT_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const CMUX_BOOT_POLL_ATTEMPTS: usize = 20;
+
+/// Best-effort sweep of leftover `*.command` files in `launchers_dir` older than `max_age`.
+fn sweep_stale_ephemeral_scripts(launchers_dir: &Path, max_age: Duration) {
+    let Ok(entries) = fs::read_dir(launchers_dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("command") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if now
+            .duration_since(modified)
+            .is_ok_and(|age| age >= max_age)
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// Write a `0700` self-deleting POSIX shell script under `launchers_dir` that
+/// `cd`s into `plan.project_dir`, exports every entry in `plan.env`, schedules
+/// a delayed background cleanup (`(sleep 3 && rm -f -- "$0") >/dev/null 2>&1 &`)
+/// to avoid racing macOS LaunchServices / Finder handoff, and `exec`s `plan.argv`.
+pub fn write_ephemeral_script(launchers_dir: &Path, plan: &AgyLaunchPlan) -> Result<PathBuf> {
+    validate_no_control_chars("project_dir", &plan.project_dir)?;
+    if plan.project_dir.is_empty() {
+        bail!("launch plan project_dir must not be empty");
+    }
+
+    if !plan.base_url.is_empty() {
+        validate_no_control_chars("base_url", &plan.base_url)?;
+        let _ = normalize_base_url(&plan.base_url)?;
+    }
+
+    for (key, value) in &plan.env {
+        validate_env_name(key)?;
+        validate_no_control_chars(key, value)?;
+        if value.trim().is_empty() {
+            bail!("launch plan env {key} must not be empty");
+        }
+        if key == "GOOGLE_GEMINI_BASE_URL" || key == "ANTHROPIC_BASE_URL" {
+            let _ = normalize_base_url(value)?;
+        }
+    }
+
+    if plan.argv.is_empty() {
+        bail!("launch plan argv must not be empty");
+    }
+    for (idx, arg) in plan.argv.iter().enumerate() {
+        validate_no_control_chars(&format!("argv[{idx}]"), arg)?;
+    }
+
+    fs::create_dir_all(launchers_dir).with_context(|| {
+        format!(
+            "failed to create launchers directory: {}",
+            launchers_dir.display()
+        )
+    })?;
+    let launchers_dir = fs::canonicalize(launchers_dir).with_context(|| {
+        format!(
+            "failed to canonicalize launchers directory: {}",
+            launchers_dir.display()
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        let _ = fs::set_permissions(&launchers_dir, fs::Permissions::from_mode(0o700));
+    }
+
+    sweep_stale_ephemeral_scripts(&launchers_dir, STALE_EPHEMERAL_SCRIPT_MAX_AGE);
+
+    let prefix = plan
+        .argv
+        .first()
+        .map(String::as_str)
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 32
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+        .unwrap_or("launcher");
+    let script_path = launchers_dir.join(format!("{prefix}-{}.command", Uuid::new_v4()));
+
+    let mut script_body = format!(
+        "#!/bin/sh\n\
+         trap 'rm -f -- \"$0\"' EXIT\n\
+         set -e\n\
+         cd {project_dir}\n",
+        project_dir = posix_shell_quote(&plan.project_dir),
+    );
+    if plan.argv.first().map(String::as_str) == Some("claude") {
+        script_body.push_str("unset ANTHROPIC_API_KEY\n");
+    }
+    for (key, value) in &plan.env {
+        script_body.push_str(&format!("export {key}={}\n", posix_shell_quote(value)));
+    }
+    let exec_line = format_exec_argv(&plan.argv);
+    script_body.push_str(&format!(
+        "(sleep 3 && rm -f -- \"$0\") >/dev/null 2>&1 &\n\
+         exec {exec_line}\n"
+    ));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o700);
+    }
+
+    let mut file = opts.open(&script_path).with_context(|| {
+        format!(
+            "failed to create ephemeral launcher script: {}",
+            script_path.display()
+        )
+    })?;
+
+    if let Err(err) = file.write_all(script_body.as_bytes()) {
+        drop(file);
+        let _ = fs::remove_file(&script_path);
+        return Err(err).context("failed to write ephemeral launcher script");
+    }
+    if let Err(err) = file.sync_all() {
+        drop(file);
+        let _ = fs::remove_file(&script_path);
+        return Err(err).context("failed to flush ephemeral launcher script");
+    }
+    drop(file);
+
+    #[cfg(unix)]
+    {
+        if let Err(err) = fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700)) {
+            let _ = fs::remove_file(&script_path);
+            return Err(err).context("failed to set 0700 permissions on ephemeral launcher script");
+        }
+    }
+
+    Ok(script_path)
+}
+
+/// Spawn the selected macOS terminal executing an ephemeral, self-deleting AGY script.
+pub fn launch_in_terminal(
+    terminal: TerminalApp,
+    plan: &AgyLaunchPlan,
+    launchers_dir: &Path,
+) -> Result<()> {
+    let script_path = write_ephemeral_script(launchers_dir, plan)?;
+    let mut bin_dirs = default_bin_dirs();
+    for owned in terminal.bundle_bin_dirs() {
+        let p = PathBuf::from(owned);
+        if !bin_dirs.contains(&p) {
+            bin_dirs.push(p);
+        }
+    }
+    let bin_refs: Vec<&Path> = bin_dirs.iter().map(PathBuf::as_path).collect();
+
+    let result = match terminal {
+        TerminalApp::Cmux => launch_cmux(&plan.project_dir, &script_path, &bin_refs),
+        other => {
+            let spec = build_terminal_launch_spec(other, &plan.project_dir, &script_path, &bin_refs)?;
+            execute_launch_spec(&spec)
+        }
+    };
+
+    if result.is_err() {
+        let _ = fs::remove_file(&script_path);
+    }
+    result
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LaunchCommandSpec {
+    program: String,
+    args: Vec<String>,
+    detached: bool,
+}
+
+fn launch_cmux(project_dir: &str, script_path: &Path, bin_dirs: &[&Path]) -> Result<()> {
+    launch_cmux_with(
+        project_dir,
+        script_path,
+        bin_dirs,
+        execute_launch_spec,
+        CMUX_BOOT_POLL_INTERVAL,
+        CMUX_BOOT_POLL_ATTEMPTS,
+    )
+}
+
+fn launch_cmux_with<F>(
+    project_dir: &str,
+    script_path: &Path,
+    bin_dirs: &[&Path],
+    mut exec: F,
+    poll_interval: Duration,
+    max_attempts: usize,
+) -> Result<()>
+where
+    F: FnMut(&LaunchCommandSpec) -> Result<()>,
+{
+    if let Some(cmux_bin) = find_cli_binary(TerminalApp::Cmux, bin_dirs) {
+        let primary = build_cmux_cli_spec(&cmux_bin, project_dir, script_path)?;
+        if exec(&primary).is_ok() {
+            return Ok(());
+        }
+        // cmux.app may be closed (no live CLI socket yet). Launch cmux.app cleanly
+        // via pure `open -a cmux` (without passing the .command file to LaunchServices)
+        // and poll until its CLI socket comes up.
+        let boot = build_open_app_only_spec("cmux");
+        if exec(&boot).is_ok() {
+            for _ in 0..max_attempts {
+                if !poll_interval.is_zero() {
+                    std::thread::sleep(poll_interval);
+                }
+                if exec(&primary).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    let fallback = build_open_app_spec("cmux", script_path)?;
+    exec(&fallback)
+}
+
+fn cmux_workspace_name(project_dir: &str, script_path: &Path) -> String {
+    let basename = Path::new(project_dir)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.chars().filter(|c| !c.is_control()).collect::<String>())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let Some(folder) = basename else {
+        return "ModelCat".to_string();
+    };
+    let tool = script_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(|name| {
+            let lower = name.to_ascii_lowercase();
+            if lower.starts_with("codex-") || lower == "codex.command" {
+                Some("Codex")
+            } else if lower.starts_with("agy-") || lower == "agy.command" {
+                Some("AGY")
+            } else if lower.starts_with("claude-") || lower == "claude.command" {
+                Some("Claude")
+            } else {
+                None
+            }
+        });
+    match tool {
+        Some(prefix) => format!("{prefix} · {folder}"),
+        None => folder,
+    }
+}
+
+fn build_cmux_cli_spec(
+    cmux_bin: &Path,
+    project_dir: &str,
+    script_path: &Path,
+) -> Result<LaunchCommandSpec> {
+    let script_str = path_to_utf8(script_path)?;
+    let workspace_name = cmux_workspace_name(project_dir, script_path);
+    Ok(LaunchCommandSpec {
+        program: path_to_utf8(cmux_bin)?.to_string(),
+        args: vec![
+            "new-workspace".to_string(),
+            "--name".to_string(),
+            workspace_name,
+            "--cwd".to_string(),
+            project_dir.to_string(),
+            "--focus".to_string(),
+            "true".to_string(),
+            "--command".to_string(),
+            format!("/bin/sh {}", posix_shell_quote(script_str)),
+        ],
+        detached: false,
+    })
+}
+
+fn build_open_app_only_spec(app_name: &str) -> LaunchCommandSpec {
+    LaunchCommandSpec {
+        program: "open".to_string(),
+        args: vec!["-a".to_string(), app_name.to_string()],
+        detached: false,
+    }
+}
+
+fn build_open_app_spec(app_name: &str, script_path: &Path) -> Result<LaunchCommandSpec> {
+    let script_str = path_to_utf8(script_path)?;
+    Ok(LaunchCommandSpec {
+        program: "open".to_string(),
+        args: vec![
+            "-a".to_string(),
+            app_name.to_string(),
+            script_str.to_string(),
+        ],
+        detached: false,
+    })
+}
+
+fn build_terminal_launch_spec(
+    terminal: TerminalApp,
+    project_dir: &str,
+    script_path: &Path,
+    bin_dirs: &[&Path],
+) -> Result<LaunchCommandSpec> {
+    let script_str = path_to_utf8(script_path)?;
+    match terminal {
+        TerminalApp::Cmux => {
+            if let Some(cmux_bin) = find_cli_binary(TerminalApp::Cmux, bin_dirs) {
+                build_cmux_cli_spec(&cmux_bin, project_dir, script_path)
+            } else {
+                build_open_app_spec("cmux", script_path)
+            }
+        }
+        TerminalApp::Ghostty => Ok(LaunchCommandSpec {
+            program: "open".to_string(),
+            args: vec![
+                "-na".to_string(),
+                "Ghostty".to_string(),
+                "--args".to_string(),
+                "-e".to_string(),
+                "/bin/sh".to_string(),
+                script_str.to_string(),
+            ],
+            detached: false,
+        }),
+        TerminalApp::ITerm2 => {
+            let shell_cmd = format!("/bin/sh {}", posix_shell_quote(script_str));
+            let escaped = applescript_escape(&shell_cmd);
+            Ok(LaunchCommandSpec {
+                program: "osascript".to_string(),
+                args: vec![
+                    "-e".to_string(),
+                    "tell application \"iTerm2\"".to_string(),
+                    "-e".to_string(),
+                    "activate".to_string(),
+                    "-e".to_string(),
+                    format!("create window with default profile command \"{escaped}\""),
+                    "-e".to_string(),
+                    "end tell".to_string(),
+                ],
+                detached: false,
+            })
+        }
+        TerminalApp::Warp => build_open_app_spec("Warp", script_path),
+        TerminalApp::WezTerm => {
+            if let Some(bin) = find_cli_binary(TerminalApp::WezTerm, bin_dirs) {
+                Ok(LaunchCommandSpec {
+                    program: path_to_utf8(&bin)?.to_string(),
+                    args: vec![
+                        "start".to_string(),
+                        "--cwd".to_string(),
+                        project_dir.to_string(),
+                        "--".to_string(),
+                        "/bin/sh".to_string(),
+                        script_str.to_string(),
+                    ],
+                    detached: true,
+                })
+            } else {
+                Ok(LaunchCommandSpec {
+                    program: "open".to_string(),
+                    args: vec![
+                        "-na".to_string(),
+                        "WezTerm".to_string(),
+                        "--args".to_string(),
+                        "start".to_string(),
+                        "--cwd".to_string(),
+                        project_dir.to_string(),
+                        "--".to_string(),
+                        "/bin/sh".to_string(),
+                        script_str.to_string(),
+                    ],
+                    detached: false,
+                })
+            }
+        }
+        TerminalApp::Kitty => {
+            if let Some(bin) = find_cli_binary(TerminalApp::Kitty, bin_dirs) {
+                Ok(LaunchCommandSpec {
+                    program: path_to_utf8(&bin)?.to_string(),
+                    args: vec![
+                        "--directory".to_string(),
+                        project_dir.to_string(),
+                        "/bin/sh".to_string(),
+                        script_str.to_string(),
+                    ],
+                    detached: true,
+                })
+            } else {
+                Ok(LaunchCommandSpec {
+                    program: "open".to_string(),
+                    args: vec![
+                        "-na".to_string(),
+                        "kitty".to_string(),
+                        "--args".to_string(),
+                        "--directory".to_string(),
+                        project_dir.to_string(),
+                        "/bin/sh".to_string(),
+                        script_str.to_string(),
+                    ],
+                    detached: false,
+                })
+            }
+        }
+        TerminalApp::Terminal => build_open_app_spec("Terminal", script_path),
+    }
+}
+
+fn execute_launch_spec(spec: &LaunchCommandSpec) -> Result<()> {
+    let mut cmd = Command::new(&spec.program);
+    cmd.args(&spec.args);
+
+    if spec.detached {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("failed to spawn {}", spec.program))?;
+        return Ok(());
+    }
+
+    let output = cmd
+        .output()
+        .with_context(|| format!("failed to execute {}", spec.program))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        if detail.is_empty() {
+            bail!(
+                "{} exited with status {}",
+                spec.program,
+                output.status
+            );
+        } else {
+            bail!(
+                "{} exited with status {}: {detail}",
+                spec.program,
+                output.status
+            );
+        }
+    }
+    Ok(())
+}
+
+fn find_app_bundle(terminal: TerminalApp, app_dirs: &[&Path]) -> Option<PathBuf> {
+    for dir in app_dirs {
+        for bundle in terminal.app_bundle_names() {
+            let candidate = dir.join(bundle);
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn belongs_to_other_app_bundle(terminal: TerminalApp, candidate: &Path) -> bool {
+    for component in candidate.components() {
+        let Some(name) = component.as_os_str().to_str() else {
+            continue;
+        };
+        if name.ends_with(".app") {
+            let owned = terminal
+                .app_bundle_names()
+                .iter()
+                .any(|bundle| bundle.eq_ignore_ascii_case(name));
+            if !owned {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn find_cli_binary(terminal: TerminalApp, bin_dirs: &[&Path]) -> Option<PathBuf> {
+    for dir in bin_dirs {
+        for bin in terminal.cli_binary_names() {
+            let candidate = dir.join(bin);
+            if candidate.is_file() && !belongs_to_other_app_bundle(terminal, &candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn default_app_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![
+        PathBuf::from("/Applications"),
+        PathBuf::from("/System/Applications"),
+        PathBuf::from("/System/Applications/Utilities"),
+    ];
+    if let Some(home) = std::env::var_os("HOME") {
+        let user_apps = PathBuf::from(home).join("Applications");
+        if !dirs.contains(&user_apps) {
+            dirs.push(user_apps);
+        }
+    }
+    dirs
+}
+
+fn default_bin_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for entry in std::env::split_paths(&path_var) {
+            if !entry.as_os_str().is_empty() && !dirs.contains(&entry) {
+                dirs.push(entry);
+            }
+        }
+    }
+    for extra in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        let path = PathBuf::from(extra);
+        if !dirs.contains(&path) {
+            dirs.push(path);
+        }
+    }
+    dirs
+}
+
+fn validate_no_control_chars(field: &str, value: &str) -> Result<()> {
+    if value.chars().any(char::is_control) {
+        bail!("{field} must not contain control characters");
+    }
+    Ok(())
+}
+
+fn validate_env_name(name: &str) -> Result<()> {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        bail!("launch plan env variable name must not be empty");
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_')
+        || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        bail!("launch plan contains invalid env variable name: {name}");
+    }
+    Ok(())
+}
+
+fn toml_escape_basic(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn normalize_base_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("base_url must not be empty");
+    }
+    let Some((_, after_scheme)) = trimmed.split_once("://") else {
+        bail!("base_url must include scheme and '://': {trimmed}");
+    };
+    if after_scheme.is_empty() || after_scheme.starts_with('/') {
+        bail!("base_url must include a host: {trimmed}");
+    }
+    let parsed = Url::parse(trimmed).with_context(|| format!("invalid base_url: {trimmed}"))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        scheme => bail!("base_url must use http or https scheme, got: {scheme}"),
+    }
+    if parsed.host_str().map(str::is_empty).unwrap_or(true) {
+        bail!("base_url must include a host: {trimmed}");
+    }
+    let stripped = trimmed.trim_end_matches('/').to_string();
+    let reparsed =
+        Url::parse(&stripped).with_context(|| format!("invalid base_url after normalization: {stripped}"))?;
+    if reparsed.host_str().map(str::is_empty).unwrap_or(true) {
+        bail!("base_url must include a host: {stripped}");
+    }
+    Ok(stripped)
+}
+
+fn posix_shell_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for ch in value.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn format_plan_shell_command(
+    project_dir: &str,
+    env: &BTreeMap<String, String>,
+    argv: &[String],
+) -> String {
+    let mut cmd = format!("cd {} &&", posix_shell_quote(project_dir));
+    if argv.first().map(String::as_str) == Some("claude") {
+        cmd.push_str(" env -u ANTHROPIC_API_KEY");
+    }
+    for (key, value) in env {
+        cmd.push(' ');
+        cmd.push_str(key);
+        cmd.push('=');
+        cmd.push_str(&posix_shell_quote(value));
+    }
+    cmd.push(' ');
+    cmd.push_str(&format_exec_argv(argv));
+    cmd
+}
+
+fn format_exec_argv(argv: &[String]) -> String {
+    if argv.len() >= 3 && argv[0] == "agy" && argv[1] == "--settings" {
+        let mut out = format!("agy --settings {}", posix_shell_quote(&argv[2]));
+        for arg in &argv[3..] {
+            out.push(' ');
+            out.push_str(&posix_shell_quote(arg));
+        }
+        out
+    } else if argv.len() >= 5 && argv[0] == "codex" && argv[1] == "-c" && argv[3] == "-c" {
+        let mut out = format!(
+            "codex -c {} -c {}",
+            posix_shell_quote(&argv[2]),
+            posix_shell_quote(&argv[4]),
+        );
+        let mut idx = 5;
+        if argv.len() >= 7 && argv[5] == "-m" {
+            out.push_str(&format!(" -m {}", posix_shell_quote(&argv[6])));
+            idx = 7;
+        }
+        for arg in &argv[idx..] {
+            out.push(' ');
+            out.push_str(&posix_shell_quote(arg));
+        }
+        out
+    } else if argv.first().map(String::as_str) == Some("claude") {
+        let mut out = String::from("claude");
+        let mut idx = 1;
+        if argv.len() >= 3 && argv[1] == "--model" {
+            out.push_str(&format!(" --model {}", posix_shell_quote(&argv[2])));
+            idx = 3;
+        }
+        for arg in &argv[idx..] {
+            out.push(' ');
+            out.push_str(&posix_shell_quote(arg));
+        }
+        out
+    } else {
+        argv.iter()
+            .map(|a| posix_shell_quote(a))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+fn applescript_escape(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn path_to_utf8(path: &Path) -> Result<&str> {
+    path.to_str()
+        .ok_or_else(|| anyhow!("path is not valid UTF-8: {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
+            fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn terminal_app_serde_and_from_str() {
+        let cases = [
+            (TerminalApp::Cmux, "cmux", "cmux"),
+            (TerminalApp::Ghostty, "ghostty", "Ghostty"),
+            (TerminalApp::ITerm2, "iterm2", "iTerm2"),
+            (TerminalApp::Warp, "warp", "Warp"),
+            (TerminalApp::WezTerm, "wezterm", "WezTerm"),
+            (TerminalApp::Kitty, "kitty", "Kitty"),
+            (TerminalApp::Terminal, "terminal", "Terminal.app"),
+        ];
+
+        for (variant, expected_id, expected_display) in cases {
+            assert_eq!(variant.as_str(), expected_id);
+            assert_eq!(variant.to_string(), expected_id);
+            assert_eq!(variant.display_name(), expected_display);
+            assert_eq!(TerminalApp::from_str(expected_id).unwrap(), variant);
+            assert_eq!(
+                TerminalApp::from_str(&expected_id.to_ascii_uppercase()).unwrap(),
+                variant
+            );
+            let encoded = serde_json::to_string(&variant).unwrap();
+            assert_eq!(encoded, format!("\"{expected_id}\""));
+            let decoded: TerminalApp = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, variant);
+        }
+
+        // Verify serde kebab-case aliases and common FromStr aliases.
+        assert_eq!(
+            serde_json::from_str::<TerminalApp>("\"i-term2\"").unwrap(),
+            TerminalApp::ITerm2
+        );
+        assert_eq!(
+            serde_json::from_str::<TerminalApp>("\"wez-term\"").unwrap(),
+            TerminalApp::WezTerm
+        );
+        assert_eq!(TerminalApp::from_str("iTerm").unwrap(), TerminalApp::ITerm2);
+        assert_eq!(
+            TerminalApp::from_str("Terminal.app").unwrap(),
+            TerminalApp::Terminal
+        );
+        assert!(TerminalApp::from_str("unknown-term").is_err());
+    }
+
+    #[test]
+    fn detects_all_seven_terminals_in_priority_order() {
+        let root = TempDirGuard::new("agy-detect-all");
+        let apps = root.path().join("Applications");
+        let utils = root.path().join("Utilities");
+        let bins = root.path().join("bin");
+        fs::create_dir_all(&apps).unwrap();
+        fs::create_dir_all(&utils).unwrap();
+        fs::create_dir_all(&bins).unwrap();
+
+        fs::create_dir_all(apps.join("cmux.app")).unwrap();
+        fs::create_dir_all(apps.join("Ghostty.app")).unwrap();
+        fs::create_dir_all(apps.join("iTerm.app")).unwrap();
+        fs::create_dir_all(apps.join("Warp.app")).unwrap();
+        fs::create_dir_all(apps.join("WezTerm.app")).unwrap();
+        fs::create_dir_all(apps.join("kitty.app")).unwrap();
+        fs::create_dir_all(utils.join("Terminal.app")).unwrap();
+
+        let detected = detect_terminals_in(&[apps.as_path(), utils.as_path()], &[bins.as_path()]);
+        let ids: Vec<TerminalApp> = detected.iter().map(|t| t.id).collect();
+        assert_eq!(
+            ids,
+            vec![
+                TerminalApp::Cmux,
+                TerminalApp::Ghostty,
+                TerminalApp::ITerm2,
+                TerminalApp::Warp,
+                TerminalApp::WezTerm,
+                TerminalApp::Kitty,
+                TerminalApp::Terminal,
+            ]
+        );
+        for item in &detected {
+            assert!(item.available, "expected {} to be available", item.name);
+            assert!(item.path.is_some());
+            assert!(item.supports_direct_launch);
+        }
+        assert_eq!(default_preferred_terminal(&detected), TerminalApp::Cmux);
+
+        // Removing cmux should promote Ghostty as default preferred terminal.
+        fs::remove_dir_all(apps.join("cmux.app")).unwrap();
+        let without_cmux =
+            detect_terminals_in(&[apps.as_path(), utils.as_path()], &[bins.as_path()]);
+        assert!(!without_cmux[0].available);
+        assert_eq!(
+            default_preferred_terminal(&without_cmux),
+            TerminalApp::Ghostty
+        );
+
+        // Empty directories should mark all unavailable and fall back to Terminal.app.
+        let empty = root.path().join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        let none = detect_terminals_in(&[empty.as_path()], &[empty.as_path()]);
+        assert!(none.iter().all(|t| !t.available && t.path.is_none()));
+        assert_eq!(default_preferred_terminal(&none), TerminalApp::Terminal);
+    }
+
+    #[test]
+    fn detects_cli_binaries_when_app_bundles_absent() {
+        let root = TempDirGuard::new("agy-detect-bin");
+        let empty_apps = root.path().join("apps");
+        let bins = root.path().join("bin");
+        fs::create_dir_all(&empty_apps).unwrap();
+        fs::create_dir_all(&bins).unwrap();
+
+        fs::write(bins.join("cmux"), b"#!/bin/sh\n").unwrap();
+        fs::write(bins.join("wezterm"), b"#!/bin/sh\n").unwrap();
+        fs::write(bins.join("kitty"), b"#!/bin/sh\n").unwrap();
+
+        let detected = detect_terminals_in(&[empty_apps.as_path()], &[bins.as_path()]);
+        let by_id = |id: TerminalApp| detected.iter().find(|t| t.id == id).unwrap();
+
+        assert!(by_id(TerminalApp::Cmux).available);
+        assert_eq!(
+            by_id(TerminalApp::Cmux).path.as_deref(),
+            Some(bins.join("cmux").to_str().unwrap())
+        );
+        assert!(!by_id(TerminalApp::Ghostty).available);
+        assert!(!by_id(TerminalApp::ITerm2).available);
+        assert!(!by_id(TerminalApp::Warp).available);
+        assert!(by_id(TerminalApp::WezTerm).available);
+        assert!(by_id(TerminalApp::Kitty).available);
+        assert!(!by_id(TerminalApp::Terminal).available);
+        assert_eq!(default_preferred_terminal(&detected), TerminalApp::Cmux);
+    }
+
+    #[test]
+    fn build_launch_plan_escapes_spaces_and_single_quotes_and_masks_key() {
+        let root = TempDirGuard::new("agy-plan");
+        let project = root.path().join("my 'dev' proj");
+        fs::create_dir_all(&project).unwrap();
+
+        let secret = "mc-secret-'key'-12345";
+        let plan = build_launch_plan(
+            &project,
+            "http://127.0.0.1:19701///",
+            secret,
+            Some("gemini-2.5-pro"),
+            &["--prompt".to_string(), "hello 'world'".to_string()],
+        )
+        .unwrap();
+
+        assert_eq!(plan.base_url, "http://127.0.0.1:19701");
+        assert_eq!(plan.project_dir, project.to_str().unwrap());
+
+        // Validate ephemeral --settings JSON.
+        let parsed: serde_json::Value = serde_json::from_str(&plan.settings_json).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "modelProvider": "gemini",
+                "model": "gemini-2.5-pro"
+            })
+        );
+        assert_eq!(
+            plan.settings_json,
+            r#"{"modelProvider":"gemini","model":"gemini-2.5-pro"}"#
+        );
+
+        assert_eq!(
+            plan.env.get("GEMINI_API_KEY").map(String::as_str),
+            Some(secret)
+        );
+        assert_eq!(
+            plan.env.get("GOOGLE_GEMINI_BASE_URL").map(String::as_str),
+            Some("http://127.0.0.1:19701")
+        );
+        assert_eq!(
+            plan.argv,
+            vec![
+                "agy",
+                "--settings",
+                r#"{"modelProvider":"gemini","model":"gemini-2.5-pro"}"#,
+                "--prompt",
+                "hello 'world'",
+            ]
+        );
+
+        // Verify POSIX single-quote escaping on path, secret, and extra args.
+        let expected_quoted_dir = posix_shell_quote(project.to_str().unwrap());
+        assert!(expected_quoted_dir.contains("my '\\''dev'\\'' proj"));
+        assert!(plan
+            .shell_command
+            .starts_with(&format!("cd {expected_quoted_dir} && ")));
+        assert!(plan
+            .shell_command
+            .contains("GEMINI_API_KEY='mc-secret-'\\''key'\\''-12345'"));
+        assert!(plan
+            .shell_command
+            .contains("GOOGLE_GEMINI_BASE_URL='http://127.0.0.1:19701'"));
+        assert!(plan
+            .shell_command
+            .contains(r#"agy --settings '{"modelProvider":"gemini","model":"gemini-2.5-pro"}'"#));
+        assert!(plan
+            .shell_command
+            .ends_with(" '--prompt' 'hello '\\''world'\\'''"));
+
+        // Display command must mask the API key and NEVER leak any part of it.
+        assert!(plan.display_command.contains("GEMINI_API_KEY='••••'"));
+        assert!(!plan.display_command.contains(secret));
+        assert!(!plan.display_command.contains("mc-secret"));
+    }
+
+    #[test]
+    fn build_launch_plan_omits_model_when_none_or_blank() {
+        let root = TempDirGuard::new("agy-plan-nomodel");
+        for model in [None, Some(""), Some("   ")] {
+            let plan = build_launch_plan(
+                root.path(),
+                "https://gateway.example.com/",
+                "test-api-key",
+                model,
+                &[],
+            )
+            .unwrap();
+            assert_eq!(plan.base_url, "https://gateway.example.com");
+            assert_eq!(plan.settings_json, r#"{"modelProvider":"gemini"}"#);
+        }
+    }
+
+    #[test]
+    fn build_launch_plan_rejects_invalid_inputs_and_control_chars() {
+        let root = TempDirGuard::new("agy-plan-invalid");
+        let missing = root.path().join("does-not-exist");
+        let file = root.path().join("not-a-dir.txt");
+        fs::write(&file, b"hello").unwrap();
+
+        // Missing / non-directory project_dir.
+        assert!(build_launch_plan(&missing, "http://127.0.0.1:19701", "k", None, &[]).is_err());
+        assert!(build_launch_plan(&file, "http://127.0.0.1:19701", "k", None, &[]).is_err());
+
+        // Invalid base_url schemes / missing host / empty.
+        for bad_url in [
+            "",
+            "   ",
+            "ftp://127.0.0.1:19701",
+            "javascript:alert(1)",
+            "not-a-url",
+            "http:///no-host",
+        ] {
+            assert!(
+                build_launch_plan(root.path(), bad_url, "k", None, &[]).is_err(),
+                "expected base_url '{bad_url}' to be rejected"
+            );
+        }
+
+        // Empty API key.
+        assert!(build_launch_plan(root.path(), "http://127.0.0.1:19701", "", None, &[]).is_err());
+        assert!(
+            build_launch_plan(root.path(), "http://127.0.0.1:19701", "   ", None, &[]).is_err()
+        );
+
+        // Control chars (\n, \r, \0) rejected in every string input.
+        for bad in ["foo\nbar", "foo\rbar", "foo\0bar"] {
+            assert!(
+                build_launch_plan(Path::new(bad), "http://127.0.0.1:19701", "k", None, &[])
+                    .is_err()
+            );
+            assert!(build_launch_plan(
+                root.path(),
+                &format!("http://127.0.0.1:19701/{bad}"),
+                "k",
+                None,
+                &[]
+            )
+            .is_err());
+            assert!(build_launch_plan(
+                root.path(),
+                "http://127.0.0.1:19701",
+                bad,
+                None,
+                &[]
+            )
+            .is_err());
+            assert!(build_launch_plan(
+                root.path(),
+                "http://127.0.0.1:19701",
+                "k",
+                Some(bad),
+                &[]
+            )
+            .is_err());
+            assert!(build_launch_plan(
+                root.path(),
+                "http://127.0.0.1:19701",
+                "k",
+                None,
+                &[bad.to_string()]
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn write_ephemeral_script_sets_0700_and_contains_self_delete() {
+        let root = TempDirGuard::new("agy-script");
+        let project = root.path().join("my 'dev' proj");
+        let launchers = root.path().join("launchers");
+        fs::create_dir_all(&project).unwrap();
+
+        let plan = build_launch_plan(
+            &project,
+            "http://127.0.0.1:19701/",
+            "sk-local-secret",
+            Some("gemini-2.5-pro"),
+            &["--verbose".to_string()],
+        )
+        .unwrap();
+
+        let script = write_ephemeral_script(&launchers, &plan).unwrap();
+        assert!(script.is_file());
+        assert_eq!(script.extension().and_then(|s| s.to_str()), Some("command"));
+
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&script).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "ephemeral script must be 0700, got {:o}", mode);
+        }
+
+        let content = fs::read_to_string(&script).unwrap();
+        assert!(content.starts_with("#!/bin/sh\n"));
+        assert!(content.contains("trap 'rm -f -- \"$0\"' EXIT\n"));
+        assert!(content.contains(&format!(
+            "cd {}\n",
+            posix_shell_quote(project.to_str().unwrap())
+        )));
+        assert!(content.contains("export GEMINI_API_KEY='sk-local-secret'\n"));
+        assert!(content.contains("export GOOGLE_GEMINI_BASE_URL='http://127.0.0.1:19701'\n"));
+        assert!(content.contains("(sleep 3 && rm -f -- \"$0\") >/dev/null 2>&1 &\n"));
+        assert!(!content.contains("\nrm -f -- \"$0\"\n"));
+        assert!(content.contains(
+            "exec agy --settings '{\"modelProvider\":\"gemini\",\"model\":\"gemini-2.5-pro\"}' '--verbose'\n"
+        ));
+
+        // Confirm generated script has valid POSIX /bin/sh syntax.
+        #[cfg(unix)]
+        {
+            let status = Command::new("/bin/sh")
+                .arg("-n")
+                .arg(&script)
+                .status()
+                .expect("run /bin/sh -n");
+            assert!(status.success(), "ephemeral script failed /bin/sh -n check");
+        }
+    }
+
+    #[test]
+    fn never_touches_global_agy_settings_json() {
+        let _home_lock = crate::codex_catalog::HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = TempDirGuard::new("agy-sentinel-home");
+        let fake_home = root.path().join("home");
+        let settings_dir = fake_home.join(".gemini").join("antigravity-cli");
+        let settings_file = settings_dir.join("settings.json");
+        let project = root.path().join("repo");
+        let launchers = root.path().join("launchers");
+
+        fs::create_dir_all(&settings_dir).unwrap();
+        fs::create_dir_all(&project).unwrap();
+
+        let sentinel = br#"{"sentinel":true,"modelProvider":"original"}"#;
+        fs::write(&settings_file, sentinel).unwrap();
+        let before_meta = fs::metadata(&settings_file).unwrap();
+        let before_mtime = before_meta.modified().unwrap();
+
+        let original_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &fake_home);
+
+        let result = (|| -> Result<()> {
+            let plan = build_launch_plan(
+                &project,
+                "http://127.0.0.1:19701",
+                "ephemeral-key-999",
+                Some("gemini-2.5-pro"),
+                &[],
+            )?;
+            let _script = write_ephemeral_script(&launchers, &plan)?;
+            Ok(())
+        })();
+
+        if let Some(prev) = original_home {
+            std::env::set_var("HOME", prev);
+        } else {
+            std::env::remove_var("HOME");
+        }
+
+        result.unwrap();
+
+        let after_bytes = fs::read(&settings_file).unwrap();
+        let after_mtime = fs::metadata(&settings_file).unwrap().modified().unwrap();
+        assert_eq!(
+            after_bytes.as_slice(),
+            sentinel,
+            "global ~/.gemini/antigravity-cli/settings.json must remain byte-for-byte untouched"
+        );
+        assert_eq!(after_mtime, before_mtime);
+    }
+
+    #[test]
+    fn terminal_launch_specs_cover_all_seven_terminals() {
+        let root = TempDirGuard::new("agy-specs");
+        let bins = root.path().join("bin");
+        fs::create_dir_all(&bins).unwrap();
+        fs::write(bins.join("cmux"), b"").unwrap();
+        fs::write(bins.join("wezterm"), b"").unwrap();
+        fs::write(bins.join("kitty"), b"").unwrap();
+
+        let script = root.path().join("agy-test \"quoted\".command");
+        let project = "/tmp/my 'dev' proj";
+
+        let cmux = build_terminal_launch_spec(TerminalApp::Cmux, project, &script, &[&bins]).unwrap();
+        assert_eq!(cmux.program, bins.join("cmux").to_str().unwrap());
+        assert_eq!(
+            cmux.args[0..7],
+            [
+                "new-workspace",
+                "--name",
+                "AGY · my 'dev' proj",
+                "--cwd",
+                project,
+                "--focus",
+                "true"
+            ]
+        );
+        assert_eq!(cmux.args[7], "--command");
+
+        let ghostty =
+            build_terminal_launch_spec(TerminalApp::Ghostty, project, &script, &[&bins]).unwrap();
+        assert_eq!(ghostty.program, "open");
+        assert_eq!(ghostty.args[0..4], ["-na", "Ghostty", "--args", "-e"]);
+
+        let iterm =
+            build_terminal_launch_spec(TerminalApp::ITerm2, project, &script, &[&bins]).unwrap();
+        assert_eq!(iterm.program, "osascript");
+        assert!(iterm.args.iter().any(|a| a.contains("iTerm2")));
+        assert!(iterm
+            .args
+            .iter()
+            .any(|a| a.contains("\\\"quoted\\\"")));
+
+        let warp =
+            build_terminal_launch_spec(TerminalApp::Warp, project, &script, &[&bins]).unwrap();
+        assert_eq!(warp.program, "open");
+        assert_eq!(warp.args[0..2], ["-a", "Warp"]);
+
+        let wezterm =
+            build_terminal_launch_spec(TerminalApp::WezTerm, project, &script, &[&bins]).unwrap();
+        assert_eq!(wezterm.program, bins.join("wezterm").to_str().unwrap());
+        assert!(wezterm.detached);
+        assert_eq!(wezterm.args[0..3], ["start", "--cwd", project]);
+
+        let kitty =
+            build_terminal_launch_spec(TerminalApp::Kitty, project, &script, &[&bins]).unwrap();
+        assert_eq!(kitty.program, bins.join("kitty").to_str().unwrap());
+        assert!(kitty.detached);
+        assert_eq!(kitty.args[0..2], ["--directory", project]);
+
+        let terminal =
+            build_terminal_launch_spec(TerminalApp::Terminal, project, &script, &[&bins]).unwrap();
+        assert_eq!(terminal.program, "open");
+        assert_eq!(terminal.args[0..2], ["-a", "Terminal"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ephemeral_script_executes_with_env_args_and_self_deletes() {
+        let root = TempDirGuard::new("agy-exec-e2e");
+        let project = root.path().join("my 'dev' proj");
+        let launchers = root.path().join("launchers");
+        let fake_bin = root.path().join("fake-bin");
+        let capture = root.path().join("captured.txt");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&fake_bin).unwrap();
+
+        let fake_agy = fake_bin.join("agy");
+        let fake_agy_body = format!(
+            "#!/bin/sh\n\
+             {{\n\
+               printf 'PWD=%s\\n' \"$PWD\"\n\
+               printf 'KEY=%s\\n' \"$GEMINI_API_KEY\"\n\
+               printf 'URL=%s\\n' \"$GOOGLE_GEMINI_BASE_URL\"\n\
+               printf 'ARGC=%s\\n' \"$#\"\n\
+               for arg in \"$@\"; do\n\
+                 printf 'ARG=%s\\n' \"$arg\"\n\
+               done\n\
+             }} > {out}\n",
+            out = posix_shell_quote(capture.to_str().unwrap())
+        );
+        fs::write(&fake_agy, fake_agy_body).unwrap();
+        fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let secret = "sk-live-'quote'-xyz";
+        let plan = build_launch_plan(
+            &project,
+            "http://127.0.0.1:19701/",
+            secret,
+            Some("gemini-2.5-pro"),
+            &["--prompt".to_string(), "hello 'world'".to_string()],
+        )
+        .unwrap();
+        let script = write_ephemeral_script(&launchers, &plan).unwrap();
+        assert!(script.exists());
+
+        let path_env = format!(
+            "{}:{}",
+            fake_bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let status = Command::new("/bin/sh")
+            .arg(&script)
+            .env("PATH", path_env)
+            .status()
+            .expect("execute ephemeral script");
+        assert!(status.success());
+
+        // Script uses a delayed background self-delete so LaunchServices/Finder handoff
+        // never races with immediate unlink; verify it stays intact briefly and removes itself.
+        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        while script.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            !script.exists(),
+            "ephemeral script should have removed itself after delayed cleanup"
+        );
+
+        let captured = fs::read_to_string(&capture).unwrap();
+        let canonical_project = fs::canonicalize(&project).unwrap();
+        assert!(captured.contains(&format!("PWD={}\n", canonical_project.display())));
+        assert!(captured.contains(&format!("KEY={secret}\n")));
+        assert!(captured.contains("URL=http://127.0.0.1:19701\n"));
+        assert!(captured.contains("ARGC=4\n"));
+        assert!(captured.contains("ARG=--settings\n"));
+        assert!(
+            captured.contains("ARG={\"modelProvider\":\"gemini\",\"model\":\"gemini-2.5-pro\"}\n")
+        );
+        assert!(captured.contains("ARG=--prompt\n"));
+        assert!(captured.contains("ARG=hello 'world'\n"));
+    }
+
+    #[test]
+    fn build_codex_launch_plan_escapes_masks_key_and_includes_provider_and_model() {
+        let root = TempDirGuard::new("codex-plan");
+        let project = root.path().join("my 'codex' repo");
+        fs::create_dir_all(&project).unwrap();
+
+        let secret = "mc-codex-'secret'-98765";
+        let plan = build_codex_launch_plan(
+            &project,
+            "http://127.0.0.1:19701///",
+            secret,
+            Some("gpt-5.4"),
+            &["--search".to_string(), "fix 'bug'".to_string()],
+        )
+        .unwrap();
+
+        assert_eq!(plan.base_url, "http://127.0.0.1:19701");
+        assert_eq!(plan.project_dir, project.to_str().unwrap());
+        assert_eq!(plan.env.len(), 1);
+        assert_eq!(
+            plan.env.get("MODELCAT_API_KEY").map(String::as_str),
+            Some(secret)
+        );
+        assert_eq!(
+            plan.argv,
+            vec![
+                "codex",
+                "-c",
+                "model_provider=\"modelcat\"",
+                "-c",
+                "model_providers.modelcat={ name=\"ModelCat\", base_url=\"http://127.0.0.1:19701/v1\", env_key=\"MODELCAT_API_KEY\", wire_api=\"responses\" }",
+                "-m",
+                "gpt-5.4",
+                "--search",
+                "fix 'bug'",
+            ]
+        );
+
+        let expected_dir = posix_shell_quote(project.to_str().unwrap());
+        assert!(plan.shell_command.starts_with(&format!("cd {expected_dir} && ")));
+        assert!(plan
+            .shell_command
+            .contains("MODELCAT_API_KEY='mc-codex-'\\''secret'\\''-98765'"));
+        assert!(plan.shell_command.contains(
+            "codex -c 'model_provider=\"modelcat\"' -c 'model_providers.modelcat={ name=\"ModelCat\", base_url=\"http://127.0.0.1:19701/v1\", env_key=\"MODELCAT_API_KEY\", wire_api=\"responses\" }' -m 'gpt-5.4' '--search' 'fix '\\''bug'\\'''"
+        ));
+
+        // Display command masks the secret and NEVER leaks any part of api_key.
+        assert!(plan.display_command.contains("MODELCAT_API_KEY='••••'"));
+        assert!(!plan.display_command.contains(secret));
+        assert!(!plan.display_command.contains("mc-codex"));
+        assert!(!plan.settings_json.contains(secret));
+    }
+
+    #[test]
+    fn build_codex_launch_plan_omits_model_when_none_or_blank_and_rejects_invalid_inputs() {
+        let root = TempDirGuard::new("codex-plan-nomodel");
+        for model in [None, Some(""), Some("   ")] {
+            let plan = build_codex_launch_plan(
+                root.path(),
+                "https://gateway.example.com/",
+                "codex-key",
+                model,
+                &[],
+            )
+            .unwrap();
+            assert_eq!(plan.base_url, "https://gateway.example.com");
+            assert!(!plan.argv.iter().any(|a| a == "-m"));
+            assert_eq!(plan.argv.len(), 5);
+            assert!(plan.shell_command.contains("base_url=\"https://gateway.example.com/v1\""));
+        }
+
+        let missing = root.path().join("nope");
+        assert!(build_codex_launch_plan(&missing, "http://127.0.0.1:19701", "k", None, &[]).is_err());
+        assert!(build_codex_launch_plan(root.path(), "http://127.0.0.1:19701", "  ", None, &[]).is_err());
+        assert!(build_codex_launch_plan(root.path(), "ftp://127.0.0.1:19701", "k", None, &[]).is_err());
+        assert!(build_codex_launch_plan(root.path(), "http://127.0.0.1:19701", "k\n", None, &[]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ephemeral_script_executes_codex_plan_and_never_touches_codex_config_toml() {
+        let _home_lock = crate::codex_catalog::HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = TempDirGuard::new("codex-exec-e2e");
+        let fake_home = root.path().join("home");
+        let codex_dir = fake_home.join(".codex");
+        let config_file = codex_dir.join("config.toml");
+        let project = root.path().join("codex 'proj'");
+        let launchers = root.path().join("launchers");
+        let fake_bin = root.path().join("fake-bin");
+        let capture = root.path().join("captured.txt");
+        fs::create_dir_all(&codex_dir).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&fake_bin).unwrap();
+
+        let sentinel = b"model_provider = \"openai\"\n";
+        fs::write(&config_file, sentinel).unwrap();
+
+        let fake_codex = fake_bin.join("codex");
+        let fake_codex_body = format!(
+            "#!/bin/sh\n\
+             {{\n\
+               printf 'PWD=%s\\n' \"$PWD\"\n\
+               printf 'KEY=%s\\n' \"$MODELCAT_API_KEY\"\n\
+               printf 'ARGC=%s\\n' \"$#\"\n\
+               for arg in \"$@\"; do\n\
+                 printf 'ARG=%s\\n' \"$arg\"\n\
+               done\n\
+             }} > {out}\n",
+            out = posix_shell_quote(capture.to_str().unwrap())
+        );
+        fs::write(&fake_codex, fake_codex_body).unwrap();
+        fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let original_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &fake_home);
+
+        let secret = "sk-codex-'quote'-42";
+        let run_res = (|| -> Result<(PathBuf, std::process::ExitStatus)> {
+            let plan = build_codex_launch_plan(
+                &project,
+                "http://127.0.0.1:19701/",
+                secret,
+                Some("gpt-5.4"),
+                &["--full-auto".to_string()],
+            )?;
+            let script = write_ephemeral_script(&launchers, &plan)?;
+            let mode = fs::metadata(&script)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+            assert!(
+                script
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.starts_with("codex-") && n.ends_with(".command"))
+            );
+            let syntax = Command::new("/bin/sh").arg("-n").arg(&script).status()?;
+            assert!(syntax.success());
+
+            let path_env = format!(
+                "{}:{}",
+                fake_bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let status = Command::new("/bin/sh")
+                .arg(&script)
+                .env("PATH", path_env)
+                .status()?;
+            Ok((script, status))
+        })();
+
+        if let Some(prev) = original_home {
+            std::env::set_var("HOME", prev);
+        } else {
+            std::env::remove_var("HOME");
+        }
+
+        let (script, status) = run_res.unwrap();
+        assert!(status.success());
+        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        while script.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(!script.exists(), "ephemeral codex script must self-delete");
+        assert_eq!(
+            fs::read(&config_file).unwrap().as_slice(),
+            sentinel,
+            "~/.codex/config.toml must remain untouched"
+        );
+
+        let captured = fs::read_to_string(&capture).unwrap();
+        let canonical_project = fs::canonicalize(&project).unwrap();
+        assert!(captured.contains(&format!("PWD={}\n", canonical_project.display())));
+        assert!(captured.contains(&format!("KEY={secret}\n")));
+        assert!(captured.contains("ARGC=7\n"));
+        assert!(captured.contains("ARG=-c\n"));
+        assert!(captured.contains("ARG=model_provider=\"modelcat\"\n"));
+        assert!(captured.contains(
+            "ARG=model_providers.modelcat={ name=\"ModelCat\", base_url=\"http://127.0.0.1:19701/v1\", env_key=\"MODELCAT_API_KEY\", wire_api=\"responses\" }\n"
+        ));
+        assert!(captured.contains("ARG=-m\n"));
+        assert!(captured.contains("ARG=gpt-5.4\n"));
+        assert!(captured.contains("ARG=--full-auto\n"));
+    }
+
+    #[test]
+    fn detect_terminals_ignores_ghostty_bundled_inside_cmux_app() {
+        let dir = TempDirGuard::new("cmux-ghostty-isolation");
+        let apps = dir.path().join("Applications");
+        let cmux_bin = apps.join("cmux.app/Contents/Resources/bin");
+        fs::create_dir_all(&cmux_bin).unwrap();
+        fs::write(cmux_bin.join("cmux"), b"#!/bin/sh\n").unwrap();
+        fs::write(cmux_bin.join("ghostty"), b"#!/bin/sh\n").unwrap();
+
+        let detected = detect_terminals_in(&[&apps], &[&cmux_bin]);
+        let cmux = detected.iter().find(|t| t.id == TerminalApp::Cmux).unwrap();
+        let ghostty = detected.iter().find(|t| t.id == TerminalApp::Ghostty).unwrap();
+        assert!(cmux.available, "cmux.app should be detected");
+        assert!(
+            !ghostty.available,
+            "ghostty binary bundled inside cmux.app must NOT mark Ghostty as installed"
+        );
+    }
+
+    #[test]
+    fn cmux_cold_boot_opens_app_without_script_and_polls_focus_workspace() {
+        let root = TempDirGuard::new("cmux-cold-boot");
+        let bins = root.path().join("bin");
+        fs::create_dir_all(&bins).unwrap();
+        let cmux_bin = bins.join("cmux");
+        fs::write(&cmux_bin, b"#!/bin/sh\n").unwrap();
+        let script = root.path().join("agy-cold.command");
+        fs::write(&script, b"#!/bin/sh\n").unwrap();
+        let project = "/tmp/cmux-project";
+
+        // 1. Cold-boot succeeds on 3rd poll after pure `open -a cmux`.
+        let mut calls: Vec<LaunchCommandSpec> = Vec::new();
+        let mut primary_calls = 0usize;
+        let res = launch_cmux_with(
+            project,
+            &script,
+            &[bins.as_path()],
+            |spec| {
+                calls.push(spec.clone());
+                if spec.program == "open" {
+                    return Ok(());
+                }
+                primary_calls += 1;
+                if primary_calls >= 3 {
+                    Ok(())
+                } else {
+                    bail!("socket not ready")
+                }
+            },
+            Duration::ZERO,
+            5,
+        );
+        assert!(res.is_ok());
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0].program, cmux_bin.to_str().unwrap());
+        assert_eq!(
+            calls[0].args[0..7],
+            [
+                "new-workspace",
+                "--name",
+                "AGY · cmux-project",
+                "--cwd",
+                project,
+                "--focus",
+                "true"
+            ]
+        );
+        // Boot call MUST be pure `open -a cmux` with NO script path argument.
+        assert_eq!(calls[1].program, "open");
+        assert_eq!(calls[1].args, vec!["-a", "cmux"]);
+        assert_eq!(calls[2].program, cmux_bin.to_str().unwrap());
+        assert_eq!(calls[3].program, cmux_bin.to_str().unwrap());
+
+        // 2. If polling times out, falls back to `open -a cmux <script>`.
+        let mut fallback_calls: Vec<LaunchCommandSpec> = Vec::new();
+        let res = launch_cmux_with(
+            project,
+            &script,
+            &[bins.as_path()],
+            |spec| {
+                fallback_calls.push(spec.clone());
+                if spec.program == "open" {
+                    Ok(())
+                } else {
+                    bail!("socket still unavailable")
+                }
+            },
+            Duration::ZERO,
+            2,
+        );
+        assert!(res.is_ok());
+        assert_eq!(fallback_calls.len(), 5);
+        assert_eq!(fallback_calls[1].args, vec!["-a", "cmux"]);
+        assert_eq!(
+            fallback_calls[4].args,
+            vec!["-a", "cmux", script.to_str().unwrap()]
+        );
+    }
+
+    #[test]
+    fn sweep_stale_ephemeral_scripts_cleans_only_expired_command_files() {
+        let root = TempDirGuard::new("agy-sweep");
+        let stale = root.path().join("old.command");
+        let keep_other = root.path().join("notes.txt");
+        fs::write(&stale, b"#!/bin/sh\n").unwrap();
+        fs::write(&keep_other, b"keep").unwrap();
+
+        // Zero max_age sweeps *.command immediately while leaving non-.command files alone.
+        sweep_stale_ephemeral_scripts(root.path(), Duration::ZERO);
+        assert!(!stale.exists(), "expired .command file should be swept");
+        assert!(keep_other.exists(), "non-.command file must remain untouched");
+
+        // Fresh .command file is preserved under the 1-hour threshold.
+        let fresh = root.path().join("fresh.command");
+        fs::write(&fresh, b"#!/bin/sh\n").unwrap();
+        sweep_stale_ephemeral_scripts(root.path(), STALE_EPHEMERAL_SCRIPT_MAX_AGE);
+        assert!(fresh.exists(), "fresh .command file should not be swept");
+    }
+
+    #[test]
+    fn build_cmux_cli_spec_sets_readable_workspace_name_with_fallback() {
+        let cmux_bin = Path::new("/Applications/cmux.app/Contents/Resources/bin/cmux");
+
+        let codex_spec = build_cmux_cli_spec(
+            cmux_bin,
+            "/Users/creek/Downloads",
+            Path::new("/tmp/codex-1234.command"),
+        )
+        .unwrap();
+        assert_eq!(
+            codex_spec.args[0..3],
+            ["new-workspace", "--name", "Codex · Downloads"]
+        );
+
+        let agy_spec = build_cmux_cli_spec(
+            cmux_bin,
+            "/Volumes/Lexar SSD/Dev/modelcat/repo",
+            Path::new("/tmp/agy-5678.command"),
+        )
+        .unwrap();
+        assert_eq!(
+            agy_spec.args[0..3],
+            ["new-workspace", "--name", "AGY · repo"]
+        );
+
+        let claude_spec = build_cmux_cli_spec(
+            cmux_bin,
+            "/Volumes/Lexar SSD/Dev/modelcat/repo",
+            Path::new("/tmp/claude-4321.command"),
+        )
+        .unwrap();
+        assert_eq!(
+            claude_spec.args[0..3],
+            ["new-workspace", "--name", "Claude · repo"]
+        );
+
+        let generic_spec = build_cmux_cli_spec(
+            cmux_bin,
+            "/Users/creek/workspace",
+            Path::new("/tmp/launcher-9999.command"),
+        )
+        .unwrap();
+        assert_eq!(
+            generic_spec.args[0..3],
+            ["new-workspace", "--name", "workspace"]
+        );
+
+        let fallback_spec = build_cmux_cli_spec(
+            cmux_bin,
+            "/",
+            Path::new("/tmp/codex-root.command"),
+        )
+        .unwrap();
+        assert_eq!(
+            fallback_spec.args[0..3],
+            ["new-workspace", "--name", "ModelCat"]
+        );
+
+        let empty_spec = build_cmux_cli_spec(
+            cmux_bin,
+            "",
+            Path::new("/tmp/codex-empty.command"),
+        )
+        .unwrap();
+        assert_eq!(
+            empty_spec.args[0..3],
+            ["new-workspace", "--name", "ModelCat"]
+        );
+    }
+
+    #[test]
+    fn build_claude_launch_plan_escapes_masks_key_and_includes_base_url_and_model() {
+        let root = TempDirGuard::new("claude-plan");
+        let project = root.path().join("my 'claude' repo");
+        fs::create_dir_all(&project).unwrap();
+
+        let secret = "mc-claude-'secret'-54321";
+        let plan = build_claude_launch_plan(
+            &project,
+            "http://127.0.0.1:19701///",
+            secret,
+            Some("my/claude-sonnet-4-5"),
+            &["--print".to_string(), "explain 'diff'".to_string()],
+        )
+        .unwrap();
+
+        assert_eq!(plan.base_url, "http://127.0.0.1:19701");
+        assert_eq!(plan.project_dir, project.to_str().unwrap());
+        assert_eq!(plan.env.len(), 4);
+        assert!(!plan.env.contains_key("ANTHROPIC_API_KEY"));
+        assert_eq!(
+            plan.env.get("ANTHROPIC_AUTH_TOKEN").map(String::as_str),
+            Some(secret)
+        );
+        assert_eq!(
+            plan.env.get("ANTHROPIC_BASE_URL").map(String::as_str),
+            Some("http://127.0.0.1:19701")
+        );
+        assert_eq!(
+            plan.env.get("ANTHROPIC_MODEL").map(String::as_str),
+            Some("my/claude-sonnet-4-5")
+        );
+        assert_eq!(
+            plan.env
+                .get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert!(!plan.env.contains_key("ANTHROPIC_DEFAULT_HAIKU_MODEL"));
+        assert!(!plan.env.contains_key("ANTHROPIC_SMALL_FAST_MODEL"));
+        assert_eq!(
+            plan.argv,
+            vec![
+                "claude",
+                "--model",
+                "my/claude-sonnet-4-5",
+                "--print",
+                "explain 'diff'",
+            ]
+        );
+
+        let expected_dir = posix_shell_quote(project.to_str().unwrap());
+        assert!(plan
+            .shell_command
+            .starts_with(&format!("cd {expected_dir} && env -u ANTHROPIC_API_KEY ")));
+        assert!(plan
+            .shell_command
+            .contains("ANTHROPIC_AUTH_TOKEN='mc-claude-'\\''secret'\\''-54321'"));
+        assert!(plan
+            .shell_command
+            .contains("ANTHROPIC_BASE_URL='http://127.0.0.1:19701'"));
+        assert!(plan
+            .shell_command
+            .contains("ANTHROPIC_MODEL='my/claude-sonnet-4-5'"));
+        assert!(plan
+            .shell_command
+            .contains("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1'"));
+        assert!(plan.shell_command.contains(
+            "claude --model 'my/claude-sonnet-4-5' '--print' 'explain '\\''diff'\\'''"
+        ));
+
+        // Display command masks the secret and NEVER leaks any part of api_key.
+        assert!(plan
+            .display_command
+            .contains("env -u ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN='••••'"));
+        assert!(plan
+            .display_command
+            .contains("ANTHROPIC_BASE_URL='http://127.0.0.1:19701'"));
+        assert!(plan
+            .display_command
+            .contains("ANTHROPIC_MODEL='my/claude-sonnet-4-5'"));
+        assert!(plan
+            .display_command
+            .contains("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1'"));
+        assert!(!plan.display_command.contains(secret));
+        assert!(!plan.display_command.contains("mc-claude"));
+        assert!(!plan.settings_json.contains(secret));
+
+        // Pinned connection/* models also route background Haiku / small-fast helper calls.
+        let pinned_model = "connection/cat1/deadbeef";
+        let pinned_plan = build_claude_launch_plan(
+            &project,
+            "http://127.0.0.1:19701",
+            secret,
+            Some(pinned_model),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            pinned_plan
+                .env
+                .get("ANTHROPIC_DEFAULT_HAIKU_MODEL")
+                .map(String::as_str),
+            Some(pinned_model)
+        );
+        assert_eq!(
+            pinned_plan
+                .env
+                .get("ANTHROPIC_SMALL_FAST_MODEL")
+                .map(String::as_str),
+            Some(pinned_model)
+        );
+        assert!(pinned_plan
+            .shell_command
+            .contains("ANTHROPIC_DEFAULT_HAIKU_MODEL='connection/cat1/deadbeef'"));
+        assert!(pinned_plan
+            .shell_command
+            .contains("ANTHROPIC_SMALL_FAST_MODEL='connection/cat1/deadbeef'"));
+    }
+
+    #[test]
+    fn build_claude_launch_plan_omits_model_when_none_or_blank_and_rejects_invalid_inputs() {
+        let root = TempDirGuard::new("claude-plan-nomodel");
+        for model in [None, Some(""), Some("   ")] {
+            let plan = build_claude_launch_plan(
+                root.path(),
+                "https://gateway.example.com/",
+                "claude-key",
+                model,
+                &[],
+            )
+            .unwrap();
+            assert_eq!(plan.base_url, "https://gateway.example.com");
+            assert_eq!(plan.env.len(), 3);
+            assert!(!plan.env.contains_key("ANTHROPIC_MODEL"));
+            assert!(!plan.env.contains_key("ANTHROPIC_API_KEY"));
+            assert_eq!(plan.argv, vec!["claude"]);
+            assert!(plan
+                .shell_command
+                .contains("env -u ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN='claude-key'"));
+            assert!(plan
+                .shell_command
+                .contains("ANTHROPIC_BASE_URL='https://gateway.example.com'"));
+            assert!(plan
+                .shell_command
+                .contains("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1'"));
+            assert!(plan.shell_command.ends_with(" claude"));
+            assert!(plan.display_command.contains("ANTHROPIC_AUTH_TOKEN='••••'"));
+            assert!(!plan.display_command.contains("claude-key"));
+        }
+
+        let missing = root.path().join("nope");
+        let file = root.path().join("not-a-dir.txt");
+        fs::write(&file, b"hello").unwrap();
+        assert!(build_claude_launch_plan(&missing, "http://127.0.0.1:19701", "k", None, &[]).is_err());
+        assert!(build_claude_launch_plan(&file, "http://127.0.0.1:19701", "k", None, &[]).is_err());
+        assert!(build_claude_launch_plan(root.path(), "http://127.0.0.1:19701", "  ", None, &[]).is_err());
+        assert!(build_claude_launch_plan(root.path(), "ftp://127.0.0.1:19701", "k", None, &[]).is_err());
+        assert!(build_claude_launch_plan(root.path(), "http://127.0.0.1:19701", "k\n", None, &[]).is_err());
+        assert!(build_claude_launch_plan(root.path(), "http://127.0.0.1:19701", "k", Some("bad\0model"), &[]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ephemeral_script_executes_claude_plan_and_never_touches_claude_settings() {
+        let _home_lock = crate::codex_catalog::HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = TempDirGuard::new("claude-exec-e2e");
+        let fake_home = root.path().join("home");
+        let claude_dir = fake_home.join(".claude");
+        let settings_file = claude_dir.join("settings.json");
+        let project = root.path().join("claude 'proj'");
+        let launchers = root.path().join("launchers");
+        let fake_bin = root.path().join("fake-bin");
+        let capture = root.path().join("captured.txt");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&fake_bin).unwrap();
+
+        let sentinel = br#"{"sentinel":true,"model":"original"}"#;
+        fs::write(&settings_file, sentinel).unwrap();
+
+        let fake_claude = fake_bin.join("claude");
+        let fake_claude_body = format!(
+            "#!/bin/sh\n\
+             {{\n\
+               printf 'PWD=%s\\n' \"$PWD\"\n\
+               printf 'API_KEY=%s\\n' \"${{ANTHROPIC_API_KEY:-UNSET}}\"\n\
+               printf 'TOKEN=%s\\n' \"$ANTHROPIC_AUTH_TOKEN\"\n\
+               printf 'URL=%s\\n' \"$ANTHROPIC_BASE_URL\"\n\
+               printf 'MODEL=%s\\n' \"$ANTHROPIC_MODEL\"\n\
+               printf 'HAIKU=%s\\n' \"$ANTHROPIC_DEFAULT_HAIKU_MODEL\"\n\
+               printf 'SMALL=%s\\n' \"$ANTHROPIC_SMALL_FAST_MODEL\"\n\
+               printf 'NONESS=%s\\n' \"$CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC\"\n\
+               printf 'ARGC=%s\\n' \"$#\"\n\
+               for arg in \"$@\"; do\n\
+                 printf 'ARG=%s\\n' \"$arg\"\n\
+               done\n\
+             }} > {out}\n",
+            out = posix_shell_quote(capture.to_str().unwrap())
+        );
+        fs::write(&fake_claude, fake_claude_body).unwrap();
+        fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let original_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &fake_home);
+
+        let secret = "sk-claude-'quote'-77";
+        let run_res = (|| -> Result<(PathBuf, std::process::ExitStatus)> {
+            let plan = build_claude_launch_plan(
+                &project,
+                "http://127.0.0.1:19701/",
+                secret,
+                Some("connection/cat1/abc"),
+                &["--verbose".to_string()],
+            )?;
+            let script = write_ephemeral_script(&launchers, &plan)?;
+            assert!(script.is_absolute(), "ephemeral script path must be canonicalized absolute");
+            let mode = fs::metadata(&script)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+            assert!(
+                script
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.starts_with("claude-") && n.ends_with(".command"))
+            );
+            let script_text = fs::read_to_string(&script)?;
+            assert!(script_text.contains("unset ANTHROPIC_API_KEY\n"));
+            let syntax = Command::new("/bin/sh").arg("-n").arg(&script).status()?;
+            assert!(syntax.success());
+
+            let path_env = format!(
+                "{}:{}",
+                fake_bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let status = Command::new("/bin/sh")
+                .arg(&script)
+                .env("PATH", path_env)
+                .env("ANTHROPIC_API_KEY", "stale-shell-key-must-be-unset")
+                .status()?;
+            Ok((script, status))
+        })();
+
+        if let Some(prev) = original_home {
+            std::env::set_var("HOME", prev);
+        } else {
+            std::env::remove_var("HOME");
+        }
+
+        let (script, status) = run_res.unwrap();
+        assert!(status.success());
+        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        while script.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(!script.exists(), "ephemeral claude script must self-delete");
+        assert_eq!(
+            fs::read(&settings_file).unwrap().as_slice(),
+            sentinel,
+            "~/.claude/settings.json must remain untouched"
+        );
+
+        let captured = fs::read_to_string(&capture).unwrap();
+        let canonical_project = fs::canonicalize(&project).unwrap();
+        assert!(captured.contains(&format!("PWD={}\n", canonical_project.display())));
+        assert!(captured.contains("API_KEY=UNSET\n"));
+        assert!(captured.contains(&format!("TOKEN={secret}\n")));
+        assert!(captured.contains("URL=http://127.0.0.1:19701\n"));
+        assert!(captured.contains("MODEL=connection/cat1/abc\n"));
+        assert!(captured.contains("HAIKU=connection/cat1/abc\n"));
+        assert!(captured.contains("SMALL=connection/cat1/abc\n"));
+        assert!(captured.contains("NONESS=1\n"));
+        assert!(captured.contains("ARGC=3\n"));
+        assert!(captured.contains("ARG=--model\n"));
+        assert!(captured.contains("ARG=connection/cat1/abc\n"));
+        assert!(captured.contains("ARG=--verbose\n"));
+    }
+
+    #[test]
+    fn write_ephemeral_script_canonicalizes_relative_launchers_dir() {
+        let root = TempDirGuard::new("agy-relative-dir");
+        let project = root.path().join("proj");
+        fs::create_dir_all(&project).unwrap();
+        let plan = build_launch_plan(
+            &project,
+            "http://127.0.0.1:19701",
+            "sk-rel-test",
+            None,
+            &[],
+        )
+        .unwrap();
+
+        let rel_dir = PathBuf::from(".").join("target-rel-launchers-test");
+        // Use a non-canonical path with `..` components so we don't mutate process CWD across parallel tests.
+        let non_canonical = root.path().join("sub").join("..").join("launchers");
+        let _ = rel_dir;
+        let script = write_ephemeral_script(&non_canonical, &plan).unwrap();
+        assert!(script.is_absolute());
+        assert!(!script.to_string_lossy().contains(".."));
+        assert!(script.is_file());
+    }
+}
