@@ -1500,10 +1500,11 @@ function reviewedModels(binding) {
 function currentGatewayAccount(s) {
     if (!s?.binding?.node_id) return null;
     const identity = bindingIdentity(s.binding);
-    if (gatewayAccount && gatewayAccount.binding === identity && gatewayAccount.account) {
-        return gatewayAccount.account;
+    if (gatewayAccount && gatewayAccount.binding === identity) {
+        if (gatewayAccount.stale) return null;
+        if (gatewayAccount.account) return gatewayAccount.account;
     }
-    if (ledgerSnapshot && ledgerBinding === identity) {
+    if (ledgerSnapshot && ledgerBinding === identity && !gatewayAccount?.stale) {
         return ledgerSnapshot;
     }
     return null;
@@ -1518,9 +1519,20 @@ function findServerNode(s, account = currentGatewayAccount(s)) {
 }
 
 function resolveServerNodeBlock(s, account = currentGatewayAccount(s)) {
-    if (!s?.binding) return null;
+    if (!s?.binding?.node_id) return null;
     const serverNode = findServerNode(s, account);
-    if (!serverNode) return null;
+    if (!serverNode) {
+        if (Array.isArray(account?.nodes)) {
+            return {
+                kind: 'missing_node',
+                badgeState: 'pending',
+                tone: 'warn',
+                label: '节点状态待核对',
+                summary: '平台账户的节点列表中暂未匹配到当前节点，请核对节点绑定或前往 CAT 控制台确认节点状态。',
+            };
+        }
+        return null;
+    }
     if (serverNode.revoked === true) {
         return {
             kind: 'revoked',
@@ -1536,7 +1548,9 @@ function resolveServerNodeBlock(s, account = currentGatewayAccount(s)) {
             badgeState: 'pending',
             tone: 'warn',
             label: '等待平台审核节点',
-            summary: '当前节点尚未通过 CAT 平台审核，平台审核通过后将自动开始接单。',
+            summary: s.config?.paused
+                ? '等待平台审核节点，审核通过后开启本地接单开关即可接单。'
+                : '当前节点尚未通过 CAT 平台审核，平台审核通过后将自动开始接单。',
         };
     }
     if (!s.config?.paused && serverNode.paused === true) {
@@ -1607,8 +1621,8 @@ function updateOrderCount(s, serverBlock = resolveServerNodeBlock(s)) {
 }
 
 function cacheOrderApprovals(reviews, account, nodeId) {
-    if (!Array.isArray(account.quotes)) throw Error('未能读取平台报价');
-    const approvedQuotes = account.quotes.filter(q => q.node_id === nodeId && q.enabled && q.approved);
+    if (!Array.isArray(account?.quotes)) throw Error('未能读取平台报价');
+    const approvedQuotes = account.quotes.filter(q => q && typeof q === 'object' && q.node_id === nodeId && q.enabled && q.approved);
     reviews.approved = new Set(approvedQuotes.map(q => q.model));
     const approvedBidModels = new Set(approvedQuotes.filter(q => quoteUsesPlatformBid(q)).map(q => q.model));
     for (const model of [...sessionAutoApproved]) {
@@ -1765,13 +1779,8 @@ window.addEventListener('modelcat-runtime', event => {
 function healthText(value, up, down) { return value == null ? '未知' : value ? up : down; }
 
 function isPrivateOnlyNode(s) {
-    if (!s?.binding) return false;
-    const identity = bindingIdentity(s.binding);
-    return Boolean(
-        gatewayAccount
-        && gatewayAccount.binding === identity
-        && gatewayAccount.account?.private_only === true
-    );
+    if (!s?.binding?.node_id) return false;
+    return currentGatewayAccount(s)?.private_only === true;
 }
 
 function renderHomeCatStatus(s) {
@@ -1836,11 +1845,13 @@ function renderWorkspaceRuntime() {
     const s = nodeSnapshot;
     const gateway = s ? (gatewayNames[s.runtime.connection] || '离线') : '未知';
     const serverBlock = resolveServerNodeBlock(s);
+    const isBound = Boolean(s?.binding?.node_id);
     let seller = '未知';
     if (s) {
-        if (serverBlock) seller = serverBlock.label;
+        if (!isBound) seller = '未绑定';
+        else if (serverBlock) seller = serverBlock.label;
         else if (s.config.paused) seller = '已暂停';
-        else if (s.runtime.connection !== 'online') seller = s.binding ? '等待网关' : '未绑定';
+        else if (s.runtime.connection !== 'online') seller = '等待网关';
         else seller = s.available_models.length ? '可接单' : '无可用模型';
     }
     const visuals = window.modelcatVisuals;
@@ -1915,6 +1926,10 @@ function renderWorkspaceRuntime() {
         if (!s) {
             readinessBadge.hidden = true;
             readinessBadge.removeAttribute('data-tone');
+        } else if (!isBound) {
+            readinessBadge.hidden = false;
+            visuals.stateBadge(readinessBadge, 'idle', '未绑定');
+            readinessBadge.removeAttribute('data-tone');
         } else if (serverBlock) {
             readinessBadge.hidden = false;
             visuals.stateBadge(readinessBadge, serverBlock.badgeState, serverBlock.label);
@@ -1922,10 +1937,6 @@ function renderWorkspaceRuntime() {
         } else if (s.config.paused) {
             readinessBadge.hidden = false;
             visuals.stateBadge(readinessBadge, 'paused', '已暂停');
-            readinessBadge.removeAttribute('data-tone');
-        } else if (seller === '未绑定') {
-            readinessBadge.hidden = false;
-            visuals.stateBadge(readinessBadge, 'idle', '未绑定');
             readinessBadge.removeAttribute('data-tone');
         } else if (seller === '等待网关') {
             readinessBadge.hidden = false;
@@ -1949,7 +1960,7 @@ function renderWorkspaceRuntime() {
     }
     const stepBinding = $('#step-binding');
     if (stepBinding && s) {
-        if (!s.binding) {
+        if (!isBound) {
             visuals.stateBadge(stepBinding, 'idle', '待绑定');
             stepBinding.removeAttribute('data-tone');
         } else if (serverBlock) {
@@ -1962,9 +1973,9 @@ function renderWorkspaceRuntime() {
     }
     let summary = '正在读取接单状态';
     if (s) {
-        if (serverBlock) summary = serverBlock.summary;
+        if (!isBound) summary = '绑定平台后即可一键开启接单';
+        else if (serverBlock) summary = serverBlock.summary;
         else if (s.config.paused) summary = '已暂停接收新请求';
-        else if (seller === '未绑定') summary = '绑定平台后即可一键开启接单';
         else if (seller === '等待网关') {
             summary = { connecting: '正在连接平台网关', reconnecting: '网关连接中断，将自动重试', drained: '网关连接已停止' }[s.runtime.connection] || '等待网关就绪';
         } else if (seller === '可接单') {
@@ -3280,6 +3291,7 @@ $('#cat-node-binding-confirm')?.addEventListener('click', async () => {
     syncCatAccountControlsDisabled();
     try {
         await api('/api/bind', catNodeBindingCandidate);
+        invalidateGatewayAccount();
         closeCatNodeBindingPanel();
         for (const id of ['#earnings', '#confirmed', '#pending-earnings']) $(id)?.replaceChildren();
         resetSellerWalletMetrics();
@@ -3356,8 +3368,7 @@ $('#cat-node-binding-unbind')?.addEventListener('click', async () => {
             );
             return;
         }
-        gatewayAccount = undefined;
-        gatewayAccountLoadSeq++;
+        invalidateGatewayAccount();
         catLocalBridgeState = {
             bound: false,
             bound_node_id: null,
@@ -3474,6 +3485,16 @@ function renderRequestSettlement(account, message) {
 }
 
 let gatewayAccount;
+function invalidateGatewayAccount() {
+    gatewayAccount = undefined;
+    gatewayAccountLoadSeq++;
+    ledgerSnapshot = undefined;
+    ledgerBinding = undefined;
+    displayedBillingBinding = undefined;
+    orderReviews = undefined;
+    sessionAutoApproved.clear();
+}
+
 function readGatewayAccount(force = false) {
     const binding = bindingIdentity(nodeSnapshot?.binding);
     if (force || !gatewayAccount || gatewayAccount.binding !== binding) {
@@ -3486,6 +3507,7 @@ function readGatewayAccount(force = false) {
                 return account;
             }
             entry.account = account;
+            entry.stale = false;
             entry.received = Date.now();
             if (nodeSnapshot) {
                 if (nodeSnapshot.binding?.node_id && Array.isArray(account?.quotes)) {
@@ -3500,6 +3522,22 @@ function readGatewayAccount(force = false) {
                 }
             }
             return account;
+        }, error => {
+            if (entry === gatewayAccount && entry.binding === bindingIdentity(nodeSnapshot?.binding)) {
+                entry.account = null;
+                entry.stale = true;
+                entry.lastProbeAt = Date.now();
+                if (nodeSnapshot) {
+                    if (nodeSnapshot.binding?.node_id) {
+                        const reviews = reviewedModels(nodeSnapshot.binding);
+                        reviews.approved = null;
+                        reviews.failed = true;
+                    }
+                    renderWorkspaceRuntime();
+                    if (currentPage === 'seller') renderDiscovered(nodeSnapshot);
+                }
+            }
+            throw error;
         }).finally(() => {
             if (entry.pending === req) entry.pending = null;
         });
@@ -3839,7 +3877,7 @@ function setWithdrawFloorHint(text) {
     el.hidden = false;
 }
 
-const OPEN_INVOICE_STATUSES = new Set(['draft', 'approved', 'paying']);
+const OPEN_INVOICE_STATUSES = new Set(['draft', 'pending', 'approved', 'paying']);
 
 function accountHasOpenInvoice(account) {
     if (!account || typeof account !== 'object') return false;
@@ -3851,24 +3889,28 @@ function accountHasOpenInvoice(account) {
     });
 }
 
+function trimNonEmptyString(value) {
+    if (typeof value !== 'string') return '';
+    return value.trim();
+}
+
 function resolvePayoutDetails(account) {
-    const payout = account?.payout && typeof account.payout === 'object' ? account.payout : {};
-    const seller = account?.seller && typeof account.seller === 'object' ? account.seller : {};
-    const alipay = String(payout.alipay_account || account?.alipay_account || seller.alipay_account || '').trim();
-    const usdtAddr = String(payout.usdt_address || account?.usdt_address || seller.usdt_address || '').trim();
-    const usdtNet = String(payout.usdt_network || account?.usdt_network || seller.usdt_network || '').trim();
-    const payoutRef = String(payout.payout_reference || account?.payout_reference || seller.payout_reference || '').trim();
+    const sources = [
+        account?.payout && typeof account.payout === 'object' ? account.payout : null,
+        account && typeof account === 'object' ? account : null,
+        account?.seller && typeof account.seller === 'object' ? account.seller : null,
+    ].filter(Boolean);
+    const alipay = sources.map(src => trimNonEmptyString(src.alipay_account)).find(Boolean) || '';
+    const usdtSource = sources.find(src => Boolean(trimNonEmptyString(src.usdt_address))) || null;
+    const usdtAddr = usdtSource ? trimNonEmptyString(usdtSource.usdt_address) : '';
+    const usdtNet = usdtSource ? trimNonEmptyString(usdtSource.usdt_network) : '';
+    const payoutRef = sources.map(src => trimNonEmptyString(src.payout_reference)).find(Boolean) || '';
     const parts = [];
     if (alipay) parts.push('支付宝：' + alipay);
     if (usdtAddr) parts.push('USDT' + (usdtNet ? ' (' + usdtNet + ')' : '') + '：' + usdtAddr);
     if (!parts.length && payoutRef) parts.push('收款账号：' + payoutRef);
-    const hasMethod = typeof payout.has_payout_method === 'boolean'
-        ? payout.has_payout_method
-        : typeof account?.has_payout_method === 'boolean'
-            ? account.has_payout_method
-            : typeof seller.has_payout_method === 'boolean'
-                ? seller.has_payout_method
-                : parts.length > 0;
+    const explicitHasMethod = sources.find(src => typeof src.has_payout_method === 'boolean');
+    const hasMethod = explicitHasMethod ? explicitHasMethod.has_payout_method : parts.length > 0;
     return {
         hasMethod,
         label: hasMethod
@@ -4496,9 +4538,7 @@ function renderQuotaGuardCard(snapshot) {
         }
     }
 
-    const activeAccount = gatewayAccount?.binding === bindingIdentity(snapshot?.binding)
-        ? gatewayAccount?.account
-        : ledgerSnapshot;
+    const activeAccount = currentGatewayAccount(snapshot);
     const earnedUsd = computeMonthlyEarningsUsd(activeAccount);
     const cur = accountCurrency(activeAccount) || 'USD';
     const fmtEarned = cur === 'USD' ? `$${earnedUsd.toFixed(2)}` : `${earnedUsd.toFixed(2)} ${cur}`;
@@ -4927,10 +4967,12 @@ function quoteCandidates(snapshot) {
 function gatewayQuoteFor(row, offer) {
     const binding = nodeSnapshot?.binding;
     if (!binding) return null;
-    const known = gatewayAccount?.binding === bindingIdentity(binding) ? gatewayAccount?.account?.quotes : null;
+    const known = gatewayAccount?.binding === bindingIdentity(binding) && !gatewayAccount.stale
+        ? gatewayAccount?.account?.quotes
+        : null;
     if (!Array.isArray(known)) return null;
     const targetModel = offer?.model || row.id;
-    const matches = known.filter(q => q.node_id === binding.node_id && q.enabled && q.model === targetModel);
+    const matches = known.filter(q => q && typeof q === 'object' && q.node_id === binding.node_id && q.enabled && q.model === targetModel);
     return matches.find(q => q.approved) || matches[0] || null;
 }
 
@@ -5031,7 +5073,7 @@ function renderDiscovered(snapshot) {
     const bindingCurrency = String(snapshot?.binding?.currency || 'USD').trim().toUpperCase();
     const masterPaused = Boolean(snapshot?.config?.paused ?? config?.paused);
     const serverBlock = resolveServerNodeBlock(snapshot);
-    const knownQuotes = gatewayAccount?.binding === binding ? (gatewayAccount?.account?.quotes || []) : [];
+    const knownQuotes = (gatewayAccount?.binding === binding && !gatewayAccount.stale ? gatewayAccount?.account?.quotes : null) || [];
     const signature = JSON.stringify([
         binding,
         bindingCurrency,
@@ -5042,7 +5084,7 @@ function renderDiscovered(snapshot) {
         rows,
         config.offers,
         marketPricing.revision,
-        knownQuotes.map(q => [q.model, q.approved, q.enabled, quoteUsesPlatformBid(q)]),
+        knownQuotes.filter(q => q && typeof q === 'object').map(q => [q.model, q.approved, q.enabled, quoteUsesPlatformBid(q)]),
         [...bidTogglingModels],
         [...sessionAutoApproved]
     ]);
@@ -5601,8 +5643,7 @@ if (embedded) {
             const kind = message.kind || 'config';
             if (kind === 'bridge' || kind === 'binding') {
                 if (kind === 'binding') {
-                    gatewayAccount = undefined;
-                    gatewayAccountLoadSeq++;
+                    invalidateGatewayAccount();
                     for (const id of ['#earnings', '#confirmed', '#pending-earnings']) $(id)?.replaceChildren();
                     resetSellerWalletMetrics();
                     window.modelcatConnections?.invalidateCatRelay?.();

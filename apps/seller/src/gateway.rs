@@ -383,7 +383,7 @@ pub(crate) async fn submit_quote_with_bid(
     let status = resp.status();
     if !status.is_success() {
         let status_code = status.as_u16();
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_error_body_bounded(resp, MAX_ERROR_BODY_BYTES).await;
         let message = extract_gateway_error_message(&body).unwrap_or_else(|| {
             format!("网关拒绝报价（HTTP {status_code}），请检查节点绑定与价格配置")
         });
@@ -410,7 +410,7 @@ pub async fn disable_quote(b: &crate::config::Binding, model: &str) -> Result<()
     let status = resp.status();
     if !status.is_success() {
         let status_code = status.as_u16();
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_error_body_bounded(resp, MAX_ERROR_BODY_BYTES).await;
         let message = extract_gateway_error_message(&body)
             .unwrap_or_else(|| format!("网关拒绝关闭报价（HTTP {status_code}）"));
         return Err(anyhow::Error::new(GatewayHttpError {
@@ -492,36 +492,67 @@ impl std::fmt::Display for GatewayHttpError {
 
 impl std::error::Error for GatewayHttpError {}
 
+const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
+const MAX_ERROR_MESSAGE_CHARS: usize = 240;
+
+async fn read_error_body_bounded(mut resp: reqwest::Response, max_bytes: usize) -> String {
+    let mut buf = Vec::with_capacity(max_bytes.min(1024));
+    while buf.len() < max_bytes {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let remaining = max_bytes - buf.len();
+                let take = chunk.len().min(remaining);
+                buf.extend_from_slice(&chunk[..take]);
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn looks_like_html(s: &str) -> bool {
+    let trimmed = s.trim_start();
+    if trimmed.starts_with('<') {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("<!doctype") || lower.contains("<html")
+}
+
+fn sanitize_gateway_error_text(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() || looks_like_html(trimmed) {
+        return None;
+    }
+    Some(trimmed.chars().take(MAX_ERROR_MESSAGE_CHARS).collect())
+}
+
 fn extract_gateway_error_message(body: &str) -> Option<String> {
+    if body.trim().is_empty() {
+        return None;
+    }
     if let Ok(val) = serde_json::from_str::<Value>(body) {
         if let Some(msg) = val
             .get("error")
             .and_then(|e| e.get("message").or(Some(e)))
             .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .and_then(sanitize_gateway_error_text)
         {
-            return Some(msg.to_owned());
+            return Some(msg);
         }
         if let Some(msg) = val
             .get("message")
             .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .and_then(sanitize_gateway_error_text)
         {
-            return Some(msg.to_owned());
+            return Some(msg);
         }
-        if let Some(msg) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            return Some(msg.to_owned());
+        if let Some(msg) = val.as_str().and_then(sanitize_gateway_error_text) {
+            return Some(msg);
         }
         return None;
     }
-    let trimmed = body.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.chars().take(240).collect())
-    }
+    sanitize_gateway_error_text(body)
 }
 
 fn contains_cjk(s: &str) -> bool {
@@ -593,7 +624,7 @@ pub async fn request_withdrawal(b: &crate::config::Binding) -> Result<Value> {
         .await?;
     let status = resp.status().as_u16();
     if !resp.status().is_success() {
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_error_body_bounded(resp, MAX_ERROR_BODY_BYTES).await;
         let raw = extract_gateway_error_message(&body);
         let message = localize_withdrawal_error(status, raw);
         return Err(anyhow::Error::new(GatewayHttpError { status, message }));
@@ -683,6 +714,54 @@ mod tests {
             extract_gateway_error_message("plain text gateway error"),
             Some("plain text gateway error".into())
         );
+        assert_eq!(
+            extract_gateway_error_message("<!DOCTYPE html><html><body>502 Bad Gateway</body></html>"),
+            None
+        );
+        assert_eq!(
+            extract_gateway_error_message("  <html><head><title>502</title></head></html>"),
+            None
+        );
+        assert_eq!(
+            extract_gateway_error_message("prefix <!doctype html><body>err</body>"),
+            None
+        );
+        let long_msg = "x".repeat(300);
+        let capped = extract_gateway_error_message(&json!({ "error": long_msg }).to_string())
+            .expect("capped message");
+        assert_eq!(capped.chars().count(), MAX_ERROR_MESSAGE_CHARS);
+    }
+
+    #[tokio::test]
+    async fn submit_quote_html_502_body_uses_clean_fallback() {
+        let html_body = format!(
+            "<!DOCTYPE html><html><head><title>502 Bad Gateway</title></head><body><h1>502 Bad Gateway</h1>{}</body></html>",
+            "<!-- pad -->".repeat(1200)
+        );
+        let router = Router::new().route(
+            "/market/api/node/quotes",
+            post(move || {
+                let body = html_body.clone();
+                async move { (StatusCode::BAD_GATEWAY, body) }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let err = submit_quote_with_bid(&test_binding(base_url), &test_offer(), true, None)
+            .await
+            .unwrap_err();
+        let http = err.downcast_ref::<GatewayHttpError>().unwrap();
+        assert_eq!(http.status, 502);
+        let msg = err.to_string();
+        assert!(msg.contains("网关拒绝报价（HTTP 502）"), "got: {msg}");
+        assert!(!msg.contains('<') && !msg.contains("html"), "leaked HTML: {msg}");
+
+        server.abort();
     }
 
     #[tokio::test]

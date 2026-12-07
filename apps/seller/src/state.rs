@@ -460,9 +460,13 @@ impl App {
                     self.clear_pending_quote_disable(&model);
                 }
                 Err(err) => {
+                    let gateway_status = err
+                        .downcast_ref::<crate::gateway::GatewayHttpError>()
+                        .map(|e| e.status);
                     tracing::warn!(
                         model = %model,
                         context,
+                        gateway_status = ?gateway_status,
                         error = %err,
                         "CAT quote disable failed; queued for retry"
                     );
