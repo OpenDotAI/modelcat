@@ -7,9 +7,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     cmp::Ordering,
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
+    ffi::OsString,
     fs,
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering as AtomicOrdering},
     time::{Duration, Instant},
@@ -35,6 +36,10 @@ pub const MAX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Maximum total uncompressed bytes allowed during tar.gz extraction (256 MiB).
 pub const MAX_EXTRACTED_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Maximum total decompressed gzip stream bytes allowed before aborting (256 MiB).
+/// Guards against PAX header / zero-block decompression bombs that bypass per-file limits.
+pub const MAX_DECOMPRESSED_STREAM_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Maximum total entries allowed inside a single update tar.gz archive.
 pub const MAX_EXTRACTED_ENTRIES: usize = 4096;
@@ -100,6 +105,9 @@ pub struct UpdateCheckReport {
     pub current_version: String,
     pub latest_version: Option<String>,
     pub update_available: bool,
+    pub platform_supported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset_sha256: Option<String>,
     pub target: String,
     pub install_kind: String,
     pub can_apply: bool,
@@ -109,6 +117,44 @@ pub struct UpdateCheckReport {
     pub checked_at: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// Optional pinning & verification parameters when applying an update.
+#[derive(Clone, Debug)]
+pub struct ApplyOptions {
+    /// If set, abort if the fetched manifest version no longer matches what the user confirmed.
+    pub expected_version: Option<String>,
+    /// If set, abort if the fetched asset SHA-256 no longer matches what the user confirmed.
+    pub expected_sha256: Option<String>,
+    /// On macOS, verify staged `ModelCat.app` via `/usr/bin/codesign --verify --deep --strict`.
+    /// Always `true` in production; may be set `false` only for synthetic mock-bundle tests.
+    pub verify_codesign: bool,
+}
+
+impl Default for ApplyOptions {
+    fn default() -> Self {
+        Self {
+            expected_version: None,
+            expected_sha256: None,
+            verify_codesign: true,
+        }
+    }
+}
+
+/// Typed error returned when another process or task already holds the update apply lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpdateInProgressError;
+
+impl std::fmt::Display for UpdateInProgressError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("正在下载并安装更新，请稍候")
+    }
+}
+
+impl std::error::Error for UpdateInProgressError {}
+
+pub fn is_update_in_progress_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<UpdateInProgressError>().is_some()
 }
 
 #[derive(Clone, Debug)]
@@ -211,22 +257,22 @@ pub fn current_target() -> &'static str {
     {
         "x86_64-apple-darwin"
     }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
     {
         "x86_64-unknown-linux-gnu"
     }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(all(target_os = "linux", target_arch = "aarch64", target_env = "gnu"))]
     {
         "aarch64-unknown-linux-gnu"
     }
     #[cfg(not(any(
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "macos", target_arch = "x86_64"),
-        all(target_os = "linux", target_arch = "x86_64"),
-        all(target_os = "linux", target_arch = "aarch64")
+        all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"),
+        all(target_os = "linux", target_arch = "aarch64", target_env = "gnu")
     )))]
     {
-        "unsupported"
+        "unknown"
     }
 }
 
@@ -316,36 +362,50 @@ struct ParsedVersion {
 
 fn parse_version(raw: &str) -> Result<ParsedVersion> {
     let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty() && trimmed.is_ascii(),
+        "invalid version string {raw:?}"
+    );
     let stripped = trimmed
         .strip_prefix('v')
         .or_else(|| trimmed.strip_prefix('V'))
         .unwrap_or(trimmed);
-    ensure!(!stripped.is_empty(), "empty version string");
+    ensure!(
+        !stripped.is_empty()
+            && stripped
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'),
+        "invalid version characters in {raw:?}"
+    );
 
-    // Ignore SemVer build metadata (+...) for precedence comparison.
-    let without_meta = stripped.split('+').next().unwrap_or(stripped);
-    let (core, suffix) = match without_meta.split_once('-') {
+    let (core, suffix) = match stripped.split_once('-') {
         Some((c, s)) => (c, Some(s)),
-        None => (without_meta, None),
+        None => (stripped, None),
     };
 
     let mut nums = core.split('.');
-    let major: u64 = nums
-        .next()
-        .context("missing major version")?
+    let major_str = nums.next().context("missing major version")?;
+    let minor_str = nums.next().context("missing minor version")?;
+    let patch_str = nums.next().context("missing patch version")?;
+    ensure!(
+        nums.next().is_none(),
+        "too many version components in {raw:?}"
+    );
+    for part in [major_str, minor_str, patch_str] {
+        ensure!(
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()),
+            "invalid numeric version component in {raw:?}"
+        );
+    }
+    let major: u64 = major_str
         .parse()
         .with_context(|| format!("invalid major version in {raw:?}"))?;
-    let minor: u64 = nums
-        .next()
-        .unwrap_or("0")
+    let minor: u64 = minor_str
         .parse()
         .with_context(|| format!("invalid minor version in {raw:?}"))?;
-    let patch: u64 = nums
-        .next()
-        .unwrap_or("0")
+    let patch: u64 = patch_str
         .parse()
         .with_context(|| format!("invalid patch version in {raw:?}"))?;
-    ensure!(nums.next().is_none(), "too many version components in {raw:?}");
 
     let track = match suffix {
         None => ReleaseTrack::Release(0),
@@ -378,8 +438,15 @@ fn parse_prerelease_idents(s: &str) -> Result<Vec<PreIdent>> {
     let mut out = Vec::new();
     for part in s.split('.') {
         ensure!(!part.is_empty(), "empty prerelease identifier in {s:?}");
+        ensure!(
+            part.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+            "invalid prerelease identifier in {s:?}"
+        );
         if part.bytes().all(|b| b.is_ascii_digit()) {
-            let n: u64 = part.parse().with_context(|| format!("invalid numeric prerelease {part:?}"))?;
+            let n: u64 = part
+                .parse()
+                .with_context(|| format!("invalid numeric prerelease {part:?}"))?;
             out.push(PreIdent::Num(n));
         } else {
             out.push(PreIdent::Alpha(part.to_owned()));
@@ -388,15 +455,69 @@ fn parse_prerelease_idents(s: &str) -> Result<Vec<PreIdent>> {
     Ok(out)
 }
 
-/// Compare two ModelCat version strings.
+/// Compare two ModelCat version strings strictly (no lexicographic fallback).
 ///
 /// Treats `-build.<N>` as a post-release build counter (`0.2.0 < 0.2.0-build.2 < 0.2.0-build.10 < 0.2.1`)
 /// while preserving SemVer 2.0 ordering for other prereleases (`0.2.1-rc.1 < 0.2.1`).
-pub fn compare_versions(a: &str, b: &str) -> Ordering {
-    match (parse_version(a), parse_version(b)) {
-        (Ok(pa), Ok(pb)) => pa.cmp(&pb),
-        _ => a.trim().cmp(b.trim()),
+pub fn compare_versions(a: &str, b: &str) -> Result<Ordering> {
+    let pa = parse_version(a)?;
+    let pb = parse_version(b)?;
+    Ok(pa.cmp(&pb))
+}
+
+/// Strip ANSI escape sequences and non-printable control characters (keeping `\n` and `\t`)
+/// from untrusted release notes before printing to a terminal.
+pub fn sanitize_terminal_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    // CSI: parameter bytes 0x30..=0x3F, intermediate 0x20..=0x2F, final 0x40..=0x7E
+                    while let Some(c) = chars.next() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    // OSC: terminated by BEL (\x07) or ST (\x1b\\)
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(next) if ('@'..='_').contains(&next) => {
+                    chars.next();
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if ch == '\u{009b}' {
+            // 8-bit CSI
+            while let Some(c) = chars.next() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+            continue;
+        }
+        if ch == '\n' || ch == '\t' {
+            out.push(ch);
+        } else if !ch.is_control() {
+            out.push(ch);
+        }
     }
+    out
 }
 
 /// Construct the canonical Ed25519 signing message binding version, target, kind, and archive SHA-256.
@@ -461,6 +582,29 @@ fn is_loopback_host(host: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
+fn decode_url_segment(seg: &str) -> Result<String> {
+    let bytes = seg.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            ensure!(i + 2 < bytes.len(), "更新地址包含非法百分号编码");
+            let hi = (bytes[i + 1] as char)
+                .to_digit(16)
+                .context("更新地址包含非法百分号编码")?;
+            let lo = (bytes[i + 2] as char)
+                .to_digit(16)
+                .context("更新地址包含非法百分号编码")?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).context("更新地址路径编码无效")
+}
+
 /// Strictly validate an update manifest or artifact download URL against the allowed HTTPS hosts.
 ///
 /// `allow_loopback` is ALWAYS `false` in production and may only be enabled in tests.
@@ -495,18 +639,26 @@ pub fn validate_update_url(raw: &str, allow_loopback: bool) -> Result<reqwest::U
         "更新地址不允许使用非标准端口"
     );
 
-    let path_has_dotdot = url
-        .path_segments()
-        .is_some_and(|mut segs| segs.any(|s| s == ".." || s.eq_ignore_ascii_case("%2e%2e")));
-    ensure!(!path_has_dotdot, "更新地址路径非法");
+    if let Some(segs) = url.path_segments() {
+        for seg in segs {
+            let decoded = decode_url_segment(seg)?;
+            ensure!(
+                decoded != ".."
+                    && !decoded.contains('/')
+                    && !decoded.contains('\\')
+                    && !decoded.contains('\0'),
+                "更新地址路径非法"
+            );
+        }
+    }
 
     match host.as_str() {
         "github.com" => {
             ensure!(
                 url.path()
                     .to_ascii_lowercase()
-                    .starts_with("/opendotai/modelcat/"),
-                "GitHub 更新地址必须属于 OpenDotAI/modelcat 仓库"
+                    .starts_with("/opendotai/modelcat/releases/"),
+                "GitHub 更新地址必须属于 OpenDotAI/modelcat Releases"
             );
         }
         "objects.githubusercontent.com"
@@ -700,6 +852,126 @@ impl Drop for CleanupDir {
     }
 }
 
+fn create_private_dir(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(path)
+            .with_context(|| format!("无法创建私密临时目录 {}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(path)
+            .with_context(|| format!("无法创建临时目录 {}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn fsync_dir(dir: &Path) {
+    #[cfg(unix)]
+    {
+        if let Ok(d) = fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+}
+
+/// Cross-process non-blocking advisory file lock (`flock`) stored at `<parent_dir>/.modelcat-update.lock`.
+/// Guarantees Desktop Tauri, HTTP API, and CLI `modelcat update` share ONE single-flight mutex.
+pub struct CrossProcessUpdateLock {
+    _file: fs::File,
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn flock(fd: std::ffi::c_int, operation: std::ffi::c_int) -> std::ffi::c_int;
+}
+
+#[cfg(unix)]
+const LOCK_EX: std::ffi::c_int = 2;
+#[cfg(unix)]
+const LOCK_NB: std::ffi::c_int = 4;
+
+pub fn acquire_cross_process_lock(parent_dir: &Path) -> Result<CrossProcessUpdateLock> {
+    let lock_path = parent_dir.join(".modelcat-update.lock");
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts
+        .open(&lock_path)
+        .with_context(|| format!("无法打开更新锁文件 {}", lock_path.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: `file.as_raw_fd()` is a valid open file descriptor owned by `file`.
+        let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                return Err(anyhow::Error::new(UpdateInProgressError));
+            }
+            return Err(err).context("无法获取更新进程锁");
+        }
+    }
+
+    Ok(CrossProcessUpdateLock { _file: file })
+}
+
+struct LimitedDecompressReader<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R> LimitedDecompressReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            remaining: limit,
+        }
+    }
+}
+
+impl<R: Read> Read for LimitedDecompressReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            let mut probe = [0u8; 1];
+            let n = self.inner.read(&mut probe)?;
+            if n > 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "更新压缩包解压流体积超过安全上限",
+                ));
+            }
+            return Ok(0);
+        }
+        let max_to_read = (buf.len() as u64).min(self.remaining.saturating_add(1)) as usize;
+        let n = self.inner.read(&mut buf[..max_to_read])?;
+        if (n as u64) > self.remaining {
+            self.remaining = 0;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "更新压缩包解压流体积超过安全上限",
+            ));
+        }
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
 fn sanitize_tar_rel_path(path: &Path) -> Result<PathBuf> {
     ensure!(!path.is_absolute(), "更新包包含非法绝对路径");
     let mut clean = PathBuf::new();
@@ -765,13 +1037,119 @@ fn ensure_no_symlink_ancestors(root: &Path, rel: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Safely extract a `.tar.gz` archive into `dest_dir` in pure Rust, rejecting path traversal,
-/// absolute paths, escaping symlinks, hardlinks, special files, and decompression bombs.
-pub fn safe_extract_targz(archive_path: &Path, dest_dir: &Path) -> Result<()> {
-    fs::create_dir_all(dest_dir)?;
-    let file = fs::File::open(archive_path).context("无法打开更新压缩包")?;
-    let gz = GzDecoder::new(file);
-    let mut archive = Archive::new(gz);
+const MAX_SYMLINK_HOPS: usize = 16;
+
+fn resolve_within_boundary(boundary_root: &Path, start_rel: &Path) -> Result<PathBuf> {
+    let mut queue: VecDeque<OsString> = VecDeque::new();
+    for comp in start_rel.components() {
+        match comp {
+            Component::Normal(seg) => queue.push_back(seg.to_os_string()),
+            Component::CurDir => {}
+            Component::ParentDir => queue.push_back(OsString::from("..")),
+            Component::RootDir | Component::Prefix(_) => {
+                bail!("更新包包含指向外部绝对路径的符号链接");
+            }
+        }
+    }
+
+    let mut current: Vec<OsString> = Vec::new();
+    let mut hops: usize = 0;
+
+    while let Some(seg) = queue.pop_front() {
+        if seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if current.pop().is_none() {
+                bail!("更新包包含越界符号链接");
+            }
+            continue;
+        }
+        current.push(seg);
+        let mut candidate = boundary_root.to_path_buf();
+        for part in &current {
+            candidate.push(part);
+        }
+        match fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                hops += 1;
+                ensure!(hops <= MAX_SYMLINK_HOPS, "更新包包含循环或过深的符号链接");
+                let target = fs::read_link(&candidate).context("读取符号链接目标失败")?;
+                ensure!(
+                    !target.is_absolute(),
+                    "更新包包含指向外部绝对路径的符号链接"
+                );
+                current.pop();
+                let mut expanded: Vec<OsString> = Vec::new();
+                for comp in target.components() {
+                    match comp {
+                        Component::Normal(s) => expanded.push(s.to_os_string()),
+                        Component::CurDir => {}
+                        Component::ParentDir => expanded.push(OsString::from("..")),
+                        Component::RootDir | Component::Prefix(_) => {
+                            bail!("更新包包含指向外部绝对路径的符号链接");
+                        }
+                    }
+                }
+                for s in expanded.into_iter().rev() {
+                    queue.push_front(s);
+                }
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+
+    let mut resolved = PathBuf::new();
+    for part in current {
+        resolved.push(part);
+    }
+    Ok(resolved)
+}
+
+fn validate_symlink_chains_within_root(walk_dir: &Path, boundary_root: &Path) -> Result<()> {
+    let mut stack = vec![walk_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry_res in fs::read_dir(&dir)? {
+            let entry = entry_res?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                let rel = path
+                    .strip_prefix(boundary_root)
+                    .context("符号链接不在预期根目录内")?;
+                resolve_within_boundary(boundary_root, rel)?;
+            } else if meta.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Safely extract a `.tar.gz` archive into `dest_dir` from an already-opened verified reader
+/// (avoiding pathname reopen TOCTOU), rejecting path traversal, absolute paths, escaping/chained/cyclic
+/// symlinks, hardlinks, special files, and gzip/PAX decompression bombs.
+pub fn safe_extract_targz_from_reader<R: Read>(reader: R, dest_dir: &Path) -> Result<()> {
+    safe_extract_targz_from_reader_with_limit(reader, dest_dir, MAX_DECOMPRESSED_STREAM_BYTES)
+}
+
+fn safe_extract_targz_from_reader_with_limit<R: Read>(
+    reader: R,
+    dest_dir: &Path,
+    max_stream_bytes: u64,
+) -> Result<()> {
+    if !dest_dir.exists() {
+        if let Some(parent) = dest_dir.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        create_private_dir(dest_dir)?;
+    }
+
+    let gz = GzDecoder::new(reader);
+    let limited = LimitedDecompressReader::new(gz, max_stream_bytes);
+    let mut archive = Archive::new(limited);
     archive.set_preserve_permissions(false);
     archive.set_unpack_xattrs(false);
 
@@ -862,6 +1240,11 @@ pub fn safe_extract_targz(archive_path: &Path, dest_dir: &Path) -> Result<()> {
                     }
                 }
                 ensure_no_symlink_ancestors(dest_dir, &rel_path)?;
+                ensure!(
+                    fs::symlink_metadata(&out_path).is_err(),
+                    "更新包包含重复的路径条目：{}",
+                    rel_path.display()
+                );
                 #[cfg(unix)]
                 {
                     std::os::unix::fs::symlink(&link_target, &out_path).with_context(|| {
@@ -881,6 +1264,111 @@ pub fn safe_extract_targz(archive_path: &Path, dest_dir: &Path) -> Result<()> {
             }
         }
     }
+
+    // Drain any trailing compressed bytes through the same LimitedDecompressReader so trailing
+    // zero-block / gzip bombs appended after tar EOF blocks are also rejected.
+    let mut tail = archive.into_inner();
+    std::io::copy(&mut tail, &mut std::io::sink())
+        .context("更新压缩包解压流体积超过安全上限")?;
+
+    // Resolve all extracted symlinks multi-hop to catch chained escapes and cycles.
+    validate_symlink_chains_within_root(dest_dir, dest_dir)?;
+
+    Ok(())
+}
+
+/// Safely extract a `.tar.gz` archive path into `dest_dir`.
+pub fn safe_extract_targz(archive_path: &Path, dest_dir: &Path) -> Result<()> {
+    let file = fs::File::open(archive_path).context("无法打开更新压缩包")?;
+    safe_extract_targz_from_reader(file, dest_dir)
+}
+
+fn extract_plist_string_value<'a>(plist_xml: &'a str, key: &str) -> Option<&'a str> {
+    let key_tag = format!("<key>{key}</key>");
+    let idx = plist_xml.find(&key_tag)?;
+    let after_key = plist_xml[idx + key_tag.len()..].trim_start();
+    let rest = after_key.strip_prefix("<string>")?;
+    let end = rest.find("</string>")?;
+    Some(rest[..end].trim())
+}
+
+/// Validate a staged macOS `.app` bundle before swapping it into place.
+pub fn validate_macos_app_bundle(staged_app: &Path, verify_codesign: bool) -> Result<()> {
+    let staged_meta =
+        fs::symlink_metadata(staged_app).context("更新包中未找到 ModelCat.app")?;
+    ensure!(
+        staged_meta.is_dir() && !staged_meta.file_type().is_symlink(),
+        "更新包中的 ModelCat.app 结构无效"
+    );
+
+    for rel_dir in ["Contents", "Contents/MacOS"] {
+        let dir_path = staged_app.join(rel_dir);
+        let meta = fs::symlink_metadata(&dir_path)
+            .with_context(|| format!("更新包中缺少 ModelCat.app/{rel_dir}"))?;
+        ensure!(
+            meta.is_dir() && !meta.file_type().is_symlink(),
+            "更新包中的 ModelCat.app/{rel_dir} 不是合法目录"
+        );
+    }
+
+    let plist_path = staged_app.join("Contents/Info.plist");
+    let plist_meta = fs::symlink_metadata(&plist_path)
+        .context("更新包中缺少 ModelCat.app/Contents/Info.plist")?;
+    ensure!(
+        plist_meta.is_file() && !plist_meta.file_type().is_symlink(),
+        "更新包中的 Info.plist 文件无效"
+    );
+    let plist_text = fs::read_to_string(&plist_path).context("无法读取更新包中的 Info.plist")?;
+    let cf_exec = extract_plist_string_value(&plist_text, "CFBundleExecutable")
+        .context("更新包 Info.plist 缺少 CFBundleExecutable")?;
+    ensure!(
+        cf_exec == "modelcat",
+        "更新包 Info.plist 的 CFBundleExecutable 不合法：{cf_exec:?}"
+    );
+    let cf_id = extract_plist_string_value(&plist_text, "CFBundleIdentifier")
+        .context("更新包 Info.plist 缺少 CFBundleIdentifier")?;
+    ensure!(
+        !cf_id.is_empty(),
+        "更新包 Info.plist 的 CFBundleIdentifier 为空"
+    );
+
+    let staged_bin = staged_app.join("Contents/MacOS/modelcat");
+    let bin_meta = fs::symlink_metadata(&staged_bin)
+        .context("更新包中缺少 ModelCat.app/Contents/MacOS/modelcat")?;
+    ensure!(
+        bin_meta.is_file() && !bin_meta.file_type().is_symlink() && bin_meta.len() > 0,
+        "更新包中的主程序文件无效"
+    );
+
+    // Ensure every symlink inside ModelCat.app resolves strictly within ModelCat.app itself.
+    validate_symlink_chains_within_root(staged_app, staged_app)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (bin_meta.permissions().mode() & 0o111) != 0o111 {
+            fs::set_permissions(&staged_bin, fs::Permissions::from_mode(0o755))?;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    if verify_codesign {
+        let output = std::process::Command::new("/usr/bin/codesign")
+            .args(["--verify", "--deep", "--strict"])
+            .arg(staged_app)
+            .output()
+            .context("无法执行 macOS codesign 校验")?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!(
+                "更新包代码签名校验失败，已中止安装：{}",
+                stderr.trim()
+            );
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    let _ = verify_codesign;
 
     Ok(())
 }
@@ -903,6 +1391,7 @@ pub fn atomic_swap_with_rollback(target_path: &Path, staged_path: &Path, is_dir:
 
     if let Err(swap_err) = fs::rename(staged_path, target_path) {
         let restore_res = fs::rename(&backup_path, target_path);
+        fsync_dir(parent);
         if let Err(restore_err) = restore_res {
             bail!(
                 "替换更新失败（{swap_err}），且恢复备份失败（{restore_err}）；备份仍保留在 {}",
@@ -911,6 +1400,7 @@ pub fn atomic_swap_with_rollback(target_path: &Path, staged_path: &Path, is_dir:
         }
         return Err(swap_err).context("替换新版本失败，已自动恢复原版本");
     }
+    fsync_dir(parent);
 
     // Best-effort cleanup of backup after successful atomic swap.
     let cleanup = if is_dir {
@@ -928,13 +1418,53 @@ pub fn atomic_swap_with_rollback(target_path: &Path, staged_path: &Path, is_dir:
     Ok(())
 }
 
+/// Replace a macOS `.app` bundle atomically. On macOS APFS/HFS+, prefers `renamex_np(..., RENAME_SWAP)`
+/// for a zero-gap atomic directory exchange (the previous bundle lands at `staged_path` inside the
+/// private staging dir and is cleaned up automatically), falling back to `atomic_swap_with_rollback`
+/// if the filesystem does not support `RENAME_SWAP`.
+fn swap_macos_app(target_app: &Path, staged_app: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        extern "C" {
+            fn renamex_np(
+                from: *const std::ffi::c_char,
+                to: *const std::ffi::c_char,
+                flags: std::ffi::c_uint,
+            ) -> std::ffi::c_int;
+        }
+        const RENAME_SWAP: std::ffi::c_uint = 0x0000_0002;
+        if let (Ok(from_c), Ok(to_c)) = (
+            CString::new(staged_app.as_os_str().as_bytes()),
+            CString::new(target_app.as_os_str().as_bytes()),
+        ) {
+            // SAFETY: both pointers are valid NUL-terminated C strings.
+            let rc = unsafe { renamex_np(from_c.as_ptr(), to_c.as_ptr(), RENAME_SWAP) };
+            if rc == 0 {
+                if let Some(parent) = target_app.parent() {
+                    fsync_dir(parent);
+                }
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            let raw = err.raw_os_error();
+            // Fallback only when filesystem doesn't support RENAME_SWAP (ENOTSUP=45, EINVAL=22).
+            if !matches!(raw, Some(45) | Some(22)) {
+                return Err(err).context("原子交换 ModelCat.app 失败");
+            }
+        }
+    }
+    atomic_swap_with_rollback(target_app, staged_app, true)
+}
+
 /// Evaluate whether an update can be applied for the given install target and platform asset.
 fn evaluate_apply_eligibility(
     install_target: &InstallTarget,
     asset: Option<&PlatformAsset>,
 ) -> (bool, Option<String>) {
     let Some(asset) = asset else {
-        return (false, Some("当前平台暂未发布可用安装包".into()));
+        return (false, Some("当前平台暂未发布更新包".into()));
     };
     let expected = install_target.expected_kind();
     if asset.kind != expected {
@@ -978,6 +1508,8 @@ pub async fn check_for_update_report(manifest_url_override: Option<&str>) -> Upd
             current_version: current,
             latest_version: None,
             update_available: false,
+            platform_supported: target != "unknown",
+            asset_sha256: None,
             target,
             install_kind,
             can_apply: false,
@@ -1014,8 +1546,9 @@ pub async fn check_for_update_with_options(
         )?;
     }
 
-    let update_available = asset.is_some()
-        && compare_versions(&manifest.version, current_ver) == Ordering::Greater;
+    let platform_supported = asset.is_some();
+    let update_available = platform_supported
+        && compare_versions(&manifest.version, current_ver)? == Ordering::Greater;
     let (install_kind, can_apply, cannot_apply_reason) = match install_target {
         Some(it) => {
             let (ok, reason) = evaluate_apply_eligibility(it, asset);
@@ -1032,6 +1565,8 @@ pub async fn check_for_update_with_options(
         current_version: current_ver.to_owned(),
         latest_version: Some(manifest.version),
         update_available,
+        platform_supported,
+        asset_sha256: asset.map(|a| a.sha256.trim().to_ascii_lowercase()),
         target: target.to_owned(),
         install_kind,
         can_apply,
@@ -1045,11 +1580,18 @@ pub async fn check_for_update_with_options(
 
 /// Download, cryptographically verify (SHA-256 + Ed25519), extract, and atomically install
 /// the latest release using the compiled-in production public key.
-pub async fn apply_update(manifest_url_override: Option<&str>) -> Result<ApplyOutcome> {
+pub async fn apply_update(
+    manifest_url_override: Option<&str>,
+    options: ApplyOptions,
+) -> Result<ApplyOutcome> {
     let manifest_url = resolve_manifest_url(manifest_url_override);
     let current = current_version();
     let target = current_target();
     let install_target = detect_install_target()?;
+    let prod_options = ApplyOptions {
+        verify_codesign: true,
+        ..options
+    };
     apply_update_with_options(
         &manifest_url,
         current,
@@ -1057,6 +1599,7 @@ pub async fn apply_update(manifest_url_override: Option<&str>) -> Result<ApplyOu
         &install_target,
         DEFAULT_UPDATE_PUBLIC_KEY_B64,
         false,
+        &prod_options,
     )
     .await
 }
@@ -1069,15 +1612,53 @@ pub async fn apply_update_with_options(
     install_target: &InstallTarget,
     public_key_b64: &str,
     allow_loopback: bool,
+    options: &ApplyOptions,
 ) -> Result<ApplyOutcome> {
+    if let Err(reason) = check_install_writability(install_target) {
+        bail!("{reason}");
+    }
+
+    let parent_dir = install_target
+        .parent_dir()
+        .context("无法确定安装目录")?;
+
+    // Acquire cross-process non-blocking file lock BEFORE fetching manifest and rechecking version,
+    // so Desktop, HTTP API, and CLI share one authoritative single-flight mutex.
+    let _process_lock = acquire_cross_process_lock(parent_dir)?;
+
     let manifest = fetch_manifest(manifest_url, allow_loopback).await?;
     let asset = manifest
         .platforms
         .get(target)
-        .with_context(|| format!("当前平台（{target}）暂未发布可用更新包"))?;
+        .with_context(|| format!("当前平台（{target}）暂未发布更新包"))?;
 
-    if compare_versions(&manifest.version, current_ver) != Ordering::Greater {
+    if compare_versions(&manifest.version, current_ver)? != Ordering::Greater {
         bail!("当前已是最新版本（v{}）", current_ver.trim_start_matches('v'));
+    }
+
+    if let Some(exp_ver) = options
+        .expected_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let got_clean = manifest.version.trim().trim_start_matches(['v', 'V']);
+        let exp_clean = exp_ver.trim_start_matches(['v', 'V']);
+        ensure!(
+            got_clean == exp_clean,
+            "最新版本已变更为 v{got_clean}（预期 v{exp_clean}），请重新检查更新后再确认"
+        );
+    }
+    if let Some(exp_sha) = options
+        .expected_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        ensure!(
+            asset.sha256.trim().eq_ignore_ascii_case(exp_sha),
+            "更新包校验摘要已变更，请重新检查更新后再确认"
+        );
     }
 
     let (can_apply, reason) = evaluate_apply_eligibility(install_target, Some(asset));
@@ -1099,16 +1680,13 @@ pub async fn apply_update_with_options(
         public_key_b64,
     )?;
 
-    let parent_dir = install_target
-        .parent_dir()
-        .context("无法确定安装目录")?;
     let staging_dir = parent_dir.join(format!(".modelcat-update-staging-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&staging_dir)
+    create_private_dir(&staging_dir)
         .with_context(|| format!("无法在 {} 创建临时更新目录", parent_dir.display()))?;
     let _cleanup = CleanupDir(staging_dir.clone());
 
     let archive_path = staging_dir.join("archive.tar.gz");
-    let actual_sha256 =
+    let (archive_file, actual_sha256) =
         download_archive_and_hash(&asset.url, &archive_path, allow_loopback).await?;
 
     // Verify BOTH SHA-256 and Ed25519 signature over the ACTUAL downloaded bytes before extracting.
@@ -1125,31 +1703,15 @@ pub async fn apply_update_with_options(
         public_key_b64,
     )?;
 
+    // Extract directly from the already-opened verified file descriptor (zero pathname reopen TOCTOU).
     let extracted_dir = staging_dir.join("extracted");
-    safe_extract_targz(&archive_path, &extracted_dir)?;
+    safe_extract_targz_from_reader(archive_file, &extracted_dir)?;
 
     let restart_target = match install_target {
         InstallTarget::MacApp { app_path, .. } => {
             let staged_app = extracted_dir.join("ModelCat.app");
-            let staged_meta = fs::symlink_metadata(&staged_app)
-                .context("更新包中未找到 ModelCat.app")?;
-            ensure!(
-                staged_meta.is_dir() && !staged_meta.file_type().is_symlink(),
-                "更新包中的 ModelCat.app 结构无效"
-            );
-            let staged_bin = staged_app.join("Contents/MacOS/modelcat");
-            let bin_meta = fs::symlink_metadata(&staged_bin)
-                .context("更新包中缺少 ModelCat.app/Contents/MacOS/modelcat")?;
-            ensure!(
-                bin_meta.is_file() && !bin_meta.file_type().is_symlink(),
-                "更新包中的主程序文件无效"
-            );
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&staged_bin, fs::Permissions::from_mode(0o755))?;
-            }
-            atomic_swap_with_rollback(app_path, &staged_app, true)?;
+            validate_macos_app_bundle(&staged_app, options.verify_codesign)?;
+            swap_macos_app(app_path, &staged_app)?;
             RestartTarget::MacApp(app_path.clone())
         }
         InstallTarget::UnixBinary { exe_path } => {
@@ -1157,7 +1719,7 @@ pub async fn apply_update_with_options(
             let bin_meta = fs::symlink_metadata(&staged_bin)
                 .context("更新包中未找到 modelcat 可执行文件")?;
             ensure!(
-                bin_meta.is_file() && !bin_meta.file_type().is_symlink(),
+                bin_meta.is_file() && !bin_meta.file_type().is_symlink() && bin_meta.len() > 0,
                 "更新包中的 modelcat 文件无效"
             );
             #[cfg(unix)]
@@ -1165,7 +1727,13 @@ pub async fn apply_update_with_options(
                 use std::os::unix::fs::PermissionsExt;
                 fs::set_permissions(&staged_bin, fs::Permissions::from_mode(0o755))?;
             }
-            atomic_swap_with_rollback(exe_path, &staged_bin, false)?;
+            if let Ok(f) = fs::File::open(&staged_bin) {
+                let _ = f.sync_all();
+            }
+            // Single POSIX atomic rename directly over `exe_path` — zero window where binary is missing.
+            fs::rename(&staged_bin, exe_path)
+                .with_context(|| format!("无法原子替换 {}", exe_path.display()))?;
+            fsync_dir(parent_dir);
             RestartTarget::Binary(exe_path.clone())
         }
     };
@@ -1181,15 +1749,20 @@ async fn download_archive_and_hash(
     url: &str,
     dest_path: &Path,
     allow_loopback: bool,
-) -> Result<String> {
+) -> Result<(fs::File, String)> {
     let resp = get_following_allowed_redirects(url, allow_loopback, ARCHIVE_TIMEOUT).await?;
     if let Some(len) = resp.content_length() {
         ensure!(len <= MAX_ARCHIVE_BYTES, "更新包体积超过安全上限（128 MiB）");
     }
 
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
         .open(dest_path)
         .context("无法创建更新包临时文件")?;
     let mut hasher = Sha256::new();
@@ -1207,19 +1780,25 @@ async fn download_archive_and_hash(
         file.write_all(&chunk).context("写入更新包临时文件失败")?;
     }
     file.flush().context("刷新更新包临时文件失败")?;
+    file.sync_all().context("落盘更新包临时文件失败")?;
+    file.seek(SeekFrom::Start(0))
+        .context("重置更新包文件指针失败")?;
 
-    Ok(hex_encode(&hasher.finalize()))
+    Ok((file, hex_encode(&hasher.finalize())))
 }
 
-/// Schedule a detached macOS `.app` relaunch strictly via LaunchServices (`/usr/bin/open -n -a`).
+/// Schedule a detached macOS `.app` relaunch strictly via LaunchServices (`/usr/bin/open -n -a`),
+/// deterministically waiting for `wait_pid` to exit before launching so port 19701 is released cleanly.
 #[cfg(target_os = "macos")]
-pub fn schedule_macos_app_relaunch(app_path: &Path) -> Result<()> {
+pub fn schedule_macos_app_relaunch(app_path: &Path, wait_pid: u32) -> Result<()> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
+    let script = r#"i=0; while kill -0 "$2" 2>/dev/null && [ "$i" -lt 60 ]; do sleep 0.25; i=$((i+1)); done; /usr/bin/open -n -a "$1""#;
     let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-c", "sleep 1; /usr/bin/open -n -a \"$1\"", "_"])
+    cmd.args(["-c", script, "_"])
         .arg(app_path)
+        .arg(wait_pid.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1229,7 +1808,7 @@ pub fn schedule_macos_app_relaunch(app_path: &Path) -> Result<()> {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn schedule_macos_app_relaunch(_app_path: &Path) -> Result<()> {
+pub fn schedule_macos_app_relaunch(_app_path: &Path, _wait_pid: u32) -> Result<()> {
     bail!("当前平台不支持 macOS .app 重启")
 }
 
@@ -1304,21 +1883,21 @@ mod tests {
         ];
         for i in 0..ordered.len() {
             assert_eq!(
-                compare_versions(ordered[i], ordered[i]),
+                compare_versions(ordered[i], ordered[i]).unwrap(),
                 Ordering::Equal,
                 "self-cmp {}",
                 ordered[i]
             );
             for j in (i + 1)..ordered.len() {
                 assert_eq!(
-                    compare_versions(ordered[i], ordered[j]),
+                    compare_versions(ordered[i], ordered[j]).unwrap(),
                     Ordering::Less,
                     "expected {} < {}",
                     ordered[i],
                     ordered[j]
                 );
                 assert_eq!(
-                    compare_versions(ordered[j], ordered[i]),
+                    compare_versions(ordered[j], ordered[i]).unwrap(),
                     Ordering::Greater,
                     "expected {} > {}",
                     ordered[j],
@@ -1327,13 +1906,31 @@ mod tests {
             }
         }
         assert_eq!(
-            compare_versions("v0.2.0-build.8", "0.2.0-build.8"),
+            compare_versions("v0.2.0-build.8", "0.2.0-build.8").unwrap(),
             Ordering::Equal
         );
         assert_eq!(
-            compare_versions("v0.2.0-build.10", "v0.2.0-build.8"),
+            compare_versions("v0.2.0-build.10", "v0.2.0-build.8").unwrap(),
             Ordering::Greater
         );
+        // Reject malformed versions strictly (no lexicographic fallback)
+        for bad in [
+            "",
+            "0.2",
+            "0.2.0.1",
+            "0.2.0-",
+            "0.2.0-.1",
+            "0.2.0-rc..1",
+            "0.2.0-rc.1.",
+            "0.2.0+meta",
+            "0.2.0-测试",
+            "not-a-version",
+        ] {
+            assert!(
+                compare_versions(bad, "0.2.0").is_err(),
+                "expected invalid version {bad:?} to be rejected"
+            );
+        }
     }
 
     #[test]
@@ -1364,11 +1961,17 @@ mod tests {
             false
         ).is_ok());
 
-        // Reject HTTP, foreign repos, path traversal, arbitrary hosts, credentials, loopback in prod
+        // Reject HTTP, foreign repos, non-release GitHub paths, percent-encoded dotdot, arbitrary hosts, credentials, loopback in prod
         for bad in [
             "http://github.com/OpenDotAI/modelcat/releases/latest/download/latest.json",
             "https://github.com/evil/modelcat/releases/latest/download/latest.json",
+            "https://github.com/OpenDotAI/modelcat/raw/main/latest.json",
             "https://github.com/OpenDotAI/modelcat/../../evil/repo/latest.json",
+            "https://github.com/OpenDotAI/modelcat/releases/.%2e/evil/latest.json",
+            "https://github.com/OpenDotAI/modelcat/releases/%2e./evil/latest.json",
+            "https://github.com/OpenDotAI/modelcat/releases/%2e%2e/evil/latest.json",
+            "https://github.com/OpenDotAI/modelcat/releases/%2E%2E/evil/latest.json",
+            "https://token.opendot.pro/updates/%2f..%2fsecret",
             "https://evil.example.com/latest.json",
             "http://127.0.0.1:8080/latest.json",
             "https://user:pass@token.opendot.pro/latest.json",
@@ -1626,11 +2229,12 @@ mod tests {
             0o755,
             None,
         )]));
+        let valid_plist = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>modelcat</string><key>CFBundleIdentifier</key><string>ai.opendot.modelcat</string></dict></plist>";
         let mac_tar = Arc::new(build_targz(vec![
             (
                 "ModelCat.app/Contents/Info.plist",
                 EntryType::Regular,
-                b"<plist>0.2.0-build.9</plist>".to_vec(),
+                valid_plist.to_vec(),
                 0o644,
                 None,
             ),
@@ -1759,8 +2363,65 @@ mod tests {
         .await
         .unwrap();
         assert!(check_unix.update_available);
+        assert!(check_unix.platform_supported);
         assert!(check_unix.can_apply);
         assert_eq!(check_unix.latest_version.as_deref(), Some("0.2.0-build.9"));
+        assert_eq!(check_unix.asset_sha256.as_deref(), Some(unix_sha.as_str()));
+
+        // Missing platform is explicitly reported (platform_supported == false)
+        let check_missing_platform = check_for_update_with_options(
+            &format!("{base}/latest.json"),
+            "0.2.0-build.8",
+            "aarch64-unknown-linux-gnu",
+            Some(&unix_target),
+            &pk_b64,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(!check_missing_platform.platform_supported);
+        assert!(!check_missing_platform.update_available);
+        assert!(!check_missing_platform.can_apply);
+        assert!(check_missing_platform
+            .cannot_apply_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("当前平台暂未发布更新包"));
+
+        // Pinned expected_version / expected_sha256 mismatch is rejected before download
+        let pin_ver_err = apply_update_with_options(
+            &format!("{base}/latest.json"),
+            "0.2.0-build.8",
+            "x86_64-unknown-linux-gnu",
+            &unix_target,
+            &pk_b64,
+            true,
+            &ApplyOptions {
+                expected_version: Some("0.2.0-build.10".into()),
+                expected_sha256: None,
+                verify_codesign: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(pin_ver_err.to_string().contains("最新版本已变更"));
+
+        let pin_sha_err = apply_update_with_options(
+            &format!("{base}/latest.json"),
+            "0.2.0-build.8",
+            "x86_64-unknown-linux-gnu",
+            &unix_target,
+            &pk_b64,
+            true,
+            &ApplyOptions {
+                expected_version: Some("0.2.0-build.9".into()),
+                expected_sha256: Some("0".repeat(64)),
+                verify_codesign: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(pin_sha_err.to_string().contains("校验摘要已变更"));
 
         let outcome_unix = apply_update_with_options(
             &format!("{base}/latest.json"),
@@ -1769,6 +2430,11 @@ mod tests {
             &unix_target,
             &pk_b64,
             true,
+            &ApplyOptions {
+                expected_version: check_unix.latest_version.clone(),
+                expected_sha256: check_unix.asset_sha256.clone(),
+                verify_codesign: false,
+            },
         )
         .await
         .unwrap();
@@ -1794,6 +2460,11 @@ mod tests {
             &mac_target,
             &pk_b64,
             true,
+            &ApplyOptions {
+                expected_version: Some("0.2.0-build.9".into()),
+                expected_sha256: Some(mac_sha.clone()),
+                verify_codesign: false,
+            },
         )
         .await
         .unwrap();
@@ -1805,7 +2476,7 @@ mod tests {
         );
         assert_eq!(
             fs::read(mac_app.join("Contents/Info.plist")).unwrap(),
-            b"<plist>0.2.0-build.9</plist>"
+            valid_plist
         );
 
         srv.abort();
@@ -1870,6 +2541,10 @@ mod tests {
             &target,
             &pk_b64,
             true,
+            &ApplyOptions {
+                verify_codesign: false,
+                ..Default::default()
+            },
         )
         .await
         .unwrap_err();
@@ -1958,5 +2633,168 @@ mod tests {
             .unwrap_or_else(|e| panic!("rust verification failed for {target}: {e}"));
             validate_update_url(&asset.url, false).unwrap();
         }
+
+        // Verify --require-targets fails closed when a required platform archive is missing
+        let missing_req = std::process::Command::new("python3")
+            .arg(&script)
+            .args([
+                "--release-dir",
+                rel.to_str().unwrap(),
+                "--version",
+                "0.2.0-build.9",
+                "--verify-pubkey",
+                &pk_b64,
+                "--require-targets",
+                "aarch64-apple-darwin,x86_64-apple-darwin",
+            ])
+            .env("MODELCAT_UPDATE_SIGNING_KEY", &seed_b64)
+            .output()
+            .expect("failed to execute sign-release.py");
+        assert!(
+            !missing_req.status.success(),
+            "sign-release.py must fail when --require-targets has missing archive"
+        );
+
+        // Verify macOS OpenSSL discovery works even when /usr/bin precedes Homebrew in PATH
+        let path_order_test = std::process::Command::new("python3")
+            .arg(&script)
+            .args([
+                "--release-dir",
+                rel.to_str().unwrap(),
+                "--version",
+                "0.2.0-build.9",
+                "--verify-pubkey",
+                &pk_b64,
+                "--require-targets",
+                "aarch64-apple-darwin,x86_64-unknown-linux-gnu",
+            ])
+            .env("MODELCAT_UPDATE_SIGNING_KEY", &seed_b64)
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .expect("failed to execute sign-release.py with /usr/bin-first PATH");
+        assert!(
+            path_order_test.status.success(),
+            "sign-release.py should discover OpenSSL 3 even with /usr/bin-first PATH: stderr={}",
+            String::from_utf8_lossy(&path_order_test.stderr)
+        );
+    }
+
+    #[test]
+    fn cross_process_flock_blocks_concurrent_acquire_and_releases_on_drop() {
+        let root = std::env::temp_dir().join(format!("modelcat-flock-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let _cleanup = CleanupDir(root.clone());
+
+        {
+            let _lock1 = acquire_cross_process_lock(&root).expect("first flock should succeed");
+            let err = acquire_cross_process_lock(&root)
+                .err()
+                .expect("second concurrent flock must fail");
+            assert!(
+                is_update_in_progress_error(&err),
+                "expected UpdateInProgressError, got {err:?}"
+            );
+        }
+
+        // Released on drop
+        let _lock2 = acquire_cross_process_lock(&root).expect("flock should re-acquire after drop");
+    }
+
+    #[test]
+    fn safe_extract_rejects_gzip_stream_bomb_and_chained_or_cyclic_symlinks() {
+        let root = std::env::temp_dir().join(format!("modelcat-hardened-tar-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let _cleanup = CleanupDir(root.clone());
+
+        // 1. Decompressed stream bomb (single gzip stream with huge trailing zero blocks beyond stream limit)
+        let bomb_raw = {
+            let enc = GzEncoder::new(Vec::new(), Compression::best());
+            let mut tar = Builder::new(enc);
+            let mut header = Header::new_gnu();
+            header.set_entry_type(EntryType::Regular);
+            header.set_mode(0o755);
+            header.set_size(5);
+            header.set_cksum();
+            tar.append_data(&mut header, "modelcat", &b"small"[..])
+                .unwrap();
+            let mut enc = tar.into_inner().unwrap();
+            enc.write_all(&vec![0u8; 128 * 1024]).unwrap();
+            enc.finish().unwrap()
+        };
+        let bomb_err = safe_extract_targz_from_reader_with_limit(
+            std::io::Cursor::new(&bomb_raw),
+            &root.join("bomb-out"),
+            64 * 1024,
+        );
+        assert!(bomb_err.is_err(), "oversized decompressed stream must be rejected");
+
+        // 2. Multi-hop chained symlink escape (passes naive per-entry depth check, caught by chain resolver)
+        let chain_tar = build_targz(vec![
+            ("a/b/link1", EntryType::Symlink, vec![], 0o777, Some("..")),
+            (
+                "a/b/link2",
+                EntryType::Symlink,
+                vec![],
+                0o777,
+                Some("link1/../../etc/passwd"),
+            ),
+        ]);
+        let chain_err =
+            safe_extract_targz_from_reader(std::io::Cursor::new(&chain_tar), &root.join("chain-out"));
+        assert!(
+            chain_err.is_err(),
+            "multi-hop chained symlink escape must be rejected"
+        );
+
+        // 3. Symlink cycle must be rejected
+        let cycle_tar = build_targz(vec![
+            ("a/l1", EntryType::Symlink, vec![], 0o777, Some("l2")),
+            ("a/l2", EntryType::Symlink, vec![], 0o777, Some("l1")),
+        ]);
+        let cycle_err =
+            safe_extract_targz_from_reader(std::io::Cursor::new(&cycle_tar), &root.join("cycle-out"));
+        assert!(cycle_err.is_err(), "symlink cycle must be rejected");
+    }
+
+    #[test]
+    fn validate_macos_app_bundle_rejects_bad_plist_and_bundle_escaping_symlinks() {
+        let root = std::env::temp_dir().join(format!("modelcat-bundle-val-{}", uuid::Uuid::new_v4()));
+        let app = root.join("ModelCat.app");
+        fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        let _cleanup = CleanupDir(root.clone());
+
+        fs::write(app.join("Contents/MacOS/modelcat"), b"fake-macho").unwrap();
+        // Missing Info.plist fails
+        assert!(validate_macos_app_bundle(&app, false).is_err());
+
+        // Bad CFBundleExecutable fails
+        fs::write(
+            app.join("Contents/Info.plist"),
+            "<plist><dict><key>CFBundleExecutable</key><string>evil</string><key>CFBundleIdentifier</key><string>ai.opendot.modelcat</string></dict></plist>",
+        )
+        .unwrap();
+        assert!(validate_macos_app_bundle(&app, false).is_err());
+
+        // Valid plist passes (with verify_codesign=false for synthetic mock bundle)
+        fs::write(
+            app.join("Contents/Info.plist"),
+            "<plist><dict><key>CFBundleExecutable</key><string>modelcat</string><key>CFBundleIdentifier</key><string>ai.opendot.modelcat</string></dict></plist>",
+        )
+        .unwrap();
+        assert!(validate_macos_app_bundle(&app, false).is_ok());
+
+        // Symlink inside ModelCat.app escaping ModelCat.app fails
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("../../outside", app.join("Contents/escape")).unwrap();
+            assert!(validate_macos_app_bundle(&app, false).is_err());
+        }
+    }
+
+    #[test]
+    fn sanitize_terminal_text_strips_ansi_and_control_chars_keeping_newlines() {
+        let dirty = "\x1b[31mRed\x1b[0m\x1b]0;pwned title\x07\r\n\t修复\u{009b}2J更新\x07成功";
+        let clean = sanitize_terminal_text(dirty);
+        assert_eq!(clean, "Red\n\t修复更新成功");
     }
 }

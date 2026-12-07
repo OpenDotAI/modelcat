@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Generate and Ed25519-sign ModelCat's unified auto-update manifest (latest.json).
 
-Uses only Python 3 stdlib + system `openssl pkeyutl` (works on Ubuntu 22.04 and macOS 15).
+Uses only Python 3 stdlib + OpenSSL `pkeyutl -rawin` (works on Ubuntu 22.04 and macOS).
 Reads the 32-byte raw Ed25519 private seed (base64) from env `MODELCAT_UPDATE_SIGNING_KEY`.
 """
+from __future__ import annotations
+
 import argparse
 import base64
 import datetime
@@ -11,6 +13,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -19,12 +22,54 @@ from pathlib import Path
 PKCS8_ED25519_PREFIX = bytes.fromhex("302e020100300506032b657004220420")
 SPKI_ED25519_PREFIX = bytes.fromhex("302a300506032b6570032100")
 
+VERSION_REGEX = re.compile(r"\d+\.\d+\.\d+(?:-[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?")
+
 PLATFORM_PATTERNS = [
     ("aarch64-apple-darwin", "macos-app", "modelcat-aarch64-apple-darwin-app.tar.gz"),
     ("x86_64-apple-darwin", "macos-app", "modelcat-x86_64-apple-darwin-app.tar.gz"),
     ("x86_64-unknown-linux-gnu", "unix-binary", "modelcat-x86_64-unknown-linux-gnu.tar.gz"),
     ("aarch64-unknown-linux-gnu", "unix-binary", "modelcat-aarch64-unknown-linux-gnu.tar.gz"),
 ]
+KNOWN_TARGETS = {target for target, _, _ in PLATFORM_PATTERNS}
+
+
+def supports_openssl_rawin(bin_path: str) -> bool:
+    try:
+        proc = subprocess.run(
+            [bin_path, "pkeyutl", "-help"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    return "-rawin" in combined
+
+
+def discover_openssl_bin() -> str:
+    raw_candidates = [
+        os.environ.get("OPENSSL_BIN", "").strip(),
+        "/opt/homebrew/opt/openssl@3/bin/openssl",
+        "/opt/homebrew/bin/openssl",
+        "/usr/local/opt/openssl@3/bin/openssl",
+        shutil.which("openssl") or "",
+    ]
+    seen: set[str] = set()
+    for candidate in raw_candidates:
+        if not candidate or candidate in seen:
+            continue
+        seen.add(candidate)
+        if not os.path.isfile(candidate) or not os.access(candidate, os.X_OK):
+            continue
+        if supports_openssl_rawin(candidate):
+            return candidate
+    raise SystemExit(
+        "No OpenSSL binary supporting `pkeyutl -rawin` (Ed25519) was found. "
+        "On macOS, install OpenSSL 3 (`brew install openssl@3`) or set OPENSSL_BIN."
+    )
 
 
 def der_to_pem(der: bytes, label: str) -> str:
@@ -66,13 +111,13 @@ def extract_concise_notes(notes_file: Path | None, version: str) -> str:
     return cleaned
 
 
-def sign_message_openssl(priv_pem_path: Path, message: bytes, tmp_dir: Path) -> bytes:
+def sign_message_openssl(openssl_bin: str, priv_pem_path: Path, message: bytes, tmp_dir: Path) -> bytes:
     msg_path = tmp_dir / "msg.bin"
     sig_path = tmp_dir / "sig.bin"
     msg_path.write_bytes(message)
     subprocess.run(
         [
-            "openssl",
+            openssl_bin,
             "pkeyutl",
             "-sign",
             "-rawin",
@@ -93,14 +138,16 @@ def sign_message_openssl(priv_pem_path: Path, message: bytes, tmp_dir: Path) -> 
     return sig
 
 
-def verify_message_openssl(pub_pem_path: Path, message: bytes, sig: bytes, tmp_dir: Path) -> None:
+def verify_message_openssl(
+    openssl_bin: str, pub_pem_path: Path, message: bytes, sig: bytes, tmp_dir: Path
+) -> None:
     msg_path = tmp_dir / "verify_msg.bin"
     sig_path = tmp_dir / "verify_sig.bin"
     msg_path.write_bytes(message)
     sig_path.write_bytes(sig)
     subprocess.run(
         [
-            "openssl",
+            openssl_bin,
             "pkeyutl",
             "-verify",
             "-rawin",
@@ -118,11 +165,11 @@ def verify_message_openssl(pub_pem_path: Path, message: bytes, sig: bytes, tmp_d
     )
 
 
-def derive_raw_pubkey_openssl(priv_pem_path: Path, tmp_dir: Path) -> bytes:
+def derive_raw_pubkey_openssl(openssl_bin: str, priv_pem_path: Path, tmp_dir: Path) -> bytes:
     pub_der_path = tmp_dir / "derived_pub.der"
     subprocess.run(
         [
-            "openssl",
+            openssl_bin,
             "pkey",
             "-in",
             str(priv_pem_path),
@@ -150,11 +197,25 @@ def main() -> int:
     parser.add_argument("--notes-file", type=Path, default=None)
     parser.add_argument("--pub-date", default=None)
     parser.add_argument("--verify-pubkey", default=None, help="Expected 32-byte raw Ed25519 public key (base64)")
+    parser.add_argument(
+        "--require-targets",
+        default=None,
+        help="Comma-separated list of target triples that MUST be present in --release-dir",
+    )
     args = parser.parse_args()
 
     version = args.version.strip().removeprefix("v").removeprefix("V")
-    if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?", version):
+    if not VERSION_REGEX.fullmatch(version):
         raise SystemExit(f"Invalid release version: {args.version!r}")
+
+    required_targets: list[str] = []
+    if args.require_targets:
+        required_targets = [t.strip() for t in args.require_targets.split(",") if t.strip()]
+        unknown = [t for t in required_targets if t not in KNOWN_TARGETS]
+        if unknown:
+            raise SystemExit(f"Unknown target(s) in --require-targets: {', '.join(unknown)}")
+
+    openssl_bin = discover_openssl_bin()
 
     seed_b64 = os.environ.get("MODELCAT_UPDATE_SIGNING_KEY", "").strip()
     if not seed_b64:
@@ -178,7 +239,7 @@ def main() -> int:
         priv_pem_path.write_text(der_to_pem(PKCS8_ED25519_PREFIX + seed, "PRIVATE KEY"), encoding="utf-8")
         os.chmod(priv_pem_path, 0o600)
 
-        derived_pub = derive_raw_pubkey_openssl(priv_pem_path, tmp_dir)
+        derived_pub = derive_raw_pubkey_openssl(openssl_bin, priv_pem_path, tmp_dir)
         derived_pub_b64 = base64.b64encode(derived_pub).decode("ascii")
 
         verify_pub_pem: Path | None = None
@@ -204,15 +265,22 @@ def main() -> int:
                 continue
             digest = sha256_file(artifact)
             msg = canonical_signing_message(version, target, kind, digest)
-            sig = sign_message_openssl(priv_pem_path, msg, tmp_dir)
+            sig = sign_message_openssl(openssl_bin, priv_pem_path, msg, tmp_dir)
             if verify_pub_pem is not None:
-                verify_message_openssl(verify_pub_pem, msg, sig, tmp_dir)
+                verify_message_openssl(openssl_bin, verify_pub_pem, msg, sig, tmp_dir)
             platforms[target] = {
                 "url": f"https://github.com/{args.repo}/releases/download/v{version}/{filename}",
                 "sha256": digest,
                 "signature": base64.b64encode(sig).decode("ascii"),
                 "kind": kind,
             }
+
+        if required_targets:
+            missing = [t for t in required_targets if t not in platforms]
+            if missing:
+                raise SystemExit(
+                    f"Missing required release archive(s) in {args.release_dir}: {', '.join(missing)}"
+                )
 
         if not platforms:
             raise SystemExit(f"No signable ModelCat release archives found in {args.release_dir}")
@@ -232,10 +300,10 @@ def main() -> int:
             for target, entry in reloaded["platforms"].items():
                 msg = canonical_signing_message(reloaded["version"], target, entry["kind"], entry["sha256"])
                 sig = base64.b64decode(entry["signature"], validate=True)
-                verify_message_openssl(verify_pub_pem, msg, sig, tmp_dir)
+                verify_message_openssl(openssl_bin, verify_pub_pem, msg, sig, tmp_dir)
 
         print(
-            f"Signed {out_path} for v{version} ({len(platforms)} platforms, pubkey={derived_pub_b64})"
+            f"Signed {out_path} for v{version} ({len(platforms)} platforms, pubkey={derived_pub_b64}, openssl={openssl_bin})"
         )
     return 0
 

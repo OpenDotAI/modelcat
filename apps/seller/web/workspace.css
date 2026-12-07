@@ -4642,10 +4642,16 @@ input, textarea { caret-color: var(--input-focus); }
     flex-wrap: wrap;
     gap: .5rem;
 }
-.update-apply-btn[data-confirming="true"] {
-    background: var(--horizon-coral);
-    border-color: var(--horizon-coral);
+button.primary.update-apply-btn[data-confirming="true"],
+button.primary.update-apply-btn[data-confirming="true"]:hover:not(:disabled) {
+    background: #b83c16;
+    border-color: #b83c16;
     color: #ffffff;
+}
+button.primary.update-apply-btn[data-confirming="true"]:hover:not(:disabled) {
+    background: #9f3312;
+    border-color: #9f3312;
+    filter: none;
 }
 .runtime-summary-head {
     display: flex;

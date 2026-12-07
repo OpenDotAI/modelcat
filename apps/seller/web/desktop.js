@@ -3416,6 +3416,7 @@ let hostUpdateReport = null;
 let hostUpdateChecking = false;
 let hostUpdateApplying = false;
 let hostUpdateConfirming = false;
+let hostUpdateAppliedVersion = null;
 let hostPassiveUpdateChecked = false;
 
 function formatVersionLabel(ver) {
@@ -3457,13 +3458,13 @@ function renderHostUpdateReport(report) {
     if (pill && report?.current_version) {
         pill.textContent = formatVersionLabel(report.current_version);
     }
-    setHostUpdateBadge(Boolean(report?.update_available));
 
     if (checkBtn) checkBtn.disabled = hostUpdateChecking || hostUpdateApplying;
 
     if (!report) return;
 
     if (report.error) {
+        setHostUpdateBadge(false);
         if (statusLine) {
             statusLine.textContent = String(report.error);
             statusLine.dataset.tone = 'error';
@@ -3472,6 +3473,20 @@ function renderHostUpdateReport(report) {
         resetHostUpdateConfirm();
         return;
     }
+
+    if (hostUpdateAppliedVersion && report.latest_version === hostUpdateAppliedVersion) {
+        setHostUpdateBadge(false);
+        if (statusLine) {
+            statusLine.textContent = '已更新至 ' + formatVersionLabel(hostUpdateAppliedVersion) + '，重启应用后生效。';
+            statusLine.dataset.tone = 'ok';
+        }
+        if (availBox) availBox.hidden = true;
+        if (applyBtn) applyBtn.disabled = true;
+        resetHostUpdateConfirm();
+        return;
+    }
+
+    setHostUpdateBadge(Boolean(report.update_available));
 
     if (report.update_available && report.latest_version) {
         const latestLabel = formatVersionLabel(report.latest_version);
@@ -3500,6 +3515,13 @@ function renderHostUpdateReport(report) {
                 applyBtn.textContent = report.install_kind === 'macos-app' ? '立即更新并重启' : '立即更新';
             }
         }
+    } else if (report.platform_supported === false) {
+        if (statusLine) {
+            statusLine.textContent = '当前平台（' + String(report.target || '未知') + '）暂未发布更新包。';
+            statusLine.dataset.tone = 'warn';
+        }
+        if (availBox) availBox.hidden = true;
+        resetHostUpdateConfirm();
     } else {
         if (statusLine) {
             statusLine.textContent = '当前已是最新版本（' + formatVersionLabel(report.current_version) + '）。';
@@ -3519,14 +3541,22 @@ async function loadHostUpdateStatus(force = false) {
     hostUpdateChecking = true;
     resetHostUpdateConfirm();
     const checkBtn = byId('check-update-btn');
+    const applyBtn = byId('apply-update-btn');
     const statusLine = byId('update-status');
     if (checkBtn) checkBtn.disabled = true;
+    if (applyBtn) applyBtn.disabled = true;
     if (statusLine && (force || !hostUpdateReport)) {
         statusLine.textContent = '正在检查更新…';
         delete statusLine.dataset.tone;
     }
+    let succeeded = false;
     try {
         const report = await invoke('host_update_check', { force: Boolean(force) });
+        succeeded = true;
+        if (hostUpdateAppliedVersion && report?.latest_version && report.latest_version !== hostUpdateAppliedVersion) {
+            hostUpdateAppliedVersion = null;
+        }
+        hostUpdateChecking = false;
         renderHostUpdateReport(report);
     } catch (error) {
         if (statusLine) {
@@ -3536,7 +3566,9 @@ async function loadHostUpdateStatus(force = false) {
     } finally {
         hostUpdateChecking = false;
         if (checkBtn) checkBtn.disabled = hostUpdateApplying;
-        if (hostUpdateReport) renderHostUpdateReport(hostUpdateReport);
+        if (!succeeded && applyBtn) {
+            applyBtn.disabled = hostUpdateApplying || !hostUpdateReport?.can_apply || Boolean(hostUpdateAppliedVersion);
+        }
     }
 }
 
@@ -3549,7 +3581,7 @@ byId('apply-update-cancel')?.addEventListener('click', () => {
 });
 
 byId('apply-update-btn')?.addEventListener('click', async () => {
-    if (hostUpdateApplying || hostUpdateChecking || !hostUpdateReport?.update_available || !hostUpdateReport?.can_apply) {
+    if (hostUpdateApplying || hostUpdateChecking || hostUpdateAppliedVersion || !hostUpdateReport?.update_available || !hostUpdateReport?.can_apply) {
         return;
     }
     const applyBtn = byId('apply-update-btn');
@@ -3586,17 +3618,25 @@ byId('apply-update-btn')?.addEventListener('click', async () => {
     }
 
     try {
-        const res = await invoke('host_update_apply');
+        const res = await invoke('host_update_apply', {
+            expectedVersion: hostUpdateReport.latest_version || null,
+            expectedSha256: hostUpdateReport.asset_sha256 || null,
+        });
         setHostUpdateBadge(false);
         if (statusLine) {
-            statusLine.textContent = String(res?.message || ('已更新至 ' + latestLabel));
+            statusLine.textContent = String(res?.message || ('已更新至 ' + latestLabel + '，重启应用后生效'));
             statusLine.dataset.tone = 'ok';
         }
         if (res?.restarting) {
             if (applyBtn) applyBtn.textContent = '正在重启…';
         } else {
             hostUpdateApplying = false;
+            hostUpdateAppliedVersion = res?.version || hostUpdateReport.latest_version || null;
             if (checkBtn) checkBtn.disabled = false;
+            if (applyBtn) {
+                applyBtn.disabled = true;
+                applyBtn.textContent = '已更新，待重启';
+            }
             if (byId('update-available')) byId('update-available').hidden = true;
         }
     } catch (error) {

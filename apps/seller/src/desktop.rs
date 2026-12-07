@@ -546,6 +546,8 @@ async fn host_update_apply(
     app: tauri::AppHandle,
     local_host: tauri::State<'_, Arc<LocalHostState>>,
     updater: tauri::State<'_, Arc<channel_node::updater::UpdaterState>>,
+    expected_version: Option<String>,
+    expected_sha256: Option<String>,
 ) -> std::result::Result<serde_json::Value, String> {
     if window.label() != "main" {
         return Err("请在 ModelCat 主窗口安装软件更新".into());
@@ -553,14 +555,19 @@ async fn host_update_apply(
     let Some(mut lock) = updater.try_begin_apply() else {
         return Err("正在下载并安装更新，请稍候".into());
     };
-    let outcome = channel_node::updater::apply_update(None)
+    let options = channel_node::updater::ApplyOptions {
+        expected_version,
+        expected_sha256,
+        verify_codesign: true,
+    };
+    let outcome = channel_node::updater::apply_update(None, options)
         .await
         .map_err(|error| format!("{error}"))?;
     updater.invalidate_cache().await;
     let version_label = format!("v{}", outcome.updated_to.trim_start_matches('v'));
     match outcome.restart_target {
         channel_node::updater::RestartTarget::MacApp(app_path) => {
-            match channel_node::updater::schedule_macos_app_relaunch(&app_path) {
+            match channel_node::updater::schedule_macos_app_relaunch(&app_path, std::process::id()) {
                 Ok(()) => {
                     lock.keep_locked_for_restart();
                     let local_host = local_host.inner().clone();

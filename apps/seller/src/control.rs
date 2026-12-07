@@ -1810,6 +1810,14 @@ struct UpdateCheckQuery {
     force: bool,
 }
 
+#[derive(Default, serde::Deserialize)]
+struct UpdateApplyRequest {
+    #[serde(default)]
+    expected_version: Option<String>,
+    #[serde(default)]
+    expected_sha256: Option<String>,
+}
+
 async fn update_check(
     State(app): State<Arc<App>>,
     Query(query): Query<UpdateCheckQuery>,
@@ -1818,62 +1826,59 @@ async fn update_check(
     ([("cache-control", "no-store")], Json(report)).into_response()
 }
 
-async fn update_apply(State(app): State<Arc<App>>) -> Response {
-    let Some(mut lock) = app.updater.try_begin_apply() else {
+async fn update_apply(State(app): State<Arc<App>>, body: axum::body::Bytes) -> Response {
+    let req: UpdateApplyRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        UpdateApplyRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": format!("无效的更新请求体：{err}")})),
+                )
+                    .into_response();
+            }
+        }
+    };
+    let Some(_lock) = app.updater.try_begin_apply() else {
         return (
             StatusCode::CONFLICT,
             Json(json!({"error": "正在下载并安装更新，请稍候"})),
         )
             .into_response();
     };
-    match crate::updater::apply_update(None).await {
+    let options = crate::updater::ApplyOptions {
+        expected_version: req.expected_version,
+        expected_sha256: req.expected_sha256,
+        verify_codesign: true,
+    };
+    match crate::updater::apply_update(None, options).await {
         Ok(outcome) => {
             app.updater.invalidate_cache().await;
             let version_label = format!("v{}", outcome.updated_to.trim_start_matches('v'));
-            match outcome.restart_target {
-                crate::updater::RestartTarget::MacApp(app_path) => {
-                    match crate::updater::schedule_macos_app_relaunch(&app_path) {
-                        Ok(()) => {
-                            lock.keep_locked_for_restart();
-                            let shutdown_app = Arc::clone(&app);
-                            tokio::spawn(async move {
-                                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-                                shutdown_app.shutdown_requested.notify_one();
-                                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-                                std::process::exit(0);
-                            });
-                            Json(json!({
-                                "ok": true,
-                                "previous_version": outcome.previous_version,
-                                "version": outcome.updated_to,
-                                "restarting": true,
-                                "message": format!("已更新至 {version_label}，正在重启 ModelCat…")
-                            }))
-                            .into_response()
-                        }
-                        Err(err) => {
-                            tracing::warn!("update installed but relaunch helper failed: {err}");
-                            Json(json!({
-                                "ok": true,
-                                "previous_version": outcome.previous_version,
-                                "version": outcome.updated_to,
-                                "restarting": false,
-                                "message": format!("已更新至 {version_label}，请手动重新打开 ModelCat")
-                            }))
-                            .into_response()
-                        }
-                    }
+            let message = match outcome.restart_target {
+                crate::updater::RestartTarget::MacApp(_) => {
+                    format!("已更新至 {version_label}，请重启 ModelCat 应用以生效")
                 }
-                crate::updater::RestartTarget::Binary(_) => Json(json!({
-                    "ok": true,
-                    "previous_version": outcome.previous_version,
-                    "version": outcome.updated_to,
-                    "restarting": false,
-                    "message": format!("已更新至 {version_label}，请重启 ModelCat 服务以生效")
-                }))
-                .into_response(),
-            }
+                crate::updater::RestartTarget::Binary(_) => {
+                    format!("已更新至 {version_label}，请重启 ModelCat 服务以生效")
+                }
+            };
+            Json(json!({
+                "ok": true,
+                "previous_version": outcome.previous_version,
+                "version": outcome.updated_to,
+                "restarting": false,
+                "message": message
+            }))
+            .into_response()
         }
+        Err(err) if crate::updater::is_update_in_progress_error(&err) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error": err.to_string()})),
+        )
+            .into_response(),
         Err(err) => error(err),
     }
 }
@@ -3499,6 +3504,22 @@ mod compatibility_tests {
                         .await
                         .unwrap();
                     assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+                    // Invalid JSON body -> 400 Bad Request
+                    let bad_json = router
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/api/update/apply")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .header("content-type", "application/json")
+                                .body(Body::from("{not-json"))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(bad_json.status(), StatusCode::BAD_REQUEST);
 
                     // Concurrent POST /api/update/apply while lock held -> 409 Conflict
                     let _guard = app.updater.try_begin_apply().unwrap();

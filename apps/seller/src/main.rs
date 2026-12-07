@@ -1340,6 +1340,16 @@ async fn run_egress_cli(action: &EgressAction) -> Result<()> {
     }
 }
 
+fn require_cli_update_confirmation(assume_yes: bool, is_tty: bool) -> Result<bool> {
+    if assume_yes {
+        return Ok(false);
+    }
+    if !is_tty {
+        anyhow::bail!("非交互终端请添加 --yes 确认更新");
+    }
+    Ok(true)
+}
+
 async fn run_update_cli(
     base: &str,
     check_only: bool,
@@ -1359,8 +1369,17 @@ async fn run_update_cli(
 
     println!("当前版本：{current}（{}）", report.target);
     println!("最新版本：{latest}");
-    if !report.notes.trim().is_empty() {
-        println!("\n更新说明：\n{}", report.notes.trim());
+    let clean_notes = channel_node::updater::sanitize_terminal_text(report.notes.trim());
+    if !clean_notes.trim().is_empty() {
+        println!("\n更新说明：\n{}", clean_notes.trim());
+    }
+
+    if !report.platform_supported {
+        if check_only {
+            println!("\n当前平台暂未发布更新包。");
+            return Ok(());
+        }
+        anyhow::bail!("当前平台暂未发布更新包");
     }
 
     if !report.update_available {
@@ -1382,7 +1401,7 @@ async fn run_update_cli(
         );
     }
 
-    if !assume_yes && std::io::stdin().is_terminal() {
+    if require_cli_update_confirmation(assume_yes, std::io::stdin().is_terminal())? {
         use std::io::Write;
         print!("\n是否立即下载、校验并更新至 {latest}？[y/N] ");
         std::io::stdout().flush()?;
@@ -1396,7 +1415,12 @@ async fn run_update_cli(
     }
 
     println!("\n正在下载并校验更新包…");
-    let outcome = channel_node::updater::apply_update(manifest_url).await?;
+    let options = channel_node::updater::ApplyOptions {
+        expected_version: report.latest_version.clone(),
+        expected_sha256: report.asset_sha256.clone(),
+        verify_codesign: true,
+    };
+    let outcome = channel_node::updater::apply_update(manifest_url, options).await?;
     let updated_label = format!("v{}", outcome.updated_to.trim_start_matches('v'));
     println!("更新成功：已安装 {updated_label}。");
     match outcome.restart_target {
@@ -1414,7 +1438,7 @@ async fn run_update_cli(
 
 #[cfg(test)]
 mod tests {
-    use super::verify_egress_canary_policy;
+    use super::{require_cli_update_confirmation, verify_egress_canary_policy};
 
     #[test]
     fn egress_canary_policy_rejects_restricted_and_mismatched_regions() {
@@ -1425,5 +1449,14 @@ mod tests {
         assert!(verify_egress_canary_policy("1.2.3.4", "CN", Some("cn")).is_err());
         assert!(verify_egress_canary_policy("1.2.3.4", "HK", Some("hk")).is_err());
         assert!(verify_egress_canary_policy("1.2.3.4", "JP", Some("kr")).is_err());
+    }
+
+    #[test]
+    fn cli_update_confirmation_requires_yes_flag_on_non_tty() {
+        let err = require_cli_update_confirmation(false, false).unwrap_err();
+        assert!(err.to_string().contains("--yes"));
+        assert!(!require_cli_update_confirmation(true, false).unwrap());
+        assert!(require_cli_update_confirmation(false, true).unwrap());
+        assert!(!require_cli_update_confirmation(true, true).unwrap());
     }
 }

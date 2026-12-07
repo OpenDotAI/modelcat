@@ -1088,6 +1088,12 @@ const inDesktop = pageParams.get('desktop') === '1';
 const embedded = inDesktop && pageParams.get('embedded') === '1' && parent !== window;
 let reportedReady = false;
 let currentPage;
+let softwareUpdateReport = null;
+let softwareUpdateChecking = false;
+let softwareUpdateApplying = false;
+let softwareUpdateConfirming = false;
+let softwareUpdateAppliedVersion = null;
+let softwarePassiveUpdateChecked = false;
 
 function reportWorkspaceReady(ready = false) {
     if (!embedded || reportedReady) return;
@@ -1123,6 +1129,8 @@ if (inDesktop) {
 }
 if (embedded) {
     document.body.classList.add('embedded');
+    const embeddedUpdateCard = $('#software-update-card');
+    if (embeddedUpdateCard) embeddedUpdateCard.hidden = true;
     document.addEventListener('contextmenu', event => {
         const target = event.target;
         if (target.closest('input, textarea, select, a[href]') || target.isContentEditable) return;
@@ -3373,7 +3381,7 @@ function showPage(tab, focus = false, fromHost = false, traceReturn = false) {
     if (tab === 'local') window.modelcatLauncher?.onShow();
     if (tab === 'network' && token) {
         void loadCatRelaySettings(true);
-        void loadSoftwareUpdateStatus(false);
+        if (!embedded) void loadSoftwareUpdateStatus(false);
     }
     if (tab === 'overview' || tab === 'local' || tab === 'requests') void refreshActivity();
 }
@@ -3576,12 +3584,6 @@ showPage(initialPage && !initialPage.host ? initialPage.id : 'overview');
 syncRemoteTargetCopy();
 syncUnlockTokenToggle();
 
-let softwareUpdateReport = null;
-let softwareUpdateChecking = false;
-let softwareUpdateApplying = false;
-let softwareUpdateConfirming = false;
-let softwarePassiveUpdateChecked = false;
-
 function formatUpdateVersion(ver) {
     const clean = String(ver || '').trim();
     if (!clean) return '未知版本';
@@ -3601,8 +3603,7 @@ function resetSoftwareUpdateConfirm() {
     const cancelBtn = $('#apply-update-cancel');
     if (applyBtn) {
         applyBtn.dataset.confirming = 'false';
-        const isMacApp = softwareUpdateReport?.install_kind === 'macos-app';
-        applyBtn.textContent = isMacApp ? '立即更新并重启' : '立即更新';
+        applyBtn.textContent = '立即更新';
     }
     if (cancelBtn) cancelBtn.hidden = true;
 }
@@ -3621,11 +3622,11 @@ function renderSoftwareUpdateReport(report) {
     if (pill && report?.current_version) {
         pill.textContent = formatUpdateVersion(report.current_version);
     }
-    setSoftwareUpdateBadge(Boolean(report?.update_available));
     if (checkBtn) checkBtn.disabled = softwareUpdateChecking || softwareUpdateApplying;
     if (!report) return;
 
     if (report.error) {
+        setSoftwareUpdateBadge(false);
         if (statusLine) {
             statusLine.textContent = String(report.error);
             statusLine.dataset.tone = 'error';
@@ -3634,6 +3635,20 @@ function renderSoftwareUpdateReport(report) {
         resetSoftwareUpdateConfirm();
         return;
     }
+
+    if (softwareUpdateAppliedVersion && report.latest_version === softwareUpdateAppliedVersion) {
+        setSoftwareUpdateBadge(false);
+        if (statusLine) {
+            statusLine.textContent = '已更新至 ' + formatUpdateVersion(softwareUpdateAppliedVersion) + '，重启服务后生效。';
+            statusLine.dataset.tone = 'ok';
+        }
+        if (availBox) availBox.hidden = true;
+        if (applyBtn) applyBtn.disabled = true;
+        resetSoftwareUpdateConfirm();
+        return;
+    }
+
+    setSoftwareUpdateBadge(Boolean(report.update_available));
 
     if (report.update_available && report.latest_version) {
         const latestLabel = formatUpdateVersion(report.latest_version);
@@ -3659,9 +3674,16 @@ function renderSoftwareUpdateReport(report) {
             applyBtn.disabled = softwareUpdateApplying || softwareUpdateChecking || !canApply;
             if (!softwareUpdateConfirming) {
                 applyBtn.dataset.confirming = 'false';
-                applyBtn.textContent = report.install_kind === 'macos-app' ? '立即更新并重启' : '立即更新';
+                applyBtn.textContent = '立即更新';
             }
         }
+    } else if (report.platform_supported === false) {
+        if (statusLine) {
+            statusLine.textContent = '当前平台（' + String(report.target || '未知') + '）暂未发布更新包。';
+            statusLine.dataset.tone = 'warn';
+        }
+        if (availBox) availBox.hidden = true;
+        resetSoftwareUpdateConfirm();
     } else {
         if (statusLine) {
             statusLine.textContent = '当前已是最新版本（' + formatUpdateVersion(report.current_version) + '）。';
@@ -3673,7 +3695,7 @@ function renderSoftwareUpdateReport(report) {
 }
 
 async function loadSoftwareUpdateStatus(force = false) {
-    if (!token || softwareUpdateChecking || softwareUpdateApplying) return;
+    if (embedded || !token || softwareUpdateChecking || softwareUpdateApplying) return;
     if (!force && softwareUpdateReport && !softwareUpdateReport.error) {
         renderSoftwareUpdateReport(softwareUpdateReport);
         return;
@@ -3681,15 +3703,23 @@ async function loadSoftwareUpdateStatus(force = false) {
     softwareUpdateChecking = true;
     resetSoftwareUpdateConfirm();
     const checkBtn = $('#check-update-btn');
+    const applyBtn = $('#apply-update-btn');
     const statusLine = $('#update-status');
     if (checkBtn) checkBtn.disabled = true;
+    if (applyBtn) applyBtn.disabled = true;
     if (statusLine && (force || !softwareUpdateReport)) {
         statusLine.textContent = '正在检查更新…';
         delete statusLine.dataset.tone;
     }
+    let succeeded = false;
     try {
         const path = force ? '/api/update/check?force=true' : '/api/update/check';
         const report = await api(path);
+        succeeded = true;
+        if (softwareUpdateAppliedVersion && report?.latest_version && report.latest_version !== softwareUpdateAppliedVersion) {
+            softwareUpdateAppliedVersion = null;
+        }
+        softwareUpdateChecking = false;
         renderSoftwareUpdateReport(report);
     } catch (error) {
         if (statusLine) {
@@ -3699,7 +3729,9 @@ async function loadSoftwareUpdateStatus(force = false) {
     } finally {
         softwareUpdateChecking = false;
         if (checkBtn) checkBtn.disabled = softwareUpdateApplying;
-        if (softwareUpdateReport) renderSoftwareUpdateReport(softwareUpdateReport);
+        if (!succeeded && applyBtn) {
+            applyBtn.disabled = softwareUpdateApplying || !softwareUpdateReport?.can_apply || Boolean(softwareUpdateAppliedVersion);
+        }
     }
 }
 
@@ -3712,7 +3744,7 @@ $('#apply-update-cancel')?.addEventListener('click', () => {
 });
 
 $('#apply-update-btn')?.addEventListener('click', async () => {
-    if (!token || softwareUpdateApplying || softwareUpdateChecking || !softwareUpdateReport?.update_available || !softwareUpdateReport?.can_apply) {
+    if (embedded || !token || softwareUpdateApplying || softwareUpdateChecking || softwareUpdateAppliedVersion || !softwareUpdateReport?.update_available || !softwareUpdateReport?.can_apply) {
         return;
     }
     const applyBtn = $('#apply-update-btn');
@@ -3720,15 +3752,12 @@ $('#apply-update-btn')?.addEventListener('click', async () => {
     const checkBtn = $('#check-update-btn');
     const statusLine = $('#update-status');
     const latestLabel = formatUpdateVersion(softwareUpdateReport.latest_version);
-    const isMacApp = softwareUpdateReport.install_kind === 'macos-app';
 
     if (!softwareUpdateConfirming) {
         softwareUpdateConfirming = true;
         if (applyBtn) {
             applyBtn.dataset.confirming = 'true';
-            applyBtn.textContent = isMacApp
-                ? ('确认更新至 ' + latestLabel + ' 并重启？')
-                : ('确认更新至 ' + latestLabel + '？');
+            applyBtn.textContent = '确认更新至 ' + latestLabel + '？';
         }
         if (cancelBtn) cancelBtn.hidden = false;
         return;
@@ -3749,20 +3778,24 @@ $('#apply-update-btn')?.addEventListener('click', async () => {
     }
 
     try {
-        const res = await api('/api/update/apply', {});
+        const res = await api('/api/update/apply', {
+            expected_version: softwareUpdateReport.latest_version || null,
+            expected_sha256: softwareUpdateReport.asset_sha256 || null,
+        });
         setSoftwareUpdateBadge(false);
         if (statusLine) {
-            statusLine.textContent = String(res?.message || ('已更新至 ' + latestLabel));
+            statusLine.textContent = String(res?.message || ('已更新至 ' + latestLabel + '，重启服务后生效'));
             statusLine.dataset.tone = 'ok';
         }
-        if (res?.restarting) {
-            if (applyBtn) applyBtn.textContent = '正在重启…';
-        } else {
-            softwareUpdateApplying = false;
-            if (checkBtn) checkBtn.disabled = false;
-            const availBox = $('#update-available');
-            if (availBox) availBox.hidden = true;
+        softwareUpdateApplying = false;
+        softwareUpdateAppliedVersion = res?.version || softwareUpdateReport.latest_version || null;
+        if (checkBtn) checkBtn.disabled = false;
+        if (applyBtn) {
+            applyBtn.disabled = true;
+            applyBtn.textContent = '已更新，待重启';
         }
+        const availBox = $('#update-available');
+        if (availBox) availBox.hidden = true;
     } catch (error) {
         softwareUpdateApplying = false;
         if (statusLine) {
