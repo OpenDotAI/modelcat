@@ -2,7 +2,7 @@
 //!
 //! All 10 tests run 100% offline against local `127.0.0.1:0` Axum mock upstream servers
 //! and local `127.0.0.1:0` HTTP forward/CONNECT mock proxy servers (`*.fixture.invalid`),
-//! with temp data dirs on the external SSD (`/Volumes/Lexar SSD/Dev/modelcat/test-data/offline-tests`).
+//! Offline end-to-end tests for ModelCat local connections, egress proxy, and launcher.
 //! Zero real Google/external endpoints are ever contacted; all tests pass under
 //! `HTTPS_PROXY="http://127.0.0.1:1"`.
 
@@ -47,19 +47,22 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 const CONNECTIONS_KEY: &str = "node.model_connections";
-const SSD_TEST_ROOT: &str = "/Volumes/Lexar SSD/Dev/modelcat/test-data/offline-tests";
 
 /// Process-wide async lock serializing tests that mutate process-global env vars
 /// (`CHANNEL_NODE_DATA`, `MODELCAT_DATA`, `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, `HOME`, `PATH`).
 static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// RAII temp directory located strictly on the external SSD.
+/// RAII temp directory located under `MODELCAT_TEST_ROOT` (if set) or `std::env::temp_dir()`.
 struct SsdTempDir(PathBuf);
 
 impl SsdTempDir {
     fn new(prefix: &str) -> Self {
-        let dir = PathBuf::from(SSD_TEST_ROOT).join(format!("{prefix}-{}", Uuid::new_v4().simple()));
-        std::fs::create_dir_all(&dir).expect("create external SSD test directory");
+        let root = std::env::var_os("MODELCAT_TEST_ROOT")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("modelcat-offline-tests"));
+        let dir = root.join(format!("{prefix}-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).expect("create offline test directory");
         Self(dir)
     }
 
