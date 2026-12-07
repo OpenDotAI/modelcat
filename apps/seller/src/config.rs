@@ -245,7 +245,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            name: "MSP node".into(),
+            name: "ModelCat".into(),
             paused: true,
             private_bridge_paused: false,
             concurrency: 2,

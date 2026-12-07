@@ -863,10 +863,10 @@
 
             caption.append(node('strong', connection.label), protoPill);
             if (bridgeActive && isLocalOnlyScope) {
-                const bridgePill = node('span', '私有桥接 · 仅本人');
+                const bridgePill = node('span', '私有桥接 · 独占通道');
                 bridgePill.className = 'scope-pill';
                 bridgePill.dataset.scope = 'private-bridge';
-                bridgePill.title = '已开启私有桥接：支持本机自用及本人 CAT OpenAPI 跨端调用（0 元 Token）';
+                bridgePill.title = '已开启私有桥接：支持本机自用及专属端点跨端自用（$0 Token）';
                 caption.append(bridgePill);
             } else {
                 const scopePill = node('span', scope.label);
@@ -875,10 +875,10 @@
                 scopePill.title = scope.title;
                 caption.append(scopePill);
                 if (bridgeActive) {
-                    const bridgePill = node('span', '私有桥接 · 仅本人');
+                    const bridgePill = node('span', '私有桥接 · 独占通道');
                     bridgePill.className = 'scope-pill';
                     bridgePill.dataset.scope = 'private-bridge';
-                    bridgePill.title = '已开启私有桥接：支持通过你本人的 CAT OpenAPI 远程调用';
+                    bridgePill.title = '已开启私有桥接：支持通过你的专属端点跨端自用（$0 Token）';
                     caption.append(bridgePill);
                 }
             }
@@ -1012,7 +1012,7 @@
                         onCatRelayConfigChangedCb?.({ kind: 'bridge' });
                         confirmChange(
                             connection.label + (nextEnabled
-                                ? ' 已开启私有桥接（仅本人 CAT OpenAPI）'
+                                ? ' 已开启私有桥接（独占通道）'
                                 : ' 已关闭私有桥接')
                         );
                     }),
@@ -1025,7 +1025,7 @@
                     bridgeBtn.title = connection.private_bridge_ineligible_reason
                         || '此连接指向防回环受限地址，禁止开启私有桥接';
                 } else {
-                    bridgeBtn.title = '私有桥接（仅本人 CAT OpenAPI）：允许通过你本人的 CAT 私有通道跨端调用此连接（0 元 Token，仅限自用）';
+                    bridgeBtn.title = '私有桥接（独占通道）：允许通过你的专属端点跨端自用（$0 Token）';
                 }
                 toolbar.append(bridgeBtn);
             }

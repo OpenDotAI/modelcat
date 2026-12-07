@@ -94,7 +94,7 @@ window.modelcatApiUrl = (path) => {
                 <output id="hub-bridge-badge" class="state-badge" data-state="idle">未绑定</output>
             </span>
             <strong class="personal-hub-card-value" id="hub-bridge-value">—</strong>
-            <p class="personal-hub-card-desc" id="hub-bridge-summary">将本机模型聚合至本人 CAT 私有通道（my/&lt;model&gt;，0 元 Token）。</p>
+            <p class="personal-hub-card-desc" id="hub-bridge-summary">将本机模型聚合至 CAT 私有通道，专属端点跨端自用（$0 Token）。</p>
         </button>
 
         <button type="button" class="personal-hub-card" id="hub-card-wallet">
@@ -623,7 +623,7 @@ window.modelcatApiUrl = (path) => {
             </div>
             <div class="cat-account-row">
                 <div class="cat-account-row-main">
-                    <span class="settings-row-label">私有桥接（my/&lt;model&gt; · 0 元 Token）</span>
+                    <span class="settings-row-label">私有桥接（私有直连 · $0 Token）</span>
                     <small id="cat-private-bridge-summary" class="field-hint">正在读取…</small>
                 </div>
                 <div class="cat-account-row-actions">
@@ -1454,8 +1454,9 @@ function renderPersonalHub(s) {
     const enabledConns = conns.filter(c => c?.enabled !== false);
     const modelCount = Array.isArray(s?.local_models) ? s.local_models.length : 0;
     if (!s) {
-        visuals?.stateBadge?.(connBadge, 'idle', '读取中');
-        if (connVal) connVal.textContent = '—';
+        visuals?.stateBadge?.(connBadge, 'offline', '暂不可用');
+        if (connVal) connVal.textContent = '连接状态暂不可用';
+        if (connSummary) connSummary.textContent = '暂时无法读取节点状态，请检查本地或远程服务连接。';
     } else if (enabledConns.length > 0 && modelCount > 0) {
         visuals?.stateBadge?.(connBadge, 'online', '正常');
         if (connVal) connVal.textContent = `${enabledConns.length} 个连接 · ${modelCount} 个模型`;
@@ -1490,10 +1491,18 @@ function renderPersonalHub(s) {
     const bridgePaused = Boolean(s?.config?.private_bridge_paused);
     const bridgeConnCount = Number(s?.private_bridge_enabled_count || 0);
     const bridgedModels = countBridgedModels(s);
-    if (!bound) {
+    if (!s) {
+        visuals?.stateBadge?.(bridgeBadge, 'offline', '暂不可用');
+        if (bridgeVal) bridgeVal.textContent = '连接状态暂不可用';
+        if (bridgeSummary) {
+            bridgeSummary.textContent = catLocalBridgeState?.bound && catLocalBridgeState?.bound_node_id
+                ? `上次已绑定节点 ${catLocalBridgeState.bound_node_id} · 暂时无法同步最新状态。`
+                : '暂时无法读取节点绑定与私有桥接状态，请检查服务连接。';
+        }
+    } else if (!bound) {
         visuals?.stateBadge?.(bridgeBadge, 'idle', '未绑定');
         if (bridgeVal) bridgeVal.textContent = '未绑定节点';
-        if (bridgeSummary) bridgeSummary.textContent = '绑定节点后可将本机模型聚合至 my/<model> 跨端自用（0 元 Token）。';
+        if (bridgeSummary) bridgeSummary.textContent = '绑定节点后可将本机模型聚合至 CAT 私有通道，专属端点跨端自用（$0 Token）。';
     } else if (bridgePaused) {
         visuals?.stateBadge?.(bridgeBadge, 'paused', '已暂停');
         if (bridgeVal) bridgeVal.textContent = bridgeConnCount > 0 ? `${bridgeConnCount} 个连接待命` : '总开关已暂停';
@@ -1502,7 +1511,7 @@ function renderPersonalHub(s) {
         const gwOnline = s?.runtime?.connection === 'online';
         visuals?.stateBadge?.(bridgeBadge, gwOnline ? 'online' : 'pending', gwOnline ? '运行中' : (gatewayNames[s?.runtime?.connection] || '连接中'));
         if (bridgeVal) bridgeVal.textContent = `${bridgeConnCount} 个连接 · ${bridgedModels} 个模型`;
-        if (bridgeSummary) bridgeSummary.textContent = `节点 ${s.binding.node_id} · 仅限本人 CAT OpenAPI 跨端调用（0 元 Token）。`;
+        if (bridgeSummary) bridgeSummary.textContent = `节点 ${s.binding.node_id} · 专属端点跨端自用（$0 Token）。`;
     } else {
         visuals?.stateBadge?.(bridgeBadge, 'online', '已就绪');
         if (bridgeVal) bridgeVal.textContent = '0 个连接已桥接';
@@ -1971,7 +1980,12 @@ $('#settings').onsubmit = async e => {
             return;
         }
     }
-    const { cat_relay: _ignoredCatRelay, ...restConfig } = config || {};
+    const {
+        cat_relay: _ignoredCatRelay,
+        private_bridge_paused: _ignoredPrivateBridgePaused,
+        warmup: _ignoredWarmup,
+        ...restConfig
+    } = config || {};
     const next = {
         ...restConfig,
         concurrency: Number($('#concurrency').value),
@@ -2365,6 +2379,7 @@ $('#cat-relay-settings-form')?.addEventListener('submit', async e => {
 
     catRelaySettingsBusy = true;
     saveBtn.disabled = true;
+    updateCatEgressCheckButton();
     setCatRelaySaveStatus('正在保存并验证…');
     try {
         const updated = await api.put('/api/cat-relay/config', payload);
@@ -2396,6 +2411,7 @@ $('#cat-relay-settings-form')?.addEventListener('submit', async e => {
     } finally {
         catRelaySettingsBusy = false;
         updateCatRelaySaveButton();
+        updateCatEgressCheckButton();
     }
 });
 
@@ -2404,6 +2420,8 @@ $('#cat-relay-clear-key')?.addEventListener('click', async () => {
     const clearBtn = $('#cat-relay-clear-key');
     catRelaySettingsBusy = true;
     clearBtn.disabled = true;
+    updateCatEgressCheckButton();
+    setCatEgressCheckLine('');
     setCatRelaySaveStatus('正在清除全局 Key…');
     try {
         const updated = await api.put('/api/cat-relay/config', { clear_api_key: true });
@@ -2412,22 +2430,26 @@ $('#cat-relay-clear-key')?.addEventListener('click', async () => {
         syncCatRelayKeyToggle();
         catRelaySettingsDirty = false;
         renderCatRelayConfigCard(updated);
+        setCatEgressCheckLine('');
         window.modelcatConnections?.invalidateCatRelay?.();
         if (embedded) parent.postMessage({ type: 'cat-relay-changed', kind: 'config' }, '*');
         if (updated.ready) {
             setCatRelaySaveStatus('已清除全局 Key，自动复用绑定节点凭据。', 'ok');
-            await Promise.all([probeCatRelaySettingsRegions(), loadCatAccountSummary()]);
+            await Promise.all([probeCatRelaySettingsRegions(), probeCatRelayProfile(), loadCatAccountSummary()]);
         } else {
             setCatRelaySaveStatus('已清除全局 CAT 鉴权 Key。');
             renderCatRelayRegionsPills({ ok: false, configured: false, error: '尚未配置全局 CAT 凭据' });
+            renderCatEgressProfile({ ok: false, mode: 'unconfigured', error: '尚未配置全局 CAT 鉴权 Key' });
             await loadCatAccountSummary();
         }
+        void refresh().catch(() => {});
     } catch (error) {
         setCatRelaySaveStatus('清除失败：' + error.message, 'error');
     } finally {
         catRelaySettingsBusy = false;
         clearBtn.disabled = false;
         updateCatRelaySaveButton();
+        updateCatEgressCheckButton();
     }
 });
 
@@ -2541,8 +2563,8 @@ function renderCatLocalBridgeState(local) {
         if (bridgeLabel) bridgeLabel.textContent = '运行中（' + enabledCount + ' 个连接）';
         if (bridgeSummary) {
             bridgeSummary.textContent = bridgedModels > 0
-                ? ('已开启 ' + enabledCount + ' 个连接（' + bridgedModels + ' 个模型）的私有桥接，仅限本人 CAT OpenAPI 跨端自用（0 元 Token）。')
-                : ('已开启 ' + enabledCount + ' 个连接的私有桥接，仅限本人 CAT OpenAPI 跨端自用（0 元 Token）。');
+                ? ('已开启 ' + enabledCount + ' 个连接（' + bridgedModels + ' 个模型）的私有桥接，专属端点跨端自用（$0 Token）。')
+                : ('已开启 ' + enabledCount + ' 个连接的私有桥接，专属端点跨端自用（$0 Token）。');
         }
     }
     if (bindStatus) {
@@ -3187,6 +3209,7 @@ async function saveWarmupConfig(nextEnabled, rawHours) {
     try {
         const fresh = await api('/api/config');
         delete fresh.cat_relay;
+        delete fresh.private_bridge_paused;
         fresh.warmup = { enabled: Boolean(nextEnabled), hours: parsed.hours };
         await api('/api/config', fresh);
         config = fresh;
@@ -3304,6 +3327,11 @@ function showPage(tab, focus = false, fromHost = false, traceReturn = false) {
     if (inDesktop) {
         pageParams.set('page', tab);
         history.replaceState(null, '', location.pathname + '?' + pageParams);
+    } else {
+        pageParams.delete('page');
+        const nextSearch = pageParams.toString() ? ('?' + pageParams.toString()) : '';
+        const nextHash = tab === 'overview' ? '' : ('#' + tab);
+        history.replaceState(null, '', location.pathname + nextSearch + nextHash);
     }
     if (reportedReady && !fromHost) parent.postMessage({ type: 'page', page: tab, origin: traceReturn ? null : origin, traceReturn }, '*');
     window.scrollTo(0, 0);
@@ -3399,15 +3427,20 @@ function openWalletSettings() {
 navigation.onNavigate(tab => showPage(tab, true));
 document.querySelectorAll('[data-open-tab]').forEach(button => {
     button.addEventListener('click', () => {
-        if (button.dataset.openTab === 'binding-settings') {
+        const targetTab = button.dataset.openTab;
+        if (!targetTab || button.disabled) return;
+        if (targetTab === 'binding-settings') {
             openBindingSettings();
             return;
         }
-        if (embedded && button.dataset.openTab === 'network') {
+        if (embedded && targetTab === 'network') {
             parent.postMessage({ type: 'host', action: 'settings', section: 'cat-relay' }, '*');
             return;
         }
-        showPage(button.dataset.openTab, true);
+        if (button.id === 'request-state-link') {
+            showRequestsView('log');
+        }
+        showPage(targetTab, true);
     });
 });
 $('#hub-card-egress')?.addEventListener('click', () => openCatRelaySettings());
@@ -3494,9 +3527,19 @@ function handleHashRoute() {
 window.addEventListener('hashchange', handleHashRoute);
 
 const rawHashTab = (location.hash || '').replace(/^#/, '').trim();
-const initialTabParam = pageParams.get('page') || (rawHashTab && !rawHashTab.includes('=') ? rawHashTab : '');
+const rawPageParam = (pageParams.get('page') || '').trim();
+const initialTabParam = rawPageParam || (rawHashTab && !rawHashTab.includes('=') ? rawHashTab : '');
+let cleanedRetiredUrl = false;
+if (['seller', 'billing', 'earnings'].includes(rawPageParam.toLowerCase())) {
+    pageParams.delete('page');
+    cleanedRetiredUrl = true;
+}
 if (['seller', 'billing', 'earnings'].includes(rawHashTab.toLowerCase())) {
-    history.replaceState(null, '', location.pathname + location.search);
+    cleanedRetiredUrl = true;
+}
+if (cleanedRetiredUrl) {
+    const nextSearch = pageParams.toString() ? ('?' + pageParams.toString()) : '';
+    history.replaceState(null, '', location.pathname + nextSearch);
 }
 const initialPage = navigation.pageFor(navigation.resolvePageId ? navigation.resolvePageId(initialTabParam, 'overview') : initialTabParam);
 showPage(initialPage && !initialPage.host ? initialPage.id : 'overview');

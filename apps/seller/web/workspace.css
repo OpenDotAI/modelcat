@@ -793,13 +793,13 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
 [data-topology="intro"] .topology-core { left: 50%; }
 .intro-node { position: absolute; transform: translate(-50%, -50%); }
 .intro-node:is([data-symbol="cloud"], [data-symbol="chip"]) { left: 15.56%; }
-.intro-node:is([data-symbol="terminal"], [data-symbol="coins"]) { left: 84.44%; }
+.intro-node:is([data-symbol="terminal"], [data-symbol="shield"]) { left: 84.44%; }
 .intro-node:is([data-symbol="cloud"], [data-symbol="terminal"]) { top: 26.61%; }
-.intro-node:is([data-symbol="chip"], [data-symbol="coins"]) { top: 73.39%; }
+.intro-node:is([data-symbol="chip"], [data-symbol="shield"]) { top: 73.39%; }
 .intro-node[data-symbol="terminal"] { color: #bae5d6; border-color: #627e75; }
-.intro-node[data-symbol="coins"] { color: #f2c68f; border-color: #907958; }
+.intro-node[data-symbol="shield"] { color: #f2c68f; border-color: #907958; }
 .entry-visual [data-wire="agent"] { --phase: -1.9s; --wire-trail: #a1d8c4; }
-.entry-visual [data-wire="earnings"] { --phase: -2.8s; --wire-trail: #e5b989; }
+.entry-visual [data-wire="bridge"] { --phase: -2.8s; --wire-trail: #e5b989; }
 .entry-visual [data-wire="localModel"] { --phase: -.95s; }
 .topology-tile .glyph { width: 1.42rem; height: 1.42rem; }
 .topology-node[data-state="online"] .topology-tile { color: var(--circuit-on); border-color: #689689; background: #293942; }

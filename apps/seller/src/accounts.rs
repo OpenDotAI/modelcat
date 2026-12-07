@@ -483,6 +483,9 @@ impl App {
         }
     }
     pub async fn available_models(&self) -> Vec<String> {
+        if self.personal_only {
+            return vec![];
+        }
         let cfg = self.config.read().await.clone();
         if cfg.paused {
             return vec![];

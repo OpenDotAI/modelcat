@@ -208,6 +208,10 @@ pub async fn verify_job(app: &App, id: &str, job: SignedJob) -> Result<VerifiedG
         crate::connections::validate_private_bridge_origin(app, &conn, &cfg, None).await?;
         Some(target)
     } else {
+        ensure!(
+            !app.personal_only,
+            "desktop personal mode does not accept public market jobs"
+        );
         ensure!(!cfg.paused, "node paused");
         let matched_offer = cfg
             .offers
@@ -601,6 +605,16 @@ pub async fn execute_for_public_model(
     let id = payload.task_id.clone();
     let model = payload.model.clone();
     if gateway {
+        if app.personal_only {
+            let _ = out
+                .send(Envelope::with_id(
+                    &id,
+                    "error",
+                    json!({"code":"JOB_REJECTED","message":"desktop personal mode does not accept public market jobs"}),
+                ))
+                .await;
+            return;
+        }
         let (paused, matched_offer) = {
             let cfg = app.config.read().await;
             let offer = cfg

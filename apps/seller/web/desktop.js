@@ -2220,6 +2220,7 @@ byId('host-cat-relay-clear-key')?.addEventListener('click', async () => {
     if (hostCatRelayBusy || !isHostCatRelayOnline()) return;
     hostCatRelayBusy = true;
     setHostCatRelayControlsDisabled(true);
+    setHostEgressCheckLine('');
     setHostCatRelaySaveStatus('正在清除全局 Key…');
     try {
         const updated = await invoke('host_cat_relay_config_put', { clearApiKey: true });
@@ -2229,6 +2230,7 @@ byId('host-cat-relay-clear-key')?.addEventListener('click', async () => {
         hostCatRelayDirty = false;
         hostCatRelayLoaded = true;
         renderHostCatRelayConfig(updated);
+        setHostEgressCheckLine('');
         if (guestReady) sendToGuest({ type: 'cat-relay-changed', kind: 'config' });
         if (updated?.ready) {
             setHostCatRelaySaveStatus('已清除全局 Key，自动复用绑定节点凭据。', 'ok');
@@ -2361,7 +2363,7 @@ function renderHostLocalCatBridgeState(local) {
     } else {
         if (bridgeToggle) bridgeToggle.checked = true;
         if (bridgeLabel) bridgeLabel.textContent = '运行中（' + enabledCount + ' 个连接）';
-        if (bridgeSummary) bridgeSummary.textContent = '已开启 ' + enabledCount + ' 个连接的私有桥接，仅限本人 CAT OpenAPI 跨端自用（0 元 Token）。';
+        if (bridgeSummary) bridgeSummary.textContent = '已开启 ' + enabledCount + ' 个连接的私有桥接，专属端点跨端自用（$0 Token）。';
     }
     if (bindStatus) {
         if (hostLocalCatBridgeState.bound && hostLocalCatBridgeState.bound_node_id) {

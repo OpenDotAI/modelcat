@@ -19,11 +19,12 @@
     function when(r) { return r.at ? date.format(r.at * 1000) : '—'; }
     function origin(r) {
         const kind = r.use_kind;
-        if (kind === 'private_self') return '私有桥接自用';
+        if (kind === 'private_self') return '私有通道调用';
+        if (kind === 'public_market') return '历史公开请求';
         if (kind === 'cat_buyer_self_free') return 'CAT 平台 · 自有免费';
         if (kind === 'cat_buyer_market_paid') return 'CAT 平台 · 计费';
         if (kind === 'local') return '本地调用';
-        return r.gateway ? '私有通道调用' : '本地调用';
+        return r.gateway ? '网关请求' : '本地调用';
     }
     function label(r) { return r.source_label || r.source || connections.find(c => c.id === r.source_id)?.label || '连接未记录'; }
     function state(r) {
@@ -72,16 +73,32 @@
         el('detail-route').hidden = hasRoute;
         el('detail-route').textContent = origin(r);
         const isPrivateSelf = r.use_kind === 'private_self';
-        const viaGateway = isPrivateSelf || Boolean(r.gateway);
+        const isPublicMarket = r.use_kind === 'public_market';
+        const isUnknownGateway = !r.use_kind && Boolean(r.gateway);
         if (hasRoute) {
             const ingressBtn = el('trace-ingress');
             const ingressIcon = ingressBtn?.querySelector('[data-icon]');
             el('trace-ingress-label').textContent = origin(r);
-            ingressBtn.dataset.openTab = viaGateway ? 'binding-settings' : 'local';
+            if (isPrivateSelf) {
+                ingressBtn.dataset.openTab = 'binding-settings';
+                ingressBtn.disabled = false;
+                ingressBtn.removeAttribute('aria-disabled');
+                ingressBtn.title = '前往 CAT 私有通道设置';
+            } else if (isPublicMarket || isUnknownGateway) {
+                delete ingressBtn.dataset.openTab;
+                ingressBtn.disabled = true;
+                ingressBtn.setAttribute('aria-disabled', 'true');
+                ingressBtn.title = isPublicMarket ? '历史公开请求记录（只读）' : '历史网关请求记录（只读）';
+            } else {
+                ingressBtn.dataset.openTab = 'local';
+                ingressBtn.disabled = false;
+                ingressBtn.removeAttribute('aria-disabled');
+                ingressBtn.title = '前往启动器';
+            }
             if (ingressIcon) {
                 window.modelcatVisuals?.setIcon?.(
                     ingressIcon,
-                    viaGateway ? 'shield' : 'terminal'
+                    isPrivateSelf ? 'shield' : (isPublicMarket || isUnknownGateway) ? 'gateway' : 'terminal'
                 );
             }
             el('trace-source').textContent = label(r);

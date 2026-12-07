@@ -1032,7 +1032,7 @@ fn post_api_config_preserves_cat_relay_when_omitted_and_allows_explicit_update()
                         .header("content-type", "application/json")
                         .body(Body::from(
                             json!({
-                                "name": "MSP node",
+                                "name": "ModelCat",
                                 "paused": true,
                                 "concurrency": 6,
                                 "offers": [],
@@ -1065,7 +1065,7 @@ fn post_api_config_preserves_cat_relay_when_omitted_and_allows_explicit_update()
                         .header("content-type", "application/json")
                         .body(Body::from(
                             json!({
-                                "name": "MSP node",
+                                "name": "ModelCat",
                                 "paused": true,
                                 "concurrency": 6,
                                 "offers": [],
@@ -8042,6 +8042,10 @@ fn unbind_disconnects_active_gateway_websocket_immediately() {
 #[test]
 fn personal_desktop_webui_excludes_seller_market_and_preserves_personal_capabilities() {
     let default_cfg = crate::config::Config::default();
+    assert_eq!(
+        default_cfg.name, "ModelCat",
+        "Config::default().name must be ModelCat"
+    );
     assert!(
         default_cfg.paused,
         "personal client config must default paused=true"
@@ -8075,6 +8079,10 @@ fn personal_desktop_webui_excludes_seller_market_and_preserves_personal_capabili
         "sing-box",
         "WSS",
         "MSP",
+        "仅本人",
+        "my/<model>",
+        "my/&lt;model&gt;",
+        "0 元 Token",
         "window.confirm",
         "window.alert",
         "window.prompt",
@@ -8104,16 +8112,20 @@ fn personal_desktop_webui_excludes_seller_market_and_preserves_personal_capabili
         "启动器",
         "请求记录",
         "私有桥接",
+        "$0 Token",
         "防封",
         "买家余额",
         "可用余额",
-        "my/",
     ] {
         assert!(
             index_html.contains(required) || navigation_js.contains(required),
             "personal client WebUI missing required capability text {required:?}"
         );
     }
+    assert!(
+        connections_js.contains("'my/'"),
+        "connections.js must preserve dynamic my/<model> copy pill helper"
+    );
     for required_nav in ["overview", "requests", "models", "local", "settings", "network"] {
         assert!(
             navigation_js.contains(&format!("id: '{required_nav}'")),
@@ -8126,4 +8138,227 @@ fn personal_desktop_webui_excludes_seller_market_and_preserves_personal_capabili
             "navigation.js must not register retired route {retired_nav:?}"
         );
     }
+}
+
+#[test]
+fn personal_only_enforces_pause_blocks_public_jobs_and_allows_private_bridge_toggles() {
+    use axum::{
+        body::{to_bytes, Body},
+        http::{Request, StatusCode},
+    };
+    use serde_json::Value;
+    use tower::ServiceExt;
+
+    crate::testenv::with_temp_data_dir("personal-only-guard", || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let app = App::open_with_options(false, true).await.unwrap();
+            assert!(app.personal_only);
+            let router = crate::control::router(app.clone());
+
+            // 1. POST /api/pause {paused: false} must be rejected with HTTP 400.
+            let unpause_resp = router
+                .clone()
+                .oneshot(
+                    Request::post("/api/pause")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({"paused": false}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(unpause_resp.status(), StatusCode::BAD_REQUEST);
+            let unpause_body: Value = serde_json::from_slice(
+                &to_bytes(unpause_resp.into_body(), 16384).await.unwrap(),
+            )
+            .unwrap();
+            assert!(
+                unpause_body["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("桌面个人版仅支持个人使用，不支持公开接单"),
+                "unexpected error: {unpause_body}"
+            );
+            assert!(app.config.read().await.paused);
+
+            // 2. POST /api/config with explicit paused=false must be rejected with HTTP 400.
+            let cfg_unpause = router
+                .clone()
+                .oneshot(
+                    Request::post("/api/config")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "name": "ModelCat",
+                                "paused": false,
+                                "concurrency": 4,
+                                "offers": [],
+                                "upstream_proxy": "auto",
+                                "proxy_mode": "rules",
+                                "claude_api_direct": false
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(cfg_unpause.status(), StatusCode::BAD_REQUEST);
+            let cfg_err: Value = serde_json::from_slice(
+                &to_bytes(cfg_unpause.into_body(), 16384).await.unwrap(),
+            )
+            .unwrap();
+            assert!(
+                cfg_err["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("桌面个人版不支持公开接单"),
+                "unexpected error: {cfg_err}"
+            );
+            assert!(app.config.read().await.paused);
+
+            // 3. POST /api/config without paused keeps paused=true and saves unrelated settings.
+            let cfg_ok = router
+                .clone()
+                .oneshot(
+                    Request::post("/api/config")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "name": "ModelCat",
+                                "concurrency": 5,
+                                "offers": [],
+                                "upstream_proxy": "off",
+                                "proxy_mode": "rules",
+                                "claude_api_direct": false
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(cfg_ok.status(), StatusCode::OK);
+            {
+                let cfg = app.config.read().await;
+                assert!(cfg.paused);
+                assert_eq!(cfg.concurrency, 5);
+                assert_eq!(cfg.upstream_proxy, "off");
+            }
+
+            // 4. PUT /api/private-bridge/pause toggles independently of personal_only.
+            for target_paused in [true, false] {
+                let pb_resp = router
+                    .clone()
+                    .oneshot(
+                        Request::put("/api/private-bridge/pause")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .header("content-type", "application/json")
+                            .body(Body::from(json!({"paused": target_paused}).to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(pb_resp.status(), StatusCode::OK);
+                assert_eq!(app.config.read().await.private_bridge_paused, target_paused);
+                assert!(app.config.read().await.paused);
+            }
+
+            // 5. Public market jobs are rejected fail-closed even if config.paused were flipped in memory.
+            let signer = SigningKey::generate(&mut rand::rngs::OsRng);
+            let binding = Binding {
+                gateway_url: "http://127.0.0.1:3000".into(),
+                node_id: "n-personal".into(),
+                node_secret: "secret-personal".into(),
+                gateway_public_key: B64.encode(signer.verifying_key().to_bytes()),
+                currency: "USD".into(),
+                owner_user_id: None,
+            };
+            *app.binding.write().await = Some(binding);
+            crate::keychain::set(
+                "node.model_connections",
+                &json!([{
+                    "id": "openai-personal",
+                    "label": "OpenAI Official",
+                    "base": "https://api.openai.com/v1/",
+                    "protocol": "responses",
+                    "models": ["gpt-5"],
+                    "key": "sk-personal",
+                    "enabled": true
+                }])
+                .to_string(),
+            )
+            .unwrap();
+            let upstream_id = crate::connections::saved().unwrap()[0].model_id(0);
+            {
+                let mut cfg = app.config.write().await;
+                cfg.paused = false;
+                cfg.offers.push(Offer {
+                    model: "gpt-5".into(),
+                    provider: "custom".into(),
+                    upstream_model: upstream_id.clone(),
+                    input_price_per_m: "1".into(),
+                    output_price_per_m: "2".into(),
+                    enabled: true,
+                    wire: "responses".into(),
+                    use_platform_bid: false,
+                    source_kind: "openai_api".into(),
+                });
+            }
+            assert!(
+                app.available_models().await.is_empty(),
+                "personal_only must never advertise public market models"
+            );
+            let exp = crate::state::now() + 120;
+            let quota_sig = B64.encode(
+                signer
+                    .sign(format!("task-personal|{upstream_id}|100|{exp}").as_bytes())
+                    .to_bytes(),
+            );
+            let payload = json!({
+                "id": "task-personal",
+                "task_id": "task-personal",
+                "quota_sig": quota_sig,
+                "model": upstream_id,
+                "exp": exp,
+                "budget_tokens": 100,
+                "stream": true,
+                "upstream": {
+                    "provider": "custom",
+                    "method": "POST",
+                    "url": "https://api.openai.com/v1/responses",
+                    "headers": {},
+                    "body_b64": B64.encode(b"{}")
+                }
+            });
+            let raw = serde_json::to_vec(&payload).unwrap();
+            let sig = B64.encode(signer.sign(&raw).to_bytes());
+            let err = verify_job(
+                &app,
+                "task-personal",
+                SignedJob {
+                    request_b64: B64.encode(&raw),
+                    signature: sig,
+                    public_model: "gpt-5".into(),
+                    affinity_key: None,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("desktop personal mode"),
+                "expected personal_only rejection, got: {err}"
+            );
+
+            // 6. Egress error sanitizer strips internal jargon cleanly.
+            let clean_sb = crate::cat_relay::sanitize_egress_user_error("启动 sing-box 进程失败：No such file");
+            assert!(!clean_sb.contains("sing-box"), "got: {clean_sb}");
+            let clean_anytls = crate::cat_relay::sanitize_egress_user_error("invalid CAT egress profile payload: anytls.server is empty");
+            assert!(!clean_anytls.contains("anytls.server"), "got: {clean_anytls}");
+            let clean_fb = crate::cat_relay::sanitize_egress_user_error("未允许回退中继");
+            assert!(!clean_fb.contains("回退"), "got: {clean_fb}");
+        });
+    });
 }

@@ -165,6 +165,7 @@ pub struct Runtime {
 }
 pub struct App {
     pub vm_workspace: bool,
+    pub(crate) personal_only: bool,
     data_dir: PathBuf,
     pub(crate) pricing: RwLock<crate::pricing::Catalog>,
     pub store: Arc<LocalStore>,
@@ -214,6 +215,10 @@ impl App {
     }
 
     pub async fn open_for_mode(vm_workspace: bool) -> Result<Arc<Self>> {
+        Self::open_with_options(vm_workspace, false).await
+    }
+
+    pub async fn open_with_options(vm_workspace: bool, personal_only: bool) -> Result<Arc<Self>> {
         let dir = PathBuf::from(data_dir());
         std::fs::create_dir_all(&dir)?;
         #[cfg(unix)]
@@ -300,6 +305,7 @@ impl App {
         )));
         let app = Arc::new(Self {
             vm_workspace,
+            personal_only,
             data_dir: dir,
             pricing: Default::default(),
             store,
