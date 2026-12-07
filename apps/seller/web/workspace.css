@@ -305,7 +305,7 @@ html:has(> .workspace.embedded) { overscroll-behavior-y: none; }
     @keyframes order-streaks { 0%, 65%, 100% { transform: none; opacity: .8; } 82% { transform: translateX(-3px); opacity: .35; } }
 }
 .service .section-title { margin: 0; }
-.order-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: .2rem .85rem; }
+.order-heading { display: flex; align-items: center; flex-wrap: wrap; gap: .25rem .75rem; }
 .workspace-main section #open-quote { color: var(--accent); margin: 0; padding: 0 .25rem; }
 .workspace-main section #order-count { margin: 0; padding: 0; color: var(--muted); font-variant-numeric: tabular-nums; }
 #order-model-list-action {
@@ -515,6 +515,16 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .state-badge .glyph { width: .95rem; height: .95rem; }
 .state-badge[data-state="online"] { color: var(--signal); }
 .state-badge:is([data-state="pending"], [data-state="paused"]) { color: var(--pending); }
+.state-badge[data-tone="warn"] {
+    color: var(--pending);
+    border-color: color-mix(in srgb, var(--pending) 45%, var(--border));
+}
+.state-badge[data-tone="error"] {
+    color: var(--danger);
+    border-color: color-mix(in srgb, var(--danger) 45%, var(--border));
+}
+#node-status[data-tone="warn"] { color: var(--pending); }
+#node-status[data-tone="error"] { color: var(--danger); }
 .state-badge.is-master-paused {
     color: var(--muted);
     background: color-mix(in srgb, var(--canvas) 72%, var(--surface));
@@ -4930,6 +4940,14 @@ input, textarea { caret-color: var(--input-focus); }
     color: var(--muted);
 }
 .withdraw-floor-hint[hidden] {
+    display: none;
+}
+.wallet-multinode-note {
+    margin: .2rem 0 .4rem;
+    font-size: .82rem;
+    line-height: 1.45;
+}
+.wallet-multinode-note[hidden] {
     display: none;
 }
 .withdraw-portal-link {

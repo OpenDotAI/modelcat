@@ -380,10 +380,18 @@ pub(crate) async fn submit_quote_with_bid(
         .json(&body)
         .send()
         .await?;
-    ensure!(
-        resp.status().is_success(),
-        "GW rejected quote; check node binding and price"
-    );
+    let status = resp.status();
+    if !status.is_success() {
+        let status_code = status.as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        let message = extract_gateway_error_message(&body).unwrap_or_else(|| {
+            format!("网关拒绝报价（HTTP {status_code}），请检查节点绑定与价格配置")
+        });
+        return Err(anyhow::Error::new(GatewayHttpError {
+            status: status_code,
+            message,
+        }));
+    }
     Ok(resp.json().await?)
 }
 
@@ -399,11 +407,17 @@ pub async fn disable_quote(b: &crate::config::Binding, model: &str) -> Result<()
         .json(&json!({ "model": model }))
         .send()
         .await?;
-    ensure!(
-        resp.status().is_success(),
-        "GW rejected quote disable (HTTP {})",
-        resp.status().as_u16()
-    );
+    let status = resp.status();
+    if !status.is_success() {
+        let status_code = status.as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        let message = extract_gateway_error_message(&body)
+            .unwrap_or_else(|| format!("网关拒绝关闭报价（HTTP {status_code}）"));
+        return Err(anyhow::Error::new(GatewayHttpError {
+            status: status_code,
+            message,
+        }));
+    }
     Ok(())
 }
 
@@ -497,6 +511,10 @@ fn extract_gateway_error_message(body: &str) -> Option<String> {
         {
             return Some(msg.to_owned());
         }
+        if let Some(msg) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(msg.to_owned());
+        }
+        return None;
     }
     let trimmed = body.trim();
     if trimmed.is_empty() {
@@ -611,4 +629,164 @@ async fn discover_public_ip() -> Option<String> {
         return None;
     }
     Some(ip.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Binding, Offer};
+    use axum::{http::StatusCode, routing::post, Json, Router};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn test_binding(gateway_url: String) -> Binding {
+        Binding {
+            gateway_url,
+            node_id: "node-test-1".into(),
+            node_secret: "secret-test-1".into(),
+            gateway_public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+            currency: "USD".into(),
+            owner_user_id: None,
+        }
+    }
+
+    fn test_offer() -> Offer {
+        Offer {
+            model: "gpt-4o".into(),
+            provider: "custom".into(),
+            upstream_model: "gpt-4o".into(),
+            wire: "chat_completions".into(),
+            input_price_per_m: "1.50".into(),
+            output_price_per_m: "6.00".into(),
+            use_platform_bid: true,
+            enabled: true,
+            source_kind: "openai_api".into(),
+        }
+    }
+
+    #[test]
+    fn extract_gateway_error_message_handles_json_shapes_and_empty() {
+        assert_eq!(
+            extract_gateway_error_message(r#"{"error":{"message":"node pending approval"}}"#),
+            Some("node pending approval".into())
+        );
+        assert_eq!(
+            extract_gateway_error_message(r#"{"error":"model disabled by platform"}"#),
+            Some("model disabled by platform".into())
+        );
+        assert_eq!(
+            extract_gateway_error_message(r#"{"message":"quote rejected"}"#),
+            Some("quote rejected".into())
+        );
+        assert_eq!(extract_gateway_error_message("{}"), None);
+        assert_eq!(extract_gateway_error_message("   "), None);
+        assert_eq!(
+            extract_gateway_error_message("plain text gateway error"),
+            Some("plain text gateway error".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn submit_quote_with_bid_surfaces_gateway_json_error_and_fallback() {
+        let step = Arc::new(AtomicUsize::new(0));
+        let step_srv = step.clone();
+        let router = Router::new().route(
+            "/market/api/node/quotes",
+            post(move || {
+                let idx = step_srv.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    match idx {
+                        0 => (
+                            StatusCode::FORBIDDEN,
+                            Json(json!({
+                                "error": { "message": "node is awaiting platform approval" }
+                            }))
+                            .to_string(),
+                        ),
+                        1 => (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({ "error": "model not in platform bid catalog" }))
+                                .to_string(),
+                        ),
+                        _ => (StatusCode::BAD_GATEWAY, String::new()),
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let binding = test_binding(base_url);
+        let offer = test_offer();
+
+        let err1 = submit_quote_with_bid(&binding, &offer, true, None)
+            .await
+            .unwrap_err();
+        let http1 = err1.downcast_ref::<GatewayHttpError>().unwrap();
+        assert_eq!(http1.status, 403);
+        assert_eq!(err1.to_string(), "node is awaiting platform approval");
+
+        let err2 = submit_quote_with_bid(&binding, &offer, true, None)
+            .await
+            .unwrap_err();
+        let http2 = err2.downcast_ref::<GatewayHttpError>().unwrap();
+        assert_eq!(http2.status, 400);
+        assert_eq!(err2.to_string(), "model not in platform bid catalog");
+
+        let err3 = submit_quote_with_bid(&binding, &offer, true, None)
+            .await
+            .unwrap_err();
+        let http3 = err3.downcast_ref::<GatewayHttpError>().unwrap();
+        assert_eq!(http3.status, 502);
+        assert!(err3.to_string().contains("HTTP 502"), "got: {err3}");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn disable_quote_surfaces_gateway_json_error_and_fallback() {
+        let step = Arc::new(AtomicUsize::new(0));
+        let step_srv = step.clone();
+        let router = Router::new().route(
+            "/market/api/node/quotes/disable",
+            post(move || {
+                let idx = step_srv.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    match idx {
+                        0 => (
+                            StatusCode::FORBIDDEN,
+                            Json(json!({
+                                "error": { "message": "node has been revoked" }
+                            }))
+                            .to_string(),
+                        ),
+                        _ => (StatusCode::INTERNAL_SERVER_ERROR, "{}".to_string()),
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let binding = test_binding(base_url);
+
+        let err1 = disable_quote(&binding, "gpt-4o").await.unwrap_err();
+        let http1 = err1.downcast_ref::<GatewayHttpError>().unwrap();
+        assert_eq!(http1.status, 403);
+        assert_eq!(err1.to_string(), "node has been revoked");
+
+        let err2 = disable_quote(&binding, "gpt-4o").await.unwrap_err();
+        let http2 = err2.downcast_ref::<GatewayHttpError>().unwrap();
+        assert_eq!(http2.status, 500);
+        assert!(err2.to_string().contains("HTTP 500"), "got: {err2}");
+
+        server.abort();
+    }
 }

@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ModelCat</title>
-<link rel="stylesheet" href="workspace.css?v=ux22">
+<link rel="stylesheet" href="workspace.css?v=ux23">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <script>
 window.MODELCAT_BASE_PATH = (() => {
@@ -73,6 +73,7 @@ window.modelcatApiUrl = (path) => {
         <div>
             <div class="order-heading" data-panel-row>
                 <h2 class="section-title" data-icon="seller">平台接单</h2>
+                <output id="seller-readiness-badge" class="state-badge" data-state="idle" hidden></output>
                 <span id="order-count">可接单 —</span>
                 <button type="button" id="order-model-list-action" hidden class="panel-action" data-panel-label="查看模型" data-panel-close="收起模型" aria-controls="order-models" aria-expanded="false">查看模型</button>
                 <button type="button" id="open-quote" class="quiet-button" hidden></button>
@@ -853,7 +854,7 @@ window.modelcatApiUrl = (path) => {
             <h2 class="section-title" data-icon="billing">卖家钱包</h2>
             <div class="ledger-toolbar-actions">
                 <span id="withdraw-unbound-hint" class="withdraw-unbound-hint muted" hidden>未绑定</span>
-                <a id="manage-payout-link" class="withdraw-portal-link ledger-payout-link" href="https://token.opendot.pro/market" target="_blank" rel="noopener noreferrer" hidden>管理收款方式 ↗</a>
+                <a id="manage-payout-link" class="withdraw-portal-link ledger-payout-link" href="https://token.opendot.pro/market?view=msp#payout" target="_blank" rel="noopener noreferrer" hidden>管理收款方式 ↗</a>
                 <button type="button" class="primary" id="withdraw-btn" disabled>申请提现</button>
                 <button type="button" class="quiet-button" data-icon="refresh" id="load-earnings">刷新账单</button>
             </div>
@@ -872,6 +873,7 @@ window.modelcatApiUrl = (path) => {
                 <strong id="total-paid-value">—</strong>
             </div>
         </div>
+        <p id="wallet-multinode-note" class="ledger-note wallet-multinode-note" role="note" hidden></p>
         <p id="withdraw-floor-hint" class="withdraw-floor-hint" role="note" hidden></p>
         <div id="withdraw-confirm-strip" class="withdraw-confirm-strip" role="region" aria-label="确认申请提现" hidden>
             <div class="withdraw-confirm-copy">
@@ -1495,10 +1497,64 @@ function reviewedModels(binding) {
     return orderReviews;
 }
 
-function updateOrderCount(s) {
+function currentGatewayAccount(s) {
+    if (!s?.binding?.node_id) return null;
+    const identity = bindingIdentity(s.binding);
+    if (gatewayAccount && gatewayAccount.binding === identity && gatewayAccount.account) {
+        return gatewayAccount.account;
+    }
+    if (ledgerSnapshot && ledgerBinding === identity) {
+        return ledgerSnapshot;
+    }
+    return null;
+}
+
+function findServerNode(s, account = currentGatewayAccount(s)) {
+    const nodeId = String(s?.node_id || s?.binding?.node_id || '').trim();
+    if (!nodeId) return null;
+    const nodes = Array.isArray(account?.nodes) ? account.nodes : null;
+    if (!nodes) return null;
+    return nodes.find(node => node && String(node.id || node.node_id || '').trim() === nodeId) || null;
+}
+
+function resolveServerNodeBlock(s, account = currentGatewayAccount(s)) {
+    if (!s?.binding) return null;
+    const serverNode = findServerNode(s, account);
+    if (!serverNode) return null;
+    if (serverNode.revoked === true) {
+        return {
+            kind: 'revoked',
+            badgeState: 'offline',
+            tone: 'error',
+            label: '节点已吊销',
+            summary: '当前节点已被平台吊销，无法继续接单；请在 CAT 卖家控制台重新签发并导入绑定证书。',
+        };
+    }
+    if (serverNode.approved === false) {
+        return {
+            kind: 'unapproved',
+            badgeState: 'pending',
+            tone: 'warn',
+            label: '等待平台审核节点',
+            summary: '当前节点尚未通过 CAT 平台审核，平台审核通过后将自动开始接单。',
+        };
+    }
+    if (!s.config?.paused && serverNode.paused === true) {
+        return {
+            kind: 'remote_paused',
+            badgeState: 'paused',
+            tone: 'warn',
+            label: '已在 CAT 控制台暂停',
+            summary: '本地接单开关已开启，但该节点已在 CAT 控制台暂停；请前往 CAT 控制台恢复后继续接单。',
+        };
+    }
+    return null;
+}
+
+function updateOrderCount(s, serverBlock = resolveServerNodeBlock(s)) {
     const reviews = reviewedModels(s?.binding);
     const eligible = s?.binding?.node_id && !s.config.paused && s.runtime.connection === 'online' && s.available_models.length;
-    if (eligible && (currentPage === 'overview' || currentPage === 'seller') && !document.hidden &&
+    if ((eligible || serverBlock) && s?.binding?.node_id && (currentPage === 'overview' || currentPage === 'seller') && !document.hidden &&
         !reviews.pending && Date.now() - reviews.checked > 30000) {
         reviews.pending = readGatewayAccount().then(account => {
             cacheOrderApprovals(reviews, account, s.binding.node_id);
@@ -1511,11 +1567,21 @@ function updateOrderCount(s) {
             if (reviews === orderReviews) renderWorkspaceRuntime();
         });
     }
-    const models = !s ? null : !eligible ? [] : reviews.approved &&
-        [...new Set(s.available_models.filter(model => reviews.approved.has(model)))].sort();
     const count = $('#order-count');
     const list = $('#order-models');
     const actionBtn = $('#order-model-list-action');
+    if (serverBlock) {
+        actionBtn.hidden = true;
+        window.modelcatVisuals.setPanelOpen(actionBtn, false);
+        count.hidden = true;
+        if (list.dataset.names !== '[]') {
+            list.replaceChildren();
+            list.dataset.names = '[]';
+        }
+        return [];
+    }
+    const models = !s ? null : !eligible ? [] : reviews.approved &&
+        [...new Set(s.available_models.filter(model => reviews.approved.has(model)))].sort();
     actionBtn.hidden = !models?.length;
     if (actionBtn.hidden) window.modelcatVisuals.setPanelOpen(actionBtn, false);
     const label = models ? models.length + ' 个模型可接单' : '接单资格待核对';
@@ -1769,9 +1835,11 @@ function renderWorkspaceRuntime() {
     syncRemoteTargetCopy();
     const s = nodeSnapshot;
     const gateway = s ? (gatewayNames[s.runtime.connection] || '离线') : '未知';
+    const serverBlock = resolveServerNodeBlock(s);
     let seller = '未知';
     if (s) {
-        if (s.config.paused) seller = '已暂停';
+        if (serverBlock) seller = serverBlock.label;
+        else if (s.config.paused) seller = '已暂停';
         else if (s.runtime.connection !== 'online') seller = s.binding ? '等待网关' : '未绑定';
         else seller = s.available_models.length ? '可接单' : '无可用模型';
     }
@@ -1837,14 +1905,65 @@ function renderWorkspaceRuntime() {
         !s.config.offers.some(offer => offer.enabled && offer.provider === row.provider && offer.upstream_model === row.upstreamId)
     ).length : 0;
     const quoteLink = $('#open-quote');
-    quoteLink.hidden = !unquoted || currentPage === 'seller';
+    quoteLink.hidden = !unquoted || currentPage === 'seller' || Boolean(serverBlock);
     const quoteLabel = unquoted + ' 个模型可接单 ›';
     if (quoteLink.textContent !== quoteLabel) quoteLink.textContent = quoteLabel;
 
-    const orderModels = updateOrderCount(s);
+    const orderModels = updateOrderCount(s, serverBlock);
+    const readinessBadge = $('#seller-readiness-badge');
+    if (readinessBadge) {
+        if (!s) {
+            readinessBadge.hidden = true;
+            readinessBadge.removeAttribute('data-tone');
+        } else if (serverBlock) {
+            readinessBadge.hidden = false;
+            visuals.stateBadge(readinessBadge, serverBlock.badgeState, serverBlock.label);
+            readinessBadge.dataset.tone = serverBlock.tone;
+        } else if (s.config.paused) {
+            readinessBadge.hidden = false;
+            visuals.stateBadge(readinessBadge, 'paused', '已暂停');
+            readinessBadge.removeAttribute('data-tone');
+        } else if (seller === '未绑定') {
+            readinessBadge.hidden = false;
+            visuals.stateBadge(readinessBadge, 'idle', '未绑定');
+            readinessBadge.removeAttribute('data-tone');
+        } else if (seller === '等待网关') {
+            readinessBadge.hidden = false;
+            visuals.stateBadge(readinessBadge, 'pending', '等待网关');
+            readinessBadge.removeAttribute('data-tone');
+        } else if (seller === '可接单') {
+            readinessBadge.hidden = false;
+            if (!orderModels) {
+                visuals.stateBadge(readinessBadge, 'pending', orderReviews.failed ? '状态待核对' : '核对中');
+            } else if (orderModels.length > 0) {
+                visuals.stateBadge(readinessBadge, 'online', '可接单');
+            } else {
+                visuals.stateBadge(readinessBadge, 'idle', '暂无可接单模型');
+            }
+            readinessBadge.removeAttribute('data-tone');
+        } else {
+            readinessBadge.hidden = false;
+            visuals.stateBadge(readinessBadge, 'idle', '无可用模型');
+            readinessBadge.removeAttribute('data-tone');
+        }
+    }
+    const stepBinding = $('#step-binding');
+    if (stepBinding && s) {
+        if (!s.binding) {
+            visuals.stateBadge(stepBinding, 'idle', '待绑定');
+            stepBinding.removeAttribute('data-tone');
+        } else if (serverBlock) {
+            visuals.stateBadge(stepBinding, serverBlock.badgeState, serverBlock.label);
+            stepBinding.dataset.tone = serverBlock.tone;
+        } else {
+            visuals.stateBadge(stepBinding, 'online', '已绑定');
+            stepBinding.removeAttribute('data-tone');
+        }
+    }
     let summary = '正在读取接单状态';
     if (s) {
-        if (s.config.paused) summary = '已暂停接收新请求';
+        if (serverBlock) summary = serverBlock.summary;
+        else if (s.config.paused) summary = '已暂停接收新请求';
         else if (seller === '未绑定') summary = '绑定平台后即可一键开启接单';
         else if (seller === '等待网关') {
             summary = { connecting: '正在连接平台网关', reconnecting: '网关连接中断，将自动重试', drained: '网关连接已停止' }[s.runtime.connection] || '等待网关就绪';
@@ -1858,6 +1977,8 @@ function renderWorkspaceRuntime() {
     }
     const statusLine = $('#node-status');
     if (statusLine.textContent !== summary) statusLine.textContent = summary;
+    if (serverBlock) statusLine.dataset.tone = serverBlock.tone;
+    else statusLine.removeAttribute('data-tone');
     const bindNodeLink = $('#open-bind-node');
     if (bindNodeLink) bindNodeLink.hidden = !s || Boolean(s.binding) || (currentPage === 'seller' && sellerView === 'node');
 
@@ -1904,7 +2025,6 @@ async function refresh() {
     reportWorkspaceReady(true);
     finishStandaloneDocking();
 
-    window.modelcatVisuals.stateBadge($('#step-binding'), s.binding ? 'online' : 'idle', s.binding ? '已绑定' : '待绑定');
     $('#binding').textContent = s.binding?.gateway_url || '尚未绑定';
     $('#seller-node-id').textContent = s.binding?.node_id || '—';
     $('#seller-currency').textContent = s.binding?.currency || '—';
@@ -1920,7 +2040,7 @@ async function refresh() {
         const initialProbe = !gatewayAccount || gatewayAccount.binding !== identity;
         const needsProbe = initialProbe
             || (!document.hidden && !gatewayAccount.pending && !gatewayAccount.account && now - (gatewayAccount.lastProbeAt || 0) >= 30000)
-            || (!document.hidden && !gatewayAccount.pending && currentPage === 'overview' && gatewayAccount.account && now - (gatewayAccount.received || 0) >= 60000);
+            || (!document.hidden && !gatewayAccount.pending && (currentPage === 'overview' || currentPage === 'seller') && gatewayAccount.account && now - (gatewayAccount.received || 0) >= 60000);
         if (needsProbe) {
             if (!gatewayAccount || gatewayAccount.binding !== identity) gatewayAccount = { binding: identity };
             gatewayAccount.lastProbeAt = now;
@@ -3368,6 +3488,9 @@ function readGatewayAccount(force = false) {
             entry.account = account;
             entry.received = Date.now();
             if (nodeSnapshot) {
+                if (nodeSnapshot.binding?.node_id && Array.isArray(account?.quotes)) {
+                    cacheOrderApprovals(reviewedModels(nodeSnapshot.binding), account, nodeSnapshot.binding.node_id);
+                }
                 renderWorkspaceRuntime();
                 if (nodeSnapshot.oauth_market_allowed) renderQuotaGuardCard(nodeSnapshot);
                 else renderDailyCapBar(nodeSnapshot);
@@ -3385,11 +3508,25 @@ function readGatewayAccount(force = false) {
     return entry.pending;
 }
 
+function syncMultiNodeWalletNote(account) {
+    const el = $('#wallet-multinode-note');
+    if (!el) return;
+    const nodeCount = Array.isArray(account?.nodes) ? account.nodes.length : 0;
+    if (nodeCount > 1) {
+        el.textContent = `当前账户下共有 ${nodeCount} 个卖家节点：上方「可提现 / 提现处理中 / 累计已提现」为全部节点汇总余额，下方请求明细仅展示当前节点。`;
+        el.hidden = false;
+    } else {
+        el.textContent = '';
+        el.hidden = true;
+    }
+}
+
 function resetSellerWalletMetrics() {
     for (const id of ['#balance-value', '#in-payout-value', '#total-paid-value']) {
         const el = $(id);
         if (el) el.textContent = '—';
     }
+    syncMultiNodeWalletNote(null);
 }
 
 function showLedgerAccount(account, binding, received) {
@@ -3399,6 +3536,7 @@ function showLedgerAccount(account, binding, received) {
     if (inPayoutEl) inPayoutEl.textContent = money(inPayoutNanosOf(account), currency);
     const totalPaidEl = $('#total-paid-value');
     if (totalPaidEl) totalPaidEl.textContent = money(totalPaidNanosOf(account), currency);
+    syncMultiNodeWalletNote(account);
     $('#pending-earnings').textContent = '网关更新于 ' + new Date(received).toLocaleTimeString('zh-CN');
     if (!ledgerManual && !$('#ledger-search').value) {
         if (account?.private_only === true && !billingRequest) {
@@ -3701,29 +3839,36 @@ function setWithdrawFloorHint(text) {
     el.hidden = false;
 }
 
+const OPEN_INVOICE_STATUSES = new Set(['draft', 'approved', 'paying']);
+
 function accountHasOpenInvoice(account) {
     if (!account || typeof account !== 'object') return false;
     if (typeof account.has_open_invoice === 'boolean') return account.has_open_invoice;
     const invoices = Array.isArray(account.invoices) ? account.invoices : [];
     return invoices.some(inv => {
         const st = String(inv?.status || '').trim().toLowerCase();
-        return st && st !== 'paid' && st !== 'void';
+        return OPEN_INVOICE_STATUSES.has(st);
     });
 }
 
 function resolvePayoutDetails(account) {
-    const seller = account?.seller || {};
-    const alipay = String(account?.alipay_account || seller.alipay_account || '').trim();
-    const usdtAddr = String(account?.usdt_address || seller.usdt_address || '').trim();
-    const usdtNet = String(account?.usdt_network || seller.usdt_network || '').trim();
-    const payoutRef = String(account?.payout_reference || seller.payout_reference || '').trim();
+    const payout = account?.payout && typeof account.payout === 'object' ? account.payout : {};
+    const seller = account?.seller && typeof account.seller === 'object' ? account.seller : {};
+    const alipay = String(payout.alipay_account || account?.alipay_account || seller.alipay_account || '').trim();
+    const usdtAddr = String(payout.usdt_address || account?.usdt_address || seller.usdt_address || '').trim();
+    const usdtNet = String(payout.usdt_network || account?.usdt_network || seller.usdt_network || '').trim();
+    const payoutRef = String(payout.payout_reference || account?.payout_reference || seller.payout_reference || '').trim();
     const parts = [];
     if (alipay) parts.push('支付宝：' + alipay);
     if (usdtAddr) parts.push('USDT' + (usdtNet ? ' (' + usdtNet + ')' : '') + '：' + usdtAddr);
     if (!parts.length && payoutRef) parts.push('收款账号：' + payoutRef);
-    const hasMethod = typeof account?.has_payout_method === 'boolean'
-        ? account.has_payout_method
-        : parts.length > 0;
+    const hasMethod = typeof payout.has_payout_method === 'boolean'
+        ? payout.has_payout_method
+        : typeof account?.has_payout_method === 'boolean'
+            ? account.has_payout_method
+            : typeof seller.has_payout_method === 'boolean'
+                ? seller.has_payout_method
+                : parts.length > 0;
     return {
         hasMethod,
         label: hasMethod
@@ -3760,7 +3905,7 @@ function syncManagePayoutLink() {
     const hasBinding = Boolean(nodeSnapshot?.binding?.node_id);
     const gw = String(nodeSnapshot?.binding?.gateway_url || '').trim().replace(/\/+$/, '');
     if (hasBinding && gw && /^https?:\/\//i.test(gw)) {
-        payoutLink.href = gw + '/market';
+        payoutLink.href = gw + '/market?view=msp#payout';
         payoutLink.hidden = false;
     } else {
         payoutLink.hidden = true;
@@ -3864,7 +4009,7 @@ function renderWithdrawConfirmContent(account) {
             if (gw && /^https?:\/\//i.test(gw)) {
                 const link = document.createElement('a');
                 link.className = 'withdraw-portal-link';
-                link.href = gw + '/market';
+                link.href = gw + '/market?view=msp#payout';
                 link.target = '_blank';
                 link.rel = 'noopener noreferrer';
                 link.textContent = '前往平台门户设置收款账号 ↗';
@@ -4885,11 +5030,13 @@ function renderDiscovered(snapshot) {
     const binding = bindingIdentity(snapshot.binding);
     const bindingCurrency = String(snapshot?.binding?.currency || 'USD').trim().toUpperCase();
     const masterPaused = Boolean(snapshot?.config?.paused ?? config?.paused);
+    const serverBlock = resolveServerNodeBlock(snapshot);
     const knownQuotes = gatewayAccount?.binding === binding ? (gatewayAccount?.account?.quotes || []) : [];
     const signature = JSON.stringify([
         binding,
         bindingCurrency,
         masterPaused,
+        serverBlock?.kind || '',
         Boolean(snapshot.oauth_market_allowed),
         Number(snapshot.local_only_oauth_count || 0),
         rows,
@@ -5043,6 +5190,10 @@ function renderDiscovered(snapshot) {
             if (connDisabled) {
                 window.modelcatVisuals.stateBadge(badge, 'paused', '连接已停用');
                 badge.title = '关联模型连接已停用，暂停对外接单';
+            } else if (serverBlock) {
+                window.modelcatVisuals.stateBadge(badge, serverBlock.badgeState, serverBlock.label);
+                badge.dataset.tone = serverBlock.tone;
+                badge.title = serverBlock.summary;
             } else if (masterPaused) {
                 window.modelcatVisuals.stateBadge(badge, 'paused', '已随总开关暂停');
                 badge.classList.add('is-master-paused');
