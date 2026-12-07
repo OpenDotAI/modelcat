@@ -109,15 +109,22 @@ jobs:
       - name: Publish immutable version and release notes
         env:
           GH_TOKEN: ${{ github.token }}
+          MODELCAT_UPDATE_SIGNING_KEY: ${{ secrets.MODELCAT_UPDATE_SIGNING_KEY }}
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           python3 - <<'PY'
-          import hashlib,json,os
+          import json,os
           from pathlib import Path
           files=sorted(p for p in Path('release').iterdir() if p.is_file())
-          Path('release/SHA256SUMS').write_text(''.join(hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.name+'\n' for p in files))
-          metadata=[json.loads(p.read_text()) for p in files if p.suffix=='.json']
+          metadata=[json.loads(p.read_text()) for p in files if p.suffix=='.json' and p.name!='latest.json']
           status='\n'.join('- '+m['target']+': '+m['signing'] for m in metadata)
           Path('release-notes.md').write_text('# ModelCat '+os.environ['VERSION']+'\n\n'+Path('CHANGELOG.md').read_text()+'\n\n## Build\n\nClient source commit: `'+os.environ['GITHUB_SHA']+'`\n\n## Signing status\n\n'+status+'\n\nDownloads preserve executable permissions. Unsigned/ad-hoc macOS builds still require Gatekeeper approval. Verify downloads against SHA256SUMS.\n')
+          PY
+          python3 scripts/sign-release.py --release-dir release --version "$VERSION" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md --verify-pubkey "AvJGjfwhEtnpv86L5FntKZjDpzv4Tn/dh3YtMvFQtQk="
+          python3 - <<'PY'
+          import hashlib
+          from pathlib import Path
+          files=sorted(p for p in Path('release').iterdir() if p.is_file() and p.name!='SHA256SUMS')
+          Path('release/SHA256SUMS').write_text(''.join(hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.name+'\n' for p in files))
           PY
           gh release create "v$VERSION" release/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "ModelCat $VERSION" --notes-file release-notes.md --latest

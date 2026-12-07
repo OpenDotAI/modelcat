@@ -895,6 +895,7 @@ async function openPage(destination, moveFocus = false, restoreOrigin, options =
     if (page === 'settings') {
         syncHostCatRelayPanel(true);
         syncHostWorkspaceConfigPanel(true);
+        void loadHostUpdateStatus(false);
     }
     if (isLegacyVm() && (page === 'account' || previous === 'account')) window.modelcatUpdateAccount?.();
     if (page === 'settings' && options?.section) {
@@ -3411,6 +3412,205 @@ window.addEventListener('hashchange', handleRetiredHostHash);
 window.addEventListener('online', updateConnectivity);
 window.addEventListener('offline', updateConnectivity);
 
+let hostUpdateReport = null;
+let hostUpdateChecking = false;
+let hostUpdateApplying = false;
+let hostUpdateConfirming = false;
+let hostPassiveUpdateChecked = false;
+
+function formatVersionLabel(ver) {
+    const clean = String(ver || '').trim();
+    if (!clean) return '未知版本';
+    return clean.startsWith('v') || clean.startsWith('V') ? clean : ('v' + clean);
+}
+
+function setHostUpdateBadge(visible) {
+    const navBtn = document.querySelector('.sidebar-entry[data-nav-id="settings"]');
+    if (!navBtn) return;
+    if (visible) navBtn.dataset.updateBadge = 'true';
+    else delete navBtn.dataset.updateBadge;
+}
+
+function resetHostUpdateConfirm() {
+    hostUpdateConfirming = false;
+    const applyBtn = byId('apply-update-btn');
+    const cancelBtn = byId('apply-update-cancel');
+    if (applyBtn) {
+        applyBtn.dataset.confirming = 'false';
+        const isMacApp = hostUpdateReport?.install_kind === 'macos-app';
+        applyBtn.textContent = isMacApp ? '立即更新并重启' : '立即更新';
+    }
+    if (cancelBtn) cancelBtn.hidden = true;
+}
+
+function renderHostUpdateReport(report) {
+    hostUpdateReport = report;
+    const pill = byId('update-version-pill');
+    const statusLine = byId('update-status');
+    const availBox = byId('update-available');
+    const latestBadge = byId('update-latest-badge');
+    const notesBox = byId('update-notes');
+    const reasonEl = byId('update-reason');
+    const applyBtn = byId('apply-update-btn');
+    const checkBtn = byId('check-update-btn');
+
+    if (pill && report?.current_version) {
+        pill.textContent = formatVersionLabel(report.current_version);
+    }
+    setHostUpdateBadge(Boolean(report?.update_available));
+
+    if (checkBtn) checkBtn.disabled = hostUpdateChecking || hostUpdateApplying;
+
+    if (!report) return;
+
+    if (report.error) {
+        if (statusLine) {
+            statusLine.textContent = String(report.error);
+            statusLine.dataset.tone = 'error';
+        }
+        if (availBox) availBox.hidden = true;
+        resetHostUpdateConfirm();
+        return;
+    }
+
+    if (report.update_available && report.latest_version) {
+        const latestLabel = formatVersionLabel(report.latest_version);
+        if (statusLine) {
+            statusLine.textContent = '发现官方签名新版本 ' + latestLabel + '，校验通过后可自动替换安装。';
+            statusLine.dataset.tone = 'warn';
+        }
+        if (latestBadge) latestBadge.textContent = latestLabel;
+        if (notesBox) notesBox.textContent = String(report.notes || '').trim();
+        if (availBox) availBox.hidden = false;
+
+        const canApply = report.can_apply === true;
+        if (reasonEl) {
+            if (!canApply && report.cannot_apply_reason) {
+                reasonEl.textContent = String(report.cannot_apply_reason);
+                reasonEl.hidden = false;
+            } else {
+                reasonEl.textContent = '';
+                reasonEl.hidden = true;
+            }
+        }
+        if (applyBtn) {
+            applyBtn.disabled = hostUpdateApplying || hostUpdateChecking || !canApply;
+            if (!hostUpdateConfirming) {
+                applyBtn.dataset.confirming = 'false';
+                applyBtn.textContent = report.install_kind === 'macos-app' ? '立即更新并重启' : '立即更新';
+            }
+        }
+    } else {
+        if (statusLine) {
+            statusLine.textContent = '当前已是最新版本（' + formatVersionLabel(report.current_version) + '）。';
+            statusLine.dataset.tone = 'ok';
+        }
+        if (availBox) availBox.hidden = true;
+        resetHostUpdateConfirm();
+    }
+}
+
+async function loadHostUpdateStatus(force = false) {
+    if (!window.__TAURI__?.core?.invoke || hostUpdateChecking || hostUpdateApplying) return;
+    if (!force && hostUpdateReport && !hostUpdateReport.error) {
+        renderHostUpdateReport(hostUpdateReport);
+        return;
+    }
+    hostUpdateChecking = true;
+    resetHostUpdateConfirm();
+    const checkBtn = byId('check-update-btn');
+    const statusLine = byId('update-status');
+    if (checkBtn) checkBtn.disabled = true;
+    if (statusLine && (force || !hostUpdateReport)) {
+        statusLine.textContent = '正在检查更新…';
+        delete statusLine.dataset.tone;
+    }
+    try {
+        const report = await invoke('host_update_check', { force: Boolean(force) });
+        renderHostUpdateReport(report);
+    } catch (error) {
+        if (statusLine) {
+            statusLine.textContent = '检查更新失败：' + String(error);
+            statusLine.dataset.tone = 'error';
+        }
+    } finally {
+        hostUpdateChecking = false;
+        if (checkBtn) checkBtn.disabled = hostUpdateApplying;
+        if (hostUpdateReport) renderHostUpdateReport(hostUpdateReport);
+    }
+}
+
+byId('check-update-btn')?.addEventListener('click', () => {
+    void loadHostUpdateStatus(true);
+});
+
+byId('apply-update-cancel')?.addEventListener('click', () => {
+    resetHostUpdateConfirm();
+});
+
+byId('apply-update-btn')?.addEventListener('click', async () => {
+    if (hostUpdateApplying || hostUpdateChecking || !hostUpdateReport?.update_available || !hostUpdateReport?.can_apply) {
+        return;
+    }
+    const applyBtn = byId('apply-update-btn');
+    const cancelBtn = byId('apply-update-cancel');
+    const checkBtn = byId('check-update-btn');
+    const statusLine = byId('update-status');
+    const latestLabel = formatVersionLabel(hostUpdateReport.latest_version);
+    const isMacApp = hostUpdateReport.install_kind === 'macos-app';
+
+    if (!hostUpdateConfirming) {
+        hostUpdateConfirming = true;
+        if (applyBtn) {
+            applyBtn.dataset.confirming = 'true';
+            applyBtn.textContent = isMacApp
+                ? ('确认更新至 ' + latestLabel + ' 并重启？')
+                : ('确认更新至 ' + latestLabel + '？');
+        }
+        if (cancelBtn) cancelBtn.hidden = false;
+        return;
+    }
+
+    hostUpdateApplying = true;
+    hostUpdateConfirming = false;
+    if (applyBtn) {
+        applyBtn.disabled = true;
+        applyBtn.dataset.confirming = 'false';
+        applyBtn.textContent = '正在下载并安装…';
+    }
+    if (cancelBtn) cancelBtn.hidden = true;
+    if (checkBtn) checkBtn.disabled = true;
+    if (statusLine) {
+        statusLine.textContent = '正在下载更新包并校验数字签名，请稍候…';
+        statusLine.dataset.tone = 'warn';
+    }
+
+    try {
+        const res = await invoke('host_update_apply');
+        setHostUpdateBadge(false);
+        if (statusLine) {
+            statusLine.textContent = String(res?.message || ('已更新至 ' + latestLabel));
+            statusLine.dataset.tone = 'ok';
+        }
+        if (res?.restarting) {
+            if (applyBtn) applyBtn.textContent = '正在重启…';
+        } else {
+            hostUpdateApplying = false;
+            if (checkBtn) checkBtn.disabled = false;
+            if (byId('update-available')) byId('update-available').hidden = true;
+        }
+    } catch (error) {
+        hostUpdateApplying = false;
+        if (statusLine) {
+            statusLine.textContent = '更新失败：' + String(error);
+            statusLine.dataset.tone = 'error';
+        }
+        if (checkBtn) checkBtn.disabled = false;
+        resetHostUpdateConfirm();
+        if (applyBtn) applyBtn.disabled = !hostUpdateReport?.can_apply;
+    }
+});
+
 if (window.__TAURI__?.core?.invoke) {
     void updateAppearance();
     Promise.all([
@@ -3420,4 +3620,9 @@ if (window.__TAURI__?.core?.invoke) {
             if (starting && !handingOff) showStartupStage(event.payload);
         })
     ]).catch(() => {}).then(restore).then(handleRetiredHostHash);
+    setTimeout(() => {
+        if (hostPassiveUpdateChecked || !navigator.onLine) return;
+        hostPassiveUpdateChecked = true;
+        void loadHostUpdateStatus(false);
+    }, 3000);
 }

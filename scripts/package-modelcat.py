@@ -98,6 +98,11 @@ def package(binary, target, version, output, identity=None, notary=None, desktop
             app_zip = output / f'modelcat-{target}.zip'
             zip_tree(stage, app_zip)
             files.append(app_zip)
+            if desktop:
+                app_tar = output / f'modelcat-{target}-app.tar.gz'
+                with tarfile.open(app_tar, 'w:gz', format=tarfile.PAX_FORMAT) as tar:
+                    tar.add(app, arcname=app.name)
+                files.append(app_tar)
             dmg_root = stage / 'disk'
             dmg_root.mkdir()
             shutil.copytree(app, dmg_root / app.name, symlinks=True)

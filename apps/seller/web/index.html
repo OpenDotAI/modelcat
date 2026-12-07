@@ -754,6 +754,33 @@ window.modelcatApiUrl = (path) => {
             </dialog>
         </div>
     </div>
+    <div class="net-group" id="software-update-card">
+        <div class="cat-settings-head update-card-head">
+            <h2 class="section-title" data-icon="refresh">软件更新</h2>
+            <output id="update-version-pill" class="update-version-pill">读取中</output>
+        </div>
+        <div class="net-box">
+            <div class="net-row">
+                <div>
+                    <span>版本状态</span>
+                    <small id="update-status" class="update-status-line" role="status">点击检查更新以获取最新官方签名版本</small>
+                </div>
+                <button type="button" id="check-update-btn" class="quiet-button" data-icon="refresh">检查更新</button>
+            </div>
+            <div id="update-available" class="update-available-box" hidden>
+                <div class="update-available-head">
+                    <span class="settings-row-label">发现新版本</span>
+                    <output id="update-latest-badge" class="update-version-pill" data-tone="available"></output>
+                </div>
+                <pre id="update-notes" class="update-notes-box"></pre>
+                <p id="update-reason" class="update-reason-note" role="note" hidden></p>
+                <div class="update-actions-row">
+                    <button type="button" id="apply-update-btn" class="primary update-apply-btn" data-confirming="false">立即更新并重启</button>
+                    <button type="button" id="apply-update-cancel" class="quiet-button" hidden>取消</button>
+                </div>
+            </div>
+        </div>
+    </div>
 </section>
 
 <!-- ======================================================================
@@ -3344,7 +3371,10 @@ function showPage(tab, focus = false, fromHost = false, traceReturn = false) {
         void window.modelcatHistory.load();
     }
     if (tab === 'local') window.modelcatLauncher?.onShow();
-    if (tab === 'network' && token) void loadCatRelaySettings(true);
+    if (tab === 'network' && token) {
+        void loadCatRelaySettings(true);
+        void loadSoftwareUpdateStatus(false);
+    }
     if (tab === 'overview' || tab === 'local' || tab === 'requests') void refreshActivity();
 }
 
@@ -3546,9 +3576,215 @@ showPage(initialPage && !initialPage.host ? initialPage.id : 'overview');
 syncRemoteTargetCopy();
 syncUnlockTokenToggle();
 
+let softwareUpdateReport = null;
+let softwareUpdateChecking = false;
+let softwareUpdateApplying = false;
+let softwareUpdateConfirming = false;
+let softwarePassiveUpdateChecked = false;
+
+function formatUpdateVersion(ver) {
+    const clean = String(ver || '').trim();
+    if (!clean) return '未知版本';
+    return clean.startsWith('v') || clean.startsWith('V') ? clean : ('v' + clean);
+}
+
+function setSoftwareUpdateBadge(visible) {
+    const navBtn = document.querySelector('.sidebar-entry[data-nav-id="network"]');
+    if (!navBtn) return;
+    if (visible) navBtn.dataset.updateBadge = 'true';
+    else delete navBtn.dataset.updateBadge;
+}
+
+function resetSoftwareUpdateConfirm() {
+    softwareUpdateConfirming = false;
+    const applyBtn = $('#apply-update-btn');
+    const cancelBtn = $('#apply-update-cancel');
+    if (applyBtn) {
+        applyBtn.dataset.confirming = 'false';
+        const isMacApp = softwareUpdateReport?.install_kind === 'macos-app';
+        applyBtn.textContent = isMacApp ? '立即更新并重启' : '立即更新';
+    }
+    if (cancelBtn) cancelBtn.hidden = true;
+}
+
+function renderSoftwareUpdateReport(report) {
+    softwareUpdateReport = report;
+    const pill = $('#update-version-pill');
+    const statusLine = $('#update-status');
+    const availBox = $('#update-available');
+    const latestBadge = $('#update-latest-badge');
+    const notesBox = $('#update-notes');
+    const reasonEl = $('#update-reason');
+    const applyBtn = $('#apply-update-btn');
+    const checkBtn = $('#check-update-btn');
+
+    if (pill && report?.current_version) {
+        pill.textContent = formatUpdateVersion(report.current_version);
+    }
+    setSoftwareUpdateBadge(Boolean(report?.update_available));
+    if (checkBtn) checkBtn.disabled = softwareUpdateChecking || softwareUpdateApplying;
+    if (!report) return;
+
+    if (report.error) {
+        if (statusLine) {
+            statusLine.textContent = String(report.error);
+            statusLine.dataset.tone = 'error';
+        }
+        if (availBox) availBox.hidden = true;
+        resetSoftwareUpdateConfirm();
+        return;
+    }
+
+    if (report.update_available && report.latest_version) {
+        const latestLabel = formatUpdateVersion(report.latest_version);
+        if (statusLine) {
+            statusLine.textContent = '发现官方签名新版本 ' + latestLabel + '，校验通过后可自动替换安装。';
+            statusLine.dataset.tone = 'warn';
+        }
+        if (latestBadge) latestBadge.textContent = latestLabel;
+        if (notesBox) notesBox.textContent = String(report.notes || '').trim();
+        if (availBox) availBox.hidden = false;
+
+        const canApply = report.can_apply === true;
+        if (reasonEl) {
+            if (!canApply && report.cannot_apply_reason) {
+                reasonEl.textContent = String(report.cannot_apply_reason);
+                reasonEl.hidden = false;
+            } else {
+                reasonEl.textContent = '';
+                reasonEl.hidden = true;
+            }
+        }
+        if (applyBtn) {
+            applyBtn.disabled = softwareUpdateApplying || softwareUpdateChecking || !canApply;
+            if (!softwareUpdateConfirming) {
+                applyBtn.dataset.confirming = 'false';
+                applyBtn.textContent = report.install_kind === 'macos-app' ? '立即更新并重启' : '立即更新';
+            }
+        }
+    } else {
+        if (statusLine) {
+            statusLine.textContent = '当前已是最新版本（' + formatUpdateVersion(report.current_version) + '）。';
+            statusLine.dataset.tone = 'ok';
+        }
+        if (availBox) availBox.hidden = true;
+        resetSoftwareUpdateConfirm();
+    }
+}
+
+async function loadSoftwareUpdateStatus(force = false) {
+    if (!token || softwareUpdateChecking || softwareUpdateApplying) return;
+    if (!force && softwareUpdateReport && !softwareUpdateReport.error) {
+        renderSoftwareUpdateReport(softwareUpdateReport);
+        return;
+    }
+    softwareUpdateChecking = true;
+    resetSoftwareUpdateConfirm();
+    const checkBtn = $('#check-update-btn');
+    const statusLine = $('#update-status');
+    if (checkBtn) checkBtn.disabled = true;
+    if (statusLine && (force || !softwareUpdateReport)) {
+        statusLine.textContent = '正在检查更新…';
+        delete statusLine.dataset.tone;
+    }
+    try {
+        const path = force ? '/api/update/check?force=true' : '/api/update/check';
+        const report = await api(path);
+        renderSoftwareUpdateReport(report);
+    } catch (error) {
+        if (statusLine) {
+            statusLine.textContent = '检查更新失败：' + String(error?.message || error);
+            statusLine.dataset.tone = 'error';
+        }
+    } finally {
+        softwareUpdateChecking = false;
+        if (checkBtn) checkBtn.disabled = softwareUpdateApplying;
+        if (softwareUpdateReport) renderSoftwareUpdateReport(softwareUpdateReport);
+    }
+}
+
+$('#check-update-btn')?.addEventListener('click', () => {
+    void loadSoftwareUpdateStatus(true);
+});
+
+$('#apply-update-cancel')?.addEventListener('click', () => {
+    resetSoftwareUpdateConfirm();
+});
+
+$('#apply-update-btn')?.addEventListener('click', async () => {
+    if (!token || softwareUpdateApplying || softwareUpdateChecking || !softwareUpdateReport?.update_available || !softwareUpdateReport?.can_apply) {
+        return;
+    }
+    const applyBtn = $('#apply-update-btn');
+    const cancelBtn = $('#apply-update-cancel');
+    const checkBtn = $('#check-update-btn');
+    const statusLine = $('#update-status');
+    const latestLabel = formatUpdateVersion(softwareUpdateReport.latest_version);
+    const isMacApp = softwareUpdateReport.install_kind === 'macos-app';
+
+    if (!softwareUpdateConfirming) {
+        softwareUpdateConfirming = true;
+        if (applyBtn) {
+            applyBtn.dataset.confirming = 'true';
+            applyBtn.textContent = isMacApp
+                ? ('确认更新至 ' + latestLabel + ' 并重启？')
+                : ('确认更新至 ' + latestLabel + '？');
+        }
+        if (cancelBtn) cancelBtn.hidden = false;
+        return;
+    }
+
+    softwareUpdateApplying = true;
+    softwareUpdateConfirming = false;
+    if (applyBtn) {
+        applyBtn.disabled = true;
+        applyBtn.dataset.confirming = 'false';
+        applyBtn.textContent = '正在下载并安装…';
+    }
+    if (cancelBtn) cancelBtn.hidden = true;
+    if (checkBtn) checkBtn.disabled = true;
+    if (statusLine) {
+        statusLine.textContent = '正在下载更新包并校验数字签名，请稍候…';
+        statusLine.dataset.tone = 'warn';
+    }
+
+    try {
+        const res = await api('/api/update/apply', {});
+        setSoftwareUpdateBadge(false);
+        if (statusLine) {
+            statusLine.textContent = String(res?.message || ('已更新至 ' + latestLabel));
+            statusLine.dataset.tone = 'ok';
+        }
+        if (res?.restarting) {
+            if (applyBtn) applyBtn.textContent = '正在重启…';
+        } else {
+            softwareUpdateApplying = false;
+            if (checkBtn) checkBtn.disabled = false;
+            const availBox = $('#update-available');
+            if (availBox) availBox.hidden = true;
+        }
+    } catch (error) {
+        softwareUpdateApplying = false;
+        if (statusLine) {
+            statusLine.textContent = '更新失败：' + String(error?.message || error);
+            statusLine.dataset.tone = 'error';
+        }
+        if (checkBtn) checkBtn.disabled = false;
+        resetSoftwareUpdateConfirm();
+        if (applyBtn) applyBtn.disabled = !softwareUpdateReport?.can_apply;
+    }
+});
+
 if (token) {
     startStandaloneDocking();
     refresh().catch(e => notify(e.message));
+    if (!embedded) {
+        setTimeout(() => {
+            if (softwarePassiveUpdateChecked) return;
+            softwarePassiveUpdateChecked = true;
+            void loadSoftwareUpdateStatus(false);
+        }, 3000);
+    }
 }
 setInterval(() => { if (token && config) refresh().catch(() => {}); }, 10000);
 

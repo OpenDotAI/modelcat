@@ -88,6 +88,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/ollama/discover", post(discover_ollama))
         .route("/api/ollama/register", post(register_ollama))
         .route("/api/pause", post(pause))
+        .route("/api/update/check", get(update_check))
+        .route("/api/update/apply", post(update_apply))
         .route("/api/shutdown", post(shutdown));
     #[cfg(feature = "oauth-preview")]
     let protected = protected.merge(crate::claude_oauth_preview::management());
@@ -1802,6 +1804,80 @@ async fn set_private_bridge_pause(State(app): State<Arc<App>>, Json(v): Json<Val
         Err(e) => error(e),
     }
 }
+#[derive(Default, serde::Deserialize)]
+struct UpdateCheckQuery {
+    #[serde(default)]
+    force: bool,
+}
+
+async fn update_check(
+    State(app): State<Arc<App>>,
+    Query(query): Query<UpdateCheckQuery>,
+) -> Response {
+    let report = app.updater.check(query.force).await;
+    ([("cache-control", "no-store")], Json(report)).into_response()
+}
+
+async fn update_apply(State(app): State<Arc<App>>) -> Response {
+    let Some(mut lock) = app.updater.try_begin_apply() else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "正在下载并安装更新，请稍候"})),
+        )
+            .into_response();
+    };
+    match crate::updater::apply_update(None).await {
+        Ok(outcome) => {
+            app.updater.invalidate_cache().await;
+            let version_label = format!("v{}", outcome.updated_to.trim_start_matches('v'));
+            match outcome.restart_target {
+                crate::updater::RestartTarget::MacApp(app_path) => {
+                    match crate::updater::schedule_macos_app_relaunch(&app_path) {
+                        Ok(()) => {
+                            lock.keep_locked_for_restart();
+                            let shutdown_app = Arc::clone(&app);
+                            tokio::spawn(async move {
+                                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                                shutdown_app.shutdown_requested.notify_one();
+                                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                                std::process::exit(0);
+                            });
+                            Json(json!({
+                                "ok": true,
+                                "previous_version": outcome.previous_version,
+                                "version": outcome.updated_to,
+                                "restarting": true,
+                                "message": format!("已更新至 {version_label}，正在重启 ModelCat…")
+                            }))
+                            .into_response()
+                        }
+                        Err(err) => {
+                            tracing::warn!("update installed but relaunch helper failed: {err}");
+                            Json(json!({
+                                "ok": true,
+                                "previous_version": outcome.previous_version,
+                                "version": outcome.updated_to,
+                                "restarting": false,
+                                "message": format!("已更新至 {version_label}，请手动重新打开 ModelCat")
+                            }))
+                            .into_response()
+                        }
+                    }
+                }
+                crate::updater::RestartTarget::Binary(_) => Json(json!({
+                    "ok": true,
+                    "previous_version": outcome.previous_version,
+                    "version": outcome.updated_to,
+                    "restarting": false,
+                    "message": format!("已更新至 {version_label}，请重启 ModelCat 服务以生效")
+                }))
+                .into_response(),
+            }
+        }
+        Err(err) => error(err),
+    }
+}
+
 async fn shutdown(State(app): State<Arc<App>>) -> Response {
     app.shutdown_requested.notify_one();
     Json(json!({"draining":true})).into_response()
@@ -3392,6 +3468,59 @@ mod compatibility_tests {
 
                     app.shutdown_cat_relays();
                     gw_server.abort();
+                });
+        });
+    }
+
+    #[test]
+    fn update_routes_enforce_auth_and_single_flight_conflict() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        crate::testenv::with_temp_data_dir("modelcat-update-http", || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let app = App::open_for_mode(false).await.unwrap();
+                    let router = router(Arc::clone(&app));
+
+                    // Unauthenticated GET /api/update/check -> 401
+                    let unauth = router
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri("/api/update/check")
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+                    // Concurrent POST /api/update/apply while lock held -> 409 Conflict
+                    let _guard = app.updater.try_begin_apply().unwrap();
+                    let conflict = router
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/api/update/apply")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+                    let body: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(conflict.into_body(), 4096)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(body["error"], "正在下载并安装更新，请稍候");
                 });
         });
     }

@@ -529,6 +529,78 @@ async fn host_bind_node(
 }
 
 #[tauri::command]
+async fn host_update_check(
+    window: tauri::WebviewWindow,
+    updater: tauri::State<'_, Arc<channel_node::updater::UpdaterState>>,
+    force: Option<bool>,
+) -> std::result::Result<channel_node::updater::UpdateCheckReport, String> {
+    if window.label() != "main" {
+        return Err("请在 ModelCat 主窗口检查软件更新".into());
+    }
+    Ok(updater.check(force.unwrap_or(false)).await)
+}
+
+#[tauri::command]
+async fn host_update_apply(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    local_host: tauri::State<'_, Arc<LocalHostState>>,
+    updater: tauri::State<'_, Arc<channel_node::updater::UpdaterState>>,
+) -> std::result::Result<serde_json::Value, String> {
+    if window.label() != "main" {
+        return Err("请在 ModelCat 主窗口安装软件更新".into());
+    }
+    let Some(mut lock) = updater.try_begin_apply() else {
+        return Err("正在下载并安装更新，请稍候".into());
+    };
+    let outcome = channel_node::updater::apply_update(None)
+        .await
+        .map_err(|error| format!("{error}"))?;
+    updater.invalidate_cache().await;
+    let version_label = format!("v{}", outcome.updated_to.trim_start_matches('v'));
+    match outcome.restart_target {
+        channel_node::updater::RestartTarget::MacApp(app_path) => {
+            match channel_node::updater::schedule_macos_app_relaunch(&app_path) {
+                Ok(()) => {
+                    lock.keep_locked_for_restart();
+                    let local_host = local_host.inner().clone();
+                    let app_handle = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                        local_host.shutdown_local_host().await;
+                        app_handle.exit(0);
+                    });
+                    Ok(serde_json::json!({
+                        "ok": true,
+                        "previous_version": outcome.previous_version,
+                        "version": outcome.updated_to,
+                        "restarting": true,
+                        "message": format!("已更新至 {version_label}，正在重启 ModelCat…")
+                    }))
+                }
+                Err(err) => {
+                    tracing::warn!("update installed but relaunch helper failed: {err}");
+                    Ok(serde_json::json!({
+                        "ok": true,
+                        "previous_version": outcome.previous_version,
+                        "version": outcome.updated_to,
+                        "restarting": false,
+                        "message": format!("已更新至 {version_label}，请手动重新打开 ModelCat")
+                    }))
+                }
+            }
+        }
+        channel_node::updater::RestartTarget::Binary(_) => Ok(serde_json::json!({
+            "ok": true,
+            "previous_version": outcome.previous_version,
+            "version": outcome.updated_to,
+            "restarting": false,
+            "message": format!("已更新至 {version_label}，请重新启动 ModelCat 以生效")
+        })),
+    }
+}
+
+#[tauri::command]
 async fn host_node_unbind(
     window: tauri::WebviewWindow,
     local_host: tauri::State<'_, Arc<LocalHostState>>,
@@ -726,9 +798,11 @@ fn open_login(url: &tauri::Url) {
 pub fn run() -> Result<()> {
     let state = Arc::new(vm::VmState::default());
     let local_host = Arc::new(LocalHostState::default());
+    let updater = Arc::new(channel_node::updater::UpdaterState::new());
     let result = tauri::Builder::default()
         .manage(state)
         .manage(local_host)
+        .manage(updater)
         .manage(crate::codex_login::CodexLogin::default())
         .manage(crate::codex_login::AuthorizationWindows::default())
         .invoke_handler(tauri::generate_handler![
@@ -748,6 +822,8 @@ pub fn run() -> Result<()> {
             host_private_bridge_pause,
             host_bind_node,
             host_node_unbind,
+            host_update_check,
+            host_update_apply,
             choose_project_directory,
             vm::vm_default_directory,
             vm::vm_workspace_directory,

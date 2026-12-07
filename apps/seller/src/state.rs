@@ -206,6 +206,7 @@ pub struct App {
     pub local_listen_port: std::sync::atomic::AtomicU16,
     pub warmup_state: Mutex<crate::warmup::WarmupRuntimeState>,
     pub warmup_run_lock: tokio::sync::Mutex<()>,
+    pub updater: Arc<crate::updater::UpdaterState>,
     pub daily_market_tokens: Mutex<(String, u64)>,
     pub(crate) pending_quote_disables: Mutex<std::collections::BTreeSet<String>>,
 }
@@ -346,6 +347,7 @@ impl App {
             local_listen_port: std::sync::atomic::AtomicU16::new(0),
             warmup_state: Default::default(),
             warmup_run_lock: Default::default(),
+            updater: Arc::new(crate::updater::UpdaterState::new()),
             daily_market_tokens: Mutex::new((today_key, initial_market_tokens)),
             pending_quote_disables: Default::default(),
         });
