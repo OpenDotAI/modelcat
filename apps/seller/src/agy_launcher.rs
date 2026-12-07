@@ -1667,7 +1667,7 @@ mod tests {
         let fake_agy_body = format!(
             "#!/bin/sh\n\
              {{\n\
-               printf 'PWD=%s\\n' \"$PWD\"\n\
+               printf 'PWD=%s\\n' \"$(pwd -P)\"\n\
                printf 'KEY=%s\\n' \"$GEMINI_API_KEY\"\n\
                printf 'URL=%s\\n' \"$GOOGLE_GEMINI_BASE_URL\"\n\
                printf 'ARGC=%s\\n' \"$#\"\n\
@@ -1833,7 +1833,7 @@ mod tests {
         let fake_codex_body = format!(
             "#!/bin/sh\n\
              {{\n\
-               printf 'PWD=%s\\n' \"$PWD\"\n\
+               printf 'PWD=%s\\n' \"$(pwd -P)\"\n\
                printf 'KEY=%s\\n' \"$MODELCAT_API_KEY\"\n\
                printf 'ARGC=%s\\n' \"$#\"\n\
                for arg in \"$@\"; do\n\
@@ -2292,7 +2292,7 @@ mod tests {
         let fake_claude_body = format!(
             "#!/bin/sh\n\
              {{\n\
-               printf 'PWD=%s\\n' \"$PWD\"\n\
+               printf 'PWD=%s\\n' \"$(pwd -P)\"\n\
                printf 'API_KEY=%s\\n' \"${{ANTHROPIC_API_KEY:-UNSET}}\"\n\
                printf 'TOKEN=%s\\n' \"$ANTHROPIC_AUTH_TOKEN\"\n\
                printf 'URL=%s\\n' \"$ANTHROPIC_BASE_URL\"\n\
