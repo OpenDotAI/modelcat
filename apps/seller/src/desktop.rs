@@ -40,6 +40,14 @@ fn sync_workspace_tools_menu_label(app: &tauri::AppHandle, is_legacy_vm: bool) {
     });
 }
 
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
 fn handle_desktop_quit(app: &tauri::AppHandle) {
     let local_host = app.state::<Arc<LocalHostState>>().inner().clone();
     if local_host.is_legacy_vm() {
@@ -83,7 +91,7 @@ fn handle_stop_workspace(app: &tauri::AppHandle) {
             };
             let url = tauri::Url::parse(target).unwrap();
             let _ = window.navigate(url);
-            let _ = window.set_focus();
+            show_main_window(&app);
         }
     });
 }
@@ -748,7 +756,7 @@ pub fn run() -> Result<()> {
             if let Some(MenuItemKind::Submenu(application)) = menu.items()?.first() {
                 #[cfg(target_os = "macos")]
                 {
-                    // Route Command-Q through the same graceful shutdown as closing the window.
+                    // Route Command-Q through graceful shutdown (closing the window only hides to background on macOS).
                     application.remove_at(application.items()?.len() - 1)?;
                     let quit = MenuItem::with_id(app, "desktop-quit", "退出 ModelCat", true, Some("Cmd+Q"))?;
                     application.append(&quit)?;
@@ -784,6 +792,8 @@ pub fn run() -> Result<()> {
                     let url = tauri::Url::parse(&format!("tauri://localhost/vm.html?page={page}")).unwrap();
                     let _ = window.navigate(url);
                 }
+                let _ = window.unminimize();
+                let _ = window.show();
                 let _ = window.set_focus();
             }
         })
@@ -856,7 +866,14 @@ pub fn run() -> Result<()> {
             }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                handle_desktop_quit(window.app_handle());
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = window.hide();
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    handle_desktop_quit(window.app_handle());
+                }
             }
             if let tauri::WindowEvent::ThemeChanged(theme) = event {
                 let _ = window.set_background_color(Some(canvas_color(*theme)));
@@ -868,6 +885,10 @@ pub fn run() -> Result<()> {
         .build(tauri::generate_context!())?;
     result.run(|app, event| {
         match event {
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen { .. } => {
+                show_main_window(app);
+            }
             tauri::RunEvent::ExitRequested { code: None, api, .. } => {
                 api.prevent_exit();
                 handle_desktop_quit(app);
