@@ -615,6 +615,13 @@ impl LocalHostState {
         let origin = format!("http://{actual_addr}");
 
         let app = crate::state::App::open_for_mode(false).await?;
+        // Personal Desktop Client Constitution: always keep public market selling paused on
+        // local desktop startup while leaving personal private_bridge_paused untouched (default false).
+        if !app.config.read().await.paused {
+            if let Err(err) = app.set_paused(true).await {
+                tracing::warn!("local host failed to enforce personal paused=true guard: {err}");
+            }
+        }
         app.set_local_listen_port(actual_addr.port());
         app.runtime.write().await.connection = "unbound".into();
         let token = app.token.clone();
@@ -1296,6 +1303,54 @@ mod tests {
             assert!(verify_remote_target(&base, Some("wrong")).await.is_err());
 
             srv.abort();
+        });
+    }
+
+    #[test]
+    fn local_host_enforces_personal_market_pause_and_keeps_private_bridge_enabled() {
+        crate::testenv::with_temp_data_dir("local-host-personal-guard", || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async {
+                // Seed persisted config with legacy paused=false (market selling active)
+                // and private_bridge_paused=false.
+                let seeded = crate::state::App::open_for_mode(false).await.unwrap();
+                let mut cfg = seeded.config.read().await.clone();
+                assert!(cfg.paused, "Config::default() must default paused=true");
+                assert!(
+                    !cfg.private_bridge_paused,
+                    "Config::default() must default private_bridge_paused=false"
+                );
+                cfg.paused = false;
+                cfg.private_bridge_paused = false;
+                seeded.save_config(cfg).await.unwrap();
+                drop(seeded);
+
+                // Starting desktop LocalHostState must force paused=true while keeping
+                // private_bridge_paused=false intact for personal self-use.
+                let cfg_path = PathBuf::from(crate::state::data_dir()).join(TARGET_MODE_FILE);
+                save_target_mode(
+                    &cfg_path,
+                    &TargetMode::LocalHost {
+                        bind: "127.0.0.1:0".into(),
+                    },
+                )
+                .unwrap();
+                let state = LocalHostState::from_config_path(cfg_path);
+                let view = state.start_local_host().await.unwrap();
+                assert!(view.healthy);
+
+                let running_app = state.running_app().await.expect("running app");
+                let guard_cfg = running_app.config.read().await.clone();
+                assert!(
+                    guard_cfg.paused,
+                    "Desktop LocalHost must enforce paused=true (no public market selling)"
+                );
+                assert!(
+                    !guard_cfg.private_bridge_paused,
+                    "Desktop LocalHost must keep private_bridge_paused=false for personal cross-device self-use"
+                );
+                state.shutdown_local_host().await;
+            });
         });
     }
 }

@@ -92,7 +92,7 @@
         cloud: 'M70 66H104C140 66 117 104 155 104H225',
         localModel: 'M70 182H104C140 182 117 144 155 144H225',
         agent: 'M225 104H295C333 104 310 66 346 66H380',
-        earnings: 'M225 144H295C333 144 310 182 346 182H380'
+        bridge: 'M225 144H295C333 144 310 182 346 182H380'
     };
 
     function buildWorkspaceAstroSvg() {
@@ -289,12 +289,12 @@
                 </a>` : `<img src="${topology.dataset.logo}" alt="">`}
             </div>
             ${workspaceDiagram
-                ? topologyNode('agent', 'terminal', '本机 Agent / CLI', '打开本地启动台') +
-                  topologyNode('cloud', 'cloud', '云端 LLM', '管理云端模型连接') +
+                ? topologyNode('agent', 'terminal', '本机 Agent / CLI', '打开启动器') +
+                  topologyNode('cloud', 'cloud', '云端 LLM', '管理云端上游连接') +
                   topologyNode('localModel', 'chip', '本地 LLM', '管理本地模型连接') +
-                  topologyNode('gateway', 'gateway', '平台网关', '前往节点绑定') +
-                  topologyNode('subscriber', 'account', '订阅者')
-                : ['cloud','chip','terminal','coins'].map(symbol =>
+                  topologyNode('gateway', 'gateway', 'CAT 私有通道', '前往 CAT 私有通道设置') +
+                  topologyNode('subscriber', 'account', '本人跨端')
+                : ['cloud','chip','terminal','shield'].map(symbol =>
                     `<span class="intro-node topology-tile" data-symbol="${symbol}" aria-hidden="true">${icon(symbol)}</span>`).join('')}`;
         const observer = new IntersectionObserver(([entry]) => {
             topology.dataset.visible = String(entry.isIntersecting);
@@ -324,7 +324,7 @@
         if (workspaceDiagram) {
             const agentTile = topology.querySelector('[data-node="agent"]');
             const agentLabel = vmWorkspace ? '工作区 Agent' : '本机 Agent / CLI';
-            const agentAction = vmWorkspace ? '打开工具管理' : '打开本地启动台';
+            const agentAction = vmWorkspace ? '打开工具管理' : '打开启动器';
             if (agentTile) {
                 if (agentTile.lastElementChild.textContent !== agentLabel) agentTile.lastElementChild.textContent = agentLabel;
                 agentTile.title = agentAction;
@@ -333,11 +333,11 @@
             const gatewayTile = topology.querySelector('[data-node="gateway"]');
             let host = '';
             try { if (gatewayUrl) host = new URL(gatewayUrl).host; } catch {}
-            const label = host || '平台网关';
+            const label = host || 'CAT 私有通道';
             if (gatewayTile.lastElementChild.textContent !== label) gatewayTile.lastElementChild.textContent = label;
-            gatewayTile.title = '前往节点绑定';
-            gatewayTile.setAttribute('aria-label', `${label}，前往节点绑定`);
-            topology.setAttribute('aria-label', `${agentLabel} 调用 ModelCat API。ModelCat 接入云端 LLM（${hasCloud ? '已配置' : '未配置'}）和本地 LLM（${hasLocal ? '已配置' : '未配置'}），可通过${label}向订阅者提供已发布的模型。订阅者从网关发起请求。`);
+            gatewayTile.title = '前往 CAT 私有通道设置';
+            gatewayTile.setAttribute('aria-label', `${label}，前往 CAT 私有通道设置`);
+            topology.setAttribute('aria-label', `${agentLabel} 调用 ModelCat API。ModelCat 接入云端 LLM（${hasCloud ? '已配置' : '未配置'}）和本地 LLM（${hasLocal ? '已配置' : '未配置'}），并可通过${label}私有桥接供本人跨端自用。`);
         }
         for (const [node, state] of Object.entries(states)) {
             const tile = topology.querySelector('[data-node="' + node + '"]');
@@ -568,7 +568,7 @@
         }
         for (const direction of ['rx', 'tx']) {
             const incoming = direction === 'rx';
-            const legend = tokens ? (incoming ? '输入' : '输出') : (incoming ? '↓ 平台网关接收' : '↑ 平台网关发送');
+            const legend = tokens ? (incoming ? '输入' : '输出') : (incoming ? '↓ 私有通道接收' : '↑ 私有通道发送');
             chart.querySelector('[data-legend="' + direction + '"]').textContent = legend;
             chart.querySelector('[data-detail-label="' + direction + '"]').textContent = legend;
             const value = tokens && data ? totals[direction] : data?.latest?.[direction];
@@ -587,14 +587,14 @@
         }
         gapLabel.hidden = gapWidth / seconds < 0.16;
         if (!gapLabel.hidden) gapLabel.style.left = ((gapStart + gapWidth / 2 - cutoff) / seconds * 100) + '%';
-        const empty = !data ? errorText : tokens && !totals.requests ? '此时段暂无请求' : samples.length ? '' : '等待平台网关采样';
+        const empty = !data ? errorText : tokens && !totals.requests ? '此时段暂无请求' : samples.length ? '' : '等待通道流量采样';
         chart.querySelector('.traffic-empty').textContent = empty;
         chart.querySelector('.traffic-scale').textContent = (tokens ? peak : data) ? format(scale) + (tokens ? ' Token' : '') : '';
         document.getElementById('traffic-start').textContent = tokens && data
             ? new Date(cutoff * 1000).toLocaleTimeString('zh-CN', {hour:'2-digit', minute:'2-digit'}) : label + '前';
         document.getElementById('traffic-mid').textContent = data ? new Date((cutoff + seconds / 2) * 1000)
             .toLocaleTimeString('zh-CN', {hour:'2-digit', minute:'2-digit'}) : '';
-        const title = tokens ? 'Token 用量' : '网关收发速率';
+        const title = tokens ? 'Token 用量' : '通道收发速率';
         trafficGraph.setAttribute('aria-label', title + '趋势，可用左右方向键查看详情');
         chart.querySelector('svg').setAttribute('aria-label', '近 ' + label + title + '，' + (empty || '最高 ' + format(peak)));
         if (range !== trafficView?.range || tokens !== trafficView?.tokens) trafficKeyTime = null;
@@ -643,7 +643,10 @@
         return table;
     }
     function renderUsage() {
-        const days = Number(usagePeriod.querySelector('input:checked').value);
+        const chart = document.querySelector('[data-token-chart]');
+        const host = document.getElementById('usage-breakdown');
+        if (!usagePeriod || !usageModel || !chart || !host) return;
+        const days = Number(usagePeriod.querySelector('input:checked')?.value || 0);
         const cutoff = days ? Date.now()/1000 - days*86400 : 0;
         usageModel.hidden = usageView === 'model';
         const selectedModel = usageModel.hidden ? '' : usageModel.value;
@@ -661,9 +664,7 @@
             group.cache += record.cache_tokens || 0;
             groups.set(key, group);
         }
-        const chart = document.querySelector('[data-token-chart]');
         chart.querySelector('[data-requests]').textContent = number.format(requests);
-        const host = document.getElementById('usage-breakdown');
         const rows = [...groups.entries()].sort(([a,x],[b,y]) => usageView === 'day' ? b.localeCompare(a) :
             (y.input+y.output)-(x.input+x.output) || a.localeCompare(b));
         const signature = JSON.stringify([usageView,rows]);
@@ -705,25 +706,32 @@
         renderUsage();
     };
     function renderCharts(snapshot) {
-        usageRecords = snapshot.records;
-        const names = [...new Set(usageRecords.map(r=>r.model || '未知模型'))].sort();
-        const selected = usageModel.value;
-        if (JSON.stringify(names)!==usageModel.dataset.names) {
-            usageModel.dataset.names=JSON.stringify(names);
-            usageModel.replaceChildren(new Option('全部模型',''), ...names.map(name=>new Option(name,name)));
-            if (names.includes(selected)) usageModel.value=selected;
+        usageRecords = snapshot.records || [];
+        if (usageModel) {
+            const names = [...new Set(usageRecords.map(r=>r.model || '未知模型'))].sort();
+            const selected = usageModel.value;
+            if (JSON.stringify(names)!==usageModel.dataset.names) {
+                usageModel.dataset.names=JSON.stringify(names);
+                usageModel.replaceChildren(new Option('全部模型',''), ...names.map(name=>new Option(name,name)));
+                if (names.includes(selected)) usageModel.value=selected;
+            }
+            renderUsage();
         }
-        renderUsage();
         const totals = {upstreamIn:0, upstreamOut:0};
         for (const record of usageRecords) {
-            totals.upstreamIn += record.upstream_bytes_in;
-            totals.upstreamOut += record.upstream_bytes_out;
+            totals.upstreamIn += record.upstream_bytes_in || 0;
+            totals.upstreamOut += record.upstream_bytes_out || 0;
         }
-        renderHistory(document.querySelector('[data-request-history]'), snapshot.records);
-        document.getElementById('total-gw-in').textContent = bytes(snapshot.runtime.gw_bytes_in);
-        document.getElementById('total-gw-out').textContent = bytes(snapshot.runtime.gw_bytes_out);
-        document.getElementById('total-up-in').textContent = bytes(totals.upstreamIn);
-        document.getElementById('total-up-out').textContent = bytes(totals.upstreamOut);
+        const historyEl = document.querySelector('[data-request-history]');
+        if (historyEl) renderHistory(historyEl, usageRecords);
+        const gwIn = document.getElementById('total-gw-in');
+        const gwOut = document.getElementById('total-gw-out');
+        const upIn = document.getElementById('total-up-in');
+        const upOut = document.getElementById('total-up-out');
+        if (gwIn) gwIn.textContent = bytes(snapshot.runtime?.gw_bytes_in || 0);
+        if (gwOut) gwOut.textContent = bytes(snapshot.runtime?.gw_bytes_out || 0);
+        if (upIn) upIn.textContent = bytes(totals.upstreamIn);
+        if (upOut) upOut.textContent = bytes(totals.upstreamOut);
     }
 
     function stateBadge(element, state, label) {

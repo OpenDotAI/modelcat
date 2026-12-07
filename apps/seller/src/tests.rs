@@ -8038,3 +8038,92 @@ fn unbind_disconnects_active_gateway_websocket_immediately() {
         });
     });
 }
+
+#[test]
+fn personal_desktop_webui_excludes_seller_market_and_preserves_personal_capabilities() {
+    let default_cfg = crate::config::Config::default();
+    assert!(
+        default_cfg.paused,
+        "personal client config must default paused=true"
+    );
+    assert!(
+        !default_cfg.private_bridge_paused,
+        "personal client config must default private_bridge_paused=false"
+    );
+
+    let index_html = include_str!("../web/index.html");
+    let navigation_js = include_str!("../web/navigation.js");
+    let vm_html = include_str!("../web/vm.html");
+    let desktop_js = include_str!("../web/desktop.js");
+    let connections_js = include_str!("../web/connections.js");
+    let visuals_js = include_str!("../web/visuals.js");
+    let request_history_js = include_str!("../web/request-history.js");
+
+    let forbidden_ui_triggers = [
+        "申请提现",
+        "一键接单",
+        "服务节点",
+        "卖家钱包",
+        "卖家中心",
+        "收益与记录",
+        "管理收款方式",
+        "平台接单",
+        "可接单",
+        "公开市场",
+        "付费池",
+        "回退",
+        "sing-box",
+        "WSS",
+        "MSP",
+        "window.confirm",
+        "window.alert",
+        "window.prompt",
+    ];
+    let assets = [
+        ("index.html", index_html),
+        ("navigation.js", navigation_js),
+        ("vm.html", vm_html),
+        ("desktop.js", desktop_js),
+        ("connections.js", connections_js),
+        ("visuals.js", visuals_js),
+        ("request-history.js", request_history_js),
+    ];
+    for (name, content) in assets {
+        for forbidden in forbidden_ui_triggers {
+            assert!(
+                !content.contains(forbidden),
+                "web asset {name} must not contain retired seller/jargon token {forbidden:?}"
+            );
+        }
+    }
+
+    // Required personal self-use capabilities must remain intact.
+    for required in [
+        "概览",
+        "上游连接",
+        "启动器",
+        "请求记录",
+        "私有桥接",
+        "防封",
+        "买家余额",
+        "可用余额",
+        "my/",
+    ] {
+        assert!(
+            index_html.contains(required) || navigation_js.contains(required),
+            "personal client WebUI missing required capability text {required:?}"
+        );
+    }
+    for required_nav in ["overview", "requests", "models", "local", "settings", "network"] {
+        assert!(
+            navigation_js.contains(&format!("id: '{required_nav}'")),
+            "navigation.js missing required personal route {required_nav:?}"
+        );
+    }
+    for retired_nav in ["id: 'seller'", "id: 'billing'", "id: 'earnings'"] {
+        assert!(
+            !navigation_js.contains(retired_nav),
+            "navigation.js must not register retired route {retired_nav:?}"
+        );
+    }
+}

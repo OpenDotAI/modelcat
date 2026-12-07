@@ -802,7 +802,7 @@ function focusSettingsSection(section) {
                 : (gwInput && !gwInput.disabled ? gwInput : null);
             targetInput?.focus({ preventScroll: true });
         } else if (section === 'cat-account') {
-            const card = byId('host-cat-account-card');
+            const card = byId('host-cat-bridge-card') || byId('host-cat-account-card');
             card?.scrollIntoView({ behavior, block: 'start' });
             const importBtn = byId('host-node-binding-import');
             const pasteBtn = byId('host-node-binding-paste-btn');
@@ -810,6 +810,10 @@ function focusSettingsSection(section) {
                 ? importBtn
                 : (pasteBtn && !pasteBtn.disabled ? pasteBtn : null);
             targetBtn?.focus({ preventScroll: true });
+        } else if (section === 'cat-wallet') {
+            const card = byId('host-cat-account-card');
+            card?.scrollIntoView({ behavior, block: 'start' });
+            byId('host-cat-account-refresh')?.focus({ preventScroll: true });
         } else if (section === 'runtime') {
             setTargetModeEditorOpen(true);
             const panel = byId('host-runtime-panel');
@@ -826,6 +830,7 @@ function savePage() {
 }
 
 async function openPage(destination, moveFocus = false, restoreOrigin, options = null) {
+    destination = navigation.resolvePageId ? navigation.resolvePageId(destination, 'overview') : destination;
     if (isLegacyVm() && !verified && destination !== 'settings') destination = 'overview';
     if (!isLegacyVm() && destination === 'tools') destination = 'local';
     if (!isLegacyVm() && destination === 'account') destination = 'overview';
@@ -1943,7 +1948,7 @@ function renderHostCatRelayConfig(cfg) {
     if (keyHint) {
         keyHint.textContent = cfg.has_api_key && masked
             ? ('已配置 · ' + masked + '（加密保存在本机凭据库，留空保持不变，绝不返回明文）。')
-            : '加密保存在本机凭据库，全局所有 CAT 托管账号共用，绝不以明文存储或返回。';
+            : '加密保存在本机凭据库，全局所有防封出口连接共用，绝不以明文存储或返回。';
     }
     if (clearBtn) clearBtn.hidden = !cfg.has_api_key;
     syncHostCatRelayKeyToggle();
@@ -2347,23 +2352,23 @@ function renderHostLocalCatBridgeState(local) {
         if (bridgeSummary) {
             bridgeSummary.textContent = enabledCount > 0
                 ? ('已暂停 · 待命 ' + enabledCount + ' 个连接的私有桥接')
-                : '私有桥接总开关已暂停（不影响公开接单）。';
+                : '私有桥接总开关已暂停。';
         }
     } else if (enabledCount === 0) {
         if (bridgeToggle) bridgeToggle.checked = true;
         if (bridgeLabel) bridgeLabel.textContent = '就绪（0 个连接）';
-        if (bridgeSummary) bridgeSummary.textContent = '私有桥接总开关已就绪；请在「模型配置」中为需要的连接开启私有桥接。';
+        if (bridgeSummary) bridgeSummary.textContent = '私有桥接总开关已就绪；请在「上游连接」中为需要的连接开启私有桥接。';
     } else {
         if (bridgeToggle) bridgeToggle.checked = true;
         if (bridgeLabel) bridgeLabel.textContent = '运行中（' + enabledCount + ' 个连接）';
-        if (bridgeSummary) bridgeSummary.textContent = '已开启 ' + enabledCount + ' 个连接的私有桥接，仅限本人 CAT OpenAPI 专属调用。';
+        if (bridgeSummary) bridgeSummary.textContent = '已开启 ' + enabledCount + ' 个连接的私有桥接，仅限本人 CAT OpenAPI 跨端自用（0 元 Token）。';
     }
     if (bindStatus) {
         if (hostLocalCatBridgeState.bound && hostLocalCatBridgeState.bound_node_id) {
             bindStatus.textContent = '已绑定 · ' + hostLocalCatBridgeState.bound_node_id
                 + (hostLocalCatBridgeState.bound_gateway_url ? ('（' + hostLocalCatBridgeState.bound_gateway_url + '）') : '');
         } else {
-            bindStatus.textContent = '未绑定节点（私有桥接与平台接单需先绑定节点证书）';
+            bindStatus.textContent = '未绑定节点（开启 CAT 私有通道跨端自用需先绑定节点证书）';
         }
     }
     syncHostCatAccountControlsDisabled();
@@ -2412,9 +2417,11 @@ function setHostBindingPreview(text, tone = '') {
 
 function syncHostCatAccountControlsDisabled() {
     const card = byId('host-cat-account-card');
-    if (!card) return;
+    const bridgeCard = byId('host-cat-bridge-card');
     const online = isHostCatRelayOnline();
-    card.dataset.offline = String(!online);
+    if (card) card.dataset.offline = String(!online);
+    if (bridgeCard) bridgeCard.dataset.offline = String(!online);
+    if (!card && !bridgeCard) return;
     const refreshBtn = byId('host-cat-account-refresh');
     if (refreshBtn) refreshBtn.disabled = !online || hostCatAccountBusy;
     const toggle = byId('host-private-bridge-toggle');
@@ -2459,6 +2466,8 @@ function closeHostBindingPanel() {
 
 function resetHostCatAccountWalletDom(balanceText = '尚未读取', subhintText = '') {
     const balanceEl = byId('host-cat-account-balance');
+    const rechargedEl = byId('host-cat-wallet-recharged');
+    const usedEl = byId('host-cat-wallet-used');
     const pillEl = byId('host-cat-account-fallback-pill');
     const subhint = byId('host-cat-account-subhint');
     const portalLink = byId('host-cat-account-portal-link');
@@ -2466,6 +2475,8 @@ function resetHostCatAccountWalletDom(balanceText = '尚未读取', subhintText 
         balanceEl.textContent = balanceText;
         balanceEl.dataset.tone = 'muted';
     }
+    if (rechargedEl) rechargedEl.textContent = '—';
+    if (usedEl) usedEl.textContent = '—';
     if (pillEl) {
         pillEl.textContent = '';
         pillEl.title = '';
@@ -2505,6 +2516,8 @@ function resetHostCatAccountCardOffline() {
 function renderHostCatAccountSummary(summary) {
     hostCatAccountSummary = summary || null;
     const balanceEl = byId('host-cat-account-balance');
+    const rechargedEl = byId('host-cat-wallet-recharged');
+    const usedEl = byId('host-cat-wallet-used');
     const pillEl = byId('host-cat-account-fallback-pill');
     const subhint = byId('host-cat-account-subhint');
     const portalLink = byId('host-cat-account-portal-link');
@@ -2515,14 +2528,16 @@ function renderHostCatAccountSummary(summary) {
 
     if (!summary) {
         if (balanceEl) {
-            balanceEl.textContent = '无法读取 CAT 账户状态';
+            balanceEl.textContent = '无法读取';
             balanceEl.dataset.tone = 'muted';
         }
+        if (rechargedEl) rechargedEl.textContent = '—';
+        if (usedEl) usedEl.textContent = '—';
         if (pillEl) pillEl.hidden = true;
         if (subhint) {
             subhint.textContent = hostLocalCatBridgeState
-                ? '暂时无法同步 CAT 远程账户摘要，本地私有桥接与节点绑定控制仍可正常使用。'
-                : '暂时无法读取 CAT 账户与私有桥接状态，请点击「刷新」重试。';
+                ? '暂时无法同步 CAT 远程账户余额，本地私有桥接与节点绑定控制仍可正常使用。'
+                : '暂时无法读取 CAT 账户与私有桥接状态，请点击「刷新状态」重试。';
         }
         if (portalLink) portalLink.hidden = true;
         if (!hostLocalCatBridgeState) {
@@ -2548,7 +2563,7 @@ function renderHostCatAccountSummary(summary) {
 
     if (balanceEl) {
         if (!summary.configured) {
-            balanceEl.textContent = '未配置买家 Key';
+            balanceEl.textContent = '未配置 Key';
             balanceEl.dataset.tone = 'muted';
         } else if (summary.balance_ok) {
             const balanceUsd = typeof summary.balance_usd === 'number' && Number.isFinite(summary.balance_usd)
@@ -2559,30 +2574,40 @@ function renderHostCatAccountSummary(summary) {
                 : null;
             const eff = balanceUsd !== null ? balanceUsd : remainingUsd;
             if (eff !== null) {
-                balanceEl.textContent = '买家余额 ' + formatHostCatBalanceAmount(eff, currency);
+                balanceEl.textContent = formatHostCatBalanceAmount(eff, currency);
                 balanceEl.dataset.tone = '';
             } else if (summary.unlimited) {
                 balanceEl.textContent = '不限额';
                 balanceEl.dataset.tone = '';
             } else {
-                balanceEl.textContent = '余额暂时不可用';
+                balanceEl.textContent = '暂不可用';
                 balanceEl.dataset.tone = 'muted';
             }
         } else {
-            balanceEl.textContent = '余额查询失败';
+            balanceEl.textContent = '查询失败';
             balanceEl.dataset.tone = 'muted';
         }
+    }
+    if (rechargedEl) {
+        rechargedEl.textContent = summary.configured && typeof summary.total_recharged_usd === 'number' && Number.isFinite(summary.total_recharged_usd)
+            ? formatHostCatBalanceAmount(summary.total_recharged_usd, currency)
+            : '—';
+    }
+    if (usedEl) {
+        usedEl.textContent = summary.configured && typeof summary.used_usd === 'number' && Number.isFinite(summary.used_usd)
+            ? formatHostCatBalanceAmount(summary.used_usd, currency)
+            : '—';
     }
 
     if (pillEl) {
         if (summary.configured && summary.preferences_ok && summary.allow_paid_fallback === false) {
             pillEl.textContent = '✓ 零误扣';
-            pillEl.title = '默认仅走自有免费模型，不自动回退付费池';
+            pillEl.title = '默认仅使用自有免费模型，不自动切换计费模型';
             pillEl.dataset.tone = 'ok';
             pillEl.hidden = false;
         } else if (summary.configured && summary.preferences_ok && summary.allow_paid_fallback === true) {
             pillEl.textContent = '⚠ 离线切付费';
-            pillEl.title = '自有模型离线时允许自动回退到 CAT 付费池并扣费';
+            pillEl.title = '自有模型离线时自动切换至 CAT 计费模型';
             pillEl.dataset.tone = 'warn';
             pillEl.hidden = false;
         } else {
@@ -2593,7 +2618,7 @@ function renderHostCatAccountSummary(summary) {
 
     if (subhint) {
         if (!summary.configured) {
-            subhint.textContent = '配置全局 CAT 买家 Key 后同步余额与路由偏好。';
+            subhint.textContent = '配置全局 CAT 买家 Key 后同步可用余额、已充值与已消费记录。';
         } else {
             const parts = [];
             const balanceUsd = typeof summary.balance_usd === 'number' && Number.isFinite(summary.balance_usd)
@@ -2602,25 +2627,19 @@ function renderHostCatAccountSummary(summary) {
             const remainingUsd = typeof summary.remaining_usd === 'number' && Number.isFinite(summary.remaining_usd)
                 ? summary.remaining_usd
                 : null;
-            if (typeof summary.total_recharged_usd === 'number' && Number.isFinite(summary.total_recharged_usd)) {
-                parts.push('已充值 ' + formatHostCatBalanceAmount(summary.total_recharged_usd, currency));
-            }
-            if (typeof summary.used_usd === 'number' && Number.isFinite(summary.used_usd)) {
-                parts.push('已消费 ' + formatHostCatBalanceAmount(summary.used_usd, currency));
-            }
             if (balanceUsd !== null && remainingUsd !== null && remainingUsd < balanceUsd - 0.005) {
                 parts.push('当前 Key 限额 ' + formatHostCatBalanceAmount(remainingUsd, currency));
             }
             if (summary.preferences_ok) {
-                if (Number.isFinite(summary.self_free_count)) parts.push('自有模型 ' + summary.self_free_count);
-                if (Number.isFinite(summary.market_paid_count)) parts.push('平台模型 ' + summary.market_paid_count);
+                if (Number.isFinite(summary.self_free_count)) parts.push('自有私有模型 ' + summary.self_free_count);
+                if (Number.isFinite(summary.market_paid_count)) parts.push('CAT 平台模型 ' + summary.market_paid_count);
             }
             if (parts.length) {
                 subhint.textContent = parts.join(' · ');
             } else if (summary.preferences_ok) {
-                subhint.textContent = '可在 CAT 门户管理余额、API Key 与路由偏好。';
+                subhint.textContent = '可在 CAT 控制台管理余额、API Key 与路由偏好。';
             } else {
-                subhint.textContent = '网关未返回路由偏好，可前往 CAT 门户查看。';
+                subhint.textContent = '可在 CAT 控制台查看账户余额与明细。';
             }
         }
     }
@@ -2682,7 +2701,7 @@ byId('host-private-bridge-toggle')?.addEventListener('change', async event => {
             hostCatAccountSummary = { ...hostCatAccountSummary, private_bridge_paused: nextPaused };
             renderHostCatAccountSummary(hostCatAccountSummary);
         }
-        setHostCatAccountStatus(nextPaused ? '✓ 已暂停私有桥接（不影响公开接单）' : '✓ 已开启私有桥接', 'ok');
+        setHostCatAccountStatus(nextPaused ? '✓ 已暂停私有桥接' : '✓ 已开启私有桥接', 'ok');
         if (guestReady) sendToGuest({ type: 'cat-relay-changed', kind: 'bridge' });
         void loadHostCatAccountSummary();
     } catch (error) {
@@ -2819,7 +2838,7 @@ byId('host-node-binding-confirm')?.addEventListener('click', async () => {
         const msg = String(error || '');
         setHostBindingPreview(
             msg.includes('drain active requests')
-                ? '请先暂停接单，等待当前请求完成后再重新绑定。'
+                ? '请等待当前进行中的请求完成后再重新绑定。'
                 : ('绑定失败：' + (msg || '请核对绑定配置后重试。')),
             'error'
         );
@@ -2889,7 +2908,7 @@ byId('host-node-binding-unbind')?.addEventListener('click', async () => {
         const msg = String(error || '');
         setHostCatAccountStatus(
             msg.includes('drain active requests')
-                ? '请先暂停接单，等待当前请求完成后再解绑节点。'
+                ? '请等待当前进行中的请求完成后再解绑节点。'
                 : ('解绑失败：' + (msg || '请稍后重试')),
             'error'
         );
@@ -3372,6 +3391,21 @@ byId('host-config-save')?.addEventListener('click', async () => {
     }
 });
 
+function handleRetiredHostHash() {
+    const rawHash = (location.hash || '').replace(/^#/, '').trim().toLowerCase();
+    if (!rawHash || rawHash.startsWith('token=')) return;
+    if (['seller', 'billing', 'earnings'].includes(rawHash)) {
+        history.replaceState(null, '', location.pathname + location.search);
+        void openPage('overview', false);
+        return;
+    }
+    const resolved = navigation.pageFor(rawHash);
+    if (resolved) {
+        history.replaceState(null, '', location.pathname + location.search);
+        void openPage(resolved.id, false);
+    }
+}
+window.addEventListener('hashchange', handleRetiredHostHash);
 window.addEventListener('online', updateConnectivity);
 window.addEventListener('offline', updateConnectivity);
 
@@ -3383,5 +3417,5 @@ if (window.__TAURI__?.core?.invoke) {
         window.__TAURI__.event.listen('workspace-start-progress', event => {
             if (starting && !handingOff) showStartupStage(event.payload);
         })
-    ]).catch(() => {}).then(restore);
+    ]).catch(() => {}).then(restore).then(handleRetiredHostHash);
 }

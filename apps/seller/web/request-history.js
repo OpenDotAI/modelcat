@@ -20,15 +20,13 @@
     function origin(r) {
         const kind = r.use_kind;
         if (kind === 'private_self') return '私有桥接自用';
-        if (kind === 'cat_buyer_self_free') return 'CAT 平台（自用免费）';
-        if (kind === 'cat_buyer_market_paid') return 'CAT 平台（市场付费）';
-        if (kind === 'public_market') return '公开市场售卖';
+        if (kind === 'cat_buyer_self_free') return 'CAT 平台 · 自有免费';
+        if (kind === 'cat_buyer_market_paid') return 'CAT 平台 · 计费';
         if (kind === 'local') return '本地调用';
-        return r.gateway ? '网关调用' : '本地调用';
+        return r.gateway ? '私有通道调用' : '本地调用';
     }
     function label(r) { return r.source_label || r.source || connections.find(c => c.id === r.source_id)?.label || '连接未记录'; }
     function state(r) {
-        if (r.billingOnly) return '仅有账单记录';
         if (!r.status) return r.phase === 'receiving' ? '正在返回' : '进行中';
         return {ok:'已完成', cancelled:'已取消'}[r.status] || '失败';
     }
@@ -64,40 +62,26 @@
     }
     const path = el('trace-path');
     for (const edge of path.querySelectorAll('.trace-edge')) edge.onclick = () => el('detail-fields').focus();
-    el('trace-billing').onclick = () => window.modelcatOpenBilling(detail);
 
     function showDetail(r) {
         const previous = detail?.id === r.id ? detail : null;
         detail = r;
         el('detail-model').textContent = r.model || '未知模型';
-        const hasRoute = !r.billingOnly && Boolean(r.endpoint || r.failure_at || r.phase || r.source_id);
+        const hasRoute = Boolean(r.endpoint || r.failure_at || r.phase || r.source_id);
         el('detail-diagnosis').hidden = !hasRoute;
         el('detail-route').hidden = hasRoute;
         el('detail-route').textContent = origin(r);
-        const isPublicMarket = r.use_kind === 'public_market';
         const isPrivateSelf = r.use_kind === 'private_self';
-        const hasSettlementEvidence = Boolean(
-            isPublicMarket
-            || r.invoice_id
-            || r.settlement_status
-            || r.cost_nanos != null
-            || r.billed
-            || window.modelcatHasBillingRecord?.(r.id)
-        );
-        el('trace-billing').hidden = !hasSettlementEvidence || !r.status || r.billingOnly || el('history-page').hidden;
+        const viaGateway = isPrivateSelf || Boolean(r.gateway);
         if (hasRoute) {
             const ingressBtn = el('trace-ingress');
             const ingressIcon = ingressBtn?.querySelector('[data-icon]');
             el('trace-ingress-label').textContent = origin(r);
-            ingressBtn.dataset.openTab = isPublicMarket
-                ? 'seller'
-                : isPrivateSelf
-                    ? 'binding-settings'
-                    : (r.gateway && !r.use_kind ? 'network' : 'local');
+            ingressBtn.dataset.openTab = viaGateway ? 'binding-settings' : 'local';
             if (ingressIcon) {
                 window.modelcatVisuals?.setIcon?.(
                     ingressIcon,
-                    isPublicMarket ? 'seller' : isPrivateSelf ? 'shield' : 'terminal'
+                    viaGateway ? 'shield' : 'terminal'
                 );
             }
             el('trace-source').textContent = label(r);
@@ -284,22 +268,6 @@
                 else if (!busy && oldRunning !== JSON.stringify(running)) renderHistory();
             }
             lastFinished = latest;
-        },
-        billingLink(item) {
-            const b = text('button',item.id);
-            b.onclick = async () => {
-                const cached = recent.concat(archive).find(r => r.id === item.id);
-                open(cached || {...item, billingOnly:true, gateway:true, use_kind:'public_market'}, b);
-                if (!cached) {
-                    try {
-                        const record = await api('/api/request-history/' + encodeURIComponent(item.id));
-                        if (dialog.open && detail?.id === item.id) showDetail(record);
-                    } catch (e) {
-                        if (dialog.open && detail?.id === item.id) el('detail-feedback').textContent = e.message;
-                    }
-                }
-            };
-            return b;
         }
     };
 })();
