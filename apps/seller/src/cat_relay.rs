@@ -401,6 +401,38 @@ struct AnyTlsCacheEntry {
     checked_at: Instant,
 }
 
+/// Sanitize internal proxy/protocol jargon (`sing-box`, `anytls.*`, `回退`) from
+/// user-facing egress probe error messages while preserving technical details in tracing logs.
+pub(crate) fn sanitize_egress_user_error(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "防封出口检测失败，请稍后重试".to_owned();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("sing-box") {
+        return "内置防封出口组件未就绪或启动失败，请重启客户端后重试".to_owned();
+    }
+    if lower.contains("anytls.server")
+        || lower.contains("anytls.")
+        || lower.contains("invalid cat egress profile payload")
+    {
+        return "CAT 网关返回的出口配置无效，请稍后重试".to_owned();
+    }
+    if lower.contains("cat egress profile auth failed") {
+        return "CAT 鉴权失败，请检查全局 API Key 是否正确".to_owned();
+    }
+    if lower.contains("failed to reach cat egress profile endpoint") {
+        return "无法连接 CAT 网关，请检查网络或网关地址".to_owned();
+    }
+    if lower.contains("cat egress profile returned http") {
+        return "CAT 网关返回异常状态，请稍后重试".to_owned();
+    }
+    if trimmed.contains("回退") {
+        return trimmed.replace("回退", "备用切换");
+    }
+    trimmed.to_owned()
+}
+
 /// Manages cached local loopback HTTP proxy listeners backed by either
 /// embedded `sing-box` (`anytls`) or CAT relay WebSockets.
 pub struct CatRelayManager {
@@ -724,9 +756,10 @@ impl CatRelayManager {
                         {
                             Ok(u) => u,
                             Err(err) => {
+                                tracing::warn!(error = %err, "embedded egress proxy failed to start");
                                 self.evict_anytls_and_stop(&key, prev_anytls_seat.as_ref(), false);
                                 self.stop_wss_bridge(&key);
-                                return Err(err);
+                                return Err(sanitize_egress_user_error(&err));
                             }
                         };
 
@@ -780,9 +813,14 @@ impl CatRelayManager {
 
                     self.evict_anytls_and_stop(&key, prev_anytls_seat.as_ref(), false);
                     if !profile.fallback_wss_relay {
+                        tracing::warn!(
+                            seat_id = %profile.seat_id,
+                            region = %profile.region,
+                            "CAT returned anytls profile without fallback_wss_relay and sing-box binary is unavailable"
+                        );
                         self.stop_wss_bridge(&key);
                         return Err(
-                            "已分配专属出口节点，但未找到内置代理引擎（sing-box），且服务端未允许回退中继"
+                            "已分配专属防封出口节点，但内置出口组件未就绪，且服务端未允许使用备用通道"
                                 .into(),
                         );
                     }
@@ -818,9 +856,10 @@ impl CatRelayManager {
                     ));
                 }
                 Err(other) => {
+                    tracing::warn!(error = %other, "failed to fetch CAT egress profile");
                     self.evict_anytls_and_stop(&key, prev_anytls_seat.as_ref(), false);
                     self.stop_wss_bridge(&key);
-                    return Err(format!("获取 CAT 出口配置失败：{other}"));
+                    return Err(sanitize_egress_user_error(&other.to_string()));
                 }
             }
         } else {

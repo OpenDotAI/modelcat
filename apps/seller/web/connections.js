@@ -220,9 +220,9 @@
     function connectionScopeInfo(connection) {
         if (isCatPlatform(connection)) {
             return {
-                label: '仅本机自用',
+                label: 'CAT 云端',
                 scope: 'local-only',
-                title: 'CAT 平台连接仅限本机调用，禁止回流平台市场或私有桥接'
+                title: '通过 CAT 平台调用云端模型，仅用于本机自用'
             };
         }
         let kind = String(connection?.source_kind || '');
@@ -243,24 +243,19 @@
                 }
             }
         }
-        if (
-            kind === 'openai_api' || kind === 'anthropic_api' || kind === 'gemini_api'
-            || (oauthMarketAllowed && (kind === 'oauth_codex' || kind === 'oauth_antigravity'))
-        ) {
+        if (kind === 'openai_api' || kind === 'anthropic_api' || kind === 'gemini_api') {
             return {
-                label: '支持平台接单',
-                scope: 'market',
-                title: (kind === 'oauth_codex' || kind === 'oauth_antigravity')
-                    ? '已开启受控云端账号池模式，支持本机自用与平台接单'
-                    : '官方 API Key 端点，支持本机自用，也可在「卖家中心」按平台统一收购价一键接单'
+                label: '官方 API',
+                scope: 'local-only',
+                title: '官方 API Key 连接，支持本机调用与本人私有桥接自用'
             };
         }
         return {
-            label: '仅本机自用',
+            label: '本机自用',
             scope: 'local-only',
             title: kind === 'oauth_codex' || kind === 'oauth_antigravity' || kind === 'oauth_claude'
-                ? '本地 OAuth 订阅账号仅用于本机自用与专属防封出口，不向公开市场流通'
-                : '本地模型或自定义端点仅用于本机自用，不支持公开市场自动接单'
+                ? '个人订阅账号，支持本机调用、CAT 海外防封出口与本人私有桥接'
+                : '本地模型或自定义兼容端点，支持本机调用与本人私有桥接'
         };
     }
 
@@ -601,8 +596,8 @@
             pill.className = 'cat-summary-pill';
             pill.dataset.kind = allowPaid ? 'fallback-paid' : 'fallback-safe';
             pill.title = allowPaid
-                ? '自有模型离线时允许自动回退到 CAT 付费池并扣费'
-                : '默认仅走自有免费模型，不自动回退付费池';
+                ? '自有模型离线时自动切换至 CAT 计费模型'
+                : '默认仅使用自有免费模型，不自动切换计费模型';
             container.append(pill);
         }
     }
@@ -766,16 +761,16 @@
                                 ? '暂无自定义 API 接口'
                                 : '尚未添加模型连接');
             const desc = node('p', source === 'agy'
-                ? '支持 Google OAuth（仅本机自用）或官方 Gemini API Key（支持平台接单），可选 CAT 托管防封出口。'
+                ? '支持 Google OAuth 或官方 Gemini API Key，可选 CAT 海外防封出口，供个人自用。'
                 : source === 'codex'
-                    ? '连接你的 ChatGPT / Codex 订阅账号，支持多账号池化、专属防封出口与定时预热（仅本机自用）。'
+                    ? '连接你的 ChatGPT / Codex 订阅账号，支持多账号池化、CAT 海外防封出口与定时预热。'
                     : source === 'local'
                         ? '连接本机或局域网内的本地模型服务（如 Ollama / LM Studio / vLLM），自动发现模型供本机自用。'
                         : source === 'cat'
-                            ? '接入 CAT 平台获取自有免费桥接与市场付费模型，明确区分免费与计费条目，默认开启防误扣，仅在明确允许时才使用付费池。'
+                            ? '接入 CAT 平台使用自有免费桥接与平台云端模型，默认开启防误扣，清晰区分免费与计费条目。'
                             : source === 'custom'
-                                ? '接入官方 OpenAI / Anthropic API Key（支持平台接单）或自定义兼容接口（仅本机自用）。'
-                                : '添加 AGY、Codex、本地模型、CAT 平台或官方 API Key 后，即可在「本地调用」一键启动托管会话；官方 API Key 还可在「卖家中心」一键接单。');
+                                ? '接入官方 OpenAI / Anthropic API Key 或自定义兼容接口，支持本机调用与私有桥接自用。'
+                                : '添加官方 API Key、AGY、Codex、本地模型或 CAT 平台连接后，即可在「启动器」一键启动开发工具，或开启私有桥接跨端自用。');
             const actions = document.createElement('div');
             actions.className = 'controls';
             if (source === 'all') {
@@ -868,10 +863,10 @@
 
             caption.append(node('strong', connection.label), protoPill);
             if (bridgeActive && isLocalOnlyScope) {
-                const bridgePill = node('span', '私有桥接 · 仅本人');
+                const bridgePill = node('span', '私有桥接 · 独占通道');
                 bridgePill.className = 'scope-pill';
                 bridgePill.dataset.scope = 'private-bridge';
-                bridgePill.title = '已开启私有桥接：支持本机自用及本人 CAT OpenAPI 远程调用，不进入公开市场';
+                bridgePill.title = '已开启私有桥接：支持本机自用及专属端点跨端自用（$0 Token）';
                 caption.append(bridgePill);
             } else {
                 const scopePill = node('span', scope.label);
@@ -880,10 +875,10 @@
                 scopePill.title = scope.title;
                 caption.append(scopePill);
                 if (bridgeActive) {
-                    const bridgePill = node('span', '私有桥接 · 仅本人');
+                    const bridgePill = node('span', '私有桥接 · 独占通道');
                     bridgePill.className = 'scope-pill';
                     bridgePill.dataset.scope = 'private-bridge';
-                    bridgePill.title = '已开启私有桥接：支持通过你本人的 CAT OpenAPI 远程调用';
+                    bridgePill.title = '已开启私有桥接：支持通过你的专属端点跨端自用（$0 Token）';
                     caption.append(bridgePill);
                 }
             }
@@ -1017,7 +1012,7 @@
                         onCatRelayConfigChangedCb?.({ kind: 'bridge' });
                         confirmChange(
                             connection.label + (nextEnabled
-                                ? ' 已开启私有桥接（仅本人 CAT OpenAPI）'
+                                ? ' 已开启私有桥接（独占通道）'
                                 : ' 已关闭私有桥接')
                         );
                     }),
@@ -1030,7 +1025,7 @@
                     bridgeBtn.title = connection.private_bridge_ineligible_reason
                         || '此连接指向防回环受限地址，禁止开启私有桥接';
                 } else {
-                    bridgeBtn.title = '私有桥接（仅本人 CAT OpenAPI）：允许通过你本人的 CAT OpenAPI 远程调用此连接，不向公开市场流通';
+                    bridgeBtn.title = '私有桥接（独占通道）：允许通过你的专属端点跨端自用（$0 Token）';
                 }
                 toolbar.append(bridgeBtn);
             }
@@ -1177,7 +1172,7 @@
             base: 'https://api.openai.com/v1',
             defaultLabel: 'OpenAI 官方 API',
             keyPlaceholder: 'sk-...',
-            hint: 'OpenAI 官方 Responses 端点（https://api.openai.com/v1），接入后支持本机自用与「卖家中心」一键接单。',
+            hint: 'OpenAI 官方 Responses 端点（https://api.openai.com/v1），接入后支持本机自用与本人私有桥接。',
         },
         anthropic: {
             provider: 'anthropic',
@@ -1186,7 +1181,7 @@
             base: 'https://api.anthropic.com/v1',
             defaultLabel: 'Anthropic 官方 API',
             keyPlaceholder: 'sk-ant-...',
-            hint: 'Anthropic 官方 Messages 端点（https://api.anthropic.com/v1），接入后支持本机自用与「卖家中心」一键接单。',
+            hint: 'Anthropic 官方 Messages 端点（https://api.anthropic.com/v1），接入后支持本机自用与本人私有桥接。',
         },
         gemini: {
             provider: 'gemini',
@@ -1195,7 +1190,7 @@
             base: 'https://generativelanguage.googleapis.com',
             defaultLabel: 'Gemini 官方 API',
             keyPlaceholder: 'AIza...',
-            hint: 'Google Gemini 官方端点（https://generativelanguage.googleapis.com），接入后支持本机自用与「卖家中心」一键接单。',
+            hint: 'Google Gemini 官方端点（https://generativelanguage.googleapis.com），接入后支持本机自用与本人私有桥接。',
         },
     };
     const OFFICIAL_API_DEFAULT_LABELS = new Set(Object.values(OFFICIAL_API_PRESETS).map(p => p.defaultLabel));
@@ -1480,7 +1475,7 @@
             if (catRegionHint) {
                 catRegionHint.textContent = (savedRegion && !liveIds.has(savedRegion))
                     ? '当前账号锁定的区域暂时离线，已保留原锁定区域（也可改选其他在线区域）。'
-                    : '严格锁定出口区域；若所选区域不可用将直接熔断，绝不跨区或回退直连。';
+                    : '严格锁定出口区域；若所选区域不可用将直接中止请求，绝不跨区或直连。';
             }
         } else if (savedRegion) {
             const lockedOpt = document.createElement('option');
@@ -2344,7 +2339,7 @@
                     ? ('将复用' + settingsLabel + '中的全局 CAT Key' + masked + '；仅限已配置的全局 CAT 网关使用。')
                     : ('尚未在' + settingsLabel + '配置全局 CAT API Key；可先前往配置，或切换为「单独填写买家 Key」。');
             } else {
-                catKeyModeHint.textContent = '加密保存在本机凭据库（cat_platform_key），绝不回退到全局 Key 或节点密钥。';
+                catKeyModeHint.textContent = '加密保存在本机凭据库，仅用于此连接，不会自动改用全局 Key 或节点密钥。';
             }
         }
         byId('connection-protocol-label').hidden = !(drawerCategory === 'custom' && (customKey || geminiKey || local));
@@ -2355,7 +2350,7 @@
         form.elements.base.readOnly = officialApi && !editing;
         form.elements.base.required = !hideBase && !geminiKey && !catPlatform;
         const baseNote = byId('connection-base-note');
-        if (officialApi) baseNote.textContent = '已锁定官方端点，接入后自动识别为官方 API Key，支持本机自用与「卖家中心」一键接单。';
+        if (officialApi) baseNote.textContent = '已锁定官方端点，接入后支持本机自用与本人私有桥接。';
         else if (catPlatform) baseNote.textContent = '留空默认使用全局 CAT 网关地址（' + (catRelayConfig?.effective_gateway_url || DEFAULT_CAT_GATEWAY_URL) + '）';
         else if (geminiKey) baseNote.textContent = '留空默认使用官方地址 https://generativelanguage.googleapis.com';
         else if (local) baseNote.textContent = '例如 http://127.0.0.1:11434（支持 Ollama / LM Studio / vLLM 等本地服务）';

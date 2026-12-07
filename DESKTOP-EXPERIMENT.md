@@ -42,6 +42,17 @@ VM_DATA=/Applications/ModelCatVMData
 HOME="$VM_DATA/host-home" LIMA_HOME="$VM_DATA/lima" TMPDIR="$VM_DATA/tmp" "/Applications/ModelCat Experiment.app/Contents/Resources/vm-runtime/lima/bin/limactl" stop modelcat
 ```
 
+## 产品与商业边界宪法（已锁定）
+
+ModelCat 桌面客户端定位为**纯粹的个人自用客户端**，严禁面向公开市场接单或提供卖家提现入口：
+
+1. **本地自用**：接入本地 OAuth（Codex / AGY）、官方 API Key、CAT 平台、Ollama / 本地自定义推理服务，配套 **三合一启动器**（AGY / Codex / Claude Code，会话级零入侵注入）与本地请求记录 / 用量统计。
+2. **云端能力一 — CAT 海外防封出口（可计费网络代理）**：为本地工具与订阅账号提供干净、锁区、防漏 IP 的海外网络出口代理，让本地使用获得云端级稳定网络体验。
+3. **云端能力二 — CAT 私有通道（个人跨端聚合自用）**：将本机模型聚合至本人专属的 CAT 私有通道（`my/<model>`，0 元 Token 消耗），严格仅限本人跨设备 / 跨工具调用，永不进入公开市场流通。
+4. **公开市场供给边界**：公开市场售卖仅由 CAT 云端认证渠道承载；桌面客户端默认且强制保持公开接单暂停（`paused = true`），同时保持私有桥接默认开启就绪（`private_bridge_paused = false`）。
+
+完整产品与商业边界说明见 [docs/PRODUCT-BOUNDARY.md](docs/PRODUCT-BOUNDARY.md)。
+
 ## 验证范围
 
 验证包括源代码测试、HOME／App 包／路径跳转拒绝检查，以及真实 Apple VZ Linux VM 的服务启动、本地转发认证 API、guest 配置文件存在、内核挂载记录无 virtiofs／9p 宿主目录、VM 停止。真实账号导入、OAuth 回调、生产网关接单与收益不包含在已通过结果中；首次安装与目录选择交互仍需用户试装确认。

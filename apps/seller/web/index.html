@@ -23,11 +23,11 @@ window.modelcatApiUrl = (path) => {
 <script src="navigation.js?v=ux1"></script>
 <main class="workspace-main">
 <header class="page-heading">
-    <h1 id="page-title" tabindex="-1">工作区</h1>
-    <output id="connection" class="state-badge" data-state="idle" data-icon="idle">网关状态未知</output>
+    <h1 id="page-title" tabindex="-1">概览</h1>
+    <output id="connection" class="state-badge" data-state="idle" data-icon="idle">通道状态未知</output>
 </header>
 <div class="notice-stack">
-    <p id="internet-status" class="connection-status" role="status" hidden>当前离线。已配置的本地模型可继续使用，云端调用和平台接单需要联网。</p>
+    <p id="internet-status" class="connection-status" role="status" hidden>当前离线。已配置的本地模型可继续使用，云端模型、海外防封出口和私有桥接需要联网。</p>
     <div id="notice" role="status"></div>
     <p id="runtime-issue" class="runtime-issue" role="status" data-tab-pane="overview" hidden></p>
     <p id="connection-feedback" role="status" data-tab-pane="models" hidden></p>
@@ -46,7 +46,7 @@ window.modelcatApiUrl = (path) => {
 
 <div id="app" class="hidden">
 <!-- ======================================================================
-     TAB 1: 首页 / 工作区 (Original Handcrafted Cat, Topology & Traffic)
+     TAB 1: 概览 (Personal Self-Use Hub, Topology & Traffic)
      ====================================================================== -->
 <div class="overview" data-tab-pane="overview">
     <div class="workspace-summary">
@@ -56,50 +56,55 @@ window.modelcatApiUrl = (path) => {
                 <output class="state-badge" id="topology-status">正在检查</output>
                 <div class="controls">
                     <button class="primary" id="workspace-next" data-icon="plus" disabled>添加模型连接</button>
-                    <button data-open-tab="local" id="workspace-launcher" class="quiet-button" data-icon="terminal">本地调用 <span aria-hidden="true">›</span></button>
-                    <button data-open-tab="models" id="workspace-models" class="quiet-button" hidden>模型配置 <span aria-hidden="true">›</span></button>
+                    <button data-open-tab="local" id="workspace-launcher" class="quiet-button" data-icon="terminal">启动器 <span aria-hidden="true">›</span></button>
+                    <button data-open-tab="models" id="workspace-models" class="quiet-button" hidden>上游连接 <span aria-hidden="true">›</span></button>
                 </div>
             </div>
             <div class="topology" data-topology="workspace" data-logo="modelcat.svg" role="group" aria-label="工作区拓扑"></div>
         </section>
         <dl id="workspace-runtime" class="runtime-strip">
             <div><dt data-icon="network">节点</dt><dd id="runtime-node">未知</dd></div>
-            <div><dt data-icon="gateway">网关</dt><dd id="runtime-gateway">未知</dd></div>
+            <div><dt data-icon="gateway">CAT 通道</dt><dd id="runtime-gateway">未知</dd></div>
             <div><dt data-icon="activity">请求</dt><dd><button id="request-state-link" data-open-tab="requests" title="查看请求记录"><span id="runtime-requests">读取中</span><span aria-hidden="true"> ›</span></button></dd></div>
         </dl>
     </div>
 
-    <section class="service" id="seller-service">
-        <div>
-            <div class="order-heading" data-panel-row>
-                <h2 class="section-title" data-icon="seller">平台接单</h2>
-                <output id="seller-readiness-badge" class="state-badge" data-state="idle" hidden></output>
-                <span id="order-count">可接单 —</span>
-                <button type="button" id="order-model-list-action" hidden class="panel-action" data-panel-label="查看模型" data-panel-close="收起模型" aria-controls="order-models" aria-expanded="false">查看模型</button>
-                <button type="button" id="open-quote" class="quiet-button" hidden></button>
-            </div>
-            <div class="order-feedback"><span id="node-status" role="status"></span><span id="gateway-time" aria-live="off"></span><button type="button" id="open-bind-node" class="quiet-button" hidden>去绑定节点 <span aria-hidden="true">›</span></button></div>
-        </div>
-        <label class="seller-toggle"><span id="order-action">读取中</span>
-            <span class="order-switch">
-                <input id="pause" type="checkbox" role="switch" aria-label="平台接单" aria-describedby="node-status" disabled>
-                <span class="order-switch-track" aria-hidden="true"><img src="modelcat.svg" alt="" width="30" height="30"></span>
+    <section class="personal-hub-grid" id="personal-hub" aria-label="个人能力总览">
+        <button type="button" class="personal-hub-card" id="hub-card-connections" data-open-tab="models">
+            <span class="personal-hub-card-head">
+                <span class="personal-hub-card-title" data-icon="models">上游连接</span>
+                <output id="hub-connections-badge" class="state-badge" data-state="idle">检查中</output>
             </span>
-        </label>
-        <ul id="order-models" aria-label="当前可接单的模型" hidden></ul>
-    </section>
+            <strong class="personal-hub-card-value" id="hub-connections-value">—</strong>
+            <p class="personal-hub-card-desc" id="hub-connections-summary">管理本地 OAuth、官方 API Key、CAT 平台与本地推理模型。</p>
+        </button>
 
-    <section class="service home-cat-strip" id="home-cat-status" hidden>
-        <div class="home-cat-main">
-            <div class="home-cat-heading">
-                <h2 class="section-title" data-icon="shield">CAT 私有桥接与托管出口</h2>
-                <output id="home-cat-badge" class="state-badge" data-state="idle">未连接 CAT 平台</output>
-            </div>
-            <p id="home-cat-summary" class="home-cat-summary muted">未连接 CAT 平台 · 当前专注本机模型与工具调用，随时可在设置中配置 CAT 托管出口或私有桥接。</p>
-        </div>
-        <div class="home-cat-actions">
-            <button type="button" id="home-cat-open-settings" class="quiet-button" data-icon="sliders">前往设置配置 →</button>
-        </div>
+        <button type="button" class="personal-hub-card" id="hub-card-egress">
+            <span class="personal-hub-card-head">
+                <span class="personal-hub-card-title" data-icon="shield">CAT 海外防封出口</span>
+                <output id="hub-egress-badge" class="state-badge" data-state="idle">未配置</output>
+            </span>
+            <strong class="personal-hub-card-value" id="hub-egress-value">—</strong>
+            <p class="personal-hub-card-desc" id="hub-egress-summary">为本地工具与订阅账号提供干净稳定的海外网络出口代理。</p>
+        </button>
+
+        <button type="button" class="personal-hub-card" id="hub-card-bridge">
+            <span class="personal-hub-card-head">
+                <span class="personal-hub-card-title" data-icon="link">CAT 私有桥接</span>
+                <output id="hub-bridge-badge" class="state-badge" data-state="idle">未绑定</output>
+            </span>
+            <strong class="personal-hub-card-value" id="hub-bridge-value">—</strong>
+            <p class="personal-hub-card-desc" id="hub-bridge-summary">将本机模型聚合至 CAT 私有通道，专属端点跨端自用（$0 Token）。</p>
+        </button>
+
+        <button type="button" class="personal-hub-card" id="hub-card-wallet">
+            <span class="personal-hub-card-head">
+                <span class="personal-hub-card-title" data-icon="gateway">CAT 买家余额</span>
+                <output id="hub-wallet-badge" class="state-badge" data-state="idle">未同步</output>
+            </span>
+            <strong class="personal-hub-card-value" id="hub-wallet-value">—</strong>
+            <p class="personal-hub-card-desc" id="hub-wallet-summary">用于 CAT 海外防封出口与按需选用 CAT 云端模型。</p>
+        </button>
     </section>
 
     <section class="chart-panel traffic-panel">
@@ -115,13 +120,13 @@ window.modelcatApiUrl = (path) => {
         <div id="traffic" class="traffic">
             <div>
                 <div class="traffic-rates">
-                    <span><i data-legend="rx">↓ 平台网关接收</i> <b data-rate="rx">—</b></span>
-                    <span><i data-legend="tx">↑ 平台网关发送</i> <b data-rate="tx">—</b></span>
+                    <span><i data-legend="rx">↓ 私有通道接收</i> <b data-rate="rx">—</b></span>
+                    <span><i data-legend="tx">↑ 私有通道发送</i> <b data-rate="tx">—</b></span>
                 </div>
                 <div class="traffic-plot">
                     <span class="traffic-scale"></span>
-                    <div class="traffic-graph" tabindex="0" role="group" aria-label="网关收发速率趋势，可用左右方向键查看采样详情">
-                        <svg viewBox="0 0 640 128" preserveAspectRatio="none" role="img" aria-label="网关收发速率趋势">
+                    <div class="traffic-graph" tabindex="0" role="group" aria-label="通道收发速率趋势，可用左右方向键查看采样详情">
+                        <svg viewBox="0 0 640 128" preserveAspectRatio="none" role="img" aria-label="通道收发速率趋势">
                             <path class="traffic-grid" d="M0 3H640M0 64H640M0 125H640"/>
                             <path data-series="rx"/><path data-series="tx"/>
                         </svg>
@@ -145,7 +150,7 @@ window.modelcatApiUrl = (path) => {
                 <caption>累计流量</caption>
                 <thead><tr><th scope="col">统计范围</th><th scope="col">接收</th><th scope="col">发送</th></tr></thead>
                 <tbody>
-                    <tr><th scope="row" title="ModelCat 与 CAT 平台接单网关之间的累计流量">平台网关 · 接单</th><td id="total-gw-in">—</td><td id="total-gw-out">—</td></tr>
+                    <tr><th scope="row" title="ModelCat 与 CAT 私有通道之间的累计流量">CAT 私有通道</th><td id="total-gw-in">—</td><td id="total-gw-out">—</td></tr>
                     <tr><th scope="row" title="ModelCat 与上游模型服务（OpenAI / Google / 本地模型等）的最近调用流量">上游模型 · 调用</th><td id="total-up-in">—</td><td id="total-up-out">—</td></tr>
                 </tbody>
             </table>
@@ -163,153 +168,7 @@ window.modelcatApiUrl = (path) => {
 </div>
 
 <!-- ======================================================================
-     TAB 2: 卖家中心 (Unified Platform Bid 1-Click Selling & Node Binding)
-     ====================================================================== -->
-<div id="seller-service-slot" data-tab-pane="seller" hidden></div>
-<div id="seller-warmup-slot" data-tab-pane="seller" hidden>
-<section class="seller-warmup-card" id="seller-warmup" hidden>
-    <details id="warmup-details" class="warmup-compact">
-        <summary class="warmup-compact-summary">
-            <span class="warmup-compact-main">
-                <span class="warmup-compact-title">定时预热（5h 窗口唤醒）</span>
-                <span class="warmup-compact-dot" aria-hidden="true">·</span>
-                <span id="warmup-summary-state" class="warmup-compact-state" data-state="off">未开启</span>
-            </span>
-            <span class="warmup-compact-hint" aria-hidden="true">
-                <span class="warmup-hint-closed">展开设置</span>
-                <span class="warmup-hint-open">收起设置</span>
-                <span class="warmup-compact-chevron"></span>
-            </span>
-        </summary>
-        <div class="warmup-compact-body">
-            <p class="seller-warmup-desc" id="warmup-desc">按设定时段发送极小探测请求，提前启动 5 小时配额刷新窗口，提升本机 Codex 可用额度。</p>
-            <div class="seller-warmup-controls">
-                <label class="warmup-switch-label" title="开启或关闭 Codex 定时预热">
-                    <span id="warmup-toggle-label">未开启</span>
-                    <input id="warmup-enabled" type="checkbox" role="switch" aria-label="开启定时预热">
-                </label>
-                <label class="warmup-hours-field">
-                    <span>时段 (0–23)</span>
-                    <input id="warmup-hours" type="text" inputmode="numeric" value="8, 13, 18" placeholder="8, 13, 18" aria-label="定时预热小时列表">
-                </label>
-                <button type="button" id="warmup-save" class="quiet-button">保存时段</button>
-                <button type="button" id="warmup-run" class="primary">立即预热</button>
-            </div>
-            <div class="seller-warmup-meta">
-                <small id="warmup-status-text" class="muted" role="status"></small>
-            </div>
-        </div>
-    </details>
-</section>
-</div>
-<section class="seller-quota-card" id="seller-quota-guard" hidden>
-    <div class="seller-quota-head">
-        <div class="seller-warmup-title-wrap">
-            <h3 class="seller-warmup-title">订阅自留水位线（卖闲置 · 保自用）</h3>
-            <p class="seller-warmup-desc">达到自留水位或每日上限后仅暂停对外接单，本机自用不受影响；窗口或次日自动恢复。</p>
-        </div>
-        <div class="seller-quota-controls">
-            <label class="warmup-switch-label" title="开启或关闭订阅自留水位线">
-                <span id="quota-guard-toggle-label">已开启</span>
-                <input id="quota-guard-enabled" type="checkbox" role="switch" checked aria-label="开启订阅自留水位线">
-            </label>
-            <label class="quota-num-field">
-                <span>5h 窗口上限</span>
-                <span class="quota-input-unit">
-                    <input id="quota-guard-5h" type="number" min="10" max="100" step="1" value="70" aria-label="5小时窗口上限百分比">
-                    <span>%</span>
-                </span>
-                <small id="quota-guard-reserve-caption" class="quota-reserve-caption">自留 30% 给本机自用</small>
-            </label>
-            <label class="quota-num-field">
-                <span>周窗口上限</span>
-                <span class="quota-input-unit">
-                    <input id="quota-guard-7d" type="number" min="10" max="100" step="1" value="85" aria-label="周窗口上限百分比">
-                    <span>%</span>
-                </span>
-            </label>
-            <label class="quota-num-field">
-                <span>订阅月费 ($)</span>
-                <span class="quota-input-unit">
-                    <input id="quota-guard-cost" type="number" min="0" max="10000" step="1" value="20" aria-label="订阅月费美元">
-                </span>
-            </label>
-            <label class="quota-num-field" title="0 表示不限，按百万 Token (M) 计，仅限对外接单，不影响本机调用">
-                <span>每日上限</span>
-                <span class="quota-input-unit">
-                    <input id="quota-guard-daily-m" type="number" min="0" max="100000" step="any" value="0" placeholder="0" aria-label="每日对外上限百万Token">
-                    <span>M</span>
-                </span>
-            </label>
-            <button type="button" id="quota-guard-save" class="quiet-button">保存</button>
-        </div>
-    </div>
-    <div class="seller-quota-footer">
-        <small id="quota-guard-status-text" class="muted seller-quota-status" role="status"></small>
-        <div class="quota-recovery-box" id="quota-recovery-box">
-            <span id="quota-recovery-text" class="quota-recovery-text">本月已回血 $0.00 / $20（0%）</span>
-            <div class="quota-recovery-track" id="quota-recovery-bar" role="progressbar" aria-label="本月订阅回血进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
-                <span class="quota-recovery-fill" id="quota-recovery-fill" style="width:0%"></span>
-            </div>
-        </div>
-    </div>
-</section>
-<section class="seller-daily-cap-bar" id="seller-daily-cap-bar" hidden>
-    <div class="seller-daily-cap-main">
-        <span class="seller-daily-cap-title">每日对外 Token 上限</span>
-        <label class="warmup-switch-label" title="开启或关闭每日对外 Token 上限保护">
-            <span id="daily-cap-toggle-label">未限制</span>
-            <input id="daily-cap-enabled" type="checkbox" role="switch" aria-label="开启每日对外 Token 上限">
-        </label>
-        <label class="quota-num-field" title="0 表示不限，按百万 Token (M) 计，仅限对外接单，不影响本机调用">
-            <span class="quota-input-unit">
-                <input id="daily-cap-m" type="number" min="0" max="100000" step="any" value="0" placeholder="0" aria-label="每日对外上限百万Token">
-                <span>M</span>
-            </span>
-        </label>
-        <button type="button" id="daily-cap-save" class="quiet-button">保存</button>
-        <small id="daily-cap-status-text" class="muted seller-quota-status" role="status"></small>
-    </div>
-</section>
-<div class="desk-tabs" data-tab-pane="seller" role="group" aria-label="卖家管理" hidden>
-    <button data-icon="tag" data-seller-view="catalog" aria-controls="seller-catalog" aria-pressed="true">一键接单</button>
-    <button data-icon="link" data-seller-view="node" aria-controls="seller-node" aria-pressed="false">节点绑定</button>
-</div>
-<section class="desk-sheet" id="seller-node" data-tab-pane="seller" hidden>
-    <header class="section-toolbar"><h2 class="section-title" data-icon="link">节点绑定</h2><output id="step-binding" class="state-badge"></output></header>
-    <dl class="connection-rows">
-        <div><dt>平台网关</dt><dd id="binding"></dd></div>
-        <div><dt>节点 ID</dt><dd><code id="seller-node-id"></code></dd></div>
-        <div><dt>结算币种</dt><dd id="seller-currency"></dd></div>
-    </dl>
-    <div id="binding-editor" class="binding-redirect-box">
-        <p class="binding-redirect-copy muted" id="seller-binding-hint">节点绑定证书已在「网络设置」中统一管理，支持导入 JSON 文件或直接粘贴配置，同时用于平台接单与私有桥接。</p>
-        <div class="controls">
-            <button type="button" class="primary" data-icon="link" id="seller-open-binding-settings">前往「网络设置」导入或粘贴绑定证书 →</button>
-        </div>
-    </div>
-</section>
-<section class="desk-sheet" id="seller-catalog" data-tab-pane="seller" hidden>
-    <header class="section-toolbar">
-        <h2 class="section-title" id="quote-title" tabindex="-1" data-icon="tag">一键接单</h2>
-        <small class="muted" id="quote-price-source"></small>
-        <button class="quiet-button" data-icon="refresh" id="discover-models">刷新可用模型</button>
-    </header>
-    <div id="seller-oauth-local-banner" class="seller-info-banner" role="note" hidden>
-        <span class="seller-info-banner-icon" data-icon="shield" aria-hidden="true"></span>
-        <p>您的本地 OAuth 订阅账号（Codex / AGY）仅用于本机自用与专属防封出口，不向公开市场流通。</p>
-    </div>
-    <p class="ledger-note" id="quote-policy-note">仅官方 API Key（OpenAI / Gemini / Anthropic）支持公开市场接单；开启后按平台统一收购价实时生效，随平台调价自动更新。</p>
-    <div class="quote-actions controls">
-        <label class="quote-search-field"><span data-icon="search" aria-hidden="true"></span><input id="quote-search" type="search" placeholder="搜索模型、协议或来源" aria-label="搜索模型、协议或来源"></label>
-        <small id="quote-feedback" class="quote-result" role="status"></small>
-    </div>
-    <div id="discovered-models" class="scroll"></div>
-    <p id="quote-no-match" class="muted" hidden>没有匹配的模型</p>
-</section>
-
-<!-- ======================================================================
-     TAB 3: 模型配置 (Clean AGY / Codex / Local Ollama / Custom API Pool)
+     TAB 2: 上游连接 (Clean AGY / Codex / Official API / CAT / Local Ollama Pool)
      ====================================================================== -->
 <section class="connections-panel" data-tab-pane="models" aria-label="连接配置" hidden>
     <header class="pool-toolbar">
@@ -338,7 +197,7 @@ window.modelcatApiUrl = (path) => {
                     <span class="connection-type-icon" data-icon="key" aria-hidden="true"></span>
                     <span class="connection-type-copy">
                         <strong>官方 API Key</strong>
-                        <small>OpenAI / Anthropic / Google 官方 Key，支持自用与一键接单</small>
+                        <small>OpenAI / Anthropic / Google 官方 Key，支持本机自用与私有桥接</small>
                     </span>
                 </button>
                 <button type="button" class="connection-type-card" data-pick-category="agy">
@@ -359,7 +218,7 @@ window.modelcatApiUrl = (path) => {
                     <span class="connection-type-icon" data-icon="gateway" aria-hidden="true"></span>
                     <span class="connection-type-copy">
                         <strong>CAT 平台</strong>
-                        <small>接入 CAT 平台自有免费桥接与市场付费模型，支持多协议直连且不参与本地自动回退</small>
+                        <small>接入 CAT 平台自有免费桥接与平台计费模型，默认防误扣，仅在明确选用时计费</small>
                     </span>
                 </button>
                 <button type="button" class="connection-type-card" data-pick-category="ollama">
@@ -387,7 +246,7 @@ window.modelcatApiUrl = (path) => {
                     <button type="button" data-official-provider="anthropic" aria-pressed="false">Anthropic</button>
                     <button type="button" data-official-provider="gemini" aria-pressed="false">Google Gemini</button>
                 </div>
-                <small id="official-api-provider-hint" class="field-hint">使用官方 API 端点，接入后支持本机自用，也可在「卖家中心」按平台统一收购价一键接单。</small>
+                <small id="official-api-provider-hint" class="field-hint">使用官方 API 端点，接入后支持本机自用与本人私有桥接。</small>
             </div>
             <div class="form-field" id="agy-auth-group" hidden>
                 <span class="field-label">接入方式</span>
@@ -510,7 +369,7 @@ window.modelcatApiUrl = (path) => {
                         <select id="connection-cat-region" name="catRegion">
                             <option value="" disabled selected>正在检测在线区域…</option>
                         </select>
-                        <small id="connection-cat-region-hint" class="field-hint">严格锁定出口区域；若所选区域不可用将直接熔断，绝不跨区或回退直连。</small>
+                        <small id="connection-cat-region-hint" class="field-hint">严格锁定出口区域；若所选区域不可用将直接中止请求，绝不跨区或直连。</small>
                     </div>
                 </div>
 
@@ -523,7 +382,7 @@ window.modelcatApiUrl = (path) => {
                 <label class="policy-toggle-row" id="connection-strict-lock-row">
                     <span>
                         <strong>严格出口锁</strong>
-                        <small class="policy-lock-warning">代理断连时熔断，绝不回退直连</small>
+                        <small class="policy-lock-warning">代理断连时立即中止请求，绝不改为直连</small>
                     </span>
                     <input id="connection-strict-lock" name="strictEgressLock" type="checkbox" switch role="switch" checked>
                 </label>
@@ -661,27 +520,63 @@ window.modelcatApiUrl = (path) => {
         </form>
     </dialog>
 
-    <div id="models-warmup-slot" class="models-warmup-slot" hidden></div>
+    <div id="models-warmup-slot" class="models-warmup-slot" hidden>
+        <section class="seller-warmup-card" id="seller-warmup" hidden>
+            <details id="warmup-details" class="warmup-compact">
+                <summary class="warmup-compact-summary">
+                    <span class="warmup-compact-main">
+                        <span class="warmup-compact-title">定时预热（5h 窗口唤醒）</span>
+                        <span class="warmup-compact-dot" aria-hidden="true">·</span>
+                        <span id="warmup-summary-state" class="warmup-compact-state" data-state="off">未开启</span>
+                    </span>
+                    <span class="warmup-compact-hint" aria-hidden="true">
+                        <span class="warmup-hint-closed">展开设置</span>
+                        <span class="warmup-hint-open">收起设置</span>
+                        <span class="warmup-compact-chevron"></span>
+                    </span>
+                </summary>
+                <div class="warmup-compact-body">
+                    <p class="seller-warmup-desc" id="warmup-desc">按设定时段发送极小探测请求，提前启动 5 小时配额刷新窗口，提升本机 Codex 可用额度。</p>
+                    <div class="seller-warmup-controls">
+                        <label class="warmup-switch-label" title="开启或关闭 Codex 定时预热">
+                            <span id="warmup-toggle-label">未开启</span>
+                            <input id="warmup-enabled" type="checkbox" role="switch" aria-label="开启定时预热">
+                        </label>
+                        <label class="warmup-hours-field">
+                            <span>时段 (0–23)</span>
+                            <input id="warmup-hours" type="text" inputmode="numeric" value="8, 13, 18" placeholder="8, 13, 18" aria-label="定时预热小时列表">
+                        </label>
+                        <button type="button" id="warmup-save" class="quiet-button">保存时段</button>
+                        <button type="button" id="warmup-run" class="primary">立即预热</button>
+                    </div>
+                    <div class="seller-warmup-meta">
+                        <small id="warmup-status-text" class="muted" role="status"></small>
+                    </div>
+                </div>
+            </details>
+        </section>
+    </div>
     <div id="connection-list"></div>
 </section>
 
 <!-- ======================================================================
-     TAB 4: 网络设置 (Global Default Proxy, Concurrency & JSON Config)
+     TAB 3: 网络设置 (CAT Egress Proxy, CAT Private Bridge, Buyer Wallet & Local Proxy)
      ====================================================================== -->
 <section id="network-preferences" data-tab-pane="network" hidden>
     <a class="prefs-back" data-host-link hidden href="tauri://localhost/vm.html?page=settings">‹ 返回设置</a>
     <div class="net-group" id="cat-relay-settings-card">
         <div class="cat-settings-head">
-            <h2 class="section-title" data-icon="shield">CAT 托管出口</h2>
+            <h2 class="section-title" data-icon="shield">CAT 海外防封出口（网络代理）</h2>
             <output id="cat-relay-status-badge" class="state-badge" data-state="idle">正在检查</output>
         </div>
+        <p class="field-hint settings-subintro">为本地工具与订阅账号提供干净稳定的海外防封出口代理，严格锁区防漏 IP。</p>
         <form id="cat-relay-settings-form" class="net-box">
             <label class="net-row" for="cat-relay-gateway-input">
-                <span>CAT 网关地址<small id="cat-relay-gateway-hint">全局 CAT 托管出口网关，留空默认使用已绑定节点网关或 https://token.opendot.pro。</small></span>
+                <span>CAT 网关地址<small id="cat-relay-gateway-hint">全局 CAT 海外防封出口网关，留空默认使用已绑定节点网关或 https://token.opendot.pro。</small></span>
                 <input id="cat-relay-gateway-input" type="url" placeholder="https://token.opendot.pro" autocomplete="off" autocapitalize="none" spellcheck="false">
             </label>
             <div class="net-row">
-                <label for="cat-relay-key-input">CAT 鉴权 Key<small id="cat-relay-key-hint">加密保存在本机凭据库，全局所有 CAT 托管账号共用，绝不以明文存储或返回。</small></label>
+                <label for="cat-relay-key-input">CAT 鉴权 Key<small id="cat-relay-key-hint">加密保存在本机凭据库，全局所有防封出口连接共用，绝不以明文存储或返回。</small></label>
                 <div class="secret-input cat-key-input-wrap">
                     <input id="cat-relay-key-input" type="password" placeholder="粘贴平台 API Key (sk-...)" autocomplete="off" autocapitalize="none" spellcheck="false">
                     <button type="button" id="cat-relay-key-toggle" class="quiet-button icon-button secret-toggle" data-icon="eye" aria-controls="cat-relay-key-input" aria-pressed="false" aria-label="显示 CAT 鉴权 Key" title="显示 CAT 鉴权 Key" hidden disabled></button>
@@ -690,7 +585,7 @@ window.modelcatApiUrl = (path) => {
             <div class="net-row cat-regions-summary-row">
                 <div>
                     <span>在线出口区域</span>
-                    <small id="cat-relay-regions-hint">实时发现网关当前在线的托管出口区域，账号配置仅显示实际在线区域。</small>
+                    <small id="cat-relay-regions-hint">实时发现网关当前在线的海外防封出口区域，账号配置仅显示实际在线区域。</small>
                 </div>
                 <div id="cat-relay-regions-pills" class="cat-region-pills" aria-live="polite">
                     <span class="cat-region-empty">尚未检测</span>
@@ -705,27 +600,30 @@ window.modelcatApiUrl = (path) => {
                 </div>
             </div>
         </form>
-        <div class="cat-account-card" id="cat-account-card">
+        <div class="host-egress-seat-row" id="cat-egress-seat-row" data-mode="idle">
+            <div class="host-egress-seat-main">
+                <div class="host-egress-seat-head">
+                    <span class="settings-row-label">专属防封出口状态</span>
+                    <output id="cat-egress-seat-badge" class="egress-seat-pill" data-tone="idle">尚未检测</output>
+                </div>
+                <p id="cat-egress-seat-summary" class="field-hint host-egress-seat-summary">配置 CAT 网关与凭据后将自动识别专属防封出口状态。</p>
+                <p id="cat-egress-seat-check" class="host-egress-seat-check" role="status" hidden></p>
+                <p id="cat-egress-seat-conflict" class="host-egress-seat-conflict" role="note" hidden></p>
+            </div>
+            <div class="host-egress-seat-actions">
+                <button type="button" id="cat-egress-seat-check-btn" class="quiet-button" data-icon="refresh" disabled>检测出口</button>
+            </div>
+        </div>
+    </div>
+
+    <div class="net-group" id="cat-private-bridge-card">
+        <div class="cat-account-card">
             <div class="cat-account-card-head">
-                <span class="cat-account-card-title" data-icon="shield">CAT 账户与私有桥接</span>
-                <button type="button" id="cat-account-refresh" class="quiet-button" data-icon="refresh">刷新状态</button>
+                <span class="cat-account-card-title" data-icon="link">CAT 私有通道（本地模型聚合上云·自用）</span>
             </div>
             <div class="cat-account-row">
                 <div class="cat-account-row-main">
-                    <div class="cat-account-row-head">
-                        <span class="settings-row-label">CAT 账户</span>
-                        <span id="cat-account-balance" class="cat-account-balance" data-tone="muted">尚未读取</span>
-                        <output id="cat-account-fallback-pill" class="cat-account-pill" data-tone="idle" hidden></output>
-                    </div>
-                    <small id="cat-account-subhint" class="field-hint">配置全局 CAT 买家 Key 后同步余额与路由偏好。</small>
-                </div>
-                <div class="cat-account-row-actions">
-                    <a id="cat-account-portal-link" class="cat-portal-link" href="https://token.opendot.pro/market" target="_blank" rel="noopener noreferrer" hidden>前往 CAT 门户管理 ↗</a>
-                </div>
-            </div>
-            <div class="cat-account-row">
-                <div class="cat-account-row-main">
-                    <span class="settings-row-label">私有桥接（仅本人 OpenAPI）</span>
+                    <span class="settings-row-label">私有桥接（私有直连 · $0 Token）</span>
                     <small id="cat-private-bridge-summary" class="field-hint">正在读取…</small>
                 </div>
                 <div class="cat-account-row-actions">
@@ -748,7 +646,7 @@ window.modelcatApiUrl = (path) => {
                 </div>
                 <p id="cat-node-binding-unbind-hint" class="cat-binding-preview-line cat-unbind-hint" role="status" hidden></p>
                 <div id="cat-node-binding-panel" class="cat-binding-inline-panel" hidden>
-                    <textarea id="cat-node-binding-textarea" class="cat-binding-textarea" placeholder="粘贴从 CAT 门户复制的节点绑定 JSON…" spellcheck="false" autocomplete="off" hidden></textarea>
+                    <textarea id="cat-node-binding-textarea" class="cat-binding-textarea" placeholder="粘贴从 CAT 控制台复制的节点绑定 JSON…" spellcheck="false" autocomplete="off" hidden></textarea>
                     <p id="cat-node-binding-preview" class="cat-binding-preview-line" role="status"></p>
                     <div class="controls">
                         <button type="button" id="cat-node-binding-confirm" class="primary" data-icon="link" disabled>确认绑定</button>
@@ -759,6 +657,39 @@ window.modelcatApiUrl = (path) => {
             <p id="cat-account-status" class="cat-account-status-line" role="status" hidden></p>
         </div>
     </div>
+
+    <div class="net-group">
+        <div class="cat-account-card" id="cat-account-card">
+            <div class="cat-account-card-head">
+                <span class="cat-account-card-title" data-icon="shield">CAT 账户余额（买家钱包）</span>
+                <div class="controls">
+                    <a id="cat-account-portal-link" class="cat-portal-link" href="https://token.opendot.pro/market" target="_blank" rel="noopener noreferrer" hidden>前往 CAT 控制台 ↗</a>
+                    <button type="button" id="cat-account-refresh" class="quiet-button" data-icon="refresh">刷新状态</button>
+                </div>
+            </div>
+            <div class="cat-account-row cat-wallet-row">
+                <div class="buyer-wallet-metrics" aria-label="CAT 买家钱包概览">
+                    <div class="buyer-wallet-metric buyer-wallet-metric-primary">
+                        <span class="buyer-wallet-label">可用余额</span>
+                        <strong id="cat-account-balance" class="cat-account-balance" data-tone="muted">尚未读取</strong>
+                    </div>
+                    <div class="buyer-wallet-metric">
+                        <span class="buyer-wallet-label">已充值</span>
+                        <strong id="cat-wallet-recharged">—</strong>
+                    </div>
+                    <div class="buyer-wallet-metric">
+                        <span class="buyer-wallet-label">已消费</span>
+                        <strong id="cat-wallet-used">—</strong>
+                    </div>
+                </div>
+                <div class="cat-account-row-head">
+                    <output id="cat-account-fallback-pill" class="cat-account-pill" data-tone="idle" hidden></output>
+                    <small id="cat-account-subhint" class="field-hint">配置全局 CAT 买家 Key 后同步可用余额、已充值与已消费记录。</small>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <form id="settings">
         <div class="net-group">
             <h2 class="section-title" data-icon="network">出站连接</h2>
@@ -793,8 +724,8 @@ window.modelcatApiUrl = (path) => {
             <div class="net-box">
                 <div class="net-row">
                     <div>
-                        <label for="concurrency">节点并发请求数</label>
-                        <small id="concurrency-hint">平台订单与通过报价模型转发的本地请求共享名额。达到上限时，节点拒绝新请求。</small>
+                        <label for="concurrency">最大并发请求数</label>
+                        <small id="concurrency-hint">控制本机工具与本人私有桥接请求同时转发到上游模型的最大并发数。</small>
                     </div>
                     <div class="resource-stepper" id="concurrency-stepper">
                         <button type="button" data-step="-1" aria-label="减少并发请求数">−</button>
@@ -826,77 +757,39 @@ window.modelcatApiUrl = (path) => {
 </section>
 
 <!-- ======================================================================
-     TAB 5: 收益与记录 (Full Ledger, Requests & Local Usage Charts)
+     TAB 4: 请求记录 (Personal Local API Request History & Local Usage Charts)
      ====================================================================== -->
-<section id="request-billing" data-tab-pane="billing" aria-labelledby="request-billing-title" hidden>
-    <div class="section-toolbar">
-        <h2 id="request-billing-title" class="section-title" data-icon="billing" tabindex="-1">请求结算</h2>
-        <button id="return-to-trace" class="quiet-button" type="button">返回请求详情</button>
+<section data-tab-pane="requests" id="history-page" hidden>
+    <div class="desk-tabs requests-subtabs" role="group" aria-label="请求记录视图">
+        <button type="button" data-requests-view="log" aria-controls="history-log-panel" aria-pressed="true">调用明细</button>
+        <button type="button" data-requests-view="usage" aria-controls="local-usage" aria-pressed="false">用量统计</button>
     </div>
-    <dl class="connection-rows">
-        <div><dt>请求 ID</dt><dd><code id="billed-request-id"></code></dd></div>
-        <div><dt>实际模型</dt><dd id="billed-model"></dd></div>
-        <div><dt>处理结果</dt><dd id="billed-result"></dd></div>
-        <div><dt>Token 用量</dt><dd id="billed-usage"></dd></div>
-        <div><dt>网关结算</dt><dd id="billed-settlement" role="status"></dd></div>
-        <div><dt>卖家应收</dt><dd id="billed-amount"></dd></div>
-        <div><dt>账单编号</dt><dd id="billed-invoice"></dd></div>
-    </dl>
-</section>
-<div data-tab-pane="billing" hidden>
-    <div class="desk-tabs" role="group" aria-label="收益明细">
-        <button data-ledger-view="earnings" aria-controls="earnings" aria-pressed="true">平台账单</button>
-        <button data-ledger-view="confirmed" aria-controls="confirmed" aria-pressed="false">请求明细</button>
-        <button data-ledger-view="local-usage" aria-controls="local-usage" aria-pressed="false">本地用量</button>
+    <div id="history-log-panel">
+        <dl class="history-metrics">
+            <div><dt>已配置连接</dt><dd id="history-connections">—</dd></div>
+            <div><dt>已配置模型</dt><dd id="history-models">—</dd></div>
+            <div><dt id="history-period">近 24 小时请求</dt><dd id="history-total">—</dd></div>
+            <div class="history-filter-metric"><dt><button type="button" data-history-status="running" aria-pressed="false" aria-controls="history-rows" aria-describedby="history-active">进行中<span aria-hidden="true"> ›</span></button></dt><dd id="history-active">—</dd></div>
+            <div class="history-filter-metric"><dt><button type="button" data-history-status="failed" aria-pressed="false" aria-controls="history-rows" aria-describedby="history-failed">失败<span aria-hidden="true"> ›</span></button></dt><dd id="history-failed">—</dd></div>
+        </dl>
+        <div class="history-log">
+            <div class="history-toolbar">
+                <h2>调用明细</h2>
+                <div class="traffic-ranges history-ranges" id="history-range" role="group" aria-label="请求时间范围">
+                    <label><input type="radio" name="history-range" value="1" checked><span>近 24 小时</span></label>
+                    <label><input type="radio" name="history-range" value="7"><span>近 7 天</span></label>
+                    <label><input type="radio" name="history-range" value="0"><span>全部时间</span></label>
+                </div>
+                <span class="choice-menu"><select id="history-source" aria-label="模型连接"><option value="*">全部连接</option></select></span>
+                <span class="choice-menu"><select id="history-status" aria-label="请求状态"><option value="">全部状态</option><option value="running">进行中</option><option value="ok">已完成</option><option value="failed">失败</option><option value="cancelled">已取消</option></select></span>
+                <button id="history-refresh" type="button" data-icon="refresh" aria-label="刷新请求记录" title="刷新请求记录"></button>
+            </div>
+            <div class="history-columns" aria-hidden="true"><span>模型 / 连接</span><span>调用来源</span><span>时间</span><span>状态</span><span>耗时</span><span></span></div>
+            <div id="history-rows"></div>
+            <p id="history-message" role="status"></p>
+            <button id="history-more" type="button" hidden>加载更多</button>
+        </div>
     </div>
-    <section class="desk-sheet ledger">
-        <header class="section-toolbar">
-            <h2 class="section-title" data-icon="billing">卖家钱包</h2>
-            <div class="ledger-toolbar-actions">
-                <span id="withdraw-unbound-hint" class="withdraw-unbound-hint muted" hidden>未绑定</span>
-                <a id="manage-payout-link" class="withdraw-portal-link ledger-payout-link" href="https://token.opendot.pro/market?view=msp#payout" target="_blank" rel="noopener noreferrer" hidden>管理收款方式 ↗</a>
-                <button type="button" class="primary" id="withdraw-btn" disabled>申请提现</button>
-                <button type="button" class="quiet-button" data-icon="refresh" id="load-earnings">刷新账单</button>
-            </div>
-        </header>
-        <div class="seller-wallet-metrics" aria-label="卖家钱包概览">
-            <div class="seller-wallet-metric seller-wallet-metric-primary">
-                <span class="seller-wallet-label">可提现</span>
-                <strong id="balance-value">—</strong>
-            </div>
-            <div class="seller-wallet-metric">
-                <span class="seller-wallet-label">提现处理中</span>
-                <strong id="in-payout-value">—</strong>
-            </div>
-            <div class="seller-wallet-metric">
-                <span class="seller-wallet-label">累计已提现</span>
-                <strong id="total-paid-value">—</strong>
-            </div>
-        </div>
-        <p id="wallet-multinode-note" class="ledger-note wallet-multinode-note" role="note" hidden></p>
-        <p id="withdraw-floor-hint" class="withdraw-floor-hint" role="note" hidden></p>
-        <div id="withdraw-confirm-strip" class="withdraw-confirm-strip" role="region" aria-label="确认申请提现" hidden>
-            <div class="withdraw-confirm-copy">
-                <strong id="withdraw-confirm-title">确认申请提现</strong>
-                <p id="withdraw-confirm-summary" class="muted"></p>
-                <p id="withdraw-confirm-payout" class="withdraw-confirm-payout"></p>
-            </div>
-            <div class="withdraw-confirm-actions">
-                <button type="button" class="primary" id="withdraw-confirm-submit">确认提交提现</button>
-                <button type="button" class="quiet-button" id="withdraw-confirm-cancel">取消</button>
-            </div>
-        </div>
-        <p id="withdraw-feedback" class="withdraw-feedback" role="status" hidden></p>
-        <p id="pending-earnings" class="muted" role="status"></p>
-        <p class="ledger-note">按实际成交结算，本地调用不计费。</p>
-        <button id="ledger-bind" class="quiet-button" hidden>前往绑定节点 ›</button>
-        <div class="catalog-tools">
-            <input id="ledger-search" type="search" aria-label="搜索收益明细" placeholder="搜索账单或支付凭证">
-            <small role="status" id="ledger-count"></small>
-        </div>
-        <div id="earnings" class="scroll"></div>
-        <div id="confirmed" class="scroll" hidden></div>
-    </section>
     <div id="local-usage" hidden>
         <section class="history-panel" data-request-history aria-labelledby="history-title">
             <h2 id="history-title" class="section-title" data-icon="activity">每日请求</h2>
@@ -909,7 +802,7 @@ window.modelcatApiUrl = (path) => {
         </section>
         <section class="chart-panel billing-chart" data-token-chart>
             <header class="section-toolbar">
-                <h2 class="section-title" data-icon="billing">本地 Token 用量</h2>
+                <h2 class="section-title" data-icon="activity">本地 Token 用量</h2>
                 <div class="usage-filters">
                     <div id="usage-period" class="traffic-ranges" role="radiogroup" aria-label="用量时间范围">
                         <label><input type="radio" name="usage-period" value="0" checked><span>全部</span></label>
@@ -931,36 +824,6 @@ window.modelcatApiUrl = (path) => {
             <div id="usage-breakdown"></div>
             <small>统计范围为工作区最近 1,000 条请求记录</small>
         </section>
-    </div>
-</div>
-
-<!-- ======================================================================
-     TAB 6: 请求记录 (powered by request-history.js)
-     ====================================================================== -->
-<section data-tab-pane="requests" id="history-page" hidden>
-    <dl class="history-metrics">
-        <div><dt>已配置连接</dt><dd id="history-connections">—</dd></div>
-        <div><dt>已配置模型</dt><dd id="history-models">—</dd></div>
-        <div><dt id="history-period">近 24 小时请求</dt><dd id="history-total">—</dd></div>
-        <div class="history-filter-metric"><dt><button type="button" data-history-status="running" aria-pressed="false" aria-controls="history-rows" aria-describedby="history-active">进行中<span aria-hidden="true"> ›</span></button></dt><dd id="history-active">—</dd></div>
-        <div class="history-filter-metric"><dt><button type="button" data-history-status="failed" aria-pressed="false" aria-controls="history-rows" aria-describedby="history-failed">失败<span aria-hidden="true"> ›</span></button></dt><dd id="history-failed">—</dd></div>
-    </dl>
-    <div class="history-log">
-        <div class="history-toolbar">
-            <h2>调用明细</h2>
-            <div class="traffic-ranges history-ranges" id="history-range" role="group" aria-label="请求时间范围">
-                <label><input type="radio" name="history-range" value="1" checked><span>近 24 小时</span></label>
-                <label><input type="radio" name="history-range" value="7"><span>近 7 天</span></label>
-                <label><input type="radio" name="history-range" value="0"><span>全部时间</span></label>
-            </div>
-            <span class="choice-menu"><select id="history-source" aria-label="模型连接"><option value="*">全部连接</option></select></span>
-            <span class="choice-menu"><select id="history-status" aria-label="请求状态"><option value="">全部状态</option><option value="running">进行中</option><option value="ok">已完成</option><option value="failed">失败</option><option value="cancelled">已取消</option></select></span>
-            <button id="history-refresh" type="button" data-icon="refresh" aria-label="刷新请求记录" title="刷新请求记录"></button>
-        </div>
-        <div class="history-columns" aria-hidden="true"><span>模型 / 连接</span><span>调用来源</span><span>时间</span><span>状态</span><span>耗时</span><span></span></div>
-        <div id="history-rows"></div>
-        <p id="history-message" role="status"></p>
-        <button id="history-more" type="button" hidden>加载更多</button>
     </div>
 </section>
 
@@ -1173,7 +1036,6 @@ window.modelcatApiUrl = (path) => {
         <button id="trace-open-models" type="button" data-open-tab="models" hidden>模型来源</button>
     </section>
     <dl id="detail-fields" class="detail-fields" tabindex="-1"></dl>
-    <button id="trace-billing" type="button" data-icon="billing" hidden>查看结算</button>
     <p id="detail-feedback" role="status"></p>
 </dialog>
 
@@ -1186,7 +1048,6 @@ window.modelcatApiUrl = (path) => {
 const $ = s => document.querySelector(s);
 let token = sessionStorage.getItem('node-token') || '';
 let config = null;
-let discoveredSignature = '';
 
 function updateInternetStatus() {
     $('#internet-status').hidden = navigator.onLine !== false;
@@ -1244,15 +1105,6 @@ if (embedded) {
     });
     const backLink = $('[data-tab-pane="network"] a[data-host-link]');
     if (backLink) backLink.hidden = true;
-    const sellerBindingHint = $('#seller-binding-hint');
-    if (sellerBindingHint) {
-        sellerBindingHint.textContent = '节点绑定证书已在「设置」中统一管理，支持导入 JSON 文件或直接粘贴配置，同时用于平台接单与私有桥接。';
-    }
-    const sellerOpenBindingBtn = $('#seller-open-binding-settings');
-    if (sellerOpenBindingBtn) {
-        sellerOpenBindingBtn.replaceChildren('前往「设置」导入或粘贴绑定证书 →');
-        window.modelcatVisuals.setIcon(sellerOpenBindingBtn, 'link');
-    }
 }
 const stopCoreLink = $('.stop-workspace');
 let stopCoreArmed = false;
@@ -1443,212 +1295,9 @@ function api(path, body, signal, readResponse) {
 }
 api.put = (path, body, signal) => apiRequest('PUT', path, body, signal);
 
-function table(id, cols, rows) {
-    const el = $(id);
-    if (!el) return;
-    el.replaceChildren();
-    const t = document.createElement('table');
-    const head = t.createTHead().insertRow();
-    for (const [title] of cols) head.append(Object.assign(document.createElement('th'), { textContent: title }));
-    for (const row of rows || []) {
-        const tr = t.insertRow();
-        for (const [, get] of cols) {
-            const value = get(row);
-            const td = tr.insertCell();
-            if (value instanceof Node) td.append(value);
-            else td.textContent = value ?? '—';
-        }
-    }
-    el.append(t);
-    if (!rows?.length) el.append(Object.assign(document.createElement('p'), { textContent: '暂无记录', className: 'muted' }));
-}
-
-function action(text, fn) {
-    const b = document.createElement('button');
-    b.textContent = text;
-    b.onclick = async () => {
-        b.disabled = true;
-        try { await fn(); await refresh(); }
-        catch (e) { notify(e.message); }
-        finally { b.disabled = false; }
-    };
-    return b;
-}
-
-const money = (amount, currency, scale = 1e9) => {
-    if (!Number.isFinite(amount)) return '—';
-    const decimals = scale === 1e9 ? 9 : 6;
-    return (amount / scale).toFixed(decimals).replace(/\.?0+$/, '') + (currency ? ' ' + currency : '');
-};
-
 const gatewayNames = { unbound: '未绑定', connecting: '连接中', reconnecting: '重连中', online: '已连接', drained: '已停止' };
 let runtimeHealth = {};
 let nodeSnapshot = null;
-let updatingOrders = false;
-let orderReviews;
-
-function reviewedModels(binding) {
-    const key = bindingIdentity(binding);
-    if (!orderReviews || orderReviews.key !== key) {
-        window.modelcatVisuals.setPanelOpen($('#order-model-list-action'), false);
-        sessionAutoApproved.clear();
-        orderReviews = { key, approved: null, pending: null, checked: 0, failed: false };
-    }
-    return orderReviews;
-}
-
-function currentGatewayAccount(s) {
-    if (!s?.binding?.node_id) return null;
-    const identity = bindingIdentity(s.binding);
-    if (gatewayAccount && gatewayAccount.binding === identity) {
-        if (gatewayAccount.stale) return null;
-        if (gatewayAccount.account) return gatewayAccount.account;
-    }
-    if (ledgerSnapshot && ledgerBinding === identity && !gatewayAccount?.stale) {
-        return ledgerSnapshot;
-    }
-    return null;
-}
-
-function findServerNode(s, account = currentGatewayAccount(s)) {
-    const nodeId = String(s?.node_id || s?.binding?.node_id || '').trim();
-    if (!nodeId) return null;
-    const nodes = Array.isArray(account?.nodes) ? account.nodes : null;
-    if (!nodes) return null;
-    return nodes.find(node => node && String(node.id || node.node_id || '').trim() === nodeId) || null;
-}
-
-function resolveServerNodeBlock(s, account = currentGatewayAccount(s)) {
-    if (!s?.binding?.node_id) return null;
-    const serverNode = findServerNode(s, account);
-    if (!serverNode) {
-        if (Array.isArray(account?.nodes)) {
-            return {
-                kind: 'missing_node',
-                badgeState: 'pending',
-                tone: 'warn',
-                label: '节点状态待核对',
-                summary: '平台账户的节点列表中暂未匹配到当前节点，请核对节点绑定或前往 CAT 控制台确认节点状态。',
-            };
-        }
-        return null;
-    }
-    if (serverNode.revoked === true) {
-        return {
-            kind: 'revoked',
-            badgeState: 'offline',
-            tone: 'error',
-            label: '节点已吊销',
-            summary: '当前节点已被平台吊销，无法继续接单；请在 CAT 卖家控制台重新签发并导入绑定证书。',
-        };
-    }
-    if (serverNode.approved === false) {
-        return {
-            kind: 'unapproved',
-            badgeState: 'pending',
-            tone: 'warn',
-            label: '等待平台审核节点',
-            summary: s.config?.paused
-                ? '等待平台审核节点，审核通过后开启本地接单开关即可接单。'
-                : '当前节点尚未通过 CAT 平台审核，平台审核通过后将自动开始接单。',
-        };
-    }
-    if (!s.config?.paused && serverNode.paused === true) {
-        return {
-            kind: 'remote_paused',
-            badgeState: 'paused',
-            tone: 'warn',
-            label: '已在 CAT 控制台暂停',
-            summary: '本地接单开关已开启，但该节点已在 CAT 控制台暂停；请前往 CAT 控制台恢复后继续接单。',
-        };
-    }
-    return null;
-}
-
-function updateOrderCount(s, serverBlock = resolveServerNodeBlock(s)) {
-    const reviews = reviewedModels(s?.binding);
-    const eligible = s?.binding?.node_id && !s.config.paused && s.runtime.connection === 'online' && s.available_models.length;
-    if ((eligible || serverBlock) && s?.binding?.node_id && (currentPage === 'overview' || currentPage === 'seller') && !document.hidden &&
-        !reviews.pending && Date.now() - reviews.checked > 30000) {
-        reviews.pending = readGatewayAccount().then(account => {
-            cacheOrderApprovals(reviews, account, s.binding.node_id);
-        }).catch(() => {
-            reviews.approved = null;
-            reviews.failed = true;
-        }).finally(() => {
-            reviews.checked = Date.now();
-            reviews.pending = null;
-            if (reviews === orderReviews) renderWorkspaceRuntime();
-        });
-    }
-    const count = $('#order-count');
-    const list = $('#order-models');
-    const actionBtn = $('#order-model-list-action');
-    if (serverBlock) {
-        actionBtn.hidden = true;
-        window.modelcatVisuals.setPanelOpen(actionBtn, false);
-        count.hidden = true;
-        if (list.dataset.names !== '[]') {
-            list.replaceChildren();
-            list.dataset.names = '[]';
-        }
-        return [];
-    }
-    const models = !s ? null : !eligible ? [] : reviews.approved &&
-        [...new Set(s.available_models.filter(model => reviews.approved.has(model)))].sort();
-    actionBtn.hidden = !models?.length;
-    if (actionBtn.hidden) window.modelcatVisuals.setPanelOpen(actionBtn, false);
-    const label = models ? models.length + ' 个模型可接单' : '接单资格待核对';
-    count.hidden = !actionBtn.hidden;
-    if (count.textContent !== label) count.textContent = label;
-    if (!actionBtn.hidden) {
-        actionBtn.dataset.panelLabel = label;
-        actionBtn.dataset.panelClose = label;
-        if (actionBtn.textContent !== label) actionBtn.textContent = label;
-    }
-    const entries = (models || []).map(id => {
-        const offer = s.config.offers.find(item => item.model === id);
-        const display = offer ? quoteModelLabel(offer) : id;
-        return { name: display.textContent ?? display, title: display.title || id };
-    });
-    const names = JSON.stringify(entries);
-    if (list.dataset.names !== names) {
-        list.replaceChildren(...entries.map(({ name, title }) =>
-            Object.assign(document.createElement('li'), { textContent: name, title })));
-        list.dataset.names = names;
-    }
-    return models;
-}
-
-function cacheOrderApprovals(reviews, account, nodeId) {
-    if (!Array.isArray(account?.quotes)) throw Error('未能读取平台报价');
-    const approvedQuotes = account.quotes.filter(q => q && typeof q === 'object' && q.node_id === nodeId && q.enabled && q.approved);
-    reviews.approved = new Set(approvedQuotes.map(q => q.model));
-    const approvedBidModels = new Set(approvedQuotes.filter(q => quoteUsesPlatformBid(q)).map(q => q.model));
-    for (const model of [...sessionAutoApproved]) {
-        if (!approvedBidModels.has(model)) sessionAutoApproved.delete(model);
-    }
-    reviews.failed = false;
-    reviews.checked = Date.now();
-}
-
-let sellerView = 'catalog';
-
-function showSellerView(view) {
-    const normalized = view === 'node' ? 'node' : 'catalog';
-    sellerView = normalized;
-    for (const button of document.querySelectorAll('[data-seller-view]')) {
-        const active = button.dataset.sellerView === normalized;
-        button.setAttribute('aria-pressed', String(active));
-        const panel = document.getElementById(button.getAttribute('aria-controls'));
-        if (panel) panel.hidden = !active;
-    }
-    const bindNodeLink = $('#open-bind-node');
-    if (bindNodeLink) bindNodeLink.hidden = !nodeSnapshot || Boolean(nodeSnapshot.binding) || (currentPage === 'seller' && sellerView === 'node');
-}
-document.querySelectorAll('[data-seller-view]').forEach(button => {
-    button.onclick = () => showSellerView(button.dataset.sellerView);
-});
 
 const statsCache = new Map();
 let statsPending;
@@ -1759,14 +1408,11 @@ function finishStandaloneDocking(immediate = false) {
         }, STANDALONE_DOCKING_SETTLE_MS);
     }, minFinish);
 }
-let billingRequest = null;
-let billingOrigin = 'overview';
-let earningsRefresh = null;
-let displayedBillingBinding;
 let settingsDirty = false;
 let settingsSaving = false;
 let configEditBase = null;
 let configEditSaving = false;
+let lastOverviewCatSyncAt = 0;
 
 window.addEventListener('modelcat-runtime', event => {
     runtimeHealth = event.detail;
@@ -1778,65 +1424,128 @@ window.addEventListener('modelcat-runtime', event => {
 
 function healthText(value, up, down) { return value == null ? '未知' : value ? up : down; }
 
-function isPrivateOnlyNode(s) {
-    if (!s?.binding?.node_id) return false;
-    return currentGatewayAccount(s)?.private_only === true;
+function countBridgedModels(s) {
+    let total = 0;
+    for (const conn of s?.connections || []) {
+        if (conn?.enabled !== false && conn?.private_bridge_enabled && conn?.private_bridge_eligible !== false) {
+            total += Array.isArray(conn.models) ? conn.models.length : 0;
+        }
+    }
+    return total;
 }
 
-function renderHomeCatStatus(s) {
-    const strip = $('#home-cat-status');
-    const sellerCard = $('#seller-service');
-    if (!strip || !sellerCard) return;
-
-    const onOverview = currentPage === 'overview';
-    if (!s) {
-        sellerCard.hidden = false;
-        strip.hidden = true;
-        return;
-    }
-    const bound = Boolean(s.binding);
-    const privateOnly = isPrivateOnlyNode(s);
-    const showCalmCatStrip = onOverview && (!bound || privateOnly);
-
-    sellerCard.hidden = onOverview && showCalmCatStrip;
-    strip.hidden = !showCalmCatStrip;
-    if (!showCalmCatStrip) return;
-
-    const badge = $('#home-cat-badge');
-    const summaryEl = $('#home-cat-summary');
+function renderPersonalHub(s) {
     const visuals = window.modelcatVisuals;
-    const bridgePaused = Boolean(s.config?.private_bridge_paused);
-    const bridgeCount = Number(s.private_bridge_enabled_count || 0);
-    const hasCatRelay = Boolean(s.config?.cat_relay?.gateway_url)
-        || (s.connections || []).some(c => c.network_policy?.mode === 'cat_relay');
-    const hasCatPlatform = (s.connections || []).some(c => c.protocol === 'cat_platform');
-    const workspaceScopeLabel = isRemoteTarget() ? '当前工作区' : '本机';
+    const connBadge = $('#hub-connections-badge');
+    const connVal = $('#hub-connections-value');
+    const connSummary = $('#hub-connections-summary');
+    const egressBadge = $('#hub-egress-badge');
+    const egressVal = $('#hub-egress-value');
+    const egressSummary = $('#hub-egress-summary');
+    const bridgeBadge = $('#hub-bridge-badge');
+    const bridgeVal = $('#hub-bridge-value');
+    const bridgeSummary = $('#hub-bridge-summary');
+    const walletBadge = $('#hub-wallet-badge');
+    const walletVal = $('#hub-wallet-value');
+    const walletSummary = $('#hub-wallet-summary');
+    if (!connBadge || !egressBadge || !bridgeBadge || !walletBadge) return;
 
-    if (bound && privateOnly) {
-        const nodeId = s.binding.node_id || '私有节点';
-        if (bridgePaused) {
-            visuals?.stateBadge?.(badge, 'idle', '私有桥接已暂停');
-            summaryEl.textContent = bridgeCount > 0
-                ? `已绑定私有节点 ${nodeId} · 私有桥接已暂停（${bridgeCount} 个连接待命）`
-                : `已绑定私有节点 ${nodeId} · 私有桥接已暂停`;
-        } else if (bridgeCount > 0) {
-            visuals?.stateBadge?.(badge, 'online', `私有桥接已开启 ${bridgeCount} 个连接`);
-            summaryEl.textContent = `已绑定私有节点 ${nodeId} · 私有桥接已开启 ${bridgeCount} 个连接，仅限本人 CAT OpenAPI 专属调用。`;
-        } else {
-            visuals?.stateBadge?.(badge, 'online', '私有节点已绑定');
-            summaryEl.textContent = `已绑定私有节点 ${nodeId} · 可在「模型配置」中为连接开启私有桥接。`;
-        }
-    } else if (hasCatRelay) {
-        visuals?.stateBadge?.(badge, 'online', '已配置 CAT 出口');
-        summaryEl.textContent = hasCatPlatform
-            ? '已配置 CAT 托管出口并接入 CAT 平台模型；如需开启私有桥接或平台接单，可在设置中导入绑定证书。'
-            : '已配置 CAT 托管出口；如需开启私有桥接或平台接单，可在设置中导入绑定证书。';
-    } else if (hasCatPlatform) {
-        visuals?.stateBadge?.(badge, 'online', '已接入 CAT 平台模型');
-        summaryEl.textContent = '已接入 CAT 平台模型；如需配置 CAT 托管出口、开启私有桥接或平台接单，可在设置中配置。';
+    const conns = Array.isArray(s?.connections) ? s.connections : [];
+    const enabledConns = conns.filter(c => c?.enabled !== false);
+    const modelCount = Array.isArray(s?.local_models) ? s.local_models.length : 0;
+    if (!s) {
+        visuals?.stateBadge?.(connBadge, 'offline', '暂不可用');
+        if (connVal) connVal.textContent = '连接状态暂不可用';
+        if (connSummary) connSummary.textContent = '暂时无法读取节点状态，请检查本地或远程服务连接。';
+    } else if (enabledConns.length > 0 && modelCount > 0) {
+        visuals?.stateBadge?.(connBadge, 'online', '正常');
+        if (connVal) connVal.textContent = `${enabledConns.length} 个连接 · ${modelCount} 个模型`;
+        if (connSummary) connSummary.textContent = '已就绪，可直接在「启动器」调用或开启跨端私有桥接。';
+    } else if (conns.length > 0) {
+        visuals?.stateBadge?.(connBadge, 'pending', '待检查');
+        if (connVal) connVal.textContent = `${conns.length} 个连接 · 0 个可用模型`;
+        if (connSummary) connSummary.textContent = '请前往「上游连接」检查授权或刷新模型列表。';
     } else {
-        visuals?.stateBadge?.(badge, 'idle', '未连接 CAT 平台');
-        summaryEl.textContent = `未连接 CAT 平台 · 当前专注${workspaceScopeLabel}模型与工具调用，随时可在设置中配置 CAT 托管出口或导入节点绑定证书。`;
+        visuals?.stateBadge?.(connBadge, 'idle', '未配置');
+        if (connVal) connVal.textContent = '尚未添加连接';
+        if (connSummary) connSummary.textContent = '支持 Codex / AGY OAuth、官方 API Key、CAT 平台与本地 Ollama。';
+    }
+
+    const relayCfg = catRelaySettingsState;
+    const relayConnCount = enabledConns.filter(c => c?.network_policy?.mode === 'cat_relay').length;
+    if (relayCfg?.ready) {
+        visuals?.stateBadge?.(egressBadge, 'online', '已就绪');
+        if (egressVal) egressVal.textContent = relayConnCount > 0 ? `${relayConnCount} 个连接使用中` : '全局凭据已就绪';
+        if (egressSummary) egressSummary.textContent = (relayCfg.effective_gateway_url || 'https://token.opendot.pro') + ' · 严格锁区防漏 IP。';
+    } else if (relayConnCount > 0 || Boolean(s?.config?.cat_relay?.gateway_url)) {
+        visuals?.stateBadge?.(egressBadge, 'pending', '待配置 Key');
+        if (egressVal) egressVal.textContent = '尚未配置鉴权 Key';
+        if (egressSummary) egressSummary.textContent = '前往设置填写 CAT 鉴权 Key 后即可启用海外防封出口。';
+    } else {
+        visuals?.stateBadge?.(egressBadge, 'idle', '未配置');
+        if (egressVal) egressVal.textContent = '按需启用';
+        if (egressSummary) egressSummary.textContent = '为本地工具与订阅账号提供干净稳定的海外网络出口代理。';
+    }
+
+    const bound = Boolean(s?.binding?.node_id);
+    const bridgePaused = Boolean(s?.config?.private_bridge_paused);
+    const bridgeConnCount = Number(s?.private_bridge_enabled_count || 0);
+    const bridgedModels = countBridgedModels(s);
+    if (!s) {
+        visuals?.stateBadge?.(bridgeBadge, 'offline', '暂不可用');
+        if (bridgeVal) bridgeVal.textContent = '连接状态暂不可用';
+        if (bridgeSummary) {
+            bridgeSummary.textContent = catLocalBridgeState?.bound && catLocalBridgeState?.bound_node_id
+                ? `上次已绑定节点 ${catLocalBridgeState.bound_node_id} · 暂时无法同步最新状态。`
+                : '暂时无法读取节点绑定与私有桥接状态，请检查服务连接。';
+        }
+    } else if (!bound) {
+        visuals?.stateBadge?.(bridgeBadge, 'idle', '未绑定');
+        if (bridgeVal) bridgeVal.textContent = '未绑定节点';
+        if (bridgeSummary) bridgeSummary.textContent = '绑定节点后可将本机模型聚合至 CAT 私有通道，专属端点跨端自用（$0 Token）。';
+    } else if (bridgePaused) {
+        visuals?.stateBadge?.(bridgeBadge, 'paused', '已暂停');
+        if (bridgeVal) bridgeVal.textContent = bridgeConnCount > 0 ? `${bridgeConnCount} 个连接待命` : '总开关已暂停';
+        if (bridgeSummary) bridgeSummary.textContent = `节点 ${s.binding.node_id} · 可在设置中随时恢复私有桥接。`;
+    } else if (bridgeConnCount > 0) {
+        const gwOnline = s?.runtime?.connection === 'online';
+        visuals?.stateBadge?.(bridgeBadge, gwOnline ? 'online' : 'pending', gwOnline ? '运行中' : (gatewayNames[s?.runtime?.connection] || '连接中'));
+        if (bridgeVal) bridgeVal.textContent = `${bridgeConnCount} 个连接 · ${bridgedModels} 个模型`;
+        if (bridgeSummary) bridgeSummary.textContent = `节点 ${s.binding.node_id} · 专属端点跨端自用（$0 Token）。`;
+    } else {
+        visuals?.stateBadge?.(bridgeBadge, 'online', '已就绪');
+        if (bridgeVal) bridgeVal.textContent = '0 个连接已桥接';
+        if (bridgeSummary) bridgeSummary.textContent = `节点 ${s.binding.node_id} 已绑定 · 在「上游连接」一键开启私有桥接。`;
+    }
+
+    const wallet = catAccountSummary;
+    if (!wallet) {
+        visuals?.stateBadge?.(walletBadge, 'idle', '未同步');
+        if (walletVal) walletVal.textContent = '—';
+        if (walletSummary) walletSummary.textContent = '配置 CAT 买家 Key 后同步可用余额与已消费明细。';
+    } else if (!wallet.configured) {
+        visuals?.stateBadge?.(walletBadge, 'idle', '未配置 Key');
+        if (walletVal) walletVal.textContent = '未配置买家 Key';
+        if (walletSummary) walletSummary.textContent = '在设置中填入 CAT 买家 Key 即可查看余额与使用海外出口。';
+    } else if (wallet.balance_ok) {
+        const cur = String(wallet.currency || 'USD').trim() || 'USD';
+        const balanceUsd = typeof wallet.balance_usd === 'number' && Number.isFinite(wallet.balance_usd) ? wallet.balance_usd : null;
+        const remainingUsd = typeof wallet.remaining_usd === 'number' && Number.isFinite(wallet.remaining_usd) ? wallet.remaining_usd : null;
+        const eff = balanceUsd !== null ? balanceUsd : remainingUsd;
+        visuals?.stateBadge?.(walletBadge, 'online', '已同步');
+        if (walletVal) walletVal.textContent = eff !== null ? formatCatBalanceAmount(eff, cur) : (wallet.unlimited ? '不限额' : '暂不可用');
+        const parts = [];
+        if (typeof wallet.total_recharged_usd === 'number' && Number.isFinite(wallet.total_recharged_usd)) {
+            parts.push('已充值 ' + formatCatBalanceAmount(wallet.total_recharged_usd, cur));
+        }
+        if (typeof wallet.used_usd === 'number' && Number.isFinite(wallet.used_usd)) {
+            parts.push('已消费 ' + formatCatBalanceAmount(wallet.used_usd, cur));
+        }
+        if (walletSummary) walletSummary.textContent = parts.length ? parts.join(' · ') : '可在 CAT 控制台充值与查看账单明细。';
+    } else {
+        visuals?.stateBadge?.(walletBadge, 'pending', '查询失败');
+        if (walletVal) walletVal.textContent = '余额暂不可用';
+        if (walletSummary) walletSummary.textContent = '请检查网络或前往设置刷新 CAT 账户状态。';
     }
 }
 
@@ -1844,16 +1553,6 @@ function renderWorkspaceRuntime() {
     syncRemoteTargetCopy();
     const s = nodeSnapshot;
     const gateway = s ? (gatewayNames[s.runtime.connection] || '离线') : '未知';
-    const serverBlock = resolveServerNodeBlock(s);
-    const isBound = Boolean(s?.binding?.node_id);
-    let seller = '未知';
-    if (s) {
-        if (!isBound) seller = '未绑定';
-        else if (serverBlock) seller = serverBlock.label;
-        else if (s.config.paused) seller = '已暂停';
-        else if (s.runtime.connection !== 'online') seller = '等待网关';
-        else seller = s.available_models.length ? '可接单' : '无可用模型';
-    }
     const visuals = window.modelcatVisuals;
     const workspaceRunning = runtimeHealth.vm_running ?? (s ? true : null);
     const workspaceState = workspaceRunning == null ? 'idle' : workspaceRunning ? 'online' : 'offline';
@@ -1870,9 +1569,6 @@ function renderWorkspaceRuntime() {
             for (const model of connection.models || []) localIds.add(model.id);
         }
     }
-    for (const offer of s?.config.offers || []) {
-        if (offer.provider === 'custom' && localIds.has(offer.upstream_model)) localIds.add(offer.model);
-    }
 
     visuals.topologyState({
         workspace: workspaceState,
@@ -1887,12 +1583,12 @@ function renderWorkspaceRuntime() {
         vmWorkspace: Boolean(s?.vm_workspace)
     });
     visuals.stateBadge($('#topology-status'), workspaceState, healthText(workspaceRunning, '运行中', '已停止'));
-    visuals.stateBadge($('#connection'), gatewayState, '网关' + gateway);
+    visuals.stateBadge($('#connection'), gatewayState, 'CAT 通道' + gateway);
 
     const hasModel = Boolean(s?.local_models?.length);
     const next = $('#workspace-next');
     const hasConnections = Boolean(s?.connections?.length);
-    const nextLabel = hasModel ? '试用模型' : hasConnections ? '检查连接' : '添加模型连接';
+    const nextLabel = hasModel ? '调试模型' : hasConnections ? '检查连接' : '添加模型连接';
     if (next.dataset.label !== nextLabel) {
         next.dataset.label = nextLabel;
         next.replaceChildren(nextLabel);
@@ -1911,106 +1607,22 @@ function renderWorkspaceRuntime() {
     const issue = runtimeHealth.issue || (runtimeHealth.vm_running === false ? (s?.vm_workspace ? '工作区已停止' : '本地节点已停止') : runtimeHealth.docker_ready === false ? 'Docker 引擎未就绪' : !s && config ? '无法读取节点状态' : '');
     if ($('#runtime-issue').textContent !== issue) $('#runtime-issue').textContent = issue;
     updateStopCoreLink();
+    renderPersonalHub(s);
+}
 
-    const unquoted = s ? quoteCandidates(s).filter(row =>
-        !s.config.offers.some(offer => offer.enabled && offer.provider === row.provider && offer.upstream_model === row.upstreamId)
-    ).length : 0;
-    const quoteLink = $('#open-quote');
-    quoteLink.hidden = !unquoted || currentPage === 'seller' || Boolean(serverBlock);
-    const quoteLabel = unquoted + ' 个模型可接单 ›';
-    if (quoteLink.textContent !== quoteLabel) quoteLink.textContent = quoteLabel;
-
-    const orderModels = updateOrderCount(s, serverBlock);
-    const readinessBadge = $('#seller-readiness-badge');
-    if (readinessBadge) {
-        if (!s) {
-            readinessBadge.hidden = true;
-            readinessBadge.removeAttribute('data-tone');
-        } else if (!isBound) {
-            readinessBadge.hidden = false;
-            visuals.stateBadge(readinessBadge, 'idle', '未绑定');
-            readinessBadge.removeAttribute('data-tone');
-        } else if (serverBlock) {
-            readinessBadge.hidden = false;
-            visuals.stateBadge(readinessBadge, serverBlock.badgeState, serverBlock.label);
-            readinessBadge.dataset.tone = serverBlock.tone;
-        } else if (s.config.paused) {
-            readinessBadge.hidden = false;
-            visuals.stateBadge(readinessBadge, 'paused', '已暂停');
-            readinessBadge.removeAttribute('data-tone');
-        } else if (seller === '等待网关') {
-            readinessBadge.hidden = false;
-            visuals.stateBadge(readinessBadge, 'pending', '等待网关');
-            readinessBadge.removeAttribute('data-tone');
-        } else if (seller === '可接单') {
-            readinessBadge.hidden = false;
-            if (!orderModels) {
-                visuals.stateBadge(readinessBadge, 'pending', orderReviews.failed ? '状态待核对' : '核对中');
-            } else if (orderModels.length > 0) {
-                visuals.stateBadge(readinessBadge, 'online', '可接单');
-            } else {
-                visuals.stateBadge(readinessBadge, 'idle', '暂无可接单模型');
-            }
-            readinessBadge.removeAttribute('data-tone');
-        } else {
-            readinessBadge.hidden = false;
-            visuals.stateBadge(readinessBadge, 'idle', '无可用模型');
-            readinessBadge.removeAttribute('data-tone');
-        }
-    }
-    const stepBinding = $('#step-binding');
-    if (stepBinding && s) {
-        if (!isBound) {
-            visuals.stateBadge(stepBinding, 'idle', '待绑定');
-            stepBinding.removeAttribute('data-tone');
-        } else if (serverBlock) {
-            visuals.stateBadge(stepBinding, serverBlock.badgeState, serverBlock.label);
-            stepBinding.dataset.tone = serverBlock.tone;
-        } else {
-            visuals.stateBadge(stepBinding, 'online', '已绑定');
-            stepBinding.removeAttribute('data-tone');
-        }
-    }
-    let summary = '正在读取接单状态';
-    if (s) {
-        if (!isBound) summary = '绑定平台后即可一键开启接单';
-        else if (serverBlock) summary = serverBlock.summary;
-        else if (s.config.paused) summary = '已暂停接收新请求';
-        else if (seller === '等待网关') {
-            summary = { connecting: '正在连接平台网关', reconnecting: '网关连接中断，将自动重试', drained: '网关连接已停止' }[s.runtime.connection] || '等待网关就绪';
-        } else if (seller === '可接单') {
-            if (!orderModels) summary = orderReviews.failed ? '暂时无法读取平台接单状态' : '正在核对平台接单状态';
-            else summary = orderModels.length ? '可接收平台新请求' : '暂无已开启接单的可用模型';
-        } else if (!s.config.offers.length && unquoted) summary = '前往「一键接单」按平台统一收购价开启接单。';
-        else summary = '暂无可接单的模型';
-        if (s.runtime.active) summary += ' · ' + s.runtime.active + ' 个请求处理中';
-        if (s.runtime.last_error) summary += ' · ' + s.runtime.last_error;
-    }
-    const statusLine = $('#node-status');
-    if (statusLine.textContent !== summary) statusLine.textContent = summary;
-    if (serverBlock) statusLine.dataset.tone = serverBlock.tone;
-    else statusLine.removeAttribute('data-tone');
-    const bindNodeLink = $('#open-bind-node');
-    if (bindNodeLink) bindNodeLink.hidden = !s || Boolean(s.binding) || (currentPage === 'seller' && sellerView === 'node');
-
-    const rt = s?.runtime;
-    let timing = '';
-    const now = rt?.now ?? Math.floor(Date.now() / 1000);
-    if (!s?.config.paused && rt?.connection === 'connecting' && rt.connecting_since) {
-        timing = '已等待 ' + Math.max(0, now - rt.connecting_since) + ' 秒';
-    } else if (!s?.config.paused && rt?.connection === 'reconnecting' && rt.retry_at) {
-        timing = Math.max(0, rt.retry_at - now) + ' 秒后重试';
-    }
-    if ($('#gateway-time').textContent !== timing) $('#gateway-time').textContent = timing;
-    $('#pause').disabled = !s || !s.binding || updatingOrders;
-    if (!updatingOrders) {
-        $('#pause').checked = Boolean(s?.binding && !s.config.paused);
-        const label = $('#order-action');
-        const state = !s ? '读取中' : !s.binding ? '未绑定' : s.config.paused ? '已暂停' : '已开启';
-        if (label.textContent !== state) label.textContent = state;
-        label.closest('label').title = !s ? '' : !s.binding ? '请先前往「节点绑定」绑定节点' : s.config.paused ? '开启接单' : '暂停接单';
-    }
-    renderHomeCatStatus(s);
+async function refreshOverviewCatStatus(force = false) {
+    if (!token) return;
+    const now = Date.now();
+    if (!force && lastOverviewCatSyncAt && now - lastOverviewCatSyncAt < 30000) return;
+    lastOverviewCatSyncAt = now;
+    try {
+        const cfg = await api('/api/cat-relay/config');
+        renderCatRelayConfigCard(cfg);
+    } catch {}
+    try {
+        await loadCatAccountSummary();
+    } catch {}
+    if (nodeSnapshot) renderPersonalHub(nodeSnapshot);
 }
 
 async function refresh() {
@@ -2036,68 +1648,9 @@ async function refresh() {
     reportWorkspaceReady(true);
     finishStandaloneDocking();
 
-    $('#binding').textContent = s.binding?.gateway_url || '尚未绑定';
-    $('#seller-node-id').textContent = s.binding?.node_id || '—';
-    $('#seller-currency').textContent = s.binding?.currency || '—';
-
-    const bindingEditor = $('#binding-editor');
-    const identity = bindingIdentity(s.binding);
-    if (gatewayAccount && gatewayAccount.binding !== identity) {
-        gatewayAccount = undefined;
-        sessionAutoApproved.clear();
-    }
-    if (s.binding?.node_id) {
-        const now = Date.now();
-        const initialProbe = !gatewayAccount || gatewayAccount.binding !== identity;
-        const needsProbe = initialProbe
-            || (!document.hidden && !gatewayAccount.pending && !gatewayAccount.account && now - (gatewayAccount.lastProbeAt || 0) >= 30000)
-            || (!document.hidden && !gatewayAccount.pending && (currentPage === 'overview' || currentPage === 'seller') && gatewayAccount.account && now - (gatewayAccount.received || 0) >= 60000);
-        if (needsProbe) {
-            if (!gatewayAccount || gatewayAccount.binding !== identity) gatewayAccount = { binding: identity };
-            gatewayAccount.lastProbeAt = now;
-            void readGatewayAccount().catch(() => {});
-        }
-    }
-    if (bindingEditor && bindingEditor.dataset.binding !== identity) {
-        const firstSnapshot = bindingEditor.dataset.binding === undefined;
-        bindingEditor.dataset.binding = identity;
-        sessionAutoApproved.clear();
-        if (firstSnapshot && !s.binding) {
-            sellerView = 'catalog';
-            if (currentPage === 'seller') showSellerView(sellerView);
-        }
-        if (!firstSnapshot && s.binding && sellerView === 'node' && !bindingEditor.hasAttribute('data-bound')) {
-            sellerView = 'catalog';
-            if (currentPage === 'seller') showSellerView(sellerView);
-        }
-        bindingEditor.toggleAttribute('data-bound', Boolean(s.binding));
-        closeCatNodeBindingPanel();
-    }
-    updateBillingOnEntry();
-    if (billingRequest && billingRequest.binding !== bindingIdentity(s.binding)) {
-        renderRequestSettlement(null, '节点绑定已变更，请从线路重新查看结算。');
-    }
     window.modelcatVisuals.renderCharts(s);
-
-    if (currentPage === 'seller' && marketPricing.binding !== identity) {
-        void loadMarketPricing(true);
-    }
-    const oauthBanner = $('#seller-oauth-local-banner');
-    if (oauthBanner) {
-        oauthBanner.hidden = Boolean(s.oauth_market_allowed) || Number(s.local_only_oauth_count || 0) <= 0;
-    }
-    const policyNote = $('#quote-policy-note');
-    if (policyNote) {
-        policyNote.textContent = s.oauth_market_allowed
-            ? '当前已启用受控云端账号池模式；开启后按平台统一收购价实时生效，随平台调价自动更新。'
-            : '仅官方 API Key（OpenAI / Gemini / Anthropic）支持公开市场接单；开启后按平台统一收购价实时生效，随平台调价自动更新。';
-    }
-    syncWarmupAndQuotaPlacement(s);
+    syncWarmupPlacement(s);
     renderWarmupCard(s);
-    if (s.oauth_market_allowed) renderQuotaGuardCard(s);
-    else renderDailyCapBar(s);
-    renderDiscovered(s);
-    renderReferencePrices(s.reference_prices);
 
     if (configEditBase === null && !configEditSaving) $('#config-json').value = JSON.stringify(config, null, 2);
     if (!settingsDirty && !settingsSaving) {
@@ -2115,7 +1668,7 @@ async function refresh() {
     renderProxyMode();
 
     window.modelcatConnections.sync(s.connections || [], s.records || [], {
-        oauthMarketAllowed: Boolean(s.oauth_market_allowed),
+        oauthMarketAllowed: false,
     });
     renderCatLocalBridgeState({
         bound: Boolean(s.binding),
@@ -2127,6 +1680,7 @@ async function refresh() {
     syncCatAccountControlsDisabled();
     renderLocalModels(s.local_models || [], s.local_aliases || {});
     window.modelcatLauncher?.sync(s);
+    if (currentPage === 'overview') void refreshOverviewCatStatus(false);
 }
 
 function renderProxyMode() {
@@ -2255,71 +1809,15 @@ $('#copy-key').onclick = event => copyAccessValue(event.currentTarget, async () 
     await navigator.clipboard.writeText(result.key);
 });
 
-async function perform(fn) {
-    try {
-        const message = await fn();
-        if (typeof message === 'string' && message) notify(message);
-        await refresh();
-    } catch (error) {
-        notify(error.message);
-    }
-}
-
-function quoteModelLabel(quote) {
-    for (const connection of nodeSnapshot?.connections || []) {
-        const source = (connection.models || []).find(model => model.id === quote.upstream_model);
-        if (source && quote.model === source.name.slice(0, 100) + '-' + connection.id.slice(0, 8)) {
-            const label = document.createElement('span');
-            label.textContent = source.name;
-            label.title = connection.label + ' · ' + quote.model;
-            return label;
-        }
-    }
-    return quote.model;
-}
-
-function syncWarmupAndQuotaPlacement(s) {
+function syncWarmupPlacement(s) {
     const warmupCard = $('#seller-warmup');
-    const warmupDesc = $('#warmup-desc');
-    const sellerWarmupSlot = $('#seller-warmup-slot');
     const modelsWarmupSlot = $('#models-warmup-slot');
-    const quotaCard = $('#seller-quota-guard');
-    const dailyCapBar = $('#seller-daily-cap-bar');
-    const oauthMarket = Boolean(s?.oauth_market_allowed);
     const hasCodexOauth = (s?.connections || []).some(
         c => c.source_kind === 'oauth_codex' || (c.oauth && c.protocol === 'responses')
     );
-
-    if (quotaCard) {
-        quotaCard.hidden = !oauthMarket || currentPage !== 'seller';
-    }
-    if (dailyCapBar) {
-        dailyCapBar.hidden = oauthMarket || currentPage !== 'seller' || !s?.binding;
-    }
-    if (!warmupCard) return;
-
-    if (oauthMarket) {
-        if (sellerWarmupSlot && warmupCard.parentElement !== sellerWarmupSlot) {
-            sellerWarmupSlot.append(warmupCard);
-        }
-        if (warmupDesc) {
-            warmupDesc.textContent = '按设定时段发送极小探测请求，提前启动 5 小时配额刷新窗口，提升每日可售额度。';
-        }
-        if (modelsWarmupSlot) modelsWarmupSlot.hidden = true;
-        warmupCard.hidden = currentPage !== 'seller';
-    } else if (hasCodexOauth) {
-        if (modelsWarmupSlot && warmupCard.parentElement !== modelsWarmupSlot) {
-            modelsWarmupSlot.append(warmupCard);
-        }
-        if (warmupDesc) {
-            warmupDesc.textContent = '按设定时段发送极小探测请求，提前启动 5 小时配额刷新窗口，提升本机 Codex 可用额度。';
-        }
-        if (modelsWarmupSlot) modelsWarmupSlot.hidden = currentPage !== 'models';
-        warmupCard.hidden = currentPage !== 'models';
-    } else {
-        if (modelsWarmupSlot) modelsWarmupSlot.hidden = true;
-        warmupCard.hidden = true;
-    }
+    const show = hasCodexOauth && currentPage === 'models';
+    if (modelsWarmupSlot) modelsWarmupSlot.hidden = !show;
+    if (warmupCard) warmupCard.hidden = !show;
 }
 
 $('#unlock-form').onsubmit = e => {
@@ -2330,25 +1828,6 @@ $('#unlock-form').onsubmit = e => {
     sessionStorage.setItem('node-token', token);
     refresh().catch(err => notify(err.message));
     if (currentPage === 'network') void loadCatRelaySettings(true);
-};
-
-$('#pause').onchange = async event => {
-    const toggle = event.target;
-    updatingOrders = true;
-    const pendingLabel = setTimeout(() => {
-        $('#order-action').textContent = toggle.checked ? '正在开启…' : '正在暂停…';
-    }, 250);
-    toggle.disabled = true;
-    try {
-        await api('/api/pause', { paused: !toggle.checked });
-        await refresh();
-    } catch (error) {
-        notify(error.message);
-    } finally {
-        clearTimeout(pendingLabel);
-        updatingOrders = false;
-        renderWorkspaceRuntime();
-    }
 };
 
 function currentRange() {
@@ -2501,7 +1980,12 @@ $('#settings').onsubmit = async e => {
             return;
         }
     }
-    const { cat_relay: _ignoredCatRelay, ...restConfig } = config || {};
+    const {
+        cat_relay: _ignoredCatRelay,
+        private_bridge_paused: _ignoredPrivateBridgePaused,
+        warmup: _ignoredWarmup,
+        ...restConfig
+    } = config || {};
     const next = {
         ...restConfig,
         concurrency: Number($('#concurrency').value),
@@ -2628,7 +2112,7 @@ function renderCatRelayConfigCard(cfg) {
     if (keyHint) {
         keyHint.textContent = cfg.has_api_key && masked
             ? ('已配置 · ' + masked + '（加密保存在本机凭据库，留空保持不变，绝不返回明文）。')
-            : '加密保存在本机凭据库，全局所有 CAT 托管账号共用，绝不以明文存储或返回。';
+            : '加密保存在本机凭据库，全局所有防封出口连接共用，绝不以明文存储或返回。';
     }
     if (clearBtn) clearBtn.hidden = !cfg.has_api_key;
     syncCatRelayKeyToggle();
@@ -2712,16 +2196,152 @@ async function probeCatRelaySettingsRegions(explicitGateway = '') {
     }
 }
 
+let catEgressProfile = null;
+let catEgressChecking = false;
+
+function formatCatEgressRegionLabel(code) {
+    const map = { kr: '韩国 (KR)', sg: '新加坡 (SG)', my: '马来西亚 (MY)', us: '美国 (US)', jp: '日本 (JP)', hk: '香港 (HK)', tw: '台湾 (TW)', eu: '欧洲 (EU)', de: '德国 (DE)', uk: '英国 (UK)', gb: '英国 (GB)', nl: '荷兰 (NL)' };
+    const key = String(code || '').trim().toLowerCase();
+    return map[key] || (key ? key.toUpperCase() : '');
+}
+
+function setCatEgressCheckLine(text, tone = '') {
+    const el = $('#cat-egress-seat-check');
+    if (!el) return;
+    const clean = String(text || '').trim();
+    el.textContent = clean;
+    if (tone) el.dataset.tone = tone;
+    else el.removeAttribute('data-tone');
+    el.hidden = !clean;
+}
+
+function setCatEgressConflictNote(text) {
+    const el = $('#cat-egress-seat-conflict');
+    if (!el) return;
+    const clean = String(text || '').trim();
+    el.textContent = clean;
+    el.hidden = !clean;
+}
+
+function updateCatEgressCheckButton() {
+    const btn = $('#cat-egress-seat-check-btn');
+    if (!btn) return;
+    const ready = Boolean(token && catRelaySettingsState?.ready);
+    btn.disabled = !ready || catRelaySettingsBusy || catEgressChecking;
+    btn.textContent = catEgressChecking ? '检测中…' : '检测出口';
+}
+
+function renderCatEgressProfile(profile) {
+    const row = $('#cat-egress-seat-row');
+    const badge = $('#cat-egress-seat-badge');
+    const summary = $('#cat-egress-seat-summary');
+    if (!row || !badge || !summary) return;
+    catEgressProfile = profile || null;
+    if (!profile) {
+        row.dataset.mode = 'idle';
+        badge.dataset.tone = 'idle';
+        badge.textContent = '尚未检测';
+        summary.textContent = '配置 CAT 网关与凭据后将自动识别专属防封出口状态。';
+        setCatEgressConflictNote('');
+        updateCatEgressCheckButton();
+        return;
+    }
+    const mode = String(profile.mode || (profile.ok ? 'standard' : 'error'));
+    row.dataset.mode = mode;
+    if (mode === 'anytls') {
+        const ready = profile.singbox_ready !== false;
+        badge.dataset.tone = ready ? 'ok' : 'warn';
+        badge.textContent = ready ? '✓ 专属防封出口' : '专属防封出口（组件未就绪）';
+        const parts = [formatCatEgressRegionLabel(profile.region), profile.tier === 'dedicated' ? '独享' : profile.tier === 'shared' ? '共享' : '', profile.ip_type === 'residential' ? '住宅 IP' : profile.ip_type === 'datacenter' ? '机房 IP' : ''].filter(Boolean);
+        summary.textContent = (parts.length ? parts.join(' · ') : '已分配专属防封出口席位') + (ready ? '' : ' · 内置出口组件未就绪');
+    } else if (mode === 'offline') {
+        badge.dataset.tone = 'error';
+        badge.textContent = '专属节点已离线（已阻断，防漏 IP）';
+        summary.textContent = profile.error || '已分配的专属出口节点当前不可达，已按严格防漏策略阻断直连。';
+    } else if (mode === 'wss_relay' || mode === 'standard') {
+        badge.dataset.tone = 'muted';
+        badge.textContent = '标准海外出口';
+        summary.textContent = '流量将通过标准 CAT 海外防封出口转发。';
+    } else if (mode === 'unconfigured') {
+        badge.dataset.tone = 'warn';
+        badge.textContent = '未配置';
+        summary.textContent = profile.error || '未配置 CAT 网关或鉴权 Key';
+    } else {
+        badge.dataset.tone = 'error';
+        badge.textContent = '状态读取失败';
+        summary.textContent = profile.error || '无法从 CAT 网关读取防封出口状态';
+    }
+    setCatEgressConflictNote(profile.tun_conflict || '');
+    updateCatEgressCheckButton();
+}
+
+async function probeCatRelayProfile(explicitGateway = '') {
+    if (!token) return null;
+    const badge = $('#cat-egress-seat-badge');
+    const summary = $('#cat-egress-seat-summary');
+    if (badge) { badge.dataset.tone = 'idle'; badge.textContent = '正在查询…'; }
+    if (summary) summary.textContent = '正在向 CAT 网关查询防封出口状态…';
+    setCatEgressCheckLine('');
+    try {
+        const gw = explicitGateway.trim();
+        const query = gw ? ('?gateway_url=' + encodeURIComponent(gw)) : '';
+        const res = await api('/api/cat-relay/profile' + query);
+        renderCatEgressProfile(res);
+        return res;
+    } catch (error) {
+        const errProfile = { ok: false, mode: 'error', error: error.message };
+        renderCatEgressProfile(errProfile);
+        return errProfile;
+    }
+}
+
+$('#cat-egress-seat-check-btn')?.addEventListener('click', async () => {
+    if (!token || catRelaySettingsBusy || catEgressChecking) return;
+    const pendingKey = $('#cat-relay-key-input')?.value.trim() || '';
+    if (pendingKey) {
+        setCatRelaySaveStatus('请先点击「保存配置」保存新 Key 后再检测出口', 'warn');
+        $('#cat-relay-save-btn')?.focus();
+        return;
+    }
+    catEgressChecking = true;
+    updateCatEgressCheckButton();
+    setCatEgressCheckLine('正在实测海外防封出口 IP 与延迟…');
+    try {
+        const payload = {};
+        const region = String(catEgressProfile?.region || '').trim();
+        if (region) payload.region = region;
+        const gw = $('#cat-relay-gateway-input')?.value.trim() || '';
+        if (gw) payload.gateway_url = gw;
+        const res = await api('/api/cat-relay/check', payload);
+        if (res?.tun_conflict) setCatEgressConflictNote(res.tun_conflict);
+        if (res?.ok) {
+            const loc = formatCatEgressRegionLabel(res.egress_loc) || String(res.egress_loc || '未知');
+            const latency = Number.isFinite(Number(res.latency_ms)) ? (Math.round(Number(res.latency_ms)) + ' ms') : '—';
+            const modeTag = res.mode === 'anytls' ? '专属防封出口' : '标准海外出口';
+            setCatEgressCheckLine('✓ 实测出口 IP ' + (res.egress_ip || '—') + ' · ' + loc + ' · ' + latency + ' (' + modeTag + ')', 'ok');
+        } else {
+            setCatEgressCheckLine('出口检测未通过：' + (res?.error || '无法连通出口节点'), 'error');
+        }
+    } catch (error) {
+        setCatEgressCheckLine('出口检测失败：' + error.message, 'error');
+    } finally {
+        catEgressChecking = false;
+        updateCatEgressCheckButton();
+    }
+});
+
 async function loadCatRelaySettings(probeRegions = true) {
     if (!token) return;
     try {
         const cfg = await api('/api/cat-relay/config');
         renderCatRelayConfigCard(cfg);
+        updateCatEgressCheckButton();
         const summaryPromise = loadCatAccountSummary();
         if (probeRegions) {
-            if (cfg.ready) await Promise.all([probeCatRelaySettingsRegions(), summaryPromise]);
+            if (cfg.ready) await Promise.all([probeCatRelaySettingsRegions(), probeCatRelayProfile(), summaryPromise]);
             else {
                 renderCatRelayRegionsPills({ ok: false, configured: false, error: '尚未配置全局 CAT 凭据' });
+                renderCatEgressProfile({ ok: false, mode: 'unconfigured', error: '尚未配置全局 CAT 鉴权 Key' });
                 await summaryPromise;
             }
         } else {
@@ -2759,6 +2379,7 @@ $('#cat-relay-settings-form')?.addEventListener('submit', async e => {
 
     catRelaySettingsBusy = true;
     saveBtn.disabled = true;
+    updateCatEgressCheckButton();
     setCatRelaySaveStatus('正在保存并验证…');
     try {
         const updated = await api.put('/api/cat-relay/config', payload);
@@ -2770,7 +2391,7 @@ $('#cat-relay-settings-form')?.addEventListener('submit', async e => {
         window.modelcatConnections?.invalidateCatRelay?.();
         if (embedded) parent.postMessage({ type: 'cat-relay-changed', kind: 'config' }, '*');
         if (updated.ready) {
-            const [probe] = await Promise.all([probeCatRelaySettingsRegions(), loadCatAccountSummary()]);
+            const [probe] = await Promise.all([probeCatRelaySettingsRegions(), probeCatRelayProfile(), loadCatAccountSummary()]);
             if (probe?.ok) {
                 const count = Array.isArray(probe.regions) ? probe.regions.length : 0;
                 setCatRelaySaveStatus('✓ 已保存并验证通过 · 发现 ' + count + ' 个在线区域', 'ok');
@@ -2780,6 +2401,7 @@ $('#cat-relay-settings-form')?.addEventListener('submit', async e => {
             }
         } else {
             renderCatRelayRegionsPills({ ok: false, configured: false, error: '尚未配置全局 CAT 凭据' });
+            renderCatEgressProfile({ ok: false, mode: 'unconfigured', error: '尚未配置全局 CAT 鉴权 Key' });
             await loadCatAccountSummary();
             setCatRelaySaveStatus('已保存网关地址（尚未配置 CAT 鉴权 Key）', 'warn');
         }
@@ -2789,6 +2411,7 @@ $('#cat-relay-settings-form')?.addEventListener('submit', async e => {
     } finally {
         catRelaySettingsBusy = false;
         updateCatRelaySaveButton();
+        updateCatEgressCheckButton();
     }
 });
 
@@ -2797,6 +2420,8 @@ $('#cat-relay-clear-key')?.addEventListener('click', async () => {
     const clearBtn = $('#cat-relay-clear-key');
     catRelaySettingsBusy = true;
     clearBtn.disabled = true;
+    updateCatEgressCheckButton();
+    setCatEgressCheckLine('');
     setCatRelaySaveStatus('正在清除全局 Key…');
     try {
         const updated = await api.put('/api/cat-relay/config', { clear_api_key: true });
@@ -2805,22 +2430,26 @@ $('#cat-relay-clear-key')?.addEventListener('click', async () => {
         syncCatRelayKeyToggle();
         catRelaySettingsDirty = false;
         renderCatRelayConfigCard(updated);
+        setCatEgressCheckLine('');
         window.modelcatConnections?.invalidateCatRelay?.();
         if (embedded) parent.postMessage({ type: 'cat-relay-changed', kind: 'config' }, '*');
         if (updated.ready) {
             setCatRelaySaveStatus('已清除全局 Key，自动复用绑定节点凭据。', 'ok');
-            await Promise.all([probeCatRelaySettingsRegions(), loadCatAccountSummary()]);
+            await Promise.all([probeCatRelaySettingsRegions(), probeCatRelayProfile(), loadCatAccountSummary()]);
         } else {
             setCatRelaySaveStatus('已清除全局 CAT 鉴权 Key。');
             renderCatRelayRegionsPills({ ok: false, configured: false, error: '尚未配置全局 CAT 凭据' });
+            renderCatEgressProfile({ ok: false, mode: 'unconfigured', error: '尚未配置全局 CAT 鉴权 Key' });
             await loadCatAccountSummary();
         }
+        void refresh().catch(() => {});
     } catch (error) {
         setCatRelaySaveStatus('清除失败：' + error.message, 'error');
     } finally {
         catRelaySettingsBusy = false;
         clearBtn.disabled = false;
         updateCatRelaySaveButton();
+        updateCatEgressCheckButton();
     }
 });
 
@@ -2922,26 +2551,32 @@ function renderCatLocalBridgeState(local) {
         if (bridgeSummary) {
             bridgeSummary.textContent = enabledCount > 0
                 ? ('已暂停 · 待命 ' + enabledCount + ' 个连接的私有桥接')
-                : '私有桥接总开关已暂停（不影响公开接单）。';
+                : '私有桥接总开关已暂停。';
         }
     } else if (enabledCount === 0) {
         if (bridgeToggle) bridgeToggle.checked = true;
         if (bridgeLabel) bridgeLabel.textContent = '就绪（0 个连接）';
-        if (bridgeSummary) bridgeSummary.textContent = '私有桥接总开关已就绪；请在「模型配置」中为需要的连接开启私有桥接。';
+        if (bridgeSummary) bridgeSummary.textContent = '私有桥接总开关已就绪；请在「上游连接」中为需要的连接开启私有桥接。';
     } else {
+        const bridgedModels = countBridgedModels(nodeSnapshot);
         if (bridgeToggle) bridgeToggle.checked = true;
         if (bridgeLabel) bridgeLabel.textContent = '运行中（' + enabledCount + ' 个连接）';
-        if (bridgeSummary) bridgeSummary.textContent = '已开启 ' + enabledCount + ' 个连接的私有桥接，仅限本人 CAT OpenAPI 专属调用。';
+        if (bridgeSummary) {
+            bridgeSummary.textContent = bridgedModels > 0
+                ? ('已开启 ' + enabledCount + ' 个连接（' + bridgedModels + ' 个模型）的私有桥接，专属端点跨端自用（$0 Token）。')
+                : ('已开启 ' + enabledCount + ' 个连接的私有桥接，专属端点跨端自用（$0 Token）。');
+        }
     }
     if (bindStatus) {
         if (catLocalBridgeState.bound && catLocalBridgeState.bound_node_id) {
             bindStatus.textContent = '已绑定 · ' + catLocalBridgeState.bound_node_id
                 + (catLocalBridgeState.bound_gateway_url ? ('（' + catLocalBridgeState.bound_gateway_url + '）') : '');
         } else {
-            bindStatus.textContent = '未绑定节点（私有桥接与平台接单需先绑定节点证书）';
+            bindStatus.textContent = '未绑定节点（开启 CAT 私有通道跨端自用需先绑定节点证书）';
         }
     }
     syncCatAccountControlsDisabled();
+    if (nodeSnapshot) renderPersonalHub(nodeSnapshot);
 }
 
 function setCatAccountStatus(text, tone = '') {
@@ -3011,6 +2646,8 @@ function closeCatNodeBindingPanel() {
 function renderCatAccountSummary(summary) {
     catAccountSummary = summary || null;
     const balanceEl = $('#cat-account-balance');
+    const rechargedEl = $('#cat-wallet-recharged');
+    const usedEl = $('#cat-wallet-used');
     const pillEl = $('#cat-account-fallback-pill');
     const subhint = $('#cat-account-subhint');
     const portalLink = $('#cat-account-portal-link');
@@ -3021,14 +2658,16 @@ function renderCatAccountSummary(summary) {
 
     if (!summary) {
         if (balanceEl) {
-            balanceEl.textContent = '无法读取 CAT 账户状态';
+            balanceEl.textContent = '无法读取';
             balanceEl.dataset.tone = 'muted';
         }
+        if (rechargedEl) rechargedEl.textContent = '—';
+        if (usedEl) usedEl.textContent = '—';
         if (pillEl) pillEl.hidden = true;
         if (subhint) {
             subhint.textContent = catLocalBridgeState
-                ? '暂时无法同步 CAT 远程账户摘要，本地私有桥接与节点绑定控制仍可正常使用。'
-                : '暂时无法读取 CAT 账户与私有桥接状态，请点击「刷新」重试。';
+                ? '暂时无法同步 CAT 远程账户余额，本地私有桥接与节点绑定控制仍可正常使用。'
+                : '暂时无法读取 CAT 账户与私有桥接状态，请点击「刷新状态」重试。';
         }
         if (portalLink) portalLink.hidden = true;
         if (!catLocalBridgeState) {
@@ -3038,6 +2677,7 @@ function renderCatAccountSummary(summary) {
             if (bindStatus) bindStatus.textContent = '无法读取绑定状态';
         }
         syncCatAccountControlsDisabled();
+        if (nodeSnapshot) renderPersonalHub(nodeSnapshot);
         return;
     }
 
@@ -3054,7 +2694,7 @@ function renderCatAccountSummary(summary) {
 
     if (balanceEl) {
         if (!summary.configured) {
-            balanceEl.textContent = '未配置买家 Key';
+            balanceEl.textContent = '未配置 Key';
             balanceEl.dataset.tone = 'muted';
         } else if (summary.balance_ok) {
             const balanceUsd = typeof summary.balance_usd === 'number' && Number.isFinite(summary.balance_usd)
@@ -3065,30 +2705,40 @@ function renderCatAccountSummary(summary) {
                 : null;
             const eff = balanceUsd !== null ? balanceUsd : remainingUsd;
             if (eff !== null) {
-                balanceEl.textContent = '买家余额 ' + formatCatBalanceAmount(eff, currency);
+                balanceEl.textContent = formatCatBalanceAmount(eff, currency);
                 balanceEl.dataset.tone = '';
             } else if (summary.unlimited) {
                 balanceEl.textContent = '不限额';
                 balanceEl.dataset.tone = '';
             } else {
-                balanceEl.textContent = '余额暂时不可用';
+                balanceEl.textContent = '暂不可用';
                 balanceEl.dataset.tone = 'muted';
             }
         } else {
-            balanceEl.textContent = '余额查询失败';
+            balanceEl.textContent = '查询失败';
             balanceEl.dataset.tone = 'muted';
         }
+    }
+    if (rechargedEl) {
+        rechargedEl.textContent = summary.configured && typeof summary.total_recharged_usd === 'number' && Number.isFinite(summary.total_recharged_usd)
+            ? formatCatBalanceAmount(summary.total_recharged_usd, currency)
+            : '—';
+    }
+    if (usedEl) {
+        usedEl.textContent = summary.configured && typeof summary.used_usd === 'number' && Number.isFinite(summary.used_usd)
+            ? formatCatBalanceAmount(summary.used_usd, currency)
+            : '—';
     }
 
     if (pillEl) {
         if (summary.configured && summary.preferences_ok && summary.allow_paid_fallback === false) {
             pillEl.textContent = '✓ 零误扣';
-            pillEl.title = '默认仅走自有免费模型，不自动回退付费池';
+            pillEl.title = '默认仅使用自有免费模型，不自动切换计费模型';
             pillEl.dataset.tone = 'ok';
             pillEl.hidden = false;
         } else if (summary.configured && summary.preferences_ok && summary.allow_paid_fallback === true) {
             pillEl.textContent = '⚠ 离线切付费';
-            pillEl.title = '自有模型离线时允许自动回退到 CAT 付费池并扣费';
+            pillEl.title = '自有模型离线时自动切换至 CAT 计费模型';
             pillEl.dataset.tone = 'warn';
             pillEl.hidden = false;
         } else {
@@ -3099,7 +2749,7 @@ function renderCatAccountSummary(summary) {
 
     if (subhint) {
         if (!summary.configured) {
-            subhint.textContent = '配置全局 CAT 买家 Key 后同步余额与路由偏好。';
+            subhint.textContent = '配置全局 CAT 买家 Key 后同步可用余额、已充值与已消费记录。';
         } else {
             const parts = [];
             const balanceUsd = typeof summary.balance_usd === 'number' && Number.isFinite(summary.balance_usd)
@@ -3108,25 +2758,19 @@ function renderCatAccountSummary(summary) {
             const remainingUsd = typeof summary.remaining_usd === 'number' && Number.isFinite(summary.remaining_usd)
                 ? summary.remaining_usd
                 : null;
-            if (typeof summary.total_recharged_usd === 'number' && Number.isFinite(summary.total_recharged_usd)) {
-                parts.push('已充值 ' + formatCatBalanceAmount(summary.total_recharged_usd, currency));
-            }
-            if (typeof summary.used_usd === 'number' && Number.isFinite(summary.used_usd)) {
-                parts.push('已消费 ' + formatCatBalanceAmount(summary.used_usd, currency));
-            }
             if (balanceUsd !== null && remainingUsd !== null && remainingUsd < balanceUsd - 0.005) {
                 parts.push('当前 Key 限额 ' + formatCatBalanceAmount(remainingUsd, currency));
             }
             if (summary.preferences_ok) {
-                if (Number.isFinite(summary.self_free_count)) parts.push('自有模型 ' + summary.self_free_count);
-                if (Number.isFinite(summary.market_paid_count)) parts.push('平台模型 ' + summary.market_paid_count);
+                if (Number.isFinite(summary.self_free_count)) parts.push('自有私有模型 ' + summary.self_free_count);
+                if (Number.isFinite(summary.market_paid_count)) parts.push('CAT 平台模型 ' + summary.market_paid_count);
             }
             if (parts.length) {
                 subhint.textContent = parts.join(' · ');
             } else if (summary.preferences_ok) {
-                subhint.textContent = '可在 CAT 门户管理余额、API Key 与路由偏好。';
+                subhint.textContent = '可在 CAT 控制台管理余额、API Key 与路由偏好。';
             } else {
-                subhint.textContent = '网关未返回路由偏好，可前往 CAT 门户查看。';
+                subhint.textContent = '可在 CAT 控制台查看账户余额与明细。';
             }
         }
     }
@@ -3179,7 +2823,7 @@ $('#cat-private-bridge-toggle')?.addEventListener('change', async event => {
             catAccountSummary = { ...catAccountSummary, private_bridge_paused: nextPaused };
             renderCatAccountSummary(catAccountSummary);
         }
-        setCatAccountStatus(nextPaused ? '✓ 已暂停私有桥接（不影响公开接单）' : '✓ 已开启私有桥接', 'ok');
+        setCatAccountStatus(nextPaused ? '✓ 已暂停私有桥接' : '✓ 已开启私有桥接', 'ok');
         if (embedded) parent.postMessage({ type: 'cat-relay-changed', kind: 'bridge' }, '*');
         void refresh().catch(() => {});
         void loadCatAccountSummary();
@@ -3291,10 +2935,7 @@ $('#cat-node-binding-confirm')?.addEventListener('click', async () => {
     syncCatAccountControlsDisabled();
     try {
         await api('/api/bind', catNodeBindingCandidate);
-        invalidateGatewayAccount();
         closeCatNodeBindingPanel();
-        for (const id of ['#earnings', '#confirmed', '#pending-earnings']) $(id)?.replaceChildren();
-        resetSellerWalletMetrics();
         setCatAccountStatus('✓ 节点绑定已更新', 'ok');
         notify('节点绑定已更新');
         window.modelcatConnections?.invalidateCatRelay?.();
@@ -3304,7 +2945,7 @@ $('#cat-node-binding-confirm')?.addEventListener('click', async () => {
     } catch (error) {
         setCatNodeBindingPreview(
             error.message.includes('drain active requests')
-                ? '请先暂停接单，等待当前请求完成后再重新绑定。'
+                ? '请等待当前进行中的请求完成后再重新绑定。'
                 : ('绑定失败：' + (error.message || '请核对绑定配置后重试。')),
             'error'
         );
@@ -3318,7 +2959,7 @@ $('#cat-node-binding-unbind')?.addEventListener('click', async () => {
     if (!token || catNodeBindingBusy || !catLocalBridgeState?.bound) return;
     const active = nodeSnapshot?.runtime?.active || 0;
     if (active > 0) {
-        setCatAccountStatus('请先暂停接单，等待当前请求完成后再解绑节点。', 'warn');
+        setCatAccountStatus('请等待当前进行中的请求完成后再解绑节点。', 'warn');
         syncCatAccountControlsDisabled();
         return;
     }
@@ -3362,13 +3003,12 @@ $('#cat-node-binding-unbind')?.addEventListener('click', async () => {
             const msg = String(error?.message || '');
             setCatAccountStatus(
                 msg.includes('drain active requests')
-                    ? '请先暂停接单，等待当前请求完成后再解绑节点。'
+                    ? '请等待当前进行中的请求完成后再解绑节点。'
                     : ('解绑失败：' + (msg || '请稍后重试')),
                 'error'
             );
             return;
         }
-        invalidateGatewayAccount();
         catLocalBridgeState = {
             bound: false,
             bound_node_id: null,
@@ -3377,8 +3017,6 @@ $('#cat-node-binding-unbind')?.addEventListener('click', async () => {
             private_bridge_enabled_count: 0,
         };
         renderCatLocalBridgeState(catLocalBridgeState);
-        for (const id of ['#earnings', '#confirmed', '#pending-earnings']) $(id)?.replaceChildren();
-        resetSellerWalletMetrics();
         setCatAccountStatus('✓ 已解绑节点', 'ok');
         notify('已解绑节点');
         window.modelcatConnections?.invalidateCatRelay?.();
@@ -3453,748 +3091,6 @@ $('#save-json').onclick = async () => {
     }
 };
 
-function bindingIdentity(binding) {
-    return binding ? JSON.stringify([binding.gateway_url, binding.node_id]) : '';
-}
-
-function formatInvoiceIdNode(id) {
-    const raw = String(id || '').trim();
-    if (!raw) return '—';
-    if (raw.length <= 18) return raw;
-    const span = document.createElement('span');
-    span.className = 'invoice-id-code';
-    span.title = raw;
-    span.textContent = raw.slice(0, 12) + '…' + raw.slice(-3);
-    return span;
-}
-
-function renderRequestSettlement(account, message) {
-    if (!billingRequest) return;
-    const item = account?.requests?.find(request => request.id === billingRequest.record.id);
-    const labels = { settled: '已计价', failed: '结算失败', running: '待结算', review: '待网关复核' };
-    $('#billed-settlement').textContent = item ? labels[item.status] || item.status || '状态未知' : message;
-    $('#billed-amount').textContent = item?.status === 'settled' ? money(item.cost_nanos, item.currency || account.currency) : '—';
-    const invEl = $('#billed-invoice');
-    if (item?.invoice_id) {
-        const formatted = formatInvoiceIdNode(item.invoice_id);
-        if (formatted instanceof Node) invEl.replaceChildren(formatted);
-        else invEl.textContent = formatted;
-    } else {
-        invEl.textContent = item?.status === 'settled' ? '尚未出账单' : '—';
-    }
-}
-
-let gatewayAccount;
-function invalidateGatewayAccount() {
-    gatewayAccount = undefined;
-    gatewayAccountLoadSeq++;
-    ledgerSnapshot = undefined;
-    ledgerBinding = undefined;
-    displayedBillingBinding = undefined;
-    orderReviews = undefined;
-    sessionAutoApproved.clear();
-}
-
-function readGatewayAccount(force = false) {
-    const binding = bindingIdentity(nodeSnapshot?.binding);
-    if (force || !gatewayAccount || gatewayAccount.binding !== binding) {
-        gatewayAccount = { binding };
-    }
-    const entry = gatewayAccount;
-    if (!entry.pending) {
-        const req = api('/api/earnings', undefined, AbortSignal.timeout(16000)).then(account => {
-            if (entry !== gatewayAccount || entry.binding !== bindingIdentity(nodeSnapshot?.binding)) {
-                return account;
-            }
-            entry.account = account;
-            entry.stale = false;
-            entry.received = Date.now();
-            if (nodeSnapshot) {
-                if (nodeSnapshot.binding?.node_id && Array.isArray(account?.quotes)) {
-                    cacheOrderApprovals(reviewedModels(nodeSnapshot.binding), account, nodeSnapshot.binding.node_id);
-                }
-                renderWorkspaceRuntime();
-                if (nodeSnapshot.oauth_market_allowed) renderQuotaGuardCard(nodeSnapshot);
-                else renderDailyCapBar(nodeSnapshot);
-                if (currentPage === 'seller') renderDiscovered(nodeSnapshot);
-                if (currentPage === 'billing' && !ledgerManual && !billingRequest && account?.private_only === true) {
-                    selectLedger('local-usage');
-                }
-            }
-            return account;
-        }, error => {
-            if (entry === gatewayAccount && entry.binding === bindingIdentity(nodeSnapshot?.binding)) {
-                entry.account = null;
-                entry.stale = true;
-                entry.lastProbeAt = Date.now();
-                if (nodeSnapshot) {
-                    if (nodeSnapshot.binding?.node_id) {
-                        const reviews = reviewedModels(nodeSnapshot.binding);
-                        reviews.approved = null;
-                        reviews.failed = true;
-                    }
-                    renderWorkspaceRuntime();
-                    if (currentPage === 'seller') renderDiscovered(nodeSnapshot);
-                }
-            }
-            throw error;
-        }).finally(() => {
-            if (entry.pending === req) entry.pending = null;
-        });
-        entry.pending = req;
-    }
-    return entry.pending;
-}
-
-function syncMultiNodeWalletNote(account) {
-    const el = $('#wallet-multinode-note');
-    if (!el) return;
-    const nodeCount = Array.isArray(account?.nodes) ? account.nodes.length : 0;
-    if (nodeCount > 1) {
-        el.textContent = `当前账户下共有 ${nodeCount} 个卖家节点：上方「可提现 / 提现处理中 / 累计已提现」为全部节点汇总余额，下方请求明细仅展示当前节点。`;
-        el.hidden = false;
-    } else {
-        el.textContent = '';
-        el.hidden = true;
-    }
-}
-
-function resetSellerWalletMetrics() {
-    for (const id of ['#balance-value', '#in-payout-value', '#total-paid-value']) {
-        const el = $(id);
-        if (el) el.textContent = '—';
-    }
-    syncMultiNodeWalletNote(null);
-}
-
-function showLedgerAccount(account, binding, received) {
-    const currency = accountCurrency(account);
-    $('#balance-value').textContent = money(withdrawableNanosOf(account), currency);
-    const inPayoutEl = $('#in-payout-value');
-    if (inPayoutEl) inPayoutEl.textContent = money(inPayoutNanosOf(account), currency);
-    const totalPaidEl = $('#total-paid-value');
-    if (totalPaidEl) totalPaidEl.textContent = money(totalPaidNanosOf(account), currency);
-    syncMultiNodeWalletNote(account);
-    $('#pending-earnings').textContent = '网关更新于 ' + new Date(received).toLocaleTimeString('zh-CN');
-    if (!ledgerManual && !$('#ledger-search').value) {
-        if (account?.private_only === true && !billingRequest) {
-            selectLedger('local-usage');
-        } else if ($('#local-usage').hidden) {
-            selectLedger(!account.invoices?.length && account.requests?.length ? 'confirmed' : 'earnings');
-        }
-    }
-    ledgerSnapshot = account;
-    ledgerBinding = binding;
-    syncWithdrawUi(account);
-    renderLedger();
-}
-
-let gatewayAccountLoadSeq = 0;
-async function loadGatewayAccount(destination, force = false) {
-    const quotes = destination === 'quotes';
-    const button = quotes ? null : $('#load-earnings');
-    if (!force && button?.disabled) return;
-    const loadSeq = quotes ? 0 : ++gatewayAccountLoadSeq;
-    if (button) button.disabled = true;
-    try {
-        const binding = nodeSnapshot?.binding;
-        const nodeId = binding?.node_id;
-        if (!nodeId) throw Error('请先前往「节点绑定」绑定节点。');
-        const account = await readGatewayAccount(force);
-        if (bindingIdentity(nodeSnapshot?.binding) !== bindingIdentity(binding)) return;
-        if (quotes) {
-            cacheOrderApprovals(reviewedModels(binding), account, nodeId);
-            renderWorkspaceRuntime();
-            if (nodeSnapshot) renderDiscovered(nodeSnapshot);
-            return;
-        }
-        if (loadSeq !== gatewayAccountLoadSeq) return;
-        showLedgerAccount(account, bindingIdentity(binding), gatewayAccount.received);
-        return account;
-    } catch (error) {
-        if (!quotes) {
-            if (loadSeq !== gatewayAccountLoadSeq) return;
-            throw error;
-        }
-    } finally {
-        if (button && (quotes || loadSeq === gatewayAccountLoadSeq)) {
-            button.disabled = !nodeSnapshot?.binding?.node_id;
-        }
-    }
-}
-
-let ledgerManual = false;
-let ledgerChecked = 0;
-let billingInBackground = false;
-let ledgerSnapshot;
-let ledgerBinding;
-
-function renderLedger() {
-    if (!$('#local-usage').hidden) return;
-    const invoices = !$('#earnings').hidden;
-    const search = $('#ledger-search');
-    search.placeholder = invoices ? '搜索账单或支付凭证' : '搜索请求、模型或账单';
-    if (!nodeSnapshot?.binding?.node_id) {
-        $('#pending-earnings').textContent = invoices
-            ? '绑定卖家节点后可查看平台账单与提现记录。'
-            : '绑定卖家节点后可查看平台接单请求明细。';
-        $('#ledger-count').textContent = '';
-        return;
-    }
-    if (!ledgerSnapshot) {
-        $('#ledger-count').textContent = '';
-        return;
-    }
-    const entries = (invoices ? ledgerSnapshot.invoices : ledgerSnapshot.requests) || [];
-    const query = search.value.trim().toLowerCase();
-    const rows = entries.filter(item => [item.id, item.reference, item.model, item.invoice_id].some(value =>
-        String(value ?? '').toLowerCase().includes(query)));
-    const state = {
-        settled: '已计价', failed: '失败', running: '处理中', review: '待复核',
-        paid: '已支付', pending: '待处理', draft: '待审核', approved: '已批准',
-        paying: '付款中', void: '已作废'
-    };
-    const columns = invoices ? [
-        ['账单', item => formatInvoiceIdNode(item.id)], ['金额', item => renderInvoiceAmountCell(item)],
-        ['状态', item => state[item.status] || item.status], ['支付凭证', item => item.reference]
-    ] : [
-        ['请求', item => window.modelcatHistory.billingLink(item)], ['状态', item => state[item.status] || item.status],
-        ['模型', item => item.model], ['应付', item => money(item.cost_nanos, item.currency)], ['账单', item => item.invoice_id ? formatInvoiceIdNode(item.invoice_id) : (item.status === 'settled' ? '待出账' : '—')]
-    ];
-    const target = invoices ? '#earnings' : '#confirmed';
-    if (rows.length) table(target, columns, rows);
-    else $(target).replaceChildren(Object.assign(document.createElement('p'), {
-        className: 'muted',
-        textContent: query ? '没有匹配的记录' : invoices ? '网关尚未生成账单' : '网关暂无请求记录'
-    }));
-    $('#ledger-count').textContent = query ? rows.length + ' / ' + entries.length + ' 条' : entries.length + ' 条';
-}
-$('#ledger-search').oninput = renderLedger;
-
-function updateBillingOnEntry() {
-    if (currentPage !== 'billing' || !nodeSnapshot) return;
-    const binding = bindingIdentity(nodeSnapshot.binding);
-    const hasBinding = Boolean(binding);
-    $('#ledger-bind').hidden = hasBinding;
-    $('#load-earnings').disabled = !hasBinding;
-    const ledgerSearch = $('#ledger-search');
-    if (ledgerSearch) {
-        ledgerSearch.hidden = !hasBinding;
-        if (ledgerSearch.parentElement?.classList.contains('catalog-tools')) {
-            ledgerSearch.parentElement.hidden = !hasBinding;
-        }
-    }
-    if (displayedBillingBinding === binding) {
-        if (binding && !document.hidden && !billingInBackground && Date.now() - ledgerChecked >= 60000) void refreshEarnings();
-        return;
-    }
-    displayedBillingBinding = binding;
-    if (binding !== ledgerBinding) {
-        if (ledgerBinding !== undefined) ledgerManual = false;
-        ledgerBinding = binding;
-        ledgerSnapshot = undefined;
-        $('#ledger-search').value = '';
-        resetSellerWalletMetrics();
-        $('#earnings').replaceChildren();
-        $('#confirmed').replaceChildren();
-        closeWithdrawConfirm();
-        setWithdrawFeedback('');
-        syncWithdrawUi(null);
-    }
-    if (!ledgerManual) {
-        const preferLocal = !nodeSnapshot?.binding?.node_id || isPrivateOnlyNode(nodeSnapshot);
-        selectLedger(preferLocal ? 'local-usage' : 'earnings');
-    }
-    syncManagePayoutLink();
-    renderLedger();
-    if (binding && gatewayAccount?.binding === binding && gatewayAccount.account) {
-        showLedgerAccount(gatewayAccount.account, binding, gatewayAccount.received);
-        ledgerChecked = gatewayAccount.received;
-        if (Date.now() - ledgerChecked < 60000) return;
-    } else {
-        const invoices = !$('#earnings').hidden;
-        $('#pending-earnings').textContent = binding
-            ? '正在读取账单…'
-            : (invoices ? '绑定卖家节点后可查看平台账单与提现记录。' : '绑定卖家节点后可查看平台接单请求明细。');
-    }
-    if (binding) void refreshEarnings();
-}
-
-function refreshEarnings(force = false) {
-    const isForce = force === true;
-    if (earningsRefresh && !isForce) return earningsRefresh;
-    ledgerChecked = Date.now();
-    const binding = bindingIdentity(nodeSnapshot?.binding);
-    if (billingRequest?.binding === binding) renderRequestSettlement(null, '正在查询网关…');
-    const req = loadGatewayAccount('earnings', isForce).then(account => {
-        if (account && billingRequest?.binding === binding) {
-            renderRequestSettlement(account, '本次查询未返回这笔请求，请稍后刷新账单。');
-        }
-        return account;
-    }).catch(error => {
-        if (earningsRefresh !== req) return;
-        if (billingRequest?.binding === binding) renderRequestSettlement(null, error.message);
-        if (bindingIdentity(nodeSnapshot?.binding) === binding) $('#pending-earnings').textContent = (ledgerSnapshot ? '刷新失败，显示上次读取的数据。' : '') + error.message;
-    }).finally(() => {
-        if (earningsRefresh === req) earningsRefresh = null;
-        const currentBinding = bindingIdentity(nodeSnapshot?.binding);
-        if (earningsRefresh === null && currentBinding && currentBinding !== binding && (currentPage === 'billing' || billingRequest?.binding === currentBinding)) void refreshEarnings();
-    });
-    earningsRefresh = req;
-    return req;
-}
-
-function selectLedger(view) {
-    $('.ledger').hidden = view === 'local-usage';
-    for (const item of document.querySelectorAll('[data-ledger-view]')) {
-        const selected = item.dataset.ledgerView === view;
-        item.setAttribute('aria-pressed', String(selected));
-        document.getElementById(item.dataset.ledgerView).hidden = !selected;
-    }
-}
-document.querySelectorAll('[data-ledger-view]').forEach(button => {
-    button.onclick = () => {
-        ledgerManual = true;
-        selectLedger(button.dataset.ledgerView);
-        $('#ledger-search').value = '';
-        renderLedger();
-    };
-});
-$('#ledger-bind').onclick = () => {
-    openBindingSettings();
-};
-$('#load-earnings').onclick = () => {
-    void refreshEarnings();
-};
-
-// Seller Self-Service Withdrawal (Inline Confirmation — never window.confirm)
-let withdrawBusy = false;
-
-function accountCurrency(account) {
-    return String(account?.currency || nodeSnapshot?.binding?.currency || '').trim().toUpperCase();
-}
-
-function withdrawableNanosOf(account) {
-    if (!account || typeof account !== 'object') return 0;
-    const raw = account.withdrawable_nanos !== undefined && account.withdrawable_nanos !== null
-        ? account.withdrawable_nanos
-        : account.pending_nanos;
-    const n = Number(raw || 0);
-    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
-}
-
-function invoiceEffectiveNanos(inv) {
-    if (!inv || typeof inv !== 'object') return 0;
-    const settlementRaw = inv.settlement_nanos;
-    const settlement = typeof settlementRaw === 'number'
-        ? settlementRaw
-        : (settlementRaw !== undefined && settlementRaw !== null && settlementRaw !== '' ? Number(settlementRaw) : NaN);
-    const hasSettlement = Number.isFinite(settlement) && settlement > 0;
-    const raw = hasSettlement ? settlement : Number(inv.amount_nanos);
-    return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
-}
-
-function inPayoutNanosOf(account) {
-    if (!account || typeof account !== 'object') return 0;
-    const raw = account.in_payout_nanos;
-    if (typeof raw === 'number' && Number.isFinite(raw)) {
-        return raw > 0 ? Math.floor(raw) : 0;
-    }
-    const invoices = Array.isArray(account.invoices) ? account.invoices : [];
-    return invoices.reduce((sum, inv) => {
-        const st = String(inv?.status || '').trim().toLowerCase();
-        if (st === 'draft' || st === 'approved' || st === 'pending' || st === 'paying') {
-            return sum + invoiceEffectiveNanos(inv);
-        }
-        return sum;
-    }, 0);
-}
-
-function totalPaidNanosOf(account) {
-    if (!account || typeof account !== 'object') return 0;
-    const raw = account.total_paid_nanos;
-    if (typeof raw === 'number' && Number.isFinite(raw)) {
-        return raw > 0 ? Math.floor(raw) : 0;
-    }
-    const invoices = Array.isArray(account.invoices) ? account.invoices : [];
-    return invoices.reduce((sum, inv) => {
-        const st = String(inv?.status || '').trim().toLowerCase();
-        return st === 'paid' ? sum + invoiceEffectiveNanos(inv) : sum;
-    }, 0);
-}
-
-function minSettlementUnitNanos(currency) {
-    return String(currency || '').trim().toUpperCase() === 'USD' ? 1_000_000 : 1;
-}
-
-function previewSettlementNanos(withdrawableNanos, currency) {
-    const unit = minSettlementUnitNanos(currency);
-    if (!(withdrawableNanos >= unit)) return 0;
-    return Math.floor(withdrawableNanos / unit) * unit;
-}
-
-function renderInvoiceAmountCell(item) {
-    const currency = item?.currency || accountCurrency(ledgerSnapshot);
-    const amountNanos = Number(item?.amount_nanos);
-    const settlementRaw = item?.settlement_nanos;
-    const settlementNum = typeof settlementRaw === 'number'
-        ? settlementRaw
-        : (settlementRaw !== undefined && settlementRaw !== null && settlementRaw !== '' ? Number(settlementRaw) : NaN);
-    const hasSettlement = Number.isFinite(settlementNum) && settlementNum > 0;
-    const settlementNanos = hasSettlement ? settlementNum : null;
-    const status = String(item?.status || '').trim().toLowerCase();
-    const showPaidPrefix = hasSettlement && status !== 'void';
-    const hasCarryover = hasSettlement
-        && Number.isFinite(amountNanos)
-        && amountNanos > 0
-        && settlementNanos > 0
-        && amountNanos !== settlementNanos;
-    if (!hasCarryover) {
-        const displayNanos = hasSettlement ? settlementNanos : amountNanos;
-        return showPaidPrefix ? ('实付 ' + money(displayNanos, currency)) : money(displayNanos, currency);
-    }
-    const wrap = document.createElement('div');
-    wrap.className = 'invoice-amount-cell';
-    const main = document.createElement('span');
-    main.className = 'invoice-amount-main';
-    main.textContent = '实付 ' + money(settlementNanos, currency);
-    const sub = document.createElement('small');
-    sub.className = 'invoice-amount-sub';
-    sub.textContent = '应计 ' + money(amountNanos, '') + ' · 零头结转待付款';
-    wrap.append(main, sub);
-    return wrap;
-}
-
-function setWithdrawFloorHint(text) {
-    const el = $('#withdraw-floor-hint');
-    if (!el) return;
-    if (!text) {
-        el.textContent = '';
-        el.hidden = true;
-        return;
-    }
-    el.textContent = text;
-    el.hidden = false;
-}
-
-const OPEN_INVOICE_STATUSES = new Set(['draft', 'pending', 'approved', 'paying']);
-
-function accountHasOpenInvoice(account) {
-    if (!account || typeof account !== 'object') return false;
-    if (typeof account.has_open_invoice === 'boolean') return account.has_open_invoice;
-    const invoices = Array.isArray(account.invoices) ? account.invoices : [];
-    return invoices.some(inv => {
-        const st = String(inv?.status || '').trim().toLowerCase();
-        return OPEN_INVOICE_STATUSES.has(st);
-    });
-}
-
-function trimNonEmptyString(value) {
-    if (typeof value !== 'string') return '';
-    return value.trim();
-}
-
-function resolvePayoutDetails(account) {
-    const sources = [
-        account?.payout && typeof account.payout === 'object' ? account.payout : null,
-        account && typeof account === 'object' ? account : null,
-        account?.seller && typeof account.seller === 'object' ? account.seller : null,
-    ].filter(Boolean);
-    const alipay = sources.map(src => trimNonEmptyString(src.alipay_account)).find(Boolean) || '';
-    const usdtSource = sources.find(src => Boolean(trimNonEmptyString(src.usdt_address))) || null;
-    const usdtAddr = usdtSource ? trimNonEmptyString(usdtSource.usdt_address) : '';
-    const usdtNet = usdtSource ? trimNonEmptyString(usdtSource.usdt_network) : '';
-    const payoutRef = sources.map(src => trimNonEmptyString(src.payout_reference)).find(Boolean) || '';
-    const parts = [];
-    if (alipay) parts.push('支付宝：' + alipay);
-    if (usdtAddr) parts.push('USDT' + (usdtNet ? ' (' + usdtNet + ')' : '') + '：' + usdtAddr);
-    if (!parts.length && payoutRef) parts.push('收款账号：' + payoutRef);
-    const explicitHasMethod = sources.find(src => typeof src.has_payout_method === 'boolean');
-    const hasMethod = explicitHasMethod ? explicitHasMethod.has_payout_method : parts.length > 0;
-    return {
-        hasMethod,
-        label: hasMethod
-            ? (parts.length ? '收款方式：' + parts.join(' / ') : '已配置平台收款账号')
-            : '请先在平台门户设置收款账号',
-    };
-}
-
-function setWithdrawFeedback(text, tone = '') {
-    const el = $('#withdraw-feedback');
-    if (!el) return;
-    if (!text) {
-        el.textContent = '';
-        el.removeAttribute('data-tone');
-        el.hidden = true;
-        return;
-    }
-    el.textContent = text;
-    if (tone) el.dataset.tone = tone;
-    else el.removeAttribute('data-tone');
-    el.hidden = false;
-}
-
-function closeWithdrawConfirm() {
-    const strip = $('#withdraw-confirm-strip');
-    const btn = $('#withdraw-btn');
-    if (strip) strip.hidden = true;
-    if (btn) btn.setAttribute('aria-expanded', 'false');
-}
-
-function syncManagePayoutLink() {
-    const payoutLink = $('#manage-payout-link');
-    if (!payoutLink) return;
-    const hasBinding = Boolean(nodeSnapshot?.binding?.node_id);
-    const gw = String(nodeSnapshot?.binding?.gateway_url || '').trim().replace(/\/+$/, '');
-    if (hasBinding && gw && /^https?:\/\//i.test(gw)) {
-        payoutLink.href = gw + '/market?view=msp#payout';
-        payoutLink.hidden = false;
-    } else {
-        payoutLink.hidden = true;
-    }
-}
-
-function syncWithdrawUi(account) {
-    const btn = $('#withdraw-btn');
-    const strip = $('#withdraw-confirm-strip');
-    const submitBtn = $('#withdraw-confirm-submit');
-    const cancelBtn = $('#withdraw-confirm-cancel');
-    syncManagePayoutLink();
-    if (!btn) return;
-    const hasBinding = Boolean(nodeSnapshot?.binding?.node_id);
-    const unboundHint = $('#withdraw-unbound-hint');
-    if (unboundHint) unboundHint.hidden = hasBinding;
-    if (!hasBinding || !account) {
-        btn.disabled = true;
-        btn.textContent = '申请提现';
-        btn.title = hasBinding ? '正在读取账单…' : '绑定卖家节点后可申请提现';
-        setWithdrawFloorHint('');
-        closeWithdrawConfirm();
-        return;
-    }
-    const currency = accountCurrency(account);
-    const withdrawableNanos = withdrawableNanosOf(account);
-    const minSettlementNanos = minSettlementUnitNanos(currency);
-    const openInvoice = accountHasOpenInvoice(account);
-    if (withdrawBusy) {
-        btn.disabled = true;
-        btn.textContent = '提交中…';
-        setWithdrawFloorHint('');
-        if (submitBtn) submitBtn.disabled = true;
-        if (cancelBtn) cancelBtn.disabled = true;
-        return;
-    }
-    if (openInvoice) {
-        btn.disabled = true;
-        btn.textContent = '提现审核中';
-        btn.title = '已有待处理的提现账单，平台审核并打款完成后可再次申请';
-        setWithdrawFloorHint('');
-        closeWithdrawConfirm();
-        return;
-    }
-    if (!(withdrawableNanos > 0)) {
-        btn.disabled = true;
-        btn.textContent = '申请提现';
-        btn.title = '当前没有可提现的待付款余额';
-        setWithdrawFloorHint('');
-        closeWithdrawConfirm();
-        return;
-    }
-    if (withdrawableNanos < minSettlementNanos) {
-        const hint = '满 ' + money(minSettlementNanos, currency) + ' 可提现（当前可提现 ' + money(withdrawableNanos, currency) + '）';
-        btn.disabled = true;
-        btn.textContent = '申请提现';
-        btn.title = hint;
-        setWithdrawFloorHint(hint);
-        closeWithdrawConfirm();
-        return;
-    }
-    setWithdrawFloorHint('');
-    btn.disabled = false;
-    btn.textContent = '申请提现';
-    btn.title = '';
-    if (strip && !strip.hidden) {
-        renderWithdrawConfirmContent(account);
-    }
-}
-
-function renderWithdrawConfirmContent(account) {
-    const summaryEl = $('#withdraw-confirm-summary');
-    const payoutEl = $('#withdraw-confirm-payout');
-    const submitBtn = $('#withdraw-confirm-submit');
-    const cancelBtn = $('#withdraw-confirm-cancel');
-    const currency = accountCurrency(account);
-    const withdrawableNanos = withdrawableNanosOf(account);
-    const minUnitNanos = minSettlementUnitNanos(currency);
-    const settledNanos = previewSettlementNanos(withdrawableNanos, currency);
-    const remainderNanos = Math.max(0, withdrawableNanos - settledNanos);
-    const settledText = money(settledNanos || withdrawableNanos, currency);
-    const payout = resolvePayoutDetails(account);
-    if (summaryEl) {
-        if (currency === 'USD') {
-            const remainderNote = remainderNanos > 0
-                ? ('（当前应计 ' + money(withdrawableNanos, currency) + '，低于 ' + money(minUnitNanos, currency) + ' 的零头 ' + money(remainderNanos, currency) + ' 将自动结转待付款）')
-                : ('（按 ' + money(minUnitNanos, currency) + ' 整倍结算，不足部分将自动结转待付款）');
-            summaryEl.textContent = '预计实付：' + settledText + remainderNote + '，由平台审核后付款。';
-        } else {
-            summaryEl.textContent = '预计实付：' + settledText + '（将汇总当前所有未出账收益生成提现账单，由平台审核后付款）。';
-        }
-    }
-    if (payoutEl) {
-        payoutEl.replaceChildren();
-        payoutEl.dataset.tone = payout.hasMethod ? 'ready' : 'warn';
-        if (payout.hasMethod) {
-            payoutEl.textContent = payout.label;
-        } else {
-            const gw = String(nodeSnapshot?.binding?.gateway_url || '').trim().replace(/\/+$/, '');
-            payoutEl.append(document.createTextNode(payout.label + (gw ? ' · ' : '')));
-            if (gw && /^https?:\/\//i.test(gw)) {
-                const link = document.createElement('a');
-                link.className = 'withdraw-portal-link';
-                link.href = gw + '/market?view=msp#payout';
-                link.target = '_blank';
-                link.rel = 'noopener noreferrer';
-                link.textContent = '前往平台门户设置收款账号 ↗';
-                payoutEl.append(link);
-            }
-        }
-    }
-    if (submitBtn) {
-        submitBtn.disabled = withdrawBusy || !payout.hasMethod;
-        submitBtn.textContent = withdrawBusy ? '提交中…' : '确认提交提现';
-    }
-    if (cancelBtn) cancelBtn.disabled = withdrawBusy;
-}
-
-$('#withdraw-btn')?.addEventListener('click', () => {
-    if (withdrawBusy || !ledgerSnapshot) return;
-    const strip = $('#withdraw-confirm-strip');
-    const btn = $('#withdraw-btn');
-    if (!strip) return;
-    const opening = strip.hidden;
-    if (!opening) {
-        closeWithdrawConfirm();
-        return;
-    }
-    setWithdrawFeedback('');
-    renderWithdrawConfirmContent(ledgerSnapshot);
-    strip.hidden = false;
-    btn?.setAttribute('aria-expanded', 'true');
-    const submitBtn = $('#withdraw-confirm-submit');
-    (submitBtn && !submitBtn.disabled ? submitBtn : $('#withdraw-confirm-cancel'))?.focus();
-});
-
-$('#withdraw-confirm-cancel')?.addEventListener('click', () => {
-    if (withdrawBusy) return;
-    closeWithdrawConfirm();
-    $('#withdraw-btn')?.focus();
-});
-
-$('#withdraw-confirm-submit')?.addEventListener('click', async () => {
-    if (withdrawBusy || !ledgerSnapshot) return;
-    const payout = resolvePayoutDetails(ledgerSnapshot);
-    if (!payout.hasMethod) {
-        setWithdrawFeedback('请先在平台门户设置收款账号后再提交提现。', 'warn');
-        return;
-    }
-    withdrawBusy = true;
-    syncWithdrawUi(ledgerSnapshot);
-    renderWithdrawConfirmContent(ledgerSnapshot);
-    setWithdrawFeedback('正在提交提现申请…');
-    try {
-        const created = await api('/api/earnings/withdraw', {});
-        closeWithdrawConfirm();
-        const invoiceObj = created?.invoice || created || {};
-        const invoiceId = invoiceObj.id || '';
-        const currency = invoiceObj.currency || accountCurrency(ledgerSnapshot);
-        const settlementRaw = invoiceObj.settlement_nanos;
-        const settlementNum = typeof settlementRaw === 'number'
-            ? settlementRaw
-            : (settlementRaw !== undefined && settlementRaw !== null && settlementRaw !== '' ? Number(settlementRaw) : NaN);
-        const hasSettlement = Number.isFinite(settlementNum) && settlementNum > 0;
-        const settlementNanos = hasSettlement
-            ? settlementNum
-            : previewSettlementNanos(withdrawableNanosOf(ledgerSnapshot), currency);
-        const amountNanos = Number.isFinite(Number(invoiceObj.amount_nanos))
-            ? Number(invoiceObj.amount_nanos)
-            : withdrawableNanosOf(ledgerSnapshot);
-        const primaryText = settlementNanos > 0
-            ? ('实付 ' + money(settlementNanos, currency))
-            : money(amountNanos, currency);
-        const carryoverNote = (settlementNanos > 0 && Number.isFinite(amountNanos) && amountNanos > settlementNanos)
-            ? ('，应计 ' + money(amountNanos, '') + ' · 零头结转待付款')
-            : '';
-        const detail = [invoiceId ? ('账单 ' + invoiceId) : '', primaryText].filter(Boolean).join(' · ');
-        setWithdrawFeedback('✓ 提现申请已提交' + (detail ? '（' + detail + carryoverNote + '）' : '') + '，等待平台审核付款。', 'ok');
-        selectLedger('earnings');
-        await refreshEarnings(true);
-    } catch (error) {
-        setWithdrawFeedback('提现申请未完成：' + (error?.message || String(error)), 'error');
-    } finally {
-        withdrawBusy = false;
-        syncWithdrawUi(ledgerSnapshot);
-    }
-});
-
-// Seller Catalog / Unified Platform Bid 1-Click Selling
-let marketPricing = { bound: false, offline: false, loaded: false, prices: new Map(), binding: '', revision: 0 };
-let marketPricingInFlight = null;
-let marketPricingInFlightBinding = null;
-let marketPricingReqSeq = 0;
-const bidTogglingModels = new Set();
-const sessionAutoApproved = new Set();
-
-function parseMarketPriceNumber(raw, micros) {
-    if (raw !== undefined && raw !== null && raw !== '') {
-        const n = Number(raw);
-        if (Number.isFinite(n) && n >= 0) return n;
-    }
-    if (micros !== undefined && micros !== null && Number.isFinite(Number(micros))) {
-        const n = Number(micros) / 1e6;
-        if (Number.isFinite(n) && n >= 0) return n;
-    }
-    return null;
-}
-
-function formatBidDecimal(value) {
-    const n = Number(value);
-    if (!Number.isFinite(n)) return '0';
-    return Number(n.toFixed(6)).toString();
-}
-
-function formatBidDisplay(value) {
-    const n = Number(value);
-    if (!Number.isFinite(n)) return '—';
-    return n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 6, useGrouping: false });
-}
-
-function formatBidPrice(value, currency) {
-    const code = String(currency || nodeSnapshot?.binding?.currency || 'USD').trim().toUpperCase();
-    const num = formatBidDisplay(value);
-    if (num === '—') return num;
-    return code === 'USD' ? ('$' + num) : (num + ' ' + code);
-}
-
-function quoteUsesPlatformBid(q) {
-    return Boolean(q && (q.use_platform_bid === true || q.pricing_mode === 'platform_bid'));
-}
-
-function protocolBadgeInfo(row) {
-    const wire = row.wire || (row.protocol === 'responses' ? 'responses' : (row.protocol === 'gemini_api_key' || row.protocol === 'antigravity') ? 'gemini' : row.protocol === 'messages' ? 'messages' : (row.protocol === 'chat_completions' || row.protocol === 'ollama') ? 'chat_completions' : '');
-    if (wire === 'responses') {
-        return { wire, label: (row.oauth || row.provider === 'codex') ? 'Codex / Responses' : 'OpenAI Responses' };
-    }
-    if (wire === 'gemini') {
-        return { wire, label: 'Gemini 原生' };
-    }
-    if (wire === 'messages') {
-        return { wire, label: 'Anthropic Messages' };
-    }
-    if (wire === 'chat_completions') {
-        return { wire, label: row.protocol === 'ollama' ? 'Ollama 本地' : 'OpenAI Chat' };
-    }
-    return { wire: '', label: row.provider || '兼容接口' };
-}
 
 let warmupDirty = false;
 let warmupSaving = false;
@@ -4313,6 +3209,7 @@ async function saveWarmupConfig(nextEnabled, rawHours) {
     try {
         const fresh = await api('/api/config');
         delete fresh.cat_relay;
+        delete fresh.private_bridge_paused;
         fresh.warmup = { enabled: Boolean(nextEnabled), hours: parsed.hours };
         await api('/api/config', fresh);
         config = fresh;
@@ -4367,979 +3264,25 @@ $('#warmup-run')?.addEventListener('click', async () => {
     }
 });
 
-let quotaGuardDirty = false;
-let quotaGuardSaving = false;
-let quotaGuardError = '';
 
-function parseTimestampMs(raw) {
-    if (raw === null || raw === undefined || raw === '') return null;
-    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
-        return raw > 1e11 ? raw : raw * 1000;
+// Requests tab sub-views (Call Log vs Local Usage Charts)
+let requestsView = 'log';
+function showRequestsView(view) {
+    const normalized = view === 'usage' ? 'usage' : 'log';
+    requestsView = normalized;
+    for (const button of document.querySelectorAll('[data-requests-view]')) {
+        const active = button.dataset.requestsView === normalized;
+        button.setAttribute('aria-pressed', String(active));
+        const panel = document.getElementById(button.getAttribute('aria-controls'));
+        if (panel) panel.hidden = !active;
     }
-    const str = String(raw).trim();
-    if (!str) return null;
-    if (/^\d+(\.\d+)?$/.test(str)) {
-        const n = Number(str);
-        if (Number.isFinite(n) && n > 0) return n > 1e11 ? n : n * 1000;
-    }
-    const parsed = Date.parse(str);
-    return Number.isFinite(parsed) ? parsed : null;
-}
-
-function computeMonthlyEarningsUsd(account) {
-    if (!account || typeof account !== 'object') return 0;
-    const now = new Date();
-    const monthStartMs = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
-    const requests = Array.isArray(account.requests) ? account.requests : [];
-    const timestampedReqs = requests.filter(item =>
-        parseTimestampMs(item?.settled_at ?? item?.completed_at ?? item?.created_at ?? item?.updated_at ?? item?.at) !== null
-    );
-    if (timestampedReqs.length) {
-        let nanos = 0;
-        for (const item of timestampedReqs) {
-            const ts = parseTimestampMs(item?.settled_at ?? item?.completed_at ?? item?.created_at ?? item?.updated_at ?? item?.at);
-            if (ts !== null && ts >= monthStartMs && item?.status !== 'failed') {
-                const cost = Number(item?.cost_nanos);
-                if (Number.isFinite(cost) && cost > 0) nanos += cost;
-            }
-        }
-        return Math.max(0, nanos / 1e9);
-    }
-    let nanos = Number.isFinite(Number(account.pending_nanos)) ? Math.max(0, Number(account.pending_nanos)) : 0;
-    const invoices = Array.isArray(account.invoices) ? account.invoices : [];
-    for (const inv of invoices) {
-        if (inv?.status !== 'paid') continue;
-        const ts = parseTimestampMs(inv?.paid_at ?? inv?.created_at ?? inv?.period_start ?? inv?.updated_at);
-        if (ts !== null && ts < monthStartMs) continue;
-        const amt = Number(inv?.settlement_nanos ?? inv?.amount_nanos);
-        if (Number.isFinite(amt) && amt > 0) nanos += amt;
-    }
-    return Math.max(0, nanos / 1e9);
-}
-
-function formatUsdCompact(value) {
-    const n = Number(value);
-    if (!Number.isFinite(n) || n <= 0) return '0';
-    return Math.abs(n - Math.round(n)) < 1e-6 ? String(Math.round(n)) : n.toFixed(2).replace(/\.?0+$/, '');
-}
-
-function updateQuotaReserveCaption(raw5h) {
-    const caption = $('#quota-guard-reserve-caption');
-    if (!caption) return;
-    const n = Number(raw5h);
-    if (!Number.isFinite(n)) return;
-    const clamped = Math.max(10, Math.min(100, Math.round(n)));
-    const reserve = Math.max(0, 100 - clamped);
-    caption.textContent = reserve > 0 ? `自留 ${reserve}% 给本机自用` : '不保留自用余量';
-}
-
-function formatQuotaPct(val) {
-    if (val === null || val === undefined || !Number.isFinite(Number(val))) return null;
-    return `${Math.round(Number(val))}%`;
-}
-
-function formatDailyMInput(tokens) {
-    const n = Number(tokens);
-    if (!Number.isFinite(n) || n <= 0) return '0';
-    return (n / 1e6).toFixed(6).replace(/\.?0+$/, '');
-}
-
-function formatTokensM(tokens) {
-    const n = Number(tokens);
-    if (!Number.isFinite(n) || n <= 0) return '0.00M';
-    if (n < 10_000) return `${Math.round(n).toLocaleString('en-US')} tokens`;
-    return `${(n / 1e6).toFixed(2)}M`;
-}
-
-function renderQuotaGuardCard(snapshot) {
-    const enabledEl = $('#quota-guard-enabled');
-    const max5hEl = $('#quota-guard-5h');
-    const max7dEl = $('#quota-guard-7d');
-    const costEl = $('#quota-guard-cost');
-    const dailyMaxEl = $('#quota-guard-daily-m');
-    const toggleLabel = $('#quota-guard-toggle-label');
-    const statusEl = $('#quota-guard-status-text');
-    const saveBtn = $('#quota-guard-save');
-    const recoveryText = $('#quota-recovery-text');
-    const recoveryBar = $('#quota-recovery-bar');
-    const recoveryFill = $('#quota-recovery-fill');
-    if (!enabledEl || !max5hEl || !max7dEl || !costEl || !dailyMaxEl) return;
-
-    const qg = snapshot?.quota_guard || {};
-    const cfgQg = snapshot?.config?.quota_guard || {};
-    const enabled = Boolean(qg.enabled ?? cfgQg.enabled ?? true);
-    const max5h = Number.isFinite(Number(qg.max_5h_used_percent ?? cfgQg.max_5h_used_percent))
-        ? Math.round(Number(qg.max_5h_used_percent ?? cfgQg.max_5h_used_percent))
-        : 70;
-    const max7d = Number.isFinite(Number(qg.max_7d_used_percent ?? cfgQg.max_7d_used_percent))
-        ? Math.round(Number(qg.max_7d_used_percent ?? cfgQg.max_7d_used_percent))
-        : 85;
-    const monthlyUsd = Number.isFinite(Number(qg.monthly_subscription_usd ?? cfgQg.monthly_subscription_usd))
-        ? Number(qg.monthly_subscription_usd ?? cfgQg.monthly_subscription_usd)
-        : 20;
-    const dailyMaxTokens = Number.isFinite(Number(qg.daily_max_tokens ?? cfgQg.daily_max_tokens))
-        ? Math.max(0, Math.round(Number(qg.daily_max_tokens ?? cfgQg.daily_max_tokens)))
-        : 0;
-    const todayMarketTokens = Number.isFinite(Number(qg.today_market_tokens))
-        ? Math.max(0, Math.round(Number(qg.today_market_tokens)))
-        : 0;
-    const dailyCapReached = Boolean(qg.daily_cap_reached);
-
-    if (!quotaGuardSaving) {
-        enabledEl.checked = enabled;
-        toggleLabel.textContent = enabled ? '已开启' : '未开启';
-    }
-    const editingInput = [max5hEl, max7dEl, costEl, dailyMaxEl].includes(document.activeElement);
-    if (!quotaGuardDirty && !editingInput) {
-        max5hEl.value = String(max5h);
-        max7dEl.value = String(max7d);
-        costEl.value = formatUsdCompact(monthlyUsd);
-        dailyMaxEl.value = formatDailyMInput(dailyMaxTokens);
-    }
-    updateQuotaReserveCaption(max5hEl.value || max5h);
-    enabledEl.disabled = quotaGuardSaving;
-    saveBtn.disabled = quotaGuardSaving;
-
-    if (!quotaGuardSaving) {
-        statusEl.classList.remove('is-reserved', 'is-healthy');
-        const soldM = formatTokensM(todayMarketTokens);
-        const capM = dailyMaxTokens > 0 ? `${formatDailyMInput(dailyMaxTokens)}M` : '不限';
-        const dailyText = `今日对外已售 ${soldM} / ${capM}`;
-        if (quotaGuardError) {
-            statusEl.textContent = quotaGuardError;
-        } else if (!enabled) {
-            statusEl.textContent = '水位线与每日上限保护已关闭，将不限对外接单。';
-        } else if (dailyCapReached) {
-            statusEl.classList.add('is-reserved');
-            statusEl.textContent = `已达今日对外 Token 上限，次日 0 点自动恢复，本机调用不受影响（${dailyText}）`;
-        } else {
-            const p5 = formatQuotaPct(qg.max_observed_5h_used_percent);
-            const p7 = formatQuotaPct(qg.max_observed_7d_used_percent);
-            const metricParts = [];
-            if (p5) metricParts.push(`5h 已用 ${p5}`);
-            if (p7) metricParts.push(`周已用 ${p7}`);
-            const reservedCount = Number(qg.reserved_count || 0);
-            if (reservedCount > 0) {
-                statusEl.classList.add('is-reserved');
-                const p5Num = Number(qg.max_observed_5h_used_percent);
-                const p7Num = Number(qg.max_observed_7d_used_percent);
-                const hit7d = Number.isFinite(p7Num) && p7Num >= max7d && !(Number.isFinite(p5Num) && p5Num >= max5h);
-                const limitLabel = hit7d ? `周 ${max7d}%` : `${max5h}%`;
-                const detail = metricParts.length ? `（${metricParts.join(' · ')}）` : '';
-                statusEl.textContent = `已达 ${limitLabel} 自留水位，暂停对外接单，窗口刷新后自动恢复${detail} · ${dailyText}`;
-            } else if (metricParts.length) {
-                statusEl.classList.add('is-healthy');
-                statusEl.textContent = `当前水位：${metricParts.join(' · ')} · ${dailyText}（可对外接单）`;
-            } else {
-                const reserve = Math.max(0, 100 - max5h);
-                statusEl.classList.add('is-healthy');
-                statusEl.textContent = `${dailyText} · 水位待首次 Codex 调用或预热后同步（自留 ${reserve}% 给本机自用）`;
-            }
-        }
-    }
-
-    const activeAccount = currentGatewayAccount(snapshot);
-    const earnedUsd = computeMonthlyEarningsUsd(activeAccount);
-    const cur = accountCurrency(activeAccount) || 'USD';
-    const fmtEarned = cur === 'USD' ? `$${earnedUsd.toFixed(2)}` : `${earnedUsd.toFixed(2)} ${cur}`;
-    const fmtTarget = cur === 'USD' ? `$${formatUsdCompact(monthlyUsd)}` : `${formatUsdCompact(monthlyUsd)} ${cur}`;
-    if (monthlyUsd > 0) {
-        const rawPct = Math.round((earnedUsd / monthlyUsd) * 100);
-        const barPct = Math.max(0, Math.min(100, rawPct));
-        recoveryText.textContent = `本月已回血 ${fmtEarned} / ${fmtTarget}（${rawPct}%）`;
-        recoveryBar.hidden = false;
-        recoveryBar.setAttribute('aria-valuenow', String(barPct));
-        recoveryFill.style.width = `${barPct}%`;
-        recoveryFill.classList.toggle('is-complete', rawPct >= 100);
-    } else {
-        recoveryText.textContent = `本月累计收益 ${fmtEarned}`;
-        recoveryBar.hidden = true;
+    if (normalized === 'usage' && nodeSnapshot) {
+        window.modelcatVisuals.renderCharts(nodeSnapshot);
     }
 }
-
-let dailyCapDirty = false;
-let dailyCapSaving = false;
-let dailyCapError = '';
-let lastPositiveDailyCapM = '';
-
-function renderDailyCapBar(snapshot) {
-    const enabledEl = $('#daily-cap-enabled');
-    const dailyMaxEl = $('#daily-cap-m');
-    const toggleLabel = $('#daily-cap-toggle-label');
-    const statusEl = $('#daily-cap-status-text');
-    const saveBtn = $('#daily-cap-save');
-    if (!enabledEl || !dailyMaxEl || !statusEl) return;
-
-    const qg = snapshot?.quota_guard || {};
-    const cfgQg = snapshot?.config?.quota_guard || {};
-    const enabled = Boolean(qg.enabled ?? cfgQg.enabled ?? true);
-    const dailyMaxTokens = Number.isFinite(Number(qg.daily_max_tokens ?? cfgQg.daily_max_tokens))
-        ? Math.max(0, Math.round(Number(qg.daily_max_tokens ?? cfgQg.daily_max_tokens)))
-        : 0;
-    const todayMarketTokens = Number.isFinite(Number(qg.today_market_tokens))
-        ? Math.max(0, Math.round(Number(qg.today_market_tokens)))
-        : 0;
-    const dailyCapReached = Boolean(qg.daily_cap_reached);
-    const capActive = enabled && dailyMaxTokens > 0;
-    if (dailyMaxTokens > 0) {
-        lastPositiveDailyCapM = formatDailyMInput(dailyMaxTokens);
-    }
-
-    if (!dailyCapSaving) {
-        enabledEl.checked = capActive;
-        toggleLabel.textContent = capActive ? '已开启' : '未限制';
-    }
-    if (!dailyCapDirty && document.activeElement !== dailyMaxEl) {
-        dailyMaxEl.value = formatDailyMInput(dailyMaxTokens);
-    }
-    enabledEl.disabled = dailyCapSaving;
-    dailyMaxEl.disabled = dailyCapSaving;
-    saveBtn.disabled = dailyCapSaving;
-
-    if (!dailyCapSaving) {
-        statusEl.classList.remove('is-reserved', 'is-healthy');
-        const soldM = formatTokensM(todayMarketTokens);
-        const capM = dailyMaxTokens > 0 ? `${formatDailyMInput(dailyMaxTokens)}M` : '不限';
-        if (dailyCapError) {
-            statusEl.classList.add('is-reserved');
-            statusEl.textContent = dailyCapError;
-        } else if (!capActive) {
-            statusEl.textContent = `今日对外不限 · 已售 ${soldM}（不影响本机调用）`;
-        } else if (dailyCapReached) {
-            statusEl.classList.add('is-reserved');
-            statusEl.textContent = `已达今日对外上限（${soldM} / ${capM}），次日 0 点自动恢复，本机自用不受影响`;
-        } else {
-            statusEl.classList.add('is-healthy');
-            statusEl.textContent = `今日对外已售 ${soldM} / ${capM}（不影响本机调用）`;
-        }
-    }
-}
-
-async function saveDailyCapConfig(nextEnabled, opts = {}) {
-    if (dailyCapSaving) return;
-    const statusEl = $('#daily-cap-status-text');
-    const dailyInput = $('#daily-cap-m');
-    const enabledEl = $('#daily-cap-enabled');
-    const saveBtn = $('#daily-cap-save');
-    const dailyRaw = String(dailyInput?.value ?? '').trim();
-    const dailyM = Number(dailyRaw);
-    const badDaily = Boolean(dailyInput?.validity?.badInput) || dailyRaw === '' || !Number.isFinite(dailyM) || dailyM < 0;
-    if (badDaily || dailyM > 100000) {
-        dailyCapError = badDaily
-            ? '请输入 0 或正数（0 表示不限）'
-            : '每日上限须在 0–100000M 之间（0 表示不限）';
-        const savedEnabled = Boolean(
-            nodeSnapshot?.quota_guard?.enabled
-                ?? nodeSnapshot?.config?.quota_guard?.enabled
-                ?? config?.quota_guard?.enabled
-                ?? true
-        );
-        const savedDailyMax = Number(
-            nodeSnapshot?.quota_guard?.daily_max_tokens
-                ?? nodeSnapshot?.config?.quota_guard?.daily_max_tokens
-                ?? config?.quota_guard?.daily_max_tokens
-                ?? 0
-        );
-        const savedActive = savedEnabled && savedDailyMax > 0;
-        if (enabledEl) enabledEl.checked = savedActive;
-        const toggleLabel = $('#daily-cap-toggle-label');
-        if (toggleLabel) toggleLabel.textContent = savedActive ? '已开启' : '未限制';
-        if (statusEl) {
-            statusEl.classList.remove('is-healthy');
-            statusEl.classList.add('is-reserved');
-            statusEl.textContent = dailyCapError;
-        }
-        return;
-    }
-    const roundedDailyTokens = Math.round(dailyM * 1e6);
-    const effectiveEnabled = Boolean(nextEnabled) && roundedDailyTokens > 0;
-    const dailyMaxTokens = effectiveEnabled ? roundedDailyTokens : 0;
-    dailyCapError = '';
-    dailyCapSaving = true;
-    if (enabledEl) enabledEl.disabled = true;
-    if (dailyInput) dailyInput.disabled = true;
-    if (saveBtn) saveBtn.disabled = true;
-    if (statusEl) statusEl.textContent = '正在保存每日上限…';
-    try {
-        const fresh = await api('/api/config');
-        delete fresh.cat_relay;
-        const prevQg = fresh.quota_guard || {};
-        const prevEnabled = typeof prevQg.enabled === 'boolean' ? prevQg.enabled : true;
-        fresh.quota_guard = {
-            enabled: dailyMaxTokens > 0 ? true : prevEnabled,
-            max_5h_used_percent: Number.isInteger(prevQg.max_5h_used_percent) ? prevQg.max_5h_used_percent : 70,
-            max_7d_used_percent: Number.isInteger(prevQg.max_7d_used_percent) ? prevQg.max_7d_used_percent : 85,
-            monthly_subscription_usd: Number.isFinite(Number(prevQg.monthly_subscription_usd)) ? Number(prevQg.monthly_subscription_usd) : 20,
-            daily_max_tokens: dailyMaxTokens,
-        };
-        await api('/api/config', fresh);
-        config = fresh;
-        dailyCapDirty = false;
-        if (dailyMaxTokens > 0) {
-            lastPositiveDailyCapM = formatDailyMInput(dailyMaxTokens);
-        }
-        if (enabledEl) enabledEl.checked = effectiveEnabled;
-        $('#daily-cap-toggle-label').textContent = effectiveEnabled ? '已开启' : '未限制';
-        if (!effectiveEnabled && dailyInput) dailyInput.value = '0';
-        const capDesc = dailyMaxTokens > 0 ? `${formatDailyMInput(dailyMaxTokens)}M` : '不限';
-        notify(
-            effectiveEnabled
-                ? `已保存每日对外 Token 上限（${capDesc}）。`
-                : '已设为不限制每日对外 Token 上限。',
-            statusEl
-        );
-        await refresh();
-        if (opts.focusInput && dailyInput) {
-            dailyInput.focus();
-            dailyInput.select();
-        }
-    } catch (error) {
-        dailyCapError = error.message || '保存每日上限失败';
-        if (opts.fromToggle) {
-            if (dailyInput && typeof opts.prevInputValue === 'string') {
-                dailyInput.value = opts.prevInputValue;
-            }
-            dailyCapDirty = false;
-        }
-        if (statusEl) statusEl.textContent = dailyCapError;
-    } finally {
-        dailyCapSaving = false;
-        if (enabledEl) enabledEl.disabled = false;
-        if (dailyInput) dailyInput.disabled = false;
-        if (saveBtn) saveBtn.disabled = false;
-        if (nodeSnapshot) renderDailyCapBar(nodeSnapshot);
-    }
-}
-
-$('#daily-cap-m')?.addEventListener('input', () => {
-    dailyCapDirty = true;
-    dailyCapError = '';
+document.querySelectorAll('[data-requests-view]').forEach(button => {
+    button.addEventListener('click', () => showRequestsView(button.dataset.requestsView));
 });
-$('#daily-cap-enabled')?.addEventListener('change', event => {
-    const checked = Boolean(event.target.checked);
-    const dailyInput = $('#daily-cap-m');
-    const prevInputValue = dailyInput ? dailyInput.value : '';
-    const currentVal = Number(String(prevInputValue).trim());
-    if (checked) {
-        const needsDefault = !Number.isFinite(currentVal) || Math.round(currentVal * 1e6) <= 0;
-        if (needsDefault && dailyInput) {
-            dailyInput.value = lastPositiveDailyCapM || '50';
-            dailyCapDirty = true;
-        }
-        void saveDailyCapConfig(true, { focusInput: needsDefault, fromToggle: true, prevInputValue });
-    } else {
-        if (Number.isFinite(currentVal) && currentVal > 0 && currentVal <= 100000) {
-            const rounded = Math.round(currentVal * 1e6);
-            if (rounded > 0) lastPositiveDailyCapM = formatDailyMInput(rounded);
-        }
-        if (dailyInput) dailyInput.value = '0';
-        dailyCapDirty = true;
-        void saveDailyCapConfig(false, { fromToggle: true, prevInputValue });
-    }
-});
-$('#daily-cap-save')?.addEventListener('click', () => {
-    const dailyRaw = String($('#daily-cap-m')?.value ?? '').trim();
-    const dailyM = Number(dailyRaw);
-    const shouldEnable = Number.isFinite(dailyM) && Math.round(dailyM * 1e6) > 0;
-    void saveDailyCapConfig(shouldEnable);
-});
-
-async function saveQuotaGuardConfig(nextEnabled) {
-    const statusEl = $('#quota-guard-status-text');
-    const revertSwitch = () => {
-        const savedEnabled = Boolean(
-            nodeSnapshot?.quota_guard?.enabled
-                ?? nodeSnapshot?.config?.quota_guard?.enabled
-                ?? config?.quota_guard?.enabled
-                ?? true
-        );
-        const enabledEl = $('#quota-guard-enabled');
-        if (enabledEl) enabledEl.checked = savedEnabled;
-        const toggleLabel = $('#quota-guard-toggle-label');
-        if (toggleLabel) toggleLabel.textContent = savedEnabled ? '已开启' : '未开启';
-    };
-    const max5hEl = $('#quota-guard-5h');
-    const max7dEl = $('#quota-guard-7d');
-    const costEl = $('#quota-guard-cost');
-    const dailyEl = $('#quota-guard-daily-m');
-    const max5hRaw = String(max5hEl?.value ?? '').trim();
-    const max7dRaw = String(max7dEl?.value ?? '').trim();
-    const costRaw = String(costEl?.value ?? '').trim();
-    const dailyRaw = String(dailyEl?.value ?? '').trim();
-    const max5h = Number(max5hRaw);
-    const max7d = Number(max7dRaw);
-    const cost = Number(costRaw);
-    const dailyM = Number(dailyRaw);
-    if (max5hEl?.validity?.badInput || max5hRaw === '' || !Number.isInteger(max5h) || max5h < 10 || max5h > 100) {
-        quotaGuardError = '5h 窗口上限须为 10–100 的整数';
-        revertSwitch();
-        statusEl.textContent = quotaGuardError;
-        return;
-    }
-    if (max7dEl?.validity?.badInput || max7dRaw === '' || !Number.isInteger(max7d) || max7d < 10 || max7d > 100) {
-        quotaGuardError = '周窗口上限须为 10–100 的整数';
-        revertSwitch();
-        statusEl.textContent = quotaGuardError;
-        return;
-    }
-    if (costEl?.validity?.badInput || costRaw === '' || !Number.isFinite(cost) || cost < 0 || cost > 10000) {
-        quotaGuardError = '订阅月费须在 0–10000 美元之间';
-        revertSwitch();
-        statusEl.textContent = quotaGuardError;
-        return;
-    }
-    const badDaily = Boolean(dailyEl?.validity?.badInput) || dailyRaw === '' || !Number.isFinite(dailyM) || dailyM < 0;
-    if (badDaily || dailyM > 100000) {
-        quotaGuardError = badDaily
-            ? '请输入 0 或正数（0 表示不限）'
-            : '每日上限须在 0–100000M 之间（0 表示不限）';
-        revertSwitch();
-        statusEl.textContent = quotaGuardError;
-        return;
-    }
-    const dailyMaxTokens = Math.round(dailyM * 1e6);
-    quotaGuardError = '';
-    quotaGuardSaving = true;
-    statusEl.textContent = '正在保存自留水位设置…';
-    try {
-        const fresh = await api('/api/config');
-        delete fresh.cat_relay;
-        fresh.quota_guard = {
-            enabled: Boolean(nextEnabled),
-            max_5h_used_percent: max5h,
-            max_7d_used_percent: max7d,
-            monthly_subscription_usd: Number(cost.toFixed(2)),
-            daily_max_tokens: dailyMaxTokens,
-        };
-        await api('/api/config', fresh);
-        config = fresh;
-        quotaGuardDirty = false;
-        $('#quota-guard-toggle-label').textContent = nextEnabled ? '已开启' : '未开启';
-        const dailySummary = dailyMaxTokens > 0 ? ` · 每日上限 ${formatDailyMInput(dailyMaxTokens)}M` : '';
-        notify(
-            nextEnabled
-                ? `已开启自留水位线（5h 上限 ${max5h}% · 周上限 ${max7d}%${dailySummary}）。`
-                : '已关闭自留水位线。',
-            statusEl
-        );
-        await refresh();
-    } catch (error) {
-        quotaGuardError = error.message || '保存水位设置失败';
-        statusEl.textContent = quotaGuardError;
-    } finally {
-        quotaGuardSaving = false;
-        if (nodeSnapshot) renderQuotaGuardCard(nodeSnapshot);
-    }
-}
-
-for (const id of ['#quota-guard-5h', '#quota-guard-7d', '#quota-guard-cost', '#quota-guard-daily-m']) {
-    $(id)?.addEventListener('input', () => {
-        quotaGuardDirty = true;
-        quotaGuardError = '';
-        if (id === '#quota-guard-5h') updateQuotaReserveCaption($('#quota-guard-5h')?.value);
-    });
-}
-$('#quota-guard-enabled')?.addEventListener('change', event => {
-    void saveQuotaGuardConfig(event.target.checked);
-});
-$('#quota-guard-save')?.addEventListener('click', () => {
-    void saveQuotaGuardConfig($('#quota-guard-enabled')?.checked);
-});
-
-function sourceLabelText(row) {
-    const base = row.label || row.provider || '';
-    if (Number(row.poolCount) > 1 && row.oauth) return base;
-    if (row.protocol === 'antigravity') return base + ' · Gemini OAuth';
-    if (row.protocol === 'gemini_api_key') return base + ' · Gemini API Key';
-    if (row.protocol === 'responses' && row.oauth) return base + ' · Codex 订阅';
-    if (row.protocol === 'ollama') return base === 'Ollama' ? 'Ollama 本地模型' : base + ' · 本地模型';
-    return base;
-}
-
-let offerMutationQueue = Promise.resolve();
-function enqueueOfferMutation(fn) {
-    const run = offerMutationQueue.then(fn, fn);
-    offerMutationQueue = run.catch(() => {});
-    return run;
-}
-
-async function updateSingleOfferConfig(matcher, updater) {
-    const fresh = await api('/api/config');
-    delete fresh.cat_relay;
-    fresh.offers = Array.isArray(fresh.offers) ? fresh.offers : [];
-    const idx = fresh.offers.findIndex(matcher);
-    if (updater(fresh.offers, idx) !== false) {
-        await api('/api/config', fresh);
-        config = fresh;
-    }
-}
-
-function lookupPlatformBid(row) {
-    if (!marketPricing.prices.size || !row?.id) return null;
-    const key = String(row.id).trim();
-    const entries = marketPricing.prices.get(key);
-    if (!entries || !entries.length) return null;
-    const rowWire = row.wire || protocolBadgeInfo(row).wire || '';
-    for (const entry of entries) {
-        if (entry.input <= 0 && entry.output <= 0) continue;
-        if (entry.wire && entry.wire !== rowWire) continue;
-        return entry;
-    }
-    return null;
-}
-
-async function loadMarketPricing(force = false) {
-    if (!token) return;
-    const requestBinding = bindingIdentity(nodeSnapshot?.binding);
-    if (!force && marketPricing.loaded && marketPricing.binding === requestBinding) return;
-    if (marketPricingInFlight && marketPricingInFlightBinding === requestBinding) return marketPricingInFlight;
-    const reqSeq = ++marketPricingReqSeq;
-    marketPricingInFlightBinding = requestBinding;
-    const pending = (async () => {
-        try {
-            const data = await api('/api/market/pricing', undefined, AbortSignal.timeout(8000));
-            if (reqSeq !== marketPricingReqSeq || bindingIdentity(nodeSnapshot?.binding) !== requestBinding) return;
-            const map = new Map();
-            const list = Array.isArray(data?.prices) ? data.prices : Array.isArray(data?.models) ? data.models : [];
-            let validCount = 0;
-            for (const item of list) {
-                const rawModel = String(item?.model || item?.id || '').trim();
-                if (!rawModel) continue;
-                const input = parseMarketPriceNumber(
-                    item.bid_input_per_m ?? item.input_price_per_m ?? item.input_per_m ?? item.input,
-                    item.bid_input_micros_per_m ?? item.input_micros_per_m
-                );
-                const output = parseMarketPriceNumber(
-                    item.bid_output_per_m ?? item.output_price_per_m ?? item.output_per_m ?? item.output,
-                    item.bid_output_micros_per_m ?? item.output_micros_per_m
-                );
-                if (input === null || output === null || (input <= 0 && output <= 0)) continue;
-                const entry = {
-                    model: rawModel,
-                    input,
-                    output,
-                    currency: item.currency || nodeSnapshot?.binding?.currency || 'USD',
-                    wire: String(item.wire || '').trim()
-                };
-                if (!map.has(rawModel)) map.set(rawModel, []);
-                map.get(rawModel).push(entry);
-                validCount += 1;
-            }
-            marketPricing = {
-                bound: Boolean(data?.bound),
-                offline: Boolean(data?.offline),
-                loaded: true,
-                prices: map,
-                count: validCount,
-                binding: requestBinding,
-                revision: marketPricing.revision + 1
-            };
-        } catch {
-            if (reqSeq !== marketPricingReqSeq || bindingIdentity(nodeSnapshot?.binding) !== requestBinding) return;
-            marketPricing = {
-                bound: Boolean(nodeSnapshot?.binding),
-                offline: true,
-                loaded: true,
-                prices: new Map(),
-                count: 0,
-                binding: requestBinding,
-                revision: marketPricing.revision + 1
-            };
-        } finally {
-            if (reqSeq === marketPricingReqSeq) {
-                marketPricingInFlight = null;
-                marketPricingInFlightBinding = null;
-            }
-            if (nodeSnapshot && bindingIdentity(nodeSnapshot?.binding) === requestBinding) {
-                renderReferencePrices(nodeSnapshot.reference_prices);
-                renderDiscovered(nodeSnapshot);
-            }
-        }
-    })();
-    marketPricingInFlight = pending;
-    return pending;
-}
-
-function quoteCandidates(snapshot) {
-    return snapshot.quote_candidates || [];
-}
-
-function gatewayQuoteFor(row, offer) {
-    const binding = nodeSnapshot?.binding;
-    if (!binding) return null;
-    const known = gatewayAccount?.binding === bindingIdentity(binding) && !gatewayAccount.stale
-        ? gatewayAccount?.account?.quotes
-        : null;
-    if (!Array.isArray(known)) return null;
-    const targetModel = offer?.model || row.id;
-    const matches = known.filter(q => q && typeof q === 'object' && q.node_id === binding.node_id && q.enabled && q.model === targetModel);
-    return matches.find(q => q.approved) || matches[0] || null;
-}
-
-async function toggleBidSelling(row, bid, enable, opts = {}) {
-    if (bidTogglingModels.has(row.id)) return;
-    const feedback = $('#quote-feedback');
-    if (enable && !nodeSnapshot?.binding) {
-        feedback.textContent = '请先前往「节点绑定」绑定平台节点，再开启接单。';
-        return;
-    }
-    bidTogglingModels.add(row.id);
-    discoveredSignature = '';
-    if (nodeSnapshot) renderDiscovered(nodeSnapshot);
-    feedback.textContent = '';
-    try {
-        await enqueueOfferMutation(async () => {
-            if (enable) {
-                const before = await api('/api/config');
-                const prevOffer = (before.offers || []).find(o => o.model === row.id) || null;
-                await api('/api/quotes/save', [{
-                    model: row.id,
-                    upstream: row.upstreamId,
-                    input: formatBidDecimal(bid.input),
-                    output: formatBidDecimal(bid.output),
-                    enabled: true,
-                    use_platform_bid: true
-                }]);
-                let result;
-                let submitted = [];
-                let skippedCount = 0;
-                try {
-                    result = await api('/api/quotes/submit', { models: [row.id], use_platform_bid: true });
-                    submitted = Array.isArray(result?.quotes) ? result.quotes : [];
-                    skippedCount = Number(result?.skipped || 0);
-                    if (submitted.length === 0 && skippedCount === 0) {
-                        const blockedList = Array.isArray(result?.blocked) ? result.blocked : [];
-                        const pendingList = Array.isArray(result?.pending_models) ? result.pending_models : [];
-                        const reason = blockedList[0]?.reason
-                            || (pendingList.length ? '该模型已有待审核报价，请等待审核完成' : '未提交任何有效报价，请检查连接状态后重试');
-                        throw Error(reason);
-                    }
-                } catch (submitError) {
-                    try {
-                        await updateSingleOfferConfig(
-                            o => o.model === row.id,
-                            (offers, idx) => {
-                                if (prevOffer) {
-                                    if (idx >= 0) offers[idx] = prevOffer;
-                                    else offers.push(prevOffer);
-                                } else if (idx >= 0) {
-                                    offers.splice(idx, 1);
-                                } else {
-                                    return false;
-                                }
-                            }
-                        );
-                    } catch {
-                        // Best-effort rollback; keep surfacing the submit failure.
-                    }
-                    await refresh().catch(() => {});
-                    throw submitError;
-                }
-                const autoApproved = submitted.some(q => q.approved === true || q.status === 'approved') || skippedCount > 0;
-                if (autoApproved) sessionAutoApproved.add(row.id);
-                await loadGatewayAccount('quotes');
-                const label = row.sourceModel || row.id;
-                if (opts.upgrade) {
-                    notify(autoApproved ? `已将 ${label} 切换为平台统一收购价并生效。` : `已提交 ${label} 切换统一收购价申请。`, feedback);
-                } else {
-                    notify(autoApproved ? `已开启 ${label} 接单，平台统一收购价已自动生效。` : `已按平台统一收购价开启 ${label}。`, feedback);
-                }
-            } else {
-                await updateSingleOfferConfig(
-                    o => (o.provider === row.provider && o.upstream_model === row.upstreamId) || o.model === row.id,
-                    (offers, idx) => {
-                        if (idx < 0) return false;
-                        offers[idx].enabled = false;
-                    }
-                );
-                sessionAutoApproved.delete(row.id);
-                notify(`已关闭 ${row.sourceModel || row.id} 接单。`, feedback);
-            }
-            discoveredSignature = '';
-            await refresh();
-        });
-    } catch (error) {
-        feedback.textContent = error.message || '操作失败，请稍后重试';
-    } finally {
-        bidTogglingModels.delete(row.id);
-        discoveredSignature = '';
-        if (nodeSnapshot) renderDiscovered(nodeSnapshot);
-    }
-}
-
-function renderDiscovered(snapshot) {
-    const rows = quoteCandidates(snapshot);
-    const binding = bindingIdentity(snapshot.binding);
-    const bindingCurrency = String(snapshot?.binding?.currency || 'USD').trim().toUpperCase();
-    const masterPaused = Boolean(snapshot?.config?.paused ?? config?.paused);
-    const serverBlock = resolveServerNodeBlock(snapshot);
-    const knownQuotes = (gatewayAccount?.binding === binding && !gatewayAccount.stale ? gatewayAccount?.account?.quotes : null) || [];
-    const signature = JSON.stringify([
-        binding,
-        bindingCurrency,
-        masterPaused,
-        serverBlock?.kind || '',
-        Boolean(snapshot.oauth_market_allowed),
-        Number(snapshot.local_only_oauth_count || 0),
-        rows,
-        config.offers,
-        marketPricing.revision,
-        knownQuotes.filter(q => q && typeof q === 'object').map(q => [q.model, q.approved, q.enabled, quoteUsesPlatformBid(q)]),
-        [...bidTogglingModels],
-        [...sessionAutoApproved]
-    ]);
-    if (discoveredSignature === signature) return;
-    const container = $('#discovered-models');
-    container.dataset.binding = binding;
-    discoveredSignature = signature;
-
-    const searchInput = $('#quote-search');
-    const searchField = searchInput?.closest('.quote-search-field');
-    const quoteActions = searchInput?.closest('.quote-actions');
-    const policyNote = $('#quote-policy-note');
-    const hasRows = rows.length > 0;
-    if (searchField) searchField.hidden = !hasRows;
-    if (!hasRows && searchInput) searchInput.value = '';
-    if (quoteActions) quoteActions.hidden = !hasRows && !$('#quote-feedback')?.textContent?.trim();
-    if (policyNote) policyNote.hidden = !hasRows;
-
-    if (!hasRows) {
-        const emptyWrap = document.createElement('div');
-        emptyWrap.className = 'seller-empty-state';
-        const empty = document.createElement('p');
-        empty.className = 'muted';
-        const hasLocalOauthBanner = !snapshot.oauth_market_allowed && Number(snapshot.local_only_oauth_count || 0) > 0;
-        empty.textContent = snapshot.oauth_market_allowed
-            ? '暂无可接单的模型，请先前往「模型配置」添加模型连接。'
-            : hasLocalOauthBanner
-                ? '尚未接入官方 API Key（OpenAI / Gemini / Anthropic），接入后即可在此按平台统一收购价一键接单。'
-                : '仅官方 API Key（OpenAI / Gemini / Anthropic）支持公开市场接单；接入后即可按平台统一收购价实时生效。';
-        const emptyActions = document.createElement('div');
-        emptyActions.className = 'controls';
-        if (!snapshot.oauth_market_allowed) {
-            const addOfficialBtn = document.createElement('button');
-            addOfficialBtn.type = 'button';
-            addOfficialBtn.className = 'primary';
-            addOfficialBtn.textContent = '添加官方 API Key';
-            window.modelcatVisuals?.setIcon?.(addOfficialBtn, 'key');
-            addOfficialBtn.onclick = () => {
-                showPage('models', false);
-                window.modelcatConnections?.openAdd?.('official_api', addOfficialBtn);
-            };
-            emptyActions.append(addOfficialBtn);
-        }
-        const cta = document.createElement('button');
-        cta.type = 'button';
-        cta.className = 'quiet-button';
-        cta.textContent = '前往模型配置 →';
-        cta.onclick = () => showPage('models', true);
-        emptyActions.append(cta);
-        emptyWrap.append(empty, emptyActions);
-        container.replaceChildren(emptyWrap);
-        filterQuoteRows();
-        return;
-    }
-
-    const tbl = document.createElement('table');
-    const thead = document.createElement('thead');
-    const headRow = document.createElement('tr');
-    for (const [cls, text] of [['col-model', '模型与来源'], ['col-bid', '平台统一收购价'], ['col-action', '一键接单']]) {
-        const th = document.createElement('th');
-        th.scope = 'col';
-        th.className = cls;
-        th.textContent = text;
-        headRow.append(th);
-    }
-    thead.append(headRow);
-    const tbody = document.createElement('tbody');
-
-    for (const r of rows) {
-        const tr = document.createElement('tr');
-        Object.assign(tr.dataset, { model: r.id, upstream: r.upstreamId, provider: r.provider });
-        const offer = (config.offers || []).find(o => o.provider === r.provider && o.upstream_model === r.upstreamId);
-        const bid = lookupPlatformBid(r);
-        const gwQuote = gatewayQuoteFor(r, offer);
-        const isEnabled = Boolean(offer && offer.enabled);
-        const connDisabled = r.enabled === false;
-        const isLegacyFixed = isEnabled && (!offer.use_platform_bid || (gwQuote ? !quoteUsesPlatformBid(gwQuote) : false));
-        const isApproved = Boolean((gwQuote && gwQuote.approved) || (!isLegacyFixed && sessionAutoApproved.has(r.id)));
-        const busy = bidTogglingModels.has(r.id);
-
-        // Col 1: Model + Protocol badge + Account source
-        const tdModel = document.createElement('td');
-        tdModel.className = 'bid-model-col';
-        const head = document.createElement('div');
-        head.className = 'bid-model-head';
-        const name = document.createElement('span');
-        name.className = 'bid-model-name';
-        name.textContent = r.sourceModel || r.id;
-        const proto = protocolBadgeInfo(r);
-        const pill = document.createElement('span');
-        pill.className = 'protocol-pill';
-        if (proto.wire) pill.dataset.wire = proto.wire;
-        pill.textContent = proto.label;
-        head.append(name, pill);
-        const meta = document.createElement('small');
-        meta.className = 'bid-source-meta';
-        meta.textContent = sourceLabelText(r) + (connDisabled ? ' · 连接已停用' : '');
-        tdModel.append(head, meta);
-
-        // Col 2: Unified Platform Bid (or Legacy Fixed Quote notice)
-        const tdPrice = document.createElement('td');
-        tdPrice.className = 'bid-price-col';
-        if (bid) {
-            const rateLine = document.createElement('span');
-            rateLine.className = 'bid-rate-line';
-            rateLine.textContent = `平台统一收购价：输入 ${formatBidPrice(bid.input, bid.currency)} / 输出 ${formatBidPrice(bid.output, bid.currency)} / 1M`;
-            const rateSub = document.createElement('small');
-            rateSub.className = 'bid-rate-sub' + (isLegacyFixed ? ' is-legacy-fixed' : '');
-            if (isLegacyFixed) {
-                const fixedIn = formatBidPrice(offer.input_price_per_m, bindingCurrency);
-                const fixedOut = formatBidPrice(offer.output_price_per_m, bindingCurrency);
-                rateSub.textContent = `当前固定报价：输入 ${fixedIn} / 输出 ${fixedOut} / 1M · 未随平台调价`;
-            } else {
-                rateSub.textContent = '随平台调价自动生效';
-            }
-            tdPrice.append(rateLine, rateSub);
-        } else {
-            const label = document.createElement('span');
-            label.className = 'bid-none-label';
-            label.textContent = !snapshot.binding
-                ? '绑定平台节点后显示实时收购价'
-                : marketPricing.offline
-                    ? '平台收购价同步失败，请刷新重试'
-                    : '平台暂未开放此模型收购价';
-            tdPrice.append(label);
-            if (isLegacyFixed) {
-                const fixedSub = document.createElement('small');
-                fixedSub.className = 'bid-rate-sub is-legacy-fixed';
-                const fixedIn = formatBidPrice(offer.input_price_per_m, bindingCurrency);
-                const fixedOut = formatBidPrice(offer.output_price_per_m, bindingCurrency);
-                fixedSub.textContent = `当前固定报价：输入 ${fixedIn} / 输出 ${fixedOut} / 1M`;
-                tdPrice.append(fixedSub);
-            }
-        }
-
-        // Col 3: Single 1-Click Toggle (plus explicit upgrade CTA for legacy fixed-price quotes)
-        const tdAction = document.createElement('td');
-        tdAction.className = 'bid-action-col';
-        const actionWrap = document.createElement('div');
-        actionWrap.className = 'bid-action-wrap';
-
-        if (isEnabled) {
-            const badge = document.createElement('span');
-            badge.className = 'state-badge';
-            if (connDisabled) {
-                window.modelcatVisuals.stateBadge(badge, 'paused', '连接已停用');
-                badge.title = '关联模型连接已停用，暂停对外接单';
-            } else if (serverBlock) {
-                window.modelcatVisuals.stateBadge(badge, serverBlock.badgeState, serverBlock.label);
-                badge.dataset.tone = serverBlock.tone;
-                badge.title = serverBlock.summary;
-            } else if (masterPaused) {
-                window.modelcatVisuals.stateBadge(badge, 'paused', '已随总开关暂停');
-                badge.classList.add('is-master-paused');
-            } else if (isLegacyFixed) {
-                window.modelcatVisuals.stateBadge(badge, 'pending', '固定报价接单中');
-                badge.title = '当前仍按历史固定报价接单，点击「切换统一收购价」即可跟随平台实时调价';
-            } else {
-                window.modelcatVisuals.stateBadge(
-                    badge,
-                    isApproved ? 'online' : 'pending',
-                    isApproved ? '接单中' : '已开启'
-                );
-            }
-            actionWrap.append(badge);
-
-            if (isLegacyFixed && !connDisabled) {
-                const upgradeBtn = document.createElement('button');
-                upgradeBtn.type = 'button';
-                upgradeBtn.className = 'primary bid-toggle-btn';
-                upgradeBtn.disabled = busy || !bid || !snapshot.binding;
-                upgradeBtn.textContent = busy ? '切换中…' : '切换统一收购价';
-                upgradeBtn.title = !snapshot.binding
-                    ? '请先前往「节点绑定」绑定平台节点'
-                    : !bid
-                        ? '平台暂未公布此模型的统一收购价'
-                        : '将此历史固定报价升级为平台统一收购价并自动随平台调价生效';
-                upgradeBtn.onclick = () => void toggleBidSelling(r, bid, true, { upgrade: true });
-                actionWrap.append(upgradeBtn);
-            }
-
-            const btn = document.createElement('button');
-            btn.type = 'button';
-            btn.className = (masterPaused || connDisabled || isLegacyFixed)
-                ? 'quiet-button bid-toggle-btn'
-                : 'bid-toggle-btn is-active';
-            btn.setAttribute('aria-pressed', 'true');
-            btn.disabled = busy;
-            btn.textContent = busy ? '处理中…' : '关闭接单';
-            btn.title = masterPaused ? '接单总开关已暂停；点击可关闭此模型接单' : '点击关闭此模型对外接单';
-            btn.onclick = () => void toggleBidSelling(r, bid, false);
-            actionWrap.append(btn);
-        } else {
-            const btn = document.createElement('button');
-            btn.type = 'button';
-            btn.className = 'primary bid-toggle-btn';
-            btn.setAttribute('aria-pressed', 'false');
-            btn.disabled = busy || connDisabled || !bid || !snapshot.binding;
-            btn.textContent = busy ? '开启中…' : '开启接单';
-            btn.title = !snapshot.binding
-                ? '请先前往「节点绑定」绑定平台节点'
-                : connDisabled
-                    ? '请先在「模型配置」启用此连接'
-                    : !bid
-                        ? '平台暂未公布此模型的统一收购价'
-                        : '按平台统一收购价一键开启接单';
-            btn.onclick = () => void toggleBidSelling(r, bid, true);
-            actionWrap.append(btn);
-        }
-        tdAction.append(actionWrap);
-
-        tr.append(tdModel, tdPrice, tdAction);
-        tbody.append(tr);
-    }
-
-    tbl.append(thead, tbody);
-    container.replaceChildren(tbl);
-    filterQuoteRows();
-}
-
-function renderReferencePrices(catalog) {
-    const source = $('#quote-price-source');
-    if (!source) return;
-    if (marketPricing.loaded && marketPricing.bound && !marketPricing.offline && marketPricing.count > 0) {
-        source.textContent = `平台统一收购价 · 已同步（${marketPricing.count} 个模型）`;
-        source.title = '已从平台网关同步实时统一收购价，开启接单后随平台调价自动生效';
-    } else if (marketPricing.loaded && marketPricing.bound && marketPricing.offline) {
-        source.textContent = '平台统一收购价暂不可用';
-        source.title = '暂时无法连接平台网关获取统一收购价，请稍后刷新重试';
-    } else if (marketPricing.loaded && !marketPricing.bound) {
-        source.textContent = '绑定平台节点后同步收购价';
-        source.title = '前往「节点绑定」绑定平台节点后即可同步实时统一收购价';
-    } else {
-        source.title = catalog?.failed ? '平台收购价同步失败，请稍后重试。' : '平台统一收购价同步中…';
-        source.textContent = '平台统一收购价同步中';
-    }
-    source.setAttribute('aria-label', source.title);
-}
-
-$('#discover-models').onclick = () => perform(async () => {
-    discoveredSignature = '';
-    await api('/api/models/discover', {});
-    await loadMarketPricing(true);
-});
-
-function filterQuoteRows() {
-    const query = ($('#quote-search')?.value || '').trim().toLocaleLowerCase();
-    const rows = [...document.querySelectorAll('#discovered-models tr[data-model]')];
-    for (const row of rows) {
-        const name = [row.dataset.model, row.cells[0]?.textContent, row.cells[1]?.textContent, row.cells[2]?.textContent].join(' ').toLocaleLowerCase();
-        row.hidden = Boolean(query) && !name.includes(query);
-    }
-    $('#quote-no-match').hidden = !rows.length || rows.some(row => !row.hidden);
-}
-$('#quote-search').oninput = filterQuoteRows;
 
 // Navigation & Page Router
 const navigation = window.modelcatNavigation;
@@ -5357,12 +3300,9 @@ function guestOrigin() {
     return { page: currentPage, scroll: window.scrollY, triggerId: trigger?.id, node: trigger?.dataset.node };
 }
 
-function showPage(tab, focus = false, fromHost = false, traceReturn = false, preserveBilling = false) {
+function showPage(tab, focus = false, fromHost = false, traceReturn = false) {
+    tab = navigation.resolvePageId ? navigation.resolvePageId(tab, 'overview') : (navigation.pageFor(tab)?.id || 'overview');
     if (tab === currentPage) {
-        if (tab === 'billing' && !preserveBilling && billingRequest) {
-            billingRequest = null;
-            $('#request-billing').hidden = true;
-        }
         if (focus) $('#page-title').focus({ preventScroll: true });
         return;
     }
@@ -5376,49 +3316,40 @@ function showPage(tab, focus = false, fromHost = false, traceReturn = false, pre
     }
     window.modelcatHistory.dismissDetail();
     if (currentPage === 'models' || currentPage === 'local') window.modelcatConnections.dismissEditor();
-    if (currentPage === 'billing') displayedBillingBinding = undefined;
-    if (tab === 'billing' && !preserveBilling) billingRequest = null;
     currentPage = tab;
-    updateBillingOnEntry();
 
-    const service = $('#seller-service');
-    if (tab === 'seller') $('#seller-service-slot').append(service);
-    if (tab === 'overview') $('.workspace-summary').after(service);
     document.querySelectorAll('[data-tab-pane]').forEach(pane => pane.hidden = pane.dataset.tabPane !== tab);
-    if (tab === 'seller') showSellerView(sellerView);
-    syncWarmupAndQuotaPlacement(nodeSnapshot);
-    $('#request-billing').hidden = tab !== 'billing' || !billingRequest;
-    $('#connection').hidden = tab !== 'seller' && tab !== 'overview';
-    renderHomeCatStatus(nodeSnapshot);
+    syncWarmupPlacement(nodeSnapshot);
+    $('#connection').hidden = tab !== 'overview';
     if (nodeSnapshot) renderWorkspaceRuntime();
 
     navigation.select(tab, focus);
     if (inDesktop) {
         pageParams.set('page', tab);
         history.replaceState(null, '', location.pathname + '?' + pageParams);
+    } else {
+        pageParams.delete('page');
+        const nextSearch = pageParams.toString() ? ('?' + pageParams.toString()) : '';
+        const nextHash = tab === 'overview' ? '' : ('#' + tab);
+        history.replaceState(null, '', location.pathname + nextSearch + nextHash);
     }
     if (reportedReady && !fromHost) parent.postMessage({ type: 'page', page: tab, origin: traceReturn ? null : origin, traceReturn }, '*');
     window.scrollTo(0, 0);
     if (tab === 'overview') {
         void refreshTraffic();
-        if (token && nodeSnapshot?.binding?.node_id && (!gatewayAccount?.account || gatewayAccount.binding !== bindingIdentity(nodeSnapshot.binding))) {
-            void readGatewayAccount().catch(() => {});
-        }
+        if (token) void refreshOverviewCatStatus(false);
     }
-    if (tab === 'requests' && nodeSnapshot) void window.modelcatHistory.load();
+    if (tab === 'requests' && nodeSnapshot) {
+        if (requestsView === 'usage') window.modelcatVisuals.renderCharts(nodeSnapshot);
+        void window.modelcatHistory.load();
+    }
     if (tab === 'local') window.modelcatLauncher?.onShow();
     if (tab === 'network' && token) void loadCatRelaySettings(true);
-    if (tab === 'seller' && token) {
-        void loadMarketPricing();
-        if (nodeSnapshot?.binding?.node_id && (gatewayAccount?.binding !== bindingIdentity(nodeSnapshot.binding) || !gatewayAccount?.account)) {
-            void loadGatewayAccount('quotes');
-        }
-    }
-    if (tab === 'overview' || tab === 'local' || tab === 'requests' || tab === 'seller') void refreshActivity();
+    if (tab === 'overview' || tab === 'local' || tab === 'requests') void refreshActivity();
 }
 
 async function refreshActivity() {
-    const visible = !document.hidden && (!document.querySelector('.overview').hidden || currentPage === 'local' || currentPage === 'requests' || currentPage === 'seller');
+    const visible = !document.hidden && (!document.querySelector('.overview').hidden || currentPage === 'local' || currentPage === 'requests');
     if (!visible || !nodeSnapshot || activityPending) return;
     activityPending = true;
     try {
@@ -5449,27 +3380,20 @@ async function refreshActivity() {
 }
 setInterval(refreshActivity, 500);
 
-navigation.onNavigate(tab => showPage(tab, true));
-document.querySelectorAll('[data-open-tab]').forEach(button => {
-    button.addEventListener('click', () => {
-        if (button.dataset.openTab === 'binding-settings') {
-            openBindingSettings();
-            return;
-        }
-        if (embedded && button.dataset.openTab === 'network') {
-            parent.postMessage({ type: 'host', action: 'settings', section: 'cat-relay' }, '*');
-            return;
-        }
-        showPage(button.dataset.openTab, true);
-    });
-});
-$('#open-quote').onclick = () => {
-    showPage('seller');
-    showSellerView('catalog');
-    const title = $('#quote-title');
-    title.focus({ preventScroll: true });
-    title.scrollIntoView({ block: 'start' });
-};
+function openCatRelaySettings() {
+    window.modelcatHistory?.dismissDetail?.();
+    if (embedded) {
+        parent.postMessage({ type: 'host', action: 'settings', section: 'cat-relay' }, '*');
+        return;
+    }
+    const alreadyNetwork = currentPage === 'network';
+    showPage('network', true);
+    if (alreadyNetwork && token) void loadCatRelaySettings(true);
+    const card = $('#cat-relay-settings-card');
+    if (card) card.scrollIntoView({ block: 'start' });
+    $('#cat-relay-gateway-input')?.focus();
+}
+
 function openBindingSettings() {
     window.modelcatHistory?.dismissDetail?.();
     if (embedded) {
@@ -5479,37 +3403,55 @@ function openBindingSettings() {
     const alreadyNetwork = currentPage === 'network';
     showPage('network', true);
     if (alreadyNetwork && token) void loadCatRelaySettings(true);
-    const card = $('#cat-account-card');
+    const card = $('#cat-private-bridge-card') || $('#cat-account-card');
     if (card) card.scrollIntoView({ block: 'start' });
     const targetBtn = $('#cat-node-binding-import');
     if (targetBtn && !targetBtn.disabled) targetBtn.focus({ preventScroll: true });
     else $('#cat-node-binding-paste-btn')?.focus({ preventScroll: true });
 }
-$('#open-bind-node').onclick = () => {
-    openBindingSettings();
-};
-$('#seller-open-binding-settings')?.addEventListener('click', () => {
-    openBindingSettings();
-});
-$('#home-cat-open-settings')?.addEventListener('click', () => {
-    openBindingSettings();
-});
 
-window.modelcatConnections.configure(api, refresh, {
-    openCatRelaySettings() {
-        if (embedded) {
+function openWalletSettings() {
+    window.modelcatHistory?.dismissDetail?.();
+    if (embedded) {
+        parent.postMessage({ type: 'host', action: 'settings', section: 'cat-wallet' }, '*');
+        return;
+    }
+    const alreadyNetwork = currentPage === 'network';
+    showPage('network', true);
+    if (alreadyNetwork && token) void loadCatRelaySettings(true);
+    const card = $('#cat-account-card');
+    if (card) card.scrollIntoView({ block: 'start' });
+    $('#cat-account-refresh')?.focus({ preventScroll: true });
+}
+
+navigation.onNavigate(tab => showPage(tab, true));
+document.querySelectorAll('[data-open-tab]').forEach(button => {
+    button.addEventListener('click', () => {
+        const targetTab = button.dataset.openTab;
+        if (!targetTab || button.disabled) return;
+        if (targetTab === 'binding-settings') {
+            openBindingSettings();
+            return;
+        }
+        if (embedded && targetTab === 'network') {
             parent.postMessage({ type: 'host', action: 'settings', section: 'cat-relay' }, '*');
             return;
         }
-        const alreadyNetwork = currentPage === 'network';
-        showPage('network', true);
-        if (alreadyNetwork && token) void loadCatRelaySettings(true);
-        const card = $('#cat-relay-settings-card');
-        if (card) card.scrollIntoView({ block: 'start' });
-        $('#cat-relay-gateway-input')?.focus();
-    },
+        if (button.id === 'request-state-link') {
+            showRequestsView('log');
+        }
+        showPage(targetTab, true);
+    });
+});
+$('#hub-card-egress')?.addEventListener('click', () => openCatRelaySettings());
+$('#hub-card-bridge')?.addEventListener('click', () => openBindingSettings());
+$('#hub-card-wallet')?.addEventListener('click', () => openWalletSettings());
+
+window.modelcatConnections.configure(api, refresh, {
+    openCatRelaySettings,
     onCatRelayConfigChanged(detail = null) {
         const kind = detail?.kind || 'config';
+        lastOverviewCatSyncAt = 0;
         if (kind === 'bridge' || kind === 'binding') {
             if (kind === 'binding') window.modelcatConnections?.invalidateCatRelay?.();
             if (currentPage === 'network' && token) {
@@ -5545,46 +3487,12 @@ $('.topology-panel .topology').addEventListener('click', event => {
         return;
     }
     if (node.dataset.node === 'gateway') {
-        showPage('seller', true);
-        showSellerView('node');
+        openBindingSettings();
         return;
     }
     showPage('models', true);
     window.modelcatConnections.showSource(node.dataset.node === 'localModel' ? 'local' : 'all');
 });
-
-window.modelcatHasBillingRecord = id => {
-    if (!id) return false;
-    const activeBinding = bindingIdentity(nodeSnapshot?.binding);
-    const gwReqs = gatewayAccount?.binding === activeBinding ? gatewayAccount?.account?.requests : null;
-    if (Array.isArray(gwReqs) && gwReqs.some(x => x.id === id)) return true;
-    const ledgerReqs = ledgerBinding === activeBinding ? ledgerSnapshot?.requests : null;
-    return Array.isArray(ledgerReqs) && ledgerReqs.some(x => x.id === id);
-};
-
-window.modelcatOpenBilling = record => {
-    billingOrigin = currentPage;
-    billingRequest = { record, binding: bindingIdentity(nodeSnapshot?.binding) };
-    $('#billed-request-id').textContent = record.id;
-    $('#billed-model').textContent = [record.model, record.source_label].filter(Boolean).join(' · ');
-    const status = record.status === 'ok' ? '已完成' : record.status === 'cancelled' ? '已取消' : record.status ? '处理失败' : '处理中';
-    $('#billed-result').textContent = record.http_status ? status + ' · HTTP ' + record.http_status : status;
-    const count = new Intl.NumberFormat('zh-CN');
-    const usage = [[record.input_tokens, '输入'], [record.output_tokens, '输出'], [record.cache_tokens, '缓存']];
-    $('#billed-usage').textContent = usage.filter(([value]) => Number.isFinite(value))
-        .map(([value, label]) => label + ' ' + count.format(value)).join(' · ') || '暂无用量';
-    renderRequestSettlement(null, '正在查询网关…');
-    showPage('billing', false, false, false, true);
-    $('#request-billing-title').focus();
-    void refreshEarnings();
-};
-
-$('#return-to-trace').onclick = () => {
-    const record = billingRequest?.record;
-    billingRequest = null;
-    showPage(billingOrigin, false, false, true);
-    if (record) window.modelcatHistory.openRecord(record);
-};
 
 window.modelcatOpenTrial = () => {
     showPage('local', true);
@@ -5602,7 +3510,38 @@ $('#workspace-next').onclick = () => {
     window.modelcatConnections.openAdd('picker');
 };
 
-const initialPage = navigation.pageFor(pageParams.get('page'));
+function handleHashRoute() {
+    const rawHash = (location.hash || '').replace(/^#/, '').trim();
+    if (!rawHash || rawHash.includes('=')) return;
+    const lowered = rawHash.toLowerCase();
+    if (['seller', 'billing', 'earnings'].includes(lowered)) {
+        history.replaceState(null, '', location.pathname + location.search);
+        showPage('overview', false);
+        return;
+    }
+    const resolved = navigation.pageFor(lowered);
+    if (resolved && !resolved.host) {
+        showPage(resolved.id, false);
+    }
+}
+window.addEventListener('hashchange', handleHashRoute);
+
+const rawHashTab = (location.hash || '').replace(/^#/, '').trim();
+const rawPageParam = (pageParams.get('page') || '').trim();
+const initialTabParam = rawPageParam || (rawHashTab && !rawHashTab.includes('=') ? rawHashTab : '');
+let cleanedRetiredUrl = false;
+if (['seller', 'billing', 'earnings'].includes(rawPageParam.toLowerCase())) {
+    pageParams.delete('page');
+    cleanedRetiredUrl = true;
+}
+if (['seller', 'billing', 'earnings'].includes(rawHashTab.toLowerCase())) {
+    cleanedRetiredUrl = true;
+}
+if (cleanedRetiredUrl) {
+    const nextSearch = pageParams.toString() ? ('?' + pageParams.toString()) : '';
+    history.replaceState(null, '', location.pathname + nextSearch);
+}
+const initialPage = navigation.pageFor(navigation.resolvePageId ? navigation.resolvePageId(initialTabParam, 'overview') : initialTabParam);
 showPage(initialPage && !initialPage.host ? initialPage.id : 'overview');
 syncRemoteTargetCopy();
 syncUnlockTokenToggle();
@@ -5622,7 +3561,6 @@ if (embedded) {
             parent.postMessage({ type: 'arrival-visible' }, '*');
             if (message.focus && currentPage === 'overview') $('#page-title').focus({ preventScroll: true });
         } else if (message?.type === 'workspace-hidden') {
-            billingInBackground = true;
             maskLocalKey();
             setUnlockTokenVisible(false);
             setCatRelayKeyVisible(false);
@@ -5641,11 +3579,9 @@ if (embedded) {
             if (origin) window.scrollTo(0, origin.scroll);
         } else if (message?.type === 'cat-relay-changed') {
             const kind = message.kind || 'config';
+            lastOverviewCatSyncAt = 0;
             if (kind === 'bridge' || kind === 'binding') {
                 if (kind === 'binding') {
-                    invalidateGatewayAccount();
-                    for (const id of ['#earnings', '#confirmed', '#pending-earnings']) $(id)?.replaceChildren();
-                    resetSellerWalletMetrics();
                     window.modelcatConnections?.invalidateCatRelay?.();
                 }
                 if (token) void refresh().catch(() => {});
@@ -5660,14 +3596,11 @@ if (embedded) {
                 if (currentPage === 'network' && token) void loadCatRelaySettings(true);
             }
         } else if (message?.type === 'page') {
-            billingInBackground = false;
-            const destination = navigation.pageFor(message.page);
+            const resolvedId = navigation.resolvePageId ? navigation.resolvePageId(message.page, 'overview') : message.page;
+            const destination = navigation.pageFor(resolvedId);
             if (destination?.id === 'overview' || (destination && !destination.host)) {
-                const trace = message.restore && currentPage === 'billing' && billingOrigin === destination.id ? billingRequest?.record : null;
-                if (trace) billingRequest = null;
                 showPage(destination.id, false, true);
-                if (trace) window.modelcatHistory.openRecord(trace);
-                parent.postMessage({ type: 'page-ready', page: destination.id, focus: message.focus === true && !trace, restore: message.restore }, '*');
+                parent.postMessage({ type: 'page-ready', page: destination.id, focus: message.focus === true, restore: message.restore }, '*');
             }
         }
     });

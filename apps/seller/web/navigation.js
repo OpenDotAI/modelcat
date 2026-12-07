@@ -13,13 +13,11 @@
     const desktop = host || new URLSearchParams(location.search).get('desktop') === '1';
 
     const pages = [
-        { id: 'overview', group: 'run', label: desktop ? '首页' : '工作区', icon: 'overview', host: desktop },
+        { id: 'overview', group: 'run', label: '概览', icon: 'overview', host: desktop },
         { id: 'requests', group: 'run', label: '请求记录', icon: 'activity' },
-        { id: 'models', group: 'models', label: '模型配置', icon: 'models' },
-        { id: 'local', group: 'models', label: '本地调用', icon: 'terminal' },
+        { id: 'models', group: 'models', label: '上游连接', icon: 'models' },
+        { id: 'local', group: 'models', label: '启动器', icon: 'terminal' },
         { id: 'tools', group: 'models', label: '工具管理', icon: 'tools', host: true, legacyVmOnly: true },
-        { id: 'seller', group: 'seller', label: '卖家中心', icon: 'seller' },
-        { id: 'billing', group: 'seller', label: '收益与记录', icon: 'billing' },
         { id: 'account', label: '账号', icon: 'account', host: true, footer: true, legacyVmOnly: true },
         { id: 'settings', label: '设置', icon: 'settings', host: true, footer: true },
         { id: 'network', label: '网络设置', icon: 'network', footer: true }
@@ -42,8 +40,7 @@
 
     const groups = new Map([
         ['run', '运行'],
-        ['models', '模型与工具'],
-        ['seller', '平台接单']
+        ['models', '模型与工具']
     ].map(([id, name]) => {
         const group = document.createElement('div');
         group.className = 'sidebar-group';
@@ -78,8 +75,17 @@
     }
     sidebar.replaceChildren(brand, primary, footer);
 
+    const RETIRED_PAGES = new Set(['seller', 'billing', 'earnings']);
+
     function pageFor(id) {
+        if (!id || RETIRED_PAGES.has(String(id).trim().toLowerCase())) return null;
         return pages.find(page => page.id === id) || null;
+    }
+
+    function resolvePageId(raw, fallback = 'overview') {
+        const cleaned = String(raw || '').replace(/^#/, '').trim().toLowerCase();
+        if (!cleaned || RETIRED_PAGES.has(cleaned)) return fallback;
+        return pageFor(cleaned)?.id || fallback;
     }
 
     function select(id, focus = false, networkOrigin = 'settings') {
@@ -142,5 +148,5 @@
     }
 
     window.modelcatChooseProjectDir = chooseProjectDir;
-    window.modelcatNavigation = { pageFor, select, onNavigate, chooseProjectDir, canPickProjectDir };
+    window.modelcatNavigation = { pageFor, resolvePageId, select, onNavigate, chooseProjectDir, canPickProjectDir };
 })();

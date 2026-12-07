@@ -341,31 +341,53 @@ async fn verify_remote_target(base_url: &str, token: Option<&str>) -> Result<()>
     Ok(())
 }
 
-async fn probe_local_channel_node(addr: SocketAddr) -> Option<(String, String)> {
+enum LocalNodeProbe {
+    NotFound,
+    Ready { origin: String, token: String },
+    NotPaused { addr: SocketAddr },
+}
+
+async fn probe_local_channel_node(addr: SocketAddr) -> LocalNodeProbe {
     if addr.port() == 0 {
-        return None;
+        return LocalNodeProbe::NotFound;
     }
     let origin = format!("http://{addr}");
-    let http = loopback_http_client(Duration::from_secs(1)).ok()?;
-    let health = http.get(format!("{origin}/healthz")).send().await.ok()?;
+    let Ok(http) = loopback_http_client(Duration::from_secs(1)) else {
+        return LocalNodeProbe::NotFound;
+    };
+    let Ok(health) = http.get(format!("{origin}/healthz")).send().await else {
+        return LocalNodeProbe::NotFound;
+    };
     if !health.status().is_success() {
-        return None;
+        return LocalNodeProbe::NotFound;
     }
-    let health_json: serde_json::Value = health.json().await.ok()?;
+    let Ok(health_json) = health.json::<serde_json::Value>().await else {
+        return LocalNodeProbe::NotFound;
+    };
     if health_json["ok"] != true || health_json["name"] != "channel-node" {
-        return None;
+        return LocalNodeProbe::NotFound;
     }
-    let token = read_local_control_token()?;
-    let status = http
+    let Some(token) = read_local_control_token() else {
+        return LocalNodeProbe::NotFound;
+    };
+    let Ok(status) = http
         .get(format!("{origin}/api/status"))
         .bearer_auth(&token)
         .send()
         .await
-        .ok()?;
+    else {
+        return LocalNodeProbe::NotFound;
+    };
     if !status.status().is_success() {
-        return None;
+        return LocalNodeProbe::NotFound;
     }
-    Some((origin, token))
+    let Ok(status_json) = status.json::<serde_json::Value>().await else {
+        return LocalNodeProbe::NotFound;
+    };
+    if status_json["config"]["paused"].as_bool() != Some(true) {
+        return LocalNodeProbe::NotPaused { addr };
+    }
+    LocalNodeProbe::Ready { origin, token }
 }
 
 struct RunningLocalHost {
@@ -523,8 +545,16 @@ impl LocalHostState {
                     }
                 }
                 if let Ok(addr) = bind.trim().parse::<SocketAddr>() {
-                    if let Some((origin, token)) = probe_local_channel_node(addr).await {
-                        return Ok((origin, token, true));
+                    match probe_local_channel_node(addr).await {
+                        LocalNodeProbe::Ready { origin, token } => {
+                            return Ok((origin, token, true));
+                        }
+                        LocalNodeProbe::NotPaused { addr } => {
+                            bail!(
+                                "检测到本机 {addr} 正在运行未暂停的对外接单节点，桌面个人版已拒绝接管；请先停止该进程或更改监听端口"
+                            );
+                        }
+                        LocalNodeProbe::NotFound => {}
                     }
                 }
                 bail!("工作区未启动，启动后可配置 CAT 托管出口")
@@ -585,26 +615,35 @@ impl LocalHostState {
             }
         }
 
-        // Attach if a local channel-node instance is already healthy with matching local token.
-        if let Some((origin, token)) = probe_local_channel_node(addr).await {
-            if let Some(old) = self.running.lock().await.take() {
-                stop_running_server(old).await;
+        // Attach ONLY if a local channel-node instance is already healthy with matching local token
+        // AND is confirmed to be paused (personal mode); refuse adopting an unpaused selling node.
+        match probe_local_channel_node(addr).await {
+            LocalNodeProbe::Ready { origin, token } => {
+                if let Some(old) = self.running.lock().await.take() {
+                    stop_running_server(old).await;
+                }
+                self.set_allowed_origin(Some(origin.clone()));
+                return Ok(TargetModeView {
+                    mode: "local_host".into(),
+                    active_url: Some(origin),
+                    token: Some(token),
+                    healthy: true,
+                    has_remote_token: has_remote_token(),
+                    bind: addr.to_string(),
+                    remote_url: None,
+                    remote_label: None,
+                    legacy_vm_available,
+                });
             }
-            self.set_allowed_origin(Some(origin.clone()));
-            return Ok(TargetModeView {
-                mode: "local_host".into(),
-                active_url: Some(origin),
-                token: Some(token),
-                healthy: true,
-                has_remote_token: has_remote_token(),
-                bind: addr.to_string(),
-                remote_url: None,
-                remote_label: None,
-                legacy_vm_available,
-            });
+            LocalNodeProbe::NotPaused { addr } => {
+                bail!(
+                    "检测到本机 {addr} 正在运行未暂停的对外接单节点，桌面个人版拒绝接管；请先停止该进程或更改监听端口"
+                );
+            }
+            LocalNodeProbe::NotFound => {}
         }
 
-        // Start in-process Axum server with vm_workspace == false.
+        // Start in-process Axum server with vm_workspace == false, personal_only == true.
         // Bind the new listener BEFORE stopping any existing server so bind failures
         // preserve the previous working instance.
         let listener = tokio::net::TcpListener::bind(addr)
@@ -614,7 +653,15 @@ impl LocalHostState {
         let actual_bind = actual_addr.to_string();
         let origin = format!("http://{actual_addr}");
 
-        let app = crate::state::App::open_for_mode(false).await?;
+        let app = crate::state::App::open_with_options(false, true).await?;
+        // Personal Desktop Client Constitution: always keep public market selling paused on
+        // local desktop startup while leaving personal private_bridge_paused untouched (default false).
+        // Fail closed (do not spawn gateway::supervise) if persisting paused=true fails.
+        if !app.config.read().await.paused {
+            app.set_paused(true)
+                .await
+                .context("无法将本地桌面节点设为个人模式（paused=true），已中止启动")?;
+        }
         app.set_local_listen_port(actual_addr.port());
         app.runtime.write().await.connection = "unbound".into();
         let token = app.token.clone();
@@ -697,7 +744,9 @@ impl LocalHostState {
                     }
                 }
                 if let Ok(addr) = bind.trim().parse::<SocketAddr>() {
-                    if let Some((origin, token)) = probe_local_channel_node(addr).await {
+                    if let LocalNodeProbe::Ready { origin, token } =
+                        probe_local_channel_node(addr).await
+                    {
                         self.set_allowed_origin(Some(origin.clone()));
                         return TargetModeView {
                             mode: "local_host".into(),
@@ -1296,6 +1345,180 @@ mod tests {
             assert!(verify_remote_target(&base, Some("wrong")).await.is_err());
 
             srv.abort();
+        });
+    }
+
+    #[test]
+    fn local_host_enforces_personal_market_pause_and_keeps_private_bridge_enabled() {
+        crate::testenv::with_temp_data_dir("local-host-personal-guard", || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async {
+                // Seed persisted config with legacy paused=false (market selling active)
+                // and private_bridge_paused=false.
+                let seeded = crate::state::App::open_for_mode(false).await.unwrap();
+                let mut cfg = seeded.config.read().await.clone();
+                assert!(cfg.paused, "Config::default() must default paused=true");
+                assert!(
+                    !cfg.private_bridge_paused,
+                    "Config::default() must default private_bridge_paused=false"
+                );
+                cfg.paused = false;
+                cfg.private_bridge_paused = false;
+                seeded.save_config(cfg).await.unwrap();
+                drop(seeded);
+
+                // Starting desktop LocalHostState must force paused=true while keeping
+                // private_bridge_paused=false intact for personal self-use.
+                let cfg_path = PathBuf::from(crate::state::data_dir()).join(TARGET_MODE_FILE);
+                save_target_mode(
+                    &cfg_path,
+                    &TargetMode::LocalHost {
+                        bind: "127.0.0.1:0".into(),
+                    },
+                )
+                .unwrap();
+                let state = LocalHostState::from_config_path(cfg_path);
+                let view = state.start_local_host().await.unwrap();
+                assert!(view.healthy);
+
+                let running_app = state.running_app().await.expect("running app");
+                assert!(
+                    running_app.personal_only,
+                    "Desktop LocalHost App must run with personal_only=true"
+                );
+                let guard_cfg = running_app.config.read().await.clone();
+                assert!(
+                    guard_cfg.paused,
+                    "Desktop LocalHost must enforce paused=true (no public market selling)"
+                );
+                assert!(
+                    !guard_cfg.private_bridge_paused,
+                    "Desktop LocalHost must keep private_bridge_paused=false for personal cross-device self-use"
+                );
+                state.shutdown_local_host().await;
+            });
+        });
+    }
+
+    #[test]
+    fn local_host_preserves_private_bridge_paused_true_and_refuses_attaching_unpaused_external_node() {
+        crate::testenv::with_temp_data_dir("local-host-personal-preserve", || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async {
+                // 1. Seed persisted config with paused=false and private_bridge_paused=true.
+                let seeded = crate::state::App::open_for_mode(false).await.unwrap();
+                let mut cfg = seeded.config.read().await.clone();
+                cfg.paused = false;
+                cfg.private_bridge_paused = true;
+                seeded.save_config(cfg).await.unwrap();
+                let control_token = seeded.token.clone();
+                drop(seeded);
+
+                // Starting LocalHost must force paused=true AND preserve private_bridge_paused=true!
+                let cfg_path = PathBuf::from(crate::state::data_dir()).join(TARGET_MODE_FILE);
+                save_target_mode(
+                    &cfg_path,
+                    &TargetMode::LocalHost {
+                        bind: "127.0.0.1:0".into(),
+                    },
+                )
+                .unwrap();
+                let state = LocalHostState::from_config_path(cfg_path.clone());
+                let view = state.start_local_host().await.unwrap();
+                assert!(view.healthy);
+                let running_app = state.running_app().await.expect("running app");
+                assert!(running_app.personal_only);
+                {
+                    let c = running_app.config.read().await;
+                    assert!(c.paused);
+                    assert!(
+                        c.private_bridge_paused,
+                        "personal_only startup must preserve user's private_bridge_paused=true"
+                    );
+                }
+                state.shutdown_local_host().await;
+
+                // 2. Mock an external unpaused channel-node on loopback with matching control.token.
+                //    LocalHostState must refuse to adopt it in BOTH start_local_host and active_workspace_api!
+                let ext_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let ext_addr = ext_listener.local_addr().unwrap();
+                let ext_token = control_token.clone();
+                let ext_paused = Arc::new(AtomicBool::new(false));
+                let ext_paused_srv = Arc::clone(&ext_paused);
+                let ext_srv = tokio::spawn(async move {
+                    use axum::{
+                        http::{HeaderMap, StatusCode},
+                        routing::get,
+                        Json, Router,
+                    };
+                    let router = Router::new()
+                        .route(
+                            "/healthz",
+                            get(|| async {
+                                Json(serde_json::json!({"ok": true, "name": "channel-node"}))
+                            }),
+                        )
+                        .route(
+                            "/api/status",
+                            get(move |headers: HeaderMap| {
+                                let ext_token = ext_token.clone();
+                                let ext_paused_srv = Arc::clone(&ext_paused_srv);
+                                async move {
+                                    let expected = format!("Bearer {ext_token}");
+                                    if headers.get("authorization").and_then(|v| v.to_str().ok())
+                                        == Some(expected.as_str())
+                                    {
+                                        (
+                                            StatusCode::OK,
+                                            Json(serde_json::json!({
+                                                "version": "0.1.0",
+                                                "config": { "paused": ext_paused_srv.load(Ordering::SeqCst) },
+                                                "runtime": { "connection": "online" }
+                                            })),
+                                        )
+                                    } else {
+                                        (
+                                            StatusCode::UNAUTHORIZED,
+                                            Json(serde_json::json!({"error": "unauthorized"})),
+                                        )
+                                    }
+                                }
+                            }),
+                        );
+                    axum::serve(ext_listener, router).await.unwrap();
+                });
+
+                save_target_mode(
+                    &cfg_path,
+                    &TargetMode::LocalHost {
+                        bind: ext_addr.to_string(),
+                    },
+                )
+                .unwrap();
+                let attach_state = LocalHostState::from_config_path(cfg_path);
+                let err_start = attach_state.start_local_host().await.unwrap_err();
+                assert!(
+                    err_start.to_string().contains("拒绝接管"),
+                    "must refuse unpaused external node on start: {err_start}"
+                );
+                let err_api = attach_state.active_workspace_api().await.unwrap_err();
+                assert!(
+                    err_api.to_string().contains("拒绝接管"),
+                    "must refuse unpaused external node in active_workspace_api: {err_api}"
+                );
+                assert!(
+                    !attach_state.current_view().await.healthy,
+                    "current_view must not report unpaused external node as healthy"
+                );
+
+                // Once the external node reports config.paused=true, attaching succeeds cleanly.
+                ext_paused.store(true, Ordering::SeqCst);
+                let ok_view = attach_state.start_local_host().await.unwrap();
+                assert!(ok_view.healthy);
+                assert!(attach_state.active_workspace_api().await.is_ok());
+
+                ext_srv.abort();
+            });
         });
     }
 }

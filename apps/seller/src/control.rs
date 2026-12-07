@@ -563,10 +563,16 @@ async fn save_config(State(app): State<Arc<App>>, Json(mut raw): Json<Value>) ->
             }
         }
     }
+    if app.personal_only && raw.get("paused").and_then(Value::as_bool) == Some(false) {
+        return error("桌面个人版不支持公开接单");
+    }
     let mut cfg: Config = match serde_json::from_value(raw) {
         Ok(cfg) => cfg,
         Err(e) => return error(format!("配置格式无效：{e}")),
     };
+    if app.personal_only {
+        cfg.paused = true;
+    }
     if let Err(e) = cfg.validate() {
         return error(e);
     }
@@ -1101,37 +1107,43 @@ async fn cat_relay_profile(
             } else {
                 code.as_str()
             };
+            tracing::warn!(error_code = %error_code, detail = %message, "CAT egress profile node unavailable");
+            let user_error = crate::cat_relay::sanitize_egress_user_error(&message);
             Json(json!({
                 "ok": false,
                 "mode": "offline",
                 "error_code": error_code,
-                "error": message,
+                "error": user_error,
                 "singbox_ready": singbox_ready,
                 "tun_conflict": tun_conflict,
             }))
             .into_response()
         }
         Err(err @ EgressProfileError::AuthFailed { .. }) => {
+            tracing::warn!(detail = %err, "CAT egress profile auth failed");
             app.cat_relays
                 .invalidate_region(&target_gateway, &token_for_cache, None);
             app.proxy_clients.clear_canaries();
             Json(json!({
                 "ok": false,
                 "mode": "error",
-                "error": err.to_string(),
+                "error": crate::cat_relay::sanitize_egress_user_error(&err.to_string()),
                 "singbox_ready": singbox_ready,
                 "tun_conflict": tun_conflict,
             }))
             .into_response()
         }
-        Err(other) => Json(json!({
-            "ok": false,
-            "mode": "error",
-            "error": other.to_string(),
-            "singbox_ready": singbox_ready,
-            "tun_conflict": tun_conflict,
-        }))
-        .into_response(),
+        Err(other) => {
+            tracing::warn!(detail = %other, "CAT egress profile probe failed");
+            Json(json!({
+                "ok": false,
+                "mode": "error",
+                "error": crate::cat_relay::sanitize_egress_user_error(&other.to_string()),
+                "singbox_ready": singbox_ready,
+                "tun_conflict": tun_conflict,
+            }))
+            .into_response()
+        }
     }
 }
 
@@ -1210,10 +1222,11 @@ async fn cat_relay_check(
     {
         Ok(url) => url,
         Err(err) => {
+            tracing::warn!(detail = %err, "CAT relay check failed to establish egress proxy");
             app.proxy_clients.clear_canaries();
             return Json(json!({
                 "ok": false,
-                "error": err,
+                "error": crate::cat_relay::sanitize_egress_user_error(&err),
                 "tun_conflict": tun_conflict,
             }))
             .into_response();
@@ -1283,13 +1296,16 @@ async fn cat_relay_check(
             "tun_conflict": tun_conflict,
         }))
         .into_response(),
-        Err(err) => Json(json!({
-            "ok": false,
-            "mode": mode,
-            "error": err,
-            "tun_conflict": tun_conflict,
-        }))
-        .into_response(),
+        Err(err) => {
+            tracing::warn!(detail = %err, "CAT relay check canary failed");
+            Json(json!({
+                "ok": false,
+                "mode": mode,
+                "error": crate::cat_relay::sanitize_egress_user_error(&err),
+                "tun_conflict": tun_conflict,
+            }))
+            .into_response()
+        }
     }
 }
 
@@ -1767,7 +1783,11 @@ async fn oauth_proxy_test(State(app): State<Arc<App>>) -> Response {
     }
 }
 async fn pause(State(app): State<Arc<App>>, Json(v): Json<Value>) -> Response {
-    match app.set_paused(v["paused"].as_bool().unwrap_or(true)).await {
+    let paused = v["paused"].as_bool().unwrap_or(true);
+    if app.personal_only && !paused {
+        return error("桌面个人版仅支持个人使用，不支持公开接单");
+    }
+    match app.set_paused(paused).await {
         Ok(()) => Json(json!({"ok":true})).into_response(),
         Err(e) => error(e),
     }
@@ -2960,7 +2980,7 @@ mod compatibility_tests {
                     let resp = save_config(
                         State(app.clone()),
                         Json(json!({
-                            "name": "MSP node",
+                            "name": "ModelCat",
                             "paused": true,
                             "concurrency": 2,
                             "offers": [],
@@ -3023,7 +3043,7 @@ mod compatibility_tests {
                     let resp = save_config(
                         State(app.clone()),
                         Json(json!({
-                            "name": "MSP node",
+                            "name": "ModelCat",
                             "paused": true,
                             "concurrency": 2,
                             "offers": [],
