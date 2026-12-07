@@ -2989,9 +2989,30 @@ fn earnings_api_propagates_withdrawable_nanos_and_currency() {
                                 "requests": [],
                                 "quotes": []
                             })),
-                            _ => Json(json!({
+                            1 => Json(json!({
                                 "pending_nanos": 2_500_000_i64,
                                 "invoices": [],
+                                "requests": [],
+                                "quotes": []
+                            })),
+                            2 => Json(json!({
+                                "pending_nanos": 2_500_000_i64,
+                                "invoices": [
+                                    { "id": "inv-draft", "amount_nanos": 400_000_i64, "status": "draft" },
+                                    { "id": "inv-approved", "amount_nanos": 300_000_i64, "status": "approved" },
+                                    { "id": "inv-pending", "amount_nanos": 200_000_i64, "status": "pending" },
+                                    { "id": "inv-paying", "amount_nanos": 100_000_i64, "status": "paying" },
+                                    { "id": "inv-paid", "amount_nanos": 900_000_i64, "status": "paid" },
+                                    { "id": "inv-void", "amount_nanos": 800_000_i64, "status": "void" }
+                                ],
+                                "requests": [],
+                                "quotes": []
+                            })),
+                            _ => Json(json!({
+                                "pending_nanos": 500_000_i64,
+                                "invoices": [
+                                    { "id": "inv-over", "amount_nanos": 900_000_i64, "status": "pending" }
+                                ],
                                 "requests": [],
                                 "quotes": []
                             })),
@@ -3048,6 +3069,7 @@ fn earnings_api_propagates_withdrawable_nanos_and_currency() {
 
             // 2. When legacy gateway omits withdrawable_nanos & currency, propagate fallbacks.
             let resp2 = router
+                .clone()
                 .oneshot(
                     Request::get("/api/earnings")
                         .header("authorization", format!("Bearer {}", app.token))
@@ -3064,6 +3086,42 @@ fn earnings_api_propagates_withdrawable_nanos_and_currency() {
             assert_eq!(body2["currency"], "USD");
             assert_eq!(body2["pending_nanos"], 2_500_000_i64);
             assert_eq!(body2["withdrawable_nanos"], 2_500_000_i64);
+
+            // 3. Legacy gateway with open invoices subtracts draft/approved/pending/paying (ignores paid/void).
+            let resp3 = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/earnings")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp3.status(), StatusCode::OK);
+            let body3: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp3.into_body(), 16384).await.unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body3["pending_nanos"], 2_500_000_i64);
+            assert_eq!(body3["withdrawable_nanos"], 1_500_000_i64);
+
+            // 4. Legacy gateway clamps withdrawable_nanos at 0 if open invoices exceed pending_nanos.
+            let resp4 = router
+                .oneshot(
+                    Request::get("/api/earnings")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp4.status(), StatusCode::OK);
+            let body4: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp4.into_body(), 16384).await.unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body4["withdrawable_nanos"], 0_i64);
 
             mock_server.abort();
         });
@@ -7228,7 +7286,9 @@ fn cat_platform_account_summary_hardening_disabled_parsing_and_config_origin_cle
         };
         use tower::ServiceExt;
 
-        // 1. Unit-test parse_cat_platform_remote_summary edge cases (null primary fields, empty obj, currency validation).
+        // 1. Unit-test parse_cat_platform_remote_summary edge cases:
+        //    - never fall back from used_usd/total_recharged_usd to raw quota-unit total_used/total_granted
+        //    - empty obj and currency validation
         let fallback_parsed = crate::connections::parse_cat_platform_remote_summary(
             Some(&json!({
                 "balance_usd": null,
@@ -7236,9 +7296,9 @@ fn cat_platform_account_summary_hardening_disabled_parsing_and_config_origin_cle
                 "remaining": null,
                 "remaining_usd": 9.25,
                 "used_usd": null,
-                "total_used": 6.75,
+                "total_used": 6_750_000,
                 "total_recharged_usd": null,
-                "total_granted": 25.25,
+                "total_granted": 25_250_000,
                 "unlimited": null,
                 "token_unlimited": true,
                 "currency": "USDT",
@@ -7248,10 +7308,28 @@ fn cat_platform_account_summary_hardening_disabled_parsing_and_config_origin_cle
         assert!(fallback_parsed.balance_ok);
         assert_eq!(fallback_parsed.balance_usd, Some(18.5));
         assert_eq!(fallback_parsed.remaining_usd, Some(9.25));
-        assert_eq!(fallback_parsed.used_usd, Some(6.75));
-        assert_eq!(fallback_parsed.total_recharged_usd, Some(25.25));
+        assert_eq!(fallback_parsed.used_usd, None);
+        assert_eq!(fallback_parsed.total_recharged_usd, None);
         assert!(fallback_parsed.unlimited);
         assert_eq!(fallback_parsed.currency, "USDT");
+
+        let explicit_usd_parsed = crate::connections::parse_cat_platform_remote_summary(
+            Some(&json!({
+                "balance_usd": 12.34,
+                "remaining": 5.0,
+                "used_usd": 6.75,
+                "total_recharged_usd": 25.25,
+                "total_used": 9_999_999,
+                "total_granted": 88_888_888,
+                "currency": "USD",
+            })),
+            None,
+        );
+        assert!(explicit_usd_parsed.balance_ok);
+        assert_eq!(explicit_usd_parsed.balance_usd, Some(12.34));
+        assert_eq!(explicit_usd_parsed.remaining_usd, Some(5.0));
+        assert_eq!(explicit_usd_parsed.used_usd, Some(6.75));
+        assert_eq!(explicit_usd_parsed.total_recharged_usd, Some(25.25));
 
         let empty_parsed = crate::connections::parse_cat_platform_remote_summary(
             Some(&json!({})),

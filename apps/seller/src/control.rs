@@ -1584,10 +1584,38 @@ async fn earnings(State(app): State<Arc<App>>) -> Response {
                     .get("withdrawable_nanos")
                     .is_some_and(|val| !val.is_null());
                 if !has_withdrawable {
-                    let fallback = obj
+                    let pending_nanos = obj
                         .get("pending_nanos")
                         .and_then(|val| val.as_i64())
+                        .unwrap_or(0)
+                        .max(0);
+                    let open_invoice_amount_nanos: i64 = obj
+                        .get("invoices")
+                        .and_then(|val| val.as_array())
+                        .map(|invoices| {
+                            invoices
+                                .iter()
+                                .filter(|inv| {
+                                    inv.get("status")
+                                        .and_then(|s| s.as_str())
+                                        .map(|s| s.trim().to_ascii_lowercase())
+                                        .is_some_and(|st| {
+                                            matches!(
+                                                st.as_str(),
+                                                "draft" | "approved" | "pending" | "paying"
+                                            )
+                                        })
+                                })
+                                .filter_map(|inv| {
+                                    inv.get("amount_nanos").and_then(|val| val.as_i64())
+                                })
+                                .filter(|&amt| amt > 0)
+                                .fold(0_i64, |acc, amt| acc.saturating_add(amt))
+                        })
                         .unwrap_or(0);
+                    let fallback = pending_nanos
+                        .saturating_sub(open_invoice_amount_nanos)
+                        .max(0);
                     obj.insert("withdrawable_nanos".into(), json!(fallback));
                 }
             }

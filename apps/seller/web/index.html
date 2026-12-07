@@ -2879,11 +2879,13 @@ function renderCatAccountSummary(summary) {
             balanceEl.textContent = '未配置买家 Key';
             balanceEl.dataset.tone = 'muted';
         } else if (summary.balance_ok) {
-            const eff = typeof summary.remaining_usd === 'number' && Number.isFinite(summary.remaining_usd)
+            const balanceUsd = typeof summary.balance_usd === 'number' && Number.isFinite(summary.balance_usd)
+                ? summary.balance_usd
+                : null;
+            const remainingUsd = typeof summary.remaining_usd === 'number' && Number.isFinite(summary.remaining_usd)
                 ? summary.remaining_usd
-                : (typeof summary.balance_usd === 'number' && Number.isFinite(summary.balance_usd)
-                    ? summary.balance_usd
-                    : null);
+                : null;
+            const eff = balanceUsd !== null ? balanceUsd : remainingUsd;
             if (eff !== null) {
                 balanceEl.textContent = '买家余额 ' + formatCatBalanceAmount(eff, currency);
                 balanceEl.dataset.tone = '';
@@ -2922,11 +2924,20 @@ function renderCatAccountSummary(summary) {
             subhint.textContent = '配置全局 CAT 买家 Key 后同步余额与路由偏好。';
         } else {
             const parts = [];
+            const balanceUsd = typeof summary.balance_usd === 'number' && Number.isFinite(summary.balance_usd)
+                ? summary.balance_usd
+                : null;
+            const remainingUsd = typeof summary.remaining_usd === 'number' && Number.isFinite(summary.remaining_usd)
+                ? summary.remaining_usd
+                : null;
             if (typeof summary.total_recharged_usd === 'number' && Number.isFinite(summary.total_recharged_usd)) {
                 parts.push('已充值 ' + formatCatBalanceAmount(summary.total_recharged_usd, currency));
             }
             if (typeof summary.used_usd === 'number' && Number.isFinite(summary.used_usd)) {
                 parts.push('已消费 ' + formatCatBalanceAmount(summary.used_usd, currency));
+            }
+            if (balanceUsd !== null && remainingUsd !== null && remainingUsd < balanceUsd - 0.005) {
+                parts.push('当前 Key 限额 ' + formatCatBalanceAmount(remainingUsd, currency));
             }
             if (summary.preferences_ok) {
                 if (Number.isFinite(summary.self_free_count)) parts.push('自有模型 ' + summary.self_free_count);
@@ -3212,12 +3223,14 @@ function renderRequestSettlement(account, message) {
 }
 
 let gatewayAccount;
-function readGatewayAccount() {
+function readGatewayAccount(force = false) {
     const binding = bindingIdentity(nodeSnapshot?.binding);
-    if (!gatewayAccount || gatewayAccount.binding !== binding) gatewayAccount = { binding };
+    if (force || !gatewayAccount || gatewayAccount.binding !== binding) {
+        gatewayAccount = { binding };
+    }
     const entry = gatewayAccount;
     if (!entry.pending) {
-        entry.pending = api('/api/earnings', undefined, AbortSignal.timeout(16000)).then(account => {
+        const req = api('/api/earnings', undefined, AbortSignal.timeout(16000)).then(account => {
             if (entry !== gatewayAccount || entry.binding !== bindingIdentity(nodeSnapshot?.binding)) {
                 return account;
             }
@@ -3233,7 +3246,10 @@ function readGatewayAccount() {
                 }
             }
             return account;
-        }).finally(() => { entry.pending = null; });
+        }).finally(() => {
+            if (entry.pending === req) entry.pending = null;
+        });
+        entry.pending = req;
     }
     return entry.pending;
 }
@@ -3266,16 +3282,18 @@ function showLedgerAccount(account, binding, received) {
     renderLedger();
 }
 
-async function loadGatewayAccount(destination) {
+let gatewayAccountLoadSeq = 0;
+async function loadGatewayAccount(destination, force = false) {
     const quotes = destination === 'quotes';
     const button = quotes ? null : $('#load-earnings');
-    if (button?.disabled) return;
+    if (!force && button?.disabled) return;
+    const loadSeq = quotes ? 0 : ++gatewayAccountLoadSeq;
     if (button) button.disabled = true;
     try {
         const binding = nodeSnapshot?.binding;
         const nodeId = binding?.node_id;
         if (!nodeId) throw Error('请先前往「节点绑定」绑定节点。');
-        const account = await readGatewayAccount();
+        const account = await readGatewayAccount(force);
         if (bindingIdentity(nodeSnapshot?.binding) !== bindingIdentity(binding)) return;
         if (quotes) {
             cacheOrderApprovals(reviewedModels(binding), account, nodeId);
@@ -3283,12 +3301,18 @@ async function loadGatewayAccount(destination) {
             if (nodeSnapshot) renderDiscovered(nodeSnapshot);
             return;
         }
+        if (loadSeq !== gatewayAccountLoadSeq) return;
         showLedgerAccount(account, bindingIdentity(binding), gatewayAccount.received);
         return account;
     } catch (error) {
-        if (!quotes) throw error;
+        if (!quotes) {
+            if (loadSeq !== gatewayAccountLoadSeq) return;
+            throw error;
+        }
     } finally {
-        if (button) button.disabled = !nodeSnapshot?.binding?.node_id;
+        if (button && (quotes || loadSeq === gatewayAccountLoadSeq)) {
+            button.disabled = !nodeSnapshot?.binding?.node_id;
+        }
     }
 }
 
@@ -3389,24 +3413,28 @@ function updateBillingOnEntry() {
     if (binding) void refreshEarnings();
 }
 
-function refreshEarnings() {
-    if (earningsRefresh) return earningsRefresh;
+function refreshEarnings(force = false) {
+    const isForce = force === true;
+    if (earningsRefresh && !isForce) return earningsRefresh;
     ledgerChecked = Date.now();
     const binding = bindingIdentity(nodeSnapshot?.binding);
     if (billingRequest?.binding === binding) renderRequestSettlement(null, '正在查询网关…');
-    earningsRefresh = loadGatewayAccount('earnings').then(account => {
+    const req = loadGatewayAccount('earnings', isForce).then(account => {
         if (account && billingRequest?.binding === binding) {
             renderRequestSettlement(account, '本次查询未返回这笔请求，请稍后刷新账单。');
         }
+        return account;
     }).catch(error => {
+        if (earningsRefresh !== req) return;
         if (billingRequest?.binding === binding) renderRequestSettlement(null, error.message);
         if (bindingIdentity(nodeSnapshot?.binding) === binding) $('#pending-earnings').textContent = (ledgerSnapshot ? '刷新失败，显示上次读取的数据。' : '') + error.message;
     }).finally(() => {
-        earningsRefresh = null;
+        if (earningsRefresh === req) earningsRefresh = null;
         const currentBinding = bindingIdentity(nodeSnapshot?.binding);
-        if (currentBinding && currentBinding !== binding && (currentPage === 'billing' || billingRequest?.binding === currentBinding)) void refreshEarnings();
+        if (earningsRefresh === null && currentBinding && currentBinding !== binding && (currentPage === 'billing' || billingRequest?.binding === currentBinding)) void refreshEarnings();
     });
-    return earningsRefresh;
+    earningsRefresh = req;
+    return req;
 }
 
 function selectLedger(view) {
@@ -3428,7 +3456,9 @@ document.querySelectorAll('[data-ledger-view]').forEach(button => {
 $('#ledger-bind').onclick = () => {
     openBindingSettings();
 };
-$('#load-earnings').onclick = refreshEarnings;
+$('#load-earnings').onclick = () => {
+    void refreshEarnings();
+};
 
 // Seller Self-Service Withdrawal (Inline Confirmation — never window.confirm)
 let withdrawBusy = false;
@@ -3448,18 +3478,20 @@ function withdrawableNanosOf(account) {
 
 function invoiceEffectiveNanos(inv) {
     if (!inv || typeof inv !== 'object') return 0;
-    const hasSettlement = inv.settlement_nanos !== undefined
-        && inv.settlement_nanos !== null
-        && Number.isFinite(Number(inv.settlement_nanos));
-    const raw = hasSettlement ? Number(inv.settlement_nanos) : Number(inv.amount_nanos);
+    const settlementRaw = inv.settlement_nanos;
+    const settlement = typeof settlementRaw === 'number'
+        ? settlementRaw
+        : (settlementRaw !== undefined && settlementRaw !== null && settlementRaw !== '' ? Number(settlementRaw) : NaN);
+    const hasSettlement = Number.isFinite(settlement) && settlement > 0;
+    const raw = hasSettlement ? settlement : Number(inv.amount_nanos);
     return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
 }
 
 function inPayoutNanosOf(account) {
     if (!account || typeof account !== 'object') return 0;
-    if (account.in_payout_nanos !== undefined && account.in_payout_nanos !== null && Number.isFinite(Number(account.in_payout_nanos))) {
-        const n = Number(account.in_payout_nanos);
-        return n > 0 ? Math.floor(n) : 0;
+    const raw = account.in_payout_nanos;
+    if (typeof raw === 'number' && Number.isFinite(raw)) {
+        return raw > 0 ? Math.floor(raw) : 0;
     }
     const invoices = Array.isArray(account.invoices) ? account.invoices : [];
     return invoices.reduce((sum, inv) => {
@@ -3473,9 +3505,9 @@ function inPayoutNanosOf(account) {
 
 function totalPaidNanosOf(account) {
     if (!account || typeof account !== 'object') return 0;
-    if (account.total_paid_nanos !== undefined && account.total_paid_nanos !== null && Number.isFinite(Number(account.total_paid_nanos))) {
-        const n = Number(account.total_paid_nanos);
-        return n > 0 ? Math.floor(n) : 0;
+    const raw = account.total_paid_nanos;
+    if (typeof raw === 'number' && Number.isFinite(raw)) {
+        return raw > 0 ? Math.floor(raw) : 0;
     }
     const invoices = Array.isArray(account.invoices) ? account.invoices : [];
     return invoices.reduce((sum, inv) => {
@@ -3497,10 +3529,12 @@ function previewSettlementNanos(withdrawableNanos, currency) {
 function renderInvoiceAmountCell(item) {
     const currency = item?.currency || accountCurrency(ledgerSnapshot);
     const amountNanos = Number(item?.amount_nanos);
-    const hasSettlement = item?.settlement_nanos !== undefined
-        && item?.settlement_nanos !== null
-        && Number.isFinite(Number(item.settlement_nanos));
-    const settlementNanos = hasSettlement ? Number(item.settlement_nanos) : null;
+    const settlementRaw = item?.settlement_nanos;
+    const settlementNum = typeof settlementRaw === 'number'
+        ? settlementRaw
+        : (settlementRaw !== undefined && settlementRaw !== null && settlementRaw !== '' ? Number(settlementRaw) : NaN);
+    const hasSettlement = Number.isFinite(settlementNum) && settlementNum > 0;
+    const settlementNanos = hasSettlement ? settlementNum : null;
     const status = String(item?.status || '').trim().toLowerCase();
     const showPaidPrefix = hasSettlement && status !== 'void';
     const hasCarryover = hasSettlement
@@ -3755,11 +3789,13 @@ $('#withdraw-confirm-submit')?.addEventListener('click', async () => {
         const invoiceObj = created?.invoice || created || {};
         const invoiceId = invoiceObj.id || '';
         const currency = invoiceObj.currency || accountCurrency(ledgerSnapshot);
-        const hasSettlement = invoiceObj.settlement_nanos !== undefined
-            && invoiceObj.settlement_nanos !== null
-            && Number.isFinite(Number(invoiceObj.settlement_nanos));
+        const settlementRaw = invoiceObj.settlement_nanos;
+        const settlementNum = typeof settlementRaw === 'number'
+            ? settlementRaw
+            : (settlementRaw !== undefined && settlementRaw !== null && settlementRaw !== '' ? Number(settlementRaw) : NaN);
+        const hasSettlement = Number.isFinite(settlementNum) && settlementNum > 0;
         const settlementNanos = hasSettlement
-            ? Number(invoiceObj.settlement_nanos)
+            ? settlementNum
             : previewSettlementNanos(withdrawableNanosOf(ledgerSnapshot), currency);
         const amountNanos = Number.isFinite(Number(invoiceObj.amount_nanos))
             ? Number(invoiceObj.amount_nanos)
@@ -3773,7 +3809,7 @@ $('#withdraw-confirm-submit')?.addEventListener('click', async () => {
         const detail = [invoiceId ? ('账单 ' + invoiceId) : '', primaryText].filter(Boolean).join(' · ');
         setWithdrawFeedback('✓ 提现申请已提交' + (detail ? '（' + detail + carryoverNote + '）' : '') + '，等待平台审核付款。', 'ok');
         selectLedger('earnings');
-        await refreshEarnings();
+        await refreshEarnings(true);
     } catch (error) {
         setWithdrawFeedback('提现申请未完成：' + (error?.message || String(error)), 'error');
     } finally {
