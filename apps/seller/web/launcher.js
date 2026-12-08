@@ -1576,6 +1576,13 @@
             }
         },
         sync,
+        refresh() {
+            if (latestSnapshot) sync(latestSnapshot);
+            updateActionButtons();
+            if (isRemoteTarget() || projectDirInput.value.trim()) {
+                void refreshPreview();
+            }
+        },
         onShow() {
             updateActionButtons();
             if (!isRemoteTarget()) {
@@ -1584,6 +1591,7 @@
             if (isRemoteTarget() || projectDirInput.value.trim()) {
                 void refreshPreview();
             }
+            void window.modelcatConnections?.autoRefreshCatPlatformConnections?.();
         },
     };
 })();

@@ -2953,6 +2953,9 @@ async function loadCatAccountSummary() {
         const res = await api('/api/cat-platform/account-summary');
         if (seq !== catAccountSummarySeq) return null;
         renderCatAccountSummary(res);
+        if (res?.models_synced) {
+            void refresh().catch(() => {});
+        }
         return res;
     } catch (error) {
         if (seq !== catAccountSummarySeq) return null;
@@ -3509,7 +3512,11 @@ function showPage(tab, focus = false, fromHost = false, traceReturn = false) {
         if (requestsView === 'usage') window.modelcatVisuals.renderCharts(nodeSnapshot);
         void window.modelcatHistory.load();
     }
-    if (tab === 'local') window.modelcatLauncher?.onShow();
+    if (tab === 'models') window.modelcatConnections?.onShow?.();
+    if (tab === 'local') {
+        window.modelcatLauncher?.onShow();
+        window.modelcatConnections?.autoRefreshCatPlatformConnections?.();
+    }
     if (tab === 'network' && token) {
         void loadCatRelaySettings(true);
         if (!embedded) void loadSoftwareUpdateStatus(false);
@@ -3970,15 +3977,35 @@ if (token) {
 }
 setInterval(() => { if (token && config) refresh().catch(() => {}); }, 10000);
 
+let workspaceHidden = false;
+function isCatAutoRefreshTabActive() {
+    return Boolean(token)
+        && !workspaceHidden
+        && document.visibilityState === 'visible'
+        && (currentPage === 'models' || currentPage === 'local');
+}
+function triggerCatAutoRefreshIfActive() {
+    if (!isCatAutoRefreshTabActive()) return;
+    void window.modelcatConnections?.autoRefreshCatPlatformConnections?.();
+}
+window.addEventListener('focus', triggerCatAutoRefreshIfActive);
+document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') triggerCatAutoRefreshIfActive();
+});
+setInterval(triggerCatAutoRefreshIfActive, 60_000);
+
 if (embedded) {
     window.addEventListener('message', event => {
         if (event.source !== parent || !['tauri://localhost', 'null'].includes(event.origin)) return;
         const message = event.data;
         if (message?.type === 'arrival-complete') {
+            workspaceHidden = false;
             document.body.removeAttribute('data-workspace-arriving');
             parent.postMessage({ type: 'arrival-visible' }, '*');
             if (message.focus && currentPage === 'overview') $('#page-title').focus({ preventScroll: true });
+            triggerCatAutoRefreshIfActive();
         } else if (message?.type === 'workspace-hidden') {
+            workspaceHidden = true;
             maskLocalKey();
             setUnlockTokenVisible(false);
             setCatRelayKeyVisible(false);
@@ -3987,6 +4014,8 @@ if (embedded) {
             if (configDialog?.open) configDialog.close();
             window.modelcatConnections?.dismissEditor?.();
             window.modelcatHistory.dismissDetail();
+        } else if (message?.type === 'window-focus') {
+            triggerCatAutoRefreshIfActive();
         } else if (message?.type === 'runtime') {
             window.dispatchEvent(new CustomEvent('modelcat-runtime', { detail: message.health }));
         } else if (message?.type === 'focus' && message.page === currentPage) {
@@ -4014,10 +4043,20 @@ if (embedded) {
                 if (currentPage === 'network' && token) void loadCatRelaySettings(true);
             }
         } else if (message?.type === 'page') {
+            const wasHidden = workspaceHidden;
+            workspaceHidden = false;
             const resolvedId = navigation.resolvePageId ? navigation.resolvePageId(message.page, 'overview') : message.page;
             const destination = navigation.pageFor(resolvedId);
             if (destination?.id === 'overview' || (destination && !destination.host)) {
+                const samePage = destination.id === currentPage;
                 showPage(destination.id, false, true);
+                if (wasHidden && samePage) {
+                    if (destination.id === 'models') window.modelcatConnections?.onShow?.();
+                    if (destination.id === 'local') {
+                        window.modelcatLauncher?.onShow?.();
+                        window.modelcatConnections?.autoRefreshCatPlatformConnections?.();
+                    }
+                }
                 parent.postMessage({ type: 'page-ready', page: destination.id, focus: message.focus === true, restore: message.restore }, '*');
             }
         }

@@ -456,6 +456,7 @@ pub(crate) struct CatPlatformRemoteSummary {
     pub(crate) allow_paid_fallback: Option<bool>,
     pub(crate) self_free_count: usize,
     pub(crate) market_paid_count: usize,
+    pub(crate) models: Option<Vec<CatModel>>,
 }
 
 async fn read_bounded_json_response(response: reqwest::Response, max_bytes: usize) -> Option<Value> {
@@ -561,6 +562,7 @@ pub(crate) fn parse_cat_platform_remote_summary(
             }
         }
         models_currency = parse_valid_currency(v);
+        summary.models = parse_buyer_models_value(v).ok();
     }
 
     if let Some(cur) = balance_currency.or(models_currency) {
@@ -608,6 +610,65 @@ pub(crate) async fn fetch_cat_platform_remote_summary(
         balance_json.as_ref(),
         models_json.as_ref(),
     ))
+}
+
+pub(crate) async fn sync_global_cat_platform_models(
+    app: &App,
+    gateway_origin: &str,
+    fetched_api_key: &str,
+    cat_models: &[CatModel],
+) -> bool {
+    let Ok(normalized_origin) = crate::cat_relay::validate_gateway_url(gateway_origin) else {
+        return false;
+    };
+    let _guard = app.connection_setup.lock().await;
+    let cfg = app.config.read().await.clone();
+    let (effective_gateway, _, _) = app.resolve_global_cat_relay(&cfg).await;
+    if effective_gateway != normalized_origin {
+        return false;
+    }
+    let current_global_key = app
+        .global_cat_key_for_origin(&normalized_origin, &effective_gateway)
+        .ok()
+        .flatten();
+    if current_global_key.as_deref() != Some(fetched_api_key) {
+        return false;
+    }
+    let Ok(mut entries) = saved() else {
+        return false;
+    };
+    let next_models: Vec<String> = cat_models.iter().map(|m| m.model.clone()).collect();
+    let mut changed = false;
+    for entry in &mut entries {
+        if entry.protocol != Protocol::CatPlatform
+            || !entry.enabled
+            || entry.cat_key_mode != CatKeyMode::Global
+        {
+            continue;
+        }
+        let Ok(entry_origin) = crate::cat_relay::validate_gateway_url(&entry.base) else {
+            continue;
+        };
+        if entry_origin != normalized_origin {
+            continue;
+        }
+        if entry.cat_models != cat_models || entry.models != next_models {
+            entry.models = next_models.clone();
+            entry.cat_models = cat_models.to_vec();
+            changed = true;
+        }
+    }
+    if changed {
+        if let Err(err) = persist(&entries) {
+            tracing::warn!(
+                gateway = %normalized_origin,
+                error = %err,
+                "failed to persist synced global CAT platform models"
+            );
+            return false;
+        }
+    }
+    changed
 }
 
 pub(crate) fn cat_model_use_kind(model: &CatModel) -> UseKind {
@@ -707,6 +768,10 @@ fn extract_cat_wires(row: &Value) -> Vec<String> {
 fn parse_buyer_models_payload(data: &[u8]) -> Result<Vec<CatModel>> {
     let listing: Value = serde_json::from_slice(data)
         .map_err(|_| anyhow!("CAT 平台返回的模型目录格式不受支持"))?;
+    parse_buyer_models_value(&listing)
+}
+
+fn parse_buyer_models_value(listing: &Value) -> Result<Vec<CatModel>> {
     let top_currency = listing
         .get("currency")
         .and_then(Value::as_str)

@@ -620,6 +620,9 @@ function skipWorkspaceArrival() {
 }
 
 window.addEventListener('blur', skipWorkspaceArrival);
+window.addEventListener('focus', () => {
+    if (guestReady && usesGuest(page)) sendToGuest({ type: 'window-focus' });
+});
 document.addEventListener('visibilitychange', () => {
     if (document.hidden) skipWorkspaceArrival();
 });

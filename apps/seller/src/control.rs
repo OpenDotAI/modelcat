@@ -893,6 +893,7 @@ async fn cat_platform_account_summary(
         private_bridge_enabled_count,
         gateway_url,
         maybe_key,
+        used_global_key,
     ) = if let Some(conn_id) = query
         .connection_id
         .as_deref()
@@ -934,6 +935,7 @@ async fn cat_platform_account_summary(
             Ok(normalized) => normalized,
             Err(reason) => return error(reason),
         };
+        let is_global_key = conn.cat_key_mode == connections::CatKeyMode::Global;
         // Skip remote CAT fetch when connection is disabled.
         let key = if conn.enabled {
             // Strictly honors Global vs Override and origin isolation; never falls back to binding.node_secret.
@@ -951,6 +953,7 @@ async fn cat_platform_account_summary(
             private_bridge_enabled_count,
             origin,
             key,
+            is_global_key,
         )
     } else {
         let _mut_guard = app.mutation.lock().await;
@@ -983,17 +986,33 @@ async fn cat_platform_account_summary(
             private_bridge_enabled_count,
             effective_gateway,
             key,
+            true,
         )
     };
 
-    let (configured, remote) = if let Some(api_key) = maybe_key {
+    let (configured, remote, models_synced) = if let Some(api_key) = maybe_key {
         let fetched = connections::fetch_cat_platform_remote_summary(&gateway_url, &api_key)
             .await
             .unwrap_or_else(|_| connections::CatPlatformRemoteSummary {
                 currency: "USD".to_owned(),
                 ..Default::default()
             });
-        (true, fetched)
+        let synced = if used_global_key {
+            if let Some(cat_models) = fetched.models.as_deref() {
+                connections::sync_global_cat_platform_models(
+                    &app,
+                    &gateway_url,
+                    &api_key,
+                    cat_models,
+                )
+                .await
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        (true, fetched, synced)
     } else {
         (
             false,
@@ -1001,6 +1020,7 @@ async fn cat_platform_account_summary(
                 currency: "USD".to_owned(),
                 ..Default::default()
             },
+            false,
         )
     };
 
@@ -1018,6 +1038,7 @@ async fn cat_platform_account_summary(
         "allow_paid_fallback": remote.allow_paid_fallback,
         "self_free_count": remote.self_free_count,
         "market_paid_count": remote.market_paid_count,
+        "models_synced": models_synced,
         "bound": bound,
         "bound_node_id": bound_node_id,
         "bound_gateway_url": bound_gateway_url,

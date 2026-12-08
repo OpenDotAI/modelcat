@@ -573,8 +573,77 @@
 
     const CAT_SUMMARY_TTL_MS = 60_000;
     const CAT_SUMMARY_ERROR_BACKOFF_MS = 5_000;
+    const CAT_AUTO_REFRESH_COOLDOWN_MS = 20_000;
     const catAccountSummaries = new Map();
+    const catLastRefreshAt = new Map();
+    const catAutoRefreshing = new Set();
     let catSummarySeq = 0;
+    let hasSyncedConnections = false;
+    let pendingAutoRefreshOnSync = false;
+
+    function catConnectionSignature(conn) {
+        if (!conn) return '';
+        return JSON.stringify({
+            models: Array.isArray(conn.models) ? conn.models : [],
+            base: conn.base || '',
+            cat_key_mode: conn.cat_key_mode || '',
+            cat_key_masked: conn.cat_key_masked || '',
+            enabled: conn.enabled !== false,
+        });
+    }
+
+    async function autoRefreshCatPlatformConnections({ force = false } = {}) {
+        if (!api) return false;
+        if (!hasSyncedConnections) {
+            pendingAutoRefreshOnSync = true;
+            return false;
+        }
+        const targets = connections.filter(conn => isCatPlatform(conn) && conn.enabled !== false);
+        if (!targets.length) return false;
+
+        const now = Date.now();
+        let anyChanged = false;
+        const tasks = [];
+
+        for (const conn of targets) {
+            if (checking.has(conn.id) || catAutoRefreshing.has(conn.id)) continue;
+            const lastAt = catLastRefreshAt.get(conn.id) || 0;
+            if (!force && lastAt && (now - lastAt) < CAT_AUTO_REFRESH_COOLDOWN_MS) continue;
+
+            const prevSig = catConnectionSignature(conn);
+            catAutoRefreshing.add(conn.id);
+            tasks.push((async () => {
+                try {
+                    const updated = await api(
+                        '/api/connections/' + conn.id + '/refresh',
+                        {},
+                        typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(10_000) : undefined
+                    );
+                    if (updated && catConnectionSignature(updated) !== prevSig) {
+                        anyChanged = true;
+                    }
+                } catch {
+                    // Silent background refresh: never spam error toasts on transient offline/network errors.
+                } finally {
+                    catLastRefreshAt.set(conn.id, Date.now());
+                    catAutoRefreshing.delete(conn.id);
+                }
+            })());
+        }
+
+        if (!tasks.length) return false;
+        await Promise.all(tasks);
+
+        if (anyChanged) {
+            try {
+                await refresh?.();
+            } catch {}
+            try {
+                window.modelcatLauncher?.refresh?.();
+            } catch {}
+        }
+        return anyChanged;
+    }
 
     function formatCatBalanceAmount(amount, currency, includeCodeForUsd = false) {
         const cur = String(currency || 'USD').trim().toUpperCase() || 'USD';
@@ -687,6 +756,12 @@
                 seq,
             });
             updateRenderedCatSummaryPills(connectionId);
+            if (data?.models_synced) {
+                if (latestConn && isCatPlatform(latestConn) && latestConn.cat_key_mode !== 'override') {
+                    catLastRefreshAt.set(connectionId, Date.now());
+                }
+                void refresh?.().catch(() => {});
+            }
             return data;
         } catch {
             const cur = catAccountSummaries.get(connectionId);
@@ -1053,6 +1128,9 @@
                 renderConnections();
                 try {
                     await api('/api/connections/' + connection.id + '/check', {});
+                    if (isCatPlatform(connection)) {
+                        catLastRefreshAt.set(connection.id, Date.now());
+                    }
                     if (isCatPlatform(connection) && connection.enabled !== false) {
                         void ensureCatAccountSummary(connection.id, true);
                     }
@@ -1079,6 +1157,8 @@
                         testResults.delete(connection.id);
                         catSummarySeq++;
                         catAccountSummaries.delete(connection.id);
+                        catLastRefreshAt.delete(connection.id);
+                        catAutoRefreshing.delete(connection.id);
                         clearRenderedCatSummaryPills(connection.id);
                         await refresh();
                         confirmChange('已移除 ' + connection.label);
@@ -3714,6 +3794,7 @@
             catRelayPrefetched = false;
             catSummarySeq++;
             catAccountSummaries.clear();
+            catLastRefreshAt.clear();
             clearRenderedCatSummaryPills();
             for (const conn of connections) {
                 if (isCatPlatform(conn) && conn.enabled !== false) void ensureCatAccountSummary(conn.id, true);
@@ -3721,6 +3802,10 @@
             if (wizard.open && egressModeSelect.value === 'cat_relay') {
                 void loadDrawerCatRelay(true);
             }
+        },
+        autoRefreshCatPlatformConnections,
+        onShow(opts = {}) {
+            void autoRefreshCatPlatformConnections(opts);
         },
         showSource,
         openAdd,
@@ -3734,6 +3819,7 @@
             if (trialDrawer.open) trialPanel.close(false);
         },
         sync(items, records, opts = {}) {
+            hasSyncedConnections = true;
             const nextOauthMarket = Boolean(opts?.oauthMarketAllowed);
             const next = JSON.stringify([nextOauthMarket, items]);
             if (next !== signature) {
@@ -3749,6 +3835,10 @@
             if (!catRelayPrefetched && api) {
                 catRelayPrefetched = true;
                 void prefetchCatRelayReady(false);
+            }
+            if (pendingAutoRefreshOnSync) {
+                pendingAutoRefreshOnSync = false;
+                void autoRefreshCatPlatformConnections();
             }
         },
         activity(items, recent) {

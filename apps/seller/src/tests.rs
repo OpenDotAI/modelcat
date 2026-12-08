@@ -8362,3 +8362,267 @@ fn personal_only_enforces_pause_blocks_public_jobs_and_allows_private_bridge_tog
         });
     });
 }
+
+#[test]
+fn cat_platform_account_summary_syncs_global_models_and_preserves_override() {
+    crate::testenv::with_temp_data_dir("cat-summary-model-sync", || {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            use crate::state::App;
+            use axum::{
+                body::Body,
+                http::{HeaderMap, Request, StatusCode},
+                response::IntoResponse,
+                routing::get,
+                Json, Router,
+            };
+            use serde_json::{json, Value};
+            use std::sync::{
+                atomic::{AtomicUsize, Ordering},
+                Arc,
+            };
+            use tower::ServiceExt;
+
+            let phase = Arc::new(AtomicUsize::new(0));
+            let phase_models = Arc::clone(&phase);
+
+            let gw_router = Router::new()
+                .route(
+                    "/market/api/balance",
+                    get(|| async {
+                        Json(json!({
+                            "currency": "USD",
+                            "balance_usd": 25.0,
+                            "remaining": 20.0
+                        }))
+                        .into_response()
+                    }),
+                )
+                .route(
+                    "/market/api/buyer/models",
+                    get(move |headers: HeaderMap| {
+                        let phase_ref = Arc::clone(&phase_models);
+                        async move {
+                            let auth = headers
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("");
+                            if auth == "Bearer sk-override-key-999" {
+                                return Json(json!({
+                                    "currency": "USD",
+                                    "allow_paid_fallback": true,
+                                    "self_free": [],
+                                    "market_paid": [
+                                        {"id": "override-live-model", "canonical_model": "override-live-model", "wire": "responses"}
+                                    ]
+                                }))
+                                .into_response();
+                            }
+                            if auth != "Bearer sk-global-key-111" {
+                                return StatusCode::UNAUTHORIZED.into_response();
+                            }
+                            match phase_ref.load(Ordering::SeqCst) {
+                                0 => Json(json!({
+                                    "currency": "USD",
+                                    "allow_paid_fallback": true,
+                                    "self_free": [],
+                                    "market_paid": []
+                                }))
+                                .into_response(),
+                                _ => Json(json!({
+                                    "currency": "USD",
+                                    "allow_paid_fallback": true,
+                                    "self_free": [
+                                        {"id": "my/gpt-5.4", "canonical_model": "gpt-5.4", "wire": "responses"}
+                                    ],
+                                    "market_paid": [
+                                        {"id": "claude-sonnet-4", "canonical_model": "claude-sonnet-4", "wire": "messages", "ask_input_micros_per_m": 3000000, "ask_output_micros_per_m": 15000000},
+                                        {"id": "gemini-2.5-pro", "canonical_model": "gemini-2.5-pro", "wire": "gemini"}
+                                    ]
+                                }))
+                                .into_response(),
+                            }
+                        }
+                    }),
+                );
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, gw_router).await;
+            });
+
+            let app = App::open().await.unwrap();
+            {
+                let mut cfg = app.config.write().await;
+                cfg.cat_relay.gateway_url = origin.clone();
+            }
+            crate::keychain::set(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF, "sk-global-key-111")
+                .unwrap();
+            crate::keychain::set(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF, &origin)
+                .unwrap();
+
+            crate::keychain::set(
+                "node.model_connections",
+                &json!([
+                    {
+                        "id": "cat-global-1",
+                        "label": "CAT 平台",
+                        "base": origin,
+                        "protocol": "cat_platform",
+                        "models": [],
+                        "cat_models": [],
+                        "key": "",
+                        "cat_key_mode": "global",
+                        "enabled": true,
+                        "private_bridge_enabled": false
+                    },
+                    {
+                        "id": "cat-override-1",
+                        "label": "CAT 独立买家",
+                        "base": origin,
+                        "protocol": "cat_platform",
+                        "models": ["override-cached-model"],
+                        "cat_models": [
+                            {
+                                "route_id": "market_paid:override-cached-model:responses",
+                                "model": "override-cached-model",
+                                "invoke_model": "override-cached-model",
+                                "wire": "responses",
+                                "source": "market_paid",
+                                "online": true,
+                                "available": true,
+                                "currency": "USD"
+                            }
+                        ],
+                        "key": "",
+                        "cat_key_mode": "override",
+                        "enabled": true,
+                        "private_bridge_enabled": false
+                    }
+                ])
+                .to_string(),
+            )
+            .unwrap();
+            crate::keychain::set(
+                &crate::connections::cat_platform_key_ref("cat-override-1"),
+                "sk-override-key-999",
+            )
+            .unwrap();
+
+            let router = crate::control::router(Arc::clone(&app));
+
+            // 1. Phase 0: 0 online models -> no change needed, models_synced is false.
+            let resp0 = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/cat-platform/account-summary")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp0.status(), StatusCode::OK);
+            let v0: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp0.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(v0["models_synced"], json!(false));
+            assert_eq!(v0["self_free_count"], json!(0));
+            assert_eq!(v0["market_paid_count"], json!(0));
+
+            let global_before = crate::connections::find_by_id("cat-global-1").unwrap();
+            assert!(global_before.cat_models.is_empty());
+
+            // 2. Phase 1: CAT gateway now serves 3 online models (1 self_free + 2 market_paid).
+            phase.store(1, Ordering::SeqCst);
+            let resp1 = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/cat-platform/account-summary")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp1.status(), StatusCode::OK);
+            let v1: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp1.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(v1["models_synced"], json!(true));
+            assert_eq!(v1["self_free_count"], json!(1));
+            assert_eq!(v1["market_paid_count"], json!(2));
+
+            let global_after = crate::connections::find_by_id("cat-global-1").unwrap();
+            assert_eq!(global_after.cat_models.len(), 3);
+            assert_eq!(
+                global_after.models,
+                vec![
+                    "gpt-5.4".to_owned(),
+                    "claude-sonnet-4".to_owned(),
+                    "gemini-2.5-pro".to_owned()
+                ]
+            );
+            assert_eq!(global_after.cat_models[0].invoke_model, "my/gpt-5.4");
+
+            // Override-key connection MUST NOT be overwritten!
+            let override_after = crate::connections::find_by_id("cat-override-1").unwrap();
+            assert_eq!(override_after.models, vec!["override-cached-model".to_owned()]);
+            assert_eq!(override_after.cat_models.len(), 1);
+            assert_eq!(override_after.cat_models[0].model, "override-cached-model");
+
+            // 3. Repeat in phase 1 -> models unchanged, models_synced is false (no redundant write).
+            let resp2 = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/cat-platform/account-summary")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp2.status(), StatusCode::OK);
+            let v2: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp2.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(v2["models_synced"], json!(false));
+
+            // 4. Querying summary for the override connection MUST NOT mutate global or override cached models.
+            let resp3 = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/cat-platform/account-summary?connection_id=cat-override-1")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp3.status(), StatusCode::OK);
+            let v3: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp3.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(v3["models_synced"], json!(false));
+            let global_still = crate::connections::find_by_id("cat-global-1").unwrap();
+            assert_eq!(global_still.cat_models.len(), 3);
+            let override_still = crate::connections::find_by_id("cat-override-1").unwrap();
+            assert_eq!(override_still.models, vec!["override-cached-model".to_owned()]);
+
+            server.abort();
+        });
+    });
+}
