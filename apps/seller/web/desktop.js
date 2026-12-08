@@ -3029,7 +3029,9 @@ function resetHostCatAccountWalletDom(balanceText = '尚未读取', subhintText 
     if (modelStatsEl) modelStatsEl.hidden = true;
     if (pillEl) {
         pillEl.replaceChildren();
-        pillEl.title = '';
+        pillEl.removeAttribute('title');
+        delete pillEl.dataset.tooltip;
+        delete pillEl.dataset.tipOpen;
         pillEl.removeAttribute('aria-label');
         pillEl.hidden = true;
     }
@@ -3144,7 +3146,9 @@ function renderHostCatAccountSummary(summary) {
         setHostCatWalletCollapsed(true, '配置 CAT API Key 后可同步可用余额与消费记录');
         if (pillEl) {
             pillEl.replaceChildren();
-            pillEl.title = '';
+            pillEl.removeAttribute('title');
+            delete pillEl.dataset.tooltip;
+            delete pillEl.dataset.tipOpen;
             pillEl.removeAttribute('aria-label');
             pillEl.hidden = true;
         }
@@ -3194,20 +3198,24 @@ function renderHostCatAccountSummary(summary) {
         if (summary.preferences_ok && summary.allow_paid_fallback === false) {
             const tip = '当前仅使用自有私有模型，不会从 CAT 余额扣费（可在 CAT 控制台「私有通道」中开启）';
             pillEl.replaceChildren(document.createTextNode('未开启计费'), createCatPillInfoIcon());
-            pillEl.title = tip;
+            pillEl.removeAttribute('title');
+            pillEl.dataset.tooltip = tip;
             pillEl.setAttribute('aria-label', '未开启计费：' + tip);
             pillEl.dataset.tone = 'ok';
             pillEl.hidden = false;
         } else if (summary.preferences_ok && summary.allow_paid_fallback === true) {
             const tip = '当前允许使用 CAT 平台算力并按实际用量从余额扣费（可在 CAT 控制台「私有通道」中关闭）';
             pillEl.replaceChildren(document.createTextNode('按量计费中'), createCatPillInfoIcon());
-            pillEl.title = tip;
+            pillEl.removeAttribute('title');
+            pillEl.dataset.tooltip = tip;
             pillEl.setAttribute('aria-label', '按量计费中：' + tip);
             pillEl.dataset.tone = 'info';
             pillEl.hidden = false;
         } else {
             pillEl.replaceChildren();
-            pillEl.title = '';
+            pillEl.removeAttribute('title');
+            delete pillEl.dataset.tooltip;
+            delete pillEl.dataset.tipOpen;
             pillEl.removeAttribute('aria-label');
             pillEl.hidden = true;
         }
@@ -4326,6 +4334,31 @@ byId('apply-update-btn')?.addEventListener('click', async () => {
         resetHostUpdateConfirm();
         if (applyBtn) applyBtn.disabled = !hostUpdateReport?.can_apply;
     }
+});
+
+function closeAllTooltips(exceptEl = null) {
+    document.querySelectorAll('[data-tooltip][data-tip-open="true"]').forEach(el => {
+        if (el !== exceptEl) delete el.dataset.tipOpen;
+    });
+}
+
+document.addEventListener('click', event => {
+    const tipTrigger = event.target instanceof Element ? event.target.closest('[data-tooltip]') : null;
+    if (!tipTrigger || !tipTrigger.dataset.tooltip) {
+        closeAllTooltips();
+        return;
+    }
+    const willOpen = tipTrigger.dataset.tipOpen !== 'true';
+    closeAllTooltips(willOpen ? tipTrigger : null);
+    if (willOpen) {
+        tipTrigger.dataset.tipOpen = 'true';
+    } else {
+        delete tipTrigger.dataset.tipOpen;
+    }
+});
+
+document.addEventListener('keydown', event => {
+    if (event.key === 'Escape') closeAllTooltips();
 });
 
 if (window.__TAURI__?.core?.invoke) {

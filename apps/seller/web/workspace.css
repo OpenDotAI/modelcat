@@ -4302,17 +4302,21 @@ input, textarea { caret-color: var(--input-focus); }
     gap: .34rem;
 }
 .inline-info-tip {
+    position: relative;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     color: var(--muted);
-    opacity: .65;
-    cursor: help;
+    opacity: .68;
+    cursor: pointer;
+    user-select: none;
+    -webkit-user-select: none;
     border-radius: 999px;
     transition: opacity 140ms ease, color 140ms ease;
 }
 .inline-info-tip:hover,
-.inline-info-tip:focus-visible {
+.inline-info-tip:focus-visible,
+.inline-info-tip[data-tip-open="true"] {
     opacity: 1;
     color: var(--ink);
 }
@@ -5650,6 +5654,7 @@ button.primary.update-apply-btn[data-confirming="true"]:hover:not(:disabled) {
     font-weight: 540;
 }
 .cat-account-pill {
+    position: relative;
     display: inline-flex;
     align-items: center;
     gap: .32rem;
@@ -5663,7 +5668,59 @@ button.primary.update-apply-btn[data-confirming="true"]:hover:not(:disabled) {
     font-weight: 600;
     line-height: 1.35;
     white-space: nowrap;
-    cursor: help;
+    cursor: pointer;
+    user-select: none;
+    -webkit-user-select: none;
+}
+/* Custom instant tooltip for macOS WKWebView (native title tooltips are suppressed/delayed). */
+[data-tooltip]::after {
+    content: attr(data-tooltip);
+    position: absolute;
+    left: 0;
+    top: calc(100% + 8px);
+    z-index: 80;
+    width: max-content;
+    max-width: min(19rem, 72vw);
+    padding: .5rem .72rem;
+    border-radius: 9px;
+    border: 1px solid color-mix(in srgb, var(--ink) 14%, transparent);
+    background: #1d2630;
+    color: #f6f8fa;
+    font-size: .76rem;
+    font-weight: 450;
+    line-height: 1.48;
+    white-space: normal;
+    text-align: left;
+    box-shadow: 0 8px 24px rgba(15, 23, 42, .22);
+    opacity: 0;
+    visibility: hidden;
+    transform: translateY(-2px);
+    pointer-events: none;
+    transition: opacity 130ms ease, transform 130ms ease, visibility 130ms ease;
+}
+@media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) [data-tooltip]::after {
+        background: #0f161f;
+        color: #eef3f8;
+        border-color: rgba(255, 255, 255, .14);
+        box-shadow: 0 10px 28px rgba(0, 0, 0, .48);
+    }
+}
+:root[data-theme="dark"] [data-tooltip]::after {
+    background: #0f161f;
+    color: #eef3f8;
+    border-color: rgba(255, 255, 255, .14);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, .48);
+}
+[data-tooltip]:hover::after,
+[data-tooltip]:focus-visible::after,
+[data-tooltip][data-tip-open="true"]::after {
+    opacity: 1;
+    visibility: visible;
+    transform: translateY(0);
+}
+[data-tooltip=""]::after {
+    display: none;
 }
 .cat-account-pill[data-tone="ok"] {
     border-color: color-mix(in srgb, var(--signal) 44%, var(--border));
