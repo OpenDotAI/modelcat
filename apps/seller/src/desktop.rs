@@ -41,11 +41,26 @@ fn sync_workspace_tools_menu_label(app: &tauri::AppHandle, is_legacy_vm: bool) {
 }
 
 fn show_main_window(app: &tauri::AppHandle) {
+    if app.state::<Arc<LocalHostState>>().is_exiting() {
+        return;
+    }
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
     }
+}
+
+fn hide_all_windows_for_quit(app: &tauri::AppHandle) {
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        for (label, window) in app_handle.webview_windows() {
+            let _ = window.hide();
+            if label != "main" {
+                let _ = window.close();
+            }
+        }
+    });
 }
 
 fn handle_desktop_quit(app: &tauri::AppHandle) {
@@ -55,8 +70,10 @@ fn handle_desktop_quit(app: &tauri::AppHandle) {
         return;
     }
     if !local_host.begin_exit() {
+        hide_all_windows_for_quit(app);
         return;
     }
+    hide_all_windows_for_quit(app);
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         local_host.shutdown_local_host().await;

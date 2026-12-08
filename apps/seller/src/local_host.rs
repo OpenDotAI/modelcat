@@ -523,6 +523,10 @@ impl LocalHostState {
         !self.exit_requested.swap(true, Ordering::SeqCst)
     }
 
+    pub fn is_exiting(&self) -> bool {
+        self.exit_requested.load(Ordering::SeqCst)
+    }
+
     pub async fn running_app(&self) -> Option<Arc<crate::state::App>> {
         self.running
             .lock()
@@ -684,7 +688,7 @@ impl LocalHostState {
             let result = axum::serve(listener, router)
                 .with_graceful_shutdown(async move {
                     draining.shutdown_requested.notified().await;
-                    let _ = tokio::time::timeout(Duration::from_secs(5), draining.drain()).await;
+                    let _ = tokio::time::timeout(Duration::from_millis(1500), draining.drain()).await;
                 })
                 .await;
             if let Err(error) = result {
@@ -957,20 +961,23 @@ async fn stop_running_server(mut srv: RunningLocalHost) {
     srv.pricing_handle.abort();
     srv.warmup_handle.abort();
     srv.gateway_handle.abort();
+    let _ = srv.gateway_handle.await;
+    // gateway_handle was aborted above, so mark the gateway connection drained before
+    // triggering App::drain(); otherwise drain() spins until timeout waiting for gateway.
+    srv.app.runtime.write().await.connection = "drained".into();
     srv.app.shutdown_requested.notify_one();
     let mut handle = srv.handle;
-    if tokio::time::timeout(Duration::from_secs(5), &mut handle)
+    if tokio::time::timeout(Duration::from_secs(1), &mut handle)
         .await
         .is_err()
     {
         handle.abort();
         let _ = handle.await;
     }
-    let _ = srv.gateway_handle.await;
     if let Some(stop_tx) = srv.stop_traffic.take() {
         let _ = stop_tx.send(());
     }
-    let _ = tokio::time::timeout(Duration::from_secs(2), srv.traffic_handle).await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), srv.traffic_handle).await;
 }
 
 #[cfg(test)]
@@ -1436,7 +1443,20 @@ mod tests {
                         "personal_only startup must preserve user's private_bridge_paused=true"
                     );
                 }
+                // Simulate an active gateway connection state: shutdown_local_host() must not
+                // spin for 5s in App::drain() after aborting gateway_handle.
+                running_app.runtime.write().await.connection = "connected".into();
+                let t0 = std::time::Instant::now();
                 state.shutdown_local_host().await;
+                assert!(
+                    t0.elapsed() < Duration::from_secs(2),
+                    "shutdown_local_host stalled for {:?}",
+                    t0.elapsed()
+                );
+                assert!(!state.is_exiting());
+                assert!(state.begin_exit());
+                assert!(state.is_exiting());
+                assert!(!state.begin_exit());
 
                 // 2. Mock an external unpaused channel-node on loopback with matching control.token.
                 //    LocalHostState must refuse to adopt it in BOTH start_local_host and active_workspace_api!
