@@ -109,20 +109,37 @@
         <!-- Card 1: CAT 网关与 API Key -->
         <section class="desktop-panel preference-group settings-section" id="host-cat-relay-panel" aria-labelledby="host-cat-relay-title">
             <div class="section-toolbar settings-section-toolbar">
-                <h2 class="section-title settings-section-title" id="host-cat-relay-title" data-icon="shield">CAT 网关与 API Key</h2>
-                <output id="host-cat-relay-status-badge" class="state-badge" data-state="idle">正在检查</output>
+                <div class="settings-title-group">
+                    <h2 class="section-title settings-section-title" id="host-cat-relay-title" data-icon="shield">CAT 网关与 API Key</h2>
+                    <output id="host-cat-relay-status-badge" class="state-badge" data-state="idle">正在检查</output>
+                </div>
+            </div>
+            <div id="host-cat-relay-ready-bar" class="host-cat-ready-bar" hidden>
+                <span id="host-cat-ready-gateway-summary" class="host-cat-gateway-summary">网关：token.opendot.pro（默认）</span>
+                <div class="controls host-cat-ready-actions">
+                    <button type="button" id="host-cat-relay-edit-btn" class="quiet-button host-cat-edit-btn">更换 Key</button>
+                    <button type="button" id="host-cat-relay-clear-key" class="quiet-button" data-confirming="false" hidden>清除 Key</button>
+                </div>
             </div>
             <form id="host-cat-relay-form">
                 <div class="form-field">
                     <div class="field-label-row">
-                        <label for="host-cat-relay-key-input">CAT API Key</label>
+                        <span class="field-label-group">
+                            <label for="host-cat-relay-key-input">CAT API Key</label>
+                            <span class="inline-info-tip" tabindex="0" role="img" title="加密保存在本机凭据库，绝不以明文存储或返回" aria-label="加密保存在本机凭据库，绝不以明文存储或返回">
+                                <svg class="inline-info-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true" focusable="false">
+                                    <circle cx="8" cy="8" r="6.5" stroke="currentColor" stroke-width="1.35"></circle>
+                                    <circle cx="8" cy="5.1" r=".85" fill="currentColor"></circle>
+                                    <path d="M8 7.4v3.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"></path>
+                                </svg>
+                            </span>
+                        </span>
                         <a id="host-cat-get-key-link" class="cat-portal-link" href="https://token.opendot.pro/market?view=buyer&tab=keys" target="_blank" rel="noopener noreferrer">获取 API Key ↗</a>
                     </div>
                     <div class="secret-input">
                         <input id="host-cat-relay-key-input" type="password" placeholder="粘贴 CAT API Key (sk-...)" autocomplete="off" autocapitalize="none" spellcheck="false">
                         <button type="button" id="host-cat-relay-key-toggle" class="quiet-button icon-button secret-toggle" data-icon="eye" aria-controls="host-cat-relay-key-input" aria-pressed="false" aria-label="显示 CAT API Key" title="显示 CAT API Key" hidden disabled></button>
                     </div>
-                    <small id="host-cat-relay-key-hint" class="field-hint">加密保存在本机凭据库，绝不以明文存储或返回。</small>
                 </div>
                 <div class="host-cat-gateway-bar">
                     <span id="host-cat-gateway-summary" class="host-cat-gateway-summary">网关：token.opendot.pro（默认）</span>
@@ -134,22 +151,25 @@
                     <small id="host-cat-relay-gateway-hint" class="field-hint">全局 CAT 网关地址，留空默认使用已绑定节点网关或 https://token.opendot.pro。</small>
                 </div>
                 <div class="host-cat-actions-row">
-                    <span id="host-cat-relay-save-status" class="cat-save-status" role="status"></span>
                     <div class="controls">
-                        <button type="button" id="host-cat-relay-clear-key" class="quiet-button" data-confirming="false" hidden>清除 Key</button>
+                        <button type="button" id="host-cat-relay-cancel-btn" class="quiet-button" hidden>取消</button>
                         <button type="submit" id="host-cat-relay-save-btn" class="primary" disabled>保存配置</button>
                     </div>
                 </div>
             </form>
+            <p id="host-cat-relay-save-status" class="cat-save-status host-cat-save-status" role="status"></p>
         </section>
 
         <!-- Card 2: CAT 账户余额 -->
         <section class="desktop-panel preference-group settings-section settings-wallet-card" id="host-cat-account-card" data-offline="true" aria-labelledby="host-cat-wallet-title">
             <div class="section-toolbar settings-section-toolbar">
-                <h2 class="section-title settings-section-title" id="host-cat-wallet-title" data-icon="shield">CAT 账户余额</h2>
+                <div class="settings-title-group">
+                    <h2 class="section-title settings-section-title" id="host-cat-wallet-title" data-icon="shield">CAT 账户余额</h2>
+                    <output id="host-cat-account-fallback-pill" class="cat-account-pill" data-tone="idle" hidden></output>
+                </div>
                 <div class="controls">
                     <a id="host-cat-account-portal-link" class="cat-portal-link" href="https://token.opendot.pro/market?view=account&tab=wallet" target="_blank" rel="noopener noreferrer">前往 CAT 充值 ↗</a>
-                    <button type="button" id="host-cat-account-refresh" class="quiet-button" data-icon="refresh" disabled>刷新状态</button>
+                    <button type="button" id="host-cat-account-refresh" class="quiet-button" data-icon="refresh" disabled><span class="btn-label">刷新状态</span></button>
                 </div>
             </div>
             <div class="settings-wallet-body">
@@ -168,10 +188,23 @@
                         <strong id="host-cat-wallet-used">—</strong>
                     </div>
                 </div>
-                <div id="host-cat-account-row-head" class="cat-account-row-head">
-                    <output id="host-cat-account-fallback-pill" class="cat-account-pill" data-tone="idle" hidden></output>
-                    <small id="host-cat-account-subhint" class="field-hint">配置 CAT API Key 后自动同步可用余额、已充值与已消费记录。</small>
+                <div id="host-cat-model-stats" class="cat-model-stats-grid" aria-label="可用模型概览" hidden>
+                    <div class="cat-model-stat-card">
+                        <div class="cat-model-stat-meta">
+                            <span class="cat-model-stat-label">自有私有模型</span>
+                            <span class="cat-model-stat-hint">私有通道直连</span>
+                        </div>
+                        <strong id="host-cat-self-free-count" class="cat-model-stat-value">—</strong>
+                    </div>
+                    <div class="cat-model-stat-card">
+                        <div class="cat-model-stat-meta">
+                            <span class="cat-model-stat-label">CAT 平台模型</span>
+                            <span class="cat-model-stat-hint">余额按量可用</span>
+                        </div>
+                        <strong id="host-cat-market-paid-count" class="cat-model-stat-value">—</strong>
+                    </div>
                 </div>
+                <small id="host-cat-account-subhint" class="field-hint cat-account-subhint" hidden></small>
             </div>
         </section>
     </div>
