@@ -119,6 +119,13 @@ pub struct UpdateCheckReport {
     pub error: Option<String>,
 }
 
+/// Optional parameters when checking for updates.
+#[derive(Clone, Debug, Default)]
+pub struct CheckOptions {
+    /// ModelCat's configured `config.upstream_proxy` (`"auto"`, `"off"`, or explicit proxy URL).
+    pub upstream_proxy: Option<String>,
+}
+
 /// Optional pinning & verification parameters when applying an update.
 #[derive(Clone, Debug)]
 pub struct ApplyOptions {
@@ -129,6 +136,8 @@ pub struct ApplyOptions {
     /// On macOS, verify staged `ModelCat.app` via `/usr/bin/codesign --verify --deep --strict`.
     /// Always `true` in production; may be set `false` only for synthetic mock-bundle tests.
     pub verify_codesign: bool,
+    /// ModelCat's configured `config.upstream_proxy` (`"auto"`, `"off"`, or explicit proxy URL).
+    pub upstream_proxy: Option<String>,
 }
 
 impl Default for ApplyOptions {
@@ -137,6 +146,7 @@ impl Default for ApplyOptions {
             expected_version: None,
             expected_sha256: None,
             verify_codesign: true,
+            upstream_proxy: None,
         }
     }
 }
@@ -166,6 +176,7 @@ pub struct ApplyOutcome {
 
 struct CachedCheck {
     fetched_at: Instant,
+    upstream_proxy: Option<String>,
     report: UpdateCheckReport,
 }
 
@@ -216,19 +227,22 @@ impl UpdaterState {
         }
     }
 
-    pub async fn check(&self, force: bool) -> UpdateCheckReport {
+    pub async fn check(&self, force: bool, options: CheckOptions) -> UpdateCheckReport {
         if !force {
             let guard = self.cache.lock().await;
             if let Some(cached) = guard.as_ref() {
-                if cached.fetched_at.elapsed() < UPDATE_CHECK_CACHE_TTL {
+                if cached.fetched_at.elapsed() < UPDATE_CHECK_CACHE_TTL
+                    && cached.upstream_proxy == options.upstream_proxy
+                {
                     return cached.report.clone();
                 }
             }
         }
-        let report = check_for_update_report(None).await;
+        let report = check_for_update_report(None, &options).await;
         if report.error.is_none() {
             *self.cache.lock().await = Some(CachedCheck {
                 fetched_at: Instant::now(),
+                upstream_proxy: options.upstream_proxy,
                 report: report.clone(),
             });
         }
@@ -766,7 +780,88 @@ fn has_proxy_env_var() -> bool {
     .any(|key| std::env::var(key).ok().is_some_and(|v| !v.trim().is_empty()))
 }
 
-fn build_http_client(timeout: Duration, no_proxy: bool) -> Result<reqwest::Client> {
+/// Resolved proxy strategy for update manifest and archive downloads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateProxyDecision {
+    /// Standard proxy env var (`HTTPS_PROXY`, etc.) is set; defer to `reqwest` built-in env proxy handling.
+    EnvDefault,
+    /// Explicitly connect directly without a proxy (e.g., `upstream_proxy = "off"` or no proxy available).
+    Direct,
+    /// Route through a validated explicit proxy URL (from `config.upstream_proxy` or macOS system proxy).
+    Explicit(String),
+}
+
+fn validate_explicit_proxy_url(raw: &str) -> Option<String> {
+    if raw.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h") {
+        return None;
+    }
+    if !parsed.host_str().is_some_and(|h| !h.is_empty()) {
+        return None;
+    }
+    reqwest::Proxy::all(trimmed).ok()?;
+    Some(trimmed.to_owned())
+}
+
+fn resolve_update_proxy_with<F>(
+    has_env_proxy: bool,
+    configured_proxy: Option<&str>,
+    detect_system_proxy: F,
+) -> UpdateProxyDecision
+where
+    F: FnOnce() -> Option<String>,
+{
+    if has_env_proxy {
+        return UpdateProxyDecision::EnvDefault;
+    }
+    let raw = configured_proxy.unwrap_or("");
+    let configured = raw.trim();
+    if configured.eq_ignore_ascii_case("off") {
+        return UpdateProxyDecision::Direct;
+    }
+    if !configured.is_empty() && !configured.eq_ignore_ascii_case("auto") {
+        if let Some(valid) = validate_explicit_proxy_url(raw) {
+            return UpdateProxyDecision::Explicit(valid);
+        }
+        tracing::warn!("ignoring invalid upstream_proxy value for updater");
+        return UpdateProxyDecision::Direct;
+    }
+    match detect_system_proxy().and_then(|s| validate_explicit_proxy_url(&s)) {
+        Some(url) => UpdateProxyDecision::Explicit(url),
+        None => UpdateProxyDecision::Direct,
+    }
+}
+
+/// Resolve the proxy strategy for updater HTTP requests.
+///
+/// Priority:
+/// 1. Any non-empty standard proxy env var (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, lowercase variants)
+///    -> `EnvDefault` so `reqwest` uses its built-in env proxy handling.
+/// 2. ModelCat's configured `upstream_proxy`:
+///    - `"off"` (case-insensitive) -> `Direct` (does NOT fall back to macOS system proxy).
+///    - Non-empty and not `"auto"` (case-insensitive) -> `Explicit(url)` if scheme is
+///      `http://`, `https://`, `socks5://`, or `socks5h://`; invalid values are ignored cleanly (`Direct`).
+/// 3. Empty / `None` / `"auto"` -> fall back to macOS system proxy (or `Direct` if none).
+pub fn resolve_update_proxy(configured_proxy: Option<&str>) -> UpdateProxyDecision {
+    resolve_update_proxy_with(
+        has_proxy_env_var(),
+        configured_proxy,
+        detect_macos_system_proxy,
+    )
+}
+
+fn build_http_client(
+    timeout: Duration,
+    no_proxy: bool,
+    upstream_proxy: Option<&str>,
+) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(CONNECT_TIMEOUT)
@@ -774,10 +869,24 @@ fn build_http_client(timeout: Duration, no_proxy: bool) -> Result<reqwest::Clien
         .user_agent(format!("ModelCat/{}", current_version()));
     if no_proxy {
         builder = builder.no_proxy();
-    } else if !has_proxy_env_var() {
-        if let Some(proxy_url) = detect_macos_system_proxy() {
-            if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
-                builder = builder.proxy(proxy);
+    } else {
+        match resolve_update_proxy(upstream_proxy) {
+            UpdateProxyDecision::EnvDefault => {}
+            UpdateProxyDecision::Direct => {
+                builder = builder.no_proxy();
+            }
+            UpdateProxyDecision::Explicit(proxy_url) => {
+                let effective = if proxy_url
+                    .get(..9)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("socks5://"))
+                {
+                    format!("socks5h://{}", &proxy_url[9..])
+                } else {
+                    proxy_url
+                };
+                if let Ok(proxy) = reqwest::Proxy::all(&effective) {
+                    builder = builder.no_proxy().proxy(proxy);
+                }
             }
         }
     }
@@ -789,10 +898,11 @@ async fn get_following_allowed_redirects(
     allow_loopback: bool,
     timeout: Duration,
     not_found_message: Option<&str>,
+    upstream_proxy: Option<&str>,
 ) -> Result<reqwest::Response> {
     let mut current = validate_update_url(initial_url, allow_loopback)?;
     let use_no_proxy = allow_loopback && current.host_str().is_some_and(is_loopback_host);
-    let client = build_http_client(timeout, use_no_proxy)?;
+    let client = build_http_client(timeout, use_no_proxy, upstream_proxy)?;
 
     for hop in 0..=MAX_REDIRECTS {
         let resp = client
@@ -844,12 +954,17 @@ fn sanitize_network_error(err: &reqwest::Error) -> &'static str {
 }
 
 /// Fetch and parse `latest.json` enforcing URL allowlist, redirect allowlist, and 256 KiB cap.
-pub async fn fetch_manifest(manifest_url: &str, allow_loopback: bool) -> Result<UpdateManifest> {
+pub async fn fetch_manifest(
+    manifest_url: &str,
+    allow_loopback: bool,
+    upstream_proxy: Option<&str>,
+) -> Result<UpdateManifest> {
     let mut resp = get_following_allowed_redirects(
         manifest_url,
         allow_loopback,
         MANIFEST_TIMEOUT,
         Some("当前版本渠道暂未发布自动更新清单，待下次正式发版后即可在线更新"),
+        upstream_proxy,
     )
     .await?;
     if let Some(len) = resp.content_length() {
@@ -1595,7 +1710,10 @@ fn evaluate_apply_eligibility(
 }
 
 /// Full check returning a structured report (safe for HTTP/Desktop UI — never leaks secrets).
-pub async fn check_for_update_report(manifest_url_override: Option<&str>) -> UpdateCheckReport {
+pub async fn check_for_update_report(
+    manifest_url_override: Option<&str>,
+    options: &CheckOptions,
+) -> UpdateCheckReport {
     let current = current_version().to_owned();
     let target = current_target().to_owned();
     let install_target = detect_install_target().ok();
@@ -1613,6 +1731,7 @@ pub async fn check_for_update_report(manifest_url_override: Option<&str>) -> Upd
         install_target.as_ref(),
         DEFAULT_UPDATE_PUBLIC_KEY_B64,
         false,
+        options,
     )
     .await
     {
@@ -1643,8 +1762,10 @@ pub async fn check_for_update_with_options(
     install_target: Option<&InstallTarget>,
     public_key_b64: &str,
     allow_loopback: bool,
+    options: &CheckOptions,
 ) -> Result<UpdateCheckReport> {
-    let manifest = fetch_manifest(manifest_url, allow_loopback).await?;
+    let manifest =
+        fetch_manifest(manifest_url, allow_loopback, options.upstream_proxy.as_deref()).await?;
     let asset = manifest.platforms.get(target);
     if let Some(a) = asset {
         // Validate URL & Ed25519 signature immediately so forged manifests fail closed even during check!
@@ -1739,7 +1860,8 @@ pub async fn apply_update_with_options(
     // so Desktop, HTTP API, and CLI share one authoritative single-flight mutex.
     let _process_lock = acquire_cross_process_lock(parent_dir)?;
 
-    let manifest = fetch_manifest(manifest_url, allow_loopback).await?;
+    let manifest =
+        fetch_manifest(manifest_url, allow_loopback, options.upstream_proxy.as_deref()).await?;
     let asset = manifest
         .platforms
         .get(target)
@@ -1799,8 +1921,13 @@ pub async fn apply_update_with_options(
     let _cleanup = CleanupDir(staging_dir.clone());
 
     let archive_path = staging_dir.join("archive.tar.gz");
-    let (archive_file, actual_sha256) =
-        download_archive_and_hash(&asset.url, &archive_path, allow_loopback).await?;
+    let (archive_file, actual_sha256) = download_archive_and_hash(
+        &asset.url,
+        &archive_path,
+        allow_loopback,
+        options.upstream_proxy.as_deref(),
+    )
+    .await?;
 
     // Verify BOTH SHA-256 and Ed25519 signature over the ACTUAL downloaded bytes before extracting.
     ensure!(
@@ -1862,9 +1989,16 @@ async fn download_archive_and_hash(
     url: &str,
     dest_path: &Path,
     allow_loopback: bool,
+    upstream_proxy: Option<&str>,
 ) -> Result<(fs::File, String)> {
-    let resp =
-        get_following_allowed_redirects(url, allow_loopback, ARCHIVE_TIMEOUT, None).await?;
+    let resp = get_following_allowed_redirects(
+        url,
+        allow_loopback,
+        ARCHIVE_TIMEOUT,
+        None,
+        upstream_proxy,
+    )
+    .await?;
     if let Some(len) = resp.content_length() {
         ensure!(len <= MAX_ARCHIVE_BYTES, "更新包体积超过安全上限（128 MiB）");
     }
@@ -2457,7 +2591,7 @@ mod tests {
         });
 
         // 1. Untrusted redirect hop must be rejected!
-        assert!(fetch_manifest(&format!("{base}/redirect-evil"), true).await.is_err());
+        assert!(fetch_manifest(&format!("{base}/redirect-evil"), true, None).await.is_err());
 
         // 2. Unix binary end-to-end check + atomic swap
         let unix_bin = root.join("bin/modelcat");
@@ -2473,6 +2607,7 @@ mod tests {
             Some(&unix_target),
             &pk_b64,
             true,
+            &CheckOptions::default(),
         )
         .await
         .unwrap();
@@ -2490,6 +2625,7 @@ mod tests {
             Some(&unix_target),
             &pk_b64,
             true,
+            &CheckOptions::default(),
         )
         .await
         .unwrap();
@@ -2514,6 +2650,7 @@ mod tests {
                 expected_version: Some("0.2.0-build.10".into()),
                 expected_sha256: None,
                 verify_codesign: false,
+                upstream_proxy: None,
             },
         )
         .await
@@ -2531,6 +2668,7 @@ mod tests {
                 expected_version: Some("0.2.0-build.9".into()),
                 expected_sha256: Some("0".repeat(64)),
                 verify_codesign: false,
+                upstream_proxy: None,
             },
         )
         .await
@@ -2548,6 +2686,7 @@ mod tests {
                 expected_version: check_unix.latest_version.clone(),
                 expected_sha256: check_unix.asset_sha256.clone(),
                 verify_codesign: false,
+                upstream_proxy: None,
             },
         )
         .await
@@ -2578,6 +2717,7 @@ mod tests {
                 expected_version: Some("0.2.0-build.9".into()),
                 expected_sha256: Some(mac_sha.clone()),
                 verify_codesign: false,
+                upstream_proxy: None,
             },
         )
         .await
@@ -3008,7 +3148,7 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let err = fetch_manifest(&format!("{base}/latest.json"), true)
+        let err = fetch_manifest(&format!("{base}/latest.json"), true, None)
             .await
             .unwrap_err();
         assert_eq!(
@@ -3022,11 +3162,118 @@ mod tests {
             true,
             MANIFEST_TIMEOUT,
             None,
+            None,
         )
         .await
         .unwrap_err();
         assert_eq!(archive_err.to_string(), "更新服务器返回 HTTP 404");
 
         srv.abort();
+    }
+
+    #[test]
+    fn resolve_update_proxy_respects_priority_and_validates_schemes() {
+        // 1. Standard proxy env var always wins over configured upstream_proxy and system proxy
+        let mut system_called = false;
+        assert_eq!(
+            resolve_update_proxy_with(true, Some("http://127.0.0.1:7890"), || {
+                system_called = true;
+                Some("http://127.0.0.1:7897".to_owned())
+            }),
+            UpdateProxyDecision::EnvDefault
+        );
+        assert_eq!(
+            resolve_update_proxy_with(true, Some("off"), || {
+                system_called = true;
+                Some("http://127.0.0.1:7897".to_owned())
+            }),
+            UpdateProxyDecision::EnvDefault
+        );
+        assert!(
+            !system_called,
+            "system proxy detection should not run when env proxy is set"
+        );
+
+        // 2. Explicit configured upstream_proxy (http, https, socks5, socks5h) takes priority over system proxy
+        for valid in [
+            "http://127.0.0.1:7890",
+            "https://proxy.example.com:8443",
+            "socks5://127.0.0.1:1080",
+            "socks5h://127.0.0.1:1080",
+        ] {
+            let mut called = false;
+            let padded = format!("  {valid}  ");
+            assert_eq!(
+                resolve_update_proxy_with(false, Some(&padded), || {
+                    called = true;
+                    Some("http://127.0.0.1:7897".to_owned())
+                }),
+                UpdateProxyDecision::Explicit(valid.to_owned()),
+                "expected valid explicit proxy {valid}"
+            );
+            assert!(
+                !called,
+                "system proxy detection should not run when explicit upstream_proxy is configured"
+            );
+            assert!(
+                build_http_client(MANIFEST_TIMEOUT, false, Some(valid)).is_ok(),
+                "build_http_client should accept valid proxy {valid}"
+            );
+        }
+
+        // 3. "off" (case-insensitive) explicitly bypasses macOS system proxy
+        for off_val in ["off", "OFF", " Off "] {
+            let mut called = false;
+            assert_eq!(
+                resolve_update_proxy_with(false, Some(off_val), || {
+                    called = true;
+                    Some("http://127.0.0.1:7897".to_owned())
+                }),
+                UpdateProxyDecision::Direct
+            );
+            assert!(
+                !called,
+                "upstream_proxy='off' must NOT fall back to system proxy"
+            );
+        }
+
+        // 4. "auto" / empty / None falls back to macOS system proxy (or Direct if none)
+        for auto_val in [Some("auto"), Some("AUTO"), Some("  auto  "), Some(""), Some("   "), None] {
+            assert_eq!(
+                resolve_update_proxy_with(false, auto_val, || Some("http://127.0.0.1:7897".to_owned())),
+                UpdateProxyDecision::Explicit("http://127.0.0.1:7897".to_owned()),
+                "expected {auto_val:?} to fall back to system proxy"
+            );
+            assert_eq!(
+                resolve_update_proxy_with(false, auto_val, || None),
+                UpdateProxyDecision::Direct,
+                "expected {auto_val:?} without system proxy to return Direct"
+            );
+        }
+
+        // 5. Invalid proxy strings are ignored cleanly (no panic, no error, Direct fallback)
+        for invalid in [
+            "ftp://127.0.0.1:21",
+            "socks4://127.0.0.1:1080",
+            "not-a-proxy-url",
+            "http://",
+            "http://127.0.0.1:7890\n",
+            "file:///etc/passwd",
+        ] {
+            let mut called = false;
+            assert_eq!(
+                resolve_update_proxy_with(false, Some(invalid), || {
+                    called = true;
+                    Some("http://127.0.0.1:7897".to_owned())
+                }),
+                UpdateProxyDecision::Direct,
+                "expected invalid proxy {invalid:?} to be ignored cleanly"
+            );
+            assert!(!called);
+            assert!(
+                build_http_client(MANIFEST_TIMEOUT, false, Some(invalid)).is_ok(),
+                "build_http_client should ignore invalid proxy {invalid:?} cleanly"
+            );
+        }
     }
 }

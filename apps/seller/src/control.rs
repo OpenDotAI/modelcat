@@ -623,6 +623,9 @@ async fn save_config(State(app): State<Arc<App>>, Json(mut raw): Json<Value>) ->
             } else if prev_proxy != next_proxy {
                 app.proxy_clients.clear_canaries();
             }
+            if prev_proxy != next_proxy {
+                app.updater.invalidate_cache().await;
+            }
             for model in &next_enabled_models {
                 app.clear_pending_quote_disable(model);
             }
@@ -1822,7 +1825,11 @@ async fn update_check(
     State(app): State<Arc<App>>,
     Query(query): Query<UpdateCheckQuery>,
 ) -> Response {
-    let report = app.updater.check(query.force).await;
+    let upstream_proxy = app.config.read().await.upstream_proxy.clone();
+    let options = crate::updater::CheckOptions {
+        upstream_proxy: Some(upstream_proxy),
+    };
+    let report = app.updater.check(query.force, options).await;
     ([("cache-control", "no-store")], Json(report)).into_response()
 }
 
@@ -1848,10 +1855,12 @@ async fn update_apply(State(app): State<Arc<App>>, body: axum::body::Bytes) -> R
         )
             .into_response();
     };
+    let upstream_proxy = app.config.read().await.upstream_proxy.clone();
     let options = crate::updater::ApplyOptions {
         expected_version: req.expected_version,
         expected_sha256: req.expected_sha256,
         verify_codesign: true,
+        upstream_proxy: Some(upstream_proxy),
     };
     match crate::updater::apply_update(None, options).await {
         Ok(outcome) => {

@@ -545,16 +545,27 @@ async fn host_bind_node(
     .await
 }
 
+async fn desktop_updater_upstream_proxy(local_host: &LocalHostState) -> Option<String> {
+    if let Some(app) = local_host.running_app().await {
+        return Some(app.config.read().await.upstream_proxy.clone());
+    }
+    None
+}
+
 #[tauri::command]
 async fn host_update_check(
     window: tauri::WebviewWindow,
+    local_host: tauri::State<'_, Arc<LocalHostState>>,
     updater: tauri::State<'_, Arc<channel_node::updater::UpdaterState>>,
     force: Option<bool>,
 ) -> std::result::Result<channel_node::updater::UpdateCheckReport, String> {
     if window.label() != "main" {
         return Err("请在 ModelCat 主窗口检查软件更新".into());
     }
-    Ok(updater.check(force.unwrap_or(false)).await)
+    let options = channel_node::updater::CheckOptions {
+        upstream_proxy: desktop_updater_upstream_proxy(local_host.inner()).await,
+    };
+    Ok(updater.check(force.unwrap_or(false), options).await)
 }
 
 #[tauri::command]
@@ -576,6 +587,7 @@ async fn host_update_apply(
         expected_version,
         expected_sha256,
         verify_codesign: true,
+        upstream_proxy: desktop_updater_upstream_proxy(local_host.inner()).await,
     };
     let outcome = channel_node::updater::apply_update(None, options)
         .await

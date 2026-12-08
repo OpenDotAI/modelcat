@@ -1350,13 +1350,32 @@ fn require_cli_update_confirmation(assume_yes: bool, is_tty: bool) -> Result<boo
     Ok(true)
 }
 
+async fn read_saved_upstream_proxy() -> Option<String> {
+    let db_path = PathBuf::from(state::data_dir()).join("node.db");
+    if !db_path.is_file() {
+        return None;
+    }
+    let store = asale_client_core::store::LocalStore::open(&db_path.display().to_string())
+        .await
+        .ok()?;
+    let cfg_str = store.get_setting("node.config").await.ok()??;
+    let cfg = serde_json::from_str::<Config>(&cfg_str).ok()?;
+    let trimmed = cfg.upstream_proxy.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 async fn run_update_cli(
     base: &str,
     check_only: bool,
     assume_yes: bool,
     manifest_url: Option<&str>,
 ) -> Result<()> {
-    let report = channel_node::updater::check_for_update_report(manifest_url).await;
+    let upstream_proxy = read_saved_upstream_proxy().await;
+    let check_options = channel_node::updater::CheckOptions {
+        upstream_proxy: upstream_proxy.clone(),
+    };
+    let report =
+        channel_node::updater::check_for_update_report(manifest_url, &check_options).await;
     if let Some(err) = report.error {
         anyhow::bail!("{err}");
     }
@@ -1419,6 +1438,7 @@ async fn run_update_cli(
         expected_version: report.latest_version.clone(),
         expected_sha256: report.asset_sha256.clone(),
         verify_codesign: true,
+        upstream_proxy,
     };
     let outcome = channel_node::updater::apply_update(manifest_url, options).await?;
     let updated_label = format!("v{}", outcome.updated_to.trim_start_matches('v'));
