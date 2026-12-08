@@ -490,6 +490,15 @@ fn parse_valid_currency(v: &Value) -> Option<String> {
     }
 }
 
+fn is_cat_model_row_routable(row: &Value) -> bool {
+    let online = row.get("online").and_then(Value::as_bool).unwrap_or(true);
+    let paused = row.get("paused").and_then(Value::as_bool).unwrap_or(false);
+    row.get("available")
+        .and_then(Value::as_bool)
+        .map(|a| a && online && !paused)
+        .unwrap_or(online && !paused)
+}
+
 pub(crate) fn parse_cat_platform_remote_summary(
     balance_json: Option<&Value>,
     models_json: Option<&Value>,
@@ -525,12 +534,12 @@ pub(crate) fn parse_cat_platform_remote_summary(
             summary.self_free_count = v
                 .get("self_free")
                 .and_then(Value::as_array)
-                .map(|a| a.len())
+                .map(|a| a.iter().filter(|row| is_cat_model_row_routable(row)).count())
                 .unwrap_or(0);
             summary.market_paid_count = v
                 .get("market_paid")
                 .and_then(Value::as_array)
-                .map(|a| a.len())
+                .map(|a| a.iter().filter(|row| is_cat_model_row_routable(row)).count())
                 .unwrap_or(0);
         } else if let Some(rows) = v
             .get("models")
@@ -538,6 +547,9 @@ pub(crate) fn parse_cat_platform_remote_summary(
             .or_else(|| v.get("data").and_then(Value::as_array))
         {
             for row in rows {
+                if !is_cat_model_row_routable(row) {
+                    continue;
+                }
                 let lane = row
                     .get("lane")
                     .or_else(|| row.get("source"))

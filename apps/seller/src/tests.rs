@@ -8626,3 +8626,53 @@ fn cat_platform_account_summary_syncs_global_models_and_preserves_override() {
         });
     });
 }
+
+#[test]
+fn parse_cat_platform_remote_summary_counts_only_online_routable_models() {
+    use serde_json::json;
+
+    // 1. Native self_free / market_paid lanes: exclude online=false, paused=true, available=false;
+    //    keep online=true and omitted online for backwards compatibility.
+    let native = crate::connections::parse_cat_platform_remote_summary(
+        None,
+        Some(&json!({
+            "currency": "USD",
+            "allow_paid_fallback": true,
+            "self_free": [
+                {"id": "my/gpt-5.4", "online": true},
+                {"id": "my/legacy-omitted"},
+                {"id": "my/offline-self", "online": false},
+                {"id": "my/paused-self", "online": true, "paused": true},
+                {"id": "my/unavailable-self", "online": true, "available": false}
+            ],
+            "market_paid": [
+                {"id": "gpt-5.4", "online": true},
+                {"id": "claude-sonnet-4"},
+                {"id": "gemini-2.5-pro", "online": true, "available": true},
+                {"id": "offline-priced-1", "online": false},
+                {"id": "offline-priced-2", "online": false, "available": false},
+                {"id": "paused-priced", "paused": true}
+            ]
+        })),
+    );
+    assert_eq!(native.self_free_count, 2);
+    assert_eq!(native.market_paid_count, 3);
+    assert_eq!(native.models.as_ref().map(|m| m.len()), Some(11));
+
+    // 2. Fallback models/data array: same online/routable filtering.
+    let fallback = crate::connections::parse_cat_platform_remote_summary(
+        None,
+        Some(&json!({
+            "models": [
+                {"id": "my/self-online", "online": true},
+                {"id": "my/self-offline", "online": false},
+                {"id": "paid-online", "online": true},
+                {"id": "paid-omitted"},
+                {"id": "paid-offline", "online": false},
+                {"id": "paid-paused", "paused": true}
+            ]
+        })),
+    );
+    assert_eq!(fallback.self_free_count, 1);
+    assert_eq!(fallback.market_paid_count, 2);
+}
