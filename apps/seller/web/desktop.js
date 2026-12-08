@@ -2810,9 +2810,9 @@ function renderSidebarCatPill() {
         }
         pill.dataset.state = 'warn';
         setInteractive(false);
-        if (labelEl) labelEl.textContent = 'CAT 账号';
-        if (valueEl) valueEl.textContent = '余额暂不可用';
-        pill.setAttribute('aria-label', 'CAT 账号余额暂不可用');
+        if (labelEl) labelEl.textContent = 'CAT 余额';
+        if (valueEl) valueEl.textContent = '暂不可用';
+        pill.setAttribute('aria-label', 'CAT 余额暂不可用');
         return;
     }
 
@@ -2820,16 +2820,16 @@ function renderSidebarCatPill() {
         pill.dataset.state = 'syncing';
         setInteractive(false);
         if (labelEl) labelEl.textContent = 'CAT 余额';
-        if (valueEl) valueEl.textContent = '读取中…';
-        pill.setAttribute('aria-label', 'CAT 账号已连接，正在读取余额');
+        if (valueEl) valueEl.textContent = '同步中…';
+        pill.setAttribute('aria-label', 'CAT 账号已连接，正在同步余额');
         return;
     }
 
     pill.dataset.state = 'unbound';
     setInteractive(true);
-    if (labelEl) labelEl.textContent = '连接 CAT 账号';
-    if (valueEl) valueEl.textContent = '去填 Key →';
-    pill.setAttribute('aria-label', '连接 CAT 账号，前往填写 CAT API Key');
+    if (labelEl) labelEl.textContent = 'CAT 账号';
+    if (valueEl) valueEl.textContent = '去绑定 →';
+    pill.setAttribute('aria-label', 'CAT 账号未绑定，点击前往绑定');
 }
 
 byId('sidebar-cat-pill')?.addEventListener('click', event => {

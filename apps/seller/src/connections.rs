@@ -936,6 +936,13 @@ pub(crate) async fn discover_cat_models(origin: &str, api_key: &str) -> Result<(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("USD")
                 .to_owned();
+            let online = row.get("online").and_then(Value::as_bool).unwrap_or(true);
+            let paused = row.get("paused").and_then(Value::as_bool).unwrap_or(false);
+            let available = row
+                .get("available")
+                .and_then(Value::as_bool)
+                .map(|a| a && online && !paused)
+                .unwrap_or(online && !paused);
             for wire in extract_cat_wires(row) {
                 let route_id = format!("fallback:{}:{}:{}", source.as_str(), id, wire);
                 if !seen.insert(route_id.clone()) {
@@ -947,8 +954,8 @@ pub(crate) async fn discover_cat_models(origin: &str, api_key: &str) -> Result<(
                     invoke_model: id.to_owned(),
                     wire,
                     source,
-                    online: true,
-                    available: true,
+                    online,
+                    available,
                     ask_input_micros_per_m: None,
                     ask_output_micros_per_m: None,
                     currency: currency.clone(),
@@ -7525,5 +7532,80 @@ mod tests {
                 srv.abort();
             });
         });
+    }
+
+    #[test]
+    fn parse_buyer_models_payload_preserves_market_paid_online_status() {
+        let payload = json!({
+            "currency": "USD",
+            "market_paid": [
+                {
+                    "id": "gpt-5.4",
+                    "canonical_model": "gpt-5.4",
+                    "lane": "market_paid",
+                    "wires": ["responses"],
+                    "online": true,
+                    "input_price_per_m": 2.5,
+                    "output_price_per_m": 10.0
+                },
+                {
+                    "id": "claude-sonnet-4",
+                    "canonical_model": "claude-sonnet-4",
+                    "lane": "market_paid",
+                    "wires": ["messages"],
+                    "online": false,
+                    "input_price_per_m": 3.0,
+                    "output_price_per_m": 15.0
+                }
+            ]
+        });
+        let raw = serde_json::to_vec(&payload).unwrap();
+        let parsed = parse_buyer_models_payload(&raw).unwrap();
+        assert_eq!(parsed.len(), 2);
+
+        let online_item = parsed
+            .iter()
+            .find(|m| m.model == "gpt-5.4")
+            .expect("gpt-5.4 parsed");
+        assert_eq!(online_item.source, CatModelSource::MarketPaid);
+        assert!(online_item.online);
+        assert!(online_item.available);
+
+        let offline_item = parsed
+            .iter()
+            .find(|m| m.model == "claude-sonnet-4")
+            .expect("claude-sonnet-4 parsed");
+        assert_eq!(offline_item.source, CatModelSource::MarketPaid);
+        assert!(!offline_item.online, "market_paid with online:false must propagate online == false");
+        assert!(!offline_item.available, "market_paid with online:false must propagate available == false");
+
+        // Verify view serialization preserves exact online/available flags onto API JSON models.
+        let conn = Connection {
+            id: "cat-online-test".into(),
+            label: "CAT 平台".into(),
+            base: "https://token.opendot.pro".into(),
+            protocol: Protocol::CatPlatform,
+            models: parsed.iter().map(|m| m.model.clone()).collect(),
+            key: String::new(),
+            oauth: None,
+            antigravity: None,
+            network_policy: AccountNetworkPolicy {
+                mode: EgressMode::Direct,
+                strict_egress_lock: false,
+                ip_probe_url: None,
+            },
+            enabled: true,
+            private_bridge_enabled: false,
+            cat_models: parsed,
+            cat_key_mode: CatKeyMode::Global,
+        };
+        let view = conn.view_with_pool(None, 1_700_000_000);
+        let view_models = view["models"].as_array().expect("view models array");
+        let view_online = view_models.iter().find(|m| m["name"] == "gpt-5.4").unwrap();
+        let view_offline = view_models.iter().find(|m| m["name"] == "claude-sonnet-4").unwrap();
+        assert_eq!(view_online["online"], json!(true));
+        assert_eq!(view_online["available"], json!(true));
+        assert_eq!(view_offline["online"], json!(false));
+        assert_eq!(view_offline["available"], json!(false));
     }
 }

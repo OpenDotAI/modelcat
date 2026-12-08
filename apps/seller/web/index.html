@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ModelCat</title>
-<link rel="stylesheet" href="workspace.css?v=ux28">
+<link rel="stylesheet" href="workspace.css?v=ux29">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <script>
 window.MODELCAT_BASE_PATH = (() => {
@@ -20,7 +20,7 @@ window.modelcatApiUrl = (path) => {
 <body class="workspace">
 <div id="standalone-docking" class="docking-overlay" data-docking="idle" data-docking-scope="window" aria-label="正在启动工作区" hidden></div>
 <aside class="sidebar" data-shell="guest"></aside>
-<script src="navigation.js?v=ux3"></script>
+<script src="navigation.js?v=ux4"></script>
 <main class="workspace-main">
 <header class="page-heading">
     <h1 id="page-title" tabindex="-1">概览</h1>
@@ -190,56 +190,86 @@ window.modelcatApiUrl = (path) => {
             <button class="quiet-button" type="button" id="connection-cancel">取消</button>
         </header>
         <div id="connection-type-picker" class="connection-type-picker" hidden>
-            <p class="muted">选择要添加的模型连接类型：</p>
-            <div class="connection-type-grid">
-                <button type="button" class="connection-type-card" data-pick-category="official_api">
-                    <span class="connection-type-icon" data-icon="key" aria-hidden="true"></span>
-                    <span class="connection-type-copy">
-                        <strong>官方 API Key</strong>
-                        <small>OpenAI / Anthropic / Google 官方端点 Key</small>
-                    </span>
-                    <span class="connection-type-arrow" aria-hidden="true">›</span>
-                </button>
-                <button type="button" class="connection-type-card" data-pick-category="agy">
-                    <span class="connection-type-icon" data-icon="shield" aria-hidden="true"></span>
-                    <span class="connection-type-copy">
-                        <strong>AGY 账号</strong>
-                        <small>Google OAuth 订阅登录，支持独立海外出口锁</small>
-                    </span>
-                    <span class="connection-type-arrow" aria-hidden="true">›</span>
-                </button>
-                <button type="button" class="connection-type-card" data-pick-category="codex">
-                    <span class="connection-type-icon" data-icon="terminal" aria-hidden="true"></span>
-                    <span class="connection-type-copy">
-                        <strong>Codex 账号</strong>
-                        <small>ChatGPT / Codex 订阅登录，支持多号池轮换</small>
-                    </span>
-                    <span class="connection-type-arrow" aria-hidden="true">›</span>
-                </button>
-                <button type="button" class="connection-type-card" data-pick-category="cat_platform">
-                    <span class="connection-type-icon" data-icon="gateway" aria-hidden="true"></span>
-                    <span class="connection-type-copy">
-                        <strong>CAT 平台</strong>
-                        <small>接入 CAT 私有桥接与按量计费模型，默认防误扣</small>
-                    </span>
-                    <span class="connection-type-arrow" aria-hidden="true">›</span>
-                </button>
-                <button type="button" class="connection-type-card" data-pick-category="ollama">
-                    <span class="connection-type-icon" data-icon="chip" aria-hidden="true"></span>
-                    <span class="connection-type-copy">
-                        <strong>本地模型</strong>
-                        <small>接入本机或局域网 Ollama / LM Studio / vLLM</small>
-                    </span>
-                    <span class="connection-type-arrow" aria-hidden="true">›</span>
-                </button>
-                <button type="button" class="connection-type-card" data-pick-category="custom">
-                    <span class="connection-type-icon" data-icon="cloud" aria-hidden="true"></span>
-                    <span class="connection-type-copy">
-                        <strong>自定义接口</strong>
-                        <small>OpenAI / Anthropic 兼容协议的自定义端点</small>
-                    </span>
-                    <span class="connection-type-arrow" aria-hidden="true">›</span>
-                </button>
+            <div id="connection-picker-level1" class="connection-picker-view">
+                <p class="muted">选择要添加的模型连接类型：</p>
+                <div class="connection-type-grid">
+                    <button type="button" class="connection-type-card" data-pick-group="oauth">
+                        <span class="connection-type-icon" data-icon="shield" aria-hidden="true"></span>
+                        <span class="connection-type-copy">
+                            <strong>订阅账号登录</strong>
+                            <small>Codex / AGY 官方订阅登录，支持 AI 防封专线与多号轮换</small>
+                        </span>
+                        <span class="connection-type-arrow" aria-hidden="true">›</span>
+                    </button>
+                    <button type="button" class="connection-type-card" data-pick-group="api_key">
+                        <span class="connection-type-icon" data-icon="key" aria-hidden="true"></span>
+                        <span class="connection-type-copy">
+                            <strong>API Key 接入</strong>
+                            <small>OpenAI / Anthropic / Google 官方端点，或自定义兼容接口</small>
+                        </span>
+                        <span class="connection-type-arrow" aria-hidden="true">›</span>
+                    </button>
+                    <button type="button" class="connection-type-card" data-pick-category="cat_platform">
+                        <span class="connection-type-icon" data-icon="gateway" aria-hidden="true"></span>
+                        <span class="connection-type-copy">
+                            <strong>CAT 平台</strong>
+                            <small>复用全局 CAT API Key，接入平台在售模型与远程私有模型</small>
+                        </span>
+                        <span class="connection-type-arrow" aria-hidden="true">›</span>
+                    </button>
+                    <button type="button" class="connection-type-card" data-pick-category="ollama">
+                        <span class="connection-type-icon" data-icon="chip" aria-hidden="true"></span>
+                        <span class="connection-type-copy">
+                            <strong>本地模型</strong>
+                            <small>接入本机或局域网 Ollama / LM Studio / vLLM</small>
+                        </span>
+                        <span class="connection-type-arrow" aria-hidden="true">›</span>
+                    </button>
+                </div>
+            </div>
+            <div id="connection-picker-oauth" class="connection-picker-view" hidden>
+                <button type="button" class="quiet-button picker-back-btn" data-picker-back="root" data-icon="back">返回连接类型</button>
+                <p class="muted">选择要登录的订阅账号：</p>
+                <div class="connection-type-grid">
+                    <button type="button" class="connection-type-card" data-pick-category="codex">
+                        <span class="connection-type-icon" data-icon="terminal" aria-hidden="true"></span>
+                        <span class="connection-type-copy">
+                            <strong>Codex 账号</strong>
+                            <small>ChatGPT / Codex 订阅登录，支持多号池轮换</small>
+                        </span>
+                        <span class="connection-type-arrow" aria-hidden="true">›</span>
+                    </button>
+                    <button type="button" class="connection-type-card" data-pick-category="agy">
+                        <span class="connection-type-icon" data-icon="shield" aria-hidden="true"></span>
+                        <span class="connection-type-copy">
+                            <strong>AGY 账号</strong>
+                            <small>Google / Antigravity 订阅登录，支持独立防封专线</small>
+                        </span>
+                        <span class="connection-type-arrow" aria-hidden="true">›</span>
+                    </button>
+                </div>
+            </div>
+            <div id="connection-picker-apikey" class="connection-picker-view" hidden>
+                <button type="button" class="quiet-button picker-back-btn" data-picker-back="root" data-icon="back">返回连接类型</button>
+                <p class="muted">选择 API Key 接入方式：</p>
+                <div class="connection-type-grid">
+                    <button type="button" class="connection-type-card" data-pick-category="official_api">
+                        <span class="connection-type-icon" data-icon="key" aria-hidden="true"></span>
+                        <span class="connection-type-copy">
+                            <strong>官方 API Key</strong>
+                            <small>OpenAI / Anthropic / Google 官方端点 Key</small>
+                        </span>
+                        <span class="connection-type-arrow" aria-hidden="true">›</span>
+                    </button>
+                    <button type="button" class="connection-type-card" data-pick-category="custom">
+                        <span class="connection-type-icon" data-icon="cloud" aria-hidden="true"></span>
+                        <span class="connection-type-copy">
+                            <strong>自定义接口</strong>
+                            <small>OpenAI / Anthropic 兼容协议的自定义端点</small>
+                        </span>
+                        <span class="connection-type-arrow" aria-hidden="true">›</span>
+                    </button>
+                </div>
             </div>
         </div>
         <form id="connection-form" class="connection-form" hidden>
@@ -1086,7 +1116,7 @@ window.modelcatApiUrl = (path) => {
 <script src="drawer.js?v=ux3"></script>
 <script src="request-history.js?v=ux6"></script>
 <script src="visuals.js?v=ux8"></script>
-<script src="connections.js?v=ux19"></script>
+<script src="connections.js?v=ux20"></script>
 <script src="launcher.js?v=ux9"></script>
 <script>
 const $ = s => document.querySelector(s);
@@ -1310,6 +1340,16 @@ function notify(message, target = $('#notice')) {
     }, 7000));
 }
 
+function formatFriendlyApiError(raw) {
+    const text = String(raw || '').trim();
+    if (!text) return text;
+    if (/no online channel with available capacity/i.test(text)) {
+        return '当前暂无卖家在线提供该模型，请稍后再试或切换其他连接';
+    }
+    return text;
+}
+window.modelcatFormatApiError = formatFriendlyApiError;
+
 async function apiRequest(method, path, body, signal, readResponse) {
     const hasBody = body !== undefined && body !== null && method !== 'GET' && method !== 'HEAD';
     const r = await fetch(window.modelcatApiUrl(path), {
@@ -1335,8 +1375,9 @@ async function apiRequest(method, path, body, signal, readResponse) {
     let v = {};
     try { v = await r.json(); } catch {}
     if (!r.ok) {
+        const rawMessage = v.error?.message || v.error || '请求失败（HTTP ' + r.status + '）';
         throw Object.assign(
-            Error(v.error?.message || v.error || '请求失败（HTTP ' + r.status + '）'),
+            Error(formatFriendlyApiError(rawMessage)),
             { code: v.error?.code, status: r.status }
         );
     }

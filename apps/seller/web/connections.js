@@ -2,6 +2,9 @@
     const byId = id => document.getElementById(id);
     const addConnectionBtn = byId('add-connection-btn');
     const typePicker = byId('connection-type-picker');
+    const pickerLevel1 = byId('connection-picker-level1');
+    const pickerOauth = byId('connection-picker-oauth');
+    const pickerApiKey = byId('connection-picker-apikey');
     const backToPickerBtn = byId('connection-back-to-picker');
     const wizard = byId('connection-wizard');
     const wizardTitle = byId('connection-wizard-title');
@@ -95,6 +98,7 @@
     let source = 'all'; // 'all' | 'agy' | 'codex'
     let editing = '';
     let drawerCategory = 'agy'; // 'agy' | 'codex' | 'custom'
+    let pickerReturnGroup = ''; // '' | 'root' | 'oauth' | 'api_key'
     let latest = [];
     let active = [];
     let api;
@@ -1094,8 +1098,7 @@
             const titleEl = node('h4', '可用模型');
             titleEl.className = 'model-list-title';
             content.append(titleEl);
-            const modelsList = document.createElement('ul');
-            for (const model of connection.models || []) {
+            const createModelEntry = (model, opts = {}) => {
                 const entry = document.createElement('li');
                 const info = document.createElement('span');
                 info.className = 'model-entry';
@@ -1111,9 +1114,12 @@
                     const wirePill = node('span', formatCatWireLabel(model.wire));
                     wirePill.className = 'cat-model-badge';
                     const isOnline = model.online !== false && model.available !== false;
-                    const onlinePill = node('span', isOnline ? '在线' : '离线');
+                    const onlinePill = node(
+                        'span',
+                        isOnline ? '在线' : (opts.marketOffline ? '暂无在售' : '离线')
+                    );
                     onlinePill.className = 'cat-model-badge';
-                    if (!isOnline) onlinePill.dataset.kind = 'offline';
+                    onlinePill.dataset.kind = isOnline ? 'online' : (opts.marketOffline ? 'unavailable' : 'offline');
                     badges.append(pricePill, wirePill, onlinePill);
                     info.append(badges);
                 }
@@ -1128,9 +1134,54 @@
                     useModel.title = '请先启用此连接';
                 }
                 entry.append(info, useModel);
-                modelsList.append(entry);
+                return entry;
+            };
+
+            if (isCatPlatform(connection)) {
+                const allModels = connection.models || [];
+                const isModelOnline = m => m.online !== false && m.available !== false;
+                const onlineModels = allModels.filter(isModelOnline);
+                const offlineSelfFree = allModels.filter(m => !isModelOnline(m) && m.source === 'self_free');
+                const offlineMarket = allModels.filter(m => !isModelOnline(m) && m.source !== 'self_free');
+
+                if (onlineModels.length === 0) {
+                    const emptyNote = node('p', '当前暂无卖家在线提供平台模型');
+                    emptyNote.className = 'cat-models-empty-note';
+                    content.append(emptyNote);
+                }
+                if (onlineModels.length > 0 || offlineSelfFree.length > 0) {
+                    const modelsList = document.createElement('ul');
+                    for (const model of onlineModels) {
+                        modelsList.append(createModelEntry(model));
+                    }
+                    for (const model of offlineSelfFree) {
+                        modelsList.append(createModelEntry(model));
+                    }
+                    content.append(modelsList);
+                }
+                if (offlineMarket.length > 0) {
+                    const details = document.createElement('details');
+                    details.className = 'cat-offline-models-details';
+                    const detailsSummary = node(
+                        'summary',
+                        '暂未上架 · ' + offlineMarket.length + ' 个模型（当前暂无卖家在线）'
+                    );
+                    detailsSummary.className = 'cat-offline-models-summary';
+                    const offlineList = document.createElement('ul');
+                    offlineList.className = 'cat-offline-models-list';
+                    for (const model of offlineMarket) {
+                        offlineList.append(createModelEntry(model, { marketOffline: true }));
+                    }
+                    details.append(detailsSummary, offlineList);
+                    content.append(details);
+                }
+            } else {
+                const modelsList = document.createElement('ul');
+                for (const model of connection.models || []) {
+                    modelsList.append(createModelEntry(model));
+                }
+                content.append(modelsList);
             }
-            content.append(modelsList);
             panel.append(content);
 
             if (diagBox) row.append(header, diagBox, panel);
@@ -2526,33 +2577,62 @@
         formError.textContent = '';
     }
 
-    function openTypePicker(trigger = null) {
+    function pickerGroupForCategory(category) {
+        if (category === 'codex' || category === 'agy') return 'oauth';
+        if (category === 'official_api' || category === 'custom') return 'api_key';
+        return 'root';
+    }
+
+    function showPickerView(group = 'root', focusSelector = '') {
+        const view = (group === 'oauth' || group === 'api_key') ? group : 'root';
+        if (pickerLevel1) pickerLevel1.hidden = view !== 'root';
+        if (pickerOauth) pickerOauth.hidden = view !== 'oauth';
+        if (pickerApiKey) pickerApiKey.hidden = view !== 'api_key';
+        if (view === 'oauth') {
+            wizardTitle.textContent = '订阅账号登录';
+            window.modelcatVisuals.setIcon(wizardTitle, 'shield');
+        } else if (view === 'api_key') {
+            wizardTitle.textContent = 'API Key 接入';
+            window.modelcatVisuals.setIcon(wizardTitle, 'key');
+        } else {
+            wizardTitle.textContent = '添加连接';
+            window.modelcatVisuals.setIcon(wizardTitle, 'plus');
+        }
+        const activePanel = view === 'oauth' ? pickerOauth : view === 'api_key' ? pickerApiKey : pickerLevel1;
+        const focusEl = (focusSelector && activePanel?.querySelector(focusSelector))
+            || activePanel?.querySelector('.connection-type-card');
+        focusEl?.focus();
+    }
+
+    function openTypePicker(trigger = null, group = 'root') {
         cancelActiveOAuth();
         editing = '';
         drawerCategory = '';
+        pickerReturnGroup = '';
         form.reset();
         openWizard(trigger || addConnectionBtn);
-        wizardTitle.textContent = '添加连接';
-        window.modelcatVisuals.setIcon(wizardTitle, 'plus');
         if (typePicker) typePicker.hidden = false;
         if (backToPickerBtn) backToPickerBtn.hidden = true;
         form.hidden = true;
         byId('detected-models').hidden = true;
-        typePicker?.querySelector('[data-pick-category]')?.focus();
+        showPickerView(group);
     }
 
     function openAdd(category = 'agy', trigger = null, fromPicker = false) {
         if (category === 'picker') {
-            openTypePicker(trigger);
+            openTypePicker(trigger, 'root');
             return;
         }
         cancelActiveOAuth();
         editing = '';
         drawerCategory = category;
+        pickerReturnGroup = fromPicker
+            ? (typeof fromPicker === 'string' ? fromPicker : pickerGroupForCategory(category))
+            : '';
         form.reset();
         openWizard(trigger || addConnectionBtn);
         if (typePicker) typePicker.hidden = true;
-        if (backToPickerBtn) backToPickerBtn.hidden = !fromPicker;
+        if (backToPickerBtn) backToPickerBtn.hidden = !pickerReturnGroup;
         byId('detected-models').hidden = true;
         form.hidden = false;
         enabledInput.checked = true;
@@ -2622,6 +2702,7 @@
     function openForm(connection, trigger) {
         cancelActiveOAuth();
         openWizard(trigger);
+        pickerReturnGroup = '';
         if (typePicker) typePicker.hidden = true;
         if (backToPickerBtn) backToPickerBtn.hidden = true;
         form.reset();
@@ -2752,8 +2833,12 @@
         syncKeyToggle();
         syncDrawerCatQuickKeyToggle();
         editing = '';
+        pickerReturnGroup = '';
         agySecretHint.hidden = true;
         if (typePicker) typePicker.hidden = true;
+        if (pickerLevel1) pickerLevel1.hidden = false;
+        if (pickerOauth) pickerOauth.hidden = true;
+        if (pickerApiKey) pickerApiKey.hidden = true;
         if (backToPickerBtn) backToPickerBtn.hidden = true;
         if (restoreFocus && origin) origin.focus({ preventScroll: true });
     }
@@ -2761,17 +2846,30 @@
     if (addConnectionBtn) {
         addConnectionBtn.onclick = () => {
             const meta = toolbarActionMeta[source] || toolbarActionMeta.all;
-            if (meta.category === 'picker') openTypePicker(addConnectionBtn);
+            if (meta.category === 'picker') openTypePicker(addConnectionBtn, 'root');
             else openAdd(meta.category, addConnectionBtn);
         };
     }
     typePicker?.addEventListener('click', event => {
+        if (event.target.closest('[data-picker-back]')) {
+            const prevGroup = pickerOauth && !pickerOauth.hidden
+                ? 'oauth'
+                : (pickerApiKey && !pickerApiKey.hidden ? 'api_key' : '');
+            showPickerView('root', prevGroup ? '[data-pick-group="' + prevGroup + '"]' : '');
+            return;
+        }
+        const groupCard = event.target.closest('[data-pick-group]');
+        if (groupCard) {
+            showPickerView(groupCard.dataset.pickGroup);
+            return;
+        }
         const card = event.target.closest('[data-pick-category]');
         if (!card) return;
-        openAdd(card.dataset.pickCategory, wizardTrigger || addConnectionBtn, true);
+        const cat = card.dataset.pickCategory;
+        openAdd(cat, wizardTrigger || addConnectionBtn, pickerGroupForCategory(cat));
     });
     if (backToPickerBtn) {
-        backToPickerBtn.onclick = () => openTypePicker(wizardTrigger || addConnectionBtn);
+        backToPickerBtn.onclick = () => openTypePicker(wizardTrigger || addConnectionBtn, pickerReturnGroup || 'root');
     }
     updateToolbarAction();
 
@@ -3146,7 +3244,9 @@
             if (raw === '[DONE]') { terminal = true; return; }
             const event = JSON.parse(raw);
             if (event.error || event.type === 'response.failed') {
-                throw Error(event.error?.message || event.response?.error?.message || '模型返回错误');
+                const rawErr = event.error?.message || event.response?.error?.message || '模型返回错误';
+                const formatted = window.modelcatFormatApiError ? window.modelcatFormatApiError(rawErr) : rawErr;
+                throw Error(formatted);
             }
             const unwrapped = event.response || event;
             metadata(unwrapped);
@@ -3275,6 +3375,12 @@
                 workbench.dataset.phase = 'failed';
                 if (!promptField.value && !output.textContent) promptField.value = prompt;
                 resultStatus.textContent = output.textContent ? '输出中断' : '请求失败';
+                if (error?.message && window.modelcatFormatApiError) {
+                    const formatted = window.modelcatFormatApiError(error.message);
+                    if (formatted !== error.message) {
+                        throw Object.assign(Error(formatted), { code: error.code, status: error.status });
+                    }
+                }
                 throw error;
             } finally {
                 if (trialController === controller) trialController = null;

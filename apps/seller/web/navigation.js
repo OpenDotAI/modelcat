@@ -69,10 +69,10 @@
             dot.setAttribute('aria-hidden', 'true');
             const label = document.createElement('span');
             label.className = 'sidebar-cat-label';
-            label.textContent = '连接 CAT 账号';
+            label.textContent = 'CAT 账号';
             const value = document.createElement('span');
             value.className = 'sidebar-cat-value';
-            value.textContent = '去填 Key →';
+            value.textContent = '去绑定 →';
             catPill.append(dot, label, value);
             footer.append(catPill);
         }
