@@ -1,6 +1,6 @@
 {
   "productName": "ModelCat",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "identifier": "ai.opendot.modelcat.experiment",
   "build": {"frontendDist": "web"},
   "app": {"windows": [], "withGlobalTauri": true, "security": {"capabilities": [{"identifier":"bootstrap", "windows":["main"], "permissions":["core:default"]}]}},
