@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ModelCat</title>
-<link rel="stylesheet" href="workspace.css?v=ux26">
+<link rel="stylesheet" href="workspace.css?v=ux27">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <script>
 window.MODELCAT_BASE_PATH = (() => {
@@ -80,11 +80,11 @@ window.modelcatApiUrl = (path) => {
 
         <button type="button" class="personal-hub-card" id="hub-card-egress">
             <span class="personal-hub-card-head">
-                <span class="personal-hub-card-title" data-icon="shield">CAT 海外防封出口</span>
+                <span class="personal-hub-card-title" data-icon="shield">CAT AI 防封专线</span>
                 <output id="hub-egress-badge" class="state-badge" data-state="idle">未配置</output>
             </span>
             <strong class="personal-hub-card-value" id="hub-egress-value">—</strong>
-            <p class="personal-hub-card-desc" id="hub-egress-summary">为本地工具与订阅账号提供干净稳定的海外网络出口代理。</p>
+            <p class="personal-hub-card-desc" id="hub-egress-summary">为本地工具与订阅账号提供干净稳定的 AI 专线出口代理。</p>
         </button>
 
         <button type="button" class="personal-hub-card" id="hub-card-bridge">
@@ -102,7 +102,7 @@ window.modelcatApiUrl = (path) => {
                 <output id="hub-wallet-badge" class="state-badge" data-state="idle">未同步</output>
             </span>
             <strong class="personal-hub-card-value" id="hub-wallet-value">—</strong>
-            <p class="personal-hub-card-desc" id="hub-wallet-summary">用于 CAT 海外防封出口与按需选用 CAT 云端模型。</p>
+            <p class="personal-hub-card-desc" id="hub-wallet-summary">用于 CAT AI 防封专线与按需选用 CAT 云端模型。</p>
         </button>
     </section>
 
@@ -1532,11 +1532,11 @@ function renderPersonalHub(s) {
     } else if (relayConnCount > 0 || Boolean(s?.config?.cat_relay?.gateway_url)) {
         visuals?.stateBadge?.(egressBadge, 'pending', '待配置 Key');
         if (egressVal) egressVal.textContent = '尚未配置 CAT API Key';
-        if (egressSummary) egressSummary.textContent = '前往设置填写 CAT API Key 后即可启用海外防封出口。';
+        if (egressSummary) egressSummary.textContent = '前往设置填写 CAT API Key 后即可启用 AI 防封专线。';
     } else {
         visuals?.stateBadge?.(egressBadge, 'idle', '未配置');
         if (egressVal) egressVal.textContent = '按需启用';
-        if (egressSummary) egressSummary.textContent = '为本地工具与订阅账号提供干净稳定的海外网络出口代理。';
+        if (egressSummary) egressSummary.textContent = '为本地工具与订阅账号提供干净稳定的 AI 专线出口代理。';
     }
 
     const bound = Boolean(s?.binding?.node_id);

@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ModelCat</title>
-<link rel="stylesheet" href="workspace.css?v=ux26">
+<link rel="stylesheet" href="workspace.css?v=ux27">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <body class="workspace desktop" data-entry="loading">
 <aside class="sidebar" data-shell="host"></aside>
@@ -100,7 +100,7 @@
     </div>
 
     <div id="host-cat-relay-offline" class="host-cat-offline-bar" hidden>
-        <span class="muted">工作区未启动，启动后可配置 CAT 账号、海外防封出口、私有通道与默认上游代理</span>
+        <span class="muted">工作区未启动，启动后可配置 CAT 账号、AI 防封专线、远程访问与默认上游代理</span>
         <button type="button" id="host-cat-relay-start-btn" class="primary" data-icon="play">启动工作区</button>
     </div>
 
@@ -211,60 +211,68 @@
 
     <!-- Tab 2: 网络与出口 -->
     <div id="settings-panel-network" class="settings-tab-panel" role="tabpanel" data-settings-panel="network" aria-labelledby="settings-tab-network" hidden>
-        <!-- Card 1: 海外防封出口 -->
+        <!-- Card 1: AI 防封专线 -->
         <section class="desktop-panel preference-group settings-section" id="host-egress-panel" aria-labelledby="host-egress-title">
             <div class="section-toolbar settings-section-toolbar">
-                <h2 class="section-title settings-section-title" id="host-egress-title" data-icon="shield">海外防封出口</h2>
-                <button type="button" id="host-cat-relay-probe-regions" class="quiet-button" data-icon="refresh">检测在线区域</button>
-            </div>
-            <p class="field-hint settings-subintro">为本地工具与订阅账号提供干净稳定的海外防封出口代理，严格锁区防漏 IP。</p>
-            <div class="settings-subsection">
-                <div class="host-egress-seat-row" id="host-egress-seat-row" data-mode="idle">
-                    <div class="host-egress-seat-main">
-                        <div class="host-egress-seat-head">
-                            <span class="settings-row-label">专属防封出口状态</span>
-                            <output id="host-egress-seat-badge" class="egress-seat-pill" data-tone="idle">尚未检测</output>
-                        </div>
-                        <p id="host-egress-seat-summary" class="field-hint host-egress-seat-summary">配置 CAT 网关与凭据后将自动识别专属防封出口状态。</p>
-                        <p id="host-egress-seat-check" class="host-egress-seat-check" role="status" hidden></p>
-                        <p id="host-egress-seat-conflict" class="host-egress-seat-conflict" role="note" hidden></p>
-                    </div>
-                    <div class="host-egress-seat-actions">
-                        <button type="button" id="host-egress-seat-check-btn" class="quiet-button" data-icon="refresh" disabled>检测出口</button>
-                    </div>
+                <div class="settings-title-group">
+                    <h2 class="section-title settings-section-title" id="host-egress-title" data-icon="shield">AI 防封专线</h2>
+                    <output id="host-egress-seat-badge" class="egress-seat-pill" data-tone="idle">未连接</output>
+                    <span class="inline-info-tip" id="host-egress-info-tip" tabindex="0" role="button" data-tooltip="为本地工具与订阅账号提供干净稳定的 AI 专线出口，严锁区域防漏 IP" aria-label="为本地工具与订阅账号提供干净稳定的 AI 专线出口，严锁区域防漏 IP">
+                        <svg class="inline-info-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true" focusable="false">
+                            <circle cx="8" cy="8" r="6.5" stroke="currentColor" stroke-width="1.35"></circle>
+                            <circle cx="8" cy="5.1" r=".85" fill="currentColor"></circle>
+                            <path d="M8 7.4v3.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"></path>
+                        </svg>
+                    </span>
                 </div>
-                <div class="host-cat-regions-block">
-                    <span>在线出口区域</span>
-                    <div id="host-cat-relay-regions-pills" class="cat-region-pills" aria-live="polite">
-                        <span class="cat-region-empty">尚未检测</span>
+                <button type="button" id="host-egress-seat-check-btn" class="quiet-button" data-icon="refresh" disabled><span class="btn-label">检测专线</span></button>
+            </div>
+            <div class="settings-subsection host-egress-body">
+                <div class="host-egress-line-tile" id="host-egress-seat-card" data-mode="idle">
+                    <div class="host-egress-line-primary">
+                        <span id="host-egress-seat-summary" class="host-egress-seat-summary">配置 CAT API Key 后自动启用 AI 防封专线</span>
+                        <button type="button" id="host-egress-goto-cat" class="egress-inline-link" hidden>前往 CAT 账号 →</button>
                     </div>
-                    <small id="host-cat-relay-regions-hint" class="field-hint">实时发现网关当前在线的海外防封出口区域，账号配置仅显示实际在线区域。</small>
+                    <p id="host-egress-seat-check" class="host-egress-seat-check" role="status" hidden></p>
+                    <p id="host-egress-seat-conflict" class="host-egress-seat-conflict" role="note" hidden></p>
+                </div>
+                <div class="host-cat-regions-row" id="host-cat-regions-block" hidden>
+                    <span class="host-egress-regions-label">可用节点</span>
+                    <div id="host-cat-relay-regions-pills" class="cat-region-pills" aria-live="polite"></div>
                 </div>
             </div>
         </section>
 
-        <!-- Card 2: 私有通道（本地模型上云·自用） -->
+        <!-- Card 2: 远程访问本机模型 -->
         <section class="desktop-panel preference-group settings-section settings-bridge-card" id="host-cat-bridge-card" data-offline="true" aria-labelledby="host-cat-bridge-title">
             <div class="section-toolbar settings-section-toolbar">
-                <h2 class="section-title settings-section-title" id="host-cat-bridge-title" data-icon="link">私有通道（本地模型上云·自用）</h2>
+                <div class="settings-title-group">
+                    <h2 class="section-title settings-section-title" id="host-cat-bridge-title" data-icon="link">远程访问本机模型</h2>
+                    <output id="host-remote-access-badge" class="egress-seat-pill" data-tone="idle">未绑定</output>
+                    <span class="inline-info-tip" id="host-remote-access-info-tip" tabindex="0" role="button" data-tooltip="将本机模型映射到你的 CAT 账号，在其他设备远程调用自己本机的模型，不扣 CAT 余额" aria-label="将本机模型映射到你的 CAT 账号，在其他设备远程调用自己本机的模型，不扣 CAT 余额">
+                        <svg class="inline-info-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true" focusable="false">
+                            <circle cx="8" cy="8" r="6.5" stroke="currentColor" stroke-width="1.35"></circle>
+                            <circle cx="8" cy="5.1" r=".85" fill="currentColor"></circle>
+                            <path d="M8 7.4v3.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"></path>
+                        </svg>
+                    </span>
+                </div>
             </div>
-            <div class="settings-bridge-row">
+            <div class="settings-bridge-row" id="host-private-bridge-row" hidden>
                 <div class="cat-account-row-main">
-                    <span class="settings-row-label">私有桥接（私有直连 · $0 Token）</span>
-                    <small id="host-private-bridge-summary" class="field-hint">工作区未启动</small>
+                    <span class="settings-row-label">允许其他设备远程调用</span>
+                    <small id="host-private-bridge-summary" class="field-hint">已就绪</small>
                 </div>
                 <div class="cat-account-row-actions">
                     <label class="cat-account-switch-label" for="host-private-bridge-toggle">
-                        <span id="host-private-bridge-toggle-label">读取中</span>
-                        <input id="host-private-bridge-toggle" type="checkbox" switch role="switch" aria-label="开启私有桥接" disabled>
+                        <input id="host-private-bridge-toggle" type="checkbox" switch role="switch" aria-label="允许其他设备远程调用" disabled>
                     </label>
                 </div>
             </div>
-            <hr class="settings-divider">
-            <div class="settings-bridge-row">
+            <hr id="host-private-bridge-divider" class="settings-divider" hidden>
+            <div class="settings-bridge-row" id="host-node-binding-row">
                 <div class="cat-account-row-main">
-                    <span class="settings-row-label">节点绑定</span>
-                    <small id="host-node-binding-status" class="field-hint">未绑定节点</small>
+                    <span id="host-node-binding-status" class="host-binding-summary-text">绑定 CAT 节点后，可在其他设备远程调用本机模型</span>
                 </div>
                 <div class="cat-account-row-actions">
                     <input type="file" id="host-node-binding-file" accept="application/json,.json" hidden>
@@ -301,7 +309,7 @@
                             <button type="button" data-proxy-mode="off" aria-pressed="false" disabled>直连</button>
                             <button type="button" data-proxy-mode="custom" aria-pressed="false" disabled>自定义</button>
                         </div>
-                        <button type="submit" id="host-upstream-proxy-save" class="primary" disabled>保存</button>
+                        <button type="submit" id="host-upstream-proxy-save" class="primary" disabled><span class="btn-label">保存</span></button>
                     </div>
                 </div>
                 <div id="host-upstream-proxy-custom-row" class="host-proxy-custom-row" hidden>
@@ -583,7 +591,7 @@
 <script src="visuals.js?v=ux7"></script>
 <script src="desktop-account.js"></script>
 <script src="vm-monitor.js?v=axes2"></script>
-<script src="desktop.js?v=ux21"></script>
+<script src="desktop.js?v=ux22"></script>
 <script>
 {
     const $ = id => document.getElementById(id);
