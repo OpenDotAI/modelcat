@@ -204,7 +204,7 @@ window.modelcatApiUrl = (path) => {
                         <span class="connection-type-icon" data-icon="shield" aria-hidden="true"></span>
                         <span class="connection-type-copy">
                             <strong>订阅账号登录</strong>
-                            <small>Codex / AGY 官方订阅登录，支持 AI 防封专线与多号轮换</small>
+                            <small>Codex / Claude / AGY 官方订阅登录，支持 AI 防封专线与多号轮换</small>
                         </span>
                         <span class="connection-type-arrow" aria-hidden="true">›</span>
                     </button>
@@ -235,6 +235,14 @@ window.modelcatApiUrl = (path) => {
                         <span class="connection-type-copy">
                             <strong>Codex 账号</strong>
                             <small>ChatGPT / Codex 订阅登录，支持多号池轮换</small>
+                        </span>
+                        <span class="connection-type-arrow" aria-hidden="true">›</span>
+                    </button>
+                    <button type="button" class="connection-type-card" data-pick-category="claude">
+                        <span class="connection-type-icon" data-icon="sparkle" aria-hidden="true"></span>
+                        <span class="connection-type-copy">
+                            <strong>Claude 账号</strong>
+                            <small>Anthropic Claude Pro / Max 订阅登录，支持 AI 防封专线</small>
                         </span>
                         <span class="connection-type-arrow" aria-hidden="true">›</span>
                     </button>
@@ -303,6 +311,7 @@ window.modelcatApiUrl = (path) => {
                 <option value="antigravity">Antigravity (Google OAuth)</option>
                 <option value="gemini_api_key">Gemini API Key</option>
                 <option value="oauth">Codex OAuth</option>
+                <option value="claude_oauth">Claude OAuth</option>
                 <option value="cat_platform">CAT 平台</option>
                 <option value="key">自定义兼容 API Key</option>
             </select>
@@ -525,6 +534,34 @@ window.modelcatApiUrl = (path) => {
                                 <button type="button" class="primary" id="agy-submit-callback">提交</button>
                             </div>
                         </div>
+                    </div>
+                </div>
+            </div>
+
+            <div id="connection-claude" hidden>
+                <dl id="claude-saved-meta" class="endpoint-preview agy-meta-summary" hidden></dl>
+                <div id="connection-claude-pending" class="oauth-pending-card" hidden>
+                    <div class="authorization-status">
+                        <div class="oauth-status-heading">
+                            <span class="oauth-status-dot" aria-hidden="true"></span>
+                            <p role="status" tabindex="-1" id="claude-wait-status">等待粘贴 Claude 授权码…</p>
+                        </div>
+                        <div class="oauth-pending-actions">
+                            <button type="button" class="quiet-button oauth-copy-btn" id="claude-copy-url" data-icon="copy" title="复制 Claude 授权链接">复制链接</button>
+                            <button type="button" class="oauth-open-btn" id="claude-open-browser">重新打开 <span aria-hidden="true">↗</span></button>
+                        </div>
+                    </div>
+                    <p id="claude-flow-hint" class="oauth-pending-hint">已在浏览器打开 Anthropic 官方授权页；完成登录后复制页面显示的授权码（<code>code#state</code>）或完整回调链接粘贴到下方。</p>
+                    <div class="callback-field" id="claude-code-fields">
+                        <label for="claude-code-input">粘贴授权码（code#state 或回调链接）</label>
+                        <div class="secret-input">
+                            <input id="claude-code-input" type="password" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="code#state 或 https://console.anthropic.com/oauth/code/callback?code=...">
+                            <button type="button" id="claude-code-toggle" class="quiet-button icon-button secret-toggle" data-icon="eye" aria-controls="claude-code-input" aria-pressed="false" aria-label="显示授权码" title="显示授权码"></button>
+                        </div>
+                    </div>
+                    <div class="oauth-pending-footer claude-code-actions">
+                        <button type="button" class="oauth-cancel-btn" id="claude-cancel-auth">取消</button>
+                        <button type="button" class="primary" id="claude-complete-auth">完成授权并添加</button>
                     </div>
                 </div>
             </div>

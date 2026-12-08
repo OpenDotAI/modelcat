@@ -223,6 +223,7 @@ mod tests {
             key: "gem-test-key".into(),
             oauth: None,
             antigravity: None,
+            claude_oauth: None,
             network_policy: AccountNetworkPolicy::default(),
             enabled: true,
             private_bridge_enabled: false,

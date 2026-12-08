@@ -120,10 +120,11 @@
 
     const isAntigravity = c => c?.protocol === 'antigravity';
     const isGeminiKey = c => c?.protocol === 'gemini_api_key';
-    const isCodexOauth = c => Boolean(c?.oauth && c?.protocol !== 'antigravity');
+    const isClaudeOauth = c => Boolean(c?.source_kind === 'oauth_claude' || (c?.oauth && c?.protocol === 'messages'));
+    const isCodexOauth = c => Boolean(c?.oauth && c?.protocol !== 'antigravity' && !isClaudeOauth(c));
     const isLocalOllama = c => c?.protocol === 'ollama';
     const isCatPlatform = c => c?.protocol === 'cat_platform';
-    const isSubscription = c => !isCatPlatform(c) && !isLocalOllama(c) && (isAntigravity(c) || isCodexOauth(c));
+    const isSubscription = c => !isCatPlatform(c) && !isLocalOllama(c) && (isAntigravity(c) || isCodexOauth(c) || isClaudeOauth(c));
     const isApiKey = c => !isCatPlatform(c) && !isSubscription(c) && !isLocalOllama(c);
     const isCatModelOnline = m => m?.online !== false && m?.available !== false;
 
@@ -230,6 +231,7 @@
         if (isCatPlatform(connection)) return { badge: 'CAT 平台', tone: 'cat', icon: 'gateway' };
         if (isAntigravity(connection)) return { badge: 'AGY OAuth', tone: 'antigravity', icon: 'shield' };
         if (isGeminiKey(connection)) return { badge: 'Gemini Key', tone: 'gemini', icon: 'key' };
+        if (isClaudeOauth(connection)) return { badge: 'Claude OAuth', tone: 'claude', icon: 'sparkle' };
         if (isCodexOauth(connection)) return { badge: 'Codex OAuth', tone: 'oauth', icon: 'terminal' };
         if (connection.protocol === 'ollama') return { badge: 'Ollama', tone: 'local', icon: 'chip' };
         if (connection.protocol === 'messages') return { badge: 'Anthropic', tone: 'cloud', icon: 'cloud' };
@@ -248,7 +250,8 @@
         let kind = String(connection?.source_kind || '');
         if (!kind) {
             if (isAntigravity(connection)) kind = 'oauth_antigravity';
-            else if (isCodexOauth(connection)) kind = connection?.protocol === 'messages' ? 'oauth_claude' : 'oauth_codex';
+            else if (isClaudeOauth(connection)) kind = 'oauth_claude';
+            else if (isCodexOauth(connection)) kind = 'oauth_codex';
             else if (connection?.protocol === 'ollama') kind = 'ollama';
             else {
                 const host = formatHost(connection?.base || '').toLowerCase();
@@ -784,7 +787,7 @@
             const desc = node('p', source === 'cat_platform'
                 ? '复用全局 CAT API Key，接入平台在售模型与远程私有模型。'
                 : source === 'subscription'
-                    ? '支持 Codex / AGY 官方订阅登录，支持 AI 防封专线与多号轮换。'
+                    ? '支持 Codex / Claude / AGY 官方订阅登录，支持 AI 防封专线与多号轮换。'
                     : source === 'api_key'
                         ? '接入 OpenAI / Anthropic / Google 官方端点，或自定义兼容接口。'
                         : source === 'local'
@@ -919,6 +922,10 @@
                 }
                 if (connection.antigravity_meta?.project) {
                     metaRow.append(Object.assign(node('span', 'project:' + connection.antigravity_meta.project), { className: 'meta-chip' }));
+                }
+            } else if (isClaudeOauth(connection)) {
+                if (connection.claude_meta?.email) {
+                    metaRow.append(Object.assign(node('span', connection.claude_meta.email), { className: 'meta-chip' }));
                 }
             } else if (isCodexOauth(connection)) {
                 const planLabel = formatPlanLabel(connection.plan);
@@ -1084,7 +1091,16 @@
             removeBtn.title = '移除账号';
             removeBtn.setAttribute('aria-label', '移除账号');
 
-            if (connection.oauth) {
+            if (isClaudeOauth(connection)) {
+                const reauthBtn = button('', () => {
+                    openForm(connection, reauthBtn);
+                    if (!claudeAttempt) void authorizeClaude(true);
+                }, 'key');
+                reauthBtn.className = 'icon-action';
+                reauthBtn.title = '重新授权';
+                reauthBtn.setAttribute('aria-label', '重新授权');
+                toolbar.append(testBtn, editBtn, checkBtn, reauthBtn, removeBtn);
+            } else if (connection.oauth) {
                 const renewBtn = button('', () => run(renewBtn, feedback, async () => {
                     await api('/api/connections/' + connection.id + '/refresh', {});
                     await refresh();
@@ -1321,9 +1337,21 @@
     const codexManualToggle = byId('codex-manual-toggle');
     const codexCancelAuth = byId('codex-cancel-auth');
     const codexCopyCode = byId('codex-copy-code');
+    const claudeSection = byId('connection-claude');
+    const claudeMetaBox = byId('claude-saved-meta');
+    const claudePendingBox = byId('connection-claude-pending');
+    const claudeWaitStatus = byId('claude-wait-status');
+    const claudeFlowHint = byId('claude-flow-hint');
+    const claudeCopyUrl = byId('claude-copy-url');
+    const claudeOpenBrowser = byId('claude-open-browser');
+    const claudeCodeInput = byId('claude-code-input');
+    const claudeCodeToggle = byId('claude-code-toggle');
+    const claudeCancelAuth = byId('claude-cancel-auth');
+    const claudeCompleteAuth = byId('claude-complete-auth');
 
     let deviceAttempt = null;
     let antigravityAttempt = null;
+    let claudeAttempt = null;
     let openCatRelaySettingsCb = null;
     let onCatRelayConfigChangedCb = null;
 
@@ -1388,7 +1416,7 @@
                 upgradeAddForm
                 && !editing
                 && wizard.open
-                && (drawerCategory === 'agy' || drawerCategory === 'codex')
+                && (drawerCategory === 'agy' || drawerCategory === 'codex' || drawerCategory === 'claude')
                 && !egressModeUserTouched
                 && cfg?.ready
                 && egressModeSelect.value === 'inherit_workspace'
@@ -1820,7 +1848,7 @@
             policy.proxy_url = normalizeProxyUrl(proxyUrlInput.value);
         } else if (mode === 'cat_relay') {
             policy.gateway_url = '';
-            const region = catRegionSelect.value.trim().toLowerCase();
+            const region = catRegionSelect.value.trim().toLowerCase() || drawerSavedCatRegion;
             if (region) policy.region = region;
         }
         const probe = ipProbeInput.value.trim();
@@ -1926,6 +1954,26 @@
         agyMetaBox.hidden = rows.length === 0;
     }
 
+    function renderClaudeMeta(connection) {
+        if (!claudeMetaBox) return;
+        const meta = connection?.claude_meta;
+        if (!meta) {
+            claudeMetaBox.hidden = true;
+            claudeMetaBox.replaceChildren();
+            return;
+        }
+        const rows = [];
+        if (meta.email) rows.push(['Claude 账号', meta.email]);
+        if (meta.org_id) rows.push(['组织 ID', meta.org_id]);
+        if (meta.expires_at) rows.push(['令牌过期', formatTimestamp(meta.expires_at)]);
+        claudeMetaBox.replaceChildren(...rows.map(([k, v]) => {
+            const div = document.createElement('div');
+            div.append(node('dt', k), node('dd', v));
+            return div;
+        }));
+        claudeMetaBox.hidden = rows.length === 0;
+    }
+
     function closeAuthorizationWindow(attempt) {
         if (typeof embedded !== 'undefined' && embedded && attempt?.id) {
             parent.postMessage({ type: 'close-workspace-authorization', attempt: attempt.id }, '*');
@@ -1946,15 +1994,17 @@
     const codexCallbackToggle = byId('codex-callback-toggle');
     const showAgyCallback = visible => showSecretField(agyCallbackInput, agyCallbackToggle, visible, '显示回调内容', '隐藏回调内容');
     const showCodexCallback = visible => showSecretField(codexCallbackInput, codexCallbackToggle, visible, '显示回调内容', '隐藏回调内容');
+    const showClaudeCode = visible => showSecretField(claudeCodeInput, claudeCodeToggle, visible, '显示授权码', '隐藏授权码');
     agyCallbackToggle?.addEventListener('click', () => showAgyCallback(agyCallbackInput.type === 'password'));
     codexCallbackToggle?.addEventListener('click', () => showCodexCallback(codexCallbackInput.type === 'password'));
+    claudeCodeToggle?.addEventListener('click', () => showClaudeCode(claudeCodeInput.type === 'password'));
 
     const codexSubmitCallback = byId('codex-submit-callback');
     const codexPendingHint = byId('codex-pending-hint');
     const agyWindowHint = byId('agy-window-hint');
 
     function syncOAuthPendingVisibility() {
-        const waiting = !codexPendingBox.hidden || !agyPendingBox.hidden;
+        const waiting = !codexPendingBox.hidden || !agyPendingBox.hidden || Boolean(claudePendingBox && !claudePendingBox.hidden);
         submitConnection.hidden = waiting;
         if (waiting) reauthorize.hidden = true;
     }
@@ -1997,9 +2047,26 @@
         if (attempt?.id) void api('/api/connections/antigravity/' + attempt.id + '/cancel', {}).catch(() => {});
     }
 
+    function cancelClaude() {
+        const attempt = claudeAttempt;
+        attempt?.completeController?.abort();
+        closeAuthorizationWindow(attempt);
+        claudeAttempt = null;
+        if (claudeCompleteAuth) claudeCompleteAuth.disabled = false;
+        if (claudeCodeInput) claudeCodeInput.value = '';
+        showClaudeCode(false);
+        if (claudeWaitStatus) claudeWaitStatus.textContent = '等待粘贴 Claude 授权码…';
+        if (claudePendingBox) claudePendingBox.hidden = true;
+        setPolicyDisabled(false);
+        form.elements.label.readOnly = false;
+        syncOAuthPendingVisibility();
+        if (attempt?.id) void api('/api/connections/claude/oauth/cancel', { session_id: attempt.id }).catch(() => {});
+    }
+
     function cancelActiveOAuth() {
         cancelDevice();
         cancelAntigravity();
+        cancelClaude();
     }
 
     codexCancelAuth?.addEventListener('click', () => {
@@ -2011,6 +2078,13 @@
 
     agyCancelAuth?.addEventListener('click', () => {
         cancelAntigravity();
+        formError.textContent = '';
+        updateProtocol();
+        submitConnection?.focus({ preventScroll: true });
+    });
+
+    claudeCancelAuth?.addEventListener('click', () => {
+        cancelClaude();
         formError.textContent = '';
         updateProtocol();
         submitConnection?.focus({ preventScroll: true });
@@ -2110,6 +2184,137 @@
         form.elements.key.focus();
     };
 
+    async function openClaudeBrowser(attempt) {
+        if (!attempt?.url) return;
+        if (isEmbeddedDesktop()) {
+            await launchBrowser(attempt, 'claude');
+        } else {
+            window.open(attempt.url, '_blank', 'noopener');
+        }
+    }
+
+    claudeOpenBrowser?.addEventListener('click', () => {
+        if (claudeAttempt) void run(claudeOpenBrowser, formError, () => openClaudeBrowser(claudeAttempt));
+    });
+
+    claudeCopyUrl?.addEventListener('click', async () => {
+        if (!claudeAttempt?.url) return;
+        const ok = await copyTextWithFallback(claudeAttempt.url);
+        if (ok) confirmChange('已复制 Claude 授权链接');
+        else formError.textContent = '复制失败，请手动复制链接';
+    });
+
+    async function authorizeClaude(useSavedPolicy = false) {
+        const attempt = {};
+        claudeAttempt = attempt;
+        formError.textContent = '';
+        submitConnection.disabled = true;
+        reauthorize.disabled = true;
+        setPolicyDisabled(true);
+        form.elements.label.readOnly = true;
+        try {
+            const payload = {
+                label: form.elements.label.value.trim(),
+                connection_id: editing || null,
+            };
+            if (!useSavedPolicy) {
+                payload.network_policy = readNetworkPolicy();
+            }
+            const flow = await api('/api/connections/claude/oauth/start', payload);
+            if (attempt !== claudeAttempt) {
+                await api('/api/connections/claude/oauth/cancel', { session_id: flow.session_id }).catch(() => {});
+                return;
+            }
+            attempt.id = flow.session_id;
+            attempt.url = flow.authorize_url;
+            if (claudeWaitStatus) claudeWaitStatus.textContent = '等待粘贴 Claude 授权码…';
+            if (claudeCompleteAuth) {
+                claudeCompleteAuth.textContent = editing ? '完成重新授权' : '完成授权并添加';
+                claudeCompleteAuth.disabled = false;
+            }
+            if (claudeFlowHint) {
+                claudeFlowHint.textContent = isEmbeddedDesktop()
+                    ? '已尝试在独立浏览器窗口打开 Anthropic 官方授权页；完成授权后，复制页面显示的授权码（code#state）或完整回调链接粘贴到下方。'
+                    : '已在新标签页打开 Anthropic 官方授权页；完成授权后，复制页面显示的授权码（code#state）或完整回调链接粘贴到下方。';
+            }
+            if (claudePendingBox) claudePendingBox.hidden = false;
+            syncOAuthPendingVisibility();
+            try {
+                await openClaudeBrowser(attempt);
+            } catch (error) {
+                if (attempt === claudeAttempt) {
+                    formError.textContent = (error?.message || String(error)) + '（也可点击上方「复制链接」在浏览器中打开）';
+                }
+            }
+            claudeCodeInput?.focus({ preventScroll: true });
+        } catch (error) {
+            if (attempt === claudeAttempt) {
+                formError.textContent = error.message || String(error);
+                cancelClaude();
+                updateProtocol();
+            }
+        }
+    }
+
+    async function submitClaudeComplete() {
+        const attempt = claudeAttempt;
+        if (!attempt?.id || !claudeCompleteAuth) return;
+        const code = claudeCodeInput?.value?.trim() || '';
+        formError.textContent = '';
+        if (!code) {
+            formError.textContent = '请先粘贴 Claude 授权页返回的授权码（code#state）或回调链接';
+            claudeCodeInput?.focus();
+            return;
+        }
+        attempt.completeController?.abort();
+        const controller = new AbortController();
+        attempt.completeController = controller;
+        const prevText = claudeCompleteAuth.textContent;
+        claudeCompleteAuth.disabled = true;
+        claudeCompleteAuth.textContent = '正在校验并保存…';
+        if (claudeWaitStatus) claudeWaitStatus.textContent = '正在换取 OAuth 令牌并检测可用模型…';
+        try {
+            const res = await api(
+                '/api/connections/claude/oauth/complete',
+                { session_id: attempt.id, code },
+                controller.signal
+            );
+            if (attempt !== claudeAttempt || controller.signal.aborted) return;
+            const wasEditing = Boolean(editing);
+            closeAuthorizationWindow(attempt);
+            claudeAttempt = null;
+            if (claudeCodeInput) claudeCodeInput.value = '';
+            showClaudeCode(false);
+            if (claudePendingBox) claudePendingBox.hidden = true;
+            setPolicyDisabled(false);
+            form.elements.label.readOnly = false;
+            syncOAuthPendingVisibility();
+            if (res?.connection) showSavedScreen(res.connection, wasEditing);
+        } catch (error) {
+            if (attempt !== claudeAttempt || controller.signal.aborted || error?.name === 'AbortError') return;
+            formError.textContent = error.message || String(error);
+            if (claudeWaitStatus) claudeWaitStatus.textContent = '等待粘贴 Claude 授权码…';
+            if (String(error?.message || '').includes('已使用') || String(error?.message || '').includes('已过期')) {
+                cancelClaude();
+                updateProtocol();
+            }
+        } finally {
+            if (attempt.completeController === controller) attempt.completeController = null;
+            if (attempt === claudeAttempt) {
+                claudeCompleteAuth.disabled = false;
+                claudeCompleteAuth.textContent = prevText;
+            }
+        }
+    }
+
+    claudeCompleteAuth?.addEventListener('click', () => { void submitClaudeComplete(); });
+    claudeCodeInput?.addEventListener('keydown', event => {
+        if (event.key === 'Enter') {
+            event.preventDefault();
+            void submitClaudeComplete();
+        }
+    });
+
     function showSavedScreen(connection, isReauth) {
         formError.textContent = '';
         agySecretHint.hidden = true;
@@ -2125,6 +2330,10 @@
             const parts = ['AGY OAuth'];
             if (connection.antigravity_meta?.email) parts.push(connection.antigravity_meta.email);
             if (connection.antigravity_meta?.project) parts.push(connection.antigravity_meta.project);
+            byId('connection-saved-plan').textContent = parts.join(' · ');
+        } else if (isClaudeOauth(connection)) {
+            const parts = ['Claude OAuth'];
+            if (connection.claude_meta?.email) parts.push(connection.claude_meta.email);
             byId('connection-saved-plan').textContent = parts.join(' · ');
         } else {
             const planLabel = formatPlanLabel(connection.plan);
@@ -2353,6 +2562,8 @@
         if (!form.reportValidity()) return;
         if (authSelect.value === 'antigravity') {
             if (!antigravityAttempt) void authorizeAntigravity();
+        } else if (authSelect.value === 'claude_oauth') {
+            if (!claudeAttempt) void authorizeClaude();
         } else if (!deviceAttempt) {
             void authorizeDevice();
         }
@@ -2396,11 +2607,13 @@
         const agy = !catPlatform && !local && authSelect.value === 'antigravity';
         const geminiKey = !catPlatform && !local && (authSelect.value === 'gemini_api_key' || form.elements.protocol.value === 'gemini_api_key');
         const codexOauth = !catPlatform && !local && authSelect.value === 'oauth';
-        const customKey = !catPlatform && !local && !agy && !geminiKey && !codexOauth;
-        const busyOAuth = Boolean(deviceAttempt || antigravityAttempt);
+        const claudeOauth = !catPlatform && !local && authSelect.value === 'claude_oauth';
+        const customKey = !catPlatform && !local && !agy && !geminiKey && !codexOauth && !claudeOauth;
+        const busyOAuth = Boolean(deviceAttempt || antigravityAttempt || claudeAttempt);
 
         if (catPlatform) form.elements.protocol.value = 'cat_platform';
         else if (agy) form.elements.protocol.value = 'antigravity';
+        else if (claudeOauth) form.elements.protocol.value = 'messages';
         else if (geminiKey) form.elements.protocol.value = 'gemini_api_key';
 
         const officialApi = drawerCategory === 'official_api';
@@ -2429,7 +2642,7 @@
         }
         byId('connection-protocol-label').hidden = !(drawerCategory === 'custom' && (customKey || geminiKey || local));
 
-        const hideBase = codexOauth || agy;
+        const hideBase = codexOauth || agy || claudeOauth;
         byId('connection-base-field').hidden = hideBase;
         form.elements.base.disabled = hideBase;
         form.elements.base.readOnly = officialApi && !editing;
@@ -2441,30 +2654,33 @@
         else if (local) baseNote.textContent = '例如 http://127.0.0.1:11434（支持 Ollama / LM Studio / vLLM 等本地服务）';
         else baseNote.textContent = '只填主机地址将自动补齐 /v1';
 
-        const hideKey = local || codexOauth || agy || (catPlatform && drawerCatKeyMode === 'global');
+        const hideKey = local || codexOauth || agy || claudeOauth || (catPlatform && drawerCatKeyMode === 'global');
         byId('connection-key-label').hidden = hideKey;
         form.elements.key.disabled = hideKey;
         syncKeyToggle();
 
         byId('connection-device').hidden = !codexOauth;
         agySection.hidden = !agy;
+        if (claudeSection) claudeSection.hidden = !claudeOauth;
         if (!agy) agySecretHint.hidden = true;
 
-        // Export network policy shown for AGY, Gemini Key, Codex OAuth, and custom cloud APIs (hidden for Ollama & CAT Platform anti-loop).
+        // Export network policy shown for AGY, Gemini Key, Codex OAuth, Claude OAuth, and custom cloud APIs (hidden for Ollama & CAT Platform anti-loop).
         const showPolicy = !local && !catPlatform;
         networkPolicyBox.hidden = !showPolicy;
         setPolicyDisabled(busyOAuth);
         updateNetworkPolicyFields();
 
-        const waitingOAuth = !codexPendingBox.hidden || !agyPendingBox.hidden;
+        const waitingOAuth = !codexPendingBox.hidden || !agyPendingBox.hidden || Boolean(claudePendingBox && !claudePendingBox.hidden);
         enabledRow.hidden = !editing;
-        reauthorize.hidden = !(codexOauth || agy) || !editing || waitingOAuth;
+        reauthorize.hidden = !(codexOauth || agy || claudeOauth) || !editing || waitingOAuth;
         reauthorize.disabled = busyOAuth;
 
         if (catPlatform) {
             submitConnection.textContent = editing ? '检测目录并保存' : '检测目录并添加';
         } else if (agy) {
             submitConnection.textContent = editing ? '保存配置' : '发起 Google OAuth 登录';
+        } else if (claudeOauth) {
+            submitConnection.textContent = editing ? '保存配置' : '打开 Claude 官方授权页 ↗';
         } else if (codexOauth) {
             submitConnection.textContent = editing
                 ? '保存配置'
@@ -2513,10 +2729,12 @@
             ? officialPreset.defaultLabel
             : catPlatform
                 ? 'CAT 平台'
-                : agy ? 'AGY-US-01' : geminiKey ? 'Gemini-Key-01' : codexOauth ? 'Codex-01' : local ? '本地模型' : '自定义接口';
+                : agy ? 'AGY-US-01' : claudeOauth ? 'Claude 账号' : geminiKey ? 'Gemini-Key-01' : codexOauth ? 'Codex-01' : local ? '本地模型' : '自定义接口';
 
         if (agy && editing) renderAntigravityMeta(original);
         else renderAntigravityMeta(null);
+        if (claudeOauth && editing) renderClaudeMeta(original);
+        else renderClaudeMeta(null);
     }
 
     form.elements.protocol.onchange = updateProtocol;
@@ -2560,6 +2778,7 @@
         queueMicrotask(syncKeyToggle);
         showAgyCallback(false);
         showCodexCallback(false);
+        showClaudeCode(false);
         showDrawerCatQuickKey(false);
         syncOAuthPendingVisibility();
     });
@@ -2579,7 +2798,7 @@
     }
 
     function pickerGroupForCategory(category) {
-        if (category === 'codex' || category === 'agy') return 'oauth';
+        if (category === 'codex' || category === 'claude' || category === 'agy') return 'oauth';
         if (category === 'official_api' || category === 'custom') return 'api_key';
         return 'root';
     }
@@ -2667,6 +2886,15 @@
             populateNetworkPolicy(null, defaultEgressModeForOAuthAccount(), true);
             updateProtocol();
             if (!catRelayPrefetched) void prefetchCatRelayReady(true);
+        } else if (category === 'claude') {
+            wizardTitle.textContent = '添加 Claude 账号';
+            window.modelcatVisuals.setIcon(wizardTitle, 'sparkle');
+            authSelect.value = 'claude_oauth';
+            form.elements.protocol.value = 'messages';
+            form.elements.label.value = 'Claude 账号';
+            populateNetworkPolicy(null, defaultEgressModeForOAuthAccount(), true);
+            updateProtocol();
+            if (!catRelayPrefetched) void prefetchCatRelayReady(true);
         } else if (category === 'cat_platform') {
             wizardTitle.textContent = '添加 CAT 平台连接';
             window.modelcatVisuals.setIcon(wizardTitle, 'gateway');
@@ -2731,6 +2959,9 @@
         } else if (isGeminiKey(connection)) {
             drawerCategory = 'agy';
             authSelect.value = 'gemini_api_key';
+        } else if (isClaudeOauth(connection)) {
+            drawerCategory = 'claude';
+            authSelect.value = 'claude_oauth';
         } else if (isCodexOauth(connection)) {
             drawerCategory = 'codex';
             authSelect.value = 'oauth';
@@ -2821,6 +3052,7 @@
             syncKeyToggle();
             showAgyCallback(false);
             showCodexCallback(false);
+            showClaudeCode(false);
             showDrawerCatQuickKey(false);
             syncDrawerCatQuickKeyToggle();
         },
@@ -2935,15 +3167,17 @@
 
     form.onsubmit = event => {
         event.preventDefault();
-        if (deviceAttempt || antigravityAttempt || savingConnection) return;
+        if (deviceAttempt || antigravityAttempt || claudeAttempt || savingConnection) return;
         if (!validatePolicyBeforeSubmit()) return;
         const catPlatform = authSelect.value === 'cat_platform' || form.elements.protocol.value === 'cat_platform';
         const local = !catPlatform && form.elements.protocol.value === 'ollama';
         const agy = !catPlatform && !local && authSelect.value === 'antigravity';
         const codexOauth = !catPlatform && !local && authSelect.value === 'oauth';
+        const claudeOauth = !catPlatform && !local && authSelect.value === 'claude_oauth';
 
         if (agy && !editing) { void authorizeAntigravity(); return; }
         if (codexOauth && !editing) { void authorizeDevice(); return; }
+        if (claudeOauth && !editing) { void authorizeClaude(); return; }
 
         const sessionSeq = formSessionSeq;
         const wasEditing = Boolean(editing);
@@ -2951,11 +3185,11 @@
         void run(submit, formError, async () => {
             const endpoint = editing ? '/api/connections/' + editing : '/api/connections';
             const label = form.elements.label.value.trim();
-            const protocol = catPlatform ? 'cat_platform' : agy ? 'antigravity' : authSelect.value === 'gemini_api_key' ? 'gemini_api_key' : form.elements.protocol.value;
+            const protocol = catPlatform ? 'cat_platform' : agy ? 'antigravity' : claudeOauth ? 'messages' : authSelect.value === 'gemini_api_key' ? 'gemini_api_key' : form.elements.protocol.value;
             const initialLabel = submit.textContent;
             savingConnection = true;
             updateProtocol();
-            submit.textContent = (codexOauth || agy) ? '正在保存…' : (catPlatform ? '正在读取目录并保存…' : '正在验证并保存…');
+            submit.textContent = (codexOauth || agy || claudeOauth) ? '正在保存…' : (catPlatform ? '正在读取目录并保存…' : '正在验证并保存…');
             try {
                 let value;
                 if (catPlatform) {
@@ -2981,6 +3215,22 @@
                             enabled: enabledInput.checked,
                         };
                         value = await api(endpoint, codexPayload);
+                    } else {
+                        value = await api(endpoint + '/rename', { label });
+                    }
+                } else if (claudeOauth) {
+                    const nextPolicy = readNetworkPolicy();
+                    const orig = connections.find(c => c.id === editing);
+                    const policyChanged = JSON.stringify(orig?.network_policy || {}) !== JSON.stringify(nextPolicy)
+                        || (orig?.enabled !== false) !== enabledInput.checked;
+                    if (policyChanged) {
+                        const claudePayload = {
+                            label,
+                            protocol: 'messages',
+                            network_policy: nextPolicy,
+                            enabled: enabledInput.checked,
+                        };
+                        value = await api(endpoint, claudePayload);
                     } else {
                         value = await api(endpoint + '/rename', { label });
                     }

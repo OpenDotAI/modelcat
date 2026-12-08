@@ -3979,6 +3979,27 @@ input, textarea { caret-color: var(--input-focus); }
     color: var(--accent);
     border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
 }
+.connection-pill[data-tone="claude"] {
+    color: #b45309;
+    border-color: color-mix(in srgb, #d97706 42%, var(--border));
+    background: color-mix(in srgb, #d97706 10%, var(--surface));
+}
+@media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) .connection-pill[data-tone="claude"] {
+        color: #f5b971;
+        border-color: color-mix(in srgb, #f59e0b 40%, var(--border));
+        background: color-mix(in srgb, #f59e0b 12%, var(--surface));
+    }
+}
+:root[data-theme="dark"] .connection-pill[data-tone="claude"] {
+    color: #f5b971;
+    border-color: color-mix(in srgb, #f59e0b 40%, var(--border));
+    background: color-mix(in srgb, #f59e0b 12%, var(--surface));
+}
+.claude-code-actions {
+    justify-content: flex-end;
+    gap: .55rem;
+}
 .connection-pill[data-tone="local"] {
     color: var(--signal);
     border-color: color-mix(in srgb, var(--signal) 42%, var(--border));
