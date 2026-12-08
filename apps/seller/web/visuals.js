@@ -333,10 +333,10 @@
             const gatewayTile = topology.querySelector('[data-node="gateway"]');
             let host = '';
             try { if (gatewayUrl) host = new URL(gatewayUrl).host; } catch {}
-            const label = host || 'CAT 私有通道';
+            const label = 'CAT 私有通道';
             if (gatewayTile.lastElementChild.textContent !== label) gatewayTile.lastElementChild.textContent = label;
-            gatewayTile.title = '前往 CAT 私有通道设置';
-            gatewayTile.setAttribute('aria-label', `${label}，前往 CAT 私有通道设置`);
+            gatewayTile.title = host ? `${host} · 前往 CAT 私有通道设置` : '前往 CAT 私有通道设置';
+            gatewayTile.setAttribute('aria-label', host ? `${label}（${host}），前往 CAT 私有通道设置` : `${label}，前往 CAT 私有通道设置`);
             topology.setAttribute('aria-label', `${agentLabel} 调用 ModelCat API。ModelCat 接入云端 LLM（${hasCloud ? '已配置' : '未配置'}）和本地 LLM（${hasLocal ? '已配置' : '未配置'}），并可通过${label}私有桥接供本人跨端自用。`);
         }
         for (const [node, state] of Object.entries(states)) {

@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ModelCat</title>
-<link rel="stylesheet" href="workspace.css?v=ux25">
+<link rel="stylesheet" href="workspace.css?v=ux26">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <body class="workspace desktop" data-entry="loading">
 <aside class="sidebar" data-shell="host"></aside>
@@ -122,7 +122,7 @@
                         <input id="host-cat-relay-key-input" type="password" placeholder="粘贴 CAT API Key (sk-...)" autocomplete="off" autocapitalize="none" spellcheck="false">
                         <button type="button" id="host-cat-relay-key-toggle" class="quiet-button icon-button secret-toggle" data-icon="eye" aria-controls="host-cat-relay-key-input" aria-pressed="false" aria-label="显示 CAT API Key" title="显示 CAT API Key" hidden disabled></button>
                     </div>
-                    <small id="host-cat-relay-key-hint" class="field-hint">加密保存在本机凭据库，全局所有防封出口与 CAT 服务共用，绝不以明文存储或返回。</small>
+                    <small id="host-cat-relay-key-hint" class="field-hint">加密保存在本机凭据库，绝不以明文存储或返回。</small>
                 </div>
                 <div class="host-cat-gateway-bar">
                     <span id="host-cat-gateway-summary" class="host-cat-gateway-summary">网关：token.opendot.pro（默认）</span>
@@ -153,7 +153,8 @@
                 </div>
             </div>
             <div class="settings-wallet-body">
-                <div class="buyer-wallet-metrics" aria-label="CAT 账户余额概览">
+                <p id="host-cat-wallet-empty" class="cat-wallet-empty" hidden>配置 CAT API Key 后可同步可用余额与消费记录</p>
+                <div id="host-cat-wallet-metrics" class="buyer-wallet-metrics" aria-label="CAT 账户余额概览">
                     <div class="buyer-wallet-metric buyer-wallet-metric-primary">
                         <span class="buyer-wallet-label">可用余额</span>
                         <strong id="host-cat-account-balance" class="cat-account-balance" data-tone="muted">尚未读取</strong>
@@ -167,7 +168,7 @@
                         <strong id="host-cat-wallet-used">—</strong>
                     </div>
                 </div>
-                <div class="cat-account-row-head">
+                <div id="host-cat-account-row-head" class="cat-account-row-head">
                     <output id="host-cat-account-fallback-pill" class="cat-account-pill" data-tone="idle" hidden></output>
                     <small id="host-cat-account-subhint" class="field-hint">配置 CAT API Key 后自动同步可用余额、已充值与已消费记录。</small>
                 </div>
@@ -185,13 +186,6 @@
             </div>
             <p class="field-hint settings-subintro">为本地工具与订阅账号提供干净稳定的海外防封出口代理，严格锁区防漏 IP。</p>
             <div class="settings-subsection">
-                <div class="host-cat-regions-block">
-                    <span>在线出口区域</span>
-                    <div id="host-cat-relay-regions-pills" class="cat-region-pills" aria-live="polite">
-                        <span class="cat-region-empty">尚未检测</span>
-                    </div>
-                    <small id="host-cat-relay-regions-hint" class="field-hint">实时发现网关当前在线的海外防封出口区域，账号配置仅显示实际在线区域。</small>
-                </div>
                 <div class="host-egress-seat-row" id="host-egress-seat-row" data-mode="idle">
                     <div class="host-egress-seat-main">
                         <div class="host-egress-seat-head">
@@ -205,6 +199,13 @@
                     <div class="host-egress-seat-actions">
                         <button type="button" id="host-egress-seat-check-btn" class="quiet-button" data-icon="refresh" disabled>检测出口</button>
                     </div>
+                </div>
+                <div class="host-cat-regions-block">
+                    <span>在线出口区域</span>
+                    <div id="host-cat-relay-regions-pills" class="cat-region-pills" aria-live="polite">
+                        <span class="cat-region-empty">尚未检测</span>
+                    </div>
+                    <small id="host-cat-relay-regions-hint" class="field-hint">实时发现网关当前在线的海外防封出口区域，账号配置仅显示实际在线区域。</small>
                 </div>
             </div>
         </section>
@@ -236,6 +237,7 @@
                     <input type="file" id="host-node-binding-file" accept="application/json,.json" hidden>
                     <button type="button" id="host-node-binding-import" class="quiet-button" data-icon="folder" disabled>导入绑定文件</button>
                     <button type="button" id="host-node-binding-paste-btn" class="quiet-button" data-icon="link" disabled>粘贴绑定配置</button>
+                    <button type="button" id="host-node-binding-rebind-toggle" class="quiet-button" aria-expanded="false" hidden>更换节点…</button>
                     <button type="button" id="host-node-binding-unbind" class="quiet-button cat-unbind-button" hidden disabled>解绑节点</button>
                 </div>
                 <p id="host-node-binding-unbind-hint" class="cat-binding-preview-line cat-unbind-hint" role="status" hidden></p>
@@ -257,13 +259,21 @@
             <form id="host-upstream-proxy-form" class="settings-inline-form">
                 <div class="settings-row">
                     <div class="settings-row-meta">
-                        <label class="settings-row-label" for="host-upstream-proxy">代理地址</label>
-                        <small id="host-upstream-proxy-hint" class="field-hint">供「跟随系统」账号使用；留空或 <code>auto</code> 自动探测，填 <code>off</code> 强制直连</small>
+                        <span class="settings-row-label" id="host-upstream-proxy-mode-label">代理模式</span>
+                        <small id="host-upstream-proxy-hint" class="field-hint">供「跟随系统」账号与自动更新使用，默认自动检测系统代理</small>
                     </div>
-                    <div class="settings-inline-control settings-inline-proxy">
-                        <input id="host-upstream-proxy" type="text" placeholder="auto" aria-describedby="host-upstream-proxy-hint" autocomplete="off" autocapitalize="none" spellcheck="false" disabled>
+                    <div class="settings-inline-control settings-inline-proxy-mode">
+                        <div class="segments host-proxy-segments" id="host-upstream-proxy-mode" role="group" aria-labelledby="host-upstream-proxy-mode-label">
+                            <button type="button" data-proxy-mode="auto" aria-pressed="true" disabled>自动检测</button>
+                            <button type="button" data-proxy-mode="off" aria-pressed="false" disabled>直连</button>
+                            <button type="button" data-proxy-mode="custom" aria-pressed="false" disabled>自定义</button>
+                        </div>
                         <button type="submit" id="host-upstream-proxy-save" class="primary" disabled>保存</button>
                     </div>
+                </div>
+                <div id="host-upstream-proxy-custom-row" class="host-proxy-custom-row" hidden>
+                    <label for="host-upstream-proxy" class="sr-only">自定义代理地址</label>
+                    <input id="host-upstream-proxy" type="text" placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" aria-describedby="host-upstream-proxy-hint" autocomplete="off" autocapitalize="none" spellcheck="false" disabled>
                 </div>
                 <p id="host-upstream-proxy-status" class="cat-save-status settings-inline-status" role="status"></p>
             </form>
@@ -413,8 +423,9 @@
                     <pre id="update-notes" class="update-notes-box"></pre>
                     <p id="update-reason" class="update-reason-note" role="note" hidden></p>
                     <div class="update-actions-row">
-                        <button type="button" id="apply-update-btn" class="primary update-apply-btn" data-confirming="false">立即更新并重启</button>
                         <button type="button" id="apply-update-cancel" class="quiet-button" hidden>取消</button>
+                        <button type="button" id="apply-update-btn" class="primary update-apply-btn" data-confirming="false">安装更新…</button>
+                        <span id="apply-update-confirm-note" class="update-confirm-note" hidden></span>
                     </div>
                 </div>
             </section>
@@ -536,10 +547,10 @@
     sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox"
     referrerpolicy="no-referrer" inert></iframe>
 </div></div>
-<script src="visuals.js?v=ux6"></script>
+<script src="visuals.js?v=ux7"></script>
 <script src="desktop-account.js"></script>
 <script src="vm-monitor.js?v=axes2"></script>
-<script src="desktop.js?v=ux20"></script>
+<script src="desktop.js?v=ux21"></script>
 <script>
 {
     const $ = id => document.getElementById(id);

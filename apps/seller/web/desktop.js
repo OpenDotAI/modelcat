@@ -913,9 +913,12 @@ function focusSettingsSection(section) {
             card?.scrollIntoView({ behavior, block: 'start' });
             const importBtn = byId('host-node-binding-import');
             const pasteBtn = byId('host-node-binding-paste-btn');
-            const targetBtn = (importBtn && !importBtn.disabled)
+            const rebindToggle = byId('host-node-binding-rebind-toggle');
+            const targetBtn = (importBtn && !importBtn.hidden && !importBtn.disabled)
                 ? importBtn
-                : (pasteBtn && !pasteBtn.disabled ? pasteBtn : null);
+                : (rebindToggle && !rebindToggle.hidden && !rebindToggle.disabled)
+                    ? rebindToggle
+                    : (pasteBtn && !pasteBtn.hidden && !pasteBtn.disabled ? pasteBtn : null);
             targetBtn?.focus({ preventScroll: true });
         } else if (clean === 'runtime') {
             setTargetModeEditorOpen(true);
@@ -2137,7 +2140,7 @@ function renderHostCatRelayConfig(cfg) {
         } else if (cfg.token_source === 'bound_node') {
             window.modelcatVisuals.stateBadge(badge, 'online', '已就绪 · 复用节点凭据');
         } else {
-            window.modelcatVisuals.stateBadge(badge, 'paused', '未配置');
+            window.modelcatVisuals.stateBadge(badge, 'idle', '未配置');
         }
     }
     if (gatewayInput && !hostCatRelayDirty) {
@@ -2155,15 +2158,13 @@ function renderHostCatRelayConfig(cfg) {
     }
     if (keyInput) {
         keyInput.placeholder = cfg.token_source === 'global_key'
-            ? (masked ? ('已配置 · ' + masked + '（留空保持不变）') : '已配置全局 Key（留空保持不变）')
+            ? '输入新 Key 以替换（留空保持不变）'
             : cfg.token_source === 'bound_node'
-                ? '已自动复用绑定节点凭据（可选填覆盖）'
+                ? '已复用绑定节点凭据（可选填新 Key 覆盖）'
                 : '粘贴 CAT API Key (sk-...)';
     }
     if (keyHint) {
-        keyHint.textContent = cfg.has_api_key && masked
-            ? ('已配置 · ' + masked + '（加密保存在本机凭据库，留空保持不变，绝不返回明文）。')
-            : '加密保存在本机凭据库，全局所有防封出口连接共用，绝不以明文存储或返回。';
+        keyHint.textContent = '加密保存在本机凭据库，绝不以明文存储或返回。';
     }
     if (clearBtn) {
         clearBtn.hidden = !cfg.has_api_key;
@@ -2345,7 +2346,7 @@ function syncHostCatRelayPanel(forceLoad = false) {
             keyInput.placeholder = '粘贴 CAT API Key (sk-...)';
         }
         const keyHint = byId('host-cat-relay-key-hint');
-        if (keyHint) keyHint.textContent = '加密保存在本机凭据库，全局所有 CAT 托管账号共用，绝不以明文存储或返回。';
+        if (keyHint) keyHint.textContent = '加密保存在本机凭据库，绝不以明文存储或返回。';
         setHostCatRelayControlsDisabled(true);
         const badge = byId('host-cat-relay-status-badge');
         if (badge && window.modelcatVisuals) window.modelcatVisuals.stateBadge(badge, 'idle', '工作区未启动');
@@ -2548,6 +2549,7 @@ let hostBindingBusy = false;
 let hostBindingOpSeq = 0;
 let hostBindingMode = ''; // '' | 'file' | 'paste'
 let hostBindingCandidate = null;
+let hostBindingRebindOpen = false;
 let hostNodeUnbindArmed = false;
 let hostNodeUnbindTimer = 0;
 
@@ -2578,6 +2580,8 @@ function formatHostCatBalanceAmount(amount, currency) {
         minimumFractionDigits: 2,
         maximumFractionDigits: 2,
     });
+    if (cur === 'USD') return '$' + formatted;
+    if (cur === 'CNY' || cur === 'RMB') return '¥' + formatted;
     return formatted + ' ' + cur;
 }
 
@@ -2828,14 +2832,33 @@ function syncHostCatAccountControlsDisabled() {
     if (bridgeCard) bridgeCard.dataset.offline = String(!online);
     if (!card && !bridgeCard) return;
     const refreshBtn = byId('host-cat-account-refresh');
-    if (refreshBtn) refreshBtn.disabled = !online || hostCatAccountBusy;
+    const configured = Boolean(hostCatAccountSummary?.configured);
+    if (refreshBtn) {
+        refreshBtn.hidden = !online || !configured;
+        refreshBtn.disabled = !online || hostCatAccountBusy || !configured;
+    }
     const toggle = byId('host-private-bridge-toggle');
     const bound = Boolean(hostLocalCatBridgeState?.bound);
     if (toggle) toggle.disabled = !online || hostPrivateBridgeBusy || !bound;
     const importBtn = byId('host-node-binding-import');
     const pasteBtn = byId('host-node-binding-paste-btn');
-    if (importBtn) importBtn.disabled = !online || hostBindingBusy;
-    if (pasteBtn) pasteBtn.disabled = !online || hostBindingBusy;
+    const rebindToggle = byId('host-node-binding-rebind-toggle');
+    if (!bound) hostBindingRebindOpen = false;
+    const showBindingButtons = !bound || hostBindingRebindOpen;
+    if (importBtn) {
+        importBtn.hidden = !showBindingButtons;
+        importBtn.disabled = !online || hostBindingBusy;
+    }
+    if (pasteBtn) {
+        pasteBtn.hidden = !showBindingButtons;
+        pasteBtn.disabled = !online || hostBindingBusy;
+    }
+    if (rebindToggle) {
+        rebindToggle.hidden = !bound;
+        rebindToggle.disabled = !online || hostBindingBusy;
+        rebindToggle.setAttribute('aria-expanded', String(hostBindingRebindOpen));
+        rebindToggle.textContent = hostBindingRebindOpen ? '收起' : '更换节点…';
+    }
     const unbindBtn = byId('host-node-binding-unbind');
     if (unbindBtn) {
         if ((!online || !bound) && hostNodeUnbindArmed) disarmHostNodeUnbind();
@@ -2869,7 +2892,19 @@ function closeHostBindingPanel() {
     syncHostCatAccountControlsDisabled();
 }
 
-function resetHostCatAccountWalletDom(balanceText = '尚未读取', subhintText = '') {
+function setHostCatWalletCollapsed(collapsed, emptyText = '') {
+    const emptyEl = byId('host-cat-wallet-empty');
+    const metricsEl = byId('host-cat-wallet-metrics');
+    const rowHead = byId('host-cat-account-row-head');
+    if (emptyEl) {
+        if (emptyText) emptyEl.textContent = emptyText;
+        emptyEl.hidden = !collapsed;
+    }
+    if (metricsEl) metricsEl.hidden = Boolean(collapsed);
+    if (rowHead) rowHead.hidden = Boolean(collapsed);
+}
+
+function resetHostCatAccountWalletDom(balanceText = '尚未读取', subhintText = '', collapseEmpty = false) {
     const balanceEl = byId('host-cat-account-balance');
     const rechargedEl = byId('host-cat-wallet-recharged');
     const usedEl = byId('host-cat-wallet-used');
@@ -2890,6 +2925,7 @@ function resetHostCatAccountWalletDom(balanceText = '尚未读取', subhintText 
     if (subhint) {
         subhint.textContent = subhintText;
     }
+    setHostCatWalletCollapsed(collapseEmpty, subhintText || '配置 CAT API Key 后可同步可用余额与消费记录');
     updateHostCatPortalLinks();
 }
 
@@ -2901,8 +2937,9 @@ function resetHostCatAccountCardOffline() {
     hostPrivateBridgeBusy = false;
     hostBindingOpSeq++;
     hostBindingBusy = false;
+    hostBindingRebindOpen = false;
     closeHostBindingPanel();
-    resetHostCatAccountWalletDom('工作区未启动', '启动工作区后可查看 CAT 余额、路由偏好与私有桥接状态。');
+    resetHostCatAccountWalletDom('工作区未启动', '启动工作区后可同步可用余额与消费记录', true);
     const bridgeSummary = byId('host-private-bridge-summary');
     const bridgeLabel = byId('host-private-bridge-toggle-label');
     const bridgeToggle = byId('host-private-bridge-toggle');
@@ -2956,6 +2993,7 @@ function renderHostCatAccountSummary(summary) {
     const bindStatus = byId('host-node-binding-status');
 
     if (!summary) {
+        setHostCatWalletCollapsed(false);
         if (balanceEl) {
             balanceEl.textContent = '无法读取';
             balanceEl.dataset.tone = 'muted';
@@ -2983,6 +3021,21 @@ function renderHostCatAccountSummary(summary) {
     const currency = String(summary.currency || 'USD').trim() || 'USD';
     const gw = String(summary.gateway_url || '').trim().replace(/\/+$/, '');
     updateHostCatPortalLinks((hostCatRelayDirty ? byId('host-cat-relay-gateway-input')?.value?.trim() : '') || gw);
+
+    if (!summary.configured) {
+        setHostCatWalletCollapsed(true, '配置 CAT API Key 后可同步可用余额与消费记录');
+        if (pillEl) {
+            pillEl.replaceChildren();
+            pillEl.title = '';
+            pillEl.removeAttribute('aria-label');
+            pillEl.hidden = true;
+        }
+        renderHostLocalCatBridgeState(summary);
+        renderSidebarCatPill();
+        return;
+    }
+
+    setHostCatWalletCollapsed(false);
 
     if (balanceEl) {
         if (!summary.configured) {
@@ -3153,6 +3206,17 @@ byId('host-private-bridge-toggle')?.addEventListener('change', async event => {
     }
 });
 
+byId('host-node-binding-rebind-toggle')?.addEventListener('click', () => {
+    if (!isHostCatRelayOnline() || hostBindingBusy || !hostLocalCatBridgeState?.bound) return;
+    disarmHostNodeUnbind();
+    hostBindingRebindOpen = !hostBindingRebindOpen;
+    if (!hostBindingRebindOpen) {
+        closeHostBindingPanel();
+        return;
+    }
+    syncHostCatAccountControlsDisabled();
+});
+
 byId('host-node-binding-import')?.addEventListener('click', () => {
     if (!isHostCatRelayOnline() || hostBindingBusy) return;
     disarmHostNodeUnbind();
@@ -3260,6 +3324,7 @@ byId('host-node-binding-confirm')?.addEventListener('click', async () => {
             return;
         }
         closeHostBindingPanel();
+        hostBindingRebindOpen = false;
         setHostCatAccountStatus('✓ 节点绑定已更新', 'ok');
         if (guestReady) sendToGuest({ type: 'cat-relay-changed', kind: 'binding' });
         await loadHostCatRelaySettings(true);
@@ -3360,6 +3425,7 @@ let hostWorkspaceConfigLoadSeq = 0;
 let hostWorkspaceConfigWasOnline = false;
 let hostProxyDirty = false;
 let hostProxyBusy = false;
+let hostProxyMode = 'auto';
 let hostConcurrencyDirty = false;
 let hostConcurrencyBusy = false;
 let hostConfigJsonBase = null;
@@ -3383,9 +3449,22 @@ function normalizedHostProxyValue(raw) {
     return trimmed || 'auto';
 }
 
+function hostProxyModeFromValue(val) {
+    const norm = normalizedHostProxyValue(val).toLowerCase();
+    if (norm === 'auto') return 'auto';
+    if (norm === 'off') return 'off';
+    return 'custom';
+}
+
+function currentHostProxyValue() {
+    if (hostProxyMode === 'auto') return 'auto';
+    if (hostProxyMode === 'off') return 'off';
+    return (byId('host-upstream-proxy')?.value || '').trim();
+}
+
 function isHostProxyDirty() {
     if (!hostWorkspaceConfig) return false;
-    const current = normalizedHostProxyValue(byId('host-upstream-proxy')?.value);
+    const current = currentHostProxyValue();
     const saved = normalizedHostProxyValue(hostWorkspaceConfig.upstream_proxy);
     return current !== saved;
 }
@@ -3447,13 +3526,30 @@ function isHostConcurrencyDirty() {
 
 function updateHostProxyButtons() {
     const online = isHostCatRelayOnline();
+    const modeGroup = byId('host-upstream-proxy-mode');
+    const customRow = byId('host-upstream-proxy-custom-row');
     const input = byId('host-upstream-proxy');
     const saveBtn = byId('host-upstream-proxy-save');
     const form = byId('host-upstream-proxy-form');
     if (form) form.dataset.offline = String(!online);
-    if (input) input.disabled = !online || hostProxyBusy;
+    if (modeGroup) {
+        for (const btn of modeGroup.querySelectorAll('button[data-proxy-mode]')) {
+            btn.setAttribute('aria-pressed', String(btn.dataset.proxyMode === hostProxyMode));
+            btn.disabled = !online || hostProxyBusy;
+        }
+    }
+    if (customRow) customRow.hidden = hostProxyMode !== 'custom';
+    if (input) input.disabled = !online || hostProxyBusy || hostProxyMode !== 'custom';
     hostProxyDirty = online && isHostProxyDirty();
     if (saveBtn) saveBtn.disabled = !online || hostProxyBusy || !hostProxyDirty;
+}
+
+function setHostProxyMode(mode, focusInput = false) {
+    hostProxyMode = ['auto', 'off', 'custom'].includes(mode) ? mode : 'auto';
+    updateHostProxyButtons();
+    if (focusInput && hostProxyMode === 'custom') {
+        byId('host-upstream-proxy')?.focus();
+    }
 }
 
 function updateHostConcurrencyButtons() {
@@ -3471,8 +3567,12 @@ function renderHostWorkspaceConfig(cfg, forceReset = false) {
     if (!cfg || typeof cfg !== 'object') return;
     hostWorkspaceConfig = cfg;
     const proxyInput = byId('host-upstream-proxy');
-    if (proxyInput && (forceReset || !hostProxyDirty)) {
-        proxyInput.value = cfg.upstream_proxy || 'auto';
+    if (forceReset || !hostProxyDirty) {
+        const saved = normalizedHostProxyValue(cfg.upstream_proxy);
+        hostProxyMode = hostProxyModeFromValue(saved);
+        if (proxyInput) {
+            proxyInput.value = hostProxyMode === 'custom' ? saved : '';
+        }
     }
     const concInput = byId('host-max-concurrent');
     if (concInput && (forceReset || (!hostConcurrencyDirty && document.activeElement !== concInput && validateHostConcurrencyInput().ok))) {
@@ -3539,6 +3639,13 @@ function syncHostWorkspaceConfigPanel(forceLoad = false) {
     }
 }
 
+byId('host-upstream-proxy-mode')?.addEventListener('click', event => {
+    const btn = event.target.closest('button[data-proxy-mode]');
+    if (!btn || btn.disabled) return;
+    setHostProxyMode(btn.dataset.proxyMode, btn.dataset.proxyMode === 'custom');
+    setInlineSettingsStatus('host-upstream-proxy-status', hostProxyDirty ? '有未保存的更改' : '');
+});
+
 byId('host-upstream-proxy')?.addEventListener('input', () => {
     updateHostProxyButtons();
     setInlineSettingsStatus('host-upstream-proxy-status', hostProxyDirty ? '有未保存的更改' : '');
@@ -3548,7 +3655,12 @@ byId('host-upstream-proxy-form')?.addEventListener('submit', async event => {
     event.preventDefault();
     if (hostProxyBusy || !isHostCatRelayOnline() || !isHostProxyDirty()) return;
     const input = byId('host-upstream-proxy');
-    const normalized = normalizedHostProxyValue(input?.value);
+    const normalized = currentHostProxyValue();
+    if (hostProxyMode === 'custom' && !normalized) {
+        setInlineSettingsStatus('host-upstream-proxy-status', '请填写代理地址（如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080）', 'error');
+        input?.focus();
+        return;
+    }
     const validationErr = validateHostProxyInput(normalized);
     if (validationErr) {
         setInlineSettingsStatus('host-upstream-proxy-status', validationErr, 'error');
@@ -3866,12 +3978,16 @@ function resetHostUpdateConfirm() {
     hostUpdateConfirming = false;
     const applyBtn = byId('apply-update-btn');
     const cancelBtn = byId('apply-update-cancel');
+    const confirmNote = byId('apply-update-confirm-note');
     if (applyBtn) {
         applyBtn.dataset.confirming = 'false';
-        const isMacApp = hostUpdateReport?.install_kind === 'macos-app';
-        applyBtn.textContent = isMacApp ? '立即更新并重启' : '立即更新';
+        applyBtn.textContent = '安装更新…';
     }
     if (cancelBtn) cancelBtn.hidden = true;
+    if (confirmNote) {
+        confirmNote.textContent = '';
+        confirmNote.hidden = true;
+    }
 }
 
 function renderHostUpdateReport(report) {
@@ -3942,7 +4058,7 @@ function renderHostUpdateReport(report) {
             applyBtn.disabled = hostUpdateApplying || hostUpdateChecking || !canApply;
             if (!hostUpdateConfirming) {
                 applyBtn.dataset.confirming = 'false';
-                applyBtn.textContent = report.install_kind === 'macos-app' ? '立即更新并重启' : '立即更新';
+                applyBtn.textContent = '安装更新…';
             }
         }
     } else if (report.platform_supported === false) {
@@ -4016,6 +4132,7 @@ byId('apply-update-btn')?.addEventListener('click', async () => {
     }
     const applyBtn = byId('apply-update-btn');
     const cancelBtn = byId('apply-update-cancel');
+    const confirmNote = byId('apply-update-confirm-note');
     const checkBtn = byId('check-update-btn');
     const statusLine = byId('update-status');
     const latestLabel = formatVersionLabel(hostUpdateReport.latest_version);
@@ -4023,13 +4140,17 @@ byId('apply-update-btn')?.addEventListener('click', async () => {
 
     if (!hostUpdateConfirming) {
         hostUpdateConfirming = true;
+        if (cancelBtn) cancelBtn.hidden = false;
         if (applyBtn) {
             applyBtn.dataset.confirming = 'true';
-            applyBtn.textContent = isMacApp
-                ? ('确认更新至 ' + latestLabel + ' 并重启？')
-                : ('确认更新至 ' + latestLabel + '？');
+            applyBtn.textContent = isMacApp ? '确认更新并重启' : '确认更新';
         }
-        if (cancelBtn) cancelBtn.hidden = false;
+        if (confirmNote) {
+            confirmNote.textContent = isMacApp
+                ? ('安装 ' + latestLabel + ' 后将自动重启 ModelCat')
+                : ('将下载校验并安装 ' + latestLabel);
+            confirmNote.hidden = false;
+        }
         return;
     }
 
@@ -4041,6 +4162,10 @@ byId('apply-update-btn')?.addEventListener('click', async () => {
         applyBtn.textContent = '正在下载并安装…';
     }
     if (cancelBtn) cancelBtn.hidden = true;
+    if (confirmNote) {
+        confirmNote.textContent = '';
+        confirmNote.hidden = true;
+    }
     if (checkBtn) checkBtn.disabled = true;
     if (statusLine) {
         statusLine.textContent = '正在下载更新包并校验数字签名，请稍候…';

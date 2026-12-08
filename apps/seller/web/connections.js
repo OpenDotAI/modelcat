@@ -758,7 +758,7 @@
                         : source === 'cat'
                             ? '暂无 CAT 平台连接'
                             : source === 'custom'
-                                ? '暂无自定义 API 接口'
+                                ? '暂无 API 连接'
                                 : '尚未添加模型连接');
             const desc = node('p', source === 'agy'
                 ? '支持 Google OAuth 或官方 Gemini API Key，可选 CAT 海外防封出口，供个人自用。'
@@ -799,9 +799,10 @@
                 btn.className = 'primary';
                 actions.append(btn);
             } else if (source === 'custom') {
-                const btn = button('添加自定义接口', () => openAdd('custom', btn), 'cloud');
-                btn.className = 'primary';
-                actions.append(btn);
+                const officialBtn = button('官方 API Key', () => openAdd('official_api', officialBtn), 'key');
+                officialBtn.className = 'primary';
+                const btn = button('自定义接口', () => openAdd('custom', btn), 'cloud');
+                actions.append(officialBtn, btn);
             }
             card.append(title, desc, actions);
             list.replaceChildren(card);
@@ -862,25 +863,13 @@
             }
 
             caption.append(node('strong', connection.label), protoPill);
-            if (bridgeActive && isLocalOnlyScope) {
-                const bridgePill = node('span', '私有桥接 · 独占通道');
-                bridgePill.className = 'scope-pill';
-                bridgePill.dataset.scope = 'private-bridge';
-                bridgePill.title = '已开启私有桥接：支持本机自用及专属端点跨端自用（$0 Token）';
-                caption.append(bridgePill);
-            } else {
+            const showScopePill = !bridgeActive || scope.scope !== 'local-only' || scope.label === '官方 API';
+            if (showScopePill) {
                 const scopePill = node('span', scope.label);
                 scopePill.className = 'scope-pill';
                 scopePill.dataset.scope = scope.scope;
                 scopePill.title = scope.title;
                 caption.append(scopePill);
-                if (bridgeActive) {
-                    const bridgePill = node('span', '私有桥接 · 独占通道');
-                    bridgePill.className = 'scope-pill';
-                    bridgePill.dataset.scope = 'private-bridge';
-                    bridgePill.title = '已开启私有桥接：支持通过你的专属端点跨端自用（$0 Token）';
-                    caption.append(bridgePill);
-                }
             }
             caption.append(health);
 
@@ -939,9 +928,7 @@
                 if (privateModels.length > 0) {
                     const primary = privateModels[0];
                     const extra = privateModels.length - 1;
-                    const defaultLabel = extra > 0
-                        ? ('复制 ' + primary + ' (+' + extra + ')')
-                        : ('复制 ' + primary);
+                    const defaultLabel = '复制 ' + primary;
                     let copyResetTimer = 0;
                     const copyPill = node('button', '');
                     copyPill.type = 'button';
@@ -1092,7 +1079,10 @@
                 renewBtn.setAttribute('aria-label', '刷新 OAuth 令牌');
                 toolbar.append(testBtn, editBtn, checkBtn, renewBtn, removeBtn);
             } else {
-                toolbar.append(testBtn, editBtn, checkBtn, removeBtn);
+                const spacer = document.createElement('span');
+                spacer.className = 'icon-action-spacer';
+                spacer.setAttribute('aria-hidden', 'true');
+                toolbar.append(testBtn, editBtn, checkBtn, spacer, removeBtn);
             }
 
             header.append(main, toolbar);
@@ -1233,6 +1223,11 @@
     const submitConnection = form.querySelector('button[type="submit"]');
     const reauthorize = byId('connection-reauthorize');
     const networkPolicyBox = byId('connection-network-policy');
+    const policyCompactBar = byId('policy-compact-bar');
+    const policyCompactSummary = byId('policy-compact-summary');
+    const policyCompactToggle = byId('policy-compact-toggle');
+    const policyCardBody = byId('policy-card-body');
+    const policyCollapseBtn = byId('policy-collapse-btn');
     const egressSegmented = byId('egress-mode-segmented');
     const egressModeDesc = byId('egress-mode-desc');
     const egressModeSelect = byId('connection-egress-mode');
@@ -1291,8 +1286,42 @@
     let drawerUserPickedRegion = '';
     let editingHasLegacyCatKey = false;
     let drawerCatQuickOpen = false;
+    let policyUserExpanded = false;
     let egressModeUserTouched = false;
     let catRelayPrefetched = false;
+
+    function syncPolicyCompactState() {
+        if (!policyCompactBar || !policyCardBody || !networkPolicyBox) return;
+        const mode = egressModeSelect.value;
+        const selectedRegionId = catRegionSelect.value.trim().toLowerCase();
+        const regionLabel = selectedRegionId ? formatCatRegion(selectedRegionId) : '';
+        const canCollapse = !editing
+            && !networkPolicyBox.hidden
+            && mode === 'cat_relay'
+            && Boolean(catRelayConfig?.ready)
+            && Boolean(catRelayRegions?.ok)
+            && Boolean(selectedRegionId)
+            && !drawerCatQuickOpen;
+        if (policyCompactSummary) {
+            policyCompactSummary.textContent = '网络出口 · CAT 托管' + (regionLabel ? (' · ' + regionLabel) : '');
+        }
+        const collapsed = canCollapse && !policyUserExpanded;
+        policyCompactBar.hidden = !collapsed;
+        policyCardBody.hidden = collapsed;
+        if (policyCompactToggle) policyCompactToggle.setAttribute('aria-expanded', String(!collapsed));
+        if (policyCollapseBtn) policyCollapseBtn.hidden = !canCollapse;
+        if (collapsed) networkPolicyBox.dataset.compact = 'true';
+        else delete networkPolicyBox.dataset.compact;
+    }
+
+    policyCompactToggle?.addEventListener('click', () => {
+        policyUserExpanded = true;
+        syncPolicyCompactState();
+    });
+    policyCollapseBtn?.addEventListener('click', () => {
+        policyUserExpanded = false;
+        syncPolicyCompactState();
+    });
 
     function defaultEgressModeForOAuthAccount() {
         return catRelayConfig?.ready ? 'cat_relay' : 'inherit_workspace';
@@ -1511,6 +1540,7 @@
                         : (res?.error || 'CAT 网关当前没有在线的托管出口节点，请稍后刷新重试。'));
             }
         }
+        syncPolicyCompactState();
     }
 
     async function loadDrawerCatRelay(force = false) {
@@ -1549,6 +1579,7 @@
     catRegionSelect.addEventListener('change', () => {
         drawerUserPickedRegion = catRegionSelect.value.trim().toLowerCase();
         if (formError.textContent.includes('出口区域')) formError.textContent = '';
+        syncPolicyCompactState();
     });
 
     drawerCatRefreshBtn?.addEventListener('click', () => {
@@ -1660,6 +1691,7 @@
         if (showBox && isCatRelay) {
             void loadDrawerCatRelay(false);
         }
+        syncPolicyCompactState();
     }
 
     proxyUrlInput.addEventListener('input', () => {
@@ -1710,6 +1742,7 @@
         drawerSavedCatRegion = mode === 'cat_relay' ? String(policy?.region || '').trim().toLowerCase() : '';
         drawerUserPickedRegion = '';
         drawerCatQuickOpen = false;
+        policyUserExpanded = false;
         drawerCatQuickConfig.hidden = true;
         drawerCatQuickKey.value = '';
         showDrawerCatQuickKey(false);

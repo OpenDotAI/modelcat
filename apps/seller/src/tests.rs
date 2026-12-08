@@ -8114,7 +8114,7 @@ fn personal_desktop_webui_excludes_seller_market_and_preserves_personal_capabili
         "私有桥接",
         "$0 Token",
         "防封",
-        "买家余额",
+        "账户余额",
         "可用余额",
     ] {
         assert!(
