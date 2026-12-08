@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ModelCat</title>
-<link rel="stylesheet" href="workspace.css?v=ux29">
+<link rel="stylesheet" href="workspace.css?v=ux30">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <script>
 window.MODELCAT_BASE_PATH = (() => {
@@ -173,11 +173,10 @@ window.modelcatApiUrl = (path) => {
     <header class="pool-toolbar">
         <div class="connection-sources" role="group" aria-label="连接类型">
             <label><input type="radio" name="connection-source" value="all" checked><span>全部 <em class="filter-count" id="filter-count-all">0</em></span></label>
-            <label><input type="radio" name="connection-source" value="agy"><span>AGY <em class="filter-count" id="filter-count-agy">0</em></span></label>
-            <label><input type="radio" name="connection-source" value="codex"><span>Codex <em class="filter-count" id="filter-count-codex">0</em></span></label>
-            <label><input type="radio" name="connection-source" value="local"><span>本地 <em class="filter-count" id="filter-count-local">0</em></span></label>
-            <label><input type="radio" name="connection-source" value="cat"><span>CAT 平台 <em class="filter-count" id="filter-count-cat">0</em></span></label>
-            <label><input type="radio" name="connection-source" value="custom"><span>API 连接 <em class="filter-count" id="filter-count-custom">0</em></span></label>
+            <label><input type="radio" name="connection-source" value="cat_platform"><span>CAT 平台 <em class="filter-count" id="filter-count-cat_platform">0</em></span></label>
+            <label><input type="radio" name="connection-source" value="subscription"><span>订阅账号 <em class="filter-count" id="filter-count-subscription">0</em></span></label>
+            <label><input type="radio" name="connection-source" value="api_key"><span>API Key <em class="filter-count" id="filter-count-api_key">0</em></span></label>
+            <label><input type="radio" name="connection-source" value="local"><span>本地模型 <em class="filter-count" id="filter-count-local">0</em></span></label>
         </div>
         <div class="pool-toolbar-actions">
             <button id="add-connection-btn" class="primary" data-icon="plus" type="button" aria-haspopup="dialog" aria-controls="connection-wizard">添加连接</button>
@@ -193,6 +192,14 @@ window.modelcatApiUrl = (path) => {
             <div id="connection-picker-level1" class="connection-picker-view">
                 <p class="muted">选择要添加的模型连接类型：</p>
                 <div class="connection-type-grid">
+                    <button type="button" class="connection-type-card" data-pick-category="cat_platform">
+                        <span class="connection-type-icon" data-icon="gateway" aria-hidden="true"></span>
+                        <span class="connection-type-copy">
+                            <strong>CAT 平台</strong>
+                            <small>复用全局 CAT API Key，接入平台在售模型与远程私有模型</small>
+                        </span>
+                        <span class="connection-type-arrow" aria-hidden="true">›</span>
+                    </button>
                     <button type="button" class="connection-type-card" data-pick-group="oauth">
                         <span class="connection-type-icon" data-icon="shield" aria-hidden="true"></span>
                         <span class="connection-type-copy">
@@ -206,14 +213,6 @@ window.modelcatApiUrl = (path) => {
                         <span class="connection-type-copy">
                             <strong>API Key 接入</strong>
                             <small>OpenAI / Anthropic / Google 官方端点，或自定义兼容接口</small>
-                        </span>
-                        <span class="connection-type-arrow" aria-hidden="true">›</span>
-                    </button>
-                    <button type="button" class="connection-type-card" data-pick-category="cat_platform">
-                        <span class="connection-type-icon" data-icon="gateway" aria-hidden="true"></span>
-                        <span class="connection-type-copy">
-                            <strong>CAT 平台</strong>
-                            <small>复用全局 CAT API Key，接入平台在售模型与远程私有模型</small>
                         </span>
                         <span class="connection-type-arrow" aria-hidden="true">›</span>
                     </button>
@@ -1116,8 +1115,8 @@ window.modelcatApiUrl = (path) => {
 <script src="drawer.js?v=ux3"></script>
 <script src="request-history.js?v=ux6"></script>
 <script src="visuals.js?v=ux8"></script>
-<script src="connections.js?v=ux20"></script>
-<script src="launcher.js?v=ux9"></script>
+<script src="connections.js?v=ux21"></script>
+<script src="launcher.js?v=ux10"></script>
 <script>
 const $ = s => document.querySelector(s);
 let token = sessionStorage.getItem('node-token') || '';

@@ -207,12 +207,12 @@
             const oauthOnly = latestAccountStats.enabled > 0
                 ? (latestAccountStats.oauthCount > 0 && latestAccountStats.apiCount === 0 && latestAccountStats.catCount === 0)
                 : (latestAccountStats.oauthTotalCount > 0 && latestAccountStats.apiTotalCount === 0 && latestAccountStats.catTotalCount === 0);
-            filter = oauthOnly ? 'codex' : 'all';
+            filter = oauthOnly ? 'subscription' : 'all';
         } else if (activeTool === 'agy') {
             const directOnly = latestAccountStats.enabled > 0
                 ? (latestAccountStats.hasDirect && latestAccountStats.catCount === 0)
                 : (latestAccountStats.hasDirect && latestAccountStats.catTotalCount === 0);
-            filter = directOnly ? 'agy' : 'all';
+            filter = directOnly ? 'subscription' : 'all';
         }
         callbacks.openPool?.(filter, null);
     }

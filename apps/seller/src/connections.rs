@@ -2010,6 +2010,65 @@ async fn save_connection(
     Ok(connection)
 }
 
+/// Auto-provision a default `CAT 平台` connection reusing the global CAT API Key
+/// when no `cat_platform` connection exists yet, and trigger a best-effort
+/// non-blocking catalog refresh. Never fails saving the global key on transient
+/// network errors.
+pub(crate) async fn ensure_default_cat_platform_connection(
+    app: &Arc<App>,
+    gateway_url: &str,
+) -> Result<Option<String>> {
+    let origin =
+        crate::cat_relay::validate_gateway_url(gateway_url).map_err(anyhow::Error::msg)?;
+    let _guard = app.connection_setup.lock().await;
+    let mut entries = saved()?;
+    if entries
+        .iter()
+        .any(|entry| entry.protocol == Protocol::CatPlatform)
+    {
+        return Ok(None);
+    }
+    if entries.len() >= 128 {
+        return Ok(None);
+    }
+    let connection = Connection {
+        id: Uuid::new_v4().simple().to_string(),
+        label: "CAT 平台".to_owned(),
+        base: origin,
+        protocol: Protocol::CatPlatform,
+        models: vec![],
+        key: String::new(),
+        oauth: None,
+        antigravity: None,
+        network_policy: AccountNetworkPolicy {
+            mode: EgressMode::Direct,
+            strict_egress_lock: false,
+            ip_probe_url: None,
+        },
+        enabled: true,
+        private_bridge_enabled: false,
+        cat_models: vec![],
+        cat_key_mode: CatKeyMode::Global,
+    };
+    let conn_id = connection.id.clone();
+    entries.push(connection);
+    persist(&entries)?;
+    drop(_guard);
+
+    let app_bg = Arc::clone(app);
+    let refresh_id = conn_id.clone();
+    tokio::spawn(async move {
+        if let Err(err) = check_saved(&app_bg, refresh_id.clone()).await {
+            tracing::debug!(
+                connection_id = %refresh_id,
+                error = %err,
+                "best-effort initial CAT platform model refresh skipped"
+            );
+        }
+    });
+    Ok(Some(conn_id))
+}
+
 pub(crate) async fn disable_offers_for_connection(
     app: &App,
     connection_id: &str,

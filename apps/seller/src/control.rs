@@ -782,6 +782,16 @@ async fn save_cat_relay_config(
     }
 
     drop(_guard);
+    if key_supplied {
+        if let Err(err) =
+            connections::ensure_default_cat_platform_connection(&app, &new_effective_gw).await
+        {
+            tracing::warn!(
+                error = %err,
+                "failed to auto-provision default CAT platform connection"
+            );
+        }
+    }
     Json(cat_relay_config_view(&app).await).into_response()
 }
 
@@ -3551,6 +3561,155 @@ mod compatibility_tests {
                     )
                     .unwrap();
                     assert_eq!(body["error"], "正在下载并安装更新，请稍候");
+                });
+        });
+    }
+
+    #[test]
+    fn save_cat_relay_config_auto_provisions_single_default_cat_platform_connection() {
+        use axum::routing::get;
+        use axum::Router;
+
+        crate::testenv::with_temp_data_dir("cat-relay-auto-provision", || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let gw_router = Router::new().route(
+                        "/market/api/buyer/models",
+                        get(|| async {
+                            Json(json!({
+                                "currency": "USD",
+                                "models": [
+                                    {
+                                        "route_id": "market:gpt-5.4:responses",
+                                        "model": "gpt-5.4",
+                                        "invoke_model": "gpt-5.4",
+                                        "wire": "responses",
+                                        "source": "market_paid",
+                                        "online": true,
+                                        "available": true,
+                                        "ask_input_micros_per_m": 2_000_000,
+                                        "ask_output_micros_per_m": 8_000_000
+                                    }
+                                ]
+                            }))
+                        }),
+                    );
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let gw_url = format!("http://{}", listener.local_addr().unwrap());
+                    let gw_server = tokio::spawn(async move {
+                        let _ = axum::serve(listener, gw_router).await;
+                    });
+
+                    let app = App::open_for_mode(false).await.unwrap();
+                    assert!(
+                        connections::saved().unwrap().is_empty(),
+                        "expected 0 connections initially"
+                    );
+
+                    // 1) Saving a new global CAT API Key when 0 cat_platform connections exist auto-creates 1 default connection.
+                    let resp1 = save_cat_relay_config(
+                        State(app.clone()),
+                        Json(CatRelayConfigUpdate {
+                            gateway_url: Some(gw_url.clone()),
+                            api_key: Some("sk-auto-provision-test-1".into()),
+                            clear_api_key: false,
+                        }),
+                    )
+                    .await;
+                    assert_eq!(resp1.status(), StatusCode::OK);
+
+                    let saved_after_1 = connections::saved().unwrap();
+                    let cat_conns_1: Vec<_> = saved_after_1
+                        .iter()
+                        .filter(|c| c.protocol == connections::Protocol::CatPlatform)
+                        .collect();
+                    assert_eq!(
+                        cat_conns_1.len(),
+                        1,
+                        "saving global CAT key must auto-create exactly 1 CAT 平台 connection"
+                    );
+                    assert_eq!(cat_conns_1[0].label, "CAT 平台");
+                    assert_eq!(cat_conns_1[0].base, gw_url);
+                    assert_eq!(cat_conns_1[0].cat_key_mode, connections::CatKeyMode::Global);
+                    assert!(cat_conns_1[0].enabled);
+                    let first_id = cat_conns_1[0].id.clone();
+
+                    // Best-effort background refresh populates models shortly after.
+                    for _ in 0..20 {
+                        let current = connections::find_by_id(&first_id).unwrap();
+                        if !current.cat_models.is_empty() {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    let refreshed = connections::find_by_id(&first_id).unwrap();
+                    assert_eq!(
+                        refreshed.models,
+                        vec!["gpt-5.4".to_owned()],
+                        "background refresh should populate discovered CAT models"
+                    );
+
+                    // 2) Saving again (rotating key) MUST NOT create duplicates.
+                    let resp2 = save_cat_relay_config(
+                        State(app.clone()),
+                        Json(CatRelayConfigUpdate {
+                            gateway_url: Some(gw_url.clone()),
+                            api_key: Some("sk-auto-provision-test-2".into()),
+                            clear_api_key: false,
+                        }),
+                    )
+                    .await;
+                    assert_eq!(resp2.status(), StatusCode::OK);
+                    let cat_conns_2: Vec<_> = connections::saved()
+                        .unwrap()
+                        .into_iter()
+                        .filter(|c| c.protocol == connections::Protocol::CatPlatform)
+                        .collect();
+                    assert_eq!(cat_conns_2.len(), 1, "re-saving global key must NOT duplicate CAT 平台");
+                    assert_eq!(cat_conns_2[0].id, first_id);
+
+                    // 3) If user removes the CAT connection and saves unrelated settings without api_key, do NOT recreate it.
+                    connections::persist(&[]).unwrap();
+                    let resp3 = save_cat_relay_config(
+                        State(app.clone()),
+                        Json(CatRelayConfigUpdate {
+                            gateway_url: Some(gw_url.clone()),
+                            api_key: None,
+                            clear_api_key: false,
+                        }),
+                    )
+                    .await;
+                    assert_eq!(resp3.status(), StatusCode::OK);
+                    assert!(
+                        connections::saved().unwrap().is_empty(),
+                        "saving without api_key must NOT recreate a manually deleted CAT 平台 connection"
+                    );
+
+                    // 4) Even if the gateway is unreachable, saving a new key STILL succeeds and persists the default CAT connection!
+                    gw_server.abort();
+                    let unreachable_gw = "http://127.0.0.1:1";
+                    let resp4 = save_cat_relay_config(
+                        State(app.clone()),
+                        Json(CatRelayConfigUpdate {
+                            gateway_url: Some(unreachable_gw.into()),
+                            api_key: Some("sk-auto-provision-offline".into()),
+                            clear_api_key: false,
+                        }),
+                    )
+                    .await;
+                    assert_eq!(resp4.status(), StatusCode::OK);
+                    let cat_conns_4: Vec<_> = connections::saved()
+                        .unwrap()
+                        .into_iter()
+                        .filter(|c| c.protocol == connections::Protocol::CatPlatform)
+                        .collect();
+                    assert_eq!(cat_conns_4.len(), 1);
+                    assert_eq!(cat_conns_4[0].label, "CAT 平台");
+                    assert_eq!(cat_conns_4[0].base, unreachable_gw);
+                    assert_eq!(cat_conns_4[0].cat_key_mode, connections::CatKeyMode::Global);
                 });
         });
     }

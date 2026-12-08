@@ -95,9 +95,9 @@
     // State
     let connections = [];
     let oauthMarketAllowed = false;
-    let source = 'all'; // 'all' | 'agy' | 'codex'
+    let source = 'all'; // 'all' | 'cat_platform' | 'subscription' | 'api_key' | 'local'
     let editing = '';
-    let drawerCategory = 'agy'; // 'agy' | 'codex' | 'custom'
+    let drawerCategory = 'cat_platform'; // 'cat_platform' | 'agy' | 'codex' | 'official_api' | 'custom' | 'ollama'
     let pickerReturnGroup = ''; // '' | 'root' | 'oauth' | 'api_key'
     let latest = [];
     let active = [];
@@ -120,11 +120,27 @@
 
     const isAntigravity = c => c?.protocol === 'antigravity';
     const isGeminiKey = c => c?.protocol === 'gemini_api_key';
-    const isAgyFamily = c => isAntigravity(c) || isGeminiKey(c);
     const isCodexOauth = c => Boolean(c?.oauth && c?.protocol !== 'antigravity');
     const isLocalOllama = c => c?.protocol === 'ollama';
     const isCatPlatform = c => c?.protocol === 'cat_platform';
-    const isCustomApi = c => !isAgyFamily(c) && !isCodexOauth(c) && !isLocalOllama(c) && !isCatPlatform(c);
+    const isSubscription = c => !isCatPlatform(c) && !isLocalOllama(c) && (isAntigravity(c) || isCodexOauth(c));
+    const isApiKey = c => !isCatPlatform(c) && !isSubscription(c) && !isLocalOllama(c);
+    const isCatModelOnline = m => m?.online !== false && m?.available !== false;
+
+    function visibleConnectionModels(connection) {
+        const all = Array.isArray(connection?.models) ? connection.models : [];
+        return isCatPlatform(connection) ? all.filter(isCatModelOnline) : all;
+    }
+
+    function safeHttpOrigin(raw, fallback) {
+        try {
+            const parsed = new URL(String(raw || '').trim());
+            if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+                return parsed.origin;
+            }
+        } catch {}
+        return fallback;
+    }
 
     function formatMicrosPrice(micros, currency = 'USD') {
         if (!Number.isFinite(micros) || micros < 0) return null;
@@ -417,8 +433,16 @@
         }
     }
 
+    function normalizeSource(next) {
+        if (next === 'cat' || next === 'cat_platform') return 'cat_platform';
+        if (next === 'codex' || next === 'agy' || next === 'subscription') return 'subscription';
+        if (next === 'custom' || next === 'api_key') return 'api_key';
+        if (next === 'local') return 'local';
+        return 'all';
+    }
+
     function showSource(next, focus = false) {
-        const normalized = ['all', 'agy', 'codex', 'local', 'cat', 'custom'].includes(next) ? next : 'all';
+        const normalized = normalizeSource(next);
         const option = sources.querySelector('input[value="' + normalized + '"]');
         if (option) option.checked = true;
         if (source !== normalized) {
@@ -701,11 +725,10 @@
 
     const toolbarActionMeta = {
         all: { label: '添加连接', icon: 'plus', category: 'picker' },
-        agy: { label: '添加 AGY 账号', icon: 'plus', category: 'agy' },
-        codex: { label: '添加 Codex 账号', icon: 'plus', category: 'codex' },
+        cat_platform: { label: '添加 CAT 平台', icon: 'plus', category: 'cat_platform' },
+        subscription: { label: '添加订阅账号', icon: 'plus', category: 'picker:oauth' },
+        api_key: { label: '添加 API Key', icon: 'plus', category: 'picker:api_key' },
         local: { label: '添加本地模型', icon: 'plus', category: 'ollama' },
-        cat: { label: '添加 CAT 平台', icon: 'plus', category: 'cat_platform' },
-        custom: { label: '添加自定义接口', icon: 'plus', category: 'custom' },
     };
 
     function updateToolbarAction() {
@@ -716,23 +739,20 @@
     }
 
     function updateFilterCounts() {
-        const agyCount = connections.filter(isAgyFamily).length;
-        const codexCount = connections.filter(isCodexOauth).length;
-        const localCount = connections.filter(isLocalOllama).length;
         const catCount = connections.filter(isCatPlatform).length;
-        const customCount = connections.filter(isCustomApi).length;
+        const subscriptionCount = connections.filter(isSubscription).length;
+        const apiKeyCount = connections.filter(isApiKey).length;
+        const localCount = connections.filter(isLocalOllama).length;
         const allEl = byId('filter-count-all');
-        const agyEl = byId('filter-count-agy');
-        const codexEl = byId('filter-count-codex');
+        const catEl = byId('filter-count-cat_platform');
+        const subscriptionEl = byId('filter-count-subscription');
+        const apiKeyEl = byId('filter-count-api_key');
         const localEl = byId('filter-count-local');
-        const catEl = byId('filter-count-cat');
-        const customEl = byId('filter-count-custom');
         if (allEl) allEl.textContent = String(connections.length);
-        if (agyEl) agyEl.textContent = String(agyCount);
-        if (codexEl) codexEl.textContent = String(codexCount);
-        if (localEl) localEl.textContent = String(localCount);
         if (catEl) catEl.textContent = String(catCount);
-        if (customEl) customEl.textContent = String(customCount);
+        if (subscriptionEl) subscriptionEl.textContent = String(subscriptionCount);
+        if (apiKeyEl) apiKeyEl.textContent = String(apiKeyCount);
+        if (localEl) localEl.textContent = String(localCount);
     }
 
     function renderConnections() {
@@ -740,73 +760,61 @@
         updateToolbarAction();
         const visible = source === 'all'
             ? connections
-            : source === 'agy'
-                ? connections.filter(isAgyFamily)
-                : source === 'codex'
-                    ? connections.filter(isCodexOauth)
-                    : source === 'local'
-                        ? connections.filter(isLocalOllama)
-                        : source === 'cat'
-                            ? connections.filter(isCatPlatform)
-                            : connections.filter(isCustomApi);
+            : source === 'cat_platform'
+                ? connections.filter(isCatPlatform)
+                : source === 'subscription'
+                    ? connections.filter(isSubscription)
+                    : source === 'api_key'
+                        ? connections.filter(isApiKey)
+                        : connections.filter(isLocalOllama);
 
         if (!visible.length) {
             const card = document.createElement('div');
+            card.id = 'connections-empty';
             card.className = 'connection-empty-card';
-            const title = node('h3', source === 'agy'
-                ? '暂无 AGY / Gemini 账号'
-                : source === 'codex'
-                    ? '暂无 Codex 账号'
-                    : source === 'local'
-                        ? '暂无本地模型'
-                        : source === 'cat'
-                            ? '暂无 CAT 平台连接'
-                            : source === 'custom'
-                                ? '暂无 API 连接'
-                                : '尚未添加模型连接');
-            const desc = node('p', source === 'agy'
-                ? '支持 Google OAuth 或官方 Gemini API Key，可选 CAT 海外防封出口，供个人自用。'
-                : source === 'codex'
-                    ? '连接你的 ChatGPT / Codex 订阅账号，支持多账号池化、CAT 海外防封出口与定时预热。'
-                    : source === 'local'
-                        ? '连接本机或局域网内的本地模型服务（如 Ollama / LM Studio / vLLM），自动发现模型供本机自用。'
-                        : source === 'cat'
-                            ? '接入 CAT 平台使用自有免费桥接与平台云端模型，默认开启防误扣，清晰区分免费与计费条目。'
-                            : source === 'custom'
-                                ? '接入官方 OpenAI / Anthropic API Key 或自定义兼容接口，支持本机调用与私有桥接自用。'
-                                : '添加官方 API Key、AGY、Codex、本地模型或 CAT 平台连接后，即可在「启动器」一键启动开发工具，或开启私有桥接跨端自用。');
+            const title = node('h3', source === 'cat_platform'
+                ? '暂无 CAT 平台连接'
+                : source === 'subscription'
+                    ? '暂无订阅账号'
+                    : source === 'api_key'
+                        ? '暂无 API Key 连接'
+                        : source === 'local'
+                            ? '暂无本地模型'
+                            : '尚未添加模型连接');
+            const desc = node('p', source === 'cat_platform'
+                ? '复用全局 CAT API Key，接入平台在售模型与远程私有模型。'
+                : source === 'subscription'
+                    ? '支持 Codex / AGY 官方订阅登录，支持 AI 防封专线与多号轮换。'
+                    : source === 'api_key'
+                        ? '接入 OpenAI / Anthropic / Google 官方端点，或自定义兼容接口。'
+                        : source === 'local'
+                            ? '接入本机或局域网 Ollama / LM Studio / vLLM，自动发现模型供本机自用。'
+                            : '连接 CAT 平台、订阅账号、API Key 或本地模型后，即可在「启动器」一键使用。');
             const actions = document.createElement('div');
             actions.className = 'controls';
             if (source === 'all') {
-                const officialBtn = button('官方 API Key', () => openAdd('official_api', officialBtn), 'key');
-                officialBtn.className = 'primary';
-                const agyBtn = button('添加 AGY 账号', () => openAdd('agy', agyBtn), 'plus');
-                const codexBtn = button('添加 Codex 账号', () => openAdd('codex', codexBtn), 'plus');
-                const ollamaBtn = button('本地模型', () => openAdd('ollama', ollamaBtn), 'chip');
                 const catBtn = button('CAT 平台', () => openAdd('cat_platform', catBtn), 'gateway');
-                const customBtn = button('自定义接口', () => openAdd('custom', customBtn), 'cloud');
-                actions.append(officialBtn, agyBtn, codexBtn, ollamaBtn, catBtn, customBtn);
-            } else if (source === 'agy') {
-                const btn = button('添加 AGY 账号', () => openAdd('agy', btn), 'plus');
-                btn.className = 'primary';
-                actions.append(btn);
-            } else if (source === 'codex') {
-                const btn = button('添加 Codex 账号', () => openAdd('codex', btn), 'plus');
-                btn.className = 'primary';
-                actions.append(btn);
-            } else if (source === 'local') {
-                const btn = button('添加本地模型', () => openAdd('ollama', btn), 'plus');
-                btn.className = 'primary';
-                actions.append(btn);
-            } else if (source === 'cat') {
+                catBtn.className = 'primary';
+                const oauthBtn = button('订阅账号登录', () => openTypePicker(oauthBtn, 'oauth'), 'shield');
+                const apiKeyBtn = button('API Key 接入', () => openTypePicker(apiKeyBtn, 'api_key'), 'key');
+                const ollamaBtn = button('本地模型', () => openAdd('ollama', ollamaBtn), 'chip');
+                actions.append(catBtn, oauthBtn, apiKeyBtn, ollamaBtn);
+            } else if (source === 'cat_platform') {
                 const btn = button('添加 CAT 平台', () => openAdd('cat_platform', btn), 'gateway');
                 btn.className = 'primary';
                 actions.append(btn);
-            } else if (source === 'custom') {
-                const officialBtn = button('官方 API Key', () => openAdd('official_api', officialBtn), 'key');
-                officialBtn.className = 'primary';
-                const btn = button('自定义接口', () => openAdd('custom', btn), 'cloud');
-                actions.append(officialBtn, btn);
+            } else if (source === 'subscription') {
+                const btn = button('订阅账号登录', () => openTypePicker(btn, 'oauth'), 'shield');
+                btn.className = 'primary';
+                actions.append(btn);
+            } else if (source === 'api_key') {
+                const btn = button('API Key 接入', () => openTypePicker(btn, 'api_key'), 'key');
+                btn.className = 'primary';
+                actions.append(btn);
+            } else if (source === 'local') {
+                const btn = button('添加本地模型', () => openAdd('ollama', btn), 'chip');
+                btn.className = 'primary';
+                actions.append(btn);
             }
             card.append(title, desc, actions);
             list.replaceChildren(card);
@@ -921,7 +929,11 @@
                 const host = formatHost(connection.base);
                 if (host) metaRow.append(Object.assign(node('span', host), { className: 'meta-chip' }));
             }
-            const modelChip = node('button', (connection.models?.length || 0) + ' 个模型 ▾');
+            const displayModels = visibleConnectionModels(connection);
+            const modelCountLabel = isCatPlatform(connection)
+                ? (displayModels.length === 0 ? '0 个可用 ▾' : displayModels.length + ' 个模型 ▾')
+                : ((connection.models?.length || 0) + ' 个模型 ▾');
+            const modelChip = node('button', modelCountLabel);
             modelChip.type = 'button';
             modelChip.className = 'meta-chip meta-chip-models';
             modelChip.onclick = () => summary.click();
@@ -1098,34 +1110,34 @@
             const titleEl = node('h4', '可用模型');
             titleEl.className = 'model-list-title';
             content.append(titleEl);
-            const createModelEntry = (model, opts = {}) => {
+            const createModelEntry = model => {
                 const entry = document.createElement('li');
                 const info = document.createElement('span');
                 info.className = 'model-entry';
+                const mainGroup = document.createElement('span');
+                mainGroup.className = 'model-entry-main';
                 const mName = node('span', displayModelName(connection, model));
-                info.append(mName);
+                mName.className = 'model-entry-name';
+                mainGroup.append(mName);
                 if (isCatPlatform(connection)) {
                     const badges = document.createElement('span');
                     badges.className = 'cat-model-badges';
+                    const onlinePill = node('span', '在线');
+                    onlinePill.className = 'cat-model-badge';
+                    onlinePill.dataset.kind = 'online';
                     const priceTag = formatCatModelPriceTag(model);
                     const pricePill = node('span', priceTag.text);
                     pricePill.className = 'cat-model-badge';
                     pricePill.dataset.kind = priceTag.kind;
                     const wirePill = node('span', formatCatWireLabel(model.wire));
                     wirePill.className = 'cat-model-badge';
-                    const isOnline = model.online !== false && model.available !== false;
-                    const onlinePill = node(
-                        'span',
-                        isOnline ? '在线' : (opts.marketOffline ? '暂无在售' : '离线')
-                    );
-                    onlinePill.className = 'cat-model-badge';
-                    onlinePill.dataset.kind = isOnline ? 'online' : (opts.marketOffline ? 'unavailable' : 'offline');
-                    badges.append(pricePill, wirePill, onlinePill);
-                    info.append(badges);
+                    badges.append(onlinePill, pricePill, wirePill);
+                    mainGroup.append(badges);
                 }
                 const mRes = node('small', '');
+                mRes.className = 'model-entry-status';
                 mRes.dataset.modelResult = model.name;
-                info.append(mRes);
+                info.append(mainGroup, mRes);
                 const useModel = button('调试', () => openModelTest(model.id, useModel), 'play');
                 useModel.className = 'model-try';
                 useModel.dataset.model = model.id;
@@ -1138,45 +1150,33 @@
             };
 
             if (isCatPlatform(connection)) {
-                const allModels = connection.models || [];
-                const isModelOnline = m => m.online !== false && m.available !== false;
-                const onlineModels = allModels.filter(isModelOnline);
-                const offlineSelfFree = allModels.filter(m => !isModelOnline(m) && m.source === 'self_free');
-                const offlineMarket = allModels.filter(m => !isModelOnline(m) && m.source !== 'self_free');
-
+                const onlineModels = displayModels;
                 if (onlineModels.length === 0) {
-                    const emptyNote = node('p', '当前暂无卖家在线提供平台模型');
+                    const emptyNote = document.createElement('div');
                     emptyNote.className = 'cat-models-empty-note';
+                    const emptyText = node('span', '当前暂无可用的平台模型（平台暂无卖家在售，且未绑定远程私有模型）');
+                    const gateway = safeHttpOrigin(
+                        connection.base || catRelayConfig?.effective_gateway_url,
+                        DEFAULT_CAT_GATEWAY_URL
+                    );
+                    const consoleLink = node('a', '前往 CAT 控制台查看 ↗');
+                    consoleLink.className = 'cat-console-link';
+                    consoleLink.href = gateway + '/market?view=buyer&tab=usage';
+                    consoleLink.target = '_blank';
+                    consoleLink.rel = 'noopener noreferrer';
+                    emptyNote.append(emptyText, consoleLink);
                     content.append(emptyNote);
-                }
-                if (onlineModels.length > 0 || offlineSelfFree.length > 0) {
+                } else {
                     const modelsList = document.createElement('ul');
+                    modelsList.className = 'connection-models-list';
                     for (const model of onlineModels) {
-                        modelsList.append(createModelEntry(model));
-                    }
-                    for (const model of offlineSelfFree) {
                         modelsList.append(createModelEntry(model));
                     }
                     content.append(modelsList);
                 }
-                if (offlineMarket.length > 0) {
-                    const details = document.createElement('details');
-                    details.className = 'cat-offline-models-details';
-                    const detailsSummary = node(
-                        'summary',
-                        '暂未上架 · ' + offlineMarket.length + ' 个模型（当前暂无卖家在线）'
-                    );
-                    detailsSummary.className = 'cat-offline-models-summary';
-                    const offlineList = document.createElement('ul');
-                    offlineList.className = 'cat-offline-models-list';
-                    for (const model of offlineMarket) {
-                        offlineList.append(createModelEntry(model, { marketOffline: true }));
-                    }
-                    details.append(detailsSummary, offlineList);
-                    content.append(details);
-                }
             } else {
                 const modelsList = document.createElement('ul');
+                modelsList.className = 'connection-models-list';
                 for (const model of connection.models || []) {
                     modelsList.append(createModelEntry(model));
                 }
@@ -1673,6 +1673,7 @@
             formError.textContent = '';
             drawerCatQuickOpen = true;
             onCatRelayConfigChangedCb?.({ kind: 'config' });
+            void refresh?.().catch(() => {});
 
             if (updated?.ready) {
                 const seq = ++catRelayLoadSeq;
@@ -2618,9 +2619,17 @@
         showPickerView(group);
     }
 
-    function openAdd(category = 'agy', trigger = null, fromPicker = false) {
+    function openAdd(category = 'cat_platform', trigger = null, fromPicker = false) {
         if (category === 'picker') {
             openTypePicker(trigger, 'root');
+            return;
+        }
+        if (category === 'picker:oauth') {
+            openTypePicker(trigger, 'oauth');
+            return;
+        }
+        if (category === 'picker:api_key') {
+            openTypePicker(trigger, 'api_key');
             return;
         }
         cancelActiveOAuth();
@@ -2743,10 +2752,11 @@
             Boolean(connection.has_cat_relay_key)
         );
 
-        byId('detected-models').hidden = !connection.models?.length;
-        if (connection.models?.length) {
-            byId('detected-count').textContent = '(' + connection.models.length + ')';
-            byId('detected-list').replaceChildren(...connection.models.map(m => node('li', displayModelName(connection, m))));
+        const detectedModels = visibleConnectionModels(connection);
+        byId('detected-models').hidden = !detectedModels.length;
+        if (detectedModels.length) {
+            byId('detected-count').textContent = '(' + detectedModels.length + ')';
+            byId('detected-list').replaceChildren(...detectedModels.map(m => node('li', displayModelName(connection, m))));
         }
         wizardTitle.textContent = '编辑 · ' + connection.label;
         window.modelcatVisuals.setIcon(wizardTitle, protocolInfo(connection).icon);
@@ -2847,6 +2857,8 @@
         addConnectionBtn.onclick = () => {
             const meta = toolbarActionMeta[source] || toolbarActionMeta.all;
             if (meta.category === 'picker') openTypePicker(addConnectionBtn, 'root');
+            else if (meta.category === 'picker:oauth') openTypePicker(addConnectionBtn, 'oauth');
+            else if (meta.category === 'picker:api_key') openTypePicker(addConnectionBtn, 'api_key');
             else openAdd(meta.category, addConnectionBtn);
         };
     }
@@ -2999,14 +3011,18 @@
                     catAccountSummaries.delete(value.id);
                     clearRenderedCatSummaryPills(value.id);
                 }
+                const savedVisibleCount = visibleConnectionModels(value).length;
+                const savedCountText = isCatPlatform(value) && savedVisibleCount === 0
+                    ? '0 个可用'
+                    : (savedVisibleCount + ' 个模型');
                 if (sessionSeq !== formSessionSeq) {
                     await refresh();
-                    confirmChange((wasEditing ? '已保存 ' : '已添加 ') + value.label + ' · ' + (value.models?.length || 0) + ' 个模型');
+                    confirmChange((wasEditing ? '已保存 ' : '已添加 ') + value.label + ' · ' + savedCountText);
                     return;
                 }
                 await connectionPanel.close(false);
                 await refresh();
-                confirmChange((wasEditing ? '已保存 ' : '已添加 ') + value.label + ' · ' + (value.models?.length || 0) + ' 个模型');
+                confirmChange((wasEditing ? '已保存 ' : '已添加 ') + value.label + ' · ' + savedCountText);
                 (rowSummary(value.id) || addConnectionBtn).focus();
             } finally {
                 if (sessionSeq === formSessionSeq) {
