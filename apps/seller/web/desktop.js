@@ -889,10 +889,11 @@ function focusSettingsSection(section) {
             const panel = byId('host-cat-relay-panel');
             panel?.scrollIntoView({ behavior, block: 'start' });
             const keyInput = byId('host-cat-relay-key-input');
+            const gwAdv = byId('host-cat-gateway-advanced');
             const gwInput = byId('host-cat-relay-gateway-input');
             const targetInput = (keyInput && !keyInput.disabled)
                 ? keyInput
-                : (gwInput && !gwInput.disabled ? gwInput : null);
+                : (gwInput && !gwInput.disabled && (!gwAdv || !gwAdv.hidden) ? gwInput : null);
             targetInput?.focus({ preventScroll: true });
         } else if (clean === 'cat-wallet' || clean === 'wallet') {
             const card = byId('host-cat-account-card');
@@ -2048,6 +2049,77 @@ async function runHostCatRelayCheck() {
     }
 }
 
+const DEFAULT_CAT_GATEWAY_URL = 'https://token.opendot.pro';
+let hostCatGatewayExpanded = false;
+let hostCatGatewayUserToggled = false;
+
+function normalizeCatGatewayUrl(raw) {
+    const trimmed = String(raw || '').trim().replace(/\/+$/, '');
+    if (!trimmed) return '';
+    try {
+        const parsed = new URL(trimmed);
+        const path = parsed.pathname.replace(/\/+$/, '');
+        return parsed.protocol.toLowerCase() + '//' + parsed.host.toLowerCase() + path;
+    } catch {
+        return trimmed.toLowerCase();
+    }
+}
+
+function isCustomCatGatewayUrl(raw) {
+    const norm = normalizeCatGatewayUrl(raw);
+    return Boolean(norm) && norm !== DEFAULT_CAT_GATEWAY_URL;
+}
+
+function formatCatGatewayHost(raw) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return 'token.opendot.pro';
+    try {
+        const parsed = new URL(trimmed);
+        const path = parsed.pathname.replace(/\/+$/, '');
+        return path ? (parsed.host + path) : parsed.host;
+    } catch {
+        return trimmed.replace(/^https?:\/\//i, '').replace(/\/+$/, '') || 'token.opendot.pro';
+    }
+}
+
+function setHostCatGatewayExpanded(expanded, { focus = false } = {}) {
+    hostCatGatewayExpanded = Boolean(expanded);
+    const adv = byId('host-cat-gateway-advanced');
+    const toggle = byId('host-cat-gateway-toggle');
+    if (adv) adv.hidden = !hostCatGatewayExpanded;
+    if (toggle) {
+        toggle.setAttribute('aria-expanded', String(hostCatGatewayExpanded));
+        toggle.textContent = hostCatGatewayExpanded ? '收起网关 ▴' : '自定义网关 ▾';
+    }
+    if (focus && hostCatGatewayExpanded) {
+        const input = byId('host-cat-relay-gateway-input');
+        if (input && !input.disabled) input.focus();
+    }
+}
+
+function renderHostCatGatewaySummary(cfg = hostCatRelayState) {
+    const summaryEl = byId('host-cat-gateway-summary');
+    if (!summaryEl) return;
+    const draft = (byId('host-cat-relay-gateway-input')?.value || '').trim();
+    const saved = (cfg?.gateway_url || '').trim();
+    const effective = (cfg?.effective_gateway_url || '').trim();
+    const activeUrl = hostCatRelayDirty ? draft : saved;
+    if (isCustomCatGatewayUrl(activeUrl)) {
+        summaryEl.textContent = '网关：' + formatCatGatewayHost(activeUrl) + '（自定义）';
+    } else if (cfg?.bound_gateway && isCustomCatGatewayUrl(effective)) {
+        summaryEl.textContent = '网关：' + formatCatGatewayHost(effective) + '（已绑定节点）';
+    } else {
+        summaryEl.textContent = '网关：token.opendot.pro（默认）';
+    }
+}
+
+byId('host-cat-gateway-toggle')?.addEventListener('click', () => {
+    hostCatGatewayUserToggled = true;
+    const next = !hostCatGatewayExpanded;
+    setHostCatGatewayExpanded(next, { focus: next });
+});
+setHostCatGatewayExpanded(false);
+
 function renderHostCatRelayConfig(cfg) {
     if (!cfg) return;
     hostCatRelayState = cfg;
@@ -2070,12 +2142,16 @@ function renderHostCatRelayConfig(cfg) {
     }
     if (gatewayInput && !hostCatRelayDirty) {
         gatewayInput.value = cfg.gateway_url || '';
-        gatewayInput.placeholder = cfg.effective_gateway_url || 'https://token.opendot.pro';
+        gatewayInput.placeholder = cfg.effective_gateway_url || DEFAULT_CAT_GATEWAY_URL;
     }
+    if (!hostCatRelayDirty && !hostCatGatewayUserToggled) {
+        setHostCatGatewayExpanded(isCustomCatGatewayUrl(cfg.gateway_url));
+    }
+    renderHostCatGatewaySummary(cfg);
     if (gatewayHint) {
         gatewayHint.textContent = cfg.gateway_url
             ? '当前全局 CAT 网关：' + cfg.effective_gateway_url
-            : '当前默认使用 ' + (cfg.effective_gateway_url || 'https://token.opendot.pro') + (cfg.bound_gateway ? '（来自已绑定节点）' : '');
+            : '当前默认使用 ' + (cfg.effective_gateway_url || DEFAULT_CAT_GATEWAY_URL) + (cfg.bound_gateway ? '（来自已绑定节点）' : '');
     }
     if (keyInput) {
         keyInput.placeholder = cfg.token_source === 'global_key'
@@ -2258,8 +2334,11 @@ function syncHostCatRelayPanel(forceLoad = false) {
         const gwInput = byId('host-cat-relay-gateway-input');
         if (gwInput) {
             gwInput.value = '';
-            gwInput.placeholder = 'https://token.opendot.pro';
+            gwInput.placeholder = DEFAULT_CAT_GATEWAY_URL;
         }
+        hostCatGatewayUserToggled = false;
+        setHostCatGatewayExpanded(false);
+        renderHostCatGatewaySummary(null);
         const keyInput = byId('host-cat-relay-key-input');
         if (keyInput) {
             keyInput.value = '';
@@ -2320,6 +2399,7 @@ byId('host-cat-relay-start-btn')?.addEventListener('click', () => {
 byId('host-cat-relay-gateway-input')?.addEventListener('input', () => {
     disarmHostCatClearKey();
     updateHostCatRelaySaveButton();
+    renderHostCatGatewaySummary();
     updateHostCatPortalLinks(byId('host-cat-relay-gateway-input')?.value?.trim() || '');
     setHostCatRelaySaveStatus(hostCatRelayDirty ? '有未保存的更改' : '');
 });
@@ -2349,6 +2429,7 @@ byId('host-cat-relay-form')?.addEventListener('submit', async event => {
         const updated = await invoke('host_cat_relay_config_put', args);
         hostCatRelayDirty = false;
         hostCatRelayLoaded = true;
+        hostCatGatewayUserToggled = false;
         keyInput.value = '';
         setHostCatRelayKeyVisible(false);
         renderHostCatRelayConfig(updated);
@@ -2561,7 +2642,7 @@ function renderSidebarCatPill() {
     if (!pill) return;
     const labelEl = pill.querySelector('.sidebar-cat-label');
     const valueEl = pill.querySelector('.sidebar-cat-value');
-    pill.dataset.active = String(page === 'settings' && activeSettingsTab === 'cat');
+    delete pill.dataset.active;
 
     const online = isHostCatRelayOnline();
     if (!online) {
@@ -2801,8 +2882,9 @@ function resetHostCatAccountWalletDom(balanceText = '尚未读取', subhintText 
     if (rechargedEl) rechargedEl.textContent = '—';
     if (usedEl) usedEl.textContent = '—';
     if (pillEl) {
-        pillEl.textContent = '';
+        pillEl.replaceChildren();
         pillEl.title = '';
+        pillEl.removeAttribute('aria-label');
         pillEl.hidden = true;
     }
     if (subhint) {
@@ -2832,6 +2914,33 @@ function resetHostCatAccountCardOffline() {
     setHostCatAccountStatus('');
     syncHostCatAccountControlsDisabled();
     renderSidebarCatPill();
+}
+
+function createCatPillInfoIcon() {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('class', 'cat-pill-info-icon');
+    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('aria-hidden', 'true');
+    const circle = document.createElementNS(ns, 'circle');
+    circle.setAttribute('cx', '8');
+    circle.setAttribute('cy', '8');
+    circle.setAttribute('r', '6.5');
+    circle.setAttribute('stroke', 'currentColor');
+    circle.setAttribute('stroke-width', '1.35');
+    const dot = document.createElementNS(ns, 'circle');
+    dot.setAttribute('cx', '8');
+    dot.setAttribute('cy', '5.1');
+    dot.setAttribute('r', '.85');
+    dot.setAttribute('fill', 'currentColor');
+    const stem = document.createElementNS(ns, 'path');
+    stem.setAttribute('d', 'M8 7.4v3.8');
+    stem.setAttribute('stroke', 'currentColor');
+    stem.setAttribute('stroke-width', '1.4');
+    stem.setAttribute('stroke-linecap', 'round');
+    svg.append(circle, dot, stem);
+    return svg;
 }
 
 function renderHostCatAccountSummary(summary) {
@@ -2915,17 +3024,23 @@ function renderHostCatAccountSummary(summary) {
 
     if (pillEl) {
         if (summary.configured && summary.preferences_ok && summary.allow_paid_fallback === false) {
-            pillEl.textContent = '✓ 零误扣';
-            pillEl.title = '默认仅使用自有免费模型，不自动切换计费模型';
+            const tip = '当前仅使用自有私有模型，不会从 CAT 余额扣费（可在 CAT 控制台「私有通道」中开启）';
+            pillEl.replaceChildren(document.createTextNode('未开启计费'), createCatPillInfoIcon());
+            pillEl.title = tip;
+            pillEl.setAttribute('aria-label', '未开启计费：' + tip);
             pillEl.dataset.tone = 'ok';
             pillEl.hidden = false;
         } else if (summary.configured && summary.preferences_ok && summary.allow_paid_fallback === true) {
-            pillEl.textContent = '⚠ 离线切付费';
-            pillEl.title = '自有模型离线时自动切换至 CAT 计费模型';
-            pillEl.dataset.tone = 'warn';
+            const tip = '当前允许使用 CAT 平台算力并按实际用量从余额扣费（可在 CAT 控制台「私有通道」中关闭）';
+            pillEl.replaceChildren(document.createTextNode('按量计费中'), createCatPillInfoIcon());
+            pillEl.title = tip;
+            pillEl.setAttribute('aria-label', '按量计费中：' + tip);
+            pillEl.dataset.tone = 'info';
             pillEl.hidden = false;
         } else {
+            pillEl.replaceChildren();
             pillEl.title = '';
+            pillEl.removeAttribute('aria-label');
             pillEl.hidden = true;
         }
     }

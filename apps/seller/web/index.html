@@ -2766,18 +2766,50 @@ function renderCatAccountSummary(summary) {
     }
 
     if (pillEl) {
+        const makeInfoIcon = () => {
+            const ns = 'http://www.w3.org/2000/svg';
+            const svg = document.createElementNS(ns, 'svg');
+            svg.setAttribute('class', 'cat-pill-info-icon');
+            svg.setAttribute('viewBox', '0 0 16 16');
+            svg.setAttribute('fill', 'none');
+            svg.setAttribute('aria-hidden', 'true');
+            const circle = document.createElementNS(ns, 'circle');
+            circle.setAttribute('cx', '8');
+            circle.setAttribute('cy', '8');
+            circle.setAttribute('r', '6.5');
+            circle.setAttribute('stroke', 'currentColor');
+            circle.setAttribute('stroke-width', '1.35');
+            const dot = document.createElementNS(ns, 'circle');
+            dot.setAttribute('cx', '8');
+            dot.setAttribute('cy', '5.1');
+            dot.setAttribute('r', '.85');
+            dot.setAttribute('fill', 'currentColor');
+            const stem = document.createElementNS(ns, 'path');
+            stem.setAttribute('d', 'M8 7.4v3.8');
+            stem.setAttribute('stroke', 'currentColor');
+            stem.setAttribute('stroke-width', '1.4');
+            stem.setAttribute('stroke-linecap', 'round');
+            svg.append(circle, dot, stem);
+            return svg;
+        };
         if (summary.configured && summary.preferences_ok && summary.allow_paid_fallback === false) {
-            pillEl.textContent = '✓ 零误扣';
-            pillEl.title = '默认仅使用自有免费模型，不自动切换计费模型';
+            const tip = '当前仅使用自有私有模型，不会从 CAT 余额扣费（可在 CAT 控制台「私有通道」中开启）';
+            pillEl.replaceChildren(document.createTextNode('未开启计费'), makeInfoIcon());
+            pillEl.title = tip;
+            pillEl.setAttribute('aria-label', '未开启计费：' + tip);
             pillEl.dataset.tone = 'ok';
             pillEl.hidden = false;
         } else if (summary.configured && summary.preferences_ok && summary.allow_paid_fallback === true) {
-            pillEl.textContent = '⚠ 离线切付费';
-            pillEl.title = '自有模型离线时自动切换至 CAT 计费模型';
-            pillEl.dataset.tone = 'warn';
+            const tip = '当前允许使用 CAT 平台算力并按实际用量从余额扣费（可在 CAT 控制台「私有通道」中关闭）';
+            pillEl.replaceChildren(document.createTextNode('按量计费中'), makeInfoIcon());
+            pillEl.title = tip;
+            pillEl.setAttribute('aria-label', '按量计费中：' + tip);
+            pillEl.dataset.tone = 'info';
             pillEl.hidden = false;
         } else {
+            pillEl.replaceChildren();
             pillEl.title = '';
+            pillEl.removeAttribute('aria-label');
             pillEl.hidden = true;
         }
     }

@@ -592,12 +592,12 @@
 
         if (summary.preferences_ok && typeof summary.allow_paid_fallback === 'boolean') {
             const allowPaid = summary.allow_paid_fallback;
-            const pill = node('span', allowPaid ? '⚠ 离线切付费' : '✓ 零误扣');
+            const pill = node('span', allowPaid ? '按量计费中' : '未开启计费');
             pill.className = 'cat-summary-pill';
             pill.dataset.kind = allowPaid ? 'fallback-paid' : 'fallback-safe';
             pill.title = allowPaid
-                ? '自有模型离线时自动切换至 CAT 计费模型'
-                : '默认仅使用自有免费模型，不自动切换计费模型';
+                ? '当前允许使用 CAT 平台算力并按实际用量从余额扣费（可在 CAT 控制台「私有通道」中关闭）'
+                : '当前仅使用自有私有模型，不会从 CAT 余额扣费（可在 CAT 控制台「私有通道」中开启）';
             container.append(pill);
         }
     }

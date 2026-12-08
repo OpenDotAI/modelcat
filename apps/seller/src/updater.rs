@@ -670,6 +670,102 @@ pub fn validate_update_url(raw: &str, allow_loopback: bool) -> Result<reqwest::U
     Ok(url)
 }
 
+fn format_scutil_proxy(scheme: &str, host: Option<&str>, port: Option<&str>) -> Option<String> {
+    let host = host?.trim();
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '@' | '?' | '#'))
+    {
+        return None;
+    }
+    let port: u16 = port?.trim().parse().ok().filter(|&p| p > 0)?;
+    let formatted_host = if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    let candidate = format!("{scheme}://{formatted_host}:{port}");
+    reqwest::Url::parse(&candidate).ok()?;
+    Some(candidate)
+}
+
+/// Parse `/usr/sbin/scutil --proxy` output and return the preferred proxy URL.
+///
+/// Priority: HTTPS (`http://host:port`) -> SOCKS (`socks5h://host:port`) -> HTTP (`http://host:port`).
+pub fn parse_scutil_proxy_output(output: &str) -> Option<String> {
+    let mut fields = BTreeMap::new();
+    for line in output.lines() {
+        if let Some((raw_k, raw_v)) = line.split_once(':') {
+            let k = raw_k.trim();
+            let v = raw_v.trim();
+            if !k.is_empty() && !v.is_empty() {
+                fields.insert(k, v);
+            }
+        }
+    }
+
+    if fields.get("HTTPSEnable").copied() == Some("1") {
+        if let Some(url) = format_scutil_proxy(
+            "http",
+            fields.get("HTTPSProxy").copied(),
+            fields.get("HTTPSPort").copied(),
+        ) {
+            return Some(url);
+        }
+    }
+    if fields.get("SOCKSEnable").copied() == Some("1") {
+        if let Some(url) = format_scutil_proxy(
+            "socks5h",
+            fields.get("SOCKSProxy").copied(),
+            fields.get("SOCKSPort").copied(),
+        ) {
+            return Some(url);
+        }
+    }
+    if fields.get("HTTPEnable").copied() == Some("1") {
+        if let Some(url) = format_scutil_proxy(
+            "http",
+            fields.get("HTTPProxy").copied(),
+            fields.get("HTTPPort").copied(),
+        ) {
+            return Some(url);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_system_proxy() -> Option<String> {
+    let output = std::process::Command::new("/usr/sbin/scutil")
+        .arg("--proxy")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_scutil_proxy_output(&text)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn detect_macos_system_proxy() -> Option<String> {
+    None
+}
+
+fn has_proxy_env_var() -> bool {
+    [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .iter()
+    .any(|key| std::env::var(key).ok().is_some_and(|v| !v.trim().is_empty()))
+}
+
 fn build_http_client(timeout: Duration, no_proxy: bool) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -678,6 +774,12 @@ fn build_http_client(timeout: Duration, no_proxy: bool) -> Result<reqwest::Clien
         .user_agent(format!("ModelCat/{}", current_version()));
     if no_proxy {
         builder = builder.no_proxy();
+    } else if !has_proxy_env_var() {
+        if let Some(proxy_url) = detect_macos_system_proxy() {
+            if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
+                builder = builder.proxy(proxy);
+            }
+        }
     }
     builder.build().context("无法初始化更新下载客户端")
 }
@@ -686,6 +788,7 @@ async fn get_following_allowed_redirects(
     initial_url: &str,
     allow_loopback: bool,
     timeout: Duration,
+    not_found_message: Option<&str>,
 ) -> Result<reqwest::Response> {
     let mut current = validate_update_url(initial_url, allow_loopback)?;
     let use_no_proxy = allow_loopback && current.host_str().is_some_and(is_loopback_host);
@@ -717,6 +820,11 @@ async fn get_following_allowed_redirects(
             continue;
         }
         if !status.is_success() {
+            if status == reqwest::StatusCode::NOT_FOUND {
+                if let Some(msg) = not_found_message {
+                    bail!("{msg}");
+                }
+            }
             bail!("更新服务器返回 HTTP {}", status.as_u16());
         }
         return Ok(resp);
@@ -737,8 +845,13 @@ fn sanitize_network_error(err: &reqwest::Error) -> &'static str {
 
 /// Fetch and parse `latest.json` enforcing URL allowlist, redirect allowlist, and 256 KiB cap.
 pub async fn fetch_manifest(manifest_url: &str, allow_loopback: bool) -> Result<UpdateManifest> {
-    let mut resp =
-        get_following_allowed_redirects(manifest_url, allow_loopback, MANIFEST_TIMEOUT).await?;
+    let mut resp = get_following_allowed_redirects(
+        manifest_url,
+        allow_loopback,
+        MANIFEST_TIMEOUT,
+        Some("当前版本渠道暂未发布自动更新清单，待下次正式发版后即可在线更新"),
+    )
+    .await?;
     if let Some(len) = resp.content_length() {
         ensure!(
             len <= MAX_MANIFEST_BYTES as u64,
@@ -1750,7 +1863,8 @@ async fn download_archive_and_hash(
     dest_path: &Path,
     allow_loopback: bool,
 ) -> Result<(fs::File, String)> {
-    let resp = get_following_allowed_redirects(url, allow_loopback, ARCHIVE_TIMEOUT).await?;
+    let resp =
+        get_following_allowed_redirects(url, allow_loopback, ARCHIVE_TIMEOUT, None).await?;
     if let Some(len) = resp.content_length() {
         ensure!(len <= MAX_ARCHIVE_BYTES, "更新包体积超过安全上限（128 MiB）");
     }
@@ -2796,5 +2910,123 @@ mod tests {
         let dirty = "\x1b[31mRed\x1b[0m\x1b]0;pwned title\x07\r\n\t修复\u{009b}2J更新\x07成功";
         let clean = sanitize_terminal_text(dirty);
         assert_eq!(clean, "Red\n\t修复更新成功");
+    }
+
+    #[test]
+    fn parse_scutil_proxy_output_prefers_https_and_handles_fallbacks_and_edge_cases() {
+        // HTTPS preferred over SOCKS and HTTP
+        let all_enabled = r#"
+<dictionary> {
+  HTTPEnable : 1
+  HTTPPort : 8080
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7897
+  HTTPSProxy : 127.0.0.1
+  SOCKSEnable : 1
+  SOCKSPort : 7898
+  SOCKSProxy : 127.0.0.1
+}
+"#;
+        assert_eq!(
+            parse_scutil_proxy_output(all_enabled),
+            Some("http://127.0.0.1:7897".to_owned())
+        );
+
+        // Fallback to SOCKS when HTTPS disabled
+        let socks_only = r#"
+<dictionary> {
+  HTTPEnable : 1
+  HTTPPort : 8080
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 0
+  HTTPSPort : 7897
+  HTTPSProxy : 127.0.0.1
+  SOCKSEnable : 1
+  SOCKSPort : 1080
+  SOCKSProxy : ::1
+}
+"#;
+        assert_eq!(
+            parse_scutil_proxy_output(socks_only),
+            Some("socks5h://[::1]:1080".to_owned())
+        );
+
+        // Fallback to HTTP when HTTPS & SOCKS disabled
+        let http_only = r#"
+<dictionary> {
+  HTTPEnable : 1
+  HTTPPort : 8888
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 0
+  SOCKSEnable : 0
+}
+"#;
+        assert_eq!(
+            parse_scutil_proxy_output(http_only),
+            Some("http://127.0.0.1:8888".to_owned())
+        );
+
+        // All disabled returns None
+        let disabled = r#"
+<dictionary> {
+  HTTPEnable : 0
+  HTTPSEnable : 0
+  SOCKSEnable : 0
+}
+"#;
+        assert_eq!(parse_scutil_proxy_output(disabled), None);
+
+        // Malformed / zero ports ignored; falls back to next valid proxy or None
+        let bad_ports = r#"
+<dictionary> {
+  HTTPSEnable : 1
+  HTTPSPort : notaport
+  HTTPSProxy : 127.0.0.1
+  SOCKSEnable : 1
+  SOCKSPort : 0
+  SOCKSProxy : 127.0.0.1
+  HTTPEnable : 1
+  HTTPPort : 99999
+  HTTPProxy : 127.0.0.1
+}
+"#;
+        assert_eq!(parse_scutil_proxy_output(bad_ports), None);
+    }
+
+    #[tokio::test]
+    async fn fetch_manifest_404_returns_friendly_unreleased_message() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+
+        let app = Router::new().route(
+            "/latest.json",
+            get(|| async { axum::http::StatusCode::NOT_FOUND }),
+        );
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let err = fetch_manifest(&format!("{base}/latest.json"), true)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "当前版本渠道暂未发布自动更新清单，待下次正式发版后即可在线更新"
+        );
+
+        // Archive download 404 still returns HTTP 404
+        let archive_err = get_following_allowed_redirects(
+            &format!("{base}/latest.json"),
+            true,
+            MANIFEST_TIMEOUT,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(archive_err.to_string(), "更新服务器返回 HTTP 404");
+
+        srv.abort();
     }
 }
