@@ -475,7 +475,7 @@ function render() {
     window.modelcatVisuals.stateBadge(
         byId('account-state'),
         !legacy ? 'online' : verified ? 'online' : 'idle',
-        !legacy ? '本机模式（免平台登录）' : !ready ? '正在检查' : verified ? '平台 API Key 已验证' : '尚未验证'
+        !legacy ? '本机模式（免平台登录）' : !ready ? '正在检查' : verified ? 'CAT API Key 已验证' : '尚未验证'
     );
     byId('path-label').textContent = directory || '正在读取';
     byId('choose').disabled = !legacy || busy || running || !verified;
@@ -826,6 +826,7 @@ function syncSettingsOfflineBar() {
 
 function openSettingsTab(tab, options = {}) {
     const nextTab = normalizeSettingsTab(tab);
+    if (nextTab !== activeSettingsTab) disarmHostCatClearKey();
     activeSettingsTab = nextTab;
     const tabsRoot = byId('settings-tabs');
     if (tabsRoot) {
@@ -897,6 +898,15 @@ function focusSettingsSection(section) {
             const card = byId('host-cat-account-card');
             card?.scrollIntoView({ behavior, block: 'start' });
             byId('host-cat-account-refresh')?.focus({ preventScroll: true });
+        } else if (clean === 'egress') {
+            const panel = byId('host-egress-panel');
+            panel?.scrollIntoView({ behavior, block: 'start' });
+            const checkBtn = byId('host-egress-seat-check-btn');
+            const probeBtn = byId('host-cat-relay-probe-regions');
+            const targetBtn = (checkBtn && !checkBtn.disabled)
+                ? checkBtn
+                : (probeBtn && !probeBtn.disabled ? probeBtn : null);
+            targetBtn?.focus({ preventScroll: true });
         } else if (clean === 'cat-account' || clean === 'bridge' || clean === 'binding') {
             const card = byId('host-cat-bridge-card');
             card?.scrollIntoView({ behavior, block: 'start' });
@@ -938,6 +948,7 @@ async function openPage(destination, moveFocus = false, restoreOrigin, options =
     if (previous === 'settings' && destination !== 'settings') {
         setTargetRemoteTokenVisible(false);
         setHostCatRelayKeyVisible(false);
+        disarmHostCatClearKey();
         closeHostBindingPanel();
         const configDialog = byId('host-config-editor');
         if (configDialog?.open) configDialog.close();
@@ -1700,6 +1711,21 @@ let hostCatRelayCheckSeq = 0;
 let hostCatRelayWasOnline = false;
 let hostEgressProfile = null;
 let hostCatRelayChecking = false;
+let hostCatClearKeyArmed = false;
+let hostCatClearKeyTimer = 0;
+
+function disarmHostCatClearKey() {
+    clearTimeout(hostCatClearKeyTimer);
+    hostCatClearKeyTimer = 0;
+    hostCatClearKeyArmed = false;
+    const clearBtn = byId('host-cat-relay-clear-key');
+    if (clearBtn) {
+        clearBtn.dataset.confirming = 'false';
+        clearBtn.classList.remove('danger');
+        clearBtn.textContent = '清除 Key';
+        clearBtn.title = '清除已保存的全局 CAT API Key';
+    }
+}
 
 function hostCatRelayTargetKey() {
     return String(targetMode || '') + '|' + String(targetInfo?.active_url || '');
@@ -1737,7 +1763,7 @@ function setHostCatRelayKeyVisible(visible) {
     if (!input || !toggleBtn) return;
     const effective = Boolean(visible) && input.value.length > 0;
     input.type = effective ? 'text' : 'password';
-    const label = effective ? '隐藏 CAT 鉴权 Key' : '显示 CAT 鉴权 Key';
+    const label = effective ? '隐藏 CAT API Key' : '显示 CAT API Key';
     toggleBtn.title = label;
     toggleBtn.setAttribute('aria-label', label);
     toggleBtn.setAttribute('aria-pressed', String(effective));
@@ -1926,7 +1952,7 @@ function renderHostEgressProfile(profile) {
     } else if (mode === 'unconfigured') {
         badge.dataset.tone = 'warn';
         badge.textContent = '未配置';
-        summary.textContent = profile.error || '未配置 CAT 网关或鉴权 Key';
+        summary.textContent = profile.error || '未配置 CAT 网关或 CAT API Key';
     } else {
         badge.dataset.tone = 'error';
         badge.textContent = '状态读取失败';
@@ -2056,19 +2082,23 @@ function renderHostCatRelayConfig(cfg) {
             ? (masked ? ('已配置 · ' + masked + '（留空保持不变）') : '已配置全局 Key（留空保持不变）')
             : cfg.token_source === 'bound_node'
                 ? '已自动复用绑定节点凭据（可选填覆盖）'
-                : '粘贴平台 API Key (sk-...)';
+                : '粘贴 CAT API Key (sk-...)';
     }
     if (keyHint) {
         keyHint.textContent = cfg.has_api_key && masked
             ? ('已配置 · ' + masked + '（加密保存在本机凭据库，留空保持不变，绝不返回明文）。')
             : '加密保存在本机凭据库，全局所有防封出口连接共用，绝不以明文存储或返回。';
     }
-    if (clearBtn) clearBtn.hidden = !cfg.has_api_key;
-    const portalLink = byId('host-cat-account-portal-link');
-    if (portalLink) {
-        portalLink.href = resolveHostCatPortalUrl(cfg.effective_gateway_url || cfg.gateway_url || '');
-        portalLink.hidden = false;
+    if (clearBtn) {
+        clearBtn.hidden = !cfg.has_api_key;
+        if (!cfg.has_api_key && hostCatClearKeyArmed) disarmHostCatClearKey();
     }
+    updateHostCatPortalLinks(
+        (hostCatRelayDirty ? byId('host-cat-relay-gateway-input')?.value?.trim() : '')
+        || cfg.effective_gateway_url
+        || cfg.gateway_url
+        || ''
+    );
     syncHostCatRelayKeyToggle();
     updateHostCatRelaySaveButton();
     if (typeof cfg.private_bridge_paused === 'boolean') {
@@ -2177,7 +2207,7 @@ async function loadHostCatRelaySettings(probeRegions = true) {
                 await Promise.all([probeHostCatRelayRegions(), probeHostCatRelayProfile(), summaryPromise]);
             } else {
                 renderHostCatRelayRegionsPills({ ok: false, configured: false, error: '尚未配置全局 CAT 凭据' });
-                renderHostEgressProfile({ ok: false, mode: 'unconfigured', error: '未配置 CAT 网关或鉴权 Key' });
+                renderHostEgressProfile({ ok: false, mode: 'unconfigured', error: '未配置 CAT 网关或 CAT API Key' });
                 await summaryPromise;
             }
         } else {
@@ -2223,6 +2253,7 @@ function syncHostCatRelayPanel(forceLoad = false) {
         hostCatRelayState = null;
         hostEgressProfile = null;
         hostCatRelayChecking = false;
+        disarmHostCatClearKey();
         setHostCatRelayKeyVisible(false);
         const gwInput = byId('host-cat-relay-gateway-input');
         if (gwInput) {
@@ -2232,7 +2263,7 @@ function syncHostCatRelayPanel(forceLoad = false) {
         const keyInput = byId('host-cat-relay-key-input');
         if (keyInput) {
             keyInput.value = '';
-            keyInput.placeholder = '粘贴平台 API Key (sk-...)';
+            keyInput.placeholder = '粘贴 CAT API Key (sk-...)';
         }
         const keyHint = byId('host-cat-relay-key-hint');
         if (keyHint) keyHint.textContent = '加密保存在本机凭据库，全局所有 CAT 托管账号共用，绝不以明文存储或返回。';
@@ -2261,6 +2292,7 @@ function syncHostCatRelayPanel(forceLoad = false) {
         setHostEgressConflictNote('');
         updateHostEgressCheckButton();
         setHostCatRelaySaveStatus('');
+        updateHostCatPortalLinks();
         resetHostCatAccountCardOffline();
         renderSidebarCatPill();
         return;
@@ -2286,10 +2318,13 @@ byId('host-cat-relay-start-btn')?.addEventListener('click', () => {
 });
 
 byId('host-cat-relay-gateway-input')?.addEventListener('input', () => {
+    disarmHostCatClearKey();
     updateHostCatRelaySaveButton();
+    updateHostCatPortalLinks(byId('host-cat-relay-gateway-input')?.value?.trim() || '');
     setHostCatRelaySaveStatus(hostCatRelayDirty ? '有未保存的更改' : '');
 });
 byId('host-cat-relay-key-input')?.addEventListener('input', () => {
+    disarmHostCatClearKey();
     syncHostCatRelayKeyToggle();
     updateHostCatRelaySaveButton();
     setHostCatRelaySaveStatus(hostCatRelayDirty ? '有未保存的更改' : '');
@@ -2298,6 +2333,7 @@ byId('host-cat-relay-key-input')?.addEventListener('input', () => {
 byId('host-cat-relay-form')?.addEventListener('submit', async event => {
     event.preventDefault();
     if (hostCatRelayBusy || !isHostCatRelayOnline()) return;
+    disarmHostCatClearKey();
     const gatewayInput = byId('host-cat-relay-gateway-input');
     const keyInput = byId('host-cat-relay-key-input');
     const args = {
@@ -2328,9 +2364,9 @@ byId('host-cat-relay-form')?.addEventListener('submit', async event => {
             }
         } else {
             renderHostCatRelayRegionsPills({ ok: false, configured: false, error: '尚未配置全局 CAT 凭据' });
-            renderHostEgressProfile({ ok: false, mode: 'unconfigured', error: '未配置 CAT 网关或鉴权 Key' });
+            renderHostEgressProfile({ ok: false, mode: 'unconfigured', error: '未配置 CAT 网关或 CAT API Key' });
             await loadHostCatAccountSummary();
-            setHostCatRelaySaveStatus('已保存网关地址（尚未配置 CAT 鉴权 Key）', 'warn');
+            setHostCatRelaySaveStatus('已保存网关地址（尚未配置 CAT API Key）', 'warn');
         }
     } catch (error) {
         setHostCatRelaySaveStatus('保存失败：' + String(error), 'error');
@@ -2340,8 +2376,37 @@ byId('host-cat-relay-form')?.addEventListener('submit', async event => {
     }
 });
 
+byId('host-cat-relay-clear-key')?.addEventListener('blur', () => {
+    if (hostCatClearKeyArmed) disarmHostCatClearKey();
+});
+window.addEventListener('blur', () => {
+    if (hostCatClearKeyArmed) disarmHostCatClearKey();
+});
+document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && hostCatClearKeyArmed) {
+        disarmHostCatClearKey();
+    }
+});
+
 byId('host-cat-relay-clear-key')?.addEventListener('click', async () => {
     if (hostCatRelayBusy || !isHostCatRelayOnline()) return;
+    const clearBtn = byId('host-cat-relay-clear-key');
+    if (!hostCatClearKeyArmed) {
+        hostCatClearKeyArmed = true;
+        if (clearBtn) {
+            clearBtn.dataset.confirming = 'true';
+            clearBtn.classList.add('danger');
+            clearBtn.textContent = '确认清除 Key？';
+            clearBtn.title = '再次点击立即清除全局 CAT API Key（按 Esc 取消）';
+        }
+        clearTimeout(hostCatClearKeyTimer);
+        hostCatClearKeyTimer = setTimeout(() => {
+            disarmHostCatClearKey();
+        }, 4000);
+        return;
+    }
+
+    disarmHostCatClearKey();
     hostCatRelayBusy = true;
     setHostCatRelayControlsDisabled(true);
     setHostEgressCheckLine('');
@@ -2360,9 +2425,9 @@ byId('host-cat-relay-clear-key')?.addEventListener('click', async () => {
             setHostCatRelaySaveStatus('已清除全局 Key，自动复用绑定节点凭据。', 'ok');
             await Promise.all([probeHostCatRelayRegions(), probeHostCatRelayProfile(), loadHostCatAccountSummary()]);
         } else {
-            setHostCatRelaySaveStatus('已清除全局 CAT 鉴权 Key。');
+            setHostCatRelaySaveStatus('已清除全局 CAT API Key。');
             renderHostCatRelayRegionsPills({ ok: false, configured: false, error: '尚未配置全局 CAT 凭据' });
-            renderHostEgressProfile({ ok: false, mode: 'unconfigured', error: '未配置 CAT 网关或鉴权 Key' });
+            renderHostEgressProfile({ ok: false, mode: 'unconfigured', error: '未配置 CAT 网关或 CAT API Key' });
             await loadHostCatAccountSummary();
         }
     } catch (error) {
@@ -2450,14 +2515,45 @@ function formatCompactCatBalance(amount, currency) {
     return formatted + ' ' + cur;
 }
 
-function resolveHostCatPortalUrl(gatewayUrl = '') {
-    const candidate = String(
-        gatewayUrl || hostCatAccountSummary?.gateway_url || hostCatRelayState?.effective_gateway_url || ''
-    ).trim().replace(/\/+$/, '');
-    if (candidate && /^https?:\/\//i.test(candidate)) {
-        return candidate + '/';
+function resolveHostCatGatewayBase(gatewayUrl = '') {
+    const candidates = [
+        gatewayUrl,
+        hostCatAccountSummary?.gateway_url,
+        hostCatRelayState?.effective_gateway_url,
+    ];
+    for (const raw of candidates) {
+        const candidate = String(raw || '').trim().replace(/\/+$/, '');
+        if (!candidate || !/^https?:\/\//i.test(candidate)) continue;
+        try {
+            const parsed = new URL(candidate);
+            if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.host) {
+                return candidate;
+            }
+        } catch {
+            // ignore incomplete/invalid URL while user is typing
+        }
     }
-    return 'https://token.opendot.pro/';
+    return 'https://token.opendot.pro';
+}
+
+function resolveHostCatPortalUrl(gatewayUrl = '') {
+    return resolveHostCatGatewayBase(gatewayUrl) + '/market?view=account&tab=wallet';
+}
+
+function resolveHostCatKeysUrl(gatewayUrl = '') {
+    return resolveHostCatGatewayBase(gatewayUrl) + '/market?view=buyer&tab=keys';
+}
+
+function updateHostCatPortalLinks(gatewayUrl = '') {
+    const portalLink = byId('host-cat-account-portal-link');
+    if (portalLink) {
+        portalLink.href = resolveHostCatPortalUrl(gatewayUrl);
+        portalLink.hidden = false;
+    }
+    const getKeyLink = byId('host-cat-get-key-link');
+    if (getKeyLink) {
+        getKeyLink.href = resolveHostCatKeysUrl(gatewayUrl);
+    }
 }
 
 function renderSidebarCatPill() {
@@ -2521,7 +2617,7 @@ function renderSidebarCatPill() {
     pill.dataset.state = 'unbound';
     if (labelEl) labelEl.textContent = '连接 CAT 账号';
     if (valueEl) valueEl.textContent = '去填 Key →';
-    pill.setAttribute('aria-label', '连接 CAT 账号，前往填写 CAT 鉴权 Key');
+    pill.setAttribute('aria-label', '连接 CAT 账号，前往填写 CAT API Key');
 }
 
 byId('sidebar-cat-pill')?.addEventListener('click', event => {
@@ -2698,7 +2794,6 @@ function resetHostCatAccountWalletDom(balanceText = '尚未读取', subhintText 
     const usedEl = byId('host-cat-wallet-used');
     const pillEl = byId('host-cat-account-fallback-pill');
     const subhint = byId('host-cat-account-subhint');
-    const portalLink = byId('host-cat-account-portal-link');
     if (balanceEl) {
         balanceEl.textContent = balanceText;
         balanceEl.dataset.tone = 'muted';
@@ -2713,10 +2808,7 @@ function resetHostCatAccountWalletDom(balanceText = '尚未读取', subhintText 
     if (subhint) {
         subhint.textContent = subhintText;
     }
-    if (portalLink) {
-        portalLink.href = resolveHostCatPortalUrl();
-        portalLink.hidden = false;
-    }
+    updateHostCatPortalLinks();
 }
 
 function resetHostCatAccountCardOffline() {
@@ -2749,7 +2841,6 @@ function renderHostCatAccountSummary(summary) {
     const usedEl = byId('host-cat-wallet-used');
     const pillEl = byId('host-cat-account-fallback-pill');
     const subhint = byId('host-cat-account-subhint');
-    const portalLink = byId('host-cat-account-portal-link');
     const bridgeSummary = byId('host-private-bridge-summary');
     const bridgeLabel = byId('host-private-bridge-toggle-label');
     const bridgeToggle = byId('host-private-bridge-toggle');
@@ -2768,10 +2859,7 @@ function renderHostCatAccountSummary(summary) {
                 ? '暂时无法同步 CAT 远程账户余额，本地私有桥接与节点绑定控制仍可正常使用。'
                 : '暂时无法读取 CAT 账户与私有桥接状态，请点击「刷新状态」重试。';
         }
-        if (portalLink) {
-            portalLink.href = resolveHostCatPortalUrl();
-            portalLink.hidden = false;
-        }
+        updateHostCatPortalLinks();
         if (!hostLocalCatBridgeState) {
             if (bridgeSummary) bridgeSummary.textContent = '无法读取私有桥接状态';
             if (bridgeLabel) bridgeLabel.textContent = '未知';
@@ -2785,10 +2873,7 @@ function renderHostCatAccountSummary(summary) {
 
     const currency = String(summary.currency || 'USD').trim() || 'USD';
     const gw = String(summary.gateway_url || '').trim().replace(/\/+$/, '');
-    if (portalLink) {
-        portalLink.href = resolveHostCatPortalUrl(gw);
-        portalLink.hidden = false;
-    }
+    updateHostCatPortalLinks((hostCatRelayDirty ? byId('host-cat-relay-gateway-input')?.value?.trim() : '') || gw);
 
     if (balanceEl) {
         if (!summary.configured) {
@@ -2847,7 +2932,7 @@ function renderHostCatAccountSummary(summary) {
 
     if (subhint) {
         if (!summary.configured) {
-            subhint.textContent = '配置全局 CAT 买家 Key 后同步可用余额、已充值与已消费记录。';
+            subhint.textContent = '配置全局 CAT API Key 后同步可用余额、已充值与已消费记录。';
         } else {
             const parts = [];
             const balanceUsd = typeof summary.balance_usd === 'number' && Number.isFinite(summary.balance_usd)

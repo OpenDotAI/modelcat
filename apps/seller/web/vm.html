@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ModelCat</title>
-<link rel="stylesheet" href="workspace.css?v=ux23">
+<link rel="stylesheet" href="workspace.css?v=ux24">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <body class="workspace desktop" data-entry="loading">
 <aside class="sidebar" data-shell="host"></aside>
@@ -30,7 +30,7 @@
         <p class="entry-intro">验证后进入 ModelCat 首页。</p>
         <form id="platform-form" class="desktop-form">
             <div class="form-field">
-                <label for="key">平台 API Key</label>
+                <label for="key">CAT API Key</label>
                 <input id="key" type="password" autocomplete="off" maxlength="512" aria-describedby="platform-status" required>
             </div>
             <button id="platform-submit" class="primary" type="submit">验证并继续</button>
@@ -106,10 +106,10 @@
 
     <!-- Tab 1: CAT 账号 (Default) -->
     <div id="settings-panel-cat" class="settings-tab-panel" role="tabpanel" data-settings-panel="cat" aria-labelledby="settings-tab-cat">
-        <!-- Card 1: CAT 网关与鉴权 Key -->
+        <!-- Card 1: CAT 网关与 API Key -->
         <section class="desktop-panel preference-group settings-section" id="host-cat-relay-panel" aria-labelledby="host-cat-relay-title">
             <div class="section-toolbar settings-section-toolbar">
-                <h2 class="section-title settings-section-title" id="host-cat-relay-title" data-icon="shield">CAT 网关与鉴权 Key</h2>
+                <h2 class="section-title settings-section-title" id="host-cat-relay-title" data-icon="shield">CAT 网关与 API Key</h2>
                 <output id="host-cat-relay-status-badge" class="state-badge" data-state="idle">正在检查</output>
             </div>
             <form id="host-cat-relay-form">
@@ -119,17 +119,20 @@
                     <small id="host-cat-relay-gateway-hint" class="field-hint">全局 CAT 网关地址，留空默认使用已绑定节点网关或 https://token.opendot.pro。</small>
                 </div>
                 <div class="form-field">
-                    <label for="host-cat-relay-key-input">CAT 鉴权 Key</label>
+                    <div class="field-label-row">
+                        <label for="host-cat-relay-key-input">CAT API Key</label>
+                        <a id="host-cat-get-key-link" class="cat-portal-link" href="https://token.opendot.pro/market?view=buyer&tab=keys" target="_blank" rel="noopener noreferrer">获取 API Key ↗</a>
+                    </div>
                     <div class="secret-input">
-                        <input id="host-cat-relay-key-input" type="password" placeholder="粘贴平台 API Key (sk-...)" autocomplete="off" autocapitalize="none" spellcheck="false">
-                        <button type="button" id="host-cat-relay-key-toggle" class="quiet-button icon-button secret-toggle" data-icon="eye" aria-controls="host-cat-relay-key-input" aria-pressed="false" aria-label="显示 CAT 鉴权 Key" title="显示 CAT 鉴权 Key" hidden disabled></button>
+                        <input id="host-cat-relay-key-input" type="password" placeholder="粘贴 CAT API Key (sk-...)" autocomplete="off" autocapitalize="none" spellcheck="false">
+                        <button type="button" id="host-cat-relay-key-toggle" class="quiet-button icon-button secret-toggle" data-icon="eye" aria-controls="host-cat-relay-key-input" aria-pressed="false" aria-label="显示 CAT API Key" title="显示 CAT API Key" hidden disabled></button>
                     </div>
                     <small id="host-cat-relay-key-hint" class="field-hint">加密保存在本机凭据库，全局所有防封出口与 CAT 服务共用，绝不以明文存储或返回。</small>
                 </div>
                 <div class="host-cat-actions-row">
                     <span id="host-cat-relay-save-status" class="cat-save-status" role="status"></span>
                     <div class="controls">
-                        <button type="button" id="host-cat-relay-clear-key" class="quiet-button" hidden>清除 Key</button>
+                        <button type="button" id="host-cat-relay-clear-key" class="quiet-button" data-confirming="false" hidden>清除 Key</button>
                         <button type="submit" id="host-cat-relay-save-btn" class="primary" disabled>保存配置</button>
                     </div>
                 </div>
@@ -141,7 +144,7 @@
             <div class="section-toolbar settings-section-toolbar">
                 <h2 class="section-title settings-section-title" id="host-cat-wallet-title" data-icon="shield">CAT 账户余额</h2>
                 <div class="controls">
-                    <a id="host-cat-account-portal-link" class="cat-portal-link" href="https://token.opendot.pro/" target="_blank" rel="noopener noreferrer">前往 CAT 充值 ↗</a>
+                    <a id="host-cat-account-portal-link" class="cat-portal-link" href="https://token.opendot.pro/market?view=account&tab=wallet" target="_blank" rel="noopener noreferrer">前往 CAT 充值 ↗</a>
                     <button type="button" id="host-cat-account-refresh" class="quiet-button" data-icon="refresh" disabled>刷新状态</button>
                 </div>
             </div>
@@ -162,7 +165,7 @@
                 </div>
                 <div class="cat-account-row-head">
                     <output id="host-cat-account-fallback-pill" class="cat-account-pill" data-tone="idle" hidden></output>
-                    <small id="host-cat-account-subhint" class="field-hint">配置 CAT 鉴权 Key 后自动同步可用余额、已充值与已消费记录。</small>
+                    <small id="host-cat-account-subhint" class="field-hint">配置 CAT API Key 后自动同步可用余额、已充值与已消费记录。</small>
                 </div>
             </div>
         </section>
@@ -532,7 +535,7 @@
 <script src="visuals.js?v=ux6"></script>
 <script src="desktop-account.js"></script>
 <script src="vm-monitor.js?v=axes2"></script>
-<script src="desktop.js?v=ux18"></script>
+<script src="desktop.js?v=ux19"></script>
 <script>
 {
     const $ = id => document.getElementById(id);

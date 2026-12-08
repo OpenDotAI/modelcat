@@ -4144,9 +4144,29 @@ input, textarea { caret-color: var(--input-focus); }
 #host-cat-relay-form[data-offline="true"] {
     opacity: .62;
 }
-#host-cat-relay-form .form-field input[type="url"],
+#host-cat-relay-form .form-field input,
 #host-cat-relay-form .form-field .secret-input {
-    width: min(28rem, 100%);
+    width: 100%;
+}
+.field-label-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: .35rem .75rem;
+}
+#host-cat-relay-clear-key[data-confirming="true"],
+#host-cat-relay-clear-key.danger[data-confirming="true"] {
+    color: var(--on-accent);
+    border-color: var(--danger);
+    background: var(--danger);
+    font-weight: 600;
+}
+#host-cat-relay-clear-key[data-confirming="true"]:hover:not(:disabled),
+#host-cat-relay-clear-key.danger[data-confirming="true"]:hover:not(:disabled) {
+    color: var(--on-accent);
+    border-color: color-mix(in srgb, var(--danger) 85%, var(--ink));
+    background: color-mix(in srgb, var(--danger) 88%, var(--ink));
 }
 .host-cat-regions-block {
     display: grid;
