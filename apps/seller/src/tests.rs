@@ -8675,4 +8675,80 @@ fn parse_cat_platform_remote_summary_counts_only_online_routable_models() {
     );
     assert_eq!(fallback.self_free_count, 1);
     assert_eq!(fallback.market_paid_count, 2);
+
+    // 3. Malformed payload with non-array lane keys must NOT parse as an empty catalog
+    //    (otherwise a malformed 200 response would wipe saved CAT platform routes).
+    let malformed = crate::connections::parse_cat_platform_remote_summary(
+        None,
+        Some(&json!({"self_free": null})),
+    );
+    assert_eq!(malformed.self_free_count, 0);
+    assert_eq!(malformed.market_paid_count, 0);
+    assert!(
+        malformed.models.is_none(),
+        "non-array self_free:null must not produce an empty catalog"
+    );
+}
+
+#[test]
+fn cat_platform_sync_ignores_stale_generation_and_preserves_newer_catalog() {
+    crate::testenv::with_temp_data_dir("cat-sync-stale-gen", || {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            use crate::state::App;
+            use std::sync::atomic::Ordering;
+
+            let app = App::open_for_mode(false).await.unwrap();
+            let gw = "https://cat.example.com";
+            {
+                let mut cfg = app.config.write().await;
+                cfg.cat_relay.gateway_url = gw.to_owned();
+            }
+            crate::keychain::set(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF, "sk-global-1").unwrap();
+
+            // Seed a CAT platform connection with newer models.
+            let newer = vec![crate::connections::CatModel {
+                route_id: "market_paid:gpt-5.4:responses".to_owned(),
+                model: "gpt-5.4".to_owned(),
+                invoke_model: "gpt-5.4".to_owned(),
+                wire: "responses".to_owned(),
+                source: crate::connections::CatModelSource::MarketPaid,
+                online: true,
+                available: true,
+                ask_input_micros_per_m: None,
+                ask_output_micros_per_m: None,
+                currency: "USD".to_owned(),
+            }];
+            let conn: crate::connections::Connection = serde_json::from_value(serde_json::json!({
+                "id": "cat-global-1",
+                "label": "CAT 平台",
+                "base": gw,
+                "protocol": "cat_platform",
+                "key": "",
+                "models": ["gpt-5.4"],
+                "enabled": true,
+                "private_bridge_enabled": false,
+                "cat_models": newer,
+                "cat_key_mode": "global"
+            }))
+            .unwrap();
+            crate::connections::persist(&[conn]).unwrap();
+
+            // Simulate a slow summary that started at gen 0 while a newer catalog advanced gen to 1.
+            let stale_gen = app.cat_catalog_gen.load(Ordering::SeqCst);
+            app.cat_catalog_gen.fetch_add(1, Ordering::SeqCst);
+
+            let synced = crate::connections::sync_global_cat_platform_models(
+                &app,
+                gw,
+                "sk-global-1",
+                &[],
+                stale_gen,
+            )
+            .await;
+            assert!(!synced, "stale summary generation must not overwrite newer catalog");
+            let saved = crate::connections::saved().unwrap();
+            assert_eq!(saved[0].cat_models, newer);
+        });
+    });
 }

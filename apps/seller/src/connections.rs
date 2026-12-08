@@ -530,7 +530,9 @@ pub(crate) fn parse_cat_platform_remote_summary(
     if let Some(v) = models_json.filter(|v| v.is_object()) {
         summary.allow_paid_fallback = v.get("allow_paid_fallback").and_then(Value::as_bool);
         summary.preferences_ok = summary.allow_paid_fallback.is_some();
-        if v.get("self_free").is_some() || v.get("market_paid").is_some() {
+        if v.get("self_free").is_some_and(Value::is_array)
+            || v.get("market_paid").is_some_and(Value::is_array)
+        {
             summary.self_free_count = v
                 .get("self_free")
                 .and_then(Value::as_array)
@@ -629,11 +631,19 @@ pub(crate) async fn sync_global_cat_platform_models(
     gateway_origin: &str,
     fetched_api_key: &str,
     cat_models: &[CatModel],
+    started_gen: u64,
 ) -> bool {
     let Ok(normalized_origin) = crate::cat_relay::validate_gateway_url(gateway_origin) else {
         return false;
     };
     let _guard = app.connection_setup.lock().await;
+    if app
+        .cat_catalog_gen
+        .load(std::sync::atomic::Ordering::SeqCst)
+        != started_gen
+    {
+        return false;
+    }
     let cfg = app.config.read().await.clone();
     let (effective_gateway, _, _) = app.resolve_global_cat_relay(&cfg).await;
     if effective_gateway != normalized_origin {
@@ -679,6 +689,8 @@ pub(crate) async fn sync_global_cat_platform_models(
             );
             return false;
         }
+        app.cat_catalog_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
     changed
 }
@@ -792,8 +804,8 @@ fn parse_buyer_models_value(listing: &Value) -> Result<Vec<CatModel>> {
         .unwrap_or("USD");
 
     let mut tagged_rows: Vec<(&Value, Option<CatModelSource>)> = Vec::new();
-    let has_native_lanes =
-        listing.get("self_free").is_some() || listing.get("market_paid").is_some();
+    let has_native_lanes = listing.get("self_free").is_some_and(Value::is_array)
+        || listing.get("market_paid").is_some_and(Value::is_array);
     if has_native_lanes {
         if let Some(arr) = listing.get("self_free").and_then(Value::as_array) {
             for row in arr {
@@ -2108,6 +2120,10 @@ async fn save_connection(
         }
         return Err(err);
     }
+    if connection.protocol == Protocol::CatPlatform {
+        app.cat_catalog_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
     for key_ref in cleanup_keys {
         let _ = keychain::delete(&key_ref);
     }
@@ -2288,11 +2304,22 @@ async fn check_saved(app: &App, id: String) -> Result<Connection> {
             .find(|entry| entry.id == id)
             .context("连接已删除")?;
         ensure!(same_settings(entry, &connection), "连接已变更，请重新检测");
-        connection.models = cat_models.iter().map(|m| m.model.clone()).collect();
-        connection.cat_models = cat_models;
-        *entry = connection.clone();
-        persist(&entries)?;
-        return Ok(connection);
+        let current_config = app.config.read().await.clone();
+        let current_key = resolve_cat_platform_key(app, entry, &current_config, None).await?;
+        ensure!(current_key == api_key, "连接已变更，请重新检测");
+        let next_models: Vec<String> = cat_models.iter().map(|m| m.model.clone()).collect();
+        let changed = entry.cat_models != cat_models || entry.models != next_models;
+        if changed {
+            entry.models = next_models;
+            entry.cat_models = cat_models;
+        }
+        let updated = entry.clone();
+        if changed {
+            persist(&entries)?;
+            app.cat_catalog_gen
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        return Ok(updated);
     }
     if connection.protocol == Protocol::Antigravity {
         let endpoints = app.antigravity_endpoints().await;

@@ -991,6 +991,9 @@ async fn cat_platform_account_summary(
     };
 
     let (configured, remote, models_synced) = if let Some(api_key) = maybe_key {
+        let started_gen = app
+            .cat_catalog_gen
+            .load(std::sync::atomic::Ordering::SeqCst);
         let fetched = connections::fetch_cat_platform_remote_summary(&gateway_url, &api_key)
             .await
             .unwrap_or_else(|_| connections::CatPlatformRemoteSummary {
@@ -1004,6 +1007,7 @@ async fn cat_platform_account_summary(
                     &gateway_url,
                     &api_key,
                     cat_models,
+                    started_gen,
                 )
                 .await
             } else {

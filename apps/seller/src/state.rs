@@ -230,6 +230,7 @@ pub struct App {
     pub updater: Arc<crate::updater::UpdaterState>,
     pub daily_market_tokens: Mutex<(String, u64)>,
     pub(crate) pending_quote_disables: Mutex<std::collections::BTreeSet<String>>,
+    pub(crate) cat_catalog_gen: std::sync::atomic::AtomicU64,
 }
 impl App {
     pub async fn open() -> Result<Arc<Self>> {
@@ -373,6 +374,7 @@ impl App {
             updater: Arc::new(crate::updater::UpdaterState::new()),
             daily_market_tokens: Mutex::new((today_key, initial_market_tokens)),
             pending_quote_disables: Default::default(),
+            cat_catalog_gen: Default::default(),
         });
         let _ = app.sanitize_ineligible_market_offers().await?;
         app.rebuild().await;
