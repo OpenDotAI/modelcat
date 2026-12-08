@@ -41,11 +41,26 @@ fn sync_workspace_tools_menu_label(app: &tauri::AppHandle, is_legacy_vm: bool) {
 }
 
 fn show_main_window(app: &tauri::AppHandle) {
+    if app.state::<Arc<LocalHostState>>().is_exiting() {
+        return;
+    }
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
     }
+}
+
+fn hide_all_windows_for_quit(app: &tauri::AppHandle) {
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        for (label, window) in app_handle.webview_windows() {
+            let _ = window.hide();
+            if label != "main" {
+                let _ = window.close();
+            }
+        }
+    });
 }
 
 fn handle_desktop_quit(app: &tauri::AppHandle) {
@@ -55,8 +70,10 @@ fn handle_desktop_quit(app: &tauri::AppHandle) {
         return;
     }
     if !local_host.begin_exit() {
+        hide_all_windows_for_quit(app);
         return;
     }
+    hide_all_windows_for_quit(app);
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         local_host.shutdown_local_host().await;
@@ -528,6 +545,97 @@ async fn host_bind_node(
     .await
 }
 
+async fn desktop_updater_upstream_proxy(local_host: &LocalHostState) -> Option<String> {
+    if let Some(app) = local_host.running_app().await {
+        return Some(app.config.read().await.upstream_proxy.clone());
+    }
+    None
+}
+
+#[tauri::command]
+async fn host_update_check(
+    window: tauri::WebviewWindow,
+    local_host: tauri::State<'_, Arc<LocalHostState>>,
+    updater: tauri::State<'_, Arc<channel_node::updater::UpdaterState>>,
+    force: Option<bool>,
+) -> std::result::Result<channel_node::updater::UpdateCheckReport, String> {
+    if window.label() != "main" {
+        return Err("请在 ModelCat 主窗口检查软件更新".into());
+    }
+    let options = channel_node::updater::CheckOptions {
+        upstream_proxy: desktop_updater_upstream_proxy(local_host.inner()).await,
+    };
+    Ok(updater.check(force.unwrap_or(false), options).await)
+}
+
+#[tauri::command]
+async fn host_update_apply(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    local_host: tauri::State<'_, Arc<LocalHostState>>,
+    updater: tauri::State<'_, Arc<channel_node::updater::UpdaterState>>,
+    expected_version: Option<String>,
+    expected_sha256: Option<String>,
+) -> std::result::Result<serde_json::Value, String> {
+    if window.label() != "main" {
+        return Err("请在 ModelCat 主窗口安装软件更新".into());
+    }
+    let Some(mut lock) = updater.try_begin_apply() else {
+        return Err("正在下载并安装更新，请稍候".into());
+    };
+    let options = channel_node::updater::ApplyOptions {
+        expected_version,
+        expected_sha256,
+        verify_codesign: true,
+        upstream_proxy: desktop_updater_upstream_proxy(local_host.inner()).await,
+    };
+    let outcome = channel_node::updater::apply_update(None, options)
+        .await
+        .map_err(|error| format!("{error}"))?;
+    updater.invalidate_cache().await;
+    let version_label = format!("v{}", outcome.updated_to.trim_start_matches('v'));
+    match outcome.restart_target {
+        channel_node::updater::RestartTarget::MacApp(app_path) => {
+            match channel_node::updater::schedule_macos_app_relaunch(&app_path, std::process::id()) {
+                Ok(()) => {
+                    lock.keep_locked_for_restart();
+                    let local_host = local_host.inner().clone();
+                    let app_handle = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                        local_host.shutdown_local_host().await;
+                        app_handle.exit(0);
+                    });
+                    Ok(serde_json::json!({
+                        "ok": true,
+                        "previous_version": outcome.previous_version,
+                        "version": outcome.updated_to,
+                        "restarting": true,
+                        "message": format!("已更新至 {version_label}，正在重启 ModelCat…")
+                    }))
+                }
+                Err(err) => {
+                    tracing::warn!("update installed but relaunch helper failed: {err}");
+                    Ok(serde_json::json!({
+                        "ok": true,
+                        "previous_version": outcome.previous_version,
+                        "version": outcome.updated_to,
+                        "restarting": false,
+                        "message": format!("已更新至 {version_label}，请手动重新打开 ModelCat")
+                    }))
+                }
+            }
+        }
+        channel_node::updater::RestartTarget::Binary(_) => Ok(serde_json::json!({
+            "ok": true,
+            "previous_version": outcome.previous_version,
+            "version": outcome.updated_to,
+            "restarting": false,
+            "message": format!("已更新至 {version_label}，请重新启动 ModelCat 以生效")
+        })),
+    }
+}
+
 #[tauri::command]
 async fn host_node_unbind(
     window: tauri::WebviewWindow,
@@ -726,9 +834,11 @@ fn open_login(url: &tauri::Url) {
 pub fn run() -> Result<()> {
     let state = Arc::new(vm::VmState::default());
     let local_host = Arc::new(LocalHostState::default());
+    let updater = Arc::new(channel_node::updater::UpdaterState::new());
     let result = tauri::Builder::default()
         .manage(state)
         .manage(local_host)
+        .manage(updater)
         .manage(crate::codex_login::CodexLogin::default())
         .manage(crate::codex_login::AuthorizationWindows::default())
         .invoke_handler(tauri::generate_handler![
@@ -748,6 +858,8 @@ pub fn run() -> Result<()> {
             host_private_bridge_pause,
             host_bind_node,
             host_node_unbind,
+            host_update_check,
+            host_update_apply,
             choose_project_directory,
             vm::vm_default_directory,
             vm::vm_workspace_directory,

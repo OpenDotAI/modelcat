@@ -2,6 +2,9 @@
     const byId = id => document.getElementById(id);
     const addConnectionBtn = byId('add-connection-btn');
     const typePicker = byId('connection-type-picker');
+    const pickerLevel1 = byId('connection-picker-level1');
+    const pickerOauth = byId('connection-picker-oauth');
+    const pickerApiKey = byId('connection-picker-apikey');
     const backToPickerBtn = byId('connection-back-to-picker');
     const wizard = byId('connection-wizard');
     const wizardTitle = byId('connection-wizard-title');
@@ -92,9 +95,10 @@
     // State
     let connections = [];
     let oauthMarketAllowed = false;
-    let source = 'all'; // 'all' | 'agy' | 'codex'
+    let source = 'all'; // 'all' | 'cat_platform' | 'subscription' | 'api_key' | 'local'
     let editing = '';
-    let drawerCategory = 'agy'; // 'agy' | 'codex' | 'custom'
+    let drawerCategory = 'cat_platform'; // 'cat_platform' | 'agy' | 'codex' | 'official_api' | 'custom' | 'ollama'
+    let pickerReturnGroup = ''; // '' | 'root' | 'oauth' | 'api_key'
     let latest = [];
     let active = [];
     let api;
@@ -116,11 +120,28 @@
 
     const isAntigravity = c => c?.protocol === 'antigravity';
     const isGeminiKey = c => c?.protocol === 'gemini_api_key';
-    const isAgyFamily = c => isAntigravity(c) || isGeminiKey(c);
-    const isCodexOauth = c => Boolean(c?.oauth && c?.protocol !== 'antigravity');
+    const isClaudeOauth = c => Boolean(c?.source_kind === 'oauth_claude' || (c?.oauth && c?.protocol === 'messages'));
+    const isCodexOauth = c => Boolean(c?.oauth && c?.protocol !== 'antigravity' && !isClaudeOauth(c));
     const isLocalOllama = c => c?.protocol === 'ollama';
     const isCatPlatform = c => c?.protocol === 'cat_platform';
-    const isCustomApi = c => !isAgyFamily(c) && !isCodexOauth(c) && !isLocalOllama(c) && !isCatPlatform(c);
+    const isSubscription = c => !isCatPlatform(c) && !isLocalOllama(c) && (isAntigravity(c) || isCodexOauth(c) || isClaudeOauth(c));
+    const isApiKey = c => !isCatPlatform(c) && !isSubscription(c) && !isLocalOllama(c);
+    const isCatModelOnline = m => m?.online !== false && m?.available !== false;
+
+    function visibleConnectionModels(connection) {
+        const all = Array.isArray(connection?.models) ? connection.models : [];
+        return isCatPlatform(connection) ? all.filter(isCatModelOnline) : all;
+    }
+
+    function safeHttpOrigin(raw, fallback) {
+        try {
+            const parsed = new URL(String(raw || '').trim());
+            if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+                return parsed.origin;
+            }
+        } catch {}
+        return fallback;
+    }
 
     function formatMicrosPrice(micros, currency = 'USD') {
         if (!Number.isFinite(micros) || micros < 0) return null;
@@ -210,6 +231,7 @@
         if (isCatPlatform(connection)) return { badge: 'CAT 平台', tone: 'cat', icon: 'gateway' };
         if (isAntigravity(connection)) return { badge: 'AGY OAuth', tone: 'antigravity', icon: 'shield' };
         if (isGeminiKey(connection)) return { badge: 'Gemini Key', tone: 'gemini', icon: 'key' };
+        if (isClaudeOauth(connection)) return { badge: 'Claude OAuth', tone: 'claude', icon: 'sparkle' };
         if (isCodexOauth(connection)) return { badge: 'Codex OAuth', tone: 'oauth', icon: 'terminal' };
         if (connection.protocol === 'ollama') return { badge: 'Ollama', tone: 'local', icon: 'chip' };
         if (connection.protocol === 'messages') return { badge: 'Anthropic', tone: 'cloud', icon: 'cloud' };
@@ -228,7 +250,8 @@
         let kind = String(connection?.source_kind || '');
         if (!kind) {
             if (isAntigravity(connection)) kind = 'oauth_antigravity';
-            else if (isCodexOauth(connection)) kind = connection?.protocol === 'messages' ? 'oauth_claude' : 'oauth_codex';
+            else if (isClaudeOauth(connection)) kind = 'oauth_claude';
+            else if (isCodexOauth(connection)) kind = 'oauth_codex';
             else if (connection?.protocol === 'ollama') kind = 'ollama';
             else {
                 const host = formatHost(connection?.base || '').toLowerCase();
@@ -413,8 +436,16 @@
         }
     }
 
+    function normalizeSource(next) {
+        if (next === 'cat' || next === 'cat_platform') return 'cat_platform';
+        if (next === 'codex' || next === 'agy' || next === 'subscription') return 'subscription';
+        if (next === 'custom' || next === 'api_key') return 'api_key';
+        if (next === 'local') return 'local';
+        return 'all';
+    }
+
     function showSource(next, focus = false) {
-        const normalized = ['all', 'agy', 'codex', 'local', 'cat', 'custom'].includes(next) ? next : 'all';
+        const normalized = normalizeSource(next);
         const option = sources.querySelector('input[value="' + normalized + '"]');
         if (option) option.checked = true;
         if (source !== normalized) {
@@ -542,8 +573,77 @@
 
     const CAT_SUMMARY_TTL_MS = 60_000;
     const CAT_SUMMARY_ERROR_BACKOFF_MS = 5_000;
+    const CAT_AUTO_REFRESH_COOLDOWN_MS = 20_000;
     const catAccountSummaries = new Map();
+    const catLastRefreshAt = new Map();
+    const catAutoRefreshing = new Set();
     let catSummarySeq = 0;
+    let hasSyncedConnections = false;
+    let pendingAutoRefreshOnSync = false;
+
+    function catConnectionSignature(conn) {
+        if (!conn) return '';
+        return JSON.stringify({
+            models: Array.isArray(conn.models) ? conn.models : [],
+            base: conn.base || '',
+            cat_key_mode: conn.cat_key_mode || '',
+            cat_key_masked: conn.cat_key_masked || '',
+            enabled: conn.enabled !== false,
+        });
+    }
+
+    async function autoRefreshCatPlatformConnections({ force = false } = {}) {
+        if (!api) return false;
+        if (!hasSyncedConnections) {
+            pendingAutoRefreshOnSync = true;
+            return false;
+        }
+        const targets = connections.filter(conn => isCatPlatform(conn) && conn.enabled !== false);
+        if (!targets.length) return false;
+
+        const now = Date.now();
+        let anyChanged = false;
+        const tasks = [];
+
+        for (const conn of targets) {
+            if (checking.has(conn.id) || catAutoRefreshing.has(conn.id)) continue;
+            const lastAt = catLastRefreshAt.get(conn.id) || 0;
+            if (!force && lastAt && (now - lastAt) < CAT_AUTO_REFRESH_COOLDOWN_MS) continue;
+
+            const prevSig = catConnectionSignature(conn);
+            catAutoRefreshing.add(conn.id);
+            tasks.push((async () => {
+                try {
+                    const updated = await api(
+                        '/api/connections/' + conn.id + '/refresh',
+                        {},
+                        typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(10_000) : undefined
+                    );
+                    if (updated && catConnectionSignature(updated) !== prevSig) {
+                        anyChanged = true;
+                    }
+                } catch {
+                    // Silent background refresh: never spam error toasts on transient offline/network errors.
+                } finally {
+                    catLastRefreshAt.set(conn.id, Date.now());
+                    catAutoRefreshing.delete(conn.id);
+                }
+            })());
+        }
+
+        if (!tasks.length) return false;
+        await Promise.all(tasks);
+
+        if (anyChanged) {
+            try {
+                await refresh?.();
+            } catch {}
+            try {
+                window.modelcatLauncher?.refresh?.();
+            } catch {}
+        }
+        return anyChanged;
+    }
 
     function formatCatBalanceAmount(amount, currency, includeCodeForUsd = false) {
         const cur = String(currency || 'USD').trim().toUpperCase() || 'USD';
@@ -592,12 +692,12 @@
 
         if (summary.preferences_ok && typeof summary.allow_paid_fallback === 'boolean') {
             const allowPaid = summary.allow_paid_fallback;
-            const pill = node('span', allowPaid ? '⚠ 离线切付费' : '✓ 零误扣');
+            const pill = node('span', allowPaid ? '按量计费中' : '未开启计费');
             pill.className = 'cat-summary-pill';
             pill.dataset.kind = allowPaid ? 'fallback-paid' : 'fallback-safe';
             pill.title = allowPaid
-                ? '自有模型离线时自动切换至 CAT 计费模型'
-                : '默认仅使用自有免费模型，不自动切换计费模型';
+                ? '当前允许使用 CAT 平台算力并按实际用量从余额扣费（可在 CAT 控制台「私有通道」中关闭）'
+                : '当前仅使用自有私有模型，不会从 CAT 余额扣费（可在 CAT 控制台「私有通道」中开启）';
             container.append(pill);
         }
     }
@@ -656,6 +756,12 @@
                 seq,
             });
             updateRenderedCatSummaryPills(connectionId);
+            if (data?.models_synced) {
+                if (latestConn && isCatPlatform(latestConn) && latestConn.cat_key_mode !== 'override') {
+                    catLastRefreshAt.set(connectionId, Date.now());
+                }
+                void refresh?.().catch(() => {});
+            }
             return data;
         } catch {
             const cur = catAccountSummaries.get(connectionId);
@@ -697,11 +803,10 @@
 
     const toolbarActionMeta = {
         all: { label: '添加连接', icon: 'plus', category: 'picker' },
-        agy: { label: '添加 AGY 账号', icon: 'plus', category: 'agy' },
-        codex: { label: '添加 Codex 账号', icon: 'plus', category: 'codex' },
+        cat_platform: { label: '添加 CAT 平台', icon: 'plus', category: 'cat_platform' },
+        subscription: { label: '添加订阅账号', icon: 'plus', category: 'picker:oauth' },
+        api_key: { label: '添加 API Key', icon: 'plus', category: 'picker:api_key' },
         local: { label: '添加本地模型', icon: 'plus', category: 'ollama' },
-        cat: { label: '添加 CAT 平台', icon: 'plus', category: 'cat_platform' },
-        custom: { label: '添加自定义接口', icon: 'plus', category: 'custom' },
     };
 
     function updateToolbarAction() {
@@ -712,23 +817,20 @@
     }
 
     function updateFilterCounts() {
-        const agyCount = connections.filter(isAgyFamily).length;
-        const codexCount = connections.filter(isCodexOauth).length;
-        const localCount = connections.filter(isLocalOllama).length;
         const catCount = connections.filter(isCatPlatform).length;
-        const customCount = connections.filter(isCustomApi).length;
+        const subscriptionCount = connections.filter(isSubscription).length;
+        const apiKeyCount = connections.filter(isApiKey).length;
+        const localCount = connections.filter(isLocalOllama).length;
         const allEl = byId('filter-count-all');
-        const agyEl = byId('filter-count-agy');
-        const codexEl = byId('filter-count-codex');
+        const catEl = byId('filter-count-cat_platform');
+        const subscriptionEl = byId('filter-count-subscription');
+        const apiKeyEl = byId('filter-count-api_key');
         const localEl = byId('filter-count-local');
-        const catEl = byId('filter-count-cat');
-        const customEl = byId('filter-count-custom');
         if (allEl) allEl.textContent = String(connections.length);
-        if (agyEl) agyEl.textContent = String(agyCount);
-        if (codexEl) codexEl.textContent = String(codexCount);
-        if (localEl) localEl.textContent = String(localCount);
         if (catEl) catEl.textContent = String(catCount);
-        if (customEl) customEl.textContent = String(customCount);
+        if (subscriptionEl) subscriptionEl.textContent = String(subscriptionCount);
+        if (apiKeyEl) apiKeyEl.textContent = String(apiKeyCount);
+        if (localEl) localEl.textContent = String(localCount);
     }
 
     function renderConnections() {
@@ -736,70 +838,59 @@
         updateToolbarAction();
         const visible = source === 'all'
             ? connections
-            : source === 'agy'
-                ? connections.filter(isAgyFamily)
-                : source === 'codex'
-                    ? connections.filter(isCodexOauth)
-                    : source === 'local'
-                        ? connections.filter(isLocalOllama)
-                        : source === 'cat'
-                            ? connections.filter(isCatPlatform)
-                            : connections.filter(isCustomApi);
+            : source === 'cat_platform'
+                ? connections.filter(isCatPlatform)
+                : source === 'subscription'
+                    ? connections.filter(isSubscription)
+                    : source === 'api_key'
+                        ? connections.filter(isApiKey)
+                        : connections.filter(isLocalOllama);
 
         if (!visible.length) {
             const card = document.createElement('div');
+            card.id = 'connections-empty';
             card.className = 'connection-empty-card';
-            const title = node('h3', source === 'agy'
-                ? '暂无 AGY / Gemini 账号'
-                : source === 'codex'
-                    ? '暂无 Codex 账号'
-                    : source === 'local'
-                        ? '暂无本地模型'
-                        : source === 'cat'
-                            ? '暂无 CAT 平台连接'
-                            : source === 'custom'
-                                ? '暂无自定义 API 接口'
-                                : '尚未添加模型连接');
-            const desc = node('p', source === 'agy'
-                ? '支持 Google OAuth 或官方 Gemini API Key，可选 CAT 海外防封出口，供个人自用。'
-                : source === 'codex'
-                    ? '连接你的 ChatGPT / Codex 订阅账号，支持多账号池化、CAT 海外防封出口与定时预热。'
-                    : source === 'local'
-                        ? '连接本机或局域网内的本地模型服务（如 Ollama / LM Studio / vLLM），自动发现模型供本机自用。'
-                        : source === 'cat'
-                            ? '接入 CAT 平台使用自有免费桥接与平台云端模型，默认开启防误扣，清晰区分免费与计费条目。'
-                            : source === 'custom'
-                                ? '接入官方 OpenAI / Anthropic API Key 或自定义兼容接口，支持本机调用与私有桥接自用。'
-                                : '添加官方 API Key、AGY、Codex、本地模型或 CAT 平台连接后，即可在「启动器」一键启动开发工具，或开启私有桥接跨端自用。');
+            const title = node('h3', source === 'cat_platform'
+                ? '暂无 CAT 平台连接'
+                : source === 'subscription'
+                    ? '暂无订阅账号'
+                    : source === 'api_key'
+                        ? '暂无 API Key 连接'
+                        : source === 'local'
+                            ? '暂无本地模型'
+                            : '尚未添加模型连接');
+            const desc = node('p', source === 'cat_platform'
+                ? '复用全局 CAT API Key，接入平台在售模型与远程私有模型。'
+                : source === 'subscription'
+                    ? '支持 Codex / Claude / AGY 官方订阅登录，支持 AI 防封专线与多号轮换。'
+                    : source === 'api_key'
+                        ? '接入 OpenAI / Anthropic / Google 官方端点，或自定义兼容接口。'
+                        : source === 'local'
+                            ? '接入本机或局域网 Ollama / LM Studio / vLLM，自动发现模型供本机自用。'
+                            : '连接 CAT 平台、订阅账号、API Key 或本地模型后，即可在「启动器」一键使用。');
             const actions = document.createElement('div');
             actions.className = 'controls';
             if (source === 'all') {
-                const officialBtn = button('官方 API Key', () => openAdd('official_api', officialBtn), 'key');
-                officialBtn.className = 'primary';
-                const agyBtn = button('添加 AGY 账号', () => openAdd('agy', agyBtn), 'plus');
-                const codexBtn = button('添加 Codex 账号', () => openAdd('codex', codexBtn), 'plus');
-                const ollamaBtn = button('本地模型', () => openAdd('ollama', ollamaBtn), 'chip');
                 const catBtn = button('CAT 平台', () => openAdd('cat_platform', catBtn), 'gateway');
-                const customBtn = button('自定义接口', () => openAdd('custom', customBtn), 'cloud');
-                actions.append(officialBtn, agyBtn, codexBtn, ollamaBtn, catBtn, customBtn);
-            } else if (source === 'agy') {
-                const btn = button('添加 AGY 账号', () => openAdd('agy', btn), 'plus');
-                btn.className = 'primary';
-                actions.append(btn);
-            } else if (source === 'codex') {
-                const btn = button('添加 Codex 账号', () => openAdd('codex', btn), 'plus');
-                btn.className = 'primary';
-                actions.append(btn);
-            } else if (source === 'local') {
-                const btn = button('添加本地模型', () => openAdd('ollama', btn), 'plus');
-                btn.className = 'primary';
-                actions.append(btn);
-            } else if (source === 'cat') {
+                catBtn.className = 'primary';
+                const oauthBtn = button('订阅账号登录', () => openTypePicker(oauthBtn, 'oauth'), 'shield');
+                const apiKeyBtn = button('API Key 接入', () => openTypePicker(apiKeyBtn, 'api_key'), 'key');
+                const ollamaBtn = button('本地模型', () => openAdd('ollama', ollamaBtn), 'chip');
+                actions.append(catBtn, oauthBtn, apiKeyBtn, ollamaBtn);
+            } else if (source === 'cat_platform') {
                 const btn = button('添加 CAT 平台', () => openAdd('cat_platform', btn), 'gateway');
                 btn.className = 'primary';
                 actions.append(btn);
-            } else if (source === 'custom') {
-                const btn = button('添加自定义接口', () => openAdd('custom', btn), 'cloud');
+            } else if (source === 'subscription') {
+                const btn = button('订阅账号登录', () => openTypePicker(btn, 'oauth'), 'shield');
+                btn.className = 'primary';
+                actions.append(btn);
+            } else if (source === 'api_key') {
+                const btn = button('API Key 接入', () => openTypePicker(btn, 'api_key'), 'key');
+                btn.className = 'primary';
+                actions.append(btn);
+            } else if (source === 'local') {
+                const btn = button('添加本地模型', () => openAdd('ollama', btn), 'chip');
                 btn.className = 'primary';
                 actions.append(btn);
             }
@@ -862,25 +953,13 @@
             }
 
             caption.append(node('strong', connection.label), protoPill);
-            if (bridgeActive && isLocalOnlyScope) {
-                const bridgePill = node('span', '私有桥接 · 独占通道');
-                bridgePill.className = 'scope-pill';
-                bridgePill.dataset.scope = 'private-bridge';
-                bridgePill.title = '已开启私有桥接：支持本机自用及专属端点跨端自用（$0 Token）';
-                caption.append(bridgePill);
-            } else {
+            const showScopePill = !bridgeActive || scope.scope !== 'local-only' || scope.label === '官方 API';
+            if (showScopePill) {
                 const scopePill = node('span', scope.label);
                 scopePill.className = 'scope-pill';
                 scopePill.dataset.scope = scope.scope;
                 scopePill.title = scope.title;
                 caption.append(scopePill);
-                if (bridgeActive) {
-                    const bridgePill = node('span', '私有桥接 · 独占通道');
-                    bridgePill.className = 'scope-pill';
-                    bridgePill.dataset.scope = 'private-bridge';
-                    bridgePill.title = '已开启私有桥接：支持通过你的专属端点跨端自用（$0 Token）';
-                    caption.append(bridgePill);
-                }
             }
             caption.append(health);
 
@@ -919,6 +998,10 @@
                 if (connection.antigravity_meta?.project) {
                     metaRow.append(Object.assign(node('span', 'project:' + connection.antigravity_meta.project), { className: 'meta-chip' }));
                 }
+            } else if (isClaudeOauth(connection)) {
+                if (connection.claude_meta?.email) {
+                    metaRow.append(Object.assign(node('span', connection.claude_meta.email), { className: 'meta-chip' }));
+                }
             } else if (isCodexOauth(connection)) {
                 const planLabel = formatPlanLabel(connection.plan);
                 if (planLabel) {
@@ -928,7 +1011,11 @@
                 const host = formatHost(connection.base);
                 if (host) metaRow.append(Object.assign(node('span', host), { className: 'meta-chip' }));
             }
-            const modelChip = node('button', (connection.models?.length || 0) + ' 个模型 ▾');
+            const displayModels = visibleConnectionModels(connection);
+            const modelCountLabel = isCatPlatform(connection)
+                ? (displayModels.length === 0 ? '0 个可用 ▾' : displayModels.length + ' 个模型 ▾')
+                : ((connection.models?.length || 0) + ' 个模型 ▾');
+            const modelChip = node('button', modelCountLabel);
             modelChip.type = 'button';
             modelChip.className = 'meta-chip meta-chip-models';
             modelChip.onclick = () => summary.click();
@@ -939,9 +1026,7 @@
                 if (privateModels.length > 0) {
                     const primary = privateModels[0];
                     const extra = privateModels.length - 1;
-                    const defaultLabel = extra > 0
-                        ? ('复制 ' + primary + ' (+' + extra + ')')
-                        : ('复制 ' + primary);
+                    const defaultLabel = '复制 ' + primary;
                     let copyResetTimer = 0;
                     const copyPill = node('button', '');
                     copyPill.type = 'button';
@@ -1043,6 +1128,9 @@
                 renderConnections();
                 try {
                     await api('/api/connections/' + connection.id + '/check', {});
+                    if (isCatPlatform(connection)) {
+                        catLastRefreshAt.set(connection.id, Date.now());
+                    }
                     if (isCatPlatform(connection) && connection.enabled !== false) {
                         void ensureCatAccountSummary(connection.id, true);
                     }
@@ -1069,6 +1157,8 @@
                         testResults.delete(connection.id);
                         catSummarySeq++;
                         catAccountSummaries.delete(connection.id);
+                        catLastRefreshAt.delete(connection.id);
+                        catAutoRefreshing.delete(connection.id);
                         clearRenderedCatSummaryPills(connection.id);
                         await refresh();
                         confirmChange('已移除 ' + connection.label);
@@ -1081,7 +1171,16 @@
             removeBtn.title = '移除账号';
             removeBtn.setAttribute('aria-label', '移除账号');
 
-            if (connection.oauth) {
+            if (isClaudeOauth(connection)) {
+                const reauthBtn = button('', () => {
+                    openForm(connection, reauthBtn);
+                    if (!claudeAttempt) void authorizeClaude(true);
+                }, 'key');
+                reauthBtn.className = 'icon-action';
+                reauthBtn.title = '重新授权';
+                reauthBtn.setAttribute('aria-label', '重新授权');
+                toolbar.append(testBtn, editBtn, checkBtn, reauthBtn, removeBtn);
+            } else if (connection.oauth) {
                 const renewBtn = button('', () => run(renewBtn, feedback, async () => {
                     await api('/api/connections/' + connection.id + '/refresh', {});
                     await refresh();
@@ -1092,7 +1191,10 @@
                 renewBtn.setAttribute('aria-label', '刷新 OAuth 令牌');
                 toolbar.append(testBtn, editBtn, checkBtn, renewBtn, removeBtn);
             } else {
-                toolbar.append(testBtn, editBtn, checkBtn, removeBtn);
+                const spacer = document.createElement('span');
+                spacer.className = 'icon-action-spacer';
+                spacer.setAttribute('aria-hidden', 'true');
+                toolbar.append(testBtn, editBtn, checkBtn, spacer, removeBtn);
             }
 
             header.append(main, toolbar);
@@ -1104,32 +1206,34 @@
             const titleEl = node('h4', '可用模型');
             titleEl.className = 'model-list-title';
             content.append(titleEl);
-            const modelsList = document.createElement('ul');
-            for (const model of connection.models || []) {
+            const createModelEntry = model => {
                 const entry = document.createElement('li');
                 const info = document.createElement('span');
                 info.className = 'model-entry';
+                const mainGroup = document.createElement('span');
+                mainGroup.className = 'model-entry-main';
                 const mName = node('span', displayModelName(connection, model));
-                info.append(mName);
+                mName.className = 'model-entry-name';
+                mainGroup.append(mName);
                 if (isCatPlatform(connection)) {
                     const badges = document.createElement('span');
                     badges.className = 'cat-model-badges';
+                    const onlinePill = node('span', '在线');
+                    onlinePill.className = 'cat-model-badge';
+                    onlinePill.dataset.kind = 'online';
                     const priceTag = formatCatModelPriceTag(model);
                     const pricePill = node('span', priceTag.text);
                     pricePill.className = 'cat-model-badge';
                     pricePill.dataset.kind = priceTag.kind;
                     const wirePill = node('span', formatCatWireLabel(model.wire));
                     wirePill.className = 'cat-model-badge';
-                    const isOnline = model.online !== false && model.available !== false;
-                    const onlinePill = node('span', isOnline ? '在线' : '离线');
-                    onlinePill.className = 'cat-model-badge';
-                    if (!isOnline) onlinePill.dataset.kind = 'offline';
-                    badges.append(pricePill, wirePill, onlinePill);
-                    info.append(badges);
+                    badges.append(onlinePill, pricePill, wirePill);
+                    mainGroup.append(badges);
                 }
                 const mRes = node('small', '');
+                mRes.className = 'model-entry-status';
                 mRes.dataset.modelResult = model.name;
-                info.append(mRes);
+                info.append(mainGroup, mRes);
                 const useModel = button('调试', () => openModelTest(model.id, useModel), 'play');
                 useModel.className = 'model-try';
                 useModel.dataset.model = model.id;
@@ -1138,9 +1242,42 @@
                     useModel.title = '请先启用此连接';
                 }
                 entry.append(info, useModel);
-                modelsList.append(entry);
+                return entry;
+            };
+
+            if (isCatPlatform(connection)) {
+                const onlineModels = displayModels;
+                if (onlineModels.length === 0) {
+                    const emptyNote = document.createElement('div');
+                    emptyNote.className = 'cat-models-empty-note';
+                    const emptyText = node('span', '当前暂无可用的平台模型（平台暂无卖家在售，且未绑定远程私有模型）');
+                    const gateway = safeHttpOrigin(
+                        connection.base || catRelayConfig?.effective_gateway_url,
+                        DEFAULT_CAT_GATEWAY_URL
+                    );
+                    const consoleLink = node('a', '前往 CAT 控制台查看 ↗');
+                    consoleLink.className = 'cat-console-link';
+                    consoleLink.href = gateway + '/market?view=buyer&tab=usage';
+                    consoleLink.target = '_blank';
+                    consoleLink.rel = 'noopener noreferrer';
+                    emptyNote.append(emptyText, consoleLink);
+                    content.append(emptyNote);
+                } else {
+                    const modelsList = document.createElement('ul');
+                    modelsList.className = 'connection-models-list';
+                    for (const model of onlineModels) {
+                        modelsList.append(createModelEntry(model));
+                    }
+                    content.append(modelsList);
+                }
+            } else {
+                const modelsList = document.createElement('ul');
+                modelsList.className = 'connection-models-list';
+                for (const model of connection.models || []) {
+                    modelsList.append(createModelEntry(model));
+                }
+                content.append(modelsList);
             }
-            content.append(modelsList);
             panel.append(content);
 
             if (diagBox) row.append(header, diagBox, panel);
@@ -1233,6 +1370,11 @@
     const submitConnection = form.querySelector('button[type="submit"]');
     const reauthorize = byId('connection-reauthorize');
     const networkPolicyBox = byId('connection-network-policy');
+    const policyCompactBar = byId('policy-compact-bar');
+    const policyCompactSummary = byId('policy-compact-summary');
+    const policyCompactToggle = byId('policy-compact-toggle');
+    const policyCardBody = byId('policy-card-body');
+    const policyCollapseBtn = byId('policy-collapse-btn');
     const egressSegmented = byId('egress-mode-segmented');
     const egressModeDesc = byId('egress-mode-desc');
     const egressModeSelect = byId('connection-egress-mode');
@@ -1275,9 +1417,21 @@
     const codexManualToggle = byId('codex-manual-toggle');
     const codexCancelAuth = byId('codex-cancel-auth');
     const codexCopyCode = byId('codex-copy-code');
+    const claudeSection = byId('connection-claude');
+    const claudeMetaBox = byId('claude-saved-meta');
+    const claudePendingBox = byId('connection-claude-pending');
+    const claudeWaitStatus = byId('claude-wait-status');
+    const claudeFlowHint = byId('claude-flow-hint');
+    const claudeCopyUrl = byId('claude-copy-url');
+    const claudeOpenBrowser = byId('claude-open-browser');
+    const claudeCodeInput = byId('claude-code-input');
+    const claudeCodeToggle = byId('claude-code-toggle');
+    const claudeCancelAuth = byId('claude-cancel-auth');
+    const claudeCompleteAuth = byId('claude-complete-auth');
 
     let deviceAttempt = null;
     let antigravityAttempt = null;
+    let claudeAttempt = null;
     let openCatRelaySettingsCb = null;
     let onCatRelayConfigChangedCb = null;
 
@@ -1288,11 +1442,49 @@
     let catRelayLoadSeq = 0;
     let catRelayLoaded = false;
     let drawerSavedCatRegion = '';
+    let drawerSavedCatGatewayUrl = '';
+    let drawerSavedCatAccountSlot = '';
+    let drawerSavedStrictLock = null;
+    let drawerSavedEgressMode = '';
     let drawerUserPickedRegion = '';
     let editingHasLegacyCatKey = false;
     let drawerCatQuickOpen = false;
+    let policyUserExpanded = false;
     let egressModeUserTouched = false;
     let catRelayPrefetched = false;
+
+    function syncPolicyCompactState() {
+        if (!policyCompactBar || !policyCardBody || !networkPolicyBox) return;
+        const mode = egressModeSelect.value;
+        const selectedRegionId = catRegionSelect.value.trim().toLowerCase();
+        const regionLabel = selectedRegionId ? formatCatRegion(selectedRegionId) : '';
+        const canCollapse = !editing
+            && !networkPolicyBox.hidden
+            && mode === 'cat_relay'
+            && Boolean(catRelayConfig?.ready)
+            && Boolean(catRelayRegions?.ok)
+            && Boolean(selectedRegionId)
+            && !drawerCatQuickOpen;
+        if (policyCompactSummary) {
+            policyCompactSummary.textContent = '网络出口 · CAT 托管' + (regionLabel ? (' · ' + regionLabel) : '');
+        }
+        const collapsed = canCollapse && !policyUserExpanded;
+        policyCompactBar.hidden = !collapsed;
+        policyCardBody.hidden = collapsed;
+        if (policyCompactToggle) policyCompactToggle.setAttribute('aria-expanded', String(!collapsed));
+        if (policyCollapseBtn) policyCollapseBtn.hidden = !canCollapse;
+        if (collapsed) networkPolicyBox.dataset.compact = 'true';
+        else delete networkPolicyBox.dataset.compact;
+    }
+
+    policyCompactToggle?.addEventListener('click', () => {
+        policyUserExpanded = true;
+        syncPolicyCompactState();
+    });
+    policyCollapseBtn?.addEventListener('click', () => {
+        policyUserExpanded = false;
+        syncPolicyCompactState();
+    });
 
     function defaultEgressModeForOAuthAccount() {
         return catRelayConfig?.ready ? 'cat_relay' : 'inherit_workspace';
@@ -1308,7 +1500,7 @@
                 upgradeAddForm
                 && !editing
                 && wizard.open
-                && (drawerCategory === 'agy' || drawerCategory === 'codex')
+                && (drawerCategory === 'agy' || drawerCategory === 'codex' || drawerCategory === 'claude')
                 && !egressModeUserTouched
                 && cfg?.ready
                 && egressModeSelect.value === 'inherit_workspace'
@@ -1511,6 +1703,7 @@
                         : (res?.error || 'CAT 网关当前没有在线的托管出口节点，请稍后刷新重试。'));
             }
         }
+        syncPolicyCompactState();
     }
 
     async function loadDrawerCatRelay(force = false) {
@@ -1549,6 +1742,7 @@
     catRegionSelect.addEventListener('change', () => {
         drawerUserPickedRegion = catRegionSelect.value.trim().toLowerCase();
         if (formError.textContent.includes('出口区域')) formError.textContent = '';
+        syncPolicyCompactState();
     });
 
     drawerCatRefreshBtn?.addEventListener('click', () => {
@@ -1591,6 +1785,7 @@
             formError.textContent = '';
             drawerCatQuickOpen = true;
             onCatRelayConfigChangedCb?.({ kind: 'config' });
+            void refresh?.().catch(() => {});
 
             if (updated?.ready) {
                 const seq = ++catRelayLoadSeq;
@@ -1660,6 +1855,7 @@
         if (showBox && isCatRelay) {
             void loadDrawerCatRelay(false);
         }
+        syncPolicyCompactState();
     }
 
     proxyUrlInput.addEventListener('input', () => {
@@ -1707,9 +1903,14 @@
         const mode = policy?.mode || defaultMode;
         egressModeUserTouched = false;
         editingHasLegacyCatKey = Boolean(hasCatRelayKey);
+        drawerSavedEgressMode = mode;
+        drawerSavedStrictLock = typeof policy?.strict_egress_lock === 'boolean' ? policy.strict_egress_lock : null;
         drawerSavedCatRegion = mode === 'cat_relay' ? String(policy?.region || '').trim().toLowerCase() : '';
+        drawerSavedCatGatewayUrl = mode === 'cat_relay' ? String(policy?.gateway_url || '').trim() : '';
+        drawerSavedCatAccountSlot = mode === 'cat_relay' ? String(policy?.account_slot || '').trim() : '';
         drawerUserPickedRegion = '';
         drawerCatQuickOpen = false;
+        policyUserExpanded = false;
         drawerCatQuickConfig.hidden = true;
         drawerCatQuickKey.value = '';
         showDrawerCatQuickKey(false);
@@ -1727,16 +1928,29 @@
 
     function readNetworkPolicy() {
         const mode = egressModeSelect.value || 'inherit_workspace';
+        let strictLock;
+        if (mode === 'direct') {
+            strictLock = (editing && drawerSavedEgressMode === 'direct' && drawerSavedStrictLock !== null)
+                ? drawerSavedStrictLock
+                : false;
+        } else if (mode === 'inherit_workspace') {
+            strictLock = (editing && drawerSavedStrictLock !== null)
+                ? drawerSavedStrictLock
+                : Boolean(strictLockInput.checked);
+        } else {
+            strictLock = Boolean(strictLockInput.checked);
+        }
         const policy = {
             mode,
-            strict_egress_lock: (mode === 'direct' || mode === 'inherit_workspace') ? false : Boolean(strictLockInput.checked),
+            strict_egress_lock: strictLock,
         };
         if (mode === 'dedicated_proxy') {
             policy.proxy_url = normalizeProxyUrl(proxyUrlInput.value);
         } else if (mode === 'cat_relay') {
-            policy.gateway_url = '';
-            const region = catRegionSelect.value.trim().toLowerCase();
+            policy.gateway_url = drawerSavedCatGatewayUrl || '';
+            const region = catRegionSelect.value.trim().toLowerCase() || drawerSavedCatRegion;
             if (region) policy.region = region;
+            if (drawerSavedCatAccountSlot) policy.account_slot = drawerSavedCatAccountSlot;
         }
         const probe = ipProbeInput.value.trim();
         if (probe) policy.ip_probe_url = probe;
@@ -1841,6 +2055,26 @@
         agyMetaBox.hidden = rows.length === 0;
     }
 
+    function renderClaudeMeta(connection) {
+        if (!claudeMetaBox) return;
+        const meta = connection?.claude_meta;
+        if (!meta) {
+            claudeMetaBox.hidden = true;
+            claudeMetaBox.replaceChildren();
+            return;
+        }
+        const rows = [];
+        if (meta.email) rows.push(['Claude 账号', meta.email]);
+        if (meta.org_id) rows.push(['组织 ID', meta.org_id]);
+        if (meta.expires_at) rows.push(['令牌过期', formatTimestamp(meta.expires_at)]);
+        claudeMetaBox.replaceChildren(...rows.map(([k, v]) => {
+            const div = document.createElement('div');
+            div.append(node('dt', k), node('dd', v));
+            return div;
+        }));
+        claudeMetaBox.hidden = rows.length === 0;
+    }
+
     function closeAuthorizationWindow(attempt) {
         if (typeof embedded !== 'undefined' && embedded && attempt?.id) {
             parent.postMessage({ type: 'close-workspace-authorization', attempt: attempt.id }, '*');
@@ -1861,15 +2095,17 @@
     const codexCallbackToggle = byId('codex-callback-toggle');
     const showAgyCallback = visible => showSecretField(agyCallbackInput, agyCallbackToggle, visible, '显示回调内容', '隐藏回调内容');
     const showCodexCallback = visible => showSecretField(codexCallbackInput, codexCallbackToggle, visible, '显示回调内容', '隐藏回调内容');
+    const showClaudeCode = visible => showSecretField(claudeCodeInput, claudeCodeToggle, visible, '显示授权码', '隐藏授权码');
     agyCallbackToggle?.addEventListener('click', () => showAgyCallback(agyCallbackInput.type === 'password'));
     codexCallbackToggle?.addEventListener('click', () => showCodexCallback(codexCallbackInput.type === 'password'));
+    claudeCodeToggle?.addEventListener('click', () => showClaudeCode(claudeCodeInput.type === 'password'));
 
     const codexSubmitCallback = byId('codex-submit-callback');
     const codexPendingHint = byId('codex-pending-hint');
     const agyWindowHint = byId('agy-window-hint');
 
     function syncOAuthPendingVisibility() {
-        const waiting = !codexPendingBox.hidden || !agyPendingBox.hidden;
+        const waiting = !codexPendingBox.hidden || !agyPendingBox.hidden || Boolean(claudePendingBox && !claudePendingBox.hidden);
         submitConnection.hidden = waiting;
         if (waiting) reauthorize.hidden = true;
     }
@@ -1912,9 +2148,26 @@
         if (attempt?.id) void api('/api/connections/antigravity/' + attempt.id + '/cancel', {}).catch(() => {});
     }
 
+    function cancelClaude() {
+        const attempt = claudeAttempt;
+        attempt?.completeController?.abort();
+        closeAuthorizationWindow(attempt);
+        claudeAttempt = null;
+        if (claudeCompleteAuth) claudeCompleteAuth.disabled = false;
+        if (claudeCodeInput) claudeCodeInput.value = '';
+        showClaudeCode(false);
+        if (claudeWaitStatus) claudeWaitStatus.textContent = '等待粘贴 Claude 授权码…';
+        if (claudePendingBox) claudePendingBox.hidden = true;
+        setPolicyDisabled(false);
+        form.elements.label.readOnly = false;
+        syncOAuthPendingVisibility();
+        if (attempt?.id) void api('/api/connections/claude/oauth/cancel', { session_id: attempt.id }).catch(() => {});
+    }
+
     function cancelActiveOAuth() {
         cancelDevice();
         cancelAntigravity();
+        cancelClaude();
     }
 
     codexCancelAuth?.addEventListener('click', () => {
@@ -1926,6 +2179,13 @@
 
     agyCancelAuth?.addEventListener('click', () => {
         cancelAntigravity();
+        formError.textContent = '';
+        updateProtocol();
+        submitConnection?.focus({ preventScroll: true });
+    });
+
+    claudeCancelAuth?.addEventListener('click', () => {
+        cancelClaude();
         formError.textContent = '';
         updateProtocol();
         submitConnection?.focus({ preventScroll: true });
@@ -2025,6 +2285,139 @@
         form.elements.key.focus();
     };
 
+    async function openClaudeBrowser(attempt) {
+        if (!attempt?.url) return;
+        if (isEmbeddedDesktop()) {
+            await launchBrowser(attempt, 'claude');
+        } else {
+            window.open(attempt.url, '_blank', 'noopener');
+        }
+    }
+
+    claudeOpenBrowser?.addEventListener('click', () => {
+        if (claudeAttempt) void run(claudeOpenBrowser, formError, () => openClaudeBrowser(claudeAttempt));
+    });
+
+    claudeCopyUrl?.addEventListener('click', async () => {
+        if (!claudeAttempt?.url) return;
+        const ok = await copyTextWithFallback(claudeAttempt.url);
+        if (ok) confirmChange('已复制 Claude 授权链接');
+        else formError.textContent = '复制失败，请手动复制链接';
+    });
+
+    async function authorizeClaude(useSavedPolicy = false) {
+        const attempt = {};
+        claudeAttempt = attempt;
+        formError.textContent = '';
+        submitConnection.disabled = true;
+        reauthorize.disabled = true;
+        setPolicyDisabled(true);
+        form.elements.label.readOnly = true;
+        try {
+            const payload = {
+                label: form.elements.label.value.trim(),
+                connection_id: editing || null,
+            };
+            if (!useSavedPolicy) {
+                payload.network_policy = readNetworkPolicy();
+            }
+            const flow = await api('/api/connections/claude/oauth/start', payload);
+            if (attempt !== claudeAttempt) {
+                await api('/api/connections/claude/oauth/cancel', { session_id: flow.session_id }).catch(() => {});
+                return;
+            }
+            attempt.id = flow.session_id;
+            attempt.url = flow.authorize_url;
+            if (claudeWaitStatus) claudeWaitStatus.textContent = '等待粘贴 Claude 授权码…';
+            if (claudeCompleteAuth) {
+                claudeCompleteAuth.textContent = editing ? '完成重新授权' : '完成授权并添加';
+                claudeCompleteAuth.disabled = false;
+            }
+            if (claudeFlowHint) {
+                claudeFlowHint.textContent = isEmbeddedDesktop()
+                    ? '已尝试在独立浏览器窗口打开 Anthropic 官方授权页；完成授权后，复制页面显示的授权码（code#state）或完整回调链接粘贴到下方。'
+                    : '已在新标签页打开 Anthropic 官方授权页；完成授权后，复制页面显示的授权码（code#state）或完整回调链接粘贴到下方。';
+            }
+            if (claudePendingBox) claudePendingBox.hidden = false;
+            syncOAuthPendingVisibility();
+            try {
+                await openClaudeBrowser(attempt);
+            } catch (error) {
+                if (attempt === claudeAttempt) {
+                    formError.textContent = (error?.message || String(error)) + '（也可点击上方「复制链接」在浏览器中打开）';
+                }
+            }
+            claudeCodeInput?.focus({ preventScroll: true });
+        } catch (error) {
+            if (attempt === claudeAttempt) {
+                formError.textContent = error.message || String(error);
+                cancelClaude();
+                updateProtocol();
+            }
+        }
+    }
+
+    async function submitClaudeComplete() {
+        const attempt = claudeAttempt;
+        if (!attempt?.id || !claudeCompleteAuth) return;
+        // Never abort an in-flight completion on double-Enter / double-click, which would
+        // burn a single-use Anthropic authorization code.
+        if (attempt.completeController) return;
+        const code = claudeCodeInput?.value?.trim() || '';
+        formError.textContent = '';
+        if (!code) {
+            formError.textContent = '请先粘贴 Claude 授权页返回的授权码（code#state）或回调链接';
+            claudeCodeInput?.focus();
+            return;
+        }
+        const controller = new AbortController();
+        attempt.completeController = controller;
+        const prevText = claudeCompleteAuth.textContent;
+        claudeCompleteAuth.disabled = true;
+        claudeCompleteAuth.textContent = '正在校验并保存…';
+        if (claudeWaitStatus) claudeWaitStatus.textContent = '正在换取 OAuth 令牌并检测可用模型…';
+        try {
+            const res = await api(
+                '/api/connections/claude/oauth/complete',
+                { session_id: attempt.id, code },
+                controller.signal
+            );
+            if (attempt !== claudeAttempt || controller.signal.aborted) return;
+            const wasEditing = Boolean(editing);
+            closeAuthorizationWindow(attempt);
+            claudeAttempt = null;
+            if (claudeCodeInput) claudeCodeInput.value = '';
+            showClaudeCode(false);
+            if (claudePendingBox) claudePendingBox.hidden = true;
+            setPolicyDisabled(false);
+            form.elements.label.readOnly = false;
+            syncOAuthPendingVisibility();
+            if (res?.connection) showSavedScreen(res.connection, wasEditing);
+        } catch (error) {
+            if (attempt !== claudeAttempt || controller.signal.aborted || error?.name === 'AbortError') return;
+            formError.textContent = error.message || String(error);
+            if (claudeWaitStatus) claudeWaitStatus.textContent = '等待粘贴 Claude 授权码…';
+            if (String(error?.message || '').includes('已使用') || String(error?.message || '').includes('已过期')) {
+                cancelClaude();
+                updateProtocol();
+            }
+        } finally {
+            if (attempt.completeController === controller) attempt.completeController = null;
+            if (attempt === claudeAttempt) {
+                claudeCompleteAuth.disabled = false;
+                claudeCompleteAuth.textContent = prevText;
+            }
+        }
+    }
+
+    claudeCompleteAuth?.addEventListener('click', () => { void submitClaudeComplete(); });
+    claudeCodeInput?.addEventListener('keydown', event => {
+        if (event.key === 'Enter') {
+            event.preventDefault();
+            void submitClaudeComplete();
+        }
+    });
+
     function showSavedScreen(connection, isReauth) {
         formError.textContent = '';
         agySecretHint.hidden = true;
@@ -2040,6 +2433,10 @@
             const parts = ['AGY OAuth'];
             if (connection.antigravity_meta?.email) parts.push(connection.antigravity_meta.email);
             if (connection.antigravity_meta?.project) parts.push(connection.antigravity_meta.project);
+            byId('connection-saved-plan').textContent = parts.join(' · ');
+        } else if (isClaudeOauth(connection)) {
+            const parts = ['Claude OAuth'];
+            if (connection.claude_meta?.email) parts.push(connection.claude_meta.email);
             byId('connection-saved-plan').textContent = parts.join(' · ');
         } else {
             const planLabel = formatPlanLabel(connection.plan);
@@ -2268,6 +2665,8 @@
         if (!form.reportValidity()) return;
         if (authSelect.value === 'antigravity') {
             if (!antigravityAttempt) void authorizeAntigravity();
+        } else if (authSelect.value === 'claude_oauth') {
+            if (!claudeAttempt) void authorizeClaude();
         } else if (!deviceAttempt) {
             void authorizeDevice();
         }
@@ -2311,11 +2710,13 @@
         const agy = !catPlatform && !local && authSelect.value === 'antigravity';
         const geminiKey = !catPlatform && !local && (authSelect.value === 'gemini_api_key' || form.elements.protocol.value === 'gemini_api_key');
         const codexOauth = !catPlatform && !local && authSelect.value === 'oauth';
-        const customKey = !catPlatform && !local && !agy && !geminiKey && !codexOauth;
-        const busyOAuth = Boolean(deviceAttempt || antigravityAttempt);
+        const claudeOauth = !catPlatform && !local && authSelect.value === 'claude_oauth';
+        const customKey = !catPlatform && !local && !agy && !geminiKey && !codexOauth && !claudeOauth;
+        const busyOAuth = Boolean(deviceAttempt || antigravityAttempt || claudeAttempt);
 
         if (catPlatform) form.elements.protocol.value = 'cat_platform';
         else if (agy) form.elements.protocol.value = 'antigravity';
+        else if (claudeOauth) form.elements.protocol.value = 'messages';
         else if (geminiKey) form.elements.protocol.value = 'gemini_api_key';
 
         const officialApi = drawerCategory === 'official_api';
@@ -2344,7 +2745,7 @@
         }
         byId('connection-protocol-label').hidden = !(drawerCategory === 'custom' && (customKey || geminiKey || local));
 
-        const hideBase = codexOauth || agy;
+        const hideBase = codexOauth || agy || claudeOauth;
         byId('connection-base-field').hidden = hideBase;
         form.elements.base.disabled = hideBase;
         form.elements.base.readOnly = officialApi && !editing;
@@ -2356,30 +2757,33 @@
         else if (local) baseNote.textContent = '例如 http://127.0.0.1:11434（支持 Ollama / LM Studio / vLLM 等本地服务）';
         else baseNote.textContent = '只填主机地址将自动补齐 /v1';
 
-        const hideKey = local || codexOauth || agy || (catPlatform && drawerCatKeyMode === 'global');
+        const hideKey = local || codexOauth || agy || claudeOauth || (catPlatform && drawerCatKeyMode === 'global');
         byId('connection-key-label').hidden = hideKey;
         form.elements.key.disabled = hideKey;
         syncKeyToggle();
 
         byId('connection-device').hidden = !codexOauth;
         agySection.hidden = !agy;
+        if (claudeSection) claudeSection.hidden = !claudeOauth;
         if (!agy) agySecretHint.hidden = true;
 
-        // Export network policy shown for AGY, Gemini Key, Codex OAuth, and custom cloud APIs (hidden for Ollama & CAT Platform anti-loop).
+        // Export network policy shown for AGY, Gemini Key, Codex OAuth, Claude OAuth, and custom cloud APIs (hidden for Ollama & CAT Platform anti-loop).
         const showPolicy = !local && !catPlatform;
         networkPolicyBox.hidden = !showPolicy;
         setPolicyDisabled(busyOAuth);
         updateNetworkPolicyFields();
 
-        const waitingOAuth = !codexPendingBox.hidden || !agyPendingBox.hidden;
+        const waitingOAuth = !codexPendingBox.hidden || !agyPendingBox.hidden || Boolean(claudePendingBox && !claudePendingBox.hidden);
         enabledRow.hidden = !editing;
-        reauthorize.hidden = !(codexOauth || agy) || !editing || waitingOAuth;
+        reauthorize.hidden = !(codexOauth || agy || claudeOauth) || !editing || waitingOAuth;
         reauthorize.disabled = busyOAuth;
 
         if (catPlatform) {
             submitConnection.textContent = editing ? '检测目录并保存' : '检测目录并添加';
         } else if (agy) {
             submitConnection.textContent = editing ? '保存配置' : '发起 Google OAuth 登录';
+        } else if (claudeOauth) {
+            submitConnection.textContent = editing ? '保存配置' : '打开 Claude 官方授权页 ↗';
         } else if (codexOauth) {
             submitConnection.textContent = editing
                 ? '保存配置'
@@ -2428,10 +2832,12 @@
             ? officialPreset.defaultLabel
             : catPlatform
                 ? 'CAT 平台'
-                : agy ? 'AGY-US-01' : geminiKey ? 'Gemini-Key-01' : codexOauth ? 'Codex-01' : local ? '本地模型' : '自定义接口';
+                : agy ? 'AGY-US-01' : claudeOauth ? 'Claude 账号' : geminiKey ? 'Gemini-Key-01' : codexOauth ? 'Codex-01' : local ? '本地模型' : '自定义接口';
 
         if (agy && editing) renderAntigravityMeta(original);
         else renderAntigravityMeta(null);
+        if (claudeOauth && editing) renderClaudeMeta(original);
+        else renderClaudeMeta(null);
     }
 
     form.elements.protocol.onchange = updateProtocol;
@@ -2475,6 +2881,7 @@
         queueMicrotask(syncKeyToggle);
         showAgyCallback(false);
         showCodexCallback(false);
+        showClaudeCode(false);
         showDrawerCatQuickKey(false);
         syncOAuthPendingVisibility();
     });
@@ -2493,33 +2900,70 @@
         formError.textContent = '';
     }
 
-    function openTypePicker(trigger = null) {
+    function pickerGroupForCategory(category) {
+        if (category === 'codex' || category === 'claude' || category === 'agy') return 'oauth';
+        if (category === 'official_api' || category === 'custom') return 'api_key';
+        return 'root';
+    }
+
+    function showPickerView(group = 'root', focusSelector = '') {
+        const view = (group === 'oauth' || group === 'api_key') ? group : 'root';
+        if (pickerLevel1) pickerLevel1.hidden = view !== 'root';
+        if (pickerOauth) pickerOauth.hidden = view !== 'oauth';
+        if (pickerApiKey) pickerApiKey.hidden = view !== 'api_key';
+        if (view === 'oauth') {
+            wizardTitle.textContent = '订阅账号登录';
+            window.modelcatVisuals.setIcon(wizardTitle, 'shield');
+        } else if (view === 'api_key') {
+            wizardTitle.textContent = 'API Key 接入';
+            window.modelcatVisuals.setIcon(wizardTitle, 'key');
+        } else {
+            wizardTitle.textContent = '添加连接';
+            window.modelcatVisuals.setIcon(wizardTitle, 'plus');
+        }
+        const activePanel = view === 'oauth' ? pickerOauth : view === 'api_key' ? pickerApiKey : pickerLevel1;
+        const focusEl = (focusSelector && activePanel?.querySelector(focusSelector))
+            || activePanel?.querySelector('.connection-type-card');
+        focusEl?.focus();
+    }
+
+    function openTypePicker(trigger = null, group = 'root') {
         cancelActiveOAuth();
         editing = '';
         drawerCategory = '';
+        pickerReturnGroup = '';
         form.reset();
         openWizard(trigger || addConnectionBtn);
-        wizardTitle.textContent = '添加连接';
-        window.modelcatVisuals.setIcon(wizardTitle, 'plus');
         if (typePicker) typePicker.hidden = false;
         if (backToPickerBtn) backToPickerBtn.hidden = true;
         form.hidden = true;
         byId('detected-models').hidden = true;
-        typePicker?.querySelector('[data-pick-category]')?.focus();
+        showPickerView(group);
     }
 
-    function openAdd(category = 'agy', trigger = null, fromPicker = false) {
+    function openAdd(category = 'cat_platform', trigger = null, fromPicker = false) {
         if (category === 'picker') {
-            openTypePicker(trigger);
+            openTypePicker(trigger, 'root');
+            return;
+        }
+        if (category === 'picker:oauth') {
+            openTypePicker(trigger, 'oauth');
+            return;
+        }
+        if (category === 'picker:api_key') {
+            openTypePicker(trigger, 'api_key');
             return;
         }
         cancelActiveOAuth();
         editing = '';
         drawerCategory = category;
+        pickerReturnGroup = fromPicker
+            ? (typeof fromPicker === 'string' ? fromPicker : pickerGroupForCategory(category))
+            : '';
         form.reset();
         openWizard(trigger || addConnectionBtn);
         if (typePicker) typePicker.hidden = true;
-        if (backToPickerBtn) backToPickerBtn.hidden = !fromPicker;
+        if (backToPickerBtn) backToPickerBtn.hidden = !pickerReturnGroup;
         byId('detected-models').hidden = true;
         form.hidden = false;
         enabledInput.checked = true;
@@ -2542,6 +2986,15 @@
             window.modelcatVisuals.setIcon(wizardTitle, 'terminal');
             authSelect.value = 'oauth';
             form.elements.protocol.value = 'responses';
+            populateNetworkPolicy(null, defaultEgressModeForOAuthAccount(), true);
+            updateProtocol();
+            if (!catRelayPrefetched) void prefetchCatRelayReady(true);
+        } else if (category === 'claude') {
+            wizardTitle.textContent = '添加 Claude 账号';
+            window.modelcatVisuals.setIcon(wizardTitle, 'sparkle');
+            authSelect.value = 'claude_oauth';
+            form.elements.protocol.value = 'messages';
+            form.elements.label.value = 'Claude 账号';
             populateNetworkPolicy(null, defaultEgressModeForOAuthAccount(), true);
             updateProtocol();
             if (!catRelayPrefetched) void prefetchCatRelayReady(true);
@@ -2589,6 +3042,7 @@
     function openForm(connection, trigger) {
         cancelActiveOAuth();
         openWizard(trigger);
+        pickerReturnGroup = '';
         if (typePicker) typePicker.hidden = true;
         if (backToPickerBtn) backToPickerBtn.hidden = true;
         form.reset();
@@ -2608,6 +3062,9 @@
         } else if (isGeminiKey(connection)) {
             drawerCategory = 'agy';
             authSelect.value = 'gemini_api_key';
+        } else if (isClaudeOauth(connection)) {
+            drawerCategory = 'claude';
+            authSelect.value = 'claude_oauth';
         } else if (isCodexOauth(connection)) {
             drawerCategory = 'codex';
             authSelect.value = 'oauth';
@@ -2629,10 +3086,11 @@
             Boolean(connection.has_cat_relay_key)
         );
 
-        byId('detected-models').hidden = !connection.models?.length;
-        if (connection.models?.length) {
-            byId('detected-count').textContent = '(' + connection.models.length + ')';
-            byId('detected-list').replaceChildren(...connection.models.map(m => node('li', displayModelName(connection, m))));
+        const detectedModels = visibleConnectionModels(connection);
+        byId('detected-models').hidden = !detectedModels.length;
+        if (detectedModels.length) {
+            byId('detected-count').textContent = '(' + detectedModels.length + ')';
+            byId('detected-list').replaceChildren(...detectedModels.map(m => node('li', displayModelName(connection, m))));
         }
         wizardTitle.textContent = '编辑 · ' + connection.label;
         window.modelcatVisuals.setIcon(wizardTitle, protocolInfo(connection).icon);
@@ -2697,6 +3155,7 @@
             syncKeyToggle();
             showAgyCallback(false);
             showCodexCallback(false);
+            showClaudeCode(false);
             showDrawerCatQuickKey(false);
             syncDrawerCatQuickKeyToggle();
         },
@@ -2719,8 +3178,12 @@
         syncKeyToggle();
         syncDrawerCatQuickKeyToggle();
         editing = '';
+        pickerReturnGroup = '';
         agySecretHint.hidden = true;
         if (typePicker) typePicker.hidden = true;
+        if (pickerLevel1) pickerLevel1.hidden = false;
+        if (pickerOauth) pickerOauth.hidden = true;
+        if (pickerApiKey) pickerApiKey.hidden = true;
         if (backToPickerBtn) backToPickerBtn.hidden = true;
         if (restoreFocus && origin) origin.focus({ preventScroll: true });
     }
@@ -2728,17 +3191,32 @@
     if (addConnectionBtn) {
         addConnectionBtn.onclick = () => {
             const meta = toolbarActionMeta[source] || toolbarActionMeta.all;
-            if (meta.category === 'picker') openTypePicker(addConnectionBtn);
+            if (meta.category === 'picker') openTypePicker(addConnectionBtn, 'root');
+            else if (meta.category === 'picker:oauth') openTypePicker(addConnectionBtn, 'oauth');
+            else if (meta.category === 'picker:api_key') openTypePicker(addConnectionBtn, 'api_key');
             else openAdd(meta.category, addConnectionBtn);
         };
     }
     typePicker?.addEventListener('click', event => {
+        if (event.target.closest('[data-picker-back]')) {
+            const prevGroup = pickerOauth && !pickerOauth.hidden
+                ? 'oauth'
+                : (pickerApiKey && !pickerApiKey.hidden ? 'api_key' : '');
+            showPickerView('root', prevGroup ? '[data-pick-group="' + prevGroup + '"]' : '');
+            return;
+        }
+        const groupCard = event.target.closest('[data-pick-group]');
+        if (groupCard) {
+            showPickerView(groupCard.dataset.pickGroup);
+            return;
+        }
         const card = event.target.closest('[data-pick-category]');
         if (!card) return;
-        openAdd(card.dataset.pickCategory, wizardTrigger || addConnectionBtn, true);
+        const cat = card.dataset.pickCategory;
+        openAdd(cat, wizardTrigger || addConnectionBtn, pickerGroupForCategory(cat));
     });
     if (backToPickerBtn) {
-        backToPickerBtn.onclick = () => openTypePicker(wizardTrigger || addConnectionBtn);
+        backToPickerBtn.onclick = () => openTypePicker(wizardTrigger || addConnectionBtn, pickerReturnGroup || 'root');
     }
     updateToolbarAction();
 
@@ -2792,15 +3270,17 @@
 
     form.onsubmit = event => {
         event.preventDefault();
-        if (deviceAttempt || antigravityAttempt || savingConnection) return;
+        if (deviceAttempt || antigravityAttempt || claudeAttempt || savingConnection) return;
         if (!validatePolicyBeforeSubmit()) return;
         const catPlatform = authSelect.value === 'cat_platform' || form.elements.protocol.value === 'cat_platform';
         const local = !catPlatform && form.elements.protocol.value === 'ollama';
         const agy = !catPlatform && !local && authSelect.value === 'antigravity';
         const codexOauth = !catPlatform && !local && authSelect.value === 'oauth';
+        const claudeOauth = !catPlatform && !local && authSelect.value === 'claude_oauth';
 
         if (agy && !editing) { void authorizeAntigravity(); return; }
         if (codexOauth && !editing) { void authorizeDevice(); return; }
+        if (claudeOauth && !editing) { void authorizeClaude(); return; }
 
         const sessionSeq = formSessionSeq;
         const wasEditing = Boolean(editing);
@@ -2808,11 +3288,11 @@
         void run(submit, formError, async () => {
             const endpoint = editing ? '/api/connections/' + editing : '/api/connections';
             const label = form.elements.label.value.trim();
-            const protocol = catPlatform ? 'cat_platform' : agy ? 'antigravity' : authSelect.value === 'gemini_api_key' ? 'gemini_api_key' : form.elements.protocol.value;
+            const protocol = catPlatform ? 'cat_platform' : agy ? 'antigravity' : claudeOauth ? 'messages' : authSelect.value === 'gemini_api_key' ? 'gemini_api_key' : form.elements.protocol.value;
             const initialLabel = submit.textContent;
             savingConnection = true;
             updateProtocol();
-            submit.textContent = (codexOauth || agy) ? '正在保存…' : (catPlatform ? '正在读取目录并保存…' : '正在验证并保存…');
+            submit.textContent = (codexOauth || agy || claudeOauth) ? '正在保存…' : (catPlatform ? '正在读取目录并保存…' : '正在验证并保存…');
             try {
                 let value;
                 if (catPlatform) {
@@ -2838,6 +3318,22 @@
                             enabled: enabledInput.checked,
                         };
                         value = await api(endpoint, codexPayload);
+                    } else {
+                        value = await api(endpoint + '/rename', { label });
+                    }
+                } else if (claudeOauth) {
+                    const nextPolicy = readNetworkPolicy();
+                    const orig = connections.find(c => c.id === editing);
+                    const policyChanged = JSON.stringify(orig?.network_policy || {}) !== JSON.stringify(nextPolicy)
+                        || (orig?.enabled !== false) !== enabledInput.checked;
+                    if (policyChanged) {
+                        const claudePayload = {
+                            label,
+                            protocol: 'messages',
+                            network_policy: nextPolicy,
+                            enabled: enabledInput.checked,
+                        };
+                        value = await api(endpoint, claudePayload);
                     } else {
                         value = await api(endpoint + '/rename', { label });
                     }
@@ -2868,14 +3364,18 @@
                     catAccountSummaries.delete(value.id);
                     clearRenderedCatSummaryPills(value.id);
                 }
+                const savedVisibleCount = visibleConnectionModels(value).length;
+                const savedCountText = isCatPlatform(value) && savedVisibleCount === 0
+                    ? '0 个可用'
+                    : (savedVisibleCount + ' 个模型');
                 if (sessionSeq !== formSessionSeq) {
                     await refresh();
-                    confirmChange((wasEditing ? '已保存 ' : '已添加 ') + value.label + ' · ' + (value.models?.length || 0) + ' 个模型');
+                    confirmChange((wasEditing ? '已保存 ' : '已添加 ') + value.label + ' · ' + savedCountText);
                     return;
                 }
                 await connectionPanel.close(false);
                 await refresh();
-                confirmChange((wasEditing ? '已保存 ' : '已添加 ') + value.label + ' · ' + (value.models?.length || 0) + ' 个模型');
+                confirmChange((wasEditing ? '已保存 ' : '已添加 ') + value.label + ' · ' + savedCountText);
                 (rowSummary(value.id) || addConnectionBtn).focus();
             } finally {
                 if (sessionSeq === formSessionSeq) {
@@ -3089,6 +3589,7 @@
                 ?? value.usageMetadata?.candidatesTokenCount
                 ?? tokens;
             limited ||= value.stop_reason === 'max_tokens'
+                || value.delta?.stop_reason === 'max_tokens'
                 || value.choices?.[0]?.finish_reason === 'length'
                 || value.incomplete_details?.reason === 'max_output_tokens'
                 || value.candidates?.[0]?.finishReason === 'MAX_TOKENS';
@@ -3113,7 +3614,9 @@
             if (raw === '[DONE]') { terminal = true; return; }
             const event = JSON.parse(raw);
             if (event.error || event.type === 'response.failed') {
-                throw Error(event.error?.message || event.response?.error?.message || '模型返回错误');
+                const rawErr = event.error?.message || event.response?.error?.message || '模型返回错误';
+                const formatted = window.modelcatFormatApiError ? window.modelcatFormatApiError(rawErr) : rawErr;
+                throw Error(formatted);
             }
             const unwrapped = event.response || event;
             metadata(unwrapped);
@@ -3242,6 +3745,12 @@
                 workbench.dataset.phase = 'failed';
                 if (!promptField.value && !output.textContent) promptField.value = prompt;
                 resultStatus.textContent = output.textContent ? '输出中断' : '请求失败';
+                if (error?.message && window.modelcatFormatApiError) {
+                    const formatted = window.modelcatFormatApiError(error.message);
+                    if (formatted !== error.message) {
+                        throw Object.assign(Error(formatted), { code: error.code, status: error.status });
+                    }
+                }
                 throw error;
             } finally {
                 if (trialController === controller) trialController = null;
@@ -3285,6 +3794,7 @@
             catRelayPrefetched = false;
             catSummarySeq++;
             catAccountSummaries.clear();
+            catLastRefreshAt.clear();
             clearRenderedCatSummaryPills();
             for (const conn of connections) {
                 if (isCatPlatform(conn) && conn.enabled !== false) void ensureCatAccountSummary(conn.id, true);
@@ -3292,6 +3802,10 @@
             if (wizard.open && egressModeSelect.value === 'cat_relay') {
                 void loadDrawerCatRelay(true);
             }
+        },
+        autoRefreshCatPlatformConnections,
+        onShow(opts = {}) {
+            void autoRefreshCatPlatformConnections(opts);
         },
         showSource,
         openAdd,
@@ -3305,6 +3819,7 @@
             if (trialDrawer.open) trialPanel.close(false);
         },
         sync(items, records, opts = {}) {
+            hasSyncedConnections = true;
             const nextOauthMarket = Boolean(opts?.oauthMarketAllowed);
             const next = JSON.stringify([nextOauthMarket, items]);
             if (next !== signature) {
@@ -3320,6 +3835,10 @@
             if (!catRelayPrefetched && api) {
                 catRelayPrefetched = true;
                 void prefetchCatRelayReady(false);
+            }
+            if (pendingAutoRefreshOnSync) {
+                pendingAutoRefreshOnSync = false;
+                void autoRefreshCatPlatformConnections();
             }
         },
         activity(items, recent) {

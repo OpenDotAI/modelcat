@@ -40,6 +40,11 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/connections/antigravity/:id/callback", post(connections::antigravity::callback))
         .route("/api/connections/antigravity/:id/poll", post(connections::antigravity::poll))
         .route("/api/connections/antigravity/:id/cancel", post(connections::antigravity::cancel))
+        .route("/api/connections/claude/oauth/start", post(connections::claude::start))
+        .route("/api/connections/claude/oauth/complete", post(connections::claude::complete))
+        .route("/api/connections/claude/oauth/cancel", post(connections::claude::cancel))
+        .route("/api/connections/claude/oauth/:id/browser", get(connections::claude::browser_launch))
+        .route("/api/connections/claude/oauth/:id/cancel", post(connections::claude::cancel_by_path))
         .route("/api/connections/:id/test", post(connections::test_connection))
         .route("/api/connections/:id/refresh", post(connections::refresh))
         .route("/api/connections/:id/rename", post(connections::rename))
@@ -88,6 +93,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/ollama/discover", post(discover_ollama))
         .route("/api/ollama/register", post(register_ollama))
         .route("/api/pause", post(pause))
+        .route("/api/update/check", get(update_check))
+        .route("/api/update/apply", post(update_apply))
         .route("/api/shutdown", post(shutdown));
     #[cfg(feature = "oauth-preview")]
     let protected = protected.merge(crate::claude_oauth_preview::management());
@@ -621,6 +628,9 @@ async fn save_config(State(app): State<Arc<App>>, Json(mut raw): Json<Value>) ->
             } else if prev_proxy != next_proxy {
                 app.proxy_clients.clear_canaries();
             }
+            if prev_proxy != next_proxy {
+                app.updater.invalidate_cache().await;
+            }
             for model in &next_enabled_models {
                 app.clear_pending_quote_disable(model);
             }
@@ -777,6 +787,16 @@ async fn save_cat_relay_config(
     }
 
     drop(_guard);
+    if key_supplied {
+        if let Err(err) =
+            connections::ensure_default_cat_platform_connection(&app, &new_effective_gw).await
+        {
+            tracing::warn!(
+                error = %err,
+                "failed to auto-provision default CAT platform connection"
+            );
+        }
+    }
     Json(cat_relay_config_view(&app).await).into_response()
 }
 
@@ -873,6 +893,7 @@ async fn cat_platform_account_summary(
         private_bridge_enabled_count,
         gateway_url,
         maybe_key,
+        used_global_key,
     ) = if let Some(conn_id) = query
         .connection_id
         .as_deref()
@@ -914,6 +935,7 @@ async fn cat_platform_account_summary(
             Ok(normalized) => normalized,
             Err(reason) => return error(reason),
         };
+        let is_global_key = conn.cat_key_mode == connections::CatKeyMode::Global;
         // Skip remote CAT fetch when connection is disabled.
         let key = if conn.enabled {
             // Strictly honors Global vs Override and origin isolation; never falls back to binding.node_secret.
@@ -931,6 +953,7 @@ async fn cat_platform_account_summary(
             private_bridge_enabled_count,
             origin,
             key,
+            is_global_key,
         )
     } else {
         let _mut_guard = app.mutation.lock().await;
@@ -963,17 +986,37 @@ async fn cat_platform_account_summary(
             private_bridge_enabled_count,
             effective_gateway,
             key,
+            true,
         )
     };
 
-    let (configured, remote) = if let Some(api_key) = maybe_key {
+    let (configured, remote, models_synced) = if let Some(api_key) = maybe_key {
+        let started_gen = app
+            .cat_catalog_gen
+            .load(std::sync::atomic::Ordering::SeqCst);
         let fetched = connections::fetch_cat_platform_remote_summary(&gateway_url, &api_key)
             .await
             .unwrap_or_else(|_| connections::CatPlatformRemoteSummary {
                 currency: "USD".to_owned(),
                 ..Default::default()
             });
-        (true, fetched)
+        let synced = if used_global_key {
+            if let Some(cat_models) = fetched.models.as_deref() {
+                connections::sync_global_cat_platform_models(
+                    &app,
+                    &gateway_url,
+                    &api_key,
+                    cat_models,
+                    started_gen,
+                )
+                .await
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        (true, fetched, synced)
     } else {
         (
             false,
@@ -981,6 +1024,7 @@ async fn cat_platform_account_summary(
                 currency: "USD".to_owned(),
                 ..Default::default()
             },
+            false,
         )
     };
 
@@ -998,6 +1042,7 @@ async fn cat_platform_account_summary(
         "allow_paid_fallback": remote.allow_paid_fallback,
         "self_free_count": remote.self_free_count,
         "market_paid_count": remote.market_paid_count,
+        "models_synced": models_synced,
         "bound": bound,
         "bound_node_id": bound_node_id,
         "bound_gateway_url": bound_gateway_url,
@@ -1802,6 +1847,91 @@ async fn set_private_bridge_pause(State(app): State<Arc<App>>, Json(v): Json<Val
         Err(e) => error(e),
     }
 }
+#[derive(Default, serde::Deserialize)]
+struct UpdateCheckQuery {
+    #[serde(default)]
+    force: bool,
+}
+
+#[derive(Default, serde::Deserialize)]
+struct UpdateApplyRequest {
+    #[serde(default)]
+    expected_version: Option<String>,
+    #[serde(default)]
+    expected_sha256: Option<String>,
+}
+
+async fn update_check(
+    State(app): State<Arc<App>>,
+    Query(query): Query<UpdateCheckQuery>,
+) -> Response {
+    let upstream_proxy = app.config.read().await.upstream_proxy.clone();
+    let options = crate::updater::CheckOptions {
+        upstream_proxy: Some(upstream_proxy),
+    };
+    let report = app.updater.check(query.force, options).await;
+    ([("cache-control", "no-store")], Json(report)).into_response()
+}
+
+async fn update_apply(State(app): State<Arc<App>>, body: axum::body::Bytes) -> Response {
+    let req: UpdateApplyRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        UpdateApplyRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": format!("无效的更新请求体：{err}")})),
+                )
+                    .into_response();
+            }
+        }
+    };
+    let Some(_lock) = app.updater.try_begin_apply() else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "正在下载并安装更新，请稍候"})),
+        )
+            .into_response();
+    };
+    let upstream_proxy = app.config.read().await.upstream_proxy.clone();
+    let options = crate::updater::ApplyOptions {
+        expected_version: req.expected_version,
+        expected_sha256: req.expected_sha256,
+        verify_codesign: true,
+        upstream_proxy: Some(upstream_proxy),
+    };
+    match crate::updater::apply_update(None, options).await {
+        Ok(outcome) => {
+            app.updater.invalidate_cache().await;
+            let version_label = format!("v{}", outcome.updated_to.trim_start_matches('v'));
+            let message = match outcome.restart_target {
+                crate::updater::RestartTarget::MacApp(_) => {
+                    format!("已更新至 {version_label}，请重启 ModelCat 应用以生效")
+                }
+                crate::updater::RestartTarget::Binary(_) => {
+                    format!("已更新至 {version_label}，请重启 ModelCat 服务以生效")
+                }
+            };
+            Json(json!({
+                "ok": true,
+                "previous_version": outcome.previous_version,
+                "version": outcome.updated_to,
+                "restarting": false,
+                "message": message
+            }))
+            .into_response()
+        }
+        Err(err) if crate::updater::is_update_in_progress_error(&err) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error": err.to_string()})),
+        )
+            .into_response(),
+        Err(err) => error(err),
+    }
+}
+
 async fn shutdown(State(app): State<Arc<App>>) -> Response {
     app.shutdown_requested.notify_one();
     Json(json!({"draining":true})).into_response()
@@ -3392,6 +3522,224 @@ mod compatibility_tests {
 
                     app.shutdown_cat_relays();
                     gw_server.abort();
+                });
+        });
+    }
+
+    #[test]
+    fn update_routes_enforce_auth_and_single_flight_conflict() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        crate::testenv::with_temp_data_dir("modelcat-update-http", || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let app = App::open_for_mode(false).await.unwrap();
+                    let router = router(Arc::clone(&app));
+
+                    // Unauthenticated GET /api/update/check -> 401
+                    let unauth = router
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri("/api/update/check")
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+                    // Invalid JSON body -> 400 Bad Request
+                    let bad_json = router
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/api/update/apply")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .header("content-type", "application/json")
+                                .body(Body::from("{not-json"))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(bad_json.status(), StatusCode::BAD_REQUEST);
+
+                    // Concurrent POST /api/update/apply while lock held -> 409 Conflict
+                    let _guard = app.updater.try_begin_apply().unwrap();
+                    let conflict = router
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/api/update/apply")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+                    let body: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(conflict.into_body(), 4096)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(body["error"], "正在下载并安装更新，请稍候");
+                });
+        });
+    }
+
+    #[test]
+    fn save_cat_relay_config_auto_provisions_single_default_cat_platform_connection() {
+        use axum::routing::get;
+        use axum::Router;
+
+        crate::testenv::with_temp_data_dir("cat-relay-auto-provision", || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let gw_router = Router::new().route(
+                        "/market/api/buyer/models",
+                        get(|| async {
+                            Json(json!({
+                                "currency": "USD",
+                                "models": [
+                                    {
+                                        "route_id": "market:gpt-5.4:responses",
+                                        "model": "gpt-5.4",
+                                        "invoke_model": "gpt-5.4",
+                                        "wire": "responses",
+                                        "source": "market_paid",
+                                        "online": true,
+                                        "available": true,
+                                        "ask_input_micros_per_m": 2_000_000,
+                                        "ask_output_micros_per_m": 8_000_000
+                                    }
+                                ]
+                            }))
+                        }),
+                    );
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let gw_url = format!("http://{}", listener.local_addr().unwrap());
+                    let gw_server = tokio::spawn(async move {
+                        let _ = axum::serve(listener, gw_router).await;
+                    });
+
+                    let app = App::open_for_mode(false).await.unwrap();
+                    assert!(
+                        connections::saved().unwrap().is_empty(),
+                        "expected 0 connections initially"
+                    );
+
+                    // 1) Saving a new global CAT API Key when 0 cat_platform connections exist auto-creates 1 default connection.
+                    let resp1 = save_cat_relay_config(
+                        State(app.clone()),
+                        Json(CatRelayConfigUpdate {
+                            gateway_url: Some(gw_url.clone()),
+                            api_key: Some("sk-auto-provision-test-1".into()),
+                            clear_api_key: false,
+                        }),
+                    )
+                    .await;
+                    assert_eq!(resp1.status(), StatusCode::OK);
+
+                    let saved_after_1 = connections::saved().unwrap();
+                    let cat_conns_1: Vec<_> = saved_after_1
+                        .iter()
+                        .filter(|c| c.protocol == connections::Protocol::CatPlatform)
+                        .collect();
+                    assert_eq!(
+                        cat_conns_1.len(),
+                        1,
+                        "saving global CAT key must auto-create exactly 1 CAT 平台 connection"
+                    );
+                    assert_eq!(cat_conns_1[0].label, "CAT 平台");
+                    assert_eq!(cat_conns_1[0].base, gw_url);
+                    assert_eq!(cat_conns_1[0].cat_key_mode, connections::CatKeyMode::Global);
+                    assert!(cat_conns_1[0].enabled);
+                    let first_id = cat_conns_1[0].id.clone();
+
+                    // Best-effort background refresh populates models shortly after.
+                    for _ in 0..20 {
+                        let current = connections::find_by_id(&first_id).unwrap();
+                        if !current.cat_models.is_empty() {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    let refreshed = connections::find_by_id(&first_id).unwrap();
+                    assert_eq!(
+                        refreshed.models,
+                        vec!["gpt-5.4".to_owned()],
+                        "background refresh should populate discovered CAT models"
+                    );
+
+                    // 2) Saving again (rotating key) MUST NOT create duplicates.
+                    let resp2 = save_cat_relay_config(
+                        State(app.clone()),
+                        Json(CatRelayConfigUpdate {
+                            gateway_url: Some(gw_url.clone()),
+                            api_key: Some("sk-auto-provision-test-2".into()),
+                            clear_api_key: false,
+                        }),
+                    )
+                    .await;
+                    assert_eq!(resp2.status(), StatusCode::OK);
+                    let cat_conns_2: Vec<_> = connections::saved()
+                        .unwrap()
+                        .into_iter()
+                        .filter(|c| c.protocol == connections::Protocol::CatPlatform)
+                        .collect();
+                    assert_eq!(cat_conns_2.len(), 1, "re-saving global key must NOT duplicate CAT 平台");
+                    assert_eq!(cat_conns_2[0].id, first_id);
+
+                    // 3) If user removes the CAT connection and saves unrelated settings without api_key, do NOT recreate it.
+                    connections::persist(&[]).unwrap();
+                    let resp3 = save_cat_relay_config(
+                        State(app.clone()),
+                        Json(CatRelayConfigUpdate {
+                            gateway_url: Some(gw_url.clone()),
+                            api_key: None,
+                            clear_api_key: false,
+                        }),
+                    )
+                    .await;
+                    assert_eq!(resp3.status(), StatusCode::OK);
+                    assert!(
+                        connections::saved().unwrap().is_empty(),
+                        "saving without api_key must NOT recreate a manually deleted CAT 平台 connection"
+                    );
+
+                    // 4) Even if the gateway is unreachable, saving a new key STILL succeeds and persists the default CAT connection!
+                    gw_server.abort();
+                    let unreachable_gw = "http://127.0.0.1:1";
+                    let resp4 = save_cat_relay_config(
+                        State(app.clone()),
+                        Json(CatRelayConfigUpdate {
+                            gateway_url: Some(unreachable_gw.into()),
+                            api_key: Some("sk-auto-provision-offline".into()),
+                            clear_api_key: false,
+                        }),
+                    )
+                    .await;
+                    assert_eq!(resp4.status(), StatusCode::OK);
+                    let cat_conns_4: Vec<_> = connections::saved()
+                        .unwrap()
+                        .into_iter()
+                        .filter(|c| c.protocol == connections::Protocol::CatPlatform)
+                        .collect();
+                    assert_eq!(cat_conns_4.len(), 1);
+                    assert_eq!(cat_conns_4[0].label, "CAT 平台");
+                    assert_eq!(cat_conns_4[0].base, unreachable_gw);
+                    assert_eq!(cat_conns_4[0].cat_key_mode, connections::CatKeyMode::Global);
                 });
         });
     }

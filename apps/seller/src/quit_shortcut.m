@@ -6,6 +6,7 @@ static const NSTimeInterval confirmationInterval = 2.0;
 static NSTimeInterval confirmationDeadline;
 static NSTimer *dismissTimer;
 static NSVisualEffectView *hint;
+static BOOL quitting = NO;
 
 static void hideHint(void) {
     confirmationDeadline = 0;
@@ -55,11 +56,12 @@ void modelcat_install_quit_shortcut(void (*quit)(void)) {
                 if (confirmationDeadline) hideHint();
                 return event;
             }
-            if (event.isARepeat) return nil;
+            if (event.isARepeat || quitting) return nil;
 
             BOOL confirmed = confirmationDeadline && event.timestamp <= confirmationDeadline;
             hideHint();
             if (confirmed) {
+                quitting = YES;
                 quit();
             } else {
                 confirmationDeadline = event.timestamp + confirmationInterval;

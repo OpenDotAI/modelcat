@@ -152,6 +152,25 @@ impl Default for AntigravityEndpoints {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudeOAuthEndpoints {
+    pub authorize_url: String,
+    pub redirect_uri: String,
+    pub token_url: String,
+    pub api_base: String,
+}
+
+impl Default for ClaudeOAuthEndpoints {
+    fn default() -> Self {
+        Self {
+            authorize_url: crate::connections::claude::CLAUDE_OAUTH_AUTHORIZE_URL.into(),
+            redirect_uri: crate::connections::claude::CLAUDE_OAUTH_REDIRECT_URI.into(),
+            token_url: crate::connections::claude::CLAUDE_OAUTH_TOKEN_URL.into(),
+            api_base: crate::connections::claude::CLAUDE_OAUTH_API_BASE.into(),
+        }
+    }
+}
+
 #[derive(Default, Clone, Serialize)]
 pub struct Runtime {
     pub connection: String,
@@ -181,6 +200,8 @@ pub struct App {
     pub refresh_locks: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) antigravity_flow: tokio::sync::Mutex<Option<crate::connections::antigravity::Pending>>,
     pub antigravity_endpoints: RwLock<Option<AntigravityEndpoints>>,
+    pub(crate) claude_oauth_sessions: tokio::sync::Mutex<crate::connections::claude::PendingStore>,
+    pub claude_oauth_endpoints: RwLock<Option<ClaudeOAuthEndpoints>>,
     pub runtime: RwLock<Runtime>,
     pub traffic: RwLock<crate::traffic::History>,
     pub(crate) codex_device: tokio::sync::Mutex<Option<crate::connections::codex::Pending>>,
@@ -206,8 +227,10 @@ pub struct App {
     pub local_listen_port: std::sync::atomic::AtomicU16,
     pub warmup_state: Mutex<crate::warmup::WarmupRuntimeState>,
     pub warmup_run_lock: tokio::sync::Mutex<()>,
+    pub updater: Arc<crate::updater::UpdaterState>,
     pub daily_market_tokens: Mutex<(String, u64)>,
     pub(crate) pending_quote_disables: Mutex<std::collections::BTreeSet<String>>,
+    pub(crate) cat_catalog_gen: std::sync::atomic::AtomicU64,
 }
 impl App {
     pub async fn open() -> Result<Arc<Self>> {
@@ -321,6 +344,8 @@ impl App {
             refresh_locks: Default::default(),
             antigravity_flow: Default::default(),
             antigravity_endpoints: Default::default(),
+            claude_oauth_sessions: Default::default(),
+            claude_oauth_endpoints: Default::default(),
             runtime: RwLock::new(Runtime { gw_bytes_in, gw_bytes_out, ..Runtime::default() }),
             traffic: RwLock::new(traffic),
             codex_device: Default::default(),
@@ -346,8 +371,10 @@ impl App {
             local_listen_port: std::sync::atomic::AtomicU16::new(0),
             warmup_state: Default::default(),
             warmup_run_lock: Default::default(),
+            updater: Arc::new(crate::updater::UpdaterState::new()),
             daily_market_tokens: Mutex::new((today_key, initial_market_tokens)),
             pending_quote_disables: Default::default(),
+            cat_catalog_gen: Default::default(),
         });
         let _ = app.sanitize_ineligible_market_offers().await?;
         app.rebuild().await;
@@ -522,6 +549,16 @@ impl App {
     }
     pub async fn set_antigravity_endpoints(&self, endpoints: Option<AntigravityEndpoints>) {
         *self.antigravity_endpoints.write().await = endpoints;
+    }
+    pub async fn claude_oauth_endpoints(&self) -> ClaudeOAuthEndpoints {
+        self.claude_oauth_endpoints
+            .read()
+            .await
+            .clone()
+            .unwrap_or_default()
+    }
+    pub async fn set_claude_oauth_endpoints(&self, endpoints: Option<ClaudeOAuthEndpoints>) {
+        *self.claude_oauth_endpoints.write().await = endpoints;
     }
 
     /// Compute the effective workspace-global CAT gateway origin given `cfg` and `binding`.

@@ -358,8 +358,11 @@ pub async fn workspace_authorization(
         ensure!(window.label() == "main", "授权窗口无效");
         let id = uuid::Uuid::parse_str(&attempt).context("授权请求编号无效")?;
         let is_antigravity = matches!(provider.as_deref(), Some("antigravity"));
+        let is_claude = matches!(provider.as_deref(), Some("claude"));
         let browser_path = if is_antigravity {
             format!("api/connections/antigravity/{id}/browser")
+        } else if is_claude {
+            format!("api/connections/claude/oauth/{id}/browser")
         } else {
             format!("api/connections/codex/{id}/browser")
         };
@@ -378,11 +381,15 @@ pub async fn workspace_authorization(
                 antigravity_authorization_url(
                     launch.get("authorize_url").unwrap_or(&launch["url"]),
                 )?
+            } else if is_claude {
+                claude_authorization_url(
+                    launch.get("authorize_url").unwrap_or(&launch["url"]),
+                )?
             } else {
                 authorization_url(&launch["url"])?
             };
             let proxy_raw = launch["proxy"].as_str().map(str::trim).filter(|s| !s.is_empty());
-            let is_direct = is_antigravity && (proxy_raw.is_none() || matches!(proxy_raw, Some("off")));
+            let is_direct = (is_antigravity || is_claude) && (proxy_raw.is_none() || matches!(proxy_raw, Some("off")));
             if is_direct {
                 open_system_browser(&url).await?;
                 return Ok(());
@@ -393,6 +400,8 @@ pub async fn workspace_authorization(
             }
             let profile_subdir = if is_antigravity {
                 format!("{}-antigravity", state.authorization_profile_id()?)
+            } else if is_claude {
+                format!("{}-claude", state.authorization_profile_id()?)
             } else {
                 state.authorization_profile_id()?
             };
@@ -427,6 +436,10 @@ pub async fn workspace_authorization(
             antigravity_authorization_url(
                 launch.get("authorize_url").unwrap_or(&launch["url"]),
             )?
+        } else if is_claude {
+            claude_authorization_url(
+                launch.get("authorize_url").unwrap_or(&launch["url"]),
+            )?
         } else {
             authorization_url(&launch["url"])?
         };
@@ -434,7 +447,7 @@ pub async fn workspace_authorization(
         let egress_mode = launch["egress_mode"].as_str().unwrap_or("");
         let has_chrome = Path::new(CHROME).join("Contents/MacOS/Google Chrome").is_file();
 
-        let chrome_proxy: Option<String> = if is_antigravity {
+        let chrome_proxy: Option<String> = if is_antigravity || is_claude {
             match proxy_setting {
                 "" | "off" => None, // Direct mode or no workspace proxy -> clean system browser fallback
                 "auto" => {
@@ -483,6 +496,8 @@ pub async fn workspace_authorization(
             }
             let profile_subdir = if is_antigravity {
                 "antigravity"
+            } else if is_claude {
+                "claude"
             } else {
                 "local-host"
             };
@@ -531,6 +546,21 @@ fn antigravity_authorization_url(value: &Value) -> Result<Url> {
             && url.password().is_none()
             && url.path().starts_with("/o/oauth2/"),
         "Antigravity 返回了意外的授权地址"
+    );
+    Ok(url)
+}
+
+fn claude_authorization_url(value: &Value) -> Result<Url> {
+    let url = Url::parse(value.as_str().context("Claude 未返回授权地址")?)
+        .context("Claude 返回了无效的授权地址")?;
+    ensure!(
+        url.scheme() == "https"
+            && url.host_str() == Some("claude.ai")
+            && url.port().is_none()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.path() == "/oauth/authorize",
+        "Claude 返回了意外的授权地址"
     );
     Ok(url)
 }

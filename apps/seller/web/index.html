@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ModelCat</title>
-<link rel="stylesheet" href="workspace.css?v=ux23">
+<link rel="stylesheet" href="workspace.css?v=ux30">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <script>
 window.MODELCAT_BASE_PATH = (() => {
@@ -20,7 +20,7 @@ window.modelcatApiUrl = (path) => {
 <body class="workspace">
 <div id="standalone-docking" class="docking-overlay" data-docking="idle" data-docking-scope="window" aria-label="正在启动工作区" hidden></div>
 <aside class="sidebar" data-shell="guest"></aside>
-<script src="navigation.js?v=ux1"></script>
+<script src="navigation.js?v=ux4"></script>
 <main class="workspace-main">
 <header class="page-heading">
     <h1 id="page-title" tabindex="-1">概览</h1>
@@ -57,14 +57,13 @@ window.modelcatApiUrl = (path) => {
                 <div class="controls">
                     <button class="primary" id="workspace-next" data-icon="plus" disabled>添加模型连接</button>
                     <button data-open-tab="local" id="workspace-launcher" class="quiet-button" data-icon="terminal">启动器 <span aria-hidden="true">›</span></button>
-                    <button data-open-tab="models" id="workspace-models" class="quiet-button" hidden>上游连接 <span aria-hidden="true">›</span></button>
                 </div>
             </div>
             <div class="topology" data-topology="workspace" data-logo="modelcat.svg" role="group" aria-label="工作区拓扑"></div>
         </section>
         <dl id="workspace-runtime" class="runtime-strip">
             <div><dt data-icon="network">节点</dt><dd id="runtime-node">未知</dd></div>
-            <div><dt data-icon="gateway">CAT 通道</dt><dd id="runtime-gateway">未知</dd></div>
+            <div><dt data-icon="tunnel">远程访问</dt><dd id="runtime-gateway">未知</dd></div>
             <div><dt data-icon="activity">请求</dt><dd><button id="request-state-link" data-open-tab="requests" title="查看请求记录"><span id="runtime-requests">读取中</span><span aria-hidden="true"> ›</span></button></dd></div>
         </dl>
     </div>
@@ -81,29 +80,29 @@ window.modelcatApiUrl = (path) => {
 
         <button type="button" class="personal-hub-card" id="hub-card-egress">
             <span class="personal-hub-card-head">
-                <span class="personal-hub-card-title" data-icon="shield">CAT 海外防封出口</span>
+                <span class="personal-hub-card-title" data-icon="shield">AI 防封专线</span>
                 <output id="hub-egress-badge" class="state-badge" data-state="idle">未配置</output>
             </span>
             <strong class="personal-hub-card-value" id="hub-egress-value">—</strong>
-            <p class="personal-hub-card-desc" id="hub-egress-summary">为本地工具与订阅账号提供干净稳定的海外网络出口代理。</p>
+            <p class="personal-hub-card-desc" id="hub-egress-summary">配置 CAT API Key 后启用纯净 AI 专线，防封防漏 IP</p>
         </button>
 
         <button type="button" class="personal-hub-card" id="hub-card-bridge">
             <span class="personal-hub-card-head">
-                <span class="personal-hub-card-title" data-icon="link">CAT 私有桥接</span>
+                <span class="personal-hub-card-title" data-icon="link">远程访问本机模型</span>
                 <output id="hub-bridge-badge" class="state-badge" data-state="idle">未绑定</output>
             </span>
             <strong class="personal-hub-card-value" id="hub-bridge-value">—</strong>
-            <p class="personal-hub-card-desc" id="hub-bridge-summary">将本机模型聚合至 CAT 私有通道，专属端点跨端自用（$0 Token）。</p>
+            <p class="personal-hub-card-desc" id="hub-bridge-summary">出门用手机或其他电脑远程调用本机模型，不扣余额</p>
         </button>
 
         <button type="button" class="personal-hub-card" id="hub-card-wallet">
             <span class="personal-hub-card-head">
-                <span class="personal-hub-card-title" data-icon="gateway">CAT 买家余额</span>
+                <span class="personal-hub-card-title" data-icon="gateway">CAT 账户余额</span>
                 <output id="hub-wallet-badge" class="state-badge" data-state="idle">未同步</output>
             </span>
             <strong class="personal-hub-card-value" id="hub-wallet-value">—</strong>
-            <p class="personal-hub-card-desc" id="hub-wallet-summary">用于 CAT 海外防封出口与按需选用 CAT 云端模型。</p>
+            <p class="personal-hub-card-desc" id="hub-wallet-summary">用于 AI 防封专线与按需选用 CAT 云端模型。</p>
         </button>
     </section>
 
@@ -120,8 +119,8 @@ window.modelcatApiUrl = (path) => {
         <div id="traffic" class="traffic">
             <div>
                 <div class="traffic-rates">
-                    <span><i data-legend="rx">↓ 私有通道接收</i> <b data-rate="rx">—</b></span>
-                    <span><i data-legend="tx">↑ 私有通道发送</i> <b data-rate="tx">—</b></span>
+                    <span><i data-legend="rx">↓ 远程访问接收</i> <b data-rate="rx">—</b></span>
+                    <span><i data-legend="tx">↑ 远程访问发送</i> <b data-rate="tx">—</b></span>
                 </div>
                 <div class="traffic-plot">
                     <span class="traffic-scale"></span>
@@ -150,7 +149,7 @@ window.modelcatApiUrl = (path) => {
                 <caption>累计流量</caption>
                 <thead><tr><th scope="col">统计范围</th><th scope="col">接收</th><th scope="col">发送</th></tr></thead>
                 <tbody>
-                    <tr><th scope="row" title="ModelCat 与 CAT 私有通道之间的累计流量">CAT 私有通道</th><td id="total-gw-in">—</td><td id="total-gw-out">—</td></tr>
+                    <tr><th scope="row" title="ModelCat 与加密隧道之间的累计流量">远程访问</th><td id="total-gw-in">—</td><td id="total-gw-out">—</td></tr>
                     <tr><th scope="row" title="ModelCat 与上游模型服务（OpenAI / Google / 本地模型等）的最近调用流量">上游模型 · 调用</th><td id="total-up-in">—</td><td id="total-up-out">—</td></tr>
                 </tbody>
             </table>
@@ -174,11 +173,10 @@ window.modelcatApiUrl = (path) => {
     <header class="pool-toolbar">
         <div class="connection-sources" role="group" aria-label="连接类型">
             <label><input type="radio" name="connection-source" value="all" checked><span>全部 <em class="filter-count" id="filter-count-all">0</em></span></label>
-            <label><input type="radio" name="connection-source" value="agy"><span>AGY <em class="filter-count" id="filter-count-agy">0</em></span></label>
-            <label><input type="radio" name="connection-source" value="codex"><span>Codex <em class="filter-count" id="filter-count-codex">0</em></span></label>
-            <label><input type="radio" name="connection-source" value="local"><span>本地 <em class="filter-count" id="filter-count-local">0</em></span></label>
-            <label><input type="radio" name="connection-source" value="cat"><span>CAT 平台 <em class="filter-count" id="filter-count-cat">0</em></span></label>
-            <label><input type="radio" name="connection-source" value="custom"><span>自定义 API <em class="filter-count" id="filter-count-custom">0</em></span></label>
+            <label><input type="radio" name="connection-source" value="cat_platform"><span>CAT 平台 <em class="filter-count" id="filter-count-cat_platform">0</em></span></label>
+            <label><input type="radio" name="connection-source" value="subscription"><span>订阅账号 <em class="filter-count" id="filter-count-subscription">0</em></span></label>
+            <label><input type="radio" name="connection-source" value="api_key"><span>API Key <em class="filter-count" id="filter-count-api_key">0</em></span></label>
+            <label><input type="radio" name="connection-source" value="local"><span>本地模型 <em class="filter-count" id="filter-count-local">0</em></span></label>
         </div>
         <div class="pool-toolbar-actions">
             <button id="add-connection-btn" class="primary" data-icon="plus" type="button" aria-haspopup="dialog" aria-controls="connection-wizard">添加连接</button>
@@ -191,50 +189,94 @@ window.modelcatApiUrl = (path) => {
             <button class="quiet-button" type="button" id="connection-cancel">取消</button>
         </header>
         <div id="connection-type-picker" class="connection-type-picker" hidden>
-            <p class="muted">选择要添加的模型连接类型：</p>
-            <div class="connection-type-grid">
-                <button type="button" class="connection-type-card" data-pick-category="official_api">
-                    <span class="connection-type-icon" data-icon="key" aria-hidden="true"></span>
-                    <span class="connection-type-copy">
-                        <strong>官方 API Key</strong>
-                        <small>OpenAI / Anthropic / Google 官方 Key，支持本机自用与私有桥接</small>
-                    </span>
-                </button>
-                <button type="button" class="connection-type-card" data-pick-category="agy">
-                    <span class="connection-type-icon" data-icon="shield" aria-hidden="true"></span>
-                    <span class="connection-type-copy">
-                        <strong>AGY 账号</strong>
-                        <small>Google OAuth 登录或 Gemini API Key，支持独立代理出口锁</small>
-                    </span>
-                </button>
-                <button type="button" class="connection-type-card" data-pick-category="codex">
-                    <span class="connection-type-icon" data-icon="terminal" aria-hidden="true"></span>
-                    <span class="connection-type-copy">
-                        <strong>Codex 账号</strong>
-                        <small>ChatGPT / Codex 订阅 OAuth 接入，支持多号池轮换</small>
-                    </span>
-                </button>
-                <button type="button" class="connection-type-card" data-pick-category="cat_platform">
-                    <span class="connection-type-icon" data-icon="gateway" aria-hidden="true"></span>
-                    <span class="connection-type-copy">
-                        <strong>CAT 平台</strong>
-                        <small>接入 CAT 平台自有免费桥接与平台计费模型，默认防误扣，仅在明确选用时计费</small>
-                    </span>
-                </button>
-                <button type="button" class="connection-type-card" data-pick-category="ollama">
-                    <span class="connection-type-icon" data-icon="chip" aria-hidden="true"></span>
-                    <span class="connection-type-copy">
-                        <strong>本地模型</strong>
-                        <small>连接本机或局域网本地推理服务（如 Ollama / LM Studio / vLLM），自动发现可用模型</small>
-                    </span>
-                </button>
-                <button type="button" class="connection-type-card" data-pick-category="custom">
-                    <span class="connection-type-icon" data-icon="cloud" aria-hidden="true"></span>
-                    <span class="connection-type-copy">
-                        <strong>自定义接口</strong>
-                        <small>OpenAI Chat / Responses、Anthropic Messages 等兼容 API</small>
-                    </span>
-                </button>
+            <div id="connection-picker-level1" class="connection-picker-view">
+                <p class="muted">选择要添加的模型连接类型：</p>
+                <div class="connection-type-grid">
+                    <button type="button" class="connection-type-card" data-pick-category="cat_platform">
+                        <span class="connection-type-icon" data-icon="gateway" aria-hidden="true"></span>
+                        <span class="connection-type-copy">
+                            <strong>CAT 平台</strong>
+                            <small>复用全局 CAT API Key，接入平台在售模型与远程私有模型</small>
+                        </span>
+                        <span class="connection-type-arrow" aria-hidden="true">›</span>
+                    </button>
+                    <button type="button" class="connection-type-card" data-pick-group="oauth">
+                        <span class="connection-type-icon" data-icon="shield" aria-hidden="true"></span>
+                        <span class="connection-type-copy">
+                            <strong>订阅账号登录</strong>
+                            <small>Codex / Claude / AGY 官方订阅登录，支持 AI 防封专线与多号轮换</small>
+                        </span>
+                        <span class="connection-type-arrow" aria-hidden="true">›</span>
+                    </button>
+                    <button type="button" class="connection-type-card" data-pick-group="api_key">
+                        <span class="connection-type-icon" data-icon="key" aria-hidden="true"></span>
+                        <span class="connection-type-copy">
+                            <strong>API Key 接入</strong>
+                            <small>OpenAI / Anthropic / Google 官方端点，或自定义兼容接口</small>
+                        </span>
+                        <span class="connection-type-arrow" aria-hidden="true">›</span>
+                    </button>
+                    <button type="button" class="connection-type-card" data-pick-category="ollama">
+                        <span class="connection-type-icon" data-icon="chip" aria-hidden="true"></span>
+                        <span class="connection-type-copy">
+                            <strong>本地模型</strong>
+                            <small>接入本机或局域网 Ollama / LM Studio / vLLM</small>
+                        </span>
+                        <span class="connection-type-arrow" aria-hidden="true">›</span>
+                    </button>
+                </div>
+            </div>
+            <div id="connection-picker-oauth" class="connection-picker-view" hidden>
+                <button type="button" class="quiet-button picker-back-btn" data-picker-back="root" data-icon="back">返回连接类型</button>
+                <p class="muted">选择要登录的订阅账号：</p>
+                <div class="connection-type-grid">
+                    <button type="button" class="connection-type-card" data-pick-category="codex">
+                        <span class="connection-type-icon" data-icon="terminal" aria-hidden="true"></span>
+                        <span class="connection-type-copy">
+                            <strong>Codex 账号</strong>
+                            <small>ChatGPT / Codex 订阅登录，支持多号池轮换</small>
+                        </span>
+                        <span class="connection-type-arrow" aria-hidden="true">›</span>
+                    </button>
+                    <button type="button" class="connection-type-card" data-pick-category="claude">
+                        <span class="connection-type-icon" data-icon="sparkle" aria-hidden="true"></span>
+                        <span class="connection-type-copy">
+                            <strong>Claude 账号</strong>
+                            <small>Anthropic Claude Pro / Max 订阅登录，支持 AI 防封专线</small>
+                        </span>
+                        <span class="connection-type-arrow" aria-hidden="true">›</span>
+                    </button>
+                    <button type="button" class="connection-type-card" data-pick-category="agy">
+                        <span class="connection-type-icon" data-icon="shield" aria-hidden="true"></span>
+                        <span class="connection-type-copy">
+                            <strong>AGY 账号</strong>
+                            <small>Google / Antigravity 订阅登录，支持独立防封专线</small>
+                        </span>
+                        <span class="connection-type-arrow" aria-hidden="true">›</span>
+                    </button>
+                </div>
+            </div>
+            <div id="connection-picker-apikey" class="connection-picker-view" hidden>
+                <button type="button" class="quiet-button picker-back-btn" data-picker-back="root" data-icon="back">返回连接类型</button>
+                <p class="muted">选择 API Key 接入方式：</p>
+                <div class="connection-type-grid">
+                    <button type="button" class="connection-type-card" data-pick-category="official_api">
+                        <span class="connection-type-icon" data-icon="key" aria-hidden="true"></span>
+                        <span class="connection-type-copy">
+                            <strong>官方 API Key</strong>
+                            <small>OpenAI / Anthropic / Google 官方端点 Key</small>
+                        </span>
+                        <span class="connection-type-arrow" aria-hidden="true">›</span>
+                    </button>
+                    <button type="button" class="connection-type-card" data-pick-category="custom">
+                        <span class="connection-type-icon" data-icon="cloud" aria-hidden="true"></span>
+                        <span class="connection-type-copy">
+                            <strong>自定义接口</strong>
+                            <small>OpenAI / Anthropic 兼容协议的自定义端点</small>
+                        </span>
+                        <span class="connection-type-arrow" aria-hidden="true">›</span>
+                    </button>
+                </div>
             </div>
         </div>
         <form id="connection-form" class="connection-form" hidden>
@@ -269,6 +311,7 @@ window.modelcatApiUrl = (path) => {
                 <option value="antigravity">Antigravity (Google OAuth)</option>
                 <option value="gemini_api_key">Gemini API Key</option>
                 <option value="oauth">Codex OAuth</option>
+                <option value="claude_oauth">Claude OAuth</option>
                 <option value="cat_platform">CAT 平台</option>
                 <option value="key">自定义兼容 API Key</option>
             </select>
@@ -276,6 +319,49 @@ window.modelcatApiUrl = (path) => {
             <div class="form-field">
                 <label for="connection-name" data-icon="tag">连接名称</label>
                 <input id="connection-name" name="label" type="text" required maxlength="64" placeholder="AGY-US-01" autocomplete="off">
+            </div>
+
+            <div id="connection-device" hidden>
+                <fieldset id="codex-login-method">
+                    <legend>授权方式</legend>
+                    <div class="segments">
+                        <label><input type="radio" name="codexMethod" value="browser" checked><span>浏览器登录</span></label>
+                        <label><input type="radio" name="codexMethod" value="device"><span>一次性设备码</span></label>
+                    </div>
+                </fieldset>
+                <div id="connection-device-pending" class="oauth-pending-card" hidden>
+                    <div class="authorization-status">
+                        <div class="oauth-status-heading">
+                            <span class="oauth-status-dot" aria-hidden="true"></span>
+                            <p role="status" tabindex="-1" id="codex-wait-status">等待 OpenAI 账号授权…</p>
+                        </div>
+                        <div class="oauth-pending-actions">
+                            <button type="button" class="oauth-open-btn" id="codex-open-browser">打开 OpenAI 授权页 <span aria-hidden="true">↗</span></button>
+                        </div>
+                    </div>
+                    <p id="codex-pending-hint" class="oauth-pending-hint">隔离窗口不含旧浏览器密码或扩展；若提示无通行密钥，点「试试其他方式」即可。</p>
+                    <div id="device-code-line" class="oauth-device-code" hidden>
+                        <span class="oauth-device-code-label">设备码</span>
+                        <strong id="connection-device-code"></strong>
+                        <button type="button" class="quiet-button oauth-copy-btn" id="codex-copy-code" data-icon="copy">复制</button>
+                    </div>
+                    <div id="codex-manual" class="oauth-pending-footer-wrap">
+                        <div class="oauth-pending-footer">
+                            <button type="button" class="panel-action oauth-disclosure-btn" id="codex-manual-toggle" data-panel-label="手动提交回调地址" data-panel-close="收起" aria-controls="callback-entry-fields" aria-expanded="false">手动提交回调地址</button>
+                            <button type="button" class="oauth-cancel-btn" id="codex-cancel-auth">取消授权</button>
+                        </div>
+                        <div class="callback-field" id="callback-entry-fields" hidden>
+                            <label for="codex-callback">浏览器未自动返回时，粘贴完整回调地址</label>
+                            <div class="callback-entry">
+                                <div class="secret-input">
+                                    <input id="codex-callback" type="password" autocomplete="off" spellcheck="false" placeholder="http://localhost:1455/auth/callback?...">
+                                    <button type="button" id="codex-callback-toggle" class="quiet-button icon-button secret-toggle" data-icon="eye" aria-controls="codex-callback" aria-pressed="false" aria-label="显示回调内容" title="显示回调内容"></button>
+                                </div>
+                                <button type="button" class="primary" id="codex-submit-callback">提交回调</button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
             </div>
 
             <div class="form-field" id="connection-protocol-label" hidden>
@@ -316,7 +402,18 @@ window.modelcatApiUrl = (path) => {
             </label>
 
             <div id="connection-network-policy" class="policy-card">
-                <div class="policy-card-title" data-icon="network">出口网络策略</div>
+                <div id="policy-compact-bar" class="policy-compact-bar" hidden>
+                    <div class="policy-compact-main">
+                        <span class="policy-compact-dot" aria-hidden="true"></span>
+                        <span id="policy-compact-summary" class="policy-compact-summary">网络出口 · CAT 托管</span>
+                    </div>
+                    <button type="button" id="policy-compact-toggle" class="quiet-button policy-compact-btn" aria-expanded="false" aria-controls="policy-card-body">修改 <span aria-hidden="true">›</span></button>
+                </div>
+                <div id="policy-card-body" class="policy-card-body">
+                <div class="policy-card-head">
+                    <div class="policy-card-title" data-icon="network">出口网络策略</div>
+                    <button type="button" id="policy-collapse-btn" class="quiet-button policy-compact-btn" hidden>收起</button>
+                </div>
                 <div class="segments segments-full" id="egress-mode-segmented" role="group" aria-label="出口网络策略">
                     <button type="button" data-mode="cat_relay" aria-pressed="false">CAT 托管</button>
                     <button type="button" data-mode="dedicated_proxy" aria-pressed="true">自定义代理</button>
@@ -352,10 +449,10 @@ window.modelcatApiUrl = (path) => {
                             <input id="drawer-cat-quick-gateway" type="url" placeholder="https://token.opendot.pro" autocomplete="off" autocapitalize="none" spellcheck="false">
                         </div>
                         <div class="form-field">
-                            <label for="drawer-cat-quick-key">CAT 鉴权 Key</label>
+                            <label for="drawer-cat-quick-key">CAT API Key</label>
                             <div class="secret-input">
-                                <input id="drawer-cat-quick-key" type="password" placeholder="粘贴平台 API Key (sk-...)" autocomplete="off" autocapitalize="none" spellcheck="false">
-                                <button type="button" id="drawer-cat-quick-key-toggle" class="quiet-button icon-button secret-toggle" data-icon="eye" aria-controls="drawer-cat-quick-key" aria-pressed="false" aria-label="显示 CAT 鉴权 Key" title="显示 CAT 鉴权 Key" hidden disabled></button>
+                                <input id="drawer-cat-quick-key" type="password" placeholder="粘贴 CAT API Key (sk-...)" autocomplete="off" autocapitalize="none" spellcheck="false">
+                                <button type="button" id="drawer-cat-quick-key-toggle" class="quiet-button icon-button secret-toggle" data-icon="eye" aria-controls="drawer-cat-quick-key" aria-pressed="false" aria-label="显示 CAT API Key" title="显示 CAT API Key" hidden disabled></button>
                             </div>
                         </div>
                         <div class="cat-quick-actions">
@@ -365,7 +462,7 @@ window.modelcatApiUrl = (path) => {
                     </div>
 
                     <div class="form-field">
-                        <label for="connection-cat-region">出口区域（Region）</label>
+                        <label for="connection-cat-region">出口区域</label>
                         <select id="connection-cat-region" name="catRegion">
                             <option value="" disabled selected>正在检测在线区域…</option>
                         </select>
@@ -397,6 +494,7 @@ window.modelcatApiUrl = (path) => {
                         </div>
                     </div>
                 </details>
+                </div>
             </div>
 
             <div id="connection-antigravity" hidden>
@@ -440,45 +538,30 @@ window.modelcatApiUrl = (path) => {
                 </div>
             </div>
 
-            <div id="connection-device" hidden>
-                <fieldset id="codex-login-method">
-                    <legend>授权方式</legend>
-                    <div class="segments">
-                        <label><input type="radio" name="codexMethod" value="browser" checked><span>浏览器登录</span></label>
-                        <label><input type="radio" name="codexMethod" value="device"><span>一次性设备码</span></label>
-                    </div>
-                </fieldset>
-                <div id="connection-device-pending" class="oauth-pending-card" hidden>
+            <div id="connection-claude" hidden>
+                <dl id="claude-saved-meta" class="endpoint-preview agy-meta-summary" hidden></dl>
+                <div id="connection-claude-pending" class="oauth-pending-card" hidden>
                     <div class="authorization-status">
                         <div class="oauth-status-heading">
                             <span class="oauth-status-dot" aria-hidden="true"></span>
-                            <p role="status" tabindex="-1" id="codex-wait-status">等待 OpenAI 账号授权…</p>
+                            <p role="status" tabindex="-1" id="claude-wait-status">等待粘贴 Claude 授权码…</p>
                         </div>
                         <div class="oauth-pending-actions">
-                            <button type="button" class="oauth-open-btn" id="codex-open-browser">打开 OpenAI 授权页 <span aria-hidden="true">↗</span></button>
+                            <button type="button" class="quiet-button oauth-copy-btn" id="claude-copy-url" data-icon="copy" title="复制 Claude 授权链接">复制链接</button>
+                            <button type="button" class="oauth-open-btn" id="claude-open-browser">重新打开 <span aria-hidden="true">↗</span></button>
                         </div>
                     </div>
-                    <p id="codex-pending-hint" class="oauth-pending-hint">隔离窗口不含旧浏览器密码或扩展；若提示无通行密钥，点「试试其他方式」即可。</p>
-                    <div id="device-code-line" class="oauth-device-code" hidden>
-                        <span class="oauth-device-code-label">设备码</span>
-                        <strong id="connection-device-code"></strong>
-                        <button type="button" class="quiet-button oauth-copy-btn" id="codex-copy-code" data-icon="copy">复制</button>
+                    <p id="claude-flow-hint" class="oauth-pending-hint">已在浏览器打开 Anthropic 官方授权页；完成登录后复制页面显示的授权码（<code>code#state</code>）或完整回调链接粘贴到下方。</p>
+                    <div class="callback-field" id="claude-code-fields">
+                        <label for="claude-code-input">粘贴授权码（code#state 或回调链接）</label>
+                        <div class="secret-input">
+                            <input id="claude-code-input" type="password" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="code#state 或 https://console.anthropic.com/oauth/code/callback?code=...">
+                            <button type="button" id="claude-code-toggle" class="quiet-button icon-button secret-toggle" data-icon="eye" aria-controls="claude-code-input" aria-pressed="false" aria-label="显示授权码" title="显示授权码"></button>
+                        </div>
                     </div>
-                    <div id="codex-manual" class="oauth-pending-footer-wrap">
-                        <div class="oauth-pending-footer">
-                            <button type="button" class="panel-action oauth-disclosure-btn" id="codex-manual-toggle" data-panel-label="手动提交回调地址" data-panel-close="收起" aria-controls="callback-entry-fields" aria-expanded="false">手动提交回调地址</button>
-                            <button type="button" class="oauth-cancel-btn" id="codex-cancel-auth">取消授权</button>
-                        </div>
-                        <div class="callback-field" id="callback-entry-fields" hidden>
-                            <label for="codex-callback">浏览器未自动返回时，粘贴完整回调地址</label>
-                            <div class="callback-entry">
-                                <div class="secret-input">
-                                    <input id="codex-callback" type="password" autocomplete="off" spellcheck="false" placeholder="http://localhost:1455/auth/callback?...">
-                                    <button type="button" id="codex-callback-toggle" class="quiet-button icon-button secret-toggle" data-icon="eye" aria-controls="codex-callback" aria-pressed="false" aria-label="显示回调内容" title="显示回调内容"></button>
-                                </div>
-                                <button type="button" class="primary" id="codex-submit-callback">提交回调</button>
-                            </div>
-                        </div>
+                    <div class="oauth-pending-footer claude-code-actions">
+                        <button type="button" class="oauth-cancel-btn" id="claude-cancel-auth">取消</button>
+                        <button type="button" class="primary" id="claude-complete-auth">完成授权并添加</button>
                     </div>
                 </div>
             </div>
@@ -525,7 +608,7 @@ window.modelcatApiUrl = (path) => {
             <details id="warmup-details" class="warmup-compact">
                 <summary class="warmup-compact-summary">
                     <span class="warmup-compact-main">
-                        <span class="warmup-compact-title">定时预热（5h 窗口唤醒）</span>
+                        <span class="warmup-compact-title">Codex 定时预热</span>
                         <span class="warmup-compact-dot" aria-hidden="true">·</span>
                         <span id="warmup-summary-state" class="warmup-compact-state" data-state="off">未开启</span>
                     </span>
@@ -576,10 +659,10 @@ window.modelcatApiUrl = (path) => {
                 <input id="cat-relay-gateway-input" type="url" placeholder="https://token.opendot.pro" autocomplete="off" autocapitalize="none" spellcheck="false">
             </label>
             <div class="net-row">
-                <label for="cat-relay-key-input">CAT 鉴权 Key<small id="cat-relay-key-hint">加密保存在本机凭据库，全局所有防封出口连接共用，绝不以明文存储或返回。</small></label>
+                <label for="cat-relay-key-input">CAT API Key<small id="cat-relay-key-hint">加密保存在本机凭据库，全局所有防封出口连接共用，绝不以明文存储或返回。</small></label>
                 <div class="secret-input cat-key-input-wrap">
-                    <input id="cat-relay-key-input" type="password" placeholder="粘贴平台 API Key (sk-...)" autocomplete="off" autocapitalize="none" spellcheck="false">
-                    <button type="button" id="cat-relay-key-toggle" class="quiet-button icon-button secret-toggle" data-icon="eye" aria-controls="cat-relay-key-input" aria-pressed="false" aria-label="显示 CAT 鉴权 Key" title="显示 CAT 鉴权 Key" hidden disabled></button>
+                    <input id="cat-relay-key-input" type="password" placeholder="粘贴 CAT API Key (sk-...)" autocomplete="off" autocapitalize="none" spellcheck="false">
+                    <button type="button" id="cat-relay-key-toggle" class="quiet-button icon-button secret-toggle" data-icon="eye" aria-controls="cat-relay-key-input" aria-pressed="false" aria-label="显示 CAT API Key" title="显示 CAT API Key" hidden disabled></button>
                 </div>
             </div>
             <div class="net-row cat-regions-summary-row">
@@ -663,7 +746,7 @@ window.modelcatApiUrl = (path) => {
             <div class="cat-account-card-head">
                 <span class="cat-account-card-title" data-icon="shield">CAT 账户余额（买家钱包）</span>
                 <div class="controls">
-                    <a id="cat-account-portal-link" class="cat-portal-link" href="https://token.opendot.pro/market" target="_blank" rel="noopener noreferrer" hidden>前往 CAT 控制台 ↗</a>
+                    <a id="cat-account-portal-link" class="cat-portal-link" href="https://token.opendot.pro/market?view=account&tab=wallet" target="_blank" rel="noopener noreferrer" hidden>前往 CAT 充值 ↗</a>
                     <button type="button" id="cat-account-refresh" class="quiet-button" data-icon="refresh">刷新状态</button>
                 </div>
             </div>
@@ -684,7 +767,7 @@ window.modelcatApiUrl = (path) => {
                 </div>
                 <div class="cat-account-row-head">
                     <output id="cat-account-fallback-pill" class="cat-account-pill" data-tone="idle" hidden></output>
-                    <small id="cat-account-subhint" class="field-hint">配置全局 CAT 买家 Key 后同步可用余额、已充值与已消费记录。</small>
+                    <small id="cat-account-subhint" class="field-hint">配置全局 CAT API Key 后同步可用余额、已充值与已消费记录。</small>
                 </div>
             </div>
         </div>
@@ -754,6 +837,33 @@ window.modelcatApiUrl = (path) => {
             </dialog>
         </div>
     </div>
+    <div class="net-group" id="software-update-card">
+        <div class="cat-settings-head update-card-head">
+            <h2 class="section-title" data-icon="refresh">软件更新</h2>
+            <output id="update-version-pill" class="update-version-pill">读取中</output>
+        </div>
+        <div class="net-box">
+            <div class="net-row">
+                <div>
+                    <span>版本状态</span>
+                    <small id="update-status" class="update-status-line" role="status">点击检查更新以获取最新官方签名版本</small>
+                </div>
+                <button type="button" id="check-update-btn" class="quiet-button" data-icon="refresh">检查更新</button>
+            </div>
+            <div id="update-available" class="update-available-box" hidden>
+                <div class="update-available-head">
+                    <span class="settings-row-label">发现新版本</span>
+                    <output id="update-latest-badge" class="update-version-pill" data-tone="available"></output>
+                </div>
+                <pre id="update-notes" class="update-notes-box"></pre>
+                <p id="update-reason" class="update-reason-note" role="note" hidden></p>
+                <div class="update-actions-row">
+                    <button type="button" id="apply-update-btn" class="primary update-apply-btn" data-confirming="false">立即更新并重启</button>
+                    <button type="button" id="apply-update-cancel" class="quiet-button" hidden>取消</button>
+                </div>
+            </div>
+        </div>
+    </div>
 </section>
 
 <!-- ======================================================================
@@ -786,7 +896,7 @@ window.modelcatApiUrl = (path) => {
             </div>
             <div class="history-columns" aria-hidden="true"><span>模型 / 连接</span><span>调用来源</span><span>时间</span><span>状态</span><span>耗时</span><span></span></div>
             <div id="history-rows"></div>
-            <p id="history-message" role="status"></p>
+            <div id="history-message" class="history-empty-state" role="status"></div>
             <button id="history-more" type="button" hidden>加载更多</button>
         </div>
     </div>
@@ -1040,10 +1150,10 @@ window.modelcatApiUrl = (path) => {
 </dialog>
 
 <script src="drawer.js?v=ux3"></script>
-<script src="request-history.js?v=ux5"></script>
-<script src="visuals.js?v=ux6"></script>
-<script src="connections.js?v=ux18"></script>
-<script src="launcher.js?v=ux8"></script>
+<script src="request-history.js?v=ux6"></script>
+<script src="visuals.js?v=ux8"></script>
+<script src="connections.js?v=ux21"></script>
+<script src="launcher.js?v=ux10"></script>
 <script>
 const $ = s => document.querySelector(s);
 let token = sessionStorage.getItem('node-token') || '';
@@ -1061,6 +1171,12 @@ const inDesktop = pageParams.get('desktop') === '1';
 const embedded = inDesktop && pageParams.get('embedded') === '1' && parent !== window;
 let reportedReady = false;
 let currentPage;
+let softwareUpdateReport = null;
+let softwareUpdateChecking = false;
+let softwareUpdateApplying = false;
+let softwareUpdateConfirming = false;
+let softwareUpdateAppliedVersion = null;
+let softwarePassiveUpdateChecked = false;
 
 function reportWorkspaceReady(ready = false) {
     if (!embedded || reportedReady) return;
@@ -1096,6 +1212,8 @@ if (inDesktop) {
 }
 if (embedded) {
     document.body.classList.add('embedded');
+    const embeddedUpdateCard = $('#software-update-card');
+    if (embeddedUpdateCard) embeddedUpdateCard.hidden = true;
     document.addEventListener('contextmenu', event => {
         const target = event.target;
         if (target.closest('input, textarea, select, a[href]') || target.isContentEditable) return;
@@ -1258,6 +1376,16 @@ function notify(message, target = $('#notice')) {
     }, 7000));
 }
 
+function formatFriendlyApiError(raw) {
+    const text = String(raw || '').trim();
+    if (!text) return text;
+    if (/no online channel with available capacity/i.test(text)) {
+        return '当前暂无卖家在线提供该模型，请稍后再试或切换其他连接';
+    }
+    return text;
+}
+window.modelcatFormatApiError = formatFriendlyApiError;
+
 async function apiRequest(method, path, body, signal, readResponse) {
     const hasBody = body !== undefined && body !== null && method !== 'GET' && method !== 'HEAD';
     const r = await fetch(window.modelcatApiUrl(path), {
@@ -1283,8 +1411,9 @@ async function apiRequest(method, path, body, signal, readResponse) {
     let v = {};
     try { v = await r.json(); } catch {}
     if (!r.ok) {
+        const rawMessage = v.error?.message || v.error || '请求失败（HTTP ' + r.status + '）';
         throw Object.assign(
-            Error(v.error?.message || v.error || '请求失败（HTTP ' + r.status + '）'),
+            Error(formatFriendlyApiError(rawMessage)),
             { code: v.error?.code, status: r.status }
         );
     }
@@ -1460,7 +1589,7 @@ function renderPersonalHub(s) {
     } else if (enabledConns.length > 0 && modelCount > 0) {
         visuals?.stateBadge?.(connBadge, 'online', '正常');
         if (connVal) connVal.textContent = `${enabledConns.length} 个连接 · ${modelCount} 个模型`;
-        if (connSummary) connSummary.textContent = '已就绪，可直接在「启动器」调用或开启跨端私有桥接。';
+        if (connSummary) connSummary.textContent = '已就绪，可直接在「启动器」调用或开启远程访问本机模型。';
     } else if (conns.length > 0) {
         visuals?.stateBadge?.(connBadge, 'pending', '待检查');
         if (connVal) connVal.textContent = `${conns.length} 个连接 · 0 个可用模型`;
@@ -1475,58 +1604,49 @@ function renderPersonalHub(s) {
     const relayConnCount = enabledConns.filter(c => c?.network_policy?.mode === 'cat_relay').length;
     if (relayCfg?.ready) {
         visuals?.stateBadge?.(egressBadge, 'online', '已就绪');
-        if (egressVal) egressVal.textContent = relayConnCount > 0 ? `${relayConnCount} 个连接使用中` : '全局凭据已就绪';
-        if (egressSummary) egressSummary.textContent = (relayCfg.effective_gateway_url || 'https://token.opendot.pro') + ' · 严格锁区防漏 IP。';
+        if (egressVal) egressVal.textContent = relayConnCount > 0 ? `${relayConnCount} 个连接使用中` : '标准专线 · 已就绪';
+        if (egressSummary) egressSummary.textContent = '对外调用官方 AI 时走纯净专线，防封防漏 IP';
     } else if (relayConnCount > 0 || Boolean(s?.config?.cat_relay?.gateway_url)) {
         visuals?.stateBadge?.(egressBadge, 'pending', '待配置 Key');
-        if (egressVal) egressVal.textContent = '尚未配置鉴权 Key';
-        if (egressSummary) egressSummary.textContent = '前往设置填写 CAT 鉴权 Key 后即可启用海外防封出口。';
+        if (egressVal) egressVal.textContent = '未配置';
+        if (egressSummary) egressSummary.textContent = '配置 CAT API Key 后启用纯净 AI 专线，防封防漏 IP';
     } else {
         visuals?.stateBadge?.(egressBadge, 'idle', '未配置');
-        if (egressVal) egressVal.textContent = '按需启用';
-        if (egressSummary) egressSummary.textContent = '为本地工具与订阅账号提供干净稳定的海外网络出口代理。';
+        if (egressVal) egressVal.textContent = '未配置';
+        if (egressSummary) egressSummary.textContent = '配置 CAT API Key 后启用纯净 AI 专线，防封防漏 IP';
     }
 
     const bound = Boolean(s?.binding?.node_id);
     const bridgePaused = Boolean(s?.config?.private_bridge_paused);
     const bridgeConnCount = Number(s?.private_bridge_enabled_count || 0);
-    const bridgedModels = countBridgedModels(s);
     if (!s) {
         visuals?.stateBadge?.(bridgeBadge, 'offline', '暂不可用');
-        if (bridgeVal) bridgeVal.textContent = '连接状态暂不可用';
-        if (bridgeSummary) {
-            bridgeSummary.textContent = catLocalBridgeState?.bound && catLocalBridgeState?.bound_node_id
-                ? `上次已绑定节点 ${catLocalBridgeState.bound_node_id} · 暂时无法同步最新状态。`
-                : '暂时无法读取节点绑定与私有桥接状态，请检查服务连接。';
-        }
+        if (bridgeVal) bridgeVal.textContent = '暂不可用';
+        if (bridgeSummary) bridgeSummary.textContent = '出门用手机或其他电脑远程调用本机模型，不扣余额';
     } else if (!bound) {
         visuals?.stateBadge?.(bridgeBadge, 'idle', '未绑定');
-        if (bridgeVal) bridgeVal.textContent = '未绑定节点';
-        if (bridgeSummary) bridgeSummary.textContent = '绑定节点后可将本机模型聚合至 CAT 私有通道，专属端点跨端自用（$0 Token）。';
+        if (bridgeVal) bridgeVal.textContent = '未绑定';
+        if (bridgeSummary) bridgeSummary.textContent = '出门用手机或其他电脑远程调用本机模型，不扣余额';
     } else if (bridgePaused) {
         visuals?.stateBadge?.(bridgeBadge, 'paused', '已暂停');
-        if (bridgeVal) bridgeVal.textContent = bridgeConnCount > 0 ? `${bridgeConnCount} 个连接待命` : '总开关已暂停';
-        if (bridgeSummary) bridgeSummary.textContent = `节点 ${s.binding.node_id} · 可在设置中随时恢复私有桥接。`;
-    } else if (bridgeConnCount > 0) {
+        if (bridgeVal) bridgeVal.textContent = '已暂停';
+        if (bridgeSummary) bridgeSummary.textContent = '出门用手机或其他电脑远程调用本机模型，不扣余额';
+    } else {
         const gwOnline = s?.runtime?.connection === 'online';
         visuals?.stateBadge?.(bridgeBadge, gwOnline ? 'online' : 'pending', gwOnline ? '运行中' : (gatewayNames[s?.runtime?.connection] || '连接中'));
-        if (bridgeVal) bridgeVal.textContent = `${bridgeConnCount} 个连接 · ${bridgedModels} 个模型`;
-        if (bridgeSummary) bridgeSummary.textContent = `节点 ${s.binding.node_id} · 专属端点跨端自用（$0 Token）。`;
-    } else {
-        visuals?.stateBadge?.(bridgeBadge, 'online', '已就绪');
-        if (bridgeVal) bridgeVal.textContent = '0 个连接已桥接';
-        if (bridgeSummary) bridgeSummary.textContent = `节点 ${s.binding.node_id} 已绑定 · 在「上游连接」一键开启私有桥接。`;
+        if (bridgeVal) bridgeVal.textContent = bridgeConnCount > 0 ? `运行中 · ${bridgeConnCount} 个连接` : '运行中';
+        if (bridgeSummary) bridgeSummary.textContent = '出门用手机或其他电脑远程调用本机模型，不扣余额';
     }
 
     const wallet = catAccountSummary;
     if (!wallet) {
         visuals?.stateBadge?.(walletBadge, 'idle', '未同步');
         if (walletVal) walletVal.textContent = '—';
-        if (walletSummary) walletSummary.textContent = '配置 CAT 买家 Key 后同步可用余额与已消费明细。';
+        if (walletSummary) walletSummary.textContent = '配置 CAT API Key 后同步可用余额与已消费明细。';
     } else if (!wallet.configured) {
         visuals?.stateBadge?.(walletBadge, 'idle', '未配置 Key');
-        if (walletVal) walletVal.textContent = '未配置买家 Key';
-        if (walletSummary) walletSummary.textContent = '在设置中填入 CAT 买家 Key 即可查看余额与使用海外出口。';
+        if (walletVal) walletVal.textContent = '未配置 CAT API Key';
+        if (walletSummary) walletSummary.textContent = '在设置中填入 CAT API Key 即可查看余额与使用海外出口。';
     } else if (wallet.balance_ok) {
         const cur = String(wallet.currency || 'USD').trim() || 'USD';
         const balanceUsd = typeof wallet.balance_usd === 'number' && Number.isFinite(wallet.balance_usd) ? wallet.balance_usd : null;
@@ -1552,11 +1672,23 @@ function renderPersonalHub(s) {
 function renderWorkspaceRuntime() {
     syncRemoteTargetCopy();
     const s = nodeSnapshot;
-    const gateway = s ? (gatewayNames[s.runtime.connection] || '离线') : '未知';
+    const isBoundNode = Boolean(s?.binding?.node_id);
+    const bridgePaused = Boolean(s?.config?.private_bridge_paused);
+    const gateway = !s
+        ? '未知'
+        : !isBoundNode
+            ? '未绑定'
+            : bridgePaused
+                ? '已暂停'
+                : (s.runtime.connection === 'online' ? '运行中' : (gatewayNames[s.runtime.connection] || '离线'));
     const visuals = window.modelcatVisuals;
     const workspaceRunning = runtimeHealth.vm_running ?? (s ? true : null);
     const workspaceState = workspaceRunning == null ? 'idle' : workspaceRunning ? 'online' : 'offline';
-    const gatewayState = { online: 'online', connecting: 'pending', reconnecting: 'pending', drained: 'offline' }[s?.runtime.connection] || 'idle';
+    const gatewayState = !isBoundNode
+        ? 'idle'
+        : bridgePaused
+            ? 'paused'
+            : ({ online: 'online', connecting: 'pending', reconnecting: 'pending', drained: 'offline', offline: 'offline' }[s?.runtime.connection] || 'idle');
     const nodeRunning = runtimeHealth.node_running === false ? false : s ? true : null;
     const nodeLabel = runtimeHealth.node_running && !s ? '管理接口无响应' : healthText(nodeRunning, '运行中', '已停止');
     const active = s ? activeRequests ?? s.runtime.active : 0;
@@ -1580,10 +1712,11 @@ function renderWorkspaceRuntime() {
         gatewayUrl: s?.binding?.gateway_url,
         hasCloud: s?.local_models?.some(id => !localIds.has(id)),
         hasLocal: s?.local_models?.some(id => localIds.has(id)),
+        egressReady: Boolean(catRelaySettingsState?.ready),
         vmWorkspace: Boolean(s?.vm_workspace)
     });
     visuals.stateBadge($('#topology-status'), workspaceState, healthText(workspaceRunning, '运行中', '已停止'));
-    visuals.stateBadge($('#connection'), gatewayState, 'CAT 通道' + gateway);
+    visuals.stateBadge($('#connection'), gatewayState, '远程访问 · ' + gateway);
 
     const hasModel = Boolean(s?.local_models?.length);
     const next = $('#workspace-next');
@@ -1595,7 +1728,6 @@ function renderWorkspaceRuntime() {
         visuals.setIcon(next, hasModel ? 'play' : hasConnections ? 'refresh' : 'plus');
     }
     next.disabled = !s;
-    $('#workspace-models').hidden = !hasModel;
 
     for (const [element, state, label] of [
         ['#runtime-node', nodeRunning ? 'online' : 'idle', nodeLabel],
@@ -1622,7 +1754,7 @@ async function refreshOverviewCatStatus(force = false) {
     try {
         await loadCatAccountSummary();
     } catch {}
-    if (nodeSnapshot) renderPersonalHub(nodeSnapshot);
+    if (nodeSnapshot) renderWorkspaceRuntime();
 }
 
 async function refresh() {
@@ -2044,7 +2176,7 @@ function setCatRelayKeyVisible(visible) {
     if (!input || !toggle) return;
     const effective = Boolean(visible) && input.value.length > 0;
     input.type = effective ? 'text' : 'password';
-    const label = effective ? '隐藏 CAT 鉴权 Key' : '显示 CAT 鉴权 Key';
+    const label = effective ? '隐藏 CAT API Key' : '显示 CAT API Key';
     toggle.title = label;
     toggle.setAttribute('aria-label', label);
     toggle.setAttribute('aria-pressed', String(effective));
@@ -2107,7 +2239,7 @@ function renderCatRelayConfigCard(cfg) {
             ? (masked ? ('已配置 · ' + masked + '（留空保持不变）') : '已配置全局 Key（留空保持不变）')
             : cfg.token_source === 'bound_node'
                 ? '已自动复用绑定节点凭据（可选填覆盖）'
-                : '粘贴平台 API Key (sk-...)';
+                : '粘贴 CAT API Key (sk-...)';
     }
     if (keyHint) {
         keyHint.textContent = cfg.has_api_key && masked
@@ -2265,7 +2397,7 @@ function renderCatEgressProfile(profile) {
     } else if (mode === 'unconfigured') {
         badge.dataset.tone = 'warn';
         badge.textContent = '未配置';
-        summary.textContent = profile.error || '未配置 CAT 网关或鉴权 Key';
+        summary.textContent = profile.error || '未配置 CAT 网关或 CAT API Key';
     } else {
         badge.dataset.tone = 'error';
         badge.textContent = '状态读取失败';
@@ -2341,7 +2473,7 @@ async function loadCatRelaySettings(probeRegions = true) {
             if (cfg.ready) await Promise.all([probeCatRelaySettingsRegions(), probeCatRelayProfile(), summaryPromise]);
             else {
                 renderCatRelayRegionsPills({ ok: false, configured: false, error: '尚未配置全局 CAT 凭据' });
-                renderCatEgressProfile({ ok: false, mode: 'unconfigured', error: '尚未配置全局 CAT 鉴权 Key' });
+                renderCatEgressProfile({ ok: false, mode: 'unconfigured', error: '尚未配置全局 CAT API Key' });
                 await summaryPromise;
             }
         } else {
@@ -2401,9 +2533,9 @@ $('#cat-relay-settings-form')?.addEventListener('submit', async e => {
             }
         } else {
             renderCatRelayRegionsPills({ ok: false, configured: false, error: '尚未配置全局 CAT 凭据' });
-            renderCatEgressProfile({ ok: false, mode: 'unconfigured', error: '尚未配置全局 CAT 鉴权 Key' });
+            renderCatEgressProfile({ ok: false, mode: 'unconfigured', error: '尚未配置全局 CAT API Key' });
             await loadCatAccountSummary();
-            setCatRelaySaveStatus('已保存网关地址（尚未配置 CAT 鉴权 Key）', 'warn');
+            setCatRelaySaveStatus('已保存网关地址（尚未配置 CAT API Key）', 'warn');
         }
         void refresh().catch(() => {});
     } catch (error) {
@@ -2437,9 +2569,9 @@ $('#cat-relay-clear-key')?.addEventListener('click', async () => {
             setCatRelaySaveStatus('已清除全局 Key，自动复用绑定节点凭据。', 'ok');
             await Promise.all([probeCatRelaySettingsRegions(), probeCatRelayProfile(), loadCatAccountSummary()]);
         } else {
-            setCatRelaySaveStatus('已清除全局 CAT 鉴权 Key。');
+            setCatRelaySaveStatus('已清除全局 CAT API Key。');
             renderCatRelayRegionsPills({ ok: false, configured: false, error: '尚未配置全局 CAT 凭据' });
-            renderCatEgressProfile({ ok: false, mode: 'unconfigured', error: '尚未配置全局 CAT 鉴权 Key' });
+            renderCatEgressProfile({ ok: false, mode: 'unconfigured', error: '尚未配置全局 CAT API Key' });
             await loadCatAccountSummary();
         }
         void refresh().catch(() => {});
@@ -2504,6 +2636,8 @@ function formatCatBalanceAmount(amount, currency) {
         minimumFractionDigits: 2,
         maximumFractionDigits: 2,
     });
+    if (cur === 'USD') return '$' + formatted;
+    if (cur === 'CNY' || cur === 'RMB') return '¥' + formatted;
     return formatted + ' ' + cur;
 }
 
@@ -2576,7 +2710,7 @@ function renderCatLocalBridgeState(local) {
         }
     }
     syncCatAccountControlsDisabled();
-    if (nodeSnapshot) renderPersonalHub(nodeSnapshot);
+    if (nodeSnapshot) renderWorkspaceRuntime();
 }
 
 function setCatAccountStatus(text, tone = '') {
@@ -2677,7 +2811,7 @@ function renderCatAccountSummary(summary) {
             if (bindStatus) bindStatus.textContent = '无法读取绑定状态';
         }
         syncCatAccountControlsDisabled();
-        if (nodeSnapshot) renderPersonalHub(nodeSnapshot);
+        if (nodeSnapshot) renderWorkspaceRuntime();
         return;
     }
 
@@ -2685,7 +2819,7 @@ function renderCatAccountSummary(summary) {
     const gw = String(summary.gateway_url || '').trim().replace(/\/+$/, '');
     if (portalLink) {
         if (gw && /^https?:\/\//i.test(gw)) {
-            portalLink.href = gw + '/market';
+            portalLink.href = gw + '/market?view=account&tab=wallet';
             portalLink.hidden = false;
         } else {
             portalLink.hidden = true;
@@ -2731,25 +2865,57 @@ function renderCatAccountSummary(summary) {
     }
 
     if (pillEl) {
+        const makeInfoIcon = () => {
+            const ns = 'http://www.w3.org/2000/svg';
+            const svg = document.createElementNS(ns, 'svg');
+            svg.setAttribute('class', 'cat-pill-info-icon');
+            svg.setAttribute('viewBox', '0 0 16 16');
+            svg.setAttribute('fill', 'none');
+            svg.setAttribute('aria-hidden', 'true');
+            const circle = document.createElementNS(ns, 'circle');
+            circle.setAttribute('cx', '8');
+            circle.setAttribute('cy', '8');
+            circle.setAttribute('r', '6.5');
+            circle.setAttribute('stroke', 'currentColor');
+            circle.setAttribute('stroke-width', '1.35');
+            const dot = document.createElementNS(ns, 'circle');
+            dot.setAttribute('cx', '8');
+            dot.setAttribute('cy', '5.1');
+            dot.setAttribute('r', '.85');
+            dot.setAttribute('fill', 'currentColor');
+            const stem = document.createElementNS(ns, 'path');
+            stem.setAttribute('d', 'M8 7.4v3.8');
+            stem.setAttribute('stroke', 'currentColor');
+            stem.setAttribute('stroke-width', '1.4');
+            stem.setAttribute('stroke-linecap', 'round');
+            svg.append(circle, dot, stem);
+            return svg;
+        };
         if (summary.configured && summary.preferences_ok && summary.allow_paid_fallback === false) {
-            pillEl.textContent = '✓ 零误扣';
-            pillEl.title = '默认仅使用自有免费模型，不自动切换计费模型';
+            const tip = '当前仅使用自有私有模型，不会从 CAT 余额扣费（可在 CAT 控制台「私有通道」中开启）';
+            pillEl.replaceChildren(document.createTextNode('未开启计费'), makeInfoIcon());
+            pillEl.title = tip;
+            pillEl.setAttribute('aria-label', '未开启计费：' + tip);
             pillEl.dataset.tone = 'ok';
             pillEl.hidden = false;
         } else if (summary.configured && summary.preferences_ok && summary.allow_paid_fallback === true) {
-            pillEl.textContent = '⚠ 离线切付费';
-            pillEl.title = '自有模型离线时自动切换至 CAT 计费模型';
-            pillEl.dataset.tone = 'warn';
+            const tip = '当前允许使用 CAT 平台算力并按实际用量从余额扣费（可在 CAT 控制台「私有通道」中关闭）';
+            pillEl.replaceChildren(document.createTextNode('按量计费中'), makeInfoIcon());
+            pillEl.title = tip;
+            pillEl.setAttribute('aria-label', '按量计费中：' + tip);
+            pillEl.dataset.tone = 'info';
             pillEl.hidden = false;
         } else {
+            pillEl.replaceChildren();
             pillEl.title = '';
+            pillEl.removeAttribute('aria-label');
             pillEl.hidden = true;
         }
     }
 
     if (subhint) {
         if (!summary.configured) {
-            subhint.textContent = '配置全局 CAT 买家 Key 后同步可用余额、已充值与已消费记录。';
+            subhint.textContent = '配置全局 CAT API Key 后同步可用余额、已充值与已消费记录。';
         } else {
             const parts = [];
             const balanceUsd = typeof summary.balance_usd === 'number' && Number.isFinite(summary.balance_usd)
@@ -2787,6 +2953,9 @@ async function loadCatAccountSummary() {
         const res = await api('/api/cat-platform/account-summary');
         if (seq !== catAccountSummarySeq) return null;
         renderCatAccountSummary(res);
+        if (res?.models_synced) {
+            void refresh().catch(() => {});
+        }
         return res;
     } catch (error) {
         if (seq !== catAccountSummarySeq) return null;
@@ -3343,8 +3512,15 @@ function showPage(tab, focus = false, fromHost = false, traceReturn = false) {
         if (requestsView === 'usage') window.modelcatVisuals.renderCharts(nodeSnapshot);
         void window.modelcatHistory.load();
     }
-    if (tab === 'local') window.modelcatLauncher?.onShow();
-    if (tab === 'network' && token) void loadCatRelaySettings(true);
+    if (tab === 'models') window.modelcatConnections?.onShow?.();
+    if (tab === 'local') {
+        window.modelcatLauncher?.onShow();
+        window.modelcatConnections?.autoRefreshCatPlatformConnections?.();
+    }
+    if (tab === 'network' && token) {
+        void loadCatRelaySettings(true);
+        if (!embedded) void loadSoftwareUpdateStatus(false);
+    }
     if (tab === 'overview' || tab === 'local' || tab === 'requests') void refreshActivity();
 }
 
@@ -3380,15 +3556,24 @@ async function refreshActivity() {
 }
 setInterval(refreshActivity, 500);
 
-function openCatRelaySettings() {
+function openCatRelaySettings(section = 'cat-relay') {
     window.modelcatHistory?.dismissDetail?.();
+    const targetSection = typeof section === 'string' && section ? section : 'cat-relay';
     if (embedded) {
-        parent.postMessage({ type: 'host', action: 'settings', section: 'cat-relay' }, '*');
+        parent.postMessage({ type: 'host', action: 'settings', section: targetSection }, '*');
         return;
     }
     const alreadyNetwork = currentPage === 'network';
     showPage('network', true);
     if (alreadyNetwork && token) void loadCatRelaySettings(true);
+    if (targetSection === 'egress') {
+        const seatRow = $('#cat-egress-seat-row') || $('#cat-relay-settings-card');
+        if (seatRow) seatRow.scrollIntoView({ block: 'start' });
+        const checkBtn = $('#cat-egress-seat-check-btn');
+        if (checkBtn && !checkBtn.disabled) checkBtn.focus({ preventScroll: true });
+        else $('#cat-relay-probe-regions')?.focus({ preventScroll: true });
+        return;
+    }
     const card = $('#cat-relay-settings-card');
     if (card) card.scrollIntoView({ block: 'start' });
     $('#cat-relay-gateway-input')?.focus();
@@ -3425,6 +3610,13 @@ function openWalletSettings() {
 }
 
 navigation.onNavigate(tab => showPage(tab, true));
+window.modelcatNavigateTo = (tab, opts = {}) => {
+    if (!tab) return;
+    showPage(tab, true);
+    if (tab === 'models' && opts?.openAdd) {
+        requestAnimationFrame(() => $('#add-connection-btn')?.click());
+    }
+};
 document.querySelectorAll('[data-open-tab]').forEach(button => {
     button.addEventListener('click', () => {
         const targetTab = button.dataset.openTab;
@@ -3443,7 +3635,9 @@ document.querySelectorAll('[data-open-tab]').forEach(button => {
         showPage(targetTab, true);
     });
 });
-$('#hub-card-egress')?.addEventListener('click', () => openCatRelaySettings());
+$('#hub-card-egress')?.addEventListener('click', () => {
+    openCatRelaySettings(catRelaySettingsState?.ready ? 'egress' : 'cat-relay');
+});
 $('#hub-card-bridge')?.addEventListener('click', () => openBindingSettings());
 $('#hub-card-wallet')?.addEventListener('click', () => openWalletSettings());
 
@@ -3546,21 +3740,272 @@ showPage(initialPage && !initialPage.host ? initialPage.id : 'overview');
 syncRemoteTargetCopy();
 syncUnlockTokenToggle();
 
+function formatUpdateVersion(ver) {
+    const clean = String(ver || '').trim();
+    if (!clean) return '未知版本';
+    return clean.startsWith('v') || clean.startsWith('V') ? clean : ('v' + clean);
+}
+
+function setSoftwareUpdateBadge(visible) {
+    const navBtn = document.querySelector('.sidebar-entry[data-nav-id="network"]');
+    if (!navBtn) return;
+    if (visible) navBtn.dataset.updateBadge = 'true';
+    else delete navBtn.dataset.updateBadge;
+}
+
+function resetSoftwareUpdateConfirm() {
+    softwareUpdateConfirming = false;
+    const applyBtn = $('#apply-update-btn');
+    const cancelBtn = $('#apply-update-cancel');
+    if (applyBtn) {
+        applyBtn.dataset.confirming = 'false';
+        applyBtn.textContent = '立即更新';
+    }
+    if (cancelBtn) cancelBtn.hidden = true;
+}
+
+function renderSoftwareUpdateReport(report) {
+    softwareUpdateReport = report;
+    const pill = $('#update-version-pill');
+    const statusLine = $('#update-status');
+    const availBox = $('#update-available');
+    const latestBadge = $('#update-latest-badge');
+    const notesBox = $('#update-notes');
+    const reasonEl = $('#update-reason');
+    const applyBtn = $('#apply-update-btn');
+    const checkBtn = $('#check-update-btn');
+
+    if (pill && report?.current_version) {
+        pill.textContent = formatUpdateVersion(report.current_version);
+    }
+    if (checkBtn) checkBtn.disabled = softwareUpdateChecking || softwareUpdateApplying;
+    if (!report) return;
+
+    if (report.error) {
+        setSoftwareUpdateBadge(false);
+        if (statusLine) {
+            statusLine.textContent = String(report.error);
+            statusLine.dataset.tone = 'error';
+        }
+        if (availBox) availBox.hidden = true;
+        resetSoftwareUpdateConfirm();
+        return;
+    }
+
+    if (softwareUpdateAppliedVersion && report.latest_version === softwareUpdateAppliedVersion) {
+        setSoftwareUpdateBadge(false);
+        if (statusLine) {
+            statusLine.textContent = '已更新至 ' + formatUpdateVersion(softwareUpdateAppliedVersion) + '，重启服务后生效。';
+            statusLine.dataset.tone = 'ok';
+        }
+        if (availBox) availBox.hidden = true;
+        if (applyBtn) applyBtn.disabled = true;
+        resetSoftwareUpdateConfirm();
+        return;
+    }
+
+    setSoftwareUpdateBadge(Boolean(report.update_available));
+
+    if (report.update_available && report.latest_version) {
+        const latestLabel = formatUpdateVersion(report.latest_version);
+        if (statusLine) {
+            statusLine.textContent = '发现官方签名新版本 ' + latestLabel + '，校验通过后可自动替换安装。';
+            statusLine.dataset.tone = 'warn';
+        }
+        if (latestBadge) latestBadge.textContent = latestLabel;
+        if (notesBox) notesBox.textContent = String(report.notes || '').trim();
+        if (availBox) availBox.hidden = false;
+
+        const canApply = report.can_apply === true;
+        if (reasonEl) {
+            if (!canApply && report.cannot_apply_reason) {
+                reasonEl.textContent = String(report.cannot_apply_reason);
+                reasonEl.hidden = false;
+            } else {
+                reasonEl.textContent = '';
+                reasonEl.hidden = true;
+            }
+        }
+        if (applyBtn) {
+            applyBtn.disabled = softwareUpdateApplying || softwareUpdateChecking || !canApply;
+            if (!softwareUpdateConfirming) {
+                applyBtn.dataset.confirming = 'false';
+                applyBtn.textContent = '立即更新';
+            }
+        }
+    } else if (report.platform_supported === false) {
+        if (statusLine) {
+            statusLine.textContent = '当前平台（' + String(report.target || '未知') + '）暂未发布更新包。';
+            statusLine.dataset.tone = 'warn';
+        }
+        if (availBox) availBox.hidden = true;
+        resetSoftwareUpdateConfirm();
+    } else {
+        if (statusLine) {
+            statusLine.textContent = '当前已是最新版本（' + formatUpdateVersion(report.current_version) + '）。';
+            statusLine.dataset.tone = 'ok';
+        }
+        if (availBox) availBox.hidden = true;
+        resetSoftwareUpdateConfirm();
+    }
+}
+
+async function loadSoftwareUpdateStatus(force = false) {
+    if (embedded || !token || softwareUpdateChecking || softwareUpdateApplying) return;
+    if (!force && softwareUpdateReport && !softwareUpdateReport.error) {
+        renderSoftwareUpdateReport(softwareUpdateReport);
+        return;
+    }
+    softwareUpdateChecking = true;
+    resetSoftwareUpdateConfirm();
+    const checkBtn = $('#check-update-btn');
+    const applyBtn = $('#apply-update-btn');
+    const statusLine = $('#update-status');
+    if (checkBtn) checkBtn.disabled = true;
+    if (applyBtn) applyBtn.disabled = true;
+    if (statusLine && (force || !softwareUpdateReport)) {
+        statusLine.textContent = '正在检查更新…';
+        delete statusLine.dataset.tone;
+    }
+    let succeeded = false;
+    try {
+        const path = force ? '/api/update/check?force=true' : '/api/update/check';
+        const report = await api(path);
+        succeeded = true;
+        if (softwareUpdateAppliedVersion && report?.latest_version && report.latest_version !== softwareUpdateAppliedVersion) {
+            softwareUpdateAppliedVersion = null;
+        }
+        softwareUpdateChecking = false;
+        renderSoftwareUpdateReport(report);
+    } catch (error) {
+        if (statusLine) {
+            statusLine.textContent = '检查更新失败：' + String(error?.message || error);
+            statusLine.dataset.tone = 'error';
+        }
+    } finally {
+        softwareUpdateChecking = false;
+        if (checkBtn) checkBtn.disabled = softwareUpdateApplying;
+        if (!succeeded && applyBtn) {
+            applyBtn.disabled = softwareUpdateApplying || !softwareUpdateReport?.can_apply || Boolean(softwareUpdateAppliedVersion);
+        }
+    }
+}
+
+$('#check-update-btn')?.addEventListener('click', () => {
+    void loadSoftwareUpdateStatus(true);
+});
+
+$('#apply-update-cancel')?.addEventListener('click', () => {
+    resetSoftwareUpdateConfirm();
+});
+
+$('#apply-update-btn')?.addEventListener('click', async () => {
+    if (embedded || !token || softwareUpdateApplying || softwareUpdateChecking || softwareUpdateAppliedVersion || !softwareUpdateReport?.update_available || !softwareUpdateReport?.can_apply) {
+        return;
+    }
+    const applyBtn = $('#apply-update-btn');
+    const cancelBtn = $('#apply-update-cancel');
+    const checkBtn = $('#check-update-btn');
+    const statusLine = $('#update-status');
+    const latestLabel = formatUpdateVersion(softwareUpdateReport.latest_version);
+
+    if (!softwareUpdateConfirming) {
+        softwareUpdateConfirming = true;
+        if (applyBtn) {
+            applyBtn.dataset.confirming = 'true';
+            applyBtn.textContent = '确认更新至 ' + latestLabel + '？';
+        }
+        if (cancelBtn) cancelBtn.hidden = false;
+        return;
+    }
+
+    softwareUpdateApplying = true;
+    softwareUpdateConfirming = false;
+    if (applyBtn) {
+        applyBtn.disabled = true;
+        applyBtn.dataset.confirming = 'false';
+        applyBtn.textContent = '正在下载并安装…';
+    }
+    if (cancelBtn) cancelBtn.hidden = true;
+    if (checkBtn) checkBtn.disabled = true;
+    if (statusLine) {
+        statusLine.textContent = '正在下载更新包并校验数字签名，请稍候…';
+        statusLine.dataset.tone = 'warn';
+    }
+
+    try {
+        const res = await api('/api/update/apply', {
+            expected_version: softwareUpdateReport.latest_version || null,
+            expected_sha256: softwareUpdateReport.asset_sha256 || null,
+        });
+        setSoftwareUpdateBadge(false);
+        if (statusLine) {
+            statusLine.textContent = String(res?.message || ('已更新至 ' + latestLabel + '，重启服务后生效'));
+            statusLine.dataset.tone = 'ok';
+        }
+        softwareUpdateApplying = false;
+        softwareUpdateAppliedVersion = res?.version || softwareUpdateReport.latest_version || null;
+        if (checkBtn) checkBtn.disabled = false;
+        if (applyBtn) {
+            applyBtn.disabled = true;
+            applyBtn.textContent = '已更新，待重启';
+        }
+        const availBox = $('#update-available');
+        if (availBox) availBox.hidden = true;
+    } catch (error) {
+        softwareUpdateApplying = false;
+        if (statusLine) {
+            statusLine.textContent = '更新失败：' + String(error?.message || error);
+            statusLine.dataset.tone = 'error';
+        }
+        if (checkBtn) checkBtn.disabled = false;
+        resetSoftwareUpdateConfirm();
+        if (applyBtn) applyBtn.disabled = !softwareUpdateReport?.can_apply;
+    }
+});
+
 if (token) {
     startStandaloneDocking();
     refresh().catch(e => notify(e.message));
+    if (!embedded) {
+        setTimeout(() => {
+            if (softwarePassiveUpdateChecked) return;
+            softwarePassiveUpdateChecked = true;
+            void loadSoftwareUpdateStatus(false);
+        }, 3000);
+    }
 }
 setInterval(() => { if (token && config) refresh().catch(() => {}); }, 10000);
+
+let workspaceHidden = false;
+function isCatAutoRefreshTabActive() {
+    return Boolean(token)
+        && !workspaceHidden
+        && document.visibilityState === 'visible'
+        && (currentPage === 'models' || currentPage === 'local');
+}
+function triggerCatAutoRefreshIfActive() {
+    if (!isCatAutoRefreshTabActive()) return;
+    void window.modelcatConnections?.autoRefreshCatPlatformConnections?.();
+}
+window.addEventListener('focus', triggerCatAutoRefreshIfActive);
+document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') triggerCatAutoRefreshIfActive();
+});
+setInterval(triggerCatAutoRefreshIfActive, 60_000);
 
 if (embedded) {
     window.addEventListener('message', event => {
         if (event.source !== parent || !['tauri://localhost', 'null'].includes(event.origin)) return;
         const message = event.data;
         if (message?.type === 'arrival-complete') {
+            workspaceHidden = false;
             document.body.removeAttribute('data-workspace-arriving');
             parent.postMessage({ type: 'arrival-visible' }, '*');
             if (message.focus && currentPage === 'overview') $('#page-title').focus({ preventScroll: true });
+            triggerCatAutoRefreshIfActive();
         } else if (message?.type === 'workspace-hidden') {
+            workspaceHidden = true;
             maskLocalKey();
             setUnlockTokenVisible(false);
             setCatRelayKeyVisible(false);
@@ -3569,6 +4014,8 @@ if (embedded) {
             if (configDialog?.open) configDialog.close();
             window.modelcatConnections?.dismissEditor?.();
             window.modelcatHistory.dismissDetail();
+        } else if (message?.type === 'window-focus') {
+            triggerCatAutoRefreshIfActive();
         } else if (message?.type === 'runtime') {
             window.dispatchEvent(new CustomEvent('modelcat-runtime', { detail: message.health }));
         } else if (message?.type === 'focus' && message.page === currentPage) {
@@ -3596,10 +4043,20 @@ if (embedded) {
                 if (currentPage === 'network' && token) void loadCatRelaySettings(true);
             }
         } else if (message?.type === 'page') {
+            const wasHidden = workspaceHidden;
+            workspaceHidden = false;
             const resolvedId = navigation.resolvePageId ? navigation.resolvePageId(message.page, 'overview') : message.page;
             const destination = navigation.pageFor(resolvedId);
             if (destination?.id === 'overview' || (destination && !destination.host)) {
+                const samePage = destination.id === currentPage;
                 showPage(destination.id, false, true);
+                if (wasHidden && samePage) {
+                    if (destination.id === 'models') window.modelcatConnections?.onShow?.();
+                    if (destination.id === 'local') {
+                        window.modelcatLauncher?.onShow?.();
+                        window.modelcatConnections?.autoRefreshCatPlatformConnections?.();
+                    }
+                }
                 parent.postMessage({ type: 'page-ready', page: destination.id, focus: message.focus === true, restore: message.restore }, '*');
             }
         }

@@ -664,6 +664,7 @@ async fn complete_exchange(app: &App, params: &FlowParams, code: String) -> Resu
         key: access_token,
         oauth: None,
         antigravity: Some(cred),
+        claude_oauth: None,
         network_policy: final_policy,
         enabled: true,
         private_bridge_enabled: false,
@@ -1048,6 +1049,7 @@ mod tests {
                         models_cached_at: Some(now()),
                         quota_snapshot: None,
                     }),
+                    claude_oauth: None,
                     network_policy: AccountNetworkPolicy {
                         mode: EgressMode::Direct,
                         strict_egress_lock: true,

@@ -25,6 +25,7 @@ pub mod singbox_engine;
 pub mod state;
 pub mod traffic;
 mod token_usage;
+pub mod updater;
 pub mod warmup;
 
 #[cfg(test)]

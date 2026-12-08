@@ -207,12 +207,12 @@
             const oauthOnly = latestAccountStats.enabled > 0
                 ? (latestAccountStats.oauthCount > 0 && latestAccountStats.apiCount === 0 && latestAccountStats.catCount === 0)
                 : (latestAccountStats.oauthTotalCount > 0 && latestAccountStats.apiTotalCount === 0 && latestAccountStats.catTotalCount === 0);
-            filter = oauthOnly ? 'codex' : 'all';
+            filter = oauthOnly ? 'subscription' : 'all';
         } else if (activeTool === 'agy') {
             const directOnly = latestAccountStats.enabled > 0
                 ? (latestAccountStats.hasDirect && latestAccountStats.catCount === 0)
                 : (latestAccountStats.hasDirect && latestAccountStats.catTotalCount === 0);
-            filter = directOnly ? 'agy' : 'all';
+            filter = directOnly ? 'subscription' : 'all';
         }
         callbacks.openPool?.(filter, null);
     }
@@ -541,6 +541,7 @@
         const remote = isRemoteTarget();
         if (remoteNotice) remoteNotice.hidden = !remote;
         if (terminalField) terminalField.hidden = remote;
+        if (copyBtn) copyBtn.hidden = !remote;
         const canPickDir = Boolean(window.modelcatNavigation?.canPickProjectDir?.());
         chooseDirBtn.hidden = !canPickDir;
         projectDirInput.placeholder = remote
@@ -627,23 +628,28 @@
         }
 
         for (const item of sorted) {
+            const isSelected = Boolean(item.available && item.id === selectedTerminal);
             const pill = document.createElement('button');
             pill.type = 'button';
             pill.className = 'terminal-pill';
             pill.dataset.terminalId = item.id;
             pill.dataset.available = String(Boolean(item.available));
             pill.disabled = !item.available;
-            pill.setAttribute('aria-pressed', String(item.available && item.id === selectedTerminal));
+            pill.setAttribute('aria-pressed', String(isSelected));
             pill.title = item.available
                 ? (item.path ? item.name + ' · ' + item.path : item.name + '（已安装）')
                 : item.name + '（未检测到安装）';
 
-            const dot = document.createElement('span');
-            dot.className = 'term-dot';
-            dot.setAttribute('aria-hidden', 'true');
+            if (isSelected) {
+                const check = document.createElement('span');
+                check.className = 'term-check';
+                check.setAttribute('aria-hidden', 'true');
+                window.modelcatVisuals?.setIcon?.(check, 'check');
+                pill.append(check);
+            }
             const label = document.createElement('span');
             label.textContent = item.name === 'Terminal.app' ? 'Terminal' : item.name;
-            pill.append(dot, label);
+            pill.append(label);
 
             if (item.available) {
                 pill.addEventListener('click', () => {
@@ -1111,15 +1117,13 @@
             }
         } else {
             badge.dataset.tone = 'ok';
-            badge.textContent = stats.healthy + ' 健康 · 单号托管';
+            badge.textContent = stats.healthy + ' 个可用账号';
         }
 
         const manageLink = document.createElement('button');
         manageLink.type = 'button';
         manageLink.className = 'launcher-pool-link';
-        manageLink.textContent = (stats.oauthCount > 0 && stats.catCount === 0 && stats.apiCount === 0)
-            ? '管理账号池 ›'
-            : '管理模型来源 ›';
+        manageLink.textContent = '管理连接 ›';
         manageLink.addEventListener('click', () => {
             openModelConfig(false);
         });
@@ -1572,6 +1576,13 @@
             }
         },
         sync,
+        refresh() {
+            if (latestSnapshot) sync(latestSnapshot);
+            updateActionButtons();
+            if (isRemoteTarget() || projectDirInput.value.trim()) {
+                void refreshPreview();
+            }
+        },
         onShow() {
             updateActionButtons();
             if (!isRemoteTarget()) {
@@ -1580,6 +1591,7 @@
             if (isRemoteTarget() || projectDirInput.value.trim()) {
                 void refreshPreview();
             }
+            void window.modelcatConnections?.autoRefreshCatPlatformConnections?.();
         },
     };
 })();

@@ -481,6 +481,7 @@ async fn finish(app: &App, s: &mut Pending) -> Result<Value> {
         key,
         oauth: Some(credential),
         antigravity: None,
+        claude_oauth: None,
         network_policy: final_policy,
         enabled: true,
         models: vec![],
@@ -1532,7 +1533,7 @@ mod tests {
                 let mut connection = Connection {
                     id: "fixture".into(), label: "fixture".into(), base: BASE.into(),
                     protocol: Protocol::Responses, key, oauth: Some(credential),
-                    antigravity: None, network_policy: Default::default(), enabled: true,
+                    antigravity: None, claude_oauth: None, network_policy: Default::default(), enabled: true,
                     models: vec![],
                     private_bridge_enabled: false,
                     cat_models: vec![],
@@ -1702,6 +1703,7 @@ mod tests {
                         key,
                         oauth: Some(cred),
                         antigravity: None,
+                        claude_oauth: None,
                         network_policy: AccountNetworkPolicy {
                             mode: EgressMode::DedicatedProxy {
                                 proxy_url: format!("http://{proxy_addr}"),

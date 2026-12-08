@@ -38,6 +38,7 @@
         result.className = 'request-status';
         if (label === '已完成') result.classList.add('request-ok');
         if (label === '失败') result.classList.add('request-error');
+        if (label === '已取消') result.classList.add('request-cancelled');
         return result;
     }
     function renderRows(id, rows) {
@@ -179,12 +180,59 @@
         const selectedLive = live.filter(r => source.value === '*' || source.value === (r.source_id || ''));
         const selectedCounts = counts.filter(c => source.value === '*' || source.value === c.source);
         el('history-active').textContent = selectedLive.length;
-        el('history-total').textContent = loaded ? selectedCounts.reduce((n,c) => n + c.count, selectedLive.length) : '—';
-        el('history-failed').textContent = loaded ? selectedCounts.reduce((n,c) => n + c.failed, 0) : '—';
+        el('history-total').textContent = loaded ? selectedCounts.reduce((n,c) => n + (Number(c.count) || 0), selectedLive.length) : '—';
+        el('history-failed').textContent = loaded ? selectedCounts.reduce((n,c) => n + (Number(c.failed) || 0), 0) : '—';
         const visible = (!status.value || status.value === 'running') ? selectedLive : [];
         const rows = status.value === 'running' ? visible : visible.concat(archive);
         renderRows('history-rows', rows);
-        if (loaded) el('history-message').textContent = rows.length ? '' : '当前条件下暂无请求';
+        const toolbar = document.querySelector('#history-log-panel .history-toolbar');
+        const columns = document.querySelector('#history-log-panel .history-columns');
+        const msgBox = el('history-message');
+        if (loaded) {
+            if (rows.length > 0) {
+                if (toolbar) toolbar.hidden = false;
+                if (columns) columns.hidden = false;
+                msgBox.replaceChildren();
+            } else {
+                const hasConnections = connections.length > 0;
+                const rangeVal = range.querySelector(':checked')?.value || '1';
+                const hasActiveFilter = source.value !== '*' || status.value !== '' || (rangeVal !== '0' && counts.some(c => (Number(c.count) || 0) > 0));
+                if (toolbar) toolbar.hidden = !hasConnections;
+                if (columns) columns.hidden = true;
+                const card = document.createElement('div');
+                card.className = 'history-empty-card';
+                const msgText = text('p', !hasConnections
+                    ? '添加第一个模型连接后，调用记录会显示在这里'
+                    : hasActiveFilter
+                        ? '没有符合条件的请求'
+                        : '还没有调用记录');
+                msgText.className = 'history-empty-title';
+                const cta = document.createElement('button');
+                cta.type = 'button';
+                if (!hasConnections) {
+                    cta.className = 'primary';
+                    cta.textContent = '添加连接';
+                    window.modelcatVisuals?.setIcon?.(cta, 'plus');
+                    cta.onclick = () => window.modelcatNavigateTo?.('models', { openAdd: true });
+                } else if (hasActiveFilter) {
+                    cta.textContent = '清除筛选';
+                    cta.onclick = () => {
+                        source.value = '*';
+                        status.value = '';
+                        const allRange = range.querySelector('input[value="0"]');
+                        if (allRange) allRange.checked = true;
+                        void load();
+                    };
+                } else {
+                    cta.className = 'primary';
+                    cta.textContent = '调试模型';
+                    window.modelcatVisuals?.setIcon?.(cta, 'play');
+                    cta.onclick = () => window.modelcatNavigateTo?.('local');
+                }
+                card.append(msgText, cta);
+                msgBox.replaceChildren(card);
+            }
+        }
         el('history-more').hidden = !next || status.value === 'running';
     }
     function displayPage(data, filter, more) {
