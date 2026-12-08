@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ModelCat</title>
-<link rel="stylesheet" href="workspace.css?v=ux27">
+<link rel="stylesheet" href="workspace.css?v=ux28">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <script>
 window.MODELCAT_BASE_PATH = (() => {
@@ -20,7 +20,7 @@ window.modelcatApiUrl = (path) => {
 <body class="workspace">
 <div id="standalone-docking" class="docking-overlay" data-docking="idle" data-docking-scope="window" aria-label="正在启动工作区" hidden></div>
 <aside class="sidebar" data-shell="guest"></aside>
-<script src="navigation.js?v=ux1"></script>
+<script src="navigation.js?v=ux3"></script>
 <main class="workspace-main">
 <header class="page-heading">
     <h1 id="page-title" tabindex="-1">概览</h1>
@@ -63,7 +63,7 @@ window.modelcatApiUrl = (path) => {
         </section>
         <dl id="workspace-runtime" class="runtime-strip">
             <div><dt data-icon="network">节点</dt><dd id="runtime-node">未知</dd></div>
-            <div><dt data-icon="gateway">CAT 通道</dt><dd id="runtime-gateway">未知</dd></div>
+            <div><dt data-icon="tunnel">远程访问</dt><dd id="runtime-gateway">未知</dd></div>
             <div><dt data-icon="activity">请求</dt><dd><button id="request-state-link" data-open-tab="requests" title="查看请求记录"><span id="runtime-requests">读取中</span><span aria-hidden="true"> ›</span></button></dd></div>
         </dl>
     </div>
@@ -80,20 +80,20 @@ window.modelcatApiUrl = (path) => {
 
         <button type="button" class="personal-hub-card" id="hub-card-egress">
             <span class="personal-hub-card-head">
-                <span class="personal-hub-card-title" data-icon="shield">CAT AI 防封专线</span>
+                <span class="personal-hub-card-title" data-icon="shield">AI 防封专线</span>
                 <output id="hub-egress-badge" class="state-badge" data-state="idle">未配置</output>
             </span>
             <strong class="personal-hub-card-value" id="hub-egress-value">—</strong>
-            <p class="personal-hub-card-desc" id="hub-egress-summary">为本地工具与订阅账号提供干净稳定的 AI 专线出口代理。</p>
+            <p class="personal-hub-card-desc" id="hub-egress-summary">配置 CAT API Key 后启用纯净 AI 专线，防封防漏 IP</p>
         </button>
 
         <button type="button" class="personal-hub-card" id="hub-card-bridge">
             <span class="personal-hub-card-head">
-                <span class="personal-hub-card-title" data-icon="link">CAT 私有桥接</span>
+                <span class="personal-hub-card-title" data-icon="link">远程访问本机模型</span>
                 <output id="hub-bridge-badge" class="state-badge" data-state="idle">未绑定</output>
             </span>
             <strong class="personal-hub-card-value" id="hub-bridge-value">—</strong>
-            <p class="personal-hub-card-desc" id="hub-bridge-summary">将本机模型聚合至 CAT 私有通道，专属端点跨端自用（$0 Token）。</p>
+            <p class="personal-hub-card-desc" id="hub-bridge-summary">出门用手机或其他电脑远程调用本机模型，不扣余额</p>
         </button>
 
         <button type="button" class="personal-hub-card" id="hub-card-wallet">
@@ -102,7 +102,7 @@ window.modelcatApiUrl = (path) => {
                 <output id="hub-wallet-badge" class="state-badge" data-state="idle">未同步</output>
             </span>
             <strong class="personal-hub-card-value" id="hub-wallet-value">—</strong>
-            <p class="personal-hub-card-desc" id="hub-wallet-summary">用于 CAT AI 防封专线与按需选用 CAT 云端模型。</p>
+            <p class="personal-hub-card-desc" id="hub-wallet-summary">用于 AI 防封专线与按需选用 CAT 云端模型。</p>
         </button>
     </section>
 
@@ -119,8 +119,8 @@ window.modelcatApiUrl = (path) => {
         <div id="traffic" class="traffic">
             <div>
                 <div class="traffic-rates">
-                    <span><i data-legend="rx">↓ 私有通道接收</i> <b data-rate="rx">—</b></span>
-                    <span><i data-legend="tx">↑ 私有通道发送</i> <b data-rate="tx">—</b></span>
+                    <span><i data-legend="rx">↓ 远程访问接收</i> <b data-rate="rx">—</b></span>
+                    <span><i data-legend="tx">↑ 远程访问发送</i> <b data-rate="tx">—</b></span>
                 </div>
                 <div class="traffic-plot">
                     <span class="traffic-scale"></span>
@@ -149,7 +149,7 @@ window.modelcatApiUrl = (path) => {
                 <caption>累计流量</caption>
                 <thead><tr><th scope="col">统计范围</th><th scope="col">接收</th><th scope="col">发送</th></tr></thead>
                 <tbody>
-                    <tr><th scope="row" title="ModelCat 与 CAT 私有通道之间的累计流量">CAT 私有通道</th><td id="total-gw-in">—</td><td id="total-gw-out">—</td></tr>
+                    <tr><th scope="row" title="ModelCat 与加密隧道之间的累计流量">远程访问</th><td id="total-gw-in">—</td><td id="total-gw-out">—</td></tr>
                     <tr><th scope="row" title="ModelCat 与上游模型服务（OpenAI / Google / 本地模型等）的最近调用流量">上游模型 · 调用</th><td id="total-up-in">—</td><td id="total-up-out">—</td></tr>
                 </tbody>
             </table>
@@ -1085,7 +1085,7 @@ window.modelcatApiUrl = (path) => {
 
 <script src="drawer.js?v=ux3"></script>
 <script src="request-history.js?v=ux6"></script>
-<script src="visuals.js?v=ux7"></script>
+<script src="visuals.js?v=ux8"></script>
 <script src="connections.js?v=ux19"></script>
 <script src="launcher.js?v=ux9"></script>
 <script>
@@ -1512,7 +1512,7 @@ function renderPersonalHub(s) {
     } else if (enabledConns.length > 0 && modelCount > 0) {
         visuals?.stateBadge?.(connBadge, 'online', '正常');
         if (connVal) connVal.textContent = `${enabledConns.length} 个连接 · ${modelCount} 个模型`;
-        if (connSummary) connSummary.textContent = '已就绪，可直接在「启动器」调用或开启跨端私有桥接。';
+        if (connSummary) connSummary.textContent = '已就绪，可直接在「启动器」调用或开启远程访问本机模型。';
     } else if (conns.length > 0) {
         visuals?.stateBadge?.(connBadge, 'pending', '待检查');
         if (connVal) connVal.textContent = `${conns.length} 个连接 · 0 个可用模型`;
@@ -1527,47 +1527,38 @@ function renderPersonalHub(s) {
     const relayConnCount = enabledConns.filter(c => c?.network_policy?.mode === 'cat_relay').length;
     if (relayCfg?.ready) {
         visuals?.stateBadge?.(egressBadge, 'online', '已就绪');
-        if (egressVal) egressVal.textContent = relayConnCount > 0 ? `${relayConnCount} 个连接使用中` : '全局凭据已就绪';
-        if (egressSummary) egressSummary.textContent = (relayCfg.effective_gateway_url || 'https://token.opendot.pro') + ' · 严格锁区防漏 IP。';
+        if (egressVal) egressVal.textContent = relayConnCount > 0 ? `${relayConnCount} 个连接使用中` : '标准专线 · 已就绪';
+        if (egressSummary) egressSummary.textContent = '对外调用官方 AI 时走纯净专线，防封防漏 IP';
     } else if (relayConnCount > 0 || Boolean(s?.config?.cat_relay?.gateway_url)) {
         visuals?.stateBadge?.(egressBadge, 'pending', '待配置 Key');
-        if (egressVal) egressVal.textContent = '尚未配置 CAT API Key';
-        if (egressSummary) egressSummary.textContent = '前往设置填写 CAT API Key 后即可启用 AI 防封专线。';
+        if (egressVal) egressVal.textContent = '未配置';
+        if (egressSummary) egressSummary.textContent = '配置 CAT API Key 后启用纯净 AI 专线，防封防漏 IP';
     } else {
         visuals?.stateBadge?.(egressBadge, 'idle', '未配置');
-        if (egressVal) egressVal.textContent = '按需启用';
-        if (egressSummary) egressSummary.textContent = '为本地工具与订阅账号提供干净稳定的 AI 专线出口代理。';
+        if (egressVal) egressVal.textContent = '未配置';
+        if (egressSummary) egressSummary.textContent = '配置 CAT API Key 后启用纯净 AI 专线，防封防漏 IP';
     }
 
     const bound = Boolean(s?.binding?.node_id);
     const bridgePaused = Boolean(s?.config?.private_bridge_paused);
     const bridgeConnCount = Number(s?.private_bridge_enabled_count || 0);
-    const bridgedModels = countBridgedModels(s);
     if (!s) {
         visuals?.stateBadge?.(bridgeBadge, 'offline', '暂不可用');
-        if (bridgeVal) bridgeVal.textContent = '连接状态暂不可用';
-        if (bridgeSummary) {
-            bridgeSummary.textContent = catLocalBridgeState?.bound && catLocalBridgeState?.bound_node_id
-                ? `上次已绑定节点 ${catLocalBridgeState.bound_node_id} · 暂时无法同步最新状态。`
-                : '暂时无法读取节点绑定与私有桥接状态，请检查服务连接。';
-        }
+        if (bridgeVal) bridgeVal.textContent = '暂不可用';
+        if (bridgeSummary) bridgeSummary.textContent = '出门用手机或其他电脑远程调用本机模型，不扣余额';
     } else if (!bound) {
         visuals?.stateBadge?.(bridgeBadge, 'idle', '未绑定');
-        if (bridgeVal) bridgeVal.textContent = '未绑定节点';
-        if (bridgeSummary) bridgeSummary.textContent = '绑定节点后可将本机模型聚合至 CAT 私有通道，专属端点跨端自用（$0 Token）。';
+        if (bridgeVal) bridgeVal.textContent = '未绑定';
+        if (bridgeSummary) bridgeSummary.textContent = '出门用手机或其他电脑远程调用本机模型，不扣余额';
     } else if (bridgePaused) {
         visuals?.stateBadge?.(bridgeBadge, 'paused', '已暂停');
-        if (bridgeVal) bridgeVal.textContent = bridgeConnCount > 0 ? `${bridgeConnCount} 个连接待命` : '总开关已暂停';
-        if (bridgeSummary) bridgeSummary.textContent = `节点 ${s.binding.node_id} · 可在设置中随时恢复私有桥接。`;
-    } else if (bridgeConnCount > 0) {
+        if (bridgeVal) bridgeVal.textContent = '已暂停';
+        if (bridgeSummary) bridgeSummary.textContent = '出门用手机或其他电脑远程调用本机模型，不扣余额';
+    } else {
         const gwOnline = s?.runtime?.connection === 'online';
         visuals?.stateBadge?.(bridgeBadge, gwOnline ? 'online' : 'pending', gwOnline ? '运行中' : (gatewayNames[s?.runtime?.connection] || '连接中'));
-        if (bridgeVal) bridgeVal.textContent = `${bridgeConnCount} 个连接 · ${bridgedModels} 个模型`;
-        if (bridgeSummary) bridgeSummary.textContent = `节点 ${s.binding.node_id} · 专属端点跨端自用（$0 Token）。`;
-    } else {
-        visuals?.stateBadge?.(bridgeBadge, 'online', '已就绪');
-        if (bridgeVal) bridgeVal.textContent = '0 个连接已桥接';
-        if (bridgeSummary) bridgeSummary.textContent = `节点 ${s.binding.node_id} 已绑定 · 在「上游连接」一键开启私有桥接。`;
+        if (bridgeVal) bridgeVal.textContent = bridgeConnCount > 0 ? `运行中 · ${bridgeConnCount} 个连接` : '运行中';
+        if (bridgeSummary) bridgeSummary.textContent = '出门用手机或其他电脑远程调用本机模型，不扣余额';
     }
 
     const wallet = catAccountSummary;
@@ -1605,13 +1596,22 @@ function renderWorkspaceRuntime() {
     syncRemoteTargetCopy();
     const s = nodeSnapshot;
     const isBoundNode = Boolean(s?.binding?.node_id);
-    const gateway = !s ? '未知' : (!isBoundNode ? '未绑定' : (gatewayNames[s.runtime.connection] || '离线'));
+    const bridgePaused = Boolean(s?.config?.private_bridge_paused);
+    const gateway = !s
+        ? '未知'
+        : !isBoundNode
+            ? '未绑定'
+            : bridgePaused
+                ? '已暂停'
+                : (s.runtime.connection === 'online' ? '运行中' : (gatewayNames[s.runtime.connection] || '离线'));
     const visuals = window.modelcatVisuals;
     const workspaceRunning = runtimeHealth.vm_running ?? (s ? true : null);
     const workspaceState = workspaceRunning == null ? 'idle' : workspaceRunning ? 'online' : 'offline';
     const gatewayState = !isBoundNode
         ? 'idle'
-        : ({ online: 'online', connecting: 'pending', reconnecting: 'pending', drained: 'offline', offline: 'offline' }[s?.runtime.connection] || 'idle');
+        : bridgePaused
+            ? 'paused'
+            : ({ online: 'online', connecting: 'pending', reconnecting: 'pending', drained: 'offline', offline: 'offline' }[s?.runtime.connection] || 'idle');
     const nodeRunning = runtimeHealth.node_running === false ? false : s ? true : null;
     const nodeLabel = runtimeHealth.node_running && !s ? '管理接口无响应' : healthText(nodeRunning, '运行中', '已停止');
     const active = s ? activeRequests ?? s.runtime.active : 0;
@@ -1635,10 +1635,11 @@ function renderWorkspaceRuntime() {
         gatewayUrl: s?.binding?.gateway_url,
         hasCloud: s?.local_models?.some(id => !localIds.has(id)),
         hasLocal: s?.local_models?.some(id => localIds.has(id)),
+        egressReady: Boolean(catRelaySettingsState?.ready),
         vmWorkspace: Boolean(s?.vm_workspace)
     });
     visuals.stateBadge($('#topology-status'), workspaceState, healthText(workspaceRunning, '运行中', '已停止'));
-    visuals.stateBadge($('#connection'), gatewayState, 'CAT 通道' + gateway);
+    visuals.stateBadge($('#connection'), gatewayState, '远程访问 · ' + gateway);
 
     const hasModel = Boolean(s?.local_models?.length);
     const next = $('#workspace-next');
@@ -1676,7 +1677,7 @@ async function refreshOverviewCatStatus(force = false) {
     try {
         await loadCatAccountSummary();
     } catch {}
-    if (nodeSnapshot) renderPersonalHub(nodeSnapshot);
+    if (nodeSnapshot) renderWorkspaceRuntime();
 }
 
 async function refresh() {
@@ -2632,7 +2633,7 @@ function renderCatLocalBridgeState(local) {
         }
     }
     syncCatAccountControlsDisabled();
-    if (nodeSnapshot) renderPersonalHub(nodeSnapshot);
+    if (nodeSnapshot) renderWorkspaceRuntime();
 }
 
 function setCatAccountStatus(text, tone = '') {
@@ -2733,7 +2734,7 @@ function renderCatAccountSummary(summary) {
             if (bindStatus) bindStatus.textContent = '无法读取绑定状态';
         }
         syncCatAccountControlsDisabled();
-        if (nodeSnapshot) renderPersonalHub(nodeSnapshot);
+        if (nodeSnapshot) renderWorkspaceRuntime();
         return;
     }
 

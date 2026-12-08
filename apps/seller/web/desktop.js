@@ -2758,9 +2758,21 @@ function renderSidebarCatPill() {
     const valueEl = pill.querySelector('.sidebar-cat-value');
     delete pill.dataset.active;
 
+    const setInteractive = interactive => {
+        pill.dataset.interactive = interactive ? 'true' : 'false';
+        if (interactive) {
+            pill.removeAttribute('aria-disabled');
+            pill.tabIndex = 0;
+        } else {
+            pill.setAttribute('aria-disabled', 'true');
+            pill.tabIndex = -1;
+        }
+    };
+
     const online = isHostCatRelayOnline();
     if (!online) {
         pill.dataset.state = 'offline';
+        setInteractive(false);
         if (labelEl) labelEl.textContent = 'CAT 账号';
         if (valueEl) valueEl.textContent = '未启动';
         pill.setAttribute('aria-label', 'CAT 账号（工作区未启动）');
@@ -2781,28 +2793,32 @@ function renderSidebarCatPill() {
             if (eff !== null) {
                 const compact = formatCompactCatBalance(eff, currency);
                 pill.dataset.state = 'connected';
+                setInteractive(false);
                 if (labelEl) labelEl.textContent = 'CAT 余额';
                 if (valueEl) valueEl.textContent = compact;
-                pill.setAttribute('aria-label', 'CAT 余额 ' + compact + '，点击查看 CAT 账号设置');
+                pill.setAttribute('aria-label', 'CAT 余额 ' + compact);
                 return;
             }
             if (summary.unlimited) {
                 pill.dataset.state = 'connected';
+                setInteractive(false);
                 if (labelEl) labelEl.textContent = 'CAT 余额';
                 if (valueEl) valueEl.textContent = '不限额';
-                pill.setAttribute('aria-label', 'CAT 余额不限额，点击查看 CAT 账号设置');
+                pill.setAttribute('aria-label', 'CAT 余额不限额');
                 return;
             }
         }
         pill.dataset.state = 'warn';
+        setInteractive(false);
         if (labelEl) labelEl.textContent = 'CAT 账号';
-        if (valueEl) valueEl.textContent = '查看状态 →';
-        pill.setAttribute('aria-label', 'CAT 账号，点击查看状态');
+        if (valueEl) valueEl.textContent = '余额暂不可用';
+        pill.setAttribute('aria-label', 'CAT 账号余额暂不可用');
         return;
     }
 
     if (hostCatRelayState?.ready) {
-        pill.dataset.state = 'connected';
+        pill.dataset.state = 'syncing';
+        setInteractive(false);
         if (labelEl) labelEl.textContent = 'CAT 余额';
         if (valueEl) valueEl.textContent = '读取中…';
         pill.setAttribute('aria-label', 'CAT 账号已连接，正在读取余额');
@@ -2810,20 +2826,21 @@ function renderSidebarCatPill() {
     }
 
     pill.dataset.state = 'unbound';
+    setInteractive(true);
     if (labelEl) labelEl.textContent = '连接 CAT 账号';
     if (valueEl) valueEl.textContent = '去填 Key →';
     pill.setAttribute('aria-label', '连接 CAT 账号，前往填写 CAT API Key');
 }
 
 byId('sidebar-cat-pill')?.addEventListener('click', event => {
-    const unbound = !hostCatAccountSummary?.configured && !hostCatRelayState?.ready;
-    const targetSection = unbound ? 'cat-relay' : 'cat';
+    const pill = event.currentTarget;
+    if (pill?.dataset.state !== 'unbound' || pill?.dataset.interactive !== 'true') return;
     if (page !== 'settings') {
-        rememberOrigin(hostOrigin(event.currentTarget));
-        void openPage('settings', true, undefined, { section: targetSection });
+        rememberOrigin(hostOrigin(pill));
+        void openPage('settings', true, undefined, { section: 'cat-relay' });
     } else {
         openSettingsTab('cat');
-        if (unbound) focusSettingsSection('cat-relay');
+        focusSettingsSection('cat-relay');
     }
 });
 

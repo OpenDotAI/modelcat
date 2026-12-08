@@ -239,12 +239,23 @@ button.destructive { color: var(--danger); }
     cursor: pointer;
     transition: background .15s ease, border-color .15s ease, box-shadow .15s ease;
 }
-.sidebar .sidebar-cat-pill:hover {
+.sidebar .sidebar-cat-pill[data-interactive="true"]:hover {
     background: var(--surface);
     border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
 }
+.sidebar .sidebar-cat-pill[data-interactive="false"],
+.sidebar .sidebar-cat-pill[data-interactive="false"]:hover,
+.sidebar .sidebar-cat-pill[data-interactive="false"]:active,
+.sidebar .sidebar-cat-pill[data-interactive="false"]:focus-visible {
+    cursor: default;
+    background: color-mix(in srgb, var(--surface) 84%, transparent);
+    border-color: color-mix(in srgb, var(--border) 90%, transparent);
+    box-shadow: none;
+    transform: none;
+    outline: none;
+}
 .sidebar .sidebar-cat-pill:focus { outline: none; }
-.sidebar .sidebar-cat-pill:focus-visible {
+.sidebar .sidebar-cat-pill[data-interactive="true"]:focus-visible {
     outline: 2px solid var(--focus);
     outline-offset: -2px;
 }
@@ -285,7 +296,8 @@ button.destructive { color: var(--danger); }
     flex: none;
     background: var(--muted);
 }
-.sidebar-cat-pill[data-state="connected"] .sidebar-cat-dot {
+.sidebar-cat-pill[data-state="connected"] .sidebar-cat-dot,
+.sidebar-cat-pill[data-state="syncing"] .sidebar-cat-dot {
     background: #1f9d68;
     box-shadow: 0 0 0 2.5px color-mix(in srgb, #1f9d68 22%, transparent);
 }
@@ -295,7 +307,8 @@ button.destructive { color: var(--danger); }
     box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--horizon-amber) 22%, transparent);
 }
 @media (prefers-color-scheme: dark) {
-    .sidebar-cat-pill[data-state="connected"] .sidebar-cat-dot {
+    .sidebar-cat-pill[data-state="connected"] .sidebar-cat-dot,
+    .sidebar-cat-pill[data-state="syncing"] .sidebar-cat-dot {
         background: #34d399;
         box-shadow: 0 0 0 2.5px color-mix(in srgb, #34d399 24%, transparent);
     }
@@ -1060,6 +1073,137 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
     text-overflow: ellipsis;
 }
 .supply-arrows { stroke: var(--muted); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+
+/* Encrypted Dedicated Tunnel & Outbound Egress Shield in Workspace Topology */
+[data-topology="workspace"] .tunnel-sheath {
+    fill: color-mix(in srgb, var(--muted) 7%, transparent);
+    stroke: color-mix(in srgb, var(--muted) 38%, var(--border));
+    stroke-width: 1.05;
+    stroke-dasharray: 3.5 3;
+    transition: fill 260ms ease, stroke 260ms ease, stroke-dasharray 260ms ease, opacity 260ms ease;
+}
+[data-topology="workspace"] .tunnel-sheath--secondary {
+    opacity: .72;
+}
+[data-topology="workspace"] .tunnel-flow {
+    stroke: transparent;
+    stroke-width: 1.4;
+    stroke-linecap: round;
+    stroke-dasharray: 4 7;
+    opacity: 0;
+    transition: opacity 260ms ease, stroke 260ms ease;
+}
+[data-topology="workspace"] .tunnel-chevron {
+    stroke: color-mix(in srgb, var(--muted) 72%, var(--border));
+    stroke-width: 1.5;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    transition: stroke 260ms ease;
+}
+[data-topology="workspace"] .tunnel-lock-bg {
+    fill: var(--summary-paper, var(--surface));
+    stroke: color-mix(in srgb, var(--muted) 42%, var(--border));
+    stroke-width: 1.05;
+    transition: fill 260ms ease, stroke 260ms ease;
+}
+[data-topology="workspace"] .tunnel-lock-shackle,
+[data-topology="workspace"] .tunnel-lock-body {
+    fill: none;
+    stroke: var(--muted);
+    stroke-width: 1.25;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    transition: stroke 260ms ease, fill 260ms ease;
+}
+[data-topology="workspace"] .tunnel-lock-dot {
+    fill: var(--muted);
+    transition: fill 260ms ease;
+}
+[data-topology="workspace"][data-gateway="pending"] .tunnel-sheath {
+    fill: color-mix(in srgb, var(--pending) 9%, transparent);
+    stroke: color-mix(in srgb, var(--pending) 55%, var(--border));
+}
+[data-topology="workspace"][data-gateway="pending"] .tunnel-lock-bg {
+    stroke: color-mix(in srgb, var(--pending) 60%, var(--border));
+}
+[data-topology="workspace"][data-gateway="pending"] .tunnel-lock-shackle,
+[data-topology="workspace"][data-gateway="pending"] .tunnel-lock-body {
+    stroke: var(--pending);
+}
+[data-topology="workspace"][data-gateway="pending"] .tunnel-lock-dot {
+    fill: var(--pending);
+}
+[data-topology="workspace"]:is([data-gateway="ok"], [data-gateway="active"]) .tunnel-sheath {
+    fill: color-mix(in srgb, var(--signal) 10%, transparent);
+    stroke: color-mix(in srgb, var(--signal) 48%, var(--border));
+    stroke-dasharray: none;
+    opacity: 1;
+}
+[data-topology="workspace"]:is([data-gateway="ok"], [data-gateway="active"]) .tunnel-sheath--secondary {
+    fill: color-mix(in srgb, var(--signal) 7%, transparent);
+    stroke: color-mix(in srgb, var(--signal) 36%, var(--border));
+    opacity: .92;
+}
+[data-topology="workspace"]:is([data-gateway="ok"], [data-gateway="active"]) .tunnel-flow {
+    stroke: color-mix(in srgb, var(--signal) 76%, transparent);
+    opacity: .72;
+}
+[data-topology="workspace"]:is([data-gateway="ok"], [data-gateway="active"]) .tunnel-chevron {
+    stroke: var(--signal);
+}
+[data-topology="workspace"]:is([data-gateway="ok"], [data-gateway="active"]) .tunnel-lock-bg {
+    fill: color-mix(in srgb, var(--signal) 13%, var(--summary-paper, var(--surface)));
+    stroke: color-mix(in srgb, var(--signal) 62%, var(--border));
+}
+[data-topology="workspace"]:is([data-gateway="ok"], [data-gateway="active"]) .tunnel-lock-shackle {
+    stroke: var(--signal);
+}
+[data-topology="workspace"]:is([data-gateway="ok"], [data-gateway="active"]) .tunnel-lock-body {
+    fill: color-mix(in srgb, var(--signal) 22%, transparent);
+    stroke: var(--signal);
+}
+[data-topology="workspace"]:is([data-gateway="ok"], [data-gateway="active"]) .tunnel-lock-dot {
+    fill: var(--signal);
+}
+@media (prefers-reduced-motion: no-preference) {
+    [data-topology="workspace"][data-visible="true"]:is([data-gateway="ok"], [data-gateway="active"]) .tunnel-flow {
+        animation: tunnel-dash-flow 1.8s linear infinite;
+    }
+    [data-topology="workspace"][data-visible="true"][data-gateway="active"] .tunnel-flow {
+        animation-duration: .95s;
+    }
+}
+@keyframes tunnel-dash-flow {
+    from { stroke-dashoffset: 22; }
+    to { stroke-dashoffset: 0; }
+}
+
+/* Outbound AI 防封专线 shield badge on 云端 LLM wire */
+[data-topology="workspace"] .topology-egress-badge {
+    opacity: 0;
+    transition: opacity 240ms ease;
+}
+[data-topology="workspace"][data-egress="ok"] .topology-egress-badge {
+    opacity: 1;
+}
+[data-topology="workspace"] .egress-badge-bg {
+    fill: color-mix(in srgb, var(--signal) 12%, var(--summary-paper, var(--surface)));
+    stroke: color-mix(in srgb, var(--signal) 52%, var(--border));
+    stroke-width: 1;
+}
+[data-topology="workspace"] .egress-badge-shield {
+    fill: color-mix(in srgb, var(--signal) 18%, transparent);
+    stroke: var(--signal);
+    stroke-width: 1.15;
+    stroke-linejoin: round;
+}
+[data-topology="workspace"] .egress-badge-check {
+    fill: none;
+    stroke: var(--signal);
+    stroke-width: 1.2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
 .topology-core .stop-workspace {
     position: absolute;
     inset: 0;
@@ -1199,6 +1343,7 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
 @media (prefers-reduced-motion: reduce) {
     .topology[data-visible="true"] [data-wire] :is(.route-trail, .route-light),
     .topology[data-visible="true"] .topology-core::after,
+    .topology[data-visible="true"] .tunnel-flow,
     .astro-ring-outer,
     .astro-ring-inner {
         animation: none !important;

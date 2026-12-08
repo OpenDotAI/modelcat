@@ -10,6 +10,7 @@
         settings: '<path d="M4 6h7m4 0h5M4 12h3m4 0h9M4 18h10m4 0h2"/><circle cx="13" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="16" cy="18" r="2"/>',
         network: '<circle cx="12" cy="6" r="2.5"/><circle cx="5" cy="18" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="m10.7 8.2-4.4 7.6m7-7.6 4.4 7.6M7.5 18h9"/>',
         gateway: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18m-9-9c5 4 5 14 0 18-5-4-5-14 0-18Z"/>',
+        tunnel: '<path d="M12 3 20 6v5c0 5-4 8-8 10-4-2-8-5-8-10V6l8-3Z"/><rect x="8.5" y="11" width="7" height="5.5" rx="1.4"/><path d="M10 11V9.5a2 2 0 0 1 4 0V11"/>',
         mac: '<rect x="4" y="4" width="16" height="12" rx="2"/><path d="M2 17v1a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-1H2Z"/>',
         chip: '<rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 3v3m6-3v3m-6 12v3m6-3v3M3 9h3m-3 6h3m12-6h3m-3 6h3"/>',
         docker: '<rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 7h.01M7 17h.01m4-10h6m-6 10h6"/>',
@@ -270,7 +271,12 @@
             ${workspaceDiagram ? buildWorkspaceAstroSvg() : ''}
             <svg class="topology-wires" viewBox="0 0 ${diagramWidth} ${diagramHeight}" preserveAspectRatio="none" aria-hidden="true">
                 ${workspaceDiagram
-                    ? ''
+                    ? `<g class="topology-tunnel-sheaths" aria-hidden="true">
+                        <rect class="tunnel-sheath tunnel-sheath--primary" x="220" y="95" width="62" height="20" rx="10"/>
+                        <rect class="tunnel-sheath tunnel-sheath--secondary" x="322" y="97" width="70" height="16" rx="8"/>
+                        <line class="tunnel-flow tunnel-flow--primary" x1="224" y1="105" x2="278" y2="105"/>
+                        <line class="tunnel-flow tunnel-flow--secondary" x1="326" y1="105" x2="388" y2="105"/>
+                    </g>`
                     : `<ellipse class="orbit" cx="225" cy="124" rx="81" ry="74"/>
                        <ellipse class="orbit orbit-outer" cx="225" cy="124" rx="112" ry="101"/>
                        <path class="topology-guides" d="M103 124H347M225 14V234"/>`}
@@ -280,7 +286,22 @@
                         <path class="route-trail" d="${coordinates}" pathLength="100"/>
                         <path class="route-light" d="${coordinates}" pathLength="100"/>
                     </g>`).join('')}
-                ${workspaceDiagram ? '<path class="supply-arrows" d="m247 102 3 3-3 3m109-6 3 3-3 3"/>' : ''}
+                ${workspaceDiagram
+                    ? `<g class="topology-tunnel-overlays" aria-hidden="true">
+                        <path class="tunnel-chevron" d="m356 102.5 2.8 2.5-2.8 2.5"/>
+                        <g class="tunnel-lock">
+                            <circle class="tunnel-lock-bg" cx="250" cy="105" r="9"/>
+                            <path class="tunnel-lock-shackle" d="M247.6 104.2v-1.6a2.4 2.4 0 0 1 4.8 0v1.6"/>
+                            <rect class="tunnel-lock-body" x="246.3" y="104.2" width="7.4" height="5.6" rx="1.4"/>
+                            <circle class="tunnel-lock-dot" cx="250" cy="107" r="0.8"/>
+                        </g>
+                    </g>
+                    <g class="topology-egress-badge" aria-hidden="true">
+                        <circle class="egress-badge-bg" cx="91" cy="105" r="8"/>
+                        <path class="egress-badge-shield" d="M91 99.8 95.3 101.4v2.8c0 2.7-1.9 4.4-4.3 5.5-2.4-1.1-4.3-2.8-4.3-5.5v-2.8L91 99.8Z"/>
+                        <path class="egress-badge-check" d="m89.2 104.8 1.2 1.2 2.4-2.5"/>
+                    </g>`
+                    : ''}
             </svg>
             <div class="topology-core"${workspaceDiagram ? ' style="--core-y:46.46%"' : ''}>
                 ${workspaceDiagram ? `<a class="stop-workspace" href="tauri://localhost/vm.html?action=stop" aria-label="停止工作区" title="停止工作区">
@@ -292,7 +313,7 @@
                 ? topologyNode('agent', 'terminal', '本机 Agent / CLI', '打开启动器') +
                   topologyNode('cloud', 'cloud', '云端 LLM', '管理云端上游连接') +
                   topologyNode('localModel', 'chip', '本地 LLM', '管理本地模型连接') +
-                  topologyNode('gateway', 'gateway', 'CAT 私有通道', '前往 CAT 私有通道设置') +
+                  topologyNode('gateway', 'tunnel', '加密隧道', '前往「远程访问本机模型」设置') +
                   topologyNode('subscriber', 'account', '本人跨端')
                 : ['cloud','chip','terminal','shield'].map(symbol =>
                     `<span class="intro-node topology-tile" data-symbol="${symbol}" aria-hidden="true">${icon(symbol)}</span>`).join('')}`;
@@ -305,7 +326,7 @@
     function topologyState({
         workspace = 'idle', models = 'idle', gateway = 'idle', active = 0, recentCount = 0,
         gatewayUrl, agentRunning = false, subscriberActive = false, hasCloud = false, hasLocal = false,
-        vmWorkspace = false
+        egressReady = false, vmWorkspace = false
     }) {
         if (!workspaceDiagram) return;
         topology.dataset.workspace = workspace;
@@ -316,6 +337,8 @@
         const flowSpeed = isActive ? '1.35s' : isWarm ? '2.6s' : '4.8s';
         topology.dataset.active = String(isActive);
         topology.dataset.activity = activityLevel;
+        topology.dataset.gateway = gateway === 'online' ? (isActive ? 'active' : 'ok') : gateway;
+        topology.dataset.egress = egressReady ? 'ok' : 'idle';
         topology.style.setProperty('--flow-speed', flowSpeed);
         const states = workspaceDiagram ? {
             agent: agentRunning ? 'online' : 'idle', gateway, subscriber: subscriberActive ? 'online' : 'idle',
@@ -333,11 +356,11 @@
             const gatewayTile = topology.querySelector('[data-node="gateway"]');
             let host = '';
             try { if (gatewayUrl) host = new URL(gatewayUrl).host; } catch {}
-            const label = 'CAT 私有通道';
+            const label = '加密隧道';
             if (gatewayTile.lastElementChild.textContent !== label) gatewayTile.lastElementChild.textContent = label;
-            gatewayTile.title = host ? `${host} · 前往 CAT 私有通道设置` : '前往 CAT 私有通道设置';
-            gatewayTile.setAttribute('aria-label', host ? `${label}（${host}），前往 CAT 私有通道设置` : `${label}，前往 CAT 私有通道设置`);
-            topology.setAttribute('aria-label', `${agentLabel} 调用 ModelCat API。ModelCat 接入云端 LLM（${hasCloud ? '已配置' : '未配置'}）和本地 LLM（${hasLocal ? '已配置' : '未配置'}），并可通过${label}私有桥接供本人跨端自用。`);
+            gatewayTile.title = host ? `${host} · 前往「远程访问本机模型」设置` : '前往「远程访问本机模型」设置';
+            gatewayTile.setAttribute('aria-label', host ? `${label}（${host}），前往「远程访问本机模型」设置` : `${label}，前往「远程访问本机模型」设置`);
+            topology.setAttribute('aria-label', `${agentLabel} 调用 ModelCat API。ModelCat 接入云端 LLM（${hasCloud ? '已配置' : '未配置'}${egressReady ? '，AI 防封专线已就绪' : ''}）和本地 LLM（${hasLocal ? '已配置' : '未配置'}），并可通过${label}远程访问本机模型。`);
         }
         for (const [node, state] of Object.entries(states)) {
             const tile = topology.querySelector('[data-node="' + node + '"]');
@@ -568,7 +591,7 @@
         }
         for (const direction of ['rx', 'tx']) {
             const incoming = direction === 'rx';
-            const legend = tokens ? (incoming ? '输入' : '输出') : (incoming ? '↓ 私有通道接收' : '↑ 私有通道发送');
+            const legend = tokens ? (incoming ? '输入' : '输出') : (incoming ? '↓ 远程访问接收' : '↑ 远程访问发送');
             chart.querySelector('[data-legend="' + direction + '"]').textContent = legend;
             chart.querySelector('[data-detail-label="' + direction + '"]').textContent = legend;
             const value = tokens && data ? totals[direction] : data?.latest?.[direction];
