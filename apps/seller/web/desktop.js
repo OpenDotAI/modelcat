@@ -176,6 +176,7 @@ function renderNavigation() {
     if (span && span.textContent !== label) span.textContent = label;
     if (byId('return-bar')) byId('return-bar').hidden = !origin && !fallbackToSettings;
     navigation.select(page, false, origin?.page || 'settings');
+    renderSidebarCatPill();
 }
 byId('context-back').onclick = () => {
     const origin = returnPath.pop();
@@ -722,27 +723,35 @@ window.addEventListener('message', event => {
     } else if (guestReady && message?.type === 'cat-relay-changed') {
         const kind = message.kind || 'config';
         if (kind === 'bridge' || kind === 'binding') {
-            if (page === 'settings' && isHostCatRelayOnline()) {
-                if (kind === 'binding') {
-                    void loadHostCatRelaySettings(true);
+            if (isHostCatRelayOnline()) {
+                if (page === 'settings') {
+                    if (kind === 'binding') {
+                        void loadHostCatRelaySettings(true);
+                    } else {
+                        const targetKey = hostCatRelayTargetKey();
+                        const loadSeq = hostCatRelayLoadSeq;
+                        void invoke('host_cat_relay_config_get')
+                            .then(cfg => {
+                                if (hostCatRelayTargetKey() === targetKey && loadSeq === hostCatRelayLoadSeq && isHostCatRelayOnline()) {
+                                    renderHostLocalCatBridgeState(cfg);
+                                }
+                            })
+                            .catch(() => {});
+                        void loadHostCatAccountSummary();
+                    }
                 } else {
-                    const targetKey = hostCatRelayTargetKey();
-                    const loadSeq = hostCatRelayLoadSeq;
-                    void invoke('host_cat_relay_config_get')
-                        .then(cfg => {
-                            if (hostCatRelayTargetKey() === targetKey && loadSeq === hostCatRelayLoadSeq && isHostCatRelayOnline()) {
-                                renderHostLocalCatBridgeState(cfg);
-                            }
-                        })
-                        .catch(() => {});
                     void loadHostCatAccountSummary();
                 }
             }
         } else {
             hostCatRelayLoaded = false;
             hostCatRelayDirty = false;
-            if (page === 'settings' && isHostCatRelayOnline()) {
-                void loadHostCatRelaySettings(true);
+            if (isHostCatRelayOnline()) {
+                if (page === 'settings') {
+                    void loadHostCatRelaySettings(true);
+                } else {
+                    void loadHostCatAccountSummary();
+                }
             }
         }
     } else if (guestReady && message?.type === 'arrival-visible') {
@@ -787,12 +796,95 @@ window.addEventListener('message', event => {
     }
 });
 
+const SETTINGS_TABS = ['cat', 'network', 'general', 'update'];
+let activeSettingsTab = 'cat';
+
+function normalizeSettingsTab(raw) {
+    const clean = String(raw || '').trim().toLowerCase();
+    if (clean === 'cat' || clean === 'cat-relay' || clean === 'cat-wallet' || clean === 'cat-key' || clean === 'wallet') {
+        return 'cat';
+    }
+    if (clean === 'network' || clean === 'egress' || clean === 'bridge' || clean === 'binding' || clean === 'cat-account' || clean === 'proxy') {
+        return 'network';
+    }
+    if (clean === 'general' || clean === 'appearance' || clean === 'runtime' || clean === 'advanced') {
+        return 'general';
+    }
+    if (clean === 'update' || clean === 'software-update') {
+        return 'update';
+    }
+    return 'cat';
+}
+
+function syncSettingsOfflineBar() {
+    const offlineBar = byId('host-cat-relay-offline');
+    if (!offlineBar) return;
+    const online = isHostCatRelayOnline();
+    const needsOnlineNotice = activeSettingsTab === 'cat' || activeSettingsTab === 'network';
+    offlineBar.hidden = online || !needsOnlineNotice;
+}
+
+function openSettingsTab(tab, options = {}) {
+    const nextTab = normalizeSettingsTab(tab);
+    activeSettingsTab = nextTab;
+    const tabsRoot = byId('settings-tabs');
+    if (tabsRoot) {
+        for (const btn of tabsRoot.querySelectorAll('[data-settings-tab]')) {
+            const active = btn.dataset.settingsTab === nextTab;
+            btn.setAttribute('aria-selected', String(active));
+            btn.tabIndex = active ? 0 : -1;
+            if (active && options?.focusTab) {
+                btn.focus({ preventScroll: true });
+            }
+        }
+    }
+    for (const panel of document.querySelectorAll('[data-settings-panel]')) {
+        panel.hidden = panel.dataset.settingsPanel !== nextTab;
+    }
+    syncSettingsOfflineBar();
+    renderSidebarCatPill();
+    if (nextTab === 'update') {
+        void loadHostUpdateStatus(false);
+    }
+    if (!options?.preserveScroll && stage) {
+        stage.scrollTop = 0;
+    }
+    return nextTab;
+}
+window.openSettingsTab = openSettingsTab;
+
+(() => {
+    const tabsRoot = byId('settings-tabs');
+    if (!tabsRoot) return;
+    tabsRoot.addEventListener('click', event => {
+        const btn = event.target.closest('[data-settings-tab]');
+        if (!btn) return;
+        openSettingsTab(btn.dataset.settingsTab);
+    });
+    tabsRoot.addEventListener('keydown', event => {
+        const btn = event.target.closest('[data-settings-tab]');
+        if (!btn) return;
+        const idx = SETTINGS_TABS.indexOf(btn.dataset.settingsTab);
+        if (idx === -1) return;
+        let nextIdx = -1;
+        if (event.key === 'ArrowRight') nextIdx = (idx + 1) % SETTINGS_TABS.length;
+        else if (event.key === 'ArrowLeft') nextIdx = (idx - 1 + SETTINGS_TABS.length) % SETTINGS_TABS.length;
+        else if (event.key === 'Home') nextIdx = 0;
+        else if (event.key === 'End') nextIdx = SETTINGS_TABS.length - 1;
+        if (nextIdx === -1) return;
+        event.preventDefault();
+        openSettingsTab(SETTINGS_TABS[nextIdx], { focusTab: true });
+    });
+})();
+
 function focusSettingsSection(section) {
     if (page !== 'settings' || !section) return;
+    const clean = String(section).trim().toLowerCase();
+    openSettingsTab(clean, { preserveScroll: true });
     requestAnimationFrame(() => {
         if (page !== 'settings') return;
         const behavior = prefersReducedMotion() ? 'auto' : 'smooth';
-        if (section === 'cat-relay') {
+        if (clean === 'cat-relay' || clean === 'cat-key') {
             const panel = byId('host-cat-relay-panel');
             panel?.scrollIntoView({ behavior, block: 'start' });
             const keyInput = byId('host-cat-relay-key-input');
@@ -801,8 +893,12 @@ function focusSettingsSection(section) {
                 ? keyInput
                 : (gwInput && !gwInput.disabled ? gwInput : null);
             targetInput?.focus({ preventScroll: true });
-        } else if (section === 'cat-account') {
-            const card = byId('host-cat-bridge-card') || byId('host-cat-account-card');
+        } else if (clean === 'cat-wallet' || clean === 'wallet') {
+            const card = byId('host-cat-account-card');
+            card?.scrollIntoView({ behavior, block: 'start' });
+            byId('host-cat-account-refresh')?.focus({ preventScroll: true });
+        } else if (clean === 'cat-account' || clean === 'bridge' || clean === 'binding') {
+            const card = byId('host-cat-bridge-card');
             card?.scrollIntoView({ behavior, block: 'start' });
             const importBtn = byId('host-node-binding-import');
             const pasteBtn = byId('host-node-binding-paste-btn');
@@ -810,14 +906,15 @@ function focusSettingsSection(section) {
                 ? importBtn
                 : (pasteBtn && !pasteBtn.disabled ? pasteBtn : null);
             targetBtn?.focus({ preventScroll: true });
-        } else if (section === 'cat-wallet') {
-            const card = byId('host-cat-account-card');
-            card?.scrollIntoView({ behavior, block: 'start' });
-            byId('host-cat-account-refresh')?.focus({ preventScroll: true });
-        } else if (section === 'runtime') {
+        } else if (clean === 'runtime') {
             setTargetModeEditorOpen(true);
             const panel = byId('host-runtime-panel');
             panel?.scrollIntoView({ behavior, block: 'start' });
+        } else if (clean === 'update' || clean === 'software-update') {
+            void loadHostUpdateStatus(false);
+            if (stage) stage.scrollTop = 0;
+        } else {
+            if (stage) stage.scrollTop = 0;
         }
     });
 }
@@ -893,6 +990,7 @@ async function openPage(destination, moveFocus = false, restoreOrigin, options =
         void loadVmLimits();
     }
     if (page === 'settings') {
+        openSettingsTab(options?.section || activeSettingsTab || 'cat', { preserveScroll: Boolean(options?.section) });
         syncHostCatRelayPanel(true);
         syncHostWorkspaceConfigPanel(true);
         void loadHostUpdateStatus(false);
@@ -906,8 +1004,13 @@ async function openPage(destination, moveFocus = false, restoreOrigin, options =
         stage.scrollTop = restoreOrigin?.scroll || 0;
     }
 }
-window.modelcatOpenPage = (destination, trigger) => {
-    if (destination !== page) rememberOrigin(hostOrigin(trigger));
+window.modelcatOpenPage = (destination, sectionOrTrigger, maybeTrigger) => {
+    if (typeof sectionOrTrigger === 'string' && sectionOrTrigger.trim()) {
+        const section = sectionOrTrigger.trim();
+        if (destination !== page) rememberOrigin(hostOrigin(maybeTrigger));
+        return openPage(destination, true, undefined, { section });
+    }
+    if (destination !== page) rememberOrigin(hostOrigin(sectionOrTrigger));
     return openPage(destination, true);
 };
 
@@ -1174,9 +1277,10 @@ async function restoreLocalHost() {
     bootFailed = false;
     runtimeHealth = { vm_running: true, node_running: true };
     status.textContent = params.get('status') || '';
-    const requestedSection = params.get('section') || '';
-    if (requestedSection) {
+    const requestedSection = params.get('section') || params.get('tab') || '';
+    if (params.has('section') || params.has('tab')) {
         params.delete('section');
+        params.delete('tab');
         const query = params.toString();
         history.replaceState(null, '', location.pathname + (query ? '?' + query : ''));
     }
@@ -1184,7 +1288,10 @@ async function restoreLocalHost() {
     page = requestedPage === 'tools' ? 'local' : requestedPage === 'account' ? 'overview' : requestedPage;
     savePage();
     render();
-    if (page === 'settings' && requestedSection) focusSettingsSection(requestedSection);
+    if (page === 'settings') {
+        if (requestedSection) focusSettingsSection(requestedSection);
+        else openSettingsTab('cat');
+    }
     if (usesGuest(page)) {
         advanceDockingToRoute();
         loadGuest(buildTargetGuestUrl(started), page);
@@ -1203,9 +1310,10 @@ async function restoreRemoteVps(target) {
     bootFailed = !target.active_url;
     runtimeHealth = { vm_running: true, node_running: target.healthy !== false };
     status.textContent = params.get('status') || '';
-    const requestedSection = params.get('section') || '';
-    if (requestedSection) {
+    const requestedSection = params.get('section') || params.get('tab') || '';
+    if (params.has('section') || params.has('tab')) {
         params.delete('section');
+        params.delete('tab');
         const query = params.toString();
         history.replaceState(null, '', location.pathname + (query ? '?' + query : ''));
     }
@@ -1221,7 +1329,10 @@ async function restoreRemoteVps(target) {
     page = requestedPage === 'tools' ? 'local' : requestedPage === 'account' ? 'overview' : requestedPage;
     savePage();
     render();
-    if (page === 'settings' && requestedSection) focusSettingsSection(requestedSection);
+    if (page === 'settings') {
+        if (requestedSection) focusSettingsSection(requestedSection);
+        else openSettingsTab('cat');
+    }
     if (usesGuest(page)) {
         advanceDockingToRoute();
         loadGuest(buildTargetGuestUrl(target), page);
@@ -1863,6 +1974,7 @@ async function runHostCatRelayCheck() {
     if (!isHostCatRelayOnline() || hostCatRelayBusy || hostCatRelayChecking) return;
     const pendingKey = byId('host-cat-relay-key-input')?.value.trim() || '';
     if (pendingKey) {
+        openSettingsTab('cat');
         setHostCatRelaySaveStatus('请先点击「保存配置」保存新 Key 后再检测出口', 'warn');
         byId('host-cat-relay-save-btn')?.focus();
         return;
@@ -1952,11 +2064,17 @@ function renderHostCatRelayConfig(cfg) {
             : '加密保存在本机凭据库，全局所有防封出口连接共用，绝不以明文存储或返回。';
     }
     if (clearBtn) clearBtn.hidden = !cfg.has_api_key;
+    const portalLink = byId('host-cat-account-portal-link');
+    if (portalLink) {
+        portalLink.href = resolveHostCatPortalUrl(cfg.effective_gateway_url || cfg.gateway_url || '');
+        portalLink.hidden = false;
+    }
     syncHostCatRelayKeyToggle();
     updateHostCatRelaySaveButton();
     if (typeof cfg.private_bridge_paused === 'boolean') {
         renderHostLocalCatBridgeState(cfg);
     }
+    renderSidebarCatPill();
 }
 
 function renderHostCatRelayRegionsPills(res) {
@@ -2080,11 +2198,10 @@ async function loadHostCatRelaySettings(probeRegions = true) {
 
 function syncHostCatRelayPanel(forceLoad = false) {
     const form = byId('host-cat-relay-form');
-    const offlineBar = byId('host-cat-relay-offline');
     const offlineStartBtn = byId('host-cat-relay-start-btn');
     if (!form) return;
     const online = isHostCatRelayOnline();
-    if (offlineBar) offlineBar.hidden = online;
+    syncSettingsOfflineBar();
     if (offlineStartBtn) {
         offlineStartBtn.hidden = online || !isLocalHost();
         offlineStartBtn.disabled = busy || starting || stopping;
@@ -2145,17 +2262,23 @@ function syncHostCatRelayPanel(forceLoad = false) {
         updateHostEgressCheckButton();
         setHostCatRelaySaveStatus('');
         resetHostCatAccountCardOffline();
+        renderSidebarCatPill();
         return;
     }
     setHostCatRelayControlsDisabled(hostCatRelayBusy);
     syncHostCatAccountControlsDisabled();
+    let justCameOnline = false;
     if (!hostCatRelayWasOnline) {
         hostCatRelayWasOnline = true;
         hostCatRelayLoaded = false;
+        justCameOnline = true;
     }
     if (page === 'settings' && (forceLoad || !hostCatRelayLoaded) && !hostCatRelayLoading && !hostCatRelayBusy) {
         void loadHostCatRelaySettings(true);
+    } else if (justCameOnline && !hostCatRelayLoading && !hostCatRelayBusy && !hostCatAccountBusy) {
+        void loadHostCatAccountSummary();
     }
+    renderSidebarCatPill();
 }
 
 byId('host-cat-relay-start-btn')?.addEventListener('click', () => {
@@ -2254,6 +2377,7 @@ byId('host-cat-relay-probe-regions')?.addEventListener('click', () => {
     if (hostCatRelayBusy || !isHostCatRelayOnline()) return;
     const pendingKey = byId('host-cat-relay-key-input')?.value.trim() || '';
     if (pendingKey) {
+        openSettingsTab('cat');
         setHostCatRelaySaveStatus('请先点击「保存配置」保存新 Key（保存时会自动校验）', 'warn');
         byId('host-cat-relay-save-btn')?.focus();
         return;
@@ -2310,6 +2434,107 @@ function formatHostCatBalanceAmount(amount, currency) {
     });
     return formatted + ' ' + cur;
 }
+
+function formatCompactCatBalance(amount, currency) {
+    const cur = String(currency || 'USD').trim().toUpperCase() || 'USD';
+    const val = Number(amount);
+    if (!Number.isFinite(val)) return '—';
+    const rounded = Math.round(val * 100) / 100;
+    const normalized = Object.is(rounded, -0) ? 0 : rounded;
+    const formatted = normalized.toLocaleString('en-US', {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+    });
+    if (cur === 'USD') return '$' + formatted;
+    if (cur === 'CNY' || cur === 'RMB') return '¥' + formatted;
+    return formatted + ' ' + cur;
+}
+
+function resolveHostCatPortalUrl(gatewayUrl = '') {
+    const candidate = String(
+        gatewayUrl || hostCatAccountSummary?.gateway_url || hostCatRelayState?.effective_gateway_url || ''
+    ).trim().replace(/\/+$/, '');
+    if (candidate && /^https?:\/\//i.test(candidate)) {
+        return candidate + '/';
+    }
+    return 'https://token.opendot.pro/';
+}
+
+function renderSidebarCatPill() {
+    const pill = byId('sidebar-cat-pill');
+    if (!pill) return;
+    const labelEl = pill.querySelector('.sidebar-cat-label');
+    const valueEl = pill.querySelector('.sidebar-cat-value');
+    pill.dataset.active = String(page === 'settings' && activeSettingsTab === 'cat');
+
+    const online = isHostCatRelayOnline();
+    if (!online) {
+        pill.dataset.state = 'offline';
+        if (labelEl) labelEl.textContent = 'CAT 账号';
+        if (valueEl) valueEl.textContent = '未启动';
+        pill.setAttribute('aria-label', 'CAT 账号（工作区未启动）');
+        return;
+    }
+
+    const summary = hostCatAccountSummary;
+    if (summary?.configured) {
+        const currency = String(summary.currency || 'USD').trim() || 'USD';
+        if (summary.balance_ok) {
+            const balanceUsd = typeof summary.balance_usd === 'number' && Number.isFinite(summary.balance_usd)
+                ? summary.balance_usd
+                : null;
+            const remainingUsd = typeof summary.remaining_usd === 'number' && Number.isFinite(summary.remaining_usd)
+                ? summary.remaining_usd
+                : null;
+            const eff = balanceUsd !== null ? balanceUsd : remainingUsd;
+            if (eff !== null) {
+                const compact = formatCompactCatBalance(eff, currency);
+                pill.dataset.state = 'connected';
+                if (labelEl) labelEl.textContent = 'CAT 余额';
+                if (valueEl) valueEl.textContent = compact;
+                pill.setAttribute('aria-label', 'CAT 余额 ' + compact + '，点击查看 CAT 账号设置');
+                return;
+            }
+            if (summary.unlimited) {
+                pill.dataset.state = 'connected';
+                if (labelEl) labelEl.textContent = 'CAT 余额';
+                if (valueEl) valueEl.textContent = '不限额';
+                pill.setAttribute('aria-label', 'CAT 余额不限额，点击查看 CAT 账号设置');
+                return;
+            }
+        }
+        pill.dataset.state = 'warn';
+        if (labelEl) labelEl.textContent = 'CAT 账号';
+        if (valueEl) valueEl.textContent = '查看状态 →';
+        pill.setAttribute('aria-label', 'CAT 账号，点击查看状态');
+        return;
+    }
+
+    if (hostCatRelayState?.ready) {
+        pill.dataset.state = 'connected';
+        if (labelEl) labelEl.textContent = 'CAT 余额';
+        if (valueEl) valueEl.textContent = '读取中…';
+        pill.setAttribute('aria-label', 'CAT 账号已连接，正在读取余额');
+        return;
+    }
+
+    pill.dataset.state = 'unbound';
+    if (labelEl) labelEl.textContent = '连接 CAT 账号';
+    if (valueEl) valueEl.textContent = '去填 Key →';
+    pill.setAttribute('aria-label', '连接 CAT 账号，前往填写 CAT 鉴权 Key');
+}
+
+byId('sidebar-cat-pill')?.addEventListener('click', event => {
+    const unbound = !hostCatAccountSummary?.configured && !hostCatRelayState?.ready;
+    const targetSection = unbound ? 'cat-relay' : 'cat';
+    if (page !== 'settings') {
+        rememberOrigin(hostOrigin(event.currentTarget));
+        void openPage('settings', true, undefined, { section: targetSection });
+    } else {
+        openSettingsTab('cat');
+        if (unbound) focusSettingsSection('cat-relay');
+    }
+});
 
 function hostBindingRebindWarning(candidate, currentLocal) {
     if (!candidate || !currentLocal?.bound) return '';
@@ -2489,8 +2714,8 @@ function resetHostCatAccountWalletDom(balanceText = '尚未读取', subhintText 
         subhint.textContent = subhintText;
     }
     if (portalLink) {
-        portalLink.removeAttribute('href');
-        portalLink.hidden = true;
+        portalLink.href = resolveHostCatPortalUrl();
+        portalLink.hidden = false;
     }
 }
 
@@ -2514,6 +2739,7 @@ function resetHostCatAccountCardOffline() {
     if (bindStatus) bindStatus.textContent = '工作区未启动';
     setHostCatAccountStatus('');
     syncHostCatAccountControlsDisabled();
+    renderSidebarCatPill();
 }
 
 function renderHostCatAccountSummary(summary) {
@@ -2542,7 +2768,10 @@ function renderHostCatAccountSummary(summary) {
                 ? '暂时无法同步 CAT 远程账户余额，本地私有桥接与节点绑定控制仍可正常使用。'
                 : '暂时无法读取 CAT 账户与私有桥接状态，请点击「刷新状态」重试。';
         }
-        if (portalLink) portalLink.hidden = true;
+        if (portalLink) {
+            portalLink.href = resolveHostCatPortalUrl();
+            portalLink.hidden = false;
+        }
         if (!hostLocalCatBridgeState) {
             if (bridgeSummary) bridgeSummary.textContent = '无法读取私有桥接状态';
             if (bridgeLabel) bridgeLabel.textContent = '未知';
@@ -2550,18 +2779,15 @@ function renderHostCatAccountSummary(summary) {
             if (bindStatus) bindStatus.textContent = '无法读取绑定状态';
         }
         syncHostCatAccountControlsDisabled();
+        renderSidebarCatPill();
         return;
     }
 
     const currency = String(summary.currency || 'USD').trim() || 'USD';
     const gw = String(summary.gateway_url || '').trim().replace(/\/+$/, '');
     if (portalLink) {
-        if (gw && /^https?:\/\//i.test(gw)) {
-            portalLink.href = gw + '/market';
-            portalLink.hidden = false;
-        } else {
-            portalLink.hidden = true;
-        }
+        portalLink.href = resolveHostCatPortalUrl(gw);
+        portalLink.hidden = false;
     }
 
     if (balanceEl) {
@@ -2648,6 +2874,7 @@ function renderHostCatAccountSummary(summary) {
     }
 
     renderHostLocalCatBridgeState(summary);
+    renderSidebarCatPill();
 }
 
 async function loadHostCatAccountSummary() {
@@ -3427,9 +3654,12 @@ function formatVersionLabel(ver) {
 
 function setHostUpdateBadge(visible) {
     const navBtn = document.querySelector('.sidebar-entry[data-nav-id="settings"]');
-    if (!navBtn) return;
-    if (visible) navBtn.dataset.updateBadge = 'true';
-    else delete navBtn.dataset.updateBadge;
+    const updateTabBtn = document.querySelector('#settings-tabs [data-settings-tab="update"]');
+    for (const el of [navBtn, updateTabBtn]) {
+        if (!el) continue;
+        if (visible) el.dataset.updateBadge = 'true';
+        else delete el.dataset.updateBadge;
+    }
 }
 
 function resetHostUpdateConfirm() {

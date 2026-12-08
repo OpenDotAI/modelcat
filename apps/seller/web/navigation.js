@@ -56,6 +56,25 @@
     const controls = new Map();
     for (const page of pages) {
         if ((!desktop && page.host) || (desktop && page.id === 'network')) continue;
+        if (host && page.id === 'settings') {
+            const catPill = document.createElement('button');
+            catPill.type = 'button';
+            catPill.id = 'sidebar-cat-pill';
+            catPill.className = 'sidebar-cat-pill';
+            catPill.dataset.state = 'unbound';
+            catPill.setAttribute('aria-label', '连接 CAT 账号');
+            const dot = document.createElement('span');
+            dot.className = 'sidebar-cat-dot';
+            dot.setAttribute('aria-hidden', 'true');
+            const label = document.createElement('span');
+            label.className = 'sidebar-cat-label';
+            label.textContent = '连接 CAT 账号';
+            const value = document.createElement('span');
+            value.className = 'sidebar-cat-value';
+            value.textContent = '去填 Key →';
+            catPill.append(dot, label, value);
+            footer.append(catPill);
+        }
         const forwardsToHost = !host && page.host && page.id !== 'overview';
         const control = document.createElement(forwardsToHost ? 'a' : 'button');
         if (forwardsToHost) control.href = 'tauri://localhost/vm.html?page=' + page.id;
