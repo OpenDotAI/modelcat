@@ -2175,7 +2175,7 @@ pub(crate) async fn refresh(State(app): State<Arc<App>>, Path(id): Path<String>)
     }
     if conn.is_claude_oauth() {
         let endpoints = app.claude_oauth_endpoints().await;
-        return match claude::ensure_fresh(&app, &id, true, &endpoints).await {
+        return match claude::ensure_fresh(&app, &id, Some(conn.key.as_str()), &endpoints).await {
             Ok(updated) => Json(updated.view_with_pool(Some(&app.connection_pool), crate::state::now())).into_response(),
             Err(err) => failure(StatusCode::BAD_REQUEST, format!("{err:#}")),
         };
@@ -2261,7 +2261,7 @@ async fn check_saved(app: &App, id: String) -> Result<Connection> {
     if connection.is_claude_oauth() {
         let endpoints = app.claude_oauth_endpoints().await;
         if connection.claude_oauth.is_some() {
-            connection = claude::ensure_fresh(app, &id, false, &endpoints).await?;
+            connection = claude::ensure_fresh(app, &id, None, &endpoints).await?;
         }
         let models = claude::discover_models(app, &connection, None).await?;
         let _guard = app.connection_setup.lock().await;
@@ -2270,16 +2270,15 @@ async fn check_saved(app: &App, id: String) -> Result<Connection> {
             .iter_mut()
             .find(|entry| entry.id == id)
             .context("连接已删除")?;
-        ensure!(same_settings(entry, &connection), "连接已变更，请重新检测");
+        entry.models = models;
         let was_private = entry.private_bridge_enabled;
-        connection.models = models;
-        *entry = connection.clone();
+        let updated = entry.clone();
         persist(&entries)?;
         drop(_guard);
         if was_private {
             app.private_offers_changed.notify_one();
         }
-        return Ok(connection);
+        return Ok(updated);
     }
     if connection.is_codex_oauth() {
         connection = codex::refresh_if_needed(app, &id, false).await?;
@@ -3837,7 +3836,7 @@ pub(crate) async fn sale_route(
     let config = app.config.read().await.clone();
     let pinned = if pinned.is_claude_oauth() && pinned.claude_oauth.is_some() {
         let endpoints = app.claude_oauth_endpoints().await;
-        claude::ensure_fresh(app, &pinned.id, false, &endpoints).await?
+        claude::ensure_fresh(app, &pinned.id, None, &endpoints).await?
     } else {
         pinned
     };
@@ -4453,7 +4452,7 @@ pub(crate) async fn private_route(
     }
     let pinned = if pinned.is_claude_oauth() && pinned.claude_oauth.is_some() {
         let endpoints = app.claude_oauth_endpoints().await;
-        claude::ensure_fresh(app, &pinned.id, false, &endpoints).await?
+        claude::ensure_fresh(app, &pinned.id, None, &endpoints).await?
     } else {
         pinned
     };
@@ -4789,6 +4788,39 @@ pub(crate) async fn proxy_pooled(
         let buffer = oauth && req_body["stream"] != true;
         let is_stream = !buffer && (oauth || req_body["stream"] == true);
 
+        // Refresh Claude OAuth credentials BEFORE resolving proxy / HTTP client / canary so a
+        // concurrently edited network_policy or base URL is always honored on the outbound call.
+        if claude_oauth && connection.claude_oauth.is_some() {
+            let endpoints = app.claude_oauth_endpoints().await;
+            match claude::ensure_fresh(&app, &connection.id, None, &endpoints).await {
+                Ok(fresh) => connection = fresh,
+                Err(err) => {
+                    let is_auth = claude::is_auth_refresh_error(&err);
+                    let kind = if is_auth {
+                        UpstreamErrorKind::AuthFailed
+                    } else {
+                        UpstreamErrorKind::ServerError
+                    };
+                    let status = if is_auth {
+                        StatusCode::UNAUTHORIZED
+                    } else {
+                        StatusCode::BAD_GATEWAY
+                    };
+                    app.connection_pool.record_error(
+                        &mut lease,
+                        kind,
+                        &format!("{err:#}"),
+                        has_more && !is_auth,
+                        now_ts,
+                    );
+                    pool_dirty = true;
+                    last_was_429 = false;
+                    last_err_response = Some(failure(status, err));
+                    continue;
+                }
+            }
+        }
+
         let route_res = async {
             let base = Url::parse(&connection.base)?;
             if matches!(connection.protocol, Protocol::Ollama) {
@@ -4952,38 +4984,17 @@ pub(crate) async fn proxy_pooled(
                 last_err_response = Some(failure(StatusCode::BAD_GATEWAY, err));
                 continue;
             }
-            if resource == "messages" {
-                claude::ensure_claude_code_system(&mut req_body);
-            }
-            if connection.claude_oauth.is_some() {
-                let endpoints = app.claude_oauth_endpoints().await;
-                match claude::ensure_fresh(&app, &connection.id, false, &endpoints).await {
-                    Ok(fresh) => connection = fresh,
-                    Err(err) => {
-                        let is_auth = claude::is_auth_refresh_error(&err);
-                        let kind = if is_auth {
-                            UpstreamErrorKind::AuthFailed
-                        } else {
-                            UpstreamErrorKind::ServerError
-                        };
-                        let status = if is_auth {
-                            StatusCode::UNAUTHORIZED
-                        } else {
-                            StatusCode::BAD_GATEWAY
-                        };
-                        app.connection_pool.record_error(
-                            &mut lease,
-                            kind,
-                            &format!("{err:#}"),
-                            has_more && !is_auth,
-                            now_ts,
-                        );
-                        pool_dirty = true;
-                        last_was_429 = false;
-                        last_err_response = Some(failure(status, err));
-                        continue;
-                    }
-                }
+            if matches!(resource, "messages" | "messages/count_tokens") {
+                let sid = connection
+                    .claude_oauth
+                    .as_ref()
+                    .map(claude::Credential::effective_session_id)
+                    .unwrap_or_default();
+                claude::ensure_claude_code_system(
+                    &mut req_body,
+                    &sid,
+                    resource == "messages/count_tokens",
+                );
             }
         }
 
@@ -4991,9 +5002,10 @@ pub(crate) async fn proxy_pooled(
         let payload_bytes = req_body.to_string().into_bytes();
         let bytes_out = payload_bytes.len() as u64;
 
-        let build_req = |conn: &Connection, bytes: Vec<u8>| {
+        let is_count_tokens = resource == "messages/count_tokens";
+        let build_req = |http_client: &Client, req_endpoint: &Url, conn: &Connection, bytes: Vec<u8>| {
             let mut req = if oauth {
-                codex::authorize(conn, http.post(endpoint.clone()))
+                codex::authorize(conn, http_client.post(req_endpoint.clone()))
             } else if claude_oauth {
                 let sid = conn
                     .claude_oauth
@@ -5001,15 +5013,19 @@ pub(crate) async fn proxy_pooled(
                     .map(claude::Credential::effective_session_id)
                     .unwrap_or_default();
                 claude::apply_claude_oauth_headers(
-                    http.post(endpoint.clone()),
+                    http_client.post(req_endpoint.clone()),
                     &conn.key,
                     &sid,
                     headers,
                     is_stream,
+                    is_count_tokens,
                 )
             } else {
-                conn.protocol
-                    .authenticate_with_headers(http.post(endpoint.clone()), &conn.key, headers)
+                conn.protocol.authenticate_with_headers(
+                    http_client.post(req_endpoint.clone()),
+                    &conn.key,
+                    headers,
+                )
             };
             if conn.protocol == Protocol::Ollama
                 && matches!(resource, "messages" | "messages/count_tokens")
@@ -5025,14 +5041,18 @@ pub(crate) async fn proxy_pooled(
             req
         };
 
-        let first_send = build_req(&connection, payload_bytes.clone()).send().await;
+        let first_send = build_req(&http, &endpoint, &connection, payload_bytes.clone())
+            .send()
+            .await;
         let send_result = match first_send {
             Ok(resp) if oauth && resp.status() == StatusCode::UNAUTHORIZED => {
                 // Single forced token refresh retry on the same Codex account before failover.
                 match codex::refresh_if_needed(&app, &connection.id, true).await {
                     Ok(refreshed) => {
                         connection = refreshed;
-                        build_req(&connection, payload_bytes).send().await
+                        build_req(&http, &endpoint, &connection, payload_bytes)
+                            .send()
+                            .await
                     }
                     Err(err) => {
                         app.connection_pool.record_error(
@@ -5057,24 +5077,97 @@ pub(crate) async fn proxy_pooled(
                     && connection.claude_oauth.is_some()
                     && resp.status() == StatusCode::UNAUTHORIZED =>
             {
+                let failed_token = connection.key.clone();
+                let old_policy = connection.network_policy.clone();
+                let old_base = connection.base.clone();
                 let endpoints = app.claude_oauth_endpoints().await;
-                match claude::ensure_fresh(&app, &connection.id, true, &endpoints).await {
+                match claude::ensure_fresh(&app, &connection.id, Some(&failed_token), &endpoints)
+                    .await
+                {
                     Ok(refreshed) => {
+                        let (retry_http, retry_endpoint) = if refreshed.network_policy != old_policy
+                            || refreshed.base != old_base
+                        {
+                            let retry_cfg = app.config.read().await.clone();
+                            let rebuilt = async {
+                                let new_ep = Url::parse(&refreshed.base)?.join(resource)?;
+                                let new_proxy = app
+                                    .resolve_effective_proxy_url(
+                                        &refreshed.network_policy,
+                                        &retry_cfg,
+                                    )
+                                    .await
+                                    .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+                                let new_canary = app
+                                    .proxy_clients
+                                    .client_for_resolved(new_proxy.clone(), false, true)
+                                    .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+                                app.proxy_clients
+                                    .verify_egress_canary(
+                                        &refreshed.network_policy,
+                                        &new_canary,
+                                        "claude",
+                                        new_ep.as_str(),
+                                        new_proxy.as_deref(),
+                                        None,
+                                        None,
+                                    )
+                                    .await
+                                    .map_err(|e| anyhow!(e))?;
+                                let new_http = app
+                                    .proxy_clients
+                                    .client_for_resolved(new_proxy, is_stream, true)
+                                    .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+                                Ok::<_, anyhow::Error>((new_http, new_ep))
+                            }
+                            .await;
+                            match rebuilt {
+                                Ok(pair) => pair,
+                                Err(err) => {
+                                    app.connection_pool.record_error(
+                                        &mut lease,
+                                        UpstreamErrorKind::ServerError,
+                                        &format!("{err:#}"),
+                                        has_more,
+                                        crate::state::now(),
+                                    );
+                                    pool_dirty = true;
+                                    last_was_429 = false;
+                                    last_err_response = Some(failure(StatusCode::BAD_GATEWAY, err));
+                                    continue;
+                                }
+                            }
+                        } else {
+                            (http.clone(), endpoint.clone())
+                        };
                         connection = refreshed;
-                        build_req(&connection, payload_bytes).send().await
+                        build_req(&retry_http, &retry_endpoint, &connection, payload_bytes)
+                            .send()
+                            .await
                     }
                     Err(err) => {
+                        let is_auth = claude::is_auth_refresh_error(&err);
+                        let kind = if is_auth {
+                            UpstreamErrorKind::AuthFailed
+                        } else {
+                            UpstreamErrorKind::ServerError
+                        };
+                        let status = if is_auth {
+                            StatusCode::UNAUTHORIZED
+                        } else {
+                            StatusCode::BAD_GATEWAY
+                        };
                         app.connection_pool.record_error(
                             &mut lease,
-                            UpstreamErrorKind::AuthFailed,
+                            kind,
                             &format!("{err:#}"),
-                            false,
+                            has_more && !is_auth,
                             crate::state::now(),
                         );
                         pool_dirty = true;
                         last_was_429 = false;
                         last_err_response = Some(failure(
-                            StatusCode::UNAUTHORIZED,
+                            status,
                             format!("Claude 令牌刷新失败：{err:#}"),
                         ));
                         continue;
@@ -5344,6 +5437,22 @@ pub(crate) async fn test_connection(
     };
 
     let started = Instant::now();
+    // Refresh Claude OAuth BEFORE resolving egress proxy/client so fresh credentials and any
+    // updated network_policy are consistently applied across IP probe and inference test.
+    let mut claude_pre_refresh: Option<Result<()>> = None;
+    if conn.protocol == Protocol::Messages && conn.is_claude_oauth() && conn.claude_oauth.is_some() {
+        let endpoints = app.claude_oauth_endpoints().await;
+        match claude::ensure_fresh(&app, &conn.id, None, &endpoints).await {
+            Ok(fresh) => {
+                conn = fresh;
+                claude_pre_refresh = Some(Ok(()));
+            }
+            Err(err) => {
+                claude_pre_refresh = Some(Err(err));
+            }
+        }
+    }
+
     let now_ts = crate::state::now();
     let egress_mode = egress_mode_str(&conn.network_policy.mode);
     let strict_egress_lock = conn.network_policy.strict_egress_lock;
@@ -5506,6 +5615,44 @@ pub(crate) async fn test_connection(
                 )
             }
         };
+    }
+
+    if let Some(Err(err)) = claude_pre_refresh {
+        let msg = format!("{err:#}");
+        let is_auth = claude::is_auth_refresh_error(&err);
+        let preview_proxy = match &conn.network_policy.mode {
+            EgressMode::CatRelay {
+                gateway_url,
+                region,
+                ..
+            } => Some(match region.as_deref().filter(|s| !s.is_empty()) {
+                Some(r) => format!("CAT 托管 · {gateway_url} ({r})"),
+                None => format!("CAT 托管 · {gateway_url}"),
+            }),
+            EgressMode::DedicatedProxy { proxy_url } => Some(redact_proxy_url(proxy_url)),
+            _ => None,
+        };
+        return build_report(
+            false,
+            if is_auth {
+                "auth_expired"
+            } else {
+                "proxy_unreachable"
+            },
+            preview_proxy,
+            if is_auth { None } else { Some(false) },
+            None,
+            None,
+            Some(false),
+            token_expires_at,
+            project,
+            model_tested,
+            None,
+            None,
+            cooldown_until,
+            retry_after_secs,
+            Some(msg),
+        );
     }
 
     let resolved_proxy = match app
@@ -5879,52 +6026,15 @@ pub(crate) async fn test_connection(
             }
         }
         Protocol::Messages if conn.is_claude_oauth() => {
-            if conn.claude_oauth.is_some() {
-                let endpoints = app.claude_oauth_endpoints().await;
-                match claude::ensure_fresh(&app, &conn.id, false, &endpoints).await {
-                    Ok(fresh) => {
-                        conn = fresh;
-                        token_valid = Some(true);
-                        token_expires_at = conn.claude_oauth.as_ref().map(|c| c.expires_at);
-                    }
-                    Err(err) => {
-                        let msg = format!("{err:#}");
-                        let is_auth = claude::is_auth_refresh_error(&err);
-                        token_valid = Some(false);
-                        if !is_auth {
-                            proxy_ok = Some(false);
-                        }
-                        return build_report(
-                            false,
-                            if is_auth {
-                                "auth_expired"
-                            } else {
-                                "proxy_unreachable"
-                            },
-                            egress_proxy,
-                            proxy_ok,
-                            egress_ip,
-                            proxy_latency_ms,
-                            token_valid,
-                            token_expires_at,
-                            project,
-                            model_tested,
-                            None,
-                            None,
-                            cooldown_until,
-                            retry_after_secs,
-                            Some(msg),
-                        );
-                    }
-                }
+            token_valid = Some(if conn.claude_oauth.is_some() {
+                true
             } else {
-                token_valid = Some(!conn.key.is_empty());
-            }
+                !conn.key.is_empty()
+            });
 
             if skip_inference {
                 ok = true;
                 status = "healthy";
-                proxy_ok = proxy_ok.or(Some(true));
             } else {
                 let model = model_tested
                     .clone()
@@ -5958,26 +6068,136 @@ pub(crate) async fn test_connection(
                     "stream": false,
                     "messages": [{"role": "user", "content": "Reply with OK."}]
                 });
-                claude::ensure_claude_code_system(&mut body);
                 let sid = conn
                     .claude_oauth
                     .as_ref()
                     .map(claude::Credential::effective_session_id)
                     .unwrap_or_default();
+                claude::ensure_claude_code_system(&mut body, &sid, false);
+                let send_claude_test = |http_client: &Client, ep: &Url, c: &Connection| {
+                    let s = c
+                        .claude_oauth
+                        .as_ref()
+                        .map(claude::Credential::effective_session_id)
+                        .unwrap_or_default();
+                    claude::apply_claude_oauth_headers(
+                        http_client.post(ep.clone()),
+                        &c.key,
+                        &s,
+                        None,
+                        false,
+                        false,
+                    )
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .timeout(Duration::from_secs(30))
+                    .json(&body)
+                    .send()
+                };
                 let req_start = Instant::now();
-                match claude::apply_claude_oauth_headers(
-                    http.post(endpoint),
-                    &conn.key,
-                    &sid,
-                    None,
-                    false,
-                )
-                .header(header::CONTENT_TYPE, "application/json")
-                .timeout(Duration::from_secs(30))
-                .json(&body)
-                .send()
-                .await
-                {
+                let first_resp = send_claude_test(&http, &endpoint, &conn).await;
+                let final_resp = match first_resp {
+                    Ok(resp)
+                        if resp.status() == StatusCode::UNAUTHORIZED
+                            && conn.claude_oauth.is_some() =>
+                    {
+                        let failed_token = conn.key.clone();
+                        let old_policy = conn.network_policy.clone();
+                        let old_base = conn.base.clone();
+                        let endpoints = app.claude_oauth_endpoints().await;
+                        match claude::ensure_fresh(
+                            &app,
+                            &conn.id,
+                            Some(&failed_token),
+                            &endpoints,
+                        )
+                        .await
+                        {
+                            Ok(refreshed) => {
+                                token_expires_at =
+                                    refreshed.claude_oauth.as_ref().map(|c| c.expires_at);
+                                let (retry_http, retry_ep) = if refreshed.network_policy
+                                    != old_policy
+                                    || refreshed.base != old_base
+                                {
+                                    let retry_cfg = app.config.read().await.clone();
+                                    let rebuilt = async {
+                                        let new_ep =
+                                            Url::parse(&refreshed.base)?.join("messages")?;
+                                        let new_proxy = app
+                                            .resolve_effective_proxy_url(
+                                                &refreshed.network_policy,
+                                                &retry_cfg,
+                                            )
+                                            .await
+                                            .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+                                        let new_http = app
+                                            .proxy_clients
+                                            .client_for_resolved(new_proxy, false, true)
+                                            .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+                                        Ok::<_, anyhow::Error>((new_http, new_ep))
+                                    }
+                                    .await;
+                                    match rebuilt {
+                                        Ok(pair) => pair,
+                                        Err(err) => {
+                                            return build_report(
+                                                false,
+                                                "proxy_unreachable",
+                                                egress_proxy,
+                                                Some(false),
+                                                egress_ip,
+                                                proxy_latency_ms,
+                                                token_valid,
+                                                token_expires_at,
+                                                project,
+                                                model_tested,
+                                                None,
+                                                None,
+                                                cooldown_until,
+                                                retry_after_secs,
+                                                Some(format!("{err:#}")),
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    (http.clone(), endpoint.clone())
+                                };
+                                conn = refreshed;
+                                send_claude_test(&retry_http, &retry_ep, &conn).await
+                            }
+                            Err(err) => {
+                                let is_auth = claude::is_auth_refresh_error(&err);
+                                token_valid = Some(false);
+                                if !is_auth {
+                                    proxy_ok = Some(false);
+                                }
+                                return build_report(
+                                    false,
+                                    if is_auth {
+                                        "auth_expired"
+                                    } else {
+                                        "proxy_unreachable"
+                                    },
+                                    egress_proxy,
+                                    proxy_ok,
+                                    egress_ip,
+                                    proxy_latency_ms,
+                                    token_valid,
+                                    token_expires_at,
+                                    project,
+                                    model_tested,
+                                    Some(StatusCode::UNAUTHORIZED.as_u16()),
+                                    Some(req_start.elapsed().as_millis() as u64),
+                                    cooldown_until,
+                                    retry_after_secs,
+                                    Some(format!("Claude 令牌刷新失败：{err:#}")),
+                                );
+                            }
+                        }
+                    }
+                    other => other,
+                };
+                match final_resp {
                     Ok(resp) => {
                         ttft_ms = Some(req_start.elapsed().as_millis() as u64);
                         proxy_ok = Some(true);
@@ -6590,6 +6810,24 @@ async fn forward(
     let claude_oauth = connection.is_claude_oauth();
     let buffer = oauth && body["stream"] != true;
     let is_stream = !buffer && (oauth || body["stream"] == true);
+    // Refresh Claude OAuth credentials BEFORE resolving proxy / HTTP client / canary so any
+    // updated network_policy or base URL is always honored on the outbound request.
+    let connection = if claude_oauth && connection.claude_oauth.is_some() {
+        let endpoints = app.claude_oauth_endpoints().await;
+        match claude::ensure_fresh(&app, &connection.id, None, &endpoints).await {
+            Ok(current) => current,
+            Err(error) => {
+                let status = if claude::is_auth_refresh_error(&error) {
+                    StatusCode::UNAUTHORIZED
+                } else {
+                    StatusCode::BAD_GATEWAY
+                };
+                return failure(status, error);
+            }
+        }
+    } else {
+        connection
+    };
     let config = app.config.read().await.clone();
     let route = async {
         let base = Url::parse(&connection.base)?;
@@ -6675,25 +6913,19 @@ async fn forward(
         {
             return failure(StatusCode::BAD_GATEWAY, err);
         }
-        if resource == "messages" {
-            claude::ensure_claude_code_system(&mut body);
+        if matches!(resource, "messages" | "messages/count_tokens") {
+            let sid = connection
+                .claude_oauth
+                .as_ref()
+                .map(claude::Credential::effective_session_id)
+                .unwrap_or_default();
+            claude::ensure_claude_code_system(
+                &mut body,
+                &sid,
+                resource == "messages/count_tokens",
+            );
         }
-        if connection.claude_oauth.is_some() {
-            let endpoints = app.claude_oauth_endpoints().await;
-            match claude::ensure_fresh(&app, &connection.id, false, &endpoints).await {
-                Ok(current) => current,
-                Err(error) => {
-                    let status = if claude::is_auth_refresh_error(&error) {
-                        StatusCode::UNAUTHORIZED
-                    } else {
-                        StatusCode::BAD_GATEWAY
-                    };
-                    return failure(status, error);
-                }
-            }
-        } else {
-            connection
-        }
+        connection
     } else {
         connection
     };
@@ -6718,9 +6950,10 @@ async fn forward(
     let ws_endpoint = endpoint.clone();
     let ws_conn_id = connection.id.clone();
     let ws_pool = Arc::clone(&app.connection_pool);
-    let build_forward_request = |conn: &Connection, payload: Vec<u8>| {
+    let is_count_tokens = resource == "messages/count_tokens";
+    let build_forward_request = |http_client: &Client, req_endpoint: &Url, conn: &Connection, payload: Vec<u8>| {
         let mut req = if oauth {
-            codex::authorize(conn, client.post(endpoint.clone()))
+            codex::authorize(conn, http_client.post(req_endpoint.clone()))
         } else if claude_oauth {
             let sid = conn
                 .claude_oauth
@@ -6728,15 +6961,16 @@ async fn forward(
                 .map(claude::Credential::effective_session_id)
                 .unwrap_or_default();
             claude::apply_claude_oauth_headers(
-                client.post(endpoint.clone()),
+                http_client.post(req_endpoint.clone()),
                 &conn.key,
                 &sid,
                 incoming_headers.as_ref(),
                 is_stream,
+                is_count_tokens,
             )
         } else {
             conn.protocol.authenticate_with_headers(
-                client.post(endpoint.clone()),
+                http_client.post(req_endpoint.clone()),
                 &conn.key,
                 incoming_headers.as_ref(),
             )
@@ -6756,8 +6990,11 @@ async fn forward(
     };
     let retry_bytes = (claude_oauth && connection.claude_oauth.is_some()).then(|| bytes.clone());
     let retry_conn_id = connection.id.clone();
+    let retry_failed_token = connection.key.clone();
+    let retry_old_policy = connection.network_policy.clone();
+    let retry_old_base = connection.base.clone();
     let retry_app = Arc::clone(&app);
-    let request = build_forward_request(&connection, bytes);
+    let request = build_forward_request(&client, &endpoint, &connection, bytes);
     trace_response(app, record, trace, async move {
         if oauth {
             match codex::open_ws_sse_stream_with_observer(
@@ -6811,15 +7048,79 @@ async fn forward(
                     && retry_bytes.is_some() =>
             {
                 let endpoints = retry_app.claude_oauth_endpoints().await;
-                match claude::ensure_fresh(&retry_app, &retry_conn_id, true, &endpoints).await {
+                match claude::ensure_fresh(
+                    &retry_app,
+                    &retry_conn_id,
+                    Some(&retry_failed_token),
+                    &endpoints,
+                )
+                .await
+                {
                     Ok(refreshed) => {
-                        build_forward_request(&refreshed, retry_bytes.unwrap_or_default())
-                            .send()
-                            .await
+                        let (retry_client, retry_endpoint) = if refreshed.network_policy
+                            != retry_old_policy
+                            || refreshed.base != retry_old_base
+                        {
+                            let retry_cfg = retry_app.config.read().await.clone();
+                            let rebuilt = async {
+                                let new_ep = Url::parse(&refreshed.base)?.join(resource)?;
+                                let new_proxy = retry_app
+                                    .resolve_effective_proxy_url(
+                                        &refreshed.network_policy,
+                                        &retry_cfg,
+                                    )
+                                    .await
+                                    .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+                                let new_canary = retry_app
+                                    .proxy_clients
+                                    .client_for_resolved(new_proxy.clone(), false, true)
+                                    .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+                                retry_app
+                                    .proxy_clients
+                                    .verify_egress_canary(
+                                        &refreshed.network_policy,
+                                        &new_canary,
+                                        "claude",
+                                        new_ep.as_str(),
+                                        new_proxy.as_deref(),
+                                        None,
+                                        None,
+                                    )
+                                    .await
+                                    .map_err(|e| anyhow!(e))?;
+                                let new_client = retry_app
+                                    .proxy_clients
+                                    .client_for_resolved(new_proxy, is_stream, true)
+                                    .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+                                Ok::<_, anyhow::Error>((new_client, new_ep))
+                            }
+                            .await;
+                            match rebuilt {
+                                Ok(pair) => pair,
+                                Err(err) => {
+                                    return Ok(failure(StatusCode::BAD_GATEWAY, err));
+                                }
+                            }
+                        } else {
+                            (client.clone(), endpoint.clone())
+                        };
+                        build_forward_request(
+                            &retry_client,
+                            &retry_endpoint,
+                            &refreshed,
+                            retry_bytes.unwrap_or_default(),
+                        )
+                        .send()
+                        .await
                     }
                     Err(err) => {
+                        let status = if claude::is_auth_refresh_error(&err) {
+                            StatusCode::UNAUTHORIZED
+                        } else {
+                            StatusCode::BAD_GATEWAY
+                        };
                         return Ok(failure(
-                            StatusCode::UNAUTHORIZED,
+                            status,
                             format!("Claude 令牌刷新失败：{err:#}"),
                         ));
                     }

@@ -1362,6 +1362,10 @@
     let catRelayLoadSeq = 0;
     let catRelayLoaded = false;
     let drawerSavedCatRegion = '';
+    let drawerSavedCatGatewayUrl = '';
+    let drawerSavedCatAccountSlot = '';
+    let drawerSavedStrictLock = null;
+    let drawerSavedEgressMode = '';
     let drawerUserPickedRegion = '';
     let editingHasLegacyCatKey = false;
     let drawerCatQuickOpen = false;
@@ -1819,7 +1823,11 @@
         const mode = policy?.mode || defaultMode;
         egressModeUserTouched = false;
         editingHasLegacyCatKey = Boolean(hasCatRelayKey);
+        drawerSavedEgressMode = mode;
+        drawerSavedStrictLock = typeof policy?.strict_egress_lock === 'boolean' ? policy.strict_egress_lock : null;
         drawerSavedCatRegion = mode === 'cat_relay' ? String(policy?.region || '').trim().toLowerCase() : '';
+        drawerSavedCatGatewayUrl = mode === 'cat_relay' ? String(policy?.gateway_url || '').trim() : '';
+        drawerSavedCatAccountSlot = mode === 'cat_relay' ? String(policy?.account_slot || '').trim() : '';
         drawerUserPickedRegion = '';
         drawerCatQuickOpen = false;
         policyUserExpanded = false;
@@ -1840,16 +1848,29 @@
 
     function readNetworkPolicy() {
         const mode = egressModeSelect.value || 'inherit_workspace';
+        let strictLock;
+        if (mode === 'direct') {
+            strictLock = (editing && drawerSavedEgressMode === 'direct' && drawerSavedStrictLock !== null)
+                ? drawerSavedStrictLock
+                : false;
+        } else if (mode === 'inherit_workspace') {
+            strictLock = (editing && drawerSavedStrictLock !== null)
+                ? drawerSavedStrictLock
+                : Boolean(strictLockInput.checked);
+        } else {
+            strictLock = Boolean(strictLockInput.checked);
+        }
         const policy = {
             mode,
-            strict_egress_lock: (mode === 'direct' || mode === 'inherit_workspace') ? false : Boolean(strictLockInput.checked),
+            strict_egress_lock: strictLock,
         };
         if (mode === 'dedicated_proxy') {
             policy.proxy_url = normalizeProxyUrl(proxyUrlInput.value);
         } else if (mode === 'cat_relay') {
-            policy.gateway_url = '';
+            policy.gateway_url = drawerSavedCatGatewayUrl || '';
             const region = catRegionSelect.value.trim().toLowerCase() || drawerSavedCatRegion;
             if (region) policy.region = region;
+            if (drawerSavedCatAccountSlot) policy.account_slot = drawerSavedCatAccountSlot;
         }
         const probe = ipProbeInput.value.trim();
         if (probe) policy.ip_probe_url = probe;
@@ -2259,6 +2280,9 @@
     async function submitClaudeComplete() {
         const attempt = claudeAttempt;
         if (!attempt?.id || !claudeCompleteAuth) return;
+        // Never abort an in-flight completion on double-Enter / double-click, which would
+        // burn a single-use Anthropic authorization code.
+        if (attempt.completeController) return;
         const code = claudeCodeInput?.value?.trim() || '';
         formError.textContent = '';
         if (!code) {
@@ -2266,7 +2290,6 @@
             claudeCodeInput?.focus();
             return;
         }
-        attempt.completeController?.abort();
         const controller = new AbortController();
         attempt.completeController = controller;
         const prevText = claudeCompleteAuth.textContent;
@@ -3486,6 +3509,7 @@
                 ?? value.usageMetadata?.candidatesTokenCount
                 ?? tokens;
             limited ||= value.stop_reason === 'max_tokens'
+                || value.delta?.stop_reason === 'max_tokens'
                 || value.choices?.[0]?.finish_reason === 'length'
                 || value.incomplete_details?.reason === 'max_output_tokens'
                 || value.candidates?.[0]?.finishReason === 'MAX_TOKENS';
