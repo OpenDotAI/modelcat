@@ -262,6 +262,13 @@
         return String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
     }
 
+    function isPinnedClaudeModel(model) {
+        return model.startsWith('connection/')
+            || model.startsWith('cat/')
+            || model.startsWith('my/')
+            || model.startsWith('pin/');
+    }
+
     function buildRemoteShellCommand(apiKey) {
         const dir = projectDirInput.value.trim();
         const origin = location.origin.replace(/\/+$/, '') + (window.MODELCAT_BASE_PATH || '');
@@ -288,11 +295,12 @@
                 'ANTHROPIC_BASE_URL=' + shellQuote(origin),
             ];
             if (model) {
-                if (model.startsWith('connection/')) {
+                const pinned = isPinnedClaudeModel(model);
+                if (pinned) {
                     cmd.push('ANTHROPIC_DEFAULT_HAIKU_MODEL=' + shellQuote(model));
                 }
                 cmd.push('ANTHROPIC_MODEL=' + shellQuote(model));
-                if (model.startsWith('connection/')) {
+                if (pinned) {
                     cmd.push('ANTHROPIC_SMALL_FAST_MODEL=' + shellQuote(model));
                 }
             }
@@ -894,6 +902,7 @@
 
         const pooledMap = new Map();
         const pinnedItems = [];
+        const legacyIdMap = new Map();
 
         for (const conn of matchingDirect) {
             const oauth = isOAuthConn(conn);
@@ -908,6 +917,12 @@
                     : String(model.name || '')
                 ).trim();
                 if (!rawName) continue;
+                const legacyId = String(model.id || '').trim();
+                const cliModel = String(model.cli_model || legacyId).trim();
+                if (!cliModel) continue;
+                if (legacyId && legacyId !== cliModel) {
+                    legacyIdMap.set(legacyId, cliModel);
+                }
                 const entry = pooledMap.get(rawName) || {
                     count: 0,
                     hasOAuth: false,
@@ -916,7 +931,7 @@
                     hasHealthy: false,
                     hasNonAuthFailed: false,
                     singleLabel: conn.label || '',
-                    singleModelId: model.id,
+                    singleModelId: cliModel,
                 };
                 entry.count += 1;
                 if (oauth) entry.hasOAuth = true;
@@ -926,12 +941,12 @@
                 if (nonAuthFailedConn) entry.hasNonAuthFailed = true;
                 if (entry.count === 1) {
                     entry.singleLabel = conn.label || '';
-                    entry.singleModelId = model.id;
+                    entry.singleModelId = cliModel;
                 }
                 pooledMap.set(rawName, entry);
 
                 pinnedItems.push({
-                    value: model.id,
+                    value: cliModel,
                     label: rawName + ' · ' + conn.label + '（固定单号）',
                 });
             }
@@ -1019,18 +1034,22 @@
             const catHealthy = (conn.pool_health?.status || 'healthy') === 'healthy';
             for (const model of conn.models || []) {
                 if (!catModelMatchesTool(model, tool) || !isCatModelUsable(model)) continue;
-                const id = String(model.id || '').trim();
-                if (!id) continue;
+                const legacyId = String(model.id || '').trim();
+                const cliModel = String(model.cli_model || legacyId).trim();
+                if (!cliModel) continue;
+                if (legacyId && legacyId !== cliModel) {
+                    legacyIdMap.set(legacyId, cliModel);
+                }
                 if (isCatSelfFree(model)) {
                     const displayName = String(model.invoke_model || model.name || '').trim();
                     if (!displayName) continue;
                     selfFreeNameCounts.set(displayName, (selfFreeNameCounts.get(displayName) || 0) + 1);
-                    catSelfFreeRaw.push({ value: id, displayName, connLabel: conn.label || 'CAT 平台', hasHealthy: catHealthy });
+                    catSelfFreeRaw.push({ value: cliModel, displayName, connLabel: conn.label || 'CAT 平台', hasHealthy: catHealthy });
                 } else {
                     const displayName = String(model.name || model.invoke_model || '').trim();
                     if (!displayName) continue;
                     paidNameCounts.set(displayName, (paidNameCounts.get(displayName) || 0) + 1);
-                    catPaidRaw.push({ value: id, displayName, connLabel: conn.label || 'CAT 平台', hasHealthy: catHealthy });
+                    catPaidRaw.push({ value: cliModel, displayName, connLabel: conn.label || 'CAT 平台', hasHealthy: catHealthy });
                 }
             }
         }
@@ -1067,6 +1086,7 @@
             catSelfFreeItems,
             catPaidItems,
             pinnedItems: filteredPinnedItems,
+            legacyIdMap,
         };
     }
 
@@ -1138,6 +1158,7 @@
             catSelfFreeItems,
             catPaidItems,
             pinnedItems,
+            legacyIdMap,
         } = buildModelGroups(latestSnapshot, activeTool);
         latestAccountStats = stats;
         latestPooledItems = pooledItems;
@@ -1221,12 +1242,24 @@
         const firstHealthyPooled = pooledItems.find(item => item.hasHealthy);
         const firstHealthyCatSelfFree = catSelfFreeItems.find(item => item.hasHealthy) || catSelfFreeItems[0];
         const firstFallbackPooled = pooledItems.find(item => item.hasNonAuthFailed) || pooledItems[0];
-        if (previous && allValues.has(previous)) {
-            modelSelect.value = previous;
+        const migratedPrevious = previous && !allValues.has(previous)
+            ? (legacyIdMap.get(previous) || previous)
+            : previous;
+        const migratedSaved = saved && saved !== AUTO_MODEL_SENTINEL && !allValues.has(saved)
+            ? (legacyIdMap.get(saved) || saved)
+            : saved;
+        if (migratedPrevious && allValues.has(migratedPrevious)) {
+            modelSelect.value = migratedPrevious;
+            if (migratedPrevious !== previous) {
+                writeStorage(storageKey, migratedPrevious);
+            }
         } else if (saved === AUTO_MODEL_SENTINEL && includeAuto && allValues.has('')) {
             modelSelect.value = '';
-        } else if (saved && saved !== AUTO_MODEL_SENTINEL && allValues.has(saved)) {
-            modelSelect.value = saved;
+        } else if (migratedSaved && migratedSaved !== AUTO_MODEL_SENTINEL && allValues.has(migratedSaved)) {
+            modelSelect.value = migratedSaved;
+            if (migratedSaved !== saved) {
+                writeStorage(storageKey, migratedSaved);
+            }
         } else if (firstHealthyPooled) {
             modelSelect.value = firstHealthyPooled.value;
         } else if (firstHealthyCatSelfFree) {

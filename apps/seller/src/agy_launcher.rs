@@ -424,6 +424,16 @@ pub fn build_codex_launch_plan(
     })
 }
 
+/// Returns true when a Claude Code model identifier targets a pinned connection or
+/// CAT Platform route (as opposed to a bare/pooled local Anthropic model), so
+/// background Haiku / small-fast helper calls must also be pinned to the same route.
+pub fn is_pinned_claude_model(model: &str) -> bool {
+    model.starts_with("connection/")
+        || model.starts_with("cat/")
+        || model.starts_with("my/")
+        || model.starts_with("pin/")
+}
+
 /// Construct an ephemeral Claude Code CLI launch plan using session-scoped
 /// `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` environment variables (with
 /// `ANTHROPIC_API_KEY` explicitly unset to prevent auth conflicts).
@@ -456,7 +466,7 @@ pub fn build_claude_launch_plan(
     );
     if let Some(m) = validated.model {
         env.insert("ANTHROPIC_MODEL".to_string(), m.to_string());
-        if m.starts_with("connection/") {
+        if is_pinned_claude_model(m) {
             env.insert("ANTHROPIC_DEFAULT_HAIKU_MODEL".to_string(), m.to_string());
             env.insert("ANTHROPIC_SMALL_FAST_MODEL".to_string(), m.to_string());
         }
@@ -2116,7 +2126,7 @@ mod tests {
             &project,
             "http://127.0.0.1:19701///",
             secret,
-            Some("my/claude-sonnet-4-5"),
+            Some("claude-sonnet-4-5"),
             &["--print".to_string(), "explain 'diff'".to_string()],
         )
         .unwrap();
@@ -2135,7 +2145,7 @@ mod tests {
         );
         assert_eq!(
             plan.env.get("ANTHROPIC_MODEL").map(String::as_str),
-            Some("my/claude-sonnet-4-5")
+            Some("claude-sonnet-4-5")
         );
         assert_eq!(
             plan.env
@@ -2150,7 +2160,7 @@ mod tests {
             vec![
                 "claude",
                 "--model",
-                "my/claude-sonnet-4-5",
+                "claude-sonnet-4-5",
                 "--print",
                 "explain 'diff'",
             ]
@@ -2168,12 +2178,12 @@ mod tests {
             .contains("ANTHROPIC_BASE_URL='http://127.0.0.1:19701'"));
         assert!(plan
             .shell_command
-            .contains("ANTHROPIC_MODEL='my/claude-sonnet-4-5'"));
+            .contains("ANTHROPIC_MODEL='claude-sonnet-4-5'"));
         assert!(plan
             .shell_command
             .contains("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1'"));
         assert!(plan.shell_command.contains(
-            "claude --model 'my/claude-sonnet-4-5' '--print' 'explain '\\''diff'\\'''"
+            "claude --model 'claude-sonnet-4-5' '--print' 'explain '\\''diff'\\'''"
         ));
 
         // Display command masks the secret and NEVER leaks any part of api_key.
@@ -2185,7 +2195,7 @@ mod tests {
             .contains("ANTHROPIC_BASE_URL='http://127.0.0.1:19701'"));
         assert!(plan
             .display_command
-            .contains("ANTHROPIC_MODEL='my/claude-sonnet-4-5'"));
+            .contains("ANTHROPIC_MODEL='claude-sonnet-4-5'"));
         assert!(plan
             .display_command
             .contains("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1'"));
@@ -2193,36 +2203,58 @@ mod tests {
         assert!(!plan.display_command.contains("mc-claude"));
         assert!(!plan.settings_json.contains(secret));
 
-        // Pinned connection/* models also route background Haiku / small-fast helper calls.
-        let pinned_model = "connection/cat1/deadbeef";
-        let pinned_plan = build_claude_launch_plan(
+        // Pooled local models also leave Haiku / small-fast unpinned.
+        let pooled_plan = build_claude_launch_plan(
             &project,
             "http://127.0.0.1:19701",
             secret,
-            Some(pinned_model),
+            Some("pool/claude-sonnet-4-5"),
             &[],
         )
         .unwrap();
-        assert_eq!(
-            pinned_plan
-                .env
-                .get("ANTHROPIC_DEFAULT_HAIKU_MODEL")
-                .map(String::as_str),
-            Some(pinned_model)
-        );
-        assert_eq!(
-            pinned_plan
-                .env
-                .get("ANTHROPIC_SMALL_FAST_MODEL")
-                .map(String::as_str),
-            Some(pinned_model)
-        );
-        assert!(pinned_plan
-            .shell_command
-            .contains("ANTHROPIC_DEFAULT_HAIKU_MODEL='connection/cat1/deadbeef'"));
-        assert!(pinned_plan
-            .shell_command
-            .contains("ANTHROPIC_SMALL_FAST_MODEL='connection/cat1/deadbeef'"));
+        assert!(!pooled_plan.env.contains_key("ANTHROPIC_DEFAULT_HAIKU_MODEL"));
+        assert!(!pooled_plan.env.contains_key("ANTHROPIC_SMALL_FAST_MODEL"));
+
+        // Pinned / CAT models (my/*, cat/*, pin/*, and legacy connection/*) all pin
+        // background Haiku / small-fast helper calls to the same routed model.
+        for pinned_model in [
+            "my/claude-sonnet-4-6",
+            "cat/claude-sonnet-4-6",
+            "cat/main/claude-sonnet-4-6",
+            "pin/work-claude/claude-sonnet-4-6",
+            "connection/cat1/deadbeef",
+        ] {
+            let pinned_plan = build_claude_launch_plan(
+                &project,
+                "http://127.0.0.1:19701",
+                secret,
+                Some(pinned_model),
+                &[],
+            )
+            .unwrap();
+            assert_eq!(
+                pinned_plan
+                    .env
+                    .get("ANTHROPIC_DEFAULT_HAIKU_MODEL")
+                    .map(String::as_str),
+                Some(pinned_model),
+                "expected Haiku model pin for {pinned_model}"
+            );
+            assert_eq!(
+                pinned_plan
+                    .env
+                    .get("ANTHROPIC_SMALL_FAST_MODEL")
+                    .map(String::as_str),
+                Some(pinned_model),
+                "expected small-fast model pin for {pinned_model}"
+            );
+            assert!(pinned_plan
+                .shell_command
+                .contains(&format!("ANTHROPIC_DEFAULT_HAIKU_MODEL='{pinned_model}'")));
+            assert!(pinned_plan
+                .shell_command
+                .contains(&format!("ANTHROPIC_SMALL_FAST_MODEL='{pinned_model}'")));
+        }
     }
 
     #[test]

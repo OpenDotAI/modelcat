@@ -1943,6 +1943,23 @@ async fn models(State(app): State<Arc<App>>) -> Response {
         public_ids.remove(&route);
         public_ids.insert(name);
     }
+    let readable = connections::saved()
+        .map(|entries| connections::compute_readable_aliases(&entries))
+        .ok();
+    let public_ids: std::collections::BTreeSet<String> = public_ids
+        .into_iter()
+        .map(|id| {
+            if connections::is_model_id(&id) {
+                readable
+                    .as_ref()
+                    .and_then(|map| map.alias_for_id(&id))
+                    .map(str::to_owned)
+                    .unwrap_or(id)
+            } else {
+                id
+            }
+        })
+        .collect();
     let models: Vec<_> = public_ids.into_iter()
         .map(|id| json!({"id":id,"object":"model","owned_by":"local"}))
         .collect();
@@ -2024,17 +2041,31 @@ async fn launcher_set_preferred(
     }
 }
 
+fn normalize_launcher_model(model: Option<&str>, expected_wire: &str) -> Option<String> {
+    let raw = model?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if connections::is_model_id(raw) {
+        if let Some(readable) = connections::readable_alias_for_id_and_wire(raw, expected_wire) {
+            return Some(readable);
+        }
+    }
+    Some(raw.to_owned())
+}
+
 async fn launcher_agy_preview(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
     Json(req): Json<crate::agy_launcher::AgyLaunchRequest>,
 ) -> Response {
     let base_url = launcher_base_url(&headers);
+    let model = normalize_launcher_model(req.model.as_deref(), "gemini");
     match crate::agy_launcher::build_launch_plan(
         std::path::Path::new(&req.project_dir),
         &base_url,
         &app.api_token,
-        req.model.as_deref(),
+        model.as_deref(),
         &req.extra_args,
     ) {
         Ok(plan) => ([("cache-control", "no-store")], Json(plan)).into_response(),
@@ -2048,11 +2079,12 @@ async fn launcher_agy_launch(
     Json(req): Json<crate::agy_launcher::AgyLaunchRequest>,
 ) -> Response {
     let base_url = launcher_base_url(&headers);
+    let model = normalize_launcher_model(req.model.as_deref(), "gemini");
     let plan = match crate::agy_launcher::build_launch_plan(
         std::path::Path::new(&req.project_dir),
         &base_url,
         &app.api_token,
-        req.model.as_deref(),
+        model.as_deref(),
         &req.extra_args,
     ) {
         Ok(plan) => plan,
@@ -2078,11 +2110,12 @@ async fn launcher_codex_preview(
     Json(req): Json<crate::agy_launcher::AgyLaunchRequest>,
 ) -> Response {
     let base_url = launcher_base_url(&headers);
+    let model = normalize_launcher_model(req.model.as_deref(), "responses");
     match crate::agy_launcher::build_codex_launch_plan(
         std::path::Path::new(&req.project_dir),
         &base_url,
         &app.api_token,
-        req.model.as_deref(),
+        model.as_deref(),
         &req.extra_args,
     ) {
         Ok(plan) => ([("cache-control", "no-store")], Json(plan)).into_response(),
@@ -2096,11 +2129,12 @@ async fn launcher_codex_launch(
     Json(req): Json<crate::agy_launcher::AgyLaunchRequest>,
 ) -> Response {
     let base_url = launcher_base_url(&headers);
+    let model = normalize_launcher_model(req.model.as_deref(), "responses");
     let plan = match crate::agy_launcher::build_codex_launch_plan(
         std::path::Path::new(&req.project_dir),
         &base_url,
         &app.api_token,
-        req.model.as_deref(),
+        model.as_deref(),
         &req.extra_args,
     ) {
         Ok(plan) => plan,
@@ -2126,11 +2160,12 @@ async fn launcher_claude_preview(
     Json(req): Json<crate::agy_launcher::AgyLaunchRequest>,
 ) -> Response {
     let base_url = launcher_base_url(&headers);
+    let model = normalize_launcher_model(req.model.as_deref(), "messages");
     match crate::agy_launcher::build_claude_launch_plan(
         std::path::Path::new(&req.project_dir),
         &base_url,
         &app.api_token,
-        req.model.as_deref(),
+        model.as_deref(),
         &req.extra_args,
     ) {
         Ok(plan) => ([("cache-control", "no-store")], Json(plan)).into_response(),
@@ -2144,11 +2179,12 @@ async fn launcher_claude_launch(
     Json(req): Json<crate::agy_launcher::AgyLaunchRequest>,
 ) -> Response {
     let base_url = launcher_base_url(&headers);
+    let model = normalize_launcher_model(req.model.as_deref(), "messages");
     let plan = match crate::agy_launcher::build_claude_launch_plan(
         std::path::Path::new(&req.project_dir),
         &base_url,
         &app.api_token,
-        req.model.as_deref(),
+        model.as_deref(),
         &req.extra_args,
     ) {
         Ok(plan) => plan,
@@ -2299,6 +2335,9 @@ async fn local_proxy_with_trace(
             .await;
         }
         return connections::proxy(app, id, uri.path(), Some(&headers), request).await;
+    }
+    if let Some(id) = connections::resolve_readable_alias_for_path(model, uri.path()) {
+        return connections::proxy(app, &id, uri.path(), Some(&headers), request).await;
     }
     if uri.path() == "/v1/chat/completions" {
         return claude_error(StatusCode::NOT_FOUND, "select a Chat Completions connection");
