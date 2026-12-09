@@ -340,6 +340,21 @@ pub fn normalize_region(raw: Option<&str>) -> Result<Option<String>, String> {
     Ok(Some(lower))
 }
 
+/// Validate and normalize an optional CAT egress seat ID (e.g. `"es_abc123"`).
+pub fn normalize_seat_id(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.len() > 128
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(format!("无效的 CAT 出口席位标识：{trimmed:?}"));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
 /// Build the authenticated CAT relay WebSocket URL for a given `target` (`host:port`).
 pub fn build_tunnel_ws_url(
     gateway_url: &str,
@@ -373,7 +388,43 @@ struct RelayKey {
     gateway_url: String,
     token_sha256: [u8; 32],
     region: Option<String>,
+    seat_id: Option<String>,
     account_slot: Option<String>,
+}
+
+/// Typed error returned by detailed proxy resolution so HTTP endpoints can preserve
+/// structured fail-closed seat-policy (`403`) vs node-offline (`503`) vs auth (`401`) errors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EnsureProxyError {
+    SeatForbidden {
+        code: Option<String>,
+        message: String,
+    },
+    NodeUnavailable {
+        code: String,
+        message: String,
+    },
+    AuthFailed {
+        status: u16,
+        message: String,
+    },
+    Other(String),
+}
+
+impl EnsureProxyError {
+    pub fn into_user_message(self) -> String {
+        match self {
+            // Preserve CAT's exact seat-policy message verbatim (never prefix with API key auth error).
+            Self::SeatForbidden { message, .. } => message,
+            Self::NodeUnavailable { code, message } => {
+                format!("CAT 专属出口节点离线（{code}）：{message}")
+            }
+            Self::AuthFailed { status, message } => {
+                format!("CAT 出口配置鉴权失败（HTTP {status}）：{message}")
+            }
+            Self::Other(msg) => msg,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -610,6 +661,77 @@ impl CatRelayManager {
         }
     }
 
+    /// Immediately stop and evict cached WSS bridges and `anytls` seats matching
+    /// `(gateway_url, token)` for a specific `seat_id` without disconnecting healthy sibling seats.
+    pub fn invalidate_seat(&self, gateway_url: &str, token: &str, seat_id: &str) {
+        let Ok(normalized_gateway) = validate_gateway_url(gateway_url) else {
+            return;
+        };
+        let Ok(Some(normalized_seat_id)) = normalize_seat_id(Some(seat_id)) else {
+            return;
+        };
+        let token_trimmed = token.trim();
+        if token_trimmed.is_empty() {
+            return;
+        }
+        let token_sha256: [u8; 32] = Sha256::digest(token_trimmed.as_bytes()).into();
+        let next_epoch = self.invalidation_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        {
+            let mut inv = self
+                .invalidated_tokens
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            inv.insert((normalized_gateway.clone(), token_sha256), next_epoch);
+        }
+
+        {
+            let mut guard = self.bridges.lock().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<RelayKey> = guard
+                .keys()
+                .filter(|key| {
+                    key.gateway_url == normalized_gateway
+                        && key.token_sha256 == token_sha256
+                        && key.seat_id.as_deref() == Some(normalized_seat_id.as_str())
+                })
+                .cloned()
+                .collect();
+            for key in keys {
+                if let Some(entry) = guard.remove(&key) {
+                    let _ = entry.shutdown.send(true);
+                    entry.accept_task.abort();
+                }
+            }
+        }
+
+        let mut seats_to_stop = Vec::new();
+        {
+            let mut guard = self.anytls_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<RelayKey> = guard
+                .iter()
+                .filter(|(key, entry)| {
+                    key.gateway_url == normalized_gateway
+                        && key.token_sha256 == token_sha256
+                        && (key.seat_id.as_deref() == Some(normalized_seat_id.as_str())
+                            || entry.seat_key.seat_id() == normalized_seat_id.as_str())
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in keys {
+                if let Some(removed) = guard.remove(&key) {
+                    if !seats_to_stop.contains(&removed.seat_key) {
+                        seats_to_stop.push(removed.seat_key);
+                    }
+                }
+            }
+            if !seats_to_stop.is_empty() {
+                guard.retain(|_, entry| !seats_to_stop.contains(&entry.seat_key));
+            }
+        }
+        for seat_key in seats_to_stop {
+            self.singbox.stop_by_key(&seat_key);
+        }
+    }
+
     /// Return a cached (or newly bound) loopback proxy URL (`http://127.0.0.1:<port>`)
     /// keyed by `(gateway_url, token_sha256, region, account_slot)`.
     ///
@@ -642,11 +764,13 @@ impl CatRelayManager {
             gateway_url,
             token,
             region,
+            None,
             account_slot,
             node_id,
             false,
         )
         .await
+        .map_err(EnsureProxyError::into_user_message)
     }
 
     /// Same as [`ensure_proxy_with_node`], but ALWAYS bypasses the 60s profile cache
@@ -663,6 +787,32 @@ impl CatRelayManager {
             gateway_url,
             token,
             region,
+            None,
+            account_slot,
+            node_id,
+            true,
+        )
+        .await
+        .map_err(EnsureProxyError::into_user_message)
+    }
+
+    /// Fresh live `/market/api/egress/profile` probe with optional `seat_id` targeting,
+    /// returning a structured [`EnsureProxyError`] so callers can distinguish `403` seat-policy
+    /// rejections from `503` offline nodes and `401` API key auth failures.
+    pub async fn ensure_proxy_with_node_and_seat_fresh_detailed(
+        &self,
+        gateway_url: &str,
+        token: &str,
+        region: Option<&str>,
+        seat_id: Option<&str>,
+        account_slot: Option<&str>,
+        node_id: Option<&str>,
+    ) -> Result<String, EnsureProxyError> {
+        self.ensure_proxy_with_node_inner(
+            gateway_url,
+            token,
+            region,
+            seat_id,
             account_slot,
             node_id,
             true,
@@ -670,18 +820,27 @@ impl CatRelayManager {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn ensure_proxy_with_node_inner(
         &self,
         gateway_url: &str,
         token: &str,
         region: Option<&str>,
+        seat_id: Option<&str>,
         account_slot: Option<&str>,
         node_id: Option<&str>,
         force_refresh: bool,
-    ) -> Result<String, String> {
+    ) -> Result<String, EnsureProxyError> {
         let start_gen = self.generation.load(Ordering::Acquire);
-        let (key, normalized_gateway, normalized_region, token_trimmed, normalized_slot) =
-            Self::prepare_key(gateway_url, token, region, account_slot)?;
+        let (
+            key,
+            normalized_gateway,
+            normalized_region,
+            normalized_seat_id,
+            token_trimmed,
+            normalized_slot,
+        ) = Self::prepare_key(gateway_url, token, region, seat_id, account_slot)
+            .map_err(EnsureProxyError::Other)?;
         let start_inv = self.token_invalidation_epoch(&normalized_gateway, &key.token_sha256);
 
         let anytls_disabled = is_anytls_disabled();
@@ -739,8 +898,13 @@ impl CatRelayManager {
                 None => EgressAuth::Bearer(token_trimmed.clone()),
             };
 
-            match fetch_egress_profile(&normalized_gateway, &auth, normalized_region.as_deref())
-                .await
+            match fetch_egress_profile(
+                &normalized_gateway,
+                &auth,
+                normalized_region.as_deref(),
+                normalized_seat_id.as_deref(),
+            )
+            .await
             {
                 Ok(EgressProfileOutcome::AnyTls(profile)) => {
                     if !anytls_disabled && find_singbox_binary().is_some() {
@@ -759,7 +923,9 @@ impl CatRelayManager {
                                 tracing::warn!(error = %err, "embedded egress proxy failed to start");
                                 self.evict_anytls_and_stop(&key, prev_anytls_seat.as_ref(), false);
                                 self.stop_wss_bridge(&key);
-                                return Err(sanitize_egress_user_error(&err));
+                                return Err(EnsureProxyError::Other(sanitize_egress_user_error(
+                                    &err,
+                                )));
                             }
                         };
 
@@ -779,7 +945,9 @@ impl CatRelayManager {
                                     self.singbox.stop_by_key(&new_seat_key);
                                 }
                                 drop(guard);
-                                return Err("CAT 出口配置已变更，请重试".into());
+                                return Err(EnsureProxyError::Other(
+                                    "CAT 出口配置已变更，请重试".into(),
+                                ));
                             }
                             let replaced = guard.insert(
                                 key.clone(),
@@ -819,10 +987,10 @@ impl CatRelayManager {
                             "CAT returned anytls profile without fallback_wss_relay and sing-box binary is unavailable"
                         );
                         self.stop_wss_bridge(&key);
-                        return Err(
+                        return Err(EnsureProxyError::Other(
                             "已分配专属防封出口节点，但内置出口组件未就绪，且服务端未允许使用备用通道"
                                 .into(),
-                        );
+                        ));
                     }
                     tracing::warn!(
                         seat_id = %profile.seat_id,
@@ -845,21 +1013,37 @@ impl CatRelayManager {
                         &token_trimmed,
                         normalized_region.as_deref(),
                     );
-                    return Err(format!("CAT 专属出口节点离线（{code}）：{message}"));
+                    return Err(EnsureProxyError::NodeUnavailable { code, message });
+                }
+                Err(EgressProfileError::SeatForbidden { code, message, .. }) => {
+                    // STRICT FAIL-CLOSED: stop sing-box + WSS bridge, invalidate cache, NEVER fall back
+                    // to direct or wss_relay, and surface CAT's exact seat-policy message verbatim!
+                    self.evict_anytls_and_stop(&key, prev_anytls_seat.as_ref(), true);
+                    self.stop_wss_bridge(&key);
+                    if let Some(ref sid) = normalized_seat_id {
+                        self.invalidate_seat(&normalized_gateway, &token_trimmed, sid);
+                    } else {
+                        self.invalidate_region(
+                            &normalized_gateway,
+                            &token_trimmed,
+                            normalized_region.as_deref(),
+                        );
+                    }
+                    return Err(EnsureProxyError::SeatForbidden { code, message });
                 }
                 Err(EgressProfileError::AuthFailed { status, message }) => {
                     self.evict_anytls_and_stop(&key, prev_anytls_seat.as_ref(), true);
                     self.stop_wss_bridge(&key);
                     self.invalidate_region(&normalized_gateway, &token_trimmed, None);
-                    return Err(format!(
-                        "CAT 出口配置鉴权失败（HTTP {status}）：{message}"
-                    ));
+                    return Err(EnsureProxyError::AuthFailed { status, message });
                 }
                 Err(other) => {
                     tracing::warn!(error = %other, "failed to fetch CAT egress profile");
                     self.evict_anytls_and_stop(&key, prev_anytls_seat.as_ref(), false);
                     self.stop_wss_bridge(&key);
-                    return Err(sanitize_egress_user_error(&other.to_string()));
+                    return Err(EnsureProxyError::Other(sanitize_egress_user_error(
+                        &other.to_string(),
+                    )));
                 }
             }
         } else {
@@ -877,6 +1061,7 @@ impl CatRelayManager {
             profile_checked_at,
         )
         .await
+        .map_err(EnsureProxyError::Other)
     }
 
     /// Returns true if `proxy_url` is currently backed by a live embedded `sing-box` (`anytls`) child.
@@ -893,8 +1078,8 @@ impl CatRelayManager {
         account_slot: Option<&str>,
     ) -> Result<String, String> {
         let start_gen = self.generation.load(Ordering::Acquire);
-        let (key, normalized_gateway, normalized_region, token_trimmed, normalized_slot) =
-            Self::prepare_key(gateway_url, token, region, account_slot)?;
+        let (key, normalized_gateway, normalized_region, _seat_id, token_trimmed, normalized_slot) =
+            Self::prepare_key(gateway_url, token, region, None, account_slot)?;
         let start_inv = self.token_invalidation_epoch(&normalized_gateway, &key.token_sha256);
         self.ensure_wss_bridge_inner(
             start_gen,
@@ -909,14 +1094,27 @@ impl CatRelayManager {
         .await
     }
 
+    #[allow(clippy::type_complexity)]
     fn prepare_key(
         gateway_url: &str,
         token: &str,
         region: Option<&str>,
+        seat_id: Option<&str>,
         account_slot: Option<&str>,
-    ) -> Result<(RelayKey, String, Option<String>, String, Option<String>), String> {
+    ) -> Result<
+        (
+            RelayKey,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+            Option<String>,
+        ),
+        String,
+    > {
         let normalized_gateway = validate_gateway_url(gateway_url)?;
         let normalized_region = normalize_region(region)?;
+        let normalized_seat_id = normalize_seat_id(seat_id)?;
         let token_trimmed = token.trim();
         if token_trimmed.is_empty() {
             return Err("CAT 托管鉴权令牌不能为空".into());
@@ -933,12 +1131,14 @@ impl CatRelayManager {
             gateway_url: normalized_gateway.clone(),
             token_sha256,
             region: normalized_region.clone(),
+            seat_id: normalized_seat_id.clone(),
             account_slot: normalized_slot.clone(),
         };
         Ok((
             key,
             normalized_gateway,
             normalized_region,
+            normalized_seat_id,
             token_trimmed.to_owned(),
             normalized_slot,
         ))
@@ -2439,6 +2639,171 @@ while True:
             .expect_err("503 after WSS TTL must fail closed");
         assert!(err_wss.contains("egress_node_unavailable"), "got: {err_wss}");
         assert_eq!(manager.active_bridge_count(), 0);
+
+        manager.shutdown();
+        server.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn seat_forbidden_403_fails_closed_evicts_singbox_and_preserves_exact_chinese_message() {
+        use axum::{extract::Query, routing::get, Router};
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lock = crate::codex_catalog::HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore = EnvRestore::capture(&["MODELCAT_SINGBOX_BIN", "MODELCAT_DISABLE_ANYTLS"]);
+        std::env::remove_var("MODELCAT_DISABLE_ANYTLS");
+
+        let tmp = std::env::temp_dir().join(format!("mc-cat-403-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mock_bin = tmp.join("mock-sing-box");
+        let script = r#"#!/usr/bin/env python3
+import json, signal, socket, sys, time
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+cfg_path = sys.argv[sys.argv.index("-c") + 1]
+with open(cfg_path, "r") as f:
+    cfg = json.load(f)
+port = cfg["inbounds"][0]["listen_port"]
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", port))
+s.listen(8)
+while True:
+    try:
+        conn, _ = s.accept()
+        conn.close()
+    except Exception:
+        time.sleep(0.05)
+"#;
+        std::fs::write(&mock_bin, script).unwrap();
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("MODELCAT_SINGBOX_BIN", &mock_bin);
+
+        // 0 = active anytls seat, 1 = 403 quota exhausted, 2 = 401 unauthorized
+        let stage = Arc::new(AtomicUsize::new(0));
+        let seen_seat_ids: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let stage_srv = Arc::clone(&stage);
+        let seen_srv = Arc::clone(&seen_seat_ids);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/market/api/egress/profile",
+                get(move |Query(params): Query<StdHashMap<String, String>>| {
+                    let stage_srv = Arc::clone(&stage_srv);
+                    let seen_srv = Arc::clone(&seen_srv);
+                    async move {
+                        seen_srv
+                            .lock()
+                            .unwrap()
+                            .push(params.get("seat_id").cloned());
+                        match stage_srv.load(Ordering::SeqCst) {
+                            0 => (
+                                axum::http::StatusCode::OK,
+                                r#"{"mode":"anytls","seat_id":"es_paid_1","node_id":"en_1","region":"kr","ip_type":"isp","tier":"shared","node_status":"online","quota_bytes":107374182400,"used_bytes":1073741824,"bandwidth_mbps":100,"expires_at":"2027-01-08T00:00:00Z","anytls":{"server":"kr.example.net","server_port":8443,"sni":"kr.example.net","username":"u1","password":"pw-1","insecure":false},"rules":{"ai_processes":["Claude"],"ai_domains":["claude.ai"]},"fallback_wss_relay":true}"#,
+                            ),
+                            1 => (
+                                axum::http::StatusCode::FORBIDDEN,
+                                r#"{"error":"流量已用尽，请购买加油包或等待续期","code":"suspended_quota"}"#,
+                            ),
+                            _ => (
+                                axum::http::StatusCode::UNAUTHORIZED,
+                                r#"{"error":{"code":"unauthorized","message":"invalid api key"}}"#,
+                            ),
+                        }
+                    }
+                }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let sb = Arc::new(crate::singbox_engine::SingBoxManager::with_runtime_dir(
+            tmp.join("sb-runtime"),
+        ));
+        let manager = CatRelayManager::with_singbox(Arc::clone(&sb));
+        let base = format!("http://{addr}");
+
+        // 1) Warm live anytls seat
+        let proxy = manager
+            .ensure_proxy(&base, "sk-seat-test", Some("kr"), None)
+            .await
+            .expect("initial anytls seat");
+        assert!(sb.is_proxy_url_alive(&proxy));
+        assert_eq!(sb.active_count(), 1);
+        assert_eq!(manager.active_bridge_count(), 1);
+
+        // 2) Switch to 403 seat-policy rejection -> strict fail-closed eviction, exact Chinese msg preserved!
+        stage.store(1, Ordering::SeqCst);
+        let err_403 = manager
+            .ensure_proxy_with_node_fresh(&base, "sk-seat-test", Some("kr"), None, None)
+            .await
+            .expect_err("403 must fail closed");
+        assert_eq!(err_403, "流量已用尽，请购买加油包或等待续期");
+        assert!(!err_403.contains("鉴权失败"));
+        assert_eq!(
+            sanitize_egress_user_error(&err_403),
+            "流量已用尽，请购买加油包或等待续期"
+        );
+        assert_eq!(sb.active_count(), 0, "sing-box must stop immediately on 403");
+        assert_eq!(
+            manager.active_bridge_count(),
+            0,
+            "must never fall back to wss_relay on 403"
+        );
+
+        // 3) Detailed API with explicit seat_id preserves structured code & forwards ?seat_id=
+        let detailed_403 = manager
+            .ensure_proxy_with_node_and_seat_fresh_detailed(
+                &base,
+                "sk-seat-test",
+                Some("kr"),
+                Some("es_paid_1"),
+                None,
+                None,
+            )
+            .await
+            .expect_err("detailed 403 must return SeatForbidden");
+        assert_eq!(
+            detailed_403,
+            EnsureProxyError::SeatForbidden {
+                code: Some("suspended_quota".into()),
+                message: "流量已用尽，请购买加油包或等待续期".into(),
+            }
+        );
+        assert_eq!(
+            seen_seat_ids.lock().unwrap().last().cloned().flatten().as_deref(),
+            Some("es_paid_1")
+        );
+
+        // 4) 401 remains AuthFailed (distinct from 403 SeatForbidden)
+        stage.store(2, Ordering::SeqCst);
+        let err_401 = manager
+            .ensure_proxy_with_node_fresh(&base, "sk-seat-test", Some("kr"), None, None)
+            .await
+            .expect_err("401 must fail closed");
+        assert!(
+            err_401.contains("CAT 出口配置鉴权失败（HTTP 401）"),
+            "401 should still report auth failure, got: {err_401}"
+        );
+        let detailed_401 = manager
+            .ensure_proxy_with_node_and_seat_fresh_detailed(
+                &base,
+                "sk-seat-test",
+                Some("kr"),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect_err("detailed 401 must return AuthFailed");
+        assert!(matches!(
+            detailed_401,
+            EnsureProxyError::AuthFailed { status: 401, .. }
+        ));
 
         manager.shutdown();
         server.abort();

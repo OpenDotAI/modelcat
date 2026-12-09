@@ -114,6 +114,20 @@ pub struct EgressProfile {
     pub tier: String,
     #[serde(default)]
     pub node_status: String,
+    #[serde(default)]
+    pub quota_bytes: Option<i64>,
+    #[serde(default)]
+    pub bonus_quota_bytes: Option<i64>,
+    #[serde(default)]
+    pub used_bytes: Option<i64>,
+    #[serde(default)]
+    pub bandwidth_mbps: Option<i32>,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub seat_status: Option<String>,
+    #[serde(default)]
+    pub provisioned: Option<bool>,
     pub anytls: AnyTlsSpec,
     #[serde(default)]
     pub rules: EgressRules,
@@ -124,7 +138,7 @@ pub struct EgressProfile {
 impl EgressProfile {
     /// Non-secret JSON summary suitable for CLI / UI / logs (password strictly redacted).
     pub fn redacted_summary(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut summary = serde_json::json!({
             "mode": self.mode,
             "seat_id": self.seat_id,
             "node_id": self.node_id,
@@ -145,7 +159,31 @@ impl EgressProfile {
                 "ai_domains": self.rules.ai_domains,
             },
             "fallback_wss_relay": self.fallback_wss_relay,
-        })
+        });
+        if let Some(obj) = summary.as_object_mut() {
+            if let Some(v) = self.quota_bytes {
+                obj.insert("quota_bytes".into(), serde_json::json!(v));
+            }
+            if let Some(v) = self.bonus_quota_bytes {
+                obj.insert("bonus_quota_bytes".into(), serde_json::json!(v));
+            }
+            if let Some(v) = self.used_bytes {
+                obj.insert("used_bytes".into(), serde_json::json!(v));
+            }
+            if let Some(v) = self.bandwidth_mbps {
+                obj.insert("bandwidth_mbps".into(), serde_json::json!(v));
+            }
+            if let Some(ref v) = self.expires_at {
+                obj.insert("expires_at".into(), serde_json::json!(v));
+            }
+            if let Some(ref v) = self.seat_status {
+                obj.insert("seat_status".into(), serde_json::json!(v));
+            }
+            if let Some(v) = self.provisioned {
+                obj.insert("provisioned".into(), serde_json::json!(v));
+            }
+        }
+        summary
     }
 }
 
@@ -171,15 +209,23 @@ pub enum EgressProfileOutcome {
 pub enum EgressProfileError {
     InvalidGateway(String),
     InvalidRegion(String),
+    InvalidSeatId(String),
     AuthMissing(String),
     /// HTTP 503 (`egress_node_unavailable`) — STRICT FAIL-CLOSED!
     NodeUnavailable {
         code: String,
         message: String,
     },
-    /// HTTP 401 / 403 — authentication or authorization failure.
+    /// HTTP 401 — authentication failure (invalid/expired API key or node secret).
     AuthFailed {
         status: u16,
+        message: String,
+    },
+    /// HTTP 403 — seat-policy rejection (quota exhausted, expired grace, suspended, unprovisioned, etc.).
+    /// STRICT FAIL-CLOSED — preserves CAT's user-facing reason without rewriting as an API key error.
+    SeatForbidden {
+        status: u16,
+        code: Option<String>,
         message: String,
     },
     UnexpectedStatus {
@@ -195,12 +241,20 @@ impl fmt::Display for EgressProfileError {
         match self {
             Self::InvalidGateway(e) => write!(f, "invalid CAT gateway URL: {e}"),
             Self::InvalidRegion(e) => write!(f, "invalid CAT egress region: {e}"),
+            Self::InvalidSeatId(e) => write!(f, "invalid CAT egress seat_id: {e}"),
             Self::AuthMissing(e) => write!(f, "missing CAT auth credentials: {e}"),
             Self::NodeUnavailable { code, message } => {
                 write!(f, "assigned egress node unavailable ({code}): {message}")
             }
             Self::AuthFailed { status, message } => {
                 write!(f, "CAT egress profile auth failed (HTTP {status}): {message}")
+            }
+            Self::SeatForbidden { code, message, .. } => {
+                if let Some(c) = code.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    write!(f, "CAT egress seat forbidden ({c}): {message}")
+                } else {
+                    write!(f, "CAT egress seat forbidden: {message}")
+                }
             }
             Self::UnexpectedStatus { status, message } => {
                 write!(f, "CAT egress profile returned HTTP {status}: {message}")
@@ -213,65 +267,96 @@ impl fmt::Display for EgressProfileError {
 
 impl std::error::Error for EgressProfileError {}
 
-#[derive(Deserialize)]
-struct RawErrorEnvelope {
-    #[serde(default)]
-    error: Option<RawErrorBody>,
-    #[serde(default)]
-    code: Option<String>,
-    #[serde(default)]
-    message: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct RawErrorBody {
-    #[serde(default)]
-    code: Option<String>,
-    #[serde(default)]
-    message: Option<String>,
+fn non_empty_json_str(val: Option<&serde_json::Value>) -> Option<String> {
+    val.and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 fn extract_error_fields(body: &str) -> (Option<String>, Option<String>) {
-    if let Ok(env) = serde_json::from_str::<RawErrorEnvelope>(body) {
-        if let Some(inner) = env.error {
-            return (inner.code, inner.message);
-        }
-        return (env.code, env.message);
-    }
     let trimmed = body.trim();
     if trimmed.is_empty() {
-        (None, None)
-    } else {
-        let snippet: String = trimmed.chars().take(200).collect();
-        (None, Some(snippet))
+        return (None, None);
     }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        let top_code = non_empty_json_str(val.get("code"));
+        let top_msg = non_empty_json_str(val.get("message"));
+        match val.get("error") {
+            Some(serde_json::Value::Object(err_obj)) => {
+                let code = non_empty_json_str(err_obj.get("code")).or(top_code);
+                let msg = non_empty_json_str(err_obj.get("message"))
+                    .or_else(|| non_empty_json_str(err_obj.get("error")))
+                    .or(top_msg);
+                return (code, msg);
+            }
+            Some(serde_json::Value::String(err_str)) => {
+                let err_trimmed = err_str.trim();
+                let msg = if !err_trimmed.is_empty() {
+                    Some(err_trimmed.to_owned())
+                } else {
+                    top_msg
+                };
+                return (top_code, msg);
+            }
+            _ => {
+                return (top_code, top_msg);
+            }
+        }
+    }
+    // Never dump raw or truncated JSON payloads back to user-facing messages.
+    if trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with('"') {
+        return (None, None);
+    }
+    let snippet: String = trimmed.chars().take(200).collect();
+    (None, Some(snippet))
 }
 
-/// Fetch the CAT egress profile from `GET {gateway_url}/market/api/egress/profile[?region=<cc>]`.
+/// Build the normalized CAT egress profile URL (`GET {gateway_url}/market/api/egress/profile[?region=...][&seat_id=...]`).
+pub fn build_egress_profile_url(
+    gateway_url: &str,
+    region_opt: Option<&str>,
+    seat_id_opt: Option<&str>,
+) -> std::result::Result<reqwest::Url, EgressProfileError> {
+    let normalized_gateway = crate::cat_relay::validate_gateway_url(gateway_url)
+        .map_err(EgressProfileError::InvalidGateway)?;
+    let normalized_region = crate::cat_relay::normalize_region(region_opt)
+        .map_err(EgressProfileError::InvalidRegion)?;
+    let normalized_seat_id = crate::cat_relay::normalize_seat_id(seat_id_opt)
+        .map_err(EgressProfileError::InvalidSeatId)?;
+
+    let mut url = reqwest::Url::parse(&normalized_gateway)
+        .map_err(|e| EgressProfileError::InvalidGateway(e.to_string()))?;
+    url.set_path("/market/api/egress/profile");
+    if normalized_region.is_some() || normalized_seat_id.is_some() {
+        let mut pairs = url.query_pairs_mut();
+        if let Some(ref cc) = normalized_region {
+            pairs.append_pair("region", cc);
+        }
+        if let Some(ref sid) = normalized_seat_id {
+            pairs.append_pair("seat_id", sid);
+        }
+    }
+    Ok(url)
+}
+
+/// Fetch the CAT egress profile from `GET {gateway_url}/market/api/egress/profile[?region=<cc>][&seat_id=<id>]`.
 ///
 /// Behavior:
 /// - `200 OK` with `mode == "anytls"` -> `Ok(EgressProfileOutcome::AnyTls(profile))`
 /// - `200 OK` with `mode == "wss_relay"` -> `Ok(EgressProfileOutcome::WssRelayFallback)`
 /// - `404 Not Found` (older CAT server) -> `Ok(EgressProfileOutcome::WssRelayFallback)`
 /// - `503 Service Unavailable` (`egress_node_unavailable`) -> `Err(NodeUnavailable)` (**STRICT FAIL-CLOSED**)
-/// - `401` / `403` -> `Err(AuthFailed)`
+/// - `401 Unauthorized` -> `Err(AuthFailed)`
+/// - `403 Forbidden` -> `Err(SeatForbidden)` (**STRICT FAIL-CLOSED**, preserves CAT seat-policy reason)
 /// - Never logs `anytls.password` or auth tokens.
 pub async fn fetch_egress_profile(
     gateway_url: &str,
     auth: &EgressAuth,
     region_opt: Option<&str>,
+    seat_id_opt: Option<&str>,
 ) -> std::result::Result<EgressProfileOutcome, EgressProfileError> {
-    let normalized_gateway = crate::cat_relay::validate_gateway_url(gateway_url)
-        .map_err(EgressProfileError::InvalidGateway)?;
-    let normalized_region = crate::cat_relay::normalize_region(region_opt)
-        .map_err(EgressProfileError::InvalidRegion)?;
-
-    let mut url = reqwest::Url::parse(&normalized_gateway)
-        .map_err(|e| EgressProfileError::InvalidGateway(e.to_string()))?;
-    url.set_path("/market/api/egress/profile");
-    if let Some(ref cc) = normalized_region {
-        url.query_pairs_mut().append_pair("region", cc);
-    }
+    let url = build_egress_profile_url(gateway_url, region_opt, seat_id_opt)?;
 
     // Dial CAT directly with `.no_proxy()` so credentials and profile probes never
     // leak to ambient `HTTP_PROXY`/`HTTPS_PROXY` env vars or recursively loop.
@@ -369,12 +454,22 @@ pub async fn fetch_egress_profile(
                 }),
             })
         }
-        401 | 403 => {
+        401 => {
             let body = resp.text().await.unwrap_or_default();
             let (_, err_msg) = extract_error_fields(&body);
             Err(EgressProfileError::AuthFailed {
-                status: code_u16,
+                status: 401,
                 message: err_msg.unwrap_or_else(|| "unauthorized".to_owned()),
+            })
+        }
+        403 => {
+            let body = resp.text().await.unwrap_or_default();
+            let (err_code, err_msg) = extract_error_fields(&body);
+            Err(EgressProfileError::SeatForbidden {
+                status: 403,
+                code: err_code,
+                message: err_msg
+                    .unwrap_or_else(|| "防封专线当前不可用，请前往 CAT 控制台查看状态".to_owned()),
             })
         }
         _ => {
@@ -680,6 +775,10 @@ pub(crate) struct SingBoxKey {
 }
 
 impl SingBoxKey {
+    pub(crate) fn seat_id(&self) -> &str {
+        &self.seat_id
+    }
+
     pub(crate) fn from_profile(gateway_url: &str, profile: &EgressProfile, mode: EngineMode) -> Self {
         let password_sha256: [u8; 32] =
             Sha256::digest(profile.anytls.password.as_bytes()).into();
@@ -1245,6 +1344,13 @@ mod tests {
             ip_type: "isp".into(),
             tier: "dedicated".into(),
             node_status: "online".into(),
+            quota_bytes: None,
+            bonus_quota_bytes: None,
+            used_bytes: None,
+            bandwidth_mbps: None,
+            expires_at: None,
+            seat_status: None,
+            provisioned: None,
             anytls: AnyTlsSpec {
                 server: "kr-isp.example.net".into(),
                 server_port: 8443,
@@ -1489,9 +1595,10 @@ default            10.8.0.1           UGScg               utun4
     async fn fetch_egress_profile_classifies_status_before_truncated_body_read() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        for (status_line, expect_503) in [
-            ("HTTP/1.1 503 Service Unavailable", true),
-            ("HTTP/1.1 401 Unauthorized", false),
+        for (status_line, expected_kind) in [
+            ("HTTP/1.1 503 Service Unavailable", 503u16),
+            ("HTTP/1.1 401 Unauthorized", 401u16),
+            ("HTTP/1.1 403 Forbidden", 403u16),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
@@ -1509,19 +1616,37 @@ default            10.8.0.1           UGScg               utun4
             });
 
             let base = format!("http://{addr}");
-            let err = fetch_egress_profile(&base, &EgressAuth::Bearer("sk-test".into()), None)
-                .await
-                .expect_err("truncated 503/401 must fail closed");
-            if expect_503 {
-                assert!(
-                    matches!(err, EgressProfileError::NodeUnavailable { .. }),
-                    "truncated 503 must map to NodeUnavailable, got {err:?}"
-                );
-            } else {
-                assert!(
-                    matches!(err, EgressProfileError::AuthFailed { status: 401, .. }),
-                    "truncated 401 must map to AuthFailed(401), got {err:?}"
-                );
+            let err =
+                fetch_egress_profile(&base, &EgressAuth::Bearer("sk-test".into()), None, None)
+                    .await
+                    .expect_err("truncated 503/401/403 must fail closed");
+            match expected_kind {
+                503 => {
+                    assert!(
+                        matches!(err, EgressProfileError::NodeUnavailable { .. }),
+                        "truncated 503 must map to NodeUnavailable, got {err:?}"
+                    );
+                }
+                401 => {
+                    assert!(
+                        matches!(err, EgressProfileError::AuthFailed { status: 401, .. }),
+                        "truncated 401 must map to AuthFailed(401), got {err:?}"
+                    );
+                }
+                403 => match err {
+                    EgressProfileError::SeatForbidden {
+                        status: 403,
+                        message,
+                        ..
+                    } => {
+                        assert!(
+                            !message.contains('{'),
+                            "truncated 403 must never dump raw JSON, got {message:?}"
+                        );
+                    }
+                    other => panic!("truncated 403 must map to SeatForbidden(403), got {other:?}"),
+                },
+                _ => unreachable!(),
             }
             let _ = srv.await;
         }
@@ -1563,9 +1688,13 @@ default            10.8.0.1           UGScg               utun4
                             .get("region")
                             .cloned()
                             .unwrap_or_else(|| "kr".to_owned());
+                        let seat_id = params
+                            .get("seat_id")
+                            .cloned()
+                            .unwrap_or_else(|| "es_live_1".to_owned());
                         let payload = serde_json::json!({
                             "mode": "anytls",
-                            "seat_id": "es_live_1",
+                            "seat_id": seat_id,
                             "node_id": "en_kr_1",
                             "region": region,
                             "ip_type": "isp",
@@ -1586,6 +1715,33 @@ default            10.8.0.1           UGScg               utun4
                             "fallback_wss_relay": true
                         });
                         (StatusCode::OK, payload.to_string())
+                    } else if auth == "Bearer sk-telemetry" {
+                        let payload = serde_json::json!({
+                            "mode": "anytls",
+                            "seat_id": "es_paid_9",
+                            "node_id": "en_jp_2",
+                            "region": "jp",
+                            "ip_type": "residential",
+                            "tier": "shared",
+                            "node_status": "online",
+                            "quota_bytes": 107_374_182_400_i64,
+                            "bonus_quota_bytes": 21_474_836_480_i64,
+                            "used_bytes": 13_314_398_618_i64,
+                            "bandwidth_mbps": 100,
+                            "expires_at": "2027-01-08T00:00:00Z",
+                            "seat_status": "active",
+                            "provisioned": true,
+                            "anytls": {
+                                "server": "jp.cat.example",
+                                "server_port": 8443,
+                                "sni": "jp.cat.example",
+                                "username": "seat_es_paid_9",
+                                "password": "pw_secret_telemetry",
+                                "insecure": false
+                            },
+                            "fallback_wss_relay": false
+                        });
+                        (StatusCode::OK, payload.to_string())
                     } else if auth == "Bearer sk-wss" {
                         (
                             StatusCode::OK,
@@ -1595,6 +1751,11 @@ default            10.8.0.1           UGScg               utun4
                         (
                             StatusCode::SERVICE_UNAVAILABLE,
                             r#"{"error":{"code":"egress_node_unavailable","message":"assigned kr node is offline"}}"#.to_owned(),
+                        )
+                    } else if auth == "Bearer sk-quota-exhausted" {
+                        (
+                            StatusCode::FORBIDDEN,
+                            r#"{"error":"流量已用尽，请购买加油包或等待续期","code":"suspended_quota"}"#.to_owned(),
                         )
                     } else if auth == "Bearer sk-old-cat" {
                         (StatusCode::NOT_FOUND, r#"{"error":"not found"}"#.to_owned())
@@ -1613,19 +1774,56 @@ default            10.8.0.1           UGScg               utun4
         });
         let base = format!("http://{addr}");
 
-        // 1) 200 anytls (Buyer Bearer + region query param)
-        let ok = fetch_egress_profile(&base, &EgressAuth::Bearer("sk-anytls".into()), Some("JP"))
-            .await
-            .expect("200 anytls");
+        // 1) 200 anytls (Buyer Bearer + region + optional seat_id query param)
+        let ok = fetch_egress_profile(
+            &base,
+            &EgressAuth::Bearer("sk-anytls".into()),
+            Some("JP"),
+            Some("es_custom_42"),
+        )
+        .await
+        .expect("200 anytls");
         match ok {
             EgressProfileOutcome::AnyTls(p) => {
-                assert_eq!(p.seat_id, "es_live_1");
+                assert_eq!(p.seat_id, "es_custom_42");
                 assert_eq!(p.region, "jp");
                 assert_eq!(p.anytls.server, "kr.cat.example");
                 assert_eq!(p.anytls.server_port, 8443);
                 assert_eq!(p.rules.ai_domains, vec!["claude.ai", "clau.de"]);
+                // Backward compat: older CAT responses omit telemetry fields cleanly.
+                assert_eq!(p.quota_bytes, None);
+                assert_eq!(p.bonus_quota_bytes, None);
+                assert_eq!(p.used_bytes, None);
+                assert_eq!(p.bandwidth_mbps, None);
+                assert_eq!(p.expires_at, None);
+                assert_eq!(p.seat_status, None);
+                assert_eq!(p.provisioned, None);
             }
             other => panic!("expected AnyTls, got {other:?}"),
+        }
+
+        // 1b) 200 anytls with Phase 1+2 optional telemetry fields populated
+        let paid = fetch_egress_profile(&base, &EgressAuth::Bearer("sk-telemetry".into()), None, None)
+            .await
+            .expect("200 anytls with telemetry");
+        match paid {
+            EgressProfileOutcome::AnyTls(p) => {
+                assert_eq!(p.seat_id, "es_paid_9");
+                assert_eq!(p.tier, "shared");
+                assert_eq!(p.quota_bytes, Some(107_374_182_400));
+                assert_eq!(p.bonus_quota_bytes, Some(21_474_836_480));
+                assert_eq!(p.used_bytes, Some(13_314_398_618));
+                assert_eq!(p.bandwidth_mbps, Some(100));
+                assert_eq!(p.expires_at.as_deref(), Some("2027-01-08T00:00:00Z"));
+                assert_eq!(p.seat_status.as_deref(), Some("active"));
+                assert_eq!(p.provisioned, Some(true));
+                let summary = p.redacted_summary();
+                assert_eq!(summary["quota_bytes"], 107_374_182_400_i64);
+                assert_eq!(summary["bandwidth_mbps"], 100);
+                assert_eq!(summary["anytls"]["password_masked"], "[REDACTED]");
+                assert!(!summary.to_string().contains("pw_secret_telemetry"));
+            }
+            other => panic!("expected AnyTls with telemetry, got {other:?}"),
         }
 
         // 2) 200 anytls (SellerNode X-Node-ID + Bearer node_secret)
@@ -1636,27 +1834,30 @@ default            10.8.0.1           UGScg               utun4
                 node_secret: "node-sec-1".into(),
             },
             None,
+            None,
         )
         .await
         .expect("seller 200 anytls");
         assert!(matches!(seller_ok, EgressProfileOutcome::AnyTls(_)));
 
         // 3) 200 wss_relay -> WssRelayFallback
-        let wss = fetch_egress_profile(&base, &EgressAuth::Bearer("sk-wss".into()), None)
+        let wss = fetch_egress_profile(&base, &EgressAuth::Bearer("sk-wss".into()), None, None)
             .await
             .expect("200 wss_relay");
         assert_eq!(wss, EgressProfileOutcome::WssRelayFallback);
 
         // 4) 404 (older CAT server) -> WssRelayFallback
-        let legacy = fetch_egress_profile(&base, &EgressAuth::Bearer("sk-old-cat".into()), None)
-            .await
-            .expect("404 fallback");
+        let legacy =
+            fetch_egress_profile(&base, &EgressAuth::Bearer("sk-old-cat".into()), None, None)
+                .await
+                .expect("404 fallback");
         assert_eq!(legacy, EgressProfileOutcome::WssRelayFallback);
 
         // 5) 503 egress_node_unavailable -> STRICT FAIL-CLOSED Err
-        let err_503 = fetch_egress_profile(&base, &EgressAuth::Bearer("sk-offline".into()), None)
-            .await
-            .expect_err("503 must fail closed");
+        let err_503 =
+            fetch_egress_profile(&base, &EgressAuth::Bearer("sk-offline".into()), None, None)
+                .await
+                .expect_err("503 must fail closed");
         match err_503 {
             EgressProfileError::NodeUnavailable { code, message } => {
                 assert_eq!(code, "egress_node_unavailable");
@@ -1666,7 +1867,7 @@ default            10.8.0.1           UGScg               utun4
         }
 
         // 6) 401 -> AuthFailed Err
-        let err_401 = fetch_egress_profile(&base, &EgressAuth::Bearer("sk-bad".into()), None)
+        let err_401 = fetch_egress_profile(&base, &EgressAuth::Bearer("sk-bad".into()), None, None)
             .await
             .expect_err("401 must error");
         assert!(matches!(
@@ -1674,7 +1875,115 @@ default            10.8.0.1           UGScg               utun4
             EgressProfileError::AuthFailed { status: 401, .. }
         ));
 
+        // 7) 403 -> SeatForbidden Err (distinct from 401 AuthFailed, preserves exact Chinese message!)
+        let err_403 = fetch_egress_profile(
+            &base,
+            &EgressAuth::Bearer("sk-quota-exhausted".into()),
+            None,
+            None,
+        )
+        .await
+        .expect_err("403 must fail closed as SeatForbidden");
+        match err_403 {
+            EgressProfileError::SeatForbidden {
+                status,
+                code,
+                message,
+            } => {
+                assert_eq!(status, 403);
+                assert_eq!(code.as_deref(), Some("suspended_quota"));
+                assert_eq!(message, "流量已用尽，请购买加油包或等待续期");
+            }
+            other => panic!("expected SeatForbidden, got {other:?}"),
+        }
+
         server.abort();
+    }
+
+    #[test]
+    fn extract_error_fields_handles_flat_nested_top_level_and_never_dumps_raw_json() {
+        // 1) Flat string error + top-level code (CAT Phase 1+2 403 payload)
+        assert_eq!(
+            extract_error_fields(r#"{"error":"流量已用尽","code":"suspended_quota"}"#),
+            (Some("suspended_quota".into()), Some("流量已用尽".into()))
+        );
+
+        // 2) Nested error object
+        assert_eq!(
+            extract_error_fields(
+                r#"{"error":{"code":"egress_node_unavailable","message":"assigned kr node is offline"}}"#
+            ),
+            (
+                Some("egress_node_unavailable".into()),
+                Some("assigned kr node is offline".into())
+            )
+        );
+
+        // 3) Top-level code + message without error wrapper
+        assert_eq!(
+            extract_error_fields(r#"{"code":"seat_expired","message":"专线已到期，请续费"}"#),
+            (Some("seat_expired".into()), Some("专线已到期，请续费".into()))
+        );
+
+        // 4) Unrecognized valid JSON or truncated JSON NEVER dumps raw JSON to user
+        assert_eq!(extract_error_fields(r#"{"ok":false,"detail":123}"#), (None, None));
+        assert_eq!(extract_error_fields(r#"{"error":{"code":"trunc"#), (None, None));
+        assert_eq!(extract_error_fields(r#""truncated json string"#), (None, None));
+        assert_eq!(extract_error_fields("   "), (None, None));
+
+        // 5) Plain-text gateway error preserved cleanly
+        assert_eq!(
+            extract_error_fields("502 Bad Gateway"),
+            (None, Some("502 Bad Gateway".into()))
+        );
+    }
+
+    #[test]
+    fn build_egress_profile_url_supports_region_and_optional_seat_id() {
+        let bare = build_egress_profile_url("https://token.opendot.pro", None, None).unwrap();
+        assert_eq!(bare.as_str(), "https://token.opendot.pro/market/api/egress/profile");
+
+        let region_only =
+            build_egress_profile_url("https://token.opendot.pro", Some("KR"), None).unwrap();
+        assert_eq!(
+            region_only.as_str(),
+            "https://token.opendot.pro/market/api/egress/profile?region=kr"
+        );
+
+        let seat_only =
+            build_egress_profile_url("https://token.opendot.pro", None, Some("es_seat_99"))
+                .unwrap();
+        assert_eq!(
+            seat_only.as_str(),
+            "https://token.opendot.pro/market/api/egress/profile?seat_id=es_seat_99"
+        );
+
+        let both = build_egress_profile_url(
+            "https://token.opendot.pro",
+            Some("jp"),
+            Some("es_seat_99"),
+        )
+        .unwrap();
+        assert_eq!(
+            both.as_str(),
+            "https://token.opendot.pro/market/api/egress/profile?region=jp&seat_id=es_seat_99"
+        );
+
+        // Whitespace-only seat_id is treated as absent.
+        let blank_seat =
+            build_egress_profile_url("https://token.opendot.pro", Some("sg"), Some("   ")).unwrap();
+        assert_eq!(
+            blank_seat.as_str(),
+            "https://token.opendot.pro/market/api/egress/profile?region=sg"
+        );
+
+        // Invalid seat_id is rejected cleanly.
+        let bad_seat = build_egress_profile_url(
+            "https://token.opendot.pro",
+            None,
+            Some("bad/seat?id=1"),
+        );
+        assert!(matches!(bad_seat, Err(EgressProfileError::InvalidSeatId(_))));
     }
 
     #[cfg(unix)]
