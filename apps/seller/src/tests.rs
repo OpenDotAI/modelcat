@@ -7527,7 +7527,7 @@ fn claude_messages_and_count_tokens_route_to_messages_and_cat_platform_self_free
         rt.block_on(async {
             use axum::{body::Body, extract::Request, http::{HeaderMap, StatusCode}, routing::{get, post}, Json, Router};
             use serde_json::Value;
-            use std::sync::Arc;
+    use std::sync::Arc;
             use tokio::sync::Mutex;
             use tower::ServiceExt;
 
@@ -8819,4 +8819,678 @@ fn cat_platform_sync_ignores_stale_generation_and_preserves_newer_catalog() {
             assert_eq!(saved[0].cat_models, newer);
         });
     });
+}
+
+#[test]
+fn readable_launcher_model_ids_routing_disambiguation_and_legacy_compat() {
+    use axum::{
+        body::{to_bytes, Body},
+        http::{Request, StatusCode},
+        routing::{get, post},
+        Json, Router,
+    };
+    use serde_json::Value;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+    use tower::ServiceExt;
+
+    crate::testenv::with_temp_data_dir("readable-model-ids", || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let calls: Arc<Mutex<Vec<(String, String, Option<String>)>>> =
+                Arc::new(Mutex::new(Vec::new()));
+
+            let spawn_mock_cat = |tag: &'static str, calls: Arc<Mutex<Vec<(String, String, Option<String>)>>>| async move {
+                let c1 = Arc::clone(&calls);
+                let c2 = Arc::clone(&calls);
+                let c3 = Arc::clone(&calls);
+                let c4 = Arc::clone(&calls);
+                let router = Router::new()
+                    .route(
+                        "/market/api/buyer/models",
+                        get(|| async {
+                            Json(json!({
+                                "models": [
+                                    {"route_id": "self_free:my/gpt-6-luna:responses", "model": "gpt-6-luna", "invoke_model": "my/gpt-6-luna", "wire": "responses", "source": "self_free"},
+                                    {"route_id": "self_free:my/gpt-6-luna:chat_completions", "model": "gpt-6-luna", "invoke_model": "my/gpt-6-luna", "wire": "chat_completions", "source": "self_free"},
+                                    {"route_id": "market_paid:gpt-6-luna:responses", "model": "gpt-6-luna", "invoke_model": "gpt-6-luna", "wire": "responses", "source": "market_paid"},
+                                    {"route_id": "self_free:my/claude-sonnet-4-6:messages", "model": "claude-sonnet-4-6", "invoke_model": "my/claude-sonnet-4-6", "wire": "messages", "source": "self_free"},
+                                    {"route_id": "market_paid:claude-sonnet-4-6:messages", "model": "claude-sonnet-4-6", "invoke_model": "claude-sonnet-4-6", "wire": "messages", "source": "market_paid"},
+                                    {"route_id": "self_free:my/gemini-2.5-pro:gemini", "model": "gemini-2.5-pro", "invoke_model": "my/gemini-2.5-pro", "wire": "gemini", "source": "self_free"},
+                                    {"route_id": "market_paid:gemini-2.5-pro:gemini", "model": "gemini-2.5-pro", "invoke_model": "gemini-2.5-pro", "wire": "gemini", "source": "market_paid"}
+                                ]
+                            }))
+                        }),
+                    )
+                    .route(
+                        "/v1/responses",
+                        post(move |Json(body): Json<Value>| {
+                            let c = Arc::clone(&c1);
+                            async move {
+                                c.lock().await.push((
+                                    tag.to_owned(),
+                                    "/v1/responses".to_owned(),
+                                    body["model"].as_str().map(str::to_owned),
+                                ));
+                                Json(json!({"id": format!("resp-{tag}")}))
+                            }
+                        }),
+                    )
+                    .route(
+                        "/v1/chat/completions",
+                        post(move |Json(body): Json<Value>| {
+                            let c = Arc::clone(&c2);
+                            async move {
+                                c.lock().await.push((
+                                    tag.to_owned(),
+                                    "/v1/chat/completions".to_owned(),
+                                    body["model"].as_str().map(str::to_owned),
+                                ));
+                                Json(json!({"id": format!("chat-{tag}"), "choices": []}))
+                            }
+                        }),
+                    )
+                    .route(
+                        "/v1/messages",
+                        post(move |Json(body): Json<Value>| {
+                            let c = Arc::clone(&c3);
+                            async move {
+                                c.lock().await.push((
+                                    tag.to_owned(),
+                                    "/v1/messages".to_owned(),
+                                    body["model"].as_str().map(str::to_owned),
+                                ));
+                                Json(json!({"id": format!("msg-{tag}"), "content": []}))
+                            }
+                        }),
+                    )
+                    .route(
+                        "/v1beta/models/*rest",
+                        post(move |axum::extract::Path(rest): axum::extract::Path<String>| {
+                            let c = Arc::clone(&c4);
+                            async move {
+                                c.lock().await.push((
+                                    tag.to_owned(),
+                                    format!("/v1beta/models/{rest}"),
+                                    None,
+                                ));
+                                Json(json!({"candidates": []}))
+                            }
+                        }),
+                    );
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let origin = format!("http://{}", listener.local_addr().unwrap());
+                let handle = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+                (origin, handle)
+            };
+
+            let spawn_mock_direct = |tag: &'static str, calls: Arc<Mutex<Vec<(String, String, Option<String>)>>>| async move {
+                let c1 = Arc::clone(&calls);
+                let c2 = Arc::clone(&calls);
+                let c3 = Arc::clone(&calls);
+                let router = Router::new()
+                    .route("/v1/models", get(|| async { Json(json!({"data": [{"id": "gpt-5.4"}, {"id": "claude-sonnet-4-6"}]})) }))
+                    .route(
+                        "/v1/responses",
+                        post(move |Json(body): Json<Value>| {
+                            let c = Arc::clone(&c1);
+                            async move {
+                                c.lock().await.push((
+                                    tag.to_owned(),
+                                    "/v1/responses".to_owned(),
+                                    body["model"].as_str().map(str::to_owned),
+                                ));
+                                Json(json!({"id": format!("direct-resp-{tag}")}))
+                            }
+                        }),
+                    )
+                    .route(
+                        "/v1/messages",
+                        post(move |Json(body): Json<Value>| {
+                            let c = Arc::clone(&c2);
+                            async move {
+                                c.lock().await.push((
+                                    tag.to_owned(),
+                                    "/v1/messages".to_owned(),
+                                    body["model"].as_str().map(str::to_owned),
+                                ));
+                                Json(json!({"id": format!("direct-msg-{tag}"), "content": []}))
+                            }
+                        }),
+                    )
+                    .route(
+                        "/v1beta/models",
+                        get(|| async { Json(json!({"models": [{"name": "models/gemini-2.5-pro"}]})) }),
+                    )
+                    .route(
+                        "/v1beta/models/*rest",
+                        post(move |axum::extract::Path(rest): axum::extract::Path<String>| {
+                            let c = Arc::clone(&c3);
+                            async move {
+                                c.lock().await.push((
+                                    tag.to_owned(),
+                                    format!("/v1beta/models/{rest}"),
+                                    None,
+                                ));
+                                Json(json!({"candidates": []}))
+                            }
+                        }),
+                    );
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let origin = format!("http://{}", listener.local_addr().unwrap());
+                let handle = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+                (origin, handle)
+            };
+
+            let (cat1_origin, cat1_srv) = spawn_mock_cat("cat1", Arc::clone(&calls)).await;
+            let (cat2_origin, cat2_srv) = spawn_mock_cat("cat2", Arc::clone(&calls)).await;
+            let (dir1_origin, dir1_srv) = spawn_mock_direct("dir1", Arc::clone(&calls)).await;
+            let (dir2_origin, dir2_srv) = spawn_mock_direct("dir2", Arc::clone(&calls)).await;
+
+            let app = App::open_for_mode(false).await.unwrap();
+            let router = crate::control::router(app.clone());
+            let project_dir = app.data_dir_path().join("proj");
+            std::fs::create_dir_all(&project_dir).unwrap();
+
+            // 1. Add a single CAT connection + two direct Responses connections + one direct Claude + one direct Gemini.
+            let add_conn = |body: Value| {
+                let router = router.clone();
+                let token = app.token.clone();
+                async move {
+                    let resp = router
+                        .oneshot(
+                            Request::post("/api/connections")
+                                .header("authorization", format!("Bearer {token}"))
+                                .header("content-type", "application/json")
+                                .body(Body::from(body.to_string()))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    let bytes = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+                    serde_json::from_slice::<Value>(&bytes).unwrap()
+                }
+            };
+
+            let cat1 = add_conn(json!({
+                "label": "CAT Main",
+                "base": cat1_origin,
+                "protocol": "cat_platform",
+                "cat_key_mode": "override",
+                "key": "sk-cat-1"
+            }))
+            .await;
+            let work_codex = add_conn(json!({
+                "label": "Work Codex",
+                "base": format!("{dir1_origin}/v1"),
+                "protocol": "responses",
+                "key": "sk-dir-1"
+            }))
+            .await;
+            let home_codex = add_conn(json!({
+                "label": "Home Codex",
+                "base": format!("{dir2_origin}/v1"),
+                "protocol": "responses",
+                "key": "sk-dir-2"
+            }))
+            .await;
+            let work_claude = add_conn(json!({
+                "label": "Work Claude",
+                "base": format!("{dir1_origin}/v1"),
+                "protocol": "messages",
+                "key": "sk-claude-1"
+            }))
+            .await;
+            let work_gem = add_conn(json!({
+                "label": "AGY Work",
+                "base": dir1_origin,
+                "protocol": "gemini_api_key",
+                "key": "sk-gem-1"
+            }))
+            .await;
+
+            // Verify clean cli_model values on CAT connection view (single CAT connection -> cleanest aliases!).
+            let cat_models = cat1["models"].as_array().unwrap();
+            let find_cat = |route_id: &str| {
+                cat_models
+                    .iter()
+                    .find(|m| m["route_id"] == route_id)
+                    .unwrap()
+            };
+            assert_eq!(find_cat("self_free:my/gpt-6-luna:responses")["cli_model"], "my/gpt-6-luna");
+            assert_eq!(find_cat("self_free:my/gpt-6-luna:chat_completions")["cli_model"], "my/gpt-6-luna");
+            assert_eq!(find_cat("market_paid:gpt-6-luna:responses")["cli_model"], "cat/gpt-6-luna");
+            assert_eq!(find_cat("self_free:my/claude-sonnet-4-6:messages")["cli_model"], "my/claude-sonnet-4-6");
+            assert_eq!(find_cat("market_paid:claude-sonnet-4-6:messages")["cli_model"], "cat/claude-sonnet-4-6");
+            assert_eq!(find_cat("self_free:my/gemini-2.5-pro:gemini")["cli_model"], "my/gemini-2.5-pro");
+            assert_eq!(find_cat("market_paid:gemini-2.5-pro:gemini")["cli_model"], "cat/gemini-2.5-pro");
+
+            let legacy_cat_self_resp = find_cat("self_free:my/gpt-6-luna:responses")["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let legacy_cat_paid_msg = find_cat("market_paid:claude-sonnet-4-6:messages")["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let legacy_cat_self_gem = find_cat("self_free:my/gemini-2.5-pro:gemini")["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            // Verify pinned direct connection cli_model values.
+            let work_codex_model = work_codex["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["name"] == "gpt-5.4")
+                .unwrap();
+            let home_codex_model = home_codex["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["name"] == "gpt-5.4")
+                .unwrap();
+            assert_eq!(work_codex_model["cli_model"], "pin/work-codex/gpt-5.4");
+            assert_eq!(home_codex_model["cli_model"], "pin/home-codex/gpt-5.4");
+            let legacy_work_codex_id = work_codex_model["id"].as_str().unwrap().to_owned();
+            let work_claude_model = work_claude["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["name"] == "claude-sonnet-4-6")
+                .unwrap();
+            assert_eq!(work_claude_model["cli_model"], "pin/work-claude/claude-sonnet-4-6");
+            let work_gem_model = work_gem["models"].as_array().unwrap().first().unwrap();
+            assert_eq!(work_gem_model["cli_model"], "pin/agy-work/gemini-2.5-pro");
+
+            // 2. Verify GET /v1/models emits ONLY clean readable IDs (ZERO `connection/<uuid>/<sha256>`!).
+            let v1_models_resp = router
+                .clone()
+                .oneshot(
+                    Request::get("/v1/models")
+                        .header("authorization", format!("Bearer {}", app.api_token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(v1_models_resp.status(), StatusCode::OK);
+            let v1_models_json: Value =
+                serde_json::from_slice(&to_bytes(v1_models_resp.into_body(), 1 << 20).await.unwrap())
+                    .unwrap();
+            let advertised: Vec<&str> = v1_models_json["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|row| row["id"].as_str())
+                .collect();
+            assert!(
+                advertised.iter().all(|id| !id.starts_with("connection/")),
+                "/v1/models must NEVER expose 109-char connection/<id>/<sha256> IDs: {advertised:?}"
+            );
+            for expected in [
+                "my/gpt-6-luna",
+                "cat/gpt-6-luna",
+                "my/claude-sonnet-4-6",
+                "cat/claude-sonnet-4-6",
+                "my/gemini-2.5-pro",
+                "cat/gemini-2.5-pro",
+                "gpt-5.4",
+                "pin/work-codex/gpt-5.4",
+                "pin/home-codex/gpt-5.4",
+            ] {
+                assert!(
+                    advertised.contains(&expected),
+                    "expected {expected} in /v1/models, got {advertised:?}"
+                );
+            }
+
+            // 3. Verify /api/launcher/{codex,claude,agy}/preview emit clean readable model names
+            //    even when passed legacy connection/<id>/<sha256>!
+            let preview = |endpoint: &str, model: &str| {
+                let router = router.clone();
+                let token = app.token.clone();
+                let dir = project_dir.to_string_lossy().into_owned();
+                let endpoint = endpoint.to_owned();
+                let model = model.to_owned();
+                async move {
+                    let resp = router
+                        .oneshot(
+                            Request::post(&endpoint)
+                                .header("authorization", format!("Bearer {token}"))
+                                .header("host", "127.0.0.1:19701")
+                                .header("content-type", "application/json")
+                                .body(Body::from(json!({"project_dir": dir, "model": model}).to_string()))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    serde_json::from_slice::<Value>(&to_bytes(resp.into_body(), 1 << 20).await.unwrap()).unwrap()
+                }
+            };
+
+            let codex_plan = preview("/api/launcher/codex/preview", &legacy_cat_self_resp).await;
+            assert!(codex_plan["display_command"].as_str().unwrap().contains("-m 'my/gpt-6-luna'"));
+            assert!(!codex_plan["display_command"].as_str().unwrap().contains("connection/"));
+
+            let claude_plan = preview("/api/launcher/claude/preview", &legacy_cat_paid_msg).await;
+            let claude_cmd = claude_plan["display_command"].as_str().unwrap();
+            assert!(claude_cmd.contains("--model 'cat/claude-sonnet-4-6'"));
+            assert!(claude_cmd.contains("ANTHROPIC_DEFAULT_HAIKU_MODEL='cat/claude-sonnet-4-6'"));
+            assert!(claude_cmd.contains("ANTHROPIC_SMALL_FAST_MODEL='cat/claude-sonnet-4-6'"));
+            assert!(!claude_cmd.contains("connection/"));
+
+            let agy_plan = preview("/api/launcher/agy/preview", &legacy_cat_self_gem).await;
+            assert!(agy_plan["settings_json"].as_str().unwrap().contains(r#""model":"my/gemini-2.5-pro""#));
+            assert!(!agy_plan["display_command"].as_str().unwrap().contains("connection/"));
+
+            // 4. Verify end-to-end routing for readable aliases across ALL 4 wires + legacy compat!
+            let post_json = |path: &str, body: Value| {
+                let router = router.clone();
+                let api_token = app.api_token.clone();
+                let path = path.to_owned();
+                async move {
+                    let resp = router
+                        .oneshot(
+                            Request::post(&path)
+                                .header("authorization", format!("Bearer {api_token}"))
+                                .header("x-api-key", &api_token)
+                                .header("x-goog-api-key", &api_token)
+                                .header("content-type", "application/json")
+                                .body(Body::from(body.to_string()))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(resp.status(), StatusCode::OK, "POST {path} failed");
+                }
+            };
+
+            // Readable CAT self_free across responses, chat_completions (multi-wire!), messages, gemini:
+            post_json("/v1/responses", json!({"model": "my/gpt-6-luna", "input": "hi"})).await;
+            post_json("/v1/chat/completions", json!({"model": "my/gpt-6-luna", "messages": [{"role": "user", "content": "hi"}]})).await;
+            post_json("/v1/responses", json!({"model": "cat/gpt-6-luna", "input": "hi"})).await;
+            post_json("/v1/messages", json!({"model": "my/claude-sonnet-4-6", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]})).await;
+            post_json("/v1/messages", json!({"model": "cat/claude-sonnet-4-6", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]})).await;
+            post_json("/v1beta/models/my/gemini-2.5-pro:generateContent", json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]})).await;
+            post_json("/v1beta/models/cat/gemini-2.5-pro:generateContent", json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]})).await;
+
+            // GET /v1beta/models/<readable-alias> metadata works for both CAT and pinned Gemini:
+            for meta_path in [
+                "/v1beta/models/my/gemini-2.5-pro",
+                "/v1beta/models/cat/gemini-2.5-pro",
+                "/v1beta/models/pin/agy-work/gemini-2.5-pro",
+            ] {
+                let meta_resp = router
+                    .clone()
+                    .oneshot(
+                        Request::get(meta_path)
+                            .header("x-goog-api-key", &app.api_token)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(meta_resp.status(), StatusCode::OK, "GET {meta_path} failed");
+            }
+
+            // Readable pinned direct connections (disambiguates dir1 vs dir2 accurately!):
+            post_json("/v1/responses", json!({"model": "pin/work-codex/gpt-5.4", "input": "hi"})).await;
+            post_json("/v1/responses", json!({"model": "pin/home-codex/gpt-5.4", "input": "hi"})).await;
+            post_json("/v1/messages", json!({"model": "pin/work-claude/claude-sonnet-4-6", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]})).await;
+            post_json("/v1beta/models/pin/agy-work/gemini-2.5-pro:generateContent", json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]})).await;
+
+            // 100% backward compatibility: legacy `connection/<id>/<sha256>` STILL routes everywhere!
+            post_json("/v1/responses", json!({"model": legacy_cat_self_resp, "input": "hi"})).await;
+            post_json("/v1/messages", json!({"model": legacy_cat_paid_msg, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]})).await;
+            post_json(&format!("/v1beta/models/{legacy_cat_self_gem}:generateContent"), json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]})).await;
+            post_json("/v1/responses", json!({"model": legacy_work_codex_id, "input": "hi"})).await;
+
+            {
+                let log = calls.lock().await;
+                assert_eq!(log[0], ("cat1".into(), "/v1/responses".into(), Some("my/gpt-6-luna".into())));
+                assert_eq!(log[1], ("cat1".into(), "/v1/chat/completions".into(), Some("my/gpt-6-luna".into())));
+                assert_eq!(log[2], ("cat1".into(), "/v1/responses".into(), Some("gpt-6-luna".into())));
+                assert_eq!(log[3], ("cat1".into(), "/v1/messages".into(), Some("my/claude-sonnet-4-6".into())));
+                assert_eq!(log[4], ("cat1".into(), "/v1/messages".into(), Some("claude-sonnet-4-6".into())));
+                assert_eq!(log[5], ("cat1".into(), "/v1beta/models/my/gemini-2.5-pro:generateContent".into(), None));
+                assert_eq!(log[6], ("cat1".into(), "/v1beta/models/gemini-2.5-pro:generateContent".into(), None));
+                assert_eq!(log[7], ("dir1".into(), "/v1/responses".into(), Some("gpt-5.4".into())));
+                assert_eq!(log[8], ("dir2".into(), "/v1/responses".into(), Some("gpt-5.4".into())));
+                assert_eq!(log[9], ("dir1".into(), "/v1/messages".into(), Some("claude-sonnet-4-6".into())));
+                assert_eq!(log[10], ("dir1".into(), "/v1beta/models/gemini-2.5-pro:generateContent".into(), None));
+                // Legacy calls:
+                assert_eq!(log[11], ("cat1".into(), "/v1/responses".into(), Some("my/gpt-6-luna".into())));
+                assert_eq!(log[12], ("cat1".into(), "/v1/messages".into(), Some("claude-sonnet-4-6".into())));
+                assert_eq!(log[13], ("cat1".into(), "/v1beta/models/my/gemini-2.5-pro:generateContent".into(), None));
+                assert_eq!(log[14], ("dir1".into(), "/v1/responses".into(), Some("gpt-5.4".into())));
+            }
+
+            // 5. Add a SECOND CAT connection serving the EXACT SAME models -> clean slug disambiguation!
+            let _cat2 = add_conn(json!({
+                "label": "CAT Backup",
+                "base": cat2_origin,
+                "protocol": "cat_platform",
+                "cat_key_mode": "override",
+                "key": "sk-cat-2"
+            }))
+            .await;
+
+            let list_resp = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/connections")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(list_resp.status(), StatusCode::OK);
+            let list_json: Value =
+                serde_json::from_slice(&to_bytes(list_resp.into_body(), 1 << 20).await.unwrap()).unwrap();
+            let conns = list_json["connections"].as_array().unwrap();
+            let main_view = conns.iter().find(|c| c["label"] == "CAT Main").unwrap();
+            let backup_view = conns.iter().find(|c| c["label"] == "CAT Backup").unwrap();
+
+            let main_self = main_view["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["route_id"] == "self_free:my/gpt-6-luna:responses")
+                .unwrap()["cli_model"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let backup_self = backup_view["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["route_id"] == "self_free:my/gpt-6-luna:responses")
+                .unwrap()["cli_model"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let main_paid = main_view["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["route_id"] == "market_paid:gpt-6-luna:responses")
+                .unwrap()["cli_model"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let backup_paid = backup_view["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["route_id"] == "market_paid:gpt-6-luna:responses")
+                .unwrap()["cli_model"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            assert_eq!(main_self, "cat/main/my/gpt-6-luna");
+            assert_eq!(backup_self, "cat/backup/my/gpt-6-luna");
+            assert_eq!(main_paid, "cat/main/gpt-6-luna");
+            assert_eq!(backup_paid, "cat/backup/gpt-6-luna");
+
+            // Disambiguated aliases route strictly to their respective CAT upstreams!
+            calls.lock().await.clear();
+            post_json("/v1/responses", json!({"model": main_self, "input": "hi"})).await;
+            post_json("/v1/responses", json!({"model": backup_self, "input": "hi"})).await;
+            post_json("/v1/responses", json!({"model": main_paid, "input": "hi"})).await;
+            post_json("/v1/responses", json!({"model": backup_paid, "input": "hi"})).await;
+            {
+                let log = calls.lock().await;
+                assert_eq!(log[0], ("cat1".into(), "/v1/responses".into(), Some("my/gpt-6-luna".into())));
+                assert_eq!(log[1], ("cat2".into(), "/v1/responses".into(), Some("my/gpt-6-luna".into())));
+                assert_eq!(log[2], ("cat1".into(), "/v1/responses".into(), Some("gpt-6-luna".into())));
+                assert_eq!(log[3], ("cat2".into(), "/v1/responses".into(), Some("gpt-6-luna".into())));
+            }
+
+            cat1_srv.abort();
+            cat2_srv.abort();
+            dir1_srv.abort();
+            dir2_srv.abort();
+        });
+    });
+}
+
+#[test]
+fn readable_alias_hardening_guards_shadowing_toggle_stability_wires_and_url_safety() {
+    use crate::connections::{compute_readable_aliases, CatModel, CatModelSource, Connection};
+
+    let make_cat = |id: &str, label: &str, enabled: bool, cat_models: Vec<CatModel>| -> Connection {
+        serde_json::from_value(json!({
+            "id": id,
+            "label": label,
+            "base": "https://cat.example.com",
+            "protocol": "cat_platform",
+            "key": "",
+            "models": cat_models.iter().map(|m| m.model.clone()).collect::<Vec<_>>(),
+            "enabled": enabled,
+            "private_bridge_enabled": false,
+            "cat_models": cat_models,
+            "cat_key_mode": "global"
+        }))
+        .unwrap()
+    };
+    let make_direct = |id: &str, label: &str, protocol: &str, models: Vec<&str>| -> Connection {
+        serde_json::from_value(json!({
+            "id": id,
+            "label": label,
+            "base": "https://api.example.com",
+            "protocol": protocol,
+            "key": "sk-test",
+            "models": models,
+            "enabled": true,
+            "private_bridge_enabled": false,
+            "cat_models": [],
+            "cat_key_mode": "global"
+        }))
+        .unwrap()
+    };
+    let paid_row = |route_id: &str, model: &str, wire: &str| CatModel {
+        route_id: route_id.to_owned(),
+        model: model.to_owned(),
+        invoke_model: model.to_owned(),
+        wire: wire.to_owned(),
+        source: CatModelSource::MarketPaid,
+        online: true,
+        available: true,
+        ask_input_micros_per_m: None,
+        ask_output_micros_per_m: None,
+        currency: "USD".to_owned(),
+    };
+
+    // 1. Local model literally named `cat/main/g` or `pin/work/g` must NEVER be shadowed!
+    let cat_main = make_cat("cat-main-id", "CAT Main", true, vec![paid_row("r1", "g", "gemini")]);
+    let cat_backup = make_cat("cat-backup-id", "CAT Backup", true, vec![paid_row("r2", "g", "gemini")]);
+    let local_work = make_direct("work-id", "Work", "responses", vec!["g"]);
+    let local_weird = make_direct(
+        "weird-id",
+        "Weird",
+        "responses",
+        vec!["cat/main/g", "pin/work/g"],
+    );
+    let aliases = compute_readable_aliases(&[
+        cat_main.clone(),
+        cat_backup.clone(),
+        local_work.clone(),
+        local_weird.clone(),
+    ]);
+    let main_alias = aliases.alias_for_id(&cat_main.cat_model_id("r1")).unwrap();
+    assert_ne!(
+        main_alias, "cat/main/g",
+        "CAT disambiguated alias must never collide with an enabled local model name"
+    );
+    assert!(main_alias.starts_with("cat/main/g-"));
+    assert_eq!(
+        aliases.resolve("cat/main/g", Some("gemini")),
+        None,
+        "local model name cat/main/g must not resolve to CAT"
+    );
+    let work_pin = aliases.alias_for_id(&local_work.model_id(0)).unwrap();
+    assert_ne!(
+        work_pin, "pin/work/g",
+        "direct pin alias must never be shadowed by another connection's literal model name"
+    );
+    assert!(work_pin.starts_with("pin/work/g-"));
+
+    // 2. Enabled + disabled CAT connections with same model BOTH get slugged so toggling never flips accounts.
+    let cat_a = make_cat("cat-a", "CAT Alpha", true, vec![paid_row("ra", "gpt-6", "responses")]);
+    let cat_b = make_cat("cat-b", "CAT Beta", false, vec![paid_row("rb", "gpt-6", "responses")]);
+    let toggle_aliases = compute_readable_aliases(&[cat_a.clone(), cat_b.clone()]);
+    assert_eq!(
+        toggle_aliases.alias_for_id(&cat_a.cat_model_id("ra")),
+        Some("cat/alpha/gpt-6")
+    );
+    assert_eq!(
+        toggle_aliases.alias_for_id(&cat_b.cat_model_id("rb")),
+        Some("cat/beta/gpt-6")
+    );
+    assert_eq!(toggle_aliases.resolve("cat/gpt-6", Some("responses")), None);
+
+    // 3. Two different CAT connections on DIFFERENT wires still disambiguate per connection.
+    let cat_resp = make_cat("cat-r", "CAT Resp", true, vec![paid_row("rr", "gpt-6", "responses")]);
+    let cat_msg = make_cat("cat-m", "CAT Msg", true, vec![paid_row("rm", "gpt-6", "messages")]);
+    let cross_wire = compute_readable_aliases(&[cat_resp.clone(), cat_msg.clone()]);
+    assert_eq!(
+        cross_wire.alias_for_id(&cat_resp.cat_model_id("rr")),
+        Some("cat/resp/gpt-6")
+    );
+    assert_eq!(
+        cross_wire.alias_for_id(&cat_msg.cat_model_id("rm")),
+        Some("cat/msg/gpt-6")
+    );
+
+    // 4. URL-unsafe segments (`.`, `%`) fall back to canonical ID rather than mutating identity in URLs.
+    let cat_url = make_cat(
+        "cat-url",
+        "CAT URL",
+        true,
+        vec![
+            paid_row("rdot", "org/./g", "gemini"),
+            paid_row("rpct", "a%2Fb", "gemini"),
+        ],
+    );
+    let url_aliases = compute_readable_aliases(&[cat_url.clone()]);
+    assert_eq!(
+        url_aliases.alias_for_id(&cat_url.cat_model_id("rdot")),
+        Some(cat_url.cat_model_id("rdot").as_str())
+    );
+    assert_eq!(
+        url_aliases.alias_for_id(&cat_url.cat_model_id("rpct")),
+        Some(cat_url.cat_model_id("rpct").as_str())
+    );
+
+    // 5. Fast-path prefix check rejects bare names immediately.
+    assert!(!crate::connections::is_readable_alias_prefix("gemini-2.5-pro"));
+    assert!(!crate::connections::is_readable_alias_prefix("gpt-5.4"));
+    assert!(crate::connections::is_readable_alias_prefix("my/gpt-6-luna"));
+    assert!(crate::connections::is_readable_alias_prefix("cat/gpt-6-luna"));
+    assert!(crate::connections::is_readable_alias_prefix("pin/work/gpt-5.4"));
 }

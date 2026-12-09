@@ -92,11 +92,17 @@ pub async fn list_models(State(_app): State<Arc<App>>) -> Response {
     Json(json!({ "models": models })).into_response()
 }
 
-/// `GET /v1beta/models/:model` (and pinned `connection/<id>/<hash>`) — returns metadata for a single Gemini-family model.
+/// `GET /v1beta/models/:model` (including readable aliases `my/*`, `cat/*`, `pin/*`,
+/// and legacy `connection/<id>/<hash>`) — returns metadata for a single Gemini-family model.
 pub async fn get_model(State(_app): State<Arc<App>>, Path(model): Path<String>) -> Response {
     let clean = model.trim().trim_start_matches('/').trim_start_matches("models/");
-    if connections::is_model_id(clean) {
-        if let Ok((conn, cat_model)) = connections::resolve_cat_model(clean) {
+    let pinned_id = if connections::is_model_id(clean) {
+        Some(clean.to_owned())
+    } else {
+        connections::resolve_readable_alias(clean, Some("gemini"))
+    };
+    if let Some(pinned_id) = pinned_id {
+        if let Ok((conn, cat_model)) = connections::resolve_cat_model(&pinned_id) {
             if conn.enabled && cat_model.wire == "gemini" {
                 return Json(model_descriptor_with_methods(
                     &cat_model.model,
@@ -110,7 +116,7 @@ pub async fn get_model(State(_app): State<Arc<App>>, Path(model): Path<String>) 
                 format!("Model not found: models/{clean}"),
             );
         }
-        return match connections::resolve_connection_model(clean) {
+        return match connections::resolve_connection_model(&pinned_id) {
             Ok((conn, resolved)) if conn.enabled && conn.protocol.is_gemini_family() => {
                 Json(model_descriptor(&resolved)).into_response()
             }
@@ -308,8 +314,15 @@ async fn dispatch_model_action_inner(
     let want_sse = is_stream || query_has_alt_sse(query);
 
     let stripped = raw_model_part.trim().trim_start_matches("models/");
-    if connections::is_model_id(stripped) {
-        if let Ok((conn, cat_model)) = connections::resolve_cat_model(stripped) {
+    let pinned_id = if connections::is_model_id(stripped) {
+        Some(stripped.to_owned())
+    } else if stripped.starts_with("pool/") {
+        None
+    } else {
+        connections::resolve_readable_alias(stripped, Some("gemini"))
+    };
+    if let Some(ref pinned) = pinned_id {
+        if let Ok((conn, cat_model)) = connections::resolve_cat_model(pinned) {
             if !conn.enabled {
                 return gemini_error(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -337,8 +350,8 @@ async fn dispatch_model_action_inner(
             .await;
         }
     }
-    let (pinned_conn_id, target_model) = if connections::is_model_id(stripped) {
-        match connections::resolve_connection_model(stripped) {
+    let (pinned_conn_id, target_model) = if let Some(ref pinned) = pinned_id {
+        match connections::resolve_connection_model(pinned) {
             Ok((conn, model)) => {
                 if !conn.enabled {
                     return gemini_error(
