@@ -96,7 +96,12 @@
         };
     }
 
+    let lastAppliedDark = null;
+
     function applyThemeToAll() {
+        const dark = isDarkThemeActive();
+        if (lastAppliedDark === dark) return;
+        lastAppliedDark = dark;
         const theme = xtermTheme();
         for (const tab of tabs.values()) {
             if (tab.term) {
@@ -175,6 +180,22 @@
         const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
         const basePath = window.MODELCAT_BASE_PATH || '';
         return `${proto}//${location.host}${basePath}/api/terminal/sessions/${encodeURIComponent(id)}/ws?ticket=${encodeURIComponent(ticket)}`;
+    }
+
+    const utf8Encoder = typeof TextEncoder === 'function' ? new TextEncoder() : null;
+    function utf8ByteLength(str) {
+        return utf8Encoder ? utf8Encoder.encode(str).length : str.length;
+    }
+
+    function flushPendingInput(tab) {
+        if (!tab?.pendingInput?.length) return true;
+        while (tab.pendingInput.length > 0) {
+            const nextChunk = tab.pendingInput[0];
+            if (!sendWsJson(tab, { type: 'input', data: nextChunk })) return false;
+            tab.pendingInput.shift();
+            tab.pendingInputBytes = Math.max(0, tab.pendingInputBytes - utf8ByteLength(nextChunk));
+        }
+        return true;
     }
 
     function sendWsJson(tab, payload) {
@@ -304,6 +325,8 @@
             hasConnectedOnce: false,
             reconnectTimer: 0,
             reconnectAttempts: 0,
+            pendingInput: [],
+            pendingInputBytes: 0,
             lastCols: 0,
             lastRows: 0,
             unread: Boolean(session.unread_since) && (!isPageVisible || activeSessionId !== session.id),
@@ -312,7 +335,22 @@
 
         if (term) {
             term.onData(data => {
-                sendWsJson(entry, { type: 'input', data });
+                const chunk = String(data || '');
+                if (!chunk) return;
+                if (flushPendingInput(entry) && sendWsJson(entry, { type: 'input', data: chunk })) return;
+                if (entry.session.status !== 'running' || entry.disposed) return;
+                if (entry.pendingInputOverflow) return;
+                const byteLen = utf8ByteLength(chunk);
+                if (entry.pendingInput.length < 64 && entry.pendingInputBytes + byteLen <= 16384) {
+                    entry.pendingInput.push(chunk);
+                    entry.pendingInputBytes += byteLen;
+                } else {
+                    // Fail safely: drop buffered input rather than replaying a partial paste + Enter.
+                    entry.pendingInput.length = 0;
+                    entry.pendingInputBytes = 0;
+                    entry.pendingInputOverflow = true;
+                    setBanner('终端连接中，超长输入未发送，请待连接恢复后重试', 'error');
+                }
             });
         }
 
@@ -361,6 +399,8 @@
                 }
                 tab.hasConnectedOnce = true;
                 tab.reconnectAttempts = 0;
+                tab.pendingInputOverflow = false;
+                flushPendingInput(tab);
                 if (isPageVisible && activeSessionId === tab.id) {
                     fitTab(tab, true);
                 }
@@ -476,54 +516,111 @@
 
     function renderTabBar() {
         if (!tabListEl) return;
-        tabListEl.replaceChildren();
+        const existingById = new Map();
+        for (const child of Array.from(tabListEl.children)) {
+            const sid = child.dataset?.sessionId;
+            if (sid) existingById.set(sid, child);
+        }
+        const activeIds = new Set(sessionsOrder);
+        for (const [sid, el] of existingById.entries()) {
+            if (!activeIds.has(sid)) {
+                el.remove();
+                existingById.delete(sid);
+            }
+        }
+
+        let prevNode = null;
         for (const id of sessionsOrder) {
             const tab = tabs.get(id);
             if (!tab) continue;
             const s = tab.session;
             const isActive = id === activeSessionId;
             const isExited = s.status === 'exited';
-
-            const item = document.createElement('div');
-            item.className = 'term-tab';
-            item.role = 'tab';
-            item.dataset.active = String(isActive);
-            item.dataset.status = isExited ? 'exited' : (tab.unread ? 'unread' : 'running');
-            item.setAttribute('aria-selected', String(isActive));
-
-            const mainBtn = document.createElement('button');
-            mainBtn.type = 'button';
-            mainBtn.className = 'term-tab-main';
-            mainBtn.title = `${s.title || toolBadgeText(s.tool_kind)}\n${s.cwd || ''}`;
-
-            const dot = document.createElement('span');
-            dot.className = 'term-tab-dot';
-            dot.setAttribute('aria-hidden', 'true');
-
-            const titleSpan = document.createElement('span');
-            titleSpan.className = 'term-tab-title';
             const dirName = pathBasename(s.cwd);
-            titleSpan.textContent = dirName ? `${toolBadgeText(s.tool_kind)} · ${dirName}` : toolBadgeText(s.tool_kind);
+            const titleText = dirName ? `${toolBadgeText(s.tool_kind)} · ${dirName}` : toolBadgeText(s.tool_kind);
+            const tooltip = `${s.title || toolBadgeText(s.tool_kind)}\n${s.cwd || ''}`;
+            const statusAttr = isExited ? 'exited' : (tab.unread ? 'unread' : 'running');
 
-            mainBtn.append(dot, titleSpan);
+            let item = existingById.get(id);
+            if (!item) {
+                item = document.createElement('div');
+                item.className = 'term-tab';
+                item.dataset.sessionId = id;
+                item.setAttribute('role', 'presentation');
 
-            mainBtn.addEventListener('click', () => {
-                selectSession(id, true);
-            });
+                const mainBtn = document.createElement('button');
+                mainBtn.type = 'button';
+                mainBtn.className = 'term-tab-main';
+                mainBtn.setAttribute('role', 'tab');
 
-            const closeTabBtn = document.createElement('button');
-            closeTabBtn.type = 'button';
-            closeTabBtn.className = 'term-tab-close';
-            closeTabBtn.setAttribute('aria-label', `关闭 ${s.title || toolBadgeText(s.tool_kind)}`);
-            closeTabBtn.title = '关闭会话';
-            closeTabBtn.textContent = '×';
-            closeTabBtn.addEventListener('click', event => {
-                event.stopPropagation();
-                void closeSession(id);
-            });
+                const dot = document.createElement('span');
+                dot.className = 'term-tab-dot';
+                dot.setAttribute('aria-hidden', 'true');
 
-            item.append(mainBtn, closeTabBtn);
-            tabListEl.append(item);
+                const titleSpan = document.createElement('span');
+                titleSpan.className = 'term-tab-title';
+
+                mainBtn.append(dot, titleSpan);
+                mainBtn.addEventListener('click', () => {
+                    selectSession(id, true);
+                });
+                mainBtn.addEventListener('keydown', event => {
+                    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+                    if (sessionsOrder.length < 2) return;
+                    event.preventDefault();
+                    const curIdx = sessionsOrder.indexOf(id);
+                    if (curIdx < 0) return;
+                    let targetIdx = curIdx;
+                    if (event.key === 'ArrowRight') targetIdx = (curIdx + 1) % sessionsOrder.length;
+                    else if (event.key === 'ArrowLeft') targetIdx = (curIdx - 1 + sessionsOrder.length) % sessionsOrder.length;
+                    else if (event.key === 'Home') targetIdx = 0;
+                    else if (event.key === 'End') targetIdx = sessionsOrder.length - 1;
+                    const targetId = sessionsOrder[targetIdx];
+                    if (targetId) {
+                        selectSession(targetId, false);
+                        const nextBtn = tabListEl.querySelector(`.term-tab[data-session-id="${CSS.escape(targetId)}"] .term-tab-main`);
+                        nextBtn?.focus();
+                    }
+                });
+
+                const closeTabBtn = document.createElement('button');
+                closeTabBtn.type = 'button';
+                closeTabBtn.className = 'term-tab-close';
+                closeTabBtn.title = '关闭会话';
+                closeTabBtn.textContent = '×';
+                closeTabBtn.addEventListener('click', event => {
+                    event.stopPropagation();
+                    void closeSession(id);
+                });
+
+                item.append(mainBtn, closeTabBtn);
+            }
+
+            item.dataset.active = String(isActive);
+            item.dataset.status = statusAttr;
+            const mainBtn = item.querySelector('.term-tab-main');
+            const titleSpan = item.querySelector('.term-tab-title');
+            const closeTabBtn = item.querySelector('.term-tab-close');
+            if (mainBtn) {
+                mainBtn.setAttribute('aria-selected', String(isActive));
+                mainBtn.tabIndex = isActive ? 0 : -1;
+                if (mainBtn.title !== tooltip) mainBtn.title = tooltip;
+            }
+            if (titleSpan && titleSpan.textContent !== titleText) {
+                titleSpan.textContent = titleText;
+            }
+            if (closeTabBtn) {
+                const closeLabel = `关闭 ${s.title || toolBadgeText(s.tool_kind)}`;
+                if (closeTabBtn.getAttribute('aria-label') !== closeLabel) {
+                    closeTabBtn.setAttribute('aria-label', closeLabel);
+                }
+            }
+
+            const expectedNext = prevNode ? prevNode.nextElementSibling : tabListEl.firstElementChild;
+            if (item !== expectedNext) {
+                tabListEl.insertBefore(item, expectedNext || null);
+            }
+            prevNode = item;
         }
     }
 
@@ -579,7 +676,7 @@
     }
 
     async function refreshProxyStatus() {
-        if (!api) return null;
+        if (!api || (!shellProxyWrap && !shellProxyToggle)) return null;
         try {
             proxyStatus = await api('/api/terminal/proxy-status');
             renderShellProxyHint();

@@ -239,12 +239,29 @@
         } catch { /* Storage unavailable */ }
     }
 
+    function normalizeDirForStorage(raw) {
+        const clean = String(raw || '').trim();
+        if (!clean) return '';
+        if (clean === '/') return '/';
+        const stripped = clean.replace(/\/+$/, '');
+        return stripped || '/';
+    }
+
     function readRecentDirs() {
         try {
             const parsed = JSON.parse(localStorage.getItem(STORAGE_RECENT_KEY) || '[]');
-            return Array.isArray(parsed)
-                ? parsed.filter(item => typeof item === 'string' && item.trim()).slice(0, 4)
-                : [];
+            if (!Array.isArray(parsed)) return [];
+            const seen = new Set();
+            const out = [];
+            for (const item of parsed) {
+                if (typeof item !== 'string') continue;
+                const norm = normalizeDirForStorage(item);
+                if (!norm || seen.has(norm)) continue;
+                seen.add(norm);
+                out.push(norm);
+                if (out.length >= 4) break;
+            }
+            return out;
         } catch {
             return [];
         }
@@ -252,24 +269,27 @@
 
     let persistDirTimer = null;
 
-    function persistProjectDirToBackend(dir) {
-        const clean = String(dir || '').trim();
+    function persistProjectDirToBackend(dir, { recordRecent = false } = {}) {
+        const clean = normalizeDirForStorage(dir);
         writeStorage(STORAGE_DIR_KEY, clean);
         if (!api || isRemoteTarget()) return;
         clearTimeout(persistDirTimer);
         persistDirTimer = setTimeout(() => {
-            void api('/api/launcher/project-dir', { project_dir: clean }).catch(() => {});
+            void api('/api/launcher/project-dir', {
+                project_dir: clean,
+                record_recent: Boolean(recordRecent),
+            }).catch(() => {});
         }, 120);
     }
 
     function rememberRecentDir(dir, syncBackend = true) {
-        const clean = String(dir || '').trim();
+        const clean = normalizeDirForStorage(dir);
         if (!clean) return;
-        const list = [clean, ...readRecentDirs().filter(item => item !== clean)].slice(0, 6);
+        const list = [clean, ...readRecentDirs().filter(item => normalizeDirForStorage(item) !== clean)].slice(0, 6);
         writeStorage(STORAGE_RECENT_KEY, JSON.stringify(list));
         writeStorage(STORAGE_DIR_KEY, clean);
         renderRecentDirs();
-        if (syncBackend) persistProjectDirToBackend(clean);
+        if (syncBackend) persistProjectDirToBackend(clean, { recordRecent: true });
     }
 
     function pathBasename(dir) {
@@ -465,7 +485,7 @@
 
         // Node 3: 终端
         if (remote) {
-            setReadinessNode(readinessTerminalBtn, readinessTerminalValue, 'ready', '本机执行', '远程节点模式：复制托管命令后在本机终端运行');
+            setReadinessNode(readinessTerminalBtn, readinessTerminalValue, 'ready', '本机执行', '远程节点模式：复制命令后在本机终端运行');
         } else if (terminalReady) {
             const termName = terminalDisplayName();
             setReadinessNode(readinessTerminalBtn, readinessTerminalValue, 'ready', termName, '当前终端：' + termName);
@@ -657,13 +677,13 @@
 
         if (remote) {
             launchBtn.disabled = true;
-            launchBtn.title = '当前连接远程节点：请点击「复制托管命令」并在本机终端运行';
+            launchBtn.title = '当前连接远程节点：请点击「复制命令」并在本机终端运行';
             copyBtn.disabled = !api || !accountReady || modelMissing || copying;
             copyBtn.title = allAuthFailed
                 ? '所有已启用模型来源均需重新授权'
                 : (!hasUsableAccount
                     ? ('请先配置可用的 ' + toolLabel() + ' 模型来源')
-                    : (modelMissing ? modelMissingReason : '复制托管命令到本机终端运行'));
+                    : (modelMissing ? modelMissingReason : '复制命令到本机终端运行'));
         } else {
             launchBtn.disabled = !api || !accountReady || modelMissing || !hasDir || !lastValidPlan || !terminalReady || launching;
             if (allAuthFailed) {
@@ -768,13 +788,13 @@
             terminalsError = '';
             // Hydrate remembered project directory & recent chips from durable backend settings.
             const backendRecent = Array.isArray(data?.recent_projects)
-                ? data.recent_projects.filter(item => typeof item === 'string' && item.trim())
+                ? Array.from(new Set(data.recent_projects.filter(item => typeof item === 'string').map(normalizeDirForStorage).filter(Boolean)))
                 : [];
             if (backendRecent.length) {
-                const merged = [...backendRecent, ...readRecentDirs().filter(d => !backendRecent.includes(d))].slice(0, 6);
+                const merged = [...backendRecent, ...readRecentDirs().filter(d => !backendRecent.includes(normalizeDirForStorage(d)))].slice(0, 6);
                 writeStorage(STORAGE_RECENT_KEY, JSON.stringify(merged));
             }
-            const backendDir = typeof data?.last_project_dir === 'string' ? data.last_project_dir.trim() : '';
+            const backendDir = typeof data?.last_project_dir === 'string' ? normalizeDirForStorage(data.last_project_dir) : '';
             if (!projectDirInput.value.trim() && backendDir) {
                 projectDirInput.value = backendDir;
                 writeStorage(STORAGE_DIR_KEY, backendDir);
@@ -814,7 +834,7 @@
         previewTimer = setTimeout(() => { void refreshPreview(); }, delay);
     }
 
-    async function refreshPreview() {
+    async function refreshPreview({ rememberOnSuccess = false } = {}) {
         clearTimeout(previewTimer);
         previewController?.abort();
         previewController = null;
@@ -858,7 +878,9 @@
             previewErrorIsDir = false;
             lastValidPlan = true;
             previewCode.textContent = plan.display_command || '';
-            rememberRecentDir(dir);
+            if (rememberOnSuccess && normalizeDirForStorage(projectDirInput.value) === normalizeDirForStorage(dir)) {
+                rememberRecentDir(dir);
+            }
         } catch (error) {
             if (controller.signal.aborted || previewController !== controller) return;
             previewLoading = false;
@@ -1496,7 +1518,7 @@
             }
             copyTimer = setTimeout(() => {
                 delete copyBtn.dataset.copied;
-                copyBtn.replaceChildren(document.createTextNode('复制托管命令'));
+                copyBtn.replaceChildren(document.createTextNode('复制命令'));
                 window.modelcatVisuals?.setIcon?.(copyBtn, 'copy');
                 if (inlineCopyBtn) {
                     delete inlineCopyBtn.dataset.copied;
@@ -1626,16 +1648,25 @@
     });
 
     projectDirInput.addEventListener('input', () => {
-        persistProjectDirToBackend(projectDirInput.value.trim());
+        if (previewController) {
+            previewController.abort();
+            previewController = null;
+        }
+        persistProjectDirToBackend(projectDirInput.value.trim(), { recordRecent: false });
         renderRecentDirs();
         invalidatePlan();
         schedulePreview(240);
     });
 
+    projectDirInput.addEventListener('blur', () => {
+        const clean = normalizeDirForStorage(projectDirInput.value);
+        persistProjectDirToBackend(clean, { recordRecent: false });
+    });
+
     projectDirInput.addEventListener('keydown', event => {
         if (event.key === 'Enter' && !event.isComposing) {
             event.preventDefault();
-            void refreshPreview();
+            void refreshPreview({ rememberOnSuccess: true });
         }
     });
 

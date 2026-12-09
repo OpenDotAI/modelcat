@@ -2419,8 +2419,8 @@ function renderHostEgressProxyStatus(status) {
             copyBtn.disabled = true;
             copyBtn.hidden = true;
         }
-        if (page === 'egress' && hostEgressProxyWarmupAttempts < 4 && !hostEgressProxyWarmupTimer) {
-            const delayMs = 1200 + hostEgressProxyWarmupAttempts * 700;
+        if (page === 'egress' && hostEgressProxyWarmupAttempts < 10 && !hostEgressProxyWarmupTimer) {
+            const delayMs = Math.min(2500, 1200 + hostEgressProxyWarmupAttempts * 300);
             hostEgressProxyWarmupAttempts += 1;
             hostEgressProxyWarmupTimer = setTimeout(() => {
                 hostEgressProxyWarmupTimer = 0;

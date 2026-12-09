@@ -41,7 +41,7 @@
     });
 })();
 </script>
-<link rel="stylesheet" href="workspace.css?v=ux33">
+<link rel="stylesheet" href="workspace.css?v=ux34">
 <link rel="stylesheet" href="vendor/xterm/xterm.css?v=1">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <script>
@@ -1059,7 +1059,7 @@ window.modelcatApiUrl = (path) => {
             </div>
         </div>
 
-        <p id="launcher-remote-notice" class="launcher-remote-notice" role="status" hidden>当前连接远程节点：请点击「复制托管命令」并在本机终端运行</p>
+        <p id="launcher-remote-notice" class="launcher-remote-notice" role="status" hidden>当前连接远程节点：请点击「复制命令」并在本机终端运行</p>
 
         <div class="launcher-fields launcher-fields-compact">
             <div class="form-field">
@@ -1143,7 +1143,7 @@ window.modelcatApiUrl = (path) => {
                     <span class="launcher-cmd-prompt" aria-hidden="true">&gt;_</span>
                     <code id="launcher-preview-code"></code>
                     <div class="launcher-cmd-actions">
-                        <button type="button" class="launcher-cmd-icon-btn" id="launcher-inline-copy" data-icon="copy" aria-label="复制托管命令" title="复制托管命令"></button>
+                        <button type="button" class="launcher-cmd-icon-btn" id="launcher-inline-copy" data-icon="copy" aria-label="复制命令" title="复制命令"></button>
                         <button type="button" class="launcher-cmd-expand-btn" id="launcher-cmd-expand" aria-expanded="false">展开</button>
                     </div>
                 </div>
@@ -1280,11 +1280,11 @@ window.modelcatApiUrl = (path) => {
 <script src="request-history.js?v=ux7"></script>
 <script src="visuals.js?v=ux8"></script>
 <script src="connections.js?v=ux22"></script>
-<script src="launcher.js?v=ux13"></script>
+<script src="launcher.js?v=ux14"></script>
 <script src="vendor/xterm/xterm.js?v=1"></script>
 <script src="vendor/xterm/addon-fit.js?v=1"></script>
 <script src="vendor/xterm/addon-web-links.js?v=1"></script>
-<script src="terminal.js?v=ux3"></script>
+<script src="terminal.js?v=ux4"></script>
 <script>
 const $ = s => document.querySelector(s);
 let token = sessionStorage.getItem('node-token') || '';
@@ -2776,8 +2776,8 @@ function renderStandaloneEgressProxyStatus(status) {
         setStandaloneProxyStateBadge('info', '启动中');
         if (urlEl) { urlEl.textContent = ''; urlEl.hidden = true; }
         if (copyBtn) { copyBtn.disabled = true; copyBtn.hidden = true; }
-        if (currentPage === 'egress' && catEgressProxyWarmupAttempts < 4 && !catEgressProxyWarmupTimer) {
-            const delayMs = 1200 + catEgressProxyWarmupAttempts * 700;
+        if (currentPage === 'egress' && catEgressProxyWarmupAttempts < 10 && !catEgressProxyWarmupTimer) {
+            const delayMs = Math.min(2500, 1200 + catEgressProxyWarmupAttempts * 300);
             catEgressProxyWarmupAttempts += 1;
             catEgressProxyWarmupTimer = setTimeout(() => {
                 catEgressProxyWarmupTimer = 0;

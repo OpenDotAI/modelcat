@@ -789,12 +789,10 @@ async fn save_cat_relay_config(
     Json(input): Json<CatRelayConfigUpdate>,
 ) -> Response {
     let _guard = app.mutation.lock().await;
-    let mut cfg = app.config.read().await.clone();
+    let cfg = app.config.read().await.clone();
     let binding = app.binding.read().await.clone();
     let old_effective_gw = app.effective_global_cat_gateway(&cfg, binding.as_ref());
-    let mut changed = false;
-
-    if let Some(raw_gw) = input.gateway_url {
+    let next_gw_update = if let Some(raw_gw) = input.gateway_url {
         let trimmed = raw_gw.trim();
         let next_gw = if trimmed.is_empty() {
             String::new()
@@ -805,53 +803,101 @@ async fn save_cat_relay_config(
             }
         };
         if cfg.cat_relay.gateway_url != next_gw {
-            cfg.cat_relay.gateway_url = next_gw;
-            if let Err(e) = app.save_config_locked(cfg.clone()).await {
-                return error(e);
-            }
-            changed = true;
+            Some(next_gw)
+        } else {
+            None
         }
+    } else {
+        None
+    };
+
+    let validated_key = if !input.clear_api_key {
+        if let Some(raw_key) = input.api_key.as_deref() {
+            let trimmed = raw_key.trim();
+            if !trimmed.is_empty() {
+                match connections::validate_cat_relay_key_input(Some(trimmed)) {
+                    Ok(Some(secret)) if !secret.is_empty() => Some(secret),
+                    Ok(_) => None,
+                    Err(e) => return error(e),
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut next_cfg = cfg.clone();
+    if let Some(ref next_gw) = next_gw_update {
+        next_cfg.cat_relay.gateway_url = next_gw.clone();
     }
-    let new_effective_gw = app.effective_global_cat_gateway(&cfg, binding.as_ref());
+    let new_effective_gw = app.effective_global_cat_gateway(&next_cfg, binding.as_ref());
     let effective_gw_changed = old_effective_gw != new_effective_gw;
 
-    let mut key_supplied = false;
+    let mut changed = false;
+    let key_supplied = validated_key.is_some();
     if input.clear_api_key {
         if let Err(e) = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF) {
             return error(format!("无法清除全局 CAT 鉴权 Key：{e}"));
         }
         let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF);
         changed = true;
-    } else if let Some(raw_key) = input.api_key.as_deref() {
-        let trimmed = raw_key.trim();
-        if !trimmed.is_empty() {
-            let validated = match connections::validate_cat_relay_key_input(Some(trimmed)) {
-                Ok(Some(secret)) => secret,
-                Ok(None) => String::new(),
-                Err(e) => return error(e),
-            };
-            if !validated.is_empty() {
-                if let Err(e) = keychain::set(
-                    crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF,
-                    &new_effective_gw,
-                ) {
-                    return error(format!("无法保存全局 CAT 网关绑定：{e}"));
-                }
-                if let Err(e) =
-                    keychain::set(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF, &validated)
-                {
-                    return error(format!("无法保存全局 CAT 鉴权 Key：{e}"));
-                }
-                key_supplied = true;
-                changed = true;
+        if next_gw_update.is_some() {
+            if let Err(e) = app.save_config_locked(next_cfg).await {
+                return error(e);
             }
         }
-    }
-
-    if effective_gw_changed && !input.clear_api_key && !key_supplied {
-        let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF);
+    } else if effective_gw_changed {
+        // Fail-closed gateway switch: clear any previous secret and origin BEFORE saving the new
+        // gateway config or writing the replacement secret, so no partial failure can ever pair
+        // the old key with the new gateway OR the new key with the old gateway (even under
+        // legacy missing-origin fallback).
+        if let Err(e) = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF) {
+            return error(format!("无法清除旧网关的 CAT 鉴权 Key：{e}"));
+        }
         let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF);
         changed = true;
+
+        if next_gw_update.is_some() {
+            if let Err(e) = app.save_config_locked(next_cfg).await {
+                return error(e);
+            }
+        }
+
+        if let Some(validated) = validated_key {
+            if let Err(e) = keychain::set(
+                crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF,
+                &new_effective_gw,
+            ) {
+                return error(format!("无法保存全局 CAT 网关绑定：{e}"));
+            }
+            if let Err(e) = keychain::set(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF, &validated) {
+                let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF);
+                return error(format!("无法保存全局 CAT 鉴权 Key：{e}"));
+            }
+        }
+    } else {
+        if next_gw_update.is_some() {
+            if let Err(e) = app.save_config_locked(next_cfg).await {
+                return error(e);
+            }
+            changed = true;
+        }
+        if let Some(validated) = validated_key {
+            if let Err(e) = keychain::set(
+                crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF,
+                &new_effective_gw,
+            ) {
+                return error(format!("无法保存全局 CAT 网关绑定：{e}"));
+            }
+            if let Err(e) = keychain::set(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF, &validated) {
+                return error(format!("无法保存全局 CAT 鉴权 Key：{e}"));
+            }
+            changed = true;
+        }
     }
 
     if changed {
@@ -2205,17 +2251,32 @@ fn launcher_base_url(headers: &HeaderMap) -> String {
     format!("{proto}://{host}")
 }
 
+fn normalize_launcher_dir(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed == "/" {
+        return "/".to_owned();
+    }
+    let stripped = trimmed.trim_end_matches('/');
+    if stripped.is_empty() {
+        "/".to_owned()
+    } else {
+        stripped.to_owned()
+    }
+}
+
 async fn load_launcher_dir_prefs(app: &App) -> (String, Vec<String>) {
-    let last_dir = app
+    let stored_last_dir = app
         .store
         .get_setting(LAUNCHER_PROJECT_DIR_SETTING_KEY)
         .await
         .ok()
         .flatten()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_default();
-    let recent: Vec<String> = app
+        .map(|s| normalize_launcher_dir(&s));
+    let mut recent: Vec<String> = Vec::new();
+    for raw in app
         .store
         .get_setting(LAUNCHER_RECENT_DIRS_SETTING_KEY)
         .await
@@ -2223,21 +2284,28 @@ async fn load_launcher_dir_prefs(app: &App) -> (String, Vec<String>) {
         .flatten()
         .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
         .unwrap_or_default()
-        .into_iter()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .take(6)
-        .collect();
-    let effective = if !last_dir.is_empty() {
-        last_dir
-    } else {
-        recent.first().cloned().unwrap_or_default()
+    {
+        let norm = normalize_launcher_dir(&raw);
+        if !norm.is_empty() && !recent.iter().any(|existing| existing == &norm) {
+            recent.push(norm);
+            if recent.len() >= 6 {
+                break;
+            }
+        }
+    }
+    let effective = match stored_last_dir {
+        Some(dir) => dir,
+        None => recent.first().cloned().unwrap_or_default(),
     };
     (effective, recent)
 }
 
-async fn save_launcher_project_dir(app: &App, dir: &str) -> anyhow::Result<(String, Vec<String>)> {
-    let clean = dir.trim().to_owned();
+async fn save_launcher_project_dir(
+    app: &App,
+    dir: &str,
+    record_recent: bool,
+) -> anyhow::Result<(String, Vec<String>)> {
+    let clean = normalize_launcher_dir(dir);
     if clean.len() > 2048 || clean.chars().any(char::is_control) {
         anyhow::bail!("项目目录路径格式无效");
     }
@@ -2245,7 +2313,7 @@ async fn save_launcher_project_dir(app: &App, dir: &str) -> anyhow::Result<(Stri
         .set_setting(LAUNCHER_PROJECT_DIR_SETTING_KEY, &clean)
         .await?;
     let (_, mut recent) = load_launcher_dir_prefs(app).await;
-    if !clean.is_empty() {
+    if record_recent && !clean.is_empty() && std::path::Path::new(&clean).is_dir() {
         recent.retain(|item| item != &clean);
         recent.insert(0, clean.clone());
         recent.truncate(6);
@@ -2277,16 +2345,22 @@ async fn launcher_terminals(State(app): State<Arc<App>>) -> Response {
     .into_response()
 }
 
+fn default_record_recent() -> bool {
+    true
+}
+
 #[derive(serde::Deserialize)]
 struct LauncherProjectDirInput {
     project_dir: String,
+    #[serde(default = "default_record_recent")]
+    record_recent: bool,
 }
 
 async fn launcher_set_project_dir(
     State(app): State<Arc<App>>,
     Json(input): Json<LauncherProjectDirInput>,
 ) -> Response {
-    match save_launcher_project_dir(&app, &input.project_dir).await {
+    match save_launcher_project_dir(&app, &input.project_dir, input.record_recent).await {
         Ok((last_project_dir, recent_projects)) => Json(json!({
             "ok": true,
             "last_project_dir": last_project_dir,
@@ -2764,7 +2838,7 @@ async fn terminal_sessions_create(
     };
     if input.tool != TerminalToolKind::Shell {
         if let Some(raw_cwd) = cwd_path.to_str() {
-            let _ = save_launcher_project_dir(&app, raw_cwd).await;
+            let _ = save_launcher_project_dir(&app, raw_cwd, true).await;
         }
     }
 
