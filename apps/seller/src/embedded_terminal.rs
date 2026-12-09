@@ -143,11 +143,20 @@ pub struct TerminalSessionSummary {
 }
 
 #[derive(Clone, Debug)]
+pub struct LaunchTargetOverride {
+    pub base_url: String,
+    pub model: Option<String>,
+    pub auto_split_scope: bool,
+    pub force_pin_claude_helpers: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct CreateTerminalSpec {
     pub tool_kind: TerminalToolKind,
     pub cwd: PathBuf,
     pub title: Option<String>,
     pub model_id: Option<String>,
+    pub launch_override: Option<LaunchTargetOverride>,
     pub extra_args: Vec<String>,
     pub cols: u16,
     pub rows: u16,
@@ -986,15 +995,27 @@ pub(crate) fn resolve_pty_command_with_path(
         env_set.insert("PATH".to_owned(), search_path.to_owned());
     }
 
+    let (effective_base_url, effective_model, auto_split_scope, force_pin_claude_helpers) =
+        match spec.launch_override {
+            Some(ref ov) => (
+                ov.base_url.as_str(),
+                ov.model.as_deref(),
+                ov.auto_split_scope,
+                ov.force_pin_claude_helpers,
+            ),
+            None => (spec.base_url.as_str(), spec.model_id.as_deref(), true, false),
+        };
+
     let (program, args) = match spec.tool_kind {
         TerminalToolKind::Shell => resolve_interactive_shell(),
         TerminalToolKind::Codex => {
-            let plan = crate::agy_launcher::build_codex_launch_plan(
+            let plan = crate::agy_launcher::build_codex_launch_plan_with_options(
                 &spec.cwd,
-                &spec.base_url,
+                effective_base_url,
                 &spec.api_key,
-                spec.model_id.as_deref(),
+                effective_model,
                 &spec.extra_args,
+                auto_split_scope,
             )
             .map_err(|e| TerminalError::InvalidInput(e.to_string()))?;
             for (k, v) in plan.env {
@@ -1003,12 +1024,14 @@ pub(crate) fn resolve_pty_command_with_path(
             split_argv_strict(plan.argv, search_path, spec.tool_kind)?
         }
         TerminalToolKind::Claude => {
-            let plan = crate::agy_launcher::build_claude_launch_plan(
+            let plan = crate::agy_launcher::build_claude_launch_plan_with_options(
                 &spec.cwd,
-                &spec.base_url,
+                effective_base_url,
                 &spec.api_key,
-                spec.model_id.as_deref(),
+                effective_model,
                 &spec.extra_args,
+                auto_split_scope,
+                force_pin_claude_helpers,
             )
             .map_err(|e| TerminalError::InvalidInput(e.to_string()))?;
             env_remove.push("ANTHROPIC_API_KEY".to_owned());
@@ -1018,12 +1041,13 @@ pub(crate) fn resolve_pty_command_with_path(
             split_argv_strict(plan.argv, search_path, spec.tool_kind)?
         }
         TerminalToolKind::Agy => {
-            let plan = crate::agy_launcher::build_launch_plan(
+            let plan = crate::agy_launcher::build_launch_plan_with_options(
                 &spec.cwd,
-                &spec.base_url,
+                effective_base_url,
                 &spec.api_key,
-                spec.model_id.as_deref(),
+                effective_model,
                 &spec.extra_args,
+                auto_split_scope,
             )
             .map_err(|e| TerminalError::InvalidInput(e.to_string()))?;
             for (k, v) in plan.env {
@@ -1320,6 +1344,7 @@ mod tests {
             cwd: dir.to_path_buf(),
             title: None,
             model_id: Some("my/gpt-5.4".into()),
+            launch_override: None,
             extra_args: vec![],
             cols: 80,
             rows: 24,
@@ -1511,8 +1536,13 @@ mod tests {
         assert!(cmd_off.env_remove.contains(&"ANTHROPIC_API_KEY".to_owned()));
         assert_eq!(
             cmd_off.env_set.get("ANTHROPIC_BASE_URL").map(String::as_str),
-            Some("http://127.0.0.1:19701")
+            Some("http://127.0.0.1:19701/r/my")
         );
+        assert_eq!(
+            cmd_off.env_set.get("ANTHROPIC_MODEL").map(String::as_str),
+            Some("gpt-5.4")
+        );
+        assert_eq!(cmd_off.args, vec!["--model", "gpt-5.4"]);
         assert_eq!(
             cmd_off
                 .env_set

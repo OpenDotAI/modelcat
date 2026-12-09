@@ -66,9 +66,34 @@ fn model_descriptor(id: &str) -> Value {
     model_descriptor_with_methods(id, &SUPPORTED_METHODS)
 }
 
-/// `GET /v1beta/models` — exposes deduplicated raw pooled model names from all
-/// enabled Antigravity OAuth and Gemini API Key connections.
-pub async fn list_models(State(_app): State<Arc<App>>) -> Response {
+/// `GET /v1beta/models` (or `/r/{scope}/v1beta/models`) — exposes deduplicated raw pooled
+/// model names (or bare models within `scope`).
+pub async fn list_models(
+    State(_app): State<Arc<App>>,
+    scope: Option<axum::Extension<connections::RouteScope>>,
+) -> Response {
+    if let Some(axum::Extension(route_scope)) = scope {
+        let names = match connections::list_scoped_models(&route_scope, Some("gemini")) {
+            Ok(list) => list,
+            Err(err) => {
+                return gemini_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "INTERNAL",
+                    format!("Failed to load connections: {err}"),
+                );
+            }
+        };
+        let methods: &[&str] = if route_scope.is_cat_scope() {
+            &CAT_GEMINI_SUPPORTED_METHODS
+        } else {
+            &SUPPORTED_METHODS
+        };
+        let models: Vec<Value> = names
+            .iter()
+            .map(|id| model_descriptor_with_methods(id, methods))
+            .collect();
+        return Json(json!({ "models": models })).into_response();
+    }
     let conns = match connections::gemini_connections() {
         Ok(list) => list,
         Err(err) => {
@@ -93,19 +118,46 @@ pub async fn list_models(State(_app): State<Arc<App>>) -> Response {
 }
 
 /// `GET /v1beta/models/:model` (including readable aliases `my/*`, `cat/*`, `pin/*`,
-/// and legacy `connection/<id>/<hash>`) — returns metadata for a single Gemini-family model.
-pub async fn get_model(State(_app): State<Arc<App>>, Path(model): Path<String>) -> Response {
+/// scoped `/r/{scope}/v1beta/models/:model`, and legacy `connection/<id>/<hash>`) —
+/// returns metadata for a single Gemini-family model.
+pub async fn get_model(
+    State(_app): State<Arc<App>>,
+    Path(params): Path<HashMap<String, String>>,
+    scope: Option<axum::Extension<connections::RouteScope>>,
+) -> Response {
+    let model = params.get("rest").map(String::as_str).unwrap_or_default();
     let clean = model.trim().trim_start_matches('/').trim_start_matches("models/");
-    let pinned_id = if connections::is_model_id(clean) {
-        Some(clean.to_owned())
+    let (pinned_id, scoped_display_name) = if let Some(axum::Extension(ref route_scope)) = scope {
+        let Some(bare) = route_scope.extract_scoped_bare_model(clean) else {
+            return gemini_error(
+                StatusCode::NOT_FOUND,
+                "NOT_FOUND",
+                format!("Model not found: models/{clean}"),
+            );
+        };
+        match connections::resolve_scoped_model(route_scope, bare, Some("gemini")) {
+            Some(id) => (Some(id), Some(bare.to_owned())),
+            None => {
+                return gemini_error(
+                    StatusCode::NOT_FOUND,
+                    "NOT_FOUND",
+                    format!("Model not found: models/{clean}"),
+                );
+            }
+        }
+    } else if connections::is_model_id(clean) {
+        (Some(clean.to_owned()), None)
     } else {
-        connections::resolve_readable_alias(clean, Some("gemini"))
+        (connections::resolve_readable_alias(clean, Some("gemini")), None)
     };
     if let Some(pinned_id) = pinned_id {
         if let Ok((conn, cat_model)) = connections::resolve_cat_model(&pinned_id) {
             if conn.enabled && cat_model.wire == "gemini" {
+                let advertised_name = scoped_display_name
+                    .as_deref()
+                    .unwrap_or(&cat_model.model);
                 return Json(model_descriptor_with_methods(
-                    &cat_model.model,
+                    advertised_name,
                     &CAT_GEMINI_SUPPORTED_METHODS,
                 ))
                 .into_response();
@@ -118,7 +170,8 @@ pub async fn get_model(State(_app): State<Arc<App>>, Path(model): Path<String>) 
         }
         return match connections::resolve_connection_model(&pinned_id) {
             Ok((conn, resolved)) if conn.enabled && conn.protocol.is_gemini_family() => {
-                Json(model_descriptor(&resolved)).into_response()
+                let advertised_name = scoped_display_name.as_deref().unwrap_or(&resolved);
+                Json(model_descriptor(advertised_name)).into_response()
             }
             _ => gemini_error(
                 StatusCode::NOT_FOUND,
@@ -227,17 +280,28 @@ fn is_auth_refresh_error(err: &anyhow::Error) -> bool {
         || msg.contains("缺少刷新令牌")
 }
 
-/// `POST /v1beta/models/*rest` — dispatches `:generateContent`,
-/// `:streamGenerateContent`, and `:countTokens` with sticky affinity and
-/// strictly pre-stream failover across Antigravity & GeminiApiKey connections.
+/// `POST /v1beta/models/*rest` (or `/r/{scope}/v1beta/models/*rest`) — dispatches
+/// `:generateContent`, `:streamGenerateContent`, and `:countTokens` with sticky affinity
+/// and strictly pre-stream failover across Antigravity & GeminiApiKey connections.
 pub async fn dispatch_model_action(
     State(app): State<Arc<App>>,
-    Path(rest): Path<String>,
+    Path(params): Path<HashMap<String, String>>,
     uri: Uri,
     headers: HeaderMap,
+    scope: Option<axum::Extension<connections::RouteScope>>,
     body: Bytes,
 ) -> Response {
-    dispatch_model_action_inner(app, &rest, uri.query(), &headers, body, None).await
+    let rest = params.get("rest").map(String::as_str).unwrap_or_default();
+    dispatch_model_action_inner(
+        app,
+        rest,
+        uri.query(),
+        &headers,
+        body,
+        scope.map(|axum::Extension(s)| s),
+        None,
+    )
+    .await
 }
 
 /// Pinned trial dispatch for `/api/inference/test` when the selected model belongs
@@ -259,7 +323,8 @@ pub async fn dispatch_trial(
     let query = stream.then_some("alt=sse");
     let headers = HeaderMap::new();
     let raw = Bytes::from(body.to_string());
-    let mut response = dispatch_model_action_inner(app, &rest, query, &headers, raw, trace).await;
+    let mut response =
+        dispatch_model_action_inner(app, &rest, query, &headers, raw, None, trace).await;
     if let Some(limit) = output_limit {
         response
             .headers_mut()
@@ -274,6 +339,7 @@ async fn dispatch_model_action_inner(
     query: Option<&str>,
     headers: &HeaderMap,
     body: Bytes,
+    scope: Option<connections::RouteScope>,
     trace: Option<Uuid>,
 ) -> Response {
     if app.stopping.load(std::sync::atomic::Ordering::SeqCst) {
@@ -314,7 +380,31 @@ async fn dispatch_model_action_inner(
     let want_sse = is_stream || query_has_alt_sse(query);
 
     let stripped = raw_model_part.trim().trim_start_matches("models/");
-    let pinned_id = if connections::is_model_id(stripped) {
+    let pinned_id = if let Some(ref route_scope) = scope {
+        let Some(bare) = route_scope.extract_scoped_bare_model(stripped) else {
+            return gemini_error(
+                StatusCode::NOT_FOUND,
+                "NOT_FOUND",
+                format!(
+                    "Model not found in route scope '{}': models/{stripped}",
+                    route_scope.path_prefix()
+                ),
+            );
+        };
+        match connections::resolve_scoped_model(route_scope, bare, Some("gemini")) {
+            Some(id) => Some(id),
+            None => {
+                return gemini_error(
+                    StatusCode::NOT_FOUND,
+                    "NOT_FOUND",
+                    format!(
+                        "Model not found in route scope '{}': models/{stripped}",
+                        route_scope.path_prefix()
+                    ),
+                );
+            }
+        }
+    } else if connections::is_model_id(stripped) {
         Some(stripped.to_owned())
     } else if stripped.starts_with("pool/") {
         None

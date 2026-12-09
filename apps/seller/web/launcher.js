@@ -314,14 +314,76 @@
             || model.startsWith('pin/');
     }
 
+    function isValidScopeSegment(seg) {
+        return Boolean(seg)
+            && seg.length <= 128
+            && seg !== '.'
+            && seg !== '..'
+            && !seg.includes('..')
+            && /^[A-Za-z0-9._-]+$/.test(seg);
+    }
+
+    function isValidCatScopeSlug(seg) {
+        return isValidScopeSegment(seg)
+            && !['my', 'cat', 'pin', 'pool', 'connection', 'models', 'v1', 'v1beta', 'r'].includes(seg);
+    }
+
+    function splitRemoteLauncherRouteScope(baseOrigin, model) {
+        const cleanOrigin = String(baseOrigin || '').replace(/\/+$/, '');
+        const trimmed = String(model || '').trim();
+        if (!cleanOrigin || !trimmed || latestSnapshot?.scoped_route_prefixes !== true) {
+            return { baseUrl: cleanOrigin, model: trimmed };
+        }
+        let scopeSuffix = '';
+        let bare = '';
+        if (trimmed.startsWith('my/')) {
+            scopeSuffix = '/r/my';
+            bare = trimmed.slice(3);
+        } else if (trimmed.startsWith('pin/')) {
+            const rest = trimmed.slice(4);
+            const slash = rest.indexOf('/');
+            if (slash <= 0) return { baseUrl: cleanOrigin, model: trimmed };
+            const target = rest.slice(0, slash);
+            if (!isValidScopeSegment(target)) return { baseUrl: cleanOrigin, model: trimmed };
+            scopeSuffix = '/r/pin/' + target;
+            bare = rest.slice(slash + 1);
+        } else if (trimmed.startsWith('cat/')) {
+            const rest = trimmed.slice(4);
+            const slash = rest.indexOf('/');
+            if (slash >= 0) {
+                const first = rest.slice(0, slash);
+                const afterFirst = rest.slice(slash + 1);
+                if (!isValidCatScopeSlug(first)) return { baseUrl: cleanOrigin, model: trimmed };
+                if (afterFirst.startsWith('my/')) {
+                    scopeSuffix = '/r/cat/' + first + '/my';
+                    bare = afterFirst.slice(3);
+                } else {
+                    scopeSuffix = '/r/cat/' + first;
+                    bare = afterFirst;
+                }
+            } else {
+                scopeSuffix = '/r/cat';
+                bare = rest;
+            }
+        } else {
+            return { baseUrl: cleanOrigin, model: trimmed };
+        }
+        if (!bare || bare === '.' || bare === '..' || bare.startsWith('/')) {
+            return { baseUrl: cleanOrigin, model: trimmed };
+        }
+        return { baseUrl: cleanOrigin + scopeSuffix, model: bare };
+    }
+
     function buildRemoteShellCommand(apiKey) {
         const dir = projectDirInput.value.trim();
         const origin = location.origin.replace(/\/+$/, '') + (window.MODELCAT_BASE_PATH || '');
-        const model = modelSelect.value.trim();
+        const rawModel = modelSelect.value.trim();
+        const pinned = isPinnedClaudeModel(rawModel);
+        const { baseUrl: scopedOrigin, model } = splitRemoteLauncherRouteScope(origin, rawModel);
         const parts = [];
         if (dir) parts.push('cd ' + shellQuote(dir) + ' &&');
         if (activeTool === 'codex') {
-            const baseUrl = origin + '/v1';
+            const baseUrl = scopedOrigin + '/v1';
             const providerTable = 'model_providers.modelcat={ name="ModelCat", base_url="'
                 + tomlEscapeBasic(baseUrl)
                 + '", env_key="MODELCAT_API_KEY", wire_api="responses" }';
@@ -337,10 +399,9 @@
             const cmd = [
                 'env', '-u', 'ANTHROPIC_API_KEY',
                 'ANTHROPIC_AUTH_TOKEN=' + shellQuote(apiKey),
-                'ANTHROPIC_BASE_URL=' + shellQuote(origin),
+                'ANTHROPIC_BASE_URL=' + shellQuote(scopedOrigin),
             ];
             if (model) {
-                const pinned = isPinnedClaudeModel(model);
                 if (pinned) {
                     cmd.push('ANTHROPIC_DEFAULT_HAIKU_MODEL=' + shellQuote(model));
                 }
@@ -358,7 +419,7 @@
             if (model) settings.model = model;
             const cmd = [
                 'GEMINI_API_KEY=' + shellQuote(apiKey),
-                'GOOGLE_GEMINI_BASE_URL=' + shellQuote(origin),
+                'GOOGLE_GEMINI_BASE_URL=' + shellQuote(scopedOrigin),
                 'agy',
                 '--settings', shellQuote(JSON.stringify(settings)),
             ];

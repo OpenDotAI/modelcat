@@ -624,6 +624,31 @@
         }
     }
 
+    function formatTerminalModelLabel(modelId) {
+        const raw = String(modelId || '').trim();
+        if (!raw) return '';
+        if (raw.startsWith('my/')) return raw.slice(3) || raw;
+        if (raw.startsWith('pool/')) return raw.slice(5) || raw;
+        if (raw.startsWith('pin/')) {
+            const rest = raw.slice(4);
+            const slash = rest.indexOf('/');
+            return (slash > 0 && rest.slice(slash + 1)) ? rest.slice(slash + 1) : raw;
+        }
+        if (raw.startsWith('cat/')) {
+            const rest = raw.slice(4);
+            const slash = rest.indexOf('/');
+            if (slash > 0) {
+                const afterSlug = rest.slice(slash + 1);
+                if (afterSlug.startsWith('my/') && afterSlug.length > 3) {
+                    return afterSlug.slice(3);
+                }
+                return afterSlug || raw;
+            }
+            return rest || raw;
+        }
+        return raw;
+    }
+
     function renderInfoBar() {
         const tab = activeSessionId ? tabs.get(activeSessionId) : null;
         if (!tab) return;
@@ -635,10 +660,12 @@
         }
         if (infoModelEl) {
             if (s.model_id) {
-                infoModelEl.textContent = s.model_id;
+                infoModelEl.textContent = formatTerminalModelLabel(s.model_id);
+                infoModelEl.title = s.model_id;
                 infoModelEl.hidden = false;
             } else {
                 infoModelEl.textContent = '';
+                infoModelEl.title = '';
                 infoModelEl.hidden = true;
             }
         }
