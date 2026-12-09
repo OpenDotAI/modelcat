@@ -394,6 +394,7 @@ async fn host_cat_relay_profile(
     local_host: tauri::State<'_, Arc<LocalHostState>>,
     vm_state: tauri::State<'_, Arc<vm::VmState>>,
     region: Option<String>,
+    seat_id: Option<String>,
     gateway_url: Option<String>,
 ) -> std::result::Result<serde_json::Value, String> {
     if window.label() != "main" {
@@ -405,6 +406,9 @@ async fn host_cat_relay_profile(
         let mut pairs = url.query_pairs_mut();
         if let Some(r) = region.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             pairs.append_pair("region", r);
+        }
+        if let Some(sid) = seat_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            pairs.append_pair("seat_id", sid);
         }
         if let Some(gw) = gateway_url
             .as_deref()
@@ -435,6 +439,7 @@ async fn host_cat_relay_check(
     local_host: tauri::State<'_, Arc<LocalHostState>>,
     vm_state: tauri::State<'_, Arc<vm::VmState>>,
     region: Option<String>,
+    seat_id: Option<String>,
     gateway_url: Option<String>,
 ) -> std::result::Result<serde_json::Value, String> {
     if window.label() != "main" {
@@ -443,6 +448,9 @@ async fn host_cat_relay_check(
     let mut payload = serde_json::Map::new();
     if let Some(r) = region.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         payload.insert("region".into(), serde_json::Value::String(r.to_owned()));
+    }
+    if let Some(sid) = seat_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        payload.insert("seat_id".into(), serde_json::Value::String(sid.to_owned()));
     }
     if let Some(gw) = gateway_url
         .as_deref()

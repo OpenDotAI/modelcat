@@ -1869,8 +1869,71 @@ function formatEgressTierLabel(tier) {
     const lower = String(tier || '').trim().toLowerCase();
     if (!lower) return '';
     if (lower === 'dedicated' || lower === 'exclusive' || lower === 'solo') return '独享';
-    if (lower === 'shared' || lower === 'pool' || lower === 'carpool' || lower === 'group') return '拼车';
+    if (lower === 'shared' || lower === 'pool' || lower === 'carpool' || lower === 'group') return '共享';
     return String(tier).trim();
+}
+
+function resolveEgressTierBadgeBase(tier) {
+    const lower = String(tier || '').trim().toLowerCase();
+    if (lower === 'shared' || lower === 'pool' || lower === 'carpool' || lower === 'group') {
+        return '共享专线';
+    }
+    return '独享专线';
+}
+
+function resolveSuspendedEgressBadge(code) {
+    const c = String(code || '').trim().toLowerCase();
+    if (c.includes('expir') || c.includes('grace')) return '已到期';
+    if (c.includes('unprovision') || c.includes('provision') || c.includes('unavail') || c.includes('offline')) {
+        return '节点不可用';
+    }
+    return '专线已暂停';
+}
+
+function formatEgressGiB(bytes) {
+    const gib = bytes / (1024 * 1024 * 1024);
+    if (gib === 0) return '0';
+    if (gib < 0.1) return gib.toFixed(2);
+    const rounded = Math.round(gib * 10) / 10;
+    return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
+function formatEgressExpiryDate(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return '';
+    const isoMatch = s.match(/^(\d{4}-\d{2}-\d{2})/);
+    if (isoMatch) return isoMatch[1];
+    const d = new Date(s);
+    if (Number.isNaN(d.getTime())) return '';
+    const yyyy = d.getFullYear();
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    return `${yyyy}-${mm}-${dd}`;
+}
+
+function formatEgressTelemetrySummary(profile) {
+    const items = [];
+    const baseQuota = Number(profile?.quota_bytes);
+    if (Number.isFinite(baseQuota) && baseQuota > 0) {
+        const bonusQuota = Number(profile?.bonus_quota_bytes);
+        const totalQuota = baseQuota + (Number.isFinite(bonusQuota) && bonusQuota > 0 ? bonusQuota : 0);
+        const hasUsed = profile?.used_bytes !== null && profile?.used_bytes !== undefined && profile?.used_bytes !== '';
+        const usedRaw = hasUsed ? Number(profile.used_bytes) : NaN;
+        if (Number.isFinite(usedRaw) && usedRaw >= 0) {
+            items.push(`已用 ${formatEgressGiB(usedRaw)} / ${formatEgressGiB(totalQuota)} GiB`);
+        } else {
+            items.push(`额度 ${formatEgressGiB(totalQuota)} GiB`);
+        }
+    }
+    const bw = Number(profile?.bandwidth_mbps);
+    if (Number.isFinite(bw) && bw > 0) {
+        items.push(`${Math.round(bw)} Mbps`);
+    }
+    const expiry = formatEgressExpiryDate(profile?.expires_at);
+    if (expiry) {
+        items.push(`到期 ${expiry}`);
+    }
+    return items.join(' · ');
 }
 
 function formatEgressIpTypeLabel(ipType) {
@@ -2000,23 +2063,33 @@ function renderHostEgressProfile(profile) {
 
     if (mode === 'anytls') {
         const ready = profile.singbox_ready !== false;
+        const tierBase = resolveEgressTierBadgeBase(profile.tier);
         badge.dataset.tone = ready ? 'ok' : 'warn';
-        badge.textContent = ready ? '独享专线' : '独享专线（未就绪）';
+        badge.textContent = ready ? tierBase : (tierBase + '（未就绪）');
         const parts = [
             formatEgressRegionLabel(profile.region),
             formatEgressTierLabel(profile.tier),
             formatEgressIpTypeLabel(profile.ip_type),
         ].filter(Boolean);
-        let text = '当前线路 · ' + (parts.length ? parts.join(' · ') : '独享专线');
+        let text = '当前线路 · ' + (parts.length ? parts.join(' · ') : tierBase);
+        const telemetry = formatEgressTelemetrySummary(profile);
+        if (telemetry) {
+            text += ' · ' + telemetry;
+        }
         if (!ready) {
             text += ' · 内置出口组件未就绪';
         }
         summary.textContent = text;
         if (gotoCat) gotoCat.hidden = true;
+    } else if (mode === 'suspended') {
+        badge.dataset.tone = 'warn';
+        badge.textContent = resolveSuspendedEgressBadge(profile.error_code);
+        summary.textContent = profile.error || '防封专线当前已暂停，请前往 CAT 控制台查看或续费';
+        if (gotoCat) gotoCat.hidden = true;
     } else if (mode === 'offline') {
         badge.dataset.tone = 'error';
-        badge.textContent = '专线离线';
-        summary.textContent = profile.error || '独享专线节点当前不可达，已按严格防漏策略阻断直连';
+        badge.textContent = '节点不可用';
+        summary.textContent = profile.error || '专属专线节点当前不可达，已按严格防漏策略阻断直连';
         if (gotoCat) gotoCat.hidden = true;
     } else if (mode === 'wss_relay') {
         badge.dataset.tone = 'info';
@@ -2118,6 +2191,9 @@ async function runHostCatRelayCheck() {
             setHostEgressCheckLine(parts.join(' · ') || '专线连通正常', 'ok');
             outcome = 'done';
         } else {
+            if (res?.mode === 'suspended' || res?.mode === 'offline') {
+                renderHostEgressProfile({ ...(hostEgressProfile || {}), ...res });
+            }
             setHostEgressCheckLine('检测未通过：' + (res?.error || '无法连通专线节点'), 'error');
             outcome = 'error';
         }
@@ -2742,6 +2818,10 @@ function resolveHostCatKeysUrl(gatewayUrl = '') {
     return resolveHostCatGatewayBase(gatewayUrl) + '/market?view=buyer&tab=keys';
 }
 
+function resolveHostCatEgressUrl(gatewayUrl = '') {
+    return resolveHostCatGatewayBase(gatewayUrl) + '/market?view=buyer&tab=egress';
+}
+
 function updateHostCatPortalLinks(gatewayUrl = '') {
     const portalLink = byId('host-cat-account-portal-link');
     if (portalLink) {
@@ -2751,6 +2831,10 @@ function updateHostCatPortalLinks(gatewayUrl = '') {
     const getKeyLink = byId('host-cat-get-key-link');
     if (getKeyLink) {
         getKeyLink.href = resolveHostCatKeysUrl(gatewayUrl);
+    }
+    const egressManageLink = byId('host-egress-manage-link');
+    if (egressManageLink) {
+        egressManageLink.href = resolveHostCatEgressUrl(gatewayUrl);
     }
 }
 

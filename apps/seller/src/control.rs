@@ -1055,6 +1055,7 @@ async fn cat_platform_account_summary(
 #[derive(serde::Deserialize, Default)]
 struct CatRelayProfileQuery {
     region: Option<String>,
+    seat_id: Option<String>,
     gateway_url: Option<String>,
 }
 
@@ -1117,7 +1118,14 @@ async fn cat_relay_profile(
         None => EgressAuth::Bearer(token),
     };
 
-    match fetch_egress_profile(&target_gateway, &auth, query.region.as_deref()).await {
+    match fetch_egress_profile(
+        &target_gateway,
+        &auth,
+        query.region.as_deref(),
+        query.seat_id.as_deref(),
+    )
+    .await
+    {
         Ok(EgressProfileOutcome::AnyTls(p)) => Json(json!({
             "ok": true,
             "mode": "anytls",
@@ -1129,6 +1137,13 @@ async fn cat_relay_profile(
             "node_status": p.node_status,
             "server": p.anytls.server,
             "server_port": p.anytls.server_port,
+            "quota_bytes": p.quota_bytes,
+            "bonus_quota_bytes": p.bonus_quota_bytes,
+            "used_bytes": p.used_bytes,
+            "bandwidth_mbps": p.bandwidth_mbps,
+            "expires_at": p.expires_at,
+            "seat_status": p.seat_status,
+            "provisioned": p.provisioned,
             "singbox_ready": singbox_ready,
             "tun_conflict": tun_conflict,
         }))
@@ -1159,6 +1174,35 @@ async fn cat_relay_profile(
                 "mode": "offline",
                 "error_code": error_code,
                 "error": user_error,
+                "singbox_ready": singbox_ready,
+                "tun_conflict": tun_conflict,
+            }))
+            .into_response()
+        }
+        Err(EgressProfileError::SeatForbidden { code, message, .. }) => {
+            if let Ok(Some(ref sid)) =
+                crate::cat_relay::normalize_seat_id(query.seat_id.as_deref())
+            {
+                app.cat_relays
+                    .invalidate_seat(&target_gateway, &token_for_cache, sid);
+            } else {
+                app.cat_relays.invalidate_region(
+                    &target_gateway,
+                    &token_for_cache,
+                    query.region.as_deref(),
+                );
+            }
+            app.proxy_clients.clear_canaries();
+            tracing::warn!(
+                error_code = code.as_deref().unwrap_or("seat_forbidden"),
+                detail = %message,
+                "CAT egress profile seat forbidden"
+            );
+            Json(json!({
+                "ok": false,
+                "mode": "suspended",
+                "error_code": code,
+                "error": message,
                 "singbox_ready": singbox_ready,
                 "tun_conflict": tun_conflict,
             }))
@@ -1195,6 +1239,7 @@ async fn cat_relay_profile(
 #[derive(serde::Deserialize, Default)]
 struct CatRelayCheckInput {
     region: Option<String>,
+    seat_id: Option<String>,
     gateway_url: Option<String>,
 }
 
@@ -1241,6 +1286,18 @@ async fn cat_relay_check(
         }
     };
 
+    let normalized_seat_id = match crate::cat_relay::normalize_seat_id(input.seat_id.as_deref()) {
+        Ok(sid) => sid,
+        Err(reason) => {
+            return Json(json!({
+                "ok": false,
+                "error": reason,
+                "tun_conflict": tun_conflict,
+            }))
+            .into_response();
+        }
+    };
+
     let (token, node_id) = match app.resolve_cat_relay_auth(&target_gateway, None, None).await {
         Ok(creds) => creds,
         Err(_) => {
@@ -1256,17 +1313,73 @@ async fn cat_relay_check(
 
     let proxy_url = match app
         .cat_relays
-        .ensure_proxy_with_node_fresh(
+        .ensure_proxy_with_node_and_seat_fresh_detailed(
             &target_gateway,
             &token,
             normalized_region.as_deref(),
+            normalized_seat_id.as_deref(),
             None,
             node_id.as_deref(),
         )
         .await
     {
         Ok(url) => url,
-        Err(err) => {
+        Err(crate::cat_relay::EnsureProxyError::SeatForbidden { code, message }) => {
+            tracing::warn!(
+                error_code = code.as_deref().unwrap_or("seat_forbidden"),
+                detail = %message,
+                "CAT relay check blocked by seat policy"
+            );
+            app.proxy_clients.clear_canaries();
+            return Json(json!({
+                "ok": false,
+                "mode": "suspended",
+                "error_code": code,
+                "error": message,
+                "tun_conflict": tun_conflict,
+            }))
+            .into_response();
+        }
+        Err(crate::cat_relay::EnsureProxyError::NodeUnavailable { code, message }) => {
+            let error_code = if code.trim().is_empty() {
+                "egress_node_unavailable"
+            } else {
+                code.as_str()
+            };
+            let clean_msg = crate::cat_relay::sanitize_egress_user_error(&message);
+            tracing::warn!(
+                error_code = %error_code,
+                detail = %message,
+                "CAT relay check blocked because assigned egress node is unavailable"
+            );
+            app.proxy_clients.clear_canaries();
+            return Json(json!({
+                "ok": false,
+                "mode": "offline",
+                "error_code": error_code,
+                "error": format!("CAT 专属出口节点离线（{error_code}）：{clean_msg}"),
+                "tun_conflict": tun_conflict,
+            }))
+            .into_response();
+        }
+        Err(crate::cat_relay::EnsureProxyError::AuthFailed { status, message }) => {
+            tracing::warn!(
+                status,
+                detail = %message,
+                "CAT relay check failed authentication"
+            );
+            app.proxy_clients.clear_canaries();
+            return Json(json!({
+                "ok": false,
+                "mode": "error",
+                "error": crate::cat_relay::sanitize_egress_user_error(&format!(
+                    "CAT 出口配置鉴权失败（HTTP {status}）：{message}"
+                )),
+                "tun_conflict": tun_conflict,
+            }))
+            .into_response();
+        }
+        Err(crate::cat_relay::EnsureProxyError::Other(err)) => {
             tracing::warn!(detail = %err, "CAT relay check failed to establish egress proxy");
             app.proxy_clients.clear_canaries();
             return Json(json!({
@@ -3419,6 +3532,7 @@ mod compatibility_tests {
                         State(app.clone()),
                         Some(Json(CatRelayCheckInput {
                             region: Some("kr".into()),
+                            seat_id: None,
                             gateway_url: None,
                         })),
                     )
@@ -3440,6 +3554,7 @@ mod compatibility_tests {
                         State(app.clone()),
                         Some(Json(CatRelayCheckInput {
                             region: Some("kr".into()),
+                            seat_id: None,
                             gateway_url: None,
                         })),
                     )
@@ -3458,6 +3573,7 @@ mod compatibility_tests {
                         State(app.clone()),
                         Some(Json(CatRelayCheckInput {
                             region: Some("kr".into()),
+                            seat_id: None,
                             gateway_url: None,
                         })),
                     )
@@ -3486,6 +3602,7 @@ mod compatibility_tests {
                         State(app.clone()),
                         Some(Json(CatRelayCheckInput {
                             region: Some("kr".into()),
+                            seat_id: None,
                             gateway_url: None,
                         })),
                     )
@@ -3502,6 +3619,7 @@ mod compatibility_tests {
                         State(app.clone()),
                         Query(CatRelayProfileQuery {
                             region: Some("kr".into()),
+                            seat_id: None,
                             gateway_url: None,
                         }),
                     )
@@ -3518,6 +3636,251 @@ mod compatibility_tests {
                         app.cat_relays.active_bridge_count(),
                         0,
                         "GET /api/cat-relay/profile 503 must evict cached bridge immediately"
+                    );
+
+                    app.shutdown_cat_relays();
+                    gw_server.abort();
+                });
+        });
+    }
+
+    #[test]
+    fn cat_relay_profile_and_check_surface_403_seat_forbidden_and_telemetry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        crate::testenv::with_temp_data_dir("cat-relay-403-seat-policy", || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    // 0 = 200 anytls with telemetry, 1 = 403 suspended_quota, 2 = 401 unauthorized
+                    let mode_stage = Arc::new(AtomicUsize::new(0));
+                    let seen_queries = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+                    let stage_srv = Arc::clone(&mode_stage);
+                    let queries_srv = Arc::clone(&seen_queries);
+
+                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let gw_addr = listener.local_addr().unwrap();
+
+                    let gw_server = tokio::spawn(async move {
+                        let mock = Router::new().route(
+                            "/market/api/egress/profile",
+                            get(move |uri: Uri| {
+                                let stage_srv = Arc::clone(&stage_srv);
+                                let queries_srv = Arc::clone(&queries_srv);
+                                async move {
+                                    queries_srv
+                                        .lock()
+                                        .unwrap()
+                                        .push(uri.query().unwrap_or("").to_owned());
+                                    match stage_srv.load(Ordering::SeqCst) {
+                                        0 => (
+                                            StatusCode::OK,
+                                            Json(json!({
+                                                "mode": "anytls",
+                                                "seat_id": "es_paid_7",
+                                                "node_id": "en_jp_1",
+                                                "region": "jp",
+                                                "ip_type": "residential",
+                                                "tier": "shared",
+                                                "node_status": "online",
+                                                "quota_bytes": 107_374_182_400_i64,
+                                                "bonus_quota_bytes": 10_737_418_240_i64,
+                                                "used_bytes": 13_314_398_618_i64,
+                                                "bandwidth_mbps": 100,
+                                                "expires_at": "2027-01-08T00:00:00Z",
+                                                "seat_status": "active",
+                                                "provisioned": true,
+                                                "anytls": {
+                                                    "server": "jp.example.net",
+                                                    "server_port": 8443,
+                                                    "sni": "jp.example.net",
+                                                    "username": "seat_paid_7",
+                                                    "password": "SECRET_SHOULD_NEVER_LEAK",
+                                                    "insecure": false
+                                                },
+                                                "fallback_wss_relay": false
+                                            })),
+                                        ),
+                                        1 => (
+                                            StatusCode::FORBIDDEN,
+                                            Json(json!({
+                                                "error": "流量已用尽，请购买加油包或等待下月重置",
+                                                "code": "suspended_quota"
+                                            })),
+                                        ),
+                                        _ => (
+                                            StatusCode::UNAUTHORIZED,
+                                            Json(json!({
+                                                "error": {
+                                                    "code": "unauthorized",
+                                                    "message": "invalid api key"
+                                                }
+                                            })),
+                                        ),
+                                    }
+                                }
+                            }),
+                        );
+                        axum::serve(listener, mock).await.unwrap();
+                    });
+
+                    let app = App::open_for_mode(false).await.unwrap();
+                    let gw_url = format!("http://{gw_addr}");
+                    let save_resp = save_cat_relay_config(
+                        State(app.clone()),
+                        Json(CatRelayConfigUpdate {
+                            gateway_url: Some(gw_url.clone()),
+                            api_key: Some("sk-test-seat-policy-123456".into()),
+                            clear_api_key: false,
+                        }),
+                    )
+                    .await;
+                    assert_eq!(save_resp.status(), StatusCode::OK);
+
+                    // 1) Profile 200 passes through telemetry fields & forwards ?seat_id= without leaking password.
+                    let prof_ok = cat_relay_profile(
+                        State(app.clone()),
+                        Query(CatRelayProfileQuery {
+                            region: Some("jp".into()),
+                            seat_id: Some("es_paid_7".into()),
+                            gateway_url: None,
+                        }),
+                    )
+                    .await;
+                    let prof_ok_bytes = axum::body::to_bytes(prof_ok.into_body(), 16384)
+                        .await
+                        .unwrap();
+                    let prof_ok_text = String::from_utf8_lossy(&prof_ok_bytes);
+                    assert!(!prof_ok_text.contains("SECRET_SHOULD_NEVER_LEAK"));
+                    let prof_ok_json: Value = serde_json::from_slice(&prof_ok_bytes).unwrap();
+                    assert_eq!(prof_ok_json["ok"], true);
+                    assert_eq!(prof_ok_json["mode"], "anytls");
+                    assert_eq!(prof_ok_json["tier"], "shared");
+                    assert_eq!(prof_ok_json["quota_bytes"], 107_374_182_400_i64);
+                    assert_eq!(prof_ok_json["bonus_quota_bytes"], 10_737_418_240_i64);
+                    assert_eq!(prof_ok_json["used_bytes"], 13_314_398_618_i64);
+                    assert_eq!(prof_ok_json["bandwidth_mbps"], 100);
+                    assert_eq!(prof_ok_json["expires_at"], "2027-01-08T00:00:00Z");
+                    assert_eq!(prof_ok_json["seat_status"], "active");
+                    assert_eq!(prof_ok_json["provisioned"], true);
+                    assert_eq!(
+                        seen_queries.lock().unwrap().last().map(String::as_str),
+                        Some("region=jp&seat_id=es_paid_7")
+                    );
+
+                    // Warm a WSS bridge to prove region-scoped 403 evicts cached bridges immediately
+                    // while seat_id-scoped 403 does not disconnect unrelated healthy bridges!
+                    let _ = app
+                        .cat_relays
+                        .ensure_wss_proxy(&gw_url, "sk-test-seat-policy-123456", Some("jp"), None)
+                        .await
+                        .unwrap();
+                    assert_eq!(app.cat_relays.active_bridge_count(), 1);
+
+                    // 2a) seat_id-scoped 403 returns mode="suspended" without evicting unrelated region bridge.
+                    mode_stage.store(1, Ordering::SeqCst);
+                    let prof_403_seat = cat_relay_profile(
+                        State(app.clone()),
+                        Query(CatRelayProfileQuery {
+                            region: Some("jp".into()),
+                            seat_id: Some("es_paid_7".into()),
+                            gateway_url: None,
+                        }),
+                    )
+                    .await;
+                    let prof_403_seat_json: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(prof_403_seat.into_body(), 16384)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(prof_403_seat_json["ok"], false);
+                    assert_eq!(prof_403_seat_json["mode"], "suspended");
+                    assert_eq!(prof_403_seat_json["error_code"], "suspended_quota");
+                    assert_eq!(
+                        prof_403_seat_json["error"],
+                        "流量已用尽，请购买加油包或等待下月重置"
+                    );
+                    assert_eq!(app.cat_relays.active_bridge_count(), 1);
+
+                    // 2b) region-scoped 403 on GET /api/cat-relay/profile evicts cached region bridge immediately.
+                    let prof_403 = cat_relay_profile(
+                        State(app.clone()),
+                        Query(CatRelayProfileQuery {
+                            region: Some("jp".into()),
+                            seat_id: None,
+                            gateway_url: None,
+                        }),
+                    )
+                    .await;
+                    let prof_403_json: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(prof_403.into_body(), 16384)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(prof_403_json["ok"], false);
+                    assert_eq!(prof_403_json["mode"], "suspended");
+                    assert_eq!(prof_403_json["error_code"], "suspended_quota");
+                    assert_eq!(
+                        prof_403_json["error"],
+                        "流量已用尽，请购买加油包或等待下月重置"
+                    );
+                    assert_eq!(app.cat_relays.active_bridge_count(), 0);
+
+                    // 3) 403 on POST /api/cat-relay/check -> mode="suspended", exact Chinese message, forwards seat_id.
+                    let chk_403 = cat_relay_check(
+                        State(app.clone()),
+                        Some(Json(CatRelayCheckInput {
+                            region: Some("jp".into()),
+                            seat_id: Some("es_paid_7".into()),
+                            gateway_url: None,
+                        })),
+                    )
+                    .await;
+                    let chk_403_json: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(chk_403.into_body(), 16384)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(chk_403_json["ok"], false);
+                    assert_eq!(chk_403_json["mode"], "suspended");
+                    assert_eq!(chk_403_json["error_code"], "suspended_quota");
+                    assert_eq!(
+                        chk_403_json["error"],
+                        "流量已用尽，请购买加油包或等待下月重置"
+                    );
+                    assert_eq!(app.cat_relays.active_bridge_count(), 0);
+
+                    // 4) 401 on GET /api/cat-relay/profile -> mode="error" with API key auth guidance.
+                    mode_stage.store(2, Ordering::SeqCst);
+                    let prof_401 = cat_relay_profile(
+                        State(app.clone()),
+                        Query(CatRelayProfileQuery {
+                            region: Some("jp".into()),
+                            seat_id: None,
+                            gateway_url: None,
+                        }),
+                    )
+                    .await;
+                    let prof_401_json: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(prof_401.into_body(), 16384)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(prof_401_json["ok"], false);
+                    assert_eq!(prof_401_json["mode"], "error");
+                    assert!(
+                        prof_401_json["error"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("API Key"),
+                        "401 should guide user to check API Key: {prof_401_json}"
                     );
 
                     app.shutdown_cat_relays();

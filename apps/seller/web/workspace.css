@@ -5592,6 +5592,17 @@ button.primary.update-apply-btn[data-confirming="true"]:hover:not(:disabled) {
     border-color: color-mix(in srgb, var(--danger) 42%, var(--border));
     background: color-mix(in srgb, var(--danger) 7%, var(--surface));
 }
+.host-egress-line-tile[data-mode="suspended"] {
+    border-color: color-mix(in srgb, var(--pending) 44%, var(--border));
+    background: color-mix(in srgb, var(--pending) 8%, var(--surface));
+}
+.host-egress-toolbar-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: .65rem;
+    flex: none;
+}
 .host-egress-line-primary {
     display: flex;
     align-items: center;
@@ -5731,6 +5742,10 @@ button.primary.update-apply-btn[data-confirming="true"]:hover:not(:disabled) {
     border-color: color-mix(in srgb, var(--danger) 42%, var(--border));
     background: color-mix(in srgb, var(--danger) 7%, var(--surface));
 }
+.host-egress-seat-row[data-mode="suspended"] {
+    border-color: color-mix(in srgb, var(--pending) 44%, var(--border));
+    background: color-mix(in srgb, var(--pending) 8%, var(--surface));
+}
 .host-egress-seat-main {
     display: grid;
     gap: .3rem;
@@ -5746,6 +5761,8 @@ button.primary.update-apply-btn[data-confirming="true"]:hover:not(:disabled) {
 .host-egress-seat-actions {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
+    gap: .55rem;
     flex: none;
     margin-inline-start: auto;
 }

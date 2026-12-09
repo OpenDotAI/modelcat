@@ -694,6 +694,7 @@ window.modelcatApiUrl = (path) => {
                 <p id="cat-egress-seat-conflict" class="host-egress-seat-conflict" role="note" hidden></p>
             </div>
             <div class="host-egress-seat-actions">
+                <a id="cat-egress-manage-link" class="cat-portal-link" href="https://token.opendot.pro/market?view=buyer&tab=egress" target="_blank" rel="noopener noreferrer">管理防封专线 ↗</a>
                 <button type="button" id="cat-egress-seat-check-btn" class="quiet-button" data-icon="refresh" disabled>检测出口</button>
             </div>
         </div>
@@ -2249,6 +2250,7 @@ function renderCatRelayConfigCard(cfg) {
     if (clearBtn) clearBtn.hidden = !cfg.has_api_key;
     syncCatRelayKeyToggle();
     updateCatRelaySaveButton();
+    updateCatEgressManageLink(cfg.effective_gateway_url || cfg.gateway_url || '');
     if (typeof cfg.private_bridge_paused === 'boolean') {
         renderCatLocalBridgeState(cfg);
     }
@@ -2337,6 +2339,100 @@ function formatCatEgressRegionLabel(code) {
     return map[key] || (key ? key.toUpperCase() : '');
 }
 
+function resolveCatEgressGatewayBase(explicitGateway = '') {
+    const candidates = [
+        explicitGateway,
+        $('#cat-relay-gateway-input')?.value,
+        catRelaySettingsState?.effective_gateway_url,
+        catAccountSummary?.gateway_url,
+    ];
+    for (const raw of candidates) {
+        const candidate = String(raw || '').trim().replace(/\/+$/, '');
+        if (!candidate || !/^https?:\/\//i.test(candidate)) continue;
+        try {
+            const parsed = new URL(candidate);
+            if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.host) {
+                return candidate;
+            }
+        } catch {
+            // ignore incomplete URL while typing
+        }
+    }
+    return 'https://token.opendot.pro';
+}
+
+function updateCatEgressManageLink(explicitGateway = '') {
+    const link = $('#cat-egress-manage-link');
+    if (!link) return;
+    link.href = resolveCatEgressGatewayBase(explicitGateway) + '/market?view=buyer&tab=egress';
+}
+
+function resolveCatEgressTierBadgeBase(tier) {
+    const lower = String(tier || '').trim().toLowerCase();
+    if (lower === 'shared' || lower === 'pool' || lower === 'carpool' || lower === 'group') {
+        return '共享专线';
+    }
+    if (lower === 'dedicated' || lower === 'exclusive' || lower === 'solo') {
+        return '独享专线';
+    }
+    return '独享专线';
+}
+
+function resolveCatSuspendedEgressBadge(code) {
+    const c = String(code || '').trim().toLowerCase();
+    if (c.includes('expir') || c.includes('grace')) return '已到期';
+    if (c.includes('unprovision') || c.includes('provision') || c.includes('unavail') || c.includes('offline')) {
+        return '节点不可用';
+    }
+    return '专线已暂停';
+}
+
+function formatCatEgressGiB(bytes) {
+    const gib = bytes / (1024 * 1024 * 1024);
+    if (gib === 0) return '0';
+    if (gib < 0.1) return gib.toFixed(2);
+    const rounded = Math.round(gib * 10) / 10;
+    return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
+function formatCatEgressExpiryDate(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return '';
+    const isoMatch = s.match(/^(\d{4}-\d{2}-\d{2})/);
+    if (isoMatch) return isoMatch[1];
+    const d = new Date(s);
+    if (Number.isNaN(d.getTime())) return '';
+    const yyyy = d.getFullYear();
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    return `${yyyy}-${mm}-${dd}`;
+}
+
+function formatCatEgressTelemetrySummary(profile) {
+    const items = [];
+    const baseQuota = Number(profile?.quota_bytes);
+    if (Number.isFinite(baseQuota) && baseQuota > 0) {
+        const bonusQuota = Number(profile?.bonus_quota_bytes);
+        const totalQuota = baseQuota + (Number.isFinite(bonusQuota) && bonusQuota > 0 ? bonusQuota : 0);
+        const hasUsed = profile?.used_bytes !== null && profile?.used_bytes !== undefined && profile?.used_bytes !== '';
+        const usedRaw = hasUsed ? Number(profile.used_bytes) : NaN;
+        if (Number.isFinite(usedRaw) && usedRaw >= 0) {
+            items.push(`已用 ${formatCatEgressGiB(usedRaw)} / ${formatCatEgressGiB(totalQuota)} GiB`);
+        } else {
+            items.push(`额度 ${formatCatEgressGiB(totalQuota)} GiB`);
+        }
+    }
+    const bw = Number(profile?.bandwidth_mbps);
+    if (Number.isFinite(bw) && bw > 0) {
+        items.push(`${Math.round(bw)} Mbps`);
+    }
+    const expiry = formatCatEgressExpiryDate(profile?.expires_at);
+    if (expiry) {
+        items.push(`到期 ${expiry}`);
+    }
+    return items.join(' · ');
+}
+
 function setCatEgressCheckLine(text, tone = '') {
     const el = $('#cat-egress-seat-check');
     if (!el) return;
@@ -2382,13 +2478,23 @@ function renderCatEgressProfile(profile) {
     row.dataset.mode = mode;
     if (mode === 'anytls') {
         const ready = profile.singbox_ready !== false;
+        const tierBase = resolveCatEgressTierBadgeBase(profile.tier);
         badge.dataset.tone = ready ? 'ok' : 'warn';
-        badge.textContent = ready ? '✓ 专属防封出口' : '专属防封出口（组件未就绪）';
-        const parts = [formatCatEgressRegionLabel(profile.region), profile.tier === 'dedicated' ? '独享' : profile.tier === 'shared' ? '共享' : '', profile.ip_type === 'residential' ? '住宅 IP' : profile.ip_type === 'datacenter' ? '机房 IP' : ''].filter(Boolean);
-        summary.textContent = (parts.length ? parts.join(' · ') : '已分配专属防封出口席位') + (ready ? '' : ' · 内置出口组件未就绪');
+        badge.textContent = ready ? ('✓ ' + tierBase) : (tierBase + '（未就绪）');
+        const tierText = profile.tier === 'dedicated' ? '独享' : profile.tier === 'shared' ? '共享' : '';
+        const ipText = profile.ip_type === 'isp' ? 'ISP' : profile.ip_type === 'residential' ? '住宅 IP' : profile.ip_type === 'datacenter' ? '机房 IP' : '';
+        const parts = [formatCatEgressRegionLabel(profile.region), tierText, ipText].filter(Boolean);
+        const telemetry = formatCatEgressTelemetrySummary(profile);
+        summary.textContent = (parts.length ? parts.join(' · ') : tierBase)
+            + (telemetry ? (' · ' + telemetry) : '')
+            + (ready ? '' : ' · 内置出口组件未就绪');
+    } else if (mode === 'suspended') {
+        badge.dataset.tone = 'warn';
+        badge.textContent = resolveCatSuspendedEgressBadge(profile.error_code);
+        summary.textContent = profile.error || '防封专线当前已暂停，请前往 CAT 控制台查看或续费。';
     } else if (mode === 'offline') {
         badge.dataset.tone = 'error';
-        badge.textContent = '专属节点已离线（已阻断，防漏 IP）';
+        badge.textContent = '节点不可用';
         summary.textContent = profile.error || '已分配的专属出口节点当前不可达，已按严格防漏策略阻断直连。';
     } else if (mode === 'wss_relay' || mode === 'standard') {
         badge.dataset.tone = 'muted';
@@ -2452,6 +2558,9 @@ $('#cat-egress-seat-check-btn')?.addEventListener('click', async () => {
             const modeTag = res.mode === 'anytls' ? '专属防封出口' : '标准海外出口';
             setCatEgressCheckLine('✓ 实测出口 IP ' + (res.egress_ip || '—') + ' · ' + loc + ' · ' + latency + ' (' + modeTag + ')', 'ok');
         } else {
+            if (res?.mode === 'suspended' || res?.mode === 'offline') {
+                renderCatEgressProfile({ ...(catEgressProfile || {}), ...res });
+            }
             setCatEgressCheckLine('出口检测未通过：' + (res?.error || '无法连通出口节点'), 'error');
         }
     } catch (error) {
@@ -2489,6 +2598,7 @@ async function loadCatRelaySettings(probeRegions = true) {
 
 $('#cat-relay-gateway-input')?.addEventListener('input', () => {
     updateCatRelaySaveButton();
+    updateCatEgressManageLink($('#cat-relay-gateway-input')?.value?.trim() || '');
     setCatRelaySaveStatus(catRelaySettingsDirty ? '有未保存的更改' : '');
 });
 $('#cat-relay-key-input')?.addEventListener('input', () => {
@@ -2825,6 +2935,7 @@ function renderCatAccountSummary(summary) {
             portalLink.hidden = true;
         }
     }
+    updateCatEgressManageLink(gw);
 
     if (balanceEl) {
         if (!summary.configured) {
