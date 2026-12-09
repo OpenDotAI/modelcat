@@ -757,6 +757,11 @@ window.addEventListener('message', event => {
                 }
             }
         }
+    } else if (guestReady && message?.type === 'terminal-badge') {
+        navigation.setTerminalBadge?.({
+            count: Number(message.count || 0),
+            unread: Boolean(message.unread),
+        });
     } else if (guestReady && message?.type === 'arrival-visible') {
         workspaceArrival?.cleanup();
     } else if (guestReady && usesGuest(page) && message?.type === 'page-ready' && message.page === page) {

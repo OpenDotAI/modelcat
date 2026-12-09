@@ -6,11 +6,14 @@ use crate::{
 };
 use axum::{
     body::Body,
-    extract::{Path, Query, State},
+    extract::{
+        ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
+        Path, Query, State,
+    },
     http::{HeaderMap, StatusCode, Uri},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
     Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -61,6 +64,23 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/launcher/codex/launch", post(launcher_codex_launch))
         .route("/api/launcher/claude/preview", post(launcher_claude_preview))
         .route("/api/launcher/claude/launch", post(launcher_claude_launch))
+        .route("/api/terminal/proxy-status", get(terminal_proxy_status))
+        .route(
+            "/api/terminal/sessions",
+            get(terminal_sessions_list).post(terminal_sessions_create),
+        )
+        .route(
+            "/api/terminal/sessions/:id",
+            delete(terminal_sessions_delete),
+        )
+        .route(
+            "/api/terminal/sessions/:id/resize",
+            post(terminal_sessions_resize),
+        )
+        .route(
+            "/api/terminal/sessions/:id/ticket",
+            post(terminal_sessions_ticket),
+        )
         .route("/api/inference/test", post(connections::trial))
         .route("/api/config", get(config).post(save_config))
         .route("/api/warmup/run", post(run_warmup))
@@ -185,6 +205,52 @@ pub fn router(app: Arc<App>) -> Router {
                 )
             }),
         )
+        .route(
+            "/terminal.js",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../web/terminal.js"),
+                )
+            }),
+        )
+        .route(
+            "/vendor/xterm/xterm.js",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../web/vendor/xterm/xterm.js"),
+                )
+            }),
+        )
+        .route(
+            "/vendor/xterm/xterm.css",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                    include_str!("../web/vendor/xterm/xterm.css"),
+                )
+            }),
+        )
+        .route(
+            "/vendor/xterm/addon-fit.js",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../web/vendor/xterm/addon-fit.js"),
+                )
+            }),
+        )
+        .route(
+            "/vendor/xterm/addon-web-links.js",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../web/vendor/xterm/addon-web-links.js"),
+                )
+            }),
+        )
+        .route("/api/terminal/sessions/:id/ws", get(terminal_sessions_ws))
         .route(
             "/healthz",
             get(|| async { Json(json!({"ok":true,"name":"channel-node"})) }),
@@ -1997,7 +2063,14 @@ fn launcher_base_url(headers: &HeaderMap) -> String {
 
 async fn launcher_terminals(State(app): State<Arc<App>>) -> Response {
     let terminals = crate::agy_launcher::detect_terminals();
-    let preferred = resolve_preferred_terminal(&app, &terminals).await;
+    let preferred = match app.store.get_setting(PREFERRED_TERMINAL_SETTING_KEY).await {
+        Ok(Some(saved)) if saved.trim().eq_ignore_ascii_case("embedded") => "embedded".to_owned(),
+        Ok(Some(saved)) => match saved.parse::<crate::agy_launcher::TerminalApp>() {
+            Ok(term) => term.as_str().to_owned(),
+            Err(_) => "embedded".to_owned(),
+        },
+        _ => "embedded".to_owned(),
+    };
     Json(json!({
         "terminals": terminals,
         "preferred": preferred,
@@ -2007,19 +2080,28 @@ async fn launcher_terminals(State(app): State<Arc<App>>) -> Response {
 
 #[derive(serde::Deserialize)]
 struct PreferredTerminalInput {
-    terminal: crate::agy_launcher::TerminalApp,
+    terminal: String,
 }
 
 async fn launcher_set_preferred(
     State(app): State<Arc<App>>,
     Json(input): Json<PreferredTerminalInput>,
 ) -> Response {
+    let normalized = input.terminal.trim();
+    let saved_value: String = if normalized.eq_ignore_ascii_case("embedded") {
+        "embedded".to_owned()
+    } else {
+        match normalized.parse::<crate::agy_launcher::TerminalApp>() {
+            Ok(term) => term.as_str().to_owned(),
+            Err(err) => return error(err),
+        }
+    };
     match app
         .store
-        .set_setting(PREFERRED_TERMINAL_SETTING_KEY, input.terminal.as_str())
+        .set_setting(PREFERRED_TERMINAL_SETTING_KEY, &saved_value)
         .await
     {
-        Ok(()) => Json(json!({"ok": true, "preferred": input.terminal})).into_response(),
+        Ok(()) => Json(json!({"ok": true, "preferred": saved_value})).into_response(),
         Err(err) => error(err),
     }
 }
@@ -2165,6 +2247,414 @@ async fn launcher_claude_launch(
     match crate::agy_launcher::launch_in_terminal(terminal, &plan, &launchers_dir) {
         Ok(()) => Json(json!({"ok": true, "terminal": terminal})).into_response(),
         Err(err) => error(err),
+    }
+}
+
+fn terminal_error_response(err: crate::embedded_terminal::TerminalError) -> Response {
+    use crate::embedded_terminal::TerminalError;
+    let status = match &err {
+        TerminalError::TooManySessions(_) => StatusCode::TOO_MANY_REQUESTS,
+        TerminalError::NotFound(_) => StatusCode::NOT_FOUND,
+        TerminalError::InvalidInput(_)
+        | TerminalError::ProxyUnavailable(_)
+        | TerminalError::SpawnFailed(_)
+        | TerminalError::Io(_) => StatusCode::BAD_REQUEST,
+    };
+    (status, Json(json!({ "error": err.to_string() }))).into_response()
+}
+
+fn require_local_terminal_boundary(app: &App, headers: &HeaderMap) -> Option<Response> {
+    if app.vm_workspace || !crate::embedded_terminal::is_loopback_request_headers(headers) {
+        return Some(
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "内置终端仅允许通过本机回环地址访问" })),
+            )
+                .into_response(),
+        );
+    }
+    None
+}
+
+async fn resolve_active_terminal_proxy(app: &App) -> Option<crate::cat_relay::ActiveLocalProxy> {
+    let cfg = app.config.read().await.clone();
+    let (default_gateway, _, _) = app.resolve_global_cat_relay(&cfg).await;
+    if let Ok((token, _)) = app.resolve_cat_relay_auth(&default_gateway, None, None).await {
+        return app
+            .cat_relays
+            .active_local_proxy_for(Some(&default_gateway), Some(&token));
+    }
+    app.cat_relays.active_local_proxy()
+}
+
+fn terminal_gateway_base_url(app: &App, headers: &HeaderMap) -> String {
+    if let Some(port) = app.local_listen_port() {
+        return format!("http://127.0.0.1:{port}");
+    }
+    launcher_base_url(headers)
+}
+
+async fn terminal_proxy_status(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers) {
+        return resp;
+    }
+    let active = resolve_active_terminal_proxy(&app).await;
+    let status = crate::embedded_terminal::build_proxy_status(active);
+    Json(status).into_response()
+}
+
+async fn terminal_sessions_list(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers) {
+        return resp;
+    }
+    let sessions = app.embedded_terminals.list_sessions();
+    Json(json!({ "sessions": sessions })).into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct CreateTerminalInput {
+    tool: crate::embedded_terminal::TerminalToolKind,
+    #[serde(default, alias = "project_dir")]
+    cwd: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default, alias = "model")]
+    model_id: Option<String>,
+    #[serde(default)]
+    extra_args: Vec<String>,
+    #[serde(default)]
+    proxy_enabled: bool,
+    #[serde(default)]
+    cols: Option<u16>,
+    #[serde(default)]
+    rows: Option<u16>,
+}
+
+async fn terminal_sessions_create(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(input): Json<CreateTerminalInput>,
+) -> Response {
+    use crate::embedded_terminal::{
+        CreateTerminalSpec, TerminalError, TerminalToolKind, DEFAULT_COLS, DEFAULT_ROWS,
+    };
+
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers) {
+        return resp;
+    }
+
+    let cwd_path = match input.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => std::path::PathBuf::from(raw),
+        None if input.tool == TerminalToolKind::Shell => crate::state::home_dir()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| std::path::PathBuf::from("/")),
+        None => {
+            return terminal_error_response(TerminalError::InvalidInput(
+                "请先选择项目目录".into(),
+            ));
+        }
+    };
+
+    let (proxy_url, proxy_tier, proxy_region) = if input.proxy_enabled {
+        match resolve_active_terminal_proxy(&app).await {
+            Some(active) => (Some(active.proxy_url), active.tier, active.region),
+            None => {
+                return terminal_error_response(TerminalError::ProxyUnavailable(
+                    "当前未检测到已启动的本地 AI 防封专线代理，请先在「网络设置 → AI 防封专线」启用并检测出口后再开启终端代理。"
+                        .into(),
+                ));
+            }
+        }
+    } else {
+        (None, None, None)
+    };
+
+    let base_url = terminal_gateway_base_url(&app, &headers);
+    let spec = CreateTerminalSpec {
+        tool_kind: input.tool,
+        cwd: cwd_path,
+        title: input.title,
+        model_id: input.model_id,
+        extra_args: input.extra_args,
+        cols: input.cols.unwrap_or(DEFAULT_COLS),
+        rows: input.rows.unwrap_or(DEFAULT_ROWS),
+        proxy_enabled: input.proxy_enabled,
+        proxy_url,
+        proxy_tier,
+        proxy_region,
+        base_url,
+        api_key: app.api_token.clone(),
+    };
+
+    let manager = Arc::clone(&app.embedded_terminals);
+    match tokio::task::spawn_blocking(move || manager.create_session(spec)).await {
+        Ok(Ok(summary)) => (StatusCode::CREATED, Json(summary)).into_response(),
+        Ok(Err(err)) => terminal_error_response(err),
+        Err(join_err) => terminal_error_response(TerminalError::SpawnFailed(format!(
+            "创建终端会话任务失败：{join_err}"
+        ))),
+    }
+}
+
+async fn terminal_sessions_delete(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers) {
+        return resp;
+    }
+    let manager = Arc::clone(&app.embedded_terminals);
+    match tokio::task::spawn_blocking(move || manager.delete_session(&id)).await {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(err)) => terminal_error_response(err),
+        Err(join_err) => terminal_error_response(crate::embedded_terminal::TerminalError::Io(
+            format!("关闭终端会话任务失败：{join_err}"),
+        )),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ResizeTerminalInput {
+    cols: u16,
+    rows: u16,
+}
+
+async fn terminal_sessions_resize(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<ResizeTerminalInput>,
+) -> Response {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers) {
+        return resp;
+    }
+    match app.embedded_terminals.resize_session(&id, input.cols, input.rows) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(err) => terminal_error_response(err),
+    }
+}
+
+async fn terminal_sessions_ticket(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers) {
+        return resp;
+    }
+    match app.embedded_terminals.issue_ws_ticket(&id) {
+        Ok(ticket) => (
+            [("cache-control", "no-store")],
+            Json(json!({ "ticket": ticket })),
+        )
+            .into_response(),
+        Err(err) => terminal_error_response(err),
+    }
+}
+
+#[derive(serde::Deserialize, Default)]
+struct TerminalWsQuery {
+    ticket: Option<String>,
+}
+
+fn verify_control_bearer_header(headers: &HeaderMap, expected: &str) -> bool {
+    let Some(presented) = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    else {
+        return false;
+    };
+    use sha2::{Digest, Sha256};
+    let a = Sha256::digest(presented.as_bytes());
+    let b = Sha256::digest(expected.as_bytes());
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+async fn terminal_sessions_ws(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    Query(query): Query<TerminalWsQuery>,
+    headers: HeaderMap,
+    ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
+) -> Response {
+    // 0. Strict local loopback boundary (never expose interactive shell over remote/forwarded listeners).
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers) {
+        return resp;
+    }
+
+    // 1. Strict Origin validation (prevent cross-origin WebSocket hijacking).
+    if let Some(origin_val) = headers.get("origin") {
+        let host = headers.get("host").and_then(|h| h.to_str().ok());
+        let allowed = origin_val
+            .to_str()
+            .ok()
+            .is_some_and(|origin| crate::embedded_terminal::is_allowed_terminal_ws_origin(origin, host));
+        if !allowed {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
+
+    // 2. Strict local control auth: Bearer control token OR single-use session ticket.
+    let bearer_ok = verify_control_bearer_header(&headers, &app.token);
+    let ticket_ok = !bearer_ok
+        && query
+            .ticket
+            .as_deref()
+            .is_some_and(|t| app.embedded_terminals.consume_ws_ticket(&id, t));
+    if !bearer_ok && !ticket_ok {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+
+    // 3. Session must exist.
+    let Some(session) = app.embedded_terminals.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "未找到指定的终端会话" })),
+        )
+            .into_response();
+    };
+
+    // 4. Complete WebSocket upgrade.
+    let ws = match ws {
+        Ok(upgrade) => upgrade,
+        Err(rejection) => return rejection.into_response(),
+    };
+
+    ws.max_message_size(1 << 20)
+        .on_upgrade(move |socket| handle_terminal_ws(socket, session))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum ClientTerminalMsg {
+    Input { data: String },
+    Resize { cols: u16, rows: u16 },
+    Ping,
+}
+
+async fn handle_terminal_ws(
+    mut socket: WebSocket,
+    session: Arc<crate::embedded_terminal::TerminalSession>,
+) {
+    use crate::embedded_terminal::{TerminalEvent, TerminalStatus};
+
+    let mut sub = session.subscribe();
+    let ready_payload = json!({
+        "type": "ready",
+        "session": session.summary(),
+    });
+    if socket
+        .send(WsMessage::Text(ready_payload.to_string()))
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    if !sub.scrollback.is_empty()
+        && socket
+            .send(WsMessage::Binary(std::mem::take(&mut sub.scrollback)))
+            .await
+            .is_err()
+    {
+        return;
+    }
+
+    let mut exit_sent = false;
+    if let TerminalStatus::Exited(code) = sub.status {
+        exit_sent = true;
+        let _ = socket
+            .send(WsMessage::Text(
+                json!({ "type": "exit", "code": code }).to_string(),
+            ))
+            .await;
+    }
+
+    loop {
+        tokio::select! {
+            ev = sub.receiver.recv() => {
+                match ev {
+                    Ok(TerminalEvent::Output(bytes)) => {
+                        if socket.send(WsMessage::Binary(bytes)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(TerminalEvent::Exit(code)) => {
+                        if !exit_sent {
+                            exit_sent = true;
+                            if socket
+                                .send(WsMessage::Text(json!({ "type": "exit", "code": code }).to_string()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        // Resync lagged client cleanly so dropped bytes never corrupt UTF-8/ANSI state.
+                        if socket
+                            .send(WsMessage::Text(json!({ "type": "reset" }).to_string()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        let snap = session.snapshot_scrollback();
+                        if !snap.is_empty() && socket.send(WsMessage::Binary(snap)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        break;
+                    }
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(WsMessage::Text(text))) => {
+                        match serde_json::from_str::<ClientTerminalMsg>(&text) {
+                            Ok(ClientTerminalMsg::Input { data }) => {
+                                if !data.is_empty() {
+                                    let s = Arc::clone(&session);
+                                    let bytes = data.into_bytes();
+                                    let write_res = tokio::task::spawn_blocking(move || s.write_input(&bytes)).await;
+                                    if let Ok(Err(err)) = write_res {
+                                        let _ = socket
+                                            .send(WsMessage::Text(json!({ "type": "error", "message": err.to_string() }).to_string()))
+                                            .await;
+                                    }
+                                }
+                            }
+                            Ok(ClientTerminalMsg::Resize { cols, rows }) => {
+                                let _ = session.resize(cols, rows);
+                            }
+                            Ok(ClientTerminalMsg::Ping) => {
+                                let _ = socket
+                                    .send(WsMessage::Text(json!({ "type": "pong" }).to_string()))
+                                    .await;
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    Some(Ok(WsMessage::Binary(bytes))) => {
+                        if !bytes.is_empty() {
+                            let s = Arc::clone(&session);
+                            let _ = tokio::task::spawn_blocking(move || s.write_input(&bytes)).await;
+                        }
+                    }
+                    Some(Ok(WsMessage::Close(_))) | None => break,
+                    Some(Ok(WsMessage::Ping(_))) | Some(Ok(WsMessage::Pong(_))) => {}
+                    Some(Err(_)) => break,
+                }
+            }
+        }
     }
 }
 
@@ -3740,6 +4230,326 @@ mod compatibility_tests {
                     assert_eq!(cat_conns_4[0].label, "CAT 平台");
                     assert_eq!(cat_conns_4[0].base, unreachable_gw);
                     assert_eq!(cat_conns_4[0].cat_key_mode, connections::CatKeyMode::Global);
+                });
+        });
+    }
+
+    #[test]
+    fn embedded_terminal_routes_enforce_auth_origin_proxy_fail_closed_and_live_ws() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as TWsMsg};
+        use tower::ServiceExt;
+
+        crate::testenv::with_temp_data_dir("embedded-terminal-http-ws", || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let app = App::open_for_mode(false).await.unwrap();
+                    let project_dir = app.data_dir_path().join("term-proj");
+                    std::fs::create_dir_all(&project_dir).unwrap();
+                    let r = router(Arc::clone(&app));
+
+                    // 1) Vendored xterm.js assets + terminal.js served offline with 200 OK.
+                    for asset in [
+                        "/terminal.js",
+                        "/vendor/xterm/xterm.js",
+                        "/vendor/xterm/xterm.css",
+                        "/vendor/xterm/addon-fit.js",
+                        "/vendor/xterm/addon-web-links.js",
+                    ] {
+                        let resp = r
+                            .clone()
+                            .oneshot(Request::builder().uri(asset).body(Body::empty()).unwrap())
+                            .await
+                            .unwrap();
+                        assert_eq!(resp.status(), StatusCode::OK, "asset {asset} failed");
+                    }
+
+                    // 2) Unauthenticated /api/terminal/sessions -> 401
+                    let unauth = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri("/api/terminal/sessions")
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+                    // 2b) Non-loopback Host & forwarded requests rejected with 403!
+                    let remote_host = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri("/api/terminal/sessions")
+                                .header("host", "remote.example.com:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(remote_host.status(), StatusCode::FORBIDDEN);
+
+                    let forwarded = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri("/api/terminal/sessions")
+                                .header("host", "127.0.0.1:19701")
+                                .header("x-forwarded-for", "203.0.113.5")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(forwarded.status(), StatusCode::FORBIDDEN);
+
+                    // 3) proxy_enabled: true when no local proxy is running -> 400 fail-closed!
+                    let proxy_fail = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/api/terminal/sessions")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    json!({
+                                        "tool": "shell",
+                                        "cwd": project_dir.display().to_string(),
+                                        "proxy_enabled": true
+                                    })
+                                    .to_string(),
+                                ))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(proxy_fail.status(), StatusCode::BAD_REQUEST);
+                    let pf_body: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(proxy_fail.into_body(), 8192).await.unwrap(),
+                    )
+                    .unwrap();
+                    assert!(
+                        pf_body["error"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("AI 防封专线"),
+                        "pf_body={pf_body}"
+                    );
+
+                    // 4) Create live shell session via REST API.
+                    let create_resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/api/terminal/sessions")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    json!({
+                                        "tool": "shell",
+                                        "cwd": project_dir.display().to_string(),
+                                        "proxy_enabled": false,
+                                        "cols": 100,
+                                        "rows": 30
+                                    })
+                                    .to_string(),
+                                ))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(create_resp.status(), StatusCode::CREATED);
+                    let created: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(create_resp.into_body(), 8192).await.unwrap(),
+                    )
+                    .unwrap();
+                    let sid = created["id"].as_str().unwrap().to_owned();
+                    assert_eq!(created["tool_kind"], "shell");
+                    assert_eq!(created["status"], "running");
+
+                    // 5) WS Origin security: cross-origin rejected with 403 BEFORE auth/upgrade.
+                    let evil_origin = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri(format!("/api/terminal/sessions/{sid}/ws"))
+                                .header("host", "127.0.0.1:19701")
+                                .header("origin", "https://evil.example.com")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(evil_origin.status(), StatusCode::FORBIDDEN);
+
+                    // 6) WS auth security: allowed origin without token/ticket -> 401.
+                    let ws_unauth = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri(format!("/api/terminal/sessions/{sid}/ws"))
+                                .header("host", "127.0.0.1:19701")
+                                .header("origin", "http://127.0.0.1:19701")
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(ws_unauth.status(), StatusCode::UNAUTHORIZED);
+
+                    // 7) Issue single-use WS ticket & perform real live WebSocket PTY I/O!
+                    let ticket_resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri(format!("/api/terminal/sessions/{sid}/ticket"))
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(ticket_resp.status(), StatusCode::OK);
+                    let ticket_json: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(ticket_resp.into_body(), 4096).await.unwrap(),
+                    )
+                    .unwrap();
+                    let ticket = ticket_json["ticket"].as_str().unwrap().to_owned();
+
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    let srv_router = r.clone();
+                    let srv = tokio::spawn(async move {
+                        let _ = axum::serve(listener, srv_router).await;
+                    });
+
+                    let ws_url = format!("ws://{addr}/api/terminal/sessions/{sid}/ws?ticket={ticket}");
+                    let mut req = ws_url.into_client_request().unwrap();
+                    req.headers_mut().insert(
+                        "origin",
+                        format!("http://{addr}").parse().unwrap(),
+                    );
+                    let (mut ws_stream, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+
+                    // First message is JSON ready frame.
+                    let first = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        ws_stream.next(),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                    let TWsMsg::Text(ready_text) = first else {
+                        panic!("expected ready text frame, got {first:?}");
+                    };
+                    let ready_val: Value = serde_json::from_str(&ready_text).unwrap();
+                    assert_eq!(ready_val["type"], "ready");
+                    assert_eq!(ready_val["session"]["id"], sid);
+
+                    // Send input + resize over WS and verify PTY output returns as binary frame!
+                    ws_stream
+                        .send(TWsMsg::Text(
+                            json!({ "type": "resize", "cols": 110, "rows": 32 }).to_string(),
+                        ))
+                        .await
+                        .unwrap();
+                    ws_stream
+                        .send(TWsMsg::Text(
+                            json!({ "type": "input", "data": "echo WS_PTY_LIVE_OK\n" }).to_string(),
+                        ))
+                        .await
+                        .unwrap();
+
+                    let mut captured = Vec::new();
+                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while tokio::time::Instant::now() < deadline {
+                        match tokio::time::timeout(
+                            std::time::Duration::from_millis(200),
+                            ws_stream.next(),
+                        )
+                        .await
+                        {
+                            Ok(Some(Ok(TWsMsg::Binary(b)))) => {
+                                captured.extend_from_slice(&b);
+                                if String::from_utf8_lossy(&captured).contains("WS_PTY_LIVE_OK") {
+                                    break;
+                                }
+                            }
+                            Ok(Some(Ok(_))) => {}
+                            _ => {}
+                        }
+                    }
+                    assert!(
+                        String::from_utf8_lossy(&captured).contains("WS_PTY_LIVE_OK"),
+                        "expected WS_PTY_LIVE_OK in ws output, got: {:?}",
+                        String::from_utf8_lossy(&captured)
+                    );
+                    let _ = ws_stream.close(None).await;
+
+                    // 8) DELETE session cleans up cleanly.
+                    let del_resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("DELETE")
+                                .uri(format!("/api/terminal/sessions/{sid}"))
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(del_resp.status(), StatusCode::OK);
+                    assert_eq!(app.embedded_terminals.active_count(), 0);
+
+                    // 9) Default preferred terminal is "embedded", and switching works both ways.
+                    let terms_resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri("/api/launcher/terminals")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(terms_resp.status(), StatusCode::OK);
+                    let terms_val: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(terms_resp.into_body(), 8192).await.unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(terms_val["preferred"], "embedded");
+
+                    let pref_resp = r
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/api/launcher/terminals/preferred")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .header("content-type", "application/json")
+                                .body(Body::from(json!({ "terminal": "embedded" }).to_string()))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(pref_resp.status(), StatusCode::OK);
+
+                    srv.abort();
                 });
         });
     }

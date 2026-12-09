@@ -16,6 +16,9 @@
     const terminalField = byId('launcher-terminal-field');
     const terminalPills = byId('launcher-terminal-pills');
     const refreshTerminalsBtn = byId('launcher-refresh-terminals');
+    const embeddedProxyBox = byId('launcher-embedded-proxy-box');
+    const embeddedProxyToggle = byId('launcher-embedded-proxy');
+    const embeddedProxyBadge = byId('launcher-embedded-proxy-badge');
     const readinessStrip = byId('launcher-readiness');
     const readinessErrorEl = byId('launcher-readiness-error');
     const readinessAccountBtn = byId('readiness-account');
@@ -40,6 +43,13 @@
     const STORAGE_RECENT_KEY = 'modelcat.launcher.recentDirs';
     const STORAGE_MODEL_PREFIX = 'modelcat.launcher.model.';
     const AUTO_MODEL_SENTINEL = '__auto__';
+    const EMBEDDED_TERMINAL_ID = 'embedded';
+    const EMBEDDED_TERMINAL_ENTRY = {
+        id: EMBEDDED_TERMINAL_ID,
+        name: '内置终端',
+        available: true,
+        embedded: true,
+    };
     const VALID_TOOLS = ['agy', 'codex', 'claude'];
 
     let api = null;
@@ -52,11 +62,12 @@
     let activeTool = VALID_TOOLS.includes(storedTool) ? storedTool : 'agy';
     let userPickedTool = VALID_TOOLS.includes(storedTool);
     let smartDefaultApplied = false;
-    let terminals = [];
-    let selectedTerminal = '';
+    let terminals = [EMBEDDED_TERMINAL_ENTRY];
+    let selectedTerminal = EMBEDDED_TERMINAL_ID;
     let terminalsLoaded = false;
     let terminalsError = '';
     let loadingTerminals = false;
+    let embeddedProxyStatus = null;
     let modelSignature = '';
     let previewTimer = 0;
     let previewController = null;
@@ -510,11 +521,17 @@
         }
     }
 
+    function isEmbeddedTerminalSelected() {
+        return selectedTerminal === EMBEDDED_TERMINAL_ID;
+    }
+
     function hasDetectedAvailableTerminal() {
+        if (isEmbeddedTerminalSelected()) return true;
         return terminalsLoaded && terminals.some(item => item.available && item.id === selectedTerminal);
     }
 
     function terminalDisplayName(id = selectedTerminal) {
+        if (id === EMBEDDED_TERMINAL_ID) return '内置终端';
         const found = terminals.find(item => item.id === id);
         if (found) return found.name === 'Terminal.app' ? 'Terminal' : found.name;
         return '';
@@ -528,6 +545,8 @@
             text = '正在启动 ' + tool + '…';
         } else if (isRemoteTarget()) {
             text = '仅本机支持启动 ' + tool;
+        } else if (isEmbeddedTerminalSelected()) {
+            text = '在内置终端中启动 ' + tool;
         } else if (term) {
             text = '在 ' + term + ' 中启动 ' + tool;
         } else {
@@ -537,11 +556,45 @@
         window.modelcatVisuals?.setIcon?.(launchBtn, 'play');
     }
 
+    function renderEmbeddedProxyUi() {
+        const show = !isRemoteTarget() && isEmbeddedTerminalSelected();
+        if (embeddedProxyBox) embeddedProxyBox.hidden = !show;
+        if (!embeddedProxyBadge) return;
+        if (!show || !embeddedProxyStatus) {
+            embeddedProxyBadge.hidden = true;
+            return;
+        }
+        embeddedProxyBadge.hidden = false;
+        if (embeddedProxyStatus.available) {
+            const tier = String(embeddedProxyStatus.tier || '').toLowerCase();
+            const tierText = tier === 'dedicated' ? '独享' : (tier === 'shared' ? '共享' : '');
+            const regionText = embeddedProxyStatus.region ? String(embeddedProxyStatus.region).toUpperCase() : '';
+            const detail = [regionText, tierText].filter(Boolean).join(' · ');
+            embeddedProxyBadge.textContent = detail ? ('专线已就绪 · ' + detail) : '专线已就绪';
+            embeddedProxyBadge.dataset.state = 'ready';
+        } else {
+            embeddedProxyBadge.textContent = '未启动防封专线';
+            embeddedProxyBadge.dataset.state = 'off';
+        }
+        embeddedProxyBadge.title = embeddedProxyStatus.note || '';
+    }
+
+    async function refreshEmbeddedProxyStatus() {
+        if (!api || isRemoteTarget()) return;
+        try {
+            embeddedProxyStatus = await api('/api/terminal/proxy-status');
+        } catch {
+            embeddedProxyStatus = null;
+        }
+        renderEmbeddedProxyUi();
+    }
+
     function updateRemoteModeUi() {
         const remote = isRemoteTarget();
         if (remoteNotice) remoteNotice.hidden = !remote;
         if (terminalField) terminalField.hidden = remote;
         if (copyBtn) copyBtn.hidden = !remote;
+        renderEmbeddedProxyUi();
         const canPickDir = Boolean(window.modelcatNavigation?.canPickProjectDir?.());
         chooseDirBtn.hidden = !canPickDir;
         projectDirInput.placeholder = remote
@@ -600,45 +653,31 @@
 
     function renderTerminalPills() {
         terminalPills.replaceChildren();
-        if (loadingTerminals && !terminalsLoaded) {
-            const msg = document.createElement('span');
-            msg.className = 'muted';
-            msg.textContent = '正在检测本机终端…';
-            terminalPills.append(msg);
-            updateActionButtons();
-            return;
-        }
-        const sorted = [...terminals].sort((a, b) => Number(Boolean(b.available)) - Number(Boolean(a.available)));
-        if (!sorted.length) {
-            selectedTerminal = '';
-            const msg = document.createElement('span');
-            msg.className = 'muted';
-            msg.textContent = terminalsError
-                ? '检测本机终端失败（点击右侧刷新重试）'
-                : '未检测到可用本机终端，请点击刷新重试或改用「复制托管命令」';
-            terminalPills.append(msg);
-            updateActionButtons();
-            return;
-        }
+        const externalSorted = terminals
+            .filter(item => item.id !== EMBEDDED_TERMINAL_ID)
+            .sort((a, b) => Number(Boolean(b.available)) - Number(Boolean(a.available)));
+        const ordered = [EMBEDDED_TERMINAL_ENTRY, ...externalSorted];
 
-        const selectedItem = sorted.find(item => item.id === selectedTerminal);
+        const selectedItem = ordered.find(item => item.id === selectedTerminal);
         if (!selectedItem || !selectedItem.available) {
-            const firstAvail = sorted.find(item => item.available);
-            selectedTerminal = firstAvail ? firstAvail.id : '';
+            selectedTerminal = EMBEDDED_TERMINAL_ID;
         }
 
-        for (const item of sorted) {
+        for (const item of ordered) {
             const isSelected = Boolean(item.available && item.id === selectedTerminal);
             const pill = document.createElement('button');
             pill.type = 'button';
             pill.className = 'terminal-pill';
+            if (item.id === EMBEDDED_TERMINAL_ID) pill.classList.add('terminal-pill-embedded');
             pill.dataset.terminalId = item.id;
             pill.dataset.available = String(Boolean(item.available));
             pill.disabled = !item.available;
             pill.setAttribute('aria-pressed', String(isSelected));
-            pill.title = item.available
-                ? (item.path ? item.name + ' · ' + item.path : item.name + '（已安装）')
-                : item.name + '（未检测到安装）';
+            pill.title = item.id === EMBEDDED_TERMINAL_ID
+                ? 'ModelCat 内置多标签交互终端（无需切换外部窗口）'
+                : (item.available
+                    ? (item.path ? item.name + ' · ' + item.path : item.name + '（已安装）')
+                    : item.name + '（未检测到安装）');
 
             if (isSelected) {
                 const check = document.createElement('span');
@@ -658,14 +697,26 @@
             }
             terminalPills.append(pill);
         }
+
+        if (loadingTerminals && !terminalsLoaded) {
+            const msg = document.createElement('span');
+            msg.className = 'muted';
+            msg.textContent = '正在检测外部终端…';
+            terminalPills.append(msg);
+        }
         updateActionButtons();
     }
 
     async function selectTerminal(id) {
-        const entry = terminals.find(item => item.id === id);
+        const entry = id === EMBEDDED_TERMINAL_ID
+            ? EMBEDDED_TERMINAL_ENTRY
+            : terminals.find(item => item.id === id);
         if (!id || id === selectedTerminal || (entry && !entry.available)) return;
         selectedTerminal = id;
         renderTerminalPills();
+        if (id === EMBEDDED_TERMINAL_ID) {
+            void refreshEmbeddedProxyStatus();
+        }
         if (api) {
             try {
                 await api('/api/launcher/terminals/preferred', { terminal: id });
@@ -689,24 +740,29 @@
         renderTerminalPills();
         try {
             const data = await api('/api/launcher/terminals');
-            terminals = Array.isArray(data?.terminals) ? data.terminals : [];
-            const preferredEntry = terminals.find(item => item.id === data?.preferred && item.available);
-            const currentEntry = terminals.find(item => item.id === selectedTerminal && item.available);
-            if (preferredEntry) {
-                selectedTerminal = preferredEntry.id;
-            } else if (!currentEntry) {
-                const firstInstalled = terminals.find(item => item.available);
-                selectedTerminal = firstInstalled ? firstInstalled.id : '';
+            const detected = Array.isArray(data?.terminals) ? data.terminals : [];
+            terminals = [EMBEDDED_TERMINAL_ENTRY, ...detected];
+            const pref = data?.preferred;
+            if (pref === EMBEDDED_TERMINAL_ID) {
+                selectedTerminal = EMBEDDED_TERMINAL_ID;
+            } else {
+                const preferredEntry = detected.find(item => item.id === pref && item.available);
+                if (preferredEntry) {
+                    selectedTerminal = preferredEntry.id;
+                } else if (selectedTerminal !== EMBEDDED_TERMINAL_ID) {
+                    const currentEntry = detected.find(item => item.id === selectedTerminal && item.available);
+                    if (!currentEntry) selectedTerminal = EMBEDDED_TERMINAL_ID;
+                }
             }
             terminalsLoaded = true;
             terminalsError = '';
             renderTerminalPills();
             if (force) setStatus('已刷新本机终端列表', 'ok');
         } catch (error) {
-            terminalsError = '检测终端失败：' + error.message;
+            terminalsError = '检测外部终端失败：' + error.message;
             if (!terminalsLoaded) {
-                terminals = [];
-                selectedTerminal = '';
+                terminals = [EMBEDDED_TERMINAL_ENTRY];
+                selectedTerminal = EMBEDDED_TERMINAL_ID;
             }
             renderTerminalPills();
             setStatus(terminalsError, 'error');
@@ -720,7 +776,7 @@
         return {
             project_dir: projectDirInput.value.trim(),
             model: modelSelect.value || null,
-            terminal: selectedTerminal || null,
+            terminal: (selectedTerminal && selectedTerminal !== EMBEDDED_TERMINAL_ID) ? selectedTerminal : null,
             extra_args: [],
         };
     }
@@ -1435,6 +1491,31 @@
         }
         launching = true;
         updateActionButtons();
+        if (isEmbeddedTerminalSelected()) {
+            setStatus('正在内置终端中启动 ' + toolLabel() + '…');
+            try {
+                const session = await api('/api/terminal/sessions', {
+                    tool: activeTool,
+                    cwd: dir,
+                    model_id: modelSelect.value || null,
+                    proxy_enabled: Boolean(embeddedProxyToggle?.checked),
+                    cols: 120,
+                    rows: 36,
+                });
+                rememberRecentDir(dir);
+                const msg = '已在内置终端中启动 ' + toolLabel();
+                setStatus(msg, 'ok');
+                callbacks.openEmbeddedTerminal?.(session);
+            } catch (error) {
+                const msg = '启动失败：' + error.message;
+                setStatus(msg, 'error');
+                notify(msg);
+            } finally {
+                launching = false;
+                updateActionButtons();
+            }
+            return;
+        }
         setStatus('正在向 ' + terminalDisplayName() + ' 发送 ' + toolLabel() + ' 启动命令…');
         try {
             const result = await api(endpointBase() + '/launch', buildPayload());
@@ -1587,6 +1668,7 @@
             updateActionButtons();
             if (!isRemoteTarget()) {
                 void loadTerminals(false);
+                void refreshEmbeddedProxyStatus();
             }
             if (isRemoteTarget() || projectDirInput.value.trim()) {
                 void refreshPreview();

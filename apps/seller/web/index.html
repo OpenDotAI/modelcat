@@ -3,7 +3,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ModelCat</title>
-<link rel="stylesheet" href="workspace.css?v=ux30">
+<link rel="stylesheet" href="workspace.css?v=ux31">
+<link rel="stylesheet" href="vendor/xterm/xterm.css?v=1">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <script>
 window.MODELCAT_BASE_PATH = (() => {
@@ -20,7 +21,7 @@ window.modelcatApiUrl = (path) => {
 <body class="workspace">
 <div id="standalone-docking" class="docking-overlay" data-docking="idle" data-docking-scope="window" aria-label="正在启动工作区" hidden></div>
 <aside class="sidebar" data-shell="guest"></aside>
-<script src="navigation.js?v=ux4"></script>
+<script src="navigation.js?v=ux5"></script>
 <main class="workspace-main">
 <header class="page-heading">
     <h1 id="page-title" tabindex="-1">概览</h1>
@@ -991,6 +992,18 @@ window.modelcatApiUrl = (path) => {
                     <button type="button" class="quiet-button" id="launcher-refresh-terminals" data-icon="refresh">刷新</button>
                 </div>
                 <div id="launcher-terminal-pills" class="terminal-pills" role="group" aria-label="选择终端"></div>
+                <div id="launcher-embedded-proxy-box" class="launcher-embedded-proxy" hidden>
+                    <label class="launcher-proxy-toggle-row" for="launcher-embedded-proxy">
+                        <span class="launcher-proxy-toggle-copy">
+                            <span class="launcher-proxy-toggle-head">
+                                <strong>终端内网络同时走本地防封代理</strong>
+                                <output id="launcher-embedded-proxy-badge" class="launcher-proxy-pill" data-state="idle" hidden></output>
+                            </span>
+                            <small>默认：AI 模型流量经 ModelCat 走防封专线，git/npm 等走本机网络；开启后注入 HTTP_PROXY，共享专线仅放行 AI 域名，独享专线支持全局</small>
+                        </span>
+                        <input id="launcher-embedded-proxy" type="checkbox" switch role="switch" aria-label="终端内网络同时走本地防封代理">
+                    </label>
+                </div>
             </div>
         </div>
 
@@ -1058,6 +1071,46 @@ window.modelcatApiUrl = (path) => {
         <div><dt>模型 ID</dt><dd><code id="local-model-id"></code></dd><dd><button class="icon-button" id="copy-model" data-icon="copy" aria-label="复制模型 ID" title="复制模型 ID"></button></dd></div>
         <div><dt>API Key</dt><dd><code id="local-api-key" aria-label="工作区密钥，已隐藏">••••••••</code></dd><dd class="local-key-actions"><button id="toggle-local-key" type="button" class="quiet-button icon-button" data-icon="eye" aria-label="显示 API Key" title="显示 API Key" aria-controls="local-api-key"></button><button class="icon-button" id="copy-key" data-icon="copy" aria-label="复制工作区密钥" title="复制工作区密钥"></button></dd></div>
     </dl>
+</section>
+
+<!-- ======================================================================
+     TAB 8: 终端 (Built-in Multi-Tab Interactive PTY Terminal)
+     ====================================================================== -->
+<section class="terminal-workspace" id="terminal-workspace" data-tab-pane="terminal" aria-label="内置多标签终端" hidden>
+    <header class="term-tabbar">
+        <div id="term-tab-list" class="term-tab-list" role="tablist" aria-label="终端会话标签"></div>
+        <div class="term-tabbar-actions">
+            <label id="term-shell-proxy-wrap" class="term-shell-proxy-chip" for="term-shell-proxy-toggle" title="开启后为新建 Shell 注入本地防封代理环境变量">
+                <input id="term-shell-proxy-toggle" type="checkbox">
+                <span>专线代理</span>
+            </label>
+            <button type="button" id="term-new-shell" class="quiet-button term-new-btn" data-icon="plus">新建 Shell</button>
+        </div>
+    </header>
+    <p id="term-status-banner" class="term-status-banner" role="status" hidden></p>
+    <div id="term-infobar" class="term-infobar" hidden>
+        <div class="term-info-meta">
+            <code id="term-info-cwd" class="term-info-cwd">—</code>
+            <span id="term-info-model" class="term-info-pill" hidden></span>
+            <span id="term-info-proxy-badge" class="term-info-pill term-info-proxy" data-mode="direct">本机直连</span>
+            <span id="term-info-proxy-note" class="term-info-note">仅 AI 走 ModelCat 网关</span>
+        </div>
+        <div class="term-info-actions">
+            <button type="button" id="term-action-restart" class="quiet-button" data-icon="restart">重启</button>
+            <button type="button" id="term-action-clear" class="quiet-button">清屏</button>
+            <button type="button" id="term-action-close" class="quiet-button term-action-close">关闭</button>
+        </div>
+    </div>
+    <div id="term-empty" class="term-empty">
+        <div class="term-empty-icon" data-icon="terminal" aria-hidden="true"></div>
+        <h3>尚未打开终端会话</h3>
+        <p class="muted">可在此直接运行交互式 Shell，或在「启动器」中一键启动 Codex / Claude Code / AGY。</p>
+        <div class="controls">
+            <button type="button" id="term-empty-new-shell" class="primary" data-icon="plus">新建 Shell</button>
+            <button type="button" id="term-empty-open-launcher" class="quiet-button" data-icon="play">前往启动器</button>
+        </div>
+    </div>
+    <div id="term-stage" class="term-stage" hidden></div>
 </section>
 
 <!-- Original Handcrafted Interactive Model Trial Drawer (Cat Stride + Animated Route + Metrics + Streaming) -->
@@ -1153,7 +1206,11 @@ window.modelcatApiUrl = (path) => {
 <script src="request-history.js?v=ux6"></script>
 <script src="visuals.js?v=ux8"></script>
 <script src="connections.js?v=ux21"></script>
-<script src="launcher.js?v=ux10"></script>
+<script src="launcher.js?v=ux11"></script>
+<script src="vendor/xterm/xterm.js?v=1"></script>
+<script src="vendor/xterm/addon-fit.js?v=1"></script>
+<script src="vendor/xterm/addon-web-links.js?v=1"></script>
+<script src="terminal.js?v=ux1"></script>
 <script>
 const $ = s => document.querySelector(s);
 let token = sessionStorage.getItem('node-token') || '';
@@ -1423,6 +1480,7 @@ function api(path, body, signal, readResponse) {
     return apiRequest(body ? 'POST' : 'GET', path, body, signal, readResponse);
 }
 api.put = (path, body, signal) => apiRequest('PUT', path, body, signal);
+api.delete = (path, signal) => apiRequest('DELETE', path, undefined, signal);
 
 const gatewayNames = { unbound: '未绑定', connecting: '连接中', reconnecting: '重连中', online: '已连接', drained: '已停止' };
 let runtimeHealth = {};
@@ -1546,6 +1604,7 @@ let lastOverviewCatSyncAt = 0;
 window.addEventListener('modelcat-runtime', event => {
     runtimeHealth = event.detail;
     window.modelcatLauncher?.setHostMode?.(runtimeHealth?.target_mode || '');
+    window.modelcatTerminal?.setRemoteMode?.(isRemoteTarget());
     syncRemoteTargetCopy();
     updateStopCoreLink();
     renderWorkspaceRuntime();
@@ -3477,6 +3536,7 @@ function showPage(tab, focus = false, fromHost = false, traceReturn = false) {
     }
     const origin = guestOrigin();
     if (currentPage === 'local') maskLocalKey();
+    if (currentPage === 'terminal') window.modelcatTerminal?.onHide?.();
     if (currentPage === 'network') {
         setCatRelayKeyVisible(false);
         closeCatNodeBindingPanel();
@@ -3516,6 +3576,9 @@ function showPage(tab, focus = false, fromHost = false, traceReturn = false) {
     if (tab === 'local') {
         window.modelcatLauncher?.onShow();
         window.modelcatConnections?.autoRefreshCatPlatformConnections?.();
+    }
+    if (tab === 'terminal') {
+        window.modelcatTerminal?.onShow?.();
     }
     if (tab === 'network' && token) {
         void loadCatRelaySettings(true);
@@ -3665,7 +3728,19 @@ window.modelcatLauncher?.configure(api, notify, {
         showPage('models', true);
         window.modelcatConnections.showSource(filter, false);
         if (addKind) window.modelcatConnections.openAdd(addKind);
+    },
+    openEmbeddedTerminal(session) {
+        showPage('terminal', true);
+        window.modelcatTerminal?.attachSession?.(session);
     }
+});
+window.modelcatTerminal?.configure(api, notify, {
+    openLauncher() {
+        showPage('local', true);
+    },
+    onBadgeChange({ count, unread }) {
+        if (embedded) parent.postMessage({ type: 'terminal-badge', count, unread }, '*');
+    },
 });
 
 $('.topology-panel .topology').addEventListener('click', event => {
@@ -4014,6 +4089,7 @@ if (embedded) {
             if (configDialog?.open) configDialog.close();
             window.modelcatConnections?.dismissEditor?.();
             window.modelcatHistory.dismissDetail();
+            window.modelcatTerminal?.onHide?.();
         } else if (message?.type === 'window-focus') {
             triggerCatAutoRefreshIfActive();
         } else if (message?.type === 'runtime') {
@@ -4055,6 +4131,9 @@ if (embedded) {
                     if (destination.id === 'local') {
                         window.modelcatLauncher?.onShow?.();
                         window.modelcatConnections?.autoRefreshCatPlatformConnections?.();
+                    }
+                    if (destination.id === 'terminal') {
+                        window.modelcatTerminal?.onShow?.();
                     }
                 }
                 parent.postMessage({ type: 'page-ready', page: destination.id, focus: message.focus === true, restore: message.restore }, '*');

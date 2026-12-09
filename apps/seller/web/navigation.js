@@ -16,7 +16,8 @@
         { id: 'overview', group: 'run', label: '概览', icon: 'overview', host: desktop },
         { id: 'requests', group: 'run', label: '请求记录', icon: 'activity' },
         { id: 'models', group: 'models', label: '上游连接', icon: 'models' },
-        { id: 'local', group: 'models', label: '启动器', icon: 'terminal' },
+        { id: 'local', group: 'models', label: '启动器', icon: 'play' },
+        { id: 'terminal', group: 'models', label: '终端', icon: 'terminal' },
         { id: 'tools', group: 'models', label: '工具管理', icon: 'tools', host: true, legacyVmOnly: true },
         { id: 'account', label: '账号', icon: 'account', host: true, footer: true, legacyVmOnly: true },
         { id: 'settings', label: '设置', icon: 'settings', host: true, footer: true },
@@ -167,6 +168,36 @@
         return Promise.reject(new Error('仅 ModelCat 桌面应用支持原生目录选择，请手动输入项目路径'));
     }
 
+    function setTerminalBadge({ count = 0, unread = false } = {}) {
+        const control = controls.get('terminal');
+        if (!control) return;
+        let wrap = control.querySelector('.sidebar-term-meta');
+        const safeCount = Math.max(0, Number(count) || 0);
+        const showUnread = Boolean(unread);
+        if (safeCount === 0 && !showUnread) {
+            wrap?.remove();
+            return;
+        }
+        if (!wrap) {
+            wrap = document.createElement('span');
+            wrap.className = 'sidebar-term-meta';
+            control.append(wrap);
+        }
+        wrap.replaceChildren();
+        if (showUnread) {
+            const dot = document.createElement('span');
+            dot.className = 'sidebar-term-unread-dot';
+            dot.setAttribute('aria-label', '有新输出');
+            wrap.append(dot);
+        }
+        if (safeCount > 0) {
+            const pill = document.createElement('span');
+            pill.className = 'sidebar-term-count';
+            pill.textContent = String(safeCount);
+            wrap.append(pill);
+        }
+    }
+
     window.modelcatChooseProjectDir = chooseProjectDir;
-    window.modelcatNavigation = { pageFor, resolvePageId, select, onNavigate, chooseProjectDir, canPickProjectDir };
+    window.modelcatNavigation = { pageFor, resolvePageId, select, onNavigate, chooseProjectDir, canPickProjectDir, setTerminalBadge };
 })();

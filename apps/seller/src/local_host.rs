@@ -974,6 +974,7 @@ async fn stop_running_server(mut srv: RunningLocalHost) {
         handle.abort();
         let _ = handle.await;
     }
+    srv.app.embedded_terminals.shutdown_all();
     srv.app.shutdown_cat_relays();
     if let Some(stop_tx) = srv.stop_traffic.take() {
         let _ = stop_tx.send(());

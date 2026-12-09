@@ -196,6 +196,7 @@ pub struct App {
     pub proxy_clients: Arc<crate::net_policy::ProxyClientCache>,
     pub singbox: Arc<crate::singbox_engine::SingBoxManager>,
     pub cat_relays: Arc<crate::cat_relay::CatRelayManager>,
+    pub embedded_terminals: Arc<crate::embedded_terminal::EmbeddedTerminalManager>,
     pub connection_pool: Arc<crate::connection_pool::ConnectionPool>,
     pub refresh_locks: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) antigravity_flow: tokio::sync::Mutex<Option<crate::connections::antigravity::Pending>>,
@@ -340,6 +341,7 @@ impl App {
             proxy_clients: Arc::new(crate::net_policy::ProxyClientCache::new()),
             singbox,
             cat_relays,
+            embedded_terminals: Arc::new(crate::embedded_terminal::EmbeddedTerminalManager::new()),
             connection_pool,
             refresh_locks: Default::default(),
             antigravity_flow: Default::default(),
@@ -872,6 +874,12 @@ impl App {
         }
         self.config.write().await.paused = true;
         let _ = self.connection_pool.persist_state(&self.store).await;
+        let terminals = Arc::clone(&self.embedded_terminals);
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || terminals.shutdown_all()),
+        )
+        .await;
         self.shutdown_cat_relays();
         self.network_stop.notify_one();
         loop {
