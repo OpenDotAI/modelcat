@@ -57,6 +57,7 @@ plutil -insert CFBundleName -string 'ModelCat Dev' "$plist"
 plutil -insert CFBundleExecutable -string modelcat "$plist"
 plutil -insert CFBundlePackageType -string APPL "$plist"
 plutil -insert CFBundleIconFile -string ModelCat.icns "$plist"
+plutil -insert NSAppleEventsUsageDescription -string 'ModelCat uses Apple Events to launch CLI sessions cleanly in Terminal and iTerm2.' "$plist"
 ln -f "$CARGO_TARGET_DIR/debug/modelcat" "$contents/MacOS/modelcat"
 
 # Keep the preview attached to the invoking terminal and stream its logs there.
