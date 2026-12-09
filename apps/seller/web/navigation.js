@@ -124,12 +124,8 @@
         const title = document.getElementById('page-title');
         if (title) {
             if (title.textContent !== page.label) title.textContent = page.label;
-            if (page.id === 'overview') {
-                title.querySelector(':scope > .glyph')?.remove();
-                delete title.dataset.glyph;
-            } else {
-                window.modelcatVisuals?.setIcon?.(title, page.icon);
-            }
+            title.querySelector(':scope > .glyph')?.remove();
+            delete title.dataset.glyph;
             if (focus) title.focus({ preventScroll: true });
         }
     }

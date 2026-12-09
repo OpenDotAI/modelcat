@@ -3,11 +3,24 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ModelCat</title>
-<link rel="stylesheet" href="workspace.css?v=ux32">
+<script>
+(() => {
+    let mode = 'system';
+    try {
+        const stored = localStorage.getItem('modelcat.appearance');
+        if (stored === 'light' || stored === 'dark' || stored === 'system') mode = stored;
+    } catch {}
+    const resolved = mode === 'light' || mode === 'dark'
+        ? mode
+        : (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+    document.documentElement.dataset.theme = resolved;
+})();
+</script>
+<link rel="stylesheet" href="workspace.css?v=ux33">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <body class="workspace desktop" data-entry="loading">
 <aside class="sidebar" data-shell="host"></aside>
-<script src="navigation.js?v=ux6"></script>
+<script src="navigation.js?v=ux7"></script>
 <div class="desktop-content">
 <nav id="return-bar" aria-label="返回来源页" hidden><button id="context-back" class="quiet-button" type="button" data-icon="back"><span></span></button></nav>
 <div class="desktop-stage">
@@ -624,7 +637,7 @@
 <script src="visuals.js?v=ux8"></script>
 <script src="desktop-account.js"></script>
 <script src="vm-monitor.js?v=axes2"></script>
-<script src="desktop.js?v=ux25"></script>
+<script src="desktop.js?v=ux26"></script>
 <script>
 {
     const $ = id => document.getElementById(id);

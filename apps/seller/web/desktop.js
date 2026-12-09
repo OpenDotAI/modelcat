@@ -582,6 +582,7 @@ function loadGuest(url, destination, fromLaunch = false) {
     target.searchParams.set('desktop', '1');
     target.searchParams.set('embedded', '1');
     target.searchParams.set('page', destination);
+    target.searchParams.set('theme', resolveAppearanceTheme(savedAppearance));
     if (fromLaunch) target.searchParams.set('launch', '1');
     guest.src = target.href;
     if (!isLegacyVm()) {
@@ -714,6 +715,7 @@ window.addEventListener('message', event => {
         clearGuestLoadTimer();
         guestReady = true;
         bootFailed = false;
+        sendThemeToGuest();
         sendRuntimeToGuest();
         if (usesGuest(page) && message.page !== page) sendToGuest({ type: 'page', page });
         const dockingActive = dockingState === 'active';
@@ -1230,13 +1232,37 @@ byId('vm-limits').onsubmit = event => {
 };
 
 const appearanceControl = byId('appearance');
+const appearanceMediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
 let savedAppearance = 'system';
+function resolveAppearanceTheme(mode) {
+    if (mode === 'light' || mode === 'dark') return mode;
+    return appearanceMediaQuery.matches ? 'dark' : 'light';
+}
+function sendThemeToGuest() {
+    if (!guestReady) return;
+    sendToGuest({
+        type: 'theme',
+        mode: savedAppearance,
+        theme: resolveAppearanceTheme(savedAppearance),
+    });
+}
+function applyHostAppearance(mode) {
+    const clean = mode === 'light' || mode === 'dark' ? mode : 'system';
+    const resolved = resolveAppearanceTheme(clean);
+    document.documentElement.dataset.theme = resolved;
+    try { localStorage.setItem('modelcat.appearance', clean); } catch {}
+    sendThemeToGuest();
+}
+appearanceMediaQuery.addEventListener?.('change', () => {
+    if (savedAppearance === 'system') applyHostAppearance('system');
+});
 async function updateAppearance(mode) {
     const error = byId('appearance-error');
     appearanceControl.disabled = true;
     error.hidden = true;
     try {
         savedAppearance = await invoke('desktop_appearance', mode ? { mode } : {});
+        applyHostAppearance(savedAppearance);
     } catch (failure) {
         error.textContent = String(failure);
         error.hidden = false;

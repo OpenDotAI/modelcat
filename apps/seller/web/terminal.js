@@ -38,53 +38,60 @@
 
     const colorSchemeQuery = window.matchMedia('(prefers-color-scheme: dark)');
 
+    function isDarkThemeActive() {
+        const explicit = document.documentElement.dataset.theme;
+        if (explicit === 'dark') return true;
+        if (explicit === 'light') return false;
+        return colorSchemeQuery.matches;
+    }
+
     function xtermTheme() {
-        if (colorSchemeQuery.matches) {
+        if (isDarkThemeActive()) {
             return {
-                background: '#141c25',
-                foreground: '#eef0ec',
-                cursor: '#e88b5a',
-                cursorAccent: '#141c25',
-                selectionBackground: 'rgba(145, 186, 220, 0.32)',
-                black: '#1f2b37',
-                red: '#f07178',
-                green: '#87c38f',
-                yellow: '#f0c278',
-                blue: '#82aaff',
-                magenta: '#c792ea',
-                cyan: '#89ddff',
-                white: '#e6eaef',
-                brightBlack: '#607184',
-                brightRed: '#ff8b92',
-                brightGreen: '#a8deb0',
-                brightYellow: '#ffd796',
-                brightBlue: '#a3c1ff',
-                brightMagenta: '#dcb8f5',
-                brightCyan: '#a6e7ff',
-                brightWhite: '#ffffff',
+                background: '#141618',
+                foreground: '#e7e9eb',
+                cursor: '#efede8',
+                cursorAccent: '#141618',
+                selectionBackground: 'rgba(137, 174, 222, 0.30)',
+                black: '#24272b',
+                red: '#f08b82',
+                green: '#7bca9c',
+                yellow: '#e4bc72',
+                blue: '#89add2',
+                magenta: '#cfa2e6',
+                cyan: '#7ac7d1',
+                white: '#d9d8d4',
+                brightBlack: '#767b82',
+                brightRed: '#f5a8a1',
+                brightGreen: '#99d9b4',
+                brightYellow: '#edd093',
+                brightBlue: '#a8c6e6',
+                brightMagenta: '#dfbcef',
+                brightCyan: '#9ad8e0',
+                brightWhite: '#f5f4f1',
             };
         }
         return {
-            background: '#fbf9f4',
-            foreground: '#253543',
-            cursor: '#c85a32',
-            cursorAccent: '#fbf9f4',
-            selectionBackground: 'rgba(52, 79, 101, 0.20)',
-            black: '#253543',
-            red: '#b43c2c',
-            green: '#24664b',
-            yellow: '#8a611b',
-            blue: '#2c5c85',
-            magenta: '#7c4582',
-            cyan: '#1f6c78',
-            white: '#d9d4c7',
-            brightBlack: '#667580',
-            brightRed: '#cf4c3a',
-            brightGreen: '#2f805e',
-            brightYellow: '#a87621',
-            brightBlue: '#3973a5',
-            brightMagenta: '#96579d',
-            brightCyan: '#298795',
+            background: '#f8f9fa',
+            foreground: '#23272c',
+            cursor: '#292825',
+            cursorAccent: '#f8f9fa',
+            selectionBackground: 'rgba(52, 93, 145, 0.20)',
+            black: '#23272c',
+            red: '#ae3933',
+            green: '#286947',
+            yellow: '#86580e',
+            blue: '#285c99',
+            magenta: '#7a457e',
+            cyan: '#216773',
+            white: '#d6d4ce',
+            brightBlack: '#606772',
+            brightRed: '#c64b44',
+            brightGreen: '#338058',
+            brightYellow: '#9f6b17',
+            brightBlue: '#3970b2',
+            brightMagenta: '#935898',
+            brightCyan: '#2c808e',
             brightWhite: '#ffffff',
         };
     }
@@ -98,6 +105,13 @@
         }
     }
     colorSchemeQuery.addEventListener?.('change', applyThemeToAll);
+    window.addEventListener('modelcat-theme-change', applyThemeToAll);
+    if (typeof MutationObserver === 'function') {
+        new MutationObserver(applyThemeToAll).observe(document.documentElement, {
+            attributes: true,
+            attributeFilter: ['data-theme'],
+        });
+    }
 
     function setBanner(message, tone = '') {
         if (!statusBannerEl) return;
@@ -775,6 +789,7 @@
         },
         attachSession,
         refreshProxyStatus,
+        applyTheme: applyThemeToAll,
         sync: syncSessionsFromServer,
         onShow() {
             isPageVisible = true;

@@ -3,7 +3,45 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ModelCat</title>
-<link rel="stylesheet" href="workspace.css?v=ux32">
+<script>
+(() => {
+    const mq = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+    let currentMode = 'system';
+    const apply = (theme, mode) => {
+        if (mode === 'light' || mode === 'dark' || mode === 'system') currentMode = mode;
+        const resolved = theme === 'light' || theme === 'dark'
+            ? theme
+            : (currentMode === 'light' || currentMode === 'dark'
+                ? currentMode
+                : (mq && mq.matches ? 'dark' : 'light'));
+        document.documentElement.dataset.theme = resolved;
+        try { localStorage.setItem('modelcat.appearance', currentMode); } catch {}
+        window.modelcatTerminal?.applyTheme?.();
+        window.dispatchEvent(new CustomEvent('modelcat-theme-change', { detail: { mode: currentMode, theme: resolved } }));
+    };
+    window.modelcatApplyTheme = apply;
+    const qp = new URLSearchParams(location.search).get('theme');
+    if (qp === 'light' || qp === 'dark') {
+        currentMode = qp;
+        document.documentElement.dataset.theme = qp;
+    } else {
+        let stored = 'system';
+        try {
+            const raw = localStorage.getItem('modelcat.appearance');
+            if (raw === 'light' || raw === 'dark' || raw === 'system') stored = raw;
+        } catch {}
+        currentMode = stored;
+        const resolved = stored === 'light' || stored === 'dark'
+            ? stored
+            : (mq && mq.matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = resolved;
+    }
+    mq?.addEventListener?.('change', () => {
+        if (currentMode === 'system') apply(null, 'system');
+    });
+})();
+</script>
+<link rel="stylesheet" href="workspace.css?v=ux33">
 <link rel="stylesheet" href="vendor/xterm/xterm.css?v=1">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <script>
@@ -21,7 +59,7 @@ window.modelcatApiUrl = (path) => {
 <body class="workspace">
 <div id="standalone-docking" class="docking-overlay" data-docking="idle" data-docking-scope="window" aria-label="正在启动工作区" hidden></div>
 <aside class="sidebar" data-shell="guest"></aside>
-<script src="navigation.js?v=ux6"></script>
+<script src="navigation.js?v=ux7"></script>
 <main class="workspace-main">
 <header class="page-heading">
     <h1 id="page-title" tabindex="-1">概览</h1>
@@ -1242,11 +1280,11 @@ window.modelcatApiUrl = (path) => {
 <script src="request-history.js?v=ux7"></script>
 <script src="visuals.js?v=ux8"></script>
 <script src="connections.js?v=ux22"></script>
-<script src="launcher.js?v=ux12"></script>
+<script src="launcher.js?v=ux13"></script>
 <script src="vendor/xterm/xterm.js?v=1"></script>
 <script src="vendor/xterm/addon-fit.js?v=1"></script>
 <script src="vendor/xterm/addon-web-links.js?v=1"></script>
-<script src="terminal.js?v=ux2"></script>
+<script src="terminal.js?v=ux3"></script>
 <script>
 const $ = s => document.querySelector(s);
 let token = sessionStorage.getItem('node-token') || '';
@@ -4438,6 +4476,8 @@ if (embedded) {
             window.modelcatConnections?.dismissEditor?.();
             window.modelcatHistory.dismissDetail();
             window.modelcatTerminal?.onHide?.();
+        } else if (message?.type === 'theme') {
+            window.modelcatApplyTheme?.(message.theme, message.mode);
         } else if (message?.type === 'window-focus') {
             triggerCatAutoRefreshIfActive();
         } else if (message?.type === 'runtime') {

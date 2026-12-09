@@ -495,9 +495,15 @@
         if (inlineCopyBtn) inlineCopyBtn.disabled = copyBtn.disabled;
     }
 
+    function normalizeDirForMatch(value) {
+        const clean = String(value || '').trim();
+        if (!clean) return '';
+        return clean === '/' ? '/' : clean.replace(/\/+$/, '');
+    }
+
     function renderRecentDirs() {
         const recent = readRecentDirs();
-        const current = projectDirInput.value.trim();
+        const current = normalizeDirForMatch(projectDirInput.value);
         recentDirsBox.replaceChildren();
         if (!recent.length) {
             recentDirsBox.hidden = true;
@@ -515,7 +521,8 @@
             chip.className = 'recent-chip';
             chip.textContent = pathBasename(dir);
             chip.title = dir;
-            chip.setAttribute('aria-pressed', String(dir === current));
+            const normalizedDir = normalizeDirForMatch(dir);
+            chip.setAttribute('aria-pressed', String(Boolean(current) && normalizedDir === current));
             chip.addEventListener('click', () => {
                 projectDirInput.value = dir;
                 rememberRecentDir(dir, true);
