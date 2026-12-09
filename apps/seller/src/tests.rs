@@ -9798,3 +9798,208 @@ fn ui_polish_invariants_egress_launcher_and_fullbleed_terminal() {
         "terminal tabs must not cram model/proxy pills inside the tab button"
     );
 }
+
+#[test]
+fn launcher_preferences_persist_per_tool_models_and_reject_invalid_inputs() {
+    use crate::control;
+    use crate::state::App;
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Request, StatusCode};
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    crate::testenv::with_temp_data_dir("launcher-prefs-roundtrip", || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let app = App::open_for_mode(false).await.unwrap();
+                let r = control::router(Arc::clone(&app));
+
+                let post_prefs = |router: axum::Router, token: String, body: Value| async move {
+                    let resp = router
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/api/launcher/preferences")
+                                .header("authorization", format!("Bearer {token}"))
+                                .header("content-type", "application/json")
+                                .body(Body::from(body.to_string()))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    let status = resp.status();
+                    let bytes = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+                    let val: Value = serde_json::from_slice(&bytes).unwrap();
+                    (status, val)
+                };
+
+                // 1. Initial GET /api/launcher/terminals returns empty preferences.
+                let init_resp = r
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri("/api/launcher/terminals")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(init_resp.status(), StatusCode::OK);
+                let init_json: Value = serde_json::from_slice(
+                    &to_bytes(init_resp.into_body(), 64 * 1024).await.unwrap(),
+                )
+                .unwrap();
+                assert!(init_json["last_tool"].is_null());
+                assert_eq!(init_json["last_models"], json!({}));
+                assert!(init_json["embedded_proxy"].is_null());
+
+                // 2. Save per-tool models across agy, codex, and claude_code (normalized to claude) + last_tool + embedded_proxy.
+                let (st1, v1) = post_prefs(
+                    r.clone(),
+                    app.token.clone(),
+                    json!({ "tool": "agy", "model": "my/gemini-2.5-pro", "last_tool": "agy" }),
+                )
+                .await;
+                assert_eq!(st1, StatusCode::OK);
+                assert_eq!(v1["last_tool"], "agy");
+                assert_eq!(v1["last_models"]["agy"], "my/gemini-2.5-pro");
+
+                let (st2, v2) = post_prefs(
+                    r.clone(),
+                    app.token.clone(),
+                    json!({ "tool": "codex", "model": "gpt-5.4", "last_tool": "codex", "embedded_proxy": true }),
+                )
+                .await;
+                assert_eq!(st2, StatusCode::OK);
+                assert_eq!(v2["last_tool"], "codex");
+                assert_eq!(v2["embedded_proxy"], true);
+                assert_eq!(v2["last_models"]["agy"], "my/gemini-2.5-pro");
+                assert_eq!(v2["last_models"]["codex"], "gpt-5.4");
+
+                let (st3, v3) = post_prefs(
+                    r.clone(),
+                    app.token.clone(),
+                    json!({ "tool": "claude_code", "model": "cat/claude-sonnet-4-6", "last_tool": "claude_code" }),
+                )
+                .await;
+                assert_eq!(st3, StatusCode::OK);
+                assert_eq!(v3["last_tool"], "claude");
+                assert_eq!(v3["last_models"]["claude"], "cat/claude-sonnet-4-6");
+
+                // 3. Reject invalid tool names, missing tool for model, overly long models, and control chars.
+                for bad_payload in [
+                    json!({ "tool": "bash", "model": "gpt-5.4" }),
+                    json!({ "last_tool": "../etc" }),
+                    json!({ "model": "gpt-5.4" }),
+                    json!({ "tool": "codex", "model": "a".repeat(300) }),
+                    json!({ "tool": "codex", "model": "gpt-5.4\nrm -rf /" }),
+                ] {
+                    let (bad_st, bad_val) =
+                        post_prefs(r.clone(), app.token.clone(), bad_payload).await;
+                    assert_eq!(bad_st, StatusCode::BAD_REQUEST, "expected 400, got {bad_val}");
+                }
+
+                // 4. Reload a fresh App instance on the same SQLite store to verify durable persistence across restarts.
+                drop(r);
+                drop(app);
+                let reloaded = App::open_for_mode(false).await.unwrap();
+                let r2 = control::router(Arc::clone(&reloaded));
+                let after_resp = r2
+                    .oneshot(
+                        Request::builder()
+                            .uri("/api/launcher/terminals")
+                            .header("authorization", format!("Bearer {}", reloaded.token))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(after_resp.status(), StatusCode::OK);
+                let after_json: Value = serde_json::from_slice(
+                    &to_bytes(after_resp.into_body(), 64 * 1024).await.unwrap(),
+                )
+                .unwrap();
+                assert_eq!(after_json["last_tool"], "claude");
+                assert_eq!(after_json["embedded_proxy"], true);
+                assert_eq!(after_json["last_models"]["agy"], "my/gemini-2.5-pro");
+                assert_eq!(after_json["last_models"]["codex"], "gpt-5.4");
+                assert_eq!(after_json["last_models"]["claude"], "cat/claude-sonnet-4-6");
+            });
+    });
+}
+
+#[test]
+fn software_update_egress_autoprobing_and_launcher_memory_ui_invariants() {
+    let vm_html = include_str!("../web/vm.html");
+    let desktop_js = include_str!("../web/desktop.js");
+    let index_html = include_str!("../web/index.html");
+    let launcher_js = include_str!("../web/launcher.js");
+
+    // 1. Software update card uses structured div#update-notes, native 立即更新 CTA, and zero innerHTML.
+    assert!(vm_html.contains(r#"<div id="update-notes" class="update-notes-box"></div>"#));
+    assert!(!vm_html.contains(r#"<pre id="update-notes""#));
+    assert!(vm_html.contains("立即更新</button>"));
+    assert!(!vm_html.contains("安装更新…"));
+    assert!(!desktop_js.contains("安装更新…"));
+    for required_id in [
+        "update-available",
+        "update-notes",
+        "apply-update-btn",
+        "apply-update-cancel",
+        "apply-update-confirm-note",
+        "check-update-btn",
+        "update-version-pill",
+        "update-latest-badge",
+        "update-status",
+        "update-reason",
+    ] {
+        assert!(
+            vm_html.contains(&format!(r#"id="{required_id}""#)),
+            "vm.html must preserve DOM id #{required_id}"
+        );
+    }
+    let notes_fn = desktop_js
+        .split("function renderReleaseNotes(")
+        .nth(1)
+        .and_then(|s| s.split("function resetHostUpdateConfirm(").next())
+        .expect("desktop.js must define renderReleaseNotes");
+    assert!(
+        !notes_fn.contains("innerHTML"),
+        "renderReleaseNotes must NEVER use innerHTML"
+    );
+
+    // 2. Egress card removes bulky header check button and moves icon-only refresh next to exit value + auto-probe.
+    let vm_egress_head = vm_html
+        .split(r#"id="host-egress-manage-link""#)
+        .nth(1)
+        .and_then(|s| s.split("</div>").next())
+        .expect("vm.html must contain #host-egress-manage-link header actions");
+    assert!(
+        !vm_egress_head.contains("host-egress-seat-check-btn"),
+        "vm.html egress header actions must only show 管理 ↗, not a bulky check button"
+    );
+    assert!(vm_html.contains("egress-check-icon-btn"));
+    assert!(desktop_js.contains("EGRESS_AUTO_CHECK_TTL_MS"));
+    assert!(desktop_js.contains("maybeAutoProbeHostEgress"));
+
+    let idx_egress_head = index_html
+        .split(r#"id="cat-egress-manage-link""#)
+        .nth(1)
+        .and_then(|s| s.split("</div>").next())
+        .expect("index.html must contain #cat-egress-manage-link header actions");
+    assert!(
+        !idx_egress_head.contains("cat-egress-seat-check-btn"),
+        "index.html egress header actions must only show 管理 ↗"
+    );
+    assert!(index_html.contains("maybeAutoProbeCatEgress"));
+
+    // 3. Launcher persists per-tool model selection & hydrates from /api/launcher/terminals + /api/launcher/preferences.
+    assert!(launcher_js.contains("/api/launcher/preferences"));
+    assert!(launcher_js.contains("data?.last_models"));
+    assert!(launcher_js.contains("rememberedModels"));
+}

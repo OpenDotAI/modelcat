@@ -1041,6 +1041,9 @@ async function openPage(destination, moveFocus = false, restoreOrigin, options =
         clearHostEgressProxyWarmupTimer();
         syncHostCatRelayPanel(true);
         void probeHostTerminalProxyStatus();
+        if (hostCatRelayLoaded && !hostCatRelayLoading) {
+            maybeAutoProbeHostEgress();
+        }
     }
     if (page === 'settings') {
         openSettingsTab(options?.section || activeSettingsTab || 'cat', { preserveScroll: Boolean(options?.section) });
@@ -1791,8 +1794,11 @@ let hostEgressProxySeq = 0;
 let hostEgressProxyCopyTimer = 0;
 let hostEgressProxyWarmupTimer = 0;
 let hostEgressProxyWarmupAttempts = 0;
+const EGRESS_AUTO_CHECK_TTL_MS = 60_000;
 let hostEgressLastCheckText = '';
 let hostEgressLastCheckTone = '';
+let hostEgressLastCheckAt = 0;
+let hostEgressLastCheckRegion = '';
 let hostCatRelayChecking = false;
 let hostEgressCheckFeedbackTimer = 0;
 let hostCatClearKeyArmed = false;
@@ -2026,36 +2032,29 @@ function setHostEgressCheckButtonState(state = 'idle') {
     const btn = byId('host-egress-seat-check-btn');
     if (!btn) return;
     btn.classList.remove('is-spinning', 'is-done', 'is-error');
-    const labelEl = btn.querySelector('.btn-label');
-    let label = '检测';
+    let label = '重新检测出口';
     let iconName = 'refresh';
     if (state === 'spinning') {
         btn.classList.add('is-spinning');
-        label = '检测中…';
+        label = '正在检测出口…';
         iconName = 'refresh';
     } else if (state === 'done') {
         btn.classList.add('is-done');
-        label = '已检测';
+        label = '出口检测完成，点击重新检测';
         iconName = 'check';
         hostEgressCheckFeedbackTimer = setTimeout(() => {
             setHostEgressCheckButtonState('idle');
-        }, 1800);
+        }, 1400);
     } else if (state === 'error') {
         btn.classList.add('is-error');
-        label = '失败';
+        label = '出口检测失败，点击重试';
         iconName = 'refresh';
         hostEgressCheckFeedbackTimer = setTimeout(() => {
             setHostEgressCheckButtonState('idle');
-        }, 2400);
+        }, 2000);
     }
-    if (labelEl) {
-        labelEl.textContent = label;
-    } else {
-        const span = document.createElement('span');
-        span.className = 'btn-label';
-        span.textContent = label;
-        btn.replaceChildren(span);
-    }
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
     window.modelcatVisuals?.setIcon(btn, iconName);
 }
 
@@ -2107,7 +2106,7 @@ function setHostEgressCheckLine(text, tone = '') {
     if (!hostEgressLastCheckText) {
         const mode = hostEgressProfile?.mode || 'idle';
         const canCheck = mode === 'anytls' || mode === 'wss_relay';
-        el.textContent = canCheck ? '点击「检测」验证出口' : '—';
+        el.textContent = canCheck ? (hostCatRelayChecking ? '正在检测出口…' : '待检测') : '—';
         el.dataset.tone = 'muted';
         return;
     }
@@ -2251,10 +2250,33 @@ async function probeHostCatRelayProfile(explicitGateway = '', { silent = false }
     }
 }
 
-async function runHostCatRelayCheck() {
+function resolveHostEgressRegionKey() {
+    return String(hostEgressProfile?.region || hostEgressRegions?.default_region || '').trim().toLowerCase();
+}
+
+function maybeAutoProbeHostEgress({ force = false } = {}) {
+    if (page !== 'egress') return;
+    if (!isHostCatRelayOnline() || hostCatRelayBusy || hostCatRelayChecking) return;
+    if (!hostCatRelayState?.ready) return;
+    const mode = hostEgressProfile?.mode || '';
+    if (mode !== 'anytls' && mode !== 'wss_relay') return;
+    const pendingKey = byId('host-cat-relay-key-input')?.value.trim() || '';
+    if (pendingKey) return;
+    const activeRegion = resolveHostEgressRegionKey();
+    const fresh = Boolean(hostEgressLastCheckText)
+        && hostEgressLastCheckTone === 'ok'
+        && hostEgressLastCheckAt > 0
+        && (Date.now() - hostEgressLastCheckAt) < EGRESS_AUTO_CHECK_TTL_MS
+        && activeRegion === hostEgressLastCheckRegion;
+    if (!force && fresh) return;
+    void runHostCatRelayCheck({ silent: true, skipPrefetch: true });
+}
+
+async function runHostCatRelayCheck({ silent = false, skipPrefetch = false } = {}) {
     if (!isHostCatRelayOnline() || hostCatRelayBusy || hostCatRelayChecking) return;
     const pendingKey = byId('host-cat-relay-key-input')?.value.trim() || '';
     if (pendingKey) {
+        if (silent) return;
         if (page !== 'settings') {
             void openPage('settings', true, undefined, { section: 'cat-relay' });
         } else {
@@ -2276,14 +2298,19 @@ async function runHostCatRelayCheck() {
     hostCatRelayChecking = true;
     setHostEgressCheckButtonState('spinning');
     updateHostEgressCheckButton();
+    if (!hostEgressLastCheckText) {
+        setHostEgressCheckLine('正在检测出口…', 'muted');
+    }
     let outcome = 'idle';
     try {
         const gw = (hostCatRelayState?.gateway_url || '').trim();
-        await Promise.all([
-            probeHostCatRelayRegions(gw, { preservePillsWhileLoading: true }),
-            probeHostCatRelayProfile(gw, { silent: true }),
-        ]);
-        if (!isCurrent()) return;
+        if (!skipPrefetch) {
+            await Promise.all([
+                probeHostCatRelayRegions(gw, { preservePillsWhileLoading: true }),
+                probeHostCatRelayProfile(gw, { silent: true }),
+            ]);
+            if (!isCurrent()) return;
+        }
         const args = {};
         const region = String(hostEgressProfile?.region || '').trim();
         if (region) args.region = region;
@@ -2295,17 +2322,21 @@ async function runHostCatRelayCheck() {
             const loc = formatEgressRegionLabel(res.egress_loc) || String(res.egress_loc || '');
             const latency = Number.isFinite(Number(res.latency_ms)) ? (Math.round(Number(res.latency_ms)) + ' ms') : '';
             const parts = [res.egress_ip || '', loc, latency].filter(Boolean);
+            hostEgressLastCheckAt = Date.now();
+            hostEgressLastCheckRegion = resolveHostEgressRegionKey();
             setHostEgressCheckLine(parts.join(' · ') || '专线连通正常', 'ok');
-            outcome = 'done';
+            outcome = silent ? 'idle' : 'done';
         } else {
             if (res?.mode === 'suspended' || res?.mode === 'offline') {
                 renderHostEgressProfile({ ...(hostEgressProfile || {}), ...res });
             }
+            hostEgressLastCheckAt = 0;
             setHostEgressCheckLine('检测未通过：' + (res?.error || '无法连通专线节点'), 'error');
             outcome = 'error';
         }
     } catch (error) {
         if (!isCurrent()) return;
+        hostEgressLastCheckAt = 0;
         setHostEgressCheckLine('检测失败：' + String(error), 'error');
         outcome = 'error';
     } finally {
@@ -2758,6 +2789,9 @@ async function loadHostCatRelaySettings(probeRegions = true) {
         if (probeRegions) {
             if (cfg?.ready) {
                 await Promise.all([probeHostCatRelayRegions(), probeHostCatRelayProfile(), summaryPromise, proxyPromise]);
+                if (seq === hostCatRelayLoadSeq && page === 'egress') {
+                    maybeAutoProbeHostEgress();
+                }
             } else {
                 renderHostCatRelayRegionsPills({ ok: false, configured: false, error: '尚未配置全局 CAT 凭据' });
                 renderHostEgressProfile({ ok: false, mode: 'unconfigured', error: '未配置 CAT 网关或 CAT API Key' });
@@ -2818,6 +2852,8 @@ function syncHostCatRelayPanel(forceLoad = false) {
         hostCatRelayState = null;
         hostEgressProfile = null;
         hostEgressRegions = null;
+        hostEgressLastCheckAt = 0;
+        hostEgressLastCheckRegion = '';
         hostCatRelayChecking = false;
         setHostEgressCheckButtonState('idle');
         disarmHostCatClearKey();
@@ -2936,6 +2972,8 @@ byId('host-cat-relay-form')?.addEventListener('submit', async event => {
         renderHostCatRelayConfig(updated);
         if (guestReady) sendToGuest({ type: 'cat-relay-changed', kind: 'config' });
         if (updated?.ready) {
+            hostEgressLastCheckAt = 0;
+            hostEgressLastCheckRegion = '';
             const [probe] = await Promise.all([probeHostCatRelayRegions(), probeHostCatRelayProfile(), loadHostCatAccountSummary()]);
             if (probe?.ok) {
                 const count = Array.isArray(probe.regions) ? probe.regions.length : 0;
@@ -3002,6 +3040,8 @@ byId('host-cat-relay-clear-key')?.addEventListener('click', async () => {
         hostCatRelayEditing = false;
         hostCatRelayLoaded = true;
         renderHostCatRelayConfig(updated);
+        hostEgressLastCheckAt = 0;
+        hostEgressLastCheckRegion = '';
         setHostEgressCheckLine('');
         if (guestReady) sendToGuest({ type: 'cat-relay-changed', kind: 'config' });
         if (updated?.ready) {
@@ -4662,6 +4702,108 @@ function setHostUpdateBadge(visible) {
     }
 }
 
+function appendReleaseInlineCode(parent, text) {
+    const source = String(text || '');
+    const codeRe = /`([^`]+)`/g;
+    let cursor = 0;
+    let match;
+    while ((match = codeRe.exec(source)) !== null) {
+        if (match.index > cursor) {
+            parent.append(document.createTextNode(source.slice(cursor, match.index)));
+        }
+        const code = document.createElement('code');
+        code.textContent = match[1];
+        parent.append(code);
+        cursor = codeRe.lastIndex;
+    }
+    if (cursor < source.length) {
+        parent.append(document.createTextNode(source.slice(cursor)));
+    }
+}
+
+function appendReleaseInlineMarkdown(parent, text) {
+    const source = String(text || '');
+    const tokenRe = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+    let cursor = 0;
+    let match;
+    while ((match = tokenRe.exec(source)) !== null) {
+        if (match.index > cursor) {
+            parent.append(document.createTextNode(source.slice(cursor, match.index)));
+        }
+        const token = match[0];
+        if (token.startsWith('**') && token.endsWith('**') && token.length > 4) {
+            const strong = document.createElement('strong');
+            appendReleaseInlineCode(strong, token.slice(2, -2));
+            parent.append(strong);
+        } else if (token.startsWith('`') && token.endsWith('`') && token.length > 2) {
+            const code = document.createElement('code');
+            code.textContent = token.slice(1, -1);
+            parent.append(code);
+        } else {
+            parent.append(document.createTextNode(token));
+        }
+        cursor = tokenRe.lastIndex;
+    }
+    if (cursor < source.length) {
+        parent.append(document.createTextNode(source.slice(cursor)));
+    }
+}
+
+function renderReleaseNotes(el, rawText) {
+    if (!el) return;
+    el.replaceChildren();
+    const cleaned = String(rawText || '').replace(/\r\n?/g, '\n').trim();
+    if (!cleaned) return;
+
+    const fragment = document.createDocumentFragment();
+    let currentList = null;
+    const flushList = () => {
+        if (currentList) {
+            fragment.append(currentList);
+            currentList = null;
+        }
+    };
+
+    for (const rawLine of cleaned.split('\n')) {
+        const line = rawLine.trim();
+        if (!line) {
+            flushList();
+            continue;
+        }
+        if (/^#\s+ModelCat\s+updates\b/i.test(line)) {
+            flushList();
+            continue;
+        }
+        const headingMatch = line.match(/^#{1,4}\s+(.+)$/);
+        if (headingMatch) {
+            flushList();
+            const heading = document.createElement('h3');
+            heading.className = 'update-notes-heading';
+            heading.textContent = headingMatch[1].trim();
+            fragment.append(heading);
+            continue;
+        }
+        const itemMatch = line.match(/^[-*•]\s+(.+)$/);
+        if (itemMatch) {
+            if (!currentList) {
+                currentList = document.createElement('ul');
+                currentList.className = 'update-notes-list';
+            }
+            const li = document.createElement('li');
+            appendReleaseInlineMarkdown(li, itemMatch[1].trim());
+            currentList.append(li);
+            continue;
+        }
+        flushList();
+        const p = document.createElement('p');
+        p.className = 'update-notes-paragraph';
+        appendReleaseInlineMarkdown(p, line);
+        fragment.append(p);
+    }
+    flushList();
+    el.append(fragment);
+}
+
 function resetHostUpdateConfirm() {
     hostUpdateConfirming = false;
     const applyBtn = byId('apply-update-btn');
@@ -4669,7 +4811,7 @@ function resetHostUpdateConfirm() {
     const confirmNote = byId('apply-update-confirm-note');
     if (applyBtn) {
         applyBtn.dataset.confirming = 'false';
-        applyBtn.textContent = '安装更新…';
+        applyBtn.textContent = '立即更新';
     }
     if (cancelBtn) cancelBtn.hidden = true;
     if (confirmNote) {
@@ -4729,7 +4871,7 @@ function renderHostUpdateReport(report) {
             statusLine.dataset.tone = 'warn';
         }
         if (latestBadge) latestBadge.textContent = latestLabel;
-        if (notesBox) notesBox.textContent = String(report.notes || '').trim();
+        if (notesBox) renderReleaseNotes(notesBox, report.notes);
         if (availBox) availBox.hidden = false;
 
         const canApply = report.can_apply === true;
@@ -4746,7 +4888,7 @@ function renderHostUpdateReport(report) {
             applyBtn.disabled = hostUpdateApplying || hostUpdateChecking || !canApply;
             if (!hostUpdateConfirming) {
                 applyBtn.dataset.confirming = 'false';
-                applyBtn.textContent = '安装更新…';
+                applyBtn.textContent = '立即更新';
             }
         }
     } else if (report.platform_supported === false) {

@@ -42,6 +42,7 @@
     const STORAGE_DIR_KEY = 'modelcat.launcher.projectDir';
     const STORAGE_RECENT_KEY = 'modelcat.launcher.recentDirs';
     const STORAGE_MODEL_PREFIX = 'modelcat.launcher.model.';
+    const STORAGE_EMBEDDED_PROXY_KEY = 'modelcat.launcher.embeddedProxy';
     const AUTO_MODEL_SENTINEL = '__auto__';
     const EMBEDDED_TERMINAL_ID = 'embedded';
     const EMBEDDED_TERMINAL_ENTRY = {
@@ -52,15 +53,33 @@
     };
     const VALID_TOOLS = ['agy', 'codex', 'claude'];
 
+    function normalizeToolId(raw) {
+        const clean = String(raw || '').trim().toLowerCase();
+        if (clean === 'claude_code') return 'claude';
+        return VALID_TOOLS.includes(clean) ? clean : '';
+    }
+
     let api = null;
     let notify = () => {};
     let callbacks = {};
     let latestSnapshot = null;
     let hostTargetMode = '';
 
-    const storedTool = readStorage(STORAGE_TOOL_KEY);
-    let activeTool = VALID_TOOLS.includes(storedTool) ? storedTool : 'agy';
-    let userPickedTool = VALID_TOOLS.includes(storedTool);
+    const storedTool = normalizeToolId(readStorage(STORAGE_TOOL_KEY));
+    let activeTool = storedTool || 'agy';
+    let userPickedTool = Boolean(storedTool);
+    let userInteractedTool = false;
+    const userPickedModelTools = new Set();
+    let userToggledEmbeddedProxy = false;
+    const rememberedModels = {};
+    for (const t of VALID_TOOLS) {
+        const localSaved = readStorage(STORAGE_MODEL_PREFIX + t);
+        if (localSaved) rememberedModels[t] = localSaved;
+    }
+    const storedEmbeddedProxyRaw = readStorage(STORAGE_EMBEDDED_PROXY_KEY);
+    let rememberedEmbeddedProxy = storedEmbeddedProxyRaw === 'true'
+        ? true
+        : (storedEmbeddedProxyRaw === 'false' ? false : null);
     let smartDefaultApplied = false;
     let terminals = [EMBEDDED_TERMINAL_ENTRY];
     let selectedTerminal = EMBEDDED_TERMINAL_ID;
@@ -280,6 +299,34 @@
                 record_recent: Boolean(recordRecent),
             }).catch(() => {});
         }, 120);
+    }
+
+    function persistLauncherPrefs(patch = {}) {
+        const payload = {};
+        if (patch.tool) {
+            const normTool = normalizeToolId(patch.tool);
+            if (normTool && typeof patch.model === 'string') {
+                const cleanModel = patch.model.trim();
+                rememberedModels[normTool] = cleanModel;
+                writeStorage(STORAGE_MODEL_PREFIX + normTool, cleanModel);
+                payload.tool = normTool;
+                payload.model = cleanModel;
+            }
+        }
+        if (patch.last_tool) {
+            const normLast = normalizeToolId(patch.last_tool);
+            if (normLast) {
+                writeStorage(STORAGE_TOOL_KEY, normLast);
+                payload.last_tool = normLast;
+            }
+        }
+        if (typeof patch.embedded_proxy === 'boolean') {
+            rememberedEmbeddedProxy = patch.embedded_proxy;
+            writeStorage(STORAGE_EMBEDDED_PROXY_KEY, patch.embedded_proxy ? 'true' : 'false');
+            payload.embedded_proxy = patch.embedded_proxy;
+        }
+        if (!api || isRemoteTarget() || Object.keys(payload).length === 0) return;
+        void api('/api/launcher/preferences', payload).catch(() => {});
     }
 
     function rememberRecentDir(dir, syncBackend = true) {
@@ -620,7 +667,13 @@
         const available = Boolean(embeddedProxyStatus?.available);
         const show = !isRemoteTarget() && isEmbeddedTerminalSelected() && available;
         if (embeddedProxyBox) embeddedProxyBox.hidden = !show;
-        if (!show && embeddedProxyToggle) embeddedProxyToggle.checked = false;
+        if (embeddedProxyToggle) {
+            if (!show) {
+                embeddedProxyToggle.checked = false;
+            } else if (!userToggledEmbeddedProxy && typeof rememberedEmbeddedProxy === 'boolean') {
+                embeddedProxyToggle.checked = rememberedEmbeddedProxy;
+            }
+        }
         if (!embeddedProxyBadge) return;
         if (!show || !embeddedProxyStatus) {
             embeddedProxyBadge.hidden = true;
@@ -804,7 +857,47 @@
             } else {
                 renderRecentDirs();
             }
+            // Hydrate durable per-tool model selection, last active tool & embedded proxy preference.
+            let hydratedToolOrModel = false;
+            if (data?.last_models && typeof data.last_models === 'object') {
+                for (const [rawTool, rawModel] of Object.entries(data.last_models)) {
+                    const normTool = normalizeToolId(rawTool);
+                    if (!normTool || typeof rawModel !== 'string') continue;
+                    const cleanModel = rawModel.trim();
+                    if (!cleanModel) continue;
+                    if (!userPickedModelTools.has(normTool)) {
+                        if (rememberedModels[normTool] !== cleanModel) {
+                            rememberedModels[normTool] = cleanModel;
+                            if (normTool === activeTool) hydratedToolOrModel = true;
+                        }
+                        writeStorage(STORAGE_MODEL_PREFIX + normTool, cleanModel);
+                    }
+                }
+            }
+            const backendTool = normalizeToolId(data?.last_tool);
+            if (backendTool && !userInteractedTool) {
+                userPickedTool = true;
+                writeStorage(STORAGE_TOOL_KEY, backendTool);
+                if (backendTool !== activeTool) {
+                    activeTool = backendTool;
+                    for (const btn of toolSwitcher.querySelectorAll('button[data-tool]')) {
+                        btn.setAttribute('aria-pressed', String(btn.dataset.tool === activeTool));
+                    }
+                    hydratedToolOrModel = true;
+                }
+            }
+            if (typeof data?.embedded_proxy === 'boolean' && !userToggledEmbeddedProxy) {
+                rememberedEmbeddedProxy = data.embedded_proxy;
+                writeStorage(STORAGE_EMBEDDED_PROXY_KEY, data.embedded_proxy ? 'true' : 'false');
+            }
             renderTerminalPills();
+            if (hydratedToolOrModel && latestSnapshot) {
+                invalidatePlan();
+                syncModelsForTool(true);
+                if (projectDirInput.value.trim()) {
+                    schedulePreview(40);
+                }
+            }
             if (force) setStatus('已刷新本机终端列表', 'ok');
         } catch (error) {
             terminalsError = '检测外部终端失败：' + error.message;
@@ -1279,7 +1372,7 @@
 
         const storageKey = STORAGE_MODEL_PREFIX + activeTool;
         const previous = force ? null : modelSelect.value;
-        const saved = readStorage(storageKey);
+        const saved = rememberedModels[activeTool] || readStorage(storageKey);
         const hadPriorSelection = Boolean(previous) || Boolean(saved);
         const allValues = new Set();
         const hasCatModels = catSelfFreeItems.length > 0 || catPaidItems.length > 0;
@@ -1349,14 +1442,14 @@
         if (migratedPrevious && allValues.has(migratedPrevious)) {
             modelSelect.value = migratedPrevious;
             if (migratedPrevious !== previous) {
-                writeStorage(storageKey, migratedPrevious);
+                persistLauncherPrefs({ tool: activeTool, model: migratedPrevious });
             }
         } else if (saved === AUTO_MODEL_SENTINEL && includeAuto && allValues.has('')) {
             modelSelect.value = '';
         } else if (migratedSaved && migratedSaved !== AUTO_MODEL_SENTINEL && allValues.has(migratedSaved)) {
             modelSelect.value = migratedSaved;
             if (migratedSaved !== saved) {
-                writeStorage(storageKey, migratedSaved);
+                persistLauncherPrefs({ tool: activeTool, model: migratedSaved });
             }
         } else if (firstHealthyPooled) {
             modelSelect.value = firstHealthyPooled.value;
@@ -1433,9 +1526,9 @@
     }
 
     function setActiveTool(tool, opts = {}) {
-        const next = VALID_TOOLS.includes(tool) ? tool : 'agy';
+        const next = normalizeToolId(tool) || 'agy';
         if (opts.persist !== false) {
-            writeStorage(STORAGE_TOOL_KEY, next);
+            persistLauncherPrefs({ last_tool: next });
         }
         if (next === activeTool) return;
         activeTool = next;
@@ -1578,6 +1671,12 @@
                     rows: 36,
                 });
                 rememberRecentDir(dir);
+                persistLauncherPrefs({
+                    tool: activeTool,
+                    model: modelSelect.value || (allowEmptyAutoModel ? AUTO_MODEL_SENTINEL : ''),
+                    last_tool: activeTool,
+                    embedded_proxy: Boolean(embeddedProxyToggle?.checked),
+                });
                 const msg = '已在内置终端中启动 ' + toolLabel();
                 setStatus(msg, 'ok');
                 callbacks.openEmbeddedTerminal?.(session);
@@ -1595,6 +1694,11 @@
         try {
             const result = await api(endpointBase() + '/launch', buildPayload());
             rememberRecentDir(dir);
+            persistLauncherPrefs({
+                tool: activeTool,
+                model: modelSelect.value || (allowEmptyAutoModel ? AUTO_MODEL_SENTINEL : ''),
+                last_tool: activeTool,
+            });
             const termName = terminalDisplayName(result?.terminal || selectedTerminal) || '终端';
             const msg = '已向 ' + termName + ' 发送 ' + toolLabel() + ' 启动命令';
             setStatus(msg, 'ok');
@@ -1614,6 +1718,7 @@
         btn.setAttribute('aria-pressed', String(btn.dataset.tool === activeTool));
         btn.addEventListener('click', () => {
             userPickedTool = true;
+            userInteractedTool = true;
             setActiveTool(btn.dataset.tool, { persist: true });
         });
     }
@@ -1677,12 +1782,20 @@
             if (staleOpt) staleOpt.remove();
             renderModelHintLine(latestAccountStats, latestPooledItems);
         }
-        writeStorage(
-            STORAGE_MODEL_PREFIX + activeTool,
-            modelSelect.value || (allowEmptyAutoModel ? AUTO_MODEL_SENTINEL : '')
-        );
+        userPickedModelTools.add(activeTool);
+        const persistedVal = modelSelect.value || (allowEmptyAutoModel ? AUTO_MODEL_SENTINEL : '');
+        persistLauncherPrefs({
+            tool: activeTool,
+            model: persistedVal,
+            last_tool: activeTool,
+        });
         invalidatePlan();
         if (isRemoteTarget() || projectDirInput.value.trim()) void refreshPreview();
+    });
+
+    embeddedProxyToggle?.addEventListener('change', () => {
+        userToggledEmbeddedProxy = true;
+        persistLauncherPrefs({ embedded_proxy: Boolean(embeddedProxyToggle.checked) });
     });
 
     terminalSelect?.addEventListener('change', () => {

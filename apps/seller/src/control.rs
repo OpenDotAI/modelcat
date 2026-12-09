@@ -59,6 +59,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/launcher/terminals", get(launcher_terminals))
         .route("/api/launcher/terminals/preferred", post(launcher_set_preferred))
         .route("/api/launcher/project-dir", post(launcher_set_project_dir))
+        .route("/api/launcher/preferences", post(launcher_set_preferences))
         .route("/api/launcher/agy/preview", post(launcher_agy_preview))
         .route("/api/launcher/agy/launch", post(launcher_agy_launch))
         .route("/api/launcher/codex/preview", post(launcher_codex_preview))
@@ -2210,6 +2211,10 @@ async fn local_key(State(app): State<Arc<App>>) -> Response {
 const PREFERRED_TERMINAL_SETTING_KEY: &str = "node.preferred_terminal";
 const LAUNCHER_PROJECT_DIR_SETTING_KEY: &str = "node.launcher_project_dir";
 const LAUNCHER_RECENT_DIRS_SETTING_KEY: &str = "node.launcher_recent_dirs";
+const LAUNCHER_LAST_TOOL_SETTING_KEY: &str = "node.launcher_last_tool";
+const LAUNCHER_LAST_MODELS_SETTING_KEY: &str = "node.launcher_last_models";
+const LAUNCHER_EMBEDDED_PROXY_SETTING_KEY: &str = "node.launcher_embedded_proxy";
+const LAUNCHER_MAX_MODEL_LEN: usize = 256;
 
 async fn pool_status(State(app): State<Arc<App>>) -> Response {
     let candidates = match connections::pool_candidates() {
@@ -2325,6 +2330,139 @@ async fn save_launcher_project_dir(
     Ok((clean, recent))
 }
 
+fn normalize_launcher_tool(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "agy" => Some("agy"),
+        "codex" => Some("codex"),
+        "claude" | "claude_code" => Some("claude"),
+        _ => None,
+    }
+}
+
+fn normalize_launcher_model_pref(raw: &str) -> anyhow::Result<String> {
+    let clean = raw.trim();
+    if clean.len() > LAUNCHER_MAX_MODEL_LEN || clean.chars().any(char::is_control) {
+        anyhow::bail!("模型标识格式无效");
+    }
+    if clean.is_empty() {
+        Ok("__auto__".to_owned())
+    } else {
+        Ok(clean.to_owned())
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct LauncherPreferencesSnapshot {
+    last_tool: Option<String>,
+    last_models: std::collections::BTreeMap<String, String>,
+    embedded_proxy: Option<bool>,
+}
+
+async fn load_launcher_preferences(app: &App) -> LauncherPreferencesSnapshot {
+    let last_tool = app
+        .store
+        .get_setting(LAUNCHER_LAST_TOOL_SETTING_KEY)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| normalize_launcher_tool(&raw).map(str::to_owned));
+
+    let mut last_models = std::collections::BTreeMap::new();
+    if let Some(raw) = app
+        .store
+        .get_setting(LAUNCHER_LAST_MODELS_SETTING_KEY)
+        .await
+        .ok()
+        .flatten()
+    {
+        if let Ok(parsed) =
+            serde_json::from_str::<std::collections::BTreeMap<String, String>>(&raw)
+        {
+            for (k, v) in parsed {
+                if let Some(tool) = normalize_launcher_tool(&k) {
+                    if let Ok(model) = normalize_launcher_model_pref(&v) {
+                        last_models.insert(tool.to_owned(), model);
+                    }
+                }
+            }
+        }
+    }
+
+    let embedded_proxy = app
+        .store
+        .get_setting(LAUNCHER_EMBEDDED_PROXY_SETTING_KEY)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        });
+
+    LauncherPreferencesSnapshot {
+        last_tool,
+        last_models,
+        embedded_proxy,
+    }
+}
+
+async fn save_launcher_preferences(
+    app: &App,
+    tool: Option<&str>,
+    model: Option<&str>,
+    last_tool: Option<&str>,
+    embedded_proxy: Option<bool>,
+) -> anyhow::Result<LauncherPreferencesSnapshot> {
+    let canonical_tool = match tool {
+        Some(raw) => Some(
+            normalize_launcher_tool(raw)
+                .ok_or_else(|| anyhow::anyhow!("不支持的启动器工具：{raw}"))?,
+        ),
+        None => None,
+    };
+    let canonical_last_tool = match last_tool {
+        Some(raw) => Some(
+            normalize_launcher_tool(raw)
+                .ok_or_else(|| anyhow::anyhow!("不支持的启动器工具：{raw}"))?,
+        ),
+        None => None,
+    };
+    if model.is_some() && canonical_tool.is_none() {
+        anyhow::bail!("保存模型偏好时必须指定 tool");
+    }
+
+    let mut prefs = load_launcher_preferences(app).await;
+
+    if let (Some(tool_key), Some(raw_model)) = (canonical_tool, model) {
+        let clean_model = normalize_launcher_model_pref(raw_model)?;
+        prefs.last_models.insert(tool_key.to_owned(), clean_model);
+        let encoded = serde_json::to_string(&prefs.last_models)?;
+        app.store
+            .set_setting(LAUNCHER_LAST_MODELS_SETTING_KEY, &encoded)
+            .await?;
+    }
+
+    if let Some(next_tool) = canonical_last_tool {
+        app.store
+            .set_setting(LAUNCHER_LAST_TOOL_SETTING_KEY, next_tool)
+            .await?;
+        prefs.last_tool = Some(next_tool.to_owned());
+    }
+
+    if let Some(enabled) = embedded_proxy {
+        app.store
+            .set_setting(
+                LAUNCHER_EMBEDDED_PROXY_SETTING_KEY,
+                if enabled { "true" } else { "false" },
+            )
+            .await?;
+        prefs.embedded_proxy = Some(enabled);
+    }
+
+    Ok(prefs)
+}
+
 async fn launcher_terminals(State(app): State<Arc<App>>) -> Response {
     let terminals = crate::agy_launcher::detect_terminals();
     let preferred = match app.store.get_setting(PREFERRED_TERMINAL_SETTING_KEY).await {
@@ -2336,13 +2474,53 @@ async fn launcher_terminals(State(app): State<Arc<App>>) -> Response {
         _ => "embedded".to_owned(),
     };
     let (last_project_dir, recent_projects) = load_launcher_dir_prefs(&app).await;
+    let prefs = load_launcher_preferences(&app).await;
     Json(json!({
         "terminals": terminals,
         "preferred": preferred,
         "last_project_dir": last_project_dir,
         "recent_projects": recent_projects,
+        "last_tool": prefs.last_tool,
+        "last_models": prefs.last_models,
+        "embedded_proxy": prefs.embedded_proxy,
     }))
     .into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct LauncherPreferencesInput {
+    #[serde(default)]
+    tool: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    last_tool: Option<String>,
+    #[serde(default)]
+    embedded_proxy: Option<bool>,
+}
+
+async fn launcher_set_preferences(
+    State(app): State<Arc<App>>,
+    Json(input): Json<LauncherPreferencesInput>,
+) -> Response {
+    match save_launcher_preferences(
+        &app,
+        input.tool.as_deref(),
+        input.model.as_deref(),
+        input.last_tool.as_deref(),
+        input.embedded_proxy,
+    )
+    .await
+    {
+        Ok(prefs) => Json(json!({
+            "ok": true,
+            "last_tool": prefs.last_tool,
+            "last_models": prefs.last_models,
+            "embedded_proxy": prefs.embedded_proxy,
+        }))
+        .into_response(),
+        Err(err) => error(err),
+    }
 }
 
 fn default_record_recent() -> bool {
@@ -2457,7 +2635,17 @@ async fn launcher_agy_launch(
     };
     let launchers_dir = app.data_dir_path().join("launchers");
     match crate::agy_launcher::launch_in_terminal(terminal, &plan, &launchers_dir) {
-        Ok(()) => Json(json!({"ok": true, "terminal": terminal})).into_response(),
+        Ok(()) => {
+            let _ = save_launcher_preferences(
+                &app,
+                Some("agy"),
+                Some(model.as_deref().unwrap_or("")),
+                Some("agy"),
+                None,
+            )
+            .await;
+            Json(json!({"ok": true, "terminal": terminal})).into_response()
+        }
         Err(err) => error(err),
     }
 }
@@ -2507,7 +2695,17 @@ async fn launcher_codex_launch(
     };
     let launchers_dir = app.data_dir_path().join("launchers");
     match crate::agy_launcher::launch_in_terminal(terminal, &plan, &launchers_dir) {
-        Ok(()) => Json(json!({"ok": true, "terminal": terminal})).into_response(),
+        Ok(()) => {
+            let _ = save_launcher_preferences(
+                &app,
+                Some("codex"),
+                Some(model.as_deref().unwrap_or("")),
+                Some("codex"),
+                None,
+            )
+            .await;
+            Json(json!({"ok": true, "terminal": terminal})).into_response()
+        }
         Err(err) => error(err),
     }
 }
@@ -2557,7 +2755,17 @@ async fn launcher_claude_launch(
     };
     let launchers_dir = app.data_dir_path().join("launchers");
     match crate::agy_launcher::launch_in_terminal(terminal, &plan, &launchers_dir) {
-        Ok(()) => Json(json!({"ok": true, "terminal": terminal})).into_response(),
+        Ok(()) => {
+            let _ = save_launcher_preferences(
+                &app,
+                Some("claude"),
+                Some(model.as_deref().unwrap_or("")),
+                Some("claude"),
+                None,
+            )
+            .await;
+            Json(json!({"ok": true, "terminal": terminal})).into_response()
+        }
         Err(err) => error(err),
     }
 }
@@ -2839,6 +3047,22 @@ async fn terminal_sessions_create(
     if input.tool != TerminalToolKind::Shell {
         if let Some(raw_cwd) = cwd_path.to_str() {
             let _ = save_launcher_project_dir(&app, raw_cwd, true).await;
+        }
+        let tool_key = match input.tool {
+            TerminalToolKind::Agy => Some("agy"),
+            TerminalToolKind::Codex => Some("codex"),
+            TerminalToolKind::Claude => Some("claude"),
+            TerminalToolKind::Shell => None,
+        };
+        if let Some(tk) = tool_key {
+            let _ = save_launcher_preferences(
+                &app,
+                Some(tk),
+                Some(input.model_id.as_deref().unwrap_or("")),
+                Some(tk),
+                Some(input.proxy_enabled),
+            )
+            .await;
         }
     }
 

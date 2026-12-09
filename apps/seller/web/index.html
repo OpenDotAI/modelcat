@@ -41,7 +41,7 @@
     });
 })();
 </script>
-<link rel="stylesheet" href="workspace.css?v=ux34">
+<link rel="stylesheet" href="workspace.css?v=ux35">
 <link rel="stylesheet" href="vendor/xterm/xterm.css?v=1">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <script>
@@ -725,7 +725,6 @@ window.modelcatApiUrl = (path) => {
             </div>
             <div class="egress-head-actions">
                 <a id="cat-egress-manage-link" class="quiet-button egress-action-btn" href="https://token.opendot.pro/market?view=buyer&tab=egress" target="_blank" rel="noopener noreferrer">管理 ↗</a>
-                <button type="button" id="cat-egress-seat-check-btn" class="quiet-button egress-action-btn" data-icon="refresh" disabled><span class="btn-label">检测</span></button>
             </div>
         </div>
 
@@ -739,7 +738,10 @@ window.modelcatApiUrl = (path) => {
             <div class="egress-kv-row" id="cat-egress-exit-row">
                 <span class="egress-kv-label">出口</span>
                 <div class="egress-kv-value egress-exit-value">
-                    <span id="cat-egress-seat-check" class="egress-exit-text" role="status">点击「检测」验证出口</span>
+                    <span class="egress-exit-main">
+                        <span id="cat-egress-seat-check" class="egress-exit-text" role="status" data-tone="muted">待检测</span>
+                        <button type="button" id="cat-egress-seat-check-btn" class="quiet-button icon-button egress-check-icon-btn" data-icon="refresh" aria-label="重新检测出口" title="重新检测出口" disabled></button>
+                    </span>
                     <span id="cat-egress-telemetry" class="egress-telemetry-text" hidden></span>
                 </div>
             </div>
@@ -1280,7 +1282,7 @@ window.modelcatApiUrl = (path) => {
 <script src="request-history.js?v=ux7"></script>
 <script src="visuals.js?v=ux8"></script>
 <script src="connections.js?v=ux22"></script>
-<script src="launcher.js?v=ux14"></script>
+<script src="launcher.js?v=ux15"></script>
 <script src="vendor/xterm/xterm.js?v=1"></script>
 <script src="vendor/xterm/addon-fit.js?v=1"></script>
 <script src="vendor/xterm/addon-web-links.js?v=1"></script>
@@ -2490,8 +2492,11 @@ async function probeCatRelaySettingsRegions(explicitGateway = '') {
     }
 }
 
+const CAT_EGRESS_AUTO_CHECK_TTL_MS = 60_000;
 let catEgressProfile = null;
 let catEgressChecking = false;
+let catEgressLastCheckAt = 0;
+let catEgressLastCheckRegion = '';
 
 function formatCatEgressRegionLabel(code) {
     const map = { kr: '韩国 (KR)', sg: '新加坡 (SG)', my: '马来西亚 (MY)', us: '美国 (US)', jp: '日本 (JP)', hk: '香港 (HK)', tw: '台湾 (TW)', eu: '欧洲 (EU)', de: '德国 (DE)', uk: '英国 (UK)', gb: '英国 (GB)', nl: '荷兰 (NL)' };
@@ -2610,7 +2615,7 @@ function setCatEgressCheckLine(text, tone = '') {
     if (!catEgressLastCheckText) {
         const mode = catEgressProfile?.mode || 'idle';
         const canCheck = mode === 'anytls' || mode === 'wss_relay' || mode === 'standard';
-        el.textContent = canCheck ? '点击「检测」验证出口' : '—';
+        el.textContent = canCheck ? (catEgressChecking ? '正在检测出口…' : '待检测') : '—';
         el.dataset.tone = 'muted';
         return;
     }
@@ -2645,10 +2650,11 @@ function updateCatEgressCheckButton() {
     if (!btn) return;
     const ready = Boolean(token && catRelaySettingsState?.ready);
     btn.disabled = !ready || catRelaySettingsBusy || catEgressChecking;
-    const labelEl = btn.querySelector('.btn-label');
-    const label = catEgressChecking ? '检测中…' : '检测';
-    if (labelEl) labelEl.textContent = label;
-    else btn.textContent = label;
+    btn.classList.toggle('is-spinning', Boolean(catEgressChecking));
+    const label = catEgressChecking ? '正在检测出口…' : '重新检测出口';
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+    window.modelcatVisuals?.setIcon?.(btn, 'refresh');
 }
 
 function renderCatEgressProfile(profile) {
@@ -2838,10 +2844,33 @@ async function probeCatRelayProfile(explicitGateway = '') {
     }
 }
 
-$('#cat-egress-seat-check-btn')?.addEventListener('click', async () => {
+function resolveCatEgressRegionKey() {
+    return String(catEgressProfile?.region || catEgressRegionsState?.default_region || '').trim().toLowerCase();
+}
+
+function maybeAutoProbeCatEgress({ force = false } = {}) {
+    if (currentPage !== 'egress') return;
+    if (!token || catRelaySettingsBusy || catEgressChecking) return;
+    if (!catRelaySettingsState?.ready) return;
+    const mode = catEgressProfile?.mode || '';
+    if (mode !== 'anytls' && mode !== 'wss_relay' && mode !== 'standard') return;
+    const pendingKey = $('#cat-relay-key-input')?.value.trim() || '';
+    if (pendingKey) return;
+    const activeRegion = resolveCatEgressRegionKey();
+    const fresh = Boolean(catEgressLastCheckText)
+        && catEgressLastCheckTone === 'ok'
+        && catEgressLastCheckAt > 0
+        && (Date.now() - catEgressLastCheckAt) < CAT_EGRESS_AUTO_CHECK_TTL_MS
+        && activeRegion === catEgressLastCheckRegion;
+    if (!force && fresh) return;
+    void runCatEgressCheck({ silent: true });
+}
+
+async function runCatEgressCheck({ silent = false } = {}) {
     if (!token || catRelaySettingsBusy || catEgressChecking) return;
     const pendingKey = $('#cat-relay-key-input')?.value.trim() || '';
     if (pendingKey) {
+        if (silent) return;
         if (currentPage !== 'network') showPage('network', true);
         setCatRelaySaveStatus('请先点击「保存配置」保存新 Key 后再检测专线', 'warn');
         $('#cat-relay-save-btn')?.focus();
@@ -2849,7 +2878,9 @@ $('#cat-egress-seat-check-btn')?.addEventListener('click', async () => {
     }
     catEgressChecking = true;
     updateCatEgressCheckButton();
-    setCatEgressCheckLine('检测中…', 'muted');
+    if (!catEgressLastCheckText) {
+        setCatEgressCheckLine('正在检测出口…', 'muted');
+    }
     try {
         const payload = {};
         const region = String(catEgressProfile?.region || '').trim();
@@ -2862,20 +2893,28 @@ $('#cat-egress-seat-check-btn')?.addEventListener('click', async () => {
             const loc = formatCatEgressRegionLabel(res.egress_loc) || String(res.egress_loc || '');
             const latency = Number.isFinite(Number(res.latency_ms)) ? (Math.round(Number(res.latency_ms)) + ' ms') : '';
             const parts = [res.egress_ip || '', loc, latency].filter(Boolean);
+            catEgressLastCheckAt = Date.now();
+            catEgressLastCheckRegion = resolveCatEgressRegionKey();
             setCatEgressCheckLine(parts.join(' · ') || '专线连通正常', 'ok');
         } else {
             if (res?.mode === 'suspended' || res?.mode === 'offline') {
                 renderCatEgressProfile({ ...(catEgressProfile || {}), ...res });
             }
+            catEgressLastCheckAt = 0;
             setCatEgressCheckLine('检测未通过：' + (res?.error || '无法连通专线节点'), 'error');
         }
     } catch (error) {
+        catEgressLastCheckAt = 0;
         setCatEgressCheckLine('检测失败：' + error.message, 'error');
     } finally {
         catEgressChecking = false;
         updateCatEgressCheckButton();
         void loadStandaloneEgressProxyStatus();
     }
+}
+
+$('#cat-egress-seat-check-btn')?.addEventListener('click', () => {
+    void runCatEgressCheck({ silent: false });
 });
 
 async function loadCatRelaySettings(probeRegions = true) {
@@ -2886,8 +2925,10 @@ async function loadCatRelaySettings(probeRegions = true) {
         updateCatEgressCheckButton();
         const summaryPromise = loadCatAccountSummary();
         if (probeRegions) {
-            if (cfg.ready) await Promise.all([probeCatRelaySettingsRegions(), probeCatRelayProfile(), summaryPromise]);
-            else {
+            if (cfg.ready) {
+                await Promise.all([probeCatRelaySettingsRegions(), probeCatRelayProfile(), summaryPromise]);
+                if (currentPage === 'egress') maybeAutoProbeCatEgress();
+            } else {
                 renderCatRelayRegionsPills({ ok: false, configured: false, error: '尚未配置全局 CAT 凭据' });
                 renderCatEgressProfile({ ok: false, mode: 'unconfigured', error: '尚未配置全局 CAT API Key' });
                 await summaryPromise;
@@ -2940,6 +2981,8 @@ $('#cat-relay-settings-form')?.addEventListener('submit', async e => {
         window.modelcatConnections?.invalidateCatRelay?.();
         if (embedded) parent.postMessage({ type: 'cat-relay-changed', kind: 'config' }, '*');
         if (updated.ready) {
+            catEgressLastCheckAt = 0;
+            catEgressLastCheckRegion = '';
             const [probe] = await Promise.all([probeCatRelaySettingsRegions(), probeCatRelayProfile(), loadCatAccountSummary()]);
             if (probe?.ok) {
                 const count = Array.isArray(probe.regions) ? probe.regions.length : 0;
@@ -2979,6 +3022,8 @@ $('#cat-relay-clear-key')?.addEventListener('click', async () => {
         syncCatRelayKeyToggle();
         catRelaySettingsDirty = false;
         renderCatRelayConfigCard(updated);
+        catEgressLastCheckAt = 0;
+        catEgressLastCheckRegion = '';
         setCatEgressCheckLine('');
         window.modelcatConnections?.invalidateCatRelay?.();
         if (embedded) parent.postMessage({ type: 'cat-relay-changed', kind: 'config' }, '*');
