@@ -2502,6 +2502,25 @@ let catEgressProfile = null;
 let catEgressChecking = false;
 let catEgressLastCheckAt = 0;
 let catEgressLastCheckRegion = '';
+let catEgressLastCheckFingerprint = '';
+
+function catEgressCheckFingerprint(cfg = catRelaySettingsState) {
+    return [
+        location.origin + (window.MODELCAT_BASE_PATH || ''),
+        String(cfg?.effective_gateway_url || cfg?.gateway_url || '').trim(),
+        String(cfg?.token_source || '').trim(),
+        String(cfg?.api_key_masked || '').trim(),
+        String(cfg?.bound_node_id || '').trim(),
+        cfg?.ready ? '1' : '0',
+    ].join('|');
+}
+
+function clearCatEgressCheckState() {
+    catEgressLastCheckAt = 0;
+    catEgressLastCheckRegion = '';
+    catEgressLastCheckFingerprint = '';
+    setCatEgressCheckLine('');
+}
 
 function formatCatEgressRegionLabel(code) {
     const map = { kr: '韩国 (KR)', sg: '新加坡 (SG)', my: '马来西亚 (MY)', us: '美国 (US)', jp: '日本 (JP)', hk: '香港 (HK)', tw: '台湾 (TW)', eu: '欧洲 (EU)', de: '德国 (DE)', uk: '英国 (UK)', gb: '英国 (GB)', nl: '荷兰 (NL)' };
@@ -2683,7 +2702,7 @@ function renderCatEgressProfile(profile) {
             telemetryEl.hidden = true;
         }
         setCatEgressAlert('配置 CAT API Key 后自动启用防封专线', true, 'muted');
-        setCatEgressCheckLine('');
+        clearCatEgressCheckState();
         setCatEgressConflictNote('');
         updateCatEgressCheckButton();
         return;
@@ -2741,7 +2760,9 @@ function renderCatEgressProfile(profile) {
         telemetryEl.textContent = telemetryText;
         telemetryEl.hidden = !telemetryText;
     }
-    if (!catEgressLastCheckText) {
+    if (mode !== 'anytls' && mode !== 'wss_relay' && mode !== 'standard') {
+        clearCatEgressCheckState();
+    } else if (!catEgressLastCheckText) {
         setCatEgressCheckLine('');
     }
     setCatEgressConflictNote(profile.tun_conflict || '');
@@ -2831,11 +2852,13 @@ $('#network-goto-egress')?.addEventListener('click', () => {
     openEgressPage();
 });
 
-async function probeCatRelayProfile(explicitGateway = '') {
+async function probeCatRelayProfile(explicitGateway = '', { silent = false } = {}) {
     if (!token) return null;
-    const badge = $('#cat-egress-seat-badge');
-    if (badge) { badge.dataset.tone = 'idle'; badge.textContent = '读取中…'; }
-    setCatEgressCheckLine('');
+    if (!silent) {
+        const badge = $('#cat-egress-seat-badge');
+        if (badge) { badge.dataset.tone = 'idle'; badge.textContent = '读取中…'; }
+        setCatEgressCheckLine('');
+    }
     try {
         const gw = explicitGateway.trim();
         const query = gw ? ('?gateway_url=' + encodeURIComponent(gw)) : '';
@@ -2862,12 +2885,20 @@ function maybeAutoProbeCatEgress({ force = false } = {}) {
     const pendingKey = $('#cat-relay-key-input')?.value.trim() || '';
     if (pendingKey) return;
     const activeRegion = resolveCatEgressRegionKey();
+    const activeFingerprint = catEgressCheckFingerprint();
     const fresh = Boolean(catEgressLastCheckText)
         && catEgressLastCheckTone === 'ok'
         && catEgressLastCheckAt > 0
         && (Date.now() - catEgressLastCheckAt) < CAT_EGRESS_AUTO_CHECK_TTL_MS
-        && activeRegion === catEgressLastCheckRegion;
+        && activeRegion === catEgressLastCheckRegion
+        && activeFingerprint === catEgressLastCheckFingerprint;
     if (!force && fresh) return;
+    if (!fresh && (
+        (catEgressLastCheckRegion && activeRegion !== catEgressLastCheckRegion)
+        || (catEgressLastCheckFingerprint && activeFingerprint !== catEgressLastCheckFingerprint)
+    )) {
+        clearCatEgressCheckState();
+    }
     void runCatEgressCheck({ silent: true });
 }
 
@@ -2900,16 +2931,19 @@ async function runCatEgressCheck({ silent = false } = {}) {
             const parts = [res.egress_ip || '', loc, latency].filter(Boolean);
             catEgressLastCheckAt = Date.now();
             catEgressLastCheckRegion = resolveCatEgressRegionKey();
+            catEgressLastCheckFingerprint = catEgressCheckFingerprint();
             setCatEgressCheckLine(parts.join(' · ') || '专线连通正常', 'ok');
         } else {
             if (res?.mode === 'suspended' || res?.mode === 'offline') {
                 renderCatEgressProfile({ ...(catEgressProfile || {}), ...res });
             }
             catEgressLastCheckAt = 0;
+            catEgressLastCheckFingerprint = '';
             setCatEgressCheckLine('检测未通过：' + (res?.error || '无法连通专线节点'), 'error');
         }
     } catch (error) {
         catEgressLastCheckAt = 0;
+        catEgressLastCheckFingerprint = '';
         setCatEgressCheckLine('检测失败：' + error.message, 'error');
     } finally {
         catEgressChecking = false;
@@ -2922,16 +2956,31 @@ $('#cat-egress-seat-check-btn')?.addEventListener('click', () => {
     void runCatEgressCheck({ silent: false });
 });
 
-async function loadCatRelaySettings(probeRegions = true) {
+async function loadCatRelaySettings(probeRegions = true, { silent = false } = {}) {
     if (!token) return;
+    const prevFingerprint = catEgressLastCheckFingerprint;
     try {
         const cfg = await api('/api/cat-relay/config');
         renderCatRelayConfigCard(cfg);
         updateCatEgressCheckButton();
+        const nextFingerprint = catEgressCheckFingerprint(cfg);
+        const configChanged = Boolean(prevFingerprint) && prevFingerprint !== nextFingerprint;
+        if (configChanged) {
+            clearCatEgressCheckState();
+        }
+        const silentRefresh = Boolean(silent && !configChanged && catEgressProfile);
         const summaryPromise = loadCatAccountSummary();
         if (probeRegions) {
             if (cfg.ready) {
-                await Promise.all([probeCatRelaySettingsRegions(), probeCatRelayProfile(), summaryPromise]);
+                await Promise.all([
+                    probeCatRelaySettingsRegions(),
+                    probeCatRelayProfile('', { silent: silentRefresh }),
+                    summaryPromise,
+                ]);
+                const activeRegion = resolveCatEgressRegionKey();
+                if (catEgressLastCheckRegion && activeRegion !== catEgressLastCheckRegion) {
+                    clearCatEgressCheckState();
+                }
                 if (currentPage === 'egress') maybeAutoProbeCatEgress();
             } else {
                 renderCatRelayRegionsPills({ ok: false, configured: false, error: '尚未配置全局 CAT 凭据' });
@@ -2986,8 +3035,7 @@ $('#cat-relay-settings-form')?.addEventListener('submit', async e => {
         window.modelcatConnections?.invalidateCatRelay?.();
         if (embedded) parent.postMessage({ type: 'cat-relay-changed', kind: 'config' }, '*');
         if (updated.ready) {
-            catEgressLastCheckAt = 0;
-            catEgressLastCheckRegion = '';
+            clearCatEgressCheckState();
             const [probe] = await Promise.all([probeCatRelaySettingsRegions(), probeCatRelayProfile(), loadCatAccountSummary()]);
             if (probe?.ok) {
                 const count = Array.isArray(probe.regions) ? probe.regions.length : 0;
@@ -3027,9 +3075,7 @@ $('#cat-relay-clear-key')?.addEventListener('click', async () => {
         syncCatRelayKeyToggle();
         catRelaySettingsDirty = false;
         renderCatRelayConfigCard(updated);
-        catEgressLastCheckAt = 0;
-        catEgressLastCheckRegion = '';
-        setCatEgressCheckLine('');
+        clearCatEgressCheckState();
         window.modelcatConnections?.invalidateCatRelay?.();
         if (embedded) parent.postMessage({ type: 'cat-relay-changed', kind: 'config' }, '*');
         if (updated.ready) {
@@ -3578,6 +3624,7 @@ $('#cat-node-binding-confirm')?.addEventListener('click', async () => {
         notify('节点绑定已更新');
         window.modelcatConnections?.invalidateCatRelay?.();
         if (embedded) parent.postMessage({ type: 'cat-relay-changed', kind: 'binding' }, '*');
+        clearCatEgressCheckState();
         await refresh();
         await loadCatRelaySettings(true);
     } catch (error) {
@@ -3659,6 +3706,7 @@ $('#cat-node-binding-unbind')?.addEventListener('click', async () => {
         notify('已解绑节点');
         window.modelcatConnections?.invalidateCatRelay?.();
         if (embedded) parent.postMessage({ type: 'cat-relay-changed', kind: 'binding' }, '*');
+        clearCatEgressCheckState();
         try {
             await refresh();
             await loadCatRelaySettings(true);
@@ -3715,6 +3763,7 @@ $('#save-json').onclick = async () => {
         await api('/api/config', next);
         configEditBase = null;
         catRelaySettingsDirty = false;
+        clearCatEgressCheckState();
         window.modelcatConnections?.invalidateCatRelay?.();
         if (embedded) parent.postMessage({ type: 'cat-relay-changed', kind: 'config' }, '*');
         if ((currentPage === 'network' || currentPage === 'egress') && token) {
@@ -3991,7 +4040,7 @@ function showPage(tab, focus = false, fromHost = false, traceReturn = false) {
     if (tab === 'egress' && token) {
         catEgressProxyWarmupAttempts = 0;
         clearCatEgressProxyWarmupTimer();
-        void loadCatRelaySettings(true);
+        void loadCatRelaySettings(true, { silent: Boolean(catEgressProfile) });
         void loadStandaloneEgressProxyStatus();
     }
     if (tab === 'local') {
@@ -4002,7 +4051,7 @@ function showPage(tab, focus = false, fromHost = false, traceReturn = false) {
         window.modelcatTerminal?.onShow?.();
     }
     if (tab === 'network' && token) {
-        void loadCatRelaySettings(true);
+        void loadCatRelaySettings(true, { silent: Boolean(catEgressProfile) });
         if (!embedded) void loadSoftwareUpdateStatus(false);
     }
     if (tab === 'overview' || tab === 'models' || tab === 'local' || tab === 'requests') void refreshActivity();
@@ -4049,7 +4098,7 @@ function openEgressPage() {
     const alreadyEgress = currentPage === 'egress';
     showPage('egress', true);
     if (alreadyEgress && token) {
-        void loadCatRelaySettings(true);
+        void loadCatRelaySettings(true, { silent: Boolean(catEgressProfile) });
         void loadStandaloneEgressProxyStatus();
     }
 }
@@ -4067,7 +4116,7 @@ function openCatRelaySettings(section = 'cat-relay') {
     }
     const alreadyNetwork = currentPage === 'network';
     showPage('network', true);
-    if (alreadyNetwork && token) void loadCatRelaySettings(true);
+    if (alreadyNetwork && token) void loadCatRelaySettings(true, { silent: Boolean(catEgressProfile) });
     const card = $('#cat-relay-settings-card');
     if (card) card.scrollIntoView({ block: 'start' });
     $('#cat-relay-gateway-input')?.focus();
@@ -4081,7 +4130,7 @@ function openBindingSettings() {
     }
     const alreadyNetwork = currentPage === 'network';
     showPage('network', true);
-    if (alreadyNetwork && token) void loadCatRelaySettings(true);
+    if (alreadyNetwork && token) void loadCatRelaySettings(true, { silent: Boolean(catEgressProfile) });
     const card = $('#cat-private-bridge-card') || $('#cat-account-card');
     if (card) card.scrollIntoView({ block: 'start' });
     const targetBtn = $('#cat-node-binding-import');
@@ -4097,7 +4146,7 @@ function openWalletSettings() {
     }
     const alreadyNetwork = currentPage === 'network';
     showPage('network', true);
-    if (alreadyNetwork && token) void loadCatRelaySettings(true);
+    if (alreadyNetwork && token) void loadCatRelaySettings(true, { silent: Boolean(catEgressProfile) });
     const card = $('#cat-account-card');
     if (card) card.scrollIntoView({ block: 'start' });
     $('#cat-account-refresh')?.focus({ preventScroll: true });
@@ -4141,7 +4190,10 @@ window.modelcatConnections.configure(api, refresh, {
         const kind = detail?.kind || 'config';
         lastOverviewCatSyncAt = 0;
         if (kind === 'bridge' || kind === 'binding') {
-            if (kind === 'binding') window.modelcatConnections?.invalidateCatRelay?.();
+            if (kind === 'binding') {
+                clearCatEgressCheckState();
+                window.modelcatConnections?.invalidateCatRelay?.();
+            }
             if ((currentPage === 'network' || currentPage === 'egress') && token) {
                 if (kind === 'binding') void loadCatRelaySettings(true);
                 else void loadCatAccountSummary();
@@ -4149,6 +4201,7 @@ window.modelcatConnections.configure(api, refresh, {
             }
         } else {
             catRelaySettingsDirty = false;
+            clearCatEgressCheckState();
             window.modelcatConnections?.invalidateCatRelay?.();
             if ((currentPage === 'network' || currentPage === 'egress') && token) {
                 void loadCatRelaySettings(true);
@@ -4543,6 +4596,7 @@ if (embedded) {
             lastOverviewCatSyncAt = 0;
             if (kind === 'bridge' || kind === 'binding') {
                 if (kind === 'binding') {
+                    clearCatEgressCheckState();
                     window.modelcatConnections?.invalidateCatRelay?.();
                 }
                 if (token) void refresh().catch(() => {});
@@ -4553,6 +4607,7 @@ if (embedded) {
                 }
             } else {
                 catRelaySettingsDirty = false;
+                clearCatEgressCheckState();
                 window.modelcatConnections?.invalidateCatRelay?.();
                 if (token) void refresh().catch(() => {});
                 if ((currentPage === 'network' || currentPage === 'egress') && token) {

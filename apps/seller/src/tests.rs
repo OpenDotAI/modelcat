@@ -10002,4 +10002,30 @@ fn software_update_egress_autoprobing_and_launcher_memory_ui_invariants() {
     assert!(launcher_js.contains("/api/launcher/preferences"));
     assert!(launcher_js.contains("data?.last_models"));
     assert!(launcher_js.contains("rememberedModels"));
+
+    // 4. Silent egress re-entry refresh preserves 60s check cache when target/config/region are unchanged.
+    assert!(desktop_js.contains("loadHostCatRelaySettings(true, { silent: hostCatRelayLoaded })"));
+    assert!(desktop_js.contains("probeHostCatRelayProfile('', { silent: silentRefresh })"));
+    assert!(desktop_js.contains("hostEgressCheckFingerprint"));
+    assert!(index_html.contains("probeCatRelayProfile(explicitGateway = '', { silent = false } = {})"));
+    assert!(index_html.contains("probeCatRelayProfile('', { silent: silentRefresh })"));
+    assert!(index_html.contains("catEgressCheckFingerprint"));
+
+    // 5. Narrow connection cards reset flex-basis on column flip, span full-width toolbar border-top,
+    //    and avoid stranded leading middle-dot separators when metadata wraps.
+    let workspace_css = include_str!("../web/workspace.css");
+    let narrow_card_block = workspace_css
+        .split("@container (max-width: 520px)")
+        .nth(1)
+        .and_then(|s| s.split("/* Expanded CAT model list").next())
+        .expect("workspace.css must contain @container (max-width: 520px) connection card rules");
+    assert!(narrow_card_block.contains(".connection-row .connection-main"));
+    assert!(narrow_card_block.contains("flex: 0 0 auto;"));
+    assert!(narrow_card_block.contains("width: 100%;"));
+    assert!(narrow_card_block.contains("margin-inline-start: 0;"));
+
+    // 6. Embedded terminal auto-scrolls the active tab into view when activating/creating tabs.
+    let terminal_js = include_str!("../web/terminal.js");
+    assert!(terminal_js.contains("scrollActiveTabIntoView"));
+    assert!(terminal_js.contains("scrollIntoView?.({ inline: 'nearest', block: 'nearest' })"));
 }

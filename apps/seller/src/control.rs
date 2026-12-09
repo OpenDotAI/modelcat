@@ -2432,6 +2432,7 @@ async fn save_launcher_preferences(
         anyhow::bail!("保存模型偏好时必须指定 tool");
     }
 
+    let _guard = app.mutation.lock().await;
     let mut prefs = load_launcher_preferences(app).await;
 
     if let (Some(tool_key), Some(raw_model)) = (canonical_tool, model) {

@@ -733,6 +733,7 @@ window.addEventListener('message', event => {
             if (isHostCatRelayOnline()) {
                 if (page === 'settings' || page === 'egress') {
                     if (kind === 'binding') {
+                        clearHostEgressCheckState();
                         void loadHostCatRelaySettings(true);
                     } else {
                         const targetKey = hostCatRelayTargetKey();
@@ -753,6 +754,7 @@ window.addEventListener('message', event => {
         } else {
             hostCatRelayLoaded = false;
             hostCatRelayDirty = false;
+            clearHostEgressCheckState();
             if (isHostCatRelayOnline()) {
                 if (page === 'settings' || page === 'egress') {
                     void loadHostCatRelaySettings(true);
@@ -1799,6 +1801,7 @@ let hostEgressLastCheckText = '';
 let hostEgressLastCheckTone = '';
 let hostEgressLastCheckAt = 0;
 let hostEgressLastCheckRegion = '';
+let hostEgressLastCheckFingerprint = '';
 let hostCatRelayChecking = false;
 let hostEgressCheckFeedbackTimer = 0;
 let hostCatClearKeyArmed = false;
@@ -1819,6 +1822,24 @@ function disarmHostCatClearKey() {
 
 function hostCatRelayTargetKey() {
     return String(targetMode || '') + '|' + String(targetInfo?.active_url || '');
+}
+
+function hostEgressCheckFingerprint(cfg = hostCatRelayState) {
+    return [
+        hostCatRelayTargetKey(),
+        String(cfg?.effective_gateway_url || cfg?.gateway_url || '').trim(),
+        String(cfg?.token_source || '').trim(),
+        String(cfg?.api_key_masked || '').trim(),
+        String(cfg?.bound_node_id || '').trim(),
+        cfg?.ready ? '1' : '0',
+    ].join('|');
+}
+
+function clearHostEgressCheckState() {
+    hostEgressLastCheckAt = 0;
+    hostEgressLastCheckRegion = '';
+    hostEgressLastCheckFingerprint = '';
+    setHostEgressCheckLine('');
 }
 
 function isHostCatRelayOnline() {
@@ -2150,7 +2171,7 @@ function renderHostEgressProfile(profile) {
             telemetryEl.hidden = true;
         }
         setHostEgressAlert('配置 CAT API Key 后自动启用防封专线', true, 'muted');
-        setHostEgressCheckLine('');
+        clearHostEgressCheckState();
         setHostEgressConflictNote('');
         updateHostEgressCheckButton();
         return;
@@ -2210,7 +2231,9 @@ function renderHostEgressProfile(profile) {
         telemetryEl.textContent = telemetryText;
         telemetryEl.hidden = !telemetryText;
     }
-    if (!hostEgressLastCheckText) {
+    if (mode !== 'anytls' && mode !== 'wss_relay') {
+        clearHostEgressCheckState();
+    } else if (!hostEgressLastCheckText) {
         setHostEgressCheckLine('');
     }
     setHostEgressConflictNote(profile.tun_conflict || '');
@@ -2263,12 +2286,20 @@ function maybeAutoProbeHostEgress({ force = false } = {}) {
     const pendingKey = byId('host-cat-relay-key-input')?.value.trim() || '';
     if (pendingKey) return;
     const activeRegion = resolveHostEgressRegionKey();
+    const activeFingerprint = hostEgressCheckFingerprint();
     const fresh = Boolean(hostEgressLastCheckText)
         && hostEgressLastCheckTone === 'ok'
         && hostEgressLastCheckAt > 0
         && (Date.now() - hostEgressLastCheckAt) < EGRESS_AUTO_CHECK_TTL_MS
-        && activeRegion === hostEgressLastCheckRegion;
+        && activeRegion === hostEgressLastCheckRegion
+        && activeFingerprint === hostEgressLastCheckFingerprint;
     if (!force && fresh) return;
+    if (!fresh && (
+        (hostEgressLastCheckRegion && activeRegion !== hostEgressLastCheckRegion)
+        || (hostEgressLastCheckFingerprint && activeFingerprint !== hostEgressLastCheckFingerprint)
+    )) {
+        clearHostEgressCheckState();
+    }
     void runHostCatRelayCheck({ silent: true, skipPrefetch: true });
 }
 
@@ -2324,6 +2355,7 @@ async function runHostCatRelayCheck({ silent = false, skipPrefetch = false } = {
             const parts = [res.egress_ip || '', loc, latency].filter(Boolean);
             hostEgressLastCheckAt = Date.now();
             hostEgressLastCheckRegion = resolveHostEgressRegionKey();
+            hostEgressLastCheckFingerprint = hostEgressCheckFingerprint();
             setHostEgressCheckLine(parts.join(' · ') || '专线连通正常', 'ok');
             outcome = silent ? 'idle' : 'done';
         } else {
@@ -2331,12 +2363,14 @@ async function runHostCatRelayCheck({ silent = false, skipPrefetch = false } = {
                 renderHostEgressProfile({ ...(hostEgressProfile || {}), ...res });
             }
             hostEgressLastCheckAt = 0;
+            hostEgressLastCheckFingerprint = '';
             setHostEgressCheckLine('检测未通过：' + (res?.error || '无法连通专线节点'), 'error');
             outcome = 'error';
         }
     } catch (error) {
         if (!isCurrent()) return;
         hostEgressLastCheckAt = 0;
+        hostEgressLastCheckFingerprint = '';
         setHostEgressCheckLine('检测失败：' + String(error), 'error');
         outcome = 'error';
     } finally {
@@ -2775,22 +2809,40 @@ async function probeHostCatRelayRegions(explicitGateway = '', { preservePillsWhi
     }
 }
 
-async function loadHostCatRelaySettings(probeRegions = true) {
+async function loadHostCatRelaySettings(probeRegions = true, { silent = false } = {}) {
     if (!isHostCatRelayOnline()) return;
     const seq = ++hostCatRelayLoadSeq;
     hostCatRelayLoading = true;
+    const prevFingerprint = hostEgressLastCheckFingerprint;
     try {
         const cfg = await invoke('host_cat_relay_config_get');
         if (seq !== hostCatRelayLoadSeq || !isHostCatRelayOnline()) return;
         renderHostCatRelayConfig(cfg);
         hostCatRelayLoaded = true;
+        const nextFingerprint = hostEgressCheckFingerprint(cfg);
+        const configChanged = Boolean(prevFingerprint) && prevFingerprint !== nextFingerprint;
+        if (configChanged) {
+            clearHostEgressCheckState();
+        }
+        const silentRefresh = Boolean(silent && !configChanged && hostEgressProfile);
         const summaryPromise = loadHostCatAccountSummary();
         const proxyPromise = page === 'egress' ? probeHostTerminalProxyStatus() : Promise.resolve(null);
         if (probeRegions) {
             if (cfg?.ready) {
-                await Promise.all([probeHostCatRelayRegions(), probeHostCatRelayProfile(), summaryPromise, proxyPromise]);
-                if (seq === hostCatRelayLoadSeq && page === 'egress') {
-                    maybeAutoProbeHostEgress();
+                await Promise.all([
+                    probeHostCatRelayRegions('', { preservePillsWhileLoading: silentRefresh }),
+                    probeHostCatRelayProfile('', { silent: silentRefresh }),
+                    summaryPromise,
+                    proxyPromise,
+                ]);
+                if (seq === hostCatRelayLoadSeq) {
+                    const activeRegion = resolveHostEgressRegionKey();
+                    if (hostEgressLastCheckRegion && activeRegion !== hostEgressLastCheckRegion) {
+                        clearHostEgressCheckState();
+                    }
+                    if (page === 'egress') {
+                        maybeAutoProbeHostEgress();
+                    }
                 }
             } else {
                 renderHostCatRelayRegionsPills({ ok: false, configured: false, error: '尚未配置全局 CAT 凭据' });
@@ -2852,8 +2904,6 @@ function syncHostCatRelayPanel(forceLoad = false) {
         hostCatRelayState = null;
         hostEgressProfile = null;
         hostEgressRegions = null;
-        hostEgressLastCheckAt = 0;
-        hostEgressLastCheckRegion = '';
         hostCatRelayChecking = false;
         setHostEgressCheckButtonState('idle');
         disarmHostCatClearKey();
@@ -2900,7 +2950,7 @@ function syncHostCatRelayPanel(forceLoad = false) {
             telemetryEl.hidden = true;
         }
         setHostEgressAlert('', false);
-        setHostEgressCheckLine('');
+        clearHostEgressCheckState();
         setHostEgressConflictNote('');
         updateHostEgressCheckButton();
         setHostCatRelaySaveStatus('');
@@ -2918,7 +2968,7 @@ function syncHostCatRelayPanel(forceLoad = false) {
         justCameOnline = true;
     }
     if ((page === 'settings' || page === 'egress') && (forceLoad || !hostCatRelayLoaded) && !hostCatRelayLoading && !hostCatRelayBusy) {
-        void loadHostCatRelaySettings(true);
+        void loadHostCatRelaySettings(true, { silent: hostCatRelayLoaded });
     } else if (justCameOnline && !hostCatRelayLoading && !hostCatRelayBusy && !hostCatAccountBusy) {
         void loadHostCatAccountSummary();
     }
@@ -2972,8 +3022,7 @@ byId('host-cat-relay-form')?.addEventListener('submit', async event => {
         renderHostCatRelayConfig(updated);
         if (guestReady) sendToGuest({ type: 'cat-relay-changed', kind: 'config' });
         if (updated?.ready) {
-            hostEgressLastCheckAt = 0;
-            hostEgressLastCheckRegion = '';
+            clearHostEgressCheckState();
             const [probe] = await Promise.all([probeHostCatRelayRegions(), probeHostCatRelayProfile(), loadHostCatAccountSummary()]);
             if (probe?.ok) {
                 const count = Array.isArray(probe.regions) ? probe.regions.length : 0;
@@ -3040,9 +3089,7 @@ byId('host-cat-relay-clear-key')?.addEventListener('click', async () => {
         hostCatRelayEditing = false;
         hostCatRelayLoaded = true;
         renderHostCatRelayConfig(updated);
-        hostEgressLastCheckAt = 0;
-        hostEgressLastCheckRegion = '';
-        setHostEgressCheckLine('');
+        clearHostEgressCheckState();
         if (guestReady) sendToGuest({ type: 'cat-relay-changed', kind: 'config' });
         if (updated?.ready) {
             setHostCatRelaySaveStatus('已清除全局 Key，自动复用绑定节点凭据。', 'ok');
@@ -4027,6 +4074,7 @@ byId('host-node-binding-confirm')?.addEventListener('click', async () => {
         closeHostBindingPanel();
         hostBindingRebindOpen = false;
         setHostCatAccountStatus('✓ 节点绑定已更新', 'ok');
+        clearHostEgressCheckState();
         if (guestReady) sendToGuest({ type: 'cat-relay-changed', kind: 'binding' });
         await loadHostCatRelaySettings(true);
     } catch (error) {
@@ -4097,6 +4145,7 @@ byId('host-node-binding-unbind')?.addEventListener('click', async () => {
         };
         renderHostLocalCatBridgeState(hostLocalCatBridgeState);
         setHostCatAccountStatus('✓ 已解绑节点', 'ok');
+        clearHostEgressCheckState();
         if (guestReady) sendToGuest({ type: 'cat-relay-changed', kind: 'binding' });
         await loadHostCatRelaySettings(true);
     } catch (error) {
@@ -4627,6 +4676,7 @@ byId('host-config-save')?.addEventListener('click', async () => {
         hostConcurrencyDirty = false;
         hostCatRelayDirty = false;
         hostCatRelayLoaded = false;
+        clearHostEgressCheckState();
         renderHostWorkspaceConfig(fresh, true);
         void loadHostCatRelaySettings(true);
         if (guestReady) sendToGuest({ type: 'cat-relay-changed', kind: 'config' });

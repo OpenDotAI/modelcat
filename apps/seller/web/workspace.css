@@ -8130,6 +8130,19 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     .connection-toolbar .remove-action {
         margin-left: 0;
     }
+    .connection-row .connection-meta-line,
+    .connection-row .cat-summary-pills {
+        gap: 2px 10px;
+    }
+    .connection-row .connection-meta-line > .connection-meta-item + .connection-meta-item::before,
+    .connection-row .connection-meta-line > .connection-meta-item + .cat-summary-pills > .cat-summary-pill:first-child::before,
+    .connection-row .cat-summary-pills > .cat-summary-pill + .cat-summary-pill::before,
+    .connection-row .connection-meta-line > .connection-meta-item ~ .meta-chip-private-copy::before {
+        content: none;
+    }
+    .connection-row .connection-meta-line .meta-chip-private-copy {
+        margin-inline-start: 0;
+    }
 }
 @container (max-width: 520px) {
     .connection-row .connection-head {
@@ -8137,7 +8150,12 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
         align-items: stretch;
         gap: 8px;
     }
+    .connection-row .connection-main {
+        flex: 0 0 auto;
+    }
     .connection-row .connection-toolbar {
+        width: 100%;
+        margin-inline-start: 0;
         justify-content: flex-end;
         flex-wrap: wrap;
         padding-top: 8px;

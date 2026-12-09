@@ -473,6 +473,12 @@
         tabs.delete(id);
     }
 
+    function scrollActiveTabIntoView() {
+        if (!activeSessionId || !tabListEl || !isPageVisible) return;
+        const activeTabEl = tabListEl.querySelector(`.term-tab[data-session-id="${CSS.escape(activeSessionId)}"]`);
+        activeTabEl?.scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
+    }
+
     function selectSession(id, focusTerm = true) {
         if (!id || !tabs.has(id)) {
             activeSessionId = sessionsOrder[0] || null;
@@ -491,6 +497,7 @@
         renderTabBar();
         renderInfoBar();
         renderEmptyState();
+        scrollActiveTabIntoView();
         emitBadgeUpdate();
 
         const active = activeSessionId ? tabs.get(activeSessionId) : null;
@@ -500,6 +507,7 @@
                 void connectTabWs(active);
             }
             requestAnimationFrame(() => {
+                scrollActiveTabIntoView();
                 fitTab(active, true);
                 if (focusTerm) active.term?.focus();
             });
