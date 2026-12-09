@@ -2531,7 +2531,7 @@ async fn ensure_active_terminal_proxy(app: &App) -> Result<crate::cat_relay::Act
         .resolve_cat_relay_auth(&default_gateway, None, None)
         .await
         .map_err(|_| {
-            "当前未配置可用的 AI 防封专线，请先在左下角「设置 → AI 防封专线」配置后重试。"
+            "当前未配置可用的 AI 防封专线，请先在左侧「防封专线」配置后重试。"
                 .to_owned()
         })?;
     let norm_region = default_region

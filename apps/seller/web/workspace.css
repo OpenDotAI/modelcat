@@ -2203,6 +2203,10 @@ button.oauth-cancel-btn:hover:not(:disabled) {
     padding: clamp(1rem, 2.2vw, 1.6rem);
     border: 1px solid var(--border); border-radius: 12px; background: var(--surface);
 }
+.connections-panel > .local-access {
+    margin-top: 1.25rem;
+    border-radius: 14px;
+}
 .local-access > h2 { margin: 0; }
 .local-access > p { color: var(--muted); margin: .5rem 0 1.25rem; }
 .local-model-row { display: flex; align-items: center; gap: .65rem; flex-wrap: wrap; margin-bottom: .85rem; }
@@ -3274,7 +3278,7 @@ input, textarea { caret-color: var(--input-focus); }
 .launcher-stack {
     display: grid;
     gap: 1rem;
-    margin-bottom: 1.15rem;
+    margin-bottom: 0;
 }
 .launcher-stack :is(button, input, select) { margin: 0; }
 .workspace-main .launcher-hero {
@@ -4471,7 +4475,9 @@ input, textarea { caret-color: var(--input-focus); }
 #host-cat-relay-panel .section-toolbar h2 {
     margin: 0;
 }
-#host-cat-relay-offline {
+#host-cat-relay-offline,
+#host-egress-offline,
+.host-cat-offline-bar {
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -4484,8 +4490,11 @@ input, textarea { caret-color: var(--input-focus); }
     background: var(--canvas);
     font-size: .88rem;
 }
-#host-cat-relay-offline[hidden] { display: none; }
-#host-cat-relay-start-btn { flex: none; min-height: 2rem; padding: .28rem .8rem; font-size: .85rem; margin: 0; }
+#host-cat-relay-offline[hidden],
+#host-egress-offline[hidden],
+.host-cat-offline-bar[hidden] { display: none; }
+#host-cat-relay-start-btn,
+#host-egress-start-btn { flex: none; min-height: 2rem; padding: .28rem .8rem; font-size: .85rem; margin: 0; }
 #host-cat-relay-form {
     display: grid;
     gap: .85rem;
@@ -5044,17 +5053,24 @@ input, textarea { caret-color: var(--input-focus); }
 }
 
 /* ==========================================================================
-   4-Tab Desktop Settings (CAT 账号 / 网络与出口 / 通用与运行 / 软件更新)
+   4-Tab Desktop Settings (CAT 账号 / 网络与代理 / 通用与运行 / 软件更新) & Egress Page
    ========================================================================== */
-.desktop #settings {
+.desktop #settings,
+.desktop #egress {
     display: grid;
     gap: 1rem;
     max-width: 56rem;
 }
-.desktop #settings .preference-group + .preference-group {
+.desktop #settings[hidden],
+.desktop #egress[hidden] {
+    display: none !important;
+}
+.desktop #settings .preference-group + .preference-group,
+.desktop #egress .preference-group + .preference-group {
     margin-top: 0;
 }
-.desktop #settings :is(button, input, select) {
+.desktop #settings :is(button, input, select),
+.desktop #egress :is(button, input, select) {
     margin: 0;
 }
 .settings-tabs {
@@ -5664,7 +5680,7 @@ button.primary.update-apply-btn[data-confirming="true"]:hover:not(:disabled) {
     font-size: .86rem;
     color: var(--muted);
 }
-.workspace-main section .egress-inline-link {
+.workspace-main .egress-inline-link {
     appearance: none;
     margin: 0;
     padding: .18rem .46rem;
@@ -5680,11 +5696,94 @@ button.primary.update-apply-btn[data-confirming="true"]:hover:not(:disabled) {
     cursor: pointer;
     transition: background-color 140ms ease, color 140ms ease;
 }
-.workspace-main section .egress-inline-link:hover {
+.workspace-main .egress-inline-link:hover {
     background: color-mix(in srgb, var(--accent) 10%, transparent);
 }
-.workspace-main section .egress-inline-link[hidden] {
+.workspace-main .egress-inline-link[hidden] {
     display: none;
+}
+.host-egress-proxy-body {
+    display: grid;
+    gap: .55rem;
+}
+.host-egress-proxy-endpoint {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: .55rem .75rem;
+    padding: .58rem .85rem;
+    border-radius: 9px;
+    border: 1px solid color-mix(in srgb, var(--border) 86%, transparent);
+    background: color-mix(in srgb, var(--canvas) 72%, var(--surface));
+}
+.host-egress-proxy-endpoint[hidden] {
+    display: none;
+}
+.net-box > .host-egress-proxy-endpoint {
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    padding: .85rem 1.05rem;
+}
+.host-egress-proxy-label {
+    font-size: .82rem;
+    font-weight: 560;
+    color: var(--muted);
+    white-space: nowrap;
+}
+.host-egress-proxy-endpoint code {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-family: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace;
+    font-size: .88rem;
+    color: var(--ink);
+    overflow-wrap: anywhere;
+}
+.host-egress-proxy-endpoint .icon-button[data-glyph="check"] {
+    color: var(--signal);
+}
+.host-egress-proxy-note {
+    margin: 0;
+    font-size: .84rem;
+    line-height: 1.48;
+    color: var(--muted);
+}
+.settings-egress-redirect {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: .5rem .85rem;
+    padding: .7rem 1rem;
+    border-radius: 10px;
+    border: 1px dashed color-mix(in srgb, var(--border) 90%, transparent);
+    background: color-mix(in srgb, var(--canvas) 55%, var(--surface));
+}
+.settings-egress-redirect-text {
+    font-size: .84rem;
+    color: var(--muted);
+}
+.workspace-main .egress-standalone-page {
+    border-top: 0;
+    padding-top: 0;
+    display: grid;
+    gap: 1.1rem;
+    max-width: 56rem;
+}
+.workspace-main .egress-standalone-page[hidden] {
+    display: none !important;
+}
+.egress-standalone-regions-box {
+    margin-top: .7rem;
+}
+.egress-standalone-regions-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: .55rem;
+}
+#network-preferences .settings-egress-redirect {
+    margin-top: .75rem;
 }
 .host-egress-seat-check {
     margin: .06rem 0 0;

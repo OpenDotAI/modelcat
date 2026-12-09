@@ -139,7 +139,7 @@ function completeDocking() {
 if (dockingOverlay) {
     const initialAction = params.get('action');
     const initialPageParam = params.get('page');
-    if (initialAction === 'stopped' || initialAction === 'stop' || initialPageParam === 'settings') {
+    if (initialAction === 'stopped' || initialAction === 'stop' || initialPageParam === 'settings' || initialPageParam === 'egress') {
         cancelDocking(true);
     } else {
         beginDocking('window', '启动本地服务');
@@ -422,7 +422,7 @@ function render() {
     );
     const showGuest = guestReady && usesGuest(page);
     const waitingForDirectGuest = !legacy && !showWorkspace && (!ready || (usesGuest(page) && !guestReady && !bootFailed));
-    const showDirectOffline = !legacy && ready && !showGuest && !waitingForDirectGuest && !showWorkspace && page !== 'settings';
+    const showDirectOffline = !legacy && ready && !showGuest && !waitingForDirectGuest && !showWorkspace && page !== 'settings' && page !== 'egress';
 
     document.body.toggleAttribute('data-guest-visible', showGuest);
     guest.inert = !showGuest;
@@ -451,6 +451,8 @@ function render() {
     byId('back-to-sign-in').hidden = !legacy || verified || page !== 'settings';
     byId('account').hidden = !legacy || !verified || page !== 'account';
     byId('platform-logout').disabled = !legacy || !verified || busy;
+    const egressPane = byId('egress');
+    if (egressPane) egressPane.hidden = signIn || page !== 'egress';
     byId('settings').hidden = page !== 'settings';
     byId('tools').hidden = !legacy || !verified || page !== 'tools';
     window.vmMonitor?.setVisible(legacy && verified && running && !stopping && page === 'tools');
@@ -727,7 +729,7 @@ window.addEventListener('message', event => {
         const kind = message.kind || 'config';
         if (kind === 'bridge' || kind === 'binding') {
             if (isHostCatRelayOnline()) {
-                if (page === 'settings') {
+                if (page === 'settings' || page === 'egress') {
                     if (kind === 'binding') {
                         void loadHostCatRelaySettings(true);
                     } else {
@@ -750,7 +752,7 @@ window.addEventListener('message', event => {
             hostCatRelayLoaded = false;
             hostCatRelayDirty = false;
             if (isHostCatRelayOnline()) {
-                if (page === 'settings') {
+                if (page === 'settings' || page === 'egress') {
                     void loadHostCatRelaySettings(true);
                 } else {
                     void loadHostCatAccountSummary();
@@ -779,7 +781,12 @@ window.addEventListener('message', event => {
         }
     } else if (guestReady && usesGuest(page) && message?.type === 'navigate-settings') {
         const section = typeof message.section === 'string' && message.section ? message.section : 'cat-account';
-        void openPage('settings', true, undefined, { section });
+        if (section.trim().toLowerCase() === 'egress') {
+            if (message.origin?.page === page) rememberOrigin(message.origin);
+            void openPage('egress', true);
+        } else {
+            void openPage('settings', true, undefined, { section });
+        }
     } else if (guestReady && usesGuest(page) && message?.type === 'host') {
         if (message.action === 'stop') {
             if (isLegacyVm() || isLocalHost()) void stopWorkspace();
@@ -789,9 +796,18 @@ window.addEventListener('message', event => {
                 void openPage('settings', true, undefined, { section: 'runtime' });
             }
         }
+        if (message.action === 'egress') {
+            if (message.origin?.page === page) rememberOrigin(message.origin);
+            void openPage('egress', true);
+        }
         if (message.action === 'settings') {
             const section = typeof message.section === 'string' ? message.section : '';
-            void openPage('settings', true, undefined, section ? { section } : null);
+            if (section.trim().toLowerCase() === 'egress') {
+                if (message.origin?.page === page) rememberOrigin(message.origin);
+                void openPage('egress', true);
+            } else {
+                void openPage('settings', true, undefined, section ? { section } : null);
+            }
         }
         if (message.action === 'tools') {
             if (isLegacyVm()) {
@@ -825,11 +841,16 @@ function normalizeSettingsTab(raw) {
 }
 
 function syncSettingsOfflineBar() {
-    const offlineBar = byId('host-cat-relay-offline');
-    if (!offlineBar) return;
     const online = isHostCatRelayOnline();
-    const needsOnlineNotice = activeSettingsTab === 'cat' || activeSettingsTab === 'network';
-    offlineBar.hidden = online || !needsOnlineNotice;
+    const offlineBar = byId('host-cat-relay-offline');
+    if (offlineBar) {
+        const needsOnlineNotice = activeSettingsTab === 'cat' || activeSettingsTab === 'network';
+        offlineBar.hidden = online || !needsOnlineNotice;
+    }
+    const egressOfflineBar = byId('host-egress-offline');
+    if (egressOfflineBar) {
+        egressOfflineBar.hidden = online;
+    }
 }
 
 function openSettingsTab(tab, options = {}) {
@@ -912,14 +933,8 @@ function focusSettingsSection(section) {
             card?.scrollIntoView({ behavior, block: 'start' });
             byId('host-cat-account-refresh')?.focus({ preventScroll: true });
         } else if (clean === 'egress') {
-            const panel = byId('host-egress-panel');
-            panel?.scrollIntoView({ behavior, block: 'start' });
-            const checkBtn = byId('host-egress-seat-check-btn');
-            const gotoCatBtn = byId('host-egress-goto-cat');
-            const targetBtn = (checkBtn && !checkBtn.disabled)
-                ? checkBtn
-                : (gotoCatBtn && !gotoCatBtn.hidden ? gotoCatBtn : null);
-            targetBtn?.focus({ preventScroll: true });
+            void openPage('egress', true);
+            return;
         } else if (clean === 'cat-account' || clean === 'bridge' || clean === 'binding') {
             const card = byId('host-cat-bridge-card');
             card?.scrollIntoView({ behavior, block: 'start' });
@@ -970,7 +985,7 @@ async function openPage(destination, moveFocus = false, restoreOrigin, options =
         if (configDialog?.open) configDialog.close();
     }
     if (destination !== 'overview') skipWorkspaceArrival();
-    if (destination === 'settings') cancelDocking();
+    if (destination === 'settings' || destination === 'egress') cancelDocking();
     if (guestReady && usesGuest(previous) && !usesGuest(destination)) sendToGuest({ type: 'workspace-hidden' });
     page = destination;
     savePage();
@@ -1016,6 +1031,10 @@ async function openPage(destination, moveFocus = false, restoreOrigin, options =
         window.modelcatUpdateTools?.(running);
         void loadVmLimits();
     }
+    if (page === 'egress') {
+        syncHostCatRelayPanel(true);
+        void probeHostTerminalProxyStatus();
+    }
     if (page === 'settings') {
         openSettingsTab(options?.section || activeSettingsTab || 'cat', { preserveScroll: Boolean(options?.section) });
         syncHostCatRelayPanel(true);
@@ -1026,7 +1045,7 @@ async function openPage(destination, moveFocus = false, restoreOrigin, options =
     if (page === 'settings' && options?.section) {
         focusSettingsSection(options.section);
     } else if (moveFocus) {
-        const target = restoreOrigin?.trigger || byId(verified || page === 'settings' ? 'page-title' : 'key');
+        const target = restoreOrigin?.trigger || byId(verified || page === 'settings' || page === 'egress' ? 'page-title' : 'key');
         target?.focus({ preventScroll: true });
         stage.scrollTop = restoreOrigin?.scroll || 0;
     }
@@ -1491,7 +1510,11 @@ byId('target-mode-form')?.addEventListener('submit', async event => {
         targetInfo = view;
         bootFailed = false;
         hostCatRelayLoadSeq++;
+        hostCatRelayLoading = false;
         hostCatRelayProbeSeq++;
+        hostEgressProxySeq++;
+        hostEgressProxyStatus = null;
+        resetHostEgressProxyOffline();
         hostCatRelayLoaded = false;
         hostCatRelayDirty = false;
         hostCatRelayEditing = false;
@@ -1732,6 +1755,9 @@ let hostCatRelayCheckSeq = 0;
 let hostCatRelayWasOnline = false;
 let hostEgressProfile = null;
 let hostEgressRegions = null;
+let hostEgressProxyStatus = null;
+let hostEgressProxySeq = 0;
+let hostEgressProxyCopyTimer = 0;
 let hostCatRelayChecking = false;
 let hostEgressCheckFeedbackTimer = 0;
 let hostCatClearKeyArmed = false;
@@ -2157,7 +2183,11 @@ async function runHostCatRelayCheck() {
     if (!isHostCatRelayOnline() || hostCatRelayBusy || hostCatRelayChecking) return;
     const pendingKey = byId('host-cat-relay-key-input')?.value.trim() || '';
     if (pendingKey) {
-        openSettingsTab('cat');
+        if (page !== 'settings') {
+            void openPage('settings', true, undefined, { section: 'cat-relay' });
+        } else {
+            openSettingsTab('cat');
+        }
         setHostCatRelaySaveStatus('请先点击「保存配置」保存新 Key 后再检测专线', 'warn');
         byId('host-cat-relay-save-btn')?.focus();
         return;
@@ -2176,7 +2206,7 @@ async function runHostCatRelayCheck() {
     updateHostEgressCheckButton();
     let outcome = 'idle';
     try {
-        const gw = byId('host-cat-relay-gateway-input')?.value.trim() || '';
+        const gw = (hostCatRelayState?.gateway_url || '').trim();
         await Promise.all([
             probeHostCatRelayRegions(gw, { preservePillsWhileLoading: true }),
             probeHostCatRelayProfile(gw, { silent: true }),
@@ -2211,9 +2241,143 @@ async function runHostCatRelayCheck() {
             hostCatRelayChecking = false;
             updateHostEgressCheckButton();
             setHostEgressCheckButtonState(outcome);
+            if (isHostCatRelayOnline()) void probeHostTerminalProxyStatus();
         }
     }
 }
+
+function resetHostEgressProxyOffline() {
+    clearTimeout(hostEgressProxyCopyTimer);
+    hostEgressProxyCopyTimer = 0;
+    const panel = byId('host-egress-proxy-panel');
+    const badge = byId('host-egress-proxy-badge');
+    const endpoint = byId('host-egress-proxy-endpoint');
+    const urlEl = byId('host-egress-proxy-url');
+    const noteEl = byId('host-egress-proxy-note');
+    const copyBtn = byId('host-egress-proxy-copy');
+    if (panel) panel.dataset.offline = 'true';
+    if (badge) {
+        badge.dataset.tone = 'idle';
+        badge.textContent = '未启动';
+    }
+    if (endpoint) endpoint.hidden = true;
+    if (urlEl) urlEl.textContent = '';
+    if (copyBtn) {
+        copyBtn.disabled = true;
+        window.modelcatVisuals?.setIcon(copyBtn, 'copy');
+    }
+    if (noteEl) {
+        noteEl.textContent = '启动工作区后，AI 模型调用与内置终端「终端代理」会自动复用此防封专线。';
+    }
+}
+
+function renderHostEgressProxyStatus(status) {
+    hostEgressProxyStatus = status || null;
+    const panel = byId('host-egress-proxy-panel');
+    const badge = byId('host-egress-proxy-badge');
+    const endpoint = byId('host-egress-proxy-endpoint');
+    const urlEl = byId('host-egress-proxy-url');
+    const noteEl = byId('host-egress-proxy-note');
+    const copyBtn = byId('host-egress-proxy-copy');
+    if (!panel || !badge || !noteEl) return;
+
+    const online = isHostCatRelayOnline();
+    panel.dataset.offline = String(!online);
+    if (!online) {
+        resetHostEgressProxyOffline();
+        return;
+    }
+
+    if (!isLocalHost()) {
+        badge.dataset.tone = 'muted';
+        badge.textContent = targetMode === 'remote_vps' ? '远程节点模式' : '工作区模式';
+        if (endpoint) endpoint.hidden = true;
+        if (urlEl) urlEl.textContent = '';
+        if (copyBtn) copyBtn.disabled = true;
+        noteEl.textContent = '仅本机模式提供本地回环代理端口；当前运行模式的 AI 调用由节点自动复用防封专线。';
+        return;
+    }
+
+    if (status?._error) {
+        badge.dataset.tone = 'warn';
+        badge.textContent = '暂不可用';
+        if (endpoint) endpoint.hidden = true;
+        if (urlEl) urlEl.textContent = '';
+        if (copyBtn) copyBtn.disabled = true;
+        noteEl.textContent = '暂时无法读取本地防封代理状态，请点击上方「检测专线」或稍后重试。';
+        return;
+    }
+
+    const proxyUrl = typeof status?.proxy_url === 'string' ? status.proxy_url.trim() : '';
+    const available = Boolean(status?.available);
+    if (proxyUrl) {
+        badge.dataset.tone = 'ok';
+        badge.textContent = '运行中';
+        if (urlEl) urlEl.textContent = proxyUrl;
+        if (endpoint) endpoint.hidden = false;
+        if (copyBtn) copyBtn.disabled = false;
+        const suffix = 'AI 模型调用与内置终端「终端代理」会自动复用此本地防封代理。';
+        noteEl.textContent = status?.note ? (status.note + '；' + suffix) : suffix;
+    } else if (available) {
+        badge.dataset.tone = 'info';
+        badge.textContent = '待命（按需拉起）';
+        if (endpoint) endpoint.hidden = true;
+        if (urlEl) urlEl.textContent = '';
+        if (copyBtn) copyBtn.disabled = true;
+        noteEl.textContent = 'AI 模型调用与内置终端「终端代理」会自动拉起并复用此防封专线（点击上方「检测专线」可立即预热本地端口）。';
+    } else {
+        badge.dataset.tone = 'idle';
+        badge.textContent = '未启动';
+        if (endpoint) endpoint.hidden = true;
+        if (urlEl) urlEl.textContent = '';
+        if (copyBtn) copyBtn.disabled = true;
+        noteEl.textContent = '配置 CAT API Key 后，AI 模型调用与内置终端「终端代理」会自动复用此防封专线。';
+    }
+}
+
+async function probeHostTerminalProxyStatus() {
+    if (!isHostCatRelayOnline()) {
+        resetHostEgressProxyOffline();
+        return null;
+    }
+    if (!isLocalHost()) {
+        renderHostEgressProxyStatus(null);
+        return null;
+    }
+    const loadSeq = hostCatRelayLoadSeq;
+    const proxySeq = ++hostEgressProxySeq;
+    const targetKey = hostCatRelayTargetKey();
+    try {
+        const res = await invoke('host_terminal_proxy_status');
+        if (loadSeq !== hostCatRelayLoadSeq || proxySeq !== hostEgressProxySeq || !isHostCatRelayOnline() || hostCatRelayTargetKey() !== targetKey) {
+            return null;
+        }
+        renderHostEgressProxyStatus(res);
+        return res;
+    } catch {
+        if (loadSeq !== hostCatRelayLoadSeq || proxySeq !== hostEgressProxySeq) return null;
+        renderHostEgressProxyStatus({ _error: true });
+        return null;
+    }
+}
+
+byId('host-egress-proxy-copy')?.addEventListener('click', async event => {
+    const btn = event.currentTarget;
+    const urlText = byId('host-egress-proxy-url')?.textContent?.trim() || '';
+    if (!urlText || !navigator.clipboard?.writeText) return;
+    try {
+        await navigator.clipboard.writeText(urlText);
+        clearTimeout(hostEgressProxyCopyTimer);
+        window.modelcatVisuals?.setIcon(btn, 'check');
+        btn.title = '已复制';
+        hostEgressProxyCopyTimer = setTimeout(() => {
+            window.modelcatVisuals?.setIcon(btn, 'copy');
+            btn.title = '复制本地代理地址';
+        }, 1500);
+    } catch {
+        // Ignore clipboard denial
+    }
+});
 
 const DEFAULT_CAT_GATEWAY_URL = 'https://token.opendot.pro';
 let hostCatGatewayExpanded = false;
@@ -2477,16 +2641,17 @@ async function loadHostCatRelaySettings(probeRegions = true) {
         renderHostCatRelayConfig(cfg);
         hostCatRelayLoaded = true;
         const summaryPromise = loadHostCatAccountSummary();
+        const proxyPromise = page === 'egress' ? probeHostTerminalProxyStatus() : Promise.resolve(null);
         if (probeRegions) {
             if (cfg?.ready) {
-                await Promise.all([probeHostCatRelayRegions(), probeHostCatRelayProfile(), summaryPromise]);
+                await Promise.all([probeHostCatRelayRegions(), probeHostCatRelayProfile(), summaryPromise, proxyPromise]);
             } else {
                 renderHostCatRelayRegionsPills({ ok: false, configured: false, error: '尚未配置全局 CAT 凭据' });
                 renderHostEgressProfile({ ok: false, mode: 'unconfigured', error: '未配置 CAT 网关或 CAT API Key' });
-                await summaryPromise;
+                await Promise.all([summaryPromise, proxyPromise]);
             }
         } else {
-            await summaryPromise;
+            await Promise.all([summaryPromise, proxyPromise]);
         }
     } catch (error) {
         if (seq !== hostCatRelayLoadSeq) return;
@@ -2507,19 +2672,30 @@ function syncHostCatRelayPanel(forceLoad = false) {
     if (!form) return;
     const online = isHostCatRelayOnline();
     syncSettingsOfflineBar();
-    if (offlineStartBtn) {
-        offlineStartBtn.hidden = online || !isLocalHost();
-        offlineStartBtn.disabled = busy || starting || stopping;
+    const egressOfflineText = byId('host-egress-offline')?.querySelector('.muted');
+    if (egressOfflineText) {
+        egressOfflineText.textContent = targetMode === 'remote_vps'
+            ? '远程节点暂未连接，请在「设置 → 通用与运行」中检查连接状态'
+            : '工作区未启动，启动后可查看与检测 AI 防封专线状态';
+    }
+    for (const startBtn of [offlineStartBtn, byId('host-egress-start-btn')]) {
+        if (!startBtn) continue;
+        startBtn.hidden = online || !isLocalHost();
+        startBtn.disabled = busy || starting || stopping;
         const label = starting ? '正在启动…' : '启动工作区';
-        if (offlineStartBtn.textContent !== label) {
-            offlineStartBtn.replaceChildren(document.createTextNode(label));
-            window.modelcatVisuals?.setIcon(offlineStartBtn, 'play');
+        if (startBtn.textContent !== label) {
+            startBtn.replaceChildren(document.createTextNode(label));
+            window.modelcatVisuals?.setIcon(startBtn, 'play');
         }
     }
     form.dataset.offline = String(!online);
     if (!online) {
         hostCatRelayLoadSeq++;
+        hostCatRelayLoading = false;
         hostCatRelayProbeSeq++;
+        hostEgressProxySeq++;
+        hostEgressProxyStatus = null;
+        resetHostEgressProxyOffline();
         hostCatRelayProfileSeq++;
         hostCatRelayCheckSeq++;
         hostCatRelayWasOnline = false;
@@ -2584,7 +2760,7 @@ function syncHostCatRelayPanel(forceLoad = false) {
         hostCatRelayLoaded = false;
         justCameOnline = true;
     }
-    if (page === 'settings' && (forceLoad || !hostCatRelayLoaded) && !hostCatRelayLoading && !hostCatRelayBusy) {
+    if ((page === 'settings' || page === 'egress') && (forceLoad || !hostCatRelayLoaded) && !hostCatRelayLoading && !hostCatRelayBusy) {
         void loadHostCatRelaySettings(true);
     } else if (justCameOnline && !hostCatRelayLoading && !hostCatRelayBusy && !hostCatAccountBusy) {
         void loadHostCatAccountSummary();
@@ -2593,6 +2769,9 @@ function syncHostCatRelayPanel(forceLoad = false) {
 }
 
 byId('host-cat-relay-start-btn')?.addEventListener('click', () => {
+    if (isLocalHost() && !busy) void startWorkspace();
+});
+byId('host-egress-start-btn')?.addEventListener('click', () => {
     if (isLocalHost() && !busy) void startWorkspace();
 });
 
@@ -2725,9 +2904,14 @@ byId('host-egress-seat-check-btn')?.addEventListener('click', () => {
     void runHostCatRelayCheck();
 });
 
-byId('host-egress-goto-cat')?.addEventListener('click', () => {
-    openSettingsTab('cat');
-    focusSettingsSection('cat-relay');
+byId('host-egress-goto-cat')?.addEventListener('click', event => {
+    rememberOrigin(hostOrigin(event.currentTarget));
+    void openPage('settings', true, undefined, { section: 'cat-relay' });
+});
+
+byId('settings-goto-egress')?.addEventListener('click', event => {
+    rememberOrigin(hostOrigin(event.currentTarget));
+    void openPage('egress', true);
 });
 
 // =========================================================================

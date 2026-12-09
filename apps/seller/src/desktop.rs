@@ -474,6 +474,26 @@ async fn host_cat_relay_check(
 }
 
 #[tauri::command]
+async fn host_terminal_proxy_status(
+    window: tauri::WebviewWindow,
+    local_host: tauri::State<'_, Arc<LocalHostState>>,
+    vm_state: tauri::State<'_, Arc<vm::VmState>>,
+) -> std::result::Result<serde_json::Value, String> {
+    if window.label() != "main" {
+        return Err("请在 ModelCat 主窗口读取本地防封代理状态".into());
+    }
+    workspace_api_request(
+        local_host.inner(),
+        vm_state.inner(),
+        reqwest::Method::GET,
+        "/api/terminal/proxy-status",
+        None,
+        std::time::Duration::from_secs(5),
+    )
+    .await
+}
+
+#[tauri::command]
 async fn host_cat_account_summary(
     window: tauri::WebviewWindow,
     local_host: tauri::State<'_, Arc<LocalHostState>>,
@@ -862,6 +882,7 @@ pub fn run() -> Result<()> {
             host_cat_relay_regions,
             host_cat_relay_profile,
             host_cat_relay_check,
+            host_terminal_proxy_status,
             host_cat_account_summary,
             host_private_bridge_pause,
             host_bind_node,

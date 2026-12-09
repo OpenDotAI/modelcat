@@ -529,13 +529,25 @@
 
     function setStatus(message, state = '') {
         clearTimeout(statusTimer);
-        statusEl.textContent = message;
+        const text = message || '';
+        statusEl.replaceChildren();
+        if (text) {
+            statusEl.append(document.createTextNode(text));
+            if (text.includes('防封专线') && typeof callbacks.openEgress === 'function') {
+                const link = document.createElement('button');
+                link.type = 'button';
+                link.className = 'egress-inline-link';
+                link.textContent = '前往防封专线 →';
+                link.addEventListener('click', () => callbacks.openEgress());
+                statusEl.append(' ', link);
+            }
+        }
         if (state) statusEl.dataset.state = state;
         else delete statusEl.dataset.state;
-        if (message && state !== 'error') {
+        if (text && state !== 'error') {
             statusTimer = setTimeout(() => {
-                if (statusEl.textContent === message) {
-                    statusEl.textContent = '';
+                if (statusEl.textContent === text) {
+                    statusEl.replaceChildren();
                     delete statusEl.dataset.state;
                 }
             }, 5000);

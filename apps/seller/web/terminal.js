@@ -102,14 +102,26 @@
     function setBanner(message, tone = '') {
         if (!statusBannerEl) return;
         clearTimeout(bannerTimer);
-        statusBannerEl.textContent = message || '';
-        statusBannerEl.hidden = !message;
+        const text = message || '';
+        statusBannerEl.replaceChildren();
+        statusBannerEl.hidden = !text;
         if (tone) statusBannerEl.dataset.tone = tone;
         else delete statusBannerEl.dataset.tone;
-        if (message && tone !== 'error') {
+        if (text) {
+            statusBannerEl.append(document.createTextNode(text));
+            if (text.includes('防封专线') && typeof callbacks.openEgress === 'function') {
+                const link = document.createElement('button');
+                link.type = 'button';
+                link.className = 'egress-inline-link';
+                link.textContent = '前往防封专线 →';
+                link.addEventListener('click', () => callbacks.openEgress());
+                statusBannerEl.append(' ', link);
+            }
+        }
+        if (text && tone !== 'error') {
             bannerTimer = setTimeout(() => {
-                if (statusBannerEl.textContent === message) {
-                    statusBannerEl.textContent = '';
+                if (statusBannerEl.textContent === text) {
+                    statusBannerEl.replaceChildren();
                     statusBannerEl.hidden = true;
                     delete statusBannerEl.dataset.tone;
                 }

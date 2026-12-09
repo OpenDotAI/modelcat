@@ -16,6 +16,7 @@
         { id: 'overview', group: 'run', label: '概览', icon: 'overview', host: desktop },
         { id: 'requests', group: 'run', label: '请求记录', icon: 'activity' },
         { id: 'models', group: 'models', label: '上游连接', icon: 'models' },
+        { id: 'egress', group: 'models', label: '防封专线', icon: 'shield', host: desktop },
         { id: 'local', group: 'models', label: '启动器', icon: 'play' },
         { id: 'terminal', group: 'models', label: '终端', icon: 'terminal' },
         { id: 'tools', group: 'models', label: '工具管理', icon: 'tools', host: true, legacyVmOnly: true },

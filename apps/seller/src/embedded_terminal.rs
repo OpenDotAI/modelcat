@@ -959,7 +959,7 @@ pub(crate) fn resolve_pty_command_with_path(
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
                 TerminalError::ProxyUnavailable(
-                    "当前未检测到可用的本地 AI 防封专线代理，请先在左下角「设置 → AI 防封专线」启用后再开启终端代理。"
+                    "当前未检测到可用的本地 AI 防封专线代理，请先在左侧「防封专线」启用后再开启终端代理。"
                         .into(),
                 )
             })?;
@@ -1271,7 +1271,7 @@ pub fn build_proxy_status(active: Option<crate::cat_relay::ActiveLocalProxy>) ->
             proxy_url: None,
             region: None,
             tier: None,
-            note: "当前未配置可用的 AI 防封专线；请先在左下角「设置 → AI 防封专线」配置后开启。".to_owned(),
+            note: "当前未配置可用的 AI 防封专线；请先在左侧「防封专线」配置后开启。".to_owned(),
         },
     }
 }

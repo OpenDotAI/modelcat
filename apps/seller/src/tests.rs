@@ -8126,7 +8126,7 @@ fn personal_desktop_webui_excludes_seller_market_and_preserves_personal_capabili
         connections_js.contains("'my/'"),
         "connections.js must preserve dynamic my/<model> copy pill helper"
     );
-    for required_nav in ["overview", "requests", "models", "local", "settings", "network"] {
+    for required_nav in ["overview", "requests", "models", "egress", "local", "terminal", "settings", "network"] {
         assert!(
             navigation_js.contains(&format!("id: '{required_nav}'")),
             "navigation.js missing required personal route {required_nav:?}"
@@ -8205,6 +8205,136 @@ fn sidebar_cat_pill_guards_overflow_and_formats_compact_balances() {
     assert!(
         pill_fn.contains("formatHostCatBalanceAmount(eff, currency)"),
         "connected sidebar balance pill tooltip must format exact balance"
+    );
+}
+
+#[test]
+fn ia_egress_top_level_and_client_debug_in_models() {
+    let navigation_js = include_str!("../web/navigation.js");
+    let vm_html = include_str!("../web/vm.html");
+    let desktop_js = include_str!("../web/desktop.js");
+    let index_html = include_str!("../web/index.html");
+    let request_history_js = include_str!("../web/request-history.js");
+    let workspace_css = include_str!("../web/workspace.css");
+    let embedded_terminal_rs = include_str!("embedded_terminal.rs");
+    let control_rs = include_str!("control.rs");
+
+    // 1. Sidebar order: models -> egress -> local -> terminal
+    let idx_models = navigation_js
+        .find("id: 'models'")
+        .expect("navigation.js missing models");
+    let idx_egress = navigation_js
+        .find("{ id: 'egress', group: 'models', label: '防封专线', icon: 'shield', host: desktop }")
+        .expect("navigation.js missing top-level egress nav item");
+    let idx_local = navigation_js
+        .find("id: 'local'")
+        .expect("navigation.js missing local");
+    let idx_terminal = navigation_js
+        .find("id: 'terminal'")
+        .expect("navigation.js missing terminal");
+    assert!(
+        idx_models < idx_egress && idx_egress < idx_local && idx_local < idx_terminal,
+        "sidebar models group order must be 上游连接 -> 防封专线 -> 启动器 -> 终端"
+    );
+
+    // 2. Host desktop shell (vm.html): #host-egress-panel lives inside #egress, NOT #settings-panel-network
+    let egress_pane = vm_html
+        .split("<div id=\"egress\" hidden>")
+        .nth(1)
+        .and_then(|rest| rest.split("<div id=\"settings\" hidden>").next())
+        .expect("vm.html must contain top-level #egress pane before #settings");
+    assert!(
+        egress_pane.contains("id=\"host-egress-panel\""),
+        "vm.html #egress pane must host #host-egress-panel"
+    );
+    assert!(
+        egress_pane.contains("id=\"host-egress-proxy-panel\""),
+        "vm.html #egress pane must host #host-egress-proxy-panel"
+    );
+    let settings_network = vm_html
+        .split("id=\"settings-panel-network\"")
+        .nth(1)
+        .and_then(|rest| rest.split("id=\"settings-panel-general\"").next())
+        .expect("vm.html must contain #settings-panel-network");
+    assert!(
+        !settings_network.contains("id=\"host-egress-panel\""),
+        "#settings-panel-network must not duplicate #host-egress-panel"
+    );
+    assert!(
+        settings_network.contains("id=\"settings-goto-egress\""),
+        "#settings-panel-network should link cleanly to top-level 防封专线"
+    );
+    assert!(
+        desktop_js.contains("if (message.action === 'egress')"),
+        "desktop.js must handle iframe postMessage action 'egress'"
+    );
+    assert!(
+        desktop_js.contains("invoke('host_terminal_proxy_status')"),
+        "desktop.js must query existing local proxy status via host_terminal_proxy_status"
+    );
+
+    // 3. Standalone web mode (index.html): #egress-page exists, and #local-access-title moved inside #models
+    assert!(
+        index_html.contains("id=\"egress-page\"") && index_html.contains("data-tab-pane=\"egress\""),
+        "index.html must include standalone egress tab pane"
+    );
+    let models_pane = index_html
+        .split("<section class=\"connections-panel\" data-tab-pane=\"models\"")
+        .nth(1)
+        .and_then(|rest| rest.split("id=\"egress-page\"").next())
+        .expect("index.html must contain models pane");
+    assert!(
+        models_pane.contains("id=\"local-access-title\""),
+        "客户端接入与模型调试 (#local-access-title) must live inside 上游连接 (#models)"
+    );
+    let local_pane = index_html
+        .split("<div class=\"launcher-stack\" id=\"agy-launcher\" data-tab-pane=\"local\"")
+        .nth(1)
+        .and_then(|rest| rest.split("id=\"terminal-workspace\"").next())
+        .expect("index.html must contain local launcher pane");
+    assert!(
+        !local_pane.contains("local-access-title") && !local_pane.contains("class=\"local-access\""),
+        "启动器 (#local) must not contain 客户端接入与模型调试"
+    );
+    assert!(
+        index_html.contains("window.modelcatOpenTrial = () => {\n    showPage('models', true);"),
+        "window.modelcatOpenTrial must open models tab where #local-test now lives"
+    );
+    assert!(
+        index_html.contains("if (currentPage === 'models') maskLocalKey();"),
+        "leaving models tab must re-mask #local-api-key"
+    );
+
+    // 4. Backend error/status copy references 左侧「防封专线」 instead of old Settings path
+    assert!(
+        embedded_terminal_rs.contains("左侧「防封专线」")
+            && !embedded_terminal_rs.contains("设置 → AI 防封专线"),
+        "embedded_terminal.rs must reference 左侧「防封专线」"
+    );
+    assert!(
+        control_rs.contains("左侧「防封专线」")
+            && !control_rs.contains("设置 → AI 防封专线"),
+        "control.rs must reference 左侧「防封专线」"
+    );
+
+    // 5. Codex-audited regressions stay fixed
+    assert!(
+        request_history_js.contains("window.modelcatOpenTrial()")
+            && !request_history_js.contains("window.modelcatNavigateTo?.('local')"),
+        "request-history.js empty-state 调试模型 CTA must open trial under models, not local launcher"
+    );
+    assert!(
+        workspace_css.contains("#host-egress-offline")
+            && workspace_css.contains("#host-egress-start-btn"),
+        "workspace.css must style #host-egress-offline banner and #host-egress-start-btn"
+    );
+    assert!(
+        index_html.contains("!document.hidden && !workspaceHidden"),
+        "refreshActivity must pause polling while desktop guest iframe is hidden"
+    );
+    assert!(
+        desktop_js.contains("hostCatRelayLoadSeq++;\n        hostCatRelayLoading = false;"),
+        "desktop.js must clear hostCatRelayLoading when invalidating an in-flight load"
     );
 }
 
