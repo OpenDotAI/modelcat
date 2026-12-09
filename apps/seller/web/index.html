@@ -41,7 +41,7 @@
     });
 })();
 </script>
-<link rel="stylesheet" href="workspace.css?v=ux35">
+<link rel="stylesheet" href="workspace.css?v=ux36">
 <link rel="stylesheet" href="vendor/xterm/xterm.css?v=1">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <script>
@@ -110,38 +110,38 @@ window.modelcatApiUrl = (path) => {
     <section class="personal-hub-grid" id="personal-hub" aria-label="个人能力总览">
         <button type="button" class="personal-hub-card" id="hub-card-connections" data-open-tab="models">
             <span class="personal-hub-card-head">
-                <span class="personal-hub-card-title" data-icon="models">上游连接</span>
+                <span class="personal-hub-card-title">上游连接</span>
                 <output id="hub-connections-badge" class="state-badge" data-state="idle">检查中</output>
             </span>
             <strong class="personal-hub-card-value" id="hub-connections-value">—</strong>
-            <p class="personal-hub-card-desc" id="hub-connections-summary">管理本地 OAuth、官方 API Key、CAT 平台与本地推理模型。</p>
+            <p class="personal-hub-card-desc" id="hub-connections-summary">OAuth · API Key · CAT · 本地模型</p>
         </button>
 
         <button type="button" class="personal-hub-card" id="hub-card-egress">
             <span class="personal-hub-card-head">
-                <span class="personal-hub-card-title" data-icon="shield">AI 防封专线</span>
+                <span class="personal-hub-card-title">AI 防封专线</span>
                 <output id="hub-egress-badge" class="state-badge" data-state="idle">未配置</output>
             </span>
             <strong class="personal-hub-card-value" id="hub-egress-value">—</strong>
-            <p class="personal-hub-card-desc" id="hub-egress-summary">配置 CAT API Key 后启用纯净 AI 专线，防封防漏 IP</p>
+            <p class="personal-hub-card-desc" id="hub-egress-summary">配置 CAT API Key 启用</p>
         </button>
 
         <button type="button" class="personal-hub-card" id="hub-card-bridge">
             <span class="personal-hub-card-head">
-                <span class="personal-hub-card-title" data-icon="link">远程访问本机模型</span>
+                <span class="personal-hub-card-title">远程访问本机模型</span>
                 <output id="hub-bridge-badge" class="state-badge" data-state="idle">未绑定</output>
             </span>
             <strong class="personal-hub-card-value" id="hub-bridge-value">—</strong>
-            <p class="personal-hub-card-desc" id="hub-bridge-summary">出门用手机或其他电脑远程调用本机模型，不扣余额</p>
+            <p class="personal-hub-card-desc" id="hub-bridge-summary">跨端远程调用 · 不扣余额</p>
         </button>
 
         <button type="button" class="personal-hub-card" id="hub-card-wallet">
             <span class="personal-hub-card-head">
-                <span class="personal-hub-card-title" data-icon="gateway">CAT 账户余额</span>
+                <span class="personal-hub-card-title">CAT 账户余额</span>
                 <output id="hub-wallet-badge" class="state-badge" data-state="idle">未同步</output>
             </span>
             <strong class="personal-hub-card-value" id="hub-wallet-value">—</strong>
-            <p class="personal-hub-card-desc" id="hub-wallet-summary">用于 AI 防封专线与按需选用 CAT 云端模型。</p>
+            <p class="personal-hub-card-desc" id="hub-wallet-summary">防封专线与 CAT 云端模型</p>
         </button>
     </section>
 
@@ -682,26 +682,29 @@ window.modelcatApiUrl = (path) => {
 
     <!-- Client Access & Interactive Model Debugging (co-located under 上游连接) -->
     <section class="local-access" aria-labelledby="local-access-title">
-        <h2 class="section-title" id="local-access-title" data-icon="terminal">客户端接入与模型调试</h2>
-        <p>选择任意已配置的模型进行实时流式调试，或将下列参数填入本机客户端的模型设置。</p>
-        <div class="local-model-row">
-            <label for="model-picker-trigger">模型</label>
-            <div class="model-picker">
-                <select id="local-model" hidden aria-label="所选模型"></select>
-                <button id="model-picker-trigger" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="model-picker-panel" disabled>暂无可用模型</button>
-                <div id="model-picker-panel" role="dialog" aria-label="选择模型" hidden>
-                    <input id="model-picker-search" type="search" placeholder="搜索模型或连接" aria-label="搜索模型或连接" autocomplete="off">
-                    <div id="model-picker-results"></div>
+        <h2 class="local-access-heading" id="local-access-title">客户端接入与模型调试</h2>
+        <div class="local-access-card">
+            <div class="local-model-row">
+                <label for="model-picker-trigger">模型</label>
+                <div class="model-picker">
+                    <select id="local-model" hidden aria-label="所选模型"></select>
+                    <button id="model-picker-trigger" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="model-picker-panel" disabled>暂无可用模型</button>
+                    <div id="model-picker-panel" role="dialog" aria-label="选择模型" hidden>
+                        <input id="model-picker-search" type="search" placeholder="搜索模型或连接" aria-label="搜索模型或连接" autocomplete="off">
+                        <div id="model-picker-results"></div>
+                    </div>
+                </div>
+                <div class="local-model-actions">
+                    <button type="button" id="local-test" data-icon="play" aria-haspopup="dialog" disabled>测试模型</button>
+                    <button type="button" id="local-setup" hidden>添加连接</button>
                 </div>
             </div>
-            <button type="button" id="local-test" data-icon="play" aria-haspopup="dialog" disabled>测试模型</button>
-            <button type="button" id="local-setup" hidden>添加连接</button>
+            <dl class="connection-rows">
+                <div><dt id="local-api-label">接口地址</dt><dd><code id="local-api"></code></dd><dd class="local-row-actions"><button class="quiet-button icon-button" id="copy-address" data-icon="copy" aria-label="复制接口地址" title="复制接口地址"></button></dd></div>
+                <div><dt>模型 ID</dt><dd><code id="local-model-id"></code></dd><dd class="local-row-actions"><button class="quiet-button icon-button" id="copy-model" data-icon="copy" aria-label="复制模型 ID" title="复制模型 ID"></button></dd></div>
+                <div><dt>API Key</dt><dd><code id="local-api-key" aria-label="工作区密钥，已隐藏">••••••••</code></dd><dd class="local-row-actions local-key-actions"><button id="toggle-local-key" type="button" class="quiet-button icon-button" data-icon="eye" aria-label="显示 API Key" title="显示 API Key" aria-controls="local-api-key"></button><button class="quiet-button icon-button" id="copy-key" data-icon="copy" aria-label="复制工作区密钥" title="复制工作区密钥"></button></dd></div>
+            </dl>
         </div>
-        <dl class="connection-rows">
-            <div><dt id="local-api-label">接口地址</dt><dd><code id="local-api"></code></dd><dd><button class="icon-button" id="copy-address" data-icon="copy" aria-label="复制接口地址" title="复制接口地址"></button></dd></div>
-            <div><dt>模型 ID</dt><dd><code id="local-model-id"></code></dd><dd><button class="icon-button" id="copy-model" data-icon="copy" aria-label="复制模型 ID" title="复制模型 ID"></button></dd></div>
-            <div><dt>API Key</dt><dd><code id="local-api-key" aria-label="工作区密钥，已隐藏">••••••••</code></dd><dd class="local-key-actions"><button id="toggle-local-key" type="button" class="quiet-button icon-button" data-icon="eye" aria-label="显示 API Key" title="显示 API Key" aria-controls="local-api-key"></button><button class="icon-button" id="copy-key" data-icon="copy" aria-label="复制工作区密钥" title="复制工作区密钥"></button></dd></div>
-        </dl>
     </section>
 </section>
 
@@ -1007,7 +1010,7 @@ window.modelcatApiUrl = (path) => {
     </div>
     <div id="local-usage" hidden>
         <section class="history-panel" data-request-history aria-labelledby="history-title">
-            <h2 id="history-title" class="section-title" data-icon="activity">每日请求</h2>
+            <h2 id="history-title" class="section-title">每日请求</h2>
             <div class="request-plot">
                 <span class="plot-scale" aria-hidden="true"><span data-peak></span><span>0</span></span>
                 <ol aria-label="最近 15 天每天的请求次数"></ol>
@@ -1017,7 +1020,7 @@ window.modelcatApiUrl = (path) => {
         </section>
         <section class="chart-panel billing-chart" data-token-chart>
             <header class="section-toolbar">
-                <h2 class="section-title" data-icon="activity">本地 Token 用量</h2>
+                <h2 class="section-title">本地 Token 用量</h2>
                 <div class="usage-filters">
                     <div id="usage-period" class="traffic-ranges" role="radiogroup" aria-label="用量时间范围">
                         <label><input type="radio" name="usage-period" value="0" checked><span>全部</span></label>
@@ -1281,7 +1284,7 @@ window.modelcatApiUrl = (path) => {
 <script src="drawer.js?v=ux3"></script>
 <script src="request-history.js?v=ux7"></script>
 <script src="visuals.js?v=ux8"></script>
-<script src="connections.js?v=ux22"></script>
+<script src="connections.js?v=ux23"></script>
 <script src="launcher.js?v=ux15"></script>
 <script src="vendor/xterm/xterm.js?v=1"></script>
 <script src="vendor/xterm/addon-fit.js?v=1"></script>
@@ -1720,36 +1723,38 @@ function renderPersonalHub(s) {
     const modelCount = Array.isArray(s?.local_models) ? s.local_models.length : 0;
     if (!s) {
         visuals?.stateBadge?.(connBadge, 'offline', '暂不可用');
-        if (connVal) connVal.textContent = '连接状态暂不可用';
-        if (connSummary) connSummary.textContent = '暂时无法读取节点状态，请检查本地或远程服务连接。';
+        if (connVal) connVal.textContent = '暂不可用';
+        if (connSummary) connSummary.textContent = '请检查本地或远程节点连接';
     } else if (enabledConns.length > 0 && modelCount > 0) {
         visuals?.stateBadge?.(connBadge, 'online', '正常');
-        if (connVal) connVal.textContent = `${enabledConns.length} 个连接 · ${modelCount} 个模型`;
-        if (connSummary) connSummary.textContent = '已就绪，可直接在「启动器」调用或开启远程访问本机模型。';
+        if (connVal) connVal.textContent = `${enabledConns.length} 连接 · ${modelCount} 模型`;
+        const names = enabledConns.map(c => String(c?.label || '').trim()).filter(Boolean);
+        const namePreview = names.length > 3 ? names.slice(0, 3).join(' · ') + ' 等' : names.join(' · ');
+        if (connSummary) connSummary.textContent = namePreview || '已在启动器就绪';
     } else if (conns.length > 0) {
         visuals?.stateBadge?.(connBadge, 'pending', '待检查');
-        if (connVal) connVal.textContent = `${conns.length} 个连接 · 0 个可用模型`;
-        if (connSummary) connSummary.textContent = '请前往「上游连接」检查授权或刷新模型列表。';
+        if (connVal) connVal.textContent = `${conns.length} 连接 · 0 模型`;
+        if (connSummary) connSummary.textContent = '前往检查授权或刷新模型';
     } else {
         visuals?.stateBadge?.(connBadge, 'idle', '未配置');
-        if (connVal) connVal.textContent = '尚未添加连接';
-        if (connSummary) connSummary.textContent = '支持 Codex / AGY OAuth、官方 API Key、CAT 平台与本地 Ollama。';
+        if (connVal) connVal.textContent = '尚未添加';
+        if (connSummary) connSummary.textContent = 'OAuth · API Key · CAT · Ollama';
     }
 
     const relayCfg = catRelaySettingsState;
     const relayConnCount = enabledConns.filter(c => c?.network_policy?.mode === 'cat_relay').length;
     if (relayCfg?.ready) {
         visuals?.stateBadge?.(egressBadge, 'online', '已就绪');
-        if (egressVal) egressVal.textContent = relayConnCount > 0 ? `${relayConnCount} 个连接使用中` : '标准专线 · 已就绪';
-        if (egressSummary) egressSummary.textContent = '对外调用官方 AI 时走纯净专线，防封防漏 IP';
+        if (egressVal) egressVal.textContent = relayConnCount > 0 ? `${relayConnCount} 连接使用中` : '已就绪';
+        if (egressSummary) egressSummary.textContent = '纯净 AI 出口 · 防封防漏 IP';
     } else if (relayConnCount > 0 || Boolean(s?.config?.cat_relay?.gateway_url)) {
-        visuals?.stateBadge?.(egressBadge, 'pending', '待配置 Key');
-        if (egressVal) egressVal.textContent = '未配置';
-        if (egressSummary) egressSummary.textContent = '配置 CAT API Key 后启用纯净 AI 专线，防封防漏 IP';
+        visuals?.stateBadge?.(egressBadge, 'pending', '待配置');
+        if (egressVal) egressVal.textContent = '待配置 Key';
+        if (egressSummary) egressSummary.textContent = '配置 CAT API Key 后启用';
     } else {
         visuals?.stateBadge?.(egressBadge, 'idle', '未配置');
         if (egressVal) egressVal.textContent = '未配置';
-        if (egressSummary) egressSummary.textContent = '配置 CAT API Key 后启用纯净 AI 专线，防封防漏 IP';
+        if (egressSummary) egressSummary.textContent = '配置 CAT API Key 后启用';
     }
 
     const bound = Boolean(s?.binding?.node_id);
@@ -1758,31 +1763,31 @@ function renderPersonalHub(s) {
     if (!s) {
         visuals?.stateBadge?.(bridgeBadge, 'offline', '暂不可用');
         if (bridgeVal) bridgeVal.textContent = '暂不可用';
-        if (bridgeSummary) bridgeSummary.textContent = '出门用手机或其他电脑远程调用本机模型，不扣余额';
+        if (bridgeSummary) bridgeSummary.textContent = '跨端远程调用 · 不扣余额';
     } else if (!bound) {
         visuals?.stateBadge?.(bridgeBadge, 'idle', '未绑定');
         if (bridgeVal) bridgeVal.textContent = '未绑定';
-        if (bridgeSummary) bridgeSummary.textContent = '出门用手机或其他电脑远程调用本机模型，不扣余额';
+        if (bridgeSummary) bridgeSummary.textContent = '跨端远程调用 · 不扣余额';
     } else if (bridgePaused) {
         visuals?.stateBadge?.(bridgeBadge, 'paused', '已暂停');
         if (bridgeVal) bridgeVal.textContent = '已暂停';
-        if (bridgeSummary) bridgeSummary.textContent = '出门用手机或其他电脑远程调用本机模型，不扣余额';
+        if (bridgeSummary) bridgeSummary.textContent = '跨端远程调用 · 不扣余额';
     } else {
         const gwOnline = s?.runtime?.connection === 'online';
         visuals?.stateBadge?.(bridgeBadge, gwOnline ? 'online' : 'pending', gwOnline ? '运行中' : (gatewayNames[s?.runtime?.connection] || '连接中'));
-        if (bridgeVal) bridgeVal.textContent = bridgeConnCount > 0 ? `运行中 · ${bridgeConnCount} 个连接` : '运行中';
-        if (bridgeSummary) bridgeSummary.textContent = '出门用手机或其他电脑远程调用本机模型，不扣余额';
+        if (bridgeVal) bridgeVal.textContent = bridgeConnCount > 0 ? `${bridgeConnCount} 连接已开启` : '运行中';
+        if (bridgeSummary) bridgeSummary.textContent = '跨端远程调用 · 不扣余额';
     }
 
     const wallet = catAccountSummary;
     if (!wallet) {
         visuals?.stateBadge?.(walletBadge, 'idle', '未同步');
         if (walletVal) walletVal.textContent = '—';
-        if (walletSummary) walletSummary.textContent = '配置 CAT API Key 后同步可用余额与已消费明细。';
+        if (walletSummary) walletSummary.textContent = '配置 CAT API Key 后同步';
     } else if (!wallet.configured) {
-        visuals?.stateBadge?.(walletBadge, 'idle', '未配置 Key');
-        if (walletVal) walletVal.textContent = '未配置 CAT API Key';
-        if (walletSummary) walletSummary.textContent = '在设置中填入 CAT API Key 即可查看余额与使用海外出口。';
+        visuals?.stateBadge?.(walletBadge, 'idle', '未配置');
+        if (walletVal) walletVal.textContent = '未配置';
+        if (walletSummary) walletSummary.textContent = '填入 CAT API Key 查看余额';
     } else if (wallet.balance_ok) {
         const cur = String(wallet.currency || 'USD').trim() || 'USD';
         const balanceUsd = typeof wallet.balance_usd === 'number' && Number.isFinite(wallet.balance_usd) ? wallet.balance_usd : null;
@@ -1797,11 +1802,11 @@ function renderPersonalHub(s) {
         if (typeof wallet.used_usd === 'number' && Number.isFinite(wallet.used_usd)) {
             parts.push('已消费 ' + formatCatBalanceAmount(wallet.used_usd, cur));
         }
-        if (walletSummary) walletSummary.textContent = parts.length ? parts.join(' · ') : '可在 CAT 控制台充值与查看账单明细。';
+        if (walletSummary) walletSummary.textContent = parts.length ? parts.join(' · ') : '防封专线与 CAT 云端模型';
     } else {
         visuals?.stateBadge?.(walletBadge, 'pending', '查询失败');
-        if (walletVal) walletVal.textContent = '余额暂不可用';
-        if (walletSummary) walletSummary.textContent = '请检查网络或前往设置刷新 CAT 账户状态。';
+        if (walletVal) walletVal.textContent = '暂不可用';
+        if (walletSummary) walletSummary.textContent = '点击前往刷新 CAT 状态';
     }
 }
 

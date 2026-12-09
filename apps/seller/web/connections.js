@@ -461,6 +461,8 @@
         const panel = document.getElementById(btn.getAttribute('aria-controls'));
         if (!panel) return;
         btn.setAttribute('aria-expanded', String(open));
+        const modelBtn = btn.closest('.connection-row')?.querySelector('.connection-models-btn');
+        if (modelBtn) modelBtn.setAttribute('aria-expanded', String(open));
         panel.hidden = !open;
         panel.inert = !open;
     }
@@ -692,7 +694,7 @@
 
         if (summary.preferences_ok && typeof summary.allow_paid_fallback === 'boolean') {
             const allowPaid = summary.allow_paid_fallback;
-            const pill = node('span', allowPaid ? '按量计费中' : '未开启计费');
+            const pill = node('span', allowPaid ? '按量计费' : '仅自有模型');
             pill.className = 'cat-summary-pill';
             pill.dataset.kind = allowPaid ? 'fallback-paid' : 'fallback-safe';
             pill.title = allowPaid
@@ -899,6 +901,24 @@
             return;
         }
 
+        const isRedundantKind = (label, badge) => {
+            const a = String(label || '').trim().toLowerCase();
+            const b = String(badge || '').trim().toLowerCase();
+            if (!a || !b) return true;
+            return a === b || a.includes(b);
+        };
+        const appendMeta = (container, text, opts = {}) => {
+            if (!text) return null;
+            const el = node('span', text);
+            el.className = 'connection-meta-item';
+            if (opts.mono) el.dataset.mono = 'true';
+            if (opts.strict) el.dataset.lock = 'strict';
+            if (opts.title) el.title = opts.title;
+            container.append(el);
+            return el;
+        };
+
+        const hasOauthAction = visible.some(c => Boolean(c.oauth || isClaudeOauth(c)));
         const rows = document.createDocumentFragment();
         for (const connection of visible) {
             const proto = protocolInfo(connection);
@@ -933,16 +953,10 @@
             const caption = document.createElement('span');
             caption.className = 'connection-caption';
 
-            const protoPill = node('span', proto.badge);
-            protoPill.className = 'connection-pill';
-            protoPill.dataset.tone = proto.tone;
-
-            const scope = connectionScopeInfo(connection);
             const bridgeActive = !isCatPlatform(connection)
                 && connection.enabled !== false
                 && Boolean(connection.private_bridge_enabled)
                 && connection.private_bridge_eligible !== false;
-            const isLocalOnlyScope = scope.scope === 'local-only';
 
             const health = node('span', isChecking ? '检测中…' : ph.label);
             health.className = 'connection-health';
@@ -952,35 +966,27 @@
                 health.title = '冷却至 ' + formatTimestamp(ph.cooldownUntil);
             }
 
-            caption.append(node('strong', connection.label), protoPill);
-            const showScopePill = !bridgeActive || scope.scope !== 'local-only' || scope.label === '官方 API';
-            if (showScopePill) {
-                const scopePill = node('span', scope.label);
-                scopePill.className = 'scope-pill';
-                scopePill.dataset.scope = scope.scope;
-                scopePill.title = scope.title;
-                caption.append(scopePill);
+            caption.append(node('strong', connection.label));
+            if (!isRedundantKind(connection.label, proto.badge)) {
+                const kindText = node('span', proto.badge);
+                kindText.className = 'connection-kind';
+                caption.append(kindText);
             }
             caption.append(health);
 
-            // Monospace metadata pills (outside heading button to keep interactive copy pill valid HTML)
+            // Clean muted metadata line separated by middle dots (no boxed pill soup)
             const metaRow = document.createElement('div');
-            metaRow.className = 'connection-meta-pills';
+            metaRow.className = 'connection-meta-line';
 
-            if (connection.protocol !== 'ollama' && !isCatPlatform(connection)) {
-                const proxy = proxyChipInfo(connection.network_policy);
-                const chip = node('span', proxy.text);
-                chip.className = 'meta-chip';
-                if (proxy.strict) chip.dataset.lock = 'strict';
-                metaRow.append(chip);
-            }
             if (isCatPlatform(connection)) {
                 const host = formatHost(connection.base);
-                if (host) metaRow.append(Object.assign(node('span', host), { className: 'meta-chip' }));
-                const keyModeLabel = connection.cat_key_mode === 'override'
+                const keyTooltip = connection.cat_key_mode === 'override'
                     ? ('独立买家 Key' + (connection.cat_key_masked ? ' · ' + connection.cat_key_masked : ''))
                     : ('复用全局 Key' + (connection.cat_key_masked ? ' · ' + connection.cat_key_masked : ''));
-                metaRow.append(Object.assign(node('span', keyModeLabel), { className: 'meta-chip' }));
+                if (host) appendMeta(metaRow, host, { mono: true, title: keyTooltip });
+                if (connection.cat_key_mode === 'override') {
+                    appendMeta(metaRow, '独立 Key', { title: keyTooltip });
+                }
                 const summaryPills = document.createElement('span');
                 summaryPills.className = 'cat-summary-pills';
                 summaryPills.dataset.catSummaryId = connection.id;
@@ -993,33 +999,35 @@
                 metaRow.append(summaryPills);
             } else if (isAntigravity(connection)) {
                 if (connection.antigravity_meta?.email) {
-                    metaRow.append(Object.assign(node('span', connection.antigravity_meta.email), { className: 'meta-chip' }));
+                    appendMeta(metaRow, connection.antigravity_meta.email);
                 }
                 if (connection.antigravity_meta?.project) {
-                    metaRow.append(Object.assign(node('span', 'project:' + connection.antigravity_meta.project), { className: 'meta-chip' }));
+                    appendMeta(metaRow, connection.antigravity_meta.project, { mono: true });
                 }
             } else if (isClaudeOauth(connection)) {
                 if (connection.claude_meta?.email) {
-                    metaRow.append(Object.assign(node('span', connection.claude_meta.email), { className: 'meta-chip' }));
+                    appendMeta(metaRow, connection.claude_meta.email);
                 }
             } else if (isCodexOauth(connection)) {
                 const planLabel = formatPlanLabel(connection.plan);
                 if (planLabel) {
-                    metaRow.append(Object.assign(node('span', planLabel), { className: 'meta-chip' }));
+                    appendMeta(metaRow, planLabel);
                 }
             } else {
                 const host = formatHost(connection.base);
-                if (host) metaRow.append(Object.assign(node('span', host), { className: 'meta-chip' }));
+                if (host) appendMeta(metaRow, host, { mono: true });
             }
+
+            if (connection.protocol !== 'ollama' && !isCatPlatform(connection)) {
+                const proxy = proxyChipInfo(connection.network_policy);
+                appendMeta(metaRow, proxy.text, { strict: proxy.strict });
+            }
+
             const displayModels = visibleConnectionModels(connection);
-            const modelCountLabel = isCatPlatform(connection)
-                ? (displayModels.length === 0 ? '0 个可用 ▾' : displayModels.length + ' 个模型 ▾')
-                : ((connection.models?.length || 0) + ' 个模型 ▾');
-            const modelChip = node('button', modelCountLabel);
-            modelChip.type = 'button';
-            modelChip.className = 'meta-chip meta-chip-models';
-            modelChip.onclick = () => summary.click();
-            metaRow.append(modelChip);
+            const modelCount = isCatPlatform(connection)
+                ? displayModels.length
+                : (connection.models?.length || 0);
+            const modelCountLabel = modelCount + ' 模型';
 
             if (bridgeActive) {
                 const privateModels = privateBridgeModelNames(connection);
@@ -1030,7 +1038,7 @@
                     let copyResetTimer = 0;
                     const copyPill = node('button', '');
                     copyPill.type = 'button';
-                    copyPill.className = 'meta-chip meta-chip-private-copy';
+                    copyPill.className = 'meta-chip-private-copy';
                     const copyText = node('span', defaultLabel);
                     copyText.className = 'meta-chip-copy-text';
                     copyPill.append(copyText);
@@ -1084,11 +1092,23 @@
             const toolbar = document.createElement('div');
             toolbar.className = 'connection-toolbar';
 
+            const modelBtn = node('button', '');
+            modelBtn.type = 'button';
+            modelBtn.className = 'connection-models-btn';
+            modelBtn.setAttribute('aria-controls', panel.id);
+            modelBtn.setAttribute('aria-expanded', String(!panel.hidden));
+            modelBtn.append(
+                Object.assign(node('span', modelCountLabel), { className: 'connection-models-count' }),
+                Object.assign(node('span', '▾'), { className: 'connection-models-caret', ariaHidden: 'true' })
+            );
+            modelBtn.onclick = () => summary.click();
+            toolbar.append(modelBtn);
+
             if (!isCatPlatform(connection)) {
                 const bridgeEligible = connection.private_bridge_eligible !== false;
                 const bridgeOn = Boolean(connection.private_bridge_enabled) && bridgeEligible;
                 const bridgeBtn = button(
-                    bridgeOn ? '私有桥接 · 已开' : (bridgeEligible ? '私有桥接' : '私有桥接 · 防回环'),
+                    bridgeOn ? '私有桥接 · 已开' : (bridgeEligible ? '私有桥接' : '私有桥接 · 受限'),
                     () => run(bridgeBtn, feedback, async () => {
                         if (!api?.put) throw new Error('当前客户端不支持私有桥接切换');
                         const nextEnabled = !bridgeOn;
@@ -1117,11 +1137,12 @@
 
             const testBtn = button(isTesting ? '测试中…' : '测试', () => {
                 void runConnectionTest(connection, testBtn);
-            }, 'bolt');
+            });
             testBtn.disabled = isTesting;
             testBtn.className = 'connection-test-btn';
 
             const editBtn = button('编辑', () => openForm(connection, editBtn));
+            editBtn.className = 'connection-edit-btn';
 
             const checkBtn = button('', () => run(checkBtn, feedback, async () => {
                 checking.add(connection.id);
@@ -1190,11 +1211,13 @@
                 renewBtn.title = '刷新 OAuth 令牌';
                 renewBtn.setAttribute('aria-label', '刷新 OAuth 令牌');
                 toolbar.append(testBtn, editBtn, checkBtn, renewBtn, removeBtn);
-            } else {
+            } else if (hasOauthAction) {
                 const spacer = document.createElement('span');
                 spacer.className = 'icon-action-spacer';
                 spacer.setAttribute('aria-hidden', 'true');
                 toolbar.append(testBtn, editBtn, checkBtn, spacer, removeBtn);
+            } else {
+                toolbar.append(testBtn, editBtn, checkBtn, removeBtn);
             }
 
             header.append(main, toolbar);
