@@ -6700,6 +6700,7 @@ button.quiet-button.cat-unbind-button[data-armed="true"]:hover:not(:disabled),
     flex-direction: column;
     height: calc(100vh - 122px);
     min-height: 460px;
+    padding: 0;
     border: 1px solid var(--border);
     border-radius: 14px;
     background: var(--surface);
@@ -6707,7 +6708,8 @@ button.quiet-button.cat-unbind-button[data-armed="true"]:hover:not(:disabled),
     box-shadow: 0 2px 10px rgba(24, 38, 52, 0.04);
 }
 
-.terminal-workspace[hidden] {
+.terminal-workspace[hidden],
+.term-tabbar[hidden] {
     display: none;
 }
 

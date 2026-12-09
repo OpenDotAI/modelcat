@@ -1069,14 +1069,10 @@ window.modelcatApiUrl = (path) => {
      TAB 8: 终端 (Built-in Multi-Tab Interactive PTY Terminal)
      ====================================================================== -->
 <section class="terminal-workspace" id="terminal-workspace" data-tab-pane="terminal" aria-label="内置多标签终端" hidden>
-    <header class="term-tabbar">
+    <header id="term-tabbar" class="term-tabbar" hidden>
         <div id="term-tab-list" class="term-tab-list" role="tablist" aria-label="终端会话标签"></div>
         <div class="term-tabbar-actions">
-            <label id="term-shell-proxy-wrap" class="term-shell-proxy-chip" for="term-shell-proxy-toggle" title="开启后为新建 Shell 注入本地防封代理环境变量">
-                <input id="term-shell-proxy-toggle" type="checkbox">
-                <span>专线代理</span>
-            </label>
-            <button type="button" id="term-new-shell" class="quiet-button term-new-btn" data-icon="plus">新建 Shell</button>
+            <button type="button" id="term-new-shell" class="quiet-button icon-button term-new-btn" data-icon="plus" title="新建 Shell 会话" aria-label="新建 Shell 会话"></button>
         </div>
     </header>
     <p id="term-status-banner" class="term-status-banner" role="status" hidden></p>
@@ -1096,10 +1092,10 @@ window.modelcatApiUrl = (path) => {
     <div id="term-empty" class="term-empty">
         <div class="term-empty-icon" data-icon="terminal" aria-hidden="true"></div>
         <h3>尚未打开终端会话</h3>
-        <p class="muted">可在此直接运行交互式 Shell，或在「启动器」中一键启动 Codex / Claude Code / AGY。</p>
+        <p class="muted">可在「启动器」一键启动 Codex / Claude Code / AGY，或直接新建交互式终端。</p>
         <div class="controls">
-            <button type="button" id="term-empty-new-shell" class="primary" data-icon="plus">新建 Shell</button>
-            <button type="button" id="term-empty-open-launcher" class="quiet-button" data-icon="play">前往启动器</button>
+            <button type="button" id="term-empty-open-launcher" class="primary" data-icon="play">前往启动器</button>
+            <button type="button" id="term-empty-new-shell" class="quiet-button" data-icon="plus">新建终端</button>
         </div>
     </div>
     <div id="term-stage" class="term-stage" hidden></div>

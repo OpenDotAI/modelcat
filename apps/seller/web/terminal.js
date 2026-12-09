@@ -3,6 +3,7 @@
     const root = byId('terminal-workspace');
     if (!root) return;
 
+    const tabBarEl = byId('term-tabbar');
     const tabListEl = byId('term-tab-list');
     const newShellBtn = byId('term-new-shell');
     const shellProxyToggle = byId('term-shell-proxy-toggle');
@@ -438,6 +439,7 @@
 
     function renderEmptyState() {
         const hasSessions = sessionsOrder.length > 0;
+        if (tabBarEl) tabBarEl.hidden = !hasSessions;
         if (emptyEl) emptyEl.hidden = hasSessions;
         if (infoBarEl) infoBarEl.hidden = !hasSessions;
         if (stageEl) stageEl.hidden = !hasSessions;
