@@ -14,8 +14,11 @@
     const emptyText = byId('launcher-empty-text');
     const emptyBtn = byId('launcher-empty-btn');
     const terminalField = byId('launcher-terminal-field');
-    const terminalPills = byId('launcher-terminal-pills');
+    const terminalSelect = byId('launcher-terminal-select');
     const refreshTerminalsBtn = byId('launcher-refresh-terminals');
+    const embeddedProxyBox = byId('launcher-embedded-proxy-box');
+    const embeddedProxyToggle = byId('launcher-embedded-proxy');
+    const embeddedProxyBadge = byId('launcher-embedded-proxy-badge');
     const readinessStrip = byId('launcher-readiness');
     const readinessErrorEl = byId('launcher-readiness-error');
     const readinessAccountBtn = byId('readiness-account');
@@ -40,6 +43,13 @@
     const STORAGE_RECENT_KEY = 'modelcat.launcher.recentDirs';
     const STORAGE_MODEL_PREFIX = 'modelcat.launcher.model.';
     const AUTO_MODEL_SENTINEL = '__auto__';
+    const EMBEDDED_TERMINAL_ID = 'embedded';
+    const EMBEDDED_TERMINAL_ENTRY = {
+        id: EMBEDDED_TERMINAL_ID,
+        name: '内置终端',
+        available: true,
+        embedded: true,
+    };
     const VALID_TOOLS = ['agy', 'codex', 'claude'];
 
     let api = null;
@@ -52,11 +62,12 @@
     let activeTool = VALID_TOOLS.includes(storedTool) ? storedTool : 'agy';
     let userPickedTool = VALID_TOOLS.includes(storedTool);
     let smartDefaultApplied = false;
-    let terminals = [];
-    let selectedTerminal = '';
+    let terminals = [EMBEDDED_TERMINAL_ENTRY];
+    let selectedTerminal = EMBEDDED_TERMINAL_ID;
     let terminalsLoaded = false;
     let terminalsError = '';
     let loadingTerminals = false;
+    let embeddedProxyStatus = null;
     let modelSignature = '';
     let previewTimer = 0;
     let previewController = null;
@@ -239,12 +250,26 @@
         }
     }
 
-    function rememberRecentDir(dir) {
+    let persistDirTimer = null;
+
+    function persistProjectDirToBackend(dir) {
+        const clean = String(dir || '').trim();
+        writeStorage(STORAGE_DIR_KEY, clean);
+        if (!api || isRemoteTarget()) return;
+        clearTimeout(persistDirTimer);
+        persistDirTimer = setTimeout(() => {
+            void api('/api/launcher/project-dir', { project_dir: clean }).catch(() => {});
+        }, 120);
+    }
+
+    function rememberRecentDir(dir, syncBackend = true) {
         const clean = String(dir || '').trim();
         if (!clean) return;
-        const list = [clean, ...readRecentDirs().filter(item => item !== clean)].slice(0, 4);
+        const list = [clean, ...readRecentDirs().filter(item => item !== clean)].slice(0, 6);
         writeStorage(STORAGE_RECENT_KEY, JSON.stringify(list));
+        writeStorage(STORAGE_DIR_KEY, clean);
         renderRecentDirs();
+        if (syncBackend) persistProjectDirToBackend(clean);
     }
 
     function pathBasename(dir) {
@@ -460,7 +485,7 @@
             : (accountReady && !modelMissing && hasDir && lastValidPlan && terminalReady && hasCommand);
 
         if (readinessStrip) readinessStrip.hidden = readyForTerminalBar;
-        if (cmdStrip) cmdStrip.hidden = !readyForTerminalBar;
+        if (cmdStrip) cmdStrip.hidden = !(remote && readyForTerminalBar);
         if (!readyForTerminalBar && cmdExpanded) setCmdExpanded(false);
         if (readinessErrorEl) {
             const errText = (!readyForTerminalBar && !remote && previewError) ? previewError : '';
@@ -493,8 +518,7 @@
             chip.setAttribute('aria-pressed', String(dir === current));
             chip.addEventListener('click', () => {
                 projectDirInput.value = dir;
-                writeStorage(STORAGE_DIR_KEY, dir);
-                renderRecentDirs();
+                rememberRecentDir(dir, true);
                 setStatus('');
                 invalidatePlan();
                 void refreshPreview();
@@ -518,11 +542,17 @@
         }
     }
 
+    function isEmbeddedTerminalSelected() {
+        return selectedTerminal === EMBEDDED_TERMINAL_ID;
+    }
+
     function hasDetectedAvailableTerminal() {
+        if (isEmbeddedTerminalSelected()) return true;
         return terminalsLoaded && terminals.some(item => item.available && item.id === selectedTerminal);
     }
 
     function terminalDisplayName(id = selectedTerminal) {
+        if (id === EMBEDDED_TERMINAL_ID) return '内置终端';
         const found = terminals.find(item => item.id === id);
         if (found) return found.name === 'Terminal.app' ? 'Terminal' : found.name;
         return '';
@@ -536,6 +566,8 @@
             text = '正在启动 ' + tool + '…';
         } else if (isRemoteTarget()) {
             text = '仅本机支持启动 ' + tool;
+        } else if (isEmbeddedTerminalSelected()) {
+            text = '启动 ' + tool;
         } else if (term) {
             text = '在 ' + term + ' 中启动 ' + tool;
         } else {
@@ -545,11 +577,46 @@
         window.modelcatVisuals?.setIcon?.(launchBtn, 'play');
     }
 
+    function renderEmbeddedProxyUi() {
+        const available = Boolean(embeddedProxyStatus?.available);
+        const show = !isRemoteTarget() && isEmbeddedTerminalSelected() && available;
+        if (embeddedProxyBox) embeddedProxyBox.hidden = !show;
+        if (!show && embeddedProxyToggle) embeddedProxyToggle.checked = false;
+        if (!embeddedProxyBadge) return;
+        if (!show || !embeddedProxyStatus) {
+            embeddedProxyBadge.hidden = true;
+            return;
+        }
+        const tier = String(embeddedProxyStatus.tier || '').toLowerCase();
+        const tierText = tier === 'dedicated' ? '独享' : (tier === 'shared' ? '共享' : '');
+        const regionText = embeddedProxyStatus.region ? String(embeddedProxyStatus.region).toUpperCase() : '';
+        const detail = [regionText, tierText].filter(Boolean).join(' · ');
+        if (detail) {
+            embeddedProxyBadge.hidden = false;
+            embeddedProxyBadge.textContent = detail;
+            embeddedProxyBadge.dataset.state = 'ready';
+        } else {
+            embeddedProxyBadge.hidden = true;
+        }
+        embeddedProxyBadge.title = embeddedProxyStatus.note || '';
+    }
+
+    async function refreshEmbeddedProxyStatus() {
+        if (!api || isRemoteTarget()) return;
+        try {
+            embeddedProxyStatus = await api('/api/terminal/proxy-status');
+        } catch {
+            embeddedProxyStatus = null;
+        }
+        renderEmbeddedProxyUi();
+    }
+
     function updateRemoteModeUi() {
         const remote = isRemoteTarget();
         if (remoteNotice) remoteNotice.hidden = !remote;
         if (terminalField) terminalField.hidden = remote;
-        if (copyBtn) copyBtn.hidden = !remote;
+        if (copyBtn) copyBtn.hidden = false;
+        renderEmbeddedProxyUi();
         const canPickDir = Boolean(window.modelcatNavigation?.canPickProjectDir?.());
         chooseDirBtn.hidden = !canPickDir;
         projectDirInput.placeholder = remote
@@ -607,77 +674,44 @@
     }
 
     function renderTerminalPills() {
-        terminalPills.replaceChildren();
-        if (loadingTerminals && !terminalsLoaded) {
-            const msg = document.createElement('span');
-            msg.className = 'muted';
-            msg.textContent = '正在检测本机终端…';
-            terminalPills.append(msg);
-            updateActionButtons();
-            return;
-        }
-        const sorted = [...terminals].sort((a, b) => Number(Boolean(b.available)) - Number(Boolean(a.available)));
-        if (!sorted.length) {
-            selectedTerminal = '';
-            const msg = document.createElement('span');
-            msg.className = 'muted';
-            msg.textContent = terminalsError
-                ? '检测本机终端失败（点击右侧刷新重试）'
-                : '未检测到可用本机终端，请点击刷新重试或改用「复制托管命令」';
-            terminalPills.append(msg);
-            updateActionButtons();
-            return;
-        }
+        if (!terminalSelect) return;
+        const externalAvailable = terminals.filter(item => item.id !== EMBEDDED_TERMINAL_ID && item.available);
+        const ordered = [EMBEDDED_TERMINAL_ENTRY, ...externalAvailable];
 
-        const selectedItem = sorted.find(item => item.id === selectedTerminal);
+        const selectedItem = ordered.find(item => item.id === selectedTerminal);
         if (!selectedItem || !selectedItem.available) {
-            const firstAvail = sorted.find(item => item.available);
-            selectedTerminal = firstAvail ? firstAvail.id : '';
+            selectedTerminal = EMBEDDED_TERMINAL_ID;
         }
 
-        for (const item of sorted) {
-            const isSelected = Boolean(item.available && item.id === selectedTerminal);
-            const pill = document.createElement('button');
-            pill.type = 'button';
-            pill.className = 'terminal-pill';
-            pill.dataset.terminalId = item.id;
-            pill.dataset.available = String(Boolean(item.available));
-            pill.disabled = !item.available;
-            pill.setAttribute('aria-pressed', String(isSelected));
-            pill.title = item.available
-                ? (item.path ? item.name + ' · ' + item.path : item.name + '（已安装）')
-                : item.name + '（未检测到安装）';
-
-            if (isSelected) {
-                const check = document.createElement('span');
-                check.className = 'term-check';
-                check.setAttribute('aria-hidden', 'true');
-                window.modelcatVisuals?.setIcon?.(check, 'check');
-                pill.append(check);
+        terminalSelect.replaceChildren();
+        for (const item of ordered) {
+            const opt = document.createElement('option');
+            opt.value = item.id;
+            if (item.id === EMBEDDED_TERMINAL_ID) {
+                opt.textContent = '内置终端';
+            } else {
+                const name = item.name === 'Terminal.app' ? 'Terminal' : item.name;
+                opt.textContent = name;
             }
-            const label = document.createElement('span');
-            label.textContent = item.name === 'Terminal.app' ? 'Terminal' : item.name;
-            pill.append(label);
-
-            if (item.available) {
-                pill.addEventListener('click', () => {
-                    void selectTerminal(item.id);
-                });
-            }
-            terminalPills.append(pill);
+            terminalSelect.append(opt);
         }
+        terminalSelect.value = selectedTerminal;
         updateActionButtons();
     }
 
     async function selectTerminal(id) {
-        const entry = terminals.find(item => item.id === id);
+        const entry = id === EMBEDDED_TERMINAL_ID
+            ? EMBEDDED_TERMINAL_ENTRY
+            : terminals.find(item => item.id === id);
         if (!id || id === selectedTerminal || (entry && !entry.available)) return;
         selectedTerminal = id;
         renderTerminalPills();
+        if (id === EMBEDDED_TERMINAL_ID) {
+            void refreshEmbeddedProxyStatus();
+        }
         if (api) {
             try {
                 await api('/api/launcher/terminals/preferred', { terminal: id });
-                setStatus('默认终端已设为 ' + terminalDisplayName(id), 'ok');
             } catch (error) {
                 setStatus('保存终端偏好失败：' + error.message, 'error');
             }
@@ -697,24 +731,47 @@
         renderTerminalPills();
         try {
             const data = await api('/api/launcher/terminals');
-            terminals = Array.isArray(data?.terminals) ? data.terminals : [];
-            const preferredEntry = terminals.find(item => item.id === data?.preferred && item.available);
-            const currentEntry = terminals.find(item => item.id === selectedTerminal && item.available);
-            if (preferredEntry) {
-                selectedTerminal = preferredEntry.id;
-            } else if (!currentEntry) {
-                const firstInstalled = terminals.find(item => item.available);
-                selectedTerminal = firstInstalled ? firstInstalled.id : '';
+            const detected = Array.isArray(data?.terminals) ? data.terminals : [];
+            terminals = [EMBEDDED_TERMINAL_ENTRY, ...detected];
+            const pref = data?.preferred;
+            if (pref === EMBEDDED_TERMINAL_ID) {
+                selectedTerminal = EMBEDDED_TERMINAL_ID;
+            } else {
+                const preferredEntry = detected.find(item => item.id === pref && item.available);
+                if (preferredEntry) {
+                    selectedTerminal = preferredEntry.id;
+                } else if (selectedTerminal !== EMBEDDED_TERMINAL_ID) {
+                    const currentEntry = detected.find(item => item.id === selectedTerminal && item.available);
+                    if (!currentEntry) selectedTerminal = EMBEDDED_TERMINAL_ID;
+                }
             }
             terminalsLoaded = true;
             terminalsError = '';
+            // Hydrate remembered project directory & recent chips from durable backend settings.
+            const backendRecent = Array.isArray(data?.recent_projects)
+                ? data.recent_projects.filter(item => typeof item === 'string' && item.trim())
+                : [];
+            if (backendRecent.length) {
+                const merged = [...backendRecent, ...readRecentDirs().filter(d => !backendRecent.includes(d))].slice(0, 6);
+                writeStorage(STORAGE_RECENT_KEY, JSON.stringify(merged));
+            }
+            const backendDir = typeof data?.last_project_dir === 'string' ? data.last_project_dir.trim() : '';
+            if (!projectDirInput.value.trim() && backendDir) {
+                projectDirInput.value = backendDir;
+                writeStorage(STORAGE_DIR_KEY, backendDir);
+                renderRecentDirs();
+                invalidatePlan();
+                schedulePreview(40);
+            } else {
+                renderRecentDirs();
+            }
             renderTerminalPills();
             if (force) setStatus('已刷新本机终端列表', 'ok');
         } catch (error) {
-            terminalsError = '检测终端失败：' + error.message;
+            terminalsError = '检测外部终端失败：' + error.message;
             if (!terminalsLoaded) {
-                terminals = [];
-                selectedTerminal = '';
+                terminals = [EMBEDDED_TERMINAL_ENTRY];
+                selectedTerminal = EMBEDDED_TERMINAL_ID;
             }
             renderTerminalPills();
             setStatus(terminalsError, 'error');
@@ -728,7 +785,7 @@
         return {
             project_dir: projectDirInput.value.trim(),
             model: modelSelect.value || null,
-            terminal: selectedTerminal || null,
+            terminal: (selectedTerminal && selectedTerminal !== EMBEDDED_TERMINAL_ID) ? selectedTerminal : null,
             extra_args: [],
         };
     }
@@ -1468,6 +1525,31 @@
         }
         launching = true;
         updateActionButtons();
+        if (isEmbeddedTerminalSelected()) {
+            setStatus('正在内置终端中启动 ' + toolLabel() + '…');
+            try {
+                const session = await api('/api/terminal/sessions', {
+                    tool: activeTool,
+                    cwd: dir,
+                    model_id: modelSelect.value || null,
+                    proxy_enabled: Boolean(embeddedProxyToggle?.checked),
+                    cols: 120,
+                    rows: 36,
+                });
+                rememberRecentDir(dir);
+                const msg = '已在内置终端中启动 ' + toolLabel();
+                setStatus(msg, 'ok');
+                callbacks.openEmbeddedTerminal?.(session);
+            } catch (error) {
+                const msg = '启动失败：' + error.message;
+                setStatus(msg, 'error');
+                notify(msg);
+            } finally {
+                launching = false;
+                updateActionButtons();
+            }
+            return;
+        }
         setStatus('正在向 ' + terminalDisplayName() + ' 发送 ' + toolLabel() + ' 启动命令…');
         try {
             const result = await api(endpointBase() + '/launch', buildPayload());
@@ -1525,7 +1607,7 @@
     });
 
     projectDirInput.addEventListener('input', () => {
-        writeStorage(STORAGE_DIR_KEY, projectDirInput.value.trim());
+        persistProjectDirToBackend(projectDirInput.value.trim());
         renderRecentDirs();
         invalidatePlan();
         schedulePreview(240);
@@ -1551,6 +1633,10 @@
         );
         invalidatePlan();
         if (isRemoteTarget() || projectDirInput.value.trim()) void refreshPreview();
+    });
+
+    terminalSelect?.addEventListener('change', () => {
+        void selectTerminal(terminalSelect.value);
     });
 
     refreshTerminalsBtn.addEventListener('click', () => void loadTerminals(true));
@@ -1580,9 +1666,7 @@
             void loadTerminals(true);
             return;
         }
-        const activePill = terminalPills.querySelector('.terminal-pill[aria-pressed="true"]')
-            || terminalPills.querySelector('.terminal-pill:not(:disabled)');
-        activePill?.focus();
+        terminalSelect?.focus();
     });
 
     const savedDir = readStorage(STORAGE_DIR_KEY);
@@ -1620,6 +1704,7 @@
             updateActionButtons();
             if (!isRemoteTarget()) {
                 void loadTerminals(false);
+                void refreshEmbeddedProxyStatus();
             }
             if (isRemoteTarget() || projectDirInput.value.trim()) {
                 void refreshPreview();

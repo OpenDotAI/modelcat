@@ -23,7 +23,7 @@ asale-client-core = { path = "../../vendor/asale/core" }
 asale-protocol = { path = "../../vendor/asale/protocol" }
 anyhow = "1"
 async-trait = "0.1"
-axum = "0.7"
+axum = { version = "0.7", features = ["ws"] }
 base64 = "0.22"
 chacha20poly1305 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
@@ -34,6 +34,7 @@ flate2 = "1"
 futures-util = "0.3"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["service", "tokio"] }
+portable-pty = "0.8"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "socks"] }
 serde = { version = "1", features = ["derive"] }

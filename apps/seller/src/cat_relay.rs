@@ -484,6 +484,14 @@ pub(crate) fn sanitize_egress_user_error(raw: &str) -> String {
     trimmed.to_owned()
 }
 
+/// Snapshot of an active local CAT egress proxy listener (either embedded `sing-box` or local relay bridge).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveLocalProxy {
+    pub proxy_url: String,
+    pub region: Option<String>,
+    pub tier: Option<String>,
+}
+
 /// Manages cached local loopback HTTP proxy listeners backed by either
 /// embedded `sing-box` (`anytls`) or CAT relay WebSockets.
 pub struct CatRelayManager {
@@ -1229,6 +1237,105 @@ impl CatRelayManager {
             .filter(|entry| !entry.accept_task.is_finished())
             .count();
         wss_count + self.singbox.active_count()
+    }
+
+    /// Return the active local CAT egress HTTP proxy if one is currently running.
+    /// When `preferred_gateway` and `preferred_token` are supplied, strictly matches
+    /// live proxies bound to that `(gateway_url, token)` first so terminal traffic
+    /// never borrows a different account's override credentials.
+    pub fn active_local_proxy(&self) -> Option<ActiveLocalProxy> {
+        self.active_local_proxy_for(None, None)
+    }
+
+    pub fn active_local_proxy_for(
+        &self,
+        preferred_gateway: Option<&str>,
+        preferred_token: Option<&str>,
+    ) -> Option<ActiveLocalProxy> {
+        let filter: Option<(String, [u8; 32])> = match (preferred_gateway, preferred_token) {
+            (Some(gw), Some(tok)) => {
+                let tok_trimmed = tok.trim();
+                if tok_trimmed.is_empty() {
+                    None
+                } else {
+                    validate_gateway_url(gw).ok().map(|norm_gw| {
+                        let hash: [u8; 32] = Sha256::digest(tok_trimmed.as_bytes()).into();
+                        (norm_gw, hash)
+                    })
+                }
+            }
+            _ => None,
+        };
+
+        if let Some((ref gw, token_sha256)) = filter {
+            // 1. Check anytls_cache entries matching the user's global CAT credentials.
+            {
+                let guard = self.anytls_cache.lock().unwrap_or_else(|e| e.into_inner());
+                let mut matched_fallback: Option<ActiveLocalProxy> = None;
+                for (key, entry) in guard.iter() {
+                    if key.gateway_url == *gw
+                        && key.token_sha256 == token_sha256
+                        && self.singbox.is_proxy_url_alive(&entry.proxy_url)
+                    {
+                        if let Some(sb) = self.singbox.active_proxy_snapshot_for_url(&entry.proxy_url) {
+                            let is_dedicated = sb.tier.eq_ignore_ascii_case("dedicated");
+                            let candidate = ActiveLocalProxy {
+                                proxy_url: sb.proxy_url,
+                                region: (!sb.region.trim().is_empty()).then_some(sb.region).or_else(|| key.region.clone()),
+                                tier: (!sb.tier.trim().is_empty()).then_some(sb.tier),
+                            };
+                            if is_dedicated {
+                                return Some(candidate);
+                            }
+                            if matched_fallback.is_none() {
+                                matched_fallback = Some(candidate);
+                            }
+                        }
+                    }
+                }
+                if matched_fallback.is_some() {
+                    return matched_fallback;
+                }
+            }
+            // 2. Check live WSS relay bridges matching the user's global CAT credentials.
+            {
+                let guard = self.bridges.lock().unwrap_or_else(|e| e.into_inner());
+                for (key, entry) in guard.iter() {
+                    if key.gateway_url == *gw
+                        && key.token_sha256 == token_sha256
+                        && !entry.accept_task.is_finished()
+                    {
+                        return Some(ActiveLocalProxy {
+                            proxy_url: entry.proxy_url.clone(),
+                            region: key.region.clone(),
+                            tier: Some("shared".to_owned()),
+                        });
+                    }
+                }
+            }
+            return None;
+        }
+
+        if let Some(sb) = self.singbox.active_proxy_snapshot() {
+            let region = (!sb.region.trim().is_empty()).then_some(sb.region);
+            let tier = (!sb.tier.trim().is_empty()).then_some(sb.tier);
+            return Some(ActiveLocalProxy {
+                proxy_url: sb.proxy_url,
+                region,
+                tier,
+            });
+        }
+        let guard = self.bridges.lock().unwrap_or_else(|e| e.into_inner());
+        for (key, entry) in guard.iter() {
+            if !entry.accept_task.is_finished() {
+                return Some(ActiveLocalProxy {
+                    proxy_url: entry.proxy_url.clone(),
+                    region: key.region.clone(),
+                    tier: Some("shared".to_owned()),
+                });
+            }
+        }
+        None
     }
 
     /// Gracefully stop all local CAT relay listeners, embedded `sing-box` instances, and active tunnel tasks.

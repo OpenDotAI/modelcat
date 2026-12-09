@@ -820,6 +820,14 @@ impl SingBoxKey {
     }
 }
 
+/// Snapshot of an active local `sing-box` proxy instance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveSingBoxProxy {
+    pub proxy_url: String,
+    pub region: String,
+    pub tier: String,
+}
+
 /// Running embedded `sing-box` child process and its private `0600` config file.
 pub struct SingBoxInstance {
     child: Child,
@@ -829,6 +837,7 @@ pub struct SingBoxInstance {
     mode: EngineMode,
     seat_id: String,
     region: String,
+    tier: String,
 }
 
 impl SingBoxInstance {
@@ -850,6 +859,10 @@ impl SingBoxInstance {
 
     pub fn region(&self) -> &str {
         &self.region
+    }
+
+    pub fn tier(&self) -> &str {
+        &self.tier
     }
 
     pub fn config_path(&self) -> &Path {
@@ -1103,6 +1116,45 @@ impl SingBoxManager {
         count
     }
 
+    /// Return metadata for a live `sing-box` local proxy instance if one is running.
+    /// Prefers `"dedicated"` tier seats when multiple instances are active.
+    pub fn active_proxy_snapshot(&self) -> Option<ActiveSingBoxProxy> {
+        let mut guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fallback: Option<ActiveSingBoxProxy> = None;
+        for inst in guard.values_mut() {
+            if !inst.is_alive() {
+                continue;
+            }
+            let snap = ActiveSingBoxProxy {
+                proxy_url: inst.proxy_url(),
+                region: inst.region.clone(),
+                tier: inst.tier.clone(),
+            };
+            if inst.tier.eq_ignore_ascii_case("dedicated") {
+                return Some(snap);
+            }
+            if fallback.is_none() {
+                fallback = Some(snap);
+            }
+        }
+        fallback
+    }
+
+    /// Return metadata for a specific live `sing-box` instance matching `proxy_url`.
+    pub fn active_proxy_snapshot_for_url(&self, proxy_url: &str) -> Option<ActiveSingBoxProxy> {
+        let mut guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
+        for inst in guard.values_mut() {
+            if inst.proxy_url() == proxy_url && inst.is_alive() {
+                return Some(ActiveSingBoxProxy {
+                    proxy_url: inst.proxy_url(),
+                    region: inst.region.clone(),
+                    tier: inst.tier.clone(),
+                });
+            }
+        }
+        None
+    }
+
     /// Return paths of active temp config files (useful for diagnostics and tests).
     pub fn active_config_paths(&self) -> Vec<PathBuf> {
         let mut guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
@@ -1279,6 +1331,7 @@ async fn spawn_singbox_instance(
         mode,
         seat_id: profile.seat_id.clone(),
         region: profile.region.clone(),
+        tier: profile.tier.clone(),
     };
 
     let deadline = Instant::now() + SINGBOX_READY_TIMEOUT;
