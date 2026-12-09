@@ -3867,6 +3867,7 @@
                             protocol: connection.protocol,
                             wire: model.wire || 'chat_completions',
                             catSource: model.source || 'market_paid',
+                            cliModel: model.cli_model || '',
                         };
                     }
                     return {
@@ -3875,6 +3876,7 @@
                         label: model.name + ' · ' + connection.label,
                         protocol: connection.protocol,
                         wire: connection.wire || '',
+                        cliModel: model.cli_model || '',
                     };
                 }
             }

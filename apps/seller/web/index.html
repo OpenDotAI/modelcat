@@ -3,7 +3,46 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ModelCat</title>
-<link rel="stylesheet" href="workspace.css?v=ux30">
+<script>
+(() => {
+    const mq = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+    let currentMode = 'system';
+    const apply = (theme, mode) => {
+        if (mode === 'light' || mode === 'dark' || mode === 'system') currentMode = mode;
+        const resolved = theme === 'light' || theme === 'dark'
+            ? theme
+            : (currentMode === 'light' || currentMode === 'dark'
+                ? currentMode
+                : (mq && mq.matches ? 'dark' : 'light'));
+        document.documentElement.dataset.theme = resolved;
+        try { localStorage.setItem('modelcat.appearance', currentMode); } catch {}
+        window.modelcatTerminal?.applyTheme?.();
+        window.dispatchEvent(new CustomEvent('modelcat-theme-change', { detail: { mode: currentMode, theme: resolved } }));
+    };
+    window.modelcatApplyTheme = apply;
+    const qp = new URLSearchParams(location.search).get('theme');
+    if (qp === 'light' || qp === 'dark') {
+        currentMode = qp;
+        document.documentElement.dataset.theme = qp;
+    } else {
+        let stored = 'system';
+        try {
+            const raw = localStorage.getItem('modelcat.appearance');
+            if (raw === 'light' || raw === 'dark' || raw === 'system') stored = raw;
+        } catch {}
+        currentMode = stored;
+        const resolved = stored === 'light' || stored === 'dark'
+            ? stored
+            : (mq && mq.matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = resolved;
+    }
+    mq?.addEventListener?.('change', () => {
+        if (currentMode === 'system') apply(null, 'system');
+    });
+})();
+</script>
+<link rel="stylesheet" href="workspace.css?v=ux34">
+<link rel="stylesheet" href="vendor/xterm/xterm.css?v=1">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <script>
 window.MODELCAT_BASE_PATH = (() => {
@@ -20,7 +59,7 @@ window.modelcatApiUrl = (path) => {
 <body class="workspace">
 <div id="standalone-docking" class="docking-overlay" data-docking="idle" data-docking-scope="window" aria-label="正在启动工作区" hidden></div>
 <aside class="sidebar" data-shell="guest"></aside>
-<script src="navigation.js?v=ux4"></script>
+<script src="navigation.js?v=ux7"></script>
 <main class="workspace-main">
 <header class="page-heading">
     <h1 id="page-title" tabindex="-1">概览</h1>
@@ -640,22 +679,106 @@ window.modelcatApiUrl = (path) => {
         </section>
     </div>
     <div id="connection-list"></div>
+
+    <!-- Client Access & Interactive Model Debugging (co-located under 上游连接) -->
+    <section class="local-access" aria-labelledby="local-access-title">
+        <h2 class="section-title" id="local-access-title" data-icon="terminal">客户端接入与模型调试</h2>
+        <p>选择任意已配置的模型进行实时流式调试，或将下列参数填入本机客户端的模型设置。</p>
+        <div class="local-model-row">
+            <label for="model-picker-trigger">模型</label>
+            <div class="model-picker">
+                <select id="local-model" hidden aria-label="所选模型"></select>
+                <button id="model-picker-trigger" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="model-picker-panel" disabled>暂无可用模型</button>
+                <div id="model-picker-panel" role="dialog" aria-label="选择模型" hidden>
+                    <input id="model-picker-search" type="search" placeholder="搜索模型或连接" aria-label="搜索模型或连接" autocomplete="off">
+                    <div id="model-picker-results"></div>
+                </div>
+            </div>
+            <button type="button" id="local-test" data-icon="play" aria-haspopup="dialog" disabled>测试模型</button>
+            <button type="button" id="local-setup" hidden>添加连接</button>
+        </div>
+        <dl class="connection-rows">
+            <div><dt id="local-api-label">接口地址</dt><dd><code id="local-api"></code></dd><dd><button class="icon-button" id="copy-address" data-icon="copy" aria-label="复制接口地址" title="复制接口地址"></button></dd></div>
+            <div><dt>模型 ID</dt><dd><code id="local-model-id"></code></dd><dd><button class="icon-button" id="copy-model" data-icon="copy" aria-label="复制模型 ID" title="复制模型 ID"></button></dd></div>
+            <div><dt>API Key</dt><dd><code id="local-api-key" aria-label="工作区密钥，已隐藏">••••••••</code></dd><dd class="local-key-actions"><button id="toggle-local-key" type="button" class="quiet-button icon-button" data-icon="eye" aria-label="显示 API Key" title="显示 API Key" aria-controls="local-api-key"></button><button class="icon-button" id="copy-key" data-icon="copy" aria-label="复制工作区密钥" title="复制工作区密钥"></button></dd></div>
+        </dl>
+    </section>
 </section>
 
 <!-- ======================================================================
-     TAB 3: 网络设置 (CAT Egress Proxy, CAT Private Bridge, Buyer Wallet & Local Proxy)
+     TAB 2.5: 防封专线 (Standalone Web Mode Egress Panel — Unified Minimalist Card)
+     ====================================================================== -->
+<section id="egress-page" class="egress-standalone-page" data-tab-pane="egress" aria-label="防封专线" hidden>
+    <div class="egress-card egress-standalone-card" id="cat-egress-panel" data-mode="idle">
+        <div class="egress-card-head">
+            <div class="egress-head-main">
+                <span id="cat-egress-status-dot" class="egress-status-dot" data-tone="idle" aria-hidden="true"></span>
+                <h2 class="egress-primary-title" id="cat-egress-title">防封专线</h2>
+                <output id="cat-egress-seat-badge" class="egress-seat-pill" data-tone="idle">未连接</output>
+                <span class="inline-info-tip" id="cat-egress-info-tip" tabindex="0" role="button" data-tooltip="默认自动启动；共享专线仅放行 AI 域名，独享支持全局" aria-label="默认自动启动；共享专线仅放行 AI 域名，独享支持全局">
+                    <svg class="inline-info-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true" focusable="false">
+                        <circle cx="8" cy="8" r="6.5" stroke="currentColor" stroke-width="1.35"></circle>
+                        <circle cx="8" cy="5.1" r=".85" fill="currentColor"></circle>
+                        <path d="M8 7.4v3.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"></path>
+                    </svg>
+                </span>
+            </div>
+            <div class="egress-head-actions">
+                <a id="cat-egress-manage-link" class="quiet-button egress-action-btn" href="https://token.opendot.pro/market?view=buyer&tab=egress" target="_blank" rel="noopener noreferrer">管理 ↗</a>
+                <button type="button" id="cat-egress-seat-check-btn" class="quiet-button egress-action-btn" data-icon="refresh" disabled><span class="btn-label">检测</span></button>
+            </div>
+        </div>
+
+        <div id="cat-egress-alert-bar" class="egress-alert-bar" hidden>
+            <span id="cat-egress-seat-summary" class="egress-alert-text">配置 CAT API Key 后自动启用防封专线</span>
+            <button type="button" id="cat-egress-goto-network" class="egress-inline-link" hidden>前往网络设置 →</button>
+        </div>
+        <p id="cat-egress-seat-conflict" class="host-egress-seat-conflict" role="note" hidden></p>
+
+        <div class="egress-kv-list" id="cat-egress-seat-row" data-mode="idle">
+            <div class="egress-kv-row" id="cat-egress-exit-row">
+                <span class="egress-kv-label">出口</span>
+                <div class="egress-kv-value egress-exit-value">
+                    <span id="cat-egress-seat-check" class="egress-exit-text" role="status">点击「检测」验证出口</span>
+                    <span id="cat-egress-telemetry" class="egress-telemetry-text" hidden></span>
+                </div>
+            </div>
+            <div class="egress-kv-row" id="cat-egress-regions-row" hidden>
+                <span class="egress-kv-label">节点</span>
+                <div class="egress-kv-value egress-regions-inline">
+                    <div id="cat-relay-regions-pills" class="cat-region-pills" aria-live="polite"></div>
+                    <button type="button" id="cat-relay-probe-regions" class="quiet-button icon-button egress-copy-btn" data-icon="refresh" aria-label="刷新节点" title="刷新节点"></button>
+                </div>
+            </div>
+            <div class="egress-kv-row" id="cat-egress-proxy-row">
+                <span class="egress-kv-label">本机代理</span>
+                <div class="egress-kv-value egress-proxy-inline">
+                    <span id="cat-egress-proxy-badge" class="egress-proxy-state" data-tone="idle">
+                        <span class="egress-proxy-dot" aria-hidden="true"></span>
+                        <span class="egress-proxy-state-text">未启动</span>
+                    </span>
+                    <code id="cat-egress-proxy-url" class="egress-proxy-url" hidden></code>
+                    <button type="button" id="cat-egress-proxy-copy" class="quiet-button icon-button egress-copy-btn" data-icon="copy" aria-label="复制代理地址" title="复制" hidden></button>
+                </div>
+            </div>
+        </div>
+    </div>
+</section>
+
+<!-- ======================================================================
+     TAB 3: 网络设置 (CAT Credentials, Private Bridge, Buyer Wallet & Local Proxy)
      ====================================================================== -->
 <section id="network-preferences" data-tab-pane="network" hidden>
     <a class="prefs-back" data-host-link hidden href="tauri://localhost/vm.html?page=settings">‹ 返回设置</a>
     <div class="net-group" id="cat-relay-settings-card">
         <div class="cat-settings-head">
-            <h2 class="section-title" data-icon="shield">CAT 海外防封出口（网络代理）</h2>
+            <h2 class="section-title" data-icon="shield">CAT 网关与 API Key</h2>
             <output id="cat-relay-status-badge" class="state-badge" data-state="idle">正在检查</output>
         </div>
-        <p class="field-hint settings-subintro">为本地工具与订阅账号提供干净稳定的海外防封出口代理，严格锁区防漏 IP。</p>
+        <p class="field-hint settings-subintro">配置 CAT API Key 后，左侧「防封专线」、CAT 平台模型与余额同步将自动就绪。</p>
         <form id="cat-relay-settings-form" class="net-box">
             <label class="net-row" for="cat-relay-gateway-input">
-                <span>CAT 网关地址<small id="cat-relay-gateway-hint">全局 CAT 海外防封出口网关，留空默认使用已绑定节点网关或 https://token.opendot.pro。</small></span>
+                <span>CAT 网关地址<small id="cat-relay-gateway-hint">全局 CAT 网关地址，留空默认使用已绑定节点网关或 https://token.opendot.pro。</small></span>
                 <input id="cat-relay-gateway-input" type="url" placeholder="https://token.opendot.pro" autocomplete="off" autocapitalize="none" spellcheck="false">
             </label>
             <div class="net-row">
@@ -665,37 +788,17 @@ window.modelcatApiUrl = (path) => {
                     <button type="button" id="cat-relay-key-toggle" class="quiet-button icon-button secret-toggle" data-icon="eye" aria-controls="cat-relay-key-input" aria-pressed="false" aria-label="显示 CAT API Key" title="显示 CAT API Key" hidden disabled></button>
                 </div>
             </div>
-            <div class="net-row cat-regions-summary-row">
-                <div>
-                    <span>在线出口区域</span>
-                    <small id="cat-relay-regions-hint">实时发现网关当前在线的海外防封出口区域，账号配置仅显示实际在线区域。</small>
-                </div>
-                <div id="cat-relay-regions-pills" class="cat-region-pills" aria-live="polite">
-                    <span class="cat-region-empty">尚未检测</span>
-                </div>
-            </div>
             <div class="net-row cat-settings-actions-row">
                 <span id="cat-relay-save-status" class="muted cat-save-status" role="status"></span>
                 <div class="controls">
-                    <button type="button" id="cat-relay-probe-regions" class="quiet-button" data-icon="refresh">检测在线区域</button>
                     <button type="button" id="cat-relay-clear-key" class="quiet-button" hidden>清除 Key</button>
                     <button type="submit" id="cat-relay-save-btn" class="primary" disabled>保存配置</button>
                 </div>
             </div>
         </form>
-        <div class="host-egress-seat-row" id="cat-egress-seat-row" data-mode="idle">
-            <div class="host-egress-seat-main">
-                <div class="host-egress-seat-head">
-                    <span class="settings-row-label">专属防封出口状态</span>
-                    <output id="cat-egress-seat-badge" class="egress-seat-pill" data-tone="idle">尚未检测</output>
-                </div>
-                <p id="cat-egress-seat-summary" class="field-hint host-egress-seat-summary">配置 CAT 网关与凭据后将自动识别专属防封出口状态。</p>
-                <p id="cat-egress-seat-check" class="host-egress-seat-check" role="status" hidden></p>
-                <p id="cat-egress-seat-conflict" class="host-egress-seat-conflict" role="note" hidden></p>
-            </div>
-            <div class="host-egress-seat-actions">
-                <button type="button" id="cat-egress-seat-check-btn" class="quiet-button" data-icon="refresh" disabled>检测出口</button>
-            </div>
+        <div class="settings-egress-redirect" id="network-egress-redirect">
+            <span class="settings-egress-redirect-text">AI 防封专线已独立至左侧「防封专线」菜单</span>
+            <button type="button" id="network-goto-egress" class="egress-inline-link">前往防封专线 →</button>
         </div>
     </div>
 
@@ -954,12 +1057,11 @@ window.modelcatApiUrl = (path) => {
                     Claude Code <span class="tool-badge-sub">Anthropic</span>
                 </button>
             </div>
-            <span class="zero-mutation-tag" data-icon="shield" title="仅在本次终端会话中通过环境变量注入 ModelCat 端点与会话凭据，绝不修改本机 ~/.gemini、~/.codex 或 ~/.claude 全局配置">零配置入侵 · 会话级注入</span>
         </div>
 
-        <p id="launcher-remote-notice" class="launcher-remote-notice" role="status" hidden>当前连接远程节点：请点击「复制托管命令」并在本机终端运行</p>
+        <p id="launcher-remote-notice" class="launcher-remote-notice" role="status" hidden>当前连接远程节点：请点击「复制命令」并在本机终端运行</p>
 
-        <div class="launcher-fields">
+        <div class="launcher-fields launcher-fields-compact">
             <div class="form-field">
                 <label for="launcher-project-dir" data-icon="folder">项目目录</label>
                 <div class="launcher-dir-row">
@@ -969,35 +1071,49 @@ window.modelcatApiUrl = (path) => {
                 <div id="launcher-recent-dirs" class="recent-chips" hidden></div>
             </div>
 
-            <div class="form-field">
-                <div class="field-label-row">
-                    <label for="launcher-model" class="field-label" data-icon="models">模型</label>
-                    <small id="launcher-model-hint" class="muted launcher-model-hint">多号池自动故障切换</small>
+            <div class="launcher-model-terminal-grid">
+                <div class="form-field">
+                    <div class="field-label-row">
+                        <label for="launcher-model" class="field-label" data-icon="models">模型</label>
+                        <small id="launcher-model-hint" class="muted launcher-model-hint"></small>
+                    </div>
+                    <span class="choice-menu launcher-model-row">
+                        <select id="launcher-model" aria-label="启动模型">
+                            <option value="">自动（使用 AGY 默认模型）</option>
+                        </select>
+                    </span>
                 </div>
-                <span class="choice-menu launcher-model-row">
-                    <select id="launcher-model" aria-label="启动模型">
-                        <option value="">自动（使用 AGY 默认模型）</option>
-                    </select>
-                </span>
-                <div id="launcher-empty-cta" class="launcher-empty-callout" hidden>
-                    <span id="launcher-empty-text">尚未配置 AGY 账号</span>
-                    <button type="button" id="launcher-empty-btn" class="primary">去添加 AGY 账号 →</button>
+
+                <div class="form-field" id="launcher-terminal-field">
+                    <div class="field-label-row">
+                        <label for="launcher-terminal-select" class="field-label" data-icon="terminal">终端</label>
+                        <button type="button" class="quiet-button launcher-refresh-icon" id="launcher-refresh-terminals" data-icon="refresh" title="刷新已安装外部终端" aria-label="刷新外部终端" hidden></button>
+                    </div>
+                    <span class="choice-menu launcher-terminal-row" title="选择启动目标终端（默认使用 ModelCat 内置终端）">
+                        <select id="launcher-terminal-select" aria-label="选择终端">
+                            <option value="embedded">内置终端</option>
+                        </select>
+                    </span>
                 </div>
             </div>
 
-            <div class="form-field" id="launcher-terminal-field">
-                <div class="field-label-row">
-                    <span class="field-label" data-icon="terminal">终端</span>
-                    <button type="button" class="quiet-button" id="launcher-refresh-terminals" data-icon="refresh">刷新</button>
-                </div>
-                <div id="launcher-terminal-pills" class="terminal-pills" role="group" aria-label="选择终端"></div>
+            <div id="launcher-empty-cta" class="launcher-empty-callout" hidden>
+                <span id="launcher-empty-text">尚未配置 AGY 账号</span>
+                <button type="button" id="launcher-empty-btn" class="primary">去添加 AGY 账号 →</button>
             </div>
         </div>
 
         <div class="launcher-cta-row">
-            <button type="button" class="primary launcher-launch-btn" id="launcher-launch-btn" data-icon="play" disabled>启动 AGY</button>
-            <button type="button" class="launcher-copy-btn" id="launcher-copy-btn" data-icon="copy" disabled>复制托管命令</button>
-            <span id="launcher-status" class="launcher-status" role="status"></span>
+            <div class="launcher-cta-primary-group">
+                <button type="button" class="primary launcher-launch-btn" id="launcher-launch-btn" data-icon="play" disabled>启动 AGY</button>
+                <button type="button" class="quiet-button launcher-copy-btn" id="launcher-copy-btn" data-icon="copy" disabled>复制命令</button>
+                <span id="launcher-status" class="launcher-status" role="status"></span>
+            </div>
+            <label id="launcher-embedded-proxy-box" class="launcher-proxy-inline" for="launcher-embedded-proxy" title="默认仅 AI 模型流量经 ModelCat 走防封专线，git/npm 等走本机网络；开启后自动拉起本地防封专线并注入 HTTP_PROXY（共享专线仅放行 AI 域名，独享支持全局）" hidden>
+                <input id="launcher-embedded-proxy" type="checkbox" switch role="switch" aria-label="终端走防封代理">
+                <span>终端代理</span>
+                <output id="launcher-embedded-proxy-badge" class="launcher-proxy-pill" data-state="idle" hidden></output>
+            </label>
         </div>
 
         <div class="launcher-footer">
@@ -1027,7 +1143,7 @@ window.modelcatApiUrl = (path) => {
                     <span class="launcher-cmd-prompt" aria-hidden="true">&gt;_</span>
                     <code id="launcher-preview-code"></code>
                     <div class="launcher-cmd-actions">
-                        <button type="button" class="launcher-cmd-icon-btn" id="launcher-inline-copy" data-icon="copy" aria-label="复制托管命令" title="复制托管命令"></button>
+                        <button type="button" class="launcher-cmd-icon-btn" id="launcher-inline-copy" data-icon="copy" aria-label="复制命令" title="复制命令"></button>
                         <button type="button" class="launcher-cmd-expand-btn" id="launcher-cmd-expand" aria-expanded="false">展开</button>
                     </div>
                 </div>
@@ -1036,28 +1152,39 @@ window.modelcatApiUrl = (path) => {
     </section>
 </div>
 
-<!-- Original Handcrafted Local Access & Interactive Model Trial Trigger -->
-<section class="local-access" aria-labelledby="local-access-title" data-tab-pane="local" hidden>
-    <h2 class="section-title" id="local-access-title" data-icon="terminal">客户端接入与模型调试</h2>
-    <p>选择任意已配置的模型进行实时流式调试，或将下列参数填入本机客户端的模型设置。</p>
-    <div class="local-model-row">
-        <label for="model-picker-trigger">模型</label>
-        <div class="model-picker">
-            <select id="local-model" hidden aria-label="所选模型"></select>
-            <button id="model-picker-trigger" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="model-picker-panel" disabled>暂无可用模型</button>
-            <div id="model-picker-panel" role="dialog" aria-label="选择模型" hidden>
-                <input id="model-picker-search" type="search" placeholder="搜索模型或连接" aria-label="搜索模型或连接" autocomplete="off">
-                <div id="model-picker-results"></div>
-            </div>
+<!-- ======================================================================
+     TAB 8: 终端 (Built-in Multi-Tab Interactive PTY Terminal)
+     ====================================================================== -->
+<section class="terminal-workspace" id="terminal-workspace" data-tab-pane="terminal" aria-label="内置多标签终端" hidden>
+    <header id="term-tabbar" class="term-tabbar" hidden>
+        <div id="term-tab-list" class="term-tab-list" role="tablist" aria-label="终端会话标签"></div>
+        <div class="term-tabbar-actions">
+            <button type="button" id="term-new-shell" class="quiet-button icon-button term-new-btn" data-icon="plus" title="新建 Shell 会话" aria-label="新建 Shell 会话"></button>
         </div>
-        <button type="button" id="local-test" data-icon="play" aria-haspopup="dialog" disabled>测试模型</button>
-        <button type="button" id="local-setup" data-open-tab="models" hidden>配置模型</button>
+    </header>
+    <p id="term-status-banner" class="term-status-banner" role="status" hidden></p>
+    <div id="term-infobar" class="term-infobar" hidden>
+        <div class="term-info-meta">
+            <code id="term-info-cwd" class="term-info-cwd">—</code>
+            <span id="term-info-model" class="term-info-pill" hidden></span>
+            <span id="term-info-proxy-badge" class="term-info-pill term-info-proxy" data-mode="direct" title="仅 AI 走 ModelCat 网关">本机直连</span>
+        </div>
+        <div class="term-info-actions">
+            <button type="button" id="term-action-restart" class="quiet-button" data-icon="restart">重启</button>
+            <button type="button" id="term-action-clear" class="quiet-button">清屏</button>
+            <button type="button" id="term-action-close" class="quiet-button term-action-close">关闭</button>
+        </div>
     </div>
-    <dl class="connection-rows">
-        <div><dt id="local-api-label">接口地址</dt><dd><code id="local-api"></code></dd><dd><button class="icon-button" id="copy-address" data-icon="copy" aria-label="复制接口地址" title="复制接口地址"></button></dd></div>
-        <div><dt>模型 ID</dt><dd><code id="local-model-id"></code></dd><dd><button class="icon-button" id="copy-model" data-icon="copy" aria-label="复制模型 ID" title="复制模型 ID"></button></dd></div>
-        <div><dt>API Key</dt><dd><code id="local-api-key" aria-label="工作区密钥，已隐藏">••••••••</code></dd><dd class="local-key-actions"><button id="toggle-local-key" type="button" class="quiet-button icon-button" data-icon="eye" aria-label="显示 API Key" title="显示 API Key" aria-controls="local-api-key"></button><button class="icon-button" id="copy-key" data-icon="copy" aria-label="复制工作区密钥" title="复制工作区密钥"></button></dd></div>
-    </dl>
+    <div id="term-empty" class="term-empty">
+        <div class="term-empty-icon" data-icon="terminal" aria-hidden="true"></div>
+        <h3>尚未打开终端会话</h3>
+        <p class="muted">可在「启动器」一键启动 Codex / Claude Code / AGY，或直接新建交互式终端。</p>
+        <div class="controls">
+            <button type="button" id="term-empty-open-launcher" class="primary" data-icon="play">前往启动器</button>
+            <button type="button" id="term-empty-new-shell" class="quiet-button" data-icon="plus">新建终端</button>
+        </div>
+    </div>
+    <div id="term-stage" class="term-stage" hidden></div>
 </section>
 
 <!-- Original Handcrafted Interactive Model Trial Drawer (Cat Stride + Animated Route + Metrics + Streaming) -->
@@ -1150,10 +1277,14 @@ window.modelcatApiUrl = (path) => {
 </dialog>
 
 <script src="drawer.js?v=ux3"></script>
-<script src="request-history.js?v=ux6"></script>
+<script src="request-history.js?v=ux7"></script>
 <script src="visuals.js?v=ux8"></script>
-<script src="connections.js?v=ux21"></script>
-<script src="launcher.js?v=ux10"></script>
+<script src="connections.js?v=ux22"></script>
+<script src="launcher.js?v=ux14"></script>
+<script src="vendor/xterm/xterm.js?v=1"></script>
+<script src="vendor/xterm/addon-fit.js?v=1"></script>
+<script src="vendor/xterm/addon-web-links.js?v=1"></script>
+<script src="terminal.js?v=ux4"></script>
 <script>
 const $ = s => document.querySelector(s);
 let token = sessionStorage.getItem('node-token') || '';
@@ -1170,6 +1301,7 @@ const pageParams = new URLSearchParams(location.search);
 const inDesktop = pageParams.get('desktop') === '1';
 const embedded = inDesktop && pageParams.get('embedded') === '1' && parent !== window;
 let reportedReady = false;
+let workspaceHidden = false;
 let currentPage;
 let softwareUpdateReport = null;
 let softwareUpdateChecking = false;
@@ -1423,6 +1555,7 @@ function api(path, body, signal, readResponse) {
     return apiRequest(body ? 'POST' : 'GET', path, body, signal, readResponse);
 }
 api.put = (path, body, signal) => apiRequest('PUT', path, body, signal);
+api.delete = (path, signal) => apiRequest('DELETE', path, undefined, signal);
 
 const gatewayNames = { unbound: '未绑定', connecting: '连接中', reconnecting: '重连中', online: '已连接', drained: '已停止' };
 let runtimeHealth = {};
@@ -1546,6 +1679,7 @@ let lastOverviewCatSyncAt = 0;
 window.addEventListener('modelcat-runtime', event => {
     runtimeHealth = event.detail;
     window.modelcatLauncher?.setHostMode?.(runtimeHealth?.target_mode || '');
+    window.modelcatTerminal?.setRemoteMode?.(isRemoteTarget());
     syncRemoteTargetCopy();
     updateStopCoreLink();
     renderWorkspaceRuntime();
@@ -1868,10 +2002,10 @@ function renderLocalModels(models, aliases = {}) {
     for (const option of list.options) {
         const choice = window.modelcatConnections.choice(option.value);
         if (choice?.protocol === 'cat_platform') {
-            option.dataset.clientId = option.value;
+            option.dataset.clientId = choice.cliModel || option.value;
         } else {
             option.dataset.clientId = publicIds.get(option.value)
-                || (choice?.name && pooledNames.has(choice.name) ? choice.name : option.value);
+                || (choice?.name && pooledNames.has(choice.name) ? choice.name : (choice?.cliModel || option.value));
         }
     }
     window.modelcatConnections.updateTrialModel();
@@ -1940,6 +2074,9 @@ $('#copy-key').onclick = event => copyAccessValue(event.currentTarget, async () 
     const result = await api('/api/local-key');
     await navigator.clipboard.writeText(result.key);
 });
+$('#local-setup')?.addEventListener('click', event => {
+    window.modelcatConnections.openAdd('picker', event.currentTarget);
+});
 
 function syncWarmupPlacement(s) {
     const warmupCard = $('#seller-warmup');
@@ -1959,7 +2096,10 @@ $('#unlock-form').onsubmit = e => {
     syncUnlockTokenToggle();
     sessionStorage.setItem('node-token', token);
     refresh().catch(err => notify(err.message));
-    if (currentPage === 'network') void loadCatRelaySettings(true);
+    if (currentPage === 'network' || currentPage === 'egress') {
+        void loadCatRelaySettings(true);
+        if (currentPage === 'egress') void loadStandaloneEgressProxyStatus();
+    }
 };
 
 function currentRange() {
@@ -2249,59 +2389,81 @@ function renderCatRelayConfigCard(cfg) {
     if (clearBtn) clearBtn.hidden = !cfg.has_api_key;
     syncCatRelayKeyToggle();
     updateCatRelaySaveButton();
+    updateCatEgressManageLink(cfg.effective_gateway_url || cfg.gateway_url || '');
     if (typeof cfg.private_bridge_paused === 'boolean') {
         renderCatLocalBridgeState(cfg);
     }
 }
 
+let catEgressRegionsState = null;
+let catEgressLastCheckText = '';
+let catEgressLastCheckTone = '';
+let catEgressProxyWarmupTimer = 0;
+let catEgressProxyWarmupAttempts = 0;
+
+function clearCatEgressProxyWarmupTimer() {
+    clearTimeout(catEgressProxyWarmupTimer);
+    catEgressProxyWarmupTimer = 0;
+}
+
+function resolveCatActiveStandardRegionLabel() {
+    const res = catEgressRegionsState;
+    if (!res?.ok || !res.enabled || !Array.isArray(res.regions) || res.regions.length === 0) return '';
+    const defId = String(res.default_region || '').trim();
+    const chosen = (defId && res.regions.find(r => r && r.id === defId)) || res.regions[0];
+    if (!chosen) return '';
+    return formatCatEgressRegionLabel(chosen.id) || String(chosen.label || chosen.id || '').toUpperCase();
+}
+
 function renderCatRelayRegionsPills(res) {
+    catEgressRegionsState = res || null;
+    const row = $('#cat-egress-regions-row');
     const pills = $('#cat-relay-regions-pills');
-    const hint = $('#cat-relay-regions-hint');
     if (!pills) return;
     pills.replaceChildren();
 
-    if (!res) {
-        const span = Object.assign(document.createElement('span'), {
-            className: 'cat-region-empty',
-            textContent: '尚未检测',
-        });
-        pills.append(span);
+    const syncStandardTitle = () => {
+        if (catEgressProfile?.mode === 'wss_relay' || catEgressProfile?.mode === 'standard') {
+            renderCatEgressProfile(catEgressProfile);
+        }
+    };
+
+    if (!res || (!res.ok && !res.configured)) {
+        if (row) row.hidden = true;
+        syncStandardTitle();
         return;
     }
     if (!res.ok) {
+        if (row) row.hidden = false;
         const span = Object.assign(document.createElement('span'), {
-            className: 'cat-region-empty' + (res.configured ? ' is-error' : ''),
-            textContent: res.error || (res.configured ? '检测失败' : '请先配置全局 CAT 凭据'),
+            className: 'cat-region-empty is-error',
+            textContent: '节点列表暂不可用',
         });
         pills.append(span);
-        if (hint) hint.textContent = res.configured ? ('网关 ' + (res.gateway_url || '') + ' 区域检测未通过。') : '配置全局 API Key 或绑定同一 CAT 网关节点后即可发现可用区域。';
+        syncStandardTitle();
         return;
     }
     const regions = Array.isArray(res.regions) ? res.regions : [];
     if (!res.enabled || regions.length === 0) {
+        if (row) row.hidden = false;
         const span = Object.assign(document.createElement('span'), {
             className: 'cat-region-empty',
-            textContent: '网关当前暂无在线出口区域',
+            textContent: '暂无在线节点',
         });
         pills.append(span);
-        if (hint) hint.textContent = '网关 ' + res.gateway_url + ' 已连通，但目前没有在线的托管出口节点。';
+        syncStandardTitle();
         return;
     }
+    if (row) row.hidden = false;
     for (const region of regions) {
         const isDefault = Boolean(res.default_region && region.id === res.default_region);
         const pill = document.createElement('span');
         pill.className = 'cat-region-pill' + (isDefault ? ' is-default' : '');
-        const rawLabel = String(region.label || region.id || '');
-        const labelText = rawLabel
-            ? rawLabel.replace(/\(([a-z]{2,4})\)/g, (_, code) => '(' + code.toUpperCase() + ')')
-            : '';
-        const countText = Number.isFinite(region.count) ? (' · ' + region.count + ' 条可用') : '';
-        pill.textContent = labelText + countText + (isDefault ? ' (默认)' : '');
+        const rawLabel = formatCatEgressRegionLabel(region.id) || String(region.label || region.id || '');
+        pill.textContent = rawLabel.replace(/\(([a-z]{2,4})\)/g, (_, code) => '(' + code.toUpperCase() + ')');
         pills.append(pill);
     }
-    if (hint) {
-        hint.textContent = '已从 ' + res.gateway_url + ' 发现 ' + regions.length + ' 个在线区域。';
-    }
+    syncStandardTitle();
 }
 
 async function probeCatRelaySettingsRegions(explicitGateway = '') {
@@ -2337,14 +2499,124 @@ function formatCatEgressRegionLabel(code) {
     return map[key] || (key ? key.toUpperCase() : '');
 }
 
+function resolveCatEgressGatewayBase(explicitGateway = '') {
+    const candidates = [
+        explicitGateway,
+        $('#cat-relay-gateway-input')?.value,
+        catRelaySettingsState?.effective_gateway_url,
+        catAccountSummary?.gateway_url,
+    ];
+    for (const raw of candidates) {
+        const candidate = String(raw || '').trim().replace(/\/+$/, '');
+        if (!candidate || !/^https?:\/\//i.test(candidate)) continue;
+        try {
+            const parsed = new URL(candidate);
+            if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.host) {
+                return candidate;
+            }
+        } catch {
+            // ignore incomplete URL while typing
+        }
+    }
+    return 'https://token.opendot.pro';
+}
+
+function updateCatEgressManageLink(explicitGateway = '') {
+    const link = $('#cat-egress-manage-link');
+    if (!link) return;
+    link.href = resolveCatEgressGatewayBase(explicitGateway) + '/market?view=buyer&tab=egress';
+}
+
+function resolveCatEgressTierBadgeBase(tier) {
+    const lower = String(tier || '').trim().toLowerCase();
+    if (lower === 'shared' || lower === 'pool' || lower === 'carpool' || lower === 'group') {
+        return '共享专线';
+    }
+    if (lower === 'dedicated' || lower === 'exclusive' || lower === 'solo') {
+        return '独享专线';
+    }
+    return '独享专线';
+}
+
+function resolveCatSuspendedEgressBadge(code) {
+    const c = String(code || '').trim().toLowerCase();
+    if (c.includes('expir') || c.includes('grace')) return '已到期';
+    if (c.includes('unprovision') || c.includes('provision') || c.includes('unavail') || c.includes('offline')) {
+        return '节点不可用';
+    }
+    return '专线已暂停';
+}
+
+function formatCatEgressGiB(bytes) {
+    const gib = bytes / (1024 * 1024 * 1024);
+    if (gib === 0) return '0';
+    if (gib < 0.1) return gib.toFixed(2);
+    const rounded = Math.round(gib * 10) / 10;
+    return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
+function formatCatEgressExpiryDate(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return '';
+    const isoMatch = s.match(/^(\d{4}-\d{2}-\d{2})/);
+    if (isoMatch) return isoMatch[1];
+    const d = new Date(s);
+    if (Number.isNaN(d.getTime())) return '';
+    const yyyy = d.getFullYear();
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    return `${yyyy}-${mm}-${dd}`;
+}
+
+function formatCatEgressTelemetrySummary(profile) {
+    const items = [];
+    const baseQuota = Number(profile?.quota_bytes);
+    if (Number.isFinite(baseQuota) && baseQuota > 0) {
+        const bonusQuota = Number(profile?.bonus_quota_bytes);
+        const totalQuota = baseQuota + (Number.isFinite(bonusQuota) && bonusQuota > 0 ? bonusQuota : 0);
+        const hasUsed = profile?.used_bytes !== null && profile?.used_bytes !== undefined && profile?.used_bytes !== '';
+        const usedRaw = hasUsed ? Number(profile.used_bytes) : NaN;
+        if (Number.isFinite(usedRaw) && usedRaw >= 0) {
+            const remaining = Math.max(0, totalQuota - usedRaw);
+            items.push(`剩余 ${formatCatEgressGiB(remaining)} GiB`);
+        } else {
+            items.push(`额度 ${formatCatEgressGiB(totalQuota)} GiB`);
+        }
+    }
+    const expiryRaw = String(profile?.expires_at || '').trim();
+    if (expiryRaw) {
+        const expDate = new Date(expiryRaw);
+        if (!Number.isNaN(expDate.getTime())) {
+            const diffDays = Math.ceil((expDate.getTime() - Date.now()) / 86_400_000);
+            if (diffDays >= 0 && diffDays <= 3650) {
+                items.push(`剩 ${diffDays} 天`);
+            } else {
+                const expiry = formatCatEgressExpiryDate(expiryRaw);
+                if (expiry) items.push(`到期 ${expiry}`);
+            }
+        } else {
+            const expiry = formatCatEgressExpiryDate(expiryRaw);
+            if (expiry) items.push(`到期 ${expiry}`);
+        }
+    }
+    return items.join(' · ');
+}
+
 function setCatEgressCheckLine(text, tone = '') {
+    catEgressLastCheckText = String(text || '').trim();
+    catEgressLastCheckTone = tone || '';
     const el = $('#cat-egress-seat-check');
     if (!el) return;
-    const clean = String(text || '').trim();
-    el.textContent = clean;
-    if (tone) el.dataset.tone = tone;
+    if (!catEgressLastCheckText) {
+        const mode = catEgressProfile?.mode || 'idle';
+        const canCheck = mode === 'anytls' || mode === 'wss_relay' || mode === 'standard';
+        el.textContent = canCheck ? '点击「检测」验证出口' : '—';
+        el.dataset.tone = 'muted';
+        return;
+    }
+    el.textContent = catEgressLastCheckText;
+    if (catEgressLastCheckTone) el.dataset.tone = catEgressLastCheckTone;
     else el.removeAttribute('data-tone');
-    el.hidden = !clean;
 }
 
 function setCatEgressConflictNote(text) {
@@ -2355,64 +2627,203 @@ function setCatEgressConflictNote(text) {
     el.hidden = !clean;
 }
 
+function setCatEgressAlert(text = '', showGotoNet = false, tone = 'muted') {
+    const bar = $('#cat-egress-alert-bar');
+    const summary = $('#cat-egress-seat-summary');
+    const gotoNet = $('#cat-egress-goto-network');
+    const clean = String(text || '').trim();
+    if (summary) summary.textContent = clean;
+    if (gotoNet) gotoNet.hidden = !showGotoNet;
+    if (bar) {
+        bar.dataset.tone = tone;
+        bar.hidden = !clean && !showGotoNet;
+    }
+}
+
 function updateCatEgressCheckButton() {
     const btn = $('#cat-egress-seat-check-btn');
     if (!btn) return;
     const ready = Boolean(token && catRelaySettingsState?.ready);
     btn.disabled = !ready || catRelaySettingsBusy || catEgressChecking;
-    btn.textContent = catEgressChecking ? '检测中…' : '检测出口';
+    const labelEl = btn.querySelector('.btn-label');
+    const label = catEgressChecking ? '检测中…' : '检测';
+    if (labelEl) labelEl.textContent = label;
+    else btn.textContent = label;
 }
 
 function renderCatEgressProfile(profile) {
+    const panel = $('#cat-egress-panel');
     const row = $('#cat-egress-seat-row');
+    const titleEl = $('#cat-egress-title');
+    const dotEl = $('#cat-egress-status-dot');
     const badge = $('#cat-egress-seat-badge');
-    const summary = $('#cat-egress-seat-summary');
-    if (!row || !badge || !summary) return;
+    const telemetryEl = $('#cat-egress-telemetry');
+    if (!row || !badge) return;
     catEgressProfile = profile || null;
     if (!profile) {
+        if (panel) panel.dataset.mode = 'idle';
         row.dataset.mode = 'idle';
+        if (titleEl) titleEl.textContent = '防封专线';
+        if (dotEl) dotEl.dataset.tone = 'idle';
         badge.dataset.tone = 'idle';
-        badge.textContent = '尚未检测';
-        summary.textContent = '配置 CAT 网关与凭据后将自动识别专属防封出口状态。';
+        badge.textContent = '未连接';
+        if (telemetryEl) {
+            telemetryEl.textContent = '';
+            telemetryEl.hidden = true;
+        }
+        setCatEgressAlert('配置 CAT API Key 后自动启用防封专线', true, 'muted');
+        setCatEgressCheckLine('');
         setCatEgressConflictNote('');
         updateCatEgressCheckButton();
         return;
     }
     const mode = String(profile.mode || (profile.ok ? 'standard' : 'error'));
+    if (panel) panel.dataset.mode = mode;
     row.dataset.mode = mode;
+
+    let telemetryText = '';
     if (mode === 'anytls') {
         const ready = profile.singbox_ready !== false;
+        const tierBase = resolveCatEgressTierBadgeBase(profile.tier);
+        const regionLabel = formatCatEgressRegionLabel(profile.region) || tierBase;
+        if (titleEl) titleEl.textContent = regionLabel;
+        if (dotEl) dotEl.dataset.tone = ready ? 'ok' : 'warn';
         badge.dataset.tone = ready ? 'ok' : 'warn';
-        badge.textContent = ready ? '✓ 专属防封出口' : '专属防封出口（组件未就绪）';
-        const parts = [formatCatEgressRegionLabel(profile.region), profile.tier === 'dedicated' ? '独享' : profile.tier === 'shared' ? '共享' : '', profile.ip_type === 'residential' ? '住宅 IP' : profile.ip_type === 'datacenter' ? '机房 IP' : ''].filter(Boolean);
-        summary.textContent = (parts.length ? parts.join(' · ') : '已分配专属防封出口席位') + (ready ? '' : ' · 内置出口组件未就绪');
-    } else if (mode === 'offline') {
-        badge.dataset.tone = 'error';
-        badge.textContent = '专属节点已离线（已阻断，防漏 IP）';
-        summary.textContent = profile.error || '已分配的专属出口节点当前不可达，已按严格防漏策略阻断直连。';
-    } else if (mode === 'wss_relay' || mode === 'standard') {
-        badge.dataset.tone = 'muted';
-        badge.textContent = '标准海外出口';
-        summary.textContent = '流量将通过标准 CAT 海外防封出口转发。';
-    } else if (mode === 'unconfigured') {
+        badge.textContent = ready ? tierBase : (tierBase + '（未就绪）');
+        telemetryText = formatCatEgressTelemetrySummary(profile);
+        setCatEgressAlert(ready ? '' : '内置出口组件未就绪，请重启客户端后重试', false, 'warn');
+    } else if (mode === 'suspended') {
+        const regionLabel = formatCatEgressRegionLabel(profile.region) || '防封专线';
+        if (titleEl) titleEl.textContent = regionLabel;
+        if (dotEl) dotEl.dataset.tone = 'warn';
         badge.dataset.tone = 'warn';
-        badge.textContent = '未配置';
-        summary.textContent = profile.error || '未配置 CAT 网关或 CAT API Key';
-    } else {
+        badge.textContent = resolveCatSuspendedEgressBadge(profile.error_code);
+        setCatEgressAlert(profile.error || '防封专线当前已暂停，请前往 CAT 控制台查看或续费', false, 'warn');
+    } else if (mode === 'offline') {
+        const regionLabel = formatCatEgressRegionLabel(profile.region) || '防封专线';
+        if (titleEl) titleEl.textContent = regionLabel;
+        if (dotEl) dotEl.dataset.tone = 'error';
         badge.dataset.tone = 'error';
-        badge.textContent = '状态读取失败';
-        summary.textContent = profile.error || '无法从 CAT 网关读取防封出口状态';
+        badge.textContent = '节点不可用';
+        setCatEgressAlert(profile.error || '专属专线节点当前不可达，已按严格防漏策略阻断直连', false, 'error');
+    } else if (mode === 'wss_relay' || mode === 'standard') {
+        const activeRegion = resolveCatActiveStandardRegionLabel();
+        if (titleEl) titleEl.textContent = activeRegion || '标准专线';
+        if (dotEl) dotEl.dataset.tone = 'ok';
+        badge.dataset.tone = 'info';
+        badge.textContent = '标准专线';
+        setCatEgressAlert('', false);
+    } else if (mode === 'unconfigured') {
+        if (titleEl) titleEl.textContent = '防封专线';
+        if (dotEl) dotEl.dataset.tone = 'idle';
+        badge.dataset.tone = 'idle';
+        badge.textContent = '未连接';
+        setCatEgressAlert('配置 CAT API Key 后自动启用防封专线', true, 'muted');
+    } else {
+        if (titleEl) titleEl.textContent = '连接异常';
+        if (dotEl) dotEl.dataset.tone = 'error';
+        badge.dataset.tone = 'error';
+        badge.textContent = '连接异常';
+        setCatEgressAlert(profile.error || '暂时无法读取防封专线状态', false, 'error');
+    }
+    if (telemetryEl) {
+        telemetryEl.textContent = telemetryText;
+        telemetryEl.hidden = !telemetryText;
+    }
+    if (!catEgressLastCheckText) {
+        setCatEgressCheckLine('');
     }
     setCatEgressConflictNote(profile.tun_conflict || '');
     updateCatEgressCheckButton();
 }
 
+function setStandaloneProxyStateBadge(tone, text) {
+    const badge = $('#cat-egress-proxy-badge');
+    if (!badge) return;
+    badge.dataset.tone = tone;
+    const textEl = badge.querySelector('.egress-proxy-state-text');
+    if (textEl) textEl.textContent = text;
+    else badge.textContent = text;
+}
+
+function renderStandaloneEgressProxyStatus(status) {
+    const urlEl = $('#cat-egress-proxy-url');
+    const copyBtn = $('#cat-egress-proxy-copy');
+    if (!$('#cat-egress-proxy-badge')) return;
+    if (isRemoteTarget()) {
+        clearCatEgressProxyWarmupTimer();
+        setStandaloneProxyStateBadge('muted', '远程节点');
+        if (urlEl) { urlEl.textContent = ''; urlEl.hidden = true; }
+        if (copyBtn) { copyBtn.disabled = true; copyBtn.hidden = true; }
+        return;
+    }
+    if (status?._error) {
+        clearCatEgressProxyWarmupTimer();
+        setStandaloneProxyStateBadge('warn', '暂不可用');
+        if (urlEl) { urlEl.textContent = ''; urlEl.hidden = true; }
+        if (copyBtn) { copyBtn.disabled = true; copyBtn.hidden = true; }
+        return;
+    }
+    const proxyUrl = typeof status?.proxy_url === 'string' ? status.proxy_url.trim() : '';
+    const starting = Boolean(status?.starting);
+    if (proxyUrl) {
+        clearCatEgressProxyWarmupTimer();
+        catEgressProxyWarmupAttempts = 0;
+        setStandaloneProxyStateBadge('ok', '运行中');
+        if (urlEl) { urlEl.textContent = proxyUrl; urlEl.hidden = false; }
+        if (copyBtn) { copyBtn.disabled = false; copyBtn.hidden = false; }
+    } else if (starting) {
+        setStandaloneProxyStateBadge('info', '启动中');
+        if (urlEl) { urlEl.textContent = ''; urlEl.hidden = true; }
+        if (copyBtn) { copyBtn.disabled = true; copyBtn.hidden = true; }
+        if (currentPage === 'egress' && catEgressProxyWarmupAttempts < 10 && !catEgressProxyWarmupTimer) {
+            const delayMs = Math.min(2500, 1200 + catEgressProxyWarmupAttempts * 300);
+            catEgressProxyWarmupAttempts += 1;
+            catEgressProxyWarmupTimer = setTimeout(() => {
+                catEgressProxyWarmupTimer = 0;
+                if (currentPage === 'egress' && token) void loadStandaloneEgressProxyStatus();
+            }, delayMs);
+        }
+    } else {
+        clearCatEgressProxyWarmupTimer();
+        setStandaloneProxyStateBadge('idle', '未启动');
+        if (urlEl) { urlEl.textContent = ''; urlEl.hidden = true; }
+        if (copyBtn) { copyBtn.disabled = true; copyBtn.hidden = true; }
+    }
+}
+
+async function loadStandaloneEgressProxyStatus() {
+    if (!token || isRemoteTarget()) {
+        renderStandaloneEgressProxyStatus(null);
+        return null;
+    }
+    try {
+        const res = await api('/api/terminal/proxy-status');
+        renderStandaloneEgressProxyStatus(res);
+        return res;
+    } catch {
+        renderStandaloneEgressProxyStatus({ _error: true });
+        return null;
+    }
+}
+
+$('#cat-egress-proxy-copy')?.addEventListener('click', event => {
+    const urlText = $('#cat-egress-proxy-url')?.textContent?.trim() || '';
+    if (!urlText) return;
+    void copyAccessValue(event.currentTarget, () => navigator.clipboard.writeText(urlText));
+});
+$('#cat-egress-goto-network')?.addEventListener('click', () => {
+    showPage('network', true);
+    $('#cat-relay-key-input')?.focus();
+});
+$('#network-goto-egress')?.addEventListener('click', () => {
+    openEgressPage();
+});
+
 async function probeCatRelayProfile(explicitGateway = '') {
     if (!token) return null;
     const badge = $('#cat-egress-seat-badge');
-    const summary = $('#cat-egress-seat-summary');
-    if (badge) { badge.dataset.tone = 'idle'; badge.textContent = '正在查询…'; }
-    if (summary) summary.textContent = '正在向 CAT 网关查询防封出口状态…';
+    if (badge) { badge.dataset.tone = 'idle'; badge.textContent = '读取中…'; }
     setCatEgressCheckLine('');
     try {
         const gw = explicitGateway.trim();
@@ -2431,34 +2842,39 @@ $('#cat-egress-seat-check-btn')?.addEventListener('click', async () => {
     if (!token || catRelaySettingsBusy || catEgressChecking) return;
     const pendingKey = $('#cat-relay-key-input')?.value.trim() || '';
     if (pendingKey) {
-        setCatRelaySaveStatus('请先点击「保存配置」保存新 Key 后再检测出口', 'warn');
+        if (currentPage !== 'network') showPage('network', true);
+        setCatRelaySaveStatus('请先点击「保存配置」保存新 Key 后再检测专线', 'warn');
         $('#cat-relay-save-btn')?.focus();
         return;
     }
     catEgressChecking = true;
     updateCatEgressCheckButton();
-    setCatEgressCheckLine('正在实测海外防封出口 IP 与延迟…');
+    setCatEgressCheckLine('检测中…', 'muted');
     try {
         const payload = {};
         const region = String(catEgressProfile?.region || '').trim();
         if (region) payload.region = region;
-        const gw = $('#cat-relay-gateway-input')?.value.trim() || '';
+        const gw = (catRelaySettingsState?.gateway_url || '').trim();
         if (gw) payload.gateway_url = gw;
         const res = await api('/api/cat-relay/check', payload);
         if (res?.tun_conflict) setCatEgressConflictNote(res.tun_conflict);
         if (res?.ok) {
-            const loc = formatCatEgressRegionLabel(res.egress_loc) || String(res.egress_loc || '未知');
-            const latency = Number.isFinite(Number(res.latency_ms)) ? (Math.round(Number(res.latency_ms)) + ' ms') : '—';
-            const modeTag = res.mode === 'anytls' ? '专属防封出口' : '标准海外出口';
-            setCatEgressCheckLine('✓ 实测出口 IP ' + (res.egress_ip || '—') + ' · ' + loc + ' · ' + latency + ' (' + modeTag + ')', 'ok');
+            const loc = formatCatEgressRegionLabel(res.egress_loc) || String(res.egress_loc || '');
+            const latency = Number.isFinite(Number(res.latency_ms)) ? (Math.round(Number(res.latency_ms)) + ' ms') : '';
+            const parts = [res.egress_ip || '', loc, latency].filter(Boolean);
+            setCatEgressCheckLine(parts.join(' · ') || '专线连通正常', 'ok');
         } else {
-            setCatEgressCheckLine('出口检测未通过：' + (res?.error || '无法连通出口节点'), 'error');
+            if (res?.mode === 'suspended' || res?.mode === 'offline') {
+                renderCatEgressProfile({ ...(catEgressProfile || {}), ...res });
+            }
+            setCatEgressCheckLine('检测未通过：' + (res?.error || '无法连通专线节点'), 'error');
         }
     } catch (error) {
-        setCatEgressCheckLine('出口检测失败：' + error.message, 'error');
+        setCatEgressCheckLine('检测失败：' + error.message, 'error');
     } finally {
         catEgressChecking = false;
         updateCatEgressCheckButton();
+        void loadStandaloneEgressProxyStatus();
     }
 });
 
@@ -2489,6 +2905,7 @@ async function loadCatRelaySettings(probeRegions = true) {
 
 $('#cat-relay-gateway-input')?.addEventListener('input', () => {
     updateCatRelaySaveButton();
+    updateCatEgressManageLink($('#cat-relay-gateway-input')?.value?.trim() || '');
     setCatRelaySaveStatus(catRelaySettingsDirty ? '有未保存的更改' : '');
 });
 $('#cat-relay-key-input')?.addEventListener('input', () => {
@@ -2589,11 +3006,12 @@ $('#cat-relay-probe-regions')?.addEventListener('click', () => {
     if (catRelaySettingsBusy) return;
     const pendingKey = $('#cat-relay-key-input')?.value.trim() || '';
     if (pendingKey) {
+        if (currentPage !== 'network') showPage('network', true);
         setCatRelaySaveStatus('请先点击「保存配置」保存新 Key（保存时会自动校验）', 'warn');
         $('#cat-relay-save-btn')?.focus();
         return;
     }
-    const gw = $('#cat-relay-gateway-input')?.value.trim() || '';
+    const gw = (catRelaySettingsState?.gateway_url || '').trim();
     void probeCatRelaySettingsRegions(gw);
 });
 
@@ -2825,6 +3243,7 @@ function renderCatAccountSummary(summary) {
             portalLink.hidden = true;
         }
     }
+    updateCatEgressManageLink(gw);
 
     if (balanceEl) {
         if (!summary.configured) {
@@ -3248,7 +3667,10 @@ $('#save-json').onclick = async () => {
         catRelaySettingsDirty = false;
         window.modelcatConnections?.invalidateCatRelay?.();
         if (embedded) parent.postMessage({ type: 'cat-relay-changed', kind: 'config' }, '*');
-        if (currentPage === 'network' && token) void loadCatRelaySettings(true);
+        if ((currentPage === 'network' || currentPage === 'egress') && token) {
+            void loadCatRelaySettings(true);
+            if (currentPage === 'egress') void loadStandaloneEgressProxyStatus();
+        }
         message = '完整配置已保存';
     } catch (error) {
         message = error.message;
@@ -3471,12 +3893,15 @@ function guestOrigin() {
 
 function showPage(tab, focus = false, fromHost = false, traceReturn = false) {
     tab = navigation.resolvePageId ? navigation.resolvePageId(tab, 'overview') : (navigation.pageFor(tab)?.id || 'overview');
+    document.body.dataset.activePage = tab;
     if (tab === currentPage) {
         if (focus) $('#page-title').focus({ preventScroll: true });
         return;
     }
     const origin = guestOrigin();
-    if (currentPage === 'local') maskLocalKey();
+    if (currentPage === 'models') maskLocalKey();
+    if (currentPage === 'terminal') window.modelcatTerminal?.onHide?.();
+    if (currentPage === 'egress' && tab !== 'egress') clearCatEgressProxyWarmupTimer();
     if (currentPage === 'network') {
         setCatRelayKeyVisible(false);
         closeCatNodeBindingPanel();
@@ -3513,19 +3938,28 @@ function showPage(tab, focus = false, fromHost = false, traceReturn = false) {
         void window.modelcatHistory.load();
     }
     if (tab === 'models') window.modelcatConnections?.onShow?.();
+    if (tab === 'egress' && token) {
+        catEgressProxyWarmupAttempts = 0;
+        clearCatEgressProxyWarmupTimer();
+        void loadCatRelaySettings(true);
+        void loadStandaloneEgressProxyStatus();
+    }
     if (tab === 'local') {
         window.modelcatLauncher?.onShow();
         window.modelcatConnections?.autoRefreshCatPlatformConnections?.();
+    }
+    if (tab === 'terminal') {
+        window.modelcatTerminal?.onShow?.();
     }
     if (tab === 'network' && token) {
         void loadCatRelaySettings(true);
         if (!embedded) void loadSoftwareUpdateStatus(false);
     }
-    if (tab === 'overview' || tab === 'local' || tab === 'requests') void refreshActivity();
+    if (tab === 'overview' || tab === 'models' || tab === 'local' || tab === 'requests') void refreshActivity();
 }
 
 async function refreshActivity() {
-    const visible = !document.hidden && (!document.querySelector('.overview').hidden || currentPage === 'local' || currentPage === 'requests');
+    const visible = !document.hidden && !workspaceHidden && (!document.querySelector('.overview').hidden || currentPage === 'models' || currentPage === 'local' || currentPage === 'requests');
     if (!visible || !nodeSnapshot || activityPending) return;
     activityPending = true;
     try {
@@ -3556,9 +3990,27 @@ async function refreshActivity() {
 }
 setInterval(refreshActivity, 500);
 
+function openEgressPage() {
+    window.modelcatHistory?.dismissDetail?.();
+    if (embedded) {
+        parent.postMessage({ type: 'host', action: 'egress', origin: guestOrigin() }, '*');
+        return;
+    }
+    const alreadyEgress = currentPage === 'egress';
+    showPage('egress', true);
+    if (alreadyEgress && token) {
+        void loadCatRelaySettings(true);
+        void loadStandaloneEgressProxyStatus();
+    }
+}
+
 function openCatRelaySettings(section = 'cat-relay') {
     window.modelcatHistory?.dismissDetail?.();
     const targetSection = typeof section === 'string' && section ? section : 'cat-relay';
+    if (targetSection === 'egress') {
+        openEgressPage();
+        return;
+    }
     if (embedded) {
         parent.postMessage({ type: 'host', action: 'settings', section: targetSection }, '*');
         return;
@@ -3566,14 +4018,6 @@ function openCatRelaySettings(section = 'cat-relay') {
     const alreadyNetwork = currentPage === 'network';
     showPage('network', true);
     if (alreadyNetwork && token) void loadCatRelaySettings(true);
-    if (targetSection === 'egress') {
-        const seatRow = $('#cat-egress-seat-row') || $('#cat-relay-settings-card');
-        if (seatRow) seatRow.scrollIntoView({ block: 'start' });
-        const checkBtn = $('#cat-egress-seat-check-btn');
-        if (checkBtn && !checkBtn.disabled) checkBtn.focus({ preventScroll: true });
-        else $('#cat-relay-probe-regions')?.focus({ preventScroll: true });
-        return;
-    }
     const card = $('#cat-relay-settings-card');
     if (card) card.scrollIntoView({ block: 'start' });
     $('#cat-relay-gateway-input')?.focus();
@@ -3636,7 +4080,7 @@ document.querySelectorAll('[data-open-tab]').forEach(button => {
     });
 });
 $('#hub-card-egress')?.addEventListener('click', () => {
-    openCatRelaySettings(catRelaySettingsState?.ready ? 'egress' : 'cat-relay');
+    openEgressPage();
 });
 $('#hub-card-bridge')?.addEventListener('click', () => openBindingSettings());
 $('#hub-card-wallet')?.addEventListener('click', () => openWalletSettings());
@@ -3648,14 +4092,18 @@ window.modelcatConnections.configure(api, refresh, {
         lastOverviewCatSyncAt = 0;
         if (kind === 'bridge' || kind === 'binding') {
             if (kind === 'binding') window.modelcatConnections?.invalidateCatRelay?.();
-            if (currentPage === 'network' && token) {
+            if ((currentPage === 'network' || currentPage === 'egress') && token) {
                 if (kind === 'binding') void loadCatRelaySettings(true);
                 else void loadCatAccountSummary();
+                if (currentPage === 'egress') void loadStandaloneEgressProxyStatus();
             }
         } else {
             catRelaySettingsDirty = false;
             window.modelcatConnections?.invalidateCatRelay?.();
-            if (currentPage === 'network' && token) void loadCatRelaySettings(true);
+            if ((currentPage === 'network' || currentPage === 'egress') && token) {
+                void loadCatRelaySettings(true);
+                if (currentPage === 'egress') void loadStandaloneEgressProxyStatus();
+            }
         }
         if (embedded) parent.postMessage({ type: 'cat-relay-changed', kind }, '*');
     },
@@ -3665,7 +4113,21 @@ window.modelcatLauncher?.configure(api, notify, {
         showPage('models', true);
         window.modelcatConnections.showSource(filter, false);
         if (addKind) window.modelcatConnections.openAdd(addKind);
-    }
+    },
+    openEmbeddedTerminal(session) {
+        showPage('terminal', true);
+        window.modelcatTerminal?.attachSession?.(session);
+    },
+    openEgress: openEgressPage,
+});
+window.modelcatTerminal?.configure(api, notify, {
+    openLauncher() {
+        showPage('local', true);
+    },
+    openEgress: openEgressPage,
+    onBadgeChange({ count, unread }) {
+        if (embedded) parent.postMessage({ type: 'terminal-badge', count, unread }, '*');
+    },
 });
 
 $('.topology-panel .topology').addEventListener('click', event => {
@@ -3689,7 +4151,7 @@ $('.topology-panel .topology').addEventListener('click', event => {
 });
 
 window.modelcatOpenTrial = () => {
-    showPage('local', true);
+    showPage('models', true);
     $('#local-test').click();
 };
 
@@ -3977,7 +4439,6 @@ if (token) {
 }
 setInterval(() => { if (token && config) refresh().catch(() => {}); }, 10000);
 
-let workspaceHidden = false;
 function isCatAutoRefreshTabActive() {
     return Boolean(token)
         && !workspaceHidden
@@ -4014,6 +4475,9 @@ if (embedded) {
             if (configDialog?.open) configDialog.close();
             window.modelcatConnections?.dismissEditor?.();
             window.modelcatHistory.dismissDetail();
+            window.modelcatTerminal?.onHide?.();
+        } else if (message?.type === 'theme') {
+            window.modelcatApplyTheme?.(message.theme, message.mode);
         } else if (message?.type === 'window-focus') {
             triggerCatAutoRefreshIfActive();
         } else if (message?.type === 'runtime') {
@@ -4032,15 +4496,19 @@ if (embedded) {
                     window.modelcatConnections?.invalidateCatRelay?.();
                 }
                 if (token) void refresh().catch(() => {});
-                if (currentPage === 'network' && token) {
+                if ((currentPage === 'network' || currentPage === 'egress') && token) {
                     if (kind === 'binding') void loadCatRelaySettings(true);
                     else void loadCatAccountSummary();
+                    if (currentPage === 'egress') void loadStandaloneEgressProxyStatus();
                 }
             } else {
                 catRelaySettingsDirty = false;
                 window.modelcatConnections?.invalidateCatRelay?.();
                 if (token) void refresh().catch(() => {});
-                if (currentPage === 'network' && token) void loadCatRelaySettings(true);
+                if ((currentPage === 'network' || currentPage === 'egress') && token) {
+                    void loadCatRelaySettings(true);
+                    if (currentPage === 'egress') void loadStandaloneEgressProxyStatus();
+                }
             }
         } else if (message?.type === 'page') {
             const wasHidden = workspaceHidden;
@@ -4055,6 +4523,12 @@ if (embedded) {
                     if (destination.id === 'local') {
                         window.modelcatLauncher?.onShow?.();
                         window.modelcatConnections?.autoRefreshCatPlatformConnections?.();
+                    }
+                    if (destination.id === 'terminal') {
+                        window.modelcatTerminal?.onShow?.();
+                    }
+                    if (destination.id === 'overview' || destination.id === 'models' || destination.id === 'local' || destination.id === 'requests') {
+                        void refreshActivity();
                     }
                 }
                 parent.postMessage({ type: 'page-ready', page: destination.id, focus: message.focus === true, restore: message.restore }, '*');

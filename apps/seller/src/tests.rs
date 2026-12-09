@@ -7527,7 +7527,7 @@ fn claude_messages_and_count_tokens_route_to_messages_and_cat_platform_self_free
         rt.block_on(async {
             use axum::{body::Body, extract::Request, http::{HeaderMap, StatusCode}, routing::{get, post}, Json, Router};
             use serde_json::Value;
-            use std::sync::Arc;
+    use std::sync::Arc;
             use tokio::sync::Mutex;
             use tower::ServiceExt;
 
@@ -8126,7 +8126,7 @@ fn personal_desktop_webui_excludes_seller_market_and_preserves_personal_capabili
         connections_js.contains("'my/'"),
         "connections.js must preserve dynamic my/<model> copy pill helper"
     );
-    for required_nav in ["overview", "requests", "models", "local", "settings", "network"] {
+    for required_nav in ["overview", "requests", "models", "egress", "local", "terminal", "settings", "network"] {
         assert!(
             navigation_js.contains(&format!("id: '{required_nav}'")),
             "navigation.js missing required personal route {required_nav:?}"
@@ -8138,6 +8138,224 @@ fn personal_desktop_webui_excludes_seller_market_and_preserves_personal_capabili
             "navigation.js must not register retired route {retired_nav:?}"
         );
     }
+}
+
+#[test]
+fn sidebar_cat_pill_guards_overflow_and_formats_compact_balances() {
+    let workspace_css = include_str!("../web/workspace.css");
+    let desktop_js = include_str!("../web/desktop.js");
+
+    let label_block = workspace_css
+        .split(".sidebar-cat-label {")
+        .nth(1)
+        .and_then(|rest| rest.split('}').next())
+        .expect("workspace.css must define .sidebar-cat-label");
+    assert!(
+        label_block.contains("flex-shrink: 0;"),
+        ".sidebar-cat-label must never shrink under long balances"
+    );
+    assert!(
+        label_block.contains("white-space: nowrap;"),
+        ".sidebar-cat-label must stay single-line"
+    );
+
+    let value_block = workspace_css
+        .split(".sidebar-cat-value {")
+        .nth(1)
+        .and_then(|rest| rest.split('}').next())
+        .expect("workspace.css must define .sidebar-cat-value");
+    for required_rule in [
+        "min-width: 0;",
+        "overflow: hidden;",
+        "text-overflow: ellipsis;",
+        "white-space: nowrap;",
+        "font-variant-numeric: tabular-nums;",
+    ] {
+        assert!(
+            value_block.contains(required_rule),
+            ".sidebar-cat-value missing overflow guard {required_rule:?}"
+        );
+    }
+
+    let compact_fn = desktop_js
+        .split("function formatCompactCatBalance(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("desktop.js must define formatCompactCatBalance");
+    for suffix in ["suffix: 'K'", "suffix: 'M'", "suffix: 'B'", "suffix: 'T'"] {
+        assert!(
+            compact_fn.contains(suffix),
+            "formatCompactCatBalance must compact large balances with {suffix}"
+        );
+    }
+
+    let pill_fn = desktop_js
+        .split("function renderSidebarCatPill()")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("desktop.js must define renderSidebarCatPill");
+    assert!(
+        pill_fn.contains("labelEl.textContent = 'CAT'"),
+        "connected sidebar balance pill must use crisp 'CAT' label"
+    );
+    assert!(
+        pill_fn.contains("pill.title = detailLabel;"),
+        "connected sidebar balance pill must expose full exact balance in title"
+    );
+    assert!(
+        pill_fn.contains("formatHostCatBalanceAmount(eff, currency)"),
+        "connected sidebar balance pill tooltip must format exact balance"
+    );
+}
+
+#[test]
+fn ia_egress_top_level_and_client_debug_in_models() {
+    let navigation_js = include_str!("../web/navigation.js");
+    let vm_html = include_str!("../web/vm.html");
+    let desktop_js = include_str!("../web/desktop.js");
+    let index_html = include_str!("../web/index.html");
+    let request_history_js = include_str!("../web/request-history.js");
+    let workspace_css = include_str!("../web/workspace.css");
+    let embedded_terminal_rs = include_str!("embedded_terminal.rs");
+    let control_rs = include_str!("control.rs");
+
+    // 1. Sidebar groups & order: 运行 -> 模型与工具 (上游连接 -> 启动器 -> 终端) -> 网络 (防封专线)
+    let idx_group_run = navigation_js
+        .find("['run', '运行']")
+        .expect("navigation.js missing run group");
+    let idx_group_models = navigation_js
+        .find("['models', '模型与工具']")
+        .expect("navigation.js missing models group");
+    let idx_group_network = navigation_js
+        .find("['network', '网络']")
+        .expect("navigation.js missing network group");
+    assert!(
+        idx_group_run < idx_group_models && idx_group_models < idx_group_network,
+        "sidebar group definitions must be ordered 运行 -> 模型与工具 -> 网络"
+    );
+
+    let idx_models = navigation_js
+        .find("id: 'models'")
+        .expect("navigation.js missing models");
+    let idx_local = navigation_js
+        .find("id: 'local'")
+        .expect("navigation.js missing local");
+    let idx_terminal = navigation_js
+        .find("id: 'terminal'")
+        .expect("navigation.js missing terminal");
+    let idx_egress = navigation_js
+        .find("{ id: 'egress', group: 'network', label: '防封专线', icon: 'shield', host: desktop }")
+        .expect("navigation.js missing top-level egress nav item in network group");
+    assert!(
+        idx_models < idx_local && idx_local < idx_terminal && idx_terminal < idx_egress,
+        "sidebar order must place 模型与工具 (上游连接 -> 启动器 -> 终端) before 网络 (防封专线)"
+    );
+
+    // 2. Host desktop shell (vm.html): #host-egress-panel lives inside #egress, NOT #settings-panel-network
+    let egress_pane = vm_html
+        .split("<div id=\"egress\" hidden>")
+        .nth(1)
+        .and_then(|rest| rest.split("<div id=\"settings\" hidden>").next())
+        .expect("vm.html must contain top-level #egress pane before #settings");
+    assert!(
+        egress_pane.contains("id=\"host-egress-panel\""),
+        "vm.html #egress pane must host unified single-card #host-egress-panel"
+    );
+    assert!(
+        egress_pane.contains("id=\"host-egress-proxy-row\"")
+            && !egress_pane.contains("id=\"host-egress-proxy-panel\""),
+        "vm.html #egress pane must merge local proxy into #host-egress-panel without a redundant second card"
+    );
+    assert!(
+        !index_html.contains("id=\"cat-egress-proxy-panel\"")
+            && index_html.contains("id=\"cat-egress-proxy-row\""),
+        "index.html #egress-page must merge local proxy into #cat-egress-panel without a redundant second card"
+    );
+    let settings_network = vm_html
+        .split("id=\"settings-panel-network\"")
+        .nth(1)
+        .and_then(|rest| rest.split("id=\"settings-panel-general\"").next())
+        .expect("vm.html must contain #settings-panel-network");
+    assert!(
+        !settings_network.contains("id=\"host-egress-panel\""),
+        "#settings-panel-network must not duplicate #host-egress-panel"
+    );
+    assert!(
+        settings_network.contains("id=\"settings-goto-egress\""),
+        "#settings-panel-network should link cleanly to top-level 防封专线"
+    );
+    assert!(
+        desktop_js.contains("if (message.action === 'egress')"),
+        "desktop.js must handle iframe postMessage action 'egress'"
+    );
+    assert!(
+        desktop_js.contains("invoke('host_terminal_proxy_status')"),
+        "desktop.js must query existing local proxy status via host_terminal_proxy_status"
+    );
+
+    // 3. Standalone web mode (index.html): #egress-page exists, and #local-access-title moved inside #models
+    assert!(
+        index_html.contains("id=\"egress-page\"") && index_html.contains("data-tab-pane=\"egress\""),
+        "index.html must include standalone egress tab pane"
+    );
+    let models_pane = index_html
+        .split("<section class=\"connections-panel\" data-tab-pane=\"models\"")
+        .nth(1)
+        .and_then(|rest| rest.split("id=\"egress-page\"").next())
+        .expect("index.html must contain models pane");
+    assert!(
+        models_pane.contains("id=\"local-access-title\""),
+        "客户端接入与模型调试 (#local-access-title) must live inside 上游连接 (#models)"
+    );
+    let local_pane = index_html
+        .split("<div class=\"launcher-stack\" id=\"agy-launcher\" data-tab-pane=\"local\"")
+        .nth(1)
+        .and_then(|rest| rest.split("id=\"terminal-workspace\"").next())
+        .expect("index.html must contain local launcher pane");
+    assert!(
+        !local_pane.contains("local-access-title") && !local_pane.contains("class=\"local-access\""),
+        "启动器 (#local) must not contain 客户端接入与模型调试"
+    );
+    assert!(
+        index_html.contains("window.modelcatOpenTrial = () => {\n    showPage('models', true);"),
+        "window.modelcatOpenTrial must open models tab where #local-test now lives"
+    );
+    assert!(
+        index_html.contains("if (currentPage === 'models') maskLocalKey();"),
+        "leaving models tab must re-mask #local-api-key"
+    );
+
+    // 4. Backend error/status copy references 左侧「防封专线」 instead of old Settings path
+    assert!(
+        embedded_terminal_rs.contains("左侧「防封专线」")
+            && !embedded_terminal_rs.contains("设置 → AI 防封专线"),
+        "embedded_terminal.rs must reference 左侧「防封专线」"
+    );
+    assert!(
+        control_rs.contains("左侧「防封专线」")
+            && !control_rs.contains("设置 → AI 防封专线"),
+        "control.rs must reference 左侧「防封专线」"
+    );
+
+    // 5. Codex-audited regressions stay fixed
+    assert!(
+        request_history_js.contains("window.modelcatOpenTrial()")
+            && !request_history_js.contains("window.modelcatNavigateTo?.('local')"),
+        "request-history.js empty-state 调试模型 CTA must open trial under models, not local launcher"
+    );
+    assert!(
+        workspace_css.contains("#host-egress-offline")
+            && workspace_css.contains("#host-egress-start-btn"),
+        "workspace.css must style #host-egress-offline banner and #host-egress-start-btn"
+    );
+    assert!(
+        index_html.contains("!document.hidden && !workspaceHidden"),
+        "refreshActivity must pause polling while desktop guest iframe is hidden"
+    );
+    assert!(
+        desktop_js.contains("hostCatRelayLoadSeq++;\n        hostCatRelayLoading = false;"),
+        "desktop.js must clear hostCatRelayLoading when invalidating an in-flight load"
+    );
 }
 
 #[test]
@@ -8751,4 +8969,832 @@ fn cat_platform_sync_ignores_stale_generation_and_preserves_newer_catalog() {
             assert_eq!(saved[0].cat_models, newer);
         });
     });
+}
+
+#[test]
+fn readable_launcher_model_ids_routing_disambiguation_and_legacy_compat() {
+    use axum::{
+        body::{to_bytes, Body},
+        http::{Request, StatusCode},
+        routing::{get, post},
+        Json, Router,
+    };
+    use serde_json::Value;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+    use tower::ServiceExt;
+
+    crate::testenv::with_temp_data_dir("readable-model-ids", || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let calls: Arc<Mutex<Vec<(String, String, Option<String>)>>> =
+                Arc::new(Mutex::new(Vec::new()));
+
+            let spawn_mock_cat = |tag: &'static str, calls: Arc<Mutex<Vec<(String, String, Option<String>)>>>| async move {
+                let c1 = Arc::clone(&calls);
+                let c2 = Arc::clone(&calls);
+                let c3 = Arc::clone(&calls);
+                let c4 = Arc::clone(&calls);
+                let router = Router::new()
+                    .route(
+                        "/market/api/buyer/models",
+                        get(|| async {
+                            Json(json!({
+                                "models": [
+                                    {"route_id": "self_free:my/gpt-6-luna:responses", "model": "gpt-6-luna", "invoke_model": "my/gpt-6-luna", "wire": "responses", "source": "self_free"},
+                                    {"route_id": "self_free:my/gpt-6-luna:chat_completions", "model": "gpt-6-luna", "invoke_model": "my/gpt-6-luna", "wire": "chat_completions", "source": "self_free"},
+                                    {"route_id": "market_paid:gpt-6-luna:responses", "model": "gpt-6-luna", "invoke_model": "gpt-6-luna", "wire": "responses", "source": "market_paid"},
+                                    {"route_id": "self_free:my/claude-sonnet-4-6:messages", "model": "claude-sonnet-4-6", "invoke_model": "my/claude-sonnet-4-6", "wire": "messages", "source": "self_free"},
+                                    {"route_id": "market_paid:claude-sonnet-4-6:messages", "model": "claude-sonnet-4-6", "invoke_model": "claude-sonnet-4-6", "wire": "messages", "source": "market_paid"},
+                                    {"route_id": "self_free:my/gemini-2.5-pro:gemini", "model": "gemini-2.5-pro", "invoke_model": "my/gemini-2.5-pro", "wire": "gemini", "source": "self_free"},
+                                    {"route_id": "market_paid:gemini-2.5-pro:gemini", "model": "gemini-2.5-pro", "invoke_model": "gemini-2.5-pro", "wire": "gemini", "source": "market_paid"}
+                                ]
+                            }))
+                        }),
+                    )
+                    .route(
+                        "/v1/responses",
+                        post(move |Json(body): Json<Value>| {
+                            let c = Arc::clone(&c1);
+                            async move {
+                                c.lock().await.push((
+                                    tag.to_owned(),
+                                    "/v1/responses".to_owned(),
+                                    body["model"].as_str().map(str::to_owned),
+                                ));
+                                Json(json!({"id": format!("resp-{tag}")}))
+                            }
+                        }),
+                    )
+                    .route(
+                        "/v1/chat/completions",
+                        post(move |Json(body): Json<Value>| {
+                            let c = Arc::clone(&c2);
+                            async move {
+                                c.lock().await.push((
+                                    tag.to_owned(),
+                                    "/v1/chat/completions".to_owned(),
+                                    body["model"].as_str().map(str::to_owned),
+                                ));
+                                Json(json!({"id": format!("chat-{tag}"), "choices": []}))
+                            }
+                        }),
+                    )
+                    .route(
+                        "/v1/messages",
+                        post(move |Json(body): Json<Value>| {
+                            let c = Arc::clone(&c3);
+                            async move {
+                                c.lock().await.push((
+                                    tag.to_owned(),
+                                    "/v1/messages".to_owned(),
+                                    body["model"].as_str().map(str::to_owned),
+                                ));
+                                Json(json!({"id": format!("msg-{tag}"), "content": []}))
+                            }
+                        }),
+                    )
+                    .route(
+                        "/v1beta/models/*rest",
+                        post(move |axum::extract::Path(rest): axum::extract::Path<String>| {
+                            let c = Arc::clone(&c4);
+                            async move {
+                                c.lock().await.push((
+                                    tag.to_owned(),
+                                    format!("/v1beta/models/{rest}"),
+                                    None,
+                                ));
+                                Json(json!({"candidates": []}))
+                            }
+                        }),
+                    );
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let origin = format!("http://{}", listener.local_addr().unwrap());
+                let handle = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+                (origin, handle)
+            };
+
+            let spawn_mock_direct = |tag: &'static str, calls: Arc<Mutex<Vec<(String, String, Option<String>)>>>| async move {
+                let c1 = Arc::clone(&calls);
+                let c2 = Arc::clone(&calls);
+                let c3 = Arc::clone(&calls);
+                let router = Router::new()
+                    .route("/v1/models", get(|| async { Json(json!({"data": [{"id": "gpt-5.4"}, {"id": "claude-sonnet-4-6"}]})) }))
+                    .route(
+                        "/v1/responses",
+                        post(move |Json(body): Json<Value>| {
+                            let c = Arc::clone(&c1);
+                            async move {
+                                c.lock().await.push((
+                                    tag.to_owned(),
+                                    "/v1/responses".to_owned(),
+                                    body["model"].as_str().map(str::to_owned),
+                                ));
+                                Json(json!({"id": format!("direct-resp-{tag}")}))
+                            }
+                        }),
+                    )
+                    .route(
+                        "/v1/messages",
+                        post(move |Json(body): Json<Value>| {
+                            let c = Arc::clone(&c2);
+                            async move {
+                                c.lock().await.push((
+                                    tag.to_owned(),
+                                    "/v1/messages".to_owned(),
+                                    body["model"].as_str().map(str::to_owned),
+                                ));
+                                Json(json!({"id": format!("direct-msg-{tag}"), "content": []}))
+                            }
+                        }),
+                    )
+                    .route(
+                        "/v1beta/models",
+                        get(|| async { Json(json!({"models": [{"name": "models/gemini-2.5-pro"}]})) }),
+                    )
+                    .route(
+                        "/v1beta/models/*rest",
+                        post(move |axum::extract::Path(rest): axum::extract::Path<String>| {
+                            let c = Arc::clone(&c3);
+                            async move {
+                                c.lock().await.push((
+                                    tag.to_owned(),
+                                    format!("/v1beta/models/{rest}"),
+                                    None,
+                                ));
+                                Json(json!({"candidates": []}))
+                            }
+                        }),
+                    );
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let origin = format!("http://{}", listener.local_addr().unwrap());
+                let handle = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+                (origin, handle)
+            };
+
+            let (cat1_origin, cat1_srv) = spawn_mock_cat("cat1", Arc::clone(&calls)).await;
+            let (cat2_origin, cat2_srv) = spawn_mock_cat("cat2", Arc::clone(&calls)).await;
+            let (dir1_origin, dir1_srv) = spawn_mock_direct("dir1", Arc::clone(&calls)).await;
+            let (dir2_origin, dir2_srv) = spawn_mock_direct("dir2", Arc::clone(&calls)).await;
+
+            let app = App::open_for_mode(false).await.unwrap();
+            let router = crate::control::router(app.clone());
+            let project_dir = app.data_dir_path().join("proj");
+            std::fs::create_dir_all(&project_dir).unwrap();
+
+            // 1. Add a single CAT connection + two direct Responses connections + one direct Claude + one direct Gemini.
+            let add_conn = |body: Value| {
+                let router = router.clone();
+                let token = app.token.clone();
+                async move {
+                    let resp = router
+                        .oneshot(
+                            Request::post("/api/connections")
+                                .header("authorization", format!("Bearer {token}"))
+                                .header("content-type", "application/json")
+                                .body(Body::from(body.to_string()))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    let bytes = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+                    serde_json::from_slice::<Value>(&bytes).unwrap()
+                }
+            };
+
+            let cat1 = add_conn(json!({
+                "label": "CAT Main",
+                "base": cat1_origin,
+                "protocol": "cat_platform",
+                "cat_key_mode": "override",
+                "key": "sk-cat-1"
+            }))
+            .await;
+            let work_codex = add_conn(json!({
+                "label": "Work Codex",
+                "base": format!("{dir1_origin}/v1"),
+                "protocol": "responses",
+                "key": "sk-dir-1"
+            }))
+            .await;
+            let home_codex = add_conn(json!({
+                "label": "Home Codex",
+                "base": format!("{dir2_origin}/v1"),
+                "protocol": "responses",
+                "key": "sk-dir-2"
+            }))
+            .await;
+            let work_claude = add_conn(json!({
+                "label": "Work Claude",
+                "base": format!("{dir1_origin}/v1"),
+                "protocol": "messages",
+                "key": "sk-claude-1"
+            }))
+            .await;
+            let work_gem = add_conn(json!({
+                "label": "AGY Work",
+                "base": dir1_origin,
+                "protocol": "gemini_api_key",
+                "key": "sk-gem-1"
+            }))
+            .await;
+
+            // Verify clean cli_model values on CAT connection view (single CAT connection -> cleanest aliases!).
+            let cat_models = cat1["models"].as_array().unwrap();
+            let find_cat = |route_id: &str| {
+                cat_models
+                    .iter()
+                    .find(|m| m["route_id"] == route_id)
+                    .unwrap()
+            };
+            assert_eq!(find_cat("self_free:my/gpt-6-luna:responses")["cli_model"], "my/gpt-6-luna");
+            assert_eq!(find_cat("self_free:my/gpt-6-luna:chat_completions")["cli_model"], "my/gpt-6-luna");
+            assert_eq!(find_cat("market_paid:gpt-6-luna:responses")["cli_model"], "cat/gpt-6-luna");
+            assert_eq!(find_cat("self_free:my/claude-sonnet-4-6:messages")["cli_model"], "my/claude-sonnet-4-6");
+            assert_eq!(find_cat("market_paid:claude-sonnet-4-6:messages")["cli_model"], "cat/claude-sonnet-4-6");
+            assert_eq!(find_cat("self_free:my/gemini-2.5-pro:gemini")["cli_model"], "my/gemini-2.5-pro");
+            assert_eq!(find_cat("market_paid:gemini-2.5-pro:gemini")["cli_model"], "cat/gemini-2.5-pro");
+
+            let legacy_cat_self_resp = find_cat("self_free:my/gpt-6-luna:responses")["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let legacy_cat_paid_msg = find_cat("market_paid:claude-sonnet-4-6:messages")["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let legacy_cat_self_gem = find_cat("self_free:my/gemini-2.5-pro:gemini")["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            // Verify pinned direct connection cli_model values.
+            let work_codex_model = work_codex["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["name"] == "gpt-5.4")
+                .unwrap();
+            let home_codex_model = home_codex["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["name"] == "gpt-5.4")
+                .unwrap();
+            assert_eq!(work_codex_model["cli_model"], "pin/work-codex/gpt-5.4");
+            assert_eq!(home_codex_model["cli_model"], "pin/home-codex/gpt-5.4");
+            let legacy_work_codex_id = work_codex_model["id"].as_str().unwrap().to_owned();
+            let work_claude_model = work_claude["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["name"] == "claude-sonnet-4-6")
+                .unwrap();
+            assert_eq!(work_claude_model["cli_model"], "pin/work-claude/claude-sonnet-4-6");
+            let work_gem_model = work_gem["models"].as_array().unwrap().first().unwrap();
+            assert_eq!(work_gem_model["cli_model"], "pin/agy-work/gemini-2.5-pro");
+
+            // 2. Verify GET /v1/models emits ONLY clean readable IDs (ZERO `connection/<uuid>/<sha256>`!).
+            let v1_models_resp = router
+                .clone()
+                .oneshot(
+                    Request::get("/v1/models")
+                        .header("authorization", format!("Bearer {}", app.api_token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(v1_models_resp.status(), StatusCode::OK);
+            let v1_models_json: Value =
+                serde_json::from_slice(&to_bytes(v1_models_resp.into_body(), 1 << 20).await.unwrap())
+                    .unwrap();
+            let advertised: Vec<&str> = v1_models_json["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|row| row["id"].as_str())
+                .collect();
+            assert!(
+                advertised.iter().all(|id| !id.starts_with("connection/")),
+                "/v1/models must NEVER expose 109-char connection/<id>/<sha256> IDs: {advertised:?}"
+            );
+            for expected in [
+                "my/gpt-6-luna",
+                "cat/gpt-6-luna",
+                "my/claude-sonnet-4-6",
+                "cat/claude-sonnet-4-6",
+                "my/gemini-2.5-pro",
+                "cat/gemini-2.5-pro",
+                "gpt-5.4",
+                "pin/work-codex/gpt-5.4",
+                "pin/home-codex/gpt-5.4",
+            ] {
+                assert!(
+                    advertised.contains(&expected),
+                    "expected {expected} in /v1/models, got {advertised:?}"
+                );
+            }
+
+            // 3. Verify /api/launcher/{codex,claude,agy}/preview emit clean readable model names
+            //    even when passed legacy connection/<id>/<sha256>!
+            let preview = |endpoint: &str, model: &str| {
+                let router = router.clone();
+                let token = app.token.clone();
+                let dir = project_dir.to_string_lossy().into_owned();
+                let endpoint = endpoint.to_owned();
+                let model = model.to_owned();
+                async move {
+                    let resp = router
+                        .oneshot(
+                            Request::post(&endpoint)
+                                .header("authorization", format!("Bearer {token}"))
+                                .header("host", "127.0.0.1:19701")
+                                .header("content-type", "application/json")
+                                .body(Body::from(json!({"project_dir": dir, "model": model}).to_string()))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    serde_json::from_slice::<Value>(&to_bytes(resp.into_body(), 1 << 20).await.unwrap()).unwrap()
+                }
+            };
+
+            let codex_plan = preview("/api/launcher/codex/preview", &legacy_cat_self_resp).await;
+            assert!(codex_plan["display_command"].as_str().unwrap().contains("-m 'my/gpt-6-luna'"));
+            assert!(!codex_plan["display_command"].as_str().unwrap().contains("connection/"));
+
+            let claude_plan = preview("/api/launcher/claude/preview", &legacy_cat_paid_msg).await;
+            let claude_cmd = claude_plan["display_command"].as_str().unwrap();
+            assert!(claude_cmd.contains("--model 'cat/claude-sonnet-4-6'"));
+            assert!(claude_cmd.contains("ANTHROPIC_DEFAULT_HAIKU_MODEL='cat/claude-sonnet-4-6'"));
+            assert!(claude_cmd.contains("ANTHROPIC_SMALL_FAST_MODEL='cat/claude-sonnet-4-6'"));
+            assert!(!claude_cmd.contains("connection/"));
+
+            let agy_plan = preview("/api/launcher/agy/preview", &legacy_cat_self_gem).await;
+            assert!(agy_plan["settings_json"].as_str().unwrap().contains(r#""model":"my/gemini-2.5-pro""#));
+            assert!(!agy_plan["display_command"].as_str().unwrap().contains("connection/"));
+
+            // 4. Verify end-to-end routing for readable aliases across ALL 4 wires + legacy compat!
+            let post_json = |path: &str, body: Value| {
+                let router = router.clone();
+                let api_token = app.api_token.clone();
+                let path = path.to_owned();
+                async move {
+                    let resp = router
+                        .oneshot(
+                            Request::post(&path)
+                                .header("authorization", format!("Bearer {api_token}"))
+                                .header("x-api-key", &api_token)
+                                .header("x-goog-api-key", &api_token)
+                                .header("content-type", "application/json")
+                                .body(Body::from(body.to_string()))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(resp.status(), StatusCode::OK, "POST {path} failed");
+                }
+            };
+
+            // Readable CAT self_free across responses, chat_completions (multi-wire!), messages, gemini:
+            post_json("/v1/responses", json!({"model": "my/gpt-6-luna", "input": "hi"})).await;
+            post_json("/v1/chat/completions", json!({"model": "my/gpt-6-luna", "messages": [{"role": "user", "content": "hi"}]})).await;
+            post_json("/v1/responses", json!({"model": "cat/gpt-6-luna", "input": "hi"})).await;
+            post_json("/v1/messages", json!({"model": "my/claude-sonnet-4-6", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]})).await;
+            post_json("/v1/messages", json!({"model": "cat/claude-sonnet-4-6", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]})).await;
+            post_json("/v1beta/models/my/gemini-2.5-pro:generateContent", json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]})).await;
+            post_json("/v1beta/models/cat/gemini-2.5-pro:generateContent", json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]})).await;
+
+            // GET /v1beta/models/<readable-alias> metadata works for both CAT and pinned Gemini:
+            for meta_path in [
+                "/v1beta/models/my/gemini-2.5-pro",
+                "/v1beta/models/cat/gemini-2.5-pro",
+                "/v1beta/models/pin/agy-work/gemini-2.5-pro",
+            ] {
+                let meta_resp = router
+                    .clone()
+                    .oneshot(
+                        Request::get(meta_path)
+                            .header("x-goog-api-key", &app.api_token)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(meta_resp.status(), StatusCode::OK, "GET {meta_path} failed");
+            }
+
+            // Readable pinned direct connections (disambiguates dir1 vs dir2 accurately!):
+            post_json("/v1/responses", json!({"model": "pin/work-codex/gpt-5.4", "input": "hi"})).await;
+            post_json("/v1/responses", json!({"model": "pin/home-codex/gpt-5.4", "input": "hi"})).await;
+            post_json("/v1/messages", json!({"model": "pin/work-claude/claude-sonnet-4-6", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]})).await;
+            post_json("/v1beta/models/pin/agy-work/gemini-2.5-pro:generateContent", json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]})).await;
+
+            // 100% backward compatibility: legacy `connection/<id>/<sha256>` STILL routes everywhere!
+            post_json("/v1/responses", json!({"model": legacy_cat_self_resp, "input": "hi"})).await;
+            post_json("/v1/messages", json!({"model": legacy_cat_paid_msg, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]})).await;
+            post_json(&format!("/v1beta/models/{legacy_cat_self_gem}:generateContent"), json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]})).await;
+            post_json("/v1/responses", json!({"model": legacy_work_codex_id, "input": "hi"})).await;
+
+            {
+                let log = calls.lock().await;
+                assert_eq!(log[0], ("cat1".into(), "/v1/responses".into(), Some("my/gpt-6-luna".into())));
+                assert_eq!(log[1], ("cat1".into(), "/v1/chat/completions".into(), Some("my/gpt-6-luna".into())));
+                assert_eq!(log[2], ("cat1".into(), "/v1/responses".into(), Some("gpt-6-luna".into())));
+                assert_eq!(log[3], ("cat1".into(), "/v1/messages".into(), Some("my/claude-sonnet-4-6".into())));
+                assert_eq!(log[4], ("cat1".into(), "/v1/messages".into(), Some("claude-sonnet-4-6".into())));
+                assert_eq!(log[5], ("cat1".into(), "/v1beta/models/my/gemini-2.5-pro:generateContent".into(), None));
+                assert_eq!(log[6], ("cat1".into(), "/v1beta/models/gemini-2.5-pro:generateContent".into(), None));
+                assert_eq!(log[7], ("dir1".into(), "/v1/responses".into(), Some("gpt-5.4".into())));
+                assert_eq!(log[8], ("dir2".into(), "/v1/responses".into(), Some("gpt-5.4".into())));
+                assert_eq!(log[9], ("dir1".into(), "/v1/messages".into(), Some("claude-sonnet-4-6".into())));
+                assert_eq!(log[10], ("dir1".into(), "/v1beta/models/gemini-2.5-pro:generateContent".into(), None));
+                // Legacy calls:
+                assert_eq!(log[11], ("cat1".into(), "/v1/responses".into(), Some("my/gpt-6-luna".into())));
+                assert_eq!(log[12], ("cat1".into(), "/v1/messages".into(), Some("claude-sonnet-4-6".into())));
+                assert_eq!(log[13], ("cat1".into(), "/v1beta/models/my/gemini-2.5-pro:generateContent".into(), None));
+                assert_eq!(log[14], ("dir1".into(), "/v1/responses".into(), Some("gpt-5.4".into())));
+            }
+
+            // 5. Add a SECOND CAT connection serving the EXACT SAME models -> clean slug disambiguation!
+            let _cat2 = add_conn(json!({
+                "label": "CAT Backup",
+                "base": cat2_origin,
+                "protocol": "cat_platform",
+                "cat_key_mode": "override",
+                "key": "sk-cat-2"
+            }))
+            .await;
+
+            let list_resp = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/connections")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(list_resp.status(), StatusCode::OK);
+            let list_json: Value =
+                serde_json::from_slice(&to_bytes(list_resp.into_body(), 1 << 20).await.unwrap()).unwrap();
+            let conns = list_json["connections"].as_array().unwrap();
+            let main_view = conns.iter().find(|c| c["label"] == "CAT Main").unwrap();
+            let backup_view = conns.iter().find(|c| c["label"] == "CAT Backup").unwrap();
+
+            let main_self = main_view["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["route_id"] == "self_free:my/gpt-6-luna:responses")
+                .unwrap()["cli_model"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let backup_self = backup_view["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["route_id"] == "self_free:my/gpt-6-luna:responses")
+                .unwrap()["cli_model"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let main_paid = main_view["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["route_id"] == "market_paid:gpt-6-luna:responses")
+                .unwrap()["cli_model"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let backup_paid = backup_view["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["route_id"] == "market_paid:gpt-6-luna:responses")
+                .unwrap()["cli_model"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            assert_eq!(main_self, "cat/main/my/gpt-6-luna");
+            assert_eq!(backup_self, "cat/backup/my/gpt-6-luna");
+            assert_eq!(main_paid, "cat/main/gpt-6-luna");
+            assert_eq!(backup_paid, "cat/backup/gpt-6-luna");
+
+            // Disambiguated aliases route strictly to their respective CAT upstreams!
+            calls.lock().await.clear();
+            post_json("/v1/responses", json!({"model": main_self, "input": "hi"})).await;
+            post_json("/v1/responses", json!({"model": backup_self, "input": "hi"})).await;
+            post_json("/v1/responses", json!({"model": main_paid, "input": "hi"})).await;
+            post_json("/v1/responses", json!({"model": backup_paid, "input": "hi"})).await;
+            {
+                let log = calls.lock().await;
+                assert_eq!(log[0], ("cat1".into(), "/v1/responses".into(), Some("my/gpt-6-luna".into())));
+                assert_eq!(log[1], ("cat2".into(), "/v1/responses".into(), Some("my/gpt-6-luna".into())));
+                assert_eq!(log[2], ("cat1".into(), "/v1/responses".into(), Some("gpt-6-luna".into())));
+                assert_eq!(log[3], ("cat2".into(), "/v1/responses".into(), Some("gpt-6-luna".into())));
+            }
+
+            cat1_srv.abort();
+            cat2_srv.abort();
+            dir1_srv.abort();
+            dir2_srv.abort();
+        });
+    });
+}
+
+#[test]
+fn readable_alias_hardening_guards_shadowing_toggle_stability_wires_and_url_safety() {
+    use crate::connections::{compute_readable_aliases, CatModel, CatModelSource, Connection};
+
+    let make_cat = |id: &str, label: &str, enabled: bool, cat_models: Vec<CatModel>| -> Connection {
+        serde_json::from_value(json!({
+            "id": id,
+            "label": label,
+            "base": "https://cat.example.com",
+            "protocol": "cat_platform",
+            "key": "",
+            "models": cat_models.iter().map(|m| m.model.clone()).collect::<Vec<_>>(),
+            "enabled": enabled,
+            "private_bridge_enabled": false,
+            "cat_models": cat_models,
+            "cat_key_mode": "global"
+        }))
+        .unwrap()
+    };
+    let make_direct = |id: &str, label: &str, protocol: &str, models: Vec<&str>| -> Connection {
+        serde_json::from_value(json!({
+            "id": id,
+            "label": label,
+            "base": "https://api.example.com",
+            "protocol": protocol,
+            "key": "sk-test",
+            "models": models,
+            "enabled": true,
+            "private_bridge_enabled": false,
+            "cat_models": [],
+            "cat_key_mode": "global"
+        }))
+        .unwrap()
+    };
+    let paid_row = |route_id: &str, model: &str, wire: &str| CatModel {
+        route_id: route_id.to_owned(),
+        model: model.to_owned(),
+        invoke_model: model.to_owned(),
+        wire: wire.to_owned(),
+        source: CatModelSource::MarketPaid,
+        online: true,
+        available: true,
+        ask_input_micros_per_m: None,
+        ask_output_micros_per_m: None,
+        currency: "USD".to_owned(),
+    };
+
+    // 1. Local model literally named `cat/main/g` or `pin/work/g` must NEVER be shadowed!
+    let cat_main = make_cat("cat-main-id", "CAT Main", true, vec![paid_row("r1", "g", "gemini")]);
+    let cat_backup = make_cat("cat-backup-id", "CAT Backup", true, vec![paid_row("r2", "g", "gemini")]);
+    let local_work = make_direct("work-id", "Work", "responses", vec!["g"]);
+    let local_weird = make_direct(
+        "weird-id",
+        "Weird",
+        "responses",
+        vec!["cat/main/g", "pin/work/g"],
+    );
+    let aliases = compute_readable_aliases(&[
+        cat_main.clone(),
+        cat_backup.clone(),
+        local_work.clone(),
+        local_weird.clone(),
+    ]);
+    let main_alias = aliases.alias_for_id(&cat_main.cat_model_id("r1")).unwrap();
+    assert_ne!(
+        main_alias, "cat/main/g",
+        "CAT disambiguated alias must never collide with an enabled local model name"
+    );
+    assert!(main_alias.starts_with("cat/main/g-"));
+    assert_eq!(
+        aliases.resolve("cat/main/g", Some("gemini")),
+        None,
+        "local model name cat/main/g must not resolve to CAT"
+    );
+    let work_pin = aliases.alias_for_id(&local_work.model_id(0)).unwrap();
+    assert_ne!(
+        work_pin, "pin/work/g",
+        "direct pin alias must never be shadowed by another connection's literal model name"
+    );
+    assert!(work_pin.starts_with("pin/work/g-"));
+
+    // 2. Enabled + disabled CAT connections with same model BOTH get slugged so toggling never flips accounts.
+    let cat_a = make_cat("cat-a", "CAT Alpha", true, vec![paid_row("ra", "gpt-6", "responses")]);
+    let cat_b = make_cat("cat-b", "CAT Beta", false, vec![paid_row("rb", "gpt-6", "responses")]);
+    let toggle_aliases = compute_readable_aliases(&[cat_a.clone(), cat_b.clone()]);
+    assert_eq!(
+        toggle_aliases.alias_for_id(&cat_a.cat_model_id("ra")),
+        Some("cat/alpha/gpt-6")
+    );
+    assert_eq!(
+        toggle_aliases.alias_for_id(&cat_b.cat_model_id("rb")),
+        Some("cat/beta/gpt-6")
+    );
+    assert_eq!(toggle_aliases.resolve("cat/gpt-6", Some("responses")), None);
+
+    // 3. Two different CAT connections on DIFFERENT wires still disambiguate per connection.
+    let cat_resp = make_cat("cat-r", "CAT Resp", true, vec![paid_row("rr", "gpt-6", "responses")]);
+    let cat_msg = make_cat("cat-m", "CAT Msg", true, vec![paid_row("rm", "gpt-6", "messages")]);
+    let cross_wire = compute_readable_aliases(&[cat_resp.clone(), cat_msg.clone()]);
+    assert_eq!(
+        cross_wire.alias_for_id(&cat_resp.cat_model_id("rr")),
+        Some("cat/resp/gpt-6")
+    );
+    assert_eq!(
+        cross_wire.alias_for_id(&cat_msg.cat_model_id("rm")),
+        Some("cat/msg/gpt-6")
+    );
+
+    // 4. URL-unsafe segments (`.`, `%`) fall back to canonical ID rather than mutating identity in URLs.
+    let cat_url = make_cat(
+        "cat-url",
+        "CAT URL",
+        true,
+        vec![
+            paid_row("rdot", "org/./g", "gemini"),
+            paid_row("rpct", "a%2Fb", "gemini"),
+        ],
+    );
+    let url_aliases = compute_readable_aliases(&[cat_url.clone()]);
+    assert_eq!(
+        url_aliases.alias_for_id(&cat_url.cat_model_id("rdot")),
+        Some(cat_url.cat_model_id("rdot").as_str())
+    );
+    assert_eq!(
+        url_aliases.alias_for_id(&cat_url.cat_model_id("rpct")),
+        Some(cat_url.cat_model_id("rpct").as_str())
+    );
+
+    // 5. Fast-path prefix check rejects bare names immediately.
+    assert!(!crate::connections::is_readable_alias_prefix("gemini-2.5-pro"));
+    assert!(!crate::connections::is_readable_alias_prefix("gpt-5.4"));
+    assert!(crate::connections::is_readable_alias_prefix("my/gpt-6-luna"));
+    assert!(crate::connections::is_readable_alias_prefix("cat/gpt-6-luna"));
+    assert!(crate::connections::is_readable_alias_prefix("pin/work/gpt-5.4"));
+}
+
+#[test]
+fn egress_warmup_skips_unconfigured_and_proxy_status_never_leaks_api_key_in_region() {
+    use axum::{
+        body::{to_bytes, Body},
+        http::{Request, StatusCode},
+    };
+    use serde_json::Value;
+    use tower::ServiceExt;
+
+    crate::testenv::with_temp_data_dir("egress-warmup-and-status", || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let app = App::open_with_options(false, true).await.unwrap();
+
+            // 1. Unconfigured workspace: warm_up_default_egress_proxy skips silently with Ok(None).
+            let warmed = crate::control::warm_up_default_egress_proxy(&app, "unit_test")
+                .await
+                .expect("unconfigured warm-up must not error");
+            assert_eq!(warmed, None);
+
+            // 2. When CAT key is stored (pointing at unreachable loopback port) and proxy isn't running yet,
+            //    GET /api/terminal/proxy-status MUST report available=true, running=false, and NEVER leak the key in region!
+            let secret_key = "sk-cat-super-secret-do-not-leak-9999";
+            let mut cfg = app.config.read().await.clone();
+            cfg.cat_relay.gateway_url = "http://127.0.0.1:1".into();
+            app.save_config_locked(cfg).await.unwrap();
+            crate::keychain::set(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF, secret_key).unwrap();
+            crate::keychain::set(
+                crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF,
+                "http://127.0.0.1:1",
+            )
+            .unwrap();
+
+            let router = crate::control::router(app.clone());
+            let resp = router
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/terminal/proxy-status")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("host", "127.0.0.1:19701")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body: Value =
+                serde_json::from_slice(&to_bytes(resp.into_body(), 16384).await.unwrap()).unwrap();
+            assert_eq!(body["available"], true);
+            assert_eq!(body["running"], false);
+            assert!(
+                body["region"].is_null(),
+                "region must never leak CAT API key: {body}"
+            );
+            assert!(
+                !body.to_string().contains(secret_key),
+                "proxy-status payload must never contain secret key: {body}"
+            );
+
+            // 3. When a local proxy is active (via mock CAT wss_relay profile), warm_up_default_egress_proxy
+            //    starts it and GET /api/terminal/proxy-status reports running=true + proxy_url.
+            let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let gw_addr = gw_listener.local_addr().unwrap();
+            let gw_url = format!("http://{gw_addr}");
+            let gw_task = tokio::spawn(async move {
+                use axum::{routing::get, Json, Router};
+                let mock = Router::new().route(
+                    "/market/api/egress/profile",
+                    get(|| async {
+                        Json(serde_json::json!({
+                            "mode": "wss_relay",
+                            "fallback_wss_relay": true
+                        }))
+                    }),
+                );
+                let _ = axum::serve(gw_listener, mock).await;
+            });
+
+            let mut cfg = app.config.read().await.clone();
+            cfg.cat_relay.gateway_url = gw_url.clone();
+            app.save_config_locked(cfg).await.unwrap();
+            crate::keychain::set(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF, &gw_url)
+                .unwrap();
+
+            let proxy_url = crate::control::warm_up_default_egress_proxy(&app, "unit_test_warm")
+                .await
+                .expect("warm-up against mock gateway should succeed")
+                .expect("should return proxy URL");
+            assert!(proxy_url.starts_with("http://127.0.0.1:"));
+
+            // Second warm-up call reuses the exact running proxy URL.
+            let proxy_url_2 =
+                crate::control::warm_up_default_egress_proxy(&app, "unit_test_reuse")
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(proxy_url, proxy_url_2);
+
+            let router2 = crate::control::router(app.clone());
+            let resp2 = router2
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/terminal/proxy-status")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("host", "127.0.0.1:19701")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp2.status(), StatusCode::OK);
+            let body2: Value =
+                serde_json::from_slice(&to_bytes(resp2.into_body(), 16384).await.unwrap()).unwrap();
+            assert_eq!(body2["available"], true);
+            assert_eq!(body2["running"], true);
+            assert_eq!(body2["proxy_url"], proxy_url);
+
+            app.shutdown_cat_relays();
+            gw_task.abort();
+        });
+    });
+}
+
+#[test]
+fn ui_polish_invariants_egress_launcher_and_fullbleed_terminal() {
+    let vm_html = include_str!("../web/vm.html");
+    let desktop_js = include_str!("../web/desktop.js");
+    let index_html = include_str!("../web/index.html");
+    let terminal_js = include_str!("../web/terminal.js");
+    let workspace_css = include_str!("../web/workspace.css");
+
+    // 1. Minimalist single-card 防封专线 in vm.html & index.html
+    assert!(vm_html.contains("class=\"egress-kv-list\""));
+    assert!(vm_html.contains("egress-action-btn"));
+    assert!(!vm_html.contains("id=\"host-egress-proxy-note\""));
+    assert!(index_html.contains("class=\"egress-kv-list\""));
+    assert!(!index_html.contains("id=\"cat-egress-proxy-note\""));
+
+    // 2. Full-width aligned 启动器 with 2-column model+terminal grid
+    assert!(index_html.contains("class=\"launcher-model-terminal-grid\""));
+    assert!(index_html.contains("class=\"launcher-cta-primary-group\""));
+    assert!(workspace_css.contains("grid-template-columns: minmax(0, 1fr) 180px;"));
+    assert!(workspace_css.contains("grid-template-columns: repeat(3, minmax(0, 1fr));"));
+
+    // 3. Full-bleed 终端 + single-layer clean tabs + hidden return-bar on terminal
+    assert!(index_html.contains("document.body.dataset.activePage = tab;"));
+    assert!(workspace_css.contains("body[data-active-page=\"terminal\"] > .workspace-main"));
+    assert!(desktop_js.contains("page === 'terminal' || (!origin && !fallbackToSettings)"));
+    assert!(terminal_js.contains("term-tab-title"));
+    assert!(
+        !terminal_js.contains("term-tab-pill"),
+        "terminal tabs must not cram model/proxy pills inside the tab button"
+    );
 }

@@ -3,11 +3,24 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ModelCat</title>
-<link rel="stylesheet" href="workspace.css?v=ux30">
+<script>
+(() => {
+    let mode = 'system';
+    try {
+        const stored = localStorage.getItem('modelcat.appearance');
+        if (stored === 'light' || stored === 'dark' || stored === 'system') mode = stored;
+    } catch {}
+    const resolved = mode === 'light' || mode === 'dark'
+        ? mode
+        : (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+    document.documentElement.dataset.theme = resolved;
+})();
+</script>
+<link rel="stylesheet" href="workspace.css?v=ux34">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <body class="workspace desktop" data-entry="loading">
 <aside class="sidebar" data-shell="host"></aside>
-<script src="navigation.js?v=ux4"></script>
+<script src="navigation.js?v=ux7"></script>
 <div class="desktop-content">
 <nav id="return-bar" aria-label="返回来源页" hidden><button id="context-back" class="quiet-button" type="button" data-icon="back"><span></span></button></nav>
 <div class="desktop-stage">
@@ -91,16 +104,76 @@
         <p id="account-status" role="status"></p>
     </section>
 </div>
+<div id="egress" hidden>
+    <div id="host-egress-offline" class="host-cat-offline-bar" hidden>
+        <span class="muted">工作区未启动，启动后可查看与检测 AI 防封专线状态</span>
+        <button type="button" id="host-egress-start-btn" class="primary" data-icon="play">启动工作区</button>
+    </div>
+
+    <section class="desktop-panel preference-group settings-section egress-card" id="host-egress-panel" data-mode="idle" aria-labelledby="host-egress-title">
+        <div class="egress-card-head">
+            <div class="egress-head-main">
+                <span id="host-egress-status-dot" class="egress-status-dot" data-tone="idle" aria-hidden="true"></span>
+                <h2 class="egress-primary-title" id="host-egress-title">防封专线</h2>
+                <output id="host-egress-seat-badge" class="egress-seat-pill" data-tone="idle">未连接</output>
+                <span class="inline-info-tip" id="host-egress-info-tip" tabindex="0" role="button" data-tooltip="默认自动启动；共享专线仅放行 AI 域名，独享支持全局" aria-label="默认自动启动；共享专线仅放行 AI 域名，独享支持全局">
+                    <svg class="inline-info-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true" focusable="false">
+                        <circle cx="8" cy="8" r="6.5" stroke="currentColor" stroke-width="1.35"></circle>
+                        <circle cx="8" cy="5.1" r=".85" fill="currentColor"></circle>
+                        <path d="M8 7.4v3.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"></path>
+                    </svg>
+                </span>
+            </div>
+            <div class="egress-head-actions">
+                <a id="host-egress-manage-link" class="quiet-button egress-action-btn" href="https://token.opendot.pro/market?view=buyer&tab=egress" target="_blank" rel="noopener noreferrer">管理 ↗</a>
+                <button type="button" id="host-egress-seat-check-btn" class="quiet-button egress-action-btn" data-icon="refresh" disabled><span class="btn-label">检测</span></button>
+            </div>
+        </div>
+
+        <div id="host-egress-alert-bar" class="egress-alert-bar" hidden>
+            <span id="host-egress-seat-summary" class="egress-alert-text">配置 CAT API Key 后自动启用防封专线</span>
+            <button type="button" id="host-egress-goto-cat" class="egress-inline-link" hidden>前往 CAT 账号 →</button>
+        </div>
+        <p id="host-egress-seat-conflict" class="host-egress-seat-conflict" role="note" hidden></p>
+
+        <div class="egress-kv-list" id="host-egress-seat-card" data-mode="idle">
+            <div class="egress-kv-row" id="host-egress-exit-row">
+                <span class="egress-kv-label">出口</span>
+                <div class="egress-kv-value egress-exit-value">
+                    <span id="host-egress-seat-check" class="egress-exit-text" role="status">点击「检测」验证出口</span>
+                    <span id="host-egress-telemetry" class="egress-telemetry-text" hidden></span>
+                </div>
+            </div>
+            <div class="egress-kv-row" id="host-cat-regions-block" hidden>
+                <span class="egress-kv-label">节点</span>
+                <div class="egress-kv-value">
+                    <div id="host-cat-relay-regions-pills" class="cat-region-pills" aria-live="polite"></div>
+                </div>
+            </div>
+            <div class="egress-kv-row" id="host-egress-proxy-row">
+                <span class="egress-kv-label">本机代理</span>
+                <div class="egress-kv-value egress-proxy-inline">
+                    <span id="host-egress-proxy-badge" class="egress-proxy-state" data-tone="idle">
+                        <span class="egress-proxy-dot" aria-hidden="true"></span>
+                        <span class="egress-proxy-state-text">未启动</span>
+                    </span>
+                    <code id="host-egress-proxy-url" class="egress-proxy-url" hidden></code>
+                    <button type="button" id="host-egress-proxy-copy" class="quiet-button icon-button egress-copy-btn" data-icon="copy" aria-label="复制代理地址" title="复制" hidden></button>
+                </div>
+            </div>
+        </div>
+    </section>
+</div>
 <div id="settings" hidden>
     <div id="settings-tabs" class="settings-tabs" role="tablist" aria-label="设置分类">
         <button type="button" id="settings-tab-cat" class="settings-tab" role="tab" data-settings-tab="cat" aria-selected="true" aria-controls="settings-panel-cat" tabindex="0">CAT 账号</button>
-        <button type="button" id="settings-tab-network" class="settings-tab" role="tab" data-settings-tab="network" aria-selected="false" aria-controls="settings-panel-network" tabindex="-1">网络与出口</button>
+        <button type="button" id="settings-tab-network" class="settings-tab" role="tab" data-settings-tab="network" aria-selected="false" aria-controls="settings-panel-network" tabindex="-1">网络与代理</button>
         <button type="button" id="settings-tab-general" class="settings-tab" role="tab" data-settings-tab="general" aria-selected="false" aria-controls="settings-panel-general" tabindex="-1">通用与运行</button>
         <button type="button" id="settings-tab-update" class="settings-tab" role="tab" data-settings-tab="update" aria-selected="false" aria-controls="settings-panel-update" tabindex="-1">软件更新</button>
     </div>
 
     <div id="host-cat-relay-offline" class="host-cat-offline-bar" hidden>
-        <span class="muted">工作区未启动，启动后可配置 CAT 账号、AI 防封专线、远程访问与默认上游代理</span>
+        <span class="muted">工作区未启动，启动后可配置 CAT 账号、远程访问与默认上游代理</span>
         <button type="button" id="host-cat-relay-start-btn" class="primary" data-icon="play">启动工作区</button>
     </div>
 
@@ -209,41 +282,9 @@
         </section>
     </div>
 
-    <!-- Tab 2: 网络与出口 -->
+    <!-- Tab 2: 网络与代理 -->
     <div id="settings-panel-network" class="settings-tab-panel" role="tabpanel" data-settings-panel="network" aria-labelledby="settings-tab-network" hidden>
-        <!-- Card 1: AI 防封专线 -->
-        <section class="desktop-panel preference-group settings-section" id="host-egress-panel" aria-labelledby="host-egress-title">
-            <div class="section-toolbar settings-section-toolbar">
-                <div class="settings-title-group">
-                    <h2 class="section-title settings-section-title" id="host-egress-title" data-icon="shield">AI 防封专线</h2>
-                    <output id="host-egress-seat-badge" class="egress-seat-pill" data-tone="idle">未连接</output>
-                    <span class="inline-info-tip" id="host-egress-info-tip" tabindex="0" role="button" data-tooltip="为本地工具与订阅账号提供干净稳定的 AI 专线出口，严锁区域防漏 IP" aria-label="为本地工具与订阅账号提供干净稳定的 AI 专线出口，严锁区域防漏 IP">
-                        <svg class="inline-info-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true" focusable="false">
-                            <circle cx="8" cy="8" r="6.5" stroke="currentColor" stroke-width="1.35"></circle>
-                            <circle cx="8" cy="5.1" r=".85" fill="currentColor"></circle>
-                            <path d="M8 7.4v3.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"></path>
-                        </svg>
-                    </span>
-                </div>
-                <button type="button" id="host-egress-seat-check-btn" class="quiet-button" data-icon="refresh" disabled><span class="btn-label">检测专线</span></button>
-            </div>
-            <div class="settings-subsection host-egress-body">
-                <div class="host-egress-line-tile" id="host-egress-seat-card" data-mode="idle">
-                    <div class="host-egress-line-primary">
-                        <span id="host-egress-seat-summary" class="host-egress-seat-summary">配置 CAT API Key 后自动启用 AI 防封专线</span>
-                        <button type="button" id="host-egress-goto-cat" class="egress-inline-link" hidden>前往 CAT 账号 →</button>
-                    </div>
-                    <p id="host-egress-seat-check" class="host-egress-seat-check" role="status" hidden></p>
-                    <p id="host-egress-seat-conflict" class="host-egress-seat-conflict" role="note" hidden></p>
-                </div>
-                <div class="host-cat-regions-row" id="host-cat-regions-block" hidden>
-                    <span class="host-egress-regions-label">可用节点</span>
-                    <div id="host-cat-relay-regions-pills" class="cat-region-pills" aria-live="polite"></div>
-                </div>
-            </div>
-        </section>
-
-        <!-- Card 2: 远程访问本机模型 -->
+        <!-- Card 1: 远程访问本机模型 -->
         <section class="desktop-panel preference-group settings-section settings-bridge-card" id="host-cat-bridge-card" data-offline="true" aria-labelledby="host-cat-bridge-title">
             <div class="section-toolbar settings-section-toolbar">
                 <div class="settings-title-group">
@@ -319,6 +360,11 @@
                 <p id="host-upstream-proxy-status" class="cat-save-status settings-inline-status" role="status"></p>
             </form>
         </section>
+
+        <div class="settings-egress-redirect" id="settings-egress-redirect">
+            <span class="settings-egress-redirect-text">AI 防封专线已独立至左侧「防封专线」菜单</span>
+            <button type="button" id="settings-goto-egress" class="egress-inline-link">前往防封专线 →</button>
+        </div>
     </div>
 
     <!-- Tab 3: 通用与运行 -->
@@ -591,7 +637,7 @@
 <script src="visuals.js?v=ux8"></script>
 <script src="desktop-account.js"></script>
 <script src="vm-monitor.js?v=axes2"></script>
-<script src="desktop.js?v=ux24"></script>
+<script src="desktop.js?v=ux26"></script>
 <script>
 {
     const $ = id => document.getElementById(id);

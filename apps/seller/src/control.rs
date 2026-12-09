@@ -6,11 +6,14 @@ use crate::{
 };
 use axum::{
     body::Body,
-    extract::{Path, Query, State},
+    extract::{
+        ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
+        Path, Query, State,
+    },
     http::{HeaderMap, StatusCode, Uri},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
     Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -55,12 +58,30 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/pool/status", get(pool_status))
         .route("/api/launcher/terminals", get(launcher_terminals))
         .route("/api/launcher/terminals/preferred", post(launcher_set_preferred))
+        .route("/api/launcher/project-dir", post(launcher_set_project_dir))
         .route("/api/launcher/agy/preview", post(launcher_agy_preview))
         .route("/api/launcher/agy/launch", post(launcher_agy_launch))
         .route("/api/launcher/codex/preview", post(launcher_codex_preview))
         .route("/api/launcher/codex/launch", post(launcher_codex_launch))
         .route("/api/launcher/claude/preview", post(launcher_claude_preview))
         .route("/api/launcher/claude/launch", post(launcher_claude_launch))
+        .route("/api/terminal/proxy-status", get(terminal_proxy_status))
+        .route(
+            "/api/terminal/sessions",
+            get(terminal_sessions_list).post(terminal_sessions_create),
+        )
+        .route(
+            "/api/terminal/sessions/:id",
+            delete(terminal_sessions_delete),
+        )
+        .route(
+            "/api/terminal/sessions/:id/resize",
+            post(terminal_sessions_resize),
+        )
+        .route(
+            "/api/terminal/sessions/:id/ticket",
+            post(terminal_sessions_ticket),
+        )
         .route("/api/inference/test", post(connections::trial))
         .route("/api/config", get(config).post(save_config))
         .route("/api/warmup/run", post(run_warmup))
@@ -185,6 +206,52 @@ pub fn router(app: Arc<App>) -> Router {
                 )
             }),
         )
+        .route(
+            "/terminal.js",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../web/terminal.js"),
+                )
+            }),
+        )
+        .route(
+            "/vendor/xterm/xterm.js",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../web/vendor/xterm/xterm.js"),
+                )
+            }),
+        )
+        .route(
+            "/vendor/xterm/xterm.css",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                    include_str!("../web/vendor/xterm/xterm.css"),
+                )
+            }),
+        )
+        .route(
+            "/vendor/xterm/addon-fit.js",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../web/vendor/xterm/addon-fit.js"),
+                )
+            }),
+        )
+        .route(
+            "/vendor/xterm/addon-web-links.js",
+            get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../web/vendor/xterm/addon-web-links.js"),
+                )
+            }),
+        )
+        .route("/api/terminal/sessions/:id/ws", get(terminal_sessions_ws))
         .route(
             "/healthz",
             get(|| async { Json(json!({"ok":true,"name":"channel-node"})) }),
@@ -620,11 +687,16 @@ async fn save_config(State(app): State<Arc<App>>, Json(mut raw): Json<Value>) ->
         let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF);
         let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF);
     }
+    let relays_reset = saved.is_ok() && (prev_cat_relay != next_cat_relay || effective_gw_changed);
+    if relays_reset {
+        app.shutdown_cat_relays();
+    }
     drop(_guard);
     match saved {
         Ok(()) => {
-            if prev_cat_relay != next_cat_relay || effective_gw_changed {
-                app.shutdown_cat_relays();
+            if relays_reset {
+                #[cfg(not(test))]
+                spawn_egress_proxy_warmup(Arc::clone(&app), "config_saved");
             } else if prev_proxy != next_proxy {
                 app.proxy_clients.clear_canaries();
             }
@@ -717,12 +789,10 @@ async fn save_cat_relay_config(
     Json(input): Json<CatRelayConfigUpdate>,
 ) -> Response {
     let _guard = app.mutation.lock().await;
-    let mut cfg = app.config.read().await.clone();
+    let cfg = app.config.read().await.clone();
     let binding = app.binding.read().await.clone();
     let old_effective_gw = app.effective_global_cat_gateway(&cfg, binding.as_ref());
-    let mut changed = false;
-
-    if let Some(raw_gw) = input.gateway_url {
+    let next_gw_update = if let Some(raw_gw) = input.gateway_url {
         let trimmed = raw_gw.trim();
         let next_gw = if trimmed.is_empty() {
             String::new()
@@ -733,53 +803,101 @@ async fn save_cat_relay_config(
             }
         };
         if cfg.cat_relay.gateway_url != next_gw {
-            cfg.cat_relay.gateway_url = next_gw;
-            if let Err(e) = app.save_config_locked(cfg.clone()).await {
-                return error(e);
-            }
-            changed = true;
+            Some(next_gw)
+        } else {
+            None
         }
+    } else {
+        None
+    };
+
+    let validated_key = if !input.clear_api_key {
+        if let Some(raw_key) = input.api_key.as_deref() {
+            let trimmed = raw_key.trim();
+            if !trimmed.is_empty() {
+                match connections::validate_cat_relay_key_input(Some(trimmed)) {
+                    Ok(Some(secret)) if !secret.is_empty() => Some(secret),
+                    Ok(_) => None,
+                    Err(e) => return error(e),
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut next_cfg = cfg.clone();
+    if let Some(ref next_gw) = next_gw_update {
+        next_cfg.cat_relay.gateway_url = next_gw.clone();
     }
-    let new_effective_gw = app.effective_global_cat_gateway(&cfg, binding.as_ref());
+    let new_effective_gw = app.effective_global_cat_gateway(&next_cfg, binding.as_ref());
     let effective_gw_changed = old_effective_gw != new_effective_gw;
 
-    let mut key_supplied = false;
+    let mut changed = false;
+    let key_supplied = validated_key.is_some();
     if input.clear_api_key {
         if let Err(e) = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF) {
             return error(format!("无法清除全局 CAT 鉴权 Key：{e}"));
         }
         let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF);
         changed = true;
-    } else if let Some(raw_key) = input.api_key.as_deref() {
-        let trimmed = raw_key.trim();
-        if !trimmed.is_empty() {
-            let validated = match connections::validate_cat_relay_key_input(Some(trimmed)) {
-                Ok(Some(secret)) => secret,
-                Ok(None) => String::new(),
-                Err(e) => return error(e),
-            };
-            if !validated.is_empty() {
-                if let Err(e) =
-                    keychain::set(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF, &validated)
-                {
-                    return error(format!("无法保存全局 CAT 鉴权 Key：{e}"));
-                }
-                if let Err(e) = keychain::set(
-                    crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF,
-                    &new_effective_gw,
-                ) {
-                    return error(format!("无法保存全局 CAT 网关绑定：{e}"));
-                }
-                key_supplied = true;
-                changed = true;
+        if next_gw_update.is_some() {
+            if let Err(e) = app.save_config_locked(next_cfg).await {
+                return error(e);
             }
         }
-    }
-
-    if effective_gw_changed && !input.clear_api_key && !key_supplied {
-        let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF);
+    } else if effective_gw_changed {
+        // Fail-closed gateway switch: clear any previous secret and origin BEFORE saving the new
+        // gateway config or writing the replacement secret, so no partial failure can ever pair
+        // the old key with the new gateway OR the new key with the old gateway (even under
+        // legacy missing-origin fallback).
+        if let Err(e) = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF) {
+            return error(format!("无法清除旧网关的 CAT 鉴权 Key：{e}"));
+        }
         let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF);
         changed = true;
+
+        if next_gw_update.is_some() {
+            if let Err(e) = app.save_config_locked(next_cfg).await {
+                return error(e);
+            }
+        }
+
+        if let Some(validated) = validated_key {
+            if let Err(e) = keychain::set(
+                crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF,
+                &new_effective_gw,
+            ) {
+                return error(format!("无法保存全局 CAT 网关绑定：{e}"));
+            }
+            if let Err(e) = keychain::set(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF, &validated) {
+                let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF);
+                return error(format!("无法保存全局 CAT 鉴权 Key：{e}"));
+            }
+        }
+    } else {
+        if next_gw_update.is_some() {
+            if let Err(e) = app.save_config_locked(next_cfg).await {
+                return error(e);
+            }
+            changed = true;
+        }
+        if let Some(validated) = validated_key {
+            if let Err(e) = keychain::set(
+                crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF,
+                &new_effective_gw,
+            ) {
+                return error(format!("无法保存全局 CAT 网关绑定：{e}"));
+            }
+            if let Err(e) = keychain::set(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF, &validated) {
+                return error(format!("无法保存全局 CAT 鉴权 Key：{e}"));
+            }
+            changed = true;
+        }
     }
 
     if changed {
@@ -796,6 +914,10 @@ async fn save_cat_relay_config(
                 "failed to auto-provision default CAT platform connection"
             );
         }
+    }
+    #[cfg(not(test))]
+    if changed {
+        spawn_egress_proxy_warmup(Arc::clone(&app), "cat_relay_saved");
     }
     Json(cat_relay_config_view(&app).await).into_response()
 }
@@ -1055,6 +1177,7 @@ async fn cat_platform_account_summary(
 #[derive(serde::Deserialize, Default)]
 struct CatRelayProfileQuery {
     region: Option<String>,
+    seat_id: Option<String>,
     gateway_url: Option<String>,
 }
 
@@ -1117,7 +1240,14 @@ async fn cat_relay_profile(
         None => EgressAuth::Bearer(token),
     };
 
-    match fetch_egress_profile(&target_gateway, &auth, query.region.as_deref()).await {
+    match fetch_egress_profile(
+        &target_gateway,
+        &auth,
+        query.region.as_deref(),
+        query.seat_id.as_deref(),
+    )
+    .await
+    {
         Ok(EgressProfileOutcome::AnyTls(p)) => Json(json!({
             "ok": true,
             "mode": "anytls",
@@ -1129,6 +1259,13 @@ async fn cat_relay_profile(
             "node_status": p.node_status,
             "server": p.anytls.server,
             "server_port": p.anytls.server_port,
+            "quota_bytes": p.quota_bytes,
+            "bonus_quota_bytes": p.bonus_quota_bytes,
+            "used_bytes": p.used_bytes,
+            "bandwidth_mbps": p.bandwidth_mbps,
+            "expires_at": p.expires_at,
+            "seat_status": p.seat_status,
+            "provisioned": p.provisioned,
             "singbox_ready": singbox_ready,
             "tun_conflict": tun_conflict,
         }))
@@ -1159,6 +1296,35 @@ async fn cat_relay_profile(
                 "mode": "offline",
                 "error_code": error_code,
                 "error": user_error,
+                "singbox_ready": singbox_ready,
+                "tun_conflict": tun_conflict,
+            }))
+            .into_response()
+        }
+        Err(EgressProfileError::SeatForbidden { code, message, .. }) => {
+            if let Ok(Some(ref sid)) =
+                crate::cat_relay::normalize_seat_id(query.seat_id.as_deref())
+            {
+                app.cat_relays
+                    .invalidate_seat(&target_gateway, &token_for_cache, sid);
+            } else {
+                app.cat_relays.invalidate_region(
+                    &target_gateway,
+                    &token_for_cache,
+                    query.region.as_deref(),
+                );
+            }
+            app.proxy_clients.clear_canaries();
+            tracing::warn!(
+                error_code = code.as_deref().unwrap_or("seat_forbidden"),
+                detail = %message,
+                "CAT egress profile seat forbidden"
+            );
+            Json(json!({
+                "ok": false,
+                "mode": "suspended",
+                "error_code": code,
+                "error": message,
                 "singbox_ready": singbox_ready,
                 "tun_conflict": tun_conflict,
             }))
@@ -1195,6 +1361,7 @@ async fn cat_relay_profile(
 #[derive(serde::Deserialize, Default)]
 struct CatRelayCheckInput {
     region: Option<String>,
+    seat_id: Option<String>,
     gateway_url: Option<String>,
 }
 
@@ -1241,6 +1408,18 @@ async fn cat_relay_check(
         }
     };
 
+    let normalized_seat_id = match crate::cat_relay::normalize_seat_id(input.seat_id.as_deref()) {
+        Ok(sid) => sid,
+        Err(reason) => {
+            return Json(json!({
+                "ok": false,
+                "error": reason,
+                "tun_conflict": tun_conflict,
+            }))
+            .into_response();
+        }
+    };
+
     let (token, node_id) = match app.resolve_cat_relay_auth(&target_gateway, None, None).await {
         Ok(creds) => creds,
         Err(_) => {
@@ -1256,17 +1435,73 @@ async fn cat_relay_check(
 
     let proxy_url = match app
         .cat_relays
-        .ensure_proxy_with_node_fresh(
+        .ensure_proxy_with_node_and_seat_fresh_detailed(
             &target_gateway,
             &token,
             normalized_region.as_deref(),
+            normalized_seat_id.as_deref(),
             None,
             node_id.as_deref(),
         )
         .await
     {
         Ok(url) => url,
-        Err(err) => {
+        Err(crate::cat_relay::EnsureProxyError::SeatForbidden { code, message }) => {
+            tracing::warn!(
+                error_code = code.as_deref().unwrap_or("seat_forbidden"),
+                detail = %message,
+                "CAT relay check blocked by seat policy"
+            );
+            app.proxy_clients.clear_canaries();
+            return Json(json!({
+                "ok": false,
+                "mode": "suspended",
+                "error_code": code,
+                "error": message,
+                "tun_conflict": tun_conflict,
+            }))
+            .into_response();
+        }
+        Err(crate::cat_relay::EnsureProxyError::NodeUnavailable { code, message }) => {
+            let error_code = if code.trim().is_empty() {
+                "egress_node_unavailable"
+            } else {
+                code.as_str()
+            };
+            let clean_msg = crate::cat_relay::sanitize_egress_user_error(&message);
+            tracing::warn!(
+                error_code = %error_code,
+                detail = %message,
+                "CAT relay check blocked because assigned egress node is unavailable"
+            );
+            app.proxy_clients.clear_canaries();
+            return Json(json!({
+                "ok": false,
+                "mode": "offline",
+                "error_code": error_code,
+                "error": format!("CAT 专属出口节点离线（{error_code}）：{clean_msg}"),
+                "tun_conflict": tun_conflict,
+            }))
+            .into_response();
+        }
+        Err(crate::cat_relay::EnsureProxyError::AuthFailed { status, message }) => {
+            tracing::warn!(
+                status,
+                detail = %message,
+                "CAT relay check failed authentication"
+            );
+            app.proxy_clients.clear_canaries();
+            return Json(json!({
+                "ok": false,
+                "mode": "error",
+                "error": crate::cat_relay::sanitize_egress_user_error(&format!(
+                    "CAT 出口配置鉴权失败（HTTP {status}）：{message}"
+                )),
+                "tun_conflict": tun_conflict,
+            }))
+            .into_response();
+        }
+        Err(crate::cat_relay::EnsureProxyError::Other(err)) => {
             tracing::warn!(detail = %err, "CAT relay check failed to establish egress proxy");
             app.proxy_clients.clear_canaries();
             return Json(json!({
@@ -1392,9 +1627,11 @@ async fn bind(State(app): State<Arc<App>>, Json(binding): Json<Binding>) -> Resp
                 }
             }
             *app.binding.write().await = Some(binding);
+            app.shutdown_cat_relays();
             drop(_guard);
             app.clear_all_pending_quote_disables();
-            app.shutdown_cat_relays();
+            #[cfg(not(test))]
+            spawn_egress_proxy_warmup(Arc::clone(&app), "node_bound");
             app.private_offers_changed.notify_one();
             if is_rebind {
                 app.network_stop.notify_one();
@@ -1459,9 +1696,9 @@ async fn unbind(State(app): State<Arc<App>>) -> Response {
             rt.last_error.clear();
         }
     }
+    app.shutdown_cat_relays();
     drop(_guard);
     app.clear_all_pending_quote_disables();
-    app.shutdown_cat_relays();
     app.private_offers_changed.notify_one();
     app.network_stop.notify_one();
     Json(json!({ "ok": true, "unbound": true })).into_response()
@@ -1943,6 +2180,23 @@ async fn models(State(app): State<Arc<App>>) -> Response {
         public_ids.remove(&route);
         public_ids.insert(name);
     }
+    let readable = connections::saved()
+        .map(|entries| connections::compute_readable_aliases(&entries))
+        .ok();
+    let public_ids: std::collections::BTreeSet<String> = public_ids
+        .into_iter()
+        .map(|id| {
+            if connections::is_model_id(&id) {
+                readable
+                    .as_ref()
+                    .and_then(|map| map.alias_for_id(&id))
+                    .map(str::to_owned)
+                    .unwrap_or(id)
+            } else {
+                id
+            }
+        })
+        .collect();
     let models: Vec<_> = public_ids.into_iter()
         .map(|id| json!({"id":id,"object":"model","owned_by":"local"}))
         .collect();
@@ -1954,6 +2208,8 @@ async fn local_key(State(app): State<Arc<App>>) -> Response {
 }
 
 const PREFERRED_TERMINAL_SETTING_KEY: &str = "node.preferred_terminal";
+const LAUNCHER_PROJECT_DIR_SETTING_KEY: &str = "node.launcher_project_dir";
+const LAUNCHER_RECENT_DIRS_SETTING_KEY: &str = "node.launcher_recent_dirs";
 
 async fn pool_status(State(app): State<Arc<App>>) -> Response {
     let candidates = match connections::pool_candidates() {
@@ -1995,33 +2251,165 @@ fn launcher_base_url(headers: &HeaderMap) -> String {
     format!("{proto}://{host}")
 }
 
+fn normalize_launcher_dir(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed == "/" {
+        return "/".to_owned();
+    }
+    let stripped = trimmed.trim_end_matches('/');
+    if stripped.is_empty() {
+        "/".to_owned()
+    } else {
+        stripped.to_owned()
+    }
+}
+
+async fn load_launcher_dir_prefs(app: &App) -> (String, Vec<String>) {
+    let stored_last_dir = app
+        .store
+        .get_setting(LAUNCHER_PROJECT_DIR_SETTING_KEY)
+        .await
+        .ok()
+        .flatten()
+        .map(|s| normalize_launcher_dir(&s));
+    let mut recent: Vec<String> = Vec::new();
+    for raw in app
+        .store
+        .get_setting(LAUNCHER_RECENT_DIRS_SETTING_KEY)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .unwrap_or_default()
+    {
+        let norm = normalize_launcher_dir(&raw);
+        if !norm.is_empty() && !recent.iter().any(|existing| existing == &norm) {
+            recent.push(norm);
+            if recent.len() >= 6 {
+                break;
+            }
+        }
+    }
+    let effective = match stored_last_dir {
+        Some(dir) => dir,
+        None => recent.first().cloned().unwrap_or_default(),
+    };
+    (effective, recent)
+}
+
+async fn save_launcher_project_dir(
+    app: &App,
+    dir: &str,
+    record_recent: bool,
+) -> anyhow::Result<(String, Vec<String>)> {
+    let clean = normalize_launcher_dir(dir);
+    if clean.len() > 2048 || clean.chars().any(char::is_control) {
+        anyhow::bail!("项目目录路径格式无效");
+    }
+    app.store
+        .set_setting(LAUNCHER_PROJECT_DIR_SETTING_KEY, &clean)
+        .await?;
+    let (_, mut recent) = load_launcher_dir_prefs(app).await;
+    if record_recent && !clean.is_empty() && std::path::Path::new(&clean).is_dir() {
+        recent.retain(|item| item != &clean);
+        recent.insert(0, clean.clone());
+        recent.truncate(6);
+        let encoded = serde_json::to_string(&recent)?;
+        app.store
+            .set_setting(LAUNCHER_RECENT_DIRS_SETTING_KEY, &encoded)
+            .await?;
+    }
+    Ok((clean, recent))
+}
+
 async fn launcher_terminals(State(app): State<Arc<App>>) -> Response {
     let terminals = crate::agy_launcher::detect_terminals();
-    let preferred = resolve_preferred_terminal(&app, &terminals).await;
+    let preferred = match app.store.get_setting(PREFERRED_TERMINAL_SETTING_KEY).await {
+        Ok(Some(saved)) if saved.trim().eq_ignore_ascii_case("embedded") => "embedded".to_owned(),
+        Ok(Some(saved)) => match saved.parse::<crate::agy_launcher::TerminalApp>() {
+            Ok(term) => term.as_str().to_owned(),
+            Err(_) => "embedded".to_owned(),
+        },
+        _ => "embedded".to_owned(),
+    };
+    let (last_project_dir, recent_projects) = load_launcher_dir_prefs(&app).await;
     Json(json!({
         "terminals": terminals,
         "preferred": preferred,
+        "last_project_dir": last_project_dir,
+        "recent_projects": recent_projects,
     }))
     .into_response()
 }
 
+fn default_record_recent() -> bool {
+    true
+}
+
+#[derive(serde::Deserialize)]
+struct LauncherProjectDirInput {
+    project_dir: String,
+    #[serde(default = "default_record_recent")]
+    record_recent: bool,
+}
+
+async fn launcher_set_project_dir(
+    State(app): State<Arc<App>>,
+    Json(input): Json<LauncherProjectDirInput>,
+) -> Response {
+    match save_launcher_project_dir(&app, &input.project_dir, input.record_recent).await {
+        Ok((last_project_dir, recent_projects)) => Json(json!({
+            "ok": true,
+            "last_project_dir": last_project_dir,
+            "recent_projects": recent_projects,
+        }))
+        .into_response(),
+        Err(err) => error(err),
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct PreferredTerminalInput {
-    terminal: crate::agy_launcher::TerminalApp,
+    terminal: String,
 }
 
 async fn launcher_set_preferred(
     State(app): State<Arc<App>>,
     Json(input): Json<PreferredTerminalInput>,
 ) -> Response {
+    let normalized = input.terminal.trim();
+    let saved_value: String = if normalized.eq_ignore_ascii_case("embedded") {
+        "embedded".to_owned()
+    } else {
+        match normalized.parse::<crate::agy_launcher::TerminalApp>() {
+            Ok(term) => term.as_str().to_owned(),
+            Err(err) => return error(err),
+        }
+    };
     match app
         .store
-        .set_setting(PREFERRED_TERMINAL_SETTING_KEY, input.terminal.as_str())
+        .set_setting(PREFERRED_TERMINAL_SETTING_KEY, &saved_value)
         .await
     {
-        Ok(()) => Json(json!({"ok": true, "preferred": input.terminal})).into_response(),
+        Ok(()) => Json(json!({"ok": true, "preferred": saved_value})).into_response(),
         Err(err) => error(err),
     }
+}
+
+fn normalize_launcher_model(model: Option<&str>, expected_wire: &str) -> Option<String> {
+    let raw = model?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if connections::is_model_id(raw) {
+        if let Some(readable) = connections::readable_alias_for_id_and_wire(raw, expected_wire) {
+            return Some(readable);
+        }
+    }
+    Some(raw.to_owned())
 }
 
 async fn launcher_agy_preview(
@@ -2030,11 +2418,12 @@ async fn launcher_agy_preview(
     Json(req): Json<crate::agy_launcher::AgyLaunchRequest>,
 ) -> Response {
     let base_url = launcher_base_url(&headers);
+    let model = normalize_launcher_model(req.model.as_deref(), "gemini");
     match crate::agy_launcher::build_launch_plan(
         std::path::Path::new(&req.project_dir),
         &base_url,
         &app.api_token,
-        req.model.as_deref(),
+        model.as_deref(),
         &req.extra_args,
     ) {
         Ok(plan) => ([("cache-control", "no-store")], Json(plan)).into_response(),
@@ -2048,11 +2437,12 @@ async fn launcher_agy_launch(
     Json(req): Json<crate::agy_launcher::AgyLaunchRequest>,
 ) -> Response {
     let base_url = launcher_base_url(&headers);
+    let model = normalize_launcher_model(req.model.as_deref(), "gemini");
     let plan = match crate::agy_launcher::build_launch_plan(
         std::path::Path::new(&req.project_dir),
         &base_url,
         &app.api_token,
-        req.model.as_deref(),
+        model.as_deref(),
         &req.extra_args,
     ) {
         Ok(plan) => plan,
@@ -2078,11 +2468,12 @@ async fn launcher_codex_preview(
     Json(req): Json<crate::agy_launcher::AgyLaunchRequest>,
 ) -> Response {
     let base_url = launcher_base_url(&headers);
+    let model = normalize_launcher_model(req.model.as_deref(), "responses");
     match crate::agy_launcher::build_codex_launch_plan(
         std::path::Path::new(&req.project_dir),
         &base_url,
         &app.api_token,
-        req.model.as_deref(),
+        model.as_deref(),
         &req.extra_args,
     ) {
         Ok(plan) => ([("cache-control", "no-store")], Json(plan)).into_response(),
@@ -2096,11 +2487,12 @@ async fn launcher_codex_launch(
     Json(req): Json<crate::agy_launcher::AgyLaunchRequest>,
 ) -> Response {
     let base_url = launcher_base_url(&headers);
+    let model = normalize_launcher_model(req.model.as_deref(), "responses");
     let plan = match crate::agy_launcher::build_codex_launch_plan(
         std::path::Path::new(&req.project_dir),
         &base_url,
         &app.api_token,
-        req.model.as_deref(),
+        model.as_deref(),
         &req.extra_args,
     ) {
         Ok(plan) => plan,
@@ -2126,11 +2518,12 @@ async fn launcher_claude_preview(
     Json(req): Json<crate::agy_launcher::AgyLaunchRequest>,
 ) -> Response {
     let base_url = launcher_base_url(&headers);
+    let model = normalize_launcher_model(req.model.as_deref(), "messages");
     match crate::agy_launcher::build_claude_launch_plan(
         std::path::Path::new(&req.project_dir),
         &base_url,
         &app.api_token,
-        req.model.as_deref(),
+        model.as_deref(),
         &req.extra_args,
     ) {
         Ok(plan) => ([("cache-control", "no-store")], Json(plan)).into_response(),
@@ -2144,11 +2537,12 @@ async fn launcher_claude_launch(
     Json(req): Json<crate::agy_launcher::AgyLaunchRequest>,
 ) -> Response {
     let base_url = launcher_base_url(&headers);
+    let model = normalize_launcher_model(req.model.as_deref(), "messages");
     let plan = match crate::agy_launcher::build_claude_launch_plan(
         std::path::Path::new(&req.project_dir),
         &base_url,
         &app.api_token,
-        req.model.as_deref(),
+        model.as_deref(),
         &req.extra_args,
     ) {
         Ok(plan) => plan,
@@ -2165,6 +2559,575 @@ async fn launcher_claude_launch(
     match crate::agy_launcher::launch_in_terminal(terminal, &plan, &launchers_dir) {
         Ok(()) => Json(json!({"ok": true, "terminal": terminal})).into_response(),
         Err(err) => error(err),
+    }
+}
+
+fn terminal_error_response(err: crate::embedded_terminal::TerminalError) -> Response {
+    use crate::embedded_terminal::TerminalError;
+    let status = match &err {
+        TerminalError::TooManySessions(_) => StatusCode::TOO_MANY_REQUESTS,
+        TerminalError::NotFound(_) => StatusCode::NOT_FOUND,
+        TerminalError::InvalidInput(_)
+        | TerminalError::ProxyUnavailable(_)
+        | TerminalError::SpawnFailed(_)
+        | TerminalError::Io(_) => StatusCode::BAD_REQUEST,
+    };
+    (status, Json(json!({ "error": err.to_string() }))).into_response()
+}
+
+fn require_local_terminal_boundary(app: &App, headers: &HeaderMap) -> Option<Response> {
+    if app.vm_workspace || !crate::embedded_terminal::is_loopback_request_headers(headers) {
+        return Some(
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "内置终端仅允许通过本机回环地址访问" })),
+            )
+                .into_response(),
+        );
+    }
+    None
+}
+
+async fn resolve_active_terminal_proxy(app: &App) -> Option<crate::cat_relay::ActiveLocalProxy> {
+    let cfg = app.config.read().await.clone();
+    let (default_gateway, _, _) = app.resolve_global_cat_relay(&cfg).await;
+    let (token, _) = app
+        .resolve_cat_relay_auth(&default_gateway, None, None)
+        .await
+        .ok()?;
+    app.cat_relays
+        .active_local_proxy_for(Some(&default_gateway), Some(&token))
+}
+
+fn terminal_gateway_base_url(app: &App, headers: &HeaderMap) -> String {
+    if let Some(port) = app.local_listen_port() {
+        return format!("http://127.0.0.1:{port}");
+    }
+    launcher_base_url(headers)
+}
+
+struct WarmupInflightGuard<'a>(&'a std::sync::atomic::AtomicBool);
+impl Drop for WarmupInflightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Non-blocking warm-up of the default local anti-ban egress proxy (`sing-box` or WSS relay).
+///
+/// - Deduplicates concurrent warm-ups via `app.egress_warmup_lock`.
+/// - Atomically snapshots `(relay_gen, gateway, auth)` under `app.mutation` so credential/gateway
+///   edits or shutdowns can never send a new key to an old gateway or resurrect a cleared relay.
+/// - Skips silently (`Ok(None)`) when CAT credentials are not configured or when shutting down.
+/// - Reuses an already-running local proxy without restarting it.
+pub async fn warm_up_default_egress_proxy(
+    app: &App,
+    reason: &str,
+) -> Result<Option<String>, String> {
+    use std::sync::atomic::Ordering;
+
+    if app.stopping.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let _warmup_guard = app.egress_warmup_lock.lock().await;
+    if app.stopping.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+
+    // Snapshot gateway + auth + relay generation under mutation lock so concurrent saves/clears
+    // cannot interleave a new key with an old gateway or old generation.
+    let (start_gen, default_gateway, token, node_id) = {
+        let _mut_guard = app.mutation.lock().await;
+        if app.stopping.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        if let Some(active) = resolve_active_terminal_proxy(app).await {
+            return Ok(Some(active.proxy_url));
+        }
+        let gen = app.cat_relays.current_generation();
+        let cfg = app.config.read().await.clone();
+        let (gw, _, _) = app.resolve_global_cat_relay(&cfg).await;
+        let Ok((tok, nid)) = app.resolve_cat_relay_auth(&gw, None, None).await else {
+            tracing::debug!(
+                reason,
+                "skipping local egress proxy auto-start: CAT credentials not configured"
+            );
+            return Ok(None);
+        };
+        (gen, gw, tok, nid)
+    };
+
+    app.egress_warmup_inflight.store(true, Ordering::Release);
+    let _inflight = WarmupInflightGuard(&app.egress_warmup_inflight);
+
+    match app
+        .cat_relays
+        .ensure_proxy_with_node(&default_gateway, &token, None, None, node_id.as_deref())
+        .await
+    {
+        Ok(proxy_url) => {
+            if app.stopping.load(Ordering::Acquire) {
+                app.shutdown_cat_relays();
+                return Ok(None);
+            }
+            if app.cat_relays.current_generation() != start_gen {
+                app.cat_relays
+                    .invalidate_region(&default_gateway, &token, None);
+                tracing::debug!(
+                    reason,
+                    "discarded stale egress proxy warm-up after credential/config change"
+                );
+                return Ok(None);
+            }
+            tracing::info!(
+                reason,
+                proxy_url = %proxy_url,
+                "local anti-ban egress proxy auto-started"
+            );
+            Ok(Some(proxy_url))
+        }
+        Err(err) => {
+            tracing::debug!(
+                reason,
+                error = %err,
+                "background local egress proxy warm-up did not start"
+            );
+            Err(crate::cat_relay::sanitize_egress_user_error(&err))
+        }
+    }
+}
+
+/// Spawn a non-blocking background task to auto-start the local anti-ban proxy when configured.
+pub fn spawn_egress_proxy_warmup(
+    app: Arc<App>,
+    reason: &'static str,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let _ = warm_up_default_egress_proxy(&app, reason).await;
+    })
+}
+
+async fn ensure_active_terminal_proxy(app: &App) -> Result<crate::cat_relay::ActiveLocalProxy, String> {
+    if let Some(active) = resolve_active_terminal_proxy(app).await {
+        return Ok(active);
+    }
+    let _warmup_guard = app.egress_warmup_lock.lock().await;
+    if let Some(active) = resolve_active_terminal_proxy(app).await {
+        return Ok(active);
+    }
+    let (default_gateway, token, node_id) = {
+        let _mut_guard = app.mutation.lock().await;
+        let cfg = app.config.read().await.clone();
+        let (gw, _, _) = app.resolve_global_cat_relay(&cfg).await;
+        let (tok, nid) = app
+            .resolve_cat_relay_auth(&gw, None, None)
+            .await
+            .map_err(|_| {
+                "当前未配置可用的 AI 防封专线，请先在左侧「防封专线」配置后重试。"
+                    .to_owned()
+            })?;
+        (gw, tok, nid)
+    };
+    let proxy_url = app
+        .cat_relays
+        .ensure_proxy_with_node_fresh(
+            &default_gateway,
+            &token,
+            None,
+            None,
+            node_id.as_deref(),
+        )
+        .await
+        .map_err(|err| crate::cat_relay::sanitize_egress_user_error(&err))?;
+
+    if let Some(active) = resolve_active_terminal_proxy(app).await {
+        return Ok(active);
+    }
+    Ok(crate::cat_relay::ActiveLocalProxy {
+        proxy_url,
+        region: None,
+        tier: None,
+    })
+}
+
+async fn terminal_proxy_status(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers) {
+        return resp;
+    }
+    let active = resolve_active_terminal_proxy(&app).await;
+    let mut status = crate::embedded_terminal::build_proxy_status(active);
+    if !status.available {
+        let cfg = app.config.read().await.clone();
+        let (default_gateway, _, _) = app.resolve_global_cat_relay(&cfg).await;
+        if app.resolve_cat_relay_auth(&default_gateway, None, None).await.is_ok() {
+            status.available = true;
+            status.starting = app
+                .egress_warmup_inflight
+                .load(std::sync::atomic::Ordering::Acquire);
+            status.note = if status.starting {
+                "已配置防封专线，正在启动本地防封代理…".to_owned()
+            } else {
+                "已配置防封专线，点击「检测」或启动终端时将自动拉起本地代理。".to_owned()
+            };
+        }
+    }
+    Json(status).into_response()
+}
+
+async fn terminal_sessions_list(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers) {
+        return resp;
+    }
+    let sessions = app.embedded_terminals.list_sessions();
+    Json(json!({ "sessions": sessions })).into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct CreateTerminalInput {
+    tool: crate::embedded_terminal::TerminalToolKind,
+    #[serde(default, alias = "project_dir")]
+    cwd: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default, alias = "model")]
+    model_id: Option<String>,
+    #[serde(default)]
+    extra_args: Vec<String>,
+    #[serde(default)]
+    proxy_enabled: bool,
+    #[serde(default)]
+    cols: Option<u16>,
+    #[serde(default)]
+    rows: Option<u16>,
+}
+
+async fn terminal_sessions_create(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(input): Json<CreateTerminalInput>,
+) -> Response {
+    use crate::embedded_terminal::{
+        CreateTerminalSpec, TerminalError, TerminalToolKind, DEFAULT_COLS, DEFAULT_ROWS,
+    };
+
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers) {
+        return resp;
+    }
+
+    let cwd_path = match input.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => std::path::PathBuf::from(raw),
+        None if input.tool == TerminalToolKind::Shell => crate::state::home_dir()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| std::path::PathBuf::from("/")),
+        None => {
+            return terminal_error_response(TerminalError::InvalidInput(
+                "请先选择项目目录".into(),
+            ));
+        }
+    };
+
+    let (proxy_url, proxy_tier, proxy_region) = if input.proxy_enabled {
+        match ensure_active_terminal_proxy(&app).await {
+            Ok(active) => (Some(active.proxy_url), active.tier, active.region),
+            Err(reason) => {
+                return terminal_error_response(TerminalError::ProxyUnavailable(reason));
+            }
+        }
+    } else {
+        (None, None, None)
+    };
+    if input.tool != TerminalToolKind::Shell {
+        if let Some(raw_cwd) = cwd_path.to_str() {
+            let _ = save_launcher_project_dir(&app, raw_cwd, true).await;
+        }
+    }
+
+    let base_url = terminal_gateway_base_url(&app, &headers);
+    let spec = CreateTerminalSpec {
+        tool_kind: input.tool,
+        cwd: cwd_path,
+        title: input.title,
+        model_id: input.model_id,
+        extra_args: input.extra_args,
+        cols: input.cols.unwrap_or(DEFAULT_COLS),
+        rows: input.rows.unwrap_or(DEFAULT_ROWS),
+        proxy_enabled: input.proxy_enabled,
+        proxy_url,
+        proxy_tier,
+        proxy_region,
+        base_url,
+        api_key: app.api_token.clone(),
+    };
+
+    let manager = Arc::clone(&app.embedded_terminals);
+    match tokio::task::spawn_blocking(move || manager.create_session(spec)).await {
+        Ok(Ok(summary)) => (StatusCode::CREATED, Json(summary)).into_response(),
+        Ok(Err(err)) => terminal_error_response(err),
+        Err(join_err) => terminal_error_response(TerminalError::SpawnFailed(format!(
+            "创建终端会话任务失败：{join_err}"
+        ))),
+    }
+}
+
+async fn terminal_sessions_delete(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers) {
+        return resp;
+    }
+    let manager = Arc::clone(&app.embedded_terminals);
+    match tokio::task::spawn_blocking(move || manager.delete_session(&id)).await {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(err)) => terminal_error_response(err),
+        Err(join_err) => terminal_error_response(crate::embedded_terminal::TerminalError::Io(
+            format!("关闭终端会话任务失败：{join_err}"),
+        )),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ResizeTerminalInput {
+    cols: u16,
+    rows: u16,
+}
+
+async fn terminal_sessions_resize(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<ResizeTerminalInput>,
+) -> Response {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers) {
+        return resp;
+    }
+    match app.embedded_terminals.resize_session(&id, input.cols, input.rows) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(err) => terminal_error_response(err),
+    }
+}
+
+async fn terminal_sessions_ticket(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers) {
+        return resp;
+    }
+    match app.embedded_terminals.issue_ws_ticket(&id) {
+        Ok(ticket) => (
+            [("cache-control", "no-store")],
+            Json(json!({ "ticket": ticket })),
+        )
+            .into_response(),
+        Err(err) => terminal_error_response(err),
+    }
+}
+
+#[derive(serde::Deserialize, Default)]
+struct TerminalWsQuery {
+    ticket: Option<String>,
+}
+
+fn verify_control_bearer_header(headers: &HeaderMap, expected: &str) -> bool {
+    let Some(presented) = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    else {
+        return false;
+    };
+    use sha2::{Digest, Sha256};
+    let a = Sha256::digest(presented.as_bytes());
+    let b = Sha256::digest(expected.as_bytes());
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+async fn terminal_sessions_ws(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    Query(query): Query<TerminalWsQuery>,
+    headers: HeaderMap,
+    ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
+) -> Response {
+    // 0. Strict local loopback boundary (never expose interactive shell over remote/forwarded listeners).
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers) {
+        return resp;
+    }
+
+    // 1. Strict Origin validation (prevent cross-origin WebSocket hijacking).
+    if let Some(origin_val) = headers.get("origin") {
+        let host = headers.get("host").and_then(|h| h.to_str().ok());
+        let allowed = origin_val
+            .to_str()
+            .ok()
+            .is_some_and(|origin| crate::embedded_terminal::is_allowed_terminal_ws_origin(origin, host));
+        if !allowed {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
+
+    // 2. Strict local control auth: Bearer control token OR single-use session ticket.
+    let bearer_ok = verify_control_bearer_header(&headers, &app.token);
+    let ticket_ok = !bearer_ok
+        && query
+            .ticket
+            .as_deref()
+            .is_some_and(|t| app.embedded_terminals.consume_ws_ticket(&id, t));
+    if !bearer_ok && !ticket_ok {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+
+    // 3. Session must exist.
+    let Some(session) = app.embedded_terminals.get_session(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "未找到指定的终端会话" })),
+        )
+            .into_response();
+    };
+
+    // 4. Complete WebSocket upgrade.
+    let ws = match ws {
+        Ok(upgrade) => upgrade,
+        Err(rejection) => return rejection.into_response(),
+    };
+
+    ws.max_message_size(1 << 20)
+        .on_upgrade(move |socket| handle_terminal_ws(socket, session))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum ClientTerminalMsg {
+    Input { data: String },
+    Resize { cols: u16, rows: u16 },
+    Ping,
+}
+
+async fn handle_terminal_ws(
+    mut socket: WebSocket,
+    session: Arc<crate::embedded_terminal::TerminalSession>,
+) {
+    use crate::embedded_terminal::{TerminalEvent, TerminalStatus};
+
+    let mut sub = session.subscribe();
+    let ready_payload = json!({
+        "type": "ready",
+        "session": session.summary(),
+    });
+    if socket
+        .send(WsMessage::Text(ready_payload.to_string()))
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    if !sub.scrollback.is_empty()
+        && socket
+            .send(WsMessage::Binary(std::mem::take(&mut sub.scrollback)))
+            .await
+            .is_err()
+    {
+        return;
+    }
+
+    let mut exit_sent = false;
+    if let TerminalStatus::Exited(code) = sub.status {
+        exit_sent = true;
+        let _ = socket
+            .send(WsMessage::Text(
+                json!({ "type": "exit", "code": code }).to_string(),
+            ))
+            .await;
+    }
+
+    loop {
+        tokio::select! {
+            ev = sub.receiver.recv() => {
+                match ev {
+                    Ok(TerminalEvent::Output(bytes)) => {
+                        if socket.send(WsMessage::Binary(bytes)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(TerminalEvent::Exit(code)) => {
+                        if !exit_sent {
+                            exit_sent = true;
+                            if socket
+                                .send(WsMessage::Text(json!({ "type": "exit", "code": code }).to_string()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        // Resync lagged client cleanly so dropped bytes never corrupt UTF-8/ANSI state.
+                        if socket
+                            .send(WsMessage::Text(json!({ "type": "reset" }).to_string()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        let snap = session.snapshot_scrollback();
+                        if !snap.is_empty() && socket.send(WsMessage::Binary(snap)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        break;
+                    }
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(WsMessage::Text(text))) => {
+                        match serde_json::from_str::<ClientTerminalMsg>(&text) {
+                            Ok(ClientTerminalMsg::Input { data }) => {
+                                if !data.is_empty() {
+                                    let s = Arc::clone(&session);
+                                    let bytes = data.into_bytes();
+                                    let write_res = tokio::task::spawn_blocking(move || s.write_input(&bytes)).await;
+                                    if let Ok(Err(err)) = write_res {
+                                        let _ = socket
+                                            .send(WsMessage::Text(json!({ "type": "error", "message": err.to_string() }).to_string()))
+                                            .await;
+                                    }
+                                }
+                            }
+                            Ok(ClientTerminalMsg::Resize { cols, rows }) => {
+                                let _ = session.resize(cols, rows);
+                            }
+                            Ok(ClientTerminalMsg::Ping) => {
+                                let _ = socket
+                                    .send(WsMessage::Text(json!({ "type": "pong" }).to_string()))
+                                    .await;
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    Some(Ok(WsMessage::Binary(bytes))) => {
+                        if !bytes.is_empty() {
+                            let s = Arc::clone(&session);
+                            let _ = tokio::task::spawn_blocking(move || s.write_input(&bytes)).await;
+                        }
+                    }
+                    Some(Ok(WsMessage::Close(_))) | None => break,
+                    Some(Ok(WsMessage::Ping(_))) | Some(Ok(WsMessage::Pong(_))) => {}
+                    Some(Err(_)) => break,
+                }
+            }
+        }
     }
 }
 
@@ -2299,6 +3262,9 @@ async fn local_proxy_with_trace(
             .await;
         }
         return connections::proxy(app, id, uri.path(), Some(&headers), request).await;
+    }
+    if let Some(id) = connections::resolve_readable_alias_for_path(model, uri.path()) {
+        return connections::proxy(app, &id, uri.path(), Some(&headers), request).await;
     }
     if uri.path() == "/v1/chat/completions" {
         return claude_error(StatusCode::NOT_FOUND, "select a Chat Completions connection");
@@ -3419,6 +4385,7 @@ mod compatibility_tests {
                         State(app.clone()),
                         Some(Json(CatRelayCheckInput {
                             region: Some("kr".into()),
+                            seat_id: None,
                             gateway_url: None,
                         })),
                     )
@@ -3440,6 +4407,7 @@ mod compatibility_tests {
                         State(app.clone()),
                         Some(Json(CatRelayCheckInput {
                             region: Some("kr".into()),
+                            seat_id: None,
                             gateway_url: None,
                         })),
                     )
@@ -3458,6 +4426,7 @@ mod compatibility_tests {
                         State(app.clone()),
                         Some(Json(CatRelayCheckInput {
                             region: Some("kr".into()),
+                            seat_id: None,
                             gateway_url: None,
                         })),
                     )
@@ -3486,6 +4455,7 @@ mod compatibility_tests {
                         State(app.clone()),
                         Some(Json(CatRelayCheckInput {
                             region: Some("kr".into()),
+                            seat_id: None,
                             gateway_url: None,
                         })),
                     )
@@ -3502,6 +4472,7 @@ mod compatibility_tests {
                         State(app.clone()),
                         Query(CatRelayProfileQuery {
                             region: Some("kr".into()),
+                            seat_id: None,
                             gateway_url: None,
                         }),
                     )
@@ -3518,6 +4489,251 @@ mod compatibility_tests {
                         app.cat_relays.active_bridge_count(),
                         0,
                         "GET /api/cat-relay/profile 503 must evict cached bridge immediately"
+                    );
+
+                    app.shutdown_cat_relays();
+                    gw_server.abort();
+                });
+        });
+    }
+
+    #[test]
+    fn cat_relay_profile_and_check_surface_403_seat_forbidden_and_telemetry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        crate::testenv::with_temp_data_dir("cat-relay-403-seat-policy", || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    // 0 = 200 anytls with telemetry, 1 = 403 suspended_quota, 2 = 401 unauthorized
+                    let mode_stage = Arc::new(AtomicUsize::new(0));
+                    let seen_queries = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+                    let stage_srv = Arc::clone(&mode_stage);
+                    let queries_srv = Arc::clone(&seen_queries);
+
+                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let gw_addr = listener.local_addr().unwrap();
+
+                    let gw_server = tokio::spawn(async move {
+                        let mock = Router::new().route(
+                            "/market/api/egress/profile",
+                            get(move |uri: Uri| {
+                                let stage_srv = Arc::clone(&stage_srv);
+                                let queries_srv = Arc::clone(&queries_srv);
+                                async move {
+                                    queries_srv
+                                        .lock()
+                                        .unwrap()
+                                        .push(uri.query().unwrap_or("").to_owned());
+                                    match stage_srv.load(Ordering::SeqCst) {
+                                        0 => (
+                                            StatusCode::OK,
+                                            Json(json!({
+                                                "mode": "anytls",
+                                                "seat_id": "es_paid_7",
+                                                "node_id": "en_jp_1",
+                                                "region": "jp",
+                                                "ip_type": "residential",
+                                                "tier": "shared",
+                                                "node_status": "online",
+                                                "quota_bytes": 107_374_182_400_i64,
+                                                "bonus_quota_bytes": 10_737_418_240_i64,
+                                                "used_bytes": 13_314_398_618_i64,
+                                                "bandwidth_mbps": 100,
+                                                "expires_at": "2027-01-08T00:00:00Z",
+                                                "seat_status": "active",
+                                                "provisioned": true,
+                                                "anytls": {
+                                                    "server": "jp.example.net",
+                                                    "server_port": 8443,
+                                                    "sni": "jp.example.net",
+                                                    "username": "seat_paid_7",
+                                                    "password": "SECRET_SHOULD_NEVER_LEAK",
+                                                    "insecure": false
+                                                },
+                                                "fallback_wss_relay": false
+                                            })),
+                                        ),
+                                        1 => (
+                                            StatusCode::FORBIDDEN,
+                                            Json(json!({
+                                                "error": "流量已用尽，请购买加油包或等待下月重置",
+                                                "code": "suspended_quota"
+                                            })),
+                                        ),
+                                        _ => (
+                                            StatusCode::UNAUTHORIZED,
+                                            Json(json!({
+                                                "error": {
+                                                    "code": "unauthorized",
+                                                    "message": "invalid api key"
+                                                }
+                                            })),
+                                        ),
+                                    }
+                                }
+                            }),
+                        );
+                        axum::serve(listener, mock).await.unwrap();
+                    });
+
+                    let app = App::open_for_mode(false).await.unwrap();
+                    let gw_url = format!("http://{gw_addr}");
+                    let save_resp = save_cat_relay_config(
+                        State(app.clone()),
+                        Json(CatRelayConfigUpdate {
+                            gateway_url: Some(gw_url.clone()),
+                            api_key: Some("sk-test-seat-policy-123456".into()),
+                            clear_api_key: false,
+                        }),
+                    )
+                    .await;
+                    assert_eq!(save_resp.status(), StatusCode::OK);
+
+                    // 1) Profile 200 passes through telemetry fields & forwards ?seat_id= without leaking password.
+                    let prof_ok = cat_relay_profile(
+                        State(app.clone()),
+                        Query(CatRelayProfileQuery {
+                            region: Some("jp".into()),
+                            seat_id: Some("es_paid_7".into()),
+                            gateway_url: None,
+                        }),
+                    )
+                    .await;
+                    let prof_ok_bytes = axum::body::to_bytes(prof_ok.into_body(), 16384)
+                        .await
+                        .unwrap();
+                    let prof_ok_text = String::from_utf8_lossy(&prof_ok_bytes);
+                    assert!(!prof_ok_text.contains("SECRET_SHOULD_NEVER_LEAK"));
+                    let prof_ok_json: Value = serde_json::from_slice(&prof_ok_bytes).unwrap();
+                    assert_eq!(prof_ok_json["ok"], true);
+                    assert_eq!(prof_ok_json["mode"], "anytls");
+                    assert_eq!(prof_ok_json["tier"], "shared");
+                    assert_eq!(prof_ok_json["quota_bytes"], 107_374_182_400_i64);
+                    assert_eq!(prof_ok_json["bonus_quota_bytes"], 10_737_418_240_i64);
+                    assert_eq!(prof_ok_json["used_bytes"], 13_314_398_618_i64);
+                    assert_eq!(prof_ok_json["bandwidth_mbps"], 100);
+                    assert_eq!(prof_ok_json["expires_at"], "2027-01-08T00:00:00Z");
+                    assert_eq!(prof_ok_json["seat_status"], "active");
+                    assert_eq!(prof_ok_json["provisioned"], true);
+                    assert_eq!(
+                        seen_queries.lock().unwrap().last().map(String::as_str),
+                        Some("region=jp&seat_id=es_paid_7")
+                    );
+
+                    // Warm a WSS bridge to prove region-scoped 403 evicts cached bridges immediately
+                    // while seat_id-scoped 403 does not disconnect unrelated healthy bridges!
+                    let _ = app
+                        .cat_relays
+                        .ensure_wss_proxy(&gw_url, "sk-test-seat-policy-123456", Some("jp"), None)
+                        .await
+                        .unwrap();
+                    assert_eq!(app.cat_relays.active_bridge_count(), 1);
+
+                    // 2a) seat_id-scoped 403 returns mode="suspended" without evicting unrelated region bridge.
+                    mode_stage.store(1, Ordering::SeqCst);
+                    let prof_403_seat = cat_relay_profile(
+                        State(app.clone()),
+                        Query(CatRelayProfileQuery {
+                            region: Some("jp".into()),
+                            seat_id: Some("es_paid_7".into()),
+                            gateway_url: None,
+                        }),
+                    )
+                    .await;
+                    let prof_403_seat_json: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(prof_403_seat.into_body(), 16384)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(prof_403_seat_json["ok"], false);
+                    assert_eq!(prof_403_seat_json["mode"], "suspended");
+                    assert_eq!(prof_403_seat_json["error_code"], "suspended_quota");
+                    assert_eq!(
+                        prof_403_seat_json["error"],
+                        "流量已用尽，请购买加油包或等待下月重置"
+                    );
+                    assert_eq!(app.cat_relays.active_bridge_count(), 1);
+
+                    // 2b) region-scoped 403 on GET /api/cat-relay/profile evicts cached region bridge immediately.
+                    let prof_403 = cat_relay_profile(
+                        State(app.clone()),
+                        Query(CatRelayProfileQuery {
+                            region: Some("jp".into()),
+                            seat_id: None,
+                            gateway_url: None,
+                        }),
+                    )
+                    .await;
+                    let prof_403_json: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(prof_403.into_body(), 16384)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(prof_403_json["ok"], false);
+                    assert_eq!(prof_403_json["mode"], "suspended");
+                    assert_eq!(prof_403_json["error_code"], "suspended_quota");
+                    assert_eq!(
+                        prof_403_json["error"],
+                        "流量已用尽，请购买加油包或等待下月重置"
+                    );
+                    assert_eq!(app.cat_relays.active_bridge_count(), 0);
+
+                    // 3) 403 on POST /api/cat-relay/check -> mode="suspended", exact Chinese message, forwards seat_id.
+                    let chk_403 = cat_relay_check(
+                        State(app.clone()),
+                        Some(Json(CatRelayCheckInput {
+                            region: Some("jp".into()),
+                            seat_id: Some("es_paid_7".into()),
+                            gateway_url: None,
+                        })),
+                    )
+                    .await;
+                    let chk_403_json: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(chk_403.into_body(), 16384)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(chk_403_json["ok"], false);
+                    assert_eq!(chk_403_json["mode"], "suspended");
+                    assert_eq!(chk_403_json["error_code"], "suspended_quota");
+                    assert_eq!(
+                        chk_403_json["error"],
+                        "流量已用尽，请购买加油包或等待下月重置"
+                    );
+                    assert_eq!(app.cat_relays.active_bridge_count(), 0);
+
+                    // 4) 401 on GET /api/cat-relay/profile -> mode="error" with API key auth guidance.
+                    mode_stage.store(2, Ordering::SeqCst);
+                    let prof_401 = cat_relay_profile(
+                        State(app.clone()),
+                        Query(CatRelayProfileQuery {
+                            region: Some("jp".into()),
+                            seat_id: None,
+                            gateway_url: None,
+                        }),
+                    )
+                    .await;
+                    let prof_401_json: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(prof_401.into_body(), 16384)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(prof_401_json["ok"], false);
+                    assert_eq!(prof_401_json["mode"], "error");
+                    assert!(
+                        prof_401_json["error"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("API Key"),
+                        "401 should guide user to check API Key: {prof_401_json}"
                     );
 
                     app.shutdown_cat_relays();
@@ -3740,6 +4956,326 @@ mod compatibility_tests {
                     assert_eq!(cat_conns_4[0].label, "CAT 平台");
                     assert_eq!(cat_conns_4[0].base, unreachable_gw);
                     assert_eq!(cat_conns_4[0].cat_key_mode, connections::CatKeyMode::Global);
+                });
+        });
+    }
+
+    #[test]
+    fn embedded_terminal_routes_enforce_auth_origin_proxy_fail_closed_and_live_ws() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as TWsMsg};
+        use tower::ServiceExt;
+
+        crate::testenv::with_temp_data_dir("embedded-terminal-http-ws", || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let app = App::open_for_mode(false).await.unwrap();
+                    let project_dir = app.data_dir_path().join("term-proj");
+                    std::fs::create_dir_all(&project_dir).unwrap();
+                    let r = router(Arc::clone(&app));
+
+                    // 1) Vendored xterm.js assets + terminal.js served offline with 200 OK.
+                    for asset in [
+                        "/terminal.js",
+                        "/vendor/xterm/xterm.js",
+                        "/vendor/xterm/xterm.css",
+                        "/vendor/xterm/addon-fit.js",
+                        "/vendor/xterm/addon-web-links.js",
+                    ] {
+                        let resp = r
+                            .clone()
+                            .oneshot(Request::builder().uri(asset).body(Body::empty()).unwrap())
+                            .await
+                            .unwrap();
+                        assert_eq!(resp.status(), StatusCode::OK, "asset {asset} failed");
+                    }
+
+                    // 2) Unauthenticated /api/terminal/sessions -> 401
+                    let unauth = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri("/api/terminal/sessions")
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+                    // 2b) Non-loopback Host & forwarded requests rejected with 403!
+                    let remote_host = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri("/api/terminal/sessions")
+                                .header("host", "remote.example.com:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(remote_host.status(), StatusCode::FORBIDDEN);
+
+                    let forwarded = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri("/api/terminal/sessions")
+                                .header("host", "127.0.0.1:19701")
+                                .header("x-forwarded-for", "203.0.113.5")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(forwarded.status(), StatusCode::FORBIDDEN);
+
+                    // 3) proxy_enabled: true when no local proxy is running -> 400 fail-closed!
+                    let proxy_fail = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/api/terminal/sessions")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    json!({
+                                        "tool": "shell",
+                                        "cwd": project_dir.display().to_string(),
+                                        "proxy_enabled": true
+                                    })
+                                    .to_string(),
+                                ))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(proxy_fail.status(), StatusCode::BAD_REQUEST);
+                    let pf_body: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(proxy_fail.into_body(), 8192).await.unwrap(),
+                    )
+                    .unwrap();
+                    assert!(
+                        pf_body["error"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("AI 防封专线"),
+                        "pf_body={pf_body}"
+                    );
+
+                    // 4) Create live shell session via REST API.
+                    let create_resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/api/terminal/sessions")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    json!({
+                                        "tool": "shell",
+                                        "cwd": project_dir.display().to_string(),
+                                        "proxy_enabled": false,
+                                        "cols": 100,
+                                        "rows": 30
+                                    })
+                                    .to_string(),
+                                ))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(create_resp.status(), StatusCode::CREATED);
+                    let created: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(create_resp.into_body(), 8192).await.unwrap(),
+                    )
+                    .unwrap();
+                    let sid = created["id"].as_str().unwrap().to_owned();
+                    assert_eq!(created["tool_kind"], "shell");
+                    assert_eq!(created["status"], "running");
+
+                    // 5) WS Origin security: cross-origin rejected with 403 BEFORE auth/upgrade.
+                    let evil_origin = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri(format!("/api/terminal/sessions/{sid}/ws"))
+                                .header("host", "127.0.0.1:19701")
+                                .header("origin", "https://evil.example.com")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(evil_origin.status(), StatusCode::FORBIDDEN);
+
+                    // 6) WS auth security: allowed origin without token/ticket -> 401.
+                    let ws_unauth = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri(format!("/api/terminal/sessions/{sid}/ws"))
+                                .header("host", "127.0.0.1:19701")
+                                .header("origin", "http://127.0.0.1:19701")
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(ws_unauth.status(), StatusCode::UNAUTHORIZED);
+
+                    // 7) Issue single-use WS ticket & perform real live WebSocket PTY I/O!
+                    let ticket_resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri(format!("/api/terminal/sessions/{sid}/ticket"))
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(ticket_resp.status(), StatusCode::OK);
+                    let ticket_json: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(ticket_resp.into_body(), 4096).await.unwrap(),
+                    )
+                    .unwrap();
+                    let ticket = ticket_json["ticket"].as_str().unwrap().to_owned();
+
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    let srv_router = r.clone();
+                    let srv = tokio::spawn(async move {
+                        let _ = axum::serve(listener, srv_router).await;
+                    });
+
+                    let ws_url = format!("ws://{addr}/api/terminal/sessions/{sid}/ws?ticket={ticket}");
+                    let mut req = ws_url.into_client_request().unwrap();
+                    req.headers_mut().insert(
+                        "origin",
+                        format!("http://{addr}").parse().unwrap(),
+                    );
+                    let (mut ws_stream, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+
+                    // First message is JSON ready frame.
+                    let first = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        ws_stream.next(),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                    let TWsMsg::Text(ready_text) = first else {
+                        panic!("expected ready text frame, got {first:?}");
+                    };
+                    let ready_val: Value = serde_json::from_str(&ready_text).unwrap();
+                    assert_eq!(ready_val["type"], "ready");
+                    assert_eq!(ready_val["session"]["id"], sid);
+
+                    // Send input + resize over WS and verify PTY output returns as binary frame!
+                    ws_stream
+                        .send(TWsMsg::Text(
+                            json!({ "type": "resize", "cols": 110, "rows": 32 }).to_string(),
+                        ))
+                        .await
+                        .unwrap();
+                    ws_stream
+                        .send(TWsMsg::Text(
+                            json!({ "type": "input", "data": "echo WS_PTY_LIVE_OK\n" }).to_string(),
+                        ))
+                        .await
+                        .unwrap();
+
+                    let mut captured = Vec::new();
+                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while tokio::time::Instant::now() < deadline {
+                        match tokio::time::timeout(
+                            std::time::Duration::from_millis(200),
+                            ws_stream.next(),
+                        )
+                        .await
+                        {
+                            Ok(Some(Ok(TWsMsg::Binary(b)))) => {
+                                captured.extend_from_slice(&b);
+                                if String::from_utf8_lossy(&captured).contains("WS_PTY_LIVE_OK") {
+                                    break;
+                                }
+                            }
+                            Ok(Some(Ok(_))) => {}
+                            _ => {}
+                        }
+                    }
+                    assert!(
+                        String::from_utf8_lossy(&captured).contains("WS_PTY_LIVE_OK"),
+                        "expected WS_PTY_LIVE_OK in ws output, got: {:?}",
+                        String::from_utf8_lossy(&captured)
+                    );
+                    let _ = ws_stream.close(None).await;
+
+                    // 8) DELETE session cleans up cleanly.
+                    let del_resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("DELETE")
+                                .uri(format!("/api/terminal/sessions/{sid}"))
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(del_resp.status(), StatusCode::OK);
+                    assert_eq!(app.embedded_terminals.active_count(), 0);
+
+                    // 9) Default preferred terminal is "embedded", and switching works both ways.
+                    let terms_resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri("/api/launcher/terminals")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(terms_resp.status(), StatusCode::OK);
+                    let terms_val: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(terms_resp.into_body(), 8192).await.unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(terms_val["preferred"], "embedded");
+
+                    let pref_resp = r
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/api/launcher/terminals/preferred")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .header("content-type", "application/json")
+                                .body(Body::from(json!({ "terminal": "embedded" }).to_string()))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(pref_resp.status(), StatusCode::OK);
+
+                    srv.abort();
                 });
         });
     }

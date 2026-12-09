@@ -1,0 +1,1670 @@
+//! Built-in multi-tab interactive PTY terminal manager (`portable-pty`).
+//!
+//! Spawns isolated interactive shells and managed ModelCat CLI sessions
+//! (`codex`, `claude`, `agy`) backed by real pseudo-terminals, maintaining a
+//! 128 KiB ring-buffer scrollback per session so switching views or reconnecting
+//! WebSockets immediately replays full terminal history.
+//!
+//! Security & hygiene invariants:
+//! - Strictly local loopback access; WebSocket upgrades verify loopback /
+//!   Tauri `Origin`, loopback `Host` (no reverse-proxy forwarding), and either
+//!   `Authorization: Bearer <control_token>` or a short-lived single-use ticket
+//!   bound to the target session ID.
+//! - Managed CLI executables MUST resolve to an absolute executable file in
+//!   trusted `PATH` directories (never relative to `cwd`, preventing untrusted
+//!   project repositories from shadowing `codex`/`claude`/`agy`).
+//! - Reuses `agy_launcher` launch-plan builders verbatim so CLI env/argv never
+//!   drifts from external terminal launches.
+//! - Never logs API keys or secret env values.
+//! - Explicit proxy fail-closed: requesting `proxy_enabled = true` without an
+//!   active local proxy URL is rejected with a clear error (never silently
+//!   spawns without proxy).
+//! - Always sets `NO_PROXY=127.0.0.1,localhost,::1` when proxy is enabled so
+//!   local ModelCat gateway calls never loop back through the proxy.
+//! - Terminates child process groups (`SIGHUP` -> `SIGTERM` -> `SIGKILL`)
+//!   independently of the writer lock and reaps every child cleanly on
+//!   `delete_session`, `shutdown_all`, and `Drop`.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fmt;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::sync::broadcast;
+use uuid::Uuid;
+
+pub const MAX_TERMINAL_SESSIONS: usize = 16;
+pub const SCROLLBACK_CAPACITY_BYTES: usize = 128 * 1024;
+const BROADCAST_CAPACITY: usize = 256;
+const WS_TICKET_TTL: Duration = Duration::from_secs(30);
+const MAX_PENDING_TICKETS: usize = 128;
+pub const DEFAULT_COLS: u16 = 120;
+pub const DEFAULT_ROWS: u16 = 36;
+const NO_PROXY_LOOPBACK: &str = "127.0.0.1,localhost,::1";
+const KILL_GRACE_TIMEOUT: Duration = Duration::from_millis(180);
+
+const PROXY_ENV_KEYS: [&str; 6] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+];
+
+const NO_PROXY_ENV_KEYS: [&str; 2] = ["NO_PROXY", "no_proxy"];
+
+#[cfg(unix)]
+extern "C" {
+    fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+}
+#[cfg(unix)]
+const SIGTERM: std::ffi::c_int = 15;
+#[cfg(unix)]
+const SIGKILL: std::ffi::c_int = 9;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TerminalToolKind {
+    Codex,
+    Claude,
+    Agy,
+    Shell,
+}
+
+impl TerminalToolKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+            Self::Agy => "agy",
+            Self::Shell => "shell",
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex",
+            Self::Claude => "Claude Code",
+            Self::Agy => "AGY",
+            Self::Shell => "Shell",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalStatus {
+    Running,
+    Exited(Option<i32>),
+}
+
+#[derive(Clone, Debug)]
+pub enum TerminalEvent {
+    Output(Vec<u8>),
+    Exit(Option<i32>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalProxyStatus {
+    pub available: bool,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
+    pub starting: bool,
+    pub proxy_url: Option<String>,
+    pub region: Option<String>,
+    pub tier: Option<String>,
+    pub note: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TerminalSessionSummary {
+    pub id: String,
+    pub title: String,
+    pub tool_kind: TerminalToolKind,
+    pub cwd: String,
+    pub model_id: Option<String>,
+    pub created_at: String,
+    pub status: String,
+    pub exit_code: Option<i32>,
+    pub proxy_enabled: bool,
+    pub proxy_url: Option<String>,
+    pub proxy_tier: Option<String>,
+    pub proxy_region: Option<String>,
+    pub last_output_at: String,
+    pub unread_since: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CreateTerminalSpec {
+    pub tool_kind: TerminalToolKind,
+    pub cwd: PathBuf,
+    pub title: Option<String>,
+    pub model_id: Option<String>,
+    pub extra_args: Vec<String>,
+    pub cols: u16,
+    pub rows: u16,
+    pub proxy_enabled: bool,
+    pub proxy_url: Option<String>,
+    pub proxy_tier: Option<String>,
+    pub proxy_region: Option<String>,
+    pub base_url: String,
+    pub api_key: String,
+}
+
+#[derive(Debug)]
+pub enum TerminalError {
+    TooManySessions(usize),
+    InvalidInput(String),
+    ProxyUnavailable(String),
+    NotFound(String),
+    SpawnFailed(String),
+    Io(String),
+}
+
+impl fmt::Display for TerminalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooManySessions(limit) => {
+                write!(f, "内置终端会话数量已达上限（最多 {limit} 个），请先关闭闲置标签页")
+            }
+            Self::InvalidInput(msg)
+            | Self::ProxyUnavailable(msg)
+            | Self::NotFound(msg)
+            | Self::SpawnFailed(msg)
+            | Self::Io(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for TerminalError {}
+
+/// Resolved PTY process launch specification (pure & unit-testable without spawning).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedPtyCommand {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub env_set: BTreeMap<String, String>,
+    pub env_remove: Vec<String>,
+}
+
+/// Fixed-capacity byte ring buffer for terminal scrollback replay.
+struct ScrollbackBuffer {
+    buf: VecDeque<u8>,
+    capacity: usize,
+}
+
+impl ScrollbackBuffer {
+    fn new(capacity: usize) -> Self {
+        Self {
+            buf: VecDeque::with_capacity(capacity.min(16 * 1024)),
+            capacity,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() || self.capacity == 0 {
+            return;
+        }
+        if bytes.len() >= self.capacity {
+            self.buf.clear();
+            let tail = &bytes[bytes.len() - self.capacity..];
+            self.buf.extend(tail);
+            return;
+        }
+        let excess = (self.buf.len() + bytes.len()).saturating_sub(self.capacity);
+        if excess > 0 {
+            self.buf.drain(..excess);
+        }
+        self.buf.extend(bytes);
+    }
+
+    /// Snapshot scrollback bytes, trimming up to 3 leading UTF-8 continuation bytes
+    /// so replay never begins in the middle of a multi-byte character.
+    fn snapshot(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.buf.len());
+        let (a, b) = self.buf.as_slices();
+        out.extend_from_slice(a);
+        out.extend_from_slice(b);
+        let mut skip = 0usize;
+        while skip < 3 && skip < out.len() && (out[skip] & 0xC0) == 0x80 {
+            skip += 1;
+        }
+        if skip > 0 {
+            out.drain(..skip);
+        }
+        out
+    }
+}
+
+struct SessionMeta {
+    status: TerminalStatus,
+    last_output_at: DateTime<Utc>,
+    unread_since: Option<DateTime<Utc>>,
+    active_subscribers: usize,
+}
+
+pub struct TerminalSession {
+    pub id: String,
+    pub title: String,
+    pub tool_kind: TerminalToolKind,
+    pub cwd: String,
+    pub model_id: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub proxy_enabled: bool,
+    pub proxy_url: Option<String>,
+    pub proxy_tier: Option<String>,
+    pub proxy_region: Option<String>,
+    child_pid: Option<u32>,
+    meta: Mutex<SessionMeta>,
+    scrollback: Mutex<ScrollbackBuffer>,
+    events: broadcast::Sender<TerminalEvent>,
+    pty_master: Mutex<Box<dyn MasterPty + Send>>,
+    pty_writer: Mutex<Option<Box<dyn Write + Send>>>,
+    child_killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
+    exited: AtomicBool,
+    exit_signal: (Mutex<bool>, Condvar),
+}
+
+/// Active subscription handle that decrements `active_subscribers` on drop.
+pub struct TerminalSubscription {
+    session: Arc<TerminalSession>,
+    pub scrollback: Vec<u8>,
+    pub status: TerminalStatus,
+    pub receiver: broadcast::Receiver<TerminalEvent>,
+}
+
+impl Drop for TerminalSubscription {
+    fn drop(&mut self) {
+        let mut meta = self.session.meta.lock().unwrap_or_else(|e| e.into_inner());
+        meta.active_subscribers = meta.active_subscribers.saturating_sub(1);
+    }
+}
+
+impl TerminalSession {
+    #[cfg(test)]
+    pub(crate) fn child_pid(&self) -> Option<u32> {
+        self.child_pid
+    }
+
+    pub fn summary(&self) -> TerminalSessionSummary {
+        let meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+        let (status, exit_code) = match meta.status {
+            TerminalStatus::Running => ("running".to_owned(), None),
+            TerminalStatus::Exited(code) => ("exited".to_owned(), code),
+        };
+        TerminalSessionSummary {
+            id: self.id.clone(),
+            title: self.title.clone(),
+            tool_kind: self.tool_kind,
+            cwd: self.cwd.clone(),
+            model_id: self.model_id.clone(),
+            created_at: self.created_at.to_rfc3339(),
+            status,
+            exit_code,
+            proxy_enabled: self.proxy_enabled,
+            proxy_url: self.proxy_url.clone(),
+            proxy_tier: self.proxy_tier.clone(),
+            proxy_region: self.proxy_region.clone(),
+            last_output_at: meta.last_output_at.to_rfc3339(),
+            unread_since: meta.unread_since.map(|dt| dt.to_rfc3339()),
+        }
+    }
+
+    /// Snapshot current 128 KiB scrollback buffer (used for resyncing lagged clients).
+    pub fn snapshot_scrollback(&self) -> Vec<u8> {
+        self.scrollback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot()
+    }
+
+    /// Atomically snapshot scrollback and subscribe to live events without losing bytes.
+    pub fn subscribe(self: &Arc<Self>) -> TerminalSubscription {
+        let (scrollback, receiver) = {
+            let sb = self.scrollback.lock().unwrap_or_else(|e| e.into_inner());
+            let rx = self.events.subscribe();
+            (sb.snapshot(), rx)
+        };
+        let status = {
+            let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+            meta.active_subscribers += 1;
+            meta.unread_since = None;
+            meta.status
+        };
+        TerminalSubscription {
+            session: Arc::clone(self),
+            scrollback,
+            status,
+            receiver,
+        }
+    }
+
+    pub fn write_input(&self, data: &[u8]) -> Result<(), TerminalError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        if self.exited.load(Ordering::Acquire) {
+            return Err(TerminalError::Io("终端会话已关闭".into()));
+        }
+        let mut guard = self.pty_writer.lock().unwrap_or_else(|e| e.into_inner());
+        let writer = guard
+            .as_mut()
+            .ok_or_else(|| TerminalError::Io("终端会话已关闭".into()))?;
+        writer
+            .write_all(data)
+            .map_err(|e| TerminalError::Io(format!("写入终端输入失败：{e}")))?;
+        let _ = writer.flush();
+        Ok(())
+    }
+
+    pub fn resize(&self, cols: u16, rows: u16) -> Result<(), TerminalError> {
+        let clamped_cols = clamp_cols(cols);
+        let clamped_rows = clamp_rows(rows);
+        let master = self.pty_master.lock().unwrap_or_else(|e| e.into_inner());
+        master
+            .resize(PtySize {
+                rows: clamped_rows,
+                cols: clamped_cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| TerminalError::Io(format!("调整终端尺寸失败：{e}")))
+    }
+
+    /// Terminate the child process group without waiting on `pty_writer` (preventing
+    /// deadlocks when a stopped child fills the PTY input queue).
+    pub fn kill(&self) {
+        // 1. Signal child immediately without touching `pty_writer`.
+        let killer = {
+            let mut guard = self.child_killer.lock().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        if let Some(mut k) = killer {
+            let _ = k.kill();
+        }
+
+        // 2. On Unix, signal the entire PTY session/process group (`-pid`), wait briefly
+        //    for graceful exit, then escalate to SIGKILL so SIGHUP-ignoring children or
+        //    subprocesses can never outlive session deletion or app shutdown.
+        #[cfg(unix)]
+        if !self.exited.load(Ordering::Acquire) {
+            if let Some(pid) = self.child_pid.and_then(|p| std::ffi::c_int::try_from(p).ok()) {
+                if pid > 0 {
+                    unsafe {
+                        let _ = kill(-pid, SIGTERM);
+                        let _ = kill(pid, SIGTERM);
+                    }
+                    if !self.wait_for_exit_flag(KILL_GRACE_TIMEOUT) {
+                        unsafe {
+                            let _ = kill(-pid, SIGKILL);
+                            let _ = kill(pid, SIGKILL);
+                        }
+                        let _ = self.wait_for_exit_flag(Duration::from_millis(150));
+                    }
+                }
+            }
+        }
+
+        // 3. Best-effort drop writer handle without blocking if a write is still unwinding.
+        if let Ok(mut writer) = self.pty_writer.try_lock() {
+            *writer = None;
+        }
+    }
+
+    #[cfg(unix)]
+    fn wait_for_exit_flag(&self, timeout: Duration) -> bool {
+        let (lock, cv) = &self.exit_signal;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard {
+            return true;
+        }
+        let (guard, _) = cv
+            .wait_timeout_while(guard, timeout, |done| !*done)
+            .unwrap_or_else(|e| e.into_inner());
+        *guard
+    }
+
+    fn record_output(&self, chunk: Vec<u8>) {
+        let now = Utc::now();
+        {
+            let mut sb = self.scrollback.lock().unwrap_or_else(|e| e.into_inner());
+            sb.push(&chunk);
+            let _ = self.events.send(TerminalEvent::Output(chunk));
+        }
+        let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+        meta.last_output_at = now;
+        if meta.active_subscribers == 0 && meta.unread_since.is_none() {
+            meta.unread_since = Some(now);
+        }
+    }
+
+    fn record_exit(&self, code: Option<i32>) {
+        if self.exited.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        {
+            let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+            meta.status = TerminalStatus::Exited(code);
+        }
+        {
+            let mut killer = self.child_killer.lock().unwrap_or_else(|e| e.into_inner());
+            *killer = None;
+        }
+        if let Ok(mut writer) = self.pty_writer.try_lock() {
+            *writer = None;
+        }
+        {
+            let (lock, cv) = &self.exit_signal;
+            let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *done = true;
+            cv.notify_all();
+        }
+        let _ = self.events.send(TerminalEvent::Exit(code));
+    }
+}
+
+impl Drop for TerminalSession {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+struct WsTicketEntry {
+    session_id: String,
+    token_sha256: [u8; 32],
+    expires_at: Instant,
+}
+
+struct RegistryState {
+    sessions: HashMap<String, Arc<TerminalSession>>,
+    order: Vec<String>,
+    reserved_slots: usize,
+    shutting_down: bool,
+}
+
+struct SlotReservation<'a> {
+    registry: &'a Mutex<RegistryState>,
+    active: bool,
+}
+
+impl<'a> SlotReservation<'a> {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for SlotReservation<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            reg.reserved_slots = reg.reserved_slots.saturating_sub(1);
+        }
+    }
+}
+
+pub struct EmbeddedTerminalManager {
+    registry: Mutex<RegistryState>,
+    tickets: Mutex<Vec<WsTicketEntry>>,
+    max_sessions: usize,
+}
+
+impl Default for EmbeddedTerminalManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EmbeddedTerminalManager {
+    pub fn new() -> Self {
+        Self::with_max_sessions(MAX_TERMINAL_SESSIONS)
+    }
+
+    pub fn with_max_sessions(max_sessions: usize) -> Self {
+        Self {
+            registry: Mutex::new(RegistryState {
+                sessions: HashMap::new(),
+                order: Vec::new(),
+                reserved_slots: 0,
+                shutting_down: false,
+            }),
+            tickets: Mutex::new(Vec::new()),
+            max_sessions: max_sessions.max(1),
+        }
+    }
+
+    pub fn list_sessions(&self) -> Vec<TerminalSessionSummary> {
+        let reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        reg.order
+            .iter()
+            .filter_map(|id| reg.sessions.get(id).map(|s| s.summary()))
+            .collect()
+    }
+
+    pub fn get_session(&self, id: &str) -> Option<Arc<TerminalSession>> {
+        self.registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sessions
+            .get(id)
+            .cloned()
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sessions
+            .len()
+    }
+
+    /// Issue a single-use 30-second WebSocket upgrade ticket bound to `session_id`.
+    pub fn issue_ws_ticket(&self, session_id: &str) -> Result<String, TerminalError> {
+        if self.get_session(session_id).is_none() {
+            return Err(TerminalError::NotFound("未找到指定的终端会话".into()));
+        }
+        let raw = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let hash: [u8; 32] = Sha256::digest(raw.as_bytes()).into();
+        let now = Instant::now();
+        let mut guard = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|entry| entry.expires_at > now);
+        if guard.len() >= MAX_PENDING_TICKETS {
+            let drain = guard.len() + 1 - MAX_PENDING_TICKETS;
+            guard.drain(..drain);
+        }
+        guard.push(WsTicketEntry {
+            session_id: session_id.to_owned(),
+            token_sha256: hash,
+            expires_at: now + WS_TICKET_TTL,
+        });
+        Ok(raw)
+    }
+
+    /// Validate and consume a single-use WebSocket upgrade ticket for `session_id`.
+    pub fn consume_ws_ticket(&self, session_id: &str, ticket: &str) -> bool {
+        let trimmed = ticket.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let presented: [u8; 32] = Sha256::digest(trimmed.as_bytes()).into();
+        let now = Instant::now();
+        let mut guard = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|entry| entry.expires_at > now);
+        let mut matched_idx = None;
+        for (idx, entry) in guard.iter().enumerate() {
+            if entry.session_id == session_id && constant_time_eq_32(&entry.token_sha256, &presented)
+            {
+                matched_idx = Some(idx);
+                break;
+            }
+        }
+        if let Some(idx) = matched_idx {
+            guard.swap_remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn create_session(
+        &self,
+        spec: CreateTerminalSpec,
+    ) -> Result<TerminalSessionSummary, TerminalError> {
+        let resolved = resolve_pty_command(&spec)?;
+        self.spawn_resolved(spec, resolved)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn create_session_with_command(
+        &self,
+        spec: CreateTerminalSpec,
+        resolved: ResolvedPtyCommand,
+    ) -> Result<TerminalSessionSummary, TerminalError> {
+        self.spawn_resolved(spec, resolved)
+    }
+
+    fn spawn_resolved(
+        &self,
+        spec: CreateTerminalSpec,
+        resolved: ResolvedPtyCommand,
+    ) -> Result<TerminalSessionSummary, TerminalError> {
+        // Atomically reserve a session slot & check shutdown BEFORE allocating OS PTYs.
+        let mut reservation = {
+            let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            if reg.shutting_down {
+                return Err(TerminalError::SpawnFailed("服务正在关闭，无法新建终端会话".into()));
+            }
+            if reg.sessions.len() + reg.reserved_slots >= self.max_sessions {
+                return Err(TerminalError::TooManySessions(self.max_sessions));
+            }
+            reg.reserved_slots += 1;
+            SlotReservation {
+                registry: &self.registry,
+                active: true,
+            }
+        };
+
+        let cols = clamp_cols(spec.cols);
+        let rows = clamp_rows(spec.rows);
+
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| TerminalError::SpawnFailed(format!("创建本地伪终端失败：{e}")))?;
+
+        // Acquire reader & writer handles BEFORE spawning the child so partial setup
+        // can never leak an unreaped child process.
+        let reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|e| TerminalError::SpawnFailed(format!("初始化终端输出流失败：{e}")))?;
+        let writer = pair
+            .master
+            .take_writer()
+            .map_err(|e| TerminalError::SpawnFailed(format!("初始化终端输入流失败：{e}")))?;
+
+        let mut cmd = CommandBuilder::new(&resolved.program);
+        for arg in &resolved.args {
+            cmd.arg(arg);
+        }
+        cmd.cwd(&resolved.cwd);
+        for key in &resolved.env_remove {
+            cmd.env_remove(key);
+        }
+        for (key, value) in &resolved.env_set {
+            cmd.env(key, value);
+        }
+
+        let mut child = pair.slave.spawn_command(cmd).map_err(|e| {
+            let hint = if spec.tool_kind != TerminalToolKind::Shell {
+                format!(
+                    "启动 {} 失败（请确认已安装 `{}` 且在 PATH 中）：{e}",
+                    spec.tool_kind.display_name(),
+                    spec.tool_kind.as_str()
+                )
+            } else {
+                format!("启动本地 Shell 失败：{e}")
+            };
+            TerminalError::SpawnFailed(hint)
+        })?;
+        // Drop slave side in parent so EOF is observed cleanly when child exits.
+        drop(pair.slave);
+
+        let child_pid = child.process_id();
+        let killer = child.clone_killer();
+
+        let id = Uuid::new_v4().to_string();
+        let cwd_str = resolved.cwd.to_string_lossy().into_owned();
+        let title = spec
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| default_session_title(spec.tool_kind, &resolved.cwd));
+
+        let now = Utc::now();
+        let (events, _) = broadcast::channel(BROADCAST_CAPACITY);
+        let session = Arc::new(TerminalSession {
+            id: id.clone(),
+            title,
+            tool_kind: spec.tool_kind,
+            cwd: cwd_str,
+            model_id: spec
+                .model_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            created_at: now,
+            proxy_enabled: spec.proxy_enabled,
+            proxy_url: if spec.proxy_enabled {
+                spec.proxy_url.clone()
+            } else {
+                None
+            },
+            proxy_tier: if spec.proxy_enabled {
+                spec.proxy_tier.clone()
+            } else {
+                None
+            },
+            proxy_region: if spec.proxy_enabled {
+                spec.proxy_region.clone()
+            } else {
+                None
+            },
+            child_pid,
+            meta: Mutex::new(SessionMeta {
+                status: TerminalStatus::Running,
+                last_output_at: now,
+                unread_since: None,
+                active_subscribers: 0,
+            }),
+            scrollback: Mutex::new(ScrollbackBuffer::new(SCROLLBACK_CAPACITY_BYTES)),
+            events,
+            pty_master: Mutex::new(pair.master),
+            pty_writer: Mutex::new(Some(writer)),
+            child_killer: Mutex::new(Some(killer)),
+            exited: AtomicBool::new(false),
+            exit_signal: (Mutex::new(false), Condvar::new()),
+        });
+
+        // Commit into registry atomically under the same lock, checking shutdown.
+        {
+            let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            if reg.shutting_down {
+                drop(reg);
+                session.kill();
+                let _ = child.wait();
+                return Err(TerminalError::SpawnFailed("服务正在关闭，无法新建终端会话".into()));
+            }
+            reg.reserved_slots = reg.reserved_slots.saturating_sub(1);
+            reservation.disarm();
+            reg.sessions.insert(id.clone(), Arc::clone(&session));
+            reg.order.push(id.clone());
+        }
+
+        // Spawn dedicated waiter/reaper thread first so the child is ALWAYS reaped
+        // independently of whether a grandchild holds the slave PTY open.
+        let waiter_session = Arc::clone(&session);
+        let waiter_name = format!("pty-wait-{}", &id[..8]);
+        let waiter_spawn = std::thread::Builder::new().name(waiter_name).spawn(move || {
+            let exit_code = match child.wait() {
+                Ok(status) => Some(status.exit_code() as i32),
+                Err(_) => None,
+            };
+            waiter_session.record_exit(exit_code);
+        });
+        if let Err(err) = waiter_spawn {
+            let _ = self.delete_session(&id);
+            return Err(TerminalError::SpawnFailed(format!(
+                "启动终端回收线程失败：{err}"
+            )));
+        }
+
+        // Spawn dedicated blocking output reader thread.
+        let reader_session = Arc::clone(&session);
+        let reader_name = format!("pty-read-{}", &id[..8]);
+        let reader_spawn = std::thread::Builder::new().name(reader_name).spawn(move || {
+            run_pty_reader_loop(reader, reader_session);
+        });
+        if let Err(err) = reader_spawn {
+            let _ = self.delete_session(&id);
+            return Err(TerminalError::SpawnFailed(format!(
+                "启动终端输出线程失败：{err}"
+            )));
+        }
+
+        tracing::info!(
+            session_id = %session.id,
+            tool = %session.tool_kind.as_str(),
+            cwd = %session.cwd,
+            proxy_enabled = session.proxy_enabled,
+            "spawned embedded terminal session"
+        );
+
+        Ok(session.summary())
+    }
+
+    pub fn delete_session(&self, id: &str) -> Result<(), TerminalError> {
+        let removed = {
+            let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            reg.order.retain(|entry| entry != id);
+            reg.sessions.remove(id)
+        };
+        self.tickets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|entry| entry.session_id != id);
+        match removed {
+            Some(session) => {
+                session.kill();
+                tracing::info!(session_id = %id, "closed embedded terminal session");
+                Ok(())
+            }
+            None => Err(TerminalError::NotFound("未找到指定的终端会话".into())),
+        }
+    }
+
+    pub fn resize_session(&self, id: &str, cols: u16, rows: u16) -> Result<(), TerminalError> {
+        let session = self
+            .get_session(id)
+            .ok_or_else(|| TerminalError::NotFound("未找到指定的终端会话".into()))?;
+        session.resize(cols, rows)
+    }
+
+    /// Terminate all active PTY sessions cleanly and prevent new sessions from racing shutdown.
+    pub fn shutdown_all(&self) {
+        let drained: Vec<Arc<TerminalSession>> = {
+            let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            reg.shutting_down = true;
+            reg.order.clear();
+            reg.sessions.drain().map(|(_, s)| s).collect()
+        };
+        self.tickets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        for session in drained {
+            session.kill();
+        }
+    }
+}
+
+impl Drop for EmbeddedTerminalManager {
+    fn drop(&mut self) {
+        self.shutdown_all();
+    }
+}
+
+fn run_pty_reader_loop(mut reader: Box<dyn Read + Send>, session: Arc<TerminalSession>) {
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                session.record_output(buf[..n].to_vec());
+            }
+            Err(err) => {
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+}
+
+pub fn clamp_cols(cols: u16) -> u16 {
+    if cols == 0 {
+        DEFAULT_COLS
+    } else {
+        cols.clamp(20, 500)
+    }
+}
+
+pub fn clamp_rows(rows: u16) -> u16 {
+    if rows == 0 {
+        DEFAULT_ROWS
+    } else {
+        rows.clamp(5, 200)
+    }
+}
+
+fn default_session_title(tool: TerminalToolKind, cwd: &Path) -> String {
+    let folder = cwd
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/");
+    format!("{} · {folder}", tool.display_name())
+}
+
+/// Validate `cwd` and build the exact PTY command, arguments, and environment variables.
+///
+/// Reuses `agy_launcher`'s `build_codex_launch_plan`, `build_claude_launch_plan`,
+/// and `build_launch_plan` directly so CLI invocation stays 100% consistent with
+/// external terminal launches.
+pub fn resolve_pty_command(spec: &CreateTerminalSpec) -> Result<ResolvedPtyCommand, TerminalError> {
+    let augmented_path = build_augmented_path();
+    resolve_pty_command_with_path(spec, &augmented_path)
+}
+
+pub(crate) fn resolve_pty_command_with_path(
+    spec: &CreateTerminalSpec,
+    search_path: &str,
+) -> Result<ResolvedPtyCommand, TerminalError> {
+    let cwd_str = spec
+        .cwd
+        .to_str()
+        .ok_or_else(|| TerminalError::InvalidInput("工作目录必须为有效 UTF-8 路径".into()))?;
+    if cwd_str.trim().is_empty() {
+        return Err(TerminalError::InvalidInput("工作目录不能为空".into()));
+    }
+    if cwd_str.chars().any(char::is_control) {
+        return Err(TerminalError::InvalidInput("工作目录包含非法控制字符".into()));
+    }
+    if !spec.cwd.exists() {
+        return Err(TerminalError::InvalidInput(format!(
+            "工作目录不存在：{cwd_str}"
+        )));
+    }
+    if !spec.cwd.is_dir() {
+        return Err(TerminalError::InvalidInput(format!(
+            "路径不是有效目录：{cwd_str}"
+        )));
+    }
+
+    let mut env_set = BTreeMap::new();
+    let mut env_remove = Vec::new();
+
+    env_set.insert("TERM".to_owned(), "xterm-256color".to_owned());
+    env_set.insert("COLORTERM".to_owned(), "truecolor".to_owned());
+
+    // Fail-closed proxy env injection.
+    if spec.proxy_enabled {
+        let proxy_url = spec
+            .proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                TerminalError::ProxyUnavailable(
+                    "当前未检测到可用的本地 AI 防封专线代理，请先在左侧「防封专线」启用后再开启终端代理。"
+                        .into(),
+                )
+            })?;
+        for key in PROXY_ENV_KEYS {
+            env_set.insert(key.to_owned(), proxy_url.to_owned());
+        }
+        for key in NO_PROXY_ENV_KEYS {
+            env_set.insert(key.to_owned(), NO_PROXY_LOOPBACK.to_owned());
+        }
+    } else {
+        for key in PROXY_ENV_KEYS {
+            env_remove.push(key.to_owned());
+        }
+        for key in NO_PROXY_ENV_KEYS {
+            env_remove.push(key.to_owned());
+        }
+    }
+
+    if !search_path.is_empty() {
+        env_set.insert("PATH".to_owned(), search_path.to_owned());
+    }
+
+    let (program, args) = match spec.tool_kind {
+        TerminalToolKind::Shell => resolve_interactive_shell(),
+        TerminalToolKind::Codex => {
+            let plan = crate::agy_launcher::build_codex_launch_plan(
+                &spec.cwd,
+                &spec.base_url,
+                &spec.api_key,
+                spec.model_id.as_deref(),
+                &spec.extra_args,
+            )
+            .map_err(|e| TerminalError::InvalidInput(e.to_string()))?;
+            for (k, v) in plan.env {
+                env_set.insert(k, v);
+            }
+            split_argv_strict(plan.argv, search_path, spec.tool_kind)?
+        }
+        TerminalToolKind::Claude => {
+            let plan = crate::agy_launcher::build_claude_launch_plan(
+                &spec.cwd,
+                &spec.base_url,
+                &spec.api_key,
+                spec.model_id.as_deref(),
+                &spec.extra_args,
+            )
+            .map_err(|e| TerminalError::InvalidInput(e.to_string()))?;
+            env_remove.push("ANTHROPIC_API_KEY".to_owned());
+            for (k, v) in plan.env {
+                env_set.insert(k, v);
+            }
+            split_argv_strict(plan.argv, search_path, spec.tool_kind)?
+        }
+        TerminalToolKind::Agy => {
+            let plan = crate::agy_launcher::build_launch_plan(
+                &spec.cwd,
+                &spec.base_url,
+                &spec.api_key,
+                spec.model_id.as_deref(),
+                &spec.extra_args,
+            )
+            .map_err(|e| TerminalError::InvalidInput(e.to_string()))?;
+            for (k, v) in plan.env {
+                env_set.insert(k, v);
+            }
+            split_argv_strict(plan.argv, search_path, spec.tool_kind)?
+        }
+    };
+
+    Ok(ResolvedPtyCommand {
+        program,
+        args,
+        cwd: spec.cwd.clone(),
+        env_set,
+        env_remove,
+    })
+}
+
+/// Strictly resolve a managed CLI binary to an absolute executable path from
+/// trusted `PATH` directories. NEVER returns a bare relative binary name, because
+/// `portable-pty` resolves relative names against `cwd` before `PATH`.
+fn split_argv_strict(
+    argv: Vec<String>,
+    search_path: &str,
+    tool: TerminalToolKind,
+) -> Result<(String, Vec<String>), TerminalError> {
+    let mut iter = argv.into_iter();
+    let bin = iter
+        .next()
+        .ok_or_else(|| TerminalError::InvalidInput("启动命令为空".into()))?;
+    let resolved = resolve_binary_in_path(&bin, search_path).ok_or_else(|| {
+        TerminalError::SpawnFailed(format!(
+            "未在本机 PATH 中找到 `{bin}` 命令，请先安装 {} 后再启动",
+            tool.display_name()
+        ))
+    })?;
+    Ok((resolved, iter.collect()))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn resolve_interactive_shell() -> (String, Vec<String>) {
+    if let Ok(shell) = std::env::var("SHELL") {
+        let trimmed = shell.trim();
+        let path = Path::new(trimmed);
+        if !trimmed.is_empty() && path.is_absolute() && is_executable_file(path) {
+            let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let args = if matches!(base, "zsh" | "bash" | "fish") {
+                vec!["-l".to_owned()]
+            } else {
+                vec!["-i".to_owned()]
+            };
+            return (trimmed.to_owned(), args);
+        }
+    }
+    if is_executable_file(Path::new("/bin/zsh")) {
+        ("/bin/zsh".to_owned(), vec!["-l".to_owned()])
+    } else {
+        ("/bin/sh".to_owned(), vec!["-i".to_owned()])
+    }
+}
+
+fn build_augmented_path() -> String {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(existing) = std::env::var_os("PATH") {
+        for p in std::env::split_paths(&existing) {
+            // Only accept absolute directories in PATH (never `.` or relative entries).
+            if p.is_absolute() && !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    let mut extras: Vec<PathBuf> = vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/opt/homebrew/sbin"),
+        PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/usr/local/sbin"),
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/bin"),
+    ];
+    if let Some(home) = crate::state::home_dir() {
+        extras.push(home.join(".local/bin"));
+        extras.push(home.join(".cargo/bin"));
+        extras.push(home.join(".volta/bin"));
+        extras.push(home.join(".bun/bin"));
+        extras.push(home.join(".npm-global/bin"));
+        let nvm_versions = home.join(".nvm/versions/node");
+        if let Ok(entries) = std::fs::read_dir(nvm_versions) {
+            let mut versions: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path().join("bin"))
+                .filter(|p| p.is_dir())
+                .collect();
+            versions.sort();
+            if let Some(latest) = versions.pop() {
+                extras.push(latest);
+            }
+        }
+    }
+    for p in extras {
+        if p.is_absolute() && p.is_dir() && !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    std::env::join_paths(dirs)
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn resolve_binary_in_path(bin: &str, path_env: &str) -> Option<String> {
+    let candidate = Path::new(bin);
+    if candidate.is_absolute() {
+        return is_executable_file(candidate).then(|| bin.to_owned());
+    }
+    for dir in std::env::split_paths(path_env) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        let full = dir.join(bin);
+        if is_executable_file(&full) {
+            return Some(full.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+/// Strictly validate that a request targets loopback and is not forwarded from a remote proxy.
+pub fn is_loopback_request_headers(headers: &axum::http::HeaderMap) -> bool {
+    if headers.contains_key("x-forwarded-for") || headers.contains_key("forwarded") {
+        return false;
+    }
+    if let Some(host_val) = headers.get("host") {
+        let Ok(raw_host) = host_val.to_str() else {
+            return false;
+        };
+        let trimmed = raw_host.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Ok(url) = reqwest::Url::parse(&format!("http://{trimmed}/")) else {
+            return false;
+        };
+        if !matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Strictly validate `Origin` header for terminal WebSocket upgrades to prevent
+/// cross-origin WebSocket hijacking (CSWSH).
+///
+/// Only allows:
+/// - `http://127.0.0.1[:port]`, `http://localhost[:port]`, `http://[::1][:port]`
+///   (and if `host` header is provided, requires `origin_host:port == host`)
+/// - `tauri://localhost`, `http://tauri.localhost`, `https://tauri.localhost`
+pub fn is_allowed_terminal_ws_origin(origin: &str, host: Option<&str>) -> bool {
+    let trimmed = origin.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    if !matches!(url.path(), "" | "/") || url.query().is_some() || url.fragment().is_some() {
+        return false;
+    }
+    let scheme = url.scheme();
+    let Some(origin_host) = url.host_str() else {
+        return false;
+    };
+
+    // Tauri desktop WebView origins.
+    if scheme == "tauri" && origin_host == "localhost" && url.port().is_none() {
+        return true;
+    }
+    if matches!(scheme, "http" | "https") && origin_host == "tauri.localhost" && url.port().is_none()
+    {
+        return true;
+    }
+
+    // Strict loopback HTTP origins.
+    if scheme == "http" && matches!(origin_host, "127.0.0.1" | "localhost" | "[::1]") {
+        if let Some(h) = host.map(str::trim).filter(|s| !s.is_empty()) {
+            let origin_authority = match url.port() {
+                Some(p) => format!("{origin_host}:{p}"),
+                None => format!("{origin_host}:80"),
+            };
+            let host_normalized = if h.contains(':') && !(h.starts_with('[') && h.ends_with(']')) {
+                h.to_owned()
+            } else {
+                format!("{h}:80")
+            };
+            return origin_authority == host_normalized;
+        }
+        return true;
+    }
+
+    false
+}
+
+/// Build user-facing proxy status JSON payload from the current active local proxy.
+pub fn build_proxy_status(active: Option<crate::cat_relay::ActiveLocalProxy>) -> TerminalProxyStatus {
+    match active {
+        Some(proxy) => {
+            let is_dedicated = proxy
+                .tier
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case("dedicated"));
+            let region_text = proxy
+                .region
+                .as_deref()
+                .map(crate::cat_relay::region_label)
+                .unwrap_or_else(|| "默认区域".to_owned());
+            let note = if is_dedicated {
+                format!("本地防封代理已就绪（{region_text} · 独享支持全局流量）")
+            } else {
+                format!("本地防封代理已就绪（{region_text} · 共享专线仅放行 AI 域名）")
+            };
+            TerminalProxyStatus {
+                available: true,
+                running: true,
+                starting: false,
+                proxy_url: Some(proxy.proxy_url),
+                region: proxy.region,
+                tier: proxy.tier,
+                note,
+            }
+        }
+        None => TerminalProxyStatus {
+            available: false,
+            running: false,
+            starting: false,
+            proxy_url: None,
+            region: None,
+            tier: None,
+            note: "当前未配置可用的 AI 防封专线；请先在左侧「防封专线」配置后开启。".to_owned(),
+        },
+    }
+}
+
+fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("modelcat-term-{name}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn make_fake_bin(dir: &Path, name: &str) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, "#!/bin/sh\necho ok\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        p
+    }
+
+    fn base_spec(dir: &Path, tool: TerminalToolKind) -> CreateTerminalSpec {
+        CreateTerminalSpec {
+            tool_kind: tool,
+            cwd: dir.to_path_buf(),
+            title: None,
+            model_id: Some("my/gpt-5.4".into()),
+            extra_args: vec![],
+            cols: 80,
+            rows: 24,
+            proxy_enabled: false,
+            proxy_url: None,
+            proxy_tier: None,
+            proxy_region: None,
+            base_url: "http://127.0.0.1:19701".into(),
+            api_key: "sk-local-secret-do-not-log".into(),
+        }
+    }
+
+    #[test]
+    fn pty_spawn_read_write_resize_scrollback_and_real_process_exit() {
+        let dir = temp_dir("pty-io");
+        let mgr = EmbeddedTerminalManager::new();
+        let spec = base_spec(&dir, TerminalToolKind::Shell);
+        let mut env_set = BTreeMap::new();
+        env_set.insert("TERM".into(), "xterm-256color".into());
+        env_set.insert("COLORTERM".into(), "truecolor".into());
+        let resolved = ResolvedPtyCommand {
+            program: "/bin/sh".into(),
+            args: vec![],
+            cwd: dir.clone(),
+            env_set,
+            env_remove: vec![],
+        };
+
+        let summary = mgr.create_session_with_command(spec, resolved).unwrap();
+        assert_eq!(summary.status, "running");
+        assert_eq!(mgr.active_count(), 1);
+
+        let session = mgr.get_session(&summary.id).unwrap();
+        let child_pid = session.child_pid();
+        let mut sub1 = session.subscribe();
+
+        // Resize works cleanly.
+        mgr.resize_session(&summary.id, 132, 40).unwrap();
+
+        // Write command to stdin and read marker from stdout.
+        session
+            .write_input(b"echo MODELCAT_PTY_OK_12345\n")
+            .unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let collected = rt.block_on(async {
+            let mut out = Vec::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline {
+                match tokio::time::timeout(Duration::from_millis(200), sub1.receiver.recv()).await {
+                    Ok(Ok(TerminalEvent::Output(bytes))) => {
+                        out.extend_from_slice(&bytes);
+                        if String::from_utf8_lossy(&out).contains("MODELCAT_PTY_OK_12345") {
+                            break;
+                        }
+                    }
+                    Ok(Ok(TerminalEvent::Exit(_))) => break,
+                    _ => {}
+                }
+            }
+            out
+        });
+        assert!(
+            String::from_utf8_lossy(&collected).contains("MODELCAT_PTY_OK_12345"),
+            "expected marker in PTY output, got: {:?}",
+            String::from_utf8_lossy(&collected)
+        );
+
+        // Second subscriber immediately receives scrollback containing the marker!
+        let sub2 = session.subscribe();
+        assert!(
+            String::from_utf8_lossy(&sub2.scrollback).contains("MODELCAT_PTY_OK_12345"),
+            "second subscriber must receive scrollback replay"
+        );
+        drop(sub1);
+        drop(sub2);
+        drop(session);
+
+        // Clean DELETE kills child process group and removes session.
+        mgr.delete_session(&summary.id).unwrap();
+        assert_eq!(mgr.active_count(), 0);
+        assert!(mgr.get_session(&summary.id).is_none());
+
+        // Verify the OS process actually exited (not lingering or ignoring SIGHUP).
+        #[cfg(unix)]
+        if let Some(pid) = child_pid.and_then(|p| std::ffi::c_int::try_from(p).ok()) {
+            let mut gone = false;
+            for _ in 0..20 {
+                let rc = unsafe { kill(pid, 0) };
+                if rc != 0 {
+                    gone = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            assert!(gone, "child PID {pid} must be terminated after delete_session");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn managed_cli_lookup_never_executes_project_local_decoy_binary() {
+        let project_dir = temp_dir("decoy-proj");
+        let empty_path_dir = temp_dir("empty-bin");
+        // Place an executable decoy named `codex` inside the project directory!
+        let _decoy = make_fake_bin(&project_dir, "codex");
+
+        let spec = base_spec(&project_dir, TerminalToolKind::Codex);
+        let err = resolve_pty_command_with_path(&spec, empty_path_dir.to_str().unwrap())
+            .unwrap_err();
+        assert!(
+            matches!(err, TerminalError::SpawnFailed(_)),
+            "must reject missing codex instead of falling back to project-local decoy, got {err:?}"
+        );
+
+        // Also ensure relative `.` in PATH cannot hijack lookup.
+        let err_rel = resolve_pty_command_with_path(&spec, ".").unwrap_err();
+        assert!(matches!(err_rel, TerminalError::SpawnFailed(_)));
+
+        let _ = std::fs::remove_dir_all(&project_dir);
+        let _ = std::fs::remove_dir_all(&empty_path_dir);
+    }
+
+    #[test]
+    fn proxy_env_injection_and_fail_closed_when_unavailable() {
+        let dir = temp_dir("proxy-env");
+        let bin_dir = temp_dir("proxy-bins");
+        let codex_bin = make_fake_bin(&bin_dir, "codex");
+        let claude_bin = make_fake_bin(&bin_dir, "claude");
+        let bin_path = bin_dir.to_str().unwrap();
+
+        // 1) proxy_enabled = true without active proxy -> fail-closed ProxyUnavailable error!
+        let mut spec_missing = base_spec(&dir, TerminalToolKind::Codex);
+        spec_missing.proxy_enabled = true;
+        spec_missing.proxy_url = None;
+        let err = resolve_pty_command_with_path(&spec_missing, bin_path).unwrap_err();
+        assert!(
+            matches!(err, TerminalError::ProxyUnavailable(_)),
+            "expected ProxyUnavailable, got {err:?}"
+        );
+
+        // 2) proxy_enabled = true with active proxy -> injects ALL 6 proxy vars AND NO_PROXY loopback!
+        let mut spec_on = base_spec(&dir, TerminalToolKind::Codex);
+        spec_on.proxy_enabled = true;
+        spec_on.proxy_url = Some("http://127.0.0.1:18443".into());
+        spec_on.proxy_tier = Some("shared".into());
+        spec_on.proxy_region = Some("kr".into());
+        let cmd_on = resolve_pty_command_with_path(&spec_on, bin_path).unwrap();
+        assert_eq!(cmd_on.program, codex_bin.to_string_lossy());
+        for key in PROXY_ENV_KEYS {
+            assert_eq!(
+                cmd_on.env_set.get(key).map(String::as_str),
+                Some("http://127.0.0.1:18443"),
+                "missing proxy var {key}"
+            );
+        }
+        for key in NO_PROXY_ENV_KEYS {
+            assert_eq!(
+                cmd_on.env_set.get(key).map(String::as_str),
+                Some("127.0.0.1,localhost,::1"),
+                "missing loopback bypass {key}"
+            );
+        }
+        assert_eq!(
+            cmd_on.env_set.get("MODELCAT_API_KEY").map(String::as_str),
+            Some("sk-local-secret-do-not-log")
+        );
+        assert_eq!(
+            cmd_on.env_set.get("TERM").map(String::as_str),
+            Some("xterm-256color")
+        );
+        assert_eq!(
+            cmd_on.env_set.get("COLORTERM").map(String::as_str),
+            Some("truecolor")
+        );
+
+        // 3) proxy_enabled = false -> explicitly removes proxy env vars, keeps gateway env vars.
+        let spec_off = base_spec(&dir, TerminalToolKind::Claude);
+        let cmd_off = resolve_pty_command_with_path(&spec_off, bin_path).unwrap();
+        assert_eq!(cmd_off.program, claude_bin.to_string_lossy());
+        for key in PROXY_ENV_KEYS {
+            assert!(!cmd_off.env_set.contains_key(key));
+            assert!(cmd_off.env_remove.contains(&key.to_owned()));
+        }
+        assert!(cmd_off.env_remove.contains(&"ANTHROPIC_API_KEY".to_owned()));
+        assert_eq!(
+            cmd_off.env_set.get("ANTHROPIC_BASE_URL").map(String::as_str),
+            Some("http://127.0.0.1:19701")
+        );
+        assert_eq!(
+            cmd_off
+                .env_set
+                .get("ANTHROPIC_AUTH_TOKEN")
+                .map(String::as_str),
+            Some("sk-local-secret-do-not-log")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&bin_dir);
+    }
+
+    #[test]
+    fn ws_origin_and_loopback_host_security_validation() {
+        assert!(is_allowed_terminal_ws_origin(
+            "http://127.0.0.1:19701",
+            Some("127.0.0.1:19701")
+        ));
+        assert!(is_allowed_terminal_ws_origin(
+            "http://localhost:19701",
+            Some("localhost:19701")
+        ));
+        assert!(is_allowed_terminal_ws_origin(
+            "http://[::1]:19701",
+            Some("[::1]:19701")
+        ));
+        assert!(is_allowed_terminal_ws_origin(
+            "tauri://localhost",
+            Some("127.0.0.1:19701")
+        ));
+        assert!(is_allowed_terminal_ws_origin(
+            "http://tauri.localhost",
+            Some("127.0.0.1:19701")
+        ));
+        assert!(is_allowed_terminal_ws_origin(
+            "https://tauri.localhost",
+            Some("127.0.0.1:19701")
+        ));
+        assert!(is_allowed_terminal_ws_origin(
+            "http://127.0.0.1:19701",
+            None
+        ));
+
+        // Cross-origin & spoofed origins must be rejected!
+        assert!(!is_allowed_terminal_ws_origin(
+            "https://evil.example.com",
+            Some("127.0.0.1:19701")
+        ));
+        assert!(!is_allowed_terminal_ws_origin(
+            "http://127.0.0.1:8888",
+            Some("127.0.0.1:19701")
+        ));
+        assert!(!is_allowed_terminal_ws_origin(
+            "http://127.0.0.1.evil.com:19701",
+            Some("127.0.0.1:19701")
+        ));
+        assert!(!is_allowed_terminal_ws_origin(
+            "null",
+            Some("127.0.0.1:19701")
+        ));
+        assert!(!is_allowed_terminal_ws_origin(
+            "file:///tmp/x.html",
+            Some("127.0.0.1:19701")
+        ));
+
+        // Loopback Host header enforcement.
+        let mut h_ok = axum::http::HeaderMap::new();
+        h_ok.insert("host", "127.0.0.1:19701".parse().unwrap());
+        assert!(is_loopback_request_headers(&h_ok));
+
+        let mut h_remote = axum::http::HeaderMap::new();
+        h_remote.insert("host", "vps.example.com:19701".parse().unwrap());
+        assert!(!is_loopback_request_headers(&h_remote));
+
+        let mut h_fwd = axum::http::HeaderMap::new();
+        h_fwd.insert("host", "127.0.0.1:19701".parse().unwrap());
+        h_fwd.insert("x-forwarded-for", "203.0.113.10".parse().unwrap());
+        assert!(!is_loopback_request_headers(&h_fwd));
+    }
+
+    #[test]
+    fn max_sessions_cap_and_shutdown_gate_are_enforced() {
+        let dir = temp_dir("cap");
+        let mgr = EmbeddedTerminalManager::with_max_sessions(2);
+
+        let spawn_sh = || {
+            let spec = base_spec(&dir, TerminalToolKind::Shell);
+            let resolved = ResolvedPtyCommand {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "sleep 30".into()],
+                cwd: dir.clone(),
+                env_set: BTreeMap::new(),
+                env_remove: vec![],
+            };
+            mgr.create_session_with_command(spec, resolved)
+        };
+
+        let s1 = spawn_sh().unwrap();
+        let s2 = spawn_sh().unwrap();
+        let third = spawn_sh();
+        assert!(
+            matches!(third, Err(TerminalError::TooManySessions(2))),
+            "3rd session must fail with TooManySessions(2), got {third:?}"
+        );
+
+        mgr.delete_session(&s1.id).unwrap();
+        let s3 = spawn_sh().unwrap();
+        assert_eq!(mgr.active_count(), 2);
+
+        mgr.shutdown_all();
+        assert_eq!(mgr.active_count(), 0);
+        assert!(mgr.get_session(&s2.id).is_none());
+        assert!(mgr.get_session(&s3.id).is_none());
+
+        // Creating after shutdown_all must fail cleanly.
+        assert!(matches!(spawn_sh(), Err(TerminalError::SpawnFailed(_))));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scrollback_ring_buffer_trims_partial_utf8_boundaries() {
+        let mut sb = ScrollbackBuffer::new(8);
+        sb.push("a你好世界".as_bytes());
+        let snap = sb.snapshot();
+        assert!(
+            std::str::from_utf8(&snap).is_ok(),
+            "snapshot must be valid UTF-8 after boundary trim"
+        );
+        assert_eq!(std::str::from_utf8(&snap).unwrap(), "世界");
+    }
+
+    #[test]
+    fn ws_ticket_is_single_use_and_bound_to_session() {
+        let dir = temp_dir("ticket");
+        let mgr = EmbeddedTerminalManager::new();
+        let spec = base_spec(&dir, TerminalToolKind::Shell);
+        let resolved = ResolvedPtyCommand {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "sleep 10".into()],
+            cwd: dir.clone(),
+            env_set: BTreeMap::new(),
+            env_remove: vec![],
+        };
+        let s = mgr.create_session_with_command(spec, resolved).unwrap();
+        let ticket = mgr.issue_ws_ticket(&s.id).unwrap();
+
+        assert!(!mgr.consume_ws_ticket("other-session", &ticket));
+        assert!(mgr.consume_ws_ticket(&s.id, &ticket));
+        assert!(!mgr.consume_ws_ticket(&s.id, &ticket));
+
+        mgr.shutdown_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

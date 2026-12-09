@@ -227,7 +227,10 @@
                     cta.className = 'primary';
                     cta.textContent = '调试模型';
                     window.modelcatVisuals?.setIcon?.(cta, 'play');
-                    cta.onclick = () => window.modelcatNavigateTo?.('local');
+                    cta.onclick = () => {
+                        if (typeof window.modelcatOpenTrial === 'function') window.modelcatOpenTrial();
+                        else window.modelcatNavigateTo?.('models');
+                    };
                 }
                 card.append(msgText, cta);
                 msgBox.replaceChildren(card);

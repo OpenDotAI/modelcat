@@ -196,6 +196,7 @@ pub struct App {
     pub proxy_clients: Arc<crate::net_policy::ProxyClientCache>,
     pub singbox: Arc<crate::singbox_engine::SingBoxManager>,
     pub cat_relays: Arc<crate::cat_relay::CatRelayManager>,
+    pub embedded_terminals: Arc<crate::embedded_terminal::EmbeddedTerminalManager>,
     pub connection_pool: Arc<crate::connection_pool::ConnectionPool>,
     pub refresh_locks: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) antigravity_flow: tokio::sync::Mutex<Option<crate::connections::antigravity::Pending>>,
@@ -227,6 +228,8 @@ pub struct App {
     pub local_listen_port: std::sync::atomic::AtomicU16,
     pub warmup_state: Mutex<crate::warmup::WarmupRuntimeState>,
     pub warmup_run_lock: tokio::sync::Mutex<()>,
+    pub egress_warmup_lock: tokio::sync::Mutex<()>,
+    pub egress_warmup_inflight: std::sync::atomic::AtomicBool,
     pub updater: Arc<crate::updater::UpdaterState>,
     pub daily_market_tokens: Mutex<(String, u64)>,
     pub(crate) pending_quote_disables: Mutex<std::collections::BTreeSet<String>>,
@@ -340,6 +343,7 @@ impl App {
             proxy_clients: Arc::new(crate::net_policy::ProxyClientCache::new()),
             singbox,
             cat_relays,
+            embedded_terminals: Arc::new(crate::embedded_terminal::EmbeddedTerminalManager::new()),
             connection_pool,
             refresh_locks: Default::default(),
             antigravity_flow: Default::default(),
@@ -371,6 +375,8 @@ impl App {
             local_listen_port: std::sync::atomic::AtomicU16::new(0),
             warmup_state: Default::default(),
             warmup_run_lock: Default::default(),
+            egress_warmup_lock: Default::default(),
+            egress_warmup_inflight: std::sync::atomic::AtomicBool::new(false),
             updater: Arc::new(crate::updater::UpdaterState::new()),
             daily_market_tokens: Mutex::new((today_key, initial_market_tokens)),
             pending_quote_disables: Default::default(),
@@ -872,6 +878,12 @@ impl App {
         }
         self.config.write().await.paused = true;
         let _ = self.connection_pool.persist_state(&self.store).await;
+        let terminals = Arc::clone(&self.embedded_terminals);
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || terminals.shutdown_all()),
+        )
+        .await;
         self.shutdown_cat_relays();
         self.network_stop.notify_one();
         loop {

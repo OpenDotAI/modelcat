@@ -10,6 +10,7 @@ mod connections;
 pub mod control;
 pub mod desktop_install;
 pub mod discovery;
+pub mod embedded_terminal;
 pub mod gateway;
 pub mod gemini_wire;
 pub mod kiro;

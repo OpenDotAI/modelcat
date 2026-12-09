@@ -424,6 +424,16 @@ pub fn build_codex_launch_plan(
     })
 }
 
+/// Returns true when a Claude Code model identifier targets a pinned connection or
+/// CAT Platform route (as opposed to a bare/pooled local Anthropic model), so
+/// background Haiku / small-fast helper calls must also be pinned to the same route.
+pub fn is_pinned_claude_model(model: &str) -> bool {
+    model.starts_with("connection/")
+        || model.starts_with("cat/")
+        || model.starts_with("my/")
+        || model.starts_with("pin/")
+}
+
 /// Construct an ephemeral Claude Code CLI launch plan using session-scoped
 /// `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` environment variables (with
 /// `ANTHROPIC_API_KEY` explicitly unset to prevent auth conflicts).
@@ -456,7 +466,7 @@ pub fn build_claude_launch_plan(
     );
     if let Some(m) = validated.model {
         env.insert("ANTHROPIC_MODEL".to_string(), m.to_string());
-        if m.starts_with("connection/") {
+        if is_pinned_claude_model(m) {
             env.insert("ANTHROPIC_DEFAULT_HAIKU_MODEL".to_string(), m.to_string());
             env.insert("ANTHROPIC_SMALL_FAST_MODEL".to_string(), m.to_string());
         }
@@ -490,6 +500,37 @@ pub fn build_claude_launch_plan(
 const STALE_EPHEMERAL_SCRIPT_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 const CMUX_BOOT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const CMUX_BOOT_POLL_ATTEMPTS: usize = 20;
+const TERMINAL_COLD_START_APPLESCRIPT: &str = r#"on run argv
+    if application id "com.apple.Terminal" is running then error number 1
+    set shellCmd to item 1 of argv
+    tell application id "com.apple.Terminal"
+        activate
+        set targetTab to missing value
+        repeat 20 times
+            set winCount to count of windows
+            if winCount > 1 then exit repeat
+            if winCount = 1 then
+                try
+                    set tabCount to count of tabs of front window
+                    if tabCount > 1 then exit repeat
+                    if tabCount = 1 then
+                        set candidateTab to tab 1 of front window
+                        if not (busy of candidateTab) then
+                            set targetTab to candidateTab
+                            exit repeat
+                        end if
+                    end if
+                end try
+            end if
+            delay 0.05
+        end repeat
+        if targetTab is not missing value then
+            do script shellCmd in targetTab
+        else
+            do script shellCmd
+        end if
+    end tell
+end run"#;
 
 /// Best-effort sweep of leftover `*.command` files in `launchers_dir` older than `max_age`.
 fn sweep_stale_ephemeral_scripts(launchers_dir: &Path, max_age: Duration) {
@@ -659,6 +700,7 @@ pub fn launch_in_terminal(
 
     let result = match terminal {
         TerminalApp::Cmux => launch_cmux(&plan.project_dir, &script_path, &bin_refs),
+        TerminalApp::Terminal => launch_terminal_app(&script_path),
         other => {
             let spec = build_terminal_launch_spec(other, &plan.project_dir, &script_path, &bin_refs)?;
             execute_launch_spec(&spec)
@@ -721,6 +763,74 @@ where
         }
     }
     let fallback = build_open_app_spec("cmux", script_path)?;
+    exec(&fallback)
+}
+
+fn is_terminal_running_from_pgrep_code(code: Option<i32>) -> bool {
+    // `pgrep` exits with 1 iff it succeeded and found no matching process.
+    // Exit code 0 (process found), >= 2 (error), or None (signal) conservatively
+    // assumes Terminal.app is running so we use `open -a Terminal` and never
+    // send commands into an existing user window.
+    code != Some(1)
+}
+
+fn is_terminal_app_running() -> bool {
+    match Command::new("pgrep")
+        .args(["-q", "-x", "Terminal"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        Ok(status) => is_terminal_running_from_pgrep_code(status.code()),
+        Err(_) => true,
+    }
+}
+
+fn build_terminal_cold_start_spec(script_path: &Path) -> Result<LaunchCommandSpec> {
+    let script_str = path_to_utf8(script_path)?;
+    validate_no_control_chars("script_path", script_str)?;
+    let shell_cmd = format!("exec /bin/sh {}", posix_shell_quote(script_str));
+    Ok(LaunchCommandSpec {
+        program: "osascript".to_string(),
+        args: vec![
+            "-e".to_string(),
+            TERMINAL_COLD_START_APPLESCRIPT.to_string(),
+            "--".to_string(),
+            shell_cmd,
+        ],
+        detached: false,
+    })
+}
+
+fn should_fallback_terminal_cold_start_error(err: &anyhow::Error) -> bool {
+    // AppleEvent reply timeout (-1712) can occur after Terminal already accepted
+    // `do script`; avoid re-submitting the same one-shot `.command` file via `open`.
+    !err.to_string().contains("(-1712)")
+}
+
+fn launch_terminal_app(script_path: &Path) -> Result<()> {
+    launch_terminal_app_with(script_path, is_terminal_app_running, execute_launch_spec)
+}
+
+fn launch_terminal_app_with<R, F>(
+    script_path: &Path,
+    is_running: R,
+    mut exec: F,
+) -> Result<()>
+where
+    R: FnOnce() -> bool,
+    F: FnMut(&LaunchCommandSpec) -> Result<()>,
+{
+    if !is_running() {
+        let cold_start = build_terminal_cold_start_spec(script_path)?;
+        match exec(&cold_start) {
+            Ok(()) => return Ok(()),
+            Err(err) if !should_fallback_terminal_cold_start_error(&err) => return Err(err),
+            Err(_) => {}
+        }
+    }
+    let fallback = build_open_app_spec("Terminal", script_path)?;
     exec(&fallback)
 }
 
@@ -2116,7 +2226,7 @@ mod tests {
             &project,
             "http://127.0.0.1:19701///",
             secret,
-            Some("my/claude-sonnet-4-5"),
+            Some("claude-sonnet-4-5"),
             &["--print".to_string(), "explain 'diff'".to_string()],
         )
         .unwrap();
@@ -2135,7 +2245,7 @@ mod tests {
         );
         assert_eq!(
             plan.env.get("ANTHROPIC_MODEL").map(String::as_str),
-            Some("my/claude-sonnet-4-5")
+            Some("claude-sonnet-4-5")
         );
         assert_eq!(
             plan.env
@@ -2150,7 +2260,7 @@ mod tests {
             vec![
                 "claude",
                 "--model",
-                "my/claude-sonnet-4-5",
+                "claude-sonnet-4-5",
                 "--print",
                 "explain 'diff'",
             ]
@@ -2168,12 +2278,12 @@ mod tests {
             .contains("ANTHROPIC_BASE_URL='http://127.0.0.1:19701'"));
         assert!(plan
             .shell_command
-            .contains("ANTHROPIC_MODEL='my/claude-sonnet-4-5'"));
+            .contains("ANTHROPIC_MODEL='claude-sonnet-4-5'"));
         assert!(plan
             .shell_command
             .contains("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1'"));
         assert!(plan.shell_command.contains(
-            "claude --model 'my/claude-sonnet-4-5' '--print' 'explain '\\''diff'\\'''"
+            "claude --model 'claude-sonnet-4-5' '--print' 'explain '\\''diff'\\'''"
         ));
 
         // Display command masks the secret and NEVER leaks any part of api_key.
@@ -2185,7 +2295,7 @@ mod tests {
             .contains("ANTHROPIC_BASE_URL='http://127.0.0.1:19701'"));
         assert!(plan
             .display_command
-            .contains("ANTHROPIC_MODEL='my/claude-sonnet-4-5'"));
+            .contains("ANTHROPIC_MODEL='claude-sonnet-4-5'"));
         assert!(plan
             .display_command
             .contains("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1'"));
@@ -2193,36 +2303,58 @@ mod tests {
         assert!(!plan.display_command.contains("mc-claude"));
         assert!(!plan.settings_json.contains(secret));
 
-        // Pinned connection/* models also route background Haiku / small-fast helper calls.
-        let pinned_model = "connection/cat1/deadbeef";
-        let pinned_plan = build_claude_launch_plan(
+        // Pooled local models also leave Haiku / small-fast unpinned.
+        let pooled_plan = build_claude_launch_plan(
             &project,
             "http://127.0.0.1:19701",
             secret,
-            Some(pinned_model),
+            Some("pool/claude-sonnet-4-5"),
             &[],
         )
         .unwrap();
-        assert_eq!(
-            pinned_plan
-                .env
-                .get("ANTHROPIC_DEFAULT_HAIKU_MODEL")
-                .map(String::as_str),
-            Some(pinned_model)
-        );
-        assert_eq!(
-            pinned_plan
-                .env
-                .get("ANTHROPIC_SMALL_FAST_MODEL")
-                .map(String::as_str),
-            Some(pinned_model)
-        );
-        assert!(pinned_plan
-            .shell_command
-            .contains("ANTHROPIC_DEFAULT_HAIKU_MODEL='connection/cat1/deadbeef'"));
-        assert!(pinned_plan
-            .shell_command
-            .contains("ANTHROPIC_SMALL_FAST_MODEL='connection/cat1/deadbeef'"));
+        assert!(!pooled_plan.env.contains_key("ANTHROPIC_DEFAULT_HAIKU_MODEL"));
+        assert!(!pooled_plan.env.contains_key("ANTHROPIC_SMALL_FAST_MODEL"));
+
+        // Pinned / CAT models (my/*, cat/*, pin/*, and legacy connection/*) all pin
+        // background Haiku / small-fast helper calls to the same routed model.
+        for pinned_model in [
+            "my/claude-sonnet-4-6",
+            "cat/claude-sonnet-4-6",
+            "cat/main/claude-sonnet-4-6",
+            "pin/work-claude/claude-sonnet-4-6",
+            "connection/cat1/deadbeef",
+        ] {
+            let pinned_plan = build_claude_launch_plan(
+                &project,
+                "http://127.0.0.1:19701",
+                secret,
+                Some(pinned_model),
+                &[],
+            )
+            .unwrap();
+            assert_eq!(
+                pinned_plan
+                    .env
+                    .get("ANTHROPIC_DEFAULT_HAIKU_MODEL")
+                    .map(String::as_str),
+                Some(pinned_model),
+                "expected Haiku model pin for {pinned_model}"
+            );
+            assert_eq!(
+                pinned_plan
+                    .env
+                    .get("ANTHROPIC_SMALL_FAST_MODEL")
+                    .map(String::as_str),
+                Some(pinned_model),
+                "expected small-fast model pin for {pinned_model}"
+            );
+            assert!(pinned_plan
+                .shell_command
+                .contains(&format!("ANTHROPIC_DEFAULT_HAIKU_MODEL='{pinned_model}'")));
+            assert!(pinned_plan
+                .shell_command
+                .contains(&format!("ANTHROPIC_SMALL_FAST_MODEL='{pinned_model}'")));
+        }
     }
 
     #[test]
@@ -2407,5 +2539,156 @@ mod tests {
         assert!(script.is_absolute());
         assert!(!script.to_string_lossy().contains(".."));
         assert!(script.is_file());
+    }
+
+    #[test]
+    fn terminal_running_pgrep_exit_code_interpretation() {
+        assert!(!is_terminal_running_from_pgrep_code(Some(1)));
+        assert!(is_terminal_running_from_pgrep_code(Some(0)));
+        assert!(is_terminal_running_from_pgrep_code(Some(2)));
+        assert!(is_terminal_running_from_pgrep_code(None));
+    }
+
+    #[test]
+    fn terminal_app_running_uses_open_without_osascript() {
+        let script = Path::new("/tmp/codex-warm.command");
+        let mut calls: Vec<LaunchCommandSpec> = Vec::new();
+        let res = launch_terminal_app_with(
+            script,
+            || true,
+            |spec| {
+                calls.push(spec.clone());
+                Ok(())
+            },
+        );
+        assert!(res.is_ok());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].program, "open");
+        assert_eq!(calls[0].args, vec!["-a", "Terminal", "/tmp/codex-warm.command"]);
+        assert!(!calls[0].detached);
+    }
+
+    #[test]
+    fn terminal_app_cold_start_uses_single_window_applescript_with_escaping() {
+        let script = Path::new(r#"/tmp/目录 with space/a'b "c" \d/codex-cold.command"#);
+        let mut calls: Vec<LaunchCommandSpec> = Vec::new();
+        let res = launch_terminal_app_with(
+            script,
+            || false,
+            |spec| {
+                calls.push(spec.clone());
+                Ok(())
+            },
+        );
+        assert!(res.is_ok());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].program, "osascript");
+        assert!(!calls[0].detached);
+
+        // Verify `on run argv` argument passing (no AppleScript source interpolation)
+        // and POSIX single-quote escaping of the script path.
+        let expected_shell_cmd = format!(
+            "exec /bin/sh {}",
+            posix_shell_quote(script.to_str().unwrap())
+        );
+        assert_eq!(calls[0].args.len(), 4);
+        assert_eq!(calls[0].args[0], "-e");
+        assert_eq!(calls[0].args[2], "--");
+        assert_eq!(calls[0].args[3], expected_shell_cmd);
+        assert!(calls[0].args[3].contains(r#"a'\''b "c" \d"#));
+
+        let applescript = &calls[0].args[1];
+        assert!(applescript
+            .contains(r#"if application id "com.apple.Terminal" is running then error number 1"#));
+        assert!(applescript.contains(r#"tell application id "com.apple.Terminal""#));
+        assert!(applescript.contains("if not (busy of candidateTab) then"));
+        assert!(applescript.contains("do script shellCmd in targetTab"));
+        assert!(applescript.contains("do script shellCmd\n"));
+
+        // Control characters in script_path must be rejected before building the spec.
+        let bad_script = Path::new("/tmp/bad\nscript.command");
+        assert!(build_terminal_cold_start_spec(bad_script).is_err());
+
+        // On macOS, verify the generated AppleScript compiles cleanly with `osacompile`
+        // without launching Terminal.app, and that `-- <shell_cmd>` round-trips via `on run argv`.
+        #[cfg(target_os = "macos")]
+        {
+            let tmp = TempDirGuard::new("terminal-cold-osacompile");
+            let compiled = tmp.path().join("cold-start.scpt");
+            let status = Command::new("osacompile")
+                .arg("-o")
+                .arg(&compiled)
+                .arg("-e")
+                .arg(applescript)
+                .status()
+                .expect("run osacompile");
+            assert!(
+                status.success(),
+                "generated Terminal.app cold-start AppleScript failed osacompile"
+            );
+
+            let echo = Command::new("osascript")
+                .args(["-e", "on run argv\nreturn item 1 of argv\nend run", "--"])
+                .arg(&calls[0].args[3])
+                .output()
+                .expect("run osascript argv echo");
+            assert!(echo.status.success());
+            assert_eq!(
+                String::from_utf8_lossy(&echo.stdout).trim_end_matches('\n'),
+                expected_shell_cmd
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_app_cold_start_falls_back_to_open_when_osascript_fails() {
+        let script = Path::new("/tmp/codex-fallback.command");
+
+        // 1. osascript fails pre-dispatch (e.g. macOS TCC Automation denied -1743)
+        //    -> immediately falls back to `open -a Terminal`.
+        let mut calls: Vec<LaunchCommandSpec> = Vec::new();
+        let res = launch_terminal_app_with(
+            script,
+            || false,
+            |spec| {
+                calls.push(spec.clone());
+                if spec.program == "osascript" {
+                    bail!("osascript exited with status 1: Not authorized to send Apple events to Terminal (-1743)")
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(res.is_ok());
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].program, "osascript");
+        assert_eq!(calls[1].program, "open");
+        assert_eq!(
+            calls[1].args,
+            vec!["-a", "Terminal", "/tmp/codex-fallback.command"]
+        );
+
+        // 2. AppleEvent reply timeout (-1712) does NOT double-launch via `open`.
+        let mut timeout_calls: Vec<LaunchCommandSpec> = Vec::new();
+        let res_timeout = launch_terminal_app_with(
+            script,
+            || false,
+            |spec| {
+                timeout_calls.push(spec.clone());
+                bail!("osascript exited with status 1: Terminal got an error: AppleEvent timed out. (-1712)")
+            },
+        );
+        assert!(res_timeout.is_err());
+        assert_eq!(timeout_calls.len(), 1);
+        assert_eq!(timeout_calls[0].program, "osascript");
+
+        // 3. If both osascript and fallback `open` fail, propagate the fallback error.
+        let res_both_fail = launch_terminal_app_with(
+            script,
+            || false,
+            |spec| bail!("{} failed", spec.program),
+        );
+        assert!(res_both_fail.is_err());
+        assert!(res_both_fail.unwrap_err().to_string().contains("open failed"));
     }
 }

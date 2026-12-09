@@ -301,6 +301,8 @@ enum EgressAction {
         key: Option<String>,
         #[arg(long)]
         region: Option<String>,
+        #[arg(long)]
+        seat_id: Option<String>,
     },
     /// Fetch profile, launch local sing-box (or WSS relay fallback), verify cdn-cgi/trace canary, and shut down.
     Check {
@@ -310,6 +312,8 @@ enum EgressAction {
         key: Option<String>,
         #[arg(long)]
         region: Option<String>,
+        #[arg(long)]
+        seat_id: Option<String>,
         #[arg(long)]
         canary_url: Option<String>,
     },
@@ -884,6 +888,7 @@ async fn serve(bind: &str) -> Result<()> {
     let traffic = tokio::spawn(channel_node::traffic::collect(app.clone(), traffic_shutdown));
     let gateway = tokio::spawn(gateway::supervise(app.clone()));
     let warmup = tokio::spawn(channel_node::warmup::supervise(app.clone()));
+    let egress_warmup = channel_node::control::spawn_egress_proxy_warmup(app.clone(), "startup");
     let prices = tokio::spawn(channel_node::pricing::maintain(app.clone()));
     let refresh_app = app.clone();
     let refresh = tokio::spawn(async move {
@@ -921,6 +926,7 @@ async fn serve(bind: &str) -> Result<()> {
         })
         .await;
     prices.abort();
+    egress_warmup.abort();
     warmup.abort();
     gateway.abort();
     refresh.abort();
@@ -1214,10 +1220,11 @@ async fn run_egress_cli(action: &EgressAction) -> Result<()> {
             gateway,
             key,
             region,
+            seat_id,
         } => {
             let (gw, auth) =
                 resolve_egress_cli_credentials(gateway.as_deref(), key.as_deref()).await?;
-            let outcome = fetch_egress_profile(&gw, &auth, region.as_deref())
+            let outcome = fetch_egress_profile(&gw, &auth, region.as_deref(), seat_id.as_deref())
                 .await
                 .map_err(anyhow::Error::msg)?;
             let singbox_bin = find_singbox_binary().map(|p| p.display().to_string());
@@ -1244,11 +1251,12 @@ async fn run_egress_cli(action: &EgressAction) -> Result<()> {
             gateway,
             key,
             region,
+            seat_id,
             canary_url,
         } => {
             let (gw, auth) =
                 resolve_egress_cli_credentials(gateway.as_deref(), key.as_deref()).await?;
-            let outcome = fetch_egress_profile(&gw, &auth, region.as_deref())
+            let outcome = fetch_egress_profile(&gw, &auth, region.as_deref(), seat_id.as_deref())
                 .await
                 .map_err(anyhow::Error::msg)?;
             let tun_conflict = detect_existing_tun_conflict();

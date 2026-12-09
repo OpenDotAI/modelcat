@@ -16,8 +16,10 @@
         { id: 'overview', group: 'run', label: '概览', icon: 'overview', host: desktop },
         { id: 'requests', group: 'run', label: '请求记录', icon: 'activity' },
         { id: 'models', group: 'models', label: '上游连接', icon: 'models' },
-        { id: 'local', group: 'models', label: '启动器', icon: 'terminal' },
+        { id: 'local', group: 'models', label: '启动器', icon: 'play' },
+        { id: 'terminal', group: 'models', label: '终端', icon: 'terminal' },
         { id: 'tools', group: 'models', label: '工具管理', icon: 'tools', host: true, legacyVmOnly: true },
+        { id: 'egress', group: 'network', label: '防封专线', icon: 'shield', host: desktop },
         { id: 'account', label: '账号', icon: 'account', host: true, footer: true, legacyVmOnly: true },
         { id: 'settings', label: '设置', icon: 'settings', host: true, footer: true },
         { id: 'network', label: '网络设置', icon: 'network', footer: true }
@@ -40,7 +42,8 @@
 
     const groups = new Map([
         ['run', '运行'],
-        ['models', '模型与工具']
+        ['models', '模型与工具'],
+        ['network', '网络']
     ].map(([id, name]) => {
         const group = document.createElement('div');
         group.className = 'sidebar-group';
@@ -63,7 +66,8 @@
             catPill.className = 'sidebar-cat-pill';
             catPill.dataset.state = 'unbound';
             catPill.dataset.interactive = 'true';
-            catPill.setAttribute('aria-label', '连接 CAT 账号');
+            catPill.title = 'CAT 账号未绑定，点击前往绑定';
+            catPill.setAttribute('aria-label', 'CAT 账号未绑定，点击前往绑定');
             const dot = document.createElement('span');
             dot.className = 'sidebar-cat-dot';
             dot.setAttribute('aria-hidden', 'true');
@@ -120,12 +124,8 @@
         const title = document.getElementById('page-title');
         if (title) {
             if (title.textContent !== page.label) title.textContent = page.label;
-            if (page.id === 'overview') {
-                title.querySelector(':scope > .glyph')?.remove();
-                delete title.dataset.glyph;
-            } else {
-                window.modelcatVisuals?.setIcon?.(title, page.icon);
-            }
+            title.querySelector(':scope > .glyph')?.remove();
+            delete title.dataset.glyph;
             if (focus) title.focus({ preventScroll: true });
         }
     }
@@ -167,6 +167,36 @@
         return Promise.reject(new Error('仅 ModelCat 桌面应用支持原生目录选择，请手动输入项目路径'));
     }
 
+    function setTerminalBadge({ count = 0, unread = false } = {}) {
+        const control = controls.get('terminal');
+        if (!control) return;
+        let wrap = control.querySelector('.sidebar-term-meta');
+        const safeCount = Math.max(0, Number(count) || 0);
+        const showUnread = Boolean(unread);
+        if (safeCount === 0 && !showUnread) {
+            wrap?.remove();
+            return;
+        }
+        if (!wrap) {
+            wrap = document.createElement('span');
+            wrap.className = 'sidebar-term-meta';
+            control.append(wrap);
+        }
+        wrap.replaceChildren();
+        if (showUnread) {
+            const dot = document.createElement('span');
+            dot.className = 'sidebar-term-unread-dot';
+            dot.setAttribute('aria-label', '有新输出');
+            wrap.append(dot);
+        }
+        if (safeCount > 0) {
+            const pill = document.createElement('span');
+            pill.className = 'sidebar-term-count';
+            pill.textContent = String(safeCount);
+            wrap.append(pill);
+        }
+    }
+
     window.modelcatChooseProjectDir = chooseProjectDir;
-    window.modelcatNavigation = { pageFor, resolvePageId, select, onNavigate, chooseProjectDir, canPickProjectDir };
+    window.modelcatNavigation = { pageFor, resolvePageId, select, onNavigate, chooseProjectDir, canPickProjectDir, setTerminalBadge };
 })();
