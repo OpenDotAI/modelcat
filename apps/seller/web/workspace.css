@@ -6627,8 +6627,29 @@ button.quiet-button.cat-unbind-button[data-armed="true"]:hover:not(:disabled),
     color: var(--nav-current-ink);
 }
 
-.launcher-terminal-row {
-    width: 100%;
+.launcher-fields-compact {
+    display: flex;
+    flex-direction: column;
+    gap: .9rem;
+}
+
+.launcher-secondary-controls {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: .55rem;
+}
+
+.launcher-terminal-compact {
+    min-width: 112px;
+}
+
+.launcher-terminal-compact select {
+    padding-top: .36rem;
+    padding-bottom: .36rem;
+    font-size: .84rem;
+    color: var(--ink-muted, var(--muted));
+    background: transparent;
 }
 
 .launcher-proxy-inline {

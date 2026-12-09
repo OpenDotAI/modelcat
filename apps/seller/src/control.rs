@@ -2372,12 +2372,60 @@ fn terminal_gateway_base_url(app: &App, headers: &HeaderMap) -> String {
     launcher_base_url(headers)
 }
 
+async fn ensure_active_terminal_proxy(app: &App) -> Result<crate::cat_relay::ActiveLocalProxy, String> {
+    if let Some(active) = resolve_active_terminal_proxy(app).await {
+        return Ok(active);
+    }
+    let cfg = app.config.read().await.clone();
+    let (default_gateway, default_region, _) = app.resolve_global_cat_relay(&cfg).await;
+    let (token, node_id) = app
+        .resolve_cat_relay_auth(&default_gateway, None, None)
+        .await
+        .map_err(|_| {
+            "当前未配置可用的 AI 防封专线，请先在左下角「设置 → AI 防封专线」配置后重试。"
+                .to_owned()
+        })?;
+    let norm_region = default_region
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let proxy_url = app
+        .cat_relays
+        .ensure_proxy_with_node_fresh(
+            &default_gateway,
+            &token,
+            norm_region,
+            None,
+            node_id.as_deref(),
+        )
+        .await
+        .map_err(|err| crate::cat_relay::sanitize_egress_user_error(&err))?;
+
+    if let Some(active) = resolve_active_terminal_proxy(app).await {
+        return Ok(active);
+    }
+    Ok(crate::cat_relay::ActiveLocalProxy {
+        proxy_url,
+        region: norm_region.map(str::to_owned),
+        tier: None,
+    })
+}
+
 async fn terminal_proxy_status(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     if let Some(resp) = require_local_terminal_boundary(&app, &headers) {
         return resp;
     }
     let active = resolve_active_terminal_proxy(&app).await;
-    let status = crate::embedded_terminal::build_proxy_status(active);
+    let mut status = crate::embedded_terminal::build_proxy_status(active);
+    if !status.available {
+        let cfg = app.config.read().await.clone();
+        let (default_gateway, default_region, _) = app.resolve_global_cat_relay(&cfg).await;
+        if app.resolve_cat_relay_auth(&default_gateway, None, None).await.is_ok() {
+            status.available = true;
+            status.region = default_region.filter(|s| !s.trim().is_empty());
+            status.note = "已配置防封专线，开启后启动终端时将自动拉起本地专线代理。".to_owned();
+        }
+    }
     Json(status).into_response()
 }
 
@@ -2434,18 +2482,20 @@ async fn terminal_sessions_create(
     };
 
     let (proxy_url, proxy_tier, proxy_region) = if input.proxy_enabled {
-        match resolve_active_terminal_proxy(&app).await {
-            Some(active) => (Some(active.proxy_url), active.tier, active.region),
-            None => {
-                return terminal_error_response(TerminalError::ProxyUnavailable(
-                    "当前未检测到已启动的本地 AI 防封专线代理，请先在「网络设置 → AI 防封专线」启用并检测出口后再开启终端代理。"
-                        .into(),
-                ));
+        match ensure_active_terminal_proxy(&app).await {
+            Ok(active) => (Some(active.proxy_url), active.tier, active.region),
+            Err(reason) => {
+                return terminal_error_response(TerminalError::ProxyUnavailable(reason));
             }
         }
     } else {
         (None, None, None)
     };
+    if input.tool != TerminalToolKind::Shell {
+        if let Some(raw_cwd) = cwd_path.to_str() {
+            let _ = save_launcher_project_dir(&app, raw_cwd).await;
+        }
+    }
 
     let base_url = terminal_gateway_base_url(&app, &headers);
     let spec = CreateTerminalSpec {

@@ -477,7 +477,7 @@
             : (accountReady && !modelMissing && hasDir && lastValidPlan && terminalReady && hasCommand);
 
         if (readinessStrip) readinessStrip.hidden = readyForTerminalBar;
-        if (cmdStrip) cmdStrip.hidden = !readyForTerminalBar;
+        if (cmdStrip) cmdStrip.hidden = !(remote && readyForTerminalBar);
         if (!readyForTerminalBar && cmdExpanded) setCmdExpanded(false);
         if (readinessErrorEl) {
             const errText = (!readyForTerminalBar && !remote && previewError) ? previewError : '';
@@ -559,7 +559,7 @@
         } else if (isRemoteTarget()) {
             text = '仅本机支持启动 ' + tool;
         } else if (isEmbeddedTerminalSelected()) {
-            text = '在内置终端中启动 ' + tool;
+            text = '启动 ' + tool;
         } else if (term) {
             text = '在 ' + term + ' 中启动 ' + tool;
         } else {
@@ -570,24 +570,25 @@
     }
 
     function renderEmbeddedProxyUi() {
-        const show = !isRemoteTarget() && isEmbeddedTerminalSelected();
+        const available = Boolean(embeddedProxyStatus?.available);
+        const show = !isRemoteTarget() && isEmbeddedTerminalSelected() && available;
         if (embeddedProxyBox) embeddedProxyBox.hidden = !show;
+        if (!show && embeddedProxyToggle) embeddedProxyToggle.checked = false;
         if (!embeddedProxyBadge) return;
         if (!show || !embeddedProxyStatus) {
             embeddedProxyBadge.hidden = true;
             return;
         }
-        embeddedProxyBadge.hidden = false;
-        if (embeddedProxyStatus.available) {
-            const tier = String(embeddedProxyStatus.tier || '').toLowerCase();
-            const tierText = tier === 'dedicated' ? '独享' : (tier === 'shared' ? '共享' : '');
-            const regionText = embeddedProxyStatus.region ? String(embeddedProxyStatus.region).toUpperCase() : '';
-            const detail = [regionText, tierText].filter(Boolean).join(' · ');
-            embeddedProxyBadge.textContent = detail ? ('专线已就绪 · ' + detail) : '专线已就绪';
+        const tier = String(embeddedProxyStatus.tier || '').toLowerCase();
+        const tierText = tier === 'dedicated' ? '独享' : (tier === 'shared' ? '共享' : '');
+        const regionText = embeddedProxyStatus.region ? String(embeddedProxyStatus.region).toUpperCase() : '';
+        const detail = [regionText, tierText].filter(Boolean).join(' · ');
+        if (detail) {
+            embeddedProxyBadge.hidden = false;
+            embeddedProxyBadge.textContent = detail;
             embeddedProxyBadge.dataset.state = 'ready';
         } else {
-            embeddedProxyBadge.textContent = '未启动防封专线';
-            embeddedProxyBadge.dataset.state = 'off';
+            embeddedProxyBadge.hidden = true;
         }
         embeddedProxyBadge.title = embeddedProxyStatus.note || '';
     }
@@ -606,7 +607,7 @@
         const remote = isRemoteTarget();
         if (remoteNotice) remoteNotice.hidden = !remote;
         if (terminalField) terminalField.hidden = remote;
-        if (copyBtn) copyBtn.hidden = !remote;
+        if (copyBtn) copyBtn.hidden = false;
         renderEmbeddedProxyUi();
         const canPickDir = Boolean(window.modelcatNavigation?.canPickProjectDir?.());
         chooseDirBtn.hidden = !canPickDir;
@@ -679,10 +680,10 @@
             const opt = document.createElement('option');
             opt.value = item.id;
             if (item.id === EMBEDDED_TERMINAL_ID) {
-                opt.textContent = '内置终端（默认）';
+                opt.textContent = '内置终端';
             } else {
                 const name = item.name === 'Terminal.app' ? 'Terminal' : item.name;
-                opt.textContent = name + '（外部终端）';
+                opt.textContent = name;
             }
             terminalSelect.append(opt);
         }

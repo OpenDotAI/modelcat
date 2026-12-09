@@ -955,12 +955,11 @@ window.modelcatApiUrl = (path) => {
                     Claude Code <span class="tool-badge-sub">Anthropic</span>
                 </button>
             </div>
-            <span class="zero-mutation-tag" data-icon="shield" title="仅在本次终端会话中通过环境变量注入 ModelCat 端点与会话凭据，绝不修改本机 ~/.gemini、~/.codex 或 ~/.claude 全局配置">零配置入侵 · 会话级注入</span>
         </div>
 
         <p id="launcher-remote-notice" class="launcher-remote-notice" role="status" hidden>当前连接远程节点：请点击「复制托管命令」并在本机终端运行</p>
 
-        <div class="launcher-fields">
+        <div class="launcher-fields launcher-fields-compact">
             <div class="form-field">
                 <label for="launcher-project-dir" data-icon="folder">项目目录</label>
                 <div class="launcher-dir-row">
@@ -973,7 +972,7 @@ window.modelcatApiUrl = (path) => {
             <div class="form-field">
                 <div class="field-label-row">
                     <label for="launcher-model" class="field-label" data-icon="models">模型</label>
-                    <small id="launcher-model-hint" class="muted launcher-model-hint">多号池自动故障切换</small>
+                    <small id="launcher-model-hint" class="muted launcher-model-hint"></small>
                 </div>
                 <span class="choice-menu launcher-model-row">
                     <select id="launcher-model" aria-label="启动模型">
@@ -985,28 +984,24 @@ window.modelcatApiUrl = (path) => {
                     <button type="button" id="launcher-empty-btn" class="primary">去添加 AGY 账号 →</button>
                 </div>
             </div>
-
-            <div class="form-field" id="launcher-terminal-field">
-                <div class="field-label-row">
-                    <label for="launcher-terminal-select" class="field-label" data-icon="terminal">终端</label>
-                    <button type="button" class="quiet-button" id="launcher-refresh-terminals" data-icon="refresh">刷新</button>
-                </div>
-                <span class="choice-menu launcher-terminal-row">
-                    <select id="launcher-terminal-select" aria-label="选择终端">
-                        <option value="embedded">内置终端（默认）</option>
-                    </select>
-                </span>
-            </div>
         </div>
 
         <div class="launcher-cta-row">
             <button type="button" class="primary launcher-launch-btn" id="launcher-launch-btn" data-icon="play" disabled>启动 AGY</button>
-            <button type="button" class="launcher-copy-btn" id="launcher-copy-btn" data-icon="copy" disabled>复制托管命令</button>
-            <label id="launcher-embedded-proxy-box" class="launcher-proxy-inline" for="launcher-embedded-proxy" title="默认仅 AI 模型流量经 ModelCat 走防封专线，git/npm 等走本机网络；开启后向终端注入 HTTP_PROXY，共享专线仅放行 AI 域名，独享专线支持全局" hidden>
-                <input id="launcher-embedded-proxy" type="checkbox" switch role="switch" aria-label="终端走防封代理">
-                <span>终端走代理</span>
-                <output id="launcher-embedded-proxy-badge" class="launcher-proxy-pill" data-state="idle" hidden></output>
-            </label>
+            <div class="launcher-secondary-controls" id="launcher-terminal-field">
+                <span class="choice-menu launcher-terminal-compact" title="选择启动目标终端（默认使用 ModelCat 内置终端）">
+                    <select id="launcher-terminal-select" aria-label="选择终端">
+                        <option value="embedded">内置终端</option>
+                    </select>
+                </span>
+                <button type="button" class="quiet-button launcher-refresh-icon" id="launcher-refresh-terminals" data-icon="refresh" title="刷新已安装外部终端" aria-label="刷新外部终端" hidden></button>
+                <label id="launcher-embedded-proxy-box" class="launcher-proxy-inline" for="launcher-embedded-proxy" title="默认仅 AI 模型流量经 ModelCat 走防封专线，git/npm 等走本机网络；开启后自动拉起本地防封专线并注入 HTTP_PROXY（共享专线仅放行 AI 域名，独享支持全局）" hidden>
+                    <input id="launcher-embedded-proxy" type="checkbox" switch role="switch" aria-label="终端走防封代理">
+                    <span>终端代理</span>
+                    <output id="launcher-embedded-proxy-badge" class="launcher-proxy-pill" data-state="idle" hidden></output>
+                </label>
+                <button type="button" class="quiet-button launcher-copy-btn" id="launcher-copy-btn" data-icon="copy" disabled>复制命令</button>
+            </div>
             <span id="launcher-status" class="launcher-status" role="status"></span>
         </div>
 
