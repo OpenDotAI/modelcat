@@ -63,7 +63,8 @@
             catPill.className = 'sidebar-cat-pill';
             catPill.dataset.state = 'unbound';
             catPill.dataset.interactive = 'true';
-            catPill.setAttribute('aria-label', '连接 CAT 账号');
+            catPill.title = 'CAT 账号未绑定，点击前往绑定';
+            catPill.setAttribute('aria-label', 'CAT 账号未绑定，点击前往绑定');
             const dot = document.createElement('span');
             dot.className = 'sidebar-cat-dot';
             dot.setAttribute('aria-hidden', 'true');

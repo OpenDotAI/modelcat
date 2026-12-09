@@ -2687,30 +2687,64 @@ function formatHostCatBalanceAmount(amount, currency) {
     const cur = String(currency || 'USD').trim().toUpperCase() || 'USD';
     const val = Number(amount);
     if (!Number.isFinite(val)) return '—';
-    const rounded = Math.round(val * 100) / 100;
+    const scaledCents = val * 100;
+    const rounded = Number.isFinite(scaledCents) ? Math.round(scaledCents) / 100 : val;
     const normalized = Object.is(rounded, -0) ? 0 : rounded;
-    const formatted = normalized.toLocaleString('en-US', {
+    const sign = normalized < 0 ? '-' : '';
+    const formatted = Math.abs(normalized).toLocaleString('en-US', {
         minimumFractionDigits: 2,
         maximumFractionDigits: 2,
     });
-    if (cur === 'USD') return '$' + formatted;
-    if (cur === 'CNY' || cur === 'RMB') return '¥' + formatted;
-    return formatted + ' ' + cur;
+    if (cur === 'USD') return sign + '$' + formatted;
+    if (cur === 'CNY' || cur === 'RMB') return sign + '¥' + formatted;
+    return sign + formatted + ' ' + cur;
 }
 
 function formatCompactCatBalance(amount, currency) {
     const cur = String(currency || 'USD').trim().toUpperCase() || 'USD';
     const val = Number(amount);
     if (!Number.isFinite(val)) return '—';
-    const rounded = Math.round(val * 100) / 100;
-    const normalized = Object.is(rounded, -0) ? 0 : rounded;
-    const formatted = normalized.toLocaleString('en-US', {
-        minimumFractionDigits: 2,
-        maximumFractionDigits: 2,
-    });
-    if (cur === 'USD') return '$' + formatted;
-    if (cur === 'CNY' || cur === 'RMB') return '¥' + formatted;
-    return formatted + ' ' + cur;
+    const scaledCents = val * 100;
+    const roundedCents = Number.isFinite(scaledCents) ? Math.round(scaledCents) / 100 : val;
+    const normalized = Object.is(roundedCents, -0) ? 0 : roundedCents;
+    const sign = normalized < 0 ? '-' : '';
+    const abs = Math.abs(normalized);
+
+    let body;
+    if (abs < 10000) {
+        body = abs.toLocaleString('en-US', {
+            minimumFractionDigits: 2,
+            maximumFractionDigits: 2,
+        });
+    } else {
+        const units = [
+            { threshold: 1e12, suffix: 'T' },
+            { threshold: 1e9, suffix: 'B' },
+            { threshold: 1e6, suffix: 'M' },
+            { threshold: 1e3, suffix: 'K' },
+        ];
+        let idx = units.findIndex(u => abs >= u.threshold);
+        if (idx < 0) idx = units.length - 1;
+        let scaled = abs / units[idx].threshold;
+        let decimals = scaled < 10 ? 2 : 1;
+        let factor = Math.pow(10, decimals);
+        let rounded = Math.round(abs / (units[idx].threshold / factor)) / factor;
+        while (rounded >= 1000 && idx > 0) {
+            idx -= 1;
+            scaled = abs / units[idx].threshold;
+            decimals = scaled < 10 ? 2 : 1;
+            factor = Math.pow(10, decimals);
+            rounded = Math.round(abs / (units[idx].threshold / factor)) / factor;
+        }
+        body = rounded.toLocaleString('en-US', {
+            minimumFractionDigits: decimals,
+            maximumFractionDigits: decimals,
+        }) + units[idx].suffix;
+    }
+
+    if (cur === 'USD') return sign + '$' + body;
+    if (cur === 'CNY' || cur === 'RMB') return sign + '¥' + body;
+    return sign + body + ' ' + cur;
 }
 
 function resolveHostCatGatewayBase(gatewayUrl = '') {
@@ -2778,6 +2812,7 @@ function renderSidebarCatPill() {
         setInteractive(false);
         if (labelEl) labelEl.textContent = 'CAT 账号';
         if (valueEl) valueEl.textContent = '未启动';
+        pill.title = 'CAT 账号（工作区未启动）';
         pill.setAttribute('aria-label', 'CAT 账号（工作区未启动）');
         return;
     }
@@ -2795,11 +2830,14 @@ function renderSidebarCatPill() {
             const eff = balanceUsd !== null ? balanceUsd : remainingUsd;
             if (eff !== null) {
                 const compact = formatCompactCatBalance(eff, currency);
+                const exact = formatHostCatBalanceAmount(eff, currency);
+                const detailLabel = 'CAT 账号可用余额：' + exact;
                 pill.dataset.state = 'connected';
                 setInteractive(false);
-                if (labelEl) labelEl.textContent = 'CAT 余额';
+                if (labelEl) labelEl.textContent = 'CAT';
                 if (valueEl) valueEl.textContent = compact;
-                pill.setAttribute('aria-label', 'CAT 余额 ' + compact);
+                pill.title = detailLabel;
+                pill.setAttribute('aria-label', detailLabel);
                 return;
             }
             if (summary.unlimited) {
@@ -2807,7 +2845,8 @@ function renderSidebarCatPill() {
                 setInteractive(false);
                 if (labelEl) labelEl.textContent = 'CAT 余额';
                 if (valueEl) valueEl.textContent = '不限额';
-                pill.setAttribute('aria-label', 'CAT 余额不限额');
+                pill.title = 'CAT 账号可用余额：不限额';
+                pill.setAttribute('aria-label', 'CAT 账号可用余额：不限额');
                 return;
             }
         }
@@ -2815,7 +2854,8 @@ function renderSidebarCatPill() {
         setInteractive(false);
         if (labelEl) labelEl.textContent = 'CAT 余额';
         if (valueEl) valueEl.textContent = '暂不可用';
-        pill.setAttribute('aria-label', 'CAT 余额暂不可用');
+        pill.title = 'CAT 账号余额暂不可用';
+        pill.setAttribute('aria-label', 'CAT 账号余额暂不可用');
         return;
     }
 
@@ -2824,6 +2864,7 @@ function renderSidebarCatPill() {
         setInteractive(false);
         if (labelEl) labelEl.textContent = 'CAT 余额';
         if (valueEl) valueEl.textContent = '同步中…';
+        pill.title = 'CAT 账号已连接，正在同步余额';
         pill.setAttribute('aria-label', 'CAT 账号已连接，正在同步余额');
         return;
     }
@@ -2832,6 +2873,7 @@ function renderSidebarCatPill() {
     setInteractive(true);
     if (labelEl) labelEl.textContent = 'CAT 账号';
     if (valueEl) valueEl.textContent = '去绑定 →';
+    pill.title = 'CAT 账号未绑定，点击前往绑定';
     pill.setAttribute('aria-label', 'CAT 账号未绑定，点击前往绑定');
 }
 

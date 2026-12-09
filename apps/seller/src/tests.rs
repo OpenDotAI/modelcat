@@ -8141,6 +8141,74 @@ fn personal_desktop_webui_excludes_seller_market_and_preserves_personal_capabili
 }
 
 #[test]
+fn sidebar_cat_pill_guards_overflow_and_formats_compact_balances() {
+    let workspace_css = include_str!("../web/workspace.css");
+    let desktop_js = include_str!("../web/desktop.js");
+
+    let label_block = workspace_css
+        .split(".sidebar-cat-label {")
+        .nth(1)
+        .and_then(|rest| rest.split('}').next())
+        .expect("workspace.css must define .sidebar-cat-label");
+    assert!(
+        label_block.contains("flex-shrink: 0;"),
+        ".sidebar-cat-label must never shrink under long balances"
+    );
+    assert!(
+        label_block.contains("white-space: nowrap;"),
+        ".sidebar-cat-label must stay single-line"
+    );
+
+    let value_block = workspace_css
+        .split(".sidebar-cat-value {")
+        .nth(1)
+        .and_then(|rest| rest.split('}').next())
+        .expect("workspace.css must define .sidebar-cat-value");
+    for required_rule in [
+        "min-width: 0;",
+        "overflow: hidden;",
+        "text-overflow: ellipsis;",
+        "white-space: nowrap;",
+        "font-variant-numeric: tabular-nums;",
+    ] {
+        assert!(
+            value_block.contains(required_rule),
+            ".sidebar-cat-value missing overflow guard {required_rule:?}"
+        );
+    }
+
+    let compact_fn = desktop_js
+        .split("function formatCompactCatBalance(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("desktop.js must define formatCompactCatBalance");
+    for suffix in ["suffix: 'K'", "suffix: 'M'", "suffix: 'B'", "suffix: 'T'"] {
+        assert!(
+            compact_fn.contains(suffix),
+            "formatCompactCatBalance must compact large balances with {suffix}"
+        );
+    }
+
+    let pill_fn = desktop_js
+        .split("function renderSidebarCatPill()")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("desktop.js must define renderSidebarCatPill");
+    assert!(
+        pill_fn.contains("labelEl.textContent = 'CAT'"),
+        "connected sidebar balance pill must use crisp 'CAT' label"
+    );
+    assert!(
+        pill_fn.contains("pill.title = detailLabel;"),
+        "connected sidebar balance pill must expose full exact balance in title"
+    );
+    assert!(
+        pill_fn.contains("formatHostCatBalanceAmount(eff, currency)"),
+        "connected sidebar balance pill tooltip must format exact balance"
+    );
+}
+
+#[test]
 fn personal_only_enforces_pause_blocks_public_jobs_and_allows_private_bridge_toggles() {
     use axum::{
         body::{to_bytes, Body},

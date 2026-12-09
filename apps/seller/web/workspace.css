@@ -225,7 +225,7 @@ button.destructive { color: var(--danger); }
     flex-wrap: nowrap;
     flex: none;
     align-items: center;
-    justify-content: space-between;
+    justify-content: flex-start;
     gap: .45rem;
     width: 100%;
     height: 2.35rem;
@@ -303,15 +303,17 @@ button.destructive { color: var(--danger); }
 .sidebar-cat-label {
     font-weight: 560;
     color: var(--ink);
-    flex: 1 1 auto;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    flex: 0 0 auto;
+    flex-shrink: 0;
     white-space: nowrap;
 }
 .sidebar-cat-value {
     margin-inline-start: auto;
-    flex: none;
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    text-align: end;
     font-variant-numeric: tabular-nums;
     font-weight: 660;
     white-space: nowrap;
@@ -621,7 +623,7 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
     .sidebar-group { padding: 0; column-gap: .2rem; }
     .sidebar-group > p { margin: 0 .35rem; }
     .sidebar-primary { margin: .45rem 0; padding: 0; overflow: visible; }
-    .sidebar .sidebar-cat-pill { width: auto; margin-bottom: 0; }
+    .sidebar .sidebar-cat-pill { width: auto; max-width: 100%; margin-bottom: 0; }
     .overview { grid-template-columns: minmax(0, 1fr); }
     .connection-rows > div { grid-template-columns: minmax(0, 1fr) auto; gap: .25rem .75rem; }
     .connection-rows dt { grid-column: 1 / -1; }
