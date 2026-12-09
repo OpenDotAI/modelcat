@@ -9828,6 +9828,303 @@ fn readable_launcher_model_ids_routing_disambiguation_and_legacy_compat() {
 }
 
 #[test]
+fn literal_cat_prefixed_local_model_and_slashed_cat_model_route_scopes_never_misroute() {
+    crate::testenv::with_temp_data_dir("launcher-slashed-and-literal-scope", || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                use axum::body::to_bytes;
+                use axum::body::Body;
+                use axum::http::{Request, StatusCode};
+                use axum::routing::{get, post};
+                use crate::state::App;
+                use serde_json::Value;
+                use std::sync::Arc;
+                use tower::ServiceExt;
+
+                let cat_catalog = json!({
+                    "models": [
+                        {
+                            "route_id": "market_paid:openai/gpt-5:responses",
+                            "model": "openai/gpt-5",
+                            "invoke_model": "openai/gpt-5",
+                            "wire": "responses",
+                            "source": "market_paid",
+                            "online": true,
+                            "available": true,
+                            "ask_input_micros_per_m": 500000,
+                            "ask_output_micros_per_m": 1500000,
+                            "currency": "USD"
+                        },
+                        {
+                            "route_id": "self_free:my/openai/gpt-5:responses",
+                            "model": "openai/gpt-5",
+                            "invoke_model": "my/openai/gpt-5",
+                            "wire": "responses",
+                            "source": "self_free",
+                            "online": true,
+                            "available": true,
+                            "ask_input_micros_per_m": 0,
+                            "ask_output_micros_per_m": 0,
+                            "currency": "USD"
+                        }
+                    ]
+                });
+                let mk_cat = |catalog: Value| {
+                    let catalog = Arc::new(catalog);
+                    let app = axum::Router::new().route(
+                        "/market/api/buyer/models",
+                        get({
+                            let catalog = Arc::clone(&catalog);
+                            move || {
+                                let catalog = Arc::clone(&catalog);
+                                async move { axum::Json((*catalog).clone()) }
+                            }
+                        }),
+                    );
+                    async move {
+                        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                        let addr = listener.local_addr().unwrap();
+                        let handle = tokio::spawn(async move {
+                            let _ = axum::serve(listener, app).await;
+                        });
+                        (format!("http://{addr}"), handle)
+                    }
+                };
+                let (cat1_origin, cat1_srv) = mk_cat(cat_catalog.clone()).await;
+                let (cat2_origin, cat2_srv) = mk_cat(cat_catalog).await;
+
+                let local_srv = {
+                    let app = axum::Router::new()
+                        .route(
+                            "/v1/models",
+                            get(|| async { axum::Json(json!({"data": [{"id": "cat/main/g"}]})) }),
+                        )
+                        .route(
+                            "/v1/responses",
+                            post(|| async { axum::Json(json!({"id": "resp_local"})) }),
+                        );
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    let handle = tokio::spawn(async move {
+                        let _ = axum::serve(listener, app).await;
+                    });
+                    (format!("http://{addr}/v1"), handle)
+                };
+
+                let app = App::open_for_mode(false).await.unwrap();
+                let router = crate::control::router(app.clone());
+
+                let add_conn = |payload: Value| {
+                    let router = router.clone();
+                    let token = app.token.clone();
+                    async move {
+                        let resp = router
+                            .oneshot(
+                                Request::post("/api/connections")
+                                    .header("authorization", format!("Bearer {token}"))
+                                    .header("content-type", "application/json")
+                                    .body(Body::from(payload.to_string()))
+                                    .unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(resp.status(), StatusCode::OK);
+                    }
+                };
+
+                add_conn(json!({
+                    "label": "CAT Main",
+                    "base": cat1_origin,
+                    "protocol": "cat_platform",
+                    "cat_key_mode": "override",
+                    "key": "sk-cat-1"
+                }))
+                .await;
+                add_conn(json!({
+                    "label": "Local Custom",
+                    "base": local_srv.0,
+                    "protocol": "responses",
+                    "key": "sk-local"
+                }))
+                .await;
+
+                // 1. Inspect connection view metadata: exact route_scope & bare_model emitted.
+                let list_resp = router
+                    .clone()
+                    .oneshot(
+                        Request::get("/api/connections")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(list_resp.status(), StatusCode::OK);
+                let list_json: Value = serde_json::from_slice(
+                    &to_bytes(list_resp.into_body(), 1 << 20).await.unwrap(),
+                )
+                .unwrap();
+                let conns = list_json["connections"].as_array().unwrap();
+                let cat_view = conns.iter().find(|c| c["label"] == "CAT Main").unwrap();
+                let paid_row = cat_view["models"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|m| m["route_id"] == "market_paid:openai/gpt-5:responses")
+                    .unwrap();
+                assert_eq!(paid_row["cli_model"], "cat/openai/gpt-5");
+                assert_eq!(paid_row["route_scope"], "/r/cat");
+                assert_eq!(paid_row["bare_model"], "openai/gpt-5");
+
+                let self_row = cat_view["models"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|m| m["route_id"] == "self_free:my/openai/gpt-5:responses")
+                    .unwrap();
+                assert_eq!(self_row["cli_model"], "my/openai/gpt-5");
+                assert_eq!(self_row["route_scope"], "/r/my");
+                assert_eq!(self_row["bare_model"], "openai/gpt-5");
+
+                let local_view = conns.iter().find(|c| c["label"] == "Local Custom").unwrap();
+                let local_row = &local_view["models"][0];
+                assert_eq!(local_row["name"], "cat/main/g");
+                assert_eq!(local_row["cli_model"], "pin/local-custom/cat/main/g");
+                assert_eq!(local_row["route_scope"], "/r/pin/local-custom");
+                assert_eq!(local_row["bare_model"], "cat/main/g");
+
+                // 2. Preview for literal local model `cat/main/g` stays UNSCOPED (never `/r/cat/main`).
+                let project_dir = app.data_dir_path().join("proj-scope");
+                std::fs::create_dir_all(&project_dir).unwrap();
+                let preview_model = |model: &str| {
+                    let router = router.clone();
+                    let token = app.token.clone();
+                    let project_dir = project_dir.display().to_string();
+                    let model = model.to_owned();
+                    async move {
+                        let resp = router
+                            .oneshot(
+                                Request::post("/api/launcher/codex/preview")
+                                    .header("authorization", format!("Bearer {token}"))
+                                    .header("host", "127.0.0.1:19701")
+                                    .header("content-type", "application/json")
+                                    .body(Body::from(
+                                        json!({
+                                            "project_dir": project_dir,
+                                            "model": model,
+                                        })
+                                        .to_string(),
+                                    ))
+                                    .unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(resp.status(), StatusCode::OK);
+                        serde_json::from_slice::<crate::agy_launcher::AgyLaunchPlan>(
+                            &to_bytes(resp.into_body(), 64 * 1024).await.unwrap(),
+                        )
+                        .unwrap()
+                    }
+                };
+
+                let literal_plan = preview_model("cat/main/g").await;
+                assert_eq!(literal_plan.base_url, "http://127.0.0.1:19701");
+                assert!(
+                    literal_plan
+                        .shell_command
+                        .contains(r#"base_url="http://127.0.0.1:19701/v1""#),
+                    "literal local model must use unscoped /v1 base_url: {}",
+                    literal_plan.shell_command
+                );
+                assert!(
+                    literal_plan.shell_command.contains("-m 'cat/main/g'"),
+                    "literal local model must stay unscoped: {}",
+                    literal_plan.shell_command
+                );
+                assert!(!literal_plan.base_url.contains("/r/cat"));
+
+                // 3. Preview for slashed paid CAT model `cat/openai/gpt-5` splits to `/r/cat` + `openai/gpt-5`
+                //    (never misrouted to `/r/cat/openai` + `gpt-5`).
+                let slashed_plan = preview_model("cat/openai/gpt-5").await;
+                assert_eq!(slashed_plan.base_url, "http://127.0.0.1:19701/r/cat");
+                assert!(
+                    slashed_plan
+                        .shell_command
+                        .contains(r#"base_url="http://127.0.0.1:19701/r/cat/v1""#),
+                    "slashed paid CAT model must use /r/cat/v1 base_url: {}",
+                    slashed_plan.shell_command
+                );
+                assert!(
+                    slashed_plan.shell_command.contains("-m 'openai/gpt-5'"),
+                    "slashed paid CAT model must keep vendor/model intact: {}",
+                    slashed_plan.shell_command
+                );
+
+                // 4. Add a second CAT connection -> slashed paid model disambiguates to `/r/cat/main` + `openai/gpt-5`.
+                add_conn(json!({
+                    "label": "CAT Backup",
+                    "base": cat2_origin,
+                    "protocol": "cat_platform",
+                    "cat_key_mode": "override",
+                    "key": "sk-cat-2"
+                }))
+                .await;
+                let list2_resp = router
+                    .clone()
+                    .oneshot(
+                        Request::get("/api/connections")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let list2_json: Value = serde_json::from_slice(
+                    &to_bytes(list2_resp.into_body(), 1 << 20).await.unwrap(),
+                )
+                .unwrap();
+                let main2 = list2_json["connections"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|c| c["label"] == "CAT Main")
+                    .unwrap();
+                let main_paid_slashed = main2["models"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|m| m["route_id"] == "market_paid:openai/gpt-5:responses")
+                    .unwrap();
+                assert_eq!(main_paid_slashed["cli_model"], "cat/main/openai/gpt-5");
+                assert_eq!(main_paid_slashed["route_scope"], "/r/cat/main");
+                assert_eq!(main_paid_slashed["bare_model"], "openai/gpt-5");
+
+                let disambig_plan = preview_model("cat/main/openai/gpt-5").await;
+                assert_eq!(disambig_plan.base_url, "http://127.0.0.1:19701/r/cat/main");
+                assert!(disambig_plan
+                    .shell_command
+                    .contains(r#"base_url="http://127.0.0.1:19701/r/cat/main/v1""#));
+                assert!(disambig_plan.shell_command.contains("-m 'openai/gpt-5'"));
+
+                // 5. Frontend remote launcher derives scope from option metadata (never naive string splitting).
+                let launcher_js = include_str!("../web/launcher.js");
+                assert!(launcher_js.contains("function resolveModelOptionRoute("));
+                assert!(launcher_js.contains("function selectedModelRouteMeta("));
+                assert!(launcher_js.contains("opt.dataset.routeKind"));
+                assert!(launcher_js.contains("opt.dataset.scopePrefix"));
+                assert!(launcher_js.contains("opt.dataset.bareModel"));
+
+                cat1_srv.abort();
+                cat2_srv.abort();
+                local_srv.1.abort();
+            });
+    });
+}
+
+#[test]
 fn readable_alias_hardening_guards_shadowing_toggle_stability_wires_and_url_safety() {
     use crate::connections::{compute_readable_aliases, CatModel, CatModelSource, Connection};
 

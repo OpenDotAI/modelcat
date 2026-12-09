@@ -1373,9 +1373,13 @@ impl Connection {
                     let cli_model = readable_aliases
                         .and_then(|map| map.alias_for_id(&canonical_id))
                         .unwrap_or(canonical_id.as_str());
+                    let scoped =
+                        readable_aliases.and_then(|map| map.scope_and_bare_for_id(&canonical_id));
                     json!({
                         "id": canonical_id,
                         "cli_model": cli_model,
+                        "route_scope": scoped.as_ref().map(|(prefix, _)| prefix.as_str()),
+                        "bare_model": scoped.as_ref().map(|(_, bare)| *bare),
                         "name": m.model,
                         "route_id": m.route_id,
                         "invoke_model": m.invoke_model,
@@ -1398,7 +1402,15 @@ impl Connection {
                     let cli_model = readable_aliases
                         .and_then(|map| map.alias_for_id(&canonical_id))
                         .unwrap_or(canonical_id.as_str());
-                    json!({"id": canonical_id, "cli_model": cli_model, "name": name})
+                    let scoped =
+                        readable_aliases.and_then(|map| map.scope_and_bare_for_id(&canonical_id));
+                    json!({
+                        "id": canonical_id,
+                        "cli_model": cli_model,
+                        "route_scope": scoped.as_ref().map(|(prefix, _)| prefix.as_str()),
+                        "bare_model": scoped.as_ref().map(|(_, bare)| *bare),
+                        "name": name,
+                    })
                 })
                 .collect()
         };
@@ -2744,6 +2756,16 @@ pub(crate) struct ReadableModelAliases {
 impl ReadableModelAliases {
     pub(crate) fn alias_for_id(&self, canonical_id: &str) -> Option<&str> {
         self.by_canonical_id.get(canonical_id).map(String::as_str)
+    }
+
+    pub(crate) fn scope_and_bare_for_id(&self, canonical_id: &str) -> Option<(String, &str)> {
+        let alias = self.by_canonical_id.get(canonical_id)?;
+        let target = self
+            .by_alias
+            .get(alias)?
+            .iter()
+            .find(|t| t.canonical_id == canonical_id)?;
+        Some((target.scope.path_prefix(), target.bare_model.as_str()))
     }
 
     pub(crate) fn resolve(&self, alias: &str, expected_wire: Option<&str>) -> Option<&str> {

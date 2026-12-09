@@ -328,58 +328,158 @@
             && !['my', 'cat', 'pin', 'pool', 'connection', 'models', 'v1', 'v1beta', 'r'].includes(seg);
     }
 
-    function splitRemoteLauncherRouteScope(baseOrigin, model) {
+    function isValidRouteScopePrefix(prefix) {
+        const clean = String(prefix || '').trim();
+        if (clean === '/r/my' || clean === '/r/cat') return true;
+        if (clean.startsWith('/r/pin/')) {
+            const slug = clean.slice('/r/pin/'.length);
+            return !slug.includes('/') && isValidScopeSegment(slug);
+        }
+        if (clean.startsWith('/r/cat/')) {
+            const rest = clean.slice('/r/cat/'.length);
+            if (rest.endsWith('/my')) {
+                const slug = rest.slice(0, -3);
+                return !slug.includes('/') && isValidCatScopeSlug(slug);
+            }
+            return !rest.includes('/') && isValidCatScopeSlug(rest);
+        }
+        return false;
+    }
+
+    function isValidBareModel(bare) {
+        const clean = String(bare || '').trim();
+        return Boolean(clean)
+            && clean !== '.'
+            && clean !== '..'
+            && !clean.startsWith('/')
+            && !clean.split('/').some(seg => !seg || seg === '.' || seg === '..');
+    }
+
+    function resolveModelOptionRoute(kind, cliModel, modelObj = null) {
+        const value = String(cliModel || '').trim();
+        if (kind === 'local') {
+            return { routeKind: 'local', scopePrefix: '', bareModel: value, pinned: false };
+        }
+
+        const serverScope = String(modelObj?.route_scope || '').trim();
+        const serverBare = String(modelObj?.bare_model || '').trim();
+        if (serverScope && serverBare && isValidRouteScopePrefix(serverScope) && isValidBareModel(serverBare)) {
+            return { routeKind: kind, scopePrefix: serverScope, bareModel: serverBare, pinned: true };
+        }
+
+        if (kind === 'pin') {
+            if (value.startsWith('pin/')) {
+                const rest = value.slice(4);
+                const slash = rest.indexOf('/');
+                if (slash > 0) {
+                    const slug = rest.slice(0, slash);
+                    const bare = rest.slice(slash + 1);
+                    if (isValidScopeSegment(slug) && isValidBareModel(bare)) {
+                        return { routeKind: 'pin', scopePrefix: '/r/pin/' + slug, bareModel: bare, pinned: true };
+                    }
+                }
+            }
+            return { routeKind: 'pin', scopePrefix: '', bareModel: value, pinned: true };
+        }
+
+        if (kind === 'cat_my') {
+            if (value.startsWith('my/')) {
+                const bare = value.slice(3);
+                if (isValidBareModel(bare)) {
+                    return { routeKind: 'cat_my', scopePrefix: '/r/my', bareModel: bare, pinned: true };
+                }
+            } else if (value.startsWith('cat/')) {
+                const rest = value.slice(4);
+                const marker = rest.indexOf('/my/');
+                if (marker > 0) {
+                    const slug = rest.slice(0, marker);
+                    const bare = rest.slice(marker + 4);
+                    if (isValidCatScopeSlug(slug) && isValidBareModel(bare)) {
+                        return { routeKind: 'cat_my', scopePrefix: '/r/cat/' + slug + '/my', bareModel: bare, pinned: true };
+                    }
+                }
+            }
+            return { routeKind: 'cat_my', scopePrefix: '', bareModel: value, pinned: true };
+        }
+
+        if (kind === 'cat_paid') {
+            const expectedBare = String(modelObj?.invoke_model || modelObj?.name || '')
+                .trim()
+                .replace(/^models\//, '');
+            if (value.startsWith('cat/')) {
+                if (expectedBare && value === 'cat/' + expectedBare && isValidBareModel(expectedBare)) {
+                    return { routeKind: 'cat_paid', scopePrefix: '/r/cat', bareModel: expectedBare, pinned: true };
+                }
+                if (expectedBare && value.endsWith('/' + expectedBare)) {
+                    const slug = value.slice(4, value.length - expectedBare.length - 1);
+                    if (!slug.includes('/') && isValidCatScopeSlug(slug) && isValidBareModel(expectedBare)) {
+                        return { routeKind: 'cat_paid', scopePrefix: '/r/cat/' + slug, bareModel: expectedBare, pinned: true };
+                    }
+                }
+                const rest = value.slice(4);
+                const slash = rest.indexOf('/');
+                if (expectedBare && slash > 0) {
+                    const slug = rest.slice(0, slash);
+                    const afterSlug = rest.slice(slash + 1);
+                    if (
+                        isValidCatScopeSlug(slug)
+                        && afterSlug.startsWith(expectedBare + '-')
+                        && isValidBareModel(afterSlug)
+                    ) {
+                        return { routeKind: 'cat_paid', scopePrefix: '/r/cat/' + slug, bareModel: afterSlug, pinned: true };
+                    }
+                }
+                if (isValidBareModel(rest)) {
+                    return { routeKind: 'cat_paid', scopePrefix: '/r/cat', bareModel: rest, pinned: true };
+                }
+            }
+            return { routeKind: 'cat_paid', scopePrefix: '', bareModel: value, pinned: true };
+        }
+
+        return { routeKind: 'local', scopePrefix: '', bareModel: value, pinned: false };
+    }
+
+    function splitRemoteLauncherRouteScope(baseOrigin, model, routeMeta = null) {
         const cleanOrigin = String(baseOrigin || '').replace(/\/+$/, '');
         const trimmed = String(model || '').trim();
+        const fallbackPinned = routeMeta && typeof routeMeta === 'object'
+            ? Boolean(routeMeta.pinned)
+            : isPinnedClaudeModel(trimmed);
         if (!cleanOrigin || !trimmed || latestSnapshot?.scoped_route_prefixes !== true) {
-            return { baseUrl: cleanOrigin, model: trimmed };
+            return { baseUrl: cleanOrigin, model: trimmed, pinned: fallbackPinned };
         }
-        let scopeSuffix = '';
-        let bare = '';
-        if (trimmed.startsWith('my/')) {
-            scopeSuffix = '/r/my';
-            bare = trimmed.slice(3);
-        } else if (trimmed.startsWith('pin/')) {
-            const rest = trimmed.slice(4);
-            const slash = rest.indexOf('/');
-            if (slash <= 0) return { baseUrl: cleanOrigin, model: trimmed };
-            const target = rest.slice(0, slash);
-            if (!isValidScopeSegment(target)) return { baseUrl: cleanOrigin, model: trimmed };
-            scopeSuffix = '/r/pin/' + target;
-            bare = rest.slice(slash + 1);
-        } else if (trimmed.startsWith('cat/')) {
-            const rest = trimmed.slice(4);
-            const slash = rest.indexOf('/');
-            if (slash >= 0) {
-                const first = rest.slice(0, slash);
-                const afterFirst = rest.slice(slash + 1);
-                if (!isValidCatScopeSlug(first)) return { baseUrl: cleanOrigin, model: trimmed };
-                if (afterFirst.startsWith('my/')) {
-                    scopeSuffix = '/r/cat/' + first + '/my';
-                    bare = afterFirst.slice(3);
-                } else {
-                    scopeSuffix = '/r/cat/' + first;
-                    bare = afterFirst;
-                }
-            } else {
-                scopeSuffix = '/r/cat';
-                bare = rest;
+        if (routeMeta && typeof routeMeta === 'object') {
+            const scopePrefix = String(routeMeta.scopePrefix || '').trim();
+            const bare = String(routeMeta.bareModel || trimmed).trim();
+            if (scopePrefix && isValidRouteScopePrefix(scopePrefix) && isValidBareModel(bare)) {
+                return { baseUrl: cleanOrigin + scopePrefix, model: bare, pinned: Boolean(routeMeta.pinned) };
             }
-        } else {
-            return { baseUrl: cleanOrigin, model: trimmed };
+            return { baseUrl: cleanOrigin, model: trimmed, pinned: Boolean(routeMeta.pinned) };
         }
-        if (!bare || bare === '.' || bare === '..' || bare.startsWith('/')) {
-            return { baseUrl: cleanOrigin, model: trimmed };
-        }
-        return { baseUrl: cleanOrigin + scopeSuffix, model: bare };
+        return { baseUrl: cleanOrigin, model: trimmed, pinned: fallbackPinned };
+    }
+
+    function selectedModelRouteMeta() {
+        const opt = modelSelect?.selectedOptions?.[0]
+            || (modelSelect?.options && modelSelect.selectedIndex >= 0 ? modelSelect.options[modelSelect.selectedIndex] : null);
+        if (!opt || !opt.dataset?.routeKind) return null;
+        return {
+            routeKind: opt.dataset.routeKind,
+            scopePrefix: opt.dataset.scopePrefix || '',
+            bareModel: opt.dataset.bareModel || opt.value || '',
+            pinned: opt.dataset.pinned === '1',
+        };
     }
 
     function buildRemoteShellCommand(apiKey) {
         const dir = projectDirInput.value.trim();
         const origin = location.origin.replace(/\/+$/, '') + (window.MODELCAT_BASE_PATH || '');
         const rawModel = modelSelect.value.trim();
-        const pinned = isPinnedClaudeModel(rawModel);
-        const { baseUrl: scopedOrigin, model } = splitRemoteLauncherRouteScope(origin, rawModel);
+        const { baseUrl: scopedOrigin, model, pinned } = splitRemoteLauncherRouteScope(
+            origin,
+            rawModel,
+            selectedModelRouteMeta()
+        );
         const parts = [];
         if (dir) parts.push('cd ' + shellQuote(dir) + ' &&');
         if (activeTool === 'codex') {
@@ -1091,6 +1191,7 @@
                     hasNonAuthFailed: false,
                     singleLabel: conn.label || '',
                     singleModelId: cliModel,
+                    singleRouteMeta: resolveModelOptionRoute('pin', cliModel, model),
                 };
                 entry.count += 1;
                 if (oauth) entry.hasOAuth = true;
@@ -1098,15 +1199,18 @@
                 if (customApi) entry.hasCustomApi = true;
                 if (healthyConn) entry.hasHealthy = true;
                 if (nonAuthFailedConn) entry.hasNonAuthFailed = true;
+                const pinRouteMeta = resolveModelOptionRoute('pin', cliModel, model);
                 if (entry.count === 1) {
                     entry.singleLabel = conn.label || '';
                     entry.singleModelId = cliModel;
+                    entry.singleRouteMeta = pinRouteMeta;
                 }
                 pooledMap.set(rawName, entry);
 
                 pinnedItems.push({
                     value: cliModel,
                     label: rawName + ' · ' + conn.label + '（固定单号）',
+                    routeMeta: pinRouteMeta,
                 });
             }
         }
@@ -1136,6 +1240,7 @@
                     count: 1,
                     hasHealthy: true,
                     hasNonAuthFailed: true,
+                    routeMeta: resolveModelOptionRoute('local', name),
                 });
             }
             if (info) {
@@ -1147,6 +1252,7 @@
                             count: info.count,
                             hasHealthy: info.hasHealthy,
                             hasNonAuthFailed: info.hasNonAuthFailed,
+                            routeMeta: resolveModelOptionRoute('local', 'pool/' + name),
                         });
                     } else if (info.singleModelId) {
                         const connTag = info.singleLabel || (info.hasOfficialApi ? '官方 API 连接' : '自定义 API');
@@ -1156,6 +1262,7 @@
                             count: 1,
                             hasHealthy: info.hasHealthy,
                             hasNonAuthFailed: info.hasNonAuthFailed,
+                            routeMeta: info.singleRouteMeta || resolveModelOptionRoute('pin', info.singleModelId),
                         });
                         emittedIds.add(info.singleModelId);
                     }
@@ -1174,6 +1281,7 @@
                         count: info.count,
                         hasHealthy: info.hasHealthy,
                         hasNonAuthFailed: info.hasNonAuthFailed,
+                        routeMeta: resolveModelOptionRoute('local', name),
                     });
                 }
             }
@@ -1203,12 +1311,24 @@
                     const displayName = String(model.invoke_model || model.name || '').trim();
                     if (!displayName) continue;
                     selfFreeNameCounts.set(displayName, (selfFreeNameCounts.get(displayName) || 0) + 1);
-                    catSelfFreeRaw.push({ value: cliModel, displayName, connLabel: conn.label || 'CAT 平台', hasHealthy: catHealthy });
+                    catSelfFreeRaw.push({
+                        value: cliModel,
+                        displayName,
+                        connLabel: conn.label || 'CAT 平台',
+                        hasHealthy: catHealthy,
+                        routeMeta: resolveModelOptionRoute('cat_my', cliModel, model),
+                    });
                 } else {
                     const displayName = String(model.name || model.invoke_model || '').trim();
                     if (!displayName) continue;
                     paidNameCounts.set(displayName, (paidNameCounts.get(displayName) || 0) + 1);
-                    catPaidRaw.push({ value: cliModel, displayName, connLabel: conn.label || 'CAT 平台', hasHealthy: catHealthy });
+                    catPaidRaw.push({
+                        value: cliModel,
+                        displayName,
+                        connLabel: conn.label || 'CAT 平台',
+                        hasHealthy: catHealthy,
+                        routeMeta: resolveModelOptionRoute('cat_paid', cliModel, model),
+                    });
                 }
             }
         }
@@ -1220,6 +1340,7 @@
                 return {
                     value: item.value,
                     hasHealthy: item.hasHealthy,
+                    routeMeta: item.routeMeta,
                     label: dup
                         ? item.displayName + ' · ' + item.connLabel + '（CAT 私有 · $0）'
                         : item.displayName + '（CAT 私有 · $0）',
@@ -1233,6 +1354,7 @@
                 return {
                     value: item.value,
                     hasHealthy: item.hasHealthy,
+                    routeMeta: item.routeMeta,
                     label: dup
                         ? item.displayName + ' · ' + item.connLabel + '（CAT 平台）'
                         : item.displayName + '（CAT 平台）',
@@ -1348,6 +1470,17 @@
         allowEmptyAutoModel = includeAuto;
         stalePaidFallback = false;
 
+        const makeModelOption = item => {
+            const opt = new Option(item.label, item.value);
+            if (item.routeMeta) {
+                opt.dataset.routeKind = item.routeMeta.routeKind || 'local';
+                opt.dataset.scopePrefix = item.routeMeta.scopePrefix || '';
+                opt.dataset.bareModel = item.routeMeta.bareModel || item.value;
+                opt.dataset.pinned = item.routeMeta.pinned ? '1' : '0';
+            }
+            return opt;
+        };
+
         const fragment = document.createDocumentFragment();
         if (includeAuto) {
             allValues.add('');
@@ -1361,7 +1494,7 @@
                 : '本地号池 / 官方 API';
             for (const item of pooledItems) {
                 allValues.add(item.value);
-                group.append(new Option(item.label, item.value));
+                group.append(makeModelOption(item));
             }
             fragment.append(group);
         }
@@ -1371,7 +1504,7 @@
             group.label = 'CAT 私有桥接（$0 Token）';
             for (const item of catSelfFreeItems) {
                 allValues.add(item.value);
-                group.append(new Option(item.label, item.value));
+                group.append(makeModelOption(item));
             }
             fragment.append(group);
         }
@@ -1381,7 +1514,7 @@
             group.label = 'CAT 平台市场（按量计费）';
             for (const item of catPaidItems) {
                 allValues.add(item.value);
-                group.append(new Option(item.label, item.value));
+                group.append(makeModelOption(item));
             }
             fragment.append(group);
         }
@@ -1391,7 +1524,7 @@
             group.label = '固定账号调试（Pinned）';
             for (const item of pinnedItems) {
                 allValues.add(item.value);
-                group.append(new Option(item.label, item.value));
+                group.append(makeModelOption(item));
             }
             fragment.append(group);
         }

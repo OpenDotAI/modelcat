@@ -2621,7 +2621,8 @@ async fn launcher_agy_launch(
     Json(req): Json<crate::agy_launcher::AgyLaunchRequest>,
 ) -> Response {
     let base_url = launcher_base_url(&headers);
-    let target = resolve_launcher_target(&base_url, req.model.as_deref(), "gemini");
+    let model = normalize_launcher_model(req.model.as_deref(), "gemini");
+    let target = resolve_launcher_target(&base_url, model.as_deref(), "gemini");
     let plan = match crate::agy_launcher::build_launch_plan_with_options(
         std::path::Path::new(&req.project_dir),
         &target.base_url,
@@ -2673,7 +2674,8 @@ async fn launcher_codex_launch(
     Json(req): Json<crate::agy_launcher::AgyLaunchRequest>,
 ) -> Response {
     let base_url = launcher_base_url(&headers);
-    let target = resolve_launcher_target(&base_url, req.model.as_deref(), "responses");
+    let model = normalize_launcher_model(req.model.as_deref(), "responses");
+    let target = resolve_launcher_target(&base_url, model.as_deref(), "responses");
     let plan = match crate::agy_launcher::build_codex_launch_plan_with_options(
         std::path::Path::new(&req.project_dir),
         &target.base_url,
@@ -2726,7 +2728,8 @@ async fn launcher_claude_launch(
     Json(req): Json<crate::agy_launcher::AgyLaunchRequest>,
 ) -> Response {
     let base_url = launcher_base_url(&headers);
-    let target = resolve_launcher_target(&base_url, req.model.as_deref(), "messages");
+    let model = normalize_launcher_model(req.model.as_deref(), "messages");
+    let target = resolve_launcher_target(&base_url, model.as_deref(), "messages");
     let plan = match crate::agy_launcher::build_claude_launch_plan_with_options(
         std::path::Path::new(&req.project_dir),
         &target.base_url,
