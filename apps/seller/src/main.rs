@@ -888,6 +888,7 @@ async fn serve(bind: &str) -> Result<()> {
     let traffic = tokio::spawn(channel_node::traffic::collect(app.clone(), traffic_shutdown));
     let gateway = tokio::spawn(gateway::supervise(app.clone()));
     let warmup = tokio::spawn(channel_node::warmup::supervise(app.clone()));
+    let egress_warmup = channel_node::control::spawn_egress_proxy_warmup(app.clone(), "startup");
     let prices = tokio::spawn(channel_node::pricing::maintain(app.clone()));
     let refresh_app = app.clone();
     let refresh = tokio::spawn(async move {
@@ -925,6 +926,7 @@ async fn serve(bind: &str) -> Result<()> {
         })
         .await;
     prices.abort();
+    egress_warmup.abort();
     warmup.abort();
     gateway.abort();
     refresh.abort();

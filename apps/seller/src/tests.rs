@@ -8259,11 +8259,17 @@ fn ia_egress_top_level_and_client_debug_in_models() {
         .expect("vm.html must contain top-level #egress pane before #settings");
     assert!(
         egress_pane.contains("id=\"host-egress-panel\""),
-        "vm.html #egress pane must host #host-egress-panel"
+        "vm.html #egress pane must host unified single-card #host-egress-panel"
     );
     assert!(
-        egress_pane.contains("id=\"host-egress-proxy-panel\""),
-        "vm.html #egress pane must host #host-egress-proxy-panel"
+        egress_pane.contains("id=\"host-egress-proxy-row\"")
+            && !egress_pane.contains("id=\"host-egress-proxy-panel\""),
+        "vm.html #egress pane must merge local proxy into #host-egress-panel without a redundant second card"
+    );
+    assert!(
+        !index_html.contains("id=\"cat-egress-proxy-panel\"")
+            && index_html.contains("id=\"cat-egress-proxy-row\""),
+        "index.html #egress-page must merge local proxy into #cat-egress-panel without a redundant second card"
     );
     let settings_network = vm_html
         .split("id=\"settings-panel-network\"")
@@ -9637,4 +9643,158 @@ fn readable_alias_hardening_guards_shadowing_toggle_stability_wires_and_url_safe
     assert!(crate::connections::is_readable_alias_prefix("my/gpt-6-luna"));
     assert!(crate::connections::is_readable_alias_prefix("cat/gpt-6-luna"));
     assert!(crate::connections::is_readable_alias_prefix("pin/work/gpt-5.4"));
+}
+
+#[test]
+fn egress_warmup_skips_unconfigured_and_proxy_status_never_leaks_api_key_in_region() {
+    use axum::{
+        body::{to_bytes, Body},
+        http::{Request, StatusCode},
+    };
+    use serde_json::Value;
+    use tower::ServiceExt;
+
+    crate::testenv::with_temp_data_dir("egress-warmup-and-status", || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let app = App::open_with_options(false, true).await.unwrap();
+
+            // 1. Unconfigured workspace: warm_up_default_egress_proxy skips silently with Ok(None).
+            let warmed = crate::control::warm_up_default_egress_proxy(&app, "unit_test")
+                .await
+                .expect("unconfigured warm-up must not error");
+            assert_eq!(warmed, None);
+
+            // 2. When CAT key is stored (pointing at unreachable loopback port) and proxy isn't running yet,
+            //    GET /api/terminal/proxy-status MUST report available=true, running=false, and NEVER leak the key in region!
+            let secret_key = "sk-cat-super-secret-do-not-leak-9999";
+            let mut cfg = app.config.read().await.clone();
+            cfg.cat_relay.gateway_url = "http://127.0.0.1:1".into();
+            app.save_config_locked(cfg).await.unwrap();
+            crate::keychain::set(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF, secret_key).unwrap();
+            crate::keychain::set(
+                crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF,
+                "http://127.0.0.1:1",
+            )
+            .unwrap();
+
+            let router = crate::control::router(app.clone());
+            let resp = router
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/terminal/proxy-status")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("host", "127.0.0.1:19701")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body: Value =
+                serde_json::from_slice(&to_bytes(resp.into_body(), 16384).await.unwrap()).unwrap();
+            assert_eq!(body["available"], true);
+            assert_eq!(body["running"], false);
+            assert!(
+                body["region"].is_null(),
+                "region must never leak CAT API key: {body}"
+            );
+            assert!(
+                !body.to_string().contains(secret_key),
+                "proxy-status payload must never contain secret key: {body}"
+            );
+
+            // 3. When a local proxy is active (via mock CAT wss_relay profile), warm_up_default_egress_proxy
+            //    starts it and GET /api/terminal/proxy-status reports running=true + proxy_url.
+            let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let gw_addr = gw_listener.local_addr().unwrap();
+            let gw_url = format!("http://{gw_addr}");
+            let gw_task = tokio::spawn(async move {
+                use axum::{routing::get, Json, Router};
+                let mock = Router::new().route(
+                    "/market/api/egress/profile",
+                    get(|| async {
+                        Json(serde_json::json!({
+                            "mode": "wss_relay",
+                            "fallback_wss_relay": true
+                        }))
+                    }),
+                );
+                let _ = axum::serve(gw_listener, mock).await;
+            });
+
+            let mut cfg = app.config.read().await.clone();
+            cfg.cat_relay.gateway_url = gw_url.clone();
+            app.save_config_locked(cfg).await.unwrap();
+            crate::keychain::set(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF, &gw_url)
+                .unwrap();
+
+            let proxy_url = crate::control::warm_up_default_egress_proxy(&app, "unit_test_warm")
+                .await
+                .expect("warm-up against mock gateway should succeed")
+                .expect("should return proxy URL");
+            assert!(proxy_url.starts_with("http://127.0.0.1:"));
+
+            // Second warm-up call reuses the exact running proxy URL.
+            let proxy_url_2 =
+                crate::control::warm_up_default_egress_proxy(&app, "unit_test_reuse")
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(proxy_url, proxy_url_2);
+
+            let router2 = crate::control::router(app.clone());
+            let resp2 = router2
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/terminal/proxy-status")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .header("host", "127.0.0.1:19701")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp2.status(), StatusCode::OK);
+            let body2: Value =
+                serde_json::from_slice(&to_bytes(resp2.into_body(), 16384).await.unwrap()).unwrap();
+            assert_eq!(body2["available"], true);
+            assert_eq!(body2["running"], true);
+            assert_eq!(body2["proxy_url"], proxy_url);
+
+            app.shutdown_cat_relays();
+            gw_task.abort();
+        });
+    });
+}
+
+#[test]
+fn ui_polish_invariants_egress_launcher_and_fullbleed_terminal() {
+    let vm_html = include_str!("../web/vm.html");
+    let desktop_js = include_str!("../web/desktop.js");
+    let index_html = include_str!("../web/index.html");
+    let terminal_js = include_str!("../web/terminal.js");
+    let workspace_css = include_str!("../web/workspace.css");
+
+    // 1. Minimalist single-card 防封专线 in vm.html & index.html
+    assert!(vm_html.contains("class=\"egress-kv-list\""));
+    assert!(vm_html.contains("egress-action-btn"));
+    assert!(!vm_html.contains("id=\"host-egress-proxy-note\""));
+    assert!(index_html.contains("class=\"egress-kv-list\""));
+    assert!(!index_html.contains("id=\"cat-egress-proxy-note\""));
+
+    // 2. Full-width aligned 启动器 with 2-column model+terminal grid
+    assert!(index_html.contains("class=\"launcher-model-terminal-grid\""));
+    assert!(index_html.contains("class=\"launcher-cta-primary-group\""));
+    assert!(workspace_css.contains("grid-template-columns: minmax(0, 1fr) 180px;"));
+    assert!(workspace_css.contains("grid-template-columns: repeat(3, minmax(0, 1fr));"));
+
+    // 3. Full-bleed 终端 + single-layer clean tabs + hidden return-bar on terminal
+    assert!(index_html.contains("document.body.dataset.activePage = tab;"));
+    assert!(workspace_css.contains("body[data-active-page=\"terminal\"] > .workspace-main"));
+    assert!(desktop_js.contains("page === 'terminal' || (!origin && !fallbackToSettings)"));
+    assert!(terminal_js.contains("term-tab-title"));
+    assert!(
+        !terminal_js.contains("term-tab-pill"),
+        "terminal tabs must not cram model/proxy pills inside the tab button"
+    );
 }

@@ -217,6 +217,9 @@
         paneEl.className = 'term-pane';
         paneEl.dataset.sessionId = session.id;
         paneEl.hidden = true;
+        const paneInnerEl = document.createElement('div');
+        paneInnerEl.className = 'term-pane-inner';
+        paneEl.append(paneInnerEl);
         stageEl.append(paneEl);
 
         const TerminalCtor = window.Terminal;
@@ -249,7 +252,7 @@
                 });
                 term.loadAddon(linksAddon);
             }
-            term.open(paneEl);
+            term.open(paneInnerEl);
 
             // Smooth macOS Cmd+C / Cmd+V / Cmd+K handling while preserving Chinese IME.
             term.attachCustomKeyEventHandler(ev => {
@@ -483,29 +486,12 @@
             dot.className = 'term-tab-dot';
             dot.setAttribute('aria-hidden', 'true');
 
-            const kindSpan = document.createElement('span');
-            kindSpan.className = 'term-tab-tool';
-            kindSpan.textContent = toolBadgeText(s.tool_kind);
+            const titleSpan = document.createElement('span');
+            titleSpan.className = 'term-tab-title';
+            const dirName = pathBasename(s.cwd);
+            titleSpan.textContent = dirName ? `${toolBadgeText(s.tool_kind)} · ${dirName}` : toolBadgeText(s.tool_kind);
 
-            const dirSpan = document.createElement('span');
-            dirSpan.className = 'term-tab-dir';
-            dirSpan.textContent = pathBasename(s.cwd);
-
-            mainBtn.append(dot, kindSpan, dirSpan);
-
-            if (s.model_id) {
-                const modelPill = document.createElement('span');
-                modelPill.className = 'term-tab-pill';
-                modelPill.textContent = s.model_id;
-                mainBtn.append(modelPill);
-            }
-
-            if (s.proxy_enabled) {
-                const proxyPill = document.createElement('span');
-                proxyPill.className = 'term-tab-pill term-tab-pill-proxy';
-                proxyPill.textContent = '专线代理';
-                mainBtn.append(proxyPill);
-            }
+            mainBtn.append(dot, titleSpan);
 
             mainBtn.addEventListener('click', () => {
                 selectSession(id, true);
@@ -545,14 +531,14 @@
                 infoModelEl.hidden = true;
             }
         }
-        if (infoProxyBadgeEl && infoProxyNoteEl) {
+        if (infoProxyBadgeEl) {
             if (s.proxy_enabled) {
                 const tier = String(s.proxy_tier || '').toLowerCase();
                 const region = s.proxy_region ? ` · ${String(s.proxy_region).toUpperCase()}` : '';
                 const tierLabel = tier === 'dedicated' ? '独享' : (tier === 'shared' ? '共享' : '');
                 infoProxyBadgeEl.textContent = `专线代理${region}${tierLabel ? ' ' + tierLabel : ''}`;
                 infoProxyBadgeEl.dataset.mode = 'proxy';
-                infoProxyNoteEl.textContent = tier === 'dedicated'
+                infoProxyBadgeEl.title = tier === 'dedicated'
                     ? '终端代理已开启 · 独享专线支持全局'
                     : (tier === 'shared'
                         ? '终端代理已开启 · 共享专线仅放行 AI 域名'
@@ -560,8 +546,11 @@
             } else {
                 infoProxyBadgeEl.textContent = '本机直连';
                 infoProxyBadgeEl.dataset.mode = 'direct';
-                infoProxyNoteEl.textContent = '仅 AI 走 ModelCat 网关';
+                infoProxyBadgeEl.title = '仅 AI 模型请求经 ModelCat 走防封专线，其他命令直连本机网络';
             }
+        }
+        if (infoProxyNoteEl) {
+            infoProxyNoteEl.hidden = true;
         }
     }
 
@@ -792,6 +781,10 @@
             syncRemoteUi();
             if (remoteMode) return;
             void refreshProxyStatus();
+            const currentTab = activeSessionId ? tabs.get(activeSessionId) : null;
+            if (currentTab) {
+                requestAnimationFrame(() => fitTab(currentTab, true));
+            }
             void syncSessionsFromServer().then(() => {
                 if (activeSessionId) selectSession(activeSessionId, true);
             });

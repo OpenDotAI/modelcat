@@ -400,6 +400,7 @@ struct RunningLocalHost {
     gateway_handle: tokio::task::JoinHandle<()>,
     pricing_handle: tokio::task::JoinHandle<()>,
     warmup_handle: tokio::task::JoinHandle<()>,
+    egress_warmup_handle: tokio::task::JoinHandle<()>,
     stop_traffic: Option<tokio::sync::oneshot::Sender<()>>,
     traffic_handle: tokio::task::JoinHandle<Result<()>>,
 }
@@ -683,6 +684,8 @@ impl LocalHostState {
         let pricing_handle = tokio::spawn(crate::pricing::maintain(app.clone()));
         let draining = app.clone();
         let warmup_handle = tokio::spawn(crate::warmup::supervise(app.clone()));
+        let egress_warmup_handle =
+            crate::control::spawn_egress_proxy_warmup(app.clone(), "desktop_startup");
         let router = crate::control::router(app.clone());
         let handle = tokio::spawn(async move {
             let result = axum::serve(listener, router)
@@ -706,6 +709,7 @@ impl LocalHostState {
             gateway_handle,
             pricing_handle,
             warmup_handle,
+            egress_warmup_handle,
             stop_traffic: Some(stop_traffic),
             traffic_handle,
         });
@@ -959,6 +963,7 @@ impl LocalHostState {
 
 async fn stop_running_server(mut srv: RunningLocalHost) {
     srv.pricing_handle.abort();
+    srv.egress_warmup_handle.abort();
     srv.warmup_handle.abort();
     srv.gateway_handle.abort();
     let _ = srv.gateway_handle.await;

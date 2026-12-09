@@ -550,6 +550,11 @@ impl CatRelayManager {
         }
     }
 
+    /// Current lifecycle generation counter (incremented on every `shutdown()`).
+    pub fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
     fn token_invalidation_epoch(&self, normalized_gateway: &str, token_sha256: &[u8; 32]) -> u64 {
         self.invalidated_tokens
             .lock()
@@ -1182,9 +1187,28 @@ impl CatRelayManager {
             }
         }
 
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .map_err(|e| format!("无法监听本地 CAT 中继代理端口：{e}"))?;
+        let listener = {
+            #[cfg(not(test))]
+            {
+                match TcpListener::bind((
+                    "127.0.0.1",
+                    crate::singbox_engine::PREFERRED_LOCAL_PROXY_PORT,
+                ))
+                .await
+                {
+                    Ok(l) => l,
+                    Err(_) => TcpListener::bind("127.0.0.1:0")
+                        .await
+                        .map_err(|e| format!("无法监听本地 CAT 中继代理端口：{e}"))?,
+                }
+            }
+            #[cfg(test)]
+            {
+                TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .map_err(|e| format!("无法监听本地 CAT 中继代理端口：{e}"))?
+            }
+        };
         let local_addr: SocketAddr = listener
             .local_addr()
             .map_err(|e| format!("无法获取本地 CAT 中继代理地址：{e}"))?;

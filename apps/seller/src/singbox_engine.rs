@@ -22,6 +22,9 @@ use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
 
 pub const SINGBOX_PROFILE_USER_AGENT: &str = "ModelCat/0.2";
+/// Preferred stable loopback port for the local anti-ban proxy (`http://127.0.0.1:19708`).
+/// Falls back to an ephemeral port (`:0`) if occupied (and always uses `:0` under `#[cfg(test)]`).
+pub const PREFERRED_LOCAL_PROXY_PORT: u16 = 19708;
 const PROFILE_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const SINGBOX_READY_TIMEOUT: Duration = Duration::from_secs(5);
 const SINGBOX_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -1253,7 +1256,17 @@ fn create_private_log_file(path: &Path) -> std::result::Result<fs::File, String>
     Ok(file)
 }
 
-fn pick_free_loopback_port() -> std::result::Result<u16, String> {
+fn pick_listen_port_prefer(preferred: Option<u16>) -> std::result::Result<u16, String> {
+    if let Some(port) = preferred.filter(|&p| p != 0) {
+        if let Ok(listener) = StdTcpListener::bind(("127.0.0.1", port)) {
+            let bound = listener
+                .local_addr()
+                .map_err(|e| format!("无法获取本地端口：{e}"))?
+                .port();
+            drop(listener);
+            return Ok(bound);
+        }
+    }
     let listener = StdTcpListener::bind("127.0.0.1:0")
         .map_err(|e| format!("无法分配本地空闲端口：{e}"))?;
     let port = listener
@@ -1262,6 +1275,17 @@ fn pick_free_loopback_port() -> std::result::Result<u16, String> {
         .port();
     drop(listener);
     Ok(port)
+}
+
+fn pick_listen_port() -> std::result::Result<u16, String> {
+    #[cfg(test)]
+    {
+        pick_listen_port_prefer(None)
+    }
+    #[cfg(not(test))]
+    {
+        pick_listen_port_prefer(Some(PREFERRED_LOCAL_PROXY_PORT))
+    }
 }
 
 fn read_redacted_log_tail(log_path: &Path, secret: &str) -> String {
@@ -1286,7 +1310,29 @@ async fn spawn_singbox_instance(
     mode: EngineMode,
 ) -> std::result::Result<SingBoxInstance, String> {
     ensure_private_dir(runtime_dir)?;
-    let port = pick_free_loopback_port()?;
+    let preferred_port = pick_listen_port()?;
+    match spawn_singbox_instance_on_port(bin, runtime_dir, profile, mode, preferred_port).await {
+        Ok(inst) => Ok(inst),
+        Err(first_err) if preferred_port == PREFERRED_LOCAL_PROXY_PORT => {
+            tracing::debug!(
+                port = preferred_port,
+                error = %first_err,
+                "preferred sing-box loopback port failed, retrying with ephemeral port"
+            );
+            let fallback_port = pick_listen_port_prefer(None)?;
+            spawn_singbox_instance_on_port(bin, runtime_dir, profile, mode, fallback_port).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn spawn_singbox_instance_on_port(
+    bin: &Path,
+    runtime_dir: &Path,
+    profile: &EgressProfile,
+    mode: EngineMode,
+    port: u16,
+) -> std::result::Result<SingBoxInstance, String> {
     let id = uuid::Uuid::new_v4().simple().to_string();
     let config_path = runtime_dir.join(format!("modelcat-singbox-{id}.json"));
     let log_path = runtime_dir.join(format!("modelcat-singbox-{id}.log"));
@@ -1348,6 +1394,19 @@ async fn spawn_singbox_instance(
         }
 
         if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+            // Confirm our child is still alive briefly after the loopback port accepts connections
+            // so a third-party process racing on PREFERRED_LOCAL_PROXY_PORT cannot mask a child bind failure.
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            if let Ok(Some(status)) = inst.child.try_wait() {
+                let tail = read_redacted_log_tail(&log_path, &profile.anytls.password);
+                inst.stop();
+                let detail = if tail.is_empty() {
+                    format!("sing-box 启动后提前退出（{status}）")
+                } else {
+                    format!("sing-box 启动后提前退出（{status}）：{tail}")
+                };
+                return Err(detail);
+            }
             tracing::info!(
                 seat_id = %inst.seat_id,
                 region = %inst.region,
@@ -2146,5 +2205,32 @@ while True:
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pick_listen_port_prefers_free_port_and_falls_back_when_occupied() {
+        // Claim an ephemeral port, release it to get a known free port, then test both free & occupied cases.
+        let probe = StdTcpListener::bind("127.0.0.1:0").expect("bind probe");
+        let target_port = probe.local_addr().unwrap().port();
+
+        // While occupied, pick_listen_port_prefer must fall back to a different ephemeral port.
+        let fallback = pick_listen_port_prefer(Some(target_port)).expect("fallback port");
+        assert_ne!(fallback, 0);
+        assert_ne!(
+            fallback, target_port,
+            "occupied preferred port must fall back to another free loopback port"
+        );
+
+        // Once released, pick_listen_port_prefer should select the preferred port.
+        drop(probe);
+        let chosen = pick_listen_port_prefer(Some(target_port)).expect("preferred port");
+        assert_eq!(
+            chosen, target_port,
+            "unoccupied preferred port should be chosen deterministically"
+        );
+
+        // Under #[cfg(test)], pick_listen_port() binds :0 directly so parallel tests never race on 19708.
+        let test_port = pick_listen_port().expect("test ephemeral port");
+        assert_ne!(test_port, 0);
     }
 }

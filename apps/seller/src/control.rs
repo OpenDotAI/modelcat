@@ -687,11 +687,16 @@ async fn save_config(State(app): State<Arc<App>>, Json(mut raw): Json<Value>) ->
         let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF);
         let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF);
     }
+    let relays_reset = saved.is_ok() && (prev_cat_relay != next_cat_relay || effective_gw_changed);
+    if relays_reset {
+        app.shutdown_cat_relays();
+    }
     drop(_guard);
     match saved {
         Ok(()) => {
-            if prev_cat_relay != next_cat_relay || effective_gw_changed {
-                app.shutdown_cat_relays();
+            if relays_reset {
+                #[cfg(not(test))]
+                spawn_egress_proxy_warmup(Arc::clone(&app), "config_saved");
             } else if prev_proxy != next_proxy {
                 app.proxy_clients.clear_canaries();
             }
@@ -826,16 +831,16 @@ async fn save_cat_relay_config(
                 Err(e) => return error(e),
             };
             if !validated.is_empty() {
-                if let Err(e) =
-                    keychain::set(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF, &validated)
-                {
-                    return error(format!("无法保存全局 CAT 鉴权 Key：{e}"));
-                }
                 if let Err(e) = keychain::set(
                     crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF,
                     &new_effective_gw,
                 ) {
                     return error(format!("无法保存全局 CAT 网关绑定：{e}"));
+                }
+                if let Err(e) =
+                    keychain::set(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF, &validated)
+                {
+                    return error(format!("无法保存全局 CAT 鉴权 Key：{e}"));
                 }
                 key_supplied = true;
                 changed = true;
@@ -863,6 +868,10 @@ async fn save_cat_relay_config(
                 "failed to auto-provision default CAT platform connection"
             );
         }
+    }
+    #[cfg(not(test))]
+    if changed {
+        spawn_egress_proxy_warmup(Arc::clone(&app), "cat_relay_saved");
     }
     Json(cat_relay_config_view(&app).await).into_response()
 }
@@ -1572,9 +1581,11 @@ async fn bind(State(app): State<Arc<App>>, Json(binding): Json<Binding>) -> Resp
                 }
             }
             *app.binding.write().await = Some(binding);
+            app.shutdown_cat_relays();
             drop(_guard);
             app.clear_all_pending_quote_disables();
-            app.shutdown_cat_relays();
+            #[cfg(not(test))]
+            spawn_egress_proxy_warmup(Arc::clone(&app), "node_bound");
             app.private_offers_changed.notify_one();
             if is_rebind {
                 app.network_stop.notify_one();
@@ -1639,9 +1650,9 @@ async fn unbind(State(app): State<Arc<App>>) -> Response {
             rt.last_error.clear();
         }
     }
+    app.shutdown_cat_relays();
     drop(_guard);
     app.clear_all_pending_quote_disables();
-    app.shutdown_cat_relays();
     app.private_offers_changed.notify_one();
     app.network_stop.notify_one();
     Json(json!({ "ok": true, "unbound": true })).into_response()
@@ -2506,12 +2517,12 @@ fn require_local_terminal_boundary(app: &App, headers: &HeaderMap) -> Option<Res
 async fn resolve_active_terminal_proxy(app: &App) -> Option<crate::cat_relay::ActiveLocalProxy> {
     let cfg = app.config.read().await.clone();
     let (default_gateway, _, _) = app.resolve_global_cat_relay(&cfg).await;
-    if let Ok((token, _)) = app.resolve_cat_relay_auth(&default_gateway, None, None).await {
-        return app
-            .cat_relays
-            .active_local_proxy_for(Some(&default_gateway), Some(&token));
-    }
-    app.cat_relays.active_local_proxy()
+    let (token, _) = app
+        .resolve_cat_relay_auth(&default_gateway, None, None)
+        .await
+        .ok()?;
+    app.cat_relays
+        .active_local_proxy_for(Some(&default_gateway), Some(&token))
 }
 
 fn terminal_gateway_base_url(app: &App, headers: &HeaderMap) -> String {
@@ -2521,29 +2532,134 @@ fn terminal_gateway_base_url(app: &App, headers: &HeaderMap) -> String {
     launcher_base_url(headers)
 }
 
+struct WarmupInflightGuard<'a>(&'a std::sync::atomic::AtomicBool);
+impl Drop for WarmupInflightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Non-blocking warm-up of the default local anti-ban egress proxy (`sing-box` or WSS relay).
+///
+/// - Deduplicates concurrent warm-ups via `app.egress_warmup_lock`.
+/// - Atomically snapshots `(relay_gen, gateway, auth)` under `app.mutation` so credential/gateway
+///   edits or shutdowns can never send a new key to an old gateway or resurrect a cleared relay.
+/// - Skips silently (`Ok(None)`) when CAT credentials are not configured or when shutting down.
+/// - Reuses an already-running local proxy without restarting it.
+pub async fn warm_up_default_egress_proxy(
+    app: &App,
+    reason: &str,
+) -> Result<Option<String>, String> {
+    use std::sync::atomic::Ordering;
+
+    if app.stopping.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let _warmup_guard = app.egress_warmup_lock.lock().await;
+    if app.stopping.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+
+    // Snapshot gateway + auth + relay generation under mutation lock so concurrent saves/clears
+    // cannot interleave a new key with an old gateway or old generation.
+    let (start_gen, default_gateway, token, node_id) = {
+        let _mut_guard = app.mutation.lock().await;
+        if app.stopping.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        if let Some(active) = resolve_active_terminal_proxy(app).await {
+            return Ok(Some(active.proxy_url));
+        }
+        let gen = app.cat_relays.current_generation();
+        let cfg = app.config.read().await.clone();
+        let (gw, _, _) = app.resolve_global_cat_relay(&cfg).await;
+        let Ok((tok, nid)) = app.resolve_cat_relay_auth(&gw, None, None).await else {
+            tracing::debug!(
+                reason,
+                "skipping local egress proxy auto-start: CAT credentials not configured"
+            );
+            return Ok(None);
+        };
+        (gen, gw, tok, nid)
+    };
+
+    app.egress_warmup_inflight.store(true, Ordering::Release);
+    let _inflight = WarmupInflightGuard(&app.egress_warmup_inflight);
+
+    match app
+        .cat_relays
+        .ensure_proxy_with_node(&default_gateway, &token, None, None, node_id.as_deref())
+        .await
+    {
+        Ok(proxy_url) => {
+            if app.stopping.load(Ordering::Acquire) {
+                app.shutdown_cat_relays();
+                return Ok(None);
+            }
+            if app.cat_relays.current_generation() != start_gen {
+                app.cat_relays
+                    .invalidate_region(&default_gateway, &token, None);
+                tracing::debug!(
+                    reason,
+                    "discarded stale egress proxy warm-up after credential/config change"
+                );
+                return Ok(None);
+            }
+            tracing::info!(
+                reason,
+                proxy_url = %proxy_url,
+                "local anti-ban egress proxy auto-started"
+            );
+            Ok(Some(proxy_url))
+        }
+        Err(err) => {
+            tracing::debug!(
+                reason,
+                error = %err,
+                "background local egress proxy warm-up did not start"
+            );
+            Err(crate::cat_relay::sanitize_egress_user_error(&err))
+        }
+    }
+}
+
+/// Spawn a non-blocking background task to auto-start the local anti-ban proxy when configured.
+pub fn spawn_egress_proxy_warmup(
+    app: Arc<App>,
+    reason: &'static str,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let _ = warm_up_default_egress_proxy(&app, reason).await;
+    })
+}
+
 async fn ensure_active_terminal_proxy(app: &App) -> Result<crate::cat_relay::ActiveLocalProxy, String> {
     if let Some(active) = resolve_active_terminal_proxy(app).await {
         return Ok(active);
     }
-    let cfg = app.config.read().await.clone();
-    let (default_gateway, default_region, _) = app.resolve_global_cat_relay(&cfg).await;
-    let (token, node_id) = app
-        .resolve_cat_relay_auth(&default_gateway, None, None)
-        .await
-        .map_err(|_| {
-            "当前未配置可用的 AI 防封专线，请先在左侧「防封专线」配置后重试。"
-                .to_owned()
-        })?;
-    let norm_region = default_region
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let _warmup_guard = app.egress_warmup_lock.lock().await;
+    if let Some(active) = resolve_active_terminal_proxy(app).await {
+        return Ok(active);
+    }
+    let (default_gateway, token, node_id) = {
+        let _mut_guard = app.mutation.lock().await;
+        let cfg = app.config.read().await.clone();
+        let (gw, _, _) = app.resolve_global_cat_relay(&cfg).await;
+        let (tok, nid) = app
+            .resolve_cat_relay_auth(&gw, None, None)
+            .await
+            .map_err(|_| {
+                "当前未配置可用的 AI 防封专线，请先在左侧「防封专线」配置后重试。"
+                    .to_owned()
+            })?;
+        (gw, tok, nid)
+    };
     let proxy_url = app
         .cat_relays
         .ensure_proxy_with_node_fresh(
             &default_gateway,
             &token,
-            norm_region,
+            None,
             None,
             node_id.as_deref(),
         )
@@ -2555,7 +2671,7 @@ async fn ensure_active_terminal_proxy(app: &App) -> Result<crate::cat_relay::Act
     }
     Ok(crate::cat_relay::ActiveLocalProxy {
         proxy_url,
-        region: norm_region.map(str::to_owned),
+        region: None,
         tier: None,
     })
 }
@@ -2568,11 +2684,17 @@ async fn terminal_proxy_status(State(app): State<Arc<App>>, headers: HeaderMap) 
     let mut status = crate::embedded_terminal::build_proxy_status(active);
     if !status.available {
         let cfg = app.config.read().await.clone();
-        let (default_gateway, default_region, _) = app.resolve_global_cat_relay(&cfg).await;
+        let (default_gateway, _, _) = app.resolve_global_cat_relay(&cfg).await;
         if app.resolve_cat_relay_auth(&default_gateway, None, None).await.is_ok() {
             status.available = true;
-            status.region = default_region.filter(|s| !s.trim().is_empty());
-            status.note = "已配置防封专线，开启后启动终端时将自动拉起本地专线代理。".to_owned();
+            status.starting = app
+                .egress_warmup_inflight
+                .load(std::sync::atomic::Ordering::Acquire);
+            status.note = if status.starting {
+                "已配置防封专线，正在启动本地防封代理…".to_owned()
+            } else {
+                "已配置防封专线，点击「检测」或启动终端时将自动拉起本地代理。".to_owned()
+            };
         }
     }
     Json(status).into_response()

@@ -114,6 +114,10 @@ pub enum TerminalEvent {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalProxyStatus {
     pub available: bool,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
+    pub starting: bool,
     pub proxy_url: Option<String>,
     pub region: Option<String>,
     pub tier: Option<String>,
@@ -1260,6 +1264,8 @@ pub fn build_proxy_status(active: Option<crate::cat_relay::ActiveLocalProxy>) ->
             };
             TerminalProxyStatus {
                 available: true,
+                running: true,
+                starting: false,
                 proxy_url: Some(proxy.proxy_url),
                 region: proxy.region,
                 tier: proxy.tier,
@@ -1268,6 +1274,8 @@ pub fn build_proxy_status(active: Option<crate::cat_relay::ActiveLocalProxy>) ->
         }
         None => TerminalProxyStatus {
             available: false,
+            running: false,
+            starting: false,
             proxy_url: None,
             region: None,
             tier: None,
