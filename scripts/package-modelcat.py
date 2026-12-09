@@ -76,13 +76,34 @@ def package(binary, target, version, output, identity=None, notary=None, desktop
             shutil.copytree(licenses, resources / 'licenses')
             shutil.copyfile(stage / 'THIRD_PARTY_NOTICES.md', resources / 'THIRD_PARTY_NOTICES.md')
             shutil.copyfile(project / 'apps/seller/icons/ModelCat.icns', resources / 'ModelCat.icns')
-            plist = {'CFBundleIdentifier': 'ai.opendot.modelcat', 'CFBundleName': app_name, 'CFBundleDisplayName': app_name, 'CFBundleExecutable': 'modelcat', 'CFBundlePackageType': 'APPL', 'CFBundleShortVersionString': version.split('-')[0].split('+')[0], 'CFBundleVersion': version.split('-')[0].split('+')[0], 'LSMinimumSystemVersion': ('13.0' if desktop else '12.0'), 'LSUIElement': not desktop, 'NSHighResolutionCapable': True}
+            plist = {
+                'CFBundleIdentifier': 'ai.opendot.modelcat',
+                'CFBundleName': app_name,
+                'CFBundleDisplayName': app_name,
+                'CFBundleExecutable': 'modelcat',
+                'CFBundlePackageType': 'APPL',
+                'CFBundleShortVersionString': version.split('-')[0].split('+')[0],
+                'CFBundleVersion': version.split('-')[0].split('+')[0],
+                'LSMinimumSystemVersion': ('13.0' if desktop else '12.0'),
+                'LSUIElement': not desktop,
+                'NSHighResolutionCapable': True,
+                'NSAppleEventsUsageDescription': 'ModelCat uses Apple Events to launch CLI sessions cleanly in Terminal and iTerm2.',
+            }
             plist['CFBundleIconFile'] = 'ModelCat.icns'
             (app / 'Contents/Info.plist').write_bytes(plistlib.dumps(plist))
             sign_args = ['codesign', '--force', '--deep', '--sign', identity or '-']
+            entitlements_path = None
             if identity:
-                sign_args += ['--options', 'runtime', '--timestamp']
-            subprocess.run(sign_args + [str(app)], check=True)
+                entitlements_path = stage / 'entitlements.plist'
+                entitlements_path.write_bytes(plistlib.dumps({
+                    'com.apple.security.automation.apple-events': True,
+                }))
+                sign_args += ['--options', 'runtime', '--timestamp', '--entitlements', str(entitlements_path)]
+            try:
+                subprocess.run(sign_args + [str(app)], check=True)
+            finally:
+                if entitlements_path and entitlements_path.exists():
+                    entitlements_path.unlink()
             subprocess.run(['codesign', '--verify', '--deep', '--strict', str(app)], check=True)
             signing = 'developer-id' if identity else 'ad-hoc; not notarized'
             if notary:
