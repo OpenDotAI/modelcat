@@ -6627,46 +6627,33 @@ button.quiet-button.cat-unbind-button[data-armed="true"]:hover:not(:disabled),
     color: var(--nav-current-ink);
 }
 
-.launcher-embedded-proxy {
-    margin-top: .65rem;
-    padding: .65rem .8rem;
-    border-radius: 10px;
-    border: 1px solid color-mix(in srgb, var(--border) 86%, transparent);
-    background: color-mix(in srgb, var(--canvas) 55%, var(--surface));
+.launcher-terminal-row {
+    width: 100%;
 }
 
-.launcher-proxy-toggle-row {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: .85rem;
-    cursor: pointer;
-}
-
-.launcher-proxy-toggle-copy {
-    display: flex;
-    flex-direction: column;
-    gap: .22rem;
-    min-width: 0;
-}
-
-.launcher-proxy-toggle-head {
+.launcher-proxy-inline {
     display: inline-flex;
     align-items: center;
-    flex-wrap: wrap;
     gap: .45rem;
+    padding: .36rem .68rem;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--border) 88%, transparent);
+    background: color-mix(in srgb, var(--canvas) 62%, var(--surface));
+    font-size: .82rem;
+    font-weight: 500;
+    color: var(--ink-muted, var(--muted));
+    cursor: pointer;
+    user-select: none;
+    white-space: nowrap;
 }
 
-.launcher-proxy-toggle-copy strong {
-    font-size: .88rem;
-    font-weight: 620;
+.launcher-proxy-inline:hover {
+    border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
     color: var(--ink);
 }
 
-.launcher-proxy-toggle-copy small {
-    font-size: .78rem;
-    line-height: 1.42;
-    color: var(--muted);
+.launcher-proxy-inline[hidden] {
+    display: none;
 }
 
 .launcher-proxy-pill {

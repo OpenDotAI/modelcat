@@ -58,6 +58,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/pool/status", get(pool_status))
         .route("/api/launcher/terminals", get(launcher_terminals))
         .route("/api/launcher/terminals/preferred", post(launcher_set_preferred))
+        .route("/api/launcher/project-dir", post(launcher_set_project_dir))
         .route("/api/launcher/agy/preview", post(launcher_agy_preview))
         .route("/api/launcher/agy/launch", post(launcher_agy_launch))
         .route("/api/launcher/codex/preview", post(launcher_codex_preview))
@@ -2020,6 +2021,8 @@ async fn local_key(State(app): State<Arc<App>>) -> Response {
 }
 
 const PREFERRED_TERMINAL_SETTING_KEY: &str = "node.preferred_terminal";
+const LAUNCHER_PROJECT_DIR_SETTING_KEY: &str = "node.launcher_project_dir";
+const LAUNCHER_RECENT_DIRS_SETTING_KEY: &str = "node.launcher_recent_dirs";
 
 async fn pool_status(State(app): State<Arc<App>>) -> Response {
     let candidates = match connections::pool_candidates() {
@@ -2061,6 +2064,58 @@ fn launcher_base_url(headers: &HeaderMap) -> String {
     format!("{proto}://{host}")
 }
 
+async fn load_launcher_dir_prefs(app: &App) -> (String, Vec<String>) {
+    let last_dir = app
+        .store
+        .get_setting(LAUNCHER_PROJECT_DIR_SETTING_KEY)
+        .await
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default();
+    let recent: Vec<String> = app
+        .store
+        .get_setting(LAUNCHER_RECENT_DIRS_SETTING_KEY)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .take(6)
+        .collect();
+    let effective = if !last_dir.is_empty() {
+        last_dir
+    } else {
+        recent.first().cloned().unwrap_or_default()
+    };
+    (effective, recent)
+}
+
+async fn save_launcher_project_dir(app: &App, dir: &str) -> anyhow::Result<(String, Vec<String>)> {
+    let clean = dir.trim().to_owned();
+    if clean.len() > 2048 || clean.chars().any(char::is_control) {
+        anyhow::bail!("项目目录路径格式无效");
+    }
+    app.store
+        .set_setting(LAUNCHER_PROJECT_DIR_SETTING_KEY, &clean)
+        .await?;
+    let (_, mut recent) = load_launcher_dir_prefs(app).await;
+    if !clean.is_empty() {
+        recent.retain(|item| item != &clean);
+        recent.insert(0, clean.clone());
+        recent.truncate(6);
+        let encoded = serde_json::to_string(&recent)?;
+        app.store
+            .set_setting(LAUNCHER_RECENT_DIRS_SETTING_KEY, &encoded)
+            .await?;
+    }
+    Ok((clean, recent))
+}
+
 async fn launcher_terminals(State(app): State<Arc<App>>) -> Response {
     let terminals = crate::agy_launcher::detect_terminals();
     let preferred = match app.store.get_setting(PREFERRED_TERMINAL_SETTING_KEY).await {
@@ -2071,11 +2126,34 @@ async fn launcher_terminals(State(app): State<Arc<App>>) -> Response {
         },
         _ => "embedded".to_owned(),
     };
+    let (last_project_dir, recent_projects) = load_launcher_dir_prefs(&app).await;
     Json(json!({
         "terminals": terminals,
         "preferred": preferred,
+        "last_project_dir": last_project_dir,
+        "recent_projects": recent_projects,
     }))
     .into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct LauncherProjectDirInput {
+    project_dir: String,
+}
+
+async fn launcher_set_project_dir(
+    State(app): State<Arc<App>>,
+    Json(input): Json<LauncherProjectDirInput>,
+) -> Response {
+    match save_launcher_project_dir(&app, &input.project_dir).await {
+        Ok((last_project_dir, recent_projects)) => Json(json!({
+            "ok": true,
+            "last_project_dir": last_project_dir,
+            "recent_projects": recent_projects,
+        }))
+        .into_response(),
+        Err(err) => error(err),
+    }
 }
 
 #[derive(serde::Deserialize)]

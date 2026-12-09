@@ -14,7 +14,7 @@
     const emptyText = byId('launcher-empty-text');
     const emptyBtn = byId('launcher-empty-btn');
     const terminalField = byId('launcher-terminal-field');
-    const terminalPills = byId('launcher-terminal-pills');
+    const terminalSelect = byId('launcher-terminal-select');
     const refreshTerminalsBtn = byId('launcher-refresh-terminals');
     const embeddedProxyBox = byId('launcher-embedded-proxy-box');
     const embeddedProxyToggle = byId('launcher-embedded-proxy');
@@ -250,12 +250,26 @@
         }
     }
 
-    function rememberRecentDir(dir) {
+    let persistDirTimer = null;
+
+    function persistProjectDirToBackend(dir) {
+        const clean = String(dir || '').trim();
+        writeStorage(STORAGE_DIR_KEY, clean);
+        if (!api || isRemoteTarget()) return;
+        clearTimeout(persistDirTimer);
+        persistDirTimer = setTimeout(() => {
+            void api('/api/launcher/project-dir', { project_dir: clean }).catch(() => {});
+        }, 120);
+    }
+
+    function rememberRecentDir(dir, syncBackend = true) {
         const clean = String(dir || '').trim();
         if (!clean) return;
-        const list = [clean, ...readRecentDirs().filter(item => item !== clean)].slice(0, 4);
+        const list = [clean, ...readRecentDirs().filter(item => item !== clean)].slice(0, 6);
         writeStorage(STORAGE_RECENT_KEY, JSON.stringify(list));
+        writeStorage(STORAGE_DIR_KEY, clean);
         renderRecentDirs();
+        if (syncBackend) persistProjectDirToBackend(clean);
     }
 
     function pathBasename(dir) {
@@ -496,8 +510,7 @@
             chip.setAttribute('aria-pressed', String(dir === current));
             chip.addEventListener('click', () => {
                 projectDirInput.value = dir;
-                writeStorage(STORAGE_DIR_KEY, dir);
-                renderRecentDirs();
+                rememberRecentDir(dir, true);
                 setStatus('');
                 invalidatePlan();
                 void refreshPreview();
@@ -652,58 +665,28 @@
     }
 
     function renderTerminalPills() {
-        terminalPills.replaceChildren();
-        const externalSorted = terminals
-            .filter(item => item.id !== EMBEDDED_TERMINAL_ID)
-            .sort((a, b) => Number(Boolean(b.available)) - Number(Boolean(a.available)));
-        const ordered = [EMBEDDED_TERMINAL_ENTRY, ...externalSorted];
+        if (!terminalSelect) return;
+        const externalAvailable = terminals.filter(item => item.id !== EMBEDDED_TERMINAL_ID && item.available);
+        const ordered = [EMBEDDED_TERMINAL_ENTRY, ...externalAvailable];
 
         const selectedItem = ordered.find(item => item.id === selectedTerminal);
         if (!selectedItem || !selectedItem.available) {
             selectedTerminal = EMBEDDED_TERMINAL_ID;
         }
 
+        terminalSelect.replaceChildren();
         for (const item of ordered) {
-            const isSelected = Boolean(item.available && item.id === selectedTerminal);
-            const pill = document.createElement('button');
-            pill.type = 'button';
-            pill.className = 'terminal-pill';
-            if (item.id === EMBEDDED_TERMINAL_ID) pill.classList.add('terminal-pill-embedded');
-            pill.dataset.terminalId = item.id;
-            pill.dataset.available = String(Boolean(item.available));
-            pill.disabled = !item.available;
-            pill.setAttribute('aria-pressed', String(isSelected));
-            pill.title = item.id === EMBEDDED_TERMINAL_ID
-                ? 'ModelCat 内置多标签交互终端（无需切换外部窗口）'
-                : (item.available
-                    ? (item.path ? item.name + ' · ' + item.path : item.name + '（已安装）')
-                    : item.name + '（未检测到安装）');
-
-            if (isSelected) {
-                const check = document.createElement('span');
-                check.className = 'term-check';
-                check.setAttribute('aria-hidden', 'true');
-                window.modelcatVisuals?.setIcon?.(check, 'check');
-                pill.append(check);
+            const opt = document.createElement('option');
+            opt.value = item.id;
+            if (item.id === EMBEDDED_TERMINAL_ID) {
+                opt.textContent = '内置终端（默认）';
+            } else {
+                const name = item.name === 'Terminal.app' ? 'Terminal' : item.name;
+                opt.textContent = name + '（外部终端）';
             }
-            const label = document.createElement('span');
-            label.textContent = item.name === 'Terminal.app' ? 'Terminal' : item.name;
-            pill.append(label);
-
-            if (item.available) {
-                pill.addEventListener('click', () => {
-                    void selectTerminal(item.id);
-                });
-            }
-            terminalPills.append(pill);
+            terminalSelect.append(opt);
         }
-
-        if (loadingTerminals && !terminalsLoaded) {
-            const msg = document.createElement('span');
-            msg.className = 'muted';
-            msg.textContent = '正在检测外部终端…';
-            terminalPills.append(msg);
-        }
+        terminalSelect.value = selectedTerminal;
         updateActionButtons();
     }
 
@@ -720,7 +703,6 @@
         if (api) {
             try {
                 await api('/api/launcher/terminals/preferred', { terminal: id });
-                setStatus('默认终端已设为 ' + terminalDisplayName(id), 'ok');
             } catch (error) {
                 setStatus('保存终端偏好失败：' + error.message, 'error');
             }
@@ -756,6 +738,24 @@
             }
             terminalsLoaded = true;
             terminalsError = '';
+            // Hydrate remembered project directory & recent chips from durable backend settings.
+            const backendRecent = Array.isArray(data?.recent_projects)
+                ? data.recent_projects.filter(item => typeof item === 'string' && item.trim())
+                : [];
+            if (backendRecent.length) {
+                const merged = [...backendRecent, ...readRecentDirs().filter(d => !backendRecent.includes(d))].slice(0, 6);
+                writeStorage(STORAGE_RECENT_KEY, JSON.stringify(merged));
+            }
+            const backendDir = typeof data?.last_project_dir === 'string' ? data.last_project_dir.trim() : '';
+            if (!projectDirInput.value.trim() && backendDir) {
+                projectDirInput.value = backendDir;
+                writeStorage(STORAGE_DIR_KEY, backendDir);
+                renderRecentDirs();
+                invalidatePlan();
+                schedulePreview(40);
+            } else {
+                renderRecentDirs();
+            }
             renderTerminalPills();
             if (force) setStatus('已刷新本机终端列表', 'ok');
         } catch (error) {
@@ -1573,7 +1573,7 @@
     });
 
     projectDirInput.addEventListener('input', () => {
-        writeStorage(STORAGE_DIR_KEY, projectDirInput.value.trim());
+        persistProjectDirToBackend(projectDirInput.value.trim());
         renderRecentDirs();
         invalidatePlan();
         schedulePreview(240);
@@ -1599,6 +1599,10 @@
         );
         invalidatePlan();
         if (isRemoteTarget() || projectDirInput.value.trim()) void refreshPreview();
+    });
+
+    terminalSelect?.addEventListener('change', () => {
+        void selectTerminal(terminalSelect.value);
     });
 
     refreshTerminalsBtn.addEventListener('click', () => void loadTerminals(true));
@@ -1628,9 +1632,7 @@
             void loadTerminals(true);
             return;
         }
-        const activePill = terminalPills.querySelector('.terminal-pill[aria-pressed="true"]')
-            || terminalPills.querySelector('.terminal-pill:not(:disabled)');
-        activePill?.focus();
+        terminalSelect?.focus();
     });
 
     const savedDir = readStorage(STORAGE_DIR_KEY);

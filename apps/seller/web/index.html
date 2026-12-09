@@ -988,28 +988,25 @@ window.modelcatApiUrl = (path) => {
 
             <div class="form-field" id="launcher-terminal-field">
                 <div class="field-label-row">
-                    <span class="field-label" data-icon="terminal">终端</span>
+                    <label for="launcher-terminal-select" class="field-label" data-icon="terminal">终端</label>
                     <button type="button" class="quiet-button" id="launcher-refresh-terminals" data-icon="refresh">刷新</button>
                 </div>
-                <div id="launcher-terminal-pills" class="terminal-pills" role="group" aria-label="选择终端"></div>
-                <div id="launcher-embedded-proxy-box" class="launcher-embedded-proxy" hidden>
-                    <label class="launcher-proxy-toggle-row" for="launcher-embedded-proxy">
-                        <span class="launcher-proxy-toggle-copy">
-                            <span class="launcher-proxy-toggle-head">
-                                <strong>终端内网络同时走本地防封代理</strong>
-                                <output id="launcher-embedded-proxy-badge" class="launcher-proxy-pill" data-state="idle" hidden></output>
-                            </span>
-                            <small>默认：AI 模型流量经 ModelCat 走防封专线，git/npm 等走本机网络；开启后注入 HTTP_PROXY，共享专线仅放行 AI 域名，独享专线支持全局</small>
-                        </span>
-                        <input id="launcher-embedded-proxy" type="checkbox" switch role="switch" aria-label="终端内网络同时走本地防封代理">
-                    </label>
-                </div>
+                <span class="choice-menu launcher-terminal-row">
+                    <select id="launcher-terminal-select" aria-label="选择终端">
+                        <option value="embedded">内置终端（默认）</option>
+                    </select>
+                </span>
             </div>
         </div>
 
         <div class="launcher-cta-row">
             <button type="button" class="primary launcher-launch-btn" id="launcher-launch-btn" data-icon="play" disabled>启动 AGY</button>
             <button type="button" class="launcher-copy-btn" id="launcher-copy-btn" data-icon="copy" disabled>复制托管命令</button>
+            <label id="launcher-embedded-proxy-box" class="launcher-proxy-inline" for="launcher-embedded-proxy" title="默认仅 AI 模型流量经 ModelCat 走防封专线，git/npm 等走本机网络；开启后向终端注入 HTTP_PROXY，共享专线仅放行 AI 域名，独享专线支持全局" hidden>
+                <input id="launcher-embedded-proxy" type="checkbox" switch role="switch" aria-label="终端走防封代理">
+                <span>终端走代理</span>
+                <output id="launcher-embedded-proxy-badge" class="launcher-proxy-pill" data-state="idle" hidden></output>
+            </label>
             <span id="launcher-status" class="launcher-status" role="status"></span>
         </div>
 
