@@ -16,10 +16,10 @@
         { id: 'overview', group: 'run', label: '概览', icon: 'overview', host: desktop },
         { id: 'requests', group: 'run', label: '请求记录', icon: 'activity' },
         { id: 'models', group: 'models', label: '上游连接', icon: 'models' },
-        { id: 'egress', group: 'models', label: '防封专线', icon: 'shield', host: desktop },
         { id: 'local', group: 'models', label: '启动器', icon: 'play' },
         { id: 'terminal', group: 'models', label: '终端', icon: 'terminal' },
         { id: 'tools', group: 'models', label: '工具管理', icon: 'tools', host: true, legacyVmOnly: true },
+        { id: 'egress', group: 'network', label: '防封专线', icon: 'shield', host: desktop },
         { id: 'account', label: '账号', icon: 'account', host: true, footer: true, legacyVmOnly: true },
         { id: 'settings', label: '设置', icon: 'settings', host: true, footer: true },
         { id: 'network', label: '网络设置', icon: 'network', footer: true }
@@ -42,7 +42,8 @@
 
     const groups = new Map([
         ['run', '运行'],
-        ['models', '模型与工具']
+        ['models', '模型与工具'],
+        ['network', '网络']
     ].map(([id, name]) => {
         const group = document.createElement('div');
         group.className = 'sidebar-group';

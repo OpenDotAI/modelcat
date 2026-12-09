@@ -8219,22 +8219,36 @@ fn ia_egress_top_level_and_client_debug_in_models() {
     let embedded_terminal_rs = include_str!("embedded_terminal.rs");
     let control_rs = include_str!("control.rs");
 
-    // 1. Sidebar order: models -> egress -> local -> terminal
+    // 1. Sidebar groups & order: 运行 -> 模型与工具 (上游连接 -> 启动器 -> 终端) -> 网络 (防封专线)
+    let idx_group_run = navigation_js
+        .find("['run', '运行']")
+        .expect("navigation.js missing run group");
+    let idx_group_models = navigation_js
+        .find("['models', '模型与工具']")
+        .expect("navigation.js missing models group");
+    let idx_group_network = navigation_js
+        .find("['network', '网络']")
+        .expect("navigation.js missing network group");
+    assert!(
+        idx_group_run < idx_group_models && idx_group_models < idx_group_network,
+        "sidebar group definitions must be ordered 运行 -> 模型与工具 -> 网络"
+    );
+
     let idx_models = navigation_js
         .find("id: 'models'")
         .expect("navigation.js missing models");
-    let idx_egress = navigation_js
-        .find("{ id: 'egress', group: 'models', label: '防封专线', icon: 'shield', host: desktop }")
-        .expect("navigation.js missing top-level egress nav item");
     let idx_local = navigation_js
         .find("id: 'local'")
         .expect("navigation.js missing local");
     let idx_terminal = navigation_js
         .find("id: 'terminal'")
         .expect("navigation.js missing terminal");
+    let idx_egress = navigation_js
+        .find("{ id: 'egress', group: 'network', label: '防封专线', icon: 'shield', host: desktop }")
+        .expect("navigation.js missing top-level egress nav item in network group");
     assert!(
-        idx_models < idx_egress && idx_egress < idx_local && idx_local < idx_terminal,
-        "sidebar models group order must be 上游连接 -> 防封专线 -> 启动器 -> 终端"
+        idx_models < idx_local && idx_local < idx_terminal && idx_terminal < idx_egress,
+        "sidebar order must place 模型与工具 (上游连接 -> 启动器 -> 终端) before 网络 (防封专线)"
     );
 
     // 2. Host desktop shell (vm.html): #host-egress-panel lives inside #egress, NOT #settings-panel-network
