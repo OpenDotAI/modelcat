@@ -748,6 +748,21 @@ window.modelcatApiUrl = (path) => {
                     <span id="cat-egress-telemetry" class="egress-telemetry-text" hidden></span>
                 </div>
             </div>
+            <div class="egress-kv-row egress-traffic-row" id="cat-egress-traffic-row" hidden>
+                <span class="egress-kv-label">流量</span>
+                <div class="egress-kv-value egress-traffic-value">
+                    <div class="egress-traffic-head">
+                        <span class="egress-traffic-primary">
+                            <span id="cat-egress-traffic-usage" class="egress-traffic-usage"></span>
+                            <span id="cat-egress-traffic-pct" class="egress-traffic-pct"></span>
+                        </span>
+                        <span id="cat-egress-traffic-meta" class="egress-traffic-meta" hidden></span>
+                    </div>
+                    <div class="egress-traffic-track" role="progressbar" id="cat-egress-traffic-bar" aria-label="防封专线流量使用进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                        <div id="cat-egress-traffic-fill" class="egress-traffic-fill" data-tone="ok"></div>
+                    </div>
+                </div>
+            </div>
             <div class="egress-kv-row" id="cat-egress-regions-row" hidden>
                 <span class="egress-kv-label">节点</span>
                 <div class="egress-kv-value egress-regions-inline">
@@ -2498,8 +2513,11 @@ async function probeCatRelaySettingsRegions(explicitGateway = '') {
 }
 
 const CAT_EGRESS_AUTO_CHECK_TTL_MS = 60_000;
+const CAT_EGRESS_POLL_INTERVAL_MS = 30_000;
 let catEgressProfile = null;
 let catEgressChecking = false;
+let catEgressPollTimer = 0;
+let catEgressPollInFlight = false;
 let catEgressLastCheckAt = 0;
 let catEgressLastCheckRegion = '';
 let catEgressLastCheckFingerprint = '';
@@ -2595,6 +2613,196 @@ function formatCatEgressExpiryDate(raw) {
     const mm = String(d.getMonth() + 1).padStart(2, '0');
     const dd = String(d.getDate()).padStart(2, '0');
     return `${yyyy}-${mm}-${dd}`;
+}
+
+function formatCatEgressExpirySlashDate(raw) {
+    const dashed = formatCatEgressExpiryDate(raw);
+    return dashed ? dashed.replace(/-/g, '/') : '';
+}
+
+function formatCatEgressTrafficGiB(bytes, { isTotal = false } = {}) {
+    const gib = Math.max(0, Number(bytes) || 0) / (1024 * 1024 * 1024);
+    if (gib >= 1000) return String(Math.round(gib));
+    if (isTotal) return gib < 1 ? gib.toFixed(2) : gib.toFixed(1);
+    if (gib === 0) return '0.00';
+    if (gib < 1) return gib.toFixed(2);
+    return gib.toFixed(1);
+}
+
+function formatCatEgressTrafficPercent(rawPct) {
+    if (!Number.isFinite(rawPct) || rawPct <= 0) return '0%';
+    if (rawPct < 0.1) return '<0.1%';
+    if (rawPct >= 100) return '100%';
+    if (rawPct < 10) return rawPct.toFixed(1) + '%';
+    const rounded1 = Math.round(rawPct * 10) / 10;
+    return (Number.isInteger(rounded1) ? String(rounded1) : rounded1.toFixed(1)) + '%';
+}
+
+function formatCatEgressTrafficMeta(profile) {
+    const parts = [];
+    const bw = Number(profile?.bandwidth_mbps);
+    if (Number.isFinite(bw) && bw > 0) {
+        parts.push(`${Math.round(bw)} Mbps`);
+    }
+    const expiryRaw = String(profile?.expires_at || '').trim();
+    if (expiryRaw) {
+        const expDate = new Date(expiryRaw);
+        if (!Number.isNaN(expDate.getTime())) {
+            const diffMs = expDate.getTime() - Date.now();
+            if (diffMs <= 0) {
+                parts.push('已到期');
+            } else {
+                const diffDays = Math.ceil(diffMs / 86_400_000);
+                if (diffDays <= 180) {
+                    parts.push(`剩 ${diffDays} 天`);
+                } else {
+                    const slash = formatCatEgressExpirySlashDate(expiryRaw);
+                    if (slash) parts.push(`到期 ${slash}`);
+                }
+            }
+        } else {
+            const slash = formatCatEgressExpirySlashDate(expiryRaw);
+            if (slash) parts.push(`到期 ${slash}`);
+        }
+    }
+    return parts.join(' · ');
+}
+
+function buildCatEgressTrafficModel(profile) {
+    if (!profile) return null;
+    const mode = String(profile.mode || '');
+    if (mode !== 'anytls' && mode !== 'suspended') return null;
+    const baseQuota = Number(profile.quota_bytes);
+    if (!Number.isFinite(baseQuota) || baseQuota <= 0) return null;
+    const bonusQuota = Number(profile.bonus_quota_bytes);
+    const validBonus = Number.isFinite(bonusQuota) && bonusQuota > 0 ? bonusQuota : 0;
+    const totalQuota = baseQuota + validBonus;
+    const hasUsed = profile.used_bytes !== null && profile.used_bytes !== undefined && profile.used_bytes !== '';
+    const usedRaw = hasUsed ? Number(profile.used_bytes) : 0;
+    const usedBytes = Number.isFinite(usedRaw) && usedRaw >= 0 ? usedRaw : 0;
+    const rawPct = totalQuota > 0 ? (usedBytes / totalQuota) * 100 : 0;
+    const clampedPct = Math.max(0, Math.min(100, rawPct));
+    const visualPct = clampedPct > 0 ? Math.max(clampedPct, 1.2) : 0;
+    const tone = rawPct >= 95 ? 'danger' : (rawPct >= 80 ? 'warn' : 'ok');
+    const usageText = `${formatCatEgressTrafficGiB(usedBytes)} / ${formatCatEgressTrafficGiB(totalQuota, { isTotal: true })} GiB`;
+    const pctText = formatCatEgressTrafficPercent(rawPct);
+    const metaText = formatCatEgressTrafficMeta(profile);
+    const breakdownTitle = validBonus > 0
+        ? `基础 ${formatCatEgressTrafficGiB(baseQuota, { isTotal: true })} GiB + 加油包 ${formatCatEgressTrafficGiB(validBonus, { isTotal: true })} GiB`
+        : '';
+    return {
+        usageText,
+        pctText,
+        metaText,
+        tone,
+        clampedPct,
+        visualPct,
+        breakdownTitle,
+    };
+}
+
+function renderCatEgressTraffic(profile) {
+    const row = $('#cat-egress-traffic-row');
+    const usageEl = $('#cat-egress-traffic-usage');
+    const pctEl = $('#cat-egress-traffic-pct');
+    const metaEl = $('#cat-egress-traffic-meta');
+    const barEl = $('#cat-egress-traffic-bar');
+    const fillEl = $('#cat-egress-traffic-fill');
+    if (!row) return false;
+
+    const model = buildCatEgressTrafficModel(profile);
+    if (!model) {
+        row.hidden = true;
+        if (usageEl) {
+            usageEl.textContent = '';
+            usageEl.removeAttribute('title');
+        }
+        if (pctEl) {
+            pctEl.textContent = '';
+            pctEl.removeAttribute('data-tone');
+        }
+        if (metaEl) {
+            metaEl.textContent = '';
+            metaEl.hidden = true;
+        }
+        if (barEl) {
+            barEl.setAttribute('aria-valuenow', '0');
+            barEl.removeAttribute('aria-valuetext');
+        }
+        if (fillEl) {
+            fillEl.style.width = '0%';
+            fillEl.dataset.tone = 'ok';
+        }
+        return false;
+    }
+
+    row.hidden = false;
+    if (usageEl) {
+        usageEl.textContent = model.usageText;
+        if (model.breakdownTitle) usageEl.title = model.breakdownTitle;
+        else usageEl.removeAttribute('title');
+    }
+    if (pctEl) {
+        pctEl.textContent = model.pctText;
+        if (model.tone === 'ok') pctEl.removeAttribute('data-tone');
+        else pctEl.dataset.tone = model.tone;
+    }
+    if (metaEl) {
+        metaEl.textContent = model.metaText;
+        metaEl.hidden = !model.metaText;
+    }
+    if (barEl) {
+        barEl.setAttribute('aria-valuenow', String(Math.round(model.clampedPct)));
+        barEl.setAttribute('aria-valuetext', `${model.usageText} (${model.pctText})`);
+    }
+    if (fillEl) {
+        fillEl.dataset.tone = model.tone;
+        fillEl.style.width = `${model.visualPct.toFixed(2)}%`;
+    }
+    return true;
+}
+
+function stopCatEgressPoll() {
+    if (catEgressPollTimer) {
+        clearInterval(catEgressPollTimer);
+        catEgressPollTimer = 0;
+    }
+}
+
+function shouldPollCatEgress() {
+    return currentPage === 'egress'
+        && !document.hidden
+        && !workspaceHidden
+        && Boolean(token)
+        && Boolean(catRelaySettingsState?.ready)
+        && !catRelaySettingsBusy;
+}
+
+async function pollCatEgressProfileOnce() {
+    if (catEgressPollInFlight || !shouldPollCatEgress()) return;
+    const gw = (catRelaySettingsState?.gateway_url || '').trim();
+    catEgressPollInFlight = true;
+    try {
+        await probeCatRelayProfile(gw, { silent: true, fresh: true, preserveOnError: true });
+    } finally {
+        catEgressPollInFlight = false;
+    }
+}
+
+function syncCatEgressPoll() {
+    if (!shouldPollCatEgress()) {
+        stopCatEgressPoll();
+        return;
+    }
+    if (!catEgressPollTimer) {
+        catEgressPollTimer = setInterval(() => {
+            if (!shouldPollCatEgress()) {
+                stopCatEgressPoll();
+                return;
+            }
+            void pollCatEgressProfileOnce();
+        }, CAT_EGRESS_POLL_INTERVAL_MS);
+    }
 }
 
 function formatCatEgressTelemetrySummary(profile) {
@@ -2701,6 +2909,7 @@ function renderCatEgressProfile(profile) {
             telemetryEl.textContent = '';
             telemetryEl.hidden = true;
         }
+        renderCatEgressTraffic(null);
         setCatEgressAlert('配置 CAT API Key 后自动启用防封专线', true, 'muted');
         clearCatEgressCheckState();
         setCatEgressConflictNote('');
@@ -2756,9 +2965,11 @@ function renderCatEgressProfile(profile) {
         badge.textContent = '连接异常';
         setCatEgressAlert(profile.error || '暂时无法读取防封专线状态', false, 'error');
     }
+    const trafficVisible = renderCatEgressTraffic(profile);
     if (telemetryEl) {
-        telemetryEl.textContent = telemetryText;
-        telemetryEl.hidden = !telemetryText;
+        const showLegacyTelemetry = !trafficVisible && Boolean(telemetryText);
+        telemetryEl.textContent = showLegacyTelemetry ? telemetryText : '';
+        telemetryEl.hidden = !showLegacyTelemetry;
     }
     if (mode !== 'anytls' && mode !== 'wss_relay' && mode !== 'standard') {
         clearCatEgressCheckState();
@@ -2852,7 +3063,7 @@ $('#network-goto-egress')?.addEventListener('click', () => {
     openEgressPage();
 });
 
-async function probeCatRelayProfile(explicitGateway = '', { silent = false } = {}) {
+async function probeCatRelayProfile(explicitGateway = '', { silent = false, fresh = false, preserveOnError = false } = {}) {
     if (!token) return null;
     if (!silent) {
         const badge = $('#cat-egress-seat-badge');
@@ -2861,11 +3072,20 @@ async function probeCatRelayProfile(explicitGateway = '', { silent = false } = {
     }
     try {
         const gw = explicitGateway.trim();
-        const query = gw ? ('?gateway_url=' + encodeURIComponent(gw)) : '';
-        const res = await api('/api/cat-relay/profile' + query);
+        const params = new URLSearchParams();
+        if (gw) params.set('gateway_url', gw);
+        if (fresh) params.set('fresh', 'true');
+        const qs = params.toString();
+        const res = await api('/api/cat-relay/profile' + (qs ? ('?' + qs) : ''));
+        if (preserveOnError && !res?.ok && res?.mode === 'error' && catEgressProfile?.ok) {
+            return catEgressProfile;
+        }
         renderCatEgressProfile(res);
         return res;
     } catch (error) {
+        if (preserveOnError && catEgressProfile?.ok) {
+            return catEgressProfile;
+        }
         const errProfile = { ok: false, mode: 'error', error: error.message };
         renderCatEgressProfile(errProfile);
         return errProfile;
@@ -2974,15 +3194,17 @@ async function loadCatRelaySettings(probeRegions = true, { silent = false } = {}
             if (cfg.ready) {
                 await Promise.all([
                     probeCatRelaySettingsRegions(),
-                    probeCatRelayProfile('', { silent: silentRefresh }),
+                    probeCatRelayProfile('', { silent: silentRefresh, fresh: currentPage === 'egress' }),
                     summaryPromise,
                 ]);
                 const activeRegion = resolveCatEgressRegionKey();
                 if (catEgressLastCheckRegion && activeRegion !== catEgressLastCheckRegion) {
                     clearCatEgressCheckState();
                 }
+                syncCatEgressPoll();
                 if (currentPage === 'egress') maybeAutoProbeCatEgress();
             } else {
+                stopCatEgressPoll();
                 renderCatRelayRegionsPills({ ok: false, configured: false, error: '尚未配置全局 CAT 凭据' });
                 renderCatEgressProfile({ ok: false, mode: 'unconfigured', error: '尚未配置全局 CAT API Key' });
                 await summaryPromise;
@@ -4000,7 +4222,10 @@ function showPage(tab, focus = false, fromHost = false, traceReturn = false) {
     const origin = guestOrigin();
     if (currentPage === 'models') maskLocalKey();
     if (currentPage === 'terminal') window.modelcatTerminal?.onHide?.();
-    if (currentPage === 'egress' && tab !== 'egress') clearCatEgressProxyWarmupTimer();
+    if (currentPage === 'egress' && tab !== 'egress') {
+        clearCatEgressProxyWarmupTimer();
+        stopCatEgressPoll();
+    }
     if (currentPage === 'network') {
         setCatRelayKeyVisible(false);
         closeCatNodeBindingPanel();
@@ -4042,6 +4267,7 @@ function showPage(tab, focus = false, fromHost = false, traceReturn = false) {
         clearCatEgressProxyWarmupTimer();
         void loadCatRelaySettings(true, { silent: Boolean(catEgressProfile) });
         void loadStandaloneEgressProxyStatus();
+        syncCatEgressPoll();
     }
     if (tab === 'local') {
         window.modelcatLauncher?.onShow();
@@ -4554,7 +4780,13 @@ function triggerCatAutoRefreshIfActive() {
 }
 window.addEventListener('focus', triggerCatAutoRefreshIfActive);
 document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') triggerCatAutoRefreshIfActive();
+    if (document.visibilityState === 'visible') {
+        triggerCatAutoRefreshIfActive();
+        syncCatEgressPoll();
+        if (shouldPollCatEgress()) void pollCatEgressProfileOnce();
+    } else {
+        stopCatEgressPoll();
+    }
 });
 setInterval(triggerCatAutoRefreshIfActive, 60_000);
 
@@ -4568,8 +4800,10 @@ if (embedded) {
             parent.postMessage({ type: 'arrival-visible' }, '*');
             if (message.focus && currentPage === 'overview') $('#page-title').focus({ preventScroll: true });
             triggerCatAutoRefreshIfActive();
+            syncCatEgressPoll();
         } else if (message?.type === 'workspace-hidden') {
             workspaceHidden = true;
+            stopCatEgressPoll();
             maskLocalKey();
             setUnlockTokenVisible(false);
             setCatRelayKeyVisible(false);

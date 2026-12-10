@@ -396,6 +396,7 @@ async fn host_cat_relay_profile(
     region: Option<String>,
     seat_id: Option<String>,
     gateway_url: Option<String>,
+    fresh: Option<bool>,
 ) -> std::result::Result<serde_json::Value, String> {
     if window.label() != "main" {
         return Err("请在 ModelCat 主窗口查询 CAT 专属出口状态".into());
@@ -416,6 +417,9 @@ async fn host_cat_relay_profile(
             .filter(|s| !s.is_empty())
         {
             pairs.append_pair("gateway_url", gw);
+        }
+        if fresh == Some(true) {
+            pairs.append_pair("fresh", "true");
         }
     }
     let path = match url.query() {

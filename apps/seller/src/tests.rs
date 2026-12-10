@@ -10003,13 +10003,20 @@ fn software_update_egress_autoprobing_and_launcher_memory_ui_invariants() {
     assert!(launcher_js.contains("data?.last_models"));
     assert!(launcher_js.contains("rememberedModels"));
 
-    // 4. Silent egress re-entry refresh preserves 60s check cache when target/config/region are unchanged.
+    // 4. Silent egress re-entry refresh preserves 60s check cache when target/config/region are unchanged,
+    //    and supports fresh-bypass 30s live traffic polling + Warm-Neutral progress bar row.
     assert!(desktop_js.contains("loadHostCatRelaySettings(true, { silent: hostCatRelayLoaded })"));
-    assert!(desktop_js.contains("probeHostCatRelayProfile('', { silent: silentRefresh })"));
+    assert!(desktop_js.contains("probeHostCatRelayProfile('', { silent: silentRefresh, fresh: page === 'egress' })"));
     assert!(desktop_js.contains("hostEgressCheckFingerprint"));
-    assert!(index_html.contains("probeCatRelayProfile(explicitGateway = '', { silent = false } = {})"));
-    assert!(index_html.contains("probeCatRelayProfile('', { silent: silentRefresh })"));
+    assert!(desktop_js.contains("HOST_EGRESS_POLL_INTERVAL_MS = 30_000"));
+    assert!(desktop_js.contains("renderHostEgressTraffic"));
+    assert!(vm_html.contains("host-egress-traffic-row"));
+    assert!(index_html.contains("probeCatRelayProfile(explicitGateway = '', { silent = false, fresh = false, preserveOnError = false } = {})"));
+    assert!(index_html.contains("probeCatRelayProfile('', { silent: silentRefresh, fresh: currentPage === 'egress' })"));
     assert!(index_html.contains("catEgressCheckFingerprint"));
+    assert!(index_html.contains("CAT_EGRESS_POLL_INTERVAL_MS = 30_000"));
+    assert!(index_html.contains("renderCatEgressTraffic"));
+    assert!(index_html.contains("cat-egress-traffic-row"));
 
     // 5. Narrow connection cards reset flex-basis on column flip, span full-width toolbar border-top,
     //    and avoid stranded leading middle-dot separators when metadata wraps.

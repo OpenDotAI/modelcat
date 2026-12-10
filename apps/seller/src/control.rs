@@ -1180,6 +1180,18 @@ struct CatRelayProfileQuery {
     region: Option<String>,
     seat_id: Option<String>,
     gateway_url: Option<String>,
+    #[serde(default)]
+    fresh: Option<String>,
+}
+
+fn is_truthy_query_flag(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_some_and(|v| {
+        matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+    })
+}
+
+fn no_store_json(body: Value) -> Response {
+    ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
 
 async fn cat_relay_profile(
@@ -1187,10 +1199,11 @@ async fn cat_relay_profile(
     Query(query): Query<CatRelayProfileQuery>,
 ) -> Response {
     use crate::singbox_engine::{
-        detect_existing_tun_conflict, fetch_egress_profile, find_singbox_binary, EgressAuth,
-        EgressProfileError, EgressProfileOutcome,
+        detect_existing_tun_conflict, fetch_egress_profile_with_options, find_singbox_binary,
+        EgressAuth, EgressProfileError, EgressProfileOutcome,
     };
 
+    let fresh = is_truthy_query_flag(query.fresh.as_deref());
     let singbox_ready = find_singbox_binary().is_some();
     let tun_conflict = detect_existing_tun_conflict();
     let cfg = app.config.read().await.clone();
@@ -1205,14 +1218,13 @@ async fn cat_relay_profile(
         Some(raw) => match crate::cat_relay::validate_gateway_url(raw) {
             Ok(normalized) => normalized,
             Err(reason) => {
-                return Json(json!({
+                return no_store_json(json!({
                     "ok": false,
                     "mode": "unconfigured",
                     "error": reason,
                     "singbox_ready": singbox_ready,
                     "tun_conflict": tun_conflict,
-                }))
-                .into_response();
+                }));
             }
         },
         None => default_gateway,
@@ -1221,14 +1233,13 @@ async fn cat_relay_profile(
     let (token, node_id) = match app.resolve_cat_relay_auth(&target_gateway, None, None).await {
         Ok(creds) => creds,
         Err(_) => {
-            return Json(json!({
+            return no_store_json(json!({
                 "ok": false,
                 "mode": "unconfigured",
                 "error": "未配置 CAT 网关或鉴权 Key",
                 "singbox_ready": singbox_ready,
                 "tun_conflict": tun_conflict,
-            }))
-            .into_response();
+            }));
         }
     };
 
@@ -1241,15 +1252,16 @@ async fn cat_relay_profile(
         None => EgressAuth::Bearer(token),
     };
 
-    match fetch_egress_profile(
+    match fetch_egress_profile_with_options(
         &target_gateway,
         &auth,
         query.region.as_deref(),
         query.seat_id.as_deref(),
+        fresh,
     )
     .await
     {
-        Ok(EgressProfileOutcome::AnyTls(p)) => Json(json!({
+        Ok(EgressProfileOutcome::AnyTls(p)) => no_store_json(json!({
             "ok": true,
             "mode": "anytls",
             "seat_id": p.seat_id,
@@ -1269,15 +1281,13 @@ async fn cat_relay_profile(
             "provisioned": p.provisioned,
             "singbox_ready": singbox_ready,
             "tun_conflict": tun_conflict,
-        }))
-        .into_response(),
-        Ok(EgressProfileOutcome::WssRelayFallback) => Json(json!({
+        })),
+        Ok(EgressProfileOutcome::WssRelayFallback) => no_store_json(json!({
             "ok": true,
             "mode": "wss_relay",
             "singbox_ready": singbox_ready,
             "tun_conflict": tun_conflict,
-        }))
-        .into_response(),
+        })),
         Err(EgressProfileError::NodeUnavailable { code, message }) => {
             app.cat_relays.invalidate_region(
                 &target_gateway,
@@ -1292,7 +1302,7 @@ async fn cat_relay_profile(
             };
             tracing::warn!(error_code = %error_code, detail = %message, "CAT egress profile node unavailable");
             let user_error = crate::cat_relay::sanitize_egress_user_error(&message);
-            Json(json!({
+            no_store_json(json!({
                 "ok": false,
                 "mode": "offline",
                 "error_code": error_code,
@@ -1300,7 +1310,6 @@ async fn cat_relay_profile(
                 "singbox_ready": singbox_ready,
                 "tun_conflict": tun_conflict,
             }))
-            .into_response()
         }
         Err(EgressProfileError::SeatForbidden { code, message, .. }) => {
             if let Ok(Some(ref sid)) =
@@ -1321,7 +1330,7 @@ async fn cat_relay_profile(
                 detail = %message,
                 "CAT egress profile seat forbidden"
             );
-            Json(json!({
+            no_store_json(json!({
                 "ok": false,
                 "mode": "suspended",
                 "error_code": code,
@@ -1329,32 +1338,29 @@ async fn cat_relay_profile(
                 "singbox_ready": singbox_ready,
                 "tun_conflict": tun_conflict,
             }))
-            .into_response()
         }
         Err(err @ EgressProfileError::AuthFailed { .. }) => {
             tracing::warn!(detail = %err, "CAT egress profile auth failed");
             app.cat_relays
                 .invalidate_region(&target_gateway, &token_for_cache, None);
             app.proxy_clients.clear_canaries();
-            Json(json!({
+            no_store_json(json!({
                 "ok": false,
                 "mode": "error",
                 "error": crate::cat_relay::sanitize_egress_user_error(&err.to_string()),
                 "singbox_ready": singbox_ready,
                 "tun_conflict": tun_conflict,
             }))
-            .into_response()
         }
         Err(other) => {
             tracing::warn!(detail = %other, "CAT egress profile probe failed");
-            Json(json!({
+            no_store_json(json!({
                 "ok": false,
                 "mode": "error",
                 "error": crate::cat_relay::sanitize_egress_user_error(&other.to_string()),
                 "singbox_ready": singbox_ready,
                 "tun_conflict": tun_conflict,
             }))
-            .into_response()
         }
     }
 }
@@ -4697,8 +4703,7 @@ mod compatibility_tests {
                         State(app.clone()),
                         Query(CatRelayProfileQuery {
                             region: Some("kr".into()),
-                            seat_id: None,
-                            gateway_url: None,
+                            ..Default::default()
                         }),
                     )
                     .await;
@@ -4824,7 +4829,7 @@ mod compatibility_tests {
                         Query(CatRelayProfileQuery {
                             region: Some("jp".into()),
                             seat_id: Some("es_paid_7".into()),
-                            gateway_url: None,
+                            ..Default::default()
                         }),
                     )
                     .await;
@@ -4865,7 +4870,7 @@ mod compatibility_tests {
                         Query(CatRelayProfileQuery {
                             region: Some("jp".into()),
                             seat_id: Some("es_paid_7".into()),
-                            gateway_url: None,
+                            ..Default::default()
                         }),
                     )
                     .await;
@@ -4889,8 +4894,7 @@ mod compatibility_tests {
                         State(app.clone()),
                         Query(CatRelayProfileQuery {
                             region: Some("jp".into()),
-                            seat_id: None,
-                            gateway_url: None,
+                            ..Default::default()
                         }),
                     )
                     .await;
@@ -4940,8 +4944,7 @@ mod compatibility_tests {
                         State(app.clone()),
                         Query(CatRelayProfileQuery {
                             region: Some("jp".into()),
-                            seat_id: None,
-                            gateway_url: None,
+                            ..Default::default()
                         }),
                     )
                     .await;
@@ -4960,6 +4963,141 @@ mod compatibility_tests {
                             .contains("API Key"),
                         "401 should guide user to check API Key: {prof_401_json}"
                     );
+
+                    app.shutdown_cat_relays();
+                    gw_server.abort();
+                });
+        });
+    }
+
+    #[test]
+    fn cat_relay_profile_fresh_bypasses_cache_and_returns_live_traffic_updates() {
+        use axum::routing::get as axum_get;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        crate::testenv::with_temp_data_dir("modelcat-cat-relay-profile-fresh", || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let used_counter = Arc::new(AtomicU64::new(128_849_019)); // ~0.12 GiB
+                    let seen_cache_headers = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+                    let used_c = Arc::clone(&used_counter);
+                    let seen_h = Arc::clone(&seen_cache_headers);
+
+                    let gw_app = Router::new().route(
+                        "/market/api/egress/profile",
+                        axum_get(move |headers: axum::http::HeaderMap| {
+                            let used_c = Arc::clone(&used_c);
+                            let seen_h = Arc::clone(&seen_h);
+                            async move {
+                                let cc = headers
+                                    .get(axum::http::header::CACHE_CONTROL)
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(str::to_owned);
+                                seen_h.lock().unwrap().push(cc);
+                                let used = used_c.load(Ordering::SeqCst);
+                                (
+                                    StatusCode::OK,
+                                    Json(json!({
+                                        "mode": "anytls",
+                                        "seat_id": "es_live_1",
+                                        "node_id": "en_live_1",
+                                        "region": "jp",
+                                        "ip_type": "isp",
+                                        "tier": "shared",
+                                        "node_status": "online",
+                                        "quota_bytes": 107_374_182_400_i64,
+                                        "bonus_quota_bytes": 0_i64,
+                                        "used_bytes": used,
+                                        "bandwidth_mbps": 100,
+                                        "expires_at": "2027-01-09T00:00:00Z",
+                                        "seat_status": "active",
+                                        "provisioned": true,
+                                        "anytls": {
+                                            "server": "jp.example.net",
+                                            "server_port": 8443,
+                                            "sni": "jp.example.net",
+                                            "username": "u_live",
+                                            "password": "SECRET_LIVE_NEVER_LEAK",
+                                            "insecure": false
+                                        },
+                                        "rules": { "ai_processes": [], "ai_domains": [] },
+                                        "fallback_wss_relay": false
+                                    })),
+                                )
+                            }
+                        }),
+                    );
+                    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let gw_addr = gw_listener.local_addr().unwrap();
+                    let gw_url = format!("http://{gw_addr}");
+                    let gw_server = tokio::spawn(async move {
+                        let _ = axum::serve(gw_listener, gw_app).await;
+                    });
+
+                    let app = App::open_for_mode(false).await.unwrap();
+                    {
+                        let mut cfg = app.config.write().await;
+                        cfg.cat_relay.gateway_url = gw_url.clone();
+                    }
+                    keychain::set(
+                        crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF,
+                        "sk-test-live-traffic-123456",
+                    )
+                    .unwrap();
+
+                    // First poll without fresh -> returns Cache-Control: no-store to client and initial used_bytes.
+                    let resp1 = cat_relay_profile(
+                        State(app.clone()),
+                        Query(CatRelayProfileQuery::default()),
+                    )
+                    .await;
+                    assert_eq!(
+                        resp1
+                            .headers()
+                            .get(axum::http::header::CACHE_CONTROL)
+                            .and_then(|v| v.to_str().ok()),
+                        Some("no-store")
+                    );
+                    let body1: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(resp1.into_body(), 16384).await.unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(body1["used_bytes"], 128_849_019);
+                    assert_eq!(body1["quota_bytes"], 107_374_182_400_i64);
+                    assert_eq!(body1["bandwidth_mbps"], 100);
+                    assert_eq!(body1["expires_at"], "2027-01-09T00:00:00Z");
+
+                    // Second poll with fresh=true -> forwards Cache-Control: no-cache upstream & pulls updated used_bytes.
+                    used_counter.store(13_314_398_618, Ordering::SeqCst); // ~12.4 GiB
+                    let resp2 = cat_relay_profile(
+                        State(app.clone()),
+                        Query(CatRelayProfileQuery {
+                            fresh: Some("true".into()),
+                            ..Default::default()
+                        }),
+                    )
+                    .await;
+                    assert_eq!(
+                        resp2
+                            .headers()
+                            .get(axum::http::header::CACHE_CONTROL)
+                            .and_then(|v| v.to_str().ok()),
+                        Some("no-store")
+                    );
+                    let body2: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(resp2.into_body(), 16384).await.unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(body2["used_bytes"], 13_314_398_618_i64);
+                    assert_eq!(body2["bonus_quota_bytes"], 0);
+
+                    let headers_log = seen_cache_headers.lock().unwrap().clone();
+                    assert_eq!(headers_log.len(), 2);
+                    assert_eq!(headers_log[0], None);
+                    assert_eq!(headers_log[1].as_deref(), Some("no-cache"));
 
                     app.shutdown_cat_relays();
                     gw_server.abort();

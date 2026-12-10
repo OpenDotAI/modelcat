@@ -146,6 +146,21 @@
                     <span id="host-egress-telemetry" class="egress-telemetry-text" hidden></span>
                 </div>
             </div>
+            <div class="egress-kv-row egress-traffic-row" id="host-egress-traffic-row" hidden>
+                <span class="egress-kv-label">流量</span>
+                <div class="egress-kv-value egress-traffic-value">
+                    <div class="egress-traffic-head">
+                        <span class="egress-traffic-primary">
+                            <span id="host-egress-traffic-usage" class="egress-traffic-usage"></span>
+                            <span id="host-egress-traffic-pct" class="egress-traffic-pct"></span>
+                        </span>
+                        <span id="host-egress-traffic-meta" class="egress-traffic-meta" hidden></span>
+                    </div>
+                    <div class="egress-traffic-track" role="progressbar" id="host-egress-traffic-bar" aria-label="防封专线流量使用进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                        <div id="host-egress-traffic-fill" class="egress-traffic-fill" data-tone="ok"></div>
+                    </div>
+                </div>
+            </div>
             <div class="egress-kv-row" id="host-cat-regions-block" hidden>
                 <span class="egress-kv-label">节点</span>
                 <div class="egress-kv-value">

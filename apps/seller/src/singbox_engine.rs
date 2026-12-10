@@ -359,6 +359,19 @@ pub async fn fetch_egress_profile(
     region_opt: Option<&str>,
     seat_id_opt: Option<&str>,
 ) -> std::result::Result<EgressProfileOutcome, EgressProfileError> {
+    fetch_egress_profile_with_options(gateway_url, auth, region_opt, seat_id_opt, false).await
+}
+
+/// Same as [`fetch_egress_profile`], with an optional `fresh` flag that attaches
+/// `Cache-Control: no-cache` / `Pragma: no-cache` headers so live UI traffic polling
+/// bypasses any intermediate HTTP caches.
+pub async fn fetch_egress_profile_with_options(
+    gateway_url: &str,
+    auth: &EgressAuth,
+    region_opt: Option<&str>,
+    seat_id_opt: Option<&str>,
+    fresh: bool,
+) -> std::result::Result<EgressProfileOutcome, EgressProfileError> {
     let url = build_egress_profile_url(gateway_url, region_opt, seat_id_opt)?;
 
     // Dial CAT directly with `.no_proxy()` so credentials and profile probes never
@@ -370,6 +383,11 @@ pub async fn fetch_egress_profile(
         .build()
         .map_err(|e| EgressProfileError::Transport(format!("failed building HTTP client: {e}")))?;
     let mut req = client.get(url);
+    if fresh {
+        req = req
+            .header(reqwest::header::CACHE_CONTROL, "no-cache")
+            .header(reqwest::header::PRAGMA, "no-cache");
+    }
 
     match auth {
         EgressAuth::Bearer(token) => {
