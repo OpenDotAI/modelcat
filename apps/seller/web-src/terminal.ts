@@ -38,6 +38,8 @@ interface TerminalRuntimeCallbacks extends TerminalCallbacks {
 interface TerminalSession extends TerminalSessionSummary {
     tool_kind?: string;
     model_id?: string | null;
+    cross_pool_auto?: boolean;
+    pinned_canonical_id?: string | null;
     proxy_tier?: string;
     proxy_region?: string;
     unread_since?: string | number | null;
@@ -992,6 +994,8 @@ function initTerminal(): void {
                 tool: s.tool_kind,
                 cwd: s.cwd,
                 model_id: s.model_id || null,
+                cross_pool_auto: Boolean(s.cross_pool_auto),
+                pinned_canonical_id: s.pinned_canonical_id || null,
                 proxy_enabled: Boolean(s.proxy_enabled),
                 cols: tab.term?.cols || 120,
                 rows: tab.term?.rows || 36,

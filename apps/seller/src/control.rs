@@ -2830,8 +2830,34 @@ fn resolve_launcher_target(
             };
         };
         if let Some((scope, bare)) =
-            connections::resolve_launcher_scope_and_model(raw, expected_wire)
+            connections::resolve_launcher_auto_target(raw, expected_wire)
         {
+            if connections::is_readable_alias_prefix(&bare)
+                || connections::is_model_id(&bare)
+                || bare.starts_with("pool/")
+            {
+                return crate::embedded_terminal::LaunchTargetOverride {
+                    base_url: base_url.to_owned(),
+                    model: normalized,
+                    auto_split_scope: false,
+                    force_pin_claude_helpers: true,
+                };
+            }
+            // When 2+ paid CAT connections compete for the same model at potentially different
+            // rates, `CatSlug(slug)` selects a specific billing account — preserve its locked
+            // scope so `/r/auto` never silently bills a different paid connection/rate.
+            if matches!(scope, connections::RouteScope::CatSlug(_)) {
+                let locked_bare = connections::resolve_launcher_scope_and_model(raw, expected_wire)
+                    .map(|(_, b)| b)
+                    .unwrap_or(bare);
+                let clean_base = base_url.trim_end_matches('/');
+                return crate::embedded_terminal::LaunchTargetOverride {
+                    base_url: format!("{clean_base}{}", scope.path_prefix()),
+                    model: Some(locked_bare),
+                    auto_split_scope: false,
+                    force_pin_claude_helpers: false,
+                };
+            }
             let pin_helpers = matches!(
                 scope,
                 connections::RouteScope::My
@@ -2857,19 +2883,29 @@ fn resolve_launcher_target(
                 force_pin_claude_helpers: false,
             };
         }
-        let (auto_base, auto_model) =
-            crate::agy_launcher::apply_cross_pool_auto_scope(base_url, Some(raw));
         let is_paid_cat = raw.starts_with("cat/")
             && !raw
                 .strip_prefix("cat/")
                 .and_then(|rest| rest.split_once('/'))
                 .is_some_and(|(_, tail)| tail.starts_with("my/"));
-        let pin_helpers = !is_paid_cat;
+        // If an explicit paid `cat/...` alias did not resolve to any currently saved connection
+        // (for example, a disambiguated paid account `cat/alpha/g` was deleted before restart),
+        // fail closed on its locked scope instead of rewriting to `/r/auto` and billing another account.
+        if is_paid_cat {
+            return crate::embedded_terminal::LaunchTargetOverride {
+                base_url: base_url.to_owned(),
+                model: normalized,
+                auto_split_scope: true,
+                force_pin_claude_helpers: false,
+            };
+        }
+        let (auto_base, auto_model) =
+            crate::agy_launcher::apply_cross_pool_auto_scope(base_url, Some(raw));
         return crate::embedded_terminal::LaunchTargetOverride {
             base_url: auto_base,
             model: auto_model,
             auto_split_scope: false,
-            force_pin_claude_helpers: pin_helpers,
+            force_pin_claude_helpers: true,
         };
     }
     let normalized = normalize_launcher_model(model, expected_wire);
@@ -2884,6 +2920,17 @@ fn resolve_launcher_target(
     if let Some((scope, bare)) =
         connections::resolve_launcher_scope_and_model(raw, expected_wire)
     {
+        if connections::is_readable_alias_prefix(&bare)
+            || connections::is_model_id(&bare)
+            || bare.starts_with("pool/")
+        {
+            return crate::embedded_terminal::LaunchTargetOverride {
+                base_url: base_url.to_owned(),
+                model: normalized,
+                auto_split_scope: false,
+                force_pin_claude_helpers: true,
+            };
+        }
         let clean_base = base_url.trim_end_matches('/');
         return crate::embedded_terminal::LaunchTargetOverride {
             base_url: format!("{clean_base}{}", scope.path_prefix()),
@@ -2942,7 +2989,7 @@ async fn launcher_agy_launch(
     let model = normalize_launcher_model(req.model.as_deref(), "gemini");
     let target = resolve_launcher_target(
         &base_url,
-        model.as_deref(),
+        req.model.as_deref(),
         "gemini",
         req.cross_pool_auto.unwrap_or(false),
     );
@@ -3015,7 +3062,7 @@ async fn launcher_codex_launch(
     let model = normalize_launcher_model(req.model.as_deref(), "responses");
     let target = resolve_launcher_target(
         &base_url,
-        model.as_deref(),
+        req.model.as_deref(),
         "responses",
         req.cross_pool_auto.unwrap_or(false),
     );
@@ -3089,7 +3136,7 @@ async fn launcher_claude_launch(
     let model = normalize_launcher_model(req.model.as_deref(), "messages");
     let target = resolve_launcher_target(
         &base_url,
-        model.as_deref(),
+        req.model.as_deref(),
         "messages",
         req.cross_pool_auto.unwrap_or(false),
     );
@@ -3484,6 +3531,8 @@ struct CreateTerminalInput {
     rows: Option<u16>,
     #[serde(default)]
     cross_pool_auto: Option<bool>,
+    #[serde(default)]
+    pinned_canonical_id: Option<String>,
 }
 
 async fn terminal_sessions_create(
@@ -3550,19 +3599,62 @@ async fn terminal_sessions_create(
         TerminalToolKind::Agy => Some("gemini"),
         TerminalToolKind::Shell => None,
     };
+    let requested_pinned_canonical = input
+        .pinned_canonical_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(ref cid) = requested_pinned_canonical {
+        if !connections::canonical_cat_route_exists(cid) {
+            return terminal_error_response(TerminalError::InvalidInput(
+                "原付费 CAT 连接或模型已移除，无法沿原计费账号重启；请从启动器重新选择模型".into(),
+            ));
+        }
+    }
+    let cross_pool_auto = input.cross_pool_auto.unwrap_or(false);
+    let resolve_model_ref = requested_pinned_canonical
+        .as_deref()
+        .or(input.model_id.as_deref());
     let launch_override = expected_wire.map(|wire| {
         resolve_launcher_target(
             &base_url,
-            input.model_id.as_deref(),
+            resolve_model_ref,
             wire,
-            input.cross_pool_auto.unwrap_or(false),
+            cross_pool_auto,
         )
+    });
+    let effective_cross_pool_auto = expected_wire.is_some()
+        && cross_pool_auto
+        && launch_override
+            .as_ref()
+            .is_some_and(|o| o.base_url.ends_with("/r/auto"));
+    let pinned_canonical_id = requested_pinned_canonical.or_else(|| {
+        if effective_cross_pool_auto {
+            return None;
+        }
+        let wire = expected_wire?;
+        let raw = input.model_id.as_deref()?.trim();
+        let (scope, _) = connections::resolve_launcher_scope_and_model(raw, wire)?;
+        if !matches!(
+            scope,
+            connections::RouteScope::Cat | connections::RouteScope::CatSlug(_)
+        ) {
+            return None;
+        }
+        if connections::is_model_id(raw) {
+            Some(raw.to_owned())
+        } else {
+            connections::resolve_readable_alias(raw, Some(wire))
+        }
     });
     let spec = CreateTerminalSpec {
         tool_kind: input.tool,
         cwd: cwd_path,
         title: input.title,
         model_id: input.model_id,
+        cross_pool_auto: effective_cross_pool_auto,
+        pinned_canonical_id,
         launch_override,
         extra_args: input.extra_args,
         cols: input.cols.unwrap_or(DEFAULT_COLS),

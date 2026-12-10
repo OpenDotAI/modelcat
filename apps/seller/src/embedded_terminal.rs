@@ -133,6 +133,10 @@ pub struct TerminalSessionSummary {
     pub tool_kind: TerminalToolKind,
     pub cwd: String,
     pub model_id: Option<String>,
+    #[serde(default)]
+    pub cross_pool_auto: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_canonical_id: Option<String>,
     pub created_at: String,
     pub status: String,
     pub exit_code: Option<i32>,
@@ -158,6 +162,8 @@ pub struct CreateTerminalSpec {
     pub cwd: PathBuf,
     pub title: Option<String>,
     pub model_id: Option<String>,
+    pub cross_pool_auto: bool,
+    pub pinned_canonical_id: Option<String>,
     pub launch_override: Option<LaunchTargetOverride>,
     pub extra_args: Vec<String>,
     pub cols: u16,
@@ -269,6 +275,8 @@ pub struct TerminalSession {
     pub tool_kind: TerminalToolKind,
     pub cwd: String,
     pub model_id: Option<String>,
+    pub cross_pool_auto: bool,
+    pub pinned_canonical_id: Option<String>,
     pub created_at: DateTime<Utc>,
     pub proxy_enabled: bool,
     pub proxy_url: Option<String>,
@@ -318,6 +326,8 @@ impl TerminalSession {
             tool_kind: self.tool_kind,
             cwd: self.cwd.clone(),
             model_id: self.model_id.clone(),
+            cross_pool_auto: self.cross_pool_auto,
+            pinned_canonical_id: self.pinned_canonical_id.clone(),
             created_at: self.created_at.to_rfc3339(),
             status,
             exit_code,
@@ -740,6 +750,8 @@ impl EmbeddedTerminalManager {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
+            cross_pool_auto: spec.cross_pool_auto,
+            pinned_canonical_id: spec.pinned_canonical_id.clone(),
             created_at: now,
             proxy_enabled: spec.proxy_enabled,
             proxy_url: if spec.proxy_enabled {
@@ -1348,6 +1360,8 @@ mod tests {
             cwd: dir.to_path_buf(),
             title: None,
             model_id: Some("my/gpt-5.4".into()),
+            cross_pool_auto: false,
+            pinned_canonical_id: None,
             launch_override: None,
             extra_args: vec![],
             cols: 80,
@@ -1697,6 +1711,31 @@ mod tests {
         assert!(!mgr.consume_ws_ticket("other-session", &ticket));
         assert!(mgr.consume_ws_ticket(&s.id, &ticket));
         assert!(!mgr.consume_ws_ticket(&s.id, &ticket));
+
+        mgr.shutdown_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_summary_preserves_cross_pool_auto_for_restarts() {
+        let dir = temp_dir("auto_restart");
+        let mgr = EmbeddedTerminalManager::new();
+        let mut spec = base_spec(&dir, TerminalToolKind::Codex);
+        spec.cross_pool_auto = true;
+        let resolved = ResolvedPtyCommand {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "sleep 10".into()],
+            cwd: dir.clone(),
+            env_set: BTreeMap::new(),
+            env_remove: vec![],
+        };
+        let summary = mgr.create_session_with_command(spec, resolved).unwrap();
+        assert!(summary.cross_pool_auto, "created summary must preserve cross_pool_auto");
+        let listed = mgr.list_sessions();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].cross_pool_auto, "listed summary must preserve cross_pool_auto");
+        let json = serde_json::to_value(&listed[0]).unwrap();
+        assert_eq!(json["cross_pool_auto"], true);
 
         mgr.shutdown_all();
         let _ = std::fs::remove_dir_all(&dir);

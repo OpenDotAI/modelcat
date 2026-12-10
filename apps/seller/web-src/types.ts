@@ -215,6 +215,8 @@ export interface TerminalSessionSummary {
   tool?: string;
   cwd?: string;
   model?: string;
+  cross_pool_auto?: boolean;
+  pinned_canonical_id?: string | null;
   status?: string;
   state?: string;
   exit_code?: number | null;

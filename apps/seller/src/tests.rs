@@ -10079,6 +10079,18 @@ fn literal_cat_prefixed_local_model_and_slashed_cat_model_route_scopes_never_mis
                 );
                 assert!(!literal_plan.base_url.contains("/r/cat"));
 
+                // Pinned selection of literal local model `pin/local-custom/cat/main/g` must ALSO
+                // stay unscoped so neither `/r/pin/...` nor `/r/auto` rejects the literal `cat/` prefix.
+                let pinned_literal_plan = preview_model("pin/local-custom/cat/main/g").await;
+                assert_eq!(pinned_literal_plan.base_url, "http://127.0.0.1:19701");
+                assert!(
+                    pinned_literal_plan
+                        .shell_command
+                        .contains("-m 'pin/local-custom/cat/main/g'"),
+                    "pinned literal cat/ model must stay unscoped: {}",
+                    pinned_literal_plan.shell_command
+                );
+
                 // 3. Preview for slashed paid CAT model `cat/openai/gpt-5` splits to `/r/cat` + `openai/gpt-5`
                 //    (never misrouted to `/r/cat/openai` + `gpt-5`).
                 let slashed_plan = preview_model("cat/openai/gpt-5").await;
@@ -10890,6 +10902,11 @@ fn readable_alias_hardening_guards_shadowing_toggle_stability_wires_and_url_safe
     );
     assert!(main_alias.starts_with("cat/main/g-"));
     assert_eq!(
+        aliases.auto_model_for_id(&cat_main.cat_model_id("r1")),
+        Some("g"),
+        "/r/auto must preserve real provider slug 'g' instead of disambiguated hash suffix"
+    );
+    assert_eq!(
         aliases.resolve("cat/main/g", Some("gemini")),
         None,
         "local model name cat/main/g must not resolve to CAT"
@@ -10900,6 +10917,11 @@ fn readable_alias_hardening_guards_shadowing_toggle_stability_wires_and_url_safe
         "direct pin alias must never be shadowed by another connection's literal model name"
     );
     assert!(work_pin.starts_with("pin/work/g-"));
+    assert_eq!(
+        aliases.auto_model_for_id(&local_work.model_id(0)),
+        Some("g"),
+        "/r/auto must preserve real local provider slug 'g' even when pin alias is disambiguated"
+    );
 
     // 2. Enabled + disabled CAT connections with same model BOTH get slugged so toggling never flips accounts.
     let cat_a = make_cat("cat-a", "CAT Alpha", true, vec![paid_row("ra", "gpt-6", "responses")]);
@@ -10912,6 +10934,20 @@ fn readable_alias_hardening_guards_shadowing_toggle_stability_wires_and_url_safe
     assert_eq!(
         toggle_aliases.alias_for_id(&cat_b.cat_model_id("rb")),
         Some("cat/beta/gpt-6")
+    );
+
+    // 3. Reserved URL segments (`v1`, `v1beta`, `r`, `auto`) must never become bare CAT scope slugs.
+    let cat_v1 = make_cat("cat-v1-id", "CAT V1", true, vec![paid_row("rv1", "gpt-6", "responses")]);
+    let cat_v2 = make_cat("cat-v2-id", "CAT V2", true, vec![paid_row("rv2", "gpt-6", "responses")]);
+    let reserved_aliases = compute_readable_aliases(&[cat_v1.clone(), cat_v2.clone()]);
+    let (v1_scope, _) = reserved_aliases
+        .scope_and_bare_for_id(&cat_v1.cat_model_id("rv1"))
+        .expect("CAT V1 must receive a valid disambiguated scope");
+    let v1_slug = v1_scope.strip_prefix("/r/cat/").unwrap();
+    assert_ne!(v1_slug, "v1", "CAT V1 must not use reserved slug 'v1'");
+    assert!(
+        crate::connections::is_valid_cat_scope_slug(v1_slug),
+        "generated CAT scope slug '{v1_slug}' must be accepted by router validator"
     );
     assert_eq!(toggle_aliases.resolve("cat/gpt-6", Some("responses")), None);
 

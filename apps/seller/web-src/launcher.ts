@@ -43,6 +43,7 @@ interface LauncherModel extends ConnectionModel {
     online?: boolean;
     route_scope?: string;
     bare_model?: string;
+    auto_model?: string;
 }
 
 interface LauncherConnection extends ConnectionItem {
@@ -106,6 +107,7 @@ interface ModelRouteMeta {
     routeKind: RouteKind;
     scopePrefix: string;
     bareModel: string;
+    autoModel?: string;
     pinned: boolean;
 }
 
@@ -684,8 +686,15 @@ function initLauncher(): void {
 
         const serverScope = String(modelObj?.route_scope || '').trim();
         const serverBare = String(modelObj?.bare_model || '').trim();
+        const serverAuto = String(modelObj?.auto_model || '').trim();
         if (serverScope && serverBare && isValidRouteScopePrefix(serverScope) && isValidBareModel(serverBare)) {
-            return { routeKind: kind, scopePrefix: serverScope, bareModel: serverBare, pinned: true };
+            return {
+                routeKind: kind,
+                scopePrefix: serverScope,
+                bareModel: serverBare,
+                autoModel: serverAuto && isValidBareModel(serverAuto) ? serverAuto : undefined,
+                pinned: true,
+            };
         }
 
         if (kind === 'pin') {
@@ -747,7 +756,13 @@ function initLauncher(): void {
                         && afterSlug.startsWith(expectedBare + '-')
                         && isValidBareModel(afterSlug)
                     ) {
-                        return { routeKind: 'cat_paid', scopePrefix: '/r/cat/' + slug, bareModel: afterSlug, pinned: true };
+                        return {
+                            routeKind: 'cat_paid',
+                            scopePrefix: '/r/cat/' + slug,
+                            bareModel: afterSlug,
+                            autoModel: isValidBareModel(expectedBare) ? expectedBare : undefined,
+                            pinned: true,
+                        };
                     }
                 }
                 if (isValidBareModel(rest)) {
@@ -884,6 +899,8 @@ function initLauncher(): void {
         if (!cleanOrigin || latestSnapshot?.scoped_route_prefixes !== true) {
             return { baseUrl: cleanOrigin, model: trimmed, pinned: fallbackPinned };
         }
+        const hasReservedScopedPrefix = (v: string): boolean =>
+            isPinnedClaudeModel(v) || v.startsWith('pool/') || v.startsWith('connection/');
         if (isCrossPoolAutoEffective() && latestSnapshot?.auto_route_prefix === true) {
             if (!trimmed) {
                 return { baseUrl: cleanOrigin + '/r/auto', model: '', pinned: false };
@@ -892,15 +909,22 @@ function initLauncher(): void {
                 return { baseUrl: cleanOrigin, model: trimmed, pinned: fallbackPinned };
             }
             if (routeMeta && typeof routeMeta === 'object') {
-                const bare = String(routeMeta.bareModel || trimmed).trim();
-                if (routeMeta.routeKind === 'local' && isPinnedClaudeModel(bare)) {
+                const bare = String(routeMeta.autoModel || routeMeta.bareModel || trimmed).trim();
+                if (hasReservedScopedPrefix(bare)) {
                     return { baseUrl: cleanOrigin, model: trimmed, pinned: fallbackPinned };
+                }
+                // Disambiguated paid CAT account (`/r/cat/<slug>`) stays locked to its chosen billing account/rate.
+                if (routeMeta.routeKind === 'cat_paid' && routeMeta.scopePrefix.startsWith('/r/cat/')) {
+                    const lockedBare = String(routeMeta.bareModel || trimmed).trim();
+                    if (isValidRouteScopePrefix(routeMeta.scopePrefix) && isValidBareModel(lockedBare) && !hasReservedScopedPrefix(lockedBare)) {
+                        return { baseUrl: cleanOrigin + routeMeta.scopePrefix, model: lockedBare, pinned: false };
+                    }
                 }
                 const pinHelpers = routeMeta.routeKind !== 'cat_paid';
                 if (isValidBareModel(bare)) {
                     return { baseUrl: cleanOrigin + '/r/auto', model: bare, pinned: pinHelpers };
                 }
-            } else if (isValidBareModel(trimmed) && !isPinnedClaudeModel(trimmed)) {
+            } else if (isValidBareModel(trimmed) && !hasReservedScopedPrefix(trimmed)) {
                 return { baseUrl: cleanOrigin + '/r/auto', model: trimmed, pinned: true };
             }
         }
@@ -910,7 +934,7 @@ function initLauncher(): void {
         if (routeMeta && typeof routeMeta === 'object') {
             const scopePrefix = String(routeMeta.scopePrefix || '').trim();
             const bare = String(routeMeta.bareModel || trimmed).trim();
-            if (scopePrefix && isValidRouteScopePrefix(scopePrefix) && isValidBareModel(bare)) {
+            if (scopePrefix && isValidRouteScopePrefix(scopePrefix) && isValidBareModel(bare) && !hasReservedScopedPrefix(bare)) {
                 return { baseUrl: cleanOrigin + scopePrefix, model: bare, pinned: Boolean(routeMeta.pinned) };
             }
             return { baseUrl: cleanOrigin, model: trimmed, pinned: Boolean(routeMeta.pinned) };
@@ -932,6 +956,7 @@ function initLauncher(): void {
             routeKind,
             scopePrefix: opt.dataset.scopePrefix || '',
             bareModel: opt.dataset.bareModel || opt.value || '',
+            autoModel: opt.dataset.autoModel || undefined,
             pinned: opt.dataset.pinned === '1',
         };
     }
@@ -1271,16 +1296,13 @@ function initLauncher(): void {
         const available = Boolean(embeddedProxyStatus?.available);
         const reason = String(embeddedProxyStatus?.egress_reason || '').trim().toLowerCase();
         const hasPolicyBlock = Boolean(reason && reason !== 'unconfigured');
-        const userWantsProxy = Boolean(
-            (userToggledEmbeddedProxy && embeddedProxyToggle?.checked)
-            || (!userToggledEmbeddedProxy && rememberedEmbeddedProxy === true)
-        );
+        const userWantsProxy = rememberedEmbeddedProxy === true;
         const show = !isRemoteTarget() && isEmbeddedTerminalSelected() && (available || hasPolicyBlock || userWantsProxy);
         if (embeddedProxyBox) embeddedProxyBox.hidden = !show;
         if (embeddedProxyToggle) {
             if (!show) {
                 embeddedProxyToggle.checked = false;
-            } else if (!userToggledEmbeddedProxy && typeof rememberedEmbeddedProxy === 'boolean') {
+            } else if (typeof rememberedEmbeddedProxy === 'boolean') {
                 embeddedProxyToggle.checked = rememberedEmbeddedProxy;
             }
         }
@@ -1300,6 +1322,11 @@ function initLauncher(): void {
             embeddedProxyBadge.hidden = false;
             embeddedProxyBadge.textContent = blockLabel;
             embeddedProxyBadge.dataset.state = 'warn';
+            embeddedProxyBadge.title = embeddedProxyStatus.note || '';
+            return;
+        }
+        if (!available) {
+            embeddedProxyBadge.hidden = true;
             embeddedProxyBadge.title = embeddedProxyStatus.note || '';
             return;
         }
@@ -2100,6 +2127,7 @@ function initLauncher(): void {
                 opt.dataset.routeKind = item.routeMeta.routeKind || 'local';
                 opt.dataset.scopePrefix = item.routeMeta.scopePrefix || '';
                 opt.dataset.bareModel = item.routeMeta.bareModel || item.value;
+                if (item.routeMeta.autoModel) opt.dataset.autoModel = item.routeMeta.autoModel;
                 opt.dataset.pinned = item.routeMeta.pinned ? '1' : '0';
             }
             return opt;
@@ -2412,7 +2440,17 @@ function initLauncher(): void {
                 callbacks.openEmbeddedTerminal?.(session);
             } catch (error: unknown) {
                 const err = asApiError(error);
-                const msg = '启动失败：' + errorMessage(error);
+                const rawErrMsg = errorMessage(error);
+                if (err.code === 'proxy_unavailable' || err.egress_reason) {
+                    embeddedProxyStatus = {
+                        available: false,
+                        egress_reason: err.egress_reason || 'unavailable',
+                        note: rawErrMsg,
+                    };
+                    renderEmbeddedProxyUi();
+                    void refreshEmbeddedProxyStatus();
+                }
+                const msg = '启动失败：' + rawErrMsg;
                 setStatus(msg, 'error', { code: err.code, egress_reason: err.egress_reason });
                 notify(msg);
             } finally {
@@ -2530,7 +2568,8 @@ function initLauncher(): void {
 
     embeddedProxyToggle?.addEventListener('change', () => {
         userToggledEmbeddedProxy = true;
-        persistLauncherPrefs({ embedded_proxy: Boolean(embeddedProxyToggle.checked) });
+        rememberedEmbeddedProxy = Boolean(embeddedProxyToggle.checked);
+        persistLauncherPrefs({ embedded_proxy: rememberedEmbeddedProxy });
     });
 
     terminalSelect?.addEventListener('change', () => {

@@ -1907,29 +1907,55 @@
         });
         if (updated?.ready) {
           const seq = ++catRelayLoadSeq;
-          let probeRes = null;
-          try {
-            probeRes = await api("/api/cat-relay/regions");
-          } catch (probeErr) {
-            probeRes = {
-              ok: false,
-              configured: true,
-              regions: [],
-              error: getErrorMessage(probeErr)
-            };
-          }
-          if (seq === catRelayLoadSeq) {
-            catRelayRegions = probeRes;
-            catRelayLoaded = true;
-            catRelayLoading = false;
-            renderDrawerCatStatusAndRegions();
-          }
-          if (probeRes?.ok) {
-            const count = Array.isArray(probeRes.regions) ? probeRes.regions.length : 0;
-            setDrawerCatQuickFeedback("✓ 已保存并验证通过 · 发现 " + count + " 个在线区域", "ok");
+          const hasBuyerKey = Boolean(updated.has_api_key || updated.token_source === "api_key");
+          const regionsPromise = api("/api/cat-relay/regions").catch((probeErr) => ({
+            ok: false,
+            configured: true,
+            regions: [],
+            error: getErrorMessage(probeErr)
+          }));
+          if (hasBuyerKey) {
+            let summary = null;
+            try {
+              summary = await api("/api/cat-platform/account-summary");
+            } catch (sumErr) {
+              summary = { configured: false, error: getErrorMessage(sumErr) };
+            }
+            const probeRes = await regionsPromise;
+            if (seq === catRelayLoadSeq) {
+              catRelayRegions = probeRes;
+              catRelayLoaded = true;
+              catRelayLoading = false;
+              renderDrawerCatStatusAndRegions();
+            }
+            const buyerVerified = Boolean(summary?.configured && (summary.balance_ok || summary.preferences_ok));
+            if (buyerVerified) {
+              if (probeRes?.ok) {
+                const count = Array.isArray(probeRes.regions) ? probeRes.regions.length : 0;
+                setDrawerCatQuickFeedback("✓ CAT 账号已连接 · 发现 " + count + " 个在线区域", "ok");
+              } else {
+                const regionReason = probeRes?.error || "防封专线区域探测暂不可用";
+                setDrawerCatQuickFeedback("✓ CAT 账号已连接（防封专线区域暂不可用：" + regionReason + "）", "ok");
+              }
+            } else {
+              const reason = summary?.error || "无法验证 CAT API Key，请检查密钥是否有效";
+              setDrawerCatQuickFeedback("已保存，但 CAT 账号校验未通过：" + reason, "error");
+            }
           } else {
-            const reason = probeRes?.error || "无法连通 CAT 网关";
-            setDrawerCatQuickFeedback("已保存，但鉴权校验失败：" + reason, "error");
+            const probeRes = await regionsPromise;
+            if (seq === catRelayLoadSeq) {
+              catRelayRegions = probeRes;
+              catRelayLoaded = true;
+              catRelayLoading = false;
+              renderDrawerCatStatusAndRegions();
+            }
+            if (probeRes?.ok) {
+              const count = Array.isArray(probeRes.regions) ? probeRes.regions.length : 0;
+              setDrawerCatQuickFeedback("✓ 已保存并验证通过 · 发现 " + count + " 个在线区域", "ok");
+            } else {
+              const reason = probeRes?.error || "无法连通 CAT 网关";
+              setDrawerCatQuickFeedback("已保存，但鉴权校验失败：" + reason, "error");
+            }
           }
         } else {
           catRelayRegions = {
