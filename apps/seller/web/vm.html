@@ -16,7 +16,7 @@
     document.documentElement.dataset.theme = resolved;
 })();
 </script>
-<link rel="stylesheet" href="workspace.css?v=ux36">
+<link rel="stylesheet" href="workspace.css?v=ux37">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <body class="workspace desktop" data-entry="loading">
 <aside class="sidebar" data-shell="host"></aside>
@@ -132,6 +132,7 @@
         <div id="host-egress-alert-bar" class="egress-alert-bar" hidden>
             <span id="host-egress-seat-summary" class="egress-alert-text">配置 CAT API Key 后自动启用防封专线</span>
             <button type="button" id="host-egress-goto-cat" class="egress-inline-link" hidden>前往 CAT 账号 →</button>
+            <a id="host-egress-action-link" class="egress-inline-link" href="https://token.opendot.pro/market?view=buyer&tab=egress" target="_blank" rel="noopener noreferrer" hidden></a>
         </div>
         <p id="host-egress-seat-conflict" class="host-egress-seat-conflict" role="note" hidden></p>
 
@@ -143,7 +144,10 @@
                         <span id="host-egress-seat-check" class="egress-exit-text" role="status" data-tone="muted">待检测</span>
                         <button type="button" id="host-egress-seat-check-btn" class="quiet-button icon-button egress-check-icon-btn" data-icon="refresh" aria-label="重新检测出口" title="重新检测出口" disabled></button>
                     </span>
-                    <span id="host-egress-telemetry" class="egress-telemetry-text" hidden></span>
+                    <span class="egress-telemetry-side" id="host-egress-telemetry-wrap" hidden>
+                        <span id="host-egress-telemetry" class="egress-telemetry-text" hidden></span>
+                        <a id="host-egress-telemetry-action" class="egress-inline-link egress-traffic-action" href="https://token.opendot.pro/market?view=buyer&tab=egress" target="_blank" rel="noopener noreferrer" hidden>续费 / 加油包 ↗</a>
+                    </span>
                 </div>
             </div>
             <div class="egress-kv-row egress-traffic-row" id="host-egress-traffic-row" hidden>
@@ -154,7 +158,10 @@
                             <span id="host-egress-traffic-usage" class="egress-traffic-usage"></span>
                             <span id="host-egress-traffic-pct" class="egress-traffic-pct"></span>
                         </span>
-                        <span id="host-egress-traffic-meta" class="egress-traffic-meta" hidden></span>
+                        <span class="egress-traffic-side">
+                            <span id="host-egress-traffic-meta" class="egress-traffic-meta" hidden></span>
+                            <a id="host-egress-traffic-action" class="egress-inline-link egress-traffic-action" href="https://token.opendot.pro/market?view=buyer&tab=egress" target="_blank" rel="noopener noreferrer" hidden>续费 / 加油包 ↗</a>
+                        </span>
                     </div>
                     <div class="egress-traffic-track" role="progressbar" id="host-egress-traffic-bar" aria-label="防封专线流量使用进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
                         <div id="host-egress-traffic-fill" class="egress-traffic-fill" data-tone="ok"></div>
@@ -256,6 +263,7 @@
                 <div class="settings-title-group">
                     <h2 class="section-title settings-section-title" id="host-cat-wallet-title">CAT 账户余额</h2>
                     <output id="host-cat-account-fallback-pill" class="cat-account-pill" data-tone="idle" tabindex="0" hidden></output>
+                    <a id="host-cat-billing-optin-link" class="cat-portal-link cat-billing-optin-link" href="https://token.opendot.pro/market?view=account&tab=profile" target="_blank" rel="noopener noreferrer" hidden>开启按量计费 ↗</a>
                 </div>
                 <div class="controls">
                     <a id="host-cat-account-portal-link" class="cat-portal-link" href="https://token.opendot.pro/market?view=account&tab=wallet" target="_blank" rel="noopener noreferrer">前往 CAT 充值 ↗</a>
@@ -656,7 +664,7 @@
 <script src="visuals.js?v=ux8"></script>
 <script src="desktop-account.js"></script>
 <script src="vm-monitor.js?v=axes2"></script>
-<script src="desktop.js?v=ux27"></script>
+<script src="desktop.js?v=ux28"></script>
 <script>
 {
     const $ = id => document.getElementById(id);

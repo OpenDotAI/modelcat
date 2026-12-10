@@ -1206,6 +1206,7 @@ async fn cat_relay_profile(
     let fresh = is_truthy_query_flag(query.fresh.as_deref());
     let singbox_ready = find_singbox_binary().is_some();
     let tun_conflict = detect_existing_tun_conflict();
+    let start_gen = app.cat_relays.current_generation();
     let cfg = app.config.read().await.clone();
     let (default_gateway, _, _) = app.resolve_global_cat_relay(&cfg).await;
 
@@ -1227,7 +1228,7 @@ async fn cat_relay_profile(
                 }));
             }
         },
-        None => default_gateway,
+        None => default_gateway.clone(),
     };
 
     let (token, node_id) = match app.resolve_cat_relay_auth(&target_gateway, None, None).await {
@@ -1252,6 +1253,20 @@ async fn cat_relay_profile(
         None => EgressAuth::Bearer(token),
     };
 
+    let is_default_profile = target_gateway == default_gateway
+        && query
+            .region
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        && query
+            .seat_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none();
+
     match fetch_egress_profile_with_options(
         &target_gateway,
         &auth,
@@ -1261,33 +1276,43 @@ async fn cat_relay_profile(
     )
     .await
     {
-        Ok(EgressProfileOutcome::AnyTls(p)) => no_store_json(json!({
-            "ok": true,
-            "mode": "anytls",
-            "seat_id": p.seat_id,
-            "node_id": p.node_id,
-            "region": p.region,
-            "ip_type": p.ip_type,
-            "tier": p.tier,
-            "node_status": p.node_status,
-            "server": p.anytls.server,
-            "server_port": p.anytls.server_port,
-            "quota_bytes": p.quota_bytes,
-            "bonus_quota_bytes": p.bonus_quota_bytes,
-            "used_bytes": p.used_bytes,
-            "bandwidth_mbps": p.bandwidth_mbps,
-            "expires_at": p.expires_at,
-            "seat_status": p.seat_status,
-            "provisioned": p.provisioned,
-            "singbox_ready": singbox_ready,
-            "tun_conflict": tun_conflict,
-        })),
-        Ok(EgressProfileOutcome::WssRelayFallback) => no_store_json(json!({
-            "ok": true,
-            "mode": "wss_relay",
-            "singbox_ready": singbox_ready,
-            "tun_conflict": tun_conflict,
-        })),
+        Ok(EgressProfileOutcome::AnyTls(p)) => {
+            if is_default_profile {
+                app.clear_egress_policy_block(start_gen);
+            }
+            no_store_json(json!({
+                "ok": true,
+                "mode": "anytls",
+                "seat_id": p.seat_id,
+                "node_id": p.node_id,
+                "region": p.region,
+                "ip_type": p.ip_type,
+                "tier": p.tier,
+                "node_status": p.node_status,
+                "server": p.anytls.server,
+                "server_port": p.anytls.server_port,
+                "quota_bytes": p.quota_bytes,
+                "bonus_quota_bytes": p.bonus_quota_bytes,
+                "used_bytes": p.used_bytes,
+                "bandwidth_mbps": p.bandwidth_mbps,
+                "expires_at": p.expires_at,
+                "seat_status": p.seat_status,
+                "provisioned": p.provisioned,
+                "singbox_ready": singbox_ready,
+                "tun_conflict": tun_conflict,
+            }))
+        }
+        Ok(EgressProfileOutcome::WssRelayFallback) => {
+            if is_default_profile {
+                app.clear_egress_policy_block(start_gen);
+            }
+            no_store_json(json!({
+                "ok": true,
+                "mode": "wss_relay",
+                "singbox_ready": singbox_ready,
+                "tun_conflict": tun_conflict,
+            }))
+        }
         Err(EgressProfileError::NodeUnavailable { code, message }) => {
             app.cat_relays.invalidate_region(
                 &target_gateway,
@@ -1302,6 +1327,13 @@ async fn cat_relay_profile(
             };
             tracing::warn!(error_code = %error_code, detail = %message, "CAT egress profile node unavailable");
             let user_error = crate::cat_relay::sanitize_egress_user_error(&message);
+            if is_default_profile {
+                app.set_egress_policy_block(
+                    start_gen,
+                    TerminalProxyFailureReason::NodeOffline.as_str(),
+                    &user_error,
+                );
+            }
             no_store_json(json!({
                 "ok": false,
                 "mode": "offline",
@@ -1330,6 +1362,10 @@ async fn cat_relay_profile(
                 detail = %message,
                 "CAT egress profile seat forbidden"
             );
+            if is_default_profile {
+                let reason = classify_egress_seat_forbidden(code.as_deref(), &message);
+                app.set_egress_policy_block(start_gen, reason.as_str(), &message);
+            }
             no_store_json(json!({
                 "ok": false,
                 "mode": "suspended",
@@ -2777,8 +2813,83 @@ async fn launcher_claude_launch(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TerminalProxyFailureReason {
+    Unconfigured,
+    SeatSuspended,
+    QuotaExhausted,
+    SeatExpired,
+    NodeOffline,
+    ProxyError,
+}
+
+impl TerminalProxyFailureReason {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unconfigured => "unconfigured",
+            Self::SeatSuspended => "seat_suspended",
+            Self::QuotaExhausted => "quota_exhausted",
+            Self::SeatExpired => "seat_expired",
+            Self::NodeOffline => "node_offline",
+            Self::ProxyError => "proxy_error",
+        }
+    }
+}
+
+fn classify_egress_seat_forbidden(code: Option<&str>, message: &str) -> TerminalProxyFailureReason {
+    let code_lc = code.unwrap_or("").trim().to_ascii_lowercase();
+    let msg_lc = message.to_ascii_lowercase();
+    if code_lc.contains("quota")
+        || msg_lc.contains("quota")
+        || message.contains("流量已用尽")
+        || message.contains("加油包")
+    {
+        return TerminalProxyFailureReason::QuotaExhausted;
+    }
+    if code_lc.contains("expir")
+        || code_lc.contains("grace")
+        || msg_lc.contains("expired")
+        || message.contains("已到期")
+        || message.contains("已过期")
+    {
+        return TerminalProxyFailureReason::SeatExpired;
+    }
+    TerminalProxyFailureReason::SeatSuspended
+}
+
+fn classify_egress_proxy_error(err: &crate::cat_relay::EnsureProxyError) -> TerminalProxyFailureReason {
+    use crate::cat_relay::EnsureProxyError;
+    match err {
+        EnsureProxyError::SeatForbidden { code, message } => {
+            classify_egress_seat_forbidden(code.as_deref(), message)
+        }
+        EnsureProxyError::NodeUnavailable { .. } => TerminalProxyFailureReason::NodeOffline,
+        EnsureProxyError::AuthFailed { .. } | EnsureProxyError::Other(_) => {
+            TerminalProxyFailureReason::ProxyError
+        }
+    }
+}
+
+fn terminal_proxy_unavailable_response(
+    reason: TerminalProxyFailureReason,
+    message: String,
+) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": message,
+            "code": "proxy_unavailable",
+            "egress_reason": reason.as_str(),
+        })),
+    )
+        .into_response()
+}
+
 fn terminal_error_response(err: crate::embedded_terminal::TerminalError) -> Response {
     use crate::embedded_terminal::TerminalError;
+    if let TerminalError::ProxyUnavailable(msg) = err {
+        return terminal_proxy_unavailable_response(TerminalProxyFailureReason::ProxyError, msg);
+    }
     let status = match &err {
         TerminalError::TooManySessions(_) => StatusCode::TOO_MANY_REQUESTS,
         TerminalError::NotFound(_) => StatusCode::NOT_FOUND,
@@ -2877,7 +2988,7 @@ pub async fn warm_up_default_egress_proxy(
 
     match app
         .cat_relays
-        .ensure_proxy_with_node(&default_gateway, &token, None, None, node_id.as_deref())
+        .ensure_proxy_with_node_detailed(&default_gateway, &token, None, None, node_id.as_deref())
         .await
     {
         Ok(proxy_url) => {
@@ -2894,6 +3005,7 @@ pub async fn warm_up_default_egress_proxy(
                 );
                 return Ok(None);
             }
+            app.clear_egress_policy_block(start_gen);
             tracing::info!(
                 reason,
                 proxy_url = %proxy_url,
@@ -2902,12 +3014,23 @@ pub async fn warm_up_default_egress_proxy(
             Ok(Some(proxy_url))
         }
         Err(err) => {
+            let failure_reason = classify_egress_proxy_error(&err);
+            let is_policy_block = matches!(
+                err,
+                crate::cat_relay::EnsureProxyError::SeatForbidden { .. }
+                    | crate::cat_relay::EnsureProxyError::NodeUnavailable { .. }
+            );
+            let user_msg = crate::cat_relay::sanitize_egress_user_error(&err.into_user_message());
+            if is_policy_block {
+                app.set_egress_policy_block(start_gen, failure_reason.as_str(), &user_msg);
+            }
             tracing::debug!(
                 reason,
-                error = %err,
+                egress_reason = failure_reason.as_str(),
+                error = %user_msg,
                 "background local egress proxy warm-up did not start"
             );
-            Err(crate::cat_relay::sanitize_egress_user_error(&err))
+            Err(user_msg)
         }
     }
 }
@@ -2922,7 +3045,9 @@ pub fn spawn_egress_proxy_warmup(
     })
 }
 
-async fn ensure_active_terminal_proxy(app: &App) -> Result<crate::cat_relay::ActiveLocalProxy, String> {
+async fn ensure_active_terminal_proxy(
+    app: &App,
+) -> Result<crate::cat_relay::ActiveLocalProxy, (TerminalProxyFailureReason, String)> {
     if let Some(active) = resolve_active_terminal_proxy(app).await {
         return Ok(active);
     }
@@ -2930,31 +3055,49 @@ async fn ensure_active_terminal_proxy(app: &App) -> Result<crate::cat_relay::Act
     if let Some(active) = resolve_active_terminal_proxy(app).await {
         return Ok(active);
     }
-    let (default_gateway, token, node_id) = {
+    let (start_gen, default_gateway, token, node_id) = {
         let _mut_guard = app.mutation.lock().await;
+        let gen = app.cat_relays.current_generation();
         let cfg = app.config.read().await.clone();
         let (gw, _, _) = app.resolve_global_cat_relay(&cfg).await;
         let (tok, nid) = app
             .resolve_cat_relay_auth(&gw, None, None)
             .await
             .map_err(|_| {
-                "当前未配置可用的 AI 防封专线，请先在左侧「防封专线」配置后重试。"
-                    .to_owned()
+                (
+                    TerminalProxyFailureReason::Unconfigured,
+                    "当前未配置可用的 AI 防封专线，请先在左侧「防封专线」配置后重试。"
+                        .to_owned(),
+                )
             })?;
-        (gw, tok, nid)
+        (gen, gw, tok, nid)
     };
     let proxy_url = app
         .cat_relays
-        .ensure_proxy_with_node_fresh(
+        .ensure_proxy_with_node_and_seat_fresh_detailed(
             &default_gateway,
             &token,
+            None,
             None,
             None,
             node_id.as_deref(),
         )
         .await
-        .map_err(|err| crate::cat_relay::sanitize_egress_user_error(&err))?;
+        .map_err(|err| {
+            let reason = classify_egress_proxy_error(&err);
+            let is_policy_block = matches!(
+                err,
+                crate::cat_relay::EnsureProxyError::SeatForbidden { .. }
+                    | crate::cat_relay::EnsureProxyError::NodeUnavailable { .. }
+            );
+            let msg = crate::cat_relay::sanitize_egress_user_error(&err.into_user_message());
+            if is_policy_block {
+                app.set_egress_policy_block(start_gen, reason.as_str(), &msg);
+            }
+            (reason, msg)
+        })?;
 
+    app.clear_egress_policy_block(start_gen);
     if let Some(active) = resolve_active_terminal_proxy(app).await {
         return Ok(active);
     }
@@ -2975,15 +3118,24 @@ async fn terminal_proxy_status(State(app): State<Arc<App>>, headers: HeaderMap) 
         let cfg = app.config.read().await.clone();
         let (default_gateway, _, _) = app.resolve_global_cat_relay(&cfg).await;
         if app.resolve_cat_relay_auth(&default_gateway, None, None).await.is_ok() {
-            status.available = true;
-            status.starting = app
-                .egress_warmup_inflight
-                .load(std::sync::atomic::Ordering::Acquire);
-            status.note = if status.starting {
-                "已配置防封专线，正在启动本地防封代理…".to_owned()
+            if let Some((reason, msg)) = app.current_egress_policy_block() {
+                status.available = false;
+                status.starting = false;
+                status.egress_reason = Some(reason);
+                status.note = msg;
             } else {
-                "已配置防封专线，点击「检测」或启动终端时将自动拉起本地代理。".to_owned()
-            };
+                status.available = true;
+                status.starting = app
+                    .egress_warmup_inflight
+                    .load(std::sync::atomic::Ordering::Acquire);
+                status.note = if status.starting {
+                    "已配置防封专线，正在启动本地防封代理…".to_owned()
+                } else {
+                    "已配置防封专线，点击「检测」或启动终端时将自动拉起本地代理。".to_owned()
+                };
+            }
+        } else {
+            status.egress_reason = Some(TerminalProxyFailureReason::Unconfigured.as_str().to_owned());
         }
     }
     Json(status).into_response()
@@ -3044,8 +3196,8 @@ async fn terminal_sessions_create(
     let (proxy_url, proxy_tier, proxy_region) = if input.proxy_enabled {
         match ensure_active_terminal_proxy(&app).await {
             Ok(active) => (Some(active.proxy_url), active.tier, active.region),
-            Err(reason) => {
-                return terminal_error_response(TerminalError::ProxyUnavailable(reason));
+            Err((reason, msg)) => {
+                return terminal_proxy_unavailable_response(reason, msg);
             }
         }
     } else {
@@ -5639,6 +5791,238 @@ mod compatibility_tests {
                     assert_eq!(pref_resp.status(), StatusCode::OK);
 
                     srv.abort();
+                });
+        });
+    }
+}
+
+#[cfg(test)]
+mod terminal_proxy_policy_tests {
+    use super::*;
+
+    #[test]
+    fn classify_egress_proxy_errors_covers_seat_policies_and_offline() {
+        use crate::cat_relay::EnsureProxyError;
+
+        assert_eq!(
+            classify_egress_proxy_error(&EnsureProxyError::SeatForbidden {
+                code: Some("suspended_quota".into()),
+                message: "流量已用尽，请购买加油包或等待续期".into(),
+            }),
+            TerminalProxyFailureReason::QuotaExhausted
+        );
+        assert_eq!(
+            classify_egress_proxy_error(&EnsureProxyError::SeatForbidden {
+                code: Some("quota_exhausted".into()),
+                message: "quota exceeded".into(),
+            }),
+            TerminalProxyFailureReason::QuotaExhausted
+        );
+        assert_eq!(
+            classify_egress_proxy_error(&EnsureProxyError::SeatForbidden {
+                code: Some("expired".into()),
+                message: "专线已到期".into(),
+            }),
+            TerminalProxyFailureReason::SeatExpired
+        );
+        assert_eq!(
+            classify_egress_proxy_error(&EnsureProxyError::SeatForbidden {
+                code: Some("grace".into()),
+                message: "专线宽限期已过".into(),
+            }),
+            TerminalProxyFailureReason::SeatExpired
+        );
+        assert_eq!(
+            classify_egress_proxy_error(&EnsureProxyError::SeatForbidden {
+                code: Some("no_seat".into()),
+                message: "当前账号尚未开通防封专线".into(),
+            }),
+            TerminalProxyFailureReason::SeatSuspended
+        );
+        assert_eq!(
+            classify_egress_proxy_error(&EnsureProxyError::SeatForbidden {
+                code: Some("seat_required".into()),
+                message: "seat required".into(),
+            }),
+            TerminalProxyFailureReason::SeatSuspended
+        );
+        assert_eq!(
+            classify_egress_proxy_error(&EnsureProxyError::NodeUnavailable {
+                code: "egress_node_unavailable".into(),
+                message: "node offline".into(),
+            }),
+            TerminalProxyFailureReason::NodeOffline
+        );
+        assert_eq!(
+            classify_egress_proxy_error(&EnsureProxyError::AuthFailed {
+                status: 401,
+                message: "invalid api key".into(),
+            }),
+            TerminalProxyFailureReason::ProxyError
+        );
+    }
+
+    #[test]
+    fn terminal_sessions_create_and_proxy_status_report_structured_egress_reasons() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        crate::testenv::with_temp_data_dir("terminal-proxy-structured-reasons", || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let app = App::open_for_mode(false).await.unwrap();
+                    let r = router(Arc::clone(&app));
+
+                    // 1) Unconfigured proxy launch returns structured code + egress_reason="unconfigured"
+                    let uncfg_resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/api/terminal/sessions")
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    json!({
+                                        "tool": "shell",
+                                        "proxy_enabled": true
+                                    })
+                                    .to_string(),
+                                ))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(uncfg_resp.status(), StatusCode::BAD_REQUEST);
+                    let uncfg_val: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(uncfg_resp.into_body(), 8192)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(uncfg_val["code"], "proxy_unavailable");
+                    assert_eq!(uncfg_val["egress_reason"], "unconfigured");
+
+                    let status_uncfg = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri("/api/terminal/proxy-status")
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(status_uncfg.status(), StatusCode::OK);
+                    let status_uncfg_val: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(status_uncfg.into_body(), 8192)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(status_uncfg_val["available"], false);
+                    assert_eq!(status_uncfg_val["egress_reason"], "unconfigured");
+
+                    // 2) Mock CAT gateway returning 403 suspended_quota:
+                    let mock_gw = Router::new().route(
+                        "/market/api/egress/profile",
+                        axum::routing::get(|| async {
+                            (
+                                StatusCode::FORBIDDEN,
+                                Json(json!({
+                                    "error": "流量已用尽，请购买加油包或等待续期",
+                                    "code": "suspended_quota"
+                                })),
+                            )
+                        }),
+                    );
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let gw_addr = listener.local_addr().unwrap();
+                    let gw_url = format!("http://{gw_addr}");
+                    let gw_srv = tokio::spawn(async move {
+                        let _ = axum::serve(listener, mock_gw).await;
+                    });
+
+                    let save_resp = save_cat_relay_config(
+                        State(Arc::clone(&app)),
+                        Json(CatRelayConfigUpdate {
+                            gateway_url: Some(gw_url.clone()),
+                            api_key: Some("sk-test-quota-exhausted".into()),
+                            clear_api_key: false,
+                        }),
+                    )
+                    .await;
+                    assert_eq!(save_resp.status(), StatusCode::OK);
+
+                    let quota_resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/api/terminal/sessions")
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    json!({
+                                        "tool": "shell",
+                                        "proxy_enabled": true
+                                    })
+                                    .to_string(),
+                                ))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(quota_resp.status(), StatusCode::BAD_REQUEST);
+                    let quota_val: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(quota_resp.into_body(), 8192)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(quota_val["code"], "proxy_unavailable");
+                    assert_eq!(quota_val["egress_reason"], "quota_exhausted");
+                    assert!(
+                        quota_val["error"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("流量已用尽"),
+                        "should preserve CAT's exact error copy: {quota_val}"
+                    );
+
+                    // 3) /api/terminal/proxy-status reflects the recorded policy block!
+                    let status_blocked = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri("/api/terminal/proxy-status")
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(status_blocked.status(), StatusCode::OK);
+                    let status_blocked_val: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(status_blocked.into_body(), 8192)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(status_blocked_val["available"], false);
+                    assert_eq!(status_blocked_val["egress_reason"], "quota_exhausted");
+
+                    app.shutdown_cat_relays();
+                    gw_srv.abort();
                 });
         });
     }

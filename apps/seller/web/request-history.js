@@ -7,6 +7,8 @@
     const shortcuts = document.querySelectorAll('[data-history-status]');
     let connections = [], recent = [], running = [], archive = [], counts = [];
     let detail = null, trigger = null;
+    let callbacks = {};
+    let recoverySeq = 0;
     let attempted = false, next = null, loaded = false, busy = false, lastFinished = '', dirty = false;
     const firstPages = new Map();
     let pendingRequest = null, displayedFilter = null;
@@ -64,6 +66,86 @@
     }
     const path = el('trace-path');
     for (const edge of path.querySelectorAll('.trace-edge')) edge.onclick = () => el('detail-fields').focus();
+
+    function resolveDetailGatewayBase(summary) {
+        const raw = String(summary?.gateway_url || callbacks.getCatGatewayBase?.() || 'https://token.opendot.pro').trim().replace(/\/+$/, '');
+        return /^https?:\/\//i.test(raw) ? raw : 'https://token.opendot.pro';
+    }
+
+    function renderDetailRecovery(r, summaryOverride = undefined) {
+        const box = el('detail-recovery');
+        if (!box) return;
+        box.replaceChildren();
+        const isCatPaid402 = r?.use_kind === 'cat_buyer_market_paid' && Number(r?.http_status) === 402;
+        if (!isCatPaid402) {
+            box.hidden = true;
+            return;
+        }
+        const sourceId = String(r?.source_id || '').trim();
+        const sourceConn = sourceId ? connections.find(c => c.id === sourceId) : null;
+        const usesOverrideKey = Boolean(sourceConn && sourceConn.cat_key_mode === 'override');
+        const canUseGlobalCache = !usesOverrideKey && (!sourceId || Boolean(sourceConn));
+        const summary = summaryOverride !== undefined
+            ? summaryOverride
+            : (canUseGlobalCache ? callbacks.getCatSummary?.() : null);
+        const gatewayBase = resolveDetailGatewayBase(summary || (sourceConn?.base ? { gateway_url: sourceConn.base } : null));
+        const hasValidBalance = Boolean(summary?.configured && summary?.balance_ok);
+        const balanceUsd = hasValidBalance && typeof summary.balance_usd === 'number' && Number.isFinite(summary.balance_usd)
+            ? summary.balance_usd
+            : null;
+        const remainingUsd = hasValidBalance && typeof summary.remaining_usd === 'number' && Number.isFinite(summary.remaining_usd)
+            ? summary.remaining_usd
+            : null;
+
+        const msg = document.createElement('span');
+        msg.className = 'detail-recovery-text';
+        let actionEl;
+        if (balanceUsd !== null && balanceUsd <= 0) {
+            msg.textContent = 'CAT 账户余额不足';
+            actionEl = document.createElement('a');
+            actionEl.className = 'egress-inline-link';
+            actionEl.href = gatewayBase + '/market?view=account&tab=wallet';
+            actionEl.target = '_blank';
+            actionEl.rel = 'noopener noreferrer';
+            actionEl.textContent = '前往充值 ↗';
+        } else if (balanceUsd !== null && balanceUsd > 0 && remainingUsd !== null && remainingUsd <= 0) {
+            msg.textContent = '当前 API Key 限额已用尽';
+            actionEl = document.createElement('a');
+            actionEl.className = 'egress-inline-link';
+            actionEl.href = gatewayBase + '/market?view=buyer&tab=keys';
+            actionEl.target = '_blank';
+            actionEl.rel = 'noopener noreferrer';
+            actionEl.textContent = '调整 Key 限额 ↗';
+        } else {
+            msg.textContent = '请求因余额或限额被拒';
+            actionEl = document.createElement('button');
+            actionEl.type = 'button';
+            actionEl.className = 'egress-inline-link';
+            actionEl.textContent = '查看 CAT 账户 →';
+            actionEl.addEventListener('click', () => {
+                detailPanel.dismiss();
+                callbacks.openWalletSettings?.();
+            });
+        }
+        box.append(msg, actionEl);
+        box.hidden = false;
+
+        if (summaryOverride === undefined && (!hasValidBalance || usesOverrideKey) && typeof api === 'function') {
+            const seq = ++recoverySeq;
+            const reqId = r.id;
+            const summaryPath = sourceId && sourceConn
+                ? ('/api/cat-platform/account-summary?connection_id=' + encodeURIComponent(sourceId))
+                : (!sourceId ? '/api/cat-platform/account-summary' : '');
+            if (summaryPath) {
+                void api(summaryPath)
+                    .then(fresh => {
+                        if (seq !== recoverySeq || detail?.id !== reqId || !dialog.open) return;
+                        if (fresh && typeof fresh === 'object') renderDetailRecovery(r, fresh);
+                    })
+                    .catch(() => {});
+            }
+        }
+    }
 
     function showDetail(r) {
         const previous = detail?.id === r.id ? detail : null;
@@ -141,6 +223,7 @@
             row.append(term, description);
             return row;
         }));
+        renderDetailRecovery(r);
     }
     function open(r, from) {
         trigger = from;
@@ -313,6 +396,9 @@
     el('history-more').onclick = () => load(true);
     el('history-refresh').onclick = () => load();
     window.modelcatHistory = {
+        configure(opts = {}) {
+            callbacks = opts || {};
+        },
         load,
         dismissDetail: detailPanel.dismiss,
         openRecord(record) {

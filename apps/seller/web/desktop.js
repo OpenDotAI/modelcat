@@ -609,6 +609,23 @@ function sendToGuest(message) {
     guest.contentWindow.postMessage(message, guestOrigin);
 }
 
+function sendEgressProfileToGuest() {
+    if (!guestReady) return;
+    const p = hostEgressProfile;
+    const overviewProfile = p ? {
+        ok: Boolean(p.ok),
+        mode: p.mode || null,
+        region: p.region || null,
+        tier: p.tier || null,
+        error_code: p.error_code || null,
+        singbox_ready: p.singbox_ready !== false,
+    } : null;
+    sendToGuest({
+        type: 'egress-profile',
+        profile: overviewProfile,
+    });
+}
+
 function sendRuntimeToGuest() {
     if (!guestReady) return;
     sendToGuest({
@@ -723,6 +740,7 @@ window.addEventListener('message', event => {
         bootFailed = false;
         sendThemeToGuest();
         sendRuntimeToGuest();
+        sendEgressProfileToGuest();
         if (usesGuest(page) && message.page !== page) sendToGuest({ type: 'page', page });
         const dockingActive = dockingState === 'active';
         const moving = !dockingActive && handingOff && allowArrivalMotion && !document.hidden && document.hasFocus()
@@ -925,6 +943,10 @@ function focusSettingsSection(section) {
         if (page !== 'settings') return;
         const behavior = prefersReducedMotion() ? 'auto' : 'smooth';
         if (clean === 'cat-relay' || clean === 'cat-key') {
+            if (!hasHostCatBuyerKey()) {
+                hostCatRelayEditing = false;
+                syncHostCatRelayCollapse();
+            }
             const panel = byId('host-cat-relay-panel');
             panel?.scrollIntoView({ behavior, block: 'start' });
             const form = byId('host-cat-relay-form');
@@ -939,9 +961,25 @@ function focusSettingsSection(section) {
                     : (gwInput && !gwInput.disabled && (!gwAdv || !gwAdv.hidden) ? gwInput : null);
             targetEl?.focus({ preventScroll: true });
         } else if (clean === 'cat-wallet' || clean === 'wallet') {
-            const card = byId('host-cat-account-card');
-            card?.scrollIntoView({ behavior, block: 'start' });
-            byId('host-cat-account-refresh')?.focus({ preventScroll: true });
+            if (!hasHostCatBuyerKey() && !hostCatAccountSummary?.configured) {
+                hostCatRelayEditing = true;
+                syncHostCatRelayCollapse();
+                const panel = byId('host-cat-relay-panel');
+                panel?.scrollIntoView({ behavior, block: 'start' });
+                const keyInput = byId('host-cat-relay-key-input');
+                if (keyInput && !keyInput.disabled) {
+                    keyInput.focus({ preventScroll: true });
+                }
+            } else {
+                const card = byId('host-cat-account-card');
+                card?.scrollIntoView({ behavior, block: 'start' });
+                const refreshBtn = byId('host-cat-account-refresh');
+                const portalLink = byId('host-cat-account-portal-link');
+                const targetEl = (refreshBtn && !refreshBtn.hidden && !refreshBtn.disabled)
+                    ? refreshBtn
+                    : (portalLink && !portalLink.hidden ? portalLink : null);
+                targetEl?.focus({ preventScroll: true });
+            }
         } else if (clean === 'egress') {
             void openPage('egress', true);
             return;
@@ -1556,7 +1594,10 @@ byId('target-mode-form')?.addEventListener('submit', async event => {
         hostCatRelayLoadSeq++;
         hostCatRelayLoading = false;
         hostCatRelayProbeSeq++;
+        hostCatRelayProfileSeq++;
         hostEgressProxySeq++;
+        hostEgressProfile = null;
+        hostEgressRegions = null;
         hostEgressProxyStatus = null;
         stopHostEgressPoll();
         resetHostEgressProxyOffline();
@@ -1854,16 +1895,58 @@ function clearHostEgressCheckState() {
     setHostEgressCheckLine('');
 }
 
+function hasHostCatBuyerKey(cfg = hostCatRelayState) {
+    return Boolean(cfg?.has_api_key || cfg?.token_source === 'global_key');
+}
+
+function resolveEffectiveCatBalance(summary) {
+    const balanceUsd = typeof summary?.balance_usd === 'number' && Number.isFinite(summary.balance_usd)
+        ? summary.balance_usd
+        : null;
+    const remainingUsd = typeof summary?.remaining_usd === 'number' && Number.isFinite(summary.remaining_usd)
+        ? summary.remaining_usd
+        : null;
+    if (balanceUsd !== null && remainingUsd !== null) {
+        return Math.min(balanceUsd, remainingUsd);
+    }
+    return balanceUsd !== null ? balanceUsd : remainingUsd;
+}
+
 function isHostCatRelayOnline() {
     if (!running || stopping || bootFailed) return false;
     if (targetMode === 'remote_vps' && targetInfo?.healthy === false) return false;
     return true;
 }
 
-function setHostCatRelaySaveStatus(text, tone = '') {
+function setHostCatRelaySaveStatus(text, tone = '', actions = null) {
     const statusEl = byId('host-cat-relay-save-status');
     if (!statusEl) return;
-    statusEl.textContent = text || '';
+    statusEl.replaceChildren();
+    const clean = String(text || '');
+    if (clean) {
+        statusEl.append(document.createTextNode(clean));
+    }
+    if (Array.isArray(actions) && actions.length) {
+        for (const action of actions) {
+            if (!action || !action.label) continue;
+            if (action.href) {
+                const a = document.createElement('a');
+                a.className = action.className || 'cat-portal-link host-cat-save-action';
+                a.href = action.href;
+                a.target = '_blank';
+                a.rel = 'noopener noreferrer';
+                a.textContent = action.label;
+                statusEl.append(' ', a);
+            } else if (typeof action.onClick === 'function') {
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = action.className || 'egress-inline-link host-cat-save-action';
+                btn.textContent = action.label;
+                btn.addEventListener('click', action.onClick);
+                statusEl.append(' ', btn);
+            }
+        }
+    }
     if (tone) statusEl.dataset.tone = tone;
     else statusEl.removeAttribute('data-tone');
 }
@@ -1986,13 +2069,78 @@ function resolveEgressTierBadgeBase(tier) {
     return '独享专线';
 }
 
-function resolveSuspendedEgressBadge(code) {
+function classifySuspendedEgress(code) {
     const c = String(code || '').trim().toLowerCase();
-    if (c.includes('expir') || c.includes('grace')) return '已到期';
-    if (c.includes('unprovision') || c.includes('provision') || c.includes('unavail') || c.includes('offline')) {
-        return '节点不可用';
+    if (c === 'no_seat' || c === 'seat_required' || c.includes('no_seat') || c.includes('seat_required')) {
+        return {
+            kind: 'no_seat',
+            badge: '未开通',
+            badgeTone: 'idle',
+            dotTone: 'idle',
+            alertTone: 'muted',
+            defaultMessage: '纯净海外防封出口，支持 Claude / Codex / AGY',
+            actionLabel: '开通防封专线 ↗',
+        };
     }
-    return '专线已暂停';
+    if (c === 'suspended_quota' || c === 'quota_exhausted' || c.includes('quota')) {
+        return {
+            kind: 'quota',
+            badge: '流量已用尽',
+            badgeTone: 'warn',
+            dotTone: 'warn',
+            alertTone: 'warn',
+            defaultMessage: '防封专线流量已用尽，购买加油包后立即恢复',
+            actionLabel: '购买加油包 ↗',
+        };
+    }
+    if (c === 'expired' || c === 'grace' || c.includes('expir') || c.includes('grace')) {
+        return {
+            kind: 'expired',
+            badge: '已到期',
+            badgeTone: 'warn',
+            dotTone: 'warn',
+            alertTone: 'warn',
+            defaultMessage: '防封专线已到期，续费后自动恢复',
+            actionLabel: '立即续费 ↗',
+        };
+    }
+    if (c.includes('unprovision') || c.includes('provision') || c.includes('unavail') || c.includes('offline')) {
+        return {
+            kind: 'offline',
+            badge: '节点不可用',
+            badgeTone: 'warn',
+            dotTone: 'warn',
+            alertTone: 'warn',
+            defaultMessage: '专属专线节点暂不可用，请前往 CAT 控制台查看',
+            actionLabel: '前往管理 ↗',
+        };
+    }
+    return {
+        kind: 'suspended',
+        badge: '专线已暂停',
+        badgeTone: 'warn',
+        dotTone: 'warn',
+        alertTone: 'warn',
+        defaultMessage: '防封专线当前已暂停，请前往 CAT 控制台查看或续费',
+        actionLabel: '前往管理 ↗',
+    };
+}
+
+function resolveSuspendedEgressBadge(code) {
+    return classifySuspendedEgress(code).badge;
+}
+
+function computeEgressExpiryState(expiresAt) {
+    const raw = String(expiresAt || '').trim();
+    if (!raw) return { expiringSoon: false, expired: false, diffMs: NaN };
+    const expDate = new Date(raw);
+    if (Number.isNaN(expDate.getTime())) return { expiringSoon: false, expired: false, diffMs: NaN };
+    const diffMs = expDate.getTime() - Date.now();
+    return {
+        expiringSoon: diffMs > 0 && diffMs <= 72 * 3600 * 1000,
+        expired: diffMs <= 0,
+        diffMs,
+    };
 }
 
 function formatEgressGiB(bytes) {
@@ -2085,6 +2233,8 @@ function buildEgressTrafficModel(profile) {
     const clampedPct = Math.max(0, Math.min(100, rawPct));
     const visualPct = clampedPct > 0 ? Math.max(clampedPct, 1.2) : 0;
     const tone = rawPct >= 95 ? 'danger' : (rawPct >= 80 ? 'warn' : 'ok');
+    const expiryState = computeEgressExpiryState(profile.expires_at);
+    const needsRenewal = mode === 'anytls' && (rawPct >= 85 || expiryState.expiringSoon);
     const usageText = `${formatEgressTrafficGiB(usedBytes)} / ${formatEgressTrafficGiB(totalQuota, { isTotal: true })} GiB`;
     const pctText = formatEgressTrafficPercent(rawPct);
     const metaText = formatEgressTrafficMeta(profile);
@@ -2099,6 +2249,8 @@ function buildEgressTrafficModel(profile) {
         clampedPct,
         visualPct,
         breakdownTitle,
+        expiringSoon: expiryState.expiringSoon,
+        needsRenewal,
     };
 }
 
@@ -2107,6 +2259,7 @@ function renderHostEgressTraffic(profile) {
     const usageEl = byId('host-egress-traffic-usage');
     const pctEl = byId('host-egress-traffic-pct');
     const metaEl = byId('host-egress-traffic-meta');
+    const actionEl = byId('host-egress-traffic-action');
     const barEl = byId('host-egress-traffic-bar');
     const fillEl = byId('host-egress-traffic-fill');
     if (!row) return false;
@@ -2124,7 +2277,11 @@ function renderHostEgressTraffic(profile) {
         }
         if (metaEl) {
             metaEl.textContent = '';
+            metaEl.removeAttribute('data-tone');
             metaEl.hidden = true;
+        }
+        if (actionEl) {
+            actionEl.hidden = true;
         }
         if (barEl) {
             barEl.setAttribute('aria-valuenow', '0');
@@ -2151,6 +2308,12 @@ function renderHostEgressTraffic(profile) {
     if (metaEl) {
         metaEl.textContent = model.metaText;
         metaEl.hidden = !model.metaText;
+        if (model.expiringSoon) metaEl.dataset.tone = 'warn';
+        else metaEl.removeAttribute('data-tone');
+    }
+    if (actionEl) {
+        actionEl.href = resolveHostCatEgressUrl();
+        actionEl.hidden = !model.needsRenewal;
     }
     if (barEl) {
         barEl.setAttribute('aria-valuenow', String(Math.round(model.clampedPct)));
@@ -2337,16 +2500,28 @@ function setHostEgressCheckLine(text, tone = '') {
     else el.removeAttribute('data-tone');
 }
 
-function setHostEgressAlert(text = '', showGotoCat = false, tone = 'muted') {
+function setHostEgressAlert(text = '', showGotoCat = false, tone = 'muted', { actionLabel = '', actionHref = '' } = {}) {
     const bar = byId('host-egress-alert-bar');
     const summary = byId('host-egress-seat-summary');
     const gotoCat = byId('host-egress-goto-cat');
+    const actionLink = byId('host-egress-action-link');
     const clean = String(text || '').trim();
+    const cleanAction = String(actionLabel || '').trim();
     if (summary) summary.textContent = clean;
     if (gotoCat) gotoCat.hidden = !showGotoCat;
+    if (actionLink) {
+        if (cleanAction && actionHref) {
+            actionLink.textContent = cleanAction;
+            actionLink.href = actionHref;
+            actionLink.hidden = false;
+        } else {
+            actionLink.textContent = '';
+            actionLink.hidden = true;
+        }
+    }
     if (bar) {
         bar.dataset.tone = tone;
-        bar.hidden = !clean && !showGotoCat;
+        bar.hidden = !clean && !showGotoCat && !(cleanAction && actionHref);
     }
 }
 
@@ -2356,10 +2531,14 @@ function renderHostEgressProfile(profile) {
     const titleEl = byId('host-egress-title');
     const dotEl = byId('host-egress-status-dot');
     const badge = byId('host-egress-seat-badge');
+    const manageLink = byId('host-egress-manage-link');
+    const telemetryWrap = byId('host-egress-telemetry-wrap');
     const telemetryEl = byId('host-egress-telemetry');
+    const telemetryAction = byId('host-egress-telemetry-action');
     if (!card || !badge) return;
 
     hostEgressProfile = profile || null;
+    const egressUrl = resolveHostCatEgressUrl();
     if (!profile) {
         if (panel) panel.dataset.mode = 'idle';
         card.dataset.mode = 'idle';
@@ -2367,21 +2546,30 @@ function renderHostEgressProfile(profile) {
         if (dotEl) dotEl.dataset.tone = 'idle';
         badge.dataset.tone = 'idle';
         badge.textContent = '未连接';
+        if (manageLink) manageLink.textContent = '管理 ↗';
+        if (telemetryWrap) telemetryWrap.hidden = true;
         if (telemetryEl) {
             telemetryEl.textContent = '';
+            telemetryEl.removeAttribute('data-tone');
             telemetryEl.hidden = true;
         }
+        if (telemetryAction) telemetryAction.hidden = true;
         renderHostEgressTraffic(null);
         setHostEgressAlert('配置 CAT API Key 后自动启用防封专线', true, 'muted');
         clearHostEgressCheckState();
         setHostEgressConflictNote('');
         updateHostEgressCheckButton();
+        sendEgressProfileToGuest();
         return;
     }
 
     const mode = String(profile.mode || (profile.ok ? 'wss_relay' : 'error'));
     if (panel) panel.dataset.mode = mode;
     card.dataset.mode = mode;
+    if (manageLink) {
+        manageLink.href = egressUrl;
+        manageLink.textContent = mode === 'wss_relay' ? '查看专线方案 ↗' : '管理 ↗';
+    }
 
     let telemetryText = '';
     if (mode === 'anytls') {
@@ -2395,12 +2583,19 @@ function renderHostEgressProfile(profile) {
         telemetryText = formatEgressTelemetrySummary(profile);
         setHostEgressAlert(ready ? '' : '内置出口组件未就绪，请重启客户端后重试', false, 'warn');
     } else if (mode === 'suspended') {
+        const info = classifySuspendedEgress(profile.error_code);
         const regionLabel = formatEgressRegionLabel(profile.region) || '防封专线';
-        if (titleEl) titleEl.textContent = regionLabel;
-        if (dotEl) dotEl.dataset.tone = 'warn';
-        badge.dataset.tone = 'warn';
-        badge.textContent = resolveSuspendedEgressBadge(profile.error_code);
-        setHostEgressAlert(profile.error || '防封专线当前已暂停，请前往 CAT 控制台查看或续费', false, 'warn');
+        if (titleEl) titleEl.textContent = info.kind === 'no_seat' ? '防封专线' : regionLabel;
+        if (dotEl) dotEl.dataset.tone = info.dotTone;
+        badge.dataset.tone = info.badgeTone;
+        badge.textContent = info.badge;
+        const alertMsg = info.kind === 'no_seat'
+            ? info.defaultMessage
+            : (profile.error || info.defaultMessage);
+        setHostEgressAlert(alertMsg, false, info.alertTone, {
+            actionLabel: info.actionLabel,
+            actionHref: egressUrl,
+        });
     } else if (mode === 'offline') {
         const regionLabel = formatEgressRegionLabel(profile.region) || '防封专线';
         if (titleEl) titleEl.textContent = regionLabel;
@@ -2430,10 +2625,19 @@ function renderHostEgressProfile(profile) {
     }
 
     const trafficVisible = renderHostEgressTraffic(profile);
+    const expiryState = computeEgressExpiryState(profile.expires_at);
+    const showLegacyTelemetry = !trafficVisible && Boolean(telemetryText);
+    const showLegacyRenewal = showLegacyTelemetry && mode === 'anytls' && expiryState.expiringSoon;
+    if (telemetryWrap) telemetryWrap.hidden = !showLegacyTelemetry;
     if (telemetryEl) {
-        const showLegacyTelemetry = !trafficVisible && Boolean(telemetryText);
         telemetryEl.textContent = showLegacyTelemetry ? telemetryText : '';
         telemetryEl.hidden = !showLegacyTelemetry;
+        if (showLegacyRenewal) telemetryEl.dataset.tone = 'warn';
+        else telemetryEl.removeAttribute('data-tone');
+    }
+    if (telemetryAction) {
+        telemetryAction.href = egressUrl;
+        telemetryAction.hidden = !showLegacyRenewal;
     }
     if (mode !== 'anytls' && mode !== 'wss_relay') {
         clearHostEgressCheckState();
@@ -2442,6 +2646,7 @@ function renderHostEgressProfile(profile) {
     }
     setHostEgressConflictNote(profile.tun_conflict || '');
     updateHostEgressCheckButton();
+    sendEgressProfileToGuest();
 }
 
 async function probeHostCatRelayProfile(explicitGateway = '', { silent = false, fresh = false, preserveOnError = false } = {}) {
@@ -2841,12 +3046,12 @@ function syncHostCatRelayCollapse() {
     const form = byId('host-cat-relay-form');
     const cancelBtn = byId('host-cat-relay-cancel-btn');
     const online = isHostCatRelayOnline();
-    const ready = Boolean(hostCatRelayState?.ready);
-    const collapsed = online && ready && !hostCatRelayEditing;
+    const hasBuyerKey = hasHostCatBuyerKey();
+    const collapsed = online && hasBuyerKey && !hostCatRelayEditing;
     if (panel) panel.dataset.collapsed = String(collapsed);
     if (readyBar) readyBar.hidden = !collapsed;
     if (form) form.hidden = collapsed;
-    if (cancelBtn) cancelBtn.hidden = !ready;
+    if (cancelBtn) cancelBtn.hidden = !hasBuyerKey;
     if (!collapsed && hostCatClearKeyArmed) disarmHostCatClearKey();
 }
 
@@ -2889,7 +3094,7 @@ byId('host-cat-relay-cancel-btn')?.addEventListener('click', () => {
 function renderHostCatRelayConfig(cfg) {
     if (!cfg) return;
     hostCatRelayState = cfg;
-    if (!cfg.ready) hostCatRelayEditing = false;
+    if (!hasHostCatBuyerKey(cfg)) hostCatRelayEditing = false;
     const badge = byId('host-cat-relay-status-badge');
     const gatewayInput = byId('host-cat-relay-gateway-input');
     const gatewayHint = byId('host-cat-relay-gateway-hint');
@@ -2898,10 +3103,10 @@ function renderHostCatRelayConfig(cfg) {
     const masked = cfg.api_key_masked ? String(cfg.api_key_masked) : '';
 
     if (badge && window.modelcatVisuals) {
-        if (cfg.token_source === 'global_key') {
+        if (hasHostCatBuyerKey(cfg)) {
             window.modelcatVisuals.stateBadge(badge, 'online', masked ? ('已就绪 · ' + masked) : '已就绪 · 全局 Key');
         } else if (cfg.token_source === 'bound_node') {
-            window.modelcatVisuals.stateBadge(badge, 'online', '已就绪 · 复用节点凭据');
+            window.modelcatVisuals.stateBadge(badge, 'idle', '未配买家 Key');
         } else {
             window.modelcatVisuals.stateBadge(badge, 'idle', '未配置');
         }
@@ -3107,7 +3312,10 @@ function syncHostCatRelayPanel(forceLoad = false) {
         hostCatRelayLoadSeq++;
         hostCatRelayLoading = false;
         hostCatRelayProbeSeq++;
+        hostCatRelayProfileSeq++;
         hostEgressProxySeq++;
+        hostEgressProfile = null;
+        hostEgressRegions = null;
         hostEgressProxyStatus = null;
         stopHostEgressPoll();
         resetHostEgressProxyOffline();
@@ -3152,7 +3360,10 @@ function syncHostCatRelayPanel(forceLoad = false) {
         const seatTitle = byId('host-egress-title');
         const seatDot = byId('host-egress-status-dot');
         const seatBadge = byId('host-egress-seat-badge');
+        const manageLink = byId('host-egress-manage-link');
+        const telemetryWrap = byId('host-egress-telemetry-wrap');
         const telemetryEl = byId('host-egress-telemetry');
+        const telemetryAction = byId('host-egress-telemetry-action');
         if (seatPanel) seatPanel.dataset.mode = 'idle';
         if (seatCard) seatCard.dataset.mode = 'idle';
         if (seatTitle) seatTitle.textContent = '防封专线';
@@ -3161,10 +3372,14 @@ function syncHostCatRelayPanel(forceLoad = false) {
             seatBadge.dataset.tone = 'idle';
             seatBadge.textContent = '未连接';
         }
+        if (manageLink) manageLink.textContent = '管理 ↗';
+        if (telemetryWrap) telemetryWrap.hidden = true;
         if (telemetryEl) {
             telemetryEl.textContent = '';
+            telemetryEl.removeAttribute('data-tone');
             telemetryEl.hidden = true;
         }
+        if (telemetryAction) telemetryAction.hidden = true;
         renderHostEgressTraffic(null);
         setHostEgressAlert('', false);
         clearHostEgressCheckState();
@@ -3233,20 +3448,71 @@ byId('host-cat-relay-form')?.addEventListener('submit', async event => {
         hostCatRelayDirty = false;
         hostCatRelayLoaded = true;
         hostCatGatewayUserToggled = false;
-        if (updated?.ready) hostCatRelayEditing = false;
+        if (hasHostCatBuyerKey(updated)) hostCatRelayEditing = false;
         keyInput.value = '';
         setHostCatRelayKeyVisible(false);
         renderHostCatRelayConfig(updated);
         if (guestReady) sendToGuest({ type: 'cat-relay-changed', kind: 'config' });
         if (updated?.ready) {
             clearHostEgressCheckState();
-            const [probe] = await Promise.all([probeHostCatRelayRegions(), probeHostCatRelayProfile(), loadHostCatAccountSummary()]);
-            if (probe?.ok) {
-                const count = Array.isArray(probe.regions) ? probe.regions.length : 0;
-                setHostCatRelaySaveStatus('✓ 已保存并验证通过 · 发现 ' + count + ' 个在线区域', 'ok');
+            const hasBuyerKey = hasHostCatBuyerKey(updated);
+            const regionsPromise = probeHostCatRelayRegions();
+            const profilePromise = probeHostCatRelayProfile();
+            const summaryPromise = loadHostCatAccountSummary();
+            if (hasBuyerKey) {
+                const summary = await summaryPromise;
+                const buyerVerified = Boolean(summary?.configured && (summary.balance_ok || summary.preferences_ok));
+                if (buyerVerified) {
+                    const selfFree = summary.preferences_ok && Number.isFinite(summary.self_free_count)
+                        ? Number(summary.self_free_count)
+                        : 0;
+                    const marketPaid = summary.preferences_ok && Number.isFinite(summary.market_paid_count)
+                        ? Number(summary.market_paid_count)
+                        : 0;
+                    const totalModels = selfFree + marketPaid;
+                    const msg = totalModels > 0
+                        ? ('✓ CAT 账号已连接 · 已同步 ' + totalModels + ' 个可用模型')
+                        : '✓ CAT 账号已连接';
+                    const actions = [
+                        {
+                            label: '前往启动器 →',
+                            onClick: () => void openPage('local', true),
+                        },
+                    ];
+                    const balanceUsd = summary.balance_ok && typeof summary.balance_usd === 'number' && Number.isFinite(summary.balance_usd)
+                        ? summary.balance_usd
+                        : null;
+                    const remainingUsd = summary.balance_ok && typeof summary.remaining_usd === 'number' && Number.isFinite(summary.remaining_usd)
+                        ? summary.remaining_usd
+                        : null;
+                    if (marketPaid > 0) {
+                        if (balanceUsd !== null && balanceUsd <= 0) {
+                            actions.push({
+                                label: '前往充值 ↗',
+                                href: resolveHostCatPortalUrl(),
+                            });
+                        } else if (balanceUsd !== null && balanceUsd > 0 && remainingUsd !== null && remainingUsd <= 0) {
+                            actions.push({
+                                label: '调整 Key 限额 ↗',
+                                href: resolveHostCatKeysUrl(),
+                            });
+                        }
+                    }
+                    setHostCatRelaySaveStatus(msg, 'ok', actions);
+                } else {
+                    const reason = summary?.error || '无法验证 CAT API Key，请检查密钥是否有效';
+                    setHostCatRelaySaveStatus('已保存，但 CAT 账号校验未通过：' + reason, 'error');
+                }
+                void Promise.allSettled([regionsPromise, profilePromise]);
             } else {
-                const reason = probe?.error || '无法连通 CAT 网关';
-                setHostCatRelaySaveStatus('已保存，但鉴权校验失败：' + reason, 'error');
+                const [probe] = await Promise.all([regionsPromise, profilePromise, summaryPromise]);
+                if (probe?.ok) {
+                    const count = Array.isArray(probe.regions) ? probe.regions.length : 0;
+                    setHostCatRelaySaveStatus('✓ 已保存并验证通过 · 发现 ' + count + ' 个在线区域', 'ok');
+                } else {
+                    const reason = probe?.error || '无法连通 CAT 网关';
+                    setHostCatRelaySaveStatus('已保存，但鉴权校验失败：' + reason, 'error');
+                }
             }
         } else {
             renderHostCatRelayRegionsPills({ ok: false, configured: false, error: '尚未配置全局 CAT 凭据' });
@@ -3470,6 +3736,10 @@ function resolveHostCatEgressUrl(gatewayUrl = '') {
     return resolveHostCatGatewayBase(gatewayUrl) + '/market?view=buyer&tab=egress';
 }
 
+function resolveHostCatProfileUrl(gatewayUrl = '') {
+    return resolveHostCatGatewayBase(gatewayUrl) + '/market?view=account&tab=profile';
+}
+
 function updateHostCatPortalLinks(gatewayUrl = '') {
     const portalLink = byId('host-cat-account-portal-link');
     if (portalLink) {
@@ -3480,9 +3750,18 @@ function updateHostCatPortalLinks(gatewayUrl = '') {
     if (getKeyLink) {
         getKeyLink.href = resolveHostCatKeysUrl(gatewayUrl);
     }
-    const egressManageLink = byId('host-egress-manage-link');
-    if (egressManageLink) {
-        egressManageLink.href = resolveHostCatEgressUrl(gatewayUrl);
+    const egressUrl = resolveHostCatEgressUrl(gatewayUrl);
+    for (const id of ['host-egress-manage-link', 'host-egress-traffic-action', 'host-egress-telemetry-action']) {
+        const link = byId(id);
+        if (link) link.href = egressUrl;
+    }
+    const alertActionLink = byId('host-egress-action-link');
+    if (alertActionLink && !alertActionLink.hidden) {
+        alertActionLink.href = egressUrl;
+    }
+    const optinLink = byId('host-cat-billing-optin-link');
+    if (optinLink) {
+        optinLink.href = resolveHostCatProfileUrl(gatewayUrl);
     }
 }
 
@@ -3525,13 +3804,15 @@ function renderSidebarCatPill() {
             const remainingUsd = typeof summary.remaining_usd === 'number' && Number.isFinite(summary.remaining_usd)
                 ? summary.remaining_usd
                 : null;
-            const eff = balanceUsd !== null ? balanceUsd : remainingUsd;
+            const eff = resolveEffectiveCatBalance(summary);
             if (eff !== null) {
                 const compact = formatCompactCatBalance(eff, currency);
                 const exact = formatHostCatBalanceAmount(eff, currency);
-                const detailLabel = 'CAT 账号可用余额：' + exact;
+                const detailLabel = (balanceUsd !== null && remainingUsd !== null && remainingUsd < balanceUsd - 0.005)
+                    ? ('CAT 可用额度：' + exact + '（账户余额 ' + formatHostCatBalanceAmount(balanceUsd, currency) + ' · 当前 Key 限额 ' + formatHostCatBalanceAmount(remainingUsd, currency) + '）· 点击查看与充值')
+                    : ('CAT 账号可用余额：' + exact + ' · 点击查看与充值');
                 pill.dataset.state = 'connected';
-                setInteractive(false);
+                setInteractive(true);
                 if (labelEl) labelEl.textContent = 'CAT';
                 if (valueEl) valueEl.textContent = compact;
                 pill.title = detailLabel;
@@ -3540,30 +3821,30 @@ function renderSidebarCatPill() {
             }
             if (summary.unlimited) {
                 pill.dataset.state = 'connected';
-                setInteractive(false);
+                setInteractive(true);
                 if (labelEl) labelEl.textContent = 'CAT 余额';
                 if (valueEl) valueEl.textContent = '不限额';
-                pill.title = 'CAT 账号可用余额：不限额';
-                pill.setAttribute('aria-label', 'CAT 账号可用余额：不限额');
+                pill.title = 'CAT 账号可用余额：不限额 · 点击查看设置';
+                pill.setAttribute('aria-label', 'CAT 账号可用余额：不限额 · 点击查看设置');
                 return;
             }
         }
         pill.dataset.state = 'warn';
-        setInteractive(false);
+        setInteractive(true);
         if (labelEl) labelEl.textContent = 'CAT 余额';
         if (valueEl) valueEl.textContent = '暂不可用';
-        pill.title = 'CAT 账号余额暂不可用';
-        pill.setAttribute('aria-label', 'CAT 账号余额暂不可用');
+        pill.title = 'CAT 账号余额暂不可用 · 点击查看设置';
+        pill.setAttribute('aria-label', 'CAT 账号余额暂不可用 · 点击查看设置');
         return;
     }
 
-    if (hostCatRelayState?.ready) {
+    if (hasHostCatBuyerKey() && (!summary || hostCatAccountBusy)) {
         pill.dataset.state = 'syncing';
-        setInteractive(false);
+        setInteractive(true);
         if (labelEl) labelEl.textContent = 'CAT 余额';
         if (valueEl) valueEl.textContent = '同步中…';
-        pill.title = 'CAT 账号已连接，正在同步余额';
-        pill.setAttribute('aria-label', 'CAT 账号已连接，正在同步余额');
+        pill.title = 'CAT 账号已连接，正在同步余额 · 点击查看';
+        pill.setAttribute('aria-label', 'CAT 账号已连接，正在同步余额 · 点击查看');
         return;
     }
 
@@ -3577,13 +3858,14 @@ function renderSidebarCatPill() {
 
 byId('sidebar-cat-pill')?.addEventListener('click', event => {
     const pill = event.currentTarget;
-    if (pill?.dataset.state !== 'unbound' || pill?.dataset.interactive !== 'true') return;
+    if (pill?.dataset.interactive !== 'true' || pill?.dataset.state === 'offline') return;
+    const section = pill.dataset.state === 'unbound' ? 'cat-relay' : 'cat-wallet';
     if (page !== 'settings') {
         rememberOrigin(hostOrigin(pill));
-        void openPage('settings', true, undefined, { section: 'cat-relay' });
+        void openPage('settings', true, undefined, { section });
     } else {
         openSettingsTab('cat');
-        focusSettingsSection('cat-relay');
+        focusSettingsSection(section);
     }
 });
 
@@ -3716,7 +3998,7 @@ function syncHostCatAccountControlsDisabled() {
     if (bridgeCard) bridgeCard.dataset.offline = String(!online);
     if (!card && !bridgeCard) return;
     const refreshBtn = byId('host-cat-account-refresh');
-    const configured = Boolean(hostCatAccountSummary?.configured || hostCatRelayState?.ready);
+    const configured = Boolean(hostCatAccountSummary?.configured || hasHostCatBuyerKey());
     if (refreshBtn) {
         refreshBtn.hidden = !online || !configured;
         refreshBtn.disabled = !online || hostCatAccountBusy || !configured;
@@ -3842,6 +4124,7 @@ function resetHostCatAccountWalletDom(balanceText = '尚未读取', subhintText 
     const marketPaidEl = byId('host-cat-market-paid-count');
     const modelStatsEl = byId('host-cat-model-stats');
     const pillEl = byId('host-cat-account-fallback-pill');
+    const optinLink = byId('host-cat-billing-optin-link');
     const subhint = byId('host-cat-account-subhint');
     if (balanceEl) {
         balanceEl.textContent = balanceText;
@@ -3860,6 +4143,7 @@ function resetHostCatAccountWalletDom(balanceText = '尚未读取', subhintText 
         pillEl.removeAttribute('aria-label');
         pillEl.hidden = true;
     }
+    if (optinLink) optinLink.hidden = true;
     if (subhint) {
         subhint.textContent = collapseEmpty ? '' : (subhintText || '');
         subhint.hidden = collapseEmpty || !subhintText;
@@ -3934,6 +4218,7 @@ function renderHostCatAccountSummary(summary) {
     const selfFreeEl = byId('host-cat-self-free-count');
     const marketPaidEl = byId('host-cat-market-paid-count');
     const pillEl = byId('host-cat-account-fallback-pill');
+    const optinLink = byId('host-cat-billing-optin-link');
     const subhint = byId('host-cat-account-subhint');
     const remoteBadge = byId('host-remote-access-badge');
     const bridgeRow = byId('host-private-bridge-row');
@@ -3951,6 +4236,7 @@ function renderHostCatAccountSummary(summary) {
         if (usedEl) usedEl.textContent = '—';
         if (modelStatsEl) modelStatsEl.hidden = true;
         if (pillEl) pillEl.hidden = true;
+        if (optinLink) optinLink.hidden = true;
         if (subhint) {
             subhint.textContent = hostLocalCatBridgeState
                 ? '暂时无法同步 CAT 远程账户余额，本地远程访问与节点绑定控制仍可正常使用。'
@@ -3987,6 +4273,7 @@ function renderHostCatAccountSummary(summary) {
             pillEl.removeAttribute('aria-label');
             pillEl.hidden = true;
         }
+        if (optinLink) optinLink.hidden = true;
         renderHostLocalCatBridgeState(summary);
         renderSidebarCatPill();
         return;
@@ -3996,13 +4283,7 @@ function renderHostCatAccountSummary(summary) {
 
     if (balanceEl) {
         if (summary.balance_ok) {
-            const balanceUsd = typeof summary.balance_usd === 'number' && Number.isFinite(summary.balance_usd)
-                ? summary.balance_usd
-                : null;
-            const remainingUsd = typeof summary.remaining_usd === 'number' && Number.isFinite(summary.remaining_usd)
-                ? summary.remaining_usd
-                : null;
-            const eff = balanceUsd !== null ? balanceUsd : remainingUsd;
+            const eff = resolveEffectiveCatBalance(summary);
             if (eff !== null) {
                 balanceEl.textContent = formatHostCatBalanceAmount(eff, currency);
                 balanceEl.dataset.tone = '';
@@ -4031,21 +4312,26 @@ function renderHostCatAccountSummary(summary) {
 
     if (pillEl) {
         if (summary.preferences_ok && summary.allow_paid_fallback === false) {
-            const tip = '当前仅使用自有私有模型，不会从 CAT 余额扣费（可在 CAT 控制台「私有通道」中开启）';
+            const tip = '当前仅使用自有私有模型，不会从 CAT 余额扣费（可在 CAT 控制台「个人信息」中开启）';
             pillEl.replaceChildren(document.createTextNode('未开启计费'), createCatPillInfoIcon());
             pillEl.removeAttribute('title');
             pillEl.dataset.tooltip = tip;
             pillEl.setAttribute('aria-label', '未开启计费：' + tip);
             pillEl.dataset.tone = 'ok';
             pillEl.hidden = false;
+            if (optinLink) {
+                optinLink.href = resolveHostCatProfileUrl(gw);
+                optinLink.hidden = false;
+            }
         } else if (summary.preferences_ok && summary.allow_paid_fallback === true) {
-            const tip = '当前允许使用 CAT 平台算力并按实际用量从余额扣费（可在 CAT 控制台「私有通道」中关闭）';
+            const tip = '当前允许使用 CAT 平台算力并按实际用量从余额扣费（可在 CAT 控制台「个人信息」中关闭）';
             pillEl.replaceChildren(document.createTextNode('按量计费中'), createCatPillInfoIcon());
             pillEl.removeAttribute('title');
             pillEl.dataset.tooltip = tip;
             pillEl.setAttribute('aria-label', '按量计费中：' + tip);
             pillEl.dataset.tone = 'info';
             pillEl.hidden = false;
+            if (optinLink) optinLink.hidden = true;
         } else {
             pillEl.replaceChildren();
             pillEl.removeAttribute('title');
@@ -4053,6 +4339,7 @@ function renderHostCatAccountSummary(summary) {
             delete pillEl.dataset.tipOpen;
             pillEl.removeAttribute('aria-label');
             pillEl.hidden = true;
+            if (optinLink) optinLink.hidden = true;
         }
     }
 
@@ -4078,7 +4365,7 @@ function renderHostCatAccountSummary(summary) {
             ? summary.remaining_usd
             : null;
         if (balanceUsd !== null && remainingUsd !== null && remainingUsd < balanceUsd - 0.005) {
-            subhint.textContent = '当前 Key 限额 ' + formatHostCatBalanceAmount(remainingUsd, currency);
+            subhint.textContent = '账户余额 ' + formatHostCatBalanceAmount(balanceUsd, currency) + ' · 当前 Key 限额 ' + formatHostCatBalanceAmount(remainingUsd, currency);
             subhint.hidden = false;
         } else {
             subhint.textContent = '';

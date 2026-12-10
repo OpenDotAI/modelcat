@@ -118,7 +118,7 @@
         });
     }
 
-    function setBanner(message, tone = '') {
+    function setBanner(message, tone = '', meta = null) {
         if (!statusBannerEl) return;
         clearTimeout(bannerTimer);
         const text = message || '';
@@ -128,13 +128,28 @@
         else delete statusBannerEl.dataset.tone;
         if (text) {
             statusBannerEl.append(document.createTextNode(text));
-            if (text.includes('防封专线') && typeof callbacks.openEgress === 'function') {
-                const link = document.createElement('button');
-                link.type = 'button';
-                link.className = 'egress-inline-link';
-                link.textContent = '前往防封专线 →';
-                link.addEventListener('click', () => callbacks.openEgress());
-                statusBannerEl.append(' ', link);
+            const reason = String(meta?.egress_reason || '').trim().toLowerCase();
+            const isProxyError = meta?.code === 'proxy_unavailable'
+                || Boolean(reason)
+                || text.includes('防封专线');
+            if (isProxyError) {
+                if ((reason === 'quota_exhausted' || reason === 'seat_expired')
+                    && typeof callbacks.getCatEgressUrl === 'function') {
+                    const link = document.createElement('a');
+                    link.className = 'egress-inline-link';
+                    link.href = callbacks.getCatEgressUrl();
+                    link.target = '_blank';
+                    link.rel = 'noopener noreferrer';
+                    link.textContent = '续费 / 加油包 ↗';
+                    statusBannerEl.append(' ', link);
+                } else if (typeof callbacks.openEgress === 'function') {
+                    const link = document.createElement('button');
+                    link.type = 'button';
+                    link.className = 'egress-inline-link';
+                    link.textContent = '前往防封专线 →';
+                    link.addEventListener('click', () => callbacks.openEgress());
+                    statusBannerEl.append(' ', link);
+                }
             }
         }
         if (text && tone !== 'error') {
@@ -746,7 +761,7 @@
             attachSession(session);
         } catch (err) {
             const msg = err?.message || String(err);
-            setBanner(msg, 'error');
+            setBanner(msg, 'error', { code: err?.code, egress_reason: err?.egress_reason });
             notify(msg);
         } finally {
             creatingShell = false;
@@ -827,7 +842,7 @@
             selectSession(created.id, true);
         } catch (err) {
             const msg = '重启失败：' + (err?.message || String(err));
-            setBanner(msg, 'error');
+            setBanner(msg, 'error', { code: err?.code, egress_reason: err?.egress_reason });
             notify(msg);
         } finally {
             if (restartBtn) restartBtn.disabled = false;

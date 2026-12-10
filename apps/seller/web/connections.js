@@ -665,23 +665,53 @@
         }) + ' ' + cur;
     }
 
+    function resolveEffectiveCatBalance(summary) {
+        const balanceUsd = typeof summary?.balance_usd === 'number' && Number.isFinite(summary.balance_usd)
+            ? summary.balance_usd
+            : null;
+        const remainingUsd = typeof summary?.remaining_usd === 'number' && Number.isFinite(summary.remaining_usd)
+            ? summary.remaining_usd
+            : null;
+        if (balanceUsd !== null && remainingUsd !== null) {
+            return Math.min(balanceUsd, remainingUsd);
+        }
+        return balanceUsd !== null ? balanceUsd : remainingUsd;
+    }
+
+    function resolveCatPortalBase(rawBase = '') {
+        return safeHttpOrigin(
+            rawBase || catRelayConfig?.effective_gateway_url || catRelayConfig?.gateway_url,
+            DEFAULT_CAT_GATEWAY_URL
+        );
+    }
+
     function populateCatSummaryPills(container, summary) {
         if (!container) return;
         container.replaceChildren();
         if (!summary || !summary.configured) return;
 
+        const connId = container.dataset.catSummaryId || '';
+        const conn = connId ? connections.find(c => c.id === connId) : null;
+        const gatewayBase = resolveCatPortalBase(summary.gateway_url || conn?.base || '');
+
         if (summary.balance_ok) {
-            const eff = typeof summary.remaining_usd === 'number' && Number.isFinite(summary.remaining_usd)
+            const balanceUsd = typeof summary.balance_usd === 'number' && Number.isFinite(summary.balance_usd)
+                ? summary.balance_usd
+                : null;
+            const remainingUsd = typeof summary.remaining_usd === 'number' && Number.isFinite(summary.remaining_usd)
                 ? summary.remaining_usd
-                : (typeof summary.balance_usd === 'number' && Number.isFinite(summary.balance_usd)
-                    ? summary.balance_usd
-                    : null);
+                : null;
+            const eff = resolveEffectiveCatBalance(summary);
             const currency = String(summary.currency || 'USD').trim() || 'USD';
             if (eff !== null) {
                 const pill = node('span', '余额 ' + formatCatBalanceAmount(eff, currency, false));
                 pill.className = 'cat-summary-pill';
                 pill.dataset.kind = 'balance';
-                pill.title = 'CAT 账户可用余额：' + formatCatBalanceAmount(eff, currency, true);
+                pill.title = (balanceUsd !== null && remainingUsd !== null && remainingUsd < balanceUsd - 0.005)
+                    ? ('CAT 可用额度：' + formatCatBalanceAmount(eff, currency, true)
+                        + '（账户余额 ' + formatCatBalanceAmount(balanceUsd, currency, true)
+                        + ' · 当前 Key 限额 ' + formatCatBalanceAmount(remainingUsd, currency, true) + '）')
+                    : ('CAT 账户可用余额：' + formatCatBalanceAmount(eff, currency, true));
                 container.append(pill);
             } else if (summary.unlimited) {
                 const pill = node('span', '不限额');
@@ -698,9 +728,20 @@
             pill.className = 'cat-summary-pill';
             pill.dataset.kind = allowPaid ? 'fallback-paid' : 'fallback-safe';
             pill.title = allowPaid
-                ? '当前允许使用 CAT 平台算力并按实际用量从余额扣费（可在 CAT 控制台「私有通道」中关闭）'
-                : '当前仅使用自有私有模型，不会从 CAT 余额扣费（可在 CAT 控制台「私有通道」中开启）';
+                ? '当前允许使用 CAT 平台算力并按实际用量从余额扣费（可在 CAT 控制台「个人信息」中关闭）'
+                : '当前仅使用自有私有模型，不会从 CAT 余额扣费（可在 CAT 控制台「个人信息」中开启）';
             container.append(pill);
+            if (!allowPaid) {
+                const optinLink = document.createElement('a');
+                optinLink.className = 'cat-summary-link';
+                optinLink.href = gatewayBase + '/market?view=account&tab=profile';
+                optinLink.target = '_blank';
+                optinLink.rel = 'noopener noreferrer';
+                optinLink.textContent = '开启按量计费 ↗';
+                optinLink.title = '前往 CAT 控制台「个人中心 → 个人信息」开启按量计费';
+                optinLink.addEventListener('click', event => event.stopPropagation());
+                container.append(optinLink);
+            }
         }
     }
 
@@ -2755,15 +2796,52 @@
         }
         agyAuthGroup.hidden = Boolean(editing) || drawerCategory !== 'agy';
         if (catKeyModeGroup) catKeyModeGroup.hidden = !catPlatform;
+        const catKeysUrl = resolveCatPortalBase(form.elements.base.value.trim()) + '/market?view=buyer&tab=keys';
+        const globalCatMissingKey = catPlatform && drawerCatKeyMode === 'global' && !catRelayConfig?.has_api_key;
         if (catKeyModeHint && catPlatform) {
+            catKeyModeHint.replaceChildren();
             if (drawerCatKeyMode === 'global') {
                 const masked = catRelayConfig?.api_key_masked ? ('（' + catRelayConfig.api_key_masked + '）') : '';
                 const settingsLabel = settingsPageName();
-                catKeyModeHint.textContent = catRelayConfig?.has_api_key
-                    ? ('将复用' + settingsLabel + '中的全局 CAT Key' + masked + '；仅限已配置的全局 CAT 网关使用。')
-                    : ('尚未在' + settingsLabel + '配置全局 CAT API Key；可先前往配置，或切换为「单独填写买家 Key」。');
+                if (catRelayConfig?.has_api_key) {
+                    catKeyModeHint.textContent = '将复用' + settingsLabel + '中的全局 CAT Key' + masked + '；仅限已配置的全局 CAT 网关使用。';
+                } else {
+                    catKeyModeHint.append(
+                        document.createTextNode('尚未在' + settingsLabel + '配置全局 CAT API Key，可先绑定或切换为「单独填写买家 Key」。')
+                    );
+                    const actionsRow = document.createElement('span');
+                    actionsRow.className = 'cat-key-hint-actions';
+                    if (typeof openCatRelaySettingsCb === 'function') {
+                        const bindBtn = document.createElement('button');
+                        bindBtn.type = 'button';
+                        bindBtn.className = 'egress-inline-link';
+                        bindBtn.textContent = '绑定 CAT API Key →';
+                        bindBtn.addEventListener('click', async () => {
+                            if (wizard.open) await connectionPanel.close(false);
+                            openCatRelaySettingsCb?.('cat-relay');
+                        });
+                        actionsRow.append(bindBtn);
+                    }
+                    const getKeyLink = document.createElement('a');
+                    getKeyLink.className = 'cat-portal-link';
+                    getKeyLink.href = catKeysUrl;
+                    getKeyLink.target = '_blank';
+                    getKeyLink.rel = 'noopener noreferrer';
+                    getKeyLink.textContent = '获取 API Key ↗';
+                    actionsRow.append(getKeyLink);
+                    catKeyModeHint.append(actionsRow);
+                }
             } else {
-                catKeyModeHint.textContent = '加密保存在本机凭据库，仅用于此连接，不会自动改用全局 Key 或节点密钥。';
+                catKeyModeHint.append(
+                    document.createTextNode('加密保存在本机凭据库，仅用于此连接，不会自动改用全局 Key 或节点密钥。 ')
+                );
+                const getKeyLink = document.createElement('a');
+                getKeyLink.className = 'cat-portal-link';
+                getKeyLink.href = catKeysUrl;
+                getKeyLink.target = '_blank';
+                getKeyLink.rel = 'noopener noreferrer';
+                getKeyLink.textContent = '获取 API Key ↗';
+                catKeyModeHint.append(getKeyLink);
             }
         }
         byId('connection-protocol-label').hidden = !(drawerCategory === 'custom' && (customKey || geminiKey || local));
@@ -2817,7 +2895,7 @@
             submitConnection.textContent = '测试并保存';
         }
         submitConnection.hidden = waitingOAuth;
-        submitConnection.disabled = busyOAuth || savingConnection;
+        submitConnection.disabled = busyOAuth || savingConnection || globalCatMissingKey;
 
         const original = connections.find(c => c.id === editing);
         const normalizedBase = form.elements.base.value.trim();

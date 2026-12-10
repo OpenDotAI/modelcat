@@ -13,6 +13,7 @@
     const emptyCta = byId('launcher-empty-cta');
     const emptyText = byId('launcher-empty-text');
     const emptyBtn = byId('launcher-empty-btn');
+    const emptyCatBtn = byId('launcher-empty-cat-btn');
     const terminalField = byId('launcher-terminal-field');
     const terminalSelect = byId('launcher-terminal-select');
     const refreshTerminalsBtn = byId('launcher-refresh-terminals');
@@ -601,19 +602,34 @@
         }
     }
 
-    function setStatus(message, state = '') {
+    function setStatus(message, state = '', meta = null) {
         clearTimeout(statusTimer);
         const text = message || '';
         statusEl.replaceChildren();
         if (text) {
             statusEl.append(document.createTextNode(text));
-            if (text.includes('防封专线') && typeof callbacks.openEgress === 'function') {
-                const link = document.createElement('button');
-                link.type = 'button';
-                link.className = 'egress-inline-link';
-                link.textContent = '前往防封专线 →';
-                link.addEventListener('click', () => callbacks.openEgress());
-                statusEl.append(' ', link);
+            const reason = String(meta?.egress_reason || '').trim().toLowerCase();
+            const isProxyError = meta?.code === 'proxy_unavailable'
+                || Boolean(reason)
+                || text.includes('防封专线');
+            if (isProxyError) {
+                if ((reason === 'quota_exhausted' || reason === 'seat_expired')
+                    && typeof callbacks.getCatEgressUrl === 'function') {
+                    const link = document.createElement('a');
+                    link.className = 'egress-inline-link';
+                    link.href = callbacks.getCatEgressUrl();
+                    link.target = '_blank';
+                    link.rel = 'noopener noreferrer';
+                    link.textContent = '续费 / 加油包 ↗';
+                    statusEl.append(' ', link);
+                } else if (typeof callbacks.openEgress === 'function') {
+                    const link = document.createElement('button');
+                    link.type = 'button';
+                    link.className = 'egress-inline-link';
+                    link.textContent = '前往防封专线 →';
+                    link.addEventListener('click', () => callbacks.openEgress());
+                    statusEl.append(' ', link);
+                }
             }
         }
         if (state) statusEl.dataset.state = state;
@@ -665,7 +681,13 @@
 
     function renderEmbeddedProxyUi() {
         const available = Boolean(embeddedProxyStatus?.available);
-        const show = !isRemoteTarget() && isEmbeddedTerminalSelected() && available;
+        const reason = String(embeddedProxyStatus?.egress_reason || '').trim().toLowerCase();
+        const hasPolicyBlock = Boolean(reason && reason !== 'unconfigured');
+        const userWantsProxy = Boolean(
+            (userToggledEmbeddedProxy && embeddedProxyToggle?.checked)
+            || (!userToggledEmbeddedProxy && rememberedEmbeddedProxy === true)
+        );
+        const show = !isRemoteTarget() && isEmbeddedTerminalSelected() && (available || hasPolicyBlock || userWantsProxy);
         if (embeddedProxyBox) embeddedProxyBox.hidden = !show;
         if (embeddedProxyToggle) {
             if (!show) {
@@ -677,6 +699,20 @@
         if (!embeddedProxyBadge) return;
         if (!show || !embeddedProxyStatus) {
             embeddedProxyBadge.hidden = true;
+            return;
+        }
+        if (!available && hasPolicyBlock) {
+            const blockLabel = reason === 'quota_exhausted'
+                ? '流量已用尽'
+                : reason === 'seat_expired'
+                    ? '已到期'
+                    : reason === 'node_offline'
+                        ? '节点不可用'
+                        : '不可用';
+            embeddedProxyBadge.hidden = false;
+            embeddedProxyBadge.textContent = blockLabel;
+            embeddedProxyBadge.dataset.state = 'warn';
+            embeddedProxyBadge.title = embeddedProxyStatus.note || '';
             return;
         }
         const tier = String(embeddedProxyStatus.tier || '').toLowerCase();
@@ -1281,6 +1317,39 @@
         };
     }
 
+    function formatCatCompactMicrosPrice(micros, currency = 'USD') {
+        if (!Number.isFinite(micros) || micros < 0) return null;
+        const cur = String(currency || 'USD').trim().toUpperCase();
+        const sym = cur === 'USD' ? '$' : (cur === 'CNY' || cur === 'RMB' ? '¥' : '');
+        const suffix = sym ? '' : (' ' + cur);
+        const amount = micros / 1_000_000;
+        if (amount === 0) return sym + '0' + suffix;
+        const formatted = amount >= 1
+            ? amount.toFixed(2).replace(/\.00$/, '').replace(/(\.\d)0$/, '$1')
+            : amount.toFixed(6).replace(/0+$/, '').replace(/\.$/, '');
+        return sym + formatted + suffix;
+    }
+
+    function findSelectedCatPaidRate(snapshot, tool, selectedValue) {
+        const val = String(selectedValue || '').trim();
+        if (!val || !snapshot) return '';
+        for (const conn of snapshot.connections || []) {
+            if (!isCatConn(conn) || conn.enabled === false) continue;
+            for (const model of conn.models || []) {
+                if (!catModelMatchesTool(model, tool) || !isCatModelUsable(model) || isCatSelfFree(model)) continue;
+                const cliModel = String(model.cli_model || model.id || '').trim();
+                const legacyId = String(model.id || '').trim();
+                if (val !== cliModel && val !== legacyId) continue;
+                const cur = model.currency || 'USD';
+                const inp = formatCatCompactMicrosPrice(model.ask_input_micros_per_m, cur);
+                const out = formatCatCompactMicrosPrice(model.ask_output_micros_per_m, cur);
+                if (inp && out) return inp + '/' + out + ' /M';
+                return '';
+            }
+        }
+        return '';
+    }
+
     function renderModelHintLine(stats, pooledItems) {
         modelHint.replaceChildren();
         if (!latestSnapshot || stats.total === 0) {
@@ -1339,7 +1408,27 @@
             openModelConfig(false);
         });
 
-        modelHint.append(badge, manageLink);
+        const paidRate = !stalePaidFallback ? findSelectedCatPaidRate(latestSnapshot, activeTool, modelSelect.value) : '';
+        if (paidRate) {
+            const rateEl = document.createElement('span');
+            rateEl.className = 'launcher-rate-pill';
+            rateEl.textContent = paidRate;
+            rateEl.title = 'CAT 平台按量计费单价（输入 / 输出 每百万 Token）';
+            modelHint.append(badge, rateEl, manageLink);
+        } else {
+            modelHint.append(badge, manageLink);
+        }
+    }
+
+    function syncEmptyCatShortcut(showEmpty) {
+        if (!emptyCatBtn) return;
+        if (!showEmpty) {
+            emptyCatBtn.hidden = true;
+            return;
+        }
+        const hasCatConn = (latestSnapshot?.connections || []).some(isCatConn);
+        const catBound = Boolean(callbacks.hasCatBuyerKey?.()) || hasCatConn;
+        emptyCatBtn.hidden = hasAnyToolAccount || catBound || typeof callbacks.openCatKeySettings !== 'function';
     }
 
     function syncModelsForTool(force = false) {
@@ -1365,6 +1454,8 @@
             pinnedItems,
         ]);
         if (!force && nextSignature === modelSignature) {
+            syncEmptyCatShortcut(Boolean(latestSnapshot) && !hasUsableAccount);
+            renderModelHintLine(stats, pooledItems);
             updateActionButtons();
             return;
         }
@@ -1492,6 +1583,7 @@
                 emptyBtn.textContent = '去添加连接 →';
             }
         }
+        syncEmptyCatShortcut(showEmpty);
         renderModelHintLine(stats, pooledItems);
         updateActionButtons();
 
@@ -1682,7 +1774,7 @@
                 callbacks.openEmbeddedTerminal?.(session);
             } catch (error) {
                 const msg = '启动失败：' + error.message;
-                setStatus(msg, 'error');
+                setStatus(msg, 'error', { code: error?.code, egress_reason: error?.egress_reason });
                 notify(msg);
             } finally {
                 launching = false;
@@ -1725,6 +1817,10 @@
 
     emptyBtn.addEventListener('click', () => {
         openModelConfig(!hasAnyToolAccount);
+    });
+
+    emptyCatBtn?.addEventListener('click', () => {
+        callbacks.openCatKeySettings?.();
     });
 
     chooseDirBtn.addEventListener('click', async () => {
@@ -1780,8 +1876,8 @@
             stalePaidFallback = false;
             const staleOpt = modelSelect.querySelector('option[data-stale-placeholder="true"]');
             if (staleOpt) staleOpt.remove();
-            renderModelHintLine(latestAccountStats, latestPooledItems);
         }
+        renderModelHintLine(latestAccountStats, latestPooledItems);
         userPickedModelTools.add(activeTool);
         const persistedVal = modelSelect.value || (allowEmptyAutoModel ? AUTO_MODEL_SENTINEL : '');
         persistLauncherPrefs({

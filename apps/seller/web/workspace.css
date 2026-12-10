@@ -6430,8 +6430,11 @@ pre.update-notes-box {
 .egress-seat-pill[data-tone="idle"] {
     color: var(--muted);
 }
+.egress-inline-link,
 .workspace-main .egress-inline-link {
     appearance: none;
+    display: inline-flex;
+    align-items: center;
     margin: 0;
     padding: 3px 7px;
     border: 0;
@@ -6442,13 +6445,17 @@ pre.update-notes-box {
     font-size: 12.5px;
     font-weight: 560;
     line-height: 1.35;
+    text-decoration: none;
     white-space: nowrap;
     cursor: pointer;
     transition: background-color 120ms ease, color 120ms ease;
 }
+.egress-inline-link:hover,
 .workspace-main .egress-inline-link:hover {
     background: var(--hover);
+    text-decoration: none;
 }
+.egress-inline-link[hidden],
 .workspace-main .egress-inline-link[hidden] {
     display: none;
 }
@@ -7434,6 +7441,11 @@ button.quiet-button.cat-unbind-button[data-armed="true"]:hover:not(:disabled),
     color: var(--signal);
     border-color: color-mix(in srgb, var(--signal) 38%, var(--border));
     background: color-mix(in srgb, var(--signal) 10%, var(--surface));
+}
+.launcher-proxy-pill[data-state="warn"] {
+    color: var(--pending);
+    border-color: color-mix(in srgb, var(--pending) 44%, var(--border));
+    background: color-mix(in srgb, var(--pending) 12%, var(--surface));
 }
 
 /* ============================================================================
@@ -8812,6 +8824,128 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     border-radius: 999px;
     background: currentColor;
     flex: none;
+}
+
+.egress-telemetry-side {
+    display: inline-flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 4px 10px;
+}
+.egress-telemetry-side[hidden] {
+    display: none;
+}
+.egress-telemetry-text[data-tone="warn"] {
+    color: var(--pending);
+    font-weight: 520;
+}
+.egress-traffic-side {
+    display: inline-flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 4px 10px;
+}
+.egress-traffic-meta[data-tone="warn"] {
+    color: var(--pending);
+    font-weight: 520;
+}
+.egress-traffic-action,
+.workspace-main .egress-traffic-action {
+    font-size: 12px;
+    padding: 1px 6px;
+}
+
+.cat-key-hint-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px 12px;
+    margin-top: 6px;
+}
+.cat-key-hint-actions .egress-inline-link {
+    padding-inline: 0;
+    font-size: 12.5px;
+}
+.cat-key-hint-actions .egress-inline-link:hover {
+    background: transparent;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+}
+.cat-save-status {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 10px;
+}
+.cat-save-status:empty {
+    display: none;
+}
+.host-cat-save-action,
+.workspace-main .host-cat-save-action {
+    padding: 1px 6px;
+    font-size: 12.5px;
+}
+.detail-recovery-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px 12px;
+    margin: 10px 0 12px;
+    padding: 8px 11px;
+    border-radius: 8px;
+    border: 1px solid color-mix(in srgb, var(--pending) 42%, var(--border));
+    background: color-mix(in srgb, var(--pending) 7%, var(--surface));
+    font-size: 12.5px;
+    color: var(--ink);
+}
+.detail-recovery-bar[hidden] {
+    display: none;
+}
+.detail-recovery-text {
+    font-weight: 520;
+    line-height: 1.4;
+}
+.launcher-empty-actions {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    flex: none;
+}
+.launcher-rate-pill {
+    font-size: 11.5px;
+    font-weight: 520;
+    font-variant-numeric: tabular-nums;
+    color: var(--muted);
+    white-space: nowrap;
+}
+.launcher-rate-pill::before {
+    content: "·";
+    margin-inline-end: 6px;
+    color: var(--ink-tertiary);
+}
+.cat-summary-link {
+    display: inline-flex;
+    align-items: center;
+    margin-inline-start: 6px;
+    color: var(--link);
+    font-size: 12px;
+    font-weight: 540;
+    text-decoration: none;
+    white-space: nowrap;
+}
+.cat-summary-link:hover {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+}
+.cat-billing-optin-link {
+    font-size: 12px;
+    font-weight: 540;
+}
+.cat-billing-optin-link[hidden] {
+    display: none;
 }
 
 @media (prefers-reduced-motion: reduce) {

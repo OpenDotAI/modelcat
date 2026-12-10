@@ -121,6 +121,8 @@ pub struct TerminalProxyStatus {
     pub proxy_url: Option<String>,
     pub region: Option<String>,
     pub tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_reason: Option<String>,
     pub note: String,
 }
 
@@ -1269,6 +1271,7 @@ pub fn build_proxy_status(active: Option<crate::cat_relay::ActiveLocalProxy>) ->
                 proxy_url: Some(proxy.proxy_url),
                 region: proxy.region,
                 tier: proxy.tier,
+                egress_reason: None,
                 note,
             }
         }
@@ -1279,6 +1282,7 @@ pub fn build_proxy_status(active: Option<crate::cat_relay::ActiveLocalProxy>) ->
             proxy_url: None,
             region: None,
             tier: None,
+            egress_reason: None,
             note: "当前未配置可用的 AI 防封专线；请先在左侧「防封专线」配置后开启。".to_owned(),
         },
     }
