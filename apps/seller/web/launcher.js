@@ -439,13 +439,148 @@
         return { routeKind: 'local', scopePrefix: '', bareModel: value, pinned: false };
     }
 
+    const STORAGE_CROSS_POOL_AUTO_KEY = 'modelcat.launcher.crossPoolAuto';
+    let crossPoolAutoEnabled = readStorage(STORAGE_CROSS_POOL_AUTO_KEY) !== '0';
+    let crossPoolBox = null;
+    let crossPoolToggle = null;
+
+    function hasMultiPoolForCurrentTool() {
+        const st = latestAccountStats;
+        if (!st) return false;
+        const hasDirectOwned = (st.oauthCount || 0) > 0 || (st.apiCount || 0) > 0;
+        const hasSelfFree = (st.catSelfFreeCount || 0) > 0;
+        const hasCatPaid = (st.catPaidCount || 0) > 0;
+        return ((hasDirectOwned || hasSelfFree) && hasCatPaid) || (hasDirectOwned && hasSelfFree);
+    }
+
+    function isCrossPoolAutoEffective() {
+        if (!crossPoolAutoEnabled || !hasUsableAccount || !hasMultiPoolForCurrentTool()) {
+            return false;
+        }
+        const raw = String(modelSelect?.value || '').trim();
+        if (raw.startsWith('connection/') || raw.startsWith('pool/')) {
+            return false;
+        }
+        const meta = selectedModelRouteMeta();
+        if (meta && meta.routeKind === 'local' && isPinnedClaudeModel(meta.bareModel || raw)) {
+            return false;
+        }
+        return true;
+    }
+
+    function ensureCrossPoolToggleMounted() {
+        if (crossPoolBox && crossPoolToggle) return;
+        const ctaRow = launchBtn?.closest('.launcher-cta-row');
+        if (!ctaRow) return;
+        let toggleGroup = ctaRow.querySelector('.launcher-cta-toggles');
+        if (!toggleGroup) {
+            toggleGroup = document.createElement('div');
+            toggleGroup.className = 'launcher-cta-toggles';
+            toggleGroup.style.display = 'inline-flex';
+            toggleGroup.style.alignItems = 'center';
+            toggleGroup.style.gap = '8px';
+            toggleGroup.style.flexWrap = 'wrap';
+            toggleGroup.style.marginLeft = 'auto';
+            ctaRow.append(toggleGroup);
+        }
+
+        const label = document.createElement('label');
+        label.id = 'launcher-cross-pool-box';
+        label.className = 'launcher-proxy-inline';
+        label.style.marginLeft = '0';
+        label.htmlFor = 'launcher-cross-pool-toggle';
+        label.title = '开启后会话内 /model 可自由切自有与 CAT 付费（自有优先，429 绝不自动扣费）；关闭则锁定当前单池/单账号';
+        label.hidden = true;
+
+        const input = document.createElement('input');
+        input.id = 'launcher-cross-pool-toggle';
+        input.type = 'checkbox';
+        input.setAttribute('switch', '');
+        input.setAttribute('role', 'switch');
+        input.setAttribute('aria-label', '会话内自由切模型');
+        input.checked = crossPoolAutoEnabled;
+
+        const text = document.createElement('span');
+        text.textContent = '自由切模型';
+
+        label.append(input, text);
+        toggleGroup.append(label);
+
+        if (embeddedProxyBox && embeddedProxyBox.parentElement !== toggleGroup) {
+            embeddedProxyBox.style.marginLeft = '0';
+            toggleGroup.append(embeddedProxyBox);
+        }
+
+        input.addEventListener('change', () => {
+            crossPoolAutoEnabled = Boolean(input.checked);
+            writeStorage(STORAGE_CROSS_POOL_AUTO_KEY, crossPoolAutoEnabled ? '1' : '0');
+            renderCrossPoolAutoUi();
+            if (isRemoteTarget() || projectDirInput.value.trim()) {
+                void refreshPreview({ preserveValid: true });
+            }
+        });
+
+        crossPoolBox = label;
+        crossPoolToggle = input;
+    }
+
+    function renderCrossPoolAutoUi() {
+        ensureCrossPoolToggleMounted();
+        const showToggle = Boolean(hasUsableAccount && hasMultiPoolForCurrentTool());
+        if (crossPoolBox) crossPoolBox.hidden = !showToggle;
+        if (crossPoolToggle) crossPoolToggle.checked = crossPoolAutoEnabled;
+
+        if (!modelHint) return;
+        const existingNote = modelHint.querySelector('[data-cross-pool-note="true"]');
+        if (isCrossPoolAutoEffective()) {
+            const note = existingNote || document.createElement('span');
+            note.dataset.crossPoolNote = 'true';
+            note.className = 'launcher-cross-pool-note';
+            note.textContent = '会话内 /model 自由切（自有优先）';
+            note.title = '会话内 /model 可自由切自有与 CAT 付费（自有优先，429 绝不自动扣费）';
+            note.style.fontSize = '11.5px';
+            note.style.color = 'var(--muted)';
+            note.style.whiteSpace = 'nowrap';
+            if (!existingNote) {
+                const manageLink = modelHint.querySelector('.launcher-pool-link');
+                if (manageLink) modelHint.insertBefore(note, manageLink);
+                else modelHint.append(note);
+            }
+        } else if (existingNote) {
+            existingNote.remove();
+        }
+    }
+
     function splitRemoteLauncherRouteScope(baseOrigin, model, routeMeta = null) {
         const cleanOrigin = String(baseOrigin || '').replace(/\/+$/, '');
         const trimmed = String(model || '').trim();
         const fallbackPinned = routeMeta && typeof routeMeta === 'object'
             ? Boolean(routeMeta.pinned)
             : isPinnedClaudeModel(trimmed);
-        if (!cleanOrigin || !trimmed || latestSnapshot?.scoped_route_prefixes !== true) {
+        if (!cleanOrigin || latestSnapshot?.scoped_route_prefixes !== true) {
+            return { baseUrl: cleanOrigin, model: trimmed, pinned: fallbackPinned };
+        }
+        if (isCrossPoolAutoEffective() && latestSnapshot?.auto_route_prefix === true) {
+            if (!trimmed) {
+                return { baseUrl: cleanOrigin + '/r/auto', model: '', pinned: false };
+            }
+            if (trimmed.startsWith('connection/') || trimmed.startsWith('pool/')) {
+                return { baseUrl: cleanOrigin, model: trimmed, pinned: fallbackPinned };
+            }
+            if (routeMeta && typeof routeMeta === 'object') {
+                const bare = String(routeMeta.bareModel || trimmed).trim();
+                if (routeMeta.routeKind === 'local' && isPinnedClaudeModel(bare)) {
+                    return { baseUrl: cleanOrigin, model: trimmed, pinned: fallbackPinned };
+                }
+                const pinHelpers = routeMeta.routeKind !== 'cat_paid';
+                if (isValidBareModel(bare)) {
+                    return { baseUrl: cleanOrigin + '/r/auto', model: bare, pinned: pinHelpers };
+                }
+            } else if (isValidBareModel(trimmed) && !isPinnedClaudeModel(trimmed)) {
+                return { baseUrl: cleanOrigin + '/r/auto', model: trimmed, pinned: true };
+            }
+        }
+        if (!trimmed) {
             return { baseUrl: cleanOrigin, model: trimmed, pinned: fallbackPinned };
         }
         if (routeMeta && typeof routeMeta === 'object') {
@@ -664,8 +799,11 @@
         const readyForTerminalBar = remote
             ? (accountReady && !modelMissing && hasCommand)
             : (accountReady && !modelMissing && hasDir && lastValidPlan && terminalReady && hasCommand);
+        const hideReadiness = readyForTerminalBar
+            || (!remote && !latestSnapshot && !previewError)
+            || (!remote && previewLoading && accountReady && !modelMissing && hasDir && terminalReady && !previewError);
 
-        if (readinessStrip) readinessStrip.hidden = readyForTerminalBar;
+        if (readinessStrip) readinessStrip.hidden = hideReadiness;
         if (cmdStrip) cmdStrip.hidden = !(remote && readyForTerminalBar);
         if (!readyForTerminalBar && cmdExpanded) setCmdExpanded(false);
         if (readinessErrorEl) {
@@ -870,6 +1008,7 @@
                     : (modelMissing ? modelMissingReason : ''));
         }
         updatePrimaryButtonLabel();
+        renderCrossPoolAutoUi();
         renderReadinessAndCommandBar();
     }
 
@@ -987,6 +1126,7 @@
             model: modelSelect.value || null,
             terminal: (selectedTerminal && selectedTerminal !== EMBEDDED_TERMINAL_ID) ? selectedTerminal : null,
             extra_args: [],
+            cross_pool_auto: isCrossPoolAutoEffective(),
         };
     }
 
@@ -995,7 +1135,7 @@
         previewTimer = setTimeout(() => { void refreshPreview(); }, delay);
     }
 
-    async function refreshPreview({ rememberOnSuccess = false } = {}) {
+    async function refreshPreview({ rememberOnSuccess = false, preserveValid = false } = {}) {
         clearTimeout(previewTimer);
         previewController?.abort();
         previewController = null;
@@ -1026,10 +1166,13 @@
         }
         if (!api) return;
 
+        const keepValid = Boolean(preserveValid && lastValidPlan);
         const controller = new AbortController();
         previewController = controller;
         previewLoading = true;
-        lastValidPlan = false;
+        if (!keepValid) {
+            lastValidPlan = false;
+        }
         updateActionButtons();
         try {
             const plan = await api(endpointBase() + '/preview', buildPayload(), controller.signal);
@@ -1767,6 +1910,7 @@
                     tool: activeTool,
                     cwd: dir,
                     model_id: modelSelect.value || null,
+                    cross_pool_auto: isCrossPoolAutoEffective(),
                     proxy_enabled: Boolean(embeddedProxyToggle?.checked),
                     cols: 120,
                     rows: 36,
@@ -1941,7 +2085,7 @@
             if (latestSnapshot) sync(latestSnapshot);
             updateActionButtons();
             if (isRemoteTarget() || projectDirInput.value.trim()) {
-                void refreshPreview();
+                void refreshPreview({ preserveValid: true });
             }
         },
         onShow() {
@@ -1951,7 +2095,7 @@
                 void refreshEmbeddedProxyStatus();
             }
             if (isRemoteTarget() || projectDirInput.value.trim()) {
-                void refreshPreview();
+                void refreshPreview({ preserveValid: true });
             }
             void window.modelcatConnections?.autoRefreshCatPlatformConnections?.();
         },

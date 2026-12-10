@@ -303,6 +303,12 @@ fn parse_scoped_path(path: &str) -> Result<(connections::RouteScope, &str), Stat
     let Some(rest) = path.strip_prefix("/r/") else {
         return Err(StatusCode::NOT_FOUND);
     };
+    if let Some(after_auto) = rest.strip_prefix("auto") {
+        if is_valid_local_api_tail(after_auto) {
+            return Ok((connections::RouteScope::Auto, after_auto));
+        }
+        return Err(StatusCode::NOT_FOUND);
+    }
     if let Some(after_my) = rest.strip_prefix("my") {
         if is_valid_local_api_tail(after_my) {
             return Ok((connections::RouteScope::My, after_my));
@@ -395,7 +401,8 @@ async fn apply_route_scope(mut request: axum::extract::Request, next: Next) -> R
 }
 
 pub fn local_router(app: Arc<App>) -> Router {
-    let scoped = local_api_routes_at("/r/my")
+    let scoped = local_api_routes_at("/r/auto")
+        .merge(local_api_routes_at("/r/my"))
         .merge(local_api_routes_at("/r/cat"))
         .merge(local_api_routes_at("/r/cat/:slug"))
         .merge(local_api_routes_at("/r/cat/:slug/my"))
@@ -707,7 +714,7 @@ async fn status(State(app): State<Arc<App>>) -> Response {
         "max_observed_7d_used_percent": max_observed_7d,
     });
     let private_bridge_enabled_count = connections::private_bridge_enabled_count(&app, &cfg).await;
-    Json(json!({"version":env!("CARGO_PKG_VERSION"),"scoped_route_prefixes":true,"runtime":app.runtime.read().await.clone(),"config":cfg,"accounts":accounts,"account_status":pool,"records":records,"binding":binding.map(|b|json!({"gateway_url":b.gateway_url,"node_id":b.node_id,"currency":b.currency})),"available_models":app.available_models().await,"local_models":local_models,"local_aliases":local_aliases,"connections":connections,"quote_candidates":candidates,"oauth_market_allowed":oauth_market_allowed,"local_only_oauth_count":local_only_oauth_count,"reference_prices":pricing,"ollama_models":ollama_models,"claude_api":claude,"vm_workspace":workspace,"oauth_preview":workspace&&cfg!(feature="oauth-preview"),"warmup_status":warmup_status,"quota_guard":quota_guard,"private_bridge_enabled_count":private_bridge_enabled_count})).into_response()
+    Json(json!({"version":env!("CARGO_PKG_VERSION"),"scoped_route_prefixes":true,"auto_route_prefix":true,"runtime":app.runtime.read().await.clone(),"config":cfg,"accounts":accounts,"account_status":pool,"records":records,"binding":binding.map(|b|json!({"gateway_url":b.gateway_url,"node_id":b.node_id,"currency":b.currency})),"available_models":app.available_models().await,"local_models":local_models,"local_aliases":local_aliases,"connections":connections,"quote_candidates":candidates,"oauth_market_allowed":oauth_market_allowed,"local_only_oauth_count":local_only_oauth_count,"reference_prices":pricing,"ollama_models":ollama_models,"claude_api":claude,"vm_workspace":workspace,"oauth_preview":workspace&&cfg!(feature="oauth-preview"),"warmup_status":warmup_status,"quota_guard":quota_guard,"private_bridge_enabled_count":private_bridge_enabled_count})).into_response()
 }
 async fn config(State(app): State<Arc<App>>) -> Response {
     Json(json!(app.config.read().await.clone())).into_response()
@@ -2306,10 +2313,30 @@ async fn models(
     scope: Option<axum::Extension<connections::RouteScope>>,
 ) -> Response {
     if let Some(axum::Extension(route_scope)) = scope {
-        let scoped_ids = match connections::list_scoped_models(&route_scope, None) {
-            Ok(list) => list,
-            Err(err) => return error(err),
-        };
+        let mut scoped_ids: std::collections::BTreeSet<String> =
+            match connections::list_scoped_models(&route_scope, None) {
+                Ok(list) => list.into_iter().collect(),
+                Err(err) => return error(err),
+            };
+        if matches!(route_scope, connections::RouteScope::Auto) {
+            for entry in app.ollama_models.read().await.iter() {
+                let id = entry.id();
+                if !id.trim().is_empty() {
+                    scoped_ids.insert(id);
+                }
+            }
+            let cfg = app.config.read().await.clone();
+            if let Ok(Some(source)) = claude_api::source() {
+                if !source.paused(&cfg) {
+                    for model_id in source.models {
+                        let clean = model_id.trim();
+                        if !clean.is_empty() {
+                            scoped_ids.insert(clean.to_owned());
+                        }
+                    }
+                }
+            }
+        }
         let models: Vec<_> = scoped_ids
             .into_iter()
             .map(|id| json!({"id": id, "object": "model", "owned_by": "local"}))
@@ -2558,7 +2585,72 @@ fn resolve_launcher_target(
     base_url: &str,
     model: Option<&str>,
     expected_wire: &str,
+    cross_pool_auto: bool,
 ) -> crate::embedded_terminal::LaunchTargetOverride {
+    if cross_pool_auto {
+        if let Some(raw_input) = model.map(str::trim).filter(|s| !s.is_empty()) {
+            // Respect explicit legacy `connection/...` and `pool/...` pins BEFORE normalization.
+            if connections::is_model_id(raw_input) || raw_input.starts_with("pool/") {
+                return crate::embedded_terminal::LaunchTargetOverride {
+                    base_url: base_url.to_owned(),
+                    model: Some(raw_input.to_owned()),
+                    auto_split_scope: false,
+                    force_pin_claude_helpers: connections::is_model_id(raw_input),
+                };
+            }
+        }
+        let normalized = normalize_launcher_model(model, expected_wire);
+        let Some(ref raw) = normalized else {
+            return crate::embedded_terminal::LaunchTargetOverride {
+                base_url: crate::agy_launcher::apply_auto_route_scope_url(base_url),
+                model: None,
+                auto_split_scope: false,
+                force_pin_claude_helpers: false,
+            };
+        };
+        if let Some((scope, bare)) =
+            connections::resolve_launcher_scope_and_model(raw, expected_wire)
+        {
+            let pin_helpers = matches!(
+                scope,
+                connections::RouteScope::My
+                    | connections::RouteScope::CatSlugMy(_)
+                    | connections::RouteScope::Pin(_)
+            );
+            return crate::embedded_terminal::LaunchTargetOverride {
+                base_url: crate::agy_launcher::apply_auto_route_scope_url(base_url),
+                model: Some(bare),
+                auto_split_scope: false,
+                force_pin_claude_helpers: pin_helpers,
+            };
+        }
+        if connections::is_model_id(raw)
+            || raw.starts_with("pool/")
+            || (connections::is_readable_alias_prefix(raw)
+                && connections::is_literal_non_cat_model(raw))
+        {
+            return crate::embedded_terminal::LaunchTargetOverride {
+                base_url: base_url.to_owned(),
+                model: normalized,
+                auto_split_scope: false,
+                force_pin_claude_helpers: false,
+            };
+        }
+        let (auto_base, auto_model) =
+            crate::agy_launcher::apply_cross_pool_auto_scope(base_url, Some(raw));
+        let is_paid_cat = raw.starts_with("cat/")
+            && !raw
+                .strip_prefix("cat/")
+                .and_then(|rest| rest.split_once('/'))
+                .is_some_and(|(_, tail)| tail.starts_with("my/"));
+        let pin_helpers = !is_paid_cat;
+        return crate::embedded_terminal::LaunchTargetOverride {
+            base_url: auto_base,
+            model: auto_model,
+            auto_split_scope: false,
+            force_pin_claude_helpers: pin_helpers,
+        };
+    }
     let normalized = normalize_launcher_model(model, expected_wire);
     let Some(ref raw) = normalized else {
         return crate::embedded_terminal::LaunchTargetOverride {
@@ -2601,7 +2693,12 @@ async fn launcher_agy_preview(
     Json(req): Json<crate::agy_launcher::AgyLaunchRequest>,
 ) -> Response {
     let base_url = launcher_base_url(&headers);
-    let target = resolve_launcher_target(&base_url, req.model.as_deref(), "gemini");
+    let target = resolve_launcher_target(
+        &base_url,
+        req.model.as_deref(),
+        "gemini",
+        req.cross_pool_auto.unwrap_or(false),
+    );
     match crate::agy_launcher::build_launch_plan_with_options(
         std::path::Path::new(&req.project_dir),
         &target.base_url,
@@ -2622,7 +2719,12 @@ async fn launcher_agy_launch(
 ) -> Response {
     let base_url = launcher_base_url(&headers);
     let model = normalize_launcher_model(req.model.as_deref(), "gemini");
-    let target = resolve_launcher_target(&base_url, model.as_deref(), "gemini");
+    let target = resolve_launcher_target(
+        &base_url,
+        model.as_deref(),
+        "gemini",
+        req.cross_pool_auto.unwrap_or(false),
+    );
     let plan = match crate::agy_launcher::build_launch_plan_with_options(
         std::path::Path::new(&req.project_dir),
         &target.base_url,
@@ -2654,7 +2756,12 @@ async fn launcher_codex_preview(
     Json(req): Json<crate::agy_launcher::AgyLaunchRequest>,
 ) -> Response {
     let base_url = launcher_base_url(&headers);
-    let target = resolve_launcher_target(&base_url, req.model.as_deref(), "responses");
+    let target = resolve_launcher_target(
+        &base_url,
+        req.model.as_deref(),
+        "responses",
+        req.cross_pool_auto.unwrap_or(false),
+    );
     match crate::agy_launcher::build_codex_launch_plan_with_options(
         std::path::Path::new(&req.project_dir),
         &target.base_url,
@@ -2675,7 +2782,12 @@ async fn launcher_codex_launch(
 ) -> Response {
     let base_url = launcher_base_url(&headers);
     let model = normalize_launcher_model(req.model.as_deref(), "responses");
-    let target = resolve_launcher_target(&base_url, model.as_deref(), "responses");
+    let target = resolve_launcher_target(
+        &base_url,
+        model.as_deref(),
+        "responses",
+        req.cross_pool_auto.unwrap_or(false),
+    );
     let plan = match crate::agy_launcher::build_codex_launch_plan_with_options(
         std::path::Path::new(&req.project_dir),
         &target.base_url,
@@ -2707,7 +2819,12 @@ async fn launcher_claude_preview(
     Json(req): Json<crate::agy_launcher::AgyLaunchRequest>,
 ) -> Response {
     let base_url = launcher_base_url(&headers);
-    let target = resolve_launcher_target(&base_url, req.model.as_deref(), "messages");
+    let target = resolve_launcher_target(
+        &base_url,
+        req.model.as_deref(),
+        "messages",
+        req.cross_pool_auto.unwrap_or(false),
+    );
     match crate::agy_launcher::build_claude_launch_plan_with_options(
         std::path::Path::new(&req.project_dir),
         &target.base_url,
@@ -2729,7 +2846,12 @@ async fn launcher_claude_launch(
 ) -> Response {
     let base_url = launcher_base_url(&headers);
     let model = normalize_launcher_model(req.model.as_deref(), "messages");
-    let target = resolve_launcher_target(&base_url, model.as_deref(), "messages");
+    let target = resolve_launcher_target(
+        &base_url,
+        model.as_deref(),
+        "messages",
+        req.cross_pool_auto.unwrap_or(false),
+    );
     let plan = match crate::agy_launcher::build_claude_launch_plan_with_options(
         std::path::Path::new(&req.project_dir),
         &target.base_url,
@@ -2993,6 +3115,8 @@ struct CreateTerminalInput {
     cols: Option<u16>,
     #[serde(default)]
     rows: Option<u16>,
+    #[serde(default)]
+    cross_pool_auto: Option<bool>,
 }
 
 async fn terminal_sessions_create(
@@ -3043,8 +3167,14 @@ async fn terminal_sessions_create(
         TerminalToolKind::Agy => Some("gemini"),
         TerminalToolKind::Shell => None,
     };
-    let launch_override = expected_wire
-        .map(|wire| resolve_launcher_target(&base_url, input.model_id.as_deref(), wire));
+    let launch_override = expected_wire.map(|wire| {
+        resolve_launcher_target(
+            &base_url,
+            input.model_id.as_deref(),
+            wire,
+            input.cross_pool_auto.unwrap_or(false),
+        )
+    });
     let spec = CreateTerminalSpec {
         tool_kind: input.tool,
         cwd: cwd_path,
@@ -3438,6 +3568,135 @@ async fn local_proxy_with_scope_and_trace(
     if let Some(ref route_scope) = scope {
         if model.is_empty() {
             return claude_error(StatusCode::BAD_REQUEST, "model is required");
+        }
+        if matches!(route_scope, connections::RouteScope::Auto) {
+            let Some(bare) = route_scope.extract_scoped_bare_model(model).map(str::to_owned) else {
+                return claude_error(
+                    StatusCode::NOT_FOUND,
+                    format!(
+                        "model '{model}' is not available in route scope '{}'",
+                        route_scope.path_prefix()
+                    ),
+                );
+            };
+            // Step 1: owned / free pool FIRST — read saved connections ONCE (fail closed on I/O
+            // error) and check all owned/free sources before EVER considering paid CAT `market_paid`.
+            let auto_target = match connections::resolve_auto_v1_route(&bare, uri.path()) {
+                Ok(target) => target,
+                Err(err) => {
+                    return claude_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("failed to load connections: {err}"),
+                    );
+                }
+            };
+            if matches!(auto_target, Some(connections::AutoV1Target::LocalPooled)) {
+                return connections::proxy_pooled(
+                    app,
+                    &bare,
+                    uri.path(),
+                    Some(&headers),
+                    request,
+                )
+                .await;
+            }
+            // Check configured owned offer aliases (non-CAT) before any paid CAT fallback.
+            let owned_offer_upstream = {
+                let cfg = app.config.read().await;
+                cfg.offers
+                    .iter()
+                    .find(|offer| {
+                        offer.enabled
+                            && offer.provider != "cat_platform"
+                            && offer.model == bare
+                            && connections::is_model_id(&offer.upstream_model)
+                    })
+                    .map(|offer| offer.upstream_model.clone())
+            };
+            if let Some(id) = owned_offer_upstream {
+                return connections::proxy(app, &id, uri.path(), Some(&headers), request).await;
+            }
+            let snapshot = |source: &str, host: Option<String>| crate::state::LocalRecord {
+                model: bare.clone(),
+                source_label: Some(source.to_owned()),
+                endpoint: host,
+                upstream_bytes_out: body.len() as u64,
+                ..Default::default()
+            };
+            let ollama_model = app
+                .ollama_models
+                .read()
+                .await
+                .iter()
+                .find(|entry| entry.id() == bare)
+                .cloned();
+            if let Some(ollama_model) = ollama_model {
+                let record = snapshot(
+                    "Ollama",
+                    crate::ollama::origin(&ollama_model.origin)
+                        .ok()
+                        .map(|url| url.authority().to_owned()),
+                );
+                return connections::trace_response(app, record, trace, async {
+                    crate::ollama::forward(ollama_model, &uri, request)
+                        .await
+                        .map_err(|error| claude_error(StatusCode::BAD_GATEWAY, error))
+                })
+                .await;
+            }
+            if matches!(uri.path(), "/v1/messages" | "/v1/messages/count_tokens") {
+                let cfg = app.config.read().await.clone();
+                let source = match claude_api::source() {
+                    Ok(source) => source,
+                    Err(e) => return claude_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+                };
+                if let Some(source) = source.filter(|source| source.models.iter().any(|id| id == &bare)) {
+                    if source.paused(&cfg) {
+                        return claude_error(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            format!(
+                                "owned Claude API Key source for '{bare}' is currently unavailable; refusing silent fallback to paid CAT"
+                            ),
+                        );
+                    }
+                    let record = snapshot(
+                        "Claude API Key",
+                        source.origin().ok().map(|url| url.authority().to_owned()),
+                    );
+                    return connections::trace_response(app.clone(), record, trace, async {
+                        claude_api::forward(&app, source, uri, headers, body)
+                            .await
+                            .map_err(|error| claude_error(StatusCode::BAD_GATEWAY, error))
+                    })
+                    .await;
+                }
+            }
+            // Check legacy local non-VM accounts before any paid CAT fallback.
+            if !app.vm_workspace {
+                let has_legacy_owned = app
+                    .accounts
+                    .read()
+                    .await
+                    .iter()
+                    .any(|a| a.enabled && a.models.iter().any(|m| m == &bare));
+                if has_legacy_owned {
+                    return local_request(app, uri, request).await;
+                }
+            }
+            if let Some(connections::AutoV1Target::CatSelfFree(id)) = auto_target {
+                return connections::proxy(app, &id, uri.path(), Some(&headers), request).await;
+            }
+            // Step 2: cross-pool to CAT `market_paid` ONLY when `bare` is absent from owned/free pool.
+            if let Some(connections::AutoV1Target::CatMarketPaid(id)) = auto_target {
+                return connections::proxy(app, &id, uri.path(), Some(&headers), request).await;
+            }
+            return claude_error(
+                StatusCode::NOT_FOUND,
+                format!(
+                    "model '{model}' is not available in route scope '{}'",
+                    route_scope.path_prefix()
+                ),
+            );
         }
         if let Some(bare) = route_scope.extract_scoped_bare_model(model) {
             if let Some(id) =
@@ -4076,6 +4335,7 @@ mod compatibility_tests {
                             model: Some("gpt-5.4".into()),
                             terminal: None,
                             extra_args: vec!["--search".into()],
+                            cross_pool_auto: None,
                         }),
                     )
                     .await;
@@ -4127,6 +4387,7 @@ mod compatibility_tests {
                             model: Some("my/claude-sonnet-4-5".into()),
                             terminal: None,
                             extra_args: vec!["--print".into()],
+                            cross_pool_auto: None,
                         }),
                     )
                     .await;

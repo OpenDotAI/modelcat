@@ -83,6 +83,28 @@ pub async fn list_models(
                 );
             }
         };
+        if matches!(route_scope, connections::RouteScope::Auto) {
+            let local_names: BTreeSet<String> = connections::gemini_connections()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|c| c.enabled)
+                .flat_map(|c| c.models)
+                .map(|m| m.trim().trim_start_matches("models/").to_owned())
+                .filter(|m| !m.is_empty())
+                .collect();
+            let models: Vec<Value> = names
+                .iter()
+                .map(|id| {
+                    let methods: &[&str] = if local_names.contains(id) {
+                        &SUPPORTED_METHODS
+                    } else {
+                        &CAT_GEMINI_SUPPORTED_METHODS
+                    };
+                    model_descriptor_with_methods(id, methods)
+                })
+                .collect();
+            return Json(json!({ "models": models })).into_response();
+        }
         let methods: &[&str] = if route_scope.is_cat_scope() {
             &CAT_GEMINI_SUPPORTED_METHODS
         } else {
@@ -135,14 +157,40 @@ pub async fn get_model(
                 format!("Model not found: models/{clean}"),
             );
         };
-        match connections::resolve_scoped_model(route_scope, bare, Some("gemini")) {
-            Some(id) => (Some(id), Some(bare.to_owned())),
-            None => {
-                return gemini_error(
-                    StatusCode::NOT_FOUND,
-                    "NOT_FOUND",
-                    format!("Model not found: models/{clean}"),
-                );
+        if matches!(route_scope, connections::RouteScope::Auto) {
+            match connections::resolve_auto_model_for_gemini(bare) {
+                Ok(Some(connections::AutoGeminiTarget::LocalPooled)) => {
+                    return Json(model_descriptor(bare)).into_response();
+                }
+                Ok(Some(
+                    connections::AutoGeminiTarget::CatSelfFree(id)
+                    | connections::AutoGeminiTarget::CatMarketPaid(id),
+                )) => (Some(id), Some(bare.to_owned())),
+                Ok(None) => {
+                    return gemini_error(
+                        StatusCode::NOT_FOUND,
+                        "NOT_FOUND",
+                        format!("Model not found: models/{clean}"),
+                    );
+                }
+                Err(err) => {
+                    return gemini_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "INTERNAL",
+                        format!("Failed to load connections: {err}"),
+                    );
+                }
+            }
+        } else {
+            match connections::resolve_scoped_model(route_scope, bare, Some("gemini")) {
+                Some(id) => (Some(id), Some(bare.to_owned())),
+                None => {
+                    return gemini_error(
+                        StatusCode::NOT_FOUND,
+                        "NOT_FOUND",
+                        format!("Model not found: models/{clean}"),
+                    );
+                }
             }
         }
     } else if connections::is_model_id(clean) {
@@ -391,17 +439,44 @@ async fn dispatch_model_action_inner(
                 ),
             );
         };
-        match connections::resolve_scoped_model(route_scope, bare, Some("gemini")) {
-            Some(id) => Some(id),
-            None => {
-                return gemini_error(
-                    StatusCode::NOT_FOUND,
-                    "NOT_FOUND",
-                    format!(
-                        "Model not found in route scope '{}': models/{stripped}",
-                        route_scope.path_prefix()
-                    ),
-                );
+        if matches!(route_scope, connections::RouteScope::Auto) {
+            match connections::resolve_auto_model_for_gemini(bare) {
+                Ok(Some(connections::AutoGeminiTarget::LocalPooled)) => None,
+                Ok(Some(
+                    connections::AutoGeminiTarget::CatSelfFree(id)
+                    | connections::AutoGeminiTarget::CatMarketPaid(id),
+                )) => Some(id),
+                Ok(None) => {
+                    return gemini_error(
+                        StatusCode::NOT_FOUND,
+                        "NOT_FOUND",
+                        format!(
+                            "Model not found in route scope '{}': models/{stripped}",
+                            route_scope.path_prefix()
+                        ),
+                    );
+                }
+                Err(err) => {
+                    return gemini_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "INTERNAL",
+                        format!("Failed to load connections: {err}"),
+                    );
+                }
+            }
+        } else {
+            match connections::resolve_scoped_model(route_scope, bare, Some("gemini")) {
+                Some(id) => Some(id),
+                None => {
+                    return gemini_error(
+                        StatusCode::NOT_FOUND,
+                        "NOT_FOUND",
+                        format!(
+                            "Model not found in route scope '{}': models/{stripped}",
+                            route_scope.path_prefix()
+                        ),
+                    );
+                }
             }
         }
     } else if connections::is_model_id(stripped) {

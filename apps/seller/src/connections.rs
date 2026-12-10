@@ -2616,6 +2616,9 @@ pub(crate) fn wire_for_http_path(path: &str) -> Option<&'static str> {
 /// `gpt-6-luna` without losing strict CAT/pinned isolation or surprise-billing guarantees.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RouteScope {
+    /// `/r/auto/...` -> smart cross-pool switching: owned/free first (never silently falling back
+    /// to paid CAT on 429/failure), CAT `market_paid` only when model is absent from owned/free.
+    Auto,
     /// `/r/my/...` -> `my/<model>` (CAT Platform `self_free`)
     My,
     /// `/r/cat/...` -> `cat/<model>` (single CAT Platform `market_paid`)
@@ -2655,6 +2658,7 @@ pub(crate) fn is_valid_cat_scope_slug(seg: &str) -> bool {
 impl RouteScope {
     pub(crate) fn path_prefix(&self) -> String {
         match self {
+            Self::Auto => "/r/auto".to_owned(),
             Self::My => "/r/my".to_owned(),
             Self::Cat => "/r/cat".to_owned(),
             Self::CatSlug(slug) => format!("/r/cat/{slug}"),
@@ -2664,7 +2668,7 @@ impl RouteScope {
     }
 
     pub(crate) fn is_cat_scope(&self) -> bool {
-        !matches!(self, Self::Pin(_))
+        !matches!(self, Self::Pin(_) | Self::Auto)
     }
 
     /// Extract the bare model slug for a request arriving under this `RouteScope`.
@@ -2680,7 +2684,17 @@ impl RouteScope {
         if trimmed.is_empty() {
             return None;
         }
+        if matches!(self, Self::Auto) {
+            if is_model_id(trimmed)
+                || is_readable_alias_prefix(trimmed)
+                || trimmed.starts_with("pool/")
+            {
+                return None;
+            }
+            return Some(trimmed);
+        }
         let own_prefix = match self {
+            Self::Auto => unreachable!(),
             Self::My => "my/".to_owned(),
             Self::Cat => "cat/".to_owned(),
             Self::CatSlug(slug) => format!("cat/{slug}/"),
@@ -2724,6 +2738,7 @@ struct ReadableAliasTarget {
 impl ReadableAliasTarget {
     fn matches_scope(&self, scope: &RouteScope) -> bool {
         match scope {
+            RouteScope::Auto => true,
             RouteScope::My => self.scope == RouteScope::My,
             RouteScope::Cat => self.scope == RouteScope::Cat,
             RouteScope::CatSlug(slug) => {
@@ -3138,7 +3153,7 @@ pub(crate) fn compute_readable_aliases(entries: &[Connection]) -> ReadableModelA
                     RouteScope::CatSlug(s) => candidate
                         .strip_prefix(&format!("cat/{s}/"))
                         .unwrap_or(&candidate),
-                    RouteScope::Pin(_) => &candidate,
+                    RouteScope::Auto | RouteScope::Pin(_) => &candidate,
                 }
                 .to_owned();
                 used_alias_wire.insert((candidate.clone(), cat_model.wire.clone()));
@@ -3341,14 +3356,196 @@ pub(crate) fn resolve_scoped_model_for_path(
     resolve_scoped_model(scope, bare_model, wire_for_http_path(path))
 }
 
+/// Extract the bare official model slug for a CAT Platform catalog entry.
+pub(crate) fn cat_model_bare_slug(cat_model: &CatModel) -> &str {
+    let invoke = cat_model.invoke_model.trim().trim_start_matches("models/");
+    if cat_model.source == CatModelSource::SelfFree {
+        if let Some(rest) = invoke.strip_prefix("my/") {
+            if !rest.is_empty() {
+                return rest;
+            }
+        }
+        cat_model.model.trim().trim_start_matches("models/")
+    } else if !invoke.is_empty() {
+        invoke
+    } else {
+        cat_model.model.trim().trim_start_matches("models/")
+    }
+}
+
+fn local_conn_matches_v1_path(conn: &Connection, path: &str) -> bool {
+    let wanted_suffix = path.strip_prefix("/v1/").unwrap_or("");
+    conn.enabled
+        && conn.protocol != Protocol::CatPlatform
+        && !conn.protocol.is_gemini_family()
+        && (conn.protocol.resource() == wanted_suffix
+            || (conn.protocol == Protocol::Ollama && wanted_suffix == "messages")
+            || (matches!(conn.protocol, Protocol::Messages | Protocol::Ollama)
+                && wanted_suffix == "messages/count_tokens"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AutoV1Target {
+    /// Declared by at least one enabled local/owned non-CAT connection for this `/v1/...` path.
+    LocalPooled,
+    /// Declared by enabled CAT Platform `self_free` (`$0`) for this wire.
+    CatSelfFree(String),
+    /// Declared ONLY by enabled CAT Platform `market_paid` for this wire (absent from local + self_free).
+    CatMarketPaid(String),
+}
+
+fn find_enabled_cat_lane_model(
+    entries: &[Connection],
+    bare_model: &str,
+    expected_wire: &str,
+    lane: CatModelSource,
+) -> Option<String> {
+    let bare = bare_model.trim().trim_start_matches("models/");
+    if bare.is_empty() {
+        return None;
+    }
+    let mut fallback: Option<String> = None;
+    for conn in entries
+        .iter()
+        .filter(|c| c.enabled && c.protocol == Protocol::CatPlatform)
+    {
+        for cat_model in &conn.cat_models {
+            if cat_model.source != lane || cat_model.wire != expected_wire {
+                continue;
+            }
+            let slug = cat_model_bare_slug(cat_model);
+            let raw_model = cat_model.model.trim().trim_start_matches("models/");
+            if slug != bare && raw_model != bare {
+                continue;
+            }
+            let canonical_id = conn.cat_model_id(&cat_model.route_id);
+            if cat_model.online && cat_model.available {
+                return Some(canonical_id);
+            }
+            if fallback.is_none() {
+                fallback = Some(canonical_id);
+            }
+        }
+    }
+    fallback
+}
+
+/// Atomic single-read resolution for `/r/auto/v1/...`: reads saved connections ONCE so a
+/// transient storage read error fails closed (`Err`) and can never fall through to `market_paid`.
+pub(crate) fn resolve_auto_v1_route(bare_model: &str, path: &str) -> Result<Option<AutoV1Target>> {
+    let bare = bare_model.trim();
+    if bare.is_empty() {
+        return Ok(None);
+    }
+    let entries = saved()?;
+    if entries
+        .iter()
+        .any(|c| local_conn_matches_v1_path(c, path) && c.models.iter().any(|m| m.trim() == bare))
+    {
+        return Ok(Some(AutoV1Target::LocalPooled));
+    }
+    let Some(wire) = wire_for_http_path(path) else {
+        return Ok(None);
+    };
+    if let Some(id) = find_enabled_cat_lane_model(&entries, bare, wire, CatModelSource::SelfFree) {
+        return Ok(Some(AutoV1Target::CatSelfFree(id)));
+    }
+    if let Some(id) = find_enabled_cat_lane_model(&entries, bare, wire, CatModelSource::MarketPaid)
+    {
+        return Ok(Some(AutoV1Target::CatMarketPaid(id)));
+    }
+    Ok(None)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AutoGeminiTarget {
+    /// Declared by at least one enabled local Antigravity / GeminiApiKey connection.
+    LocalPooled,
+    /// Declared by enabled CAT Platform `self_free` (`$0`).
+    CatSelfFree(String),
+    /// Declared only by enabled CAT Platform `market_paid`.
+    CatMarketPaid(String),
+}
+
+/// Atomic single-read zero-surprise-billing resolution for `/r/auto/v1beta/models/...` (Gemini wire).
+pub(crate) fn resolve_auto_model_for_gemini(bare_model: &str) -> Result<Option<AutoGeminiTarget>> {
+    let bare = bare_model.trim().trim_start_matches("models/");
+    if bare.is_empty() {
+        return Ok(None);
+    }
+    let entries = saved()?;
+    let has_local = entries.iter().any(|c| {
+        c.enabled
+            && c.protocol.is_gemini_family()
+            && c.models
+                .iter()
+                .any(|m| m.trim().trim_start_matches("models/") == bare)
+    });
+    if has_local {
+        return Ok(Some(AutoGeminiTarget::LocalPooled));
+    }
+    if let Some(id) =
+        find_enabled_cat_lane_model(&entries, bare, "gemini", CatModelSource::SelfFree)
+    {
+        return Ok(Some(AutoGeminiTarget::CatSelfFree(id)));
+    }
+    if let Some(id) =
+        find_enabled_cat_lane_model(&entries, bare, "gemini", CatModelSource::MarketPaid)
+    {
+        return Ok(Some(AutoGeminiTarget::CatMarketPaid(id)));
+    }
+    Ok(None)
+}
+
 /// List deduplicated bare model slugs served by enabled connections within `scope`.
 pub(crate) fn list_scoped_models(
     scope: &RouteScope,
     wire_filter: Option<&str>,
 ) -> Result<Vec<String>> {
     let entries = saved()?;
-    let aliases = compute_readable_aliases(&entries);
     let mut out = std::collections::BTreeSet::new();
+
+    if matches!(scope, RouteScope::Auto) {
+        for conn in entries.iter().filter(|c| c.enabled) {
+            if conn.protocol == Protocol::CatPlatform {
+                for cat_model in &conn.cat_models {
+                    if !(cat_model.online && cat_model.available) {
+                        continue;
+                    }
+                    if !wire_filter.is_none_or(|expected| cat_model.wire == expected) {
+                        continue;
+                    }
+                    let bare = cat_model_bare_slug(cat_model);
+                    if !bare.is_empty() {
+                        out.insert(bare.to_owned());
+                    }
+                }
+            } else {
+                let wire_ok = match wire_filter {
+                    Some("gemini") => conn.protocol.is_gemini_family(),
+                    Some(expected) => conn.protocol.wire() == expected,
+                    None => true,
+                };
+                if !wire_ok {
+                    continue;
+                }
+                let is_gemini = conn.protocol.is_gemini_family();
+                for raw in &conn.models {
+                    let clean = if is_gemini {
+                        raw.trim().trim_start_matches("models/")
+                    } else {
+                        raw.trim()
+                    };
+                    if !clean.is_empty() {
+                        out.insert(clean.to_owned());
+                    }
+                }
+            }
+        }
+        return Ok(out.into_iter().collect());
+    }
+
+    let aliases = compute_readable_aliases(&entries);
 
     for target in aliases.by_alias.values().flatten() {
         if target.enabled
@@ -5661,7 +5858,7 @@ pub(crate) async fn proxy_pooled(
             c.enabled
                 && c.protocol != Protocol::CatPlatform
                 && !c.protocol.is_gemini_family()
-                && c.models.iter().any(|m| m == model)
+                && c.models.iter().any(|m| m.trim() == model)
                 && (c.protocol.resource() == wanted_suffix
                     || (c.protocol == Protocol::Ollama && wanted_suffix == "messages")
                     || (matches!(c.protocol, Protocol::Messages | Protocol::Ollama)
@@ -7581,7 +7778,20 @@ pub(crate) async fn forward_cat_platform(
         Ok(u) => u,
         Err(err) => return failure(StatusCode::BAD_GATEWAY, err),
     };
-    body["model"] = json!(cat_model.invoke_model);
+    let upstream_model = if cat_model.source == CatModelSource::SelfFree
+        && !cat_model.invoke_model.trim().starts_with("my/")
+    {
+        format!(
+            "my/{}",
+            cat_model
+                .invoke_model
+                .trim()
+                .trim_start_matches("models/")
+        )
+    } else {
+        cat_model.invoke_model.clone()
+    };
+    body["model"] = json!(upstream_model);
     let bytes = body.to_string().into_bytes();
     let record = LocalRecord {
         model: cat_model.model.clone(),
@@ -7672,7 +7882,20 @@ pub(crate) async fn forward_cat_platform_gemini(
         Ok(c) => c,
         Err(err) => return failure(StatusCode::BAD_GATEWAY, err),
     };
-    let encoded_model = encode_cat_gemini_model_path(&cat_model.invoke_model);
+    let upstream_invoke = if cat_model.source == CatModelSource::SelfFree
+        && !cat_model.invoke_model.trim().starts_with("my/")
+    {
+        format!(
+            "my/{}",
+            cat_model
+                .invoke_model
+                .trim()
+                .trim_start_matches("models/")
+        )
+    } else {
+        cat_model.invoke_model.clone()
+    };
+    let encoded_model = encode_cat_gemini_model_path(&upstream_invoke);
     let url_str = if is_stream || want_sse {
         format!("{origin}/v1beta/models/{encoded_model}:{method}?alt=sse")
     } else {
