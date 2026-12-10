@@ -1,0 +1,390 @@
+// Shared TypeScript contracts for ModelCat Seller/Desktop WebUI (apps/seller/web-src).
+
+export interface ApiCallFn {
+  <T = unknown>(
+    path: string,
+    body?: unknown,
+    signal?: AbortSignal,
+    readResponse?: (response: Response) => Promise<T>
+  ): Promise<T>;
+  put<T = unknown>(path: string, body?: unknown, signal?: AbortSignal): Promise<T>;
+  delete<T = unknown>(path: string, signal?: AbortSignal): Promise<T>;
+}
+
+export type NotifyFn = (message: string, kind?: string) => void;
+
+export interface DrawerHooks {
+  beforeClose?: () => void;
+  afterClose?: (restoreFocus: boolean) => void;
+}
+
+export interface DrawerController {
+  open(): void;
+  close(restoreFocus?: boolean): Promise<void>;
+  dismiss(): void;
+}
+
+export interface NavPage {
+  id: string;
+  group: string;
+  label: string;
+  icon: string;
+  host?: boolean;
+  hidden?: boolean;
+  alias?: string;
+}
+
+export interface TerminalBadgePayload {
+  count?: number;
+  unread?: boolean;
+}
+
+export interface ModelcatNavigation {
+  pageFor(id?: string | null): NavPage | null;
+  resolvePageId(raw?: string | null, fallback?: string): string;
+  select(id: string, focus?: boolean, networkOrigin?: string): void;
+  onNavigate(handler: (id: string) => void): void;
+  chooseProjectDir(initialDir?: string | null): Promise<string | null>;
+  canPickProjectDir(): boolean;
+  setTerminalBadge(badgeOrCount?: TerminalBadgePayload | number, unread?: boolean): void;
+}
+
+export interface ModelcatVisuals {
+  setPanelOpen(button: Element | null, open: boolean): void;
+  setIcon(target: Element | null, name: string): void;
+  stateBadge(element: HTMLElement | null, state: string, text: string): void;
+  topologyState(snapshot: NodeSnapshot | null | undefined, options?: Record<string, unknown>): void;
+  renderCharts(snapshot: NodeSnapshot | null | undefined): void;
+  flowState(id: string, state?: string, label?: string): void;
+  gatewayTraffic(
+    data: unknown,
+    range?: string,
+    errorText?: string,
+    tokens?: boolean
+  ): void;
+  renderDockingStage(container: HTMLElement | null, opts?: Record<string, unknown>): void;
+  setDockingStep(container: HTMLElement | null, stepIndex: number, label?: string): void;
+}
+
+export interface RequestRecord {
+  id: string;
+  at: number;
+  model?: string;
+  connection_id?: string;
+  connection?: string;
+  source?: string;
+  status?: number | string;
+  state?: string;
+  ok?: boolean;
+  error?: string;
+  error_code?: string;
+  message?: string;
+  detail?: string;
+  duration_ms?: number;
+  latency_ms?: number;
+  ttft_ms?: number;
+  input_tokens?: number;
+  output_tokens?: number;
+  cached_tokens?: number;
+  total_tokens?: number;
+  cost_micros?: number;
+  currency?: string;
+  wire?: string;
+  protocol?: string;
+  path?: string;
+  method?: string;
+  stream?: boolean;
+  egress_mode?: string;
+  egress_region?: string;
+  cat_charge_micros?: number;
+  cat_source?: string;
+  [key: string]: unknown;
+}
+
+export interface ConnectionModel {
+  id: string;
+  name: string;
+  model?: string;
+  upstream?: string;
+  wire?: string;
+  source?: string;
+  cli_model?: string;
+  ask_input_micros_per_m?: number | null;
+  ask_output_micros_per_m?: number | null;
+  currency?: string;
+  enabled?: boolean;
+  available?: boolean;
+  context_window?: number;
+  reasoning?: boolean;
+  [key: string]: unknown;
+}
+
+export interface ConnectionItem {
+  id: string;
+  label: string;
+  protocol: string;
+  base?: string;
+  wire?: string;
+  enabled?: boolean;
+  status?: string;
+  state?: string;
+  error?: string;
+  models?: ConnectionModel[];
+  cat_models?: ConnectionModel[];
+  cat_key_mode?: string;
+  egress_mode?: string;
+  egress_region?: string;
+  private_bridge_enabled?: boolean;
+  share_in_market?: boolean;
+  account_email?: string;
+  account_plan?: string;
+  auth_status?: string;
+  scope_slug?: string;
+  [key: string]: unknown;
+}
+
+export interface ModelChoice {
+  name: string;
+  source: string;
+  label: string;
+  protocol: string;
+  wire: string;
+  catSource?: string;
+  cliModel: string;
+}
+
+export interface NodeSnapshot {
+  connections?: ConnectionItem[];
+  recent_requests?: RequestRecord[];
+  active_requests?: RequestRecord[];
+  requests?: RequestRecord[];
+  models?: unknown[];
+  config?: Record<string, unknown>;
+  status?: Record<string, unknown>;
+  stats?: Record<string, unknown>;
+  usage?: Record<string, unknown>;
+  traffic?: Record<string, unknown>;
+  gateway?: Record<string, unknown>;
+  local_api?: string;
+  local_api_key?: string;
+  oauth_market_allowed?: boolean;
+  [key: string]: unknown;
+}
+
+export interface HistoryCallbacks {
+  openCatWallet?: () => void;
+  openCatSettings?: () => void;
+  openModels?: () => void;
+  openEgress?: () => void;
+  [key: string]: unknown;
+}
+
+export interface ModelcatHistory {
+  configure(opts?: HistoryCallbacks): void;
+  load(more?: boolean, silent?: boolean): Promise<void>;
+  dismissDetail(): void;
+  openRecord(record: RequestRecord): void;
+  update(items: ConnectionItem[], records: RequestRecord[], active: RequestRecord[]): void;
+}
+
+export interface ConnectionsCallbacks {
+  openCatRelaySettings?: () => void;
+  onCatRelayConfigChanged?: () => void;
+}
+
+export interface ModelcatConnections {
+  configure(call: ApiCallFn, update: () => Promise<void> | void, opts?: ConnectionsCallbacks): void;
+  invalidateCatRelay(): void;
+  autoRefreshCatPlatformConnections(opts?: { force?: boolean; silent?: boolean }): Promise<boolean>;
+  onShow(opts?: { force?: boolean; silent?: boolean }): void;
+  showSource(filter: string, focus?: boolean): void;
+  openAdd(kind?: string): void;
+  closePicker(): void;
+  refreshPicker(): void;
+  dismissEditor(): void;
+  sync(items: ConnectionItem[], records: RequestRecord[], opts?: { oauthMarketAllowed?: boolean }): void;
+  activity(items: RequestRecord[], recent: RequestRecord[]): void;
+  selectRequest(id: string): void;
+  updateTrialModel(modelId?: string): void;
+  choice(id: string): ModelChoice | undefined;
+}
+
+export interface TerminalSessionSummary {
+  id: string;
+  title?: string;
+  tool?: string;
+  cwd?: string;
+  model?: string;
+  cross_pool_auto?: boolean;
+  pinned_canonical_id?: string | null;
+  status?: string;
+  state?: string;
+  exit_code?: number | null;
+  exited?: boolean;
+  proxy_enabled?: boolean;
+  proxy_mode?: string;
+  egress_region?: string;
+  created_at?: number;
+  updated_at?: number;
+  [key: string]: unknown;
+}
+
+export interface LauncherCallbacks {
+  openPool?: (filter?: string, addKind?: string | null) => void;
+  openEmbeddedTerminal?: (session: TerminalSessionSummary) => void;
+  openEgress?: () => void;
+  getCatEgressUrl?: () => string;
+  openCatKeySettings?: () => void;
+  hasCatBuyerKey?: () => boolean;
+  [key: string]: unknown;
+}
+
+export interface ModelcatLauncher {
+  configure(call: ApiCallFn, toast?: NotifyFn, opts?: LauncherCallbacks): void;
+  setHostMode(mode: string): void;
+  sync(snapshot: NodeSnapshot): void;
+  refresh(): void;
+  onShow(): void;
+}
+
+export interface TerminalCallbacks {
+  openLauncher?: () => void;
+  openEgress?: () => void;
+  getCatEgressUrl?: () => string;
+  onBadgeChange?: (badge: TerminalBadgePayload) => void;
+  [key: string]: unknown;
+}
+
+export interface ModelcatTerminal {
+  configure(call: ApiCallFn, toast?: NotifyFn, opts?: TerminalCallbacks): void;
+  setRemoteMode(isRemote: boolean): void;
+  attachSession(session: TerminalSessionSummary): void;
+  refreshProxyStatus(): Promise<unknown>;
+  applyTheme(theme?: string, mode?: string): void;
+  sync(): Promise<void>;
+  onShow(): void;
+  onHide(): void;
+}
+
+export interface VmMonitorApi {
+  setVisible(next: boolean): void;
+}
+
+export interface TauriEvent<T = unknown> {
+  event: string;
+  id: number;
+  payload: T;
+}
+
+export interface TauriApi {
+  core: {
+    invoke<T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T>;
+  };
+  event?: {
+    listen<T = unknown>(
+      event: string,
+      handler: (event: TauriEvent<T>) => void
+    ): Promise<() => void>;
+    emit?(event: string, payload?: unknown): Promise<void>;
+  };
+  opener?: {
+    openUrl(url: string): Promise<void>;
+  };
+  dialog?: {
+    open(options?: Record<string, unknown>): Promise<string | string[] | null>;
+  };
+  window?: {
+    getCurrentWindow(): {
+      setTheme?(theme: string | null): Promise<void>;
+      show?(): Promise<void>;
+      setFocus?(): Promise<void>;
+    };
+  };
+}
+
+export interface XtermDisposable {
+  dispose(): void;
+}
+
+export interface XtermTerminal {
+  cols: number;
+  rows: number;
+  options: Record<string, unknown>;
+  open(parent: HTMLElement): void;
+  loadAddon(addon: unknown): void;
+  write(data: string | Uint8Array, callback?: () => void): void;
+  writeln(data: string): void;
+  clear(): void;
+  reset(): void;
+  focus(): void;
+  blur(): void;
+  resize(cols: number, rows: number): void;
+  dispose(): void;
+  scrollToBottom(): void;
+  getSelection(): string;
+  hasSelection(): boolean;
+  onData(listener: (data: string) => void): XtermDisposable;
+  onResize(listener: (size: { cols: number; rows: number }) => void): XtermDisposable;
+  onTitleChange?(listener: (title: string) => void): XtermDisposable;
+  attachCustomKeyEventHandler?(handler: (event: KeyboardEvent) => boolean): void;
+}
+
+export interface XtermFitAddon {
+  fit(): void;
+  proposeDimensions(): { cols: number; rows: number } | undefined;
+  dispose?(): void;
+}
+
+export interface XtermWebLinksAddon {
+  dispose?(): void;
+}
+
+export interface TerminalConstructor {
+  new (options?: Record<string, unknown>): XtermTerminal;
+}
+
+export interface FitAddonNamespace {
+  FitAddon: new () => XtermFitAddon;
+}
+
+export interface WebLinksAddonNamespace {
+  WebLinksAddon: new (handler?: (event: MouseEvent, uri: string) => void) => XtermWebLinksAddon;
+}
+
+declare global {
+  interface Window {
+    __TAURI__?: TauriApi;
+    MODELCAT_BASE_PATH?: string;
+    modelcatApiUrl?: (path: string) => string;
+    modelcatApplyTheme?: (theme: string, mode: string) => void;
+    modelcatChooseProjectDir?: (initialDir?: string) => Promise<string | null>;
+    modelcatConnections?: ModelcatConnections;
+    modelcatDrawer?: (
+      dialog: HTMLDialogElement,
+      closeButton: HTMLButtonElement,
+      hooks?: DrawerHooks
+    ) => DrawerController;
+    modelcatFormatApiError?: (raw: string) => string;
+    modelcatHistory?: ModelcatHistory;
+    modelcatLauncher?: ModelcatLauncher;
+    modelcatNavigateTo?: (tab: string, opts?: Record<string, unknown>) => void;
+    modelcatNavigation?: ModelcatNavigation;
+    modelcatOpenPage?: (
+      destination: string,
+      sectionOrTrigger?: string | HTMLElement | null,
+      maybeTrigger?: HTMLElement | null
+    ) => void;
+    modelcatOpenTrial?: () => void;
+    modelcatTerminal?: ModelcatTerminal;
+    modelcatUpdateAccount?: () => void;
+    modelcatUpdateTools?: (isRunning: boolean) => void;
+    modelcatVisuals?: ModelcatVisuals;
+    openSettingsTab?: (tabKey: string, trigger?: HTMLElement | null) => void;
+    vmMonitor?: VmMonitorApi;
+    Terminal?: TerminalConstructor;
+    FitAddon?: FitAddonNamespace;
+    WebLinksAddon?: WebLinksAddonNamespace;
+  }
+}
+
+export {};

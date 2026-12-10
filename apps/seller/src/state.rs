@@ -230,6 +230,7 @@ pub struct App {
     pub warmup_run_lock: tokio::sync::Mutex<()>,
     pub egress_warmup_lock: tokio::sync::Mutex<()>,
     pub egress_warmup_inflight: std::sync::atomic::AtomicBool,
+    pub egress_policy_block: Mutex<Option<(u64, String, String)>>,
     pub updater: Arc<crate::updater::UpdaterState>,
     pub daily_market_tokens: Mutex<(String, u64)>,
     pub(crate) pending_quote_disables: Mutex<std::collections::BTreeSet<String>>,
@@ -377,6 +378,7 @@ impl App {
             warmup_run_lock: Default::default(),
             egress_warmup_lock: Default::default(),
             egress_warmup_inflight: std::sync::atomic::AtomicBool::new(false),
+            egress_policy_block: Mutex::new(None),
             updater: Arc::new(crate::updater::UpdaterState::new()),
             daily_market_tokens: Mutex::new((today_key, initial_market_tokens)),
             pending_quote_disables: Default::default(),
@@ -869,6 +871,37 @@ impl App {
         self.cat_relays.shutdown();
         self.singbox.shutdown();
         self.proxy_clients.clear_canaries();
+        if let Ok(mut guard) = self.egress_policy_block.lock() {
+            *guard = None;
+        }
+    }
+    pub fn set_egress_policy_block(&self, generation: u64, reason: &str, message: &str) {
+        if self.cat_relays.current_generation() != generation {
+            return;
+        }
+        if let Ok(mut guard) = self.egress_policy_block.lock() {
+            *guard = Some((generation, reason.to_owned(), message.to_owned()));
+        }
+    }
+    pub fn clear_egress_policy_block(&self, generation: u64) {
+        if self.cat_relays.current_generation() != generation {
+            return;
+        }
+        if let Ok(mut guard) = self.egress_policy_block.lock() {
+            if guard.as_ref().is_some_and(|(stored_gen, _, _)| *stored_gen == generation) {
+                *guard = None;
+            }
+        }
+    }
+    pub fn current_egress_policy_block(&self) -> Option<(String, String)> {
+        let gen = self.cat_relays.current_generation();
+        let guard = self.egress_policy_block.lock().ok()?;
+        let (stored_gen, reason, message) = guard.as_ref()?;
+        if *stored_gen == gen {
+            Some((reason.clone(), message.clone()))
+        } else {
+            None
+        }
     }
     pub async fn drain(&self) {
         {

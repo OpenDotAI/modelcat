@@ -16,7 +16,7 @@
     document.documentElement.dataset.theme = resolved;
 })();
 </script>
-<link rel="stylesheet" href="workspace.css?v=ux34">
+<link rel="stylesheet" href="workspace.css?v=ux37">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <body class="workspace desktop" data-entry="loading">
 <aside class="sidebar" data-shell="host"></aside>
@@ -126,13 +126,13 @@
             </div>
             <div class="egress-head-actions">
                 <a id="host-egress-manage-link" class="quiet-button egress-action-btn" href="https://token.opendot.pro/market?view=buyer&tab=egress" target="_blank" rel="noopener noreferrer">管理 ↗</a>
-                <button type="button" id="host-egress-seat-check-btn" class="quiet-button egress-action-btn" data-icon="refresh" disabled><span class="btn-label">检测</span></button>
             </div>
         </div>
 
         <div id="host-egress-alert-bar" class="egress-alert-bar" hidden>
             <span id="host-egress-seat-summary" class="egress-alert-text">配置 CAT API Key 后自动启用防封专线</span>
             <button type="button" id="host-egress-goto-cat" class="egress-inline-link" hidden>前往 CAT 账号 →</button>
+            <a id="host-egress-action-link" class="egress-inline-link" href="https://token.opendot.pro/market?view=buyer&tab=egress" target="_blank" rel="noopener noreferrer" hidden></a>
         </div>
         <p id="host-egress-seat-conflict" class="host-egress-seat-conflict" role="note" hidden></p>
 
@@ -140,8 +140,32 @@
             <div class="egress-kv-row" id="host-egress-exit-row">
                 <span class="egress-kv-label">出口</span>
                 <div class="egress-kv-value egress-exit-value">
-                    <span id="host-egress-seat-check" class="egress-exit-text" role="status">点击「检测」验证出口</span>
-                    <span id="host-egress-telemetry" class="egress-telemetry-text" hidden></span>
+                    <span class="egress-exit-main">
+                        <span id="host-egress-seat-check" class="egress-exit-text" role="status" data-tone="muted">待检测</span>
+                        <button type="button" id="host-egress-seat-check-btn" class="quiet-button icon-button egress-check-icon-btn" data-icon="refresh" aria-label="重新检测出口" title="重新检测出口" disabled></button>
+                    </span>
+                    <span class="egress-telemetry-side" id="host-egress-telemetry-wrap" hidden>
+                        <span id="host-egress-telemetry" class="egress-telemetry-text" hidden></span>
+                        <a id="host-egress-telemetry-action" class="egress-inline-link egress-traffic-action" href="https://token.opendot.pro/market?view=buyer&tab=egress" target="_blank" rel="noopener noreferrer" hidden>续费 / 加油包 ↗</a>
+                    </span>
+                </div>
+            </div>
+            <div class="egress-kv-row egress-traffic-row" id="host-egress-traffic-row" hidden>
+                <span class="egress-kv-label">流量</span>
+                <div class="egress-kv-value egress-traffic-value">
+                    <div class="egress-traffic-head">
+                        <span class="egress-traffic-primary">
+                            <span id="host-egress-traffic-usage" class="egress-traffic-usage"></span>
+                            <span id="host-egress-traffic-pct" class="egress-traffic-pct"></span>
+                        </span>
+                        <span class="egress-traffic-side">
+                            <span id="host-egress-traffic-meta" class="egress-traffic-meta" hidden></span>
+                            <a id="host-egress-traffic-action" class="egress-inline-link egress-traffic-action" href="https://token.opendot.pro/market?view=buyer&tab=egress" target="_blank" rel="noopener noreferrer" hidden>续费 / 加油包 ↗</a>
+                        </span>
+                    </div>
+                    <div class="egress-traffic-track" role="progressbar" id="host-egress-traffic-bar" aria-label="防封专线流量使用进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                        <div id="host-egress-traffic-fill" class="egress-traffic-fill" data-tone="ok"></div>
+                    </div>
                 </div>
             </div>
             <div class="egress-kv-row" id="host-cat-regions-block" hidden>
@@ -183,7 +207,7 @@
         <section class="desktop-panel preference-group settings-section" id="host-cat-relay-panel" aria-labelledby="host-cat-relay-title">
             <div class="section-toolbar settings-section-toolbar">
                 <div class="settings-title-group">
-                    <h2 class="section-title settings-section-title" id="host-cat-relay-title" data-icon="shield">CAT 网关与 API Key</h2>
+                    <h2 class="section-title settings-section-title" id="host-cat-relay-title">CAT 网关与 API Key</h2>
                     <output id="host-cat-relay-status-badge" class="state-badge" data-state="idle">正在检查</output>
                 </div>
             </div>
@@ -237,8 +261,9 @@
         <section class="desktop-panel preference-group settings-section settings-wallet-card" id="host-cat-account-card" data-offline="true" aria-labelledby="host-cat-wallet-title">
             <div class="section-toolbar settings-section-toolbar">
                 <div class="settings-title-group">
-                    <h2 class="section-title settings-section-title" id="host-cat-wallet-title" data-icon="shield">CAT 账户余额</h2>
+                    <h2 class="section-title settings-section-title" id="host-cat-wallet-title">CAT 账户余额</h2>
                     <output id="host-cat-account-fallback-pill" class="cat-account-pill" data-tone="idle" tabindex="0" hidden></output>
+                    <a id="host-cat-billing-optin-link" class="cat-portal-link cat-billing-optin-link" href="https://token.opendot.pro/market?view=account&tab=profile" target="_blank" rel="noopener noreferrer" hidden>开启按量计费 ↗</a>
                 </div>
                 <div class="controls">
                     <a id="host-cat-account-portal-link" class="cat-portal-link" href="https://token.opendot.pro/market?view=account&tab=wallet" target="_blank" rel="noopener noreferrer">前往 CAT 充值 ↗</a>
@@ -288,7 +313,7 @@
         <section class="desktop-panel preference-group settings-section settings-bridge-card" id="host-cat-bridge-card" data-offline="true" aria-labelledby="host-cat-bridge-title">
             <div class="section-toolbar settings-section-toolbar">
                 <div class="settings-title-group">
-                    <h2 class="section-title settings-section-title" id="host-cat-bridge-title" data-icon="link">远程访问本机模型</h2>
+                    <h2 class="section-title settings-section-title" id="host-cat-bridge-title">远程访问本机模型</h2>
                     <output id="host-remote-access-badge" class="egress-seat-pill" data-tone="idle">未绑定</output>
                     <span class="inline-info-tip" id="host-remote-access-info-tip" tabindex="0" role="button" data-tooltip="将本机模型映射到你的 CAT 账号，在其他设备远程调用自己本机的模型，不扣 CAT 余额" aria-label="将本机模型映射到你的 CAT 账号，在其他设备远程调用自己本机的模型，不扣 CAT 余额">
                         <svg class="inline-info-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true" focusable="false">
@@ -337,7 +362,7 @@
 
         <!-- Card 3: 默认上游代理 -->
         <section class="desktop-panel preference-group settings-section" id="host-upstream-proxy-panel" aria-labelledby="host-upstream-proxy-title">
-            <h2 class="section-title settings-section-title" id="host-upstream-proxy-title" data-icon="network">默认上游代理</h2>
+            <h2 class="section-title settings-section-title" id="host-upstream-proxy-title">默认上游代理</h2>
             <form id="host-upstream-proxy-form" class="settings-inline-form">
                 <div class="settings-row">
                     <div class="settings-row-meta">
@@ -371,7 +396,7 @@
     <div id="settings-panel-general" class="settings-tab-panel" role="tabpanel" data-settings-panel="general" aria-labelledby="settings-tab-general" hidden>
         <!-- Card 1: 外观 -->
         <section class="desktop-panel preference-group settings-section" id="host-general-panel" aria-labelledby="host-general-title">
-            <h2 class="section-title settings-section-title" id="host-general-title" data-icon="settings">外观</h2>
+            <h2 class="section-title settings-section-title" id="host-general-title">外观</h2>
             <div class="settings-row">
                 <div class="settings-row-meta">
                     <span class="settings-row-label" id="appearance-title">界面主题</span>
@@ -388,7 +413,7 @@
 
         <!-- Card 2: 运行与节点 -->
         <section class="desktop-panel preference-group settings-section" id="host-runtime-panel" aria-labelledby="host-runtime-title">
-            <h2 class="section-title settings-section-title" id="host-runtime-title" data-icon="network">运行与节点</h2>
+            <h2 class="section-title settings-section-title" id="host-runtime-title">运行与节点</h2>
             <div class="settings-row runtime-summary-row">
                 <div class="settings-row-meta runtime-summary-meta">
                     <div class="runtime-summary-head">
@@ -472,7 +497,7 @@
         <!-- Card 3: 高级设置 -->
         <details class="desktop-panel preference-group settings-advanced" id="host-advanced-panel">
             <summary class="settings-advanced-summary">
-                <span class="section-title" data-icon="tools">高级设置</span>
+                <span class="section-title">高级设置</span>
                 <span class="settings-advanced-chevron" aria-hidden="true"></span>
             </summary>
             <div class="settings-advanced-body">
@@ -492,28 +517,30 @@
         <div id="host-update-panel">
             <section class="desktop-panel preference-group settings-section" id="software-update-card" aria-labelledby="host-update-title">
                 <div class="section-toolbar settings-section-toolbar update-card-head">
-                    <h2 class="section-title settings-section-title" id="host-update-title" data-icon="refresh">软件更新</h2>
+                    <h2 class="section-title settings-section-title" id="host-update-title">软件更新</h2>
                     <output id="update-version-pill" class="update-version-pill">读取中</output>
                 </div>
-                <div class="settings-row">
+                <div class="settings-row update-status-row">
                     <div class="settings-row-meta">
                         <span class="settings-row-label">版本状态</span>
                         <p id="update-status" class="update-status-line" role="status">点击检查更新以获取最新官方签名版本</p>
                     </div>
-                    <button type="button" id="check-update-btn" class="quiet-button" data-icon="refresh">检查更新</button>
+                    <button type="button" id="check-update-btn" class="quiet-button update-check-btn" data-icon="refresh">检查更新</button>
                 </div>
                 <div id="update-available" class="update-available-box" hidden>
                     <div class="update-available-head">
-                        <span class="settings-row-label">发现新版本</span>
-                        <output id="update-latest-badge" class="update-version-pill" data-tone="available"></output>
+                        <div class="update-available-title">
+                            <span class="settings-row-label">发现新版本</span>
+                            <output id="update-latest-badge" class="update-version-pill" data-tone="available"></output>
+                        </div>
+                        <div class="update-actions-row">
+                            <button type="button" id="apply-update-cancel" class="quiet-button update-cancel-btn" hidden>取消</button>
+                            <button type="button" id="apply-update-btn" class="primary update-apply-btn" data-confirming="false">立即更新</button>
+                        </div>
                     </div>
-                    <pre id="update-notes" class="update-notes-box"></pre>
+                    <p id="apply-update-confirm-note" class="update-confirm-note" role="status" hidden></p>
                     <p id="update-reason" class="update-reason-note" role="note" hidden></p>
-                    <div class="update-actions-row">
-                        <button type="button" id="apply-update-cancel" class="quiet-button" hidden>取消</button>
-                        <button type="button" id="apply-update-btn" class="primary update-apply-btn" data-confirming="false">安装更新…</button>
-                        <span id="apply-update-confirm-note" class="update-confirm-note" hidden></span>
-                    </div>
+                    <div id="update-notes" class="update-notes-box"></div>
                 </div>
             </section>
         </div>
@@ -637,7 +664,7 @@
 <script src="visuals.js?v=ux8"></script>
 <script src="desktop-account.js"></script>
 <script src="vm-monitor.js?v=axes2"></script>
-<script src="desktop.js?v=ux26"></script>
+<script src="desktop.js?v=ux28"></script>
 <script>
 {
     const $ = id => document.getElementById(id);

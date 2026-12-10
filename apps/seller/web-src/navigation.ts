@@ -1,0 +1,244 @@
+import type { ModelcatNavigation, NavPage } from './types';
+
+interface InternalNavPage extends NavPage {
+    footer?: boolean;
+    legacyVmOnly?: boolean;
+}
+
+interface TerminalBadgeOptions {
+    count?: number;
+    unread?: boolean;
+}
+
+interface ChooseProjectDirMessage {
+    error?: unknown;
+    path?: string | null;
+}
+
+(() => {
+    const root = document.documentElement;
+    document.addEventListener('pointerdown', () => root.removeAttribute('data-keyboard-navigation'), true);
+    document.addEventListener('keydown', (event: KeyboardEvent) => {
+        if (event.key === 'Tab' || event.key.startsWith('Arrow')) {
+            root.setAttribute('data-keyboard-navigation', '');
+        }
+    }, true);
+
+    const sidebar = document.querySelector<HTMLElement>('.sidebar');
+    if (!sidebar) return;
+    const host = sidebar.dataset.shell === 'host';
+    const desktop = host || new URLSearchParams(location.search).get('desktop') === '1';
+
+    const pages: InternalNavPage[] = [
+        { id: 'overview', group: 'run', label: '概览', icon: 'overview', host: desktop },
+        { id: 'requests', group: 'run', label: '请求记录', icon: 'activity' },
+        { id: 'models', group: 'models', label: '上游连接', icon: 'models' },
+        { id: 'local', group: 'models', label: '启动器', icon: 'play' },
+        { id: 'terminal', group: 'models', label: '终端', icon: 'terminal' },
+        { id: 'tools', group: 'models', label: '工具管理', icon: 'tools', host: true, legacyVmOnly: true },
+        { id: 'egress', group: 'network', label: '防封专线', icon: 'shield', host: desktop },
+        { id: 'account', group: '', label: '账号', icon: 'account', host: true, footer: true, legacyVmOnly: true },
+        { id: 'settings', group: '', label: '设置', icon: 'settings', host: true, footer: true },
+        { id: 'network', group: '', label: '网络设置', icon: 'network', footer: true }
+    ];
+
+    const logo = document.createElement('img');
+    logo.src = 'modelcat.svg';
+    logo.width = logo.height = 36;
+    logo.alt = '';
+    const brand = document.createElement('div');
+    brand.className = 'brand';
+    brand.append(logo, 'ModelCat');
+
+    const primary = document.createElement('nav');
+    primary.className = 'sidebar-primary';
+    primary.setAttribute('aria-label', '主导航');
+    const footer = document.createElement('nav');
+    footer.className = 'sidebar-footer';
+    footer.setAttribute('aria-label', desktop ? '账号与设置' : '设置');
+
+    const groupEntries: ReadonlyArray<readonly [string, string]> = [
+        ['run', '运行'],
+        ['models', '模型与工具'],
+        ['network', '网络']
+    ];
+    const groups = new Map<string, HTMLDivElement>(
+        groupEntries.map(([id, name]): [string, HTMLDivElement] => {
+            const group = document.createElement('div');
+            group.className = 'sidebar-group';
+            group.setAttribute('role', 'group');
+            const label = document.createElement('p');
+            label.id = 'nav-' + id;
+            label.textContent = name;
+            group.setAttribute('aria-labelledby', label.id);
+            group.append(label);
+            return [id, group];
+        })
+    );
+
+    const controls = new Map<string, HTMLAnchorElement | HTMLButtonElement>();
+    for (const page of pages) {
+        if ((!desktop && page.host) || (desktop && page.id === 'network')) continue;
+        if (host && page.id === 'settings') {
+            const catPill = document.createElement('button');
+            catPill.type = 'button';
+            catPill.id = 'sidebar-cat-pill';
+            catPill.className = 'sidebar-cat-pill';
+            catPill.dataset.state = 'unbound';
+            catPill.dataset.interactive = 'true';
+            catPill.title = 'CAT 账号未绑定，点击前往绑定';
+            catPill.setAttribute('aria-label', 'CAT 账号未绑定，点击前往绑定');
+            const dot = document.createElement('span');
+            dot.className = 'sidebar-cat-dot';
+            dot.setAttribute('aria-hidden', 'true');
+            const label = document.createElement('span');
+            label.className = 'sidebar-cat-label';
+            label.textContent = 'CAT 账号';
+            const value = document.createElement('span');
+            value.className = 'sidebar-cat-value';
+            value.textContent = '去绑定 →';
+            catPill.append(dot, label, value);
+            footer.append(catPill);
+        }
+        const forwardsToHost = !host && Boolean(page.host) && page.id !== 'overview';
+        let control: HTMLAnchorElement | HTMLButtonElement;
+        if (forwardsToHost) {
+            const link = document.createElement('a');
+            link.href = 'tauri://localhost/vm.html?page=' + page.id;
+            control = link;
+        } else {
+            const button = document.createElement('button');
+            button.type = 'button';
+            control = button;
+        }
+        control.className = 'sidebar-entry';
+        control.dataset.icon = page.icon;
+        control.dataset.navId = page.id;
+        control.textContent = page.label;
+        if (page.legacyVmOnly) {
+            control.dataset.legacyVmOnly = 'true';
+            control.hidden = true;
+        }
+        const parent: HTMLElement = page.footer ? footer : (groups.get(page.group) || primary);
+        if (page.group && !parent.parentNode) primary.append(parent);
+        parent.append(control);
+        controls.set(page.id, control);
+    }
+    sidebar.replaceChildren(brand, primary, footer);
+
+    const RETIRED_PAGES = new Set(['seller', 'billing', 'earnings']);
+
+    function pageFor(id?: string | null): NavPage | null {
+        if (!id || RETIRED_PAGES.has(String(id).trim().toLowerCase())) return null;
+        return pages.find(page => page.id === id) ?? null;
+    }
+
+    function resolvePageId(raw?: string | null, fallback = 'overview'): string {
+        const cleaned = String(raw || '').replace(/^#/, '').trim().toLowerCase();
+        if (!cleaned || RETIRED_PAGES.has(cleaned)) return fallback;
+        return pageFor(cleaned)?.id || fallback;
+    }
+
+    function select(id: string, focus = false, networkOrigin = 'settings'): void {
+        const page = pageFor(id) || pageFor('overview');
+        if (!page) return;
+        const current = desktop && page.id === 'network' && controls.has(networkOrigin)
+            ? networkOrigin
+            : page.id;
+        for (const [key, control] of controls) {
+            if (key === current) control.setAttribute('aria-current', 'page');
+            else control.removeAttribute('aria-current');
+        }
+        const title = document.getElementById('page-title');
+        if (title) {
+            if (title.textContent !== page.label) title.textContent = page.label;
+            title.querySelector(':scope > .glyph')?.remove();
+            delete title.dataset.glyph;
+            if (focus) title.focus({ preventScroll: true });
+        }
+    }
+
+    function onNavigate(handler: (id: string) => void): void {
+        for (const [id, control] of controls) {
+            if (control.tagName === 'BUTTON') control.addEventListener('click', () => handler(id));
+        }
+    }
+
+    function canPickProjectDir(): boolean {
+        return Boolean(window.__TAURI__?.core?.invoke || (desktop && window.parent !== window));
+    }
+
+    function chooseProjectDir(initial: string | null = null): Promise<string | null> {
+        const normalized = typeof initial === 'string' && initial.trim() ? initial.trim() : null;
+        if (window.__TAURI__?.core?.invoke) {
+            return window.__TAURI__.core.invoke<string | null>('choose_project_directory', { initial: normalized });
+        }
+        if (window.parent !== window) {
+            return new Promise<string | null>((resolve, reject) => {
+                const channel = new MessageChannel();
+                channel.port1.onmessage = (event: MessageEvent<ChooseProjectDirMessage | null | undefined>) => {
+                    channel.port1.close();
+                    if (event.data?.error) reject(new Error(String(event.data.error)));
+                    else resolve(event.data?.path ?? null);
+                };
+                channel.port1.onmessageerror = () => {
+                    channel.port1.close();
+                    reject(new Error('无法读取桌面目录选择结果'));
+                };
+                window.parent.postMessage(
+                    { type: 'modelcat:choose-project-dir', initial: normalized },
+                    '*',
+                    [channel.port2]
+                );
+            });
+        }
+        return Promise.reject(new Error('仅 ModelCat 桌面应用支持原生目录选择，请手动输入项目路径'));
+    }
+
+    function setTerminalBadge(
+        countOrOpts: number | TerminalBadgeOptions = {},
+        unreadArg = false
+    ): void {
+        const count = typeof countOrOpts === 'number' ? countOrOpts : (countOrOpts?.count ?? 0);
+        const unread = typeof countOrOpts === 'number' ? unreadArg : Boolean(countOrOpts?.unread);
+        const control = controls.get('terminal');
+        if (!control) return;
+        let wrap = control.querySelector<HTMLSpanElement>('.sidebar-term-meta');
+        const safeCount = Math.max(0, Number(count) || 0);
+        const showUnread = Boolean(unread);
+        if (safeCount === 0 && !showUnread) {
+            wrap?.remove();
+            return;
+        }
+        if (!wrap) {
+            wrap = document.createElement('span');
+            wrap.className = 'sidebar-term-meta';
+            control.append(wrap);
+        }
+        wrap.replaceChildren();
+        if (showUnread) {
+            const dot = document.createElement('span');
+            dot.className = 'sidebar-term-unread-dot';
+            dot.setAttribute('aria-label', '有新输出');
+            wrap.append(dot);
+        }
+        if (safeCount > 0) {
+            const pill = document.createElement('span');
+            pill.className = 'sidebar-term-count';
+            pill.textContent = String(safeCount);
+            wrap.append(pill);
+        }
+    }
+
+    window.modelcatChooseProjectDir = chooseProjectDir;
+    const navigationApi: ModelcatNavigation = {
+        pageFor,
+        resolvePageId,
+        select,
+        onNavigate,
+        chooseProjectDir,
+        canPickProjectDir,
+        setTerminalBadge
+    };
+    window.modelcatNavigation = navigationApi;
+})();

@@ -809,6 +809,27 @@ impl CatRelayManager {
         .map_err(EnsureProxyError::into_user_message)
     }
 
+    /// Cached (60s TTL) `/market/api/egress/profile` probe with structured error classification.
+    pub async fn ensure_proxy_with_node_detailed(
+        &self,
+        gateway_url: &str,
+        token: &str,
+        region: Option<&str>,
+        account_slot: Option<&str>,
+        node_id: Option<&str>,
+    ) -> Result<String, EnsureProxyError> {
+        self.ensure_proxy_with_node_inner(
+            gateway_url,
+            token,
+            region,
+            None,
+            account_slot,
+            node_id,
+            false,
+        )
+        .await
+    }
+
     /// Fresh live `/market/api/egress/profile` probe with optional `seat_id` targeting,
     /// returning a structured [`EnsureProxyError`] so callers can distinguish `403` seat-policy
     /// rejections from `503` offline nodes and `401` API key auth failures.

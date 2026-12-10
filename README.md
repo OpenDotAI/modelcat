@@ -89,6 +89,9 @@ modelcat setup-client --client dsh --gateway https://YOUR-GATEWAY
 cargo build --release --locked --manifest-path apps/seller/Cargo.toml
 ```
 
+WebUI 脚本源码位于 `apps/seller/web-src/*.ts`，`apps/seller/web/*.js` 为编译产物（请勿直接手改）。修改前端源码后运行 `npm --prefix apps/seller/web-src run check`（执行 `tsc --noEmit` 与 `node build.mjs`）重新生成。
+
+
 macOS 包可以使用 Developer ID 签名与 Apple 公证：设置 `MODELCAT_SIGN_IDENTITY` 和 `MODELCAT_NOTARY_PROFILE` 后运行 `scripts/package-modelcat.py`。正式签名凭据不进入源码。
 
 ModelCat 不隶属于 OpenAI、Anthropic、DeepSeek 或 Kiro。依赖许可见 THIRD_PARTY_NOTICES.md。

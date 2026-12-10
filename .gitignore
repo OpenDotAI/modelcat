@@ -7,3 +7,5 @@ release/
 .DS_Store
 apps/seller/gen/
 .vm-tools/
+apps/seller/web-src/node_modules/
+

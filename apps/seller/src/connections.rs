@@ -1373,9 +1373,17 @@ impl Connection {
                     let cli_model = readable_aliases
                         .and_then(|map| map.alias_for_id(&canonical_id))
                         .unwrap_or(canonical_id.as_str());
-                    json!({
+                    let scoped =
+                        readable_aliases.and_then(|map| map.scope_and_bare_for_id(&canonical_id));
+                    let bare_opt = scoped.as_ref().map(|(_, bare)| *bare);
+                    let auto_opt = readable_aliases
+                        .and_then(|map| map.auto_model_for_id(&canonical_id))
+                        .filter(|auto| Some(*auto) != bare_opt);
+                    let mut row = json!({
                         "id": canonical_id,
                         "cli_model": cli_model,
+                        "route_scope": scoped.as_ref().map(|(prefix, _)| prefix.as_str()),
+                        "bare_model": bare_opt,
                         "name": m.model,
                         "route_id": m.route_id,
                         "invoke_model": m.invoke_model,
@@ -1386,7 +1394,11 @@ impl Connection {
                         "ask_input_micros_per_m": m.ask_input_micros_per_m,
                         "ask_output_micros_per_m": m.ask_output_micros_per_m,
                         "currency": m.currency,
-                    })
+                    });
+                    if let (Some(auto), Some(obj)) = (auto_opt, row.as_object_mut()) {
+                        obj.insert("auto_model".into(), json!(auto));
+                    }
+                    row
                 })
                 .collect()
         } else {
@@ -1398,7 +1410,23 @@ impl Connection {
                     let cli_model = readable_aliases
                         .and_then(|map| map.alias_for_id(&canonical_id))
                         .unwrap_or(canonical_id.as_str());
-                    json!({"id": canonical_id, "cli_model": cli_model, "name": name})
+                    let scoped =
+                        readable_aliases.and_then(|map| map.scope_and_bare_for_id(&canonical_id));
+                    let bare_opt = scoped.as_ref().map(|(_, bare)| *bare);
+                    let auto_opt = readable_aliases
+                        .and_then(|map| map.auto_model_for_id(&canonical_id))
+                        .filter(|auto| Some(*auto) != bare_opt);
+                    let mut row = json!({
+                        "id": canonical_id,
+                        "cli_model": cli_model,
+                        "route_scope": scoped.as_ref().map(|(prefix, _)| prefix.as_str()),
+                        "bare_model": bare_opt,
+                        "name": name,
+                    });
+                    if let (Some(auto), Some(obj)) = (auto_opt, row.as_object_mut()) {
+                        obj.insert("auto_model".into(), json!(auto));
+                    }
+                    row
                 })
                 .collect()
         };
@@ -2597,11 +2625,150 @@ pub(crate) fn wire_for_http_path(path: &str) -> Option<&'static str> {
     }
 }
 
+/// Validated routing scope extracted from `/r/{scope}/v1/...` or `/r/{scope}/v1beta/...` URLs.
+///
+/// Moving the ModelCat scope from the CLI `model` flag into the gateway `base_url` path
+/// lets launched CLIs (`codex`, `claude`, `agy`) pass bare official model slugs such as
+/// `gpt-6-luna` without losing strict CAT/pinned isolation or surprise-billing guarantees.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RouteScope {
+    /// `/r/auto/...` -> smart cross-pool switching: owned/free first (never silently falling back
+    /// to paid CAT on 429/failure), CAT `market_paid` only when model is absent from owned/free.
+    Auto,
+    /// `/r/my/...` -> `my/<model>` (CAT Platform `self_free`)
+    My,
+    /// `/r/cat/...` -> `cat/<model>` (single CAT Platform `market_paid`)
+    Cat,
+    /// `/r/cat/<slug>/...` -> `cat/<slug>/<model>` (disambiguated CAT Platform `market_paid`)
+    CatSlug(String),
+    /// `/r/cat/<slug>/my/...` -> `cat/<slug>/my/<model>` (disambiguated CAT Platform `self_free`)
+    CatSlugMy(String),
+    /// `/r/pin/<target>/...` -> `pin/<target>/<model>` (connection slug or raw direct connection ID)
+    Pin(String),
+}
+
+/// Strictly validate a single `/r/...` scope segment (`slug` or `conn_id`).
+///
+/// Allows only `[A-Za-z0-9._-]`, length `1..=128`, and explicitly rejects `.`, `..`,
+/// and any embedded `..` to prevent path traversal or URI smuggling.
+pub(crate) fn is_valid_scope_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg.len() <= 128
+        && seg != "."
+        && seg != ".."
+        && !seg.contains("..")
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Strictly validate a CAT connection slug inside `/r/cat/<slug>/...` or `/r/cat/<slug>/my/...`.
+pub(crate) fn is_valid_cat_scope_slug(seg: &str) -> bool {
+    is_valid_scope_segment(seg)
+        && !matches!(
+            seg,
+            "my" | "cat" | "pin" | "pool" | "connection" | "models" | "v1" | "v1beta" | "r"
+        )
+}
+
+impl RouteScope {
+    pub(crate) fn path_prefix(&self) -> String {
+        match self {
+            Self::Auto => "/r/auto".to_owned(),
+            Self::My => "/r/my".to_owned(),
+            Self::Cat => "/r/cat".to_owned(),
+            Self::CatSlug(slug) => format!("/r/cat/{slug}"),
+            Self::CatSlugMy(slug) => format!("/r/cat/{slug}/my"),
+            Self::Pin(target) => format!("/r/pin/{target}"),
+        }
+    }
+
+    pub(crate) fn is_cat_scope(&self) -> bool {
+        !matches!(self, Self::Pin(_) | Self::Auto)
+    }
+
+    /// Extract the bare model slug for a request arriving under this `RouteScope`.
+    ///
+    /// - Bare models (no ModelCat prefix) are returned as-is (`Some(bare)`).
+    /// - Models redundantly carrying THIS EXACT scope's prefix (e.g. `my/gpt-6-luna` on `/r/my`)
+    ///   have that matching prefix stripped (`Some(bare)`).
+    /// - Models carrying ANY OTHER ModelCat prefix (`cat/...` on `/r/my`, `my/...` on `/r/cat`,
+    ///   `pin/other/...` on `/r/pin/work`, `connection/...`, `pool/...`) return `None` so callers
+    ///   fail closed with 404 — never escaping the URL's billing/account scope.
+    pub(crate) fn extract_scoped_bare_model<'a>(&self, raw_model: &'a str) -> Option<&'a str> {
+        let trimmed = raw_model.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if matches!(self, Self::Auto) {
+            if is_model_id(trimmed)
+                || is_readable_alias_prefix(trimmed)
+                || trimmed.starts_with("pool/")
+            {
+                return None;
+            }
+            return Some(trimmed);
+        }
+        let own_prefix = match self {
+            Self::Auto => unreachable!(),
+            Self::My => "my/".to_owned(),
+            Self::Cat => "cat/".to_owned(),
+            Self::CatSlug(slug) => format!("cat/{slug}/"),
+            Self::CatSlugMy(slug) => format!("cat/{slug}/my/"),
+            Self::Pin(target) => format!("pin/{target}/"),
+        };
+        if let Some(rest) = trimmed.strip_prefix(&own_prefix) {
+            if matches!(self, Self::CatSlug(_)) && rest.starts_with("my/") {
+                return None;
+            }
+            if matches!(self, Self::Cat)
+                && rest
+                    .split_once('/')
+                    .is_some_and(|(_, tail)| tail.starts_with("my/"))
+            {
+                return None;
+            }
+            return (!rest.is_empty()).then_some(rest);
+        }
+        if is_model_id(trimmed)
+            || is_readable_alias_prefix(trimmed)
+            || trimmed.starts_with("pool/")
+        {
+            return None;
+        }
+        Some(trimmed)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ReadableAliasTarget {
     canonical_id: String,
     wire: String,
     enabled: bool,
+    scope: RouteScope,
+    conn_slug: String,
+    cat_source: Option<CatModelSource>,
+    bare_model: String,
+    auto_model: String,
+}
+
+impl ReadableAliasTarget {
+    fn matches_scope(&self, scope: &RouteScope) -> bool {
+        match scope {
+            RouteScope::Auto => true,
+            RouteScope::My => self.scope == RouteScope::My,
+            RouteScope::Cat => self.scope == RouteScope::Cat,
+            RouteScope::CatSlug(slug) => {
+                self.cat_source == Some(CatModelSource::MarketPaid) && self.conn_slug == *slug
+            }
+            RouteScope::CatSlugMy(slug) => {
+                self.cat_source == Some(CatModelSource::SelfFree) && self.conn_slug == *slug
+            }
+            RouteScope::Pin(pin_target) => {
+                self.cat_source.is_none() && self.conn_slug == *pin_target
+            }
+        }
+    }
 }
 
 /// Deterministic, human-readable CLI model aliases for all saved connections.
@@ -2621,6 +2788,26 @@ pub(crate) struct ReadableModelAliases {
 impl ReadableModelAliases {
     pub(crate) fn alias_for_id(&self, canonical_id: &str) -> Option<&str> {
         self.by_canonical_id.get(canonical_id).map(String::as_str)
+    }
+
+    pub(crate) fn scope_and_bare_for_id(&self, canonical_id: &str) -> Option<(String, &str)> {
+        let alias = self.by_canonical_id.get(canonical_id)?;
+        let target = self
+            .by_alias
+            .get(alias)?
+            .iter()
+            .find(|t| t.canonical_id == canonical_id)?;
+        Some((target.scope.path_prefix(), target.bare_model.as_str()))
+    }
+
+    pub(crate) fn auto_model_for_id(&self, canonical_id: &str) -> Option<&str> {
+        let alias = self.by_canonical_id.get(canonical_id)?;
+        let target = self
+            .by_alias
+            .get(alias)?
+            .iter()
+            .find(|t| t.canonical_id == canonical_id)?;
+        Some(target.auto_model.as_str())
     }
 
     pub(crate) fn resolve(&self, alias: &str, expected_wire: Option<&str>) -> Option<&str> {
@@ -2707,7 +2894,10 @@ fn protocol_short_slug(conn: &Connection) -> &'static str {
 }
 
 fn is_reserved_slug(slug: &str) -> bool {
-    matches!(slug, "my" | "cat" | "pin" | "pool" | "connection" | "models")
+    matches!(
+        slug,
+        "my" | "cat" | "pin" | "pool" | "connection" | "models" | "v1" | "v1beta" | "r" | "auto"
+    )
 }
 
 fn is_clean_cli_model_name(name: &str, is_gemini: bool) -> bool {
@@ -2861,6 +3051,11 @@ pub(crate) fn compute_readable_aliases(entries: &[Connection]) -> ReadableModelA
                 };
             }
             if alias != canonical_id {
+                let pin_prefix = format!("pin/{slug}/");
+                let bare_model = alias
+                    .strip_prefix(&pin_prefix)
+                    .unwrap_or(clean_model)
+                    .to_owned();
                 used_alias_wire.insert((alias.clone(), wire.clone()));
                 by_alias
                     .entry(alias.clone())
@@ -2869,6 +3064,11 @@ pub(crate) fn compute_readable_aliases(entries: &[Connection]) -> ReadableModelA
                         canonical_id: canonical_id.clone(),
                         wire: wire.clone(),
                         enabled: conn.enabled,
+                        scope: RouteScope::Pin(slug.to_owned()),
+                        conn_slug: slug.to_owned(),
+                        cat_source: None,
+                        bare_model,
+                        auto_model: clean_model.to_owned(),
                     });
             }
             by_canonical_id.insert(canonical_id, alias);
@@ -2940,7 +3140,7 @@ pub(crate) fn compute_readable_aliases(entries: &[Connection]) -> ReadableModelA
             let use_short = !shadowed_by_local && wire_count == 1 && conn_count == 1;
 
             let mut candidate = if use_short {
-                short_alias
+                short_alias.clone()
             } else {
                 format!("cat/{slug}/{tail}")
             };
@@ -2964,6 +3164,29 @@ pub(crate) fn compute_readable_aliases(entries: &[Connection]) -> ReadableModelA
             }
 
             if candidate != canonical_id {
+                let target_scope = if use_short && candidate == short_alias {
+                    if cat_model.source == CatModelSource::SelfFree {
+                        RouteScope::My
+                    } else {
+                        RouteScope::Cat
+                    }
+                } else if cat_model.source == CatModelSource::SelfFree {
+                    RouteScope::CatSlugMy(slug.to_owned())
+                } else {
+                    RouteScope::CatSlug(slug.to_owned())
+                };
+                let bare_model = match &target_scope {
+                    RouteScope::My => candidate.strip_prefix("my/").unwrap_or(&candidate),
+                    RouteScope::Cat => candidate.strip_prefix("cat/").unwrap_or(&candidate),
+                    RouteScope::CatSlugMy(s) => candidate
+                        .strip_prefix(&format!("cat/{s}/my/"))
+                        .unwrap_or(&candidate),
+                    RouteScope::CatSlug(s) => candidate
+                        .strip_prefix(&format!("cat/{s}/"))
+                        .unwrap_or(&candidate),
+                    RouteScope::Auto | RouteScope::Pin(_) => &candidate,
+                }
+                .to_owned();
                 used_alias_wire.insert((candidate.clone(), cat_model.wire.clone()));
                 by_alias
                     .entry(candidate.clone())
@@ -2972,6 +3195,11 @@ pub(crate) fn compute_readable_aliases(entries: &[Connection]) -> ReadableModelA
                         canonical_id: canonical_id.clone(),
                         wire: cat_model.wire.clone(),
                         enabled: conn.enabled,
+                        scope: target_scope,
+                        conn_slug: slug.to_owned(),
+                        cat_source: Some(cat_model.source),
+                        bare_model,
+                        auto_model: cat_model_bare_slug(cat_model).to_owned(),
                     });
             }
             by_canonical_id.insert(canonical_id, candidate);
@@ -3012,6 +3240,448 @@ pub(crate) fn resolve_readable_alias(alias: &str, expected_wire: Option<&str>) -
 
 pub(crate) fn resolve_readable_alias_for_path(alias: &str, path: &str) -> Option<String> {
     resolve_readable_alias(alias, wire_for_http_path(path))
+}
+
+/// Returns true iff `canonical_id` still refers to an existing, enabled CAT Platform route.
+pub(crate) fn canonical_cat_route_exists(canonical_id: &str) -> bool {
+    let trimmed = canonical_id.trim();
+    if !is_model_id(trimmed) {
+        return false;
+    }
+    let Ok(entries) = saved() else {
+        return false;
+    };
+    entries.iter().any(|c| {
+        c.enabled
+            && c.protocol == Protocol::CatPlatform
+            && c.cat_models
+                .iter()
+                .any(|m| c.cat_model_id(&m.route_id) == trimmed)
+    })
+}
+
+/// Resolve a launcher model selection (`connection/<id>/<hash>` or readable alias) against
+/// saved connections into its exact `(RouteScope, bare_model)` pair.
+///
+/// Returns `None` for bare/pooled models, literal local models that happen to look like an
+/// alias prefix (e.g. `cat/main/g`), or unknown/unsaved models.
+pub(crate) fn resolve_launcher_scope_and_model(
+    raw_model: &str,
+    expected_wire: &str,
+) -> Option<(RouteScope, String)> {
+    let trimmed = raw_model.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let entries = saved().ok()?;
+    let aliases = compute_readable_aliases(&entries);
+
+    let (alias_key, target_canonical) = if is_model_id(trimmed) {
+        let alias = aliases.alias_for_id(trimmed)?;
+        if aliases.resolve(alias, Some(expected_wire)) != Some(trimmed) {
+            return None;
+        }
+        (alias, Some(trimmed))
+    } else if is_readable_alias_prefix(trimmed) {
+        (trimmed, None)
+    } else {
+        return None;
+    };
+
+    let targets = aliases.by_alias.get(alias_key)?;
+    let chosen = if let Some(cid) = target_canonical {
+        targets.iter().find(|t| t.canonical_id == cid)
+    } else if targets.len() == 1 {
+        targets.first()
+    } else {
+        targets
+            .iter()
+            .find(|t| t.enabled && t.wire == expected_wire)
+            .or_else(|| targets.iter().find(|t| t.wire == expected_wire))
+            .or_else(|| targets.iter().find(|t| t.enabled))
+            .or_else(|| targets.first())
+    }?;
+
+    Some((chosen.scope.clone(), chosen.bare_model.clone()))
+}
+
+/// Resolve a launcher model selection for `/r/auto` smart cross-pool switching into
+/// `(RouteScope, provider_auto_slug)`.
+///
+/// Unlike `resolve_launcher_scope_and_model`, this always returns the real provider/catalog bare
+/// model slug (`auto_model`) instead of a collision-disambiguated suffix like `g-<hash>`, so
+/// `/r/auto` matches the underlying catalog and local models without returning 404.
+pub(crate) fn resolve_launcher_auto_target(
+    raw_model: &str,
+    expected_wire: &str,
+) -> Option<(RouteScope, String)> {
+    let trimmed = raw_model.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let entries = saved().ok()?;
+    let aliases = compute_readable_aliases(&entries);
+
+    let (alias_key, target_canonical) = if is_model_id(trimmed) {
+        let alias = aliases.alias_for_id(trimmed)?;
+        if aliases.resolve(alias, Some(expected_wire)) != Some(trimmed) {
+            return None;
+        }
+        (alias, Some(trimmed))
+    } else if is_readable_alias_prefix(trimmed) {
+        (trimmed, None)
+    } else {
+        return None;
+    };
+
+    let targets = aliases.by_alias.get(alias_key)?;
+    let chosen = if let Some(cid) = target_canonical {
+        targets.iter().find(|t| t.canonical_id == cid)
+    } else if targets.len() == 1 {
+        targets.first()
+    } else {
+        targets
+            .iter()
+            .find(|t| t.enabled && t.wire == expected_wire)
+            .or_else(|| targets.iter().find(|t| t.wire == expected_wire))
+            .or_else(|| targets.iter().find(|t| t.enabled))
+            .or_else(|| targets.first())
+    }?;
+
+    let auto_slug = if chosen.auto_model.is_empty() {
+        chosen.bare_model.clone()
+    } else {
+        chosen.auto_model.clone()
+    };
+    Some((chosen.scope.clone(), auto_slug))
+}
+
+/// Returns true if an enabled non-CAT connection literally exposes `model_name` as a model.
+pub(crate) fn is_literal_non_cat_model(model_name: &str) -> bool {
+    let trimmed = model_name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(entries) = saved() else {
+        return false;
+    };
+    entries
+        .iter()
+        .filter(|c| c.enabled && c.protocol != Protocol::CatPlatform)
+        .any(|c| {
+            let is_gemini = c.protocol.is_gemini_family();
+            c.models.iter().any(|raw| {
+                let clean = raw.trim();
+                clean == trimmed
+                    || (is_gemini && clean.trim_start_matches("models/") == trimmed)
+            })
+        })
+}
+
+/// Resolve a bare model slug inside a validated `RouteScope` to a canonical `connection/...` ID.
+///
+/// Uses structured target metadata (`scope`, `conn_slug`, `cat_source`, `bare_model`) rather than
+/// string concatenation, so namespaced model names (e.g. `vendor/model`) can never be conflated
+/// with connection slugs or different billing lanes.
+///
+/// Never falls back to unscoped local/paid pools: callers MUST fail closed when this returns `None`.
+pub(crate) fn resolve_scoped_model(
+    scope: &RouteScope,
+    bare_model: &str,
+    expected_wire: Option<&str>,
+) -> Option<String> {
+    let bare = bare_model.trim();
+    if bare.is_empty() {
+        return None;
+    }
+    let entries = saved().ok()?;
+    let aliases = compute_readable_aliases(&entries);
+
+    let mut matches: Vec<&ReadableAliasTarget> = aliases
+        .by_alias
+        .values()
+        .flatten()
+        .filter(|t| t.matches_scope(scope) && t.bare_model == bare)
+        .collect();
+    if !matches.is_empty() {
+        if matches.len() == 1 {
+            return Some(matches[0].canonical_id.clone());
+        }
+        if let Some(wire) = expected_wire {
+            if let Some(hit) = matches.iter().find(|t| t.enabled && t.wire == wire) {
+                return Some(hit.canonical_id.clone());
+            }
+            if let Some(hit) = matches.iter().find(|t| t.wire == wire) {
+                return Some(hit.canonical_id.clone());
+            }
+        }
+        if let Some(hit) = matches.iter().find(|t| t.enabled) {
+            return Some(hit.canonical_id.clone());
+        }
+        return matches.pop().map(|t| t.canonical_id.clone());
+    }
+
+    // For `/r/pin/<conn_id>/...`, also accept a raw direct (non-CAT) connection ID in addition
+    // to its human-readable slug. CAT connections intentionally use `/r/my` and `/r/cat*` only.
+    if let RouteScope::Pin(target) = scope {
+        if let Some(conn) = entries
+            .iter()
+            .find(|c| c.protocol != Protocol::CatPlatform && c.id == *target)
+        {
+            let is_gemini = conn.protocol.is_gemini_family();
+            let normalized_bare = if is_gemini {
+                bare.trim_start_matches("models/")
+            } else {
+                bare
+            };
+            if let Some((idx, _)) = conn.models.iter().enumerate().find(|(_, raw)| {
+                let candidate = if is_gemini {
+                    raw.trim().trim_start_matches("models/")
+                } else {
+                    raw.trim()
+                };
+                candidate == normalized_bare
+            }) {
+                return Some(conn.model_id(idx));
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn resolve_scoped_model_for_path(
+    scope: &RouteScope,
+    bare_model: &str,
+    path: &str,
+) -> Option<String> {
+    resolve_scoped_model(scope, bare_model, wire_for_http_path(path))
+}
+
+/// Extract the bare official model slug for a CAT Platform catalog entry.
+pub(crate) fn cat_model_bare_slug(cat_model: &CatModel) -> &str {
+    let invoke = cat_model.invoke_model.trim().trim_start_matches("models/");
+    if cat_model.source == CatModelSource::SelfFree {
+        if let Some(rest) = invoke.strip_prefix("my/") {
+            if !rest.is_empty() {
+                return rest;
+            }
+        }
+        cat_model.model.trim().trim_start_matches("models/")
+    } else if !invoke.is_empty() {
+        invoke
+    } else {
+        cat_model.model.trim().trim_start_matches("models/")
+    }
+}
+
+fn local_conn_matches_v1_path(conn: &Connection, path: &str) -> bool {
+    let wanted_suffix = path.strip_prefix("/v1/").unwrap_or("");
+    conn.enabled
+        && conn.protocol != Protocol::CatPlatform
+        && !conn.protocol.is_gemini_family()
+        && (conn.protocol.resource() == wanted_suffix
+            || (conn.protocol == Protocol::Ollama && wanted_suffix == "messages")
+            || (matches!(conn.protocol, Protocol::Messages | Protocol::Ollama)
+                && wanted_suffix == "messages/count_tokens"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AutoV1Target {
+    /// Declared by at least one enabled local/owned non-CAT connection for this `/v1/...` path.
+    LocalPooled,
+    /// Declared by enabled CAT Platform `self_free` (`$0`) for this wire.
+    CatSelfFree(String),
+    /// Declared ONLY by enabled CAT Platform `market_paid` for this wire (absent from local + self_free).
+    CatMarketPaid(String),
+}
+
+fn find_enabled_cat_lane_model(
+    entries: &[Connection],
+    bare_model: &str,
+    expected_wire: &str,
+    lane: CatModelSource,
+) -> Option<String> {
+    let bare = bare_model.trim().trim_start_matches("models/");
+    if bare.is_empty() {
+        return None;
+    }
+    let mut fallback: Option<String> = None;
+    for conn in entries
+        .iter()
+        .filter(|c| c.enabled && c.protocol == Protocol::CatPlatform)
+    {
+        for cat_model in &conn.cat_models {
+            if cat_model.source != lane || cat_model.wire != expected_wire {
+                continue;
+            }
+            let slug = cat_model_bare_slug(cat_model);
+            let raw_model = cat_model.model.trim().trim_start_matches("models/");
+            if slug != bare && raw_model != bare {
+                continue;
+            }
+            let canonical_id = conn.cat_model_id(&cat_model.route_id);
+            if cat_model.online && cat_model.available {
+                return Some(canonical_id);
+            }
+            if fallback.is_none() {
+                fallback = Some(canonical_id);
+            }
+        }
+    }
+    fallback
+}
+
+/// Atomic single-read resolution for `/r/auto/v1/...`: reads saved connections ONCE so a
+/// transient storage read error fails closed (`Err`) and can never fall through to `market_paid`.
+pub(crate) fn resolve_auto_v1_route(bare_model: &str, path: &str) -> Result<Option<AutoV1Target>> {
+    let bare = bare_model.trim();
+    if bare.is_empty() {
+        return Ok(None);
+    }
+    let entries = saved()?;
+    if entries
+        .iter()
+        .any(|c| local_conn_matches_v1_path(c, path) && c.models.iter().any(|m| m.trim() == bare))
+    {
+        return Ok(Some(AutoV1Target::LocalPooled));
+    }
+    let Some(wire) = wire_for_http_path(path) else {
+        return Ok(None);
+    };
+    if let Some(id) = find_enabled_cat_lane_model(&entries, bare, wire, CatModelSource::SelfFree) {
+        return Ok(Some(AutoV1Target::CatSelfFree(id)));
+    }
+    if let Some(id) = find_enabled_cat_lane_model(&entries, bare, wire, CatModelSource::MarketPaid)
+    {
+        return Ok(Some(AutoV1Target::CatMarketPaid(id)));
+    }
+    Ok(None)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AutoGeminiTarget {
+    /// Declared by at least one enabled local Antigravity / GeminiApiKey connection.
+    LocalPooled,
+    /// Declared by enabled CAT Platform `self_free` (`$0`).
+    CatSelfFree(String),
+    /// Declared only by enabled CAT Platform `market_paid`.
+    CatMarketPaid(String),
+}
+
+/// Atomic single-read zero-surprise-billing resolution for `/r/auto/v1beta/models/...` (Gemini wire).
+pub(crate) fn resolve_auto_model_for_gemini(bare_model: &str) -> Result<Option<AutoGeminiTarget>> {
+    let bare = bare_model.trim().trim_start_matches("models/");
+    if bare.is_empty() {
+        return Ok(None);
+    }
+    let entries = saved()?;
+    let has_local = entries.iter().any(|c| {
+        c.enabled
+            && c.protocol.is_gemini_family()
+            && c.models
+                .iter()
+                .any(|m| m.trim().trim_start_matches("models/") == bare)
+    });
+    if has_local {
+        return Ok(Some(AutoGeminiTarget::LocalPooled));
+    }
+    if let Some(id) =
+        find_enabled_cat_lane_model(&entries, bare, "gemini", CatModelSource::SelfFree)
+    {
+        return Ok(Some(AutoGeminiTarget::CatSelfFree(id)));
+    }
+    if let Some(id) =
+        find_enabled_cat_lane_model(&entries, bare, "gemini", CatModelSource::MarketPaid)
+    {
+        return Ok(Some(AutoGeminiTarget::CatMarketPaid(id)));
+    }
+    Ok(None)
+}
+
+/// List deduplicated bare model slugs served by enabled connections within `scope`.
+pub(crate) fn list_scoped_models(
+    scope: &RouteScope,
+    wire_filter: Option<&str>,
+) -> Result<Vec<String>> {
+    let entries = saved()?;
+    let mut out = std::collections::BTreeSet::new();
+
+    if matches!(scope, RouteScope::Auto) {
+        for conn in entries.iter().filter(|c| c.enabled) {
+            if conn.protocol == Protocol::CatPlatform {
+                for cat_model in &conn.cat_models {
+                    if !(cat_model.online && cat_model.available) {
+                        continue;
+                    }
+                    if !wire_filter.is_none_or(|expected| cat_model.wire == expected) {
+                        continue;
+                    }
+                    let bare = cat_model_bare_slug(cat_model);
+                    if !bare.is_empty() {
+                        out.insert(bare.to_owned());
+                    }
+                }
+            } else {
+                let wire_ok = match wire_filter {
+                    Some("gemini") => conn.protocol.is_gemini_family(),
+                    Some(expected) => conn.protocol.wire() == expected,
+                    None => true,
+                };
+                if !wire_ok {
+                    continue;
+                }
+                let is_gemini = conn.protocol.is_gemini_family();
+                for raw in &conn.models {
+                    let clean = if is_gemini {
+                        raw.trim().trim_start_matches("models/")
+                    } else {
+                        raw.trim()
+                    };
+                    if !clean.is_empty() {
+                        out.insert(clean.to_owned());
+                    }
+                }
+            }
+        }
+        return Ok(out.into_iter().collect());
+    }
+
+    let aliases = compute_readable_aliases(&entries);
+
+    for target in aliases.by_alias.values().flatten() {
+        if target.enabled
+            && wire_filter.is_none_or(|expected| target.wire == expected)
+            && target.matches_scope(scope)
+            && !target.bare_model.is_empty()
+        {
+            out.insert(target.bare_model.clone());
+        }
+    }
+
+    // If `/r/pin/<conn_id>` references a raw direct connection ID (rather than slug), expose
+    // its enabled bare models directly too.
+    if let RouteScope::Pin(pin_target) = scope {
+        if let Some(conn) = entries
+            .iter()
+            .find(|c| c.enabled && c.protocol != Protocol::CatPlatform && c.id == *pin_target)
+        {
+            if wire_filter.is_none_or(|expected| conn.protocol.wire() == expected) {
+                let is_gemini = conn.protocol.is_gemini_family();
+                for raw in &conn.models {
+                    let clean = if is_gemini {
+                        raw.trim().trim_start_matches("models/")
+                    } else {
+                        raw.trim()
+                    };
+                    if !clean.is_empty() {
+                        out.insert(clean.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(out.into_iter().collect())
 }
 
 pub(crate) fn can_serve(provider: &str, id: &str) -> bool {
@@ -5289,7 +5959,7 @@ pub(crate) async fn proxy_pooled(
             c.enabled
                 && c.protocol != Protocol::CatPlatform
                 && !c.protocol.is_gemini_family()
-                && c.models.iter().any(|m| m == model)
+                && c.models.iter().any(|m| m.trim() == model)
                 && (c.protocol.resource() == wanted_suffix
                     || (c.protocol == Protocol::Ollama && wanted_suffix == "messages")
                     || (matches!(c.protocol, Protocol::Messages | Protocol::Ollama)
@@ -7209,7 +7879,20 @@ pub(crate) async fn forward_cat_platform(
         Ok(u) => u,
         Err(err) => return failure(StatusCode::BAD_GATEWAY, err),
     };
-    body["model"] = json!(cat_model.invoke_model);
+    let upstream_model = if cat_model.source == CatModelSource::SelfFree
+        && !cat_model.invoke_model.trim().starts_with("my/")
+    {
+        format!(
+            "my/{}",
+            cat_model
+                .invoke_model
+                .trim()
+                .trim_start_matches("models/")
+        )
+    } else {
+        cat_model.invoke_model.clone()
+    };
+    body["model"] = json!(upstream_model);
     let bytes = body.to_string().into_bytes();
     let record = LocalRecord {
         model: cat_model.model.clone(),
@@ -7300,7 +7983,20 @@ pub(crate) async fn forward_cat_platform_gemini(
         Ok(c) => c,
         Err(err) => return failure(StatusCode::BAD_GATEWAY, err),
     };
-    let encoded_model = encode_cat_gemini_model_path(&cat_model.invoke_model);
+    let upstream_invoke = if cat_model.source == CatModelSource::SelfFree
+        && !cat_model.invoke_model.trim().starts_with("my/")
+    {
+        format!(
+            "my/{}",
+            cat_model
+                .invoke_model
+                .trim()
+                .trim_start_matches("models/")
+        )
+    } else {
+        cat_model.invoke_model.clone()
+    };
+    let encoded_model = encode_cat_gemini_model_path(&upstream_invoke);
     let url_str = if is_stream || want_sse {
         format!("{origin}/v1beta/models/{encoded_model}:{method}?alt=sse")
     } else {

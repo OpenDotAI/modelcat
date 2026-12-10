@@ -59,6 +59,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/launcher/terminals", get(launcher_terminals))
         .route("/api/launcher/terminals/preferred", post(launcher_set_preferred))
         .route("/api/launcher/project-dir", post(launcher_set_project_dir))
+        .route("/api/launcher/preferences", post(launcher_set_preferences))
         .route("/api/launcher/agy/preview", post(launcher_agy_preview))
         .route("/api/launcher/agy/launch", post(launcher_agy_launch))
         .route("/api/launcher/codex/preview", post(launcher_codex_preview))
@@ -265,18 +266,152 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(local_router(app))
 }
 
-pub fn local_router(app: Arc<App>) -> Router {
+fn local_api_routes_at(prefix: &str) -> Router<Arc<App>> {
     Router::new()
-        .route("/v1/models", get(models))
-        .route("/v1/responses", post(local_proxy))
-        .route("/v1/chat/completions", post(local_proxy))
-        .route("/v1/messages", post(local_proxy))
-        .route("/v1/messages/count_tokens", post(local_proxy))
-        .route("/v1beta/models", get(crate::gemini_wire::list_models))
+        .route(&format!("{prefix}/v1/models"), get(models))
+        .route(&format!("{prefix}/v1/responses"), post(local_proxy))
+        .route(&format!("{prefix}/v1/chat/completions"), post(local_proxy))
+        .route(&format!("{prefix}/v1/messages"), post(local_proxy))
         .route(
-            "/v1beta/models/*rest",
+            &format!("{prefix}/v1/messages/count_tokens"),
+            post(local_proxy),
+        )
+        .route(
+            &format!("{prefix}/v1beta/models"),
+            get(crate::gemini_wire::list_models),
+        )
+        .route(
+            &format!("{prefix}/v1beta/models/*rest"),
             get(crate::gemini_wire::get_model).post(crate::gemini_wire::dispatch_model_action),
         )
+}
+
+fn is_valid_local_api_tail(tail: &str) -> bool {
+    matches!(
+        tail,
+        "/v1/models"
+            | "/v1/responses"
+            | "/v1/chat/completions"
+            | "/v1/messages"
+            | "/v1/messages/count_tokens"
+            | "/v1beta/models"
+    ) || tail
+        .strip_prefix("/v1beta/models/")
+        .is_some_and(|rest| !rest.is_empty())
+}
+
+fn parse_scoped_path(path: &str) -> Result<(connections::RouteScope, &str), StatusCode> {
+    let Some(rest) = path.strip_prefix("/r/") else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    if let Some(after_auto) = rest.strip_prefix("auto") {
+        if is_valid_local_api_tail(after_auto) {
+            return Ok((connections::RouteScope::Auto, after_auto));
+        }
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if let Some(after_my) = rest.strip_prefix("my") {
+        if is_valid_local_api_tail(after_my) {
+            return Ok((connections::RouteScope::My, after_my));
+        }
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if let Some(after_cat) = rest.strip_prefix("cat") {
+        if is_valid_local_api_tail(after_cat) {
+            return Ok((connections::RouteScope::Cat, after_cat));
+        }
+        let Some(after_cat_slash) = after_cat.strip_prefix('/') else {
+            return Err(StatusCode::NOT_FOUND);
+        };
+        let Some((slug, after_slug_tail)) = after_cat_slash.split_once('/') else {
+            return Err(StatusCode::NOT_FOUND);
+        };
+        if !connections::is_valid_cat_scope_slug(slug) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let tail_with_slash = &after_cat_slash[slug.len()..];
+        if is_valid_local_api_tail(tail_with_slash) {
+            return Ok((
+                connections::RouteScope::CatSlug(slug.to_owned()),
+                tail_with_slash,
+            ));
+        }
+        if let Some(after_my) = after_slug_tail.strip_prefix("my") {
+            if is_valid_local_api_tail(after_my) {
+                return Ok((
+                    connections::RouteScope::CatSlugMy(slug.to_owned()),
+                    after_my,
+                ));
+            }
+        }
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if let Some(after_pin) = rest.strip_prefix("pin/") {
+        let Some((target, _)) = after_pin.split_once('/') else {
+            return Err(StatusCode::NOT_FOUND);
+        };
+        if !connections::is_valid_scope_segment(target) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let tail_with_slash = &after_pin[target.len()..];
+        if is_valid_local_api_tail(tail_with_slash) {
+            return Ok((
+                connections::RouteScope::Pin(target.to_owned()),
+                tail_with_slash,
+            ));
+        }
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Err(StatusCode::NOT_FOUND)
+}
+
+async fn apply_route_scope(mut request: axum::extract::Request, next: Next) -> Response {
+    let raw_path = request.uri().path().to_owned();
+    let (scope, tail) = match parse_scoped_path(&raw_path) {
+        Ok(parsed) => parsed,
+        Err(StatusCode::BAD_REQUEST) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": "invalid route scope"
+                    }
+                })),
+            )
+                .into_response();
+        }
+        Err(status) => return status.into_response(),
+    };
+    let new_path_and_query = match request.uri().query() {
+        Some(q) => format!("{tail}?{q}"),
+        None => tail.to_owned(),
+    };
+    let mut parts = request.uri().clone().into_parts();
+    let Ok(pq) = new_path_and_query.parse() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    parts.path_and_query = Some(pq);
+    let Ok(rewritten) = Uri::from_parts(parts) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    *request.uri_mut() = rewritten;
+    request.extensions_mut().insert(scope);
+    next.run(request).await
+}
+
+pub fn local_router(app: Arc<App>) -> Router {
+    let scoped = local_api_routes_at("/r/auto")
+        .merge(local_api_routes_at("/r/my"))
+        .merge(local_api_routes_at("/r/cat"))
+        .merge(local_api_routes_at("/r/cat/:slug"))
+        .merge(local_api_routes_at("/r/cat/:slug/my"))
+        .merge(local_api_routes_at("/r/pin/:target"))
+        .route_layer(middleware::from_fn(apply_route_scope));
+
+    local_api_routes_at("")
+        .merge(scoped)
         .route_layer(middleware::from_fn_with_state(app.clone(), auth))
         .layer(axum::extract::DefaultBodyLimit::max(8 << 20))
         .with_state(app)
@@ -320,7 +455,8 @@ async fn auth(
         }
     }
     let path = request.uri().path();
-    let local_api = path.starts_with("/v1/") || path.starts_with("/v1beta/");
+    let local_api =
+        path.starts_with("/v1/") || path.starts_with("/v1beta/") || path.starts_with("/r/");
     let presented: String = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
@@ -579,7 +715,7 @@ async fn status(State(app): State<Arc<App>>) -> Response {
         "max_observed_7d_used_percent": max_observed_7d,
     });
     let private_bridge_enabled_count = connections::private_bridge_enabled_count(&app, &cfg).await;
-    Json(json!({"version":env!("CARGO_PKG_VERSION"),"runtime":app.runtime.read().await.clone(),"config":cfg,"accounts":accounts,"account_status":pool,"records":records,"binding":binding.map(|b|json!({"gateway_url":b.gateway_url,"node_id":b.node_id,"currency":b.currency})),"available_models":app.available_models().await,"local_models":local_models,"local_aliases":local_aliases,"connections":connections,"quote_candidates":candidates,"oauth_market_allowed":oauth_market_allowed,"local_only_oauth_count":local_only_oauth_count,"reference_prices":pricing,"ollama_models":ollama_models,"claude_api":claude,"vm_workspace":workspace,"oauth_preview":workspace&&cfg!(feature="oauth-preview"),"warmup_status":warmup_status,"quota_guard":quota_guard,"private_bridge_enabled_count":private_bridge_enabled_count})).into_response()
+    Json(json!({"version":env!("CARGO_PKG_VERSION"),"scoped_route_prefixes":true,"auto_route_prefix":true,"runtime":app.runtime.read().await.clone(),"config":cfg,"accounts":accounts,"account_status":pool,"records":records,"binding":binding.map(|b|json!({"gateway_url":b.gateway_url,"node_id":b.node_id,"currency":b.currency})),"available_models":app.available_models().await,"local_models":local_models,"local_aliases":local_aliases,"connections":connections,"quote_candidates":candidates,"oauth_market_allowed":oauth_market_allowed,"local_only_oauth_count":local_only_oauth_count,"reference_prices":pricing,"ollama_models":ollama_models,"claude_api":claude,"vm_workspace":workspace,"oauth_preview":workspace&&cfg!(feature="oauth-preview"),"warmup_status":warmup_status,"quota_guard":quota_guard,"private_bridge_enabled_count":private_bridge_enabled_count})).into_response()
 }
 async fn config(State(app): State<Arc<App>>) -> Response {
     Json(json!(app.config.read().await.clone())).into_response()
@@ -1179,6 +1315,18 @@ struct CatRelayProfileQuery {
     region: Option<String>,
     seat_id: Option<String>,
     gateway_url: Option<String>,
+    #[serde(default)]
+    fresh: Option<String>,
+}
+
+fn is_truthy_query_flag(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_some_and(|v| {
+        matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+    })
+}
+
+fn no_store_json(body: Value) -> Response {
+    ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
 
 async fn cat_relay_profile(
@@ -1186,12 +1334,14 @@ async fn cat_relay_profile(
     Query(query): Query<CatRelayProfileQuery>,
 ) -> Response {
     use crate::singbox_engine::{
-        detect_existing_tun_conflict, fetch_egress_profile, find_singbox_binary, EgressAuth,
-        EgressProfileError, EgressProfileOutcome,
+        detect_existing_tun_conflict, fetch_egress_profile_with_options, find_singbox_binary,
+        EgressAuth, EgressProfileError, EgressProfileOutcome,
     };
 
+    let fresh = is_truthy_query_flag(query.fresh.as_deref());
     let singbox_ready = find_singbox_binary().is_some();
     let tun_conflict = detect_existing_tun_conflict();
+    let start_gen = app.cat_relays.current_generation();
     let cfg = app.config.read().await.clone();
     let (default_gateway, _, _) = app.resolve_global_cat_relay(&cfg).await;
 
@@ -1204,30 +1354,28 @@ async fn cat_relay_profile(
         Some(raw) => match crate::cat_relay::validate_gateway_url(raw) {
             Ok(normalized) => normalized,
             Err(reason) => {
-                return Json(json!({
+                return no_store_json(json!({
                     "ok": false,
                     "mode": "unconfigured",
                     "error": reason,
                     "singbox_ready": singbox_ready,
                     "tun_conflict": tun_conflict,
-                }))
-                .into_response();
+                }));
             }
         },
-        None => default_gateway,
+        None => default_gateway.clone(),
     };
 
     let (token, node_id) = match app.resolve_cat_relay_auth(&target_gateway, None, None).await {
         Ok(creds) => creds,
         Err(_) => {
-            return Json(json!({
+            return no_store_json(json!({
                 "ok": false,
                 "mode": "unconfigured",
                 "error": "未配置 CAT 网关或鉴权 Key",
                 "singbox_ready": singbox_ready,
                 "tun_conflict": tun_conflict,
-            }))
-            .into_response();
+            }));
         }
     };
 
@@ -1240,43 +1388,66 @@ async fn cat_relay_profile(
         None => EgressAuth::Bearer(token),
     };
 
-    match fetch_egress_profile(
+    let is_default_profile = target_gateway == default_gateway
+        && query
+            .region
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        && query
+            .seat_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none();
+
+    match fetch_egress_profile_with_options(
         &target_gateway,
         &auth,
         query.region.as_deref(),
         query.seat_id.as_deref(),
+        fresh,
     )
     .await
     {
-        Ok(EgressProfileOutcome::AnyTls(p)) => Json(json!({
-            "ok": true,
-            "mode": "anytls",
-            "seat_id": p.seat_id,
-            "node_id": p.node_id,
-            "region": p.region,
-            "ip_type": p.ip_type,
-            "tier": p.tier,
-            "node_status": p.node_status,
-            "server": p.anytls.server,
-            "server_port": p.anytls.server_port,
-            "quota_bytes": p.quota_bytes,
-            "bonus_quota_bytes": p.bonus_quota_bytes,
-            "used_bytes": p.used_bytes,
-            "bandwidth_mbps": p.bandwidth_mbps,
-            "expires_at": p.expires_at,
-            "seat_status": p.seat_status,
-            "provisioned": p.provisioned,
-            "singbox_ready": singbox_ready,
-            "tun_conflict": tun_conflict,
-        }))
-        .into_response(),
-        Ok(EgressProfileOutcome::WssRelayFallback) => Json(json!({
-            "ok": true,
-            "mode": "wss_relay",
-            "singbox_ready": singbox_ready,
-            "tun_conflict": tun_conflict,
-        }))
-        .into_response(),
+        Ok(EgressProfileOutcome::AnyTls(p)) => {
+            if is_default_profile {
+                app.clear_egress_policy_block(start_gen);
+            }
+            no_store_json(json!({
+                "ok": true,
+                "mode": "anytls",
+                "seat_id": p.seat_id,
+                "node_id": p.node_id,
+                "region": p.region,
+                "ip_type": p.ip_type,
+                "tier": p.tier,
+                "node_status": p.node_status,
+                "server": p.anytls.server,
+                "server_port": p.anytls.server_port,
+                "quota_bytes": p.quota_bytes,
+                "bonus_quota_bytes": p.bonus_quota_bytes,
+                "used_bytes": p.used_bytes,
+                "bandwidth_mbps": p.bandwidth_mbps,
+                "expires_at": p.expires_at,
+                "seat_status": p.seat_status,
+                "provisioned": p.provisioned,
+                "singbox_ready": singbox_ready,
+                "tun_conflict": tun_conflict,
+            }))
+        }
+        Ok(EgressProfileOutcome::WssRelayFallback) => {
+            if is_default_profile {
+                app.clear_egress_policy_block(start_gen);
+            }
+            no_store_json(json!({
+                "ok": true,
+                "mode": "wss_relay",
+                "singbox_ready": singbox_ready,
+                "tun_conflict": tun_conflict,
+            }))
+        }
         Err(EgressProfileError::NodeUnavailable { code, message }) => {
             app.cat_relays.invalidate_region(
                 &target_gateway,
@@ -1291,7 +1462,14 @@ async fn cat_relay_profile(
             };
             tracing::warn!(error_code = %error_code, detail = %message, "CAT egress profile node unavailable");
             let user_error = crate::cat_relay::sanitize_egress_user_error(&message);
-            Json(json!({
+            if is_default_profile {
+                app.set_egress_policy_block(
+                    start_gen,
+                    TerminalProxyFailureReason::NodeOffline.as_str(),
+                    &user_error,
+                );
+            }
+            no_store_json(json!({
                 "ok": false,
                 "mode": "offline",
                 "error_code": error_code,
@@ -1299,7 +1477,6 @@ async fn cat_relay_profile(
                 "singbox_ready": singbox_ready,
                 "tun_conflict": tun_conflict,
             }))
-            .into_response()
         }
         Err(EgressProfileError::SeatForbidden { code, message, .. }) => {
             if let Ok(Some(ref sid)) =
@@ -1320,7 +1497,11 @@ async fn cat_relay_profile(
                 detail = %message,
                 "CAT egress profile seat forbidden"
             );
-            Json(json!({
+            if is_default_profile {
+                let reason = classify_egress_seat_forbidden(code.as_deref(), &message);
+                app.set_egress_policy_block(start_gen, reason.as_str(), &message);
+            }
+            no_store_json(json!({
                 "ok": false,
                 "mode": "suspended",
                 "error_code": code,
@@ -1328,32 +1509,29 @@ async fn cat_relay_profile(
                 "singbox_ready": singbox_ready,
                 "tun_conflict": tun_conflict,
             }))
-            .into_response()
         }
         Err(err @ EgressProfileError::AuthFailed { .. }) => {
             tracing::warn!(detail = %err, "CAT egress profile auth failed");
             app.cat_relays
                 .invalidate_region(&target_gateway, &token_for_cache, None);
             app.proxy_clients.clear_canaries();
-            Json(json!({
+            no_store_json(json!({
                 "ok": false,
                 "mode": "error",
                 "error": crate::cat_relay::sanitize_egress_user_error(&err.to_string()),
                 "singbox_ready": singbox_ready,
                 "tun_conflict": tun_conflict,
             }))
-            .into_response()
         }
         Err(other) => {
             tracing::warn!(detail = %other, "CAT egress profile probe failed");
-            Json(json!({
+            no_store_json(json!({
                 "ok": false,
                 "mode": "error",
                 "error": crate::cat_relay::sanitize_egress_user_error(&other.to_string()),
                 "singbox_ready": singbox_ready,
                 "tun_conflict": tun_conflict,
             }))
-            .into_response()
         }
     }
 }
@@ -2173,7 +2351,41 @@ async fn shutdown(State(app): State<Arc<App>>) -> Response {
     app.shutdown_requested.notify_one();
     Json(json!({"draining":true})).into_response()
 }
-async fn models(State(app): State<Arc<App>>) -> Response {
+async fn models(
+    State(app): State<Arc<App>>,
+    scope: Option<axum::Extension<connections::RouteScope>>,
+) -> Response {
+    if let Some(axum::Extension(route_scope)) = scope {
+        let mut scoped_ids: std::collections::BTreeSet<String> =
+            match connections::list_scoped_models(&route_scope, None) {
+                Ok(list) => list.into_iter().collect(),
+                Err(err) => return error(err),
+            };
+        if matches!(route_scope, connections::RouteScope::Auto) {
+            for entry in app.ollama_models.read().await.iter() {
+                let id = entry.id();
+                if !id.trim().is_empty() {
+                    scoped_ids.insert(id);
+                }
+            }
+            let cfg = app.config.read().await.clone();
+            if let Ok(Some(source)) = claude_api::source() {
+                if !source.paused(&cfg) {
+                    for model_id in source.models {
+                        let clean = model_id.trim();
+                        if !clean.is_empty() {
+                            scoped_ids.insert(clean.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        let models: Vec<_> = scoped_ids
+            .into_iter()
+            .map(|id| json!({"id": id, "object": "model", "owned_by": "local"}))
+            .collect();
+        return Json(json!({"object": "list", "data": models})).into_response();
+    }
     let (ids, aliases) = app.local_catalog().await;
     let mut public_ids: std::collections::BTreeSet<_> = ids.into_iter().collect();
     for (name, route) in aliases {
@@ -2210,6 +2422,10 @@ async fn local_key(State(app): State<Arc<App>>) -> Response {
 const PREFERRED_TERMINAL_SETTING_KEY: &str = "node.preferred_terminal";
 const LAUNCHER_PROJECT_DIR_SETTING_KEY: &str = "node.launcher_project_dir";
 const LAUNCHER_RECENT_DIRS_SETTING_KEY: &str = "node.launcher_recent_dirs";
+const LAUNCHER_LAST_TOOL_SETTING_KEY: &str = "node.launcher_last_tool";
+const LAUNCHER_LAST_MODELS_SETTING_KEY: &str = "node.launcher_last_models";
+const LAUNCHER_EMBEDDED_PROXY_SETTING_KEY: &str = "node.launcher_embedded_proxy";
+const LAUNCHER_MAX_MODEL_LEN: usize = 256;
 
 async fn pool_status(State(app): State<Arc<App>>) -> Response {
     let candidates = match connections::pool_candidates() {
@@ -2325,6 +2541,140 @@ async fn save_launcher_project_dir(
     Ok((clean, recent))
 }
 
+fn normalize_launcher_tool(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "agy" => Some("agy"),
+        "codex" => Some("codex"),
+        "claude" | "claude_code" => Some("claude"),
+        _ => None,
+    }
+}
+
+fn normalize_launcher_model_pref(raw: &str) -> anyhow::Result<String> {
+    let clean = raw.trim();
+    if clean.len() > LAUNCHER_MAX_MODEL_LEN || clean.chars().any(char::is_control) {
+        anyhow::bail!("模型标识格式无效");
+    }
+    if clean.is_empty() {
+        Ok("__auto__".to_owned())
+    } else {
+        Ok(clean.to_owned())
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct LauncherPreferencesSnapshot {
+    last_tool: Option<String>,
+    last_models: std::collections::BTreeMap<String, String>,
+    embedded_proxy: Option<bool>,
+}
+
+async fn load_launcher_preferences(app: &App) -> LauncherPreferencesSnapshot {
+    let last_tool = app
+        .store
+        .get_setting(LAUNCHER_LAST_TOOL_SETTING_KEY)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| normalize_launcher_tool(&raw).map(str::to_owned));
+
+    let mut last_models = std::collections::BTreeMap::new();
+    if let Some(raw) = app
+        .store
+        .get_setting(LAUNCHER_LAST_MODELS_SETTING_KEY)
+        .await
+        .ok()
+        .flatten()
+    {
+        if let Ok(parsed) =
+            serde_json::from_str::<std::collections::BTreeMap<String, String>>(&raw)
+        {
+            for (k, v) in parsed {
+                if let Some(tool) = normalize_launcher_tool(&k) {
+                    if let Ok(model) = normalize_launcher_model_pref(&v) {
+                        last_models.insert(tool.to_owned(), model);
+                    }
+                }
+            }
+        }
+    }
+
+    let embedded_proxy = app
+        .store
+        .get_setting(LAUNCHER_EMBEDDED_PROXY_SETTING_KEY)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        });
+
+    LauncherPreferencesSnapshot {
+        last_tool,
+        last_models,
+        embedded_proxy,
+    }
+}
+
+async fn save_launcher_preferences(
+    app: &App,
+    tool: Option<&str>,
+    model: Option<&str>,
+    last_tool: Option<&str>,
+    embedded_proxy: Option<bool>,
+) -> anyhow::Result<LauncherPreferencesSnapshot> {
+    let canonical_tool = match tool {
+        Some(raw) => Some(
+            normalize_launcher_tool(raw)
+                .ok_or_else(|| anyhow::anyhow!("不支持的启动器工具：{raw}"))?,
+        ),
+        None => None,
+    };
+    let canonical_last_tool = match last_tool {
+        Some(raw) => Some(
+            normalize_launcher_tool(raw)
+                .ok_or_else(|| anyhow::anyhow!("不支持的启动器工具：{raw}"))?,
+        ),
+        None => None,
+    };
+    if model.is_some() && canonical_tool.is_none() {
+        anyhow::bail!("保存模型偏好时必须指定 tool");
+    }
+
+    let _guard = app.mutation.lock().await;
+    let mut prefs = load_launcher_preferences(app).await;
+
+    if let (Some(tool_key), Some(raw_model)) = (canonical_tool, model) {
+        let clean_model = normalize_launcher_model_pref(raw_model)?;
+        prefs.last_models.insert(tool_key.to_owned(), clean_model);
+        let encoded = serde_json::to_string(&prefs.last_models)?;
+        app.store
+            .set_setting(LAUNCHER_LAST_MODELS_SETTING_KEY, &encoded)
+            .await?;
+    }
+
+    if let Some(next_tool) = canonical_last_tool {
+        app.store
+            .set_setting(LAUNCHER_LAST_TOOL_SETTING_KEY, next_tool)
+            .await?;
+        prefs.last_tool = Some(next_tool.to_owned());
+    }
+
+    if let Some(enabled) = embedded_proxy {
+        app.store
+            .set_setting(
+                LAUNCHER_EMBEDDED_PROXY_SETTING_KEY,
+                if enabled { "true" } else { "false" },
+            )
+            .await?;
+        prefs.embedded_proxy = Some(enabled);
+    }
+
+    Ok(prefs)
+}
+
 async fn launcher_terminals(State(app): State<Arc<App>>) -> Response {
     let terminals = crate::agy_launcher::detect_terminals();
     let preferred = match app.store.get_setting(PREFERRED_TERMINAL_SETTING_KEY).await {
@@ -2336,13 +2686,53 @@ async fn launcher_terminals(State(app): State<Arc<App>>) -> Response {
         _ => "embedded".to_owned(),
     };
     let (last_project_dir, recent_projects) = load_launcher_dir_prefs(&app).await;
+    let prefs = load_launcher_preferences(&app).await;
     Json(json!({
         "terminals": terminals,
         "preferred": preferred,
         "last_project_dir": last_project_dir,
         "recent_projects": recent_projects,
+        "last_tool": prefs.last_tool,
+        "last_models": prefs.last_models,
+        "embedded_proxy": prefs.embedded_proxy,
     }))
     .into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct LauncherPreferencesInput {
+    #[serde(default)]
+    tool: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    last_tool: Option<String>,
+    #[serde(default)]
+    embedded_proxy: Option<bool>,
+}
+
+async fn launcher_set_preferences(
+    State(app): State<Arc<App>>,
+    Json(input): Json<LauncherPreferencesInput>,
+) -> Response {
+    match save_launcher_preferences(
+        &app,
+        input.tool.as_deref(),
+        input.model.as_deref(),
+        input.last_tool.as_deref(),
+        input.embedded_proxy,
+    )
+    .await
+    {
+        Ok(prefs) => Json(json!({
+            "ok": true,
+            "last_tool": prefs.last_tool,
+            "last_models": prefs.last_models,
+            "embedded_proxy": prefs.embedded_proxy,
+        }))
+        .into_response(),
+        Err(err) => error(err),
+    }
 }
 
 fn default_record_recent() -> bool {
@@ -2412,19 +2802,178 @@ fn normalize_launcher_model(model: Option<&str>, expected_wire: &str) -> Option<
     Some(raw.to_owned())
 }
 
+fn resolve_launcher_target(
+    base_url: &str,
+    model: Option<&str>,
+    expected_wire: &str,
+    cross_pool_auto: bool,
+) -> crate::embedded_terminal::LaunchTargetOverride {
+    if cross_pool_auto {
+        if let Some(raw_input) = model.map(str::trim).filter(|s| !s.is_empty()) {
+            // Respect explicit legacy `connection/...` and `pool/...` pins BEFORE normalization.
+            if connections::is_model_id(raw_input) || raw_input.starts_with("pool/") {
+                return crate::embedded_terminal::LaunchTargetOverride {
+                    base_url: base_url.to_owned(),
+                    model: Some(raw_input.to_owned()),
+                    auto_split_scope: false,
+                    force_pin_claude_helpers: connections::is_model_id(raw_input),
+                };
+            }
+        }
+        let normalized = normalize_launcher_model(model, expected_wire);
+        let Some(ref raw) = normalized else {
+            return crate::embedded_terminal::LaunchTargetOverride {
+                base_url: crate::agy_launcher::apply_auto_route_scope_url(base_url),
+                model: None,
+                auto_split_scope: false,
+                force_pin_claude_helpers: false,
+            };
+        };
+        if let Some((scope, bare)) =
+            connections::resolve_launcher_auto_target(raw, expected_wire)
+        {
+            if connections::is_readable_alias_prefix(&bare)
+                || connections::is_model_id(&bare)
+                || bare.starts_with("pool/")
+            {
+                return crate::embedded_terminal::LaunchTargetOverride {
+                    base_url: base_url.to_owned(),
+                    model: normalized,
+                    auto_split_scope: false,
+                    force_pin_claude_helpers: true,
+                };
+            }
+            // When 2+ paid CAT connections compete for the same model at potentially different
+            // rates, `CatSlug(slug)` selects a specific billing account — preserve its locked
+            // scope so `/r/auto` never silently bills a different paid connection/rate.
+            if matches!(scope, connections::RouteScope::CatSlug(_)) {
+                let locked_bare = connections::resolve_launcher_scope_and_model(raw, expected_wire)
+                    .map(|(_, b)| b)
+                    .unwrap_or(bare);
+                let clean_base = base_url.trim_end_matches('/');
+                return crate::embedded_terminal::LaunchTargetOverride {
+                    base_url: format!("{clean_base}{}", scope.path_prefix()),
+                    model: Some(locked_bare),
+                    auto_split_scope: false,
+                    force_pin_claude_helpers: false,
+                };
+            }
+            let pin_helpers = matches!(
+                scope,
+                connections::RouteScope::My
+                    | connections::RouteScope::CatSlugMy(_)
+                    | connections::RouteScope::Pin(_)
+            );
+            return crate::embedded_terminal::LaunchTargetOverride {
+                base_url: crate::agy_launcher::apply_auto_route_scope_url(base_url),
+                model: Some(bare),
+                auto_split_scope: false,
+                force_pin_claude_helpers: pin_helpers,
+            };
+        }
+        if connections::is_model_id(raw)
+            || raw.starts_with("pool/")
+            || (connections::is_readable_alias_prefix(raw)
+                && connections::is_literal_non_cat_model(raw))
+        {
+            return crate::embedded_terminal::LaunchTargetOverride {
+                base_url: base_url.to_owned(),
+                model: normalized,
+                auto_split_scope: false,
+                force_pin_claude_helpers: false,
+            };
+        }
+        let is_paid_cat = raw.starts_with("cat/")
+            && !raw
+                .strip_prefix("cat/")
+                .and_then(|rest| rest.split_once('/'))
+                .is_some_and(|(_, tail)| tail.starts_with("my/"));
+        // If an explicit paid `cat/...` alias did not resolve to any currently saved connection
+        // (for example, a disambiguated paid account `cat/alpha/g` was deleted before restart),
+        // fail closed on its locked scope instead of rewriting to `/r/auto` and billing another account.
+        if is_paid_cat {
+            return crate::embedded_terminal::LaunchTargetOverride {
+                base_url: base_url.to_owned(),
+                model: normalized,
+                auto_split_scope: true,
+                force_pin_claude_helpers: false,
+            };
+        }
+        let (auto_base, auto_model) =
+            crate::agy_launcher::apply_cross_pool_auto_scope(base_url, Some(raw));
+        return crate::embedded_terminal::LaunchTargetOverride {
+            base_url: auto_base,
+            model: auto_model,
+            auto_split_scope: false,
+            force_pin_claude_helpers: true,
+        };
+    }
+    let normalized = normalize_launcher_model(model, expected_wire);
+    let Some(ref raw) = normalized else {
+        return crate::embedded_terminal::LaunchTargetOverride {
+            base_url: base_url.to_owned(),
+            model: None,
+            auto_split_scope: true,
+            force_pin_claude_helpers: false,
+        };
+    };
+    if let Some((scope, bare)) =
+        connections::resolve_launcher_scope_and_model(raw, expected_wire)
+    {
+        if connections::is_readable_alias_prefix(&bare)
+            || connections::is_model_id(&bare)
+            || bare.starts_with("pool/")
+        {
+            return crate::embedded_terminal::LaunchTargetOverride {
+                base_url: base_url.to_owned(),
+                model: normalized,
+                auto_split_scope: false,
+                force_pin_claude_helpers: true,
+            };
+        }
+        let clean_base = base_url.trim_end_matches('/');
+        return crate::embedded_terminal::LaunchTargetOverride {
+            base_url: format!("{clean_base}{}", scope.path_prefix()),
+            model: Some(bare),
+            auto_split_scope: false,
+            force_pin_claude_helpers: true,
+        };
+    }
+    if connections::is_readable_alias_prefix(raw) && connections::is_literal_non_cat_model(raw) {
+        return crate::embedded_terminal::LaunchTargetOverride {
+            base_url: base_url.to_owned(),
+            model: normalized,
+            auto_split_scope: false,
+            force_pin_claude_helpers: false,
+        };
+    }
+    crate::embedded_terminal::LaunchTargetOverride {
+        base_url: base_url.to_owned(),
+        model: normalized,
+        auto_split_scope: true,
+        force_pin_claude_helpers: false,
+    }
+}
+
 async fn launcher_agy_preview(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
     Json(req): Json<crate::agy_launcher::AgyLaunchRequest>,
 ) -> Response {
     let base_url = launcher_base_url(&headers);
-    let model = normalize_launcher_model(req.model.as_deref(), "gemini");
-    match crate::agy_launcher::build_launch_plan(
-        std::path::Path::new(&req.project_dir),
+    let target = resolve_launcher_target(
         &base_url,
+        req.model.as_deref(),
+        "gemini",
+        req.cross_pool_auto.unwrap_or(false),
+    );
+    match crate::agy_launcher::build_launch_plan_with_options(
+        std::path::Path::new(&req.project_dir),
+        &target.base_url,
         &app.api_token,
-        model.as_deref(),
+        target.model.as_deref(),
         &req.extra_args,
+        target.auto_split_scope,
     ) {
         Ok(plan) => ([("cache-control", "no-store")], Json(plan)).into_response(),
         Err(err) => error(err),
@@ -2438,12 +2987,19 @@ async fn launcher_agy_launch(
 ) -> Response {
     let base_url = launcher_base_url(&headers);
     let model = normalize_launcher_model(req.model.as_deref(), "gemini");
-    let plan = match crate::agy_launcher::build_launch_plan(
-        std::path::Path::new(&req.project_dir),
+    let target = resolve_launcher_target(
         &base_url,
+        req.model.as_deref(),
+        "gemini",
+        req.cross_pool_auto.unwrap_or(false),
+    );
+    let plan = match crate::agy_launcher::build_launch_plan_with_options(
+        std::path::Path::new(&req.project_dir),
+        &target.base_url,
         &app.api_token,
-        model.as_deref(),
+        target.model.as_deref(),
         &req.extra_args,
+        target.auto_split_scope,
     ) {
         Ok(plan) => plan,
         Err(err) => return error(err),
@@ -2457,7 +3013,17 @@ async fn launcher_agy_launch(
     };
     let launchers_dir = app.data_dir_path().join("launchers");
     match crate::agy_launcher::launch_in_terminal(terminal, &plan, &launchers_dir) {
-        Ok(()) => Json(json!({"ok": true, "terminal": terminal})).into_response(),
+        Ok(()) => {
+            let _ = save_launcher_preferences(
+                &app,
+                Some("agy"),
+                Some(model.as_deref().unwrap_or("")),
+                Some("agy"),
+                None,
+            )
+            .await;
+            Json(json!({"ok": true, "terminal": terminal})).into_response()
+        }
         Err(err) => error(err),
     }
 }
@@ -2468,13 +3034,19 @@ async fn launcher_codex_preview(
     Json(req): Json<crate::agy_launcher::AgyLaunchRequest>,
 ) -> Response {
     let base_url = launcher_base_url(&headers);
-    let model = normalize_launcher_model(req.model.as_deref(), "responses");
-    match crate::agy_launcher::build_codex_launch_plan(
-        std::path::Path::new(&req.project_dir),
+    let target = resolve_launcher_target(
         &base_url,
+        req.model.as_deref(),
+        "responses",
+        req.cross_pool_auto.unwrap_or(false),
+    );
+    match crate::agy_launcher::build_codex_launch_plan_with_options(
+        std::path::Path::new(&req.project_dir),
+        &target.base_url,
         &app.api_token,
-        model.as_deref(),
+        target.model.as_deref(),
         &req.extra_args,
+        target.auto_split_scope,
     ) {
         Ok(plan) => ([("cache-control", "no-store")], Json(plan)).into_response(),
         Err(err) => error(err),
@@ -2488,12 +3060,19 @@ async fn launcher_codex_launch(
 ) -> Response {
     let base_url = launcher_base_url(&headers);
     let model = normalize_launcher_model(req.model.as_deref(), "responses");
-    let plan = match crate::agy_launcher::build_codex_launch_plan(
-        std::path::Path::new(&req.project_dir),
+    let target = resolve_launcher_target(
         &base_url,
+        req.model.as_deref(),
+        "responses",
+        req.cross_pool_auto.unwrap_or(false),
+    );
+    let plan = match crate::agy_launcher::build_codex_launch_plan_with_options(
+        std::path::Path::new(&req.project_dir),
+        &target.base_url,
         &app.api_token,
-        model.as_deref(),
+        target.model.as_deref(),
         &req.extra_args,
+        target.auto_split_scope,
     ) {
         Ok(plan) => plan,
         Err(err) => return error(err),
@@ -2507,7 +3086,17 @@ async fn launcher_codex_launch(
     };
     let launchers_dir = app.data_dir_path().join("launchers");
     match crate::agy_launcher::launch_in_terminal(terminal, &plan, &launchers_dir) {
-        Ok(()) => Json(json!({"ok": true, "terminal": terminal})).into_response(),
+        Ok(()) => {
+            let _ = save_launcher_preferences(
+                &app,
+                Some("codex"),
+                Some(model.as_deref().unwrap_or("")),
+                Some("codex"),
+                None,
+            )
+            .await;
+            Json(json!({"ok": true, "terminal": terminal})).into_response()
+        }
         Err(err) => error(err),
     }
 }
@@ -2518,13 +3107,20 @@ async fn launcher_claude_preview(
     Json(req): Json<crate::agy_launcher::AgyLaunchRequest>,
 ) -> Response {
     let base_url = launcher_base_url(&headers);
-    let model = normalize_launcher_model(req.model.as_deref(), "messages");
-    match crate::agy_launcher::build_claude_launch_plan(
-        std::path::Path::new(&req.project_dir),
+    let target = resolve_launcher_target(
         &base_url,
+        req.model.as_deref(),
+        "messages",
+        req.cross_pool_auto.unwrap_or(false),
+    );
+    match crate::agy_launcher::build_claude_launch_plan_with_options(
+        std::path::Path::new(&req.project_dir),
+        &target.base_url,
         &app.api_token,
-        model.as_deref(),
+        target.model.as_deref(),
         &req.extra_args,
+        target.auto_split_scope,
+        target.force_pin_claude_helpers,
     ) {
         Ok(plan) => ([("cache-control", "no-store")], Json(plan)).into_response(),
         Err(err) => error(err),
@@ -2538,12 +3134,20 @@ async fn launcher_claude_launch(
 ) -> Response {
     let base_url = launcher_base_url(&headers);
     let model = normalize_launcher_model(req.model.as_deref(), "messages");
-    let plan = match crate::agy_launcher::build_claude_launch_plan(
-        std::path::Path::new(&req.project_dir),
+    let target = resolve_launcher_target(
         &base_url,
+        req.model.as_deref(),
+        "messages",
+        req.cross_pool_auto.unwrap_or(false),
+    );
+    let plan = match crate::agy_launcher::build_claude_launch_plan_with_options(
+        std::path::Path::new(&req.project_dir),
+        &target.base_url,
         &app.api_token,
-        model.as_deref(),
+        target.model.as_deref(),
         &req.extra_args,
+        target.auto_split_scope,
+        target.force_pin_claude_helpers,
     ) {
         Ok(plan) => plan,
         Err(err) => return error(err),
@@ -2557,13 +3161,98 @@ async fn launcher_claude_launch(
     };
     let launchers_dir = app.data_dir_path().join("launchers");
     match crate::agy_launcher::launch_in_terminal(terminal, &plan, &launchers_dir) {
-        Ok(()) => Json(json!({"ok": true, "terminal": terminal})).into_response(),
+        Ok(()) => {
+            let _ = save_launcher_preferences(
+                &app,
+                Some("claude"),
+                Some(model.as_deref().unwrap_or("")),
+                Some("claude"),
+                None,
+            )
+            .await;
+            Json(json!({"ok": true, "terminal": terminal})).into_response()
+        }
         Err(err) => error(err),
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TerminalProxyFailureReason {
+    Unconfigured,
+    SeatSuspended,
+    QuotaExhausted,
+    SeatExpired,
+    NodeOffline,
+    ProxyError,
+}
+
+impl TerminalProxyFailureReason {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unconfigured => "unconfigured",
+            Self::SeatSuspended => "seat_suspended",
+            Self::QuotaExhausted => "quota_exhausted",
+            Self::SeatExpired => "seat_expired",
+            Self::NodeOffline => "node_offline",
+            Self::ProxyError => "proxy_error",
+        }
+    }
+}
+
+fn classify_egress_seat_forbidden(code: Option<&str>, message: &str) -> TerminalProxyFailureReason {
+    let code_lc = code.unwrap_or("").trim().to_ascii_lowercase();
+    let msg_lc = message.to_ascii_lowercase();
+    if code_lc.contains("quota")
+        || msg_lc.contains("quota")
+        || message.contains("流量已用尽")
+        || message.contains("加油包")
+    {
+        return TerminalProxyFailureReason::QuotaExhausted;
+    }
+    if code_lc.contains("expir")
+        || code_lc.contains("grace")
+        || msg_lc.contains("expired")
+        || message.contains("已到期")
+        || message.contains("已过期")
+    {
+        return TerminalProxyFailureReason::SeatExpired;
+    }
+    TerminalProxyFailureReason::SeatSuspended
+}
+
+fn classify_egress_proxy_error(err: &crate::cat_relay::EnsureProxyError) -> TerminalProxyFailureReason {
+    use crate::cat_relay::EnsureProxyError;
+    match err {
+        EnsureProxyError::SeatForbidden { code, message } => {
+            classify_egress_seat_forbidden(code.as_deref(), message)
+        }
+        EnsureProxyError::NodeUnavailable { .. } => TerminalProxyFailureReason::NodeOffline,
+        EnsureProxyError::AuthFailed { .. } | EnsureProxyError::Other(_) => {
+            TerminalProxyFailureReason::ProxyError
+        }
+    }
+}
+
+fn terminal_proxy_unavailable_response(
+    reason: TerminalProxyFailureReason,
+    message: String,
+) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": message,
+            "code": "proxy_unavailable",
+            "egress_reason": reason.as_str(),
+        })),
+    )
+        .into_response()
+}
+
 fn terminal_error_response(err: crate::embedded_terminal::TerminalError) -> Response {
     use crate::embedded_terminal::TerminalError;
+    if let TerminalError::ProxyUnavailable(msg) = err {
+        return terminal_proxy_unavailable_response(TerminalProxyFailureReason::ProxyError, msg);
+    }
     let status = match &err {
         TerminalError::TooManySessions(_) => StatusCode::TOO_MANY_REQUESTS,
         TerminalError::NotFound(_) => StatusCode::NOT_FOUND,
@@ -2662,7 +3351,7 @@ pub async fn warm_up_default_egress_proxy(
 
     match app
         .cat_relays
-        .ensure_proxy_with_node(&default_gateway, &token, None, None, node_id.as_deref())
+        .ensure_proxy_with_node_detailed(&default_gateway, &token, None, None, node_id.as_deref())
         .await
     {
         Ok(proxy_url) => {
@@ -2679,6 +3368,7 @@ pub async fn warm_up_default_egress_proxy(
                 );
                 return Ok(None);
             }
+            app.clear_egress_policy_block(start_gen);
             tracing::info!(
                 reason,
                 proxy_url = %proxy_url,
@@ -2687,12 +3377,23 @@ pub async fn warm_up_default_egress_proxy(
             Ok(Some(proxy_url))
         }
         Err(err) => {
+            let failure_reason = classify_egress_proxy_error(&err);
+            let is_policy_block = matches!(
+                err,
+                crate::cat_relay::EnsureProxyError::SeatForbidden { .. }
+                    | crate::cat_relay::EnsureProxyError::NodeUnavailable { .. }
+            );
+            let user_msg = crate::cat_relay::sanitize_egress_user_error(&err.into_user_message());
+            if is_policy_block {
+                app.set_egress_policy_block(start_gen, failure_reason.as_str(), &user_msg);
+            }
             tracing::debug!(
                 reason,
-                error = %err,
+                egress_reason = failure_reason.as_str(),
+                error = %user_msg,
                 "background local egress proxy warm-up did not start"
             );
-            Err(crate::cat_relay::sanitize_egress_user_error(&err))
+            Err(user_msg)
         }
     }
 }
@@ -2707,7 +3408,9 @@ pub fn spawn_egress_proxy_warmup(
     })
 }
 
-async fn ensure_active_terminal_proxy(app: &App) -> Result<crate::cat_relay::ActiveLocalProxy, String> {
+async fn ensure_active_terminal_proxy(
+    app: &App,
+) -> Result<crate::cat_relay::ActiveLocalProxy, (TerminalProxyFailureReason, String)> {
     if let Some(active) = resolve_active_terminal_proxy(app).await {
         return Ok(active);
     }
@@ -2715,31 +3418,49 @@ async fn ensure_active_terminal_proxy(app: &App) -> Result<crate::cat_relay::Act
     if let Some(active) = resolve_active_terminal_proxy(app).await {
         return Ok(active);
     }
-    let (default_gateway, token, node_id) = {
+    let (start_gen, default_gateway, token, node_id) = {
         let _mut_guard = app.mutation.lock().await;
+        let gen = app.cat_relays.current_generation();
         let cfg = app.config.read().await.clone();
         let (gw, _, _) = app.resolve_global_cat_relay(&cfg).await;
         let (tok, nid) = app
             .resolve_cat_relay_auth(&gw, None, None)
             .await
             .map_err(|_| {
-                "当前未配置可用的 AI 防封专线，请先在左侧「防封专线」配置后重试。"
-                    .to_owned()
+                (
+                    TerminalProxyFailureReason::Unconfigured,
+                    "当前未配置可用的 AI 防封专线，请先在左侧「防封专线」配置后重试。"
+                        .to_owned(),
+                )
             })?;
-        (gw, tok, nid)
+        (gen, gw, tok, nid)
     };
     let proxy_url = app
         .cat_relays
-        .ensure_proxy_with_node_fresh(
+        .ensure_proxy_with_node_and_seat_fresh_detailed(
             &default_gateway,
             &token,
+            None,
             None,
             None,
             node_id.as_deref(),
         )
         .await
-        .map_err(|err| crate::cat_relay::sanitize_egress_user_error(&err))?;
+        .map_err(|err| {
+            let reason = classify_egress_proxy_error(&err);
+            let is_policy_block = matches!(
+                err,
+                crate::cat_relay::EnsureProxyError::SeatForbidden { .. }
+                    | crate::cat_relay::EnsureProxyError::NodeUnavailable { .. }
+            );
+            let msg = crate::cat_relay::sanitize_egress_user_error(&err.into_user_message());
+            if is_policy_block {
+                app.set_egress_policy_block(start_gen, reason.as_str(), &msg);
+            }
+            (reason, msg)
+        })?;
 
+    app.clear_egress_policy_block(start_gen);
     if let Some(active) = resolve_active_terminal_proxy(app).await {
         return Ok(active);
     }
@@ -2760,15 +3481,24 @@ async fn terminal_proxy_status(State(app): State<Arc<App>>, headers: HeaderMap) 
         let cfg = app.config.read().await.clone();
         let (default_gateway, _, _) = app.resolve_global_cat_relay(&cfg).await;
         if app.resolve_cat_relay_auth(&default_gateway, None, None).await.is_ok() {
-            status.available = true;
-            status.starting = app
-                .egress_warmup_inflight
-                .load(std::sync::atomic::Ordering::Acquire);
-            status.note = if status.starting {
-                "已配置防封专线，正在启动本地防封代理…".to_owned()
+            if let Some((reason, msg)) = app.current_egress_policy_block() {
+                status.available = false;
+                status.starting = false;
+                status.egress_reason = Some(reason);
+                status.note = msg;
             } else {
-                "已配置防封专线，点击「检测」或启动终端时将自动拉起本地代理。".to_owned()
-            };
+                status.available = true;
+                status.starting = app
+                    .egress_warmup_inflight
+                    .load(std::sync::atomic::Ordering::Acquire);
+                status.note = if status.starting {
+                    "已配置防封专线，正在启动本地防封代理…".to_owned()
+                } else {
+                    "已配置防封专线，点击「检测」或启动终端时将自动拉起本地代理。".to_owned()
+                };
+            }
+        } else {
+            status.egress_reason = Some(TerminalProxyFailureReason::Unconfigured.as_str().to_owned());
         }
     }
     Json(status).into_response()
@@ -2799,6 +3529,10 @@ struct CreateTerminalInput {
     cols: Option<u16>,
     #[serde(default)]
     rows: Option<u16>,
+    #[serde(default)]
+    cross_pool_auto: Option<bool>,
+    #[serde(default)]
+    pinned_canonical_id: Option<String>,
 }
 
 async fn terminal_sessions_create(
@@ -2829,8 +3563,8 @@ async fn terminal_sessions_create(
     let (proxy_url, proxy_tier, proxy_region) = if input.proxy_enabled {
         match ensure_active_terminal_proxy(&app).await {
             Ok(active) => (Some(active.proxy_url), active.tier, active.region),
-            Err(reason) => {
-                return terminal_error_response(TerminalError::ProxyUnavailable(reason));
+            Err((reason, msg)) => {
+                return terminal_proxy_unavailable_response(reason, msg);
             }
         }
     } else {
@@ -2840,14 +3574,88 @@ async fn terminal_sessions_create(
         if let Some(raw_cwd) = cwd_path.to_str() {
             let _ = save_launcher_project_dir(&app, raw_cwd, true).await;
         }
+        let tool_key = match input.tool {
+            TerminalToolKind::Agy => Some("agy"),
+            TerminalToolKind::Codex => Some("codex"),
+            TerminalToolKind::Claude => Some("claude"),
+            TerminalToolKind::Shell => None,
+        };
+        if let Some(tk) = tool_key {
+            let _ = save_launcher_preferences(
+                &app,
+                Some(tk),
+                Some(input.model_id.as_deref().unwrap_or("")),
+                Some(tk),
+                Some(input.proxy_enabled),
+            )
+            .await;
+        }
     }
 
     let base_url = terminal_gateway_base_url(&app, &headers);
+    let expected_wire = match input.tool {
+        TerminalToolKind::Codex => Some("responses"),
+        TerminalToolKind::Claude => Some("messages"),
+        TerminalToolKind::Agy => Some("gemini"),
+        TerminalToolKind::Shell => None,
+    };
+    let requested_pinned_canonical = input
+        .pinned_canonical_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(ref cid) = requested_pinned_canonical {
+        if !connections::canonical_cat_route_exists(cid) {
+            return terminal_error_response(TerminalError::InvalidInput(
+                "原付费 CAT 连接或模型已移除，无法沿原计费账号重启；请从启动器重新选择模型".into(),
+            ));
+        }
+    }
+    let cross_pool_auto = input.cross_pool_auto.unwrap_or(false);
+    let resolve_model_ref = requested_pinned_canonical
+        .as_deref()
+        .or(input.model_id.as_deref());
+    let launch_override = expected_wire.map(|wire| {
+        resolve_launcher_target(
+            &base_url,
+            resolve_model_ref,
+            wire,
+            cross_pool_auto,
+        )
+    });
+    let effective_cross_pool_auto = expected_wire.is_some()
+        && cross_pool_auto
+        && launch_override
+            .as_ref()
+            .is_some_and(|o| o.base_url.ends_with("/r/auto"));
+    let pinned_canonical_id = requested_pinned_canonical.or_else(|| {
+        if effective_cross_pool_auto {
+            return None;
+        }
+        let wire = expected_wire?;
+        let raw = input.model_id.as_deref()?.trim();
+        let (scope, _) = connections::resolve_launcher_scope_and_model(raw, wire)?;
+        if !matches!(
+            scope,
+            connections::RouteScope::Cat | connections::RouteScope::CatSlug(_)
+        ) {
+            return None;
+        }
+        if connections::is_model_id(raw) {
+            Some(raw.to_owned())
+        } else {
+            connections::resolve_readable_alias(raw, Some(wire))
+        }
+    });
     let spec = CreateTerminalSpec {
         tool_kind: input.tool,
         cwd: cwd_path,
         title: input.title,
         model_id: input.model_id,
+        cross_pool_auto: effective_cross_pool_auto,
+        pinned_canonical_id,
+        launch_override,
         extra_args: input.extra_args,
         cols: input.cols.unwrap_or(DEFAULT_COLS),
         rows: input.rows.unwrap_or(DEFAULT_ROWS),
@@ -3193,9 +4001,18 @@ async fn local_proxy(
     State(app): State<Arc<App>>,
     uri: Uri,
     headers: HeaderMap,
+    scope: Option<axum::Extension<connections::RouteScope>>,
     body: axum::body::Bytes,
 ) -> Response {
-    local_proxy_with_trace(app, uri, headers, body, None).await
+    local_proxy_with_scope_and_trace(
+        app,
+        uri,
+        headers,
+        body,
+        scope.map(|axum::Extension(s)| s),
+        None,
+    )
+    .await
 }
 
 async fn local_proxy_with_trace(
@@ -3205,13 +4022,172 @@ async fn local_proxy_with_trace(
     body: axum::body::Bytes,
     trace: Option<uuid::Uuid>,
 ) -> Response {
+    local_proxy_with_scope_and_trace(app, uri, headers, body, None, trace).await
+}
+
+async fn local_proxy_with_scope_and_trace(
+    app: Arc<App>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+    scope: Option<connections::RouteScope>,
+    trace: Option<uuid::Uuid>,
+) -> Response {
     if app.stopping.load(std::sync::atomic::Ordering::SeqCst) {
         return claude_error(StatusCode::SERVICE_UNAVAILABLE, "workspace is stopping");
     }
     let Ok(request) = serde_json::from_slice::<Value>(&body) else {
         return error("request body must be valid JSON");
     };
-    let model = request["model"].as_str().unwrap_or_default();
+    let model = request["model"].as_str().unwrap_or_default().trim();
+    if let Some(ref route_scope) = scope {
+        if model.is_empty() {
+            return claude_error(StatusCode::BAD_REQUEST, "model is required");
+        }
+        if matches!(route_scope, connections::RouteScope::Auto) {
+            let Some(bare) = route_scope.extract_scoped_bare_model(model).map(str::to_owned) else {
+                return claude_error(
+                    StatusCode::NOT_FOUND,
+                    format!(
+                        "model '{model}' is not available in route scope '{}'",
+                        route_scope.path_prefix()
+                    ),
+                );
+            };
+            // Step 1: owned / free pool FIRST — read saved connections ONCE (fail closed on I/O
+            // error) and check all owned/free sources before EVER considering paid CAT `market_paid`.
+            let auto_target = match connections::resolve_auto_v1_route(&bare, uri.path()) {
+                Ok(target) => target,
+                Err(err) => {
+                    return claude_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("failed to load connections: {err}"),
+                    );
+                }
+            };
+            if matches!(auto_target, Some(connections::AutoV1Target::LocalPooled)) {
+                return connections::proxy_pooled(
+                    app,
+                    &bare,
+                    uri.path(),
+                    Some(&headers),
+                    request,
+                )
+                .await;
+            }
+            // Check configured owned offer aliases (non-CAT) before any paid CAT fallback.
+            let owned_offer_upstream = {
+                let cfg = app.config.read().await;
+                cfg.offers
+                    .iter()
+                    .find(|offer| {
+                        offer.enabled
+                            && offer.provider != "cat_platform"
+                            && offer.model == bare
+                            && connections::is_model_id(&offer.upstream_model)
+                    })
+                    .map(|offer| offer.upstream_model.clone())
+            };
+            if let Some(id) = owned_offer_upstream {
+                return connections::proxy(app, &id, uri.path(), Some(&headers), request).await;
+            }
+            let snapshot = |source: &str, host: Option<String>| crate::state::LocalRecord {
+                model: bare.clone(),
+                source_label: Some(source.to_owned()),
+                endpoint: host,
+                upstream_bytes_out: body.len() as u64,
+                ..Default::default()
+            };
+            let ollama_model = app
+                .ollama_models
+                .read()
+                .await
+                .iter()
+                .find(|entry| entry.id() == bare)
+                .cloned();
+            if let Some(ollama_model) = ollama_model {
+                let record = snapshot(
+                    "Ollama",
+                    crate::ollama::origin(&ollama_model.origin)
+                        .ok()
+                        .map(|url| url.authority().to_owned()),
+                );
+                return connections::trace_response(app, record, trace, async {
+                    crate::ollama::forward(ollama_model, &uri, request)
+                        .await
+                        .map_err(|error| claude_error(StatusCode::BAD_GATEWAY, error))
+                })
+                .await;
+            }
+            if matches!(uri.path(), "/v1/messages" | "/v1/messages/count_tokens") {
+                let cfg = app.config.read().await.clone();
+                let source = match claude_api::source() {
+                    Ok(source) => source,
+                    Err(e) => return claude_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+                };
+                if let Some(source) = source.filter(|source| source.models.iter().any(|id| id == &bare)) {
+                    if source.paused(&cfg) {
+                        return claude_error(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            format!(
+                                "owned Claude API Key source for '{bare}' is currently unavailable; refusing silent fallback to paid CAT"
+                            ),
+                        );
+                    }
+                    let record = snapshot(
+                        "Claude API Key",
+                        source.origin().ok().map(|url| url.authority().to_owned()),
+                    );
+                    return connections::trace_response(app.clone(), record, trace, async {
+                        claude_api::forward(&app, source, uri, headers, body)
+                            .await
+                            .map_err(|error| claude_error(StatusCode::BAD_GATEWAY, error))
+                    })
+                    .await;
+                }
+            }
+            // Check legacy local non-VM accounts before any paid CAT fallback.
+            if !app.vm_workspace {
+                let has_legacy_owned = app
+                    .accounts
+                    .read()
+                    .await
+                    .iter()
+                    .any(|a| a.enabled && a.models.iter().any(|m| m == &bare));
+                if has_legacy_owned {
+                    return local_request(app, uri, request).await;
+                }
+            }
+            if let Some(connections::AutoV1Target::CatSelfFree(id)) = auto_target {
+                return connections::proxy(app, &id, uri.path(), Some(&headers), request).await;
+            }
+            // Step 2: cross-pool to CAT `market_paid` ONLY when `bare` is absent from owned/free pool.
+            if let Some(connections::AutoV1Target::CatMarketPaid(id)) = auto_target {
+                return connections::proxy(app, &id, uri.path(), Some(&headers), request).await;
+            }
+            return claude_error(
+                StatusCode::NOT_FOUND,
+                format!(
+                    "model '{model}' is not available in route scope '{}'",
+                    route_scope.path_prefix()
+                ),
+            );
+        }
+        if let Some(bare) = route_scope.extract_scoped_bare_model(model) {
+            if let Some(id) =
+                connections::resolve_scoped_model_for_path(route_scope, bare, uri.path())
+            {
+                return connections::proxy(app, &id, uri.path(), Some(&headers), request).await;
+            }
+        }
+        return claude_error(
+            StatusCode::NOT_FOUND,
+            format!(
+                "model '{model}' is not available in route scope '{}'",
+                route_scope.path_prefix()
+            ),
+        );
+    }
     let snapshot = |source: &str, host: Option<String>| crate::state::LocalRecord {
         model: model.to_owned(),
         source_label: Some(source.to_owned()),
@@ -3834,6 +4810,7 @@ mod compatibility_tests {
                             model: Some("gpt-5.4".into()),
                             terminal: None,
                             extra_args: vec!["--search".into()],
+                            cross_pool_auto: None,
                         }),
                     )
                     .await;
@@ -3885,6 +4862,7 @@ mod compatibility_tests {
                             model: Some("my/claude-sonnet-4-5".into()),
                             terminal: None,
                             extra_args: vec!["--print".into()],
+                            cross_pool_auto: None,
                         }),
                     )
                     .await;
@@ -3898,7 +4876,7 @@ mod compatibility_tests {
                     let bytes = axum::body::to_bytes(resp.into_body(), 8192).await.unwrap();
                     let plan: crate::agy_launcher::AgyLaunchPlan =
                         serde_json::from_slice(&bytes).unwrap();
-                    assert_eq!(plan.base_url, "http://127.0.0.1:19701");
+                    assert_eq!(plan.base_url, "http://127.0.0.1:19701/r/my");
                     assert!(plan.shell_command.contains(&app.api_token));
                     assert!(plan
                         .shell_command
@@ -3915,15 +4893,80 @@ mod compatibility_tests {
                     assert!(!plan.display_command.contains(&app.api_token));
                     assert!(plan
                         .shell_command
-                        .contains("ANTHROPIC_BASE_URL='http://127.0.0.1:19701'"));
+                        .contains("ANTHROPIC_BASE_URL='http://127.0.0.1:19701/r/my'"));
                     assert!(plan
                         .shell_command
-                        .contains("ANTHROPIC_MODEL='my/claude-sonnet-4-5'"));
+                        .contains("ANTHROPIC_MODEL='claude-sonnet-4-5'"));
                     assert!(plan
                         .shell_command
-                        .contains("claude --model 'my/claude-sonnet-4-5' '--print'"));
+                        .contains("ANTHROPIC_DEFAULT_HAIKU_MODEL='claude-sonnet-4-5'"));
+                    assert!(plan
+                        .shell_command
+                        .contains("ANTHROPIC_SMALL_FAST_MODEL='claude-sonnet-4-5'"));
+                    assert!(plan
+                        .shell_command
+                        .contains("claude --model 'claude-sonnet-4-5' '--print'"));
                 });
         });
+    }
+
+    #[test]
+    fn parse_scoped_path_validates_scopes_and_rejects_traversal_or_unknown() {
+        use crate::connections::RouteScope;
+        assert_eq!(
+            parse_scoped_path("/r/my/v1/responses"),
+            Ok((RouteScope::My, "/v1/responses"))
+        );
+        assert_eq!(
+            parse_scoped_path("/r/cat/v1/chat/completions"),
+            Ok((RouteScope::Cat, "/v1/chat/completions"))
+        );
+        assert_eq!(
+            parse_scoped_path("/r/cat/main/v1/messages"),
+            Ok((RouteScope::CatSlug("main".into()), "/v1/messages"))
+        );
+        assert_eq!(
+            parse_scoped_path("/r/cat/main/my/v1/models"),
+            Ok((RouteScope::CatSlugMy("main".into()), "/v1/models"))
+        );
+        assert_eq!(
+            parse_scoped_path("/r/pin/conn_1/v1beta/models/gemini-2.5-pro:generateContent"),
+            Ok((
+                RouteScope::Pin("conn_1".into()),
+                "/v1beta/models/gemini-2.5-pro:generateContent"
+            ))
+        );
+        for bad in [
+            "/r/pin/../v1/responses",
+            "/r/pin/./v1/responses",
+            "/r/pin/%2e%2e/v1/responses",
+            "/r/pin/a%2Fb/v1/responses",
+            "/r/pin/bad$id/v1/responses",
+            "/r/cat/../v1/responses",
+            "/r/cat/v1/v1/responses",
+            "/r/cat/v1beta/v1/responses",
+            "/r/cat/my/v1/responses",
+        ] {
+            assert_eq!(
+                parse_scoped_path(bad),
+                Err(StatusCode::BAD_REQUEST),
+                "expected 400 for malformed scope path {bad}"
+            );
+        }
+        for not_found in [
+            "/r/unknown/v1/responses",
+            "/r/my/api/status",
+            "/r/my/healthz",
+            "/r/my/v1/unknown",
+            "/r/pin/conn_1/api/status",
+            "/v1/responses",
+        ] {
+            assert_eq!(
+                parse_scoped_path(not_found),
+                Err(StatusCode::NOT_FOUND),
+                "expected 404 for unsupported scoped path {not_found}"
+            );
+        }
     }
 
     #[test]
@@ -4472,8 +5515,7 @@ mod compatibility_tests {
                         State(app.clone()),
                         Query(CatRelayProfileQuery {
                             region: Some("kr".into()),
-                            seat_id: None,
-                            gateway_url: None,
+                            ..Default::default()
                         }),
                     )
                     .await;
@@ -4599,7 +5641,7 @@ mod compatibility_tests {
                         Query(CatRelayProfileQuery {
                             region: Some("jp".into()),
                             seat_id: Some("es_paid_7".into()),
-                            gateway_url: None,
+                            ..Default::default()
                         }),
                     )
                     .await;
@@ -4640,7 +5682,7 @@ mod compatibility_tests {
                         Query(CatRelayProfileQuery {
                             region: Some("jp".into()),
                             seat_id: Some("es_paid_7".into()),
-                            gateway_url: None,
+                            ..Default::default()
                         }),
                     )
                     .await;
@@ -4664,8 +5706,7 @@ mod compatibility_tests {
                         State(app.clone()),
                         Query(CatRelayProfileQuery {
                             region: Some("jp".into()),
-                            seat_id: None,
-                            gateway_url: None,
+                            ..Default::default()
                         }),
                     )
                     .await;
@@ -4715,8 +5756,7 @@ mod compatibility_tests {
                         State(app.clone()),
                         Query(CatRelayProfileQuery {
                             region: Some("jp".into()),
-                            seat_id: None,
-                            gateway_url: None,
+                            ..Default::default()
                         }),
                     )
                     .await;
@@ -4735,6 +5775,141 @@ mod compatibility_tests {
                             .contains("API Key"),
                         "401 should guide user to check API Key: {prof_401_json}"
                     );
+
+                    app.shutdown_cat_relays();
+                    gw_server.abort();
+                });
+        });
+    }
+
+    #[test]
+    fn cat_relay_profile_fresh_bypasses_cache_and_returns_live_traffic_updates() {
+        use axum::routing::get as axum_get;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        crate::testenv::with_temp_data_dir("modelcat-cat-relay-profile-fresh", || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let used_counter = Arc::new(AtomicU64::new(128_849_019)); // ~0.12 GiB
+                    let seen_cache_headers = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+                    let used_c = Arc::clone(&used_counter);
+                    let seen_h = Arc::clone(&seen_cache_headers);
+
+                    let gw_app = Router::new().route(
+                        "/market/api/egress/profile",
+                        axum_get(move |headers: axum::http::HeaderMap| {
+                            let used_c = Arc::clone(&used_c);
+                            let seen_h = Arc::clone(&seen_h);
+                            async move {
+                                let cc = headers
+                                    .get(axum::http::header::CACHE_CONTROL)
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(str::to_owned);
+                                seen_h.lock().unwrap().push(cc);
+                                let used = used_c.load(Ordering::SeqCst);
+                                (
+                                    StatusCode::OK,
+                                    Json(json!({
+                                        "mode": "anytls",
+                                        "seat_id": "es_live_1",
+                                        "node_id": "en_live_1",
+                                        "region": "jp",
+                                        "ip_type": "isp",
+                                        "tier": "shared",
+                                        "node_status": "online",
+                                        "quota_bytes": 107_374_182_400_i64,
+                                        "bonus_quota_bytes": 0_i64,
+                                        "used_bytes": used,
+                                        "bandwidth_mbps": 100,
+                                        "expires_at": "2027-01-09T00:00:00Z",
+                                        "seat_status": "active",
+                                        "provisioned": true,
+                                        "anytls": {
+                                            "server": "jp.example.net",
+                                            "server_port": 8443,
+                                            "sni": "jp.example.net",
+                                            "username": "u_live",
+                                            "password": "SECRET_LIVE_NEVER_LEAK",
+                                            "insecure": false
+                                        },
+                                        "rules": { "ai_processes": [], "ai_domains": [] },
+                                        "fallback_wss_relay": false
+                                    })),
+                                )
+                            }
+                        }),
+                    );
+                    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let gw_addr = gw_listener.local_addr().unwrap();
+                    let gw_url = format!("http://{gw_addr}");
+                    let gw_server = tokio::spawn(async move {
+                        let _ = axum::serve(gw_listener, gw_app).await;
+                    });
+
+                    let app = App::open_for_mode(false).await.unwrap();
+                    {
+                        let mut cfg = app.config.write().await;
+                        cfg.cat_relay.gateway_url = gw_url.clone();
+                    }
+                    keychain::set(
+                        crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF,
+                        "sk-test-live-traffic-123456",
+                    )
+                    .unwrap();
+
+                    // First poll without fresh -> returns Cache-Control: no-store to client and initial used_bytes.
+                    let resp1 = cat_relay_profile(
+                        State(app.clone()),
+                        Query(CatRelayProfileQuery::default()),
+                    )
+                    .await;
+                    assert_eq!(
+                        resp1
+                            .headers()
+                            .get(axum::http::header::CACHE_CONTROL)
+                            .and_then(|v| v.to_str().ok()),
+                        Some("no-store")
+                    );
+                    let body1: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(resp1.into_body(), 16384).await.unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(body1["used_bytes"], 128_849_019);
+                    assert_eq!(body1["quota_bytes"], 107_374_182_400_i64);
+                    assert_eq!(body1["bandwidth_mbps"], 100);
+                    assert_eq!(body1["expires_at"], "2027-01-09T00:00:00Z");
+
+                    // Second poll with fresh=true -> forwards Cache-Control: no-cache upstream & pulls updated used_bytes.
+                    used_counter.store(13_314_398_618, Ordering::SeqCst); // ~12.4 GiB
+                    let resp2 = cat_relay_profile(
+                        State(app.clone()),
+                        Query(CatRelayProfileQuery {
+                            fresh: Some("true".into()),
+                            ..Default::default()
+                        }),
+                    )
+                    .await;
+                    assert_eq!(
+                        resp2
+                            .headers()
+                            .get(axum::http::header::CACHE_CONTROL)
+                            .and_then(|v| v.to_str().ok()),
+                        Some("no-store")
+                    );
+                    let body2: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(resp2.into_body(), 16384).await.unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(body2["used_bytes"], 13_314_398_618_i64);
+                    assert_eq!(body2["bonus_quota_bytes"], 0);
+
+                    let headers_log = seen_cache_headers.lock().unwrap().clone();
+                    assert_eq!(headers_log.len(), 2);
+                    assert_eq!(headers_log[0], None);
+                    assert_eq!(headers_log[1].as_deref(), Some("no-cache"));
 
                     app.shutdown_cat_relays();
                     gw_server.abort();
@@ -5276,6 +6451,238 @@ mod compatibility_tests {
                     assert_eq!(pref_resp.status(), StatusCode::OK);
 
                     srv.abort();
+                });
+        });
+    }
+}
+
+#[cfg(test)]
+mod terminal_proxy_policy_tests {
+    use super::*;
+
+    #[test]
+    fn classify_egress_proxy_errors_covers_seat_policies_and_offline() {
+        use crate::cat_relay::EnsureProxyError;
+
+        assert_eq!(
+            classify_egress_proxy_error(&EnsureProxyError::SeatForbidden {
+                code: Some("suspended_quota".into()),
+                message: "流量已用尽，请购买加油包或等待续期".into(),
+            }),
+            TerminalProxyFailureReason::QuotaExhausted
+        );
+        assert_eq!(
+            classify_egress_proxy_error(&EnsureProxyError::SeatForbidden {
+                code: Some("quota_exhausted".into()),
+                message: "quota exceeded".into(),
+            }),
+            TerminalProxyFailureReason::QuotaExhausted
+        );
+        assert_eq!(
+            classify_egress_proxy_error(&EnsureProxyError::SeatForbidden {
+                code: Some("expired".into()),
+                message: "专线已到期".into(),
+            }),
+            TerminalProxyFailureReason::SeatExpired
+        );
+        assert_eq!(
+            classify_egress_proxy_error(&EnsureProxyError::SeatForbidden {
+                code: Some("grace".into()),
+                message: "专线宽限期已过".into(),
+            }),
+            TerminalProxyFailureReason::SeatExpired
+        );
+        assert_eq!(
+            classify_egress_proxy_error(&EnsureProxyError::SeatForbidden {
+                code: Some("no_seat".into()),
+                message: "当前账号尚未开通防封专线".into(),
+            }),
+            TerminalProxyFailureReason::SeatSuspended
+        );
+        assert_eq!(
+            classify_egress_proxy_error(&EnsureProxyError::SeatForbidden {
+                code: Some("seat_required".into()),
+                message: "seat required".into(),
+            }),
+            TerminalProxyFailureReason::SeatSuspended
+        );
+        assert_eq!(
+            classify_egress_proxy_error(&EnsureProxyError::NodeUnavailable {
+                code: "egress_node_unavailable".into(),
+                message: "node offline".into(),
+            }),
+            TerminalProxyFailureReason::NodeOffline
+        );
+        assert_eq!(
+            classify_egress_proxy_error(&EnsureProxyError::AuthFailed {
+                status: 401,
+                message: "invalid api key".into(),
+            }),
+            TerminalProxyFailureReason::ProxyError
+        );
+    }
+
+    #[test]
+    fn terminal_sessions_create_and_proxy_status_report_structured_egress_reasons() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        crate::testenv::with_temp_data_dir("terminal-proxy-structured-reasons", || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let app = App::open_for_mode(false).await.unwrap();
+                    let r = router(Arc::clone(&app));
+
+                    // 1) Unconfigured proxy launch returns structured code + egress_reason="unconfigured"
+                    let uncfg_resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/api/terminal/sessions")
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    json!({
+                                        "tool": "shell",
+                                        "proxy_enabled": true
+                                    })
+                                    .to_string(),
+                                ))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(uncfg_resp.status(), StatusCode::BAD_REQUEST);
+                    let uncfg_val: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(uncfg_resp.into_body(), 8192)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(uncfg_val["code"], "proxy_unavailable");
+                    assert_eq!(uncfg_val["egress_reason"], "unconfigured");
+
+                    let status_uncfg = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri("/api/terminal/proxy-status")
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(status_uncfg.status(), StatusCode::OK);
+                    let status_uncfg_val: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(status_uncfg.into_body(), 8192)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(status_uncfg_val["available"], false);
+                    assert_eq!(status_uncfg_val["egress_reason"], "unconfigured");
+
+                    // 2) Mock CAT gateway returning 403 suspended_quota:
+                    let mock_gw = Router::new().route(
+                        "/market/api/egress/profile",
+                        axum::routing::get(|| async {
+                            (
+                                StatusCode::FORBIDDEN,
+                                Json(json!({
+                                    "error": "流量已用尽，请购买加油包或等待续期",
+                                    "code": "suspended_quota"
+                                })),
+                            )
+                        }),
+                    );
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let gw_addr = listener.local_addr().unwrap();
+                    let gw_url = format!("http://{gw_addr}");
+                    let gw_srv = tokio::spawn(async move {
+                        let _ = axum::serve(listener, mock_gw).await;
+                    });
+
+                    let save_resp = save_cat_relay_config(
+                        State(Arc::clone(&app)),
+                        Json(CatRelayConfigUpdate {
+                            gateway_url: Some(gw_url.clone()),
+                            api_key: Some("sk-test-quota-exhausted".into()),
+                            clear_api_key: false,
+                        }),
+                    )
+                    .await;
+                    assert_eq!(save_resp.status(), StatusCode::OK);
+
+                    let quota_resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/api/terminal/sessions")
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    json!({
+                                        "tool": "shell",
+                                        "proxy_enabled": true
+                                    })
+                                    .to_string(),
+                                ))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(quota_resp.status(), StatusCode::BAD_REQUEST);
+                    let quota_val: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(quota_resp.into_body(), 8192)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(quota_val["code"], "proxy_unavailable");
+                    assert_eq!(quota_val["egress_reason"], "quota_exhausted");
+                    assert!(
+                        quota_val["error"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("流量已用尽"),
+                        "should preserve CAT's exact error copy: {quota_val}"
+                    );
+
+                    // 3) /api/terminal/proxy-status reflects the recorded policy block!
+                    let status_blocked = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri("/api/terminal/proxy-status")
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(status_blocked.status(), StatusCode::OK);
+                    let status_blocked_val: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(status_blocked.into_body(), 8192)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(status_blocked_val["available"], false);
+                    assert_eq!(status_blocked_val["egress_reason"], "quota_exhausted");
+
+                    app.shutdown_cat_relays();
+                    gw_srv.abort();
                 });
         });
     }

@@ -121,6 +121,8 @@ pub struct TerminalProxyStatus {
     pub proxy_url: Option<String>,
     pub region: Option<String>,
     pub tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_reason: Option<String>,
     pub note: String,
 }
 
@@ -131,6 +133,10 @@ pub struct TerminalSessionSummary {
     pub tool_kind: TerminalToolKind,
     pub cwd: String,
     pub model_id: Option<String>,
+    #[serde(default)]
+    pub cross_pool_auto: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_canonical_id: Option<String>,
     pub created_at: String,
     pub status: String,
     pub exit_code: Option<i32>,
@@ -143,11 +149,22 @@ pub struct TerminalSessionSummary {
 }
 
 #[derive(Clone, Debug)]
+pub struct LaunchTargetOverride {
+    pub base_url: String,
+    pub model: Option<String>,
+    pub auto_split_scope: bool,
+    pub force_pin_claude_helpers: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct CreateTerminalSpec {
     pub tool_kind: TerminalToolKind,
     pub cwd: PathBuf,
     pub title: Option<String>,
     pub model_id: Option<String>,
+    pub cross_pool_auto: bool,
+    pub pinned_canonical_id: Option<String>,
+    pub launch_override: Option<LaunchTargetOverride>,
     pub extra_args: Vec<String>,
     pub cols: u16,
     pub rows: u16,
@@ -258,6 +275,8 @@ pub struct TerminalSession {
     pub tool_kind: TerminalToolKind,
     pub cwd: String,
     pub model_id: Option<String>,
+    pub cross_pool_auto: bool,
+    pub pinned_canonical_id: Option<String>,
     pub created_at: DateTime<Utc>,
     pub proxy_enabled: bool,
     pub proxy_url: Option<String>,
@@ -307,6 +326,8 @@ impl TerminalSession {
             tool_kind: self.tool_kind,
             cwd: self.cwd.clone(),
             model_id: self.model_id.clone(),
+            cross_pool_auto: self.cross_pool_auto,
+            pinned_canonical_id: self.pinned_canonical_id.clone(),
             created_at: self.created_at.to_rfc3339(),
             status,
             exit_code,
@@ -729,6 +750,8 @@ impl EmbeddedTerminalManager {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
+            cross_pool_auto: spec.cross_pool_auto,
+            pinned_canonical_id: spec.pinned_canonical_id.clone(),
             created_at: now,
             proxy_enabled: spec.proxy_enabled,
             proxy_url: if spec.proxy_enabled {
@@ -986,15 +1009,27 @@ pub(crate) fn resolve_pty_command_with_path(
         env_set.insert("PATH".to_owned(), search_path.to_owned());
     }
 
+    let (effective_base_url, effective_model, auto_split_scope, force_pin_claude_helpers) =
+        match spec.launch_override {
+            Some(ref ov) => (
+                ov.base_url.as_str(),
+                ov.model.as_deref(),
+                ov.auto_split_scope,
+                ov.force_pin_claude_helpers,
+            ),
+            None => (spec.base_url.as_str(), spec.model_id.as_deref(), true, false),
+        };
+
     let (program, args) = match spec.tool_kind {
         TerminalToolKind::Shell => resolve_interactive_shell(),
         TerminalToolKind::Codex => {
-            let plan = crate::agy_launcher::build_codex_launch_plan(
+            let plan = crate::agy_launcher::build_codex_launch_plan_with_options(
                 &spec.cwd,
-                &spec.base_url,
+                effective_base_url,
                 &spec.api_key,
-                spec.model_id.as_deref(),
+                effective_model,
                 &spec.extra_args,
+                auto_split_scope,
             )
             .map_err(|e| TerminalError::InvalidInput(e.to_string()))?;
             for (k, v) in plan.env {
@@ -1003,12 +1038,14 @@ pub(crate) fn resolve_pty_command_with_path(
             split_argv_strict(plan.argv, search_path, spec.tool_kind)?
         }
         TerminalToolKind::Claude => {
-            let plan = crate::agy_launcher::build_claude_launch_plan(
+            let plan = crate::agy_launcher::build_claude_launch_plan_with_options(
                 &spec.cwd,
-                &spec.base_url,
+                effective_base_url,
                 &spec.api_key,
-                spec.model_id.as_deref(),
+                effective_model,
                 &spec.extra_args,
+                auto_split_scope,
+                force_pin_claude_helpers,
             )
             .map_err(|e| TerminalError::InvalidInput(e.to_string()))?;
             env_remove.push("ANTHROPIC_API_KEY".to_owned());
@@ -1018,12 +1055,13 @@ pub(crate) fn resolve_pty_command_with_path(
             split_argv_strict(plan.argv, search_path, spec.tool_kind)?
         }
         TerminalToolKind::Agy => {
-            let plan = crate::agy_launcher::build_launch_plan(
+            let plan = crate::agy_launcher::build_launch_plan_with_options(
                 &spec.cwd,
-                &spec.base_url,
+                effective_base_url,
                 &spec.api_key,
-                spec.model_id.as_deref(),
+                effective_model,
                 &spec.extra_args,
+                auto_split_scope,
             )
             .map_err(|e| TerminalError::InvalidInput(e.to_string()))?;
             for (k, v) in plan.env {
@@ -1269,6 +1307,7 @@ pub fn build_proxy_status(active: Option<crate::cat_relay::ActiveLocalProxy>) ->
                 proxy_url: Some(proxy.proxy_url),
                 region: proxy.region,
                 tier: proxy.tier,
+                egress_reason: None,
                 note,
             }
         }
@@ -1279,6 +1318,7 @@ pub fn build_proxy_status(active: Option<crate::cat_relay::ActiveLocalProxy>) ->
             proxy_url: None,
             region: None,
             tier: None,
+            egress_reason: None,
             note: "当前未配置可用的 AI 防封专线；请先在左侧「防封专线」配置后开启。".to_owned(),
         },
     }
@@ -1320,6 +1360,9 @@ mod tests {
             cwd: dir.to_path_buf(),
             title: None,
             model_id: Some("my/gpt-5.4".into()),
+            cross_pool_auto: false,
+            pinned_canonical_id: None,
+            launch_override: None,
             extra_args: vec![],
             cols: 80,
             rows: 24,
@@ -1511,8 +1554,13 @@ mod tests {
         assert!(cmd_off.env_remove.contains(&"ANTHROPIC_API_KEY".to_owned()));
         assert_eq!(
             cmd_off.env_set.get("ANTHROPIC_BASE_URL").map(String::as_str),
-            Some("http://127.0.0.1:19701")
+            Some("http://127.0.0.1:19701/r/my")
         );
+        assert_eq!(
+            cmd_off.env_set.get("ANTHROPIC_MODEL").map(String::as_str),
+            Some("gpt-5.4")
+        );
+        assert_eq!(cmd_off.args, vec!["--model", "gpt-5.4"]);
         assert_eq!(
             cmd_off
                 .env_set
@@ -1663,6 +1711,31 @@ mod tests {
         assert!(!mgr.consume_ws_ticket("other-session", &ticket));
         assert!(mgr.consume_ws_ticket(&s.id, &ticket));
         assert!(!mgr.consume_ws_ticket(&s.id, &ticket));
+
+        mgr.shutdown_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_summary_preserves_cross_pool_auto_for_restarts() {
+        let dir = temp_dir("auto_restart");
+        let mgr = EmbeddedTerminalManager::new();
+        let mut spec = base_spec(&dir, TerminalToolKind::Codex);
+        spec.cross_pool_auto = true;
+        let resolved = ResolvedPtyCommand {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "sleep 10".into()],
+            cwd: dir.clone(),
+            env_set: BTreeMap::new(),
+            env_remove: vec![],
+        };
+        let summary = mgr.create_session_with_command(spec, resolved).unwrap();
+        assert!(summary.cross_pool_auto, "created summary must preserve cross_pool_auto");
+        let listed = mgr.list_sessions();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].cross_pool_auto, "listed summary must preserve cross_pool_auto");
+        let json = serde_json::to_value(&listed[0]).unwrap();
+        assert_eq!(json["cross_pool_auto"], true);
 
         mgr.shutdown_all();
         let _ = std::fs::remove_dir_all(&dir);
