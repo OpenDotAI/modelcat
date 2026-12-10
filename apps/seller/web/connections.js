@@ -1111,10 +1111,6 @@
                 }
             }
 
-            identity.append(caption);
-            summary.append(dotWrap, identity);
-            main.append(summary, metaRow);
-
             const panel = document.createElement('div');
             panel.className = 'connection-reveal';
             panel.id = 'connection-models-' + connection.id;
@@ -1130,9 +1126,6 @@
                 setModelList(summary, open);
             };
 
-            const toolbar = document.createElement('div');
-            toolbar.className = 'connection-toolbar';
-
             const modelBtn = node('button', '');
             modelBtn.type = 'button';
             modelBtn.className = 'connection-models-btn';
@@ -1143,7 +1136,16 @@
                 Object.assign(node('span', '▾'), { className: 'connection-models-caret', ariaHidden: 'true' })
             );
             modelBtn.onclick = () => summary.click();
-            toolbar.append(modelBtn);
+
+            identity.append(caption);
+            summary.append(dotWrap, identity);
+            const titleRow = document.createElement('div');
+            titleRow.className = 'connection-title-row';
+            titleRow.append(summary, modelBtn);
+            main.append(titleRow, metaRow);
+
+            const toolbar = document.createElement('div');
+            toolbar.className = 'connection-toolbar';
 
             if (!isCatPlatform(connection)) {
                 const bridgeEligible = connection.private_bridge_eligible !== false;
@@ -3959,22 +3961,32 @@
                 const model = (connection.models || []).find(item => item.id === id);
                 if (model) {
                     if (isCatPlatform(connection)) {
-                        const tag = model.source === 'self_free' ? 'CAT · 自有免费' : 'CAT · 平台计费';
                         const shownName = displayModelName(connection, model);
+                        const isFree = model.source === 'self_free';
+                        let tag = isFree ? '自有免费' : 'CAT 付费';
+                        if (!isFree) {
+                            const cur = model.currency || 'USD';
+                            const inp = formatMicrosPrice(model.ask_input_micros_per_m, cur);
+                            const out = formatMicrosPrice(model.ask_output_micros_per_m, cur);
+                            if (inp && out) tag = 'CAT 付费 ' + inp + '/' + out;
+                        }
+                        const cleanLabel = shownName + ' (' + tag + ')';
                         return {
-                            name: shownName + ' [' + tag + ']',
+                            name: cleanLabel,
                             source: connection.label,
-                            label: shownName + ' · ' + tag + ' · ' + connection.label,
+                            label: cleanLabel,
                             protocol: connection.protocol,
                             wire: model.wire || 'chat_completions',
                             catSource: model.source || 'market_paid',
                             cliModel: model.cli_model || '',
                         };
                     }
+                    const connLabel = String(connection.label || '').trim();
+                    const cleanLabel = connLabel ? (model.name + ' (' + connLabel + ')') : model.name;
                     return {
                         name: model.name,
                         source: connection.label,
-                        label: model.name + ' · ' + connection.label,
+                        label: cleanLabel,
                         protocol: connection.protocol,
                         wire: connection.wire || '',
                         cliModel: model.cli_model || '',
