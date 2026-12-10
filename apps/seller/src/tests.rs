@@ -8123,16 +8123,24 @@ fn personal_desktop_webui_excludes_seller_market_and_preserves_personal_capabili
         );
     }
     assert!(
-        connections_js.contains("'my/'"),
+        connections_js.contains("'my/'") || connections_js.contains("\"my/\""),
         "connections.js must preserve dynamic my/<model> copy pill helper"
     );
     for required_nav in ["overview", "requests", "models", "egress", "local", "terminal", "settings", "network"] {
         assert!(
-            navigation_js.contains(&format!("id: '{required_nav}'")),
+            navigation_js.contains(&format!("id: '{required_nav}'"))
+                || navigation_js.contains(&format!("id: \"{required_nav}\"")),
             "navigation.js missing required personal route {required_nav:?}"
         );
     }
-    for retired_nav in ["id: 'seller'", "id: 'billing'", "id: 'earnings'"] {
+    for retired_nav in [
+        "id: 'seller'",
+        "id: \"seller\"",
+        "id: 'billing'",
+        "id: \"billing\"",
+        "id: 'earnings'",
+        "id: \"earnings\"",
+    ] {
         assert!(
             !navigation_js.contains(retired_nav),
             "navigation.js must not register retired route {retired_nav:?}"
@@ -8180,22 +8188,32 @@ fn sidebar_cat_pill_guards_overflow_and_formats_compact_balances() {
     let compact_fn = desktop_js
         .split("function formatCompactCatBalance(")
         .nth(1)
-        .and_then(|rest| rest.split("\n}\n").next())
+        .and_then(|rest| {
+            rest.split_once("\n  }\n")
+                .or_else(|| rest.split_once("\n}\n"))
+                .map(|(body, _)| body)
+        })
         .expect("desktop.js must define formatCompactCatBalance");
-    for suffix in ["suffix: 'K'", "suffix: 'M'", "suffix: 'B'", "suffix: 'T'"] {
+    for suffix in ["K", "M", "B", "T"] {
         assert!(
-            compact_fn.contains(suffix),
-            "formatCompactCatBalance must compact large balances with {suffix}"
+            compact_fn.contains(&format!("suffix: '{suffix}'"))
+                || compact_fn.contains(&format!("suffix: \"{suffix}\"")),
+            "formatCompactCatBalance must compact large balances with suffix {suffix}"
         );
     }
 
     let pill_fn = desktop_js
         .split("function renderSidebarCatPill()")
         .nth(1)
-        .and_then(|rest| rest.split("\n}\n").next())
+        .and_then(|rest| {
+            rest.split_once("\n  }\n")
+                .or_else(|| rest.split_once("\n}\n"))
+                .map(|(body, _)| body)
+        })
         .expect("desktop.js must define renderSidebarCatPill");
     assert!(
-        pill_fn.contains("labelEl.textContent = 'CAT'"),
+        pill_fn.contains("labelEl.textContent = 'CAT'")
+            || pill_fn.contains("labelEl.textContent = \"CAT\""),
         "connected sidebar balance pill must use crisp 'CAT' label"
     );
     assert!(
@@ -8222,12 +8240,15 @@ fn ia_egress_top_level_and_client_debug_in_models() {
     // 1. Sidebar groups & order: 运行 -> 模型与工具 (上游连接 -> 启动器 -> 终端) -> 网络 (防封专线)
     let idx_group_run = navigation_js
         .find("['run', '运行']")
+        .or_else(|| navigation_js.find("[\"run\", \"运行\"]"))
         .expect("navigation.js missing run group");
     let idx_group_models = navigation_js
         .find("['models', '模型与工具']")
+        .or_else(|| navigation_js.find("[\"models\", \"模型与工具\"]"))
         .expect("navigation.js missing models group");
     let idx_group_network = navigation_js
         .find("['network', '网络']")
+        .or_else(|| navigation_js.find("[\"network\", \"网络\"]"))
         .expect("navigation.js missing network group");
     assert!(
         idx_group_run < idx_group_models && idx_group_models < idx_group_network,
@@ -8236,15 +8257,23 @@ fn ia_egress_top_level_and_client_debug_in_models() {
 
     let idx_models = navigation_js
         .find("id: 'models'")
+        .or_else(|| navigation_js.find("id: \"models\""))
         .expect("navigation.js missing models");
     let idx_local = navigation_js
         .find("id: 'local'")
+        .or_else(|| navigation_js.find("id: \"local\""))
         .expect("navigation.js missing local");
     let idx_terminal = navigation_js
         .find("id: 'terminal'")
+        .or_else(|| navigation_js.find("id: \"terminal\""))
         .expect("navigation.js missing terminal");
     let idx_egress = navigation_js
         .find("{ id: 'egress', group: 'network', label: '防封专线', icon: 'shield', host: desktop }")
+        .or_else(|| {
+            navigation_js.find(
+                "{ id: \"egress\", group: \"network\", label: \"防封专线\", icon: \"shield\", host: desktop }",
+            )
+        })
         .expect("navigation.js missing top-level egress nav item in network group");
     assert!(
         idx_models < idx_local && idx_local < idx_terminal && idx_terminal < idx_egress,
@@ -8285,11 +8314,13 @@ fn ia_egress_top_level_and_client_debug_in_models() {
         "#settings-panel-network should link cleanly to top-level 防封专线"
     );
     assert!(
-        desktop_js.contains("if (message.action === 'egress')"),
+        desktop_js.contains("if (message.action === 'egress')")
+            || desktop_js.contains("if (message.action === \"egress\")"),
         "desktop.js must handle iframe postMessage action 'egress'"
     );
     assert!(
-        desktop_js.contains("invoke('host_terminal_proxy_status')"),
+        desktop_js.contains("invoke('host_terminal_proxy_status')")
+            || desktop_js.contains("invoke(\"host_terminal_proxy_status\")"),
         "desktop.js must query existing local proxy status via host_terminal_proxy_status"
     );
 
@@ -8340,7 +8371,8 @@ fn ia_egress_top_level_and_client_debug_in_models() {
     // 5. Codex-audited regressions stay fixed
     assert!(
         request_history_js.contains("window.modelcatOpenTrial()")
-            && !request_history_js.contains("window.modelcatNavigateTo?.('local')"),
+            && !request_history_js.contains("window.modelcatNavigateTo?.('local')")
+            && !request_history_js.contains("window.modelcatNavigateTo?.(\"local\")"),
         "request-history.js empty-state 调试模型 CTA must open trial under models, not local launcher"
     );
     assert!(
@@ -8353,7 +8385,8 @@ fn ia_egress_top_level_and_client_debug_in_models() {
         "refreshActivity must pause polling while desktop guest iframe is hidden"
     );
     assert!(
-        desktop_js.contains("hostCatRelayLoadSeq++;\n        hostCatRelayLoading = false;"),
+        desktop_js.contains("hostCatRelayLoadSeq++;\n        hostCatRelayLoading = false;")
+            || desktop_js.contains("hostCatRelayLoadSeq++;\n      hostCatRelayLoading = false;"),
         "desktop.js must clear hostCatRelayLoading when invalidating an in-flight load"
     );
 }
@@ -11069,7 +11102,11 @@ fn ui_polish_invariants_egress_launcher_and_fullbleed_terminal() {
     // 3. Full-bleed 终端 + single-layer clean tabs + hidden return-bar on terminal
     assert!(index_html.contains("document.body.dataset.activePage = tab;"));
     assert!(workspace_css.contains("body[data-active-page=\"terminal\"] > .workspace-main"));
-    assert!(desktop_js.contains("page === 'terminal' || (!origin && !fallbackToSettings)"));
+    assert!(
+        desktop_js.contains("page === 'terminal' || (!origin && !fallbackToSettings)")
+            || desktop_js.contains("page === \"terminal\" || !origin && !fallbackToSettings")
+            || desktop_js.contains("page === \"terminal\" || (!origin && !fallbackToSettings)")
+    );
     assert!(terminal_js.contains("term-tab-title"));
     assert!(
         !terminal_js.contains("term-tab-pill"),
@@ -11284,9 +11321,16 @@ fn software_update_egress_autoprobing_and_launcher_memory_ui_invariants() {
     // 4. Silent egress re-entry refresh preserves 60s check cache when target/config/region are unchanged,
     //    and supports fresh-bypass 30s live traffic polling + Warm-Neutral progress bar row.
     assert!(desktop_js.contains("loadHostCatRelaySettings(true, { silent: hostCatRelayLoaded })"));
-    assert!(desktop_js.contains("probeHostCatRelayProfile('', { silent: silentRefresh, fresh: page === 'egress' })"));
+    assert!(
+        desktop_js.contains("probeHostCatRelayProfile('', { silent: silentRefresh, fresh: page === 'egress' })")
+            || desktop_js.contains("probeHostCatRelayProfile(\"\", { silent: silentRefresh, fresh: page === \"egress\" })")
+    );
     assert!(desktop_js.contains("hostEgressCheckFingerprint"));
-    assert!(desktop_js.contains("HOST_EGRESS_POLL_INTERVAL_MS = 30_000"));
+    assert!(
+        desktop_js.contains("HOST_EGRESS_POLL_INTERVAL_MS = 30_000;")
+            || desktop_js.contains("HOST_EGRESS_POLL_INTERVAL_MS = 3e4;")
+            || desktop_js.contains("HOST_EGRESS_POLL_INTERVAL_MS = 30000;")
+    );
     assert!(desktop_js.contains("renderHostEgressTraffic"));
     assert!(vm_html.contains("host-egress-traffic-row"));
     assert!(index_html.contains("probeCatRelayProfile(explicitGateway = '', { silent = false, fresh = false, preserveOnError = false } = {})"));
@@ -11312,5 +11356,8 @@ fn software_update_egress_autoprobing_and_launcher_memory_ui_invariants() {
     // 6. Embedded terminal auto-scrolls the active tab into view when activating/creating tabs.
     let terminal_js = include_str!("../web/terminal.js");
     assert!(terminal_js.contains("scrollActiveTabIntoView"));
-    assert!(terminal_js.contains("scrollIntoView?.({ inline: 'nearest', block: 'nearest' })"));
+    assert!(
+        terminal_js.contains("scrollIntoView?.({ inline: 'nearest', block: 'nearest' })")
+            || terminal_js.contains("scrollIntoView?.({ inline: \"nearest\", block: \"nearest\" })")
+    );
 }

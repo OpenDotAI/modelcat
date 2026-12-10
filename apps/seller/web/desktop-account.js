@@ -1,147 +1,196 @@
+// Generated from apps/seller/web-src/ — DO NOT EDIT DIRECTLY.
+
+"use strict";
 (() => {
-    const byId = id => document.getElementById(id);
-    const form = byId('account-form');
-    const account = byId('account');
-    const proxy = byId('account-proxy');
-    proxy.addEventListener('invalid', () => {
-        window.modelcatVisuals.setPanelOpen(document.querySelector('[aria-controls="login-proxy-fields"]'), true);
+  // desktop-account.ts
+  function isDisableable(el) {
+    return el instanceof HTMLButtonElement || el instanceof HTMLFieldSetElement || el instanceof HTMLInputElement || el instanceof HTMLSelectElement || el instanceof HTMLTextAreaElement;
+  }
+  (() => {
+    function byId(id) {
+      return document.getElementById(id);
+    }
+    const form = byId("account-form");
+    const account = byId("account");
+    const proxy = byId("account-proxy");
+    const start = byId("account-start");
+    const cancel = byId("account-cancel");
+    const recheck = byId("account-recheck");
+    const logout = byId("account-logout");
+    const status = byId("account-status");
+    const profiles = byId("account-profile");
+    const addProfile = byId("account-add-profile");
+    const profileForm = byId("account-profile-form");
+    const profileName = byId("account-profile-name");
+    if (!form || !account || !proxy || !start || !cancel || !recheck || !logout || !status || !profiles || !addProfile || !profileForm || !profileName) {
+      return;
+    }
+    const formEl = form;
+    const accountEl = account;
+    const proxyEl = proxy;
+    const startEl = start;
+    const cancelEl = cancel;
+    const recheckEl = recheck;
+    const logoutEl = logout;
+    const statusEl = status;
+    const profilesEl = profiles;
+    const addProfileEl = addProfile;
+    const profileFormEl = profileForm;
+    const profileNameEl = profileName;
+    proxyEl.addEventListener("invalid", () => {
+      window.modelcatVisuals?.setPanelOpen(document.querySelector('[aria-controls="login-proxy-fields"]'), true);
     });
-    const start = byId('account-start');
-    const cancel = byId('account-cancel');
-    const recheck = byId('account-recheck');
-    const logout = byId('account-logout');
-    const status = byId('account-status');
-    const profiles = byId('account-profile');
-    const addProfile = byId('account-add-profile');
-    const profileForm = byId('account-profile-form');
-    const profileName = byId('account-profile-name');
-    const selectionKey = () => 'modelcat.account.selection.' + byId('path-label').textContent;
-    let state = '';
+    const selectionKey = () => "modelcat.account.selection." + (byId("path-label")?.textContent ?? "");
+    const STATE_MESSAGES = {
+      waiting: "请在弹出的 OpenAI 页面完成授权，登录后会返回 ModelCat。",
+      signed_in: "",
+      signed_out: ""
+    };
+    let state = "";
     let busy = false;
     let poll;
-
     function render(message) {
-        const waiting = state === 'waiting';
-        const signedIn = state === 'signed_in';
-        status.textContent = message || ({
-            waiting: '请在弹出的 OpenAI 页面完成授权，登录后会返回 ModelCat。',
-            signed_in: '',
-            signed_out: ''
-        }[state] ?? '正在检查 Codex 登录状态…');
-        status.hidden = !status.textContent;
-        window.modelcatVisuals.stateBadge(byId('codex-login-state'), signedIn ? 'online' : waiting ? 'pending' : 'idle',
-            signedIn ? '已登录' : waiting ? '等待授权' : state === 'signed_out' ? '未登录' : '状态未知');
-        start.hidden = state !== 'signed_out';
-        byId('account-login-hint').hidden = start.hidden;
-        addProfile.hidden = waiting || (!signedIn && profiles.options.length <= 1);
-        cancel.hidden = !waiting;
-        logout.hidden = !signedIn;
-        for (const button of form.querySelectorAll('button')) button.disabled = busy;
-        recheck.disabled = busy;
-        for (const field of profileForm.elements) field.disabled = busy || waiting;
-        proxy.disabled = busy || waiting;
-        profiles.disabled = addProfile.disabled = busy || waiting;
+      const waiting = state === "waiting";
+      const signedIn = state === "signed_in";
+      statusEl.textContent = message || (STATE_MESSAGES[state] ?? "正在检查 Codex 登录状态…");
+      statusEl.hidden = !statusEl.textContent;
+      window.modelcatVisuals?.stateBadge(
+        byId("codex-login-state"),
+        signedIn ? "online" : waiting ? "pending" : "idle",
+        signedIn ? "已登录" : waiting ? "等待授权" : state === "signed_out" ? "未登录" : "状态未知"
+      );
+      startEl.hidden = state !== "signed_out";
+      const loginHint = byId("account-login-hint");
+      if (loginHint) loginHint.hidden = startEl.hidden;
+      addProfileEl.hidden = waiting || !signedIn && profilesEl.options.length <= 1;
+      cancelEl.hidden = !waiting;
+      logoutEl.hidden = !signedIn;
+      for (const button of formEl.querySelectorAll("button")) button.disabled = busy;
+      recheckEl.disabled = busy;
+      for (const field of Array.from(profileFormEl.elements)) {
+        if (isDisableable(field)) field.disabled = busy || waiting;
+      }
+      proxyEl.disabled = busy || waiting;
+      profilesEl.disabled = addProfileEl.disabled = busy || waiting;
     }
-
     async function action(name) {
-        if (busy) return;
-        clearTimeout(poll);
-        busy = true;
-        render(name === 'start' ? '正在打开 OpenAI 授权页…' : undefined);
-        let error;
-        try {
-            const result = await window.__TAURI__.core.invoke('codex_account', { action: name, proxy: proxy.value, profileId: profiles.value });
-            state = result.state;
-        } catch (failure) {
-            if (name === 'status') state = '';
-            error = String(failure);
-        } finally {
-            busy = false;
-            render(error);
-
-            if (state === 'waiting' && !account.hidden) poll = setTimeout(() => action('status'), 1500);
+      if (busy) return;
+      clearTimeout(poll);
+      busy = true;
+      render(name === "start" ? "正在打开 OpenAI 授权页…" : void 0);
+      let error;
+      try {
+        const tauri = window.__TAURI__;
+        if (!tauri) throw new Error("Tauri runtime unavailable");
+        const result = await tauri.core.invoke("codex_account", {
+          action: name,
+          proxy: proxyEl.value,
+          profileId: profilesEl.value
+        });
+        state = result.state;
+      } catch (failure) {
+        if (name === "status") state = "";
+        error = String(failure);
+      } finally {
+        busy = false;
+        render(error);
+        if (state === "waiting" && !accountEl.hidden) {
+          poll = setTimeout(() => {
+            void action("status");
+          }, 1500);
         }
+      }
     }
-
     async function loadProfiles(name) {
-        const result = await window.__TAURI__.core.invoke('codex_profiles', {name});
-        const selected = result.selected || localStorage.getItem(selectionKey()) || profiles.value;
-        profiles.replaceChildren(...result.profiles.map(profile => new Option(profile.label, profile.id)));
-        profiles.value = result.profiles.some(profile => profile.id === selected) ? selected : 'default';
-        profiles.closest('.form-field').hidden = result.profiles.length === 1;
-        localStorage.setItem(selectionKey(), profiles.value);
+      const tauri = window.__TAURI__;
+      if (!tauri) throw new Error("Tauri runtime unavailable");
+      const result = await tauri.core.invoke("codex_profiles", { name });
+      const selected = result.selected || localStorage.getItem(selectionKey()) || profilesEl.value;
+      profilesEl.replaceChildren(...result.profiles.map((profile) => new Option(profile.label, profile.id)));
+      profilesEl.value = result.profiles.some((profile) => profile.id === selected) ? selected : "default";
+      const fieldWrap = profilesEl.closest(".form-field");
+      if (fieldWrap) fieldWrap.hidden = result.profiles.length === 1;
+      localStorage.setItem(selectionKey(), profilesEl.value);
     }
-    profiles.onchange = () => {
-        localStorage.setItem(selectionKey(), profiles.value);
-        state = '';
-        action('status');
+    profilesEl.onchange = () => {
+      localStorage.setItem(selectionKey(), profilesEl.value);
+      state = "";
+      void action("status");
     };
     function showProfileForm(open) {
-        profileForm.hidden = !open;
-        addProfile.setAttribute('aria-expanded', String(open));
-        if (open) {
-            profileName.value = '';
-            profileName.focus();
-            profileName.select();
-        } else {
-            profileForm.reset();
-            profileName.setCustomValidity('');
-            addProfile.focus();
-        }
+      profileFormEl.hidden = !open;
+      addProfileEl.setAttribute("aria-expanded", String(open));
+      if (open) {
+        profileNameEl.value = "";
+        profileNameEl.focus();
+        profileNameEl.select();
+      } else {
+        profileFormEl.reset();
+        profileNameEl.setCustomValidity("");
+        addProfileEl.focus();
+      }
     }
-    addProfile.onclick = () => showProfileForm(profileForm.hidden);
-    byId('account-dismiss').onclick = () => showProfileForm(false);
-    profileName.oninput = () => profileName.setCustomValidity('');
-    profileForm.onsubmit = async event => {
-        event.preventDefault();
-        if (busy || state === 'waiting') return;
-        if (!proxy.reportValidity()) return;
-        const names = new Set([...profiles.options].map(option => option.text));
-        let name = profileName.value.trim();
-        if (!name) {
-            let number = names.size + 1;
-            while (names.has('账号 ' + number)) number++;
-            name = '账号 ' + number;
-        }
-        if (names.has(name)) {
-            profileName.setCustomValidity('此备注已使用，请换一个。');
-            profileName.reportValidity();
-            return;
-        }
-        busy = true;
-        render('正在准备授权…');
-        try {
-            await loadProfiles(name);
-            busy = false;
-            showProfileForm(false);
-            state = 'signed_out';
-            await action('start');
-            if (!account.hidden) (state === 'waiting' ? cancel : start).focus();
-        } catch (error) {
-            busy = false;
-            render(String(error));
-        }
+    addProfileEl.onclick = () => showProfileForm(profileFormEl.hidden);
+    const dismissBtn = byId("account-dismiss");
+    if (dismissBtn) dismissBtn.onclick = () => showProfileForm(false);
+    profileNameEl.oninput = () => profileNameEl.setCustomValidity("");
+    profileFormEl.onsubmit = async (event) => {
+      event.preventDefault();
+      if (busy || state === "waiting") return;
+      if (!proxyEl.reportValidity()) return;
+      const names = new Set(Array.from(profilesEl.options, (option) => option.text));
+      let name = profileNameEl.value.trim();
+      if (!name) {
+        let number = names.size + 1;
+        while (names.has("账号 " + number)) number++;
+        name = "账号 " + number;
+      }
+      if (names.has(name)) {
+        profileNameEl.setCustomValidity("此备注已使用，请换一个。");
+        profileNameEl.reportValidity();
+        return;
+      }
+      busy = true;
+      render("正在准备授权…");
+      try {
+        await loadProfiles(name);
+        busy = false;
+        showProfileForm(false);
+        state = "signed_out";
+        await action("start");
+        if (!accountEl.hidden) (state === "waiting" ? cancelEl : startEl).focus();
+      } catch (error) {
+        busy = false;
+        render(String(error));
+      }
     };
-
-    form.onsubmit = event => {
-        event.preventDefault();
-        action('start');
+    formEl.onsubmit = (event) => {
+      event.preventDefault();
+      void action("start");
     };
-    recheck.onclick = () => window.modelcatUpdateAccount();
-    cancel.onclick = () => action('cancel');
-    logout.onclick = () => action('logout');
+    recheckEl.onclick = () => window.modelcatUpdateAccount?.();
+    cancelEl.onclick = () => {
+      void action("cancel");
+    };
+    logoutEl.onclick = () => {
+      void action("logout");
+    };
     window.modelcatUpdateAccount = () => {
-        clearTimeout(poll);
-        if (account.hidden || busy) return;
-        busy = true;
-        render('正在检查账号…');
-        loadProfiles(null).then(() => {
-            busy = false;
-            return action('status');
-        }, error => {
-            state = '';
-            busy = false;
-            render(String(error));
-        });
+      clearTimeout(poll);
+      if (accountEl.hidden || busy) return;
+      busy = true;
+      render("正在检查账号…");
+      loadProfiles(null).then(
+        () => {
+          busy = false;
+          return action("status");
+        },
+        (error) => {
+          state = "";
+          busy = false;
+          render(String(error));
+        }
+      );
     };
+  })();
 })();
