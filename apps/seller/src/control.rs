@@ -266,18 +266,152 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(local_router(app))
 }
 
-pub fn local_router(app: Arc<App>) -> Router {
+fn local_api_routes_at(prefix: &str) -> Router<Arc<App>> {
     Router::new()
-        .route("/v1/models", get(models))
-        .route("/v1/responses", post(local_proxy))
-        .route("/v1/chat/completions", post(local_proxy))
-        .route("/v1/messages", post(local_proxy))
-        .route("/v1/messages/count_tokens", post(local_proxy))
-        .route("/v1beta/models", get(crate::gemini_wire::list_models))
+        .route(&format!("{prefix}/v1/models"), get(models))
+        .route(&format!("{prefix}/v1/responses"), post(local_proxy))
+        .route(&format!("{prefix}/v1/chat/completions"), post(local_proxy))
+        .route(&format!("{prefix}/v1/messages"), post(local_proxy))
         .route(
-            "/v1beta/models/*rest",
+            &format!("{prefix}/v1/messages/count_tokens"),
+            post(local_proxy),
+        )
+        .route(
+            &format!("{prefix}/v1beta/models"),
+            get(crate::gemini_wire::list_models),
+        )
+        .route(
+            &format!("{prefix}/v1beta/models/*rest"),
             get(crate::gemini_wire::get_model).post(crate::gemini_wire::dispatch_model_action),
         )
+}
+
+fn is_valid_local_api_tail(tail: &str) -> bool {
+    matches!(
+        tail,
+        "/v1/models"
+            | "/v1/responses"
+            | "/v1/chat/completions"
+            | "/v1/messages"
+            | "/v1/messages/count_tokens"
+            | "/v1beta/models"
+    ) || tail
+        .strip_prefix("/v1beta/models/")
+        .is_some_and(|rest| !rest.is_empty())
+}
+
+fn parse_scoped_path(path: &str) -> Result<(connections::RouteScope, &str), StatusCode> {
+    let Some(rest) = path.strip_prefix("/r/") else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    if let Some(after_auto) = rest.strip_prefix("auto") {
+        if is_valid_local_api_tail(after_auto) {
+            return Ok((connections::RouteScope::Auto, after_auto));
+        }
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if let Some(after_my) = rest.strip_prefix("my") {
+        if is_valid_local_api_tail(after_my) {
+            return Ok((connections::RouteScope::My, after_my));
+        }
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if let Some(after_cat) = rest.strip_prefix("cat") {
+        if is_valid_local_api_tail(after_cat) {
+            return Ok((connections::RouteScope::Cat, after_cat));
+        }
+        let Some(after_cat_slash) = after_cat.strip_prefix('/') else {
+            return Err(StatusCode::NOT_FOUND);
+        };
+        let Some((slug, after_slug_tail)) = after_cat_slash.split_once('/') else {
+            return Err(StatusCode::NOT_FOUND);
+        };
+        if !connections::is_valid_cat_scope_slug(slug) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let tail_with_slash = &after_cat_slash[slug.len()..];
+        if is_valid_local_api_tail(tail_with_slash) {
+            return Ok((
+                connections::RouteScope::CatSlug(slug.to_owned()),
+                tail_with_slash,
+            ));
+        }
+        if let Some(after_my) = after_slug_tail.strip_prefix("my") {
+            if is_valid_local_api_tail(after_my) {
+                return Ok((
+                    connections::RouteScope::CatSlugMy(slug.to_owned()),
+                    after_my,
+                ));
+            }
+        }
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if let Some(after_pin) = rest.strip_prefix("pin/") {
+        let Some((target, _)) = after_pin.split_once('/') else {
+            return Err(StatusCode::NOT_FOUND);
+        };
+        if !connections::is_valid_scope_segment(target) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let tail_with_slash = &after_pin[target.len()..];
+        if is_valid_local_api_tail(tail_with_slash) {
+            return Ok((
+                connections::RouteScope::Pin(target.to_owned()),
+                tail_with_slash,
+            ));
+        }
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Err(StatusCode::NOT_FOUND)
+}
+
+async fn apply_route_scope(mut request: axum::extract::Request, next: Next) -> Response {
+    let raw_path = request.uri().path().to_owned();
+    let (scope, tail) = match parse_scoped_path(&raw_path) {
+        Ok(parsed) => parsed,
+        Err(StatusCode::BAD_REQUEST) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": "invalid route scope"
+                    }
+                })),
+            )
+                .into_response();
+        }
+        Err(status) => return status.into_response(),
+    };
+    let new_path_and_query = match request.uri().query() {
+        Some(q) => format!("{tail}?{q}"),
+        None => tail.to_owned(),
+    };
+    let mut parts = request.uri().clone().into_parts();
+    let Ok(pq) = new_path_and_query.parse() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    parts.path_and_query = Some(pq);
+    let Ok(rewritten) = Uri::from_parts(parts) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    *request.uri_mut() = rewritten;
+    request.extensions_mut().insert(scope);
+    next.run(request).await
+}
+
+pub fn local_router(app: Arc<App>) -> Router {
+    let scoped = local_api_routes_at("/r/auto")
+        .merge(local_api_routes_at("/r/my"))
+        .merge(local_api_routes_at("/r/cat"))
+        .merge(local_api_routes_at("/r/cat/:slug"))
+        .merge(local_api_routes_at("/r/cat/:slug/my"))
+        .merge(local_api_routes_at("/r/pin/:target"))
+        .route_layer(middleware::from_fn(apply_route_scope));
+
+    local_api_routes_at("")
+        .merge(scoped)
         .route_layer(middleware::from_fn_with_state(app.clone(), auth))
         .layer(axum::extract::DefaultBodyLimit::max(8 << 20))
         .with_state(app)
@@ -321,7 +455,8 @@ async fn auth(
         }
     }
     let path = request.uri().path();
-    let local_api = path.starts_with("/v1/") || path.starts_with("/v1beta/");
+    let local_api =
+        path.starts_with("/v1/") || path.starts_with("/v1beta/") || path.starts_with("/r/");
     let presented: String = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
@@ -580,7 +715,7 @@ async fn status(State(app): State<Arc<App>>) -> Response {
         "max_observed_7d_used_percent": max_observed_7d,
     });
     let private_bridge_enabled_count = connections::private_bridge_enabled_count(&app, &cfg).await;
-    Json(json!({"version":env!("CARGO_PKG_VERSION"),"runtime":app.runtime.read().await.clone(),"config":cfg,"accounts":accounts,"account_status":pool,"records":records,"binding":binding.map(|b|json!({"gateway_url":b.gateway_url,"node_id":b.node_id,"currency":b.currency})),"available_models":app.available_models().await,"local_models":local_models,"local_aliases":local_aliases,"connections":connections,"quote_candidates":candidates,"oauth_market_allowed":oauth_market_allowed,"local_only_oauth_count":local_only_oauth_count,"reference_prices":pricing,"ollama_models":ollama_models,"claude_api":claude,"vm_workspace":workspace,"oauth_preview":workspace&&cfg!(feature="oauth-preview"),"warmup_status":warmup_status,"quota_guard":quota_guard,"private_bridge_enabled_count":private_bridge_enabled_count})).into_response()
+    Json(json!({"version":env!("CARGO_PKG_VERSION"),"scoped_route_prefixes":true,"auto_route_prefix":true,"runtime":app.runtime.read().await.clone(),"config":cfg,"accounts":accounts,"account_status":pool,"records":records,"binding":binding.map(|b|json!({"gateway_url":b.gateway_url,"node_id":b.node_id,"currency":b.currency})),"available_models":app.available_models().await,"local_models":local_models,"local_aliases":local_aliases,"connections":connections,"quote_candidates":candidates,"oauth_market_allowed":oauth_market_allowed,"local_only_oauth_count":local_only_oauth_count,"reference_prices":pricing,"ollama_models":ollama_models,"claude_api":claude,"vm_workspace":workspace,"oauth_preview":workspace&&cfg!(feature="oauth-preview"),"warmup_status":warmup_status,"quota_guard":quota_guard,"private_bridge_enabled_count":private_bridge_enabled_count})).into_response()
 }
 async fn config(State(app): State<Arc<App>>) -> Response {
     Json(json!(app.config.read().await.clone())).into_response()
@@ -2216,7 +2351,41 @@ async fn shutdown(State(app): State<Arc<App>>) -> Response {
     app.shutdown_requested.notify_one();
     Json(json!({"draining":true})).into_response()
 }
-async fn models(State(app): State<Arc<App>>) -> Response {
+async fn models(
+    State(app): State<Arc<App>>,
+    scope: Option<axum::Extension<connections::RouteScope>>,
+) -> Response {
+    if let Some(axum::Extension(route_scope)) = scope {
+        let mut scoped_ids: std::collections::BTreeSet<String> =
+            match connections::list_scoped_models(&route_scope, None) {
+                Ok(list) => list.into_iter().collect(),
+                Err(err) => return error(err),
+            };
+        if matches!(route_scope, connections::RouteScope::Auto) {
+            for entry in app.ollama_models.read().await.iter() {
+                let id = entry.id();
+                if !id.trim().is_empty() {
+                    scoped_ids.insert(id);
+                }
+            }
+            let cfg = app.config.read().await.clone();
+            if let Ok(Some(source)) = claude_api::source() {
+                if !source.paused(&cfg) {
+                    for model_id in source.models {
+                        let clean = model_id.trim();
+                        if !clean.is_empty() {
+                            scoped_ids.insert(clean.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        let models: Vec<_> = scoped_ids
+            .into_iter()
+            .map(|id| json!({"id": id, "object": "model", "owned_by": "local"}))
+            .collect();
+        return Json(json!({"object": "list", "data": models})).into_response();
+    }
     let (ids, aliases) = app.local_catalog().await;
     let mut public_ids: std::collections::BTreeSet<_> = ids.into_iter().collect();
     for (name, route) in aliases {
@@ -2633,19 +2802,131 @@ fn normalize_launcher_model(model: Option<&str>, expected_wire: &str) -> Option<
     Some(raw.to_owned())
 }
 
+fn resolve_launcher_target(
+    base_url: &str,
+    model: Option<&str>,
+    expected_wire: &str,
+    cross_pool_auto: bool,
+) -> crate::embedded_terminal::LaunchTargetOverride {
+    if cross_pool_auto {
+        if let Some(raw_input) = model.map(str::trim).filter(|s| !s.is_empty()) {
+            // Respect explicit legacy `connection/...` and `pool/...` pins BEFORE normalization.
+            if connections::is_model_id(raw_input) || raw_input.starts_with("pool/") {
+                return crate::embedded_terminal::LaunchTargetOverride {
+                    base_url: base_url.to_owned(),
+                    model: Some(raw_input.to_owned()),
+                    auto_split_scope: false,
+                    force_pin_claude_helpers: connections::is_model_id(raw_input),
+                };
+            }
+        }
+        let normalized = normalize_launcher_model(model, expected_wire);
+        let Some(ref raw) = normalized else {
+            return crate::embedded_terminal::LaunchTargetOverride {
+                base_url: crate::agy_launcher::apply_auto_route_scope_url(base_url),
+                model: None,
+                auto_split_scope: false,
+                force_pin_claude_helpers: false,
+            };
+        };
+        if let Some((scope, bare)) =
+            connections::resolve_launcher_scope_and_model(raw, expected_wire)
+        {
+            let pin_helpers = matches!(
+                scope,
+                connections::RouteScope::My
+                    | connections::RouteScope::CatSlugMy(_)
+                    | connections::RouteScope::Pin(_)
+            );
+            return crate::embedded_terminal::LaunchTargetOverride {
+                base_url: crate::agy_launcher::apply_auto_route_scope_url(base_url),
+                model: Some(bare),
+                auto_split_scope: false,
+                force_pin_claude_helpers: pin_helpers,
+            };
+        }
+        if connections::is_model_id(raw)
+            || raw.starts_with("pool/")
+            || (connections::is_readable_alias_prefix(raw)
+                && connections::is_literal_non_cat_model(raw))
+        {
+            return crate::embedded_terminal::LaunchTargetOverride {
+                base_url: base_url.to_owned(),
+                model: normalized,
+                auto_split_scope: false,
+                force_pin_claude_helpers: false,
+            };
+        }
+        let (auto_base, auto_model) =
+            crate::agy_launcher::apply_cross_pool_auto_scope(base_url, Some(raw));
+        let is_paid_cat = raw.starts_with("cat/")
+            && !raw
+                .strip_prefix("cat/")
+                .and_then(|rest| rest.split_once('/'))
+                .is_some_and(|(_, tail)| tail.starts_with("my/"));
+        let pin_helpers = !is_paid_cat;
+        return crate::embedded_terminal::LaunchTargetOverride {
+            base_url: auto_base,
+            model: auto_model,
+            auto_split_scope: false,
+            force_pin_claude_helpers: pin_helpers,
+        };
+    }
+    let normalized = normalize_launcher_model(model, expected_wire);
+    let Some(ref raw) = normalized else {
+        return crate::embedded_terminal::LaunchTargetOverride {
+            base_url: base_url.to_owned(),
+            model: None,
+            auto_split_scope: true,
+            force_pin_claude_helpers: false,
+        };
+    };
+    if let Some((scope, bare)) =
+        connections::resolve_launcher_scope_and_model(raw, expected_wire)
+    {
+        let clean_base = base_url.trim_end_matches('/');
+        return crate::embedded_terminal::LaunchTargetOverride {
+            base_url: format!("{clean_base}{}", scope.path_prefix()),
+            model: Some(bare),
+            auto_split_scope: false,
+            force_pin_claude_helpers: true,
+        };
+    }
+    if connections::is_readable_alias_prefix(raw) && connections::is_literal_non_cat_model(raw) {
+        return crate::embedded_terminal::LaunchTargetOverride {
+            base_url: base_url.to_owned(),
+            model: normalized,
+            auto_split_scope: false,
+            force_pin_claude_helpers: false,
+        };
+    }
+    crate::embedded_terminal::LaunchTargetOverride {
+        base_url: base_url.to_owned(),
+        model: normalized,
+        auto_split_scope: true,
+        force_pin_claude_helpers: false,
+    }
+}
+
 async fn launcher_agy_preview(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
     Json(req): Json<crate::agy_launcher::AgyLaunchRequest>,
 ) -> Response {
     let base_url = launcher_base_url(&headers);
-    let model = normalize_launcher_model(req.model.as_deref(), "gemini");
-    match crate::agy_launcher::build_launch_plan(
-        std::path::Path::new(&req.project_dir),
+    let target = resolve_launcher_target(
         &base_url,
+        req.model.as_deref(),
+        "gemini",
+        req.cross_pool_auto.unwrap_or(false),
+    );
+    match crate::agy_launcher::build_launch_plan_with_options(
+        std::path::Path::new(&req.project_dir),
+        &target.base_url,
         &app.api_token,
-        model.as_deref(),
+        target.model.as_deref(),
         &req.extra_args,
+        target.auto_split_scope,
     ) {
         Ok(plan) => ([("cache-control", "no-store")], Json(plan)).into_response(),
         Err(err) => error(err),
@@ -2659,12 +2940,19 @@ async fn launcher_agy_launch(
 ) -> Response {
     let base_url = launcher_base_url(&headers);
     let model = normalize_launcher_model(req.model.as_deref(), "gemini");
-    let plan = match crate::agy_launcher::build_launch_plan(
-        std::path::Path::new(&req.project_dir),
+    let target = resolve_launcher_target(
         &base_url,
-        &app.api_token,
         model.as_deref(),
+        "gemini",
+        req.cross_pool_auto.unwrap_or(false),
+    );
+    let plan = match crate::agy_launcher::build_launch_plan_with_options(
+        std::path::Path::new(&req.project_dir),
+        &target.base_url,
+        &app.api_token,
+        target.model.as_deref(),
         &req.extra_args,
+        target.auto_split_scope,
     ) {
         Ok(plan) => plan,
         Err(err) => return error(err),
@@ -2699,13 +2987,19 @@ async fn launcher_codex_preview(
     Json(req): Json<crate::agy_launcher::AgyLaunchRequest>,
 ) -> Response {
     let base_url = launcher_base_url(&headers);
-    let model = normalize_launcher_model(req.model.as_deref(), "responses");
-    match crate::agy_launcher::build_codex_launch_plan(
-        std::path::Path::new(&req.project_dir),
+    let target = resolve_launcher_target(
         &base_url,
+        req.model.as_deref(),
+        "responses",
+        req.cross_pool_auto.unwrap_or(false),
+    );
+    match crate::agy_launcher::build_codex_launch_plan_with_options(
+        std::path::Path::new(&req.project_dir),
+        &target.base_url,
         &app.api_token,
-        model.as_deref(),
+        target.model.as_deref(),
         &req.extra_args,
+        target.auto_split_scope,
     ) {
         Ok(plan) => ([("cache-control", "no-store")], Json(plan)).into_response(),
         Err(err) => error(err),
@@ -2719,12 +3013,19 @@ async fn launcher_codex_launch(
 ) -> Response {
     let base_url = launcher_base_url(&headers);
     let model = normalize_launcher_model(req.model.as_deref(), "responses");
-    let plan = match crate::agy_launcher::build_codex_launch_plan(
-        std::path::Path::new(&req.project_dir),
+    let target = resolve_launcher_target(
         &base_url,
-        &app.api_token,
         model.as_deref(),
+        "responses",
+        req.cross_pool_auto.unwrap_or(false),
+    );
+    let plan = match crate::agy_launcher::build_codex_launch_plan_with_options(
+        std::path::Path::new(&req.project_dir),
+        &target.base_url,
+        &app.api_token,
+        target.model.as_deref(),
         &req.extra_args,
+        target.auto_split_scope,
     ) {
         Ok(plan) => plan,
         Err(err) => return error(err),
@@ -2759,13 +3060,20 @@ async fn launcher_claude_preview(
     Json(req): Json<crate::agy_launcher::AgyLaunchRequest>,
 ) -> Response {
     let base_url = launcher_base_url(&headers);
-    let model = normalize_launcher_model(req.model.as_deref(), "messages");
-    match crate::agy_launcher::build_claude_launch_plan(
-        std::path::Path::new(&req.project_dir),
+    let target = resolve_launcher_target(
         &base_url,
+        req.model.as_deref(),
+        "messages",
+        req.cross_pool_auto.unwrap_or(false),
+    );
+    match crate::agy_launcher::build_claude_launch_plan_with_options(
+        std::path::Path::new(&req.project_dir),
+        &target.base_url,
         &app.api_token,
-        model.as_deref(),
+        target.model.as_deref(),
         &req.extra_args,
+        target.auto_split_scope,
+        target.force_pin_claude_helpers,
     ) {
         Ok(plan) => ([("cache-control", "no-store")], Json(plan)).into_response(),
         Err(err) => error(err),
@@ -2779,12 +3087,20 @@ async fn launcher_claude_launch(
 ) -> Response {
     let base_url = launcher_base_url(&headers);
     let model = normalize_launcher_model(req.model.as_deref(), "messages");
-    let plan = match crate::agy_launcher::build_claude_launch_plan(
-        std::path::Path::new(&req.project_dir),
+    let target = resolve_launcher_target(
         &base_url,
-        &app.api_token,
         model.as_deref(),
+        "messages",
+        req.cross_pool_auto.unwrap_or(false),
+    );
+    let plan = match crate::agy_launcher::build_claude_launch_plan_with_options(
+        std::path::Path::new(&req.project_dir),
+        &target.base_url,
+        &app.api_token,
+        target.model.as_deref(),
         &req.extra_args,
+        target.auto_split_scope,
+        target.force_pin_claude_helpers,
     ) {
         Ok(plan) => plan,
         Err(err) => return error(err),
@@ -3166,6 +3482,8 @@ struct CreateTerminalInput {
     cols: Option<u16>,
     #[serde(default)]
     rows: Option<u16>,
+    #[serde(default)]
+    cross_pool_auto: Option<bool>,
 }
 
 async fn terminal_sessions_create(
@@ -3226,11 +3544,26 @@ async fn terminal_sessions_create(
     }
 
     let base_url = terminal_gateway_base_url(&app, &headers);
+    let expected_wire = match input.tool {
+        TerminalToolKind::Codex => Some("responses"),
+        TerminalToolKind::Claude => Some("messages"),
+        TerminalToolKind::Agy => Some("gemini"),
+        TerminalToolKind::Shell => None,
+    };
+    let launch_override = expected_wire.map(|wire| {
+        resolve_launcher_target(
+            &base_url,
+            input.model_id.as_deref(),
+            wire,
+            input.cross_pool_auto.unwrap_or(false),
+        )
+    });
     let spec = CreateTerminalSpec {
         tool_kind: input.tool,
         cwd: cwd_path,
         title: input.title,
         model_id: input.model_id,
+        launch_override,
         extra_args: input.extra_args,
         cols: input.cols.unwrap_or(DEFAULT_COLS),
         rows: input.rows.unwrap_or(DEFAULT_ROWS),
@@ -3576,9 +3909,18 @@ async fn local_proxy(
     State(app): State<Arc<App>>,
     uri: Uri,
     headers: HeaderMap,
+    scope: Option<axum::Extension<connections::RouteScope>>,
     body: axum::body::Bytes,
 ) -> Response {
-    local_proxy_with_trace(app, uri, headers, body, None).await
+    local_proxy_with_scope_and_trace(
+        app,
+        uri,
+        headers,
+        body,
+        scope.map(|axum::Extension(s)| s),
+        None,
+    )
+    .await
 }
 
 async fn local_proxy_with_trace(
@@ -3588,13 +3930,172 @@ async fn local_proxy_with_trace(
     body: axum::body::Bytes,
     trace: Option<uuid::Uuid>,
 ) -> Response {
+    local_proxy_with_scope_and_trace(app, uri, headers, body, None, trace).await
+}
+
+async fn local_proxy_with_scope_and_trace(
+    app: Arc<App>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+    scope: Option<connections::RouteScope>,
+    trace: Option<uuid::Uuid>,
+) -> Response {
     if app.stopping.load(std::sync::atomic::Ordering::SeqCst) {
         return claude_error(StatusCode::SERVICE_UNAVAILABLE, "workspace is stopping");
     }
     let Ok(request) = serde_json::from_slice::<Value>(&body) else {
         return error("request body must be valid JSON");
     };
-    let model = request["model"].as_str().unwrap_or_default();
+    let model = request["model"].as_str().unwrap_or_default().trim();
+    if let Some(ref route_scope) = scope {
+        if model.is_empty() {
+            return claude_error(StatusCode::BAD_REQUEST, "model is required");
+        }
+        if matches!(route_scope, connections::RouteScope::Auto) {
+            let Some(bare) = route_scope.extract_scoped_bare_model(model).map(str::to_owned) else {
+                return claude_error(
+                    StatusCode::NOT_FOUND,
+                    format!(
+                        "model '{model}' is not available in route scope '{}'",
+                        route_scope.path_prefix()
+                    ),
+                );
+            };
+            // Step 1: owned / free pool FIRST — read saved connections ONCE (fail closed on I/O
+            // error) and check all owned/free sources before EVER considering paid CAT `market_paid`.
+            let auto_target = match connections::resolve_auto_v1_route(&bare, uri.path()) {
+                Ok(target) => target,
+                Err(err) => {
+                    return claude_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("failed to load connections: {err}"),
+                    );
+                }
+            };
+            if matches!(auto_target, Some(connections::AutoV1Target::LocalPooled)) {
+                return connections::proxy_pooled(
+                    app,
+                    &bare,
+                    uri.path(),
+                    Some(&headers),
+                    request,
+                )
+                .await;
+            }
+            // Check configured owned offer aliases (non-CAT) before any paid CAT fallback.
+            let owned_offer_upstream = {
+                let cfg = app.config.read().await;
+                cfg.offers
+                    .iter()
+                    .find(|offer| {
+                        offer.enabled
+                            && offer.provider != "cat_platform"
+                            && offer.model == bare
+                            && connections::is_model_id(&offer.upstream_model)
+                    })
+                    .map(|offer| offer.upstream_model.clone())
+            };
+            if let Some(id) = owned_offer_upstream {
+                return connections::proxy(app, &id, uri.path(), Some(&headers), request).await;
+            }
+            let snapshot = |source: &str, host: Option<String>| crate::state::LocalRecord {
+                model: bare.clone(),
+                source_label: Some(source.to_owned()),
+                endpoint: host,
+                upstream_bytes_out: body.len() as u64,
+                ..Default::default()
+            };
+            let ollama_model = app
+                .ollama_models
+                .read()
+                .await
+                .iter()
+                .find(|entry| entry.id() == bare)
+                .cloned();
+            if let Some(ollama_model) = ollama_model {
+                let record = snapshot(
+                    "Ollama",
+                    crate::ollama::origin(&ollama_model.origin)
+                        .ok()
+                        .map(|url| url.authority().to_owned()),
+                );
+                return connections::trace_response(app, record, trace, async {
+                    crate::ollama::forward(ollama_model, &uri, request)
+                        .await
+                        .map_err(|error| claude_error(StatusCode::BAD_GATEWAY, error))
+                })
+                .await;
+            }
+            if matches!(uri.path(), "/v1/messages" | "/v1/messages/count_tokens") {
+                let cfg = app.config.read().await.clone();
+                let source = match claude_api::source() {
+                    Ok(source) => source,
+                    Err(e) => return claude_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+                };
+                if let Some(source) = source.filter(|source| source.models.iter().any(|id| id == &bare)) {
+                    if source.paused(&cfg) {
+                        return claude_error(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            format!(
+                                "owned Claude API Key source for '{bare}' is currently unavailable; refusing silent fallback to paid CAT"
+                            ),
+                        );
+                    }
+                    let record = snapshot(
+                        "Claude API Key",
+                        source.origin().ok().map(|url| url.authority().to_owned()),
+                    );
+                    return connections::trace_response(app.clone(), record, trace, async {
+                        claude_api::forward(&app, source, uri, headers, body)
+                            .await
+                            .map_err(|error| claude_error(StatusCode::BAD_GATEWAY, error))
+                    })
+                    .await;
+                }
+            }
+            // Check legacy local non-VM accounts before any paid CAT fallback.
+            if !app.vm_workspace {
+                let has_legacy_owned = app
+                    .accounts
+                    .read()
+                    .await
+                    .iter()
+                    .any(|a| a.enabled && a.models.iter().any(|m| m == &bare));
+                if has_legacy_owned {
+                    return local_request(app, uri, request).await;
+                }
+            }
+            if let Some(connections::AutoV1Target::CatSelfFree(id)) = auto_target {
+                return connections::proxy(app, &id, uri.path(), Some(&headers), request).await;
+            }
+            // Step 2: cross-pool to CAT `market_paid` ONLY when `bare` is absent from owned/free pool.
+            if let Some(connections::AutoV1Target::CatMarketPaid(id)) = auto_target {
+                return connections::proxy(app, &id, uri.path(), Some(&headers), request).await;
+            }
+            return claude_error(
+                StatusCode::NOT_FOUND,
+                format!(
+                    "model '{model}' is not available in route scope '{}'",
+                    route_scope.path_prefix()
+                ),
+            );
+        }
+        if let Some(bare) = route_scope.extract_scoped_bare_model(model) {
+            if let Some(id) =
+                connections::resolve_scoped_model_for_path(route_scope, bare, uri.path())
+            {
+                return connections::proxy(app, &id, uri.path(), Some(&headers), request).await;
+            }
+        }
+        return claude_error(
+            StatusCode::NOT_FOUND,
+            format!(
+                "model '{model}' is not available in route scope '{}'",
+                route_scope.path_prefix()
+            ),
+        );
+    }
     let snapshot = |source: &str, host: Option<String>| crate::state::LocalRecord {
         model: model.to_owned(),
         source_label: Some(source.to_owned()),
@@ -4217,6 +4718,7 @@ mod compatibility_tests {
                             model: Some("gpt-5.4".into()),
                             terminal: None,
                             extra_args: vec!["--search".into()],
+                            cross_pool_auto: None,
                         }),
                     )
                     .await;
@@ -4268,6 +4770,7 @@ mod compatibility_tests {
                             model: Some("my/claude-sonnet-4-5".into()),
                             terminal: None,
                             extra_args: vec!["--print".into()],
+                            cross_pool_auto: None,
                         }),
                     )
                     .await;
@@ -4281,7 +4784,7 @@ mod compatibility_tests {
                     let bytes = axum::body::to_bytes(resp.into_body(), 8192).await.unwrap();
                     let plan: crate::agy_launcher::AgyLaunchPlan =
                         serde_json::from_slice(&bytes).unwrap();
-                    assert_eq!(plan.base_url, "http://127.0.0.1:19701");
+                    assert_eq!(plan.base_url, "http://127.0.0.1:19701/r/my");
                     assert!(plan.shell_command.contains(&app.api_token));
                     assert!(plan
                         .shell_command
@@ -4298,15 +4801,80 @@ mod compatibility_tests {
                     assert!(!plan.display_command.contains(&app.api_token));
                     assert!(plan
                         .shell_command
-                        .contains("ANTHROPIC_BASE_URL='http://127.0.0.1:19701'"));
+                        .contains("ANTHROPIC_BASE_URL='http://127.0.0.1:19701/r/my'"));
                     assert!(plan
                         .shell_command
-                        .contains("ANTHROPIC_MODEL='my/claude-sonnet-4-5'"));
+                        .contains("ANTHROPIC_MODEL='claude-sonnet-4-5'"));
                     assert!(plan
                         .shell_command
-                        .contains("claude --model 'my/claude-sonnet-4-5' '--print'"));
+                        .contains("ANTHROPIC_DEFAULT_HAIKU_MODEL='claude-sonnet-4-5'"));
+                    assert!(plan
+                        .shell_command
+                        .contains("ANTHROPIC_SMALL_FAST_MODEL='claude-sonnet-4-5'"));
+                    assert!(plan
+                        .shell_command
+                        .contains("claude --model 'claude-sonnet-4-5' '--print'"));
                 });
         });
+    }
+
+    #[test]
+    fn parse_scoped_path_validates_scopes_and_rejects_traversal_or_unknown() {
+        use crate::connections::RouteScope;
+        assert_eq!(
+            parse_scoped_path("/r/my/v1/responses"),
+            Ok((RouteScope::My, "/v1/responses"))
+        );
+        assert_eq!(
+            parse_scoped_path("/r/cat/v1/chat/completions"),
+            Ok((RouteScope::Cat, "/v1/chat/completions"))
+        );
+        assert_eq!(
+            parse_scoped_path("/r/cat/main/v1/messages"),
+            Ok((RouteScope::CatSlug("main".into()), "/v1/messages"))
+        );
+        assert_eq!(
+            parse_scoped_path("/r/cat/main/my/v1/models"),
+            Ok((RouteScope::CatSlugMy("main".into()), "/v1/models"))
+        );
+        assert_eq!(
+            parse_scoped_path("/r/pin/conn_1/v1beta/models/gemini-2.5-pro:generateContent"),
+            Ok((
+                RouteScope::Pin("conn_1".into()),
+                "/v1beta/models/gemini-2.5-pro:generateContent"
+            ))
+        );
+        for bad in [
+            "/r/pin/../v1/responses",
+            "/r/pin/./v1/responses",
+            "/r/pin/%2e%2e/v1/responses",
+            "/r/pin/a%2Fb/v1/responses",
+            "/r/pin/bad$id/v1/responses",
+            "/r/cat/../v1/responses",
+            "/r/cat/v1/v1/responses",
+            "/r/cat/v1beta/v1/responses",
+            "/r/cat/my/v1/responses",
+        ] {
+            assert_eq!(
+                parse_scoped_path(bad),
+                Err(StatusCode::BAD_REQUEST),
+                "expected 400 for malformed scope path {bad}"
+            );
+        }
+        for not_found in [
+            "/r/unknown/v1/responses",
+            "/r/my/api/status",
+            "/r/my/healthz",
+            "/r/my/v1/unknown",
+            "/r/pin/conn_1/api/status",
+            "/v1/responses",
+        ] {
+            assert_eq!(
+                parse_scoped_path(not_found),
+                Err(StatusCode::NOT_FOUND),
+                "expected 404 for unsupported scoped path {not_found}"
+            );
+        }
     }
 
     #[test]
