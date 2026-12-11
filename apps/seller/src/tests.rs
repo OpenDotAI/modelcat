@@ -12253,11 +12253,10 @@ fn idle_energy_visibility_animations_and_adaptive_polling_guards() {
         "workspace.css must gate circuit-flow stroke-dashoffset repaints to active/warm/pending states only and omit legacy tunnel-sheath/tunnel-dash-flow pipes"
     );
     assert!(
-        workspace_css.contains("will-change: transform;")
-            && workspace_css.contains("will-change: transform, opacity;")
+        workspace_css.contains("will-change: transform, opacity;")
             && workspace_css.contains(":root[data-window-hidden=\"true\"] *")
             && workspace_css.contains("animation: none !important;"),
-        "workspace.css must GPU-hint focused orbit/breath and pause all animations when window is hidden/unfocused"
+        "workspace.css must GPU-hint active core glow and pause all animations when window is hidden/unfocused"
     );
 
     // 5. Connections & terminal timers are gated by visibility and active state
@@ -12290,25 +12289,34 @@ fn overview_topology_is_simplified_and_free_of_middle_dots() {
     let visuals_js = include_str!("../web/visuals.js");
     let workspace_css = include_str!("../web/workspace.css");
 
-    // 1. Simplified single right-side wire + circular lock badge, no legacy double pill pipes
+    // 1. Flagship Bézier hardware stage: organic cubic S-curves + single right-side wire + circular coin badges, no legacy double pill pipes
     assert!(
-        visuals_js.contains("gateway: \"M225 105H386\"")
-            || visuals_js.contains("gateway: 'M225 105H386'"),
-        "visuals.js must connect ModelCat core directly to 本人跨端 with a single right-side wire"
+        (visuals_js.contains("gateway: \"M319 102H442\"")
+            || visuals_js.contains("gateway: 'M319 102H442'"))
+            && (visuals_js.contains("agent: \"M114 37C178 37 178 86 241 86\"")
+                || visuals_js.contains("agent: 'M114 37C178 37 178 86 241 86'"))
+            && visuals_js.contains("mc-wire-online-left")
+            && visuals_js.contains("route-port"),
+        "visuals.js must render organic cubic Bézier S-curves, gradient wire defs, and terminal ports"
     );
     assert!(
-        visuals_js.contains("topology-badge-dot")
+        visuals_js.contains("topology-pill")
+            && visuals_js.contains("topology-stage-grid")
+            && visuals_js.contains("topology-stage-halo")
+            && visuals_js.contains("topology-badge-dot")
             && visuals_js.contains("topology-badge-label")
             && !visuals_js.contains("tunnel-sheath")
             && !visuals_js.contains("tunnel-chevron")
             && !visuals_js.contains("topology-tunnel-overlays"),
-        "visuals.js must render a single minimalist circular lock badge without legacy tunnel sheaths or chevrons"
+        "visuals.js must render sleek horizontal pills, dot-grid/halo stage, and circular coin badges without legacy tunnel sheaths or chevrons"
     );
     assert!(
         workspace_css.contains(".topology-badge-dot")
+            && workspace_css.contains(".topology-stage-grid")
+            && workspace_css.contains(".topology-pill")
             && !workspace_css.contains(".tunnel-sheath")
             && !workspace_css.contains(".tunnel-flow"),
-        "workspace.css must style the circular lock badge and remove dead tunnel-sheath/tunnel-flow rules"
+        "workspace.css must style the flagship hardware stage and remove dead tunnel-sheath/tunnel-flow rules"
     );
 
     // 2. Overview HTML & personal hub renderer must not contain decorative middle dots
@@ -12497,7 +12505,7 @@ fn trial_drawer_embeds_searchable_model_picker_and_removes_middle_dots() {
         "terminal.js must render terminal tab titles with separate spans and zero · middle dot"
     );
 
-    // 5. Overview topology center hub removes redundant ModelCat caption text and uses matte ceramic elevation
+    // 5. Overview topology center hub removes redundant ModelCat caption text and uses sculpted macOS ceramic/obsidian elevation
     let visuals_js = include_str!("../web/visuals.js");
     assert!(
         visuals_js.contains(
@@ -12508,8 +12516,20 @@ fn trial_drawer_embeds_searchable_model_picker_and_removes_middle_dots() {
     assert!(
         workspace_css
             .contains(".topology-panel .topology[data-topology=\"workspace\"] .topology-core")
-            && workspace_css.contains("linear-gradient(180deg, #ffffff 0%, #f7f5f1 100%)")
-            && workspace_css.contains("linear-gradient(180deg, #2b2d30 0%, #252729 100%)"),
-        "workspace.css must apply light and dark matte-ceramic elevation exclusively to the workspace center topology-core"
+            && workspace_css.contains("linear-gradient(165deg, #ffffff 0%, #faf7f2 55%, #f1ebe1 100%)")
+            && workspace_css.contains("linear-gradient(165deg, #34363a 0%, #27292d 60%, #202225 100%)"),
+        "workspace.css must apply sculpted light ceramic and dark obsidian elevation exclusively to the workspace center topology-core"
+    );
+
+    // 6. Connections diagnostics card avoids internal jargon/middle dots and uses consistent 远程访问 terminology
+    assert!(
+        !connections_js.contains("未命中冷却")
+            && !connections_js.contains("· 严格锁")
+            && !connections_js.contains("检测异常 · ")
+            && !connections_js.contains("私有桥接（已开）")
+            && connections_js.contains("远程已开")
+            && connections_js.contains("开放远程")
+            && connections_js.contains("远程调用 ID"),
+        "connections.js must omit 严格锁/未命中冷却/middle dots in diagnostics and use 远程已开/开放远程/远程调用 ID terminology"
     );
 }

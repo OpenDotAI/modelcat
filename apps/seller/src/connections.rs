@@ -6769,6 +6769,27 @@ pub(crate) struct TestConnectionInput {
     pub(crate) ip_probe_url: Option<String>,
 }
 
+fn pick_probe_model(
+    conn: &Connection,
+    explicit_model: Option<&str>,
+    pricing: Option<&crate::pricing::Catalog>,
+) -> Option<String> {
+    if let Some(explicit) = explicit_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_start_matches("models/").to_owned())
+    {
+        return Some(explicit);
+    }
+    if let (Some(provider), Some(catalog)) = (conn.official_catalog_provider(), pricing) {
+        let filtered = catalog.filter_and_sort_official_models(provider, conn.models.clone());
+        if let Some(first) = filtered.into_iter().next() {
+            return Some(first);
+        }
+    }
+    conn.models.first().cloned()
+}
+
 /// Single-account targeted diagnostic probe (`POST /api/connections/:id/test`).
 /// Bypasses `ConnectionPool` rotation, strictly uses `app.proxy_clients.client_for`
 /// (fail-closed, AB-2), optionally probes egress IP, verifies token/project, and
@@ -6813,13 +6834,16 @@ pub(crate) async fn test_connection(
     let egress_mode = egress_mode_str(&conn.network_policy.mode);
     let strict_egress_lock = conn.network_policy.strict_egress_lock;
 
-    let mut model_tested = input
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.trim_start_matches("models/").to_owned())
-        .or_else(|| conn.models.first().cloned());
+    let pricing_catalog = if conn.official_catalog_provider().is_some() {
+        Some(crate::pricing::ensure_hydrated(&app).await)
+    } else {
+        None
+    };
+    let mut model_tested = pick_probe_model(
+        &conn,
+        input.model.as_deref(),
+        pricing_catalog.as_ref(),
+    );
 
     let acct_state = app.connection_pool.account_state(&conn.id);
     let mut cooldown_until: Option<i64> = acct_state.as_ref().and_then(|a| {
@@ -7353,9 +7377,10 @@ pub(crate) async fn test_connection(
                             ok = true;
                             status = "healthy";
                         } else if matches!(code, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                            let parsed = gemini::format_gemini_probe_error(code, &body_bytes, &conn.key);
                             token_valid = Some(false);
                             status = "auth_expired";
-                            error_msg = Some(format!("Gemini API 拒绝密钥（HTTP {}）", code.as_u16()));
+                            error_msg = Some(parsed.message);
                         } else if code == StatusCode::TOO_MANY_REQUESTS {
                             status = "rate_limited";
                             let now_after = crate::state::now();
@@ -7369,8 +7394,14 @@ pub(crate) async fn test_connection(
                             }
                             error_msg = Some("Gemini API 限流（HTTP 429）".into());
                         } else {
-                            status = "upstream_error";
-                            error_msg = Some(format!("Gemini API 返回 HTTP {}", code.as_u16()));
+                            let parsed = gemini::format_gemini_probe_error(code, &body_bytes, &conn.key);
+                            if parsed.is_invalid_key {
+                                token_valid = Some(false);
+                                status = "auth_expired";
+                            } else {
+                                status = "upstream_error";
+                            }
+                            error_msg = Some(parsed.message);
                         }
                     }
                     Err(err) => {
@@ -9969,5 +10000,96 @@ mod tests {
             official_anthropic.official_catalog_provider(),
             Some("anthropic")
         );
+    }
+
+    #[test]
+    fn gemini_probe_model_uses_curated_ssot_model_and_parses_google_400_safely() {
+        let pricing_bytes = serde_json::to_vec(&json!({
+            "currency": "USD",
+            "models": [
+                {
+                    "model": "gemini-4-neon",
+                    "release_date": "2026-11-18",
+                    "official": {
+                        "provider": "google",
+                        "input_micros_per_m": 3000000,
+                        "output_micros_per_m": 15000000,
+                        "release_date": "2026-11-18"
+                    }
+                },
+                {
+                    "model": "gemini-2.5-flash",
+                    "release_date": "2025-06-17",
+                    "official": {
+                        "provider": "google",
+                        "input_micros_per_m": 300000,
+                        "output_micros_per_m": 1200000,
+                        "release_date": "2025-06-17"
+                    }
+                }
+            ]
+        }))
+        .unwrap();
+        let catalog = crate::pricing::Catalog::parse_cat_pricing(&pricing_bytes).unwrap();
+
+        let conn = Connection {
+            id: "gem-legacy".into(),
+            label: "Gemini 官方 API".into(),
+            base: "https://generativelanguage.googleapis.com".into(),
+            protocol: Protocol::GeminiApiKey,
+            models: vec![
+                "antigravity-preview-05-2026".into(),
+                "lyria-3-clip-preview".into(),
+                "gemini-2.5-flash".into(),
+                "gemini-4-neon".into(),
+            ],
+            key: "AIzaSySecretTestKey123".into(),
+            oauth: None,
+            antigravity: None,
+            claude_oauth: None,
+            network_policy: AccountNetworkPolicy::default(),
+            enabled: true,
+            private_bridge_enabled: false,
+            cat_models: vec![],
+            cat_key_mode: CatKeyMode::Global,
+        };
+
+        // Must skip stale antigravity-preview-05-2026 and pick newest curated chat model
+        assert_eq!(
+            pick_probe_model(&conn, None, Some(&catalog)).as_deref(),
+            Some("gemini-4-neon")
+        );
+        // Explicit override still takes precedence
+        assert_eq!(
+            pick_probe_model(&conn, Some("models/gemini-2.5-flash"), Some(&catalog)).as_deref(),
+            Some("gemini-2.5-flash")
+        );
+
+        // Safe bounded Google HTTP 400 parsing & API key redaction
+        let invalid_key_body = br#"{"error":{"code":400,"message":"API key not valid.","details":[{"reason":"API_KEY_INVALID"}]}}"#;
+        let parsed_invalid =
+            gemini::format_gemini_probe_error(StatusCode::BAD_REQUEST, invalid_key_body, &conn.key);
+        assert!(parsed_invalid.is_invalid_key);
+        assert!(parsed_invalid.message.contains("Gemini API Key 无效"));
+
+        let region_body = br#"{"error":{"code":400,"message":"User location is not supported for the API use."}}"#;
+        let parsed_region =
+            gemini::format_gemini_probe_error(StatusCode::BAD_REQUEST, region_body, &conn.key);
+        assert!(!parsed_region.is_invalid_key);
+        assert!(parsed_region.message.contains("地域限制"));
+
+        let detail_body = format!(
+            r#"{{"error":{{"code":400,"message":"Model antigravity-preview-05-2026 not supported for key {}"}}}}"#,
+            conn.key
+        );
+        let parsed_detail = gemini::format_gemini_probe_error(
+            StatusCode::BAD_REQUEST,
+            detail_body.as_bytes(),
+            &conn.key,
+        );
+        assert!(!parsed_detail.is_invalid_key);
+        assert!(parsed_detail.message.starts_with("Gemini API 返回 HTTP 400："));
+        assert!(!parsed_detail.message.contains(&conn.key));
+        assert!(parsed_detail.message.contains("[REDACTED]"));
     }
 }

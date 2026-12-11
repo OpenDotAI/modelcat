@@ -39,8 +39,21 @@ fn sanitize_gemini_error_message(raw: &str, secret_key: &str) -> String {
     }
 }
 
-fn format_gemini_discover_error(status: StatusCode, body: &[u8], secret_key: &str) -> String {
-    let parsed = serde_json::from_slice::<Value>(body).ok();
+pub(crate) struct GeminiParsedError {
+    pub(crate) message: String,
+    pub(crate) is_invalid_key: bool,
+}
+
+fn parse_gemini_error(
+    status: StatusCode,
+    body: &[u8],
+    secret_key: &str,
+    with_msg_prefix: &str,
+    auth_fallback: &str,
+    generic_fallback: &str,
+) -> GeminiParsedError {
+    let bounded = &body[..body.len().min(MAX_GEMINI_ERROR_BYTES)];
+    let parsed = serde_json::from_slice::<Value>(bounded).ok();
     let error_obj = parsed.as_ref().and_then(|v| v.get("error"));
     let raw_message = error_obj
         .and_then(|e| e.get("message"))
@@ -62,21 +75,62 @@ fn format_gemini_discover_error(status: StatusCode, body: &[u8], secret_key: &st
         .unwrap_or(false);
 
     if has_invalid_key_reason || raw_message_lower.contains("api key not valid") {
-        return "Gemini API Key 无效，请检查是否复制完整或已在 Google AI Studio 启用。".to_owned();
+        return GeminiParsedError {
+            message: "Gemini API Key 无效，请检查是否复制完整或已在 Google AI Studio 启用。"
+                .to_owned(),
+            is_invalid_key: true,
+        };
     }
     if raw_message_lower.contains("user location is not supported") {
-        return "当前网络出口地区暂不支持 Gemini API（Google 返回地域限制），请切换其他合规区域或代理。"
-            .to_owned();
+        return GeminiParsedError {
+            message: "当前网络出口地区暂不支持 Gemini API（Google 返回地域限制），请切换其他合规区域或代理。"
+                .to_owned(),
+            is_invalid_key: false,
+        };
     }
 
     let safe_msg = sanitize_gemini_error_message(raw_message, secret_key);
     if !safe_msg.is_empty() {
-        return format!("读取 Gemini 模型列表失败（HTTP {}）：{safe_msg}", status.as_u16());
+        return GeminiParsedError {
+            message: format!("{with_msg_prefix}：{safe_msg}"),
+            is_invalid_key: false,
+        };
     }
     if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-        return "Gemini API 拒绝了该 API Key。请检查密钥是否有效及权限是否正确。".to_owned();
+        return GeminiParsedError {
+            message: auth_fallback.to_owned(),
+            is_invalid_key: true,
+        };
     }
-    format!("读取 Gemini 模型列表失败（HTTP {}）", status.as_u16())
+    GeminiParsedError {
+        message: generic_fallback.to_owned(),
+        is_invalid_key: false,
+    }
+}
+
+fn format_gemini_discover_error(status: StatusCode, body: &[u8], secret_key: &str) -> String {
+    let code = status.as_u16();
+    let prefix = format!("读取 Gemini 模型列表失败（HTTP {code}）");
+    parse_gemini_error(
+        status,
+        body,
+        secret_key,
+        &prefix,
+        "Gemini API 拒绝了该 API Key。请检查密钥是否有效及权限是否正确。",
+        &prefix,
+    )
+    .message
+}
+
+pub(crate) fn format_gemini_probe_error(
+    status: StatusCode,
+    body: &[u8],
+    secret_key: &str,
+) -> GeminiParsedError {
+    let code = status.as_u16();
+    let prefix = format!("Gemini API 返回 HTTP {code}");
+    let auth_fallback = format!("Gemini API 拒绝密钥（HTTP {code}）");
+    parse_gemini_error(status, body, secret_key, &prefix, &auth_fallback, &prefix)
 }
 
 /// Validate and normalize a Gemini API Key base URL.

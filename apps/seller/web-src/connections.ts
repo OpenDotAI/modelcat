@@ -593,12 +593,36 @@ declare const inDesktop: boolean | undefined;
     }
   }
 
-  function renderDiagnosticsBox(connectionId: string): HTMLDivElement | null {
+  function formatDiagnosticsEgress(
+    r: ConnectionTestResult,
+    connection?: ExtendedConnectionItem
+  ): string {
+    if (r.egress_mode === 'cat_relay') {
+      const policyRegion =
+        connection?.network_policy?.mode === 'cat_relay' ? connection.network_policy.region : '';
+      const rawProxy = r.egress_proxy || '';
+      const regionMatch = /\(([a-zA-Z]{2,8})\)\s*$/.exec(rawProxy);
+      const regionCode = policyRegion || (regionMatch ? regionMatch[1] : '');
+      const regionLabel = regionCode ? formatCatRegion(regionCode) : '';
+      return regionLabel ? regionLabel + ' 固定出口' : 'CAT 固定出口';
+    }
+    if (r.egress_proxy) {
+      return r.egress_proxy.replace(/\s*·\s*/g, ' ').trim();
+    }
+    return r.egress_mode === 'direct'
+      ? '强制直连'
+      : r.egress_mode === 'dedicated_proxy'
+        ? '自定义代理'
+        : '跟随系统';
+  }
+
+  function renderDiagnosticsBox(connection: ExtendedConnectionItem): HTMLDivElement | null {
+    const connectionId = connection.id;
     if (testingConnections.has(connectionId)) {
       const box = document.createElement('div');
       box.className = 'connection-diagnostics';
       box.dataset.state = 'pending';
-      box.append(node('p', '正在通过该账号出口策略执行定向测试（出口 IP · 令牌 · 首字延迟）…'));
+      box.append(node('p', '正在测试账号连通性（出口 IP、密钥与首字延迟）…'));
       return box;
     }
     const entry = testResults.get(connectionId);
@@ -631,7 +655,12 @@ declare const inDesktop: boolean | undefined;
     const meta = testStatusMeta(r.status, r.ok);
     box.dataset.state = meta.state;
 
-    const badge = node('span', (r.ok ? '测试通过 · ' : '检测异常 · ') + meta.label);
+    const badgeText = r.ok
+      ? '测试通过'
+      : meta.label && meta.label !== '上游错误'
+        ? '测试失败（' + meta.label + '）'
+        : '测试失败';
+    const badge = node('span', badgeText);
     badge.className = 'diagnostics-badge';
     badge.dataset.state = meta.state;
 
@@ -648,18 +677,8 @@ declare const inDesktop: boolean | undefined;
         '出口 IP',
         r.egress_ip + (r.proxy_latency_ms != null ? ' (' + duration(r.proxy_latency_ms) + ')' : ''),
       ]);
-    } else if (r.egress_proxy) {
-      items.push(['出口代理', r.egress_proxy + (r.strict_egress_lock ? ' · 严格锁' : '')]);
     } else {
-      const modeLabel =
-        r.egress_mode === 'direct'
-          ? '强制直连'
-          : r.egress_mode === 'cat_relay'
-            ? 'CAT 托管'
-            : r.egress_mode === 'dedicated_proxy'
-              ? '自定义代理'
-              : '跟随系统';
-      items.push(['出口模式', modeLabel]);
+      items.push(['网络出口', formatDiagnosticsEgress(r, connection)]);
     }
     items.push([
       '首字延迟 (TTFT)',
@@ -667,17 +686,24 @@ declare const inDesktop: boolean | undefined;
     ]);
     items.push([
       'HTTP 状态',
-      r.http_status != null ? 'HTTP ' + r.http_status + ' · ' + meta.label : meta.label,
+      r.http_status != null
+        ? r.ok
+          ? '正常 (' + r.http_status + ')'
+          : 'HTTP ' + r.http_status
+        : r.ok
+          ? '正常'
+          : meta.label,
     ]);
-    items.push([
-      '冷却状态',
-      r.cooldown_until || r.retry_after_secs
-        ? '命中冷却（剩余 ' +
-          (r.retry_after_secs ||
-            Math.max(1, (r.cooldown_until ?? 0) - Math.floor(Date.now() / 1000))) +
-          's）'
-        : '未命中冷却',
-    ]);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const remainingCooldown =
+      typeof r.retry_after_secs === 'number' && r.retry_after_secs > 0
+        ? r.retry_after_secs
+        : typeof r.cooldown_until === 'number' && r.cooldown_until > nowSec
+          ? Math.max(1, r.cooldown_until - nowSec)
+          : 0;
+    if (remainingCooldown > 0) {
+      items.push(['限流冷却', '冷却中（约 ' + remainingCooldown + 's 后恢复）']);
+    }
     if (r.model_tested) items.push(['测试模型', r.model_tested]);
     if (r.project) items.push(['托管项目', r.project]);
 
@@ -951,7 +977,7 @@ declare const inDesktop: boolean | undefined;
         confirmChange(
           connection.label +
             ' 测试通过' +
-            (result.ttft_ms != null ? ' · TTFT ' + duration(result.ttft_ms) : '')
+            (result.ttft_ms != null ? '（首字延迟 ' + duration(result.ttft_ms) + '）' : '')
         );
       }
       if (isCatPlatform(connection) && connection.enabled !== false) {
@@ -1188,38 +1214,41 @@ declare const inDesktop: boolean | undefined;
         if (privateModels.length > 0) {
           const primary = privateModels[0];
           const extra = privateModels.length - 1;
-          const defaultLabel = '复制 ' + primary;
           let copyResetTimer = 0;
           const copyPill = node('button', '');
           copyPill.type = 'button';
           copyPill.className = 'meta-chip-private-copy';
-          const copyText = node('span', defaultLabel);
+          const copyPrefix = node('span', '远程调用 ID');
+          copyPrefix.className = 'meta-chip-copy-prefix';
+          const copyText = node('span', primary);
           copyText.className = 'meta-chip-copy-text';
-          copyPill.append(copyText);
+          copyPill.append(copyPrefix, copyText);
           window.modelcatVisuals?.setIcon(copyPill, 'copy');
           copyPill.title =
             extra > 0
-              ? '点击复制私有调用名 ' +
+              ? '点击复制远程调用 ID ' +
                 primary +
-                '\n全部私有模型（' +
+                '\n全部远程调用 ID（' +
                 privateModels.length +
                 ' 个）：\n' +
                 privateModels.join('\n')
-              : '点击复制私有调用名 ' + primary;
-          copyPill.setAttribute('aria-label', '复制私有模型名 ' + primary);
+              : '点击复制远程调用 ID ' + primary;
+          copyPill.setAttribute('aria-label', '复制远程调用 ID ' + primary);
           copyPill.addEventListener('click', async (event) => {
             event.stopPropagation();
             const copied = await copyTextWithFallback(primary);
             if (copied) {
               window.clearTimeout(copyResetTimer);
               copyPill.dataset.copied = 'true';
-              copyText.textContent = '已复制 ' + primary;
+              copyPrefix.textContent = '已复制';
+              copyText.textContent = primary;
               window.modelcatVisuals?.setIcon(copyPill, 'check');
-              confirmChange('已复制私有模型名 ' + primary);
+              confirmChange('已复制远程调用 ID ' + primary);
               copyResetTimer = window.setTimeout(() => {
                 if (!copyPill.isConnected) return;
                 delete copyPill.dataset.copied;
-                copyText.textContent = defaultLabel;
+                copyPrefix.textContent = '远程调用 ID';
+                copyText.textContent = primary;
                 window.modelcatVisuals?.setIcon(copyPill, 'copy');
               }, 2000);
             } else {
@@ -1272,10 +1301,10 @@ declare const inDesktop: boolean | undefined;
         const bridgeEligible = connection.private_bridge_eligible !== false;
         const bridgeOn = Boolean(connection.private_bridge_enabled) && bridgeEligible;
         const bridgeBtn = button(
-          bridgeOn ? '私有桥接（已开）' : bridgeEligible ? '私有桥接' : '私有桥接（受限）',
+          bridgeOn ? '远程已开' : bridgeEligible ? '开放远程' : '远程受限',
           () =>
             void run(bridgeBtn, feedback, async () => {
-              if (!api?.put) throw new Error('当前客户端不支持私有桥接切换');
+              if (!api?.put) throw new Error('当前客户端不支持远程访问切换');
               const nextEnabled = !bridgeOn;
               await api.put('/api/connections/' + connection.id + '/private-bridge', {
                 enabled: nextEnabled,
@@ -1283,8 +1312,7 @@ declare const inDesktop: boolean | undefined;
               await refreshAsync();
               onCatRelayConfigChangedCb?.({ kind: 'bridge' });
               confirmChange(
-                connection.label +
-                  (nextEnabled ? ' 已开启私有桥接（独占通道）' : ' 已关闭私有桥接')
+                connection.label + (nextEnabled ? ' 已开启远程访问' : ' 已关闭远程访问')
               );
             }),
           'link'
@@ -1295,9 +1323,11 @@ declare const inDesktop: boolean | undefined;
           bridgeBtn.disabled = true;
           bridgeBtn.title =
             connection.private_bridge_ineligible_reason ||
-            '此连接指向防回环受限地址，禁止开启私有桥接';
+            '此连接指向防回环受限地址，暂不支持开启远程访问';
         } else {
-          bridgeBtn.title = '私有桥接（独占通道）：允许通过你的专属端点跨端自用（$0 Token）';
+          bridgeBtn.title = bridgeOn
+            ? '已映射到你的 CAT 账号，可在其他设备通过下方远程调用 ID 使用本连接，不扣余额；点击关闭'
+            : '开启后可在其他设备通过你的 CAT 账号远程调用本连接，不扣余额';
         }
         toolbar.append(bridgeBtn);
       }
@@ -1411,7 +1441,7 @@ declare const inDesktop: boolean | undefined;
 
       header.append(main, toolbar);
 
-      const diagBox = renderDiagnosticsBox(connection.id);
+      const diagBox = renderDiagnosticsBox(connection);
 
       const content = document.createElement('div');
       content.className = 'connection-expanded';
