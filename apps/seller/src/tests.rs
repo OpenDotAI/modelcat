@@ -12238,8 +12238,9 @@ fn idle_energy_visibility_animations_and_adaptive_polling_guards() {
     assert!(
         !workspace_css.contains("[data-topology=\"workspace\"][data-visible=\"true\"][data-activity=\"idle\"] [data-wire][data-state=\"online\"] .route-trail")
             && workspace_css.contains("[data-topology=\"workspace\"][data-visible=\"true\"][data-workspace=\"online\"]:is([data-activity=\"warm\"], [data-activity=\"active\"])")
-            && workspace_css.contains("[data-topology=\"workspace\"][data-visible=\"true\"]:is([data-gateway=\"ok\"], [data-gateway=\"active\"]):is([data-activity=\"warm\"], [data-activity=\"active\"]) .tunnel-flow"),
-        "workspace.css must gate circuit-flow and tunnel-dash-flow stroke-dashoffset repaints to active/warm/pending states only"
+            && !workspace_css.contains("tunnel-dash-flow")
+            && !workspace_css.contains("tunnel-sheath"),
+        "workspace.css must gate circuit-flow stroke-dashoffset repaints to active/warm/pending states only and omit legacy tunnel-sheath/tunnel-dash-flow pipes"
     );
     assert!(
         workspace_css.contains("will-change: transform;")
@@ -12270,5 +12271,69 @@ fn idle_energy_visibility_animations_and_adaptive_polling_guards() {
     assert!(
         gateway_rs.contains("Duration::from_secs(30)"),
         "gateway.rs must use longer idle wait when unbound"
+    );
+}
+
+#[test]
+fn overview_topology_is_simplified_and_free_of_middle_dots() {
+    let index_html = include_str!("../web/index.html");
+    let visuals_js = include_str!("../web/visuals.js");
+    let workspace_css = include_str!("../web/workspace.css");
+
+    // 1. Simplified single right-side wire + circular lock badge, no legacy double pill pipes
+    assert!(
+        visuals_js.contains("gateway: \"M225 105H386\"")
+            || visuals_js.contains("gateway: 'M225 105H386'"),
+        "visuals.js must connect ModelCat core directly to 本人跨端 with a single right-side wire"
+    );
+    assert!(
+        visuals_js.contains("topology-badge-dot")
+            && visuals_js.contains("topology-badge-label")
+            && !visuals_js.contains("tunnel-sheath")
+            && !visuals_js.contains("tunnel-chevron")
+            && !visuals_js.contains("topology-tunnel-overlays"),
+        "visuals.js must render a single minimalist circular lock badge without legacy tunnel sheaths or chevrons"
+    );
+    assert!(
+        workspace_css.contains(".topology-badge-dot")
+            && !workspace_css.contains(".tunnel-sheath")
+            && !workspace_css.contains(".tunnel-flow"),
+        "workspace.css must style the circular lock badge and remove dead tunnel-sheath/tunnel-flow rules"
+    );
+
+    // 2. Overview HTML & personal hub renderer must not contain decorative middle dots
+    let overview_start = index_html
+        .find("<div class=\"overview\" data-tab-pane=\"overview\">")
+        .expect("overview pane must exist");
+    let overview_end = index_html
+        .find("<section class=\"connections-panel\" data-tab-pane=\"models\"")
+        .expect("models pane must follow overview");
+    let overview_html = &index_html[overview_start..overview_end];
+    assert!(
+        !overview_html.contains('·'),
+        "overview static HTML must not contain decorative · middle dots"
+    );
+    assert!(
+        overview_html.contains("上游模型调用")
+            && !overview_html.contains("上游模型 · 调用")
+            && overview_html.contains("跨端远程调用，不扣余额")
+            && !overview_html.contains("跨端远程调用 · 不扣余额"),
+        "overview HTML must use clean spacing/punctuation instead of middle dots"
+    );
+
+    let hub_start = index_html
+        .find("function renderPersonalHub(s)")
+        .expect("renderPersonalHub must exist");
+    let hub_end = index_html
+        .find("function renderWorkspaceRuntime()")
+        .expect("renderWorkspaceRuntime must follow renderPersonalHub");
+    let hub_js = &index_html[hub_start..hub_end];
+    assert!(
+        !hub_js.contains('·'),
+        "renderPersonalHub must not emit decorative · middle dots"
+    );
+    assert!(
+        !index_html.contains("'远程访问 · '"),
+        "overview header badge must not contain decorative · middle dots"
     );
 }

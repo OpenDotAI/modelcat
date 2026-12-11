@@ -41,7 +41,7 @@
     });
 })();
 </script>
-<link rel="stylesheet" href="workspace.css?v=ux38">
+<link rel="stylesheet" href="workspace.css?v=ux39">
 <link rel="stylesheet" href="vendor/xterm/xterm.css?v=1">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <script>
@@ -114,7 +114,7 @@ window.modelcatApiUrl = (path) => {
                 <output id="hub-connections-badge" class="state-badge" data-state="idle">检查中</output>
             </span>
             <strong class="personal-hub-card-value" id="hub-connections-value">—</strong>
-            <p class="personal-hub-card-desc" id="hub-connections-summary">OAuth · API Key · CAT · 本地模型</p>
+            <p class="personal-hub-card-desc" id="hub-connections-summary">OAuth、API Key、CAT、本地模型</p>
         </button>
 
         <button type="button" class="personal-hub-card" id="hub-card-egress">
@@ -132,7 +132,7 @@ window.modelcatApiUrl = (path) => {
                 <output id="hub-bridge-badge" class="state-badge" data-state="idle">未绑定</output>
             </span>
             <strong class="personal-hub-card-value" id="hub-bridge-value">—</strong>
-            <p class="personal-hub-card-desc" id="hub-bridge-summary">跨端远程调用 · 不扣余额</p>
+            <p class="personal-hub-card-desc" id="hub-bridge-summary">跨端远程调用，不扣余额</p>
         </button>
 
         <button type="button" class="personal-hub-card" id="hub-card-wallet">
@@ -189,7 +189,7 @@ window.modelcatApiUrl = (path) => {
                 <thead><tr><th scope="col">统计范围</th><th scope="col">接收</th><th scope="col">发送</th></tr></thead>
                 <tbody>
                     <tr><th scope="row" title="ModelCat 与加密隧道之间的累计流量">远程访问</th><td id="total-gw-in">—</td><td id="total-gw-out">—</td></tr>
-                    <tr><th scope="row" title="ModelCat 与上游模型服务（OpenAI / Google / 本地模型等）的最近调用流量">上游模型 · 调用</th><td id="total-up-in">—</td><td id="total-up-out">—</td></tr>
+                    <tr><th scope="row" title="ModelCat 与上游模型服务（OpenAI / Google / 本地模型等）的最近调用流量">上游模型调用</th><td id="total-up-in">—</td><td id="total-up-out">—</td></tr>
                 </tbody>
             </table>
             <table id="token-totals" hidden>
@@ -1312,7 +1312,7 @@ window.modelcatApiUrl = (path) => {
 
 <script src="drawer.js?v=ux3"></script>
 <script src="request-history.js?v=ux9"></script>
-<script src="visuals.js?v=ux8"></script>
+<script src="visuals.js?v=ux9"></script>
 <script src="connections.js?v=ux24"></script>
 <script src="launcher.js?v=ux16"></script>
 <script src="vendor/xterm/xterm.js?v=1"></script>
@@ -1737,6 +1737,19 @@ function countBridgedModels(s) {
     return total;
 }
 
+function setHubSpacedPair(el, items, className) {
+    if (!el) return;
+    const pair = document.createElement('span');
+    pair.className = className;
+    items.forEach((text, idx) => {
+        if (idx > 0) pair.append(document.createTextNode(' '));
+        const part = document.createElement('span');
+        part.textContent = text;
+        pair.append(part);
+    });
+    el.replaceChildren(pair);
+}
+
 function renderPersonalHub(s) {
     const visuals = window.modelcatVisuals;
     const connBadge = $('#hub-connections-badge');
@@ -1762,18 +1775,18 @@ function renderPersonalHub(s) {
         if (connSummary) connSummary.textContent = '请检查本地或远程节点连接';
     } else if (enabledConns.length > 0 && modelCount > 0) {
         visuals?.stateBadge?.(connBadge, 'online', '正常');
-        if (connVal) connVal.textContent = `${enabledConns.length} 连接 · ${modelCount} 模型`;
+        setHubSpacedPair(connVal, [`${enabledConns.length} 连接`, `${modelCount} 模型`], 'hub-value-pair');
         const names = enabledConns.map(c => String(c?.label || '').trim()).filter(Boolean);
-        const namePreview = names.length > 3 ? names.slice(0, 3).join(' · ') + ' 等' : names.join(' · ');
+        const namePreview = names.length > 3 ? names.slice(0, 3).join('、') + ' 等' : names.join('、');
         if (connSummary) connSummary.textContent = namePreview || '已在启动器就绪';
     } else if (conns.length > 0) {
         visuals?.stateBadge?.(connBadge, 'pending', '待检查');
-        if (connVal) connVal.textContent = `${conns.length} 连接 · 0 模型`;
+        setHubSpacedPair(connVal, [`${conns.length} 连接`, '0 模型'], 'hub-value-pair');
         if (connSummary) connSummary.textContent = '前往检查授权或刷新模型';
     } else {
         visuals?.stateBadge?.(connBadge, 'idle', '未配置');
         if (connVal) connVal.textContent = '尚未添加';
-        if (connSummary) connSummary.textContent = 'OAuth · API Key · CAT · Ollama';
+        if (connSummary) connSummary.textContent = 'OAuth、API Key、CAT、Ollama';
     }
 
     const relayCfg = catRelaySettingsState;
@@ -1832,20 +1845,20 @@ function renderPersonalHub(s) {
     if (!s) {
         visuals?.stateBadge?.(bridgeBadge, 'offline', '暂不可用');
         if (bridgeVal) bridgeVal.textContent = '暂不可用';
-        if (bridgeSummary) bridgeSummary.textContent = '跨端远程调用 · 不扣余额';
+        if (bridgeSummary) bridgeSummary.textContent = '跨端远程调用，不扣余额';
     } else if (!bound) {
         visuals?.stateBadge?.(bridgeBadge, 'idle', '未绑定');
         if (bridgeVal) bridgeVal.textContent = '未绑定';
-        if (bridgeSummary) bridgeSummary.textContent = '跨端远程调用 · 不扣余额';
+        if (bridgeSummary) bridgeSummary.textContent = '跨端远程调用，不扣余额';
     } else if (bridgePaused) {
         visuals?.stateBadge?.(bridgeBadge, 'paused', '已暂停');
         if (bridgeVal) bridgeVal.textContent = '已暂停';
-        if (bridgeSummary) bridgeSummary.textContent = '跨端远程调用 · 不扣余额';
+        if (bridgeSummary) bridgeSummary.textContent = '跨端远程调用，不扣余额';
     } else {
         const gwOnline = s?.runtime?.connection === 'online';
         visuals?.stateBadge?.(bridgeBadge, gwOnline ? 'online' : 'pending', gwOnline ? '运行中' : (gatewayNames[s?.runtime?.connection] || '连接中'));
         if (bridgeVal) bridgeVal.textContent = bridgeConnCount > 0 ? `${bridgeConnCount} 连接已开启` : '运行中';
-        if (bridgeSummary) bridgeSummary.textContent = '跨端远程调用 · 不扣余额';
+        if (bridgeSummary) bridgeSummary.textContent = '跨端远程调用，不扣余额';
     }
 
     const wallet = catAccountSummary;
@@ -1869,7 +1882,10 @@ function renderPersonalHub(s) {
         if (typeof wallet.used_usd === 'number' && Number.isFinite(wallet.used_usd)) {
             parts.push('已消费 ' + formatCatBalanceAmount(wallet.used_usd, cur));
         }
-        if (walletSummary) walletSummary.textContent = parts.length ? parts.join('，') : '固定出口与 CAT 云端模型';
+        if (walletSummary) {
+            if (parts.length > 1) setHubSpacedPair(walletSummary, parts, 'hub-desc-pair');
+            else walletSummary.textContent = parts[0] || '固定出口与 CAT 云端模型';
+        }
     } else {
         visuals?.stateBadge?.(walletBadge, 'pending', '查询失败');
         if (walletVal) walletVal.textContent = '暂不可用';
@@ -1924,7 +1940,7 @@ function renderWorkspaceRuntime() {
         vmWorkspace: Boolean(s?.vm_workspace)
     });
     visuals.stateBadge($('#topology-status'), workspaceState, healthText(workspaceRunning, '运行中', '已停止'));
-    visuals.stateBadge($('#connection'), gatewayState, '远程访问 · ' + gateway);
+    visuals.stateBadge($('#connection'), gatewayState, '远程访问 ' + gateway);
 
     const hasModel = Boolean(s?.local_models?.length);
     const next = $('#workspace-next');

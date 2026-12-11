@@ -1181,7 +1181,7 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
 .topology-panel [data-wire]:is([data-state="online"], [data-state="pending"]) .route-track { stroke: var(--wire); opacity: .68; }
 .topology-panel .topology-core::after { border-color: var(--core-edge); }
 .topology[data-topology="workspace"] { aspect-ratio: 450 / 226; min-height: 178px; }
-[data-topology="workspace"] .topology-core { left: 39.333%; top: var(--core-y); width: 18%; }
+[data-topology="workspace"] .topology-core { left: 50%; top: var(--core-y); width: 18%; }
 [data-topology="workspace"] .topology-node {
     left: var(--node-x);
     top: var(--node-y);
@@ -1217,7 +1217,6 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
 [data-topology="workspace"] [data-wire="localModel"] { --phase: -1.15s; }
 [data-topology="workspace"] [data-wire="cloud"] { --phase: -2.05s; }
 [data-topology="workspace"] [data-wire="gateway"] { --phase: -2.9s; }
-[data-topology="workspace"] [data-wire="subscriber"] { --phase: -3.65s; }
 [data-topology="workspace"] { container-type: inline-size; }
 [data-topology="workspace"] .topology-wires { z-index: 1; }
 [data-topology="workspace"] .topology-core,
@@ -1230,12 +1229,12 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
     z-index: 0;
     pointer-events: none;
     overflow: hidden;
-    -webkit-mask-image: radial-gradient(ellipse 64% 74% at 39.333% 46.46%, #000 0%, #000 40%, rgba(0, 0, 0, 0.36) 68%, transparent 96%);
-    mask-image: radial-gradient(ellipse 64% 74% at 39.333% 46.46%, #000 0%, #000 40%, rgba(0, 0, 0, 0.36) 68%, transparent 96%);
+    -webkit-mask-image: radial-gradient(ellipse 64% 74% at 50% 46.46%, #000 0%, #000 40%, rgba(0, 0, 0, 0.36) 68%, transparent 96%);
+    mask-image: radial-gradient(ellipse 64% 74% at 50% 46.46%, #000 0%, #000 40%, rgba(0, 0, 0, 0.36) 68%, transparent 96%);
 }
 .topology-astro {
     position: absolute;
-    left: 39.333%;
+    left: 50%;
     top: 46.46%;
     width: 78%;
     aspect-ratio: 1;
@@ -1287,109 +1286,63 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
 }
 .supply-arrows { stroke: var(--muted); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 
-/* Encrypted Dedicated Tunnel & Outbound Egress Shield in Workspace Topology */
-[data-topology="workspace"] .tunnel-sheath {
-    fill: color-mix(in srgb, var(--muted) 7%, transparent);
-    stroke: color-mix(in srgb, var(--muted) 38%, var(--border));
-    stroke-width: 1.05;
-    stroke-dasharray: 3.5 3;
-    transition: fill 260ms ease, stroke 260ms ease, stroke-dasharray 260ms ease, opacity 260ms ease;
+/* Minimalist Encrypted Tunnel Circular Lock Badge & Outbound Egress Shield */
+[data-topology="workspace"] .topology-badge {
+    width: clamp(1.18rem, 4.44cqw, 1.38rem);
+    display: grid;
+    place-items: center;
 }
-[data-topology="workspace"] .tunnel-sheath--secondary {
-    opacity: .72;
+[data-topology="workspace"] .topology-badge::before {
+    content: "";
+    position: absolute;
+    inset: -10px -20px -24px;
 }
-[data-topology="workspace"] .tunnel-flow {
-    stroke: transparent;
-    stroke-width: 1.4;
-    stroke-linecap: round;
-    stroke-dasharray: 4 7;
-    opacity: 0;
-    transition: opacity 260ms ease, stroke 260ms ease;
+[data-topology="workspace"] .topology-badge-dot {
+    display: grid;
+    place-items: center;
+    width: 100%;
+    aspect-ratio: 1;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--muted) 42%, var(--border));
+    background: var(--summary-paper, var(--surface));
+    color: var(--muted);
+    transition: border-color 220ms ease, background-color 220ms ease, color 220ms ease;
 }
-[data-topology="workspace"] .tunnel-chevron {
-    stroke: color-mix(in srgb, var(--muted) 72%, var(--border));
-    stroke-width: 1.5;
-    stroke-linecap: round;
-    stroke-linejoin: round;
-    transition: stroke 260ms ease;
+[data-topology="workspace"] .topology-badge-dot .glyph {
+    width: 56%;
+    height: 56%;
+    stroke-width: 1.9;
 }
-[data-topology="workspace"] .tunnel-lock-bg {
-    fill: var(--summary-paper, var(--surface));
-    stroke: color-mix(in srgb, var(--muted) 42%, var(--border));
-    stroke-width: 1.05;
-    transition: fill 260ms ease, stroke 260ms ease;
+[data-topology="workspace"] .topology-badge[data-state="pending"] .topology-badge-dot {
+    color: var(--pending);
+    border-color: color-mix(in srgb, var(--pending) 58%, var(--border));
+    background: color-mix(in srgb, var(--pending) 10%, var(--summary-paper, var(--surface)));
 }
-[data-topology="workspace"] .tunnel-lock-shackle,
-[data-topology="workspace"] .tunnel-lock-body {
-    fill: none;
-    stroke: var(--muted);
-    stroke-width: 1.25;
-    stroke-linecap: round;
-    stroke-linejoin: round;
-    transition: stroke 260ms ease, fill 260ms ease;
+[data-topology="workspace"] .topology-badge[data-state="online"] .topology-badge-dot {
+    color: var(--signal);
+    border-color: color-mix(in srgb, var(--signal) 52%, var(--border));
+    background: color-mix(in srgb, var(--signal) 12%, var(--summary-paper, var(--surface)));
 }
-[data-topology="workspace"] .tunnel-lock-dot {
-    fill: var(--muted);
-    transition: fill 260ms ease;
+.topology-panel button.topology-badge:hover .topology-badge-dot {
+    border-color: var(--accent);
 }
-[data-topology="workspace"][data-gateway="pending"] .tunnel-sheath {
-    fill: color-mix(in srgb, var(--pending) 9%, transparent);
-    stroke: color-mix(in srgb, var(--pending) 55%, var(--border));
+.topology-panel button.topology-badge:focus-visible .topology-badge-dot {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
 }
-[data-topology="workspace"][data-gateway="pending"] .tunnel-lock-bg {
-    stroke: color-mix(in srgb, var(--pending) 60%, var(--border));
+[data-topology="workspace"] .topology-badge > .topology-badge-label {
+    position: absolute;
+    top: calc(100% + .34rem);
+    left: 50%;
+    transform: translateX(-50%);
+    font-size: .72rem;
+    color: var(--muted);
+    line-height: 1.25;
+    white-space: nowrap;
+    transition: color 160ms ease;
 }
-[data-topology="workspace"][data-gateway="pending"] .tunnel-lock-shackle,
-[data-topology="workspace"][data-gateway="pending"] .tunnel-lock-body {
-    stroke: var(--pending);
-}
-[data-topology="workspace"][data-gateway="pending"] .tunnel-lock-dot {
-    fill: var(--pending);
-}
-[data-topology="workspace"]:is([data-gateway="ok"], [data-gateway="active"]) .tunnel-sheath {
-    fill: color-mix(in srgb, var(--signal) 10%, transparent);
-    stroke: color-mix(in srgb, var(--signal) 48%, var(--border));
-    stroke-dasharray: none;
-    opacity: 1;
-}
-[data-topology="workspace"]:is([data-gateway="ok"], [data-gateway="active"]) .tunnel-sheath--secondary {
-    fill: color-mix(in srgb, var(--signal) 7%, transparent);
-    stroke: color-mix(in srgb, var(--signal) 36%, var(--border));
-    opacity: .92;
-}
-[data-topology="workspace"]:is([data-gateway="ok"], [data-gateway="active"]) .tunnel-flow {
-    stroke: color-mix(in srgb, var(--signal) 76%, transparent);
-    opacity: .72;
-}
-[data-topology="workspace"]:is([data-gateway="ok"], [data-gateway="active"]) .tunnel-chevron {
-    stroke: var(--signal);
-}
-[data-topology="workspace"]:is([data-gateway="ok"], [data-gateway="active"]) .tunnel-lock-bg {
-    fill: color-mix(in srgb, var(--signal) 13%, var(--summary-paper, var(--surface)));
-    stroke: color-mix(in srgb, var(--signal) 62%, var(--border));
-}
-[data-topology="workspace"]:is([data-gateway="ok"], [data-gateway="active"]) .tunnel-lock-shackle {
-    stroke: var(--signal);
-}
-[data-topology="workspace"]:is([data-gateway="ok"], [data-gateway="active"]) .tunnel-lock-body {
-    fill: color-mix(in srgb, var(--signal) 22%, transparent);
-    stroke: var(--signal);
-}
-[data-topology="workspace"]:is([data-gateway="ok"], [data-gateway="active"]) .tunnel-lock-dot {
-    fill: var(--signal);
-}
-@media (prefers-reduced-motion: no-preference) {
-    [data-topology="workspace"][data-visible="true"]:is([data-gateway="ok"], [data-gateway="active"]):is([data-activity="warm"], [data-activity="active"]) .tunnel-flow,
-    [data-topology="workspace"][data-visible="true"][data-gateway="active"] .tunnel-flow {
-        animation: tunnel-dash-flow 1.8s linear infinite;
-    }
-    [data-topology="workspace"][data-visible="true"][data-gateway="active"] .tunnel-flow {
-        animation-duration: .95s;
-    }
-}
-@keyframes tunnel-dash-flow {
-    from { stroke-dashoffset: 22; }
-    to { stroke-dashoffset: 0; }
+.topology-panel button.topology-badge:hover > .topology-badge-label {
+    color: var(--ink);
 }
 
 /* Outbound 固定出口 IP shield badge on 云端 LLM wire */
@@ -1455,7 +1408,7 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
 }
 
 /* Semantic Traffic-Reactive Light Pulses & Core Accretion Glow */
-[data-topology="workspace"] [data-wire][data-state="idle"] .route-track {
+[data-topology="workspace"] [data-wire]:is([data-state="idle"], [data-state="paused"], [data-state="offline"]) .route-track {
     stroke-dasharray: 2.2 3.5;
     opacity: .62;
 }
@@ -1556,7 +1509,6 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
 @media (prefers-reduced-motion: reduce) {
     .topology[data-visible="true"] [data-wire] :is(.route-trail, .route-light),
     .topology[data-visible="true"] .topology-core::after,
-    .topology[data-visible="true"] .tunnel-flow,
     .astro-ring-outer,
     .astro-ring-inner {
         animation: none !important;
@@ -8845,6 +8797,11 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     margin-top: 2px;
     letter-spacing: -.01em;
 }
+.personal-hub-card-value .hub-value-pair {
+    display: inline-flex;
+    align-items: baseline;
+    gap: .58em;
+}
 .personal-hub-card-desc {
     font-size: 12px;
     line-height: 1.4;
@@ -8852,6 +8809,11 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+}
+.personal-hub-card-desc .hub-desc-pair {
+    display: inline-flex;
+    align-items: baseline;
+    gap: .75em;
 }
 
 /* --- 3. 请求记录 (#history-page): Uniform 32px controls, 40px tabular rows --- */
