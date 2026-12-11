@@ -220,6 +220,7 @@ export interface EgressTrafficModel {
 export interface HostCatAccountSummary extends HostLocalCatBridgeInput {
     configured?: boolean;
     gateway_url?: string | null;
+    display_name?: string | null;
     currency?: string | null;
     balance_ok?: boolean;
     balance_usd?: number | null;

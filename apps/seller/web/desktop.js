@@ -3669,7 +3669,7 @@
             const selfFree = summary.preferences_ok && Number.isFinite(summary.self_free_count) ? Number(summary.self_free_count) : 0;
             const marketPaid = summary.preferences_ok && Number.isFinite(summary.market_paid_count) ? Number(summary.market_paid_count) : 0;
             const totalModels = selfFree + marketPaid;
-            const msg = totalModels > 0 ? "✓ CAT 账号已连接 · 已同步 " + totalModels + " 个可用模型" : "✓ CAT 账号已连接";
+            const msg = totalModels > 0 ? "✓ CAT 账号已连接，已同步 " + totalModels + " 个可用模型" : "✓ CAT 账号已连接";
             const actions = [
               {
                 label: "前往启动器 →",
@@ -3701,7 +3701,7 @@
           const [probe] = await Promise.all([regionsPromise, profilePromise, summaryPromise, proxyPromise]);
           if (probe?.ok) {
             const count = Array.isArray(probe.regions) ? probe.regions.length : 0;
-            setHostCatRelaySaveStatus("✓ 已保存并验证通过 · 发现 " + count + " 个在线区域", "ok");
+            setHostCatRelaySaveStatus("✓ 已保存并验证通过，发现 " + count + " 个在线区域", "ok");
           } else {
             const reason = probe?.error || "无法连通 CAT 网关";
             setHostCatRelaySaveStatus("已保存，但鉴权校验失败：" + reason, "error");
@@ -3977,9 +3977,19 @@
       optinLink.href = resolveHostCatProfileUrl(gatewayUrl);
     }
   }
+  function extractSidebarCatMonogram(displayName) {
+    const trimmed = displayName.trim();
+    if (!trimmed) return "";
+    const first = Array.from(trimmed)[0] || "";
+    if (!first) return "";
+    return /^[a-z]$/.test(first) ? first.toUpperCase() : first;
+  }
   function renderSidebarCatPill() {
     const pill = byId("sidebar-cat-pill");
     if (!pill) return;
+    const avatarEl = pill.querySelector(".sidebar-cat-avatar");
+    const monogramEl = pill.querySelector(".sidebar-cat-monogram");
+    const iconEl = pill.querySelector(".sidebar-cat-icon");
     const labelEl = pill.querySelector(".sidebar-cat-label");
     const valueEl = pill.querySelector(".sidebar-cat-value");
     const footerEl = pill.closest(".sidebar-footer");
@@ -4002,7 +4012,26 @@
         pill.tabIndex = -1;
       }
     };
-    if (labelEl) labelEl.textContent = "CAT";
+    const setIdentity = (rawDisplayName) => {
+      const cleanName = typeof rawDisplayName === "string" ? rawDisplayName.trim() : "";
+      const monogram = extractSidebarCatMonogram(cleanName);
+      if (avatarEl) {
+        avatarEl.dataset.mode = monogram ? "monogram" : "icon";
+      }
+      if (monogramEl) {
+        monogramEl.textContent = monogram;
+        monogramEl.hidden = !monogram;
+      }
+      if (iconEl) {
+        if (monogram) iconEl.setAttribute("hidden", "");
+        else iconEl.removeAttribute("hidden");
+      }
+      if (labelEl) {
+        labelEl.textContent = cleanName || "CAT";
+      }
+      return cleanName;
+    };
+    setIdentity("");
     if (!online) {
       pill.dataset.state = "offline";
       setInteractive(false);
@@ -4013,6 +4042,7 @@
     }
     const summary = hostCatAccountSummary;
     if (summary?.configured) {
+      const displayName = setIdentity(summary.display_name);
       const currency = String(summary.currency || "USD").trim() || "USD";
       if (summary.balance_ok) {
         const balanceUsd = typeof summary.balance_usd === "number" && Number.isFinite(summary.balance_usd) ? summary.balance_usd : null;
@@ -4021,29 +4051,30 @@
         if (eff !== null) {
           const compact = formatCompactCatBalance(eff, currency);
           const exact = formatHostCatBalanceAmount(eff, currency);
-          const detailLabel = balanceUsd !== null && remainingUsd !== null && remainingUsd < balanceUsd - 5e-3 ? "CAT 可用额度：" + exact + "（账户余额 " + formatHostCatBalanceAmount(balanceUsd, currency) + "，当前 Key 限额 " + formatHostCatBalanceAmount(remainingUsd, currency) + "），点击查看与充值" : "CAT 账号可用余额：" + exact + "，点击查看与充值";
+          const detailLabel = balanceUsd !== null && remainingUsd !== null && remainingUsd < balanceUsd - 5e-3 ? (displayName ? displayName + "\n" : "") + "CAT 可用额度：" + exact + "（账户余额 " + formatHostCatBalanceAmount(balanceUsd, currency) + "，当前 Key 限额 " + formatHostCatBalanceAmount(remainingUsd, currency) + "），点击查看与充值" : displayName ? displayName + "  可用余额 " + exact + "，点击查看与充值" : "CAT 账号可用余额：" + exact + "，点击查看与充值";
           pill.dataset.state = "connected";
           setInteractive(true);
-          if (labelEl) labelEl.textContent = "CAT";
           if (valueEl) valueEl.textContent = compact;
           pill.title = detailLabel;
           pill.setAttribute("aria-label", detailLabel);
           return;
         }
         if (summary.unlimited) {
+          const detailLabel = displayName ? displayName + "  可用余额不限额，点击查看设置" : "CAT 账号可用余额：不限额，点击查看设置";
           pill.dataset.state = "connected";
           setInteractive(true);
           if (valueEl) valueEl.textContent = "不限额";
-          pill.title = "CAT 账号可用余额：不限额，点击查看设置";
-          pill.setAttribute("aria-label", "CAT 账号可用余额：不限额，点击查看设置");
+          pill.title = detailLabel;
+          pill.setAttribute("aria-label", detailLabel);
           return;
         }
       }
+      const warnLabel = displayName ? displayName + "  余额暂不可用，点击查看设置" : "CAT 账号余额暂不可用，点击查看设置";
       pill.dataset.state = "warn";
       setInteractive(true);
       if (valueEl) valueEl.textContent = "暂不可用";
-      pill.title = "CAT 账号余额暂不可用，点击查看设置";
-      pill.setAttribute("aria-label", "CAT 账号余额暂不可用，点击查看设置");
+      pill.title = warnLabel;
+      pill.setAttribute("aria-label", warnLabel);
       return;
     }
     if (hasHostCatBuyerKey() && (!summary || hostCatAccountBusy)) {
@@ -4304,6 +4335,7 @@
     }
   }
   function resetHostCatAccountWalletDom(balanceText = "尚未读取", subhintText = "", collapseEmpty = false) {
+    const accountNameEl = byId("host-cat-account-name");
     const balanceEl = byId("host-cat-account-balance");
     const rechargedEl = byId("host-cat-wallet-recharged");
     const usedEl = byId("host-cat-wallet-used");
@@ -4313,6 +4345,10 @@
     const pillEl = byId("host-cat-account-fallback-pill");
     const optinLink = byId("host-cat-billing-optin-link");
     const subhint = byId("host-cat-account-subhint");
+    if (accountNameEl) {
+      accountNameEl.textContent = "";
+      accountNameEl.hidden = true;
+    }
     if (balanceEl) {
       balanceEl.textContent = balanceText;
       balanceEl.dataset.tone = "muted";
@@ -4395,6 +4431,7 @@
   }
   function renderHostCatAccountSummary(summary) {
     hostCatAccountSummary = summary || null;
+    const accountNameEl = byId("host-cat-account-name");
     const balanceEl = byId("host-cat-account-balance");
     const rechargedEl = byId("host-cat-wallet-recharged");
     const usedEl = byId("host-cat-wallet-used");
@@ -4410,6 +4447,10 @@
     const bridgeToggle = byId("host-private-bridge-toggle");
     const bindStatus = byId("host-node-binding-status");
     if (!summary) {
+      if (accountNameEl) {
+        accountNameEl.textContent = "";
+        accountNameEl.hidden = true;
+      }
       setHostCatWalletCollapsed(false);
       if (balanceEl) {
         balanceEl.textContent = "无法读取";
@@ -4443,6 +4484,10 @@
     const gw = String(summary.gateway_url || "").trim().replace(/\/+$/, "");
     updateHostCatPortalLinks((hostCatRelayDirty ? byId("host-cat-relay-gateway-input")?.value?.trim() : "") || gw);
     if (!summary.configured) {
+      if (accountNameEl) {
+        accountNameEl.textContent = "";
+        accountNameEl.hidden = true;
+      }
       setHostCatWalletCollapsed(true, "配置 CAT API Key 后可同步可用余额与消费记录");
       if (pillEl) {
         pillEl.replaceChildren();
@@ -4458,6 +4503,16 @@
       return;
     }
     setHostCatWalletCollapsed(false);
+    if (accountNameEl) {
+      const cleanDisplayName = typeof summary.display_name === "string" ? summary.display_name.trim() : "";
+      accountNameEl.textContent = cleanDisplayName;
+      accountNameEl.hidden = !cleanDisplayName;
+      if (cleanDisplayName) {
+        accountNameEl.title = "CAT 账号：" + cleanDisplayName;
+      } else {
+        accountNameEl.removeAttribute("title");
+      }
+    }
     if (balanceEl) {
       if (summary.balance_ok) {
         const eff = resolveEffectiveCatBalance(summary);
@@ -4527,7 +4582,7 @@
       const balanceUsd = typeof summary.balance_usd === "number" && Number.isFinite(summary.balance_usd) ? summary.balance_usd : null;
       const remainingUsd = typeof summary.remaining_usd === "number" && Number.isFinite(summary.remaining_usd) ? summary.remaining_usd : null;
       if (balanceUsd !== null && remainingUsd !== null && remainingUsd < balanceUsd - 5e-3) {
-        subhint.textContent = "账户余额 " + formatHostCatBalanceAmount(balanceUsd, currency) + " · 当前 Key 限额 " + formatHostCatBalanceAmount(remainingUsd, currency);
+        subhint.textContent = "账户余额 " + formatHostCatBalanceAmount(balanceUsd, currency) + "，当前 Key 限额 " + formatHostCatBalanceAmount(remainingUsd, currency);
         subhint.hidden = false;
       } else {
         subhint.textContent = "";

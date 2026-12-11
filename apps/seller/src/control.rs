@@ -1289,6 +1289,7 @@ async fn cat_platform_account_summary(
     Json(json!({
         "configured": configured,
         "gateway_url": gateway_url,
+        "display_name": remote.display_name,
         "balance_ok": remote.balance_ok,
         "balance_usd": remote.balance_usd,
         "remaining_usd": remote.remaining_usd,

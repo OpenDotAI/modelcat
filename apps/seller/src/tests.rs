@@ -6869,6 +6869,7 @@ fn cat_platform_account_summary_covers_global_override_isolation_and_bridge_stat
                                 return StatusCode::UNAUTHORIZED.into_response();
                             }
                             Json(json!({
+                                "display_name": "  chaos  ",
                                 "currency": "USD",
                                 "balance_usd": 18.75,
                                 "remaining": 12.5,
@@ -7092,6 +7093,7 @@ fn cat_platform_account_summary_covers_global_override_isolation_and_bridge_stat
             let v1: Value = serde_json::from_str(&raw1).unwrap();
             assert_eq!(v1["configured"], json!(false));
             assert_eq!(v1["gateway_url"], json!(gw_a_origin));
+            assert_eq!(v1["display_name"], json!(null));
             assert_eq!(v1["balance_ok"], json!(false));
             assert_eq!(v1["preferences_ok"], json!(false));
             assert_eq!(v1["bound"], json!(true));
@@ -7150,6 +7152,7 @@ fn cat_platform_account_summary_covers_global_override_isolation_and_bridge_stat
             assert!(!raw2.contains("secret-node-only-do-not-leak"));
             let v2: Value = serde_json::from_str(&raw2).unwrap();
             assert_eq!(v2["configured"], json!(true));
+            assert_eq!(v2["display_name"], json!("chaos"));
             assert_eq!(v2["balance_ok"], json!(true));
             assert_eq!(v2["balance_usd"], json!(18.75));
             assert_eq!(v2["remaining_usd"], json!(12.5));
@@ -7195,6 +7198,7 @@ fn cat_platform_account_summary_covers_global_override_isolation_and_bridge_stat
             let v3: Value = serde_json::from_str(&raw3).unwrap();
             assert_eq!(v3["configured"], json!(true));
             assert_eq!(v3["gateway_url"], json!(gw_b_origin));
+            assert_eq!(v3["display_name"], json!(null));
             assert_eq!(v3["balance_ok"], json!(true));
             assert_eq!(v3["used_usd"], json!(null));
             assert_eq!(v3["total_recharged_usd"], json!(null));
@@ -8157,9 +8161,15 @@ fn sidebar_cat_pill_guards_overflow_and_formats_compact_balances() {
     assert!(
         navigation_js.contains("sidebar-footer-row")
             && navigation_js.contains("sidebar-cat-avatar")
+            && navigation_js.contains("sidebar-cat-icon")
             && navigation_js.contains("sidebar-settings-btn")
             && navigation_js.contains("sidebar-update-dot"),
-        "navigation.js must render single-row compact sidebar footer with avatar, settings icon button, and update dot"
+        "navigation.js must render single-row compact sidebar footer with avatar, fallback icon, settings icon button, and update dot"
+    );
+    assert!(
+        !navigation_js.contains("monogram.textContent = \"C\"")
+            && !navigation_js.contains("monogram.textContent = 'C'"),
+        "navigation.js must not hardcode redundant 'C' monogram next to 'CAT'"
     );
 
     let footer_row_block = workspace_css
@@ -8178,14 +8188,18 @@ fn sidebar_cat_pill_guards_overflow_and_formats_compact_balances() {
         .nth(1)
         .and_then(|rest| rest.split('}').next())
         .expect("workspace.css must define .sidebar-cat-label");
-    assert!(
-        label_block.contains("flex-shrink: 0;"),
-        ".sidebar-cat-label must never shrink under long balances"
-    );
-    assert!(
-        label_block.contains("white-space: nowrap;"),
-        ".sidebar-cat-label must stay single-line"
-    );
+    for required_rule in [
+        "flex: 1 1 auto;",
+        "min-width: 0;",
+        "overflow: hidden;",
+        "text-overflow: ellipsis;",
+        "white-space: nowrap;",
+    ] {
+        assert!(
+            label_block.contains(required_rule),
+            ".sidebar-cat-label missing truncation guard {required_rule:?}"
+        );
+    }
 
     let value_block = workspace_css
         .split(".sidebar-cat-value {")
@@ -8193,15 +8207,14 @@ fn sidebar_cat_pill_guards_overflow_and_formats_compact_balances() {
         .and_then(|rest| rest.split('}').next())
         .expect("workspace.css must define .sidebar-cat-value");
     for required_rule in [
-        "min-width: 0;",
-        "overflow: hidden;",
-        "text-overflow: ellipsis;",
+        "flex: 0 0 auto;",
+        "flex-shrink: 0;",
         "white-space: nowrap;",
         "font-variant-numeric: tabular-nums;",
     ] {
         assert!(
             value_block.contains(required_rule),
-            ".sidebar-cat-value missing overflow guard {required_rule:?}"
+            ".sidebar-cat-value missing unclipped balance rule {required_rule:?}"
         );
     }
 
@@ -8236,9 +8249,12 @@ fn sidebar_cat_pill_guards_overflow_and_formats_compact_balances() {
         })
         .expect("desktop.js must define renderSidebarCatPill");
     assert!(
-        pill_fn.contains("labelEl.textContent = 'CAT'")
-            || pill_fn.contains("labelEl.textContent = \"CAT\""),
-        "connected sidebar balance pill must use crisp 'CAT' label"
+        pill_fn.contains("summary.display_name"),
+        "renderSidebarCatPill must propagate summary.display_name"
+    );
+    assert!(
+        pill_fn.contains("extractSidebarCatMonogram"),
+        "renderSidebarCatPill must derive monogram from display_name"
     );
     assert!(
         pill_fn.contains("pill.title = detailLabel;"),
@@ -8247,6 +8263,15 @@ fn sidebar_cat_pill_guards_overflow_and_formats_compact_balances() {
     assert!(
         pill_fn.contains("formatHostCatBalanceAmount(eff, currency)"),
         "connected sidebar balance pill tooltip must format exact balance"
+    );
+    assert!(
+        !workspace_css.contains(".cat-model-badge + .cat-model-badge::before"),
+        "expanded CAT model badges must use clean gap spacing without middle-dot pseudo-elements"
+    );
+    let connections_js = include_str!("../web/connections.js");
+    assert!(
+        !connections_js.contains("$0 Token（仅流量费）"),
+        "expanded CAT self-free model rows must omit repetitive '$0 Token（仅流量费）' copy"
     );
 }
 
@@ -9005,6 +9030,36 @@ fn parse_cat_platform_remote_summary_counts_only_online_routable_models() {
         malformed.models.is_none(),
         "non-array self_free:null must not produce an empty catalog"
     );
+}
+
+#[test]
+fn parse_cat_platform_remote_summary_extracts_trimmed_display_name() {
+    use serde_json::json;
+
+    let named = crate::connections::parse_cat_platform_remote_summary(
+        Some(&json!({"display_name": "  chaos  ", "balance_usd": 4.6, "currency": "USD"})),
+        None,
+    );
+    assert_eq!(named.display_name.as_deref(), Some("chaos"));
+    assert!(named.balance_ok);
+
+    let cjk = crate::connections::parse_cat_platform_remote_summary(
+        Some(&json!({"display_name": " 小明 ", "balance_usd": 999.99})),
+        None,
+    );
+    assert_eq!(cjk.display_name.as_deref(), Some("小明"));
+
+    let blank = crate::connections::parse_cat_platform_remote_summary(
+        Some(&json!({"display_name": "   ", "balance_usd": 1.0})),
+        None,
+    );
+    assert_eq!(blank.display_name, None);
+
+    let omitted = crate::connections::parse_cat_platform_remote_summary(
+        Some(&json!({"balance_usd": 1.0})),
+        None,
+    );
+    assert_eq!(omitted.display_name, None);
 }
 
 #[test]

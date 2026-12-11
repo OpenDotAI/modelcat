@@ -445,6 +445,7 @@ pub(crate) fn cat_platform_summary_client(origin: &str) -> Result<Client> {
 
 #[derive(Debug, Default)]
 pub(crate) struct CatPlatformRemoteSummary {
+    pub(crate) display_name: Option<String>,
     pub(crate) balance_ok: bool,
     pub(crate) balance_usd: Option<f64>,
     pub(crate) remaining_usd: Option<f64>,
@@ -481,6 +482,11 @@ fn parse_finite_f64(v: &Value, key: &str) -> Option<f64> {
     v.get(key).and_then(Value::as_f64).filter(|n| n.is_finite())
 }
 
+fn parse_non_empty_string(v: &Value, key: &str) -> Option<String> {
+    let trimmed = v.get(key).and_then(Value::as_str)?.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 fn parse_valid_currency(v: &Value) -> Option<String> {
     let raw = v.get("currency").and_then(Value::as_str)?.trim();
     if (1..=12).contains(&raw.len()) && raw.bytes().all(|b| b.is_ascii_uppercase()) {
@@ -510,6 +516,7 @@ pub(crate) fn parse_cat_platform_remote_summary(
 
     let mut balance_currency: Option<String> = None;
     if let Some(v) = balance_json.filter(|v| v.is_object()) {
+        summary.display_name = parse_non_empty_string(v, "display_name");
         summary.balance_usd =
             parse_finite_f64(v, "balance_usd").or_else(|| parse_finite_f64(v, "total_available"));
         summary.remaining_usd =
@@ -528,6 +535,9 @@ pub(crate) fn parse_cat_platform_remote_summary(
 
     let mut models_currency: Option<String> = None;
     if let Some(v) = models_json.filter(|v| v.is_object()) {
+        if summary.display_name.is_none() {
+            summary.display_name = parse_non_empty_string(v, "display_name");
+        }
         summary.allow_paid_fallback = v.get("allow_paid_fallback").and_then(Value::as_bool);
         summary.preferences_ok = summary.allow_paid_fallback.is_some();
         if v.get("self_free").is_some_and(Value::is_array)

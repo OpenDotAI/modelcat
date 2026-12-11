@@ -1545,10 +1545,10 @@
         badge.textContent = stats.issues + " 异常 / 冷却";
       } else if (stats.issues > 0) {
         badge.dataset.tone = "warn";
-        badge.textContent = stats.healthy + " 可用 · " + stats.issues + (stats.authFailed > 0 ? " 异常" : " 冷却");
+        badge.textContent = stats.healthy + " 可用 / " + stats.issues + (stats.authFailed > 0 ? " 异常" : " 冷却");
       } else if (pooledItems.some((i) => i.count > 1)) {
         badge.dataset.tone = "ok";
-        badge.textContent = stats.healthy + " 健康 · 多号池切换";
+        badge.textContent = stats.healthy + " 健康（多号池切换）";
       } else if (stats.catCount > 0 && stats.oauthCount === 0 && stats.apiCount === 0) {
         badge.dataset.tone = "ok";
         badge.textContent = stats.catSelfFreeCount > 0 ? "CAT 私有 $0 就绪" : "CAT 平台就绪";
@@ -1651,7 +1651,7 @@
       }
       if (pooledItems.length) {
         const group = document.createElement("optgroup");
-        group.label = pooledItems.some((i) => i.count > 1) ? "本地号池 / 官方 API（推荐 · 429 自动切换）" : "本地号池 / 官方 API";
+        group.label = pooledItems.some((i) => i.count > 1) ? "本地号池 / 官方 API（推荐，429 自动切换）" : "本地号池 / 官方 API";
         for (const item of pooledItems) {
           allValues.add(item.value);
           group.append(makeModelOption(item));

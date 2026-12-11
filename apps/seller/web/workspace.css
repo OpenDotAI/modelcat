@@ -465,6 +465,17 @@ button.destructive { color: var(--danger); }
     letter-spacing: -.01em;
     user-select: none;
 }
+.sidebar-cat-icon {
+    width: 12px;
+    height: 12px;
+    display: block;
+    color: var(--ink-tertiary);
+    flex: none;
+}
+.sidebar-cat-pill[data-state="connected"] .sidebar-cat-avatar[data-mode="monogram"] {
+    background: color-mix(in srgb, var(--signal) 12%, var(--sidebar));
+    color: var(--ink);
+}
 .sidebar-cat-dot {
     position: absolute;
     right: -1px;
@@ -502,18 +513,18 @@ button.destructive { color: var(--danger); }
     overflow: hidden;
 }
 .sidebar-cat-label {
-    font-size: 12.5px;
-    font-weight: 560;
-    color: var(--ink);
-    flex: 0 0 auto;
-    flex-shrink: 0;
-    white-space: nowrap;
-}
-.sidebar-cat-value {
-    flex: 0 1 auto;
+    flex: 1 1 auto;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12.5px;
+    font-weight: 560;
+    color: var(--ink);
+}
+.sidebar-cat-value {
+    flex: 0 0 auto;
+    flex-shrink: 0;
     text-align: end;
     font-size: 12px;
     font-variant-numeric: tabular-nums;
@@ -7029,6 +7040,24 @@ pre.update-notes-box {
 .cat-account-pill[hidden] {
     display: none;
 }
+.cat-account-name {
+    display: inline-flex;
+    align-items: center;
+    max-width: 180px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    padding: 1px 7px;
+    border-radius: 99px;
+    background: color-mix(in srgb, var(--ink) 6%, var(--surface));
+    color: var(--muted);
+    font-size: 11.5px;
+    font-weight: 540;
+    line-height: 1.45;
+}
+.cat-account-name[hidden] {
+    display: none;
+}
 .cat-portal-link {
     display: inline-flex;
     align-items: center;
@@ -8429,42 +8458,60 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     }
 }
 
-/* Expanded CAT model list — restrained inline metadata instead of colored pill walls */
+/* Expanded CAT model list — crisp spaced inline metadata, zero middle dots */
 .cat-model-badges {
     display: inline-flex;
     align-items: center;
     flex-wrap: wrap;
-    gap: 0;
+    gap: 4px 8px;
 }
 .cat-model-badge {
+    display: inline-flex;
+    align-items: center;
     padding: 0;
     border: 0;
     border-radius: 0;
     background: transparent;
     font-size: 12px;
     font-weight: 450;
+    line-height: 1.4;
     color: var(--ink-tertiary);
     font-variant-numeric: tabular-nums;
-}
-.cat-model-badge + .cat-model-badge::before {
-    content: "·";
-    margin-inline: 6px;
-    color: var(--ink-tertiary);
-    opacity: .65;
-}
-.cat-model-badge[data-kind="online"] {
-    color: var(--signal);
-    background: transparent;
-    border: 0;
+    white-space: nowrap;
 }
 .cat-model-badge[data-kind="self-free"] {
+    padding: 1px 7px;
+    border-radius: 99px;
+    font-size: 11.5px;
+    font-weight: 540;
     color: var(--signal);
-    background: transparent;
+    background: color-mix(in srgb, var(--signal) 10%, transparent);
     border: 0;
 }
 .cat-model-badge[data-kind="market-paid"] {
+    padding: 1px 7px;
+    border-radius: 99px;
+    font-size: 11.5px;
+    font-weight: 540;
+    color: var(--gold);
+    background: color-mix(in srgb, var(--gold) 12%, transparent);
+    border: 0;
+}
+.cat-model-badge[data-kind="rate"] {
     color: var(--muted);
-    background: transparent;
+    font-weight: 500;
+}
+.cat-model-badge[data-kind="wire"] {
+    color: var(--ink-tertiary);
+    font-weight: 450;
+}
+.cat-model-badge[data-kind="offline"] {
+    padding: 1px 6px;
+    border-radius: 99px;
+    font-size: 11.5px;
+    font-weight: 520;
+    color: var(--ink-tertiary);
+    background: color-mix(in srgb, var(--ink) 6%, transparent);
     border: 0;
 }
 
@@ -9091,11 +9138,6 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     font-variant-numeric: tabular-nums;
     color: var(--muted);
     white-space: nowrap;
-}
-.launcher-rate-pill::before {
-    content: "·";
-    margin-inline-end: 6px;
-    color: var(--ink-tertiary);
 }
 .cat-summary-link {
     display: inline-flex;

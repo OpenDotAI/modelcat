@@ -357,7 +357,7 @@ declare const inDesktop: boolean | undefined;
       if (!Number.isFinite(until)) continue;
       const rem = until - nowSec;
       if (rem > 0) {
-        badge.textContent = '冷却中 · ' + rem + 's';
+        badge.textContent = '冷却中 ' + rem + 's';
       } else {
         badge.textContent = '可重试';
         badge.dataset.state = 'pending';
@@ -680,7 +680,7 @@ declare const inDesktop: boolean | undefined;
               formatCatBalanceAmount(eff, currency, true) +
               '（账户余额 ' +
               formatCatBalanceAmount(balanceUsd, currency, true) +
-              ' · 当前 Key 限额 ' +
+              '，当前 Key 限额 ' +
               formatCatBalanceAmount(remainingUsd, currency, true) +
               '）'
             : 'CAT 账户可用余额：' + formatCatBalanceAmount(eff, currency, true);
@@ -1015,8 +1015,8 @@ declare const inDesktop: boolean | undefined;
         const host = formatHost(connection.base);
         const keyTooltip =
           connection.cat_key_mode === 'override'
-            ? '独立买家 Key' + (connection.cat_key_masked ? ' · ' + connection.cat_key_masked : '')
-            : '复用全局 Key' + (connection.cat_key_masked ? ' · ' + connection.cat_key_masked : '');
+            ? '独立买家 Key' + (connection.cat_key_masked ? ' ' + connection.cat_key_masked : '')
+            : '复用全局 Key' + (connection.cat_key_masked ? ' ' + connection.cat_key_masked : '');
         if (host) appendMeta(metaRow, host, { mono: true, title: keyTooltip });
         if (connection.cat_key_mode === 'override') {
           appendMeta(metaRow, '独立 Key', { title: keyTooltip });
@@ -1152,7 +1152,7 @@ declare const inDesktop: boolean | undefined;
         const bridgeEligible = connection.private_bridge_eligible !== false;
         const bridgeOn = Boolean(connection.private_bridge_enabled) && bridgeEligible;
         const bridgeBtn = button(
-          bridgeOn ? '私有桥接 · 已开' : bridgeEligible ? '私有桥接' : '私有桥接 · 受限',
+          bridgeOn ? '私有桥接（已开）' : bridgeEligible ? '私有桥接' : '私有桥接（受限）',
           () =>
             void run(bridgeBtn, feedback, async () => {
               if (!api?.put) throw new Error('当前客户端不支持私有桥接切换');
@@ -1311,16 +1311,27 @@ declare const inDesktop: boolean | undefined;
         if (isCatPlatform(connection)) {
           const badges = document.createElement('span');
           badges.className = 'cat-model-badges';
-          const onlinePill = node('span', '在线');
-          onlinePill.className = 'cat-model-badge';
-          onlinePill.dataset.kind = 'online';
+          if (model.online === false) {
+            const offlinePill = node('span', '离线');
+            offlinePill.className = 'cat-model-badge';
+            offlinePill.dataset.kind = 'offline';
+            badges.append(offlinePill);
+          }
           const priceTag = formatCatModelPriceTag(model);
           const pricePill = node('span', priceTag.text);
           pricePill.className = 'cat-model-badge';
           pricePill.dataset.kind = priceTag.kind;
+          badges.append(pricePill);
+          if (priceTag.rate) {
+            const ratePill = node('span', priceTag.rate);
+            ratePill.className = 'cat-model-badge';
+            ratePill.dataset.kind = 'rate';
+            badges.append(ratePill);
+          }
           const wirePill = node('span', formatCatWireLabel(model.wire));
           wirePill.className = 'cat-model-badge';
-          badges.append(onlinePill, pricePill, wirePill);
+          wirePill.dataset.kind = 'wire';
+          badges.append(wirePill);
           mainGroup.append(badges);
         }
         const mRes = node('small', '');
@@ -1510,7 +1521,7 @@ declare const inDesktop: boolean | undefined;
       !drawerCatQuickOpen;
     if (policyCompactSummary) {
       policyCompactSummary.textContent =
-        '网络出口 · CAT 托管' + (regionLabel ? ' · ' + regionLabel : '');
+        '网络出口：CAT 托管' + (regionLabel ? '（' + regionLabel + '）' : '');
     }
     const collapsed = canCollapse && !policyUserExpanded;
     policyCompactBar.hidden = !collapsed;
