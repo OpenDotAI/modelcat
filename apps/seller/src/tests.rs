@@ -12316,24 +12316,81 @@ fn overview_topology_is_simplified_and_free_of_middle_dots() {
     assert!(
         overview_html.contains("上游模型调用")
             && !overview_html.contains("上游模型 · 调用")
-            && overview_html.contains("跨端远程调用，不扣余额")
             && !overview_html.contains("跨端远程调用 · 不扣余额"),
         "overview HTML must use clean spacing/punctuation instead of middle dots"
     );
 
-    let hub_start = index_html
-        .find("function renderPersonalHub(s)")
-        .expect("renderPersonalHub must exist");
-    let hub_end = index_html
+    let strip_start = index_html
+        .find("function renderOverviewStatusStrip(s, nodeRunning)")
+        .expect("renderOverviewStatusStrip must exist");
+    let strip_end = index_html
         .find("function renderWorkspaceRuntime()")
-        .expect("renderWorkspaceRuntime must follow renderPersonalHub");
-    let hub_js = &index_html[hub_start..hub_end];
+        .expect("renderWorkspaceRuntime must follow renderOverviewStatusStrip");
+    let strip_js = &index_html[strip_start..strip_end];
     assert!(
-        !hub_js.contains('·'),
-        "renderPersonalHub must not emit decorative · middle dots"
+        !strip_js.contains('·'),
+        "renderOverviewStatusStrip must not emit decorative · middle dots"
     );
     assert!(
         !index_html.contains("'远程访问 · '"),
         "overview header badge must not contain decorative · middle dots"
+    );
+}
+
+#[test]
+fn overview_plan_a_consolidates_into_two_cards_with_four_column_strip() {
+    let index_html = include_str!("../web/index.html");
+    let workspace_css = include_str!("../web/workspace.css");
+
+    let overview_start = index_html
+        .find("<div class=\"overview\" data-tab-pane=\"overview\">")
+        .expect("overview pane must exist");
+    let overview_end = index_html
+        .find("<section class=\"connections-panel\" data-tab-pane=\"models\"")
+        .expect("models pane must follow overview");
+    let overview_html = &index_html[overview_start..overview_end];
+
+    // 1. Primary CTA is 打开启动器, secondary quiet CTA is 调试模型
+    assert!(
+        overview_html.contains("id=\"workspace-launcher\" class=\"primary\" data-icon=\"play\">打开启动器</button>")
+            && overview_html.contains("id=\"workspace-next\" class=\"quiet-button\""),
+        "overview hero must make 打开启动器 the sole primary CTA and 调试模型 a quiet secondary button"
+    );
+
+    // 2. Old 3-col runtime-strip and 2x2 personal-hub-grid + duplicate CAT balance card are removed
+    assert!(
+        !overview_html.contains("personal-hub-grid")
+            && !overview_html.contains("CAT 账户余额")
+            && !overview_html.contains("runtime-strip")
+            && !workspace_css.contains(".personal-hub-grid"),
+        "overview must remove legacy personal-hub-grid, duplicate CAT balance card, and runtime-strip"
+    );
+
+    // 3. Unified 4-col clickable status strip anchored inside Card 1
+    assert!(
+        overview_html.contains("id=\"overview-status-strip\"")
+            && overview_html.contains("id=\"strip-card-connections\"")
+            && overview_html.contains("id=\"strip-card-egress\"")
+            && overview_html.contains("id=\"strip-card-remote\"")
+            && overview_html.contains("id=\"strip-card-requests\"")
+            && workspace_css.contains(".overview-status-strip")
+            && workspace_css.contains("grid-template-columns: repeat(4, minmax(0, 1fr));"),
+        "overview Card 1 must include the unified single-row 4-column clickable status strip"
+    );
+
+    // 4. Col 1 shows N 个连接 (never model count); Col 4 shows integer 0 when idle and — only when null
+    let strip_start = index_html
+        .find("function renderOverviewStatusStrip(s, nodeRunning)")
+        .expect("renderOverviewStatusStrip must exist");
+    let strip_end = index_html
+        .find("function renderWorkspaceRuntime()")
+        .expect("renderWorkspaceRuntime must follow renderOverviewStatusStrip");
+    let strip_js = &index_html[strip_start..strip_end];
+    assert!(
+        strip_js.contains("`${enabledConns.length} 个连接`")
+            && !strip_js.contains("${modelCount} 模型")
+            && strip_js.contains("activeRequests === null")
+            && strip_js.contains("String(activeNum)"),
+        "renderOverviewStatusStrip must render connection count without model count and numeric 0 for idle requests"
     );
 }

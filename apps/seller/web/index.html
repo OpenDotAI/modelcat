@@ -94,56 +94,62 @@ window.modelcatApiUrl = (path) => {
                 <h2 id="topology-title">本机工作区</h2>
                 <output class="state-badge" id="topology-status">正在检查</output>
                 <div class="controls">
-                    <button class="primary" id="workspace-next" data-icon="plus" disabled>添加模型连接</button>
-                    <button data-open-tab="local" id="workspace-launcher" class="quiet-button" data-icon="terminal">启动器 <span aria-hidden="true">›</span></button>
+                    <button type="button" data-open-tab="local" id="workspace-launcher" class="primary" data-icon="play">打开启动器</button>
+                    <button type="button" id="workspace-next" class="quiet-button" data-icon="sliders" disabled>调试模型</button>
                 </div>
             </div>
             <div class="topology" data-topology="workspace" data-logo="modelcat.svg" role="group" aria-label="工作区拓扑"></div>
         </section>
-        <dl id="workspace-runtime" class="runtime-strip">
-            <div><dt data-icon="network">节点</dt><dd id="runtime-node">未知</dd></div>
-            <div><dt data-icon="tunnel">远程访问</dt><dd id="runtime-gateway">未知</dd></div>
-            <div><dt data-icon="activity">请求</dt><dd><button id="request-state-link" data-open-tab="requests" title="查看请求记录"><span id="runtime-requests">读取中</span><span aria-hidden="true"> ›</span></button></dd></div>
-        </dl>
+        <div id="overview-status-strip" class="overview-status-strip" role="group" aria-label="工作区状态总览">
+            <button type="button" class="status-strip-cell" id="strip-card-connections" data-open-tab="models" data-state="idle">
+                <span class="status-strip-head">
+                    <span class="status-strip-label">上游连接</span>
+                    <span class="status-strip-arrow" aria-hidden="true">›</span>
+                </span>
+                <span class="status-strip-value-row">
+                    <span class="status-strip-dot" aria-hidden="true"></span>
+                    <strong class="status-strip-value" id="strip-connections-value">—</strong>
+                </span>
+                <span class="status-strip-sub" id="strip-connections-sub">检查中</span>
+            </button>
+
+            <button type="button" class="status-strip-cell" id="strip-card-egress" data-state="idle">
+                <span class="status-strip-head">
+                    <span class="status-strip-label">固定出口</span>
+                    <span class="status-strip-arrow" aria-hidden="true">›</span>
+                </span>
+                <span class="status-strip-value-row">
+                    <span class="status-strip-dot" aria-hidden="true"></span>
+                    <strong class="status-strip-value" id="strip-egress-value">—</strong>
+                </span>
+                <span class="status-strip-sub" id="strip-egress-sub">多端共用同一 IP</span>
+            </button>
+
+            <button type="button" class="status-strip-cell" id="strip-card-remote" data-state="idle">
+                <span class="status-strip-head">
+                    <span class="status-strip-label">远程访问</span>
+                    <span class="status-strip-arrow" aria-hidden="true">›</span>
+                </span>
+                <span class="status-strip-value-row">
+                    <span class="status-strip-dot" aria-hidden="true"></span>
+                    <strong class="status-strip-value" id="strip-remote-value">—</strong>
+                </span>
+                <span class="status-strip-sub" id="strip-remote-sub">本机模型跨端调用</span>
+            </button>
+
+            <button type="button" class="status-strip-cell" id="strip-card-requests" data-state="idle">
+                <span class="status-strip-head">
+                    <span class="status-strip-label">进行中请求</span>
+                    <span class="status-strip-arrow" aria-hidden="true">›</span>
+                </span>
+                <span class="status-strip-value-row">
+                    <span class="status-strip-dot" aria-hidden="true"></span>
+                    <strong class="status-strip-value" id="strip-requests-value">—</strong>
+                </span>
+                <span class="status-strip-sub" id="strip-requests-sub">同步中</span>
+            </button>
+        </div>
     </div>
-
-    <section class="personal-hub-grid" id="personal-hub" aria-label="个人能力总览">
-        <button type="button" class="personal-hub-card" id="hub-card-connections" data-open-tab="models">
-            <span class="personal-hub-card-head">
-                <span class="personal-hub-card-title">上游连接</span>
-                <output id="hub-connections-badge" class="state-badge" data-state="idle">检查中</output>
-            </span>
-            <strong class="personal-hub-card-value" id="hub-connections-value">—</strong>
-            <p class="personal-hub-card-desc" id="hub-connections-summary">OAuth、API Key、CAT、本地模型</p>
-        </button>
-
-        <button type="button" class="personal-hub-card" id="hub-card-egress">
-            <span class="personal-hub-card-head">
-                <span class="personal-hub-card-title">固定出口 IP</span>
-                <output id="hub-egress-badge" class="state-badge" data-state="idle">未配置</output>
-            </span>
-            <strong class="personal-hub-card-value" id="hub-egress-value">—</strong>
-            <p class="personal-hub-card-desc" id="hub-egress-summary">配置 CAT API Key 启用</p>
-        </button>
-
-        <button type="button" class="personal-hub-card" id="hub-card-bridge">
-            <span class="personal-hub-card-head">
-                <span class="personal-hub-card-title">远程访问本机模型</span>
-                <output id="hub-bridge-badge" class="state-badge" data-state="idle">未绑定</output>
-            </span>
-            <strong class="personal-hub-card-value" id="hub-bridge-value">—</strong>
-            <p class="personal-hub-card-desc" id="hub-bridge-summary">跨端远程调用，不扣余额</p>
-        </button>
-
-        <button type="button" class="personal-hub-card" id="hub-card-wallet">
-            <span class="personal-hub-card-head">
-                <span class="personal-hub-card-title">CAT 账户余额</span>
-                <output id="hub-wallet-badge" class="state-badge" data-state="idle">未同步</output>
-            </span>
-            <strong class="personal-hub-card-value" id="hub-wallet-value">—</strong>
-            <p class="personal-hub-card-desc" id="hub-wallet-summary">固定出口与 CAT 云端模型</p>
-        </button>
-    </section>
 
     <section class="chart-panel traffic-panel">
         <div class="usage-tabs" role="group" aria-label="统计视图">
@@ -1737,56 +1743,37 @@ function countBridgedModels(s) {
     return total;
 }
 
-function setHubSpacedPair(el, items, className) {
-    if (!el) return;
-    const pair = document.createElement('span');
-    pair.className = className;
-    items.forEach((text, idx) => {
-        if (idx > 0) pair.append(document.createTextNode(' '));
-        const part = document.createElement('span');
-        part.textContent = text;
-        pair.append(part);
-    });
-    el.replaceChildren(pair);
+function setOverviewStripCell(cellId, valueId, subId, state, value, sub) {
+    const cell = $(cellId);
+    const valEl = $(valueId);
+    const subEl = $(subId);
+    if (!cell || !valEl || !subEl) return;
+    cell.dataset.state = state || 'idle';
+    valEl.textContent = value;
+    subEl.textContent = sub;
+    subEl.title = sub;
 }
 
-function renderPersonalHub(s) {
-    const visuals = window.modelcatVisuals;
-    const connBadge = $('#hub-connections-badge');
-    const connVal = $('#hub-connections-value');
-    const connSummary = $('#hub-connections-summary');
-    const egressBadge = $('#hub-egress-badge');
-    const egressVal = $('#hub-egress-value');
-    const egressSummary = $('#hub-egress-summary');
-    const bridgeBadge = $('#hub-bridge-badge');
-    const bridgeVal = $('#hub-bridge-value');
-    const bridgeSummary = $('#hub-bridge-summary');
-    const walletBadge = $('#hub-wallet-badge');
-    const walletVal = $('#hub-wallet-value');
-    const walletSummary = $('#hub-wallet-summary');
-    if (!connBadge || !egressBadge || !bridgeBadge || !walletBadge) return;
-
+function renderOverviewStatusStrip(s, nodeRunning) {
     const conns = Array.isArray(s?.connections) ? s.connections : [];
     const enabledConns = conns.filter(c => c?.enabled !== false);
-    const modelCount = Array.isArray(s?.local_models) ? s.local_models.length : 0;
     if (!s) {
-        visuals?.stateBadge?.(connBadge, 'offline', '暂不可用');
-        if (connVal) connVal.textContent = '暂不可用';
-        if (connSummary) connSummary.textContent = '请检查本地或远程节点连接';
-    } else if (enabledConns.length > 0 && modelCount > 0) {
-        visuals?.stateBadge?.(connBadge, 'online', '正常');
-        setHubSpacedPair(connVal, [`${enabledConns.length} 连接`, `${modelCount} 模型`], 'hub-value-pair');
+        setOverviewStripCell('#strip-card-connections', '#strip-connections-value', '#strip-connections-sub', 'offline', '暂不可用', '请检查节点连接');
+    } else if (enabledConns.length > 0) {
         const names = enabledConns.map(c => String(c?.label || '').trim()).filter(Boolean);
         const namePreview = names.length > 3 ? names.slice(0, 3).join('、') + ' 等' : names.join('、');
-        if (connSummary) connSummary.textContent = namePreview || '已在启动器就绪';
+        setOverviewStripCell(
+            '#strip-card-connections',
+            '#strip-connections-value',
+            '#strip-connections-sub',
+            'online',
+            `${enabledConns.length} 个连接`,
+            namePreview || '已在启动器就绪'
+        );
     } else if (conns.length > 0) {
-        visuals?.stateBadge?.(connBadge, 'pending', '待检查');
-        setHubSpacedPair(connVal, [`${conns.length} 连接`, '0 模型'], 'hub-value-pair');
-        if (connSummary) connSummary.textContent = '前往检查授权或刷新模型';
+        setOverviewStripCell('#strip-card-connections', '#strip-connections-value', '#strip-connections-sub', 'pending', `${conns.length} 个连接`, '连接未启用，前往检查');
     } else {
-        visuals?.stateBadge?.(connBadge, 'idle', '未配置');
-        if (connVal) connVal.textContent = '尚未添加';
-        if (connSummary) connSummary.textContent = 'OAuth、API Key、CAT、Ollama';
+        setOverviewStripCell('#strip-card-connections', '#strip-connections-value', '#strip-connections-sub', 'idle', '未配置', '添加上游模型连接');
     }
 
     const relayCfg = catRelaySettingsState;
@@ -1794,102 +1781,88 @@ function renderPersonalHub(s) {
     if (relayCfg?.ready) {
         const ep = catEgressProfile;
         if (!ep) {
-            visuals?.stateBadge?.(egressBadge, 'pending', '待检测');
-            if (egressVal) egressVal.textContent = '检测中…';
-            if (egressSummary) egressSummary.textContent = '正在同步固定出口状态';
+            setOverviewStripCell('#strip-card-egress', '#strip-egress-value', '#strip-egress-sub', 'pending', '检测中…', '正在同步固定出口');
         } else if (ep.mode === 'anytls') {
             const tierLabel = resolveCatEgressTierBadgeBase(ep.tier);
             const regionLabel = formatCatEgressRegionLabel(ep.region);
-            visuals?.stateBadge?.(egressBadge, ep.singbox_ready === false ? 'pending' : 'online', tierLabel);
-            if (egressVal) egressVal.textContent = regionLabel || (relayConnCount > 0 ? `${relayConnCount} 连接使用中` : tierLabel);
-            if (egressSummary) egressSummary.textContent = relayConnCount > 0 ? `${relayConnCount} 连接使用中，多端共用同一 IP` : '多端共用同一 IP';
+            setOverviewStripCell(
+                '#strip-card-egress',
+                '#strip-egress-value',
+                '#strip-egress-sub',
+                ep.singbox_ready === false ? 'pending' : 'online',
+                regionLabel || tierLabel,
+                regionLabel ? tierLabel : '多端共用同一 IP'
+            );
         } else if (ep.mode === 'wss_relay' || ep.mode === 'standard') {
-            visuals?.stateBadge?.(egressBadge, 'online', '标准出口');
-            if (egressVal) egressVal.textContent = relayConnCount > 0 ? `${relayConnCount} 连接使用中` : '标准出口';
-            if (egressSummary) egressSummary.textContent = '标准海外出口，可升级专属出口';
+            setOverviewStripCell('#strip-card-egress', '#strip-egress-value', '#strip-egress-sub', 'online', '标准出口', '多端共用同一 IP');
         } else if (ep.mode === 'suspended') {
             const info = classifyCatSuspendedEgress(ep.error_code);
-            visuals?.stateBadge?.(egressBadge, info.kind === 'no_seat' ? 'idle' : 'pending', info.badge);
-            if (egressVal) egressVal.textContent = info.badge;
-            if (egressSummary) {
-                egressSummary.textContent = info.kind === 'no_seat'
-                    ? '多端共用同一 IP，点击开通'
-                    : info.kind === 'quota'
-                        ? '购买加油包后立即恢复'
-                        : info.kind === 'expired'
-                            ? '续费后自动恢复固定出口'
-                            : '前往固定出口查看详情';
-            }
+            const egressSub = info.kind === 'no_seat'
+                ? '多端共用同一 IP'
+                : info.kind === 'quota'
+                    ? '流量已用尽，点击续费'
+                    : info.kind === 'expired'
+                        ? '席位已过期，点击续费'
+                        : '前往固定出口查看';
+            setOverviewStripCell(
+                '#strip-card-egress',
+                '#strip-egress-value',
+                '#strip-egress-sub',
+                info.kind === 'no_seat' ? 'idle' : 'pending',
+                info.kind === 'no_seat' ? '未开启' : info.badge,
+                egressSub
+            );
         } else if (ep.mode === 'offline') {
-            visuals?.stateBadge?.(egressBadge, 'offline', '节点不可用');
-            if (egressVal) egressVal.textContent = '节点离线';
-            if (egressSummary) egressSummary.textContent = '已阻断直连以保持固定 IP，点击排查';
+            setOverviewStripCell('#strip-card-egress', '#strip-egress-value', '#strip-egress-sub', 'offline', '节点离线', '已阻断直连，点击排查');
         } else {
-            visuals?.stateBadge?.(egressBadge, 'pending', '连接异常');
-            if (egressVal) egressVal.textContent = '检测异常';
-            if (egressSummary) egressSummary.textContent = '前往固定出口重新检测';
+            setOverviewStripCell('#strip-card-egress', '#strip-egress-value', '#strip-egress-sub', 'pending', '连接异常', '前往重新检测');
         }
     } else if (relayConnCount > 0 || Boolean(s?.config?.cat_relay?.gateway_url)) {
-        visuals?.stateBadge?.(egressBadge, 'pending', '待配置');
-        if (egressVal) egressVal.textContent = '待配置 Key';
-        if (egressSummary) egressSummary.textContent = '配置 CAT API Key 后启用';
+        setOverviewStripCell('#strip-card-egress', '#strip-egress-value', '#strip-egress-sub', 'pending', '未开启', '配置 CAT API Key 后启用');
     } else {
-        visuals?.stateBadge?.(egressBadge, 'idle', '未配置');
-        if (egressVal) egressVal.textContent = '未配置';
-        if (egressSummary) egressSummary.textContent = '配置 CAT API Key 后启用';
+        setOverviewStripCell('#strip-card-egress', '#strip-egress-value', '#strip-egress-sub', 'idle', '未配置', '多端共用同一 IP');
     }
 
     const bound = Boolean(s?.binding?.node_id);
     const bridgePaused = Boolean(s?.config?.private_bridge_paused);
     const bridgeConnCount = Number(s?.private_bridge_enabled_count || 0);
     if (!s) {
-        visuals?.stateBadge?.(bridgeBadge, 'offline', '暂不可用');
-        if (bridgeVal) bridgeVal.textContent = '暂不可用';
-        if (bridgeSummary) bridgeSummary.textContent = '跨端远程调用，不扣余额';
+        setOverviewStripCell('#strip-card-remote', '#strip-remote-value', '#strip-remote-sub', 'offline', '暂不可用', '本机模型跨端调用');
     } else if (!bound) {
-        visuals?.stateBadge?.(bridgeBadge, 'idle', '未绑定');
-        if (bridgeVal) bridgeVal.textContent = '未绑定';
-        if (bridgeSummary) bridgeSummary.textContent = '跨端远程调用，不扣余额';
+        setOverviewStripCell('#strip-card-remote', '#strip-remote-value', '#strip-remote-sub', 'idle', '未开启', '本机模型跨端调用');
     } else if (bridgePaused) {
-        visuals?.stateBadge?.(bridgeBadge, 'paused', '已暂停');
-        if (bridgeVal) bridgeVal.textContent = '已暂停';
-        if (bridgeSummary) bridgeSummary.textContent = '跨端远程调用，不扣余额';
+        setOverviewStripCell('#strip-card-remote', '#strip-remote-value', '#strip-remote-sub', 'paused', '已暂停', '本机模型跨端调用');
     } else {
         const gwOnline = s?.runtime?.connection === 'online';
-        visuals?.stateBadge?.(bridgeBadge, gwOnline ? 'online' : 'pending', gwOnline ? '运行中' : (gatewayNames[s?.runtime?.connection] || '连接中'));
-        if (bridgeVal) bridgeVal.textContent = bridgeConnCount > 0 ? `${bridgeConnCount} 连接已开启` : '运行中';
-        if (bridgeSummary) bridgeSummary.textContent = '跨端远程调用，不扣余额';
+        setOverviewStripCell(
+            '#strip-card-remote',
+            '#strip-remote-value',
+            '#strip-remote-sub',
+            gwOnline ? 'online' : 'pending',
+            gwOnline ? '运行中' : (gatewayNames[s?.runtime?.connection] || '连接中'),
+            bridgeConnCount > 0 ? `${bridgeConnCount} 通道已开启` : '本机模型跨端调用'
+        );
     }
 
-    const wallet = catAccountSummary;
-    if (!wallet) {
-        visuals?.stateBadge?.(walletBadge, 'idle', '未同步');
-        if (walletVal) walletVal.textContent = '—';
-        if (walletSummary) walletSummary.textContent = '配置 CAT API Key 后同步';
-    } else if (!wallet.configured) {
-        visuals?.stateBadge?.(walletBadge, 'idle', '未配置');
-        if (walletVal) walletVal.textContent = '未配置';
-        if (walletSummary) walletSummary.textContent = '填入 CAT API Key 查看余额';
-    } else if (wallet.balance_ok) {
-        const cur = String(wallet.currency || 'USD').trim() || 'USD';
-        const eff = resolveEffectiveCatBalance(wallet);
-        visuals?.stateBadge?.(walletBadge, 'online', '已同步');
-        if (walletVal) walletVal.textContent = eff !== null ? formatCatBalanceAmount(eff, cur) : (wallet.unlimited ? '不限额' : '暂不可用');
-        const parts = [];
-        if (typeof wallet.total_recharged_usd === 'number' && Number.isFinite(wallet.total_recharged_usd)) {
-            parts.push('已充值 ' + formatCatBalanceAmount(wallet.total_recharged_usd, cur));
-        }
-        if (typeof wallet.used_usd === 'number' && Number.isFinite(wallet.used_usd)) {
-            parts.push('已消费 ' + formatCatBalanceAmount(wallet.used_usd, cur));
-        }
-        if (walletSummary) {
-            if (parts.length > 1) setHubSpacedPair(walletSummary, parts, 'hub-desc-pair');
-            else walletSummary.textContent = parts[0] || '固定出口与 CAT 云端模型';
-        }
+    if (!nodeRunning || !s || activeRequests === null) {
+        setOverviewStripCell(
+            '#strip-card-requests',
+            '#strip-requests-value',
+            '#strip-requests-sub',
+            'idle',
+            '—',
+            !s ? '暂不可用' : '同步中'
+        );
     } else {
-        visuals?.stateBadge?.(walletBadge, 'pending', '查询失败');
-        if (walletVal) walletVal.textContent = '暂不可用';
-        if (walletSummary) walletSummary.textContent = '点击前往刷新 CAT 状态';
+        const activeNum = Math.max(0, Math.trunc(Number(activeRequests) || 0));
+        setOverviewStripCell(
+            '#strip-card-requests',
+            '#strip-requests-value',
+            '#strip-requests-sub',
+            activeNum > 0 ? 'online' : 'idle',
+            String(activeNum),
+            activeNum > 0 ? '处理中' : '空闲'
+        );
     }
 }
 
@@ -1901,7 +1874,7 @@ function renderWorkspaceRuntime() {
     const gateway = !s
         ? '未知'
         : !isBoundNode
-            ? '未绑定'
+            ? '未开启'
             : bridgePaused
                 ? '已暂停'
                 : (s.runtime.connection === 'online' ? '运行中' : (gatewayNames[s.runtime.connection] || '离线'));
@@ -1914,10 +1887,7 @@ function renderWorkspaceRuntime() {
             ? 'paused'
             : ({ online: 'online', connecting: 'pending', reconnecting: 'pending', drained: 'offline', offline: 'offline' }[s?.runtime.connection] || 'idle');
     const nodeRunning = runtimeHealth.node_running === false ? false : s ? true : null;
-    const nodeLabel = runtimeHealth.node_running && !s ? '管理接口无响应' : healthText(nodeRunning, '运行中', '已停止');
     const active = s ? activeRequests ?? s.runtime.active : 0;
-    const requestState = !nodeRunning || !s || activeRequests == null ? '—' : active ? active + ' 个进行中' : '空闲';
-    $('#runtime-requests').textContent = requestState;
 
     const localIds = new Set(s?.ollama_models || []);
     for (const connection of s?.connections || []) {
@@ -1946,24 +1916,17 @@ function renderWorkspaceRuntime() {
     const next = $('#workspace-next');
     const hasConnections = Boolean(s?.connections?.length);
     const nextLabel = hasModel ? '调试模型' : hasConnections ? '检查连接' : '添加模型连接';
-    if (next.dataset.label !== nextLabel) {
+    if (next && next.dataset.label !== nextLabel) {
         next.dataset.label = nextLabel;
         next.replaceChildren(nextLabel);
-        visuals.setIcon(next, hasModel ? 'play' : hasConnections ? 'refresh' : 'plus');
+        visuals.setIcon(next, hasModel ? 'sliders' : hasConnections ? 'refresh' : 'plus');
     }
-    next.disabled = !s;
-
-    for (const [element, state, label] of [
-        ['#runtime-node', nodeRunning ? 'online' : 'idle', nodeLabel],
-        ['#runtime-gateway', gatewayState, gateway]
-    ]) {
-        visuals.stateBadge($(element), state, label);
-    }
+    if (next) next.disabled = !s;
 
     const issue = runtimeHealth.issue || (runtimeHealth.vm_running === false ? (s?.vm_workspace ? '工作区已停止' : '本地节点已停止') : runtimeHealth.docker_ready === false ? 'Docker 引擎未就绪' : !s && config ? '无法读取节点状态' : '');
     if ($('#runtime-issue').textContent !== issue) $('#runtime-issue').textContent = issue;
     updateStopCoreLink();
-    renderPersonalHub(s);
+    renderOverviewStatusStrip(s, nodeRunning);
 }
 
 async function refreshOverviewCatStatus(force = false) {
@@ -2014,7 +1977,10 @@ async function refresh() {
     window.modelcatVisuals.renderCharts(s);
     syncWarmupPlacement(s);
     renderWarmupCard(s);
-    if (!activityPollTimer && !activityPending && shouldPollActivity()) scheduleActivityPoll();
+    if (!activityPollTimer && !activityPending && shouldPollActivity()) {
+        if (activeRequests === null) void refreshActivity();
+        else scheduleActivityPoll();
+    }
     if (!trafficPollTimer && !statsPending && shouldPollTraffic()) scheduleTrafficPoll();
 
     if (configEditBase === null && !configEditSaving) $('#config-json').value = JSON.stringify(config, null, 2);
@@ -5167,17 +5133,22 @@ document.querySelectorAll('[data-open-tab]').forEach(button => {
             parent.postMessage({ type: 'host', action: 'settings', section: 'cat-relay' }, '*');
             return;
         }
-        if (button.id === 'request-state-link') {
-            showRequestsView('log');
-        }
         showPage(targetTab, true);
     });
 });
-$('#hub-card-egress')?.addEventListener('click', () => {
+$('#strip-card-egress')?.addEventListener('click', () => {
     openEgressPage();
 });
-$('#hub-card-bridge')?.addEventListener('click', () => openBindingSettings());
-$('#hub-card-wallet')?.addEventListener('click', () => openWalletSettings());
+$('#strip-card-remote')?.addEventListener('click', () => openBindingSettings());
+$('#strip-card-requests')?.addEventListener('click', () => {
+    const activeCount = activeRequests == null ? 0 : Math.max(0, Math.trunc(Number(activeRequests) || 0));
+    const statusEl = $('#history-status');
+    if (statusEl) {
+        statusEl.value = activeCount > 0 ? 'running' : '';
+    }
+    showRequestsView('log');
+    showPage('requests', true);
+});
 
 window.modelcatConnections.configure(api, refresh, {
     openCatRelaySettings,
