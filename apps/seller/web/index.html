@@ -1141,10 +1141,10 @@ window.modelcatApiUrl = (path) => {
                 <button type="button" class="quiet-button launcher-copy-btn" id="launcher-copy-btn" data-icon="copy" disabled>复制命令</button>
                 <span id="launcher-status" class="launcher-status" role="status"></span>
             </div>
-            <label id="launcher-embedded-proxy-box" class="launcher-proxy-inline" for="launcher-embedded-proxy" title="默认仅 AI 模型流量经 ModelCat 走防封专线，git/npm 等走本机网络；开启后自动拉起本地防封专线并注入 HTTP_PROXY（共享专线仅放行 AI 域名，独享支持全局）" hidden>
-                <input id="launcher-embedded-proxy" type="checkbox" switch role="switch" aria-label="终端走防封代理">
-                <span>终端代理</span>
+            <label id="launcher-embedded-proxy-box" class="launcher-proxy-inline" for="launcher-embedded-proxy" title="开启后为终端注入本地防封代理环境变量，终端内 AI 工具流量统一经防封专线转发" hidden>
+                <span class="launcher-proxy-label">终端代理</span>
                 <output id="launcher-embedded-proxy-badge" class="launcher-proxy-pill" data-state="idle" hidden></output>
+                <input id="launcher-embedded-proxy" type="checkbox" switch role="switch" aria-label="终端走防封代理">
             </label>
         </div>
 

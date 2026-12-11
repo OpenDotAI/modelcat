@@ -12143,4 +12143,41 @@ fn connections_empty_state_no_duplicate_primary_cta_and_bounded_desktop_quit() {
             && blocking_slice.contains("recv_timeout(BLOCKING_SHUTDOWN_TIMEOUT)"),
         "shutdown_local_host_blocking must bound both async shutdown and thread wait to 3s"
     );
+
+    // Launcher proxy inline control: borderless, Apple HIG order (label -> status text -> switch), updated tooltip
+    let index_html = include_str!("../web/index.html");
+    let workspace_css = include_str!("../web/workspace.css");
+    let proxy_box_idx = index_html
+        .find("id=\"launcher-embedded-proxy-box\"")
+        .expect("index.html must contain #launcher-embedded-proxy-box");
+    let proxy_box_end = index_html[proxy_box_idx..]
+        .find("</label>")
+        .expect("#launcher-embedded-proxy-box must close with </label>");
+    let proxy_box_html = &index_html[proxy_box_idx..proxy_box_idx + proxy_box_end];
+    assert!(
+        proxy_box_html.contains("开启后为终端注入本地防封代理环境变量，终端内 AI 工具流量统一经防封专线转发")
+            && !proxy_box_html.contains("独享支持全局"),
+        "launcher proxy tooltip must use updated clean copy"
+    );
+    let label_pos = proxy_box_html.find("终端代理").expect("label text");
+    let badge_pos = proxy_box_html
+        .find("id=\"launcher-embedded-proxy-badge\"")
+        .expect("status output");
+    let switch_pos = proxy_box_html
+        .find("id=\"launcher-embedded-proxy\"")
+        .expect("switch input");
+    assert!(
+        label_pos < badge_pos && badge_pos < switch_pos,
+        "launcher proxy control must follow HIG order: label -> status text -> switch"
+    );
+    let proxy_css_idx = workspace_css
+        .find(".launcher-proxy-inline {")
+        .expect("workspace.css must define .launcher-proxy-inline");
+    let proxy_css_slice = &workspace_css[proxy_css_idx..(proxy_css_idx + 1900).min(workspace_css.len())];
+    assert!(
+        proxy_css_slice.contains("border: 0;")
+            && proxy_css_slice.contains("background: transparent;")
+            && proxy_css_slice.contains("padding: 0;"),
+        ".launcher-proxy-inline and .launcher-proxy-pill must be borderless with transparent background"
+    );
 }
