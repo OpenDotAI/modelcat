@@ -129,6 +129,7 @@ export interface ConnectionModel {
   currency?: string;
   enabled?: boolean;
   available?: boolean;
+  release_date?: string;
   context_window?: number;
   reasoning?: boolean;
   [key: string]: unknown;

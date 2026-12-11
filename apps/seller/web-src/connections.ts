@@ -245,6 +245,7 @@ declare const inDesktop: boolean | undefined;
       if (draggingReader && top < lastReaderTop) followReply = false;
       if (top > lastReaderTop && bottomGap() <= 4) followReply = true;
       lastReaderTop = top;
+      if (isTrialDetailsPopoverOpen()) positionTrialDetailsPopover();
     },
     { passive: true }
   );
@@ -260,8 +261,91 @@ declare const inDesktop: boolean | undefined;
 
   const metrics = requireById<HTMLDivElement>('trial-metrics');
   const currentFacts = requireById<HTMLDListElement>('trial-current-facts');
+  const detailsToggle = requireById<HTMLButtonElement>('trial-details-toggle');
   const detailsPopover = requireById<HTMLElement>('trial-details-popover');
   const currentDetails = requireById<HTMLDivElement>('trial-current-details');
+
+  function toggleNewState(event: Event): string {
+    return 'newState' in event && typeof event.newState === 'string' ? event.newState : '';
+  }
+
+  function isTrialDetailsPopoverOpen(): boolean {
+    try {
+      return detailsPopover.matches(':popover-open');
+    } catch {
+      return false;
+    }
+  }
+
+  function clearTrialDetailsPopoverPosition(): void {
+    detailsPopover.style.left = '';
+    detailsPopover.style.top = '';
+    detailsPopover.style.right = '';
+    detailsPopover.style.bottom = '';
+    detailsPopover.style.width = '';
+  }
+
+  function positionTrialDetailsPopover(force = false): void {
+    if (!force && !isTrialDetailsPopoverOpen()) return;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    if (!vw || !vh) return;
+    const toggleRect = detailsToggle.getBoundingClientRect();
+    const drawerRect = trialDrawer.getBoundingClientRect();
+    const hasDrawerBounds = drawerRect.width > 0 && drawerRect.height > 0;
+    const boundLeft = hasDrawerBounds ? Math.max(12, drawerRect.left + 16) : 12;
+    const boundRight = hasDrawerBounds ? Math.min(vw - 12, drawerRect.right - 16) : vw - 12;
+    const popWidth = Math.min(
+      384,
+      Math.max(240, hasDrawerBounds ? drawerRect.width - 32 : vw - 24),
+      Math.max(160, boundRight - boundLeft),
+      vw - 24
+    );
+    detailsPopover.style.width = `${Math.round(popWidth)}px`;
+    detailsPopover.style.right = 'auto';
+    detailsPopover.style.bottom = 'auto';
+
+    const measuredRect = detailsPopover.getBoundingClientRect();
+    const popHeight = Math.min(
+      measuredRect.height || detailsPopover.offsetHeight || 160,
+      Math.max(120, vh - 24)
+    );
+
+    const anchorRight = Math.min(
+      toggleRect.width > 0 ? toggleRect.right : boundRight,
+      boundRight
+    );
+    const left = Math.max(
+      boundLeft,
+      Math.max(12, Math.min(anchorRight - popWidth, boundRight - popWidth))
+    );
+
+    let top = (toggleRect.height > 0 ? toggleRect.bottom : 12) + 8;
+    if (top + popHeight > vh - 12) {
+      const aboveTop = (toggleRect.height > 0 ? toggleRect.top : vh - 12) - popHeight - 8;
+      top = aboveTop >= 12 ? aboveTop : Math.max(12, vh - popHeight - 12);
+    }
+    top = Math.max(12, Math.min(top, Math.max(12, vh - popHeight - 12)));
+
+    detailsPopover.style.left = `${Math.round(left)}px`;
+    detailsPopover.style.top = `${Math.round(top)}px`;
+  }
+
+  detailsPopover.addEventListener('beforetoggle', (event: Event) => {
+    if (toggleNewState(event) === 'open') {
+      positionTrialDetailsPopover(true);
+      requestAnimationFrame(() => positionTrialDetailsPopover());
+    }
+  });
+  detailsPopover.addEventListener('toggle', (event: Event) => {
+    const state = toggleNewState(event);
+    if (state === 'open') {
+      positionTrialDetailsPopover();
+      requestAnimationFrame(() => positionTrialDetailsPopover());
+    } else if (state === 'closed') {
+      clearTrialDetailsPopoverPosition();
+    }
+  });
 
   function resetTrialDetails(): void {
     try {
@@ -269,6 +353,7 @@ declare const inDesktop: boolean | undefined;
     } catch {
       // Popover may already be hidden or unsupported.
     }
+    clearTrialDetailsPopoverPosition();
     currentDetails.hidden = true;
   }
 
@@ -3619,6 +3704,7 @@ declare const inDesktop: boolean | undefined;
   let trialPickerActiveIndex = -1;
   let trialPickerOpener: HTMLButtonElement | null = null;
   let trialPickerSuppressNextCancel = false;
+  let trialDetailsSuppressNextCancel = false;
 
   function closeTrialPicker(restoreFocus = false): void {
     const wasOpen = !trialPickerPanel.hidden;
@@ -3640,6 +3726,20 @@ declare const inDesktop: boolean | undefined;
   trialDrawer.addEventListener(
     'cancel',
     (event: Event) => {
+      if (isTrialDetailsPopoverOpen() || trialDetailsSuppressNextCancel) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        trialDetailsSuppressNextCancel = false;
+        if (isTrialDetailsPopoverOpen()) {
+          try {
+            detailsPopover.hidePopover();
+          } catch {
+            // Popover may already be hidden.
+          }
+          detailsToggle.focus({ preventScroll: true });
+        }
+        return;
+      }
       if (!trialPickerPanel.hidden || trialPickerSuppressNextCancel) {
         event.preventDefault();
         event.stopImmediatePropagation();
@@ -4189,6 +4289,13 @@ declare const inDesktop: boolean | undefined;
 
   function openTrialPicker(opener: HTMLButtonElement): void {
     if (testing || !hasSelectableTrialModels()) return;
+    if (isTrialDetailsPopoverOpen()) {
+      try {
+        detailsPopover.hidePopover();
+      } catch {
+        // Ignore if already closed.
+      }
+    }
     if (!trialPickerPanel.hidden) {
       closeTrialPicker(true);
       return;
@@ -4293,6 +4400,13 @@ declare const inDesktop: boolean | undefined;
   });
   trialDrawer.addEventListener('keydown', (event: KeyboardEvent) => {
     if (event.isComposing || event.keyCode === 229) return;
+    if (event.key === 'Escape' && isTrialDetailsPopoverOpen()) {
+      trialDetailsSuppressNextCancel = true;
+      setTimeout(() => {
+        trialDetailsSuppressNextCancel = false;
+      }, 0);
+      return;
+    }
     if (event.key === 'Escape' && !trialPickerPanel.hidden) {
       trialPickerSuppressNextCancel = true;
       setTimeout(() => {
@@ -4304,7 +4418,10 @@ declare const inDesktop: boolean | undefined;
     }
   });
   trialDrawer.addEventListener('keyup', (event: KeyboardEvent) => {
-    if (event.key === 'Escape') trialPickerSuppressNextCancel = false;
+    if (event.key === 'Escape') {
+      trialPickerSuppressNextCancel = false;
+      trialDetailsSuppressNextCancel = false;
+    }
   });
   trialDrawer.addEventListener('pointerdown', (event: PointerEvent) => {
     if (trialPickerPanel.hidden) return;
@@ -4322,6 +4439,7 @@ declare const inDesktop: boolean | undefined;
   });
   window.addEventListener('resize', () => {
     if (!trialPickerPanel.hidden) sizeTrialPickerPanel();
+    if (isTrialDetailsPopoverOpen()) positionTrialDetailsPopover();
   });
 
   function refreshPicker(): void {
@@ -4496,8 +4614,15 @@ declare const inDesktop: boolean | undefined;
     }
     workbench.toggleAttribute('data-ready', available);
     const choice = choiceForModel(id) || debugTarget || choiceForModel(modelSelect.value);
-    requireById('destination-model').textContent =
-      choice?.name || modelSelect.selectedOptions[0]?.text || '暂无可用模型';
+    const destinationModelEl = requireById('destination-model');
+    const cleanDestinationModel =
+      choice?.rawName ||
+      choice?.name ||
+      modelSelect.selectedOptions[0]?.dataset.clientId ||
+      modelSelect.selectedOptions[0]?.text ||
+      '暂无可用模型';
+    destinationModelEl.textContent = cleanDestinationModel;
+    destinationModelEl.title = cleanDestinationModel;
     requireById('destination-source').textContent = choice?.source || '';
     const targetIcon = byId('trial-target-icon');
     if (targetIcon) {
@@ -4558,6 +4683,7 @@ declare const inDesktop: boolean | undefined;
       currentFacts.append(row);
     }
     currentDetails.hidden = false;
+    if (isTrialDetailsPopoverOpen()) positionTrialDetailsPopover();
   }
 
   modelSelect.addEventListener('change', () => {

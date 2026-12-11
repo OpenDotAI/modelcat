@@ -59,11 +59,25 @@ interface ClaudeApiSnapshot {
     models?: unknown[];
 }
 
+interface ReferencePriceEntry {
+    vendor?: string;
+    input?: number;
+    output?: number;
+    release_date?: string;
+}
+
+interface ReferencePricesSnapshot {
+    checked?: number;
+    failed?: boolean;
+    prices?: Record<string, ReferencePriceEntry>;
+}
+
 interface LauncherSnapshot extends NodeSnapshot {
     vm_workspace?: boolean;
     scoped_route_prefixes?: boolean;
     auto_route_prefix?: boolean;
     claude_api?: ClaudeApiSnapshot | null;
+    reference_prices?: ReferencePricesSnapshot | null;
     connections?: LauncherConnection[];
 }
 
@@ -143,6 +157,7 @@ interface CatModelRaw {
     displayName: string;
     connLabel: string;
     hasHealthy: boolean;
+    releaseDate: string;
     routeMeta: ModelRouteMeta;
 }
 
@@ -156,6 +171,7 @@ interface CatModelOption {
 interface PinnedModelOption {
     value: string;
     label: string;
+    releaseDate?: string;
     routeMeta: ModelRouteMeta;
 }
 
@@ -1218,6 +1234,7 @@ function initLauncher(): void {
             embeddedProxyBadge.hidden = true;
             return;
         }
+        const baseProxyTooltip = '开启后为终端注入本地固定出口代理环境变量，终端内 AI 工具流量统一经固定出口转发';
         if (!available && hasPolicyBlock) {
             const blockLabel = reason === 'quota_exhausted'
                 ? '流量已用尽'
@@ -1230,18 +1247,29 @@ function initLauncher(): void {
             embeddedProxyBadge.textContent = blockLabel;
             embeddedProxyBadge.dataset.state = 'warn';
             embeddedProxyBadge.title = embeddedProxyStatus.note || '';
+            if (embeddedProxyBox) {
+                embeddedProxyBox.title = embeddedProxyStatus.note
+                    ? `${baseProxyTooltip}（${blockLabel}：${embeddedProxyStatus.note}）`
+                    : `${baseProxyTooltip}（${blockLabel}）`;
+            }
             return;
         }
         if (!available) {
             embeddedProxyBadge.hidden = true;
             embeddedProxyBadge.title = embeddedProxyStatus.note || '';
+            if (embeddedProxyBox) embeddedProxyBox.title = baseProxyTooltip;
             return;
         }
         const tier = String(embeddedProxyStatus.tier || '').toLowerCase();
         const tierText = tier === 'dedicated' ? '独享' : (tier === 'shared' ? '共享' : '');
         const regionText = embeddedProxyStatus.region ? String(embeddedProxyStatus.region).toUpperCase() : '';
         const detail = [regionText, tierText].filter(Boolean).join(' ');
-        if (detail) {
+        const isProxyOn = Boolean(embeddedProxyToggle?.checked);
+        if (embeddedProxyBox) {
+            const detailNote = [detail, embeddedProxyStatus.note].filter(Boolean).join(' - ');
+            embeddedProxyBox.title = detailNote ? `${baseProxyTooltip}（当前：${detailNote}）` : baseProxyTooltip;
+        }
+        if (detail && isProxyOn) {
             embeddedProxyBadge.hidden = false;
             embeddedProxyBadge.textContent = detail;
             embeddedProxyBadge.dataset.state = 'ready';
@@ -1657,11 +1685,43 @@ function initLauncher(): void {
         };
     }
 
+    function lookupReferenceReleaseDate(
+        snapshot: LauncherSnapshot | null,
+        ...candidates: Array<string | undefined | null>
+    ): string {
+        const prices = snapshot?.reference_prices?.prices;
+        if (!prices) return '';
+        for (const raw of candidates) {
+            const trimmed = String(raw || '').trim();
+            if (!trimmed) continue;
+            const bare = trimmed.replace(/^(?:my|models)\//i, '');
+            const direct = prices[trimmed]?.release_date || prices[bare]?.release_date;
+            if (direct) return String(direct).trim();
+        }
+        return '';
+    }
+
+    function compareByReleaseDateThenName(
+        aName: string,
+        aDate: string,
+        bName: string,
+        bDate: string
+    ): number {
+        const hasA = aDate.length > 0;
+        const hasB = bDate.length > 0;
+        if (hasA !== hasB) return hasA ? -1 : 1;
+        if (hasA && hasB && aDate !== bDate) {
+            return bDate.localeCompare(aDate);
+        }
+        return aName.localeCompare(bName);
+    }
+
     function buildModelGroups(snapshot: LauncherSnapshot | null, tool: ToolId): ModelGroups {
         const connections = Array.isArray(snapshot?.connections) ? snapshot.connections : [];
         const matchingDirect = connections.filter(conn => conn.enabled !== false && isDirectToolConn(conn, tool));
 
         const pooledMap = new Map<string, PooledModelAcc>();
+        const releaseDateByDirectName = new Map<string, string>();
         const pinnedItems: PinnedModelOption[] = [];
         const legacyIdMap = new Map<string, string>();
 
@@ -1678,6 +1738,14 @@ function initLauncher(): void {
                     : String(model.name || '')
                 ).trim();
                 if (!rawName) continue;
+                const releaseDate = String(model.release_date || '').trim()
+                    || lookupReferenceReleaseDate(snapshot, rawName, model.name);
+                if (releaseDate) {
+                    const prevDate = releaseDateByDirectName.get(rawName) || '';
+                    if (!prevDate || releaseDate > prevDate) {
+                        releaseDateByDirectName.set(rawName, releaseDate);
+                    }
+                }
                 const legacyId = String(model.id || '').trim();
                 const cliModel = String(model.cli_model || legacyId).trim();
                 if (!cliModel) continue;
@@ -1712,6 +1780,7 @@ function initLauncher(): void {
                 pinnedItems.push({
                     value: cliModel,
                     label: rawName + '（' + conn.label + ' 固定单号）',
+                    releaseDate,
                     routeMeta: pinRouteMeta,
                 });
             }
@@ -1723,12 +1792,21 @@ function initLauncher(): void {
             if (claudeApi.active) {
                 for (const rawName of claudeApi.models) {
                     claudeApiModels.add(rawName);
+                    const rd = lookupReferenceReleaseDate(snapshot, rawName);
+                    if (rd && !(releaseDateByDirectName.get(rawName) || '')) {
+                        releaseDateByDirectName.set(rawName, rd);
+                    }
                 }
             }
         }
 
         const allDirectNames = [...new Set([...pooledMap.keys(), ...claudeApiModels])]
-            .sort((a, b) => a.localeCompare(b));
+            .sort((a, b) => compareByReleaseDateThenName(
+                a,
+                releaseDateByDirectName.get(a) || '',
+                b,
+                releaseDateByDirectName.get(b) || ''
+            ));
         const pooledItems: PooledModelOption[] = [];
         const emittedIds = new Set<string>();
 
@@ -1789,9 +1867,15 @@ function initLauncher(): void {
             }
         }
 
-        const filteredPinnedItems = emittedIds.size > 0
+        const filteredPinnedItems = (emittedIds.size > 0
             ? pinnedItems.filter(item => !emittedIds.has(item.value))
-            : pinnedItems;
+            : pinnedItems
+        ).sort((a, b) => compareByReleaseDateThenName(
+            a.label,
+            a.releaseDate || '',
+            b.label,
+            b.releaseDate || ''
+        ));
 
         const catSelfFreeRaw: CatModelRaw[] = [];
         const catPaidRaw: CatModelRaw[] = [];
@@ -1809,6 +1893,8 @@ function initLauncher(): void {
                 if (legacyId && legacyId !== cliModel) {
                     legacyIdMap.set(legacyId, cliModel);
                 }
+                const releaseDate = String(model.release_date || '').trim()
+                    || lookupReferenceReleaseDate(snapshot, model.name, model.invoke_model);
                 if (isCatSelfFree(model)) {
                     const displayName = String(model.invoke_model || model.name || '').trim();
                     if (!displayName) continue;
@@ -1818,6 +1904,7 @@ function initLauncher(): void {
                         displayName,
                         connLabel: conn.label || 'CAT 平台',
                         hasHealthy: catHealthy,
+                        releaseDate,
                         routeMeta: resolveModelOptionRoute('cat_my', cliModel, model),
                     });
                 } else {
@@ -1829,6 +1916,7 @@ function initLauncher(): void {
                         displayName,
                         connLabel: conn.label || 'CAT 平台',
                         hasHealthy: catHealthy,
+                        releaseDate,
                         routeMeta: resolveModelOptionRoute('cat_paid', cliModel, model),
                     });
                 }
@@ -1836,7 +1924,12 @@ function initLauncher(): void {
         }
 
         const catSelfFreeItems: CatModelOption[] = catSelfFreeRaw
-            .sort((a, b) => a.displayName.localeCompare(b.displayName))
+            .sort((a, b) => compareByReleaseDateThenName(
+                a.displayName,
+                a.releaseDate,
+                b.displayName,
+                b.releaseDate
+            ))
             .map(item => {
                 const dup = (selfFreeNameCounts.get(item.displayName) || 0) > 1;
                 return {
@@ -1850,7 +1943,12 @@ function initLauncher(): void {
             });
 
         const catPaidItems: CatModelOption[] = catPaidRaw
-            .sort((a, b) => a.displayName.localeCompare(b.displayName))
+            .sort((a, b) => compareByReleaseDateThenName(
+                a.displayName,
+                a.releaseDate,
+                b.displayName,
+                b.releaseDate
+            ))
             .map(item => {
                 const dup = (paidNameCounts.get(item.displayName) || 0) > 1;
                 return {
@@ -2457,6 +2555,7 @@ function initLauncher(): void {
     embeddedProxyToggle?.addEventListener('change', () => {
         userToggledEmbeddedProxy = true;
         rememberedEmbeddedProxy = Boolean(embeddedProxyToggle.checked);
+        renderEmbeddedProxyUi();
         persistLauncherPrefs({ embedded_proxy: rememberedEmbeddedProxy });
     });
 

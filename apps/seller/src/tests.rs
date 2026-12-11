@@ -11308,7 +11308,7 @@ fn ui_polish_invariants_egress_launcher_and_fullbleed_terminal() {
     // 2. Full-width aligned 启动器 with 2-column model+terminal grid
     assert!(index_html.contains("class=\"launcher-model-terminal-grid\""));
     assert!(index_html.contains("class=\"launcher-cta-primary-group\""));
-    assert!(workspace_css.contains("grid-template-columns: minmax(0, 1fr) 180px;"));
+    assert!(workspace_css.contains("grid-template-columns: minmax(0, 1fr) minmax(256px, 34%);"));
     assert!(workspace_css.contains("grid-template-columns: repeat(3, minmax(0, 1fr));"));
 
     // 3. Full-bleed 终端 + single-layer clean tabs + hidden return-bar on top-level sidebar pages (including terminal)
@@ -12163,7 +12163,7 @@ fn connections_empty_state_no_duplicate_primary_cta_and_bounded_desktop_quit() {
             && !proxy_box_html.contains("独享支持全局"),
         "launcher proxy tooltip must use updated clean copy"
     );
-    let label_pos = proxy_box_html.find("终端代理").expect("label text");
+    let label_pos = proxy_box_html.find("走固定出口").expect("label text");
     let badge_pos = proxy_box_html
         .find("id=\"launcher-embedded-proxy-badge\"")
         .expect("status output");
@@ -12173,6 +12173,16 @@ fn connections_empty_state_no_duplicate_primary_cta_and_bounded_desktop_quit() {
     assert!(
         label_pos < badge_pos && badge_pos < switch_pos,
         "launcher proxy control must follow HIG order: label -> status text -> switch"
+    );
+    let term_field_idx = index_html
+        .find("id=\"launcher-terminal-field\"")
+        .expect("index.html must contain #launcher-terminal-field");
+    let cta_row_idx = index_html
+        .find("class=\"launcher-cta-row\"")
+        .expect("index.html must contain .launcher-cta-row");
+    assert!(
+        term_field_idx < proxy_box_idx && proxy_box_idx < cta_row_idx,
+        "#launcher-embedded-proxy-box must live in the 终端 field header row above .launcher-cta-row"
     );
     let proxy_css_idx = workspace_css
         .find(".launcher-proxy-inline {")
@@ -12447,8 +12457,44 @@ fn trial_drawer_embeds_searchable_model_picker_and_removes_middle_dots() {
     assert!(
         workspace_css.contains("#model-trial-drawer .trial-model-bar")
             && workspace_css.contains("#model-trial-drawer #trial-model-picker-panel")
-            && workspace_css.contains("button.model-destination"),
-        "workspace.css must style the in-drawer model selector bar, popover, and clickable destination trigger"
+            && workspace_css.contains("button.model-destination")
+            && !workspace_css.contains(".destination-caret"),
+        "workspace.css must style the in-drawer model selector bar, popover, and clickable destination trigger without a duplicate route chevron"
+    );
+
+    // 4b. #trial-details-popover clamps inside #model-trial-drawer/viewport and #trial-destination-trigger omits duplicate chevron
+    assert!(
+        !drawer_html.contains("destination-caret")
+            && drawer_html.contains("<b id=\"destination-model\">选择模型</b>"),
+        "#trial-destination-trigger must omit duplicate chevron while keeping #destination-model"
+    );
+    assert!(
+        connections_js.contains("positionTrialDetailsPopover")
+            && connections_js.contains("isTrialDetailsPopoverOpen")
+            && connections_js.contains("beforetoggle")
+            && connections_js.contains("trialDetailsSuppressNextCancel")
+            && connections_js.contains("cleanDestinationModel"),
+        "connections.js must dynamically clamp #trial-details-popover inside the drawer/viewport and render clean destination model IDs"
+    );
+    assert!(
+        workspace_css.contains("width: min(24rem, calc(100vw - 32px))")
+            && workspace_css.contains("max-height: min(26rem, calc(100vh - 32px))"),
+        "workspace.css must clamp #trial-details-popover width and height within the viewport"
+    );
+
+    // 4c. Launcher sorts models by SSOT release_date newest-first and terminal tabs omit · middle dot
+    let launcher_js = include_str!("../web/launcher.js");
+    let terminal_js = include_str!("../web/terminal.js");
+    assert!(
+        launcher_js.contains("compareByReleaseDateThenName")
+            && launcher_js.contains("release_date"),
+        "launcher.js must sort models newest release_date first ahead of undated slugs"
+    );
+    assert!(
+        terminal_js.contains("term-tab-tool")
+            && terminal_js.contains("term-tab-dir")
+            && !terminal_js.contains("} · ${dirName}"),
+        "terminal.js must render terminal tab titles with separate spans and zero · middle dot"
     );
 
     // 5. Overview topology center hub removes redundant ModelCat caption text and uses matte ceramic elevation

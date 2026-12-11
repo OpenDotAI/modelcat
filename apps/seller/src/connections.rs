@@ -1338,8 +1338,13 @@ impl Connection {
         format!("connection/{}/{:x}", self.id, digest)
     }
 
-    pub(crate) fn model_id(&self, index: usize) -> String {
+    pub(crate) fn model_id_for_name(&self, model_name: &str) -> String {
         use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(model_name.as_bytes());
+        format!("connection/{}/{:x}", self.id, digest)
+    }
+
+    pub(crate) fn model_id(&self, index: usize) -> String {
         let seed = if self.protocol == Protocol::CatPlatform {
             self.cat_models
                 .get(index)
@@ -1348,8 +1353,42 @@ impl Connection {
         } else {
             self.models[index].as_str()
         };
-        let digest = Sha256::digest(seed.as_bytes());
-        format!("connection/{}/{:x}", self.id, digest)
+        self.model_id_for_name(seed)
+    }
+
+    /// Identify the official upstream vendor when this connection targets an
+    /// official cloud API endpoint using an API key (never OAuth, Ollama,
+    /// CAT platform, or custom third-party endpoints).
+    pub(crate) fn official_catalog_provider(&self) -> Option<&'static str> {
+        if self.is_codex_oauth() || self.is_claude_oauth() {
+            return None;
+        }
+        match self.protocol {
+            Protocol::GeminiApiKey => {
+                let normalized = gemini::normalize_base(&self.base)
+                    .unwrap_or_else(|_| self.base.trim().to_owned());
+                let host = Url::parse(&normalized)
+                    .ok()
+                    .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+                    .unwrap_or_default();
+                (host == "generativelanguage.googleapis.com").then_some("google")
+            }
+            Protocol::ChatCompletions | Protocol::Responses => {
+                let host = Url::parse(self.base.trim())
+                    .ok()
+                    .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+                    .unwrap_or_default();
+                (host == "api.openai.com").then_some("openai")
+            }
+            Protocol::Messages => {
+                let host = Url::parse(self.base.trim())
+                    .ok()
+                    .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+                    .unwrap_or_default();
+                (host == "api.anthropic.com").then_some("anthropic")
+            }
+            Protocol::Ollama | Protocol::CatPlatform | Protocol::Antigravity => None,
+        }
     }
 
     pub(crate) fn view_with_pool(&self, pool: Option<&ConnectionPool>, now: i64) -> Value {
@@ -1377,6 +1416,7 @@ impl Connection {
             quota_guard,
             origin_ctx,
             Some(&aliases),
+            None,
             now,
         )
     }
@@ -1388,6 +1428,7 @@ impl Connection {
         quota_guard: Option<&crate::config::QuotaGuardConfig>,
         origin_ctx: Option<&PrivateBridgeOriginCtx>,
         readable_aliases: Option<&ReadableModelAliases>,
+        pricing: Option<&crate::pricing::Catalog>,
         now: i64,
     ) -> Value {
         let models: Vec<_> = if self.protocol == Protocol::CatPlatform {
@@ -1404,6 +1445,11 @@ impl Connection {
                     let auto_opt = readable_aliases
                         .and_then(|map| map.auto_model_for_id(&canonical_id))
                         .filter(|auto| Some(*auto) != bare_opt);
+                    let release_date = pricing.and_then(|catalog| {
+                        catalog
+                            .release_date(&m.model)
+                            .or_else(|| catalog.release_date(&m.invoke_model))
+                    });
                     let mut row = json!({
                         "id": canonical_id,
                         "cli_model": cli_model,
@@ -1423,15 +1469,23 @@ impl Connection {
                     if let (Some(auto), Some(obj)) = (auto_opt, row.as_object_mut()) {
                         obj.insert("auto_model".into(), json!(auto));
                     }
+                    if let (Some(rd), Some(obj)) = (release_date, row.as_object_mut()) {
+                        obj.insert("release_date".into(), json!(rd));
+                    }
                     row
                 })
                 .collect()
         } else {
-            self.models
+            let display_models = match (self.official_catalog_provider(), pricing) {
+                (Some(provider), Some(catalog)) => {
+                    catalog.filter_and_sort_official_models(provider, self.models.clone())
+                }
+                _ => self.models.clone(),
+            };
+            display_models
                 .iter()
-                .enumerate()
-                .map(|(index, name)| {
-                    let canonical_id = self.model_id(index);
+                .map(|name| {
+                    let canonical_id = self.model_id_for_name(name);
                     let cli_model = readable_aliases
                         .and_then(|map| map.alias_for_id(&canonical_id))
                         .unwrap_or(canonical_id.as_str());
@@ -1441,6 +1495,7 @@ impl Connection {
                     let auto_opt = readable_aliases
                         .and_then(|map| map.auto_model_for_id(&canonical_id))
                         .filter(|auto| Some(*auto) != bare_opt);
+                    let release_date = pricing.and_then(|catalog| catalog.release_date(name));
                     let mut row = json!({
                         "id": canonical_id,
                         "cli_model": cli_model,
@@ -1450,6 +1505,9 @@ impl Connection {
                     });
                     if let (Some(auto), Some(obj)) = (auto_opt, row.as_object_mut()) {
                         obj.insert("auto_model".into(), json!(auto));
+                    }
+                    if let (Some(rd), Some(obj)) = (release_date, row.as_object_mut()) {
+                        obj.insert("release_date".into(), json!(rd));
                     }
                     row
                 })
@@ -1666,7 +1724,12 @@ impl Connection {
                 .client_for_policy_with_token(&self.network_policy, config, false, cat_token)
                 .await
                 .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
-            return gemini::discover(self, &http).await;
+            let raw = gemini::discover(self, &http).await?;
+            if let Some(provider) = self.official_catalog_provider() {
+                let catalog = crate::pricing::ensure_hydrated(app).await;
+                return Ok(catalog.filter_and_sort_official_models(provider, raw));
+            }
+            return Ok(raw);
         }
         if matches!(self.protocol, Protocol::Ollama) {
             return crate::ollama::discover(&crate::ollama::origin(&self.base)?)
@@ -1740,6 +1803,10 @@ impl Connection {
         models.sort_unstable();
         models.dedup();
         ensure!(!models.is_empty(), "此连接未返回可用模型");
+        if let Some(provider) = self.official_catalog_provider() {
+            let catalog = crate::pricing::ensure_hydrated(app).await;
+            return Ok(catalog.filter_and_sort_official_models(provider, models));
+        }
         Ok(models)
     }
 }
@@ -1761,6 +1828,7 @@ pub(crate) fn views_with_context(
                 quota_guard,
                 None,
                 Some(&aliases),
+                None,
                 now,
             )
         })
@@ -1770,6 +1838,7 @@ pub(crate) fn views_with_context(
 pub(crate) async fn views_for_app(app: &App, host_header: Option<&str>) -> Result<Vec<Value>> {
     let cfg = app.config.read().await.clone();
     let origin_ctx = build_private_bridge_origin_ctx(app, &cfg, host_header).await;
+    let pricing = app.pricing.read().await.clone();
     let now_ts = crate::state::now();
     let entries = saved()?;
     let aliases = compute_readable_aliases(&entries);
@@ -1782,6 +1851,7 @@ pub(crate) async fn views_for_app(app: &App, host_header: Option<&str>) -> Resul
                 Some(&cfg.quota_guard),
                 Some(&origin_ctx),
                 Some(&aliases),
+                Some(&pricing),
                 now_ts,
             )
         })
@@ -9735,5 +9805,169 @@ mod tests {
         assert_eq!(view_online["available"], json!(true));
         assert_eq!(view_offline["online"], json!(false));
         assert_eq!(view_offline["available"], json!(false));
+    }
+
+    #[test]
+    fn official_catalog_filtering_applies_only_to_official_cloud_apis_and_emits_release_dates() {
+        let pricing_bytes = serde_json::to_vec(&json!({
+            "currency": "USD",
+            "models": [
+                {
+                    "model": "gemini-4-neon",
+                    "release_date": "2026-11-18",
+                    "official": {
+                        "provider": "google",
+                        "input_micros_per_m": 3000000,
+                        "output_micros_per_m": 15000000,
+                        "release_date": "2026-11-18"
+                    }
+                },
+                {
+                    "model": "gemini-3.1-pro-preview",
+                    "release_date": "2026-02-19",
+                    "official": {
+                        "provider": "google",
+                        "input_micros_per_m": 2000000,
+                        "output_micros_per_m": 12000000,
+                        "release_date": "2026-02-19"
+                    }
+                },
+                {
+                    "model": "gpt-6.2-astra",
+                    "release_date": "2026-11-17",
+                    "official": {
+                        "provider": "openai",
+                        "input_micros_per_m": 2500000,
+                        "output_micros_per_m": 10000000,
+                        "release_date": "2026-11-17"
+                    }
+                }
+            ]
+        }))
+        .unwrap();
+        let catalog = crate::pricing::Catalog::parse_cat_pricing(&pricing_bytes).unwrap();
+
+        let make_conn = |id: &str, base: &str, protocol: Protocol, models: Vec<&str>| Connection {
+            id: id.into(),
+            label: id.into(),
+            base: base.into(),
+            protocol,
+            models: models.into_iter().map(str::to_owned).collect(),
+            key: "sk-test".into(),
+            oauth: None,
+            antigravity: None,
+            claude_oauth: None,
+            network_policy: AccountNetworkPolicy {
+                mode: EgressMode::Direct,
+                strict_egress_lock: false,
+                ip_probe_url: None,
+            },
+            enabled: true,
+            private_bridge_enabled: false,
+            cat_models: vec![],
+            cat_key_mode: CatKeyMode::Global,
+        };
+
+        // 1. Official Gemini API connection filters out non-text noise & sorts newest release_date first
+        let official_gemini = make_conn(
+            "gem-official",
+            "https://generativelanguage.googleapis.com",
+            Protocol::GeminiApiKey,
+            vec![
+                "gemini-3.1-pro-preview",
+                "lyria-3-clip-preview",
+                "gemini-3.1-flash-image",
+                "gemini-4-neon",
+            ],
+        );
+        assert_eq!(official_gemini.official_catalog_provider(), Some("google"));
+        let expected_neon_id = official_gemini.model_id(3);
+        let gem_view = official_gemini.view_with_context_origin_and_aliases(
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&catalog),
+            1_700_000_000,
+        );
+        let gem_models = gem_view["models"].as_array().unwrap();
+        let gem_names: Vec<&str> = gem_models
+            .iter()
+            .filter_map(|m| m["name"].as_str())
+            .collect();
+        assert_eq!(gem_names, vec!["gemini-4-neon", "gemini-3.1-pro-preview"]);
+        assert_eq!(gem_models[0]["id"], json!(expected_neon_id));
+        assert_eq!(gem_models[0]["release_date"], json!("2026-11-18"));
+        assert_eq!(gem_models[1]["release_date"], json!("2026-02-19"));
+
+        // 2. Local Ollama and custom third-party endpoints are NEVER filtered
+        let ollama = make_conn(
+            "ollama-local",
+            "http://127.0.0.1:11434",
+            Protocol::Ollama,
+            vec!["qwen3:32b", "deepseek-r1:14b"],
+        );
+        assert_eq!(ollama.official_catalog_provider(), None);
+        let ollama_view = ollama.view_with_context_origin_and_aliases(
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&catalog),
+            1_700_000_000,
+        );
+        let ollama_names: Vec<&str> = ollama_view["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["name"].as_str())
+            .collect();
+        assert_eq!(ollama_names, vec!["qwen3:32b", "deepseek-r1:14b"]);
+
+        let custom_compat = make_conn(
+            "custom-vllm",
+            "https://llm.internal.example.com/v1",
+            Protocol::ChatCompletions,
+            vec!["internal-finetune-v3", "gpt-6.2-astra"],
+        );
+        assert_eq!(custom_compat.official_catalog_provider(), None);
+        let custom_view = custom_compat.view_with_context_origin_and_aliases(
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&catalog),
+            1_700_000_000,
+        );
+        let custom_names: Vec<&str> = custom_view["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["name"].as_str())
+            .collect();
+        assert_eq!(custom_names, vec!["internal-finetune-v3", "gpt-6.2-astra"]);
+
+        // 3. Official OpenAI & Anthropic API endpoints resolve to openai / anthropic
+        let official_openai = make_conn(
+            "openai-official",
+            "https://api.openai.com/v1",
+            Protocol::Responses,
+            vec!["gpt-6.2-astra", "whisper-1"],
+        );
+        assert_eq!(official_openai.official_catalog_provider(), Some("openai"));
+
+        let official_anthropic = make_conn(
+            "anthropic-official",
+            "https://api.anthropic.com/v1",
+            Protocol::Messages,
+            vec!["claude-fable-5-2"],
+        );
+        assert_eq!(
+            official_anthropic.official_catalog_provider(),
+            Some("anthropic")
+        );
     }
 }
