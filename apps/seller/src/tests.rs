@@ -11307,13 +11307,14 @@ fn ui_polish_invariants_egress_launcher_and_fullbleed_terminal() {
     assert!(workspace_css.contains("grid-template-columns: minmax(0, 1fr) 180px;"));
     assert!(workspace_css.contains("grid-template-columns: repeat(3, minmax(0, 1fr));"));
 
-    // 3. Full-bleed 终端 + single-layer clean tabs + hidden return-bar on terminal
+    // 3. Full-bleed 终端 + single-layer clean tabs + hidden return-bar on top-level sidebar pages (including terminal)
     assert!(index_html.contains("document.body.dataset.activePage = tab;"));
     assert!(workspace_css.contains("body[data-active-page=\"terminal\"] > .workspace-main"));
     assert!(
-        desktop_js.contains("page === 'terminal' || (!origin && !fallbackToSettings)")
-            || desktop_js.contains("page === \"terminal\" || !origin && !fallbackToSettings")
-            || desktop_js.contains("page === \"terminal\" || (!origin && !fallbackToSettings)")
+        desktop_js.contains("SUBVIEW_RETURN_PAGES")
+            && desktop_js.contains("new Set([\"settings\", \"network\"])")
+            && desktop_js.contains("!canReturn || !origin && !fallbackToSettings"),
+        "return-bar must be restricted to settings/network subviews (hidden on terminal & top-level pages)"
     );
     assert!(terminal_js.contains("term-tab-title"));
     assert!(
@@ -12030,4 +12031,57 @@ fn cat_platform_bridge_quick_bind_end_to_end_and_remote_launcher_ui() {
     assert!(desktop_js.contains("host_bridge_quick_bind"));
     assert!(!desktop_js.contains("window.confirm("));
     assert!(!launcher_js.contains("join(\" · \")") && !launcher_js.contains("join(' · ')"));
+}
+
+#[test]
+fn return_bar_subview_isolation_and_guest_iframe_focus_invariants() {
+    let desktop_js = include_str!("../web/desktop.js");
+    let connections_js = include_str!("../web/connections.js");
+    let workspace_css = include_str!("../web/workspace.css");
+
+    // Bug 1: #return-bar must only appear on settings/network subviews, never top-level pages like models
+    assert!(desktop_js.contains("SUBVIEW_RETURN_PAGES"));
+    assert!(desktop_js.contains("new Set([\"settings\", \"network\"])"));
+    assert!(desktop_js.contains("const canReturn = SUBVIEW_RETURN_PAGES.has(page);"));
+    assert!(desktop_js.contains("if (returnBar) returnBar.hidden = !canReturn || !origin && !fallbackToSettings;"));
+    assert!(desktop_js.contains("if (!SUBVIEW_RETURN_PAGES.has(page)) {\n      returnPath.length = 0;\n    }"));
+
+    // host-remote-open-models must navigate to top-level models without pushing onto returnPath
+    let open_models_idx = desktop_js
+        .find("byId(\"host-remote-open-models\")?.addEventListener(\"click\"")
+        .expect("host-remote-open-models click listener must exist");
+    let open_models_slice = &desktop_js[open_models_idx..(open_models_idx + 120).min(desktop_js.len())];
+    assert!(
+        open_models_slice.contains("openPage(\"models\", true)"),
+        "host-remote-open-models must open models page: {open_models_slice}"
+    );
+    assert!(
+        !open_models_slice.contains("rememberOrigin"),
+        "host-remote-open-models must not push onto returnPath: {open_models_slice}"
+    );
+
+    // Bug 2: switching from host page to guest iframe must focus guest iframe, never hidden host #page-title
+    assert!(desktop_js.contains("function focusGuestFrame("));
+    assert!(desktop_js.contains("guest.inert = false;"));
+    assert!(desktop_js.contains("guest.focus({ preventScroll: true });"));
+    assert!(desktop_js.contains("guest.contentWindow?.focus?.();"));
+    assert!(
+        desktop_js.contains("else if (!usesGuest(page)) {"),
+        "openPage must guard host #page-title/#key focus behind !usesGuest(page)"
+    );
+
+    // .desktop-stage > iframe must not carry user-select: none, and text inputs must explicitly allow selection
+    assert!(workspace_css.contains(".desktop-stage > iframe { isolation: isolate; }"));
+    assert!(
+        !workspace_css.contains(".desktop-stage > iframe { -webkit-user-select:none"),
+        ".desktop-stage > iframe must not set user-select: none"
+    );
+    assert!(workspace_css.contains("input:not([type=\"checkbox\"], [type=\"radio\"]), textarea {"));
+    assert!(workspace_css.contains("-webkit-user-select: text;"));
+    assert!(workspace_css.contains("user-select: text;"));
+
+    // Drawer inputs must use focusDrawerField with RAF settlement and reclaim frame focus on pointerdown
+    assert!(connections_js.contains("function focusDrawerField("));
+    assert!(connections_js.contains("if (!document.hasFocus()) window.focus();"));
+    assert!(connections_js.contains("focusDrawerField(keyInput);"));
 }

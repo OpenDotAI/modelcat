@@ -147,6 +147,7 @@
   var guestLoadTimer = 0;
   var runtimeHealth;
   var page = "overview";
+  var SUBVIEW_RETURN_PAGES = /* @__PURE__ */ new Set(["settings", "network"]);
   var returnPath = [];
   var stage = document.querySelector(".desktop-stage");
   var targetMode = "local_host";
@@ -164,13 +165,14 @@
   }
   function renderNavigation() {
     const origin = returnPath.at(-1);
+    const canReturn = SUBVIEW_RETURN_PAGES.has(page);
     const fallbackToSettings = !origin && page === "network";
     const originPage = origin ? navigation.pageFor(origin.page) : fallbackToSettings ? navigation.pageFor("settings") : null;
     const label = originPage ? "返回" + originPage.label : "";
     const span = byId("context-back")?.querySelector("span");
     if (span && span.textContent !== label) span.textContent = label;
     const returnBar = byId("return-bar");
-    if (returnBar) returnBar.hidden = page === "terminal" || !origin && !fallbackToSettings;
+    if (returnBar) returnBar.hidden = !canReturn || !origin && !fallbackToSettings;
     navigation.select(page, false, origin?.page || "settings");
     renderSidebarCatPill();
   }
@@ -584,6 +586,20 @@
     if (!guest?.contentWindow || !guestOrigin) return;
     guest.contentWindow.postMessage(message, guestOrigin);
   }
+  function focusGuestFrame(onFocused) {
+    if (!guest || !guestReady || !usesGuest(page)) return;
+    guest.inert = false;
+    requestAnimationFrame(() => {
+      if (!guest || !guestReady || !usesGuest(page)) return;
+      guest.inert = false;
+      guest.focus({ preventScroll: true });
+      try {
+        guest.contentWindow?.focus?.();
+      } catch {
+      }
+      onFocused?.();
+    });
+  }
   function sendEgressProfileToGuest() {
     if (!guestReady) return;
     const p = hostEgressProfile;
@@ -717,6 +733,9 @@
       if (handingOff && status) status.textContent = "";
       handingOff = false;
       render();
+      if (usesGuest(page) && guestReady) {
+        focusGuestFrame();
+      }
       if (dockingActive) completeDocking();
     } else if (guestReady && message?.type === "cat-relay-changed") {
       const kind = message.kind || "config";
@@ -766,12 +785,24 @@
       workspaceArrival?.cleanup();
     } else if (guestReady && usesGuest(page) && message?.type === "page-ready" && message.page === page) {
       render();
-      if (message.focus) sendToGuest({ type: "focus", page, restore: message.restore });
+      if (message.focus) {
+        const targetPage = page;
+        const restore2 = message.restore;
+        focusGuestFrame(() => {
+          if (guestReady && usesGuest(page) && page === targetPage) {
+            sendToGuest({ type: "focus", page: targetPage, restore: restore2 });
+          }
+        });
+      }
     } else if (guestReady && usesGuest(page) && message?.type === "page") {
       const destination = navigation.pageFor(message.page);
       if (destination?.id === "overview" || destination && !destination.host) {
         if (destination.id !== "overview") skipWorkspaceArrival();
-        if (destination.id !== "terminal" && message.origin?.page === page && destination.id !== page) rememberOrigin(message.origin);
+        if (SUBVIEW_RETURN_PAGES.has(destination.id)) {
+          if (message.origin?.page === page && destination.id !== page) rememberOrigin(message.origin);
+        } else {
+          returnPath.length = 0;
+        }
         if (message.traceReturn && returnPath.at(-1)?.page === destination.id) returnPath.pop();
         page = destination.id;
         savePage();
@@ -781,12 +812,11 @@
       const section = typeof message.section === "string" && message.section ? message.section : "cat-relay";
       const cleanSection = section.trim().toLowerCase();
       if (cleanSection === "egress") {
-        if (message.origin?.page === page) rememberOrigin(message.origin);
         void openPage("egress", true);
       } else if (cleanSection === "remote" || cleanSection === "bridge" || cleanSection === "binding" || cleanSection === "cat-account" || cleanSection === "network") {
-        if (message.origin?.page === page) rememberOrigin(message.origin);
         void openPage("remote", true);
       } else {
+        if (message.origin?.page === page) rememberOrigin(message.origin);
         void openPage("settings", true, void 0, { section });
       }
     } else if (guestReady && usesGuest(page) && message?.type === "host") {
@@ -799,29 +829,25 @@
         }
       }
       if (message.action === "egress") {
-        if (message.origin?.page === page) rememberOrigin(message.origin);
         void openPage("egress", true);
       }
       if (message.action === "remote") {
-        if (message.origin?.page === page) rememberOrigin(message.origin);
         void openPage("remote", true);
       }
       if (message.action === "settings") {
         const section = typeof message.section === "string" ? message.section : "";
         const cleanSection = section.trim().toLowerCase();
         if (cleanSection === "egress") {
-          if (message.origin?.page === page) rememberOrigin(message.origin);
           void openPage("egress", true);
         } else if (cleanSection === "remote" || cleanSection === "bridge" || cleanSection === "binding" || cleanSection === "cat-account" || cleanSection === "network") {
-          if (message.origin?.page === page) rememberOrigin(message.origin);
           void openPage("remote", true);
         } else {
+          if (message.origin?.page === page) rememberOrigin(message.origin);
           void openPage("settings", true, void 0, section ? { section } : null);
         }
       }
       if (message.action === "tools") {
         if (isLegacyVm()) {
-          if (message.origin?.page === page) rememberOrigin(message.origin);
           void openPage("tools", true);
         } else {
           void openPage("local", true);
@@ -1027,8 +1053,12 @@
     if (destination === "settings" || destination === "egress" || destination === "remote") cancelDocking();
     if (guestReady && usesGuest(previous) && !usesGuest(destination)) sendToGuest({ type: "workspace-hidden" });
     page = destination;
+    if (!SUBVIEW_RETURN_PAGES.has(page)) {
+      returnPath.length = 0;
+    }
     savePage();
     if (usesGuest(page) && guestReady) {
+      renderNavigation();
       const serializableRestore = restoreOrigin ? {
         page: restoreOrigin.page,
         scroll: restoreOrigin.scroll,
@@ -1105,18 +1135,33 @@
     if (page === "settings" && options?.section) {
       focusSettingsSection(options.section);
     } else if (moveFocus) {
-      const target = restoreOrigin?.trigger || byId(verified || page === "settings" || page === "egress" || page === "remote" ? "page-title" : "key");
-      target?.focus({ preventScroll: true });
-      if (stage) stage.scrollTop = restoreOrigin?.scroll || 0;
+      if (usesGuest(page) && guestReady) {
+        if (restoreOrigin?.trigger) {
+          restoreOrigin.trigger.focus({ preventScroll: true });
+        } else {
+          focusGuestFrame();
+        }
+      } else if (!usesGuest(page)) {
+        const target = restoreOrigin?.trigger || byId(verified || page === "settings" || page === "egress" || page === "remote" ? "page-title" : "key");
+        target?.focus({ preventScroll: true });
+        if (stage) stage.scrollTop = restoreOrigin?.scroll || 0;
+      }
     }
   }
   window.modelcatOpenPage = (destination, sectionOrTrigger, maybeTrigger) => {
+    const resolved = navigation.resolvePageId ? navigation.resolvePageId(destination, "overview") : destination;
     if (typeof sectionOrTrigger === "string" && sectionOrTrigger.trim()) {
       const section = sectionOrTrigger.trim();
-      if (destination !== page) rememberOrigin(hostOrigin(maybeTrigger));
+      const cleanSec = section.toLowerCase();
+      const effectiveDest = resolved === "settings" && cleanSec === "egress" ? "egress" : resolved === "settings" && (cleanSec === "remote" || cleanSec === "cat-account" || cleanSec === "bridge" || cleanSec === "binding" || cleanSec === "network") ? "remote" : resolved;
+      if (SUBVIEW_RETURN_PAGES.has(effectiveDest) && effectiveDest !== page) {
+        rememberOrigin(hostOrigin(maybeTrigger));
+      }
       return openPage(destination, true, void 0, { section });
     }
-    if (destination !== page) rememberOrigin(hostOrigin(sectionOrTrigger instanceof HTMLElement ? sectionOrTrigger : null));
+    if (SUBVIEW_RETURN_PAGES.has(resolved) && resolved !== page) {
+      rememberOrigin(hostOrigin(sectionOrTrigger instanceof HTMLElement ? sectionOrTrigger : null));
+    }
     return openPage(destination, true);
   };
   function showStartupStage(message) {
@@ -4708,8 +4753,7 @@
     rememberOrigin(hostOrigin(event.currentTarget));
     void openPage("settings", true, void 0, { section: "cat-relay" });
   });
-  byId("host-remote-open-models")?.addEventListener("click", (event) => {
-    rememberOrigin(hostOrigin(event.currentTarget));
+  byId("host-remote-open-models")?.addEventListener("click", () => {
     void openPage("models", true);
   });
   byId("host-remote-quick-bind")?.addEventListener("click", async () => {

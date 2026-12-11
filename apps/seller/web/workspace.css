@@ -216,6 +216,10 @@ input:not([type="checkbox"], [type="radio"]), select, textarea {
     background: var(--field);
     border-color: var(--control-border);
 }
+input:not([type="checkbox"], [type="radio"]), textarea {
+    -webkit-user-select: text;
+    user-select: text;
+}
 input[type="checkbox"] { min-height: 0; padding: 0; accent-color: var(--primary); }
 input::placeholder, textarea::placeholder { color: var(--ink-tertiary); opacity: 1; }
 button { cursor: pointer; font-weight: 520; }
@@ -562,7 +566,7 @@ button.destructive { color: var(--danger); }
 }
 .desktop[data-guest-visible] .desktop-stage { overflow: hidden; }
 .desktop[data-guest-visible] #workspace-frame { visibility: visible; }
-.desktop-stage > iframe { -webkit-user-select:none; user-select:none; isolation:isolate; }
+.desktop-stage > iframe { isolation: isolate; }
 html:has(> .workspace.embedded) { overscroll-behavior-y: none; }
 .workspace.embedded, .embedded > .workspace-main, #workspace-frame { background-color: var(--canvas); }
 .workspace.embedded { display: block; }

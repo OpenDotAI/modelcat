@@ -2121,7 +2121,7 @@ declare const inDesktop: boolean | undefined;
       btn.addEventListener('click', () => {
         if (!editing && !savingConnection) {
           applyOfficialProvider(btn.dataset.officialProvider);
-          keyInput.focus();
+          focusDrawerField(keyInput);
         }
       });
     }
@@ -2483,7 +2483,7 @@ declare const inDesktop: boolean | undefined;
 
   agySwitchGemini.onclick = () => {
     setAgyAuth('gemini_api_key');
-    keyInput.focus();
+    focusDrawerField(keyInput);
   };
 
   async function openClaudeBrowser(attempt: ClaudeAttempt): Promise<void> {
@@ -3223,7 +3223,48 @@ declare const inDesktop: boolean | undefined;
     window.modelcatVisuals?.setIcon(toggle, effective ? 'eyeOff' : 'eye');
   }
 
+  function isControlDisabled(el: HTMLElement): boolean {
+    if (
+      el instanceof HTMLInputElement ||
+      el instanceof HTMLTextAreaElement ||
+      el instanceof HTMLSelectElement ||
+      el instanceof HTMLButtonElement
+    ) {
+      return el.disabled;
+    }
+    return false;
+  }
+
+  function focusDrawerField(el: HTMLElement | null): void {
+    if (!el || isControlDisabled(el)) return;
+    window.focus();
+    el.focus();
+    requestAnimationFrame(() => {
+      if (wizard.open && el.isConnected && !isControlDisabled(el) && document.activeElement !== el) {
+        window.focus();
+        el.focus();
+      }
+    });
+  }
+
   keyInput.addEventListener('input', syncKeyToggle);
+  keyInput.addEventListener('pointerdown', () => {
+    if (!document.hasFocus()) window.focus();
+  });
+  form.addEventListener(
+    'pointerdown',
+    (event: PointerEvent) => {
+      const target = event.target;
+      if (
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target instanceof HTMLSelectElement
+      ) {
+        if (!document.hasFocus()) window.focus();
+      }
+    },
+    true
+  );
   if (keyToggle) {
     keyToggle.onclick = () => {
       if (!keyInput.disabled && keyInput.value.length > 0) showKey(keyInput.type === 'password');
@@ -3279,7 +3320,7 @@ declare const inDesktop: boolean | undefined;
     const focusEl =
       (focusSelector && activePanel?.querySelector<HTMLElement>(focusSelector)) ||
       activePanel?.querySelector<HTMLElement>('.connection-type-card');
-    focusEl?.focus();
+    focusDrawerField(focusEl ?? null);
   }
 
   function openTypePicker(
@@ -3349,7 +3390,7 @@ declare const inDesktop: boolean | undefined;
       window.modelcatVisuals?.setIcon(wizardTitle, 'key');
       populateNetworkPolicy(null, 'inherit_workspace', true);
       applyOfficialProvider('openai');
-      keyInput.focus();
+      focusDrawerField(keyInput);
       return;
     } else if (category === 'agy') {
       wizardTitle.textContent = '添加 AGY 账号';
@@ -3421,7 +3462,7 @@ declare const inDesktop: boolean | undefined;
       populateNetworkPolicy(null, 'inherit_workspace', true);
       updateProtocol();
     }
-    labelInput.focus();
+    focusDrawerField(labelInput);
   }
 
   function openForm(connection: ExtendedConnectionItem, trigger: HTMLElement | null): void {
@@ -3485,7 +3526,7 @@ declare const inDesktop: boolean | undefined;
     window.modelcatVisuals?.setIcon(wizardTitle, protocolInfo(connection).icon);
     form.hidden = false;
     updateProtocol();
-    labelInput.focus();
+    focusDrawerField(labelInput);
   }
 
   let waitSaveController: AbortController | null = null;

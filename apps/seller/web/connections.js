@@ -2144,7 +2144,7 @@
         btn.addEventListener("click", () => {
           if (!editing && !savingConnection) {
             applyOfficialProvider(btn.dataset.officialProvider);
-            keyInput.focus();
+            focusDrawerField(keyInput);
           }
         });
       }
@@ -2451,7 +2451,7 @@
     };
     agySwitchGemini.onclick = () => {
       setAgyAuth("gemini_api_key");
-      keyInput.focus();
+      focusDrawerField(keyInput);
     };
     async function openClaudeBrowser(attempt) {
       if (!attempt?.url) return;
@@ -3065,7 +3065,37 @@
       toggle.setAttribute("aria-pressed", String(effective));
       window.modelcatVisuals?.setIcon(toggle, effective ? "eyeOff" : "eye");
     }
+    function isControlDisabled(el) {
+      if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement || el instanceof HTMLButtonElement) {
+        return el.disabled;
+      }
+      return false;
+    }
+    function focusDrawerField(el) {
+      if (!el || isControlDisabled(el)) return;
+      window.focus();
+      el.focus();
+      requestAnimationFrame(() => {
+        if (wizard.open && el.isConnected && !isControlDisabled(el) && document.activeElement !== el) {
+          window.focus();
+          el.focus();
+        }
+      });
+    }
     keyInput.addEventListener("input", syncKeyToggle);
+    keyInput.addEventListener("pointerdown", () => {
+      if (!document.hasFocus()) window.focus();
+    });
+    form.addEventListener(
+      "pointerdown",
+      (event) => {
+        const target = event.target;
+        if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) {
+          if (!document.hasFocus()) window.focus();
+        }
+      },
+      true
+    );
     if (keyToggle) {
       keyToggle.onclick = () => {
         if (!keyInput.disabled && keyInput.value.length > 0) showKey(keyInput.type === "password");
@@ -3115,7 +3145,7 @@
       }
       const activePanel = view === "oauth" ? pickerOauth : view === "api_key" ? pickerApiKey : pickerLevel1;
       const focusEl = focusSelector && activePanel?.querySelector(focusSelector) || activePanel?.querySelector(".connection-type-card");
-      focusEl?.focus();
+      focusDrawerField(focusEl ?? null);
     }
     function openTypePicker(trigger = null, group = "root") {
       cancelActiveOAuth();
@@ -3159,7 +3189,7 @@
         window.modelcatVisuals?.setIcon(wizardTitle, "key");
         populateNetworkPolicy(null, "inherit_workspace", true);
         applyOfficialProvider("openai");
-        keyInput.focus();
+        focusDrawerField(keyInput);
         return;
       } else if (category === "agy") {
         wizardTitle.textContent = "添加 AGY 账号";
@@ -3221,7 +3251,7 @@
         populateNetworkPolicy(null, "inherit_workspace", true);
         updateProtocol();
       }
-      labelInput.focus();
+      focusDrawerField(labelInput);
     }
     function openForm(connection, trigger) {
       cancelActiveOAuth();
@@ -3283,7 +3313,7 @@
       window.modelcatVisuals?.setIcon(wizardTitle, protocolInfo(connection).icon);
       form.hidden = false;
       updateProtocol();
-      labelInput.focus();
+      focusDrawerField(labelInput);
     }
     let waitSaveController = null;
     let formSessionSeq = 0;
