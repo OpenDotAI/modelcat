@@ -2431,7 +2431,8 @@
     const agyWindowHint = byId("agy-window-hint");
     function syncOAuthPendingVisibility() {
       const waiting = !codexPendingBox.hidden || !agyPendingBox.hidden || Boolean(claudePendingBox && !claudePendingBox.hidden);
-      submitConnection.hidden = waiting;
+      const agySecretBlocked = !editing && authSelect.value === "antigravity" && !agySecretHint.hidden;
+      submitConnection.hidden = waiting || agySecretBlocked;
       if (waiting) reauthorize.hidden = true;
     }
     function cancelDevice() {
@@ -3169,9 +3170,11 @@
       setPolicyDisabled(busyOAuth);
       updateNetworkPolicyFields();
       const waitingOAuth = !codexPendingBox.hidden || !agyPendingBox.hidden || Boolean(claudePendingBox && !claudePendingBox.hidden);
+      const agyOAuthUnconfigured = agy && !agySecretHint.hidden;
+      const agySecretBlocked = !editing && agyOAuthUnconfigured;
       enabledRow.hidden = !editing;
       reauthorize.hidden = !(codexOauth || agy || claudeOauth) || !editing || waitingOAuth;
-      reauthorize.disabled = busyOAuth;
+      reauthorize.disabled = busyOAuth || agyOAuthUnconfigured;
       if (catPlatform) {
         submitConnection.textContent = editing ? "检测目录并保存" : "检测目录并添加";
       } else if (agy) {
@@ -3185,8 +3188,8 @@
       } else {
         submitConnection.textContent = "测试并保存";
       }
-      submitConnection.hidden = waitingOAuth;
-      submitConnection.disabled = busyOAuth || savingConnection || globalCatMissingKey;
+      submitConnection.hidden = waitingOAuth || agySecretBlocked;
+      submitConnection.disabled = busyOAuth || savingConnection || globalCatMissingKey || agySecretBlocked;
       const normalizedBase = baseInput.value.trim();
       const sameGeminiBase = geminiKey && (!normalizedBase || normalizedBase === original?.base || !original?.base && normalizedBase === OFFICIAL_API_PRESETS.gemini.base);
       const defaultCatBase = catRelayConfig?.effective_gateway_url || DEFAULT_CAT_GATEWAY_URL;
@@ -3724,6 +3727,7 @@
       const codexOauth = !catPlatform && !local && authSelect.value === "oauth";
       const claudeOauth = !catPlatform && !local && authSelect.value === "claude_oauth";
       if (agy && !editing) {
+        if (!agySecretHint.hidden) return;
         void authorizeAntigravity();
         return;
       }
