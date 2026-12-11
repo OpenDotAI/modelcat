@@ -441,7 +441,7 @@ window.modelcatApiUrl = (path) => {
             <label class="policy-toggle-row" id="connection-enabled-row" hidden>
                 <span>
                     <strong>启用此连接</strong>
-                    <small>关闭后该账号暂停参与多号池轮换与托管调用。</small>
+                    <small>关闭后该连接暂停参与自动路由与远程调用。</small>
                 </span>
                 <input id="connection-enabled" name="enabled" type="checkbox" switch role="switch" checked>
             </label>
@@ -523,7 +523,7 @@ window.modelcatApiUrl = (path) => {
 
                 <label class="policy-toggle-row" id="connection-strict-lock-row">
                     <span>
-                        <strong>严格出口锁</strong>
+                        <strong>代理断连不直连</strong>
                         <small class="policy-lock-warning">代理断连时立即中止请求，绝不改为直连</small>
                     </span>
                     <input id="connection-strict-lock" name="strictEgressLock" type="checkbox" switch role="switch" checked>

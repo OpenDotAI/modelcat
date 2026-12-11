@@ -69,6 +69,28 @@
   var OFFICIAL_API_DEFAULT_LABELS = new Set(
     Object.values(OFFICIAL_API_PRESETS).map((p) => p.defaultLabel)
   );
+  function matchOfficialApiPreset(base, protocol) {
+    const normalized = String(base || "").trim().replace(/\/+$/, "").toLowerCase();
+    if (!normalized) {
+      return protocol === "gemini_api_key" ? OFFICIAL_API_PRESETS.gemini : null;
+    }
+    try {
+      const parsed = new URL(normalized);
+      const host = parsed.hostname.toLowerCase();
+      const path = parsed.pathname.replace(/\/+$/, "").toLowerCase();
+      if (host === "generativelanguage.googleapis.com" && (path === "" || path === "/v1" || path === "/v1beta")) {
+        return OFFICIAL_API_PRESETS.gemini;
+      }
+      if (host === "api.openai.com" && (path === "" || path === "/v1")) {
+        return OFFICIAL_API_PRESETS.openai;
+      }
+      if (host === "api.anthropic.com" && (path === "" || path === "/v1")) {
+        return OFFICIAL_API_PRESETS.anthropic;
+      }
+    } catch {
+    }
+    return null;
+  }
   function isAntigravity(c) {
     return c?.protocol === "antigravity";
   }
@@ -252,11 +274,19 @@
       proxy_misconfigured: { label: "代理配置无效", state: "failed" },
       proxy_unreachable: { label: "代理不可达", state: "failed" },
       auth_expired: { label: "需重新授权", state: "failed" },
-      rate_limited: { label: "命中 429 冷却", state: "pending" },
+      rate_limited: { label: "触发限流", state: "pending" },
       upstream_error: { label: "上游错误", state: "failed" }
     };
     if (status && map[status]) return map[status];
     return { label: ok ? "健康" : status || "检测失败", state: ok ? "ok" : "failed" };
+  }
+  function formatCooldownRemaining(seconds) {
+    const clean = Math.max(1, Math.round(seconds));
+    if (clean < 60) return "约 " + clean + " 秒后恢复";
+    if (clean < 3600) return "约 " + Math.max(1, Math.round(clean / 60)) + " 分钟后恢复";
+    const hours = clean / 3600;
+    const rounded = hours >= 10 ? String(Math.round(hours)) : hours.toFixed(1).replace(/\.0$/, "");
+    return "约 " + rounded + " 小时后恢复";
   }
   function catConnectionSignature(conn) {
     if (!conn) return "";
@@ -952,13 +982,15 @@
       const nowSec = Math.floor(Date.now() / 1e3);
       const remainingCooldown = typeof r.retry_after_secs === "number" && r.retry_after_secs > 0 ? r.retry_after_secs : typeof r.cooldown_until === "number" && r.cooldown_until > nowSec ? Math.max(1, r.cooldown_until - nowSec) : 0;
       if (remainingCooldown > 0) {
-        items.push(["限流冷却", "冷却中（约 " + remainingCooldown + "s 后恢复）"]);
+        items.push(["限流冷却", formatCooldownRemaining(remainingCooldown)]);
       }
       if (r.model_tested) items.push(["测试模型", r.model_tested]);
       if (r.project) items.push(["托管项目", r.project]);
       for (const [label, value] of items) {
         const cell = document.createElement("div");
-        cell.append(node("dt", label), node("dd", value));
+        const dd = node("dd", value);
+        dd.title = value;
+        cell.append(node("dt", label), dd);
         grid.append(cell);
       }
       box.append(head, grid);
@@ -1381,7 +1413,10 @@
                 confirmChange("复制失败，请手动复制 " + primary);
               }
             });
-            metaRow.append(copyPill);
+            const copyRow = document.createElement("div");
+            copyRow.className = "connection-remote-id-row";
+            copyRow.append(copyPill);
+            metaRow.append(copyRow);
           }
         }
         const panel = document.createElement("div");
@@ -1903,15 +1938,18 @@
           const opt = document.createElement("option");
           opt.value = id;
           const labelText = reg.label || formatCatRegion(id);
-          const countText = typeof reg.count === "number" && Number.isFinite(reg.count) ? " · " + reg.count + " 条可用" : "";
+          const hasCount = typeof reg.count === "number" && Number.isFinite(reg.count);
           const isDef = Boolean(defaultRegion && id === defaultRegion);
-          opt.textContent = labelText + countText + (isDef ? " (默认)" : "");
+          const suffixParts = [];
+          if (hasCount) suffixParts.push(reg.count + " 条可用");
+          if (isDef) suffixParts.push("默认");
+          opt.textContent = suffixParts.length > 0 ? labelText + "（" + suffixParts.join("，") + "）" : labelText;
           catRegionSelect.append(opt);
         }
         if (savedRegion && !liveIds.has(savedRegion)) {
           const lockedOpt = document.createElement("option");
           lockedOpt.value = savedRegion;
-          lockedOpt.textContent = formatCatRegion(savedRegion) + "（当前不可用 · 已锁定）";
+          lockedOpt.textContent = formatCatRegion(savedRegion) + "（当前不可用，已锁定）";
           catRegionSelect.prepend(lockedOpt);
         }
         const targetVal = picked && [...catRegionSelect.options].some((o) => o.value === picked) ? picked : savedRegion && [...catRegionSelect.options].some((o) => o.value === savedRegion) ? savedRegion : defaultRegion && liveIds.has(defaultRegion) ? defaultRegion : catRegionSelect.options[0]?.value ?? "";
@@ -2131,7 +2169,7 @@
       proxyUrlField.hidden = !dedicated;
       proxyUrlInput.required = showBox && dedicated;
       proxyUrlInput.setCustomValidity("");
-      strictLockRow.hidden = mode === "direct" || mode === "inherit_workspace";
+      strictLockRow.hidden = !dedicated;
       if (showBox && isCatRelay) {
         void loadDrawerCatRelay(false);
       }
@@ -2205,7 +2243,9 @@
     function readNetworkPolicy() {
       const mode = egressModeSelect.value || "inherit_workspace";
       let strictLock;
-      if (mode === "direct") {
+      if (mode === "cat_relay") {
+        strictLock = true;
+      } else if (mode === "direct") {
         strictLock = editing && drawerSavedEgressMode === "direct" && drawerSavedStrictLock !== null ? drawerSavedStrictLock : false;
       } else if (mode === "inherit_workspace") {
         strictLock = editing && drawerSavedStrictLock !== null ? drawerSavedStrictLock : Boolean(strictLockInput.checked);
@@ -3100,13 +3140,15 @@
         }
       }
       requireById("connection-protocol-label").hidden = !(drawerCategory === "custom" && (customKey || geminiKey || local));
+      const original = editing ? connections.find((c) => c.id === editing) : void 0;
+      const lockedOfficialBase = officialApi || Boolean(original) && !catPlatform && !local && Boolean(matchOfficialApiPreset(original?.base, original?.protocol));
       const hideBase = codexOauth || agy || claudeOauth;
       requireById("connection-base-field").hidden = hideBase;
       baseInput.disabled = hideBase;
-      baseInput.readOnly = officialApi && !editing;
+      baseInput.readOnly = lockedOfficialBase;
       baseInput.required = !hideBase && !geminiKey && !catPlatform;
       const baseNote = requireById("connection-base-note");
-      if (officialApi) baseNote.textContent = "已锁定官方端点，接入后支持本机自用与本人私有桥接。";
+      if (lockedOfficialBase) baseNote.textContent = "已锁定官方端点，接入后支持本机自用与远程访问。";
       else if (catPlatform)
         baseNote.textContent = "留空默认使用全局 CAT 网关地址（" + (catRelayConfig?.effective_gateway_url || DEFAULT_CAT_GATEWAY_URL) + "）";
       else if (geminiKey)
@@ -3145,9 +3187,8 @@
       }
       submitConnection.hidden = waitingOAuth;
       submitConnection.disabled = busyOAuth || savingConnection || globalCatMissingKey;
-      const original = connections.find((c) => c.id === editing);
       const normalizedBase = baseInput.value.trim();
-      const sameGeminiBase = geminiKey && (!normalizedBase || normalizedBase === original?.base);
+      const sameGeminiBase = geminiKey && (!normalizedBase || normalizedBase === original?.base || !original?.base && normalizedBase === OFFICIAL_API_PRESETS.gemini.base);
       const defaultCatBase = catRelayConfig?.effective_gateway_url || DEFAULT_CAT_GATEWAY_URL;
       const effectiveCatBase = (normalizedBase || defaultCatBase).replace(/\/+$/, "");
       const originalCatBase = String(original?.base || "").replace(/\/+$/, "");
@@ -3381,6 +3422,7 @@
       if (backToPickerBtn) backToPickerBtn.hidden = true;
       form.reset();
       editing = connection.id;
+      let matchedOfficial = null;
       if (isCatPlatform(connection)) {
         drawerCategory = "cat_platform";
         authSelect.value = "cat_platform";
@@ -3395,9 +3437,6 @@
       } else if (isAntigravity(connection)) {
         drawerCategory = "agy";
         authSelect.value = "antigravity";
-      } else if (isGeminiKey(connection)) {
-        drawerCategory = "agy";
-        authSelect.value = "gemini_api_key";
       } else if (isClaudeOauth(connection)) {
         drawerCategory = "claude";
         authSelect.value = "claude_oauth";
@@ -3407,12 +3446,19 @@
       } else if (isLocalOllama(connection)) {
         drawerCategory = "ollama";
         authSelect.value = "key";
+      } else if (matchedOfficial = matchOfficialApiPreset(connection.base, connection.protocol)) {
+        drawerCategory = "official_api";
+        drawerOfficialProvider = matchedOfficial.provider;
+        authSelect.value = isGeminiKey(connection) ? "gemini_api_key" : "key";
+      } else if (isGeminiKey(connection)) {
+        drawerCategory = "custom";
+        authSelect.value = "gemini_api_key";
       } else {
         drawerCategory = "custom";
         authSelect.value = "key";
       }
       labelInput.value = connection.label;
-      baseInput.value = connection.base || "";
+      baseInput.value = connection.base || matchedOfficial?.base || "";
       protocolSelect.value = connection.protocol;
       enabledInput.checked = connection.enabled !== false;
       populateNetworkPolicy(
@@ -3429,7 +3475,7 @@
           ...detectedModels.map((m) => node("li", displayModelName(connection, m)))
         );
       }
-      wizardTitle.textContent = "编辑 · " + connection.label;
+      wizardTitle.textContent = "编辑 " + connection.label;
       window.modelcatVisuals?.setIcon(wizardTitle, protocolInfo(connection).icon);
       form.hidden = false;
       updateProtocol();

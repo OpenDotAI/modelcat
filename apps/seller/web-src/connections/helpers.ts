@@ -95,6 +95,36 @@ export const OFFICIAL_API_DEFAULT_LABELS: ReadonlySet<string> = new Set(
   Object.values(OFFICIAL_API_PRESETS).map((p) => p.defaultLabel)
 );
 
+export function matchOfficialApiPreset(
+  base: string | null | undefined,
+  protocol?: string | null
+): OfficialApiPreset | null {
+  const normalized = String(base || '').trim().replace(/\/+$/, '').toLowerCase();
+  if (!normalized) {
+    return protocol === 'gemini_api_key' ? OFFICIAL_API_PRESETS.gemini : null;
+  }
+  try {
+    const parsed = new URL(normalized);
+    const host = parsed.hostname.toLowerCase();
+    const path = parsed.pathname.replace(/\/+$/, '').toLowerCase();
+    if (
+      host === 'generativelanguage.googleapis.com' &&
+      (path === '' || path === '/v1' || path === '/v1beta')
+    ) {
+      return OFFICIAL_API_PRESETS.gemini;
+    }
+    if (host === 'api.openai.com' && (path === '' || path === '/v1')) {
+      return OFFICIAL_API_PRESETS.openai;
+    }
+    if (host === 'api.anthropic.com' && (path === '' || path === '/v1')) {
+      return OFFICIAL_API_PRESETS.anthropic;
+    }
+  } catch {
+    // ignore malformed URL
+  }
+  return null;
+}
+
 export const VALID_EGRESS_MODES: readonly EgressMode[] = [
   'cat_relay',
   'dedicated_proxy',
@@ -392,11 +422,20 @@ export function testStatusMeta(status: string | undefined, ok: boolean): TestSta
     proxy_misconfigured: { label: '代理配置无效', state: 'failed' },
     proxy_unreachable: { label: '代理不可达', state: 'failed' },
     auth_expired: { label: '需重新授权', state: 'failed' },
-    rate_limited: { label: '命中 429 冷却', state: 'pending' },
+    rate_limited: { label: '触发限流', state: 'pending' },
     upstream_error: { label: '上游错误', state: 'failed' },
   };
   if (status && map[status]) return map[status];
   return { label: ok ? '健康' : status || '检测失败', state: ok ? 'ok' : 'failed' };
+}
+
+export function formatCooldownRemaining(seconds: number): string {
+  const clean = Math.max(1, Math.round(seconds));
+  if (clean < 60) return '约 ' + clean + ' 秒后恢复';
+  if (clean < 3600) return '约 ' + Math.max(1, Math.round(clean / 60)) + ' 分钟后恢复';
+  const hours = clean / 3600;
+  const rounded = hours >= 10 ? String(Math.round(hours)) : hours.toFixed(1).replace(/\.0$/, '');
+  return '约 ' + rounded + ' 小时后恢复';
 }
 
 export function catConnectionSignature(conn: ExtendedConnectionItem | null | undefined): string {

@@ -1055,34 +1055,34 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
     --core-shadow: 0 3px 12px rgba(0, 0, 0, .06);
 }
 .topology-panel .topology[data-topology="workspace"] .topology-core {
-    --core-face: linear-gradient(165deg, #ffffff 0%, #faf7f2 55%, #f1ebe1 100%);
+    --core-face: linear-gradient(170deg, #ffffff 0%, #fdfbf8 58%, #f3ede3 100%);
     --core-edge: rgba(37, 36, 33, .10);
+    --core-lip: #ddd4c6;
     --core-shadow:
-        inset 0 1px 0 rgba(255, 255, 255, .98),
-        inset 0 -1px 1px rgba(37, 36, 33, .04),
-        0 1px 2px rgba(37, 36, 33, .07),
-        0 8px 18px rgba(37, 36, 33, .09),
-        0 16px 32px rgba(162, 78, 51, .11);
+        inset 0 1.5px 0 rgba(255, 255, 255, 1),
+        0 2px 3px rgba(37, 36, 33, .10),
+        0 10px 22px rgba(37, 36, 33, .14),
+        0 18px 34px rgba(162, 78, 51, .14);
 }
 @media (prefers-color-scheme: dark) {
     :root:not([data-theme="light"]) .topology-panel .topology[data-topology="workspace"] .topology-core {
-        --core-face: linear-gradient(165deg, #34363a 0%, #27292d 60%, #202225 100%);
-        --core-edge: rgba(255, 255, 255, .11);
+        --core-face: linear-gradient(170deg, #3a3d43 0%, #2c2f34 60%, #23252a 100%);
+        --core-edge: rgba(255, 255, 255, .13);
+        --core-lip: #111215;
         --core-shadow:
-            inset 0 1px 0 rgba(255, 255, 255, .16),
-            0 2px 4px rgba(0, 0, 0, .45),
-            0 12px 26px rgba(0, 0, 0, .52),
-            0 0 0 1px rgba(226, 150, 117, .08);
+            inset 0 1.5px 0 rgba(255, 255, 255, .18),
+            0 4px 8px rgba(0, 0, 0, .50),
+            0 14px 30px rgba(0, 0, 0, .62);
     }
 }
 :root[data-theme="dark"] .topology-panel .topology[data-topology="workspace"] .topology-core {
-    --core-face: linear-gradient(165deg, #34363a 0%, #27292d 60%, #202225 100%);
-    --core-edge: rgba(255, 255, 255, .11);
+    --core-face: linear-gradient(170deg, #3a3d43 0%, #2c2f34 60%, #23252a 100%);
+    --core-edge: rgba(255, 255, 255, .13);
+    --core-lip: #111215;
     --core-shadow:
-        inset 0 1px 0 rgba(255, 255, 255, .16),
-        0 2px 4px rgba(0, 0, 0, .45),
-        0 12px 26px rgba(0, 0, 0, .52),
-        0 0 0 1px rgba(226, 150, 117, .08);
+        inset 0 1.5px 0 rgba(255, 255, 255, .18),
+        0 4px 8px rgba(0, 0, 0, .50),
+        0 14px 30px rgba(0, 0, 0, .62);
 }
 .workspace-launch {
     --launch-core-size: 6.25rem;
@@ -1350,47 +1350,97 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
     aspect-ratio: auto;
     margin-inline: auto 0;
     container-type: inline-size;
-    --stage-grid-dot: rgba(37, 36, 33, .11);
-    --stage-halo-color: rgba(162, 78, 51, .09);
-    --stage-halo-mid: rgba(162, 78, 51, .03);
-    --pill-bg: rgba(255, 255, 255, .94);
-    --pill-border: rgba(37, 36, 33, .11);
-    --pill-shadow: 0 1px 2px rgba(37, 36, 33, .045), inset 0 1px 0 rgba(255, 255, 255, .92);
-    --pill-idle-bg: rgba(250, 248, 245, .72);
+    border-radius: 14px;
+    border: 1px solid var(--stage-tray-border);
+    background: var(--stage-tray-bg);
+    box-shadow: var(--stage-tray-shadow);
+    --stage-tray-bg: linear-gradient(180deg, #f3efe8 0%, #f7f4ee 100%);
+    --stage-tray-border: rgba(37, 36, 33, .07);
+    --stage-tray-shadow:
+        inset 0 1.5px 3px rgba(37, 36, 33, .06),
+        inset 0 -1px 0 rgba(255, 255, 255, .80);
+    --stage-grid-dot: rgba(37, 36, 33, .12);
+    --stage-halo-color: rgba(162, 78, 51, .08);
+    --stage-halo-mid: rgba(162, 78, 51, .025);
+    --dock-fill: rgba(37, 36, 33, .038);
+    --dock-stroke: rgba(37, 36, 33, .085);
+    --wire-shadow: rgba(37, 36, 33, .11);
+    --pill-bg: #ffffff;
+    --pill-border: rgba(37, 36, 33, .10);
+    --pill-lip: #e2dbd0;
+    --pill-shadow:
+        0 1px 0 rgba(37, 36, 33, .10),
+        0 4px 10px rgba(37, 36, 33, .08),
+        inset 0 1px 0 #ffffff;
+    --pill-idle-bg: rgba(255, 255, 255, .42);
     --pill-idle-border: rgba(37, 36, 33, .17);
     --coin-bg: #ffffff;
-    --coin-border: rgba(37, 36, 33, .14);
-    --coin-shadow: 0 2px 6px rgba(37, 36, 33, .08);
+    --coin-border: rgba(37, 36, 33, .12);
+    --coin-lip: #dcd4c7;
+    --coin-shadow:
+        0 2px 6px rgba(37, 36, 33, .14),
+        0 1px 2px rgba(37, 36, 33, .07),
+        inset 0 1px 0 #ffffff;
     --port-fill: #ffffff;
 }
 @media (prefers-color-scheme: dark) {
     :root:not([data-theme="light"]) .topology-panel .topology[data-topology="workspace"] {
-        --stage-grid-dot: rgba(255, 255, 255, .08);
-        --stage-halo-color: rgba(226, 150, 117, .09);
-        --stage-halo-mid: rgba(226, 150, 117, .03);
-        --pill-bg: rgba(41, 43, 47, .92);
+        --stage-tray-bg: linear-gradient(180deg, #1b1c1f 0%, #1e2024 100%);
+        --stage-tray-border: rgba(255, 255, 255, .06);
+        --stage-tray-shadow:
+            inset 0 2px 4px rgba(0, 0, 0, .35),
+            inset 0 -1px 0 rgba(255, 255, 255, .03);
+        --stage-grid-dot: rgba(255, 255, 255, .075);
+        --stage-halo-color: rgba(226, 150, 117, .08);
+        --stage-halo-mid: rgba(226, 150, 117, .025);
+        --dock-fill: rgba(0, 0, 0, .28);
+        --dock-stroke: rgba(255, 255, 255, .065);
+        --wire-shadow: rgba(0, 0, 0, .48);
+        --pill-bg: #2c2e33;
         --pill-border: rgba(255, 255, 255, .10);
-        --pill-shadow: 0 1px 2px rgba(0, 0, 0, .28), inset 0 1px 0 rgba(255, 255, 255, .06);
-        --pill-idle-bg: rgba(32, 33, 36, .66);
-        --pill-idle-border: rgba(244, 242, 238, .16);
-        --coin-bg: #2b2d31;
+        --pill-lip: #141518;
+        --pill-shadow:
+            0 4px 12px rgba(0, 0, 0, .38),
+            inset 0 1px 0 rgba(255, 255, 255, .10);
+        --pill-idle-bg: rgba(255, 255, 255, .03);
+        --pill-idle-border: rgba(244, 242, 238, .15);
+        --coin-bg: #32353b;
         --coin-border: rgba(255, 255, 255, .13);
-        --coin-shadow: 0 2px 6px rgba(0, 0, 0, .38);
+        --coin-lip: #131417;
+        --coin-shadow:
+            0 2px 7px rgba(0, 0, 0, .48),
+            0 1px 2px rgba(0, 0, 0, .34),
+            inset 0 1px 0 rgba(255, 255, 255, .12);
         --port-fill: #242527;
     }
 }
 :root[data-theme="dark"] .topology-panel .topology[data-topology="workspace"] {
-    --stage-grid-dot: rgba(255, 255, 255, .08);
-    --stage-halo-color: rgba(226, 150, 117, .09);
-    --stage-halo-mid: rgba(226, 150, 117, .03);
-    --pill-bg: rgba(41, 43, 47, .92);
+    --stage-tray-bg: linear-gradient(180deg, #1b1c1f 0%, #1e2024 100%);
+    --stage-tray-border: rgba(255, 255, 255, .06);
+    --stage-tray-shadow:
+        inset 0 2px 4px rgba(0, 0, 0, .35),
+        inset 0 -1px 0 rgba(255, 255, 255, .03);
+    --stage-grid-dot: rgba(255, 255, 255, .075);
+    --stage-halo-color: rgba(226, 150, 117, .08);
+    --stage-halo-mid: rgba(226, 150, 117, .025);
+    --dock-fill: rgba(0, 0, 0, .28);
+    --dock-stroke: rgba(255, 255, 255, .065);
+    --wire-shadow: rgba(0, 0, 0, .48);
+    --pill-bg: #2c2e33;
     --pill-border: rgba(255, 255, 255, .10);
-    --pill-shadow: 0 1px 2px rgba(0, 0, 0, .28), inset 0 1px 0 rgba(255, 255, 255, .06);
-    --pill-idle-bg: rgba(32, 33, 36, .66);
-    --pill-idle-border: rgba(244, 242, 238, .16);
-    --coin-bg: #2b2d31;
+    --pill-lip: #141518;
+    --pill-shadow:
+        0 4px 12px rgba(0, 0, 0, .38),
+        inset 0 1px 0 rgba(255, 255, 255, .10);
+    --pill-idle-bg: rgba(255, 255, 255, .03);
+    --pill-idle-border: rgba(244, 242, 238, .15);
+    --coin-bg: #32353b;
     --coin-border: rgba(255, 255, 255, .13);
-    --coin-shadow: 0 2px 6px rgba(0, 0, 0, .38);
+    --coin-lip: #131417;
+    --coin-shadow:
+        0 2px 7px rgba(0, 0, 0, .48),
+        0 1px 2px rgba(0, 0, 0, .34),
+        inset 0 1px 0 rgba(255, 255, 255, .12);
     --port-fill: #242527;
 }
 .topology-panel .topology-node { color: var(--muted); }
@@ -1417,21 +1467,24 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
 .topology-panel [data-wire]:is([data-state="online"], [data-state="pending"]) .route-track { stroke: var(--wire); opacity: .68; }
 .topology-panel .topology-core::after { border-color: var(--core-edge); }
 
-/* Workspace Hardware Stage — Sculpted Hub, Architectural Dot-Grid & Organic Bézier Traces */
+/* Workspace 3-Layer Hardware Stage — Recessed Stone Floor -> Floating Wires & Pills -> Elevated Ceramic Hub */
 [data-topology="workspace"] .topology-wires { z-index: 1; overflow: visible; }
-[data-topology="workspace"] .topology-core,
-[data-topology="workspace"] .topology-node,
-[data-topology="workspace"] .topology-egress-badge { z-index: 2; }
+[data-topology="workspace"] .topology-node { z-index: 2; }
+[data-topology="workspace"] .topology-badge,
+[data-topology="workspace"] .topology-egress-badge { z-index: 3; }
+[data-topology="workspace"] .topology-core { z-index: 4; }
 
 [data-topology="workspace"] .topology-core {
-    left: var(--core-x, 51.8519%);
+    left: var(--core-x, 50.5556%);
     top: var(--core-y, 50%);
+    transform: translate(-50%, calc(-50% - 2px));
     width: min(78px, 14.4444cqw);
     height: min(78px, 14.4444cqw);
     border-radius: 21px;
     border-width: 1px;
     border-style: solid;
     border-color: var(--core-edge);
+    border-bottom: 3px solid var(--core-lip);
     background: var(--core-face);
     box-shadow: var(--core-shadow);
 }
@@ -1440,11 +1493,12 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
     display: none;
 }
 
-/* Architectural Dot-Grid + Warm Studio Radial Halo (zero hard edges) */
+/* Layer 0 — Recessed Stage Floor Dot-Grid, Subtle Studio Halo & Etched Pedestal Dock */
 [data-topology="workspace"] .topology-backdrop {
     position: absolute;
-    inset: -8px -12px;
+    inset: 0;
     z-index: 0;
+    border-radius: inherit;
     pointer-events: none;
     overflow: hidden;
 }
@@ -1454,20 +1508,35 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
     background-image: radial-gradient(circle, var(--stage-grid-dot) 1px, transparent 1px);
     background-size: 16px 16px;
     background-position: 8px 6px;
-    -webkit-mask-image: radial-gradient(ellipse 78% 76% at 52% 50%, #000 32%, transparent 100%);
-    mask-image: radial-gradient(ellipse 78% 76% at 52% 50%, #000 32%, transparent 100%);
+    -webkit-mask-image: radial-gradient(ellipse 88% 86% at 50.56% 50%, #000 50%, transparent 100%);
+    mask-image: radial-gradient(ellipse 88% 86% at 50.56% 50%, #000 50%, transparent 100%);
 }
 [data-topology="workspace"] .topology-stage-halo {
     position: absolute;
     inset: 0;
-    background: radial-gradient(circle at 52% 50%, var(--stage-halo-color) 0%, var(--stage-halo-mid) 34%, transparent 56%);
+    background: radial-gradient(circle at 50.56% 50%, var(--stage-halo-color) 0%, var(--stage-halo-mid) 34%, transparent 56%);
     transition: opacity 280ms ease;
 }
 [data-topology="workspace"][data-activity="active"] .topology-stage-halo {
     opacity: 1.35;
 }
+[data-topology="workspace"] .topology-dock-plate {
+    fill: var(--dock-fill);
+    stroke: var(--dock-stroke);
+    stroke-width: 1;
+}
 
-/* Workspace Bézier S-Curves & Precision Terminal Anchor Ports */
+/* Layer 1 — Hovering Bézier S-Curves (with cast shadow onto Layer 0) & Precision Terminal Anchor Ports */
+[data-topology="workspace"] .route-shadow {
+    display: none;
+    fill: none;
+    stroke: var(--wire-shadow);
+    stroke-width: 2.2;
+    stroke-linecap: round;
+}
+[data-topology="workspace"] [data-wire]:is([data-state="online"], [data-state="pending"]) .route-shadow {
+    display: block;
+}
 [data-topology="workspace"] .route-track {
     fill: none;
     stroke: color-mix(in srgb, var(--muted) 38%, var(--border));
@@ -1568,6 +1637,7 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
 .topology-panel [data-topology="workspace"] .topology-pill[data-state="online"] {
     border-style: solid;
     border-color: var(--pill-border);
+    border-bottom: 2px solid var(--pill-lip);
     background: var(--pill-bg);
     box-shadow: var(--pill-shadow);
     color: var(--ink);
@@ -1575,6 +1645,7 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
 .topology-panel [data-topology="workspace"] .topology-pill[data-state="pending"] {
     border-style: solid;
     border-color: color-mix(in srgb, var(--pending) 44%, var(--pill-border));
+    border-bottom: 2px solid var(--pill-lip);
     background: var(--pill-bg);
     box-shadow: var(--pill-shadow);
     color: var(--ink);
@@ -1613,10 +1684,11 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
 }
 .topology-panel [data-topology="workspace"] button.topology-pill:hover:not(:disabled) {
     border-style: solid;
-    border-color: color-mix(in srgb, var(--ink) 24%, transparent);
-    background: var(--surface);
+    border-color: color-mix(in srgb, var(--ink) 22%, transparent);
+    border-bottom: 2px solid var(--pill-lip);
+    background: var(--pill-bg);
     color: var(--ink);
-    box-shadow: 0 2px 6px rgba(37, 36, 33, .07);
+    box-shadow: var(--pill-shadow);
 }
 .topology-panel [data-topology="workspace"] button.topology-pill:hover:not(:disabled) .topology-pill-icon {
     opacity: 1;
@@ -1635,16 +1707,16 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
 [data-topology="workspace"] [data-wire="gateway"] { --phase: -2.9s; }
 .supply-arrows { stroke: var(--muted); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 
-/* Precision 22x22 Floating Surface Coin Badges (Lock + Outbound Egress Shield) */
+/* Layer 1.5 — Precision 24x24 Floating Circular Coin Badges (Lock + Outbound Egress Shield) */
 .topology-panel [data-topology="workspace"] button.topology-badge,
 .topology-panel [data-topology="workspace"] button.topology-badge:hover:not(:disabled) {
     position: absolute;
     left: var(--node-x);
     top: var(--node-y);
     transform: translate(-50%, -50%);
-    width: 22px;
-    height: 22px;
-    min-height: 22px;
+    width: 24px;
+    height: 24px;
+    min-height: 24px;
     padding: 0;
     margin: 0;
     border: 0;
@@ -1663,37 +1735,42 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
 [data-topology="workspace"] .topology-badge-dot {
     display: grid;
     place-items: center;
-    width: 22px;
-    height: 22px;
+    width: 24px;
+    height: 24px;
     border-radius: 999px;
     border: 1px solid var(--coin-border);
+    border-bottom: 1.5px solid var(--coin-lip);
     background: var(--coin-bg);
     box-shadow: var(--coin-shadow);
     color: var(--ink-tertiary);
     transition: border-color 200ms ease, background-color 200ms ease, color 200ms ease, box-shadow 200ms ease;
 }
 [data-topology="workspace"] .topology-badge-dot .glyph {
-    width: 11px;
-    height: 11px;
+    width: 12px;
+    height: 12px;
     stroke-width: 2;
 }
 [data-topology="workspace"] .topology-badge[data-state="pending"] .topology-badge-dot {
     color: var(--pending);
-    border-color: color-mix(in srgb, var(--pending) 52%, var(--coin-border));
-    background: color-mix(in srgb, var(--pending) 8%, var(--coin-bg));
+    border-color: color-mix(in srgb, var(--pending) 50%, var(--coin-border));
+    border-bottom-color: var(--coin-lip);
+    background: var(--coin-bg);
 }
 [data-topology="workspace"] .topology-badge[data-state="online"] .topology-badge-dot {
     color: var(--signal);
-    border-color: color-mix(in srgb, var(--signal) 46%, var(--coin-border));
-    background: color-mix(in srgb, var(--signal) 7%, var(--coin-bg));
+    border-color: color-mix(in srgb, var(--signal) 44%, var(--coin-border));
+    border-bottom-color: var(--coin-lip);
+    background: var(--coin-bg);
 }
 .topology-panel [data-topology="workspace"] button.topology-badge:hover .topology-badge-dot {
     border-color: color-mix(in srgb, var(--ink) 32%, transparent);
+    border-bottom-color: var(--coin-lip);
     color: var(--ink);
 }
 .topology-panel [data-topology="workspace"] button.topology-badge[data-state="online"]:hover .topology-badge-dot {
     color: var(--signal);
     border-color: var(--signal);
+    border-bottom-color: var(--coin-lip);
 }
 .topology-panel [data-topology="workspace"] button.topology-badge:focus-visible .topology-badge-dot {
     outline: 2px solid var(--focus);
@@ -1715,7 +1792,7 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
     color: var(--ink);
 }
 
-/* Outbound 固定出口 IP 22x22 coin badge on 云端 LLM wire */
+/* Outbound 固定出口 IP 24x24 floating coin badge on 云端 LLM wire */
 [data-topology="workspace"] .topology-egress-badge {
     position: absolute;
     left: var(--node-x);
@@ -1723,24 +1800,26 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
     transform: translate(-50%, -50%);
     display: grid;
     place-items: center;
-    width: 22px;
-    height: 22px;
+    width: 24px;
+    height: 24px;
     border-radius: 999px;
     border: 1px solid var(--coin-border);
+    border-bottom: 1.5px solid var(--coin-lip);
     background: var(--coin-bg);
     box-shadow: var(--coin-shadow);
     color: var(--ink-tertiary);
     transition: border-color 200ms ease, background-color 200ms ease, color 200ms ease, opacity 200ms ease;
 }
 [data-topology="workspace"] .topology-egress-badge .glyph {
-    width: 12px;
-    height: 12px;
+    width: 13px;
+    height: 13px;
     stroke-width: 1.95;
 }
 [data-topology="workspace"][data-egress="ok"] .topology-egress-badge {
     color: var(--signal);
-    border-color: color-mix(in srgb, var(--signal) 46%, var(--coin-border));
-    background: color-mix(in srgb, var(--signal) 7%, var(--coin-bg));
+    border-color: color-mix(in srgb, var(--signal) 44%, var(--coin-border));
+    border-bottom-color: var(--coin-lip);
+    background: var(--coin-bg);
 }
 [data-topology="workspace"][data-egress="idle"] .topology-egress-badge {
     opacity: .76;
@@ -1815,10 +1894,12 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
 }
 [data-topology="workspace"][data-activity="warm"] .topology-core {
     border-color: color-mix(in srgb, var(--horizon-amber) 36%, var(--core-edge));
+    border-bottom-color: var(--core-lip);
     box-shadow: var(--core-shadow), 0 0 18px color-mix(in srgb, var(--horizon-amber) 14%, transparent);
 }
 [data-topology="workspace"][data-activity="active"] .topology-core {
     border-color: color-mix(in srgb, var(--horizon-coral) 56%, var(--core-edge));
+    border-bottom-color: var(--core-lip);
     box-shadow:
         var(--core-shadow),
         0 0 24px color-mix(in srgb, var(--horizon-coral) 26%, transparent),
@@ -5134,7 +5215,7 @@ input, textarea { caret-color: var(--input-focus); }
 .workspace-main #connection-list .diagnostics-head > .diagnostics-close { margin-inline-start: auto !important; font-size: .82rem; padding: .15rem .45rem; min-height: 24px; }
 .diagnostics-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(10.5rem, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(11.5rem, 1fr));
     gap: .45rem 1rem;
     margin: 0;
 }
@@ -5145,7 +5226,9 @@ input, textarea { caret-color: var(--input-focus); }
     font-size: .86rem;
     font-weight: 560;
     font-variant-numeric: tabular-nums;
-    overflow-wrap: anywhere;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 .diagnostics-error { margin: .55rem 0 0 !important; color: var(--danger) !important; font-size: .86rem; overflow-wrap: anywhere; }
 
@@ -8860,13 +8943,19 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     border: 0;
     background: transparent;
 }
+.connection-meta-line .connection-remote-id-row {
+    flex: 0 0 100%;
+    display: flex;
+    align-items: center;
+    min-width: 0;
+}
 .connection-meta-line .meta-chip-private-copy {
     position: relative;
     display: inline-flex;
     align-items: center;
     gap: 5px;
     max-width: min(28rem, 100%);
-    margin: 0;
+    margin: 0 0 0 -6px;
     padding: 0 6px;
     height: 20px;
     min-height: 20px;
@@ -9023,7 +9112,7 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
         content: none;
     }
     .connection-row .connection-meta-line .meta-chip-private-copy {
-        margin-inline-start: 0;
+        margin-inline-start: -6px;
     }
 }
 @container (max-width: 520px) {

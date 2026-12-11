@@ -12289,15 +12289,18 @@ fn overview_topology_is_simplified_and_free_of_middle_dots() {
     let visuals_js = include_str!("../web/visuals.js");
     let workspace_css = include_str!("../web/workspace.css");
 
-    // 1. Flagship Bézier hardware stage: organic cubic S-curves + single right-side wire + circular coin badges, no legacy double pill pipes
+    // 1. Flagship 3-layer Bézier hardware stage: recessed floor + dock plate + wire shadows + organic cubic S-curves + floating pills & coin badges
     assert!(
-        (visuals_js.contains("gateway: \"M319 102H442\"")
-            || visuals_js.contains("gateway: 'M319 102H442'"))
-            && (visuals_js.contains("agent: \"M114 37C178 37 178 86 241 86\"")
-                || visuals_js.contains("agent: 'M114 37C178 37 178 86 241 86'"))
+        (visuals_js.contains("gateway: \"M312 102H435\"")
+            || visuals_js.contains("gateway: 'M312 102H435'"))
+            && (visuals_js.contains("agent: \"M107 37C171 37 171 86 234 86\"")
+                || visuals_js.contains("agent: 'M107 37C171 37 171 86 234 86'"))
             && visuals_js.contains("mc-wire-online-left")
+            && visuals_js.contains("mc-wire-shadow-blur")
+            && visuals_js.contains("topology-dock-plate")
+            && visuals_js.contains("route-shadow")
             && visuals_js.contains("route-port"),
-        "visuals.js must render organic cubic Bézier S-curves, gradient wire defs, and terminal ports"
+        "visuals.js must render 3-layer dock plate, wire cast shadows, organic cubic Bézier S-curves, gradient wire defs, and terminal ports"
     );
     assert!(
         visuals_js.contains("topology-pill")
@@ -12313,10 +12316,34 @@ fn overview_topology_is_simplified_and_free_of_middle_dots() {
     assert!(
         workspace_css.contains(".topology-badge-dot")
             && workspace_css.contains(".topology-stage-grid")
+            && workspace_css.contains(".topology-dock-plate")
+            && workspace_css.contains(".route-shadow")
+            && workspace_css.contains("--stage-tray-bg")
+            && workspace_css.contains("--core-lip")
+            && workspace_css.contains("--pill-lip")
             && workspace_css.contains(".topology-pill")
             && !workspace_css.contains(".tunnel-sheath")
             && !workspace_css.contains(".tunnel-flow"),
-        "workspace.css must style the flagship hardware stage and remove dead tunnel-sheath/tunnel-flow rules"
+        "workspace.css must style the 3-layer hardware stage and remove dead tunnel-sheath/tunnel-flow rules"
+    );
+
+    // 1b. Connections edit drawer & diagnostics UX polish
+    let connections_js = include_str!("../web/connections.js");
+    assert!(
+        connections_js.contains("matchOfficialApiPreset")
+            && connections_js.contains("已锁定官方端点，接入后支持本机自用与远程访问。")
+            && connections_js.contains("strictLockRow.hidden = !dedicated")
+            && connections_js.contains("connection-remote-id-row")
+            && connections_js.contains("formatCooldownRemaining")
+            && connections_js.contains("触发限流")
+            && !connections_js.contains("'编辑 · '")
+            && !connections_js.contains("\"编辑 · \""),
+        "connections.js must lock official endpoints on edit, hide strict-lock row for cat_relay, keep remote ID copy on its own row, and format cooldowns cleanly"
+    );
+    assert!(
+        index_html.contains("<strong>代理断连不直连</strong>")
+            && !index_html.contains("<strong>严格出口锁</strong>"),
+        "index.html must use plain Chinese label 代理断连不直连 instead of jargon 严格出口锁"
     );
 
     // 2. Overview HTML & personal hub renderer must not contain decorative middle dots
@@ -12516,9 +12543,10 @@ fn trial_drawer_embeds_searchable_model_picker_and_removes_middle_dots() {
     assert!(
         workspace_css
             .contains(".topology-panel .topology[data-topology=\"workspace\"] .topology-core")
-            && workspace_css.contains("linear-gradient(165deg, #ffffff 0%, #faf7f2 55%, #f1ebe1 100%)")
-            && workspace_css.contains("linear-gradient(165deg, #34363a 0%, #27292d 60%, #202225 100%)"),
-        "workspace.css must apply sculpted light ceramic and dark obsidian elevation exclusively to the workspace center topology-core"
+            && workspace_css.contains("linear-gradient(170deg, #ffffff 0%, #fdfbf8 58%, #f3ede3 100%)")
+            && workspace_css.contains("linear-gradient(170deg, #3a3d43 0%, #2c2f34 60%, #23252a 100%)")
+            && workspace_css.contains("border-bottom: 3px solid var(--core-lip)"),
+        "workspace.css must apply sculpted light ceramic and dark obsidian 3-layer elevation exclusively to the workspace center topology-core"
     );
 
     // 6. Connections diagnostics card avoids internal jargon/middle dots and uses consistent 远程访问 terminology

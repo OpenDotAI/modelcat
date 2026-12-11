@@ -179,32 +179,32 @@ interface ChartsRuntime {
     const diagramWidth = workspaceDiagram ? 540 : 450;
     const diagramHeight = workspaceDiagram ? 204 : 248;
     const workspaceNodes: Record<string, readonly [number, number]> = {
-        agent: [114, 37],
-        cloud: [114, 102],
-        localModel: [114, 167],
-        egress: [178, 102],
-        gateway: [381, 102],
-        subscriber: [442, 102]
+        agent: [107, 37],
+        cloud: [107, 102],
+        localModel: [107, 167],
+        egress: [171, 102],
+        gateway: [374, 102],
+        subscriber: [435, 102]
     };
     const workspacePorts: Record<
         string,
         readonly [readonly [number, number], readonly [number, number]]
     > = {
         agent: [
-            [114, 37],
-            [241, 86]
+            [107, 37],
+            [234, 86]
         ],
         cloud: [
-            [114, 102],
-            [241, 102]
+            [107, 102],
+            [234, 102]
         ],
         localModel: [
-            [114, 167],
-            [241, 118]
+            [107, 167],
+            [234, 118]
         ],
         gateway: [
-            [442, 102],
-            [319, 102]
+            [435, 102],
+            [312, 102]
         ]
     };
 
@@ -239,10 +239,10 @@ interface ChartsRuntime {
 
     const routes: Record<string, string> = workspaceDiagram
         ? {
-              agent: 'M114 37C178 37 178 86 241 86',
-              cloud: 'M114 102H241',
-              localModel: 'M114 167C178 167 178 118 241 118',
-              gateway: 'M319 102H442'
+              agent: 'M107 37C171 37 171 86 234 86',
+              cloud: 'M107 102H234',
+              localModel: 'M107 167C171 167 171 118 234 118',
+              gateway: 'M312 102H435'
           }
         : {
               cloud: 'M70 66H104C140 66 117 104 155 104H225',
@@ -262,27 +262,33 @@ interface ChartsRuntime {
     function buildWorkspaceWireDefs(): string {
         return `
             <defs>
-                <linearGradient id="mc-wire-online-left" x1="114" y1="0" x2="241" y2="0" gradientUnits="userSpaceOnUse">
-                    <stop offset="0%" stop-color="var(--circuit-on)" stop-opacity="0.34"/>
-                    <stop offset="52%" stop-color="var(--circuit-on)" stop-opacity="0.72"/>
-                    <stop offset="100%" stop-color="var(--circuit-on)" stop-opacity="0.96"/>
+                <filter id="mc-wire-shadow-blur" filterUnits="userSpaceOnUse" x="0" y="0" width="${diagramWidth}" height="${diagramHeight}">
+                    <feGaussianBlur stdDeviation="1.15"/>
+                </filter>
+                <linearGradient id="mc-wire-online-left" x1="107" y1="0" x2="234" y2="0" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="var(--circuit-on)" stop-opacity="0.42"/>
+                    <stop offset="52%" stop-color="var(--circuit-on)" stop-opacity="0.78"/>
+                    <stop offset="100%" stop-color="var(--circuit-on)" stop-opacity="0.98"/>
                 </linearGradient>
-                <linearGradient id="mc-wire-online-right" x1="319" y1="0" x2="442" y2="0" gradientUnits="userSpaceOnUse">
-                    <stop offset="0%" stop-color="var(--circuit-on)" stop-opacity="0.96"/>
-                    <stop offset="48%" stop-color="var(--circuit-on)" stop-opacity="0.72"/>
-                    <stop offset="100%" stop-color="var(--circuit-on)" stop-opacity="0.34"/>
+                <linearGradient id="mc-wire-online-right" x1="312" y1="0" x2="435" y2="0" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="var(--circuit-on)" stop-opacity="0.98"/>
+                    <stop offset="48%" stop-color="var(--circuit-on)" stop-opacity="0.78"/>
+                    <stop offset="100%" stop-color="var(--circuit-on)" stop-opacity="0.42"/>
                 </linearGradient>
-                <linearGradient id="mc-wire-pending-left" x1="114" y1="0" x2="241" y2="0" gradientUnits="userSpaceOnUse">
-                    <stop offset="0%" stop-color="var(--circuit-pending)" stop-opacity="0.36"/>
-                    <stop offset="52%" stop-color="var(--circuit-pending)" stop-opacity="0.74"/>
-                    <stop offset="100%" stop-color="var(--circuit-pending)" stop-opacity="0.96"/>
+                <linearGradient id="mc-wire-pending-left" x1="107" y1="0" x2="234" y2="0" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="var(--circuit-pending)" stop-opacity="0.44"/>
+                    <stop offset="52%" stop-color="var(--circuit-pending)" stop-opacity="0.78"/>
+                    <stop offset="100%" stop-color="var(--circuit-pending)" stop-opacity="0.98"/>
                 </linearGradient>
-                <linearGradient id="mc-wire-pending-right" x1="319" y1="0" x2="442" y2="0" gradientUnits="userSpaceOnUse">
-                    <stop offset="0%" stop-color="var(--circuit-pending)" stop-opacity="0.96"/>
-                    <stop offset="48%" stop-color="var(--circuit-pending)" stop-opacity="0.74"/>
-                    <stop offset="100%" stop-color="var(--circuit-pending)" stop-opacity="0.36"/>
+                <linearGradient id="mc-wire-pending-right" x1="312" y1="0" x2="435" y2="0" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="var(--circuit-pending)" stop-opacity="0.98"/>
+                    <stop offset="48%" stop-color="var(--circuit-pending)" stop-opacity="0.78"/>
+                    <stop offset="100%" stop-color="var(--circuit-pending)" stop-opacity="0.44"/>
                 </linearGradient>
-            </defs>`;
+            </defs>
+            <g class="topology-dock">
+                <rect class="topology-dock-plate" x="225" y="54" width="96" height="96" rx="26"/>
+            </g>`;
     }
 
     function renderDockingStage(container: HTMLElement | null, opts: Record<string, unknown> = {}): void {
@@ -446,12 +452,16 @@ interface ChartsRuntime {
                 ${Object.entries(routes)
                     .map(([name, coordinates]) => {
                         const ports = workspaceDiagram ? workspacePorts[name] : undefined;
+                        const shadowPath = workspaceDiagram
+                            ? `<path class="route-shadow" d="${coordinates}" transform="translate(0, 2.5)" filter="url(#mc-wire-shadow-blur)"/>`
+                            : '';
                         const portDots = ports
                             ? `<circle class="route-port route-port--end" cx="${ports[0][0]}" cy="${ports[0][1]}" r="2.4"/>
                         <circle class="route-port route-port--hub" cx="${ports[1][0]}" cy="${ports[1][1]}" r="2.4"/>`
                             : '';
                         return `
                     <g data-wire="${name}">
+                        ${shadowPath}
                         <path class="route-track" d="${coordinates}" pathLength="100"/>
                         <path class="route-trail" d="${coordinates}" pathLength="100"/>
                         <path class="route-light" d="${coordinates}" pathLength="100"/>
@@ -460,7 +470,7 @@ interface ChartsRuntime {
                     })
                     .join('')}
             </svg>
-            <div class="topology-core"${workspaceDiagram ? ' style="--core-x:51.8519%;--core-y:50%"' : ''}>
+            <div class="topology-core"${workspaceDiagram ? ' style="--core-x:50.5556%;--core-y:50%"' : ''}>
                 ${
                     workspaceDiagram
                         ? `<a class="stop-workspace" href="tauri://localhost/vm.html?action=stop" aria-label="停止工作区" title="停止工作区">

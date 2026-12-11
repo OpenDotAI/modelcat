@@ -63,6 +63,7 @@ import {
   formatCatModelPriceTag,
   formatCatRegion,
   formatCatWireLabel,
+  formatCooldownRemaining,
   formatHost,
   formatMicrosPrice,
   formatPlanLabel,
@@ -79,6 +80,7 @@ import {
   isLocalOllama,
   isOfficialApiProvider,
   isSubscription,
+  matchOfficialApiPreset,
   normalizeProxyUrl,
   normalizeSource,
   pickerGroupForCategory,
@@ -702,14 +704,16 @@ declare const inDesktop: boolean | undefined;
           ? Math.max(1, r.cooldown_until - nowSec)
           : 0;
     if (remainingCooldown > 0) {
-      items.push(['限流冷却', '冷却中（约 ' + remainingCooldown + 's 后恢复）']);
+      items.push(['限流冷却', formatCooldownRemaining(remainingCooldown)]);
     }
     if (r.model_tested) items.push(['测试模型', r.model_tested]);
     if (r.project) items.push(['托管项目', r.project]);
 
     for (const [label, value] of items) {
       const cell = document.createElement('div');
-      cell.append(node('dt', label), node('dd', value));
+      const dd = node('dd', value);
+      dd.title = value;
+      cell.append(node('dt', label), dd);
       grid.append(cell);
     }
 
@@ -1255,7 +1259,10 @@ declare const inDesktop: boolean | undefined;
               confirmChange('复制失败，请手动复制 ' + primary);
             }
           });
-          metaRow.append(copyPill);
+          const copyRow = document.createElement('div');
+          copyRow.className = 'connection-remote-id-row';
+          copyRow.append(copyPill);
+          metaRow.append(copyRow);
         }
       }
 
@@ -1852,18 +1859,19 @@ declare const inDesktop: boolean | undefined;
         const opt = document.createElement('option');
         opt.value = id;
         const labelText = reg.label || formatCatRegion(id);
-        const countText =
-          typeof reg.count === 'number' && Number.isFinite(reg.count)
-            ? ' · ' + reg.count + ' 条可用'
-            : '';
+        const hasCount = typeof reg.count === 'number' && Number.isFinite(reg.count);
         const isDef = Boolean(defaultRegion && id === defaultRegion);
-        opt.textContent = labelText + countText + (isDef ? ' (默认)' : '');
+        const suffixParts: string[] = [];
+        if (hasCount) suffixParts.push(reg.count + ' 条可用');
+        if (isDef) suffixParts.push('默认');
+        opt.textContent =
+          suffixParts.length > 0 ? labelText + '（' + suffixParts.join('，') + '）' : labelText;
         catRegionSelect.append(opt);
       }
       if (savedRegion && !liveIds.has(savedRegion)) {
         const lockedOpt = document.createElement('option');
         lockedOpt.value = savedRegion;
-        lockedOpt.textContent = formatCatRegion(savedRegion) + '（当前不可用 · 已锁定）';
+        lockedOpt.textContent = formatCatRegion(savedRegion) + '（当前不可用，已锁定）';
         catRegionSelect.prepend(lockedOpt);
       }
       const targetVal =
@@ -2114,7 +2122,7 @@ declare const inDesktop: boolean | undefined;
     proxyUrlField.hidden = !dedicated;
     proxyUrlInput.required = showBox && dedicated;
     proxyUrlInput.setCustomValidity('');
-    strictLockRow.hidden = mode === 'direct' || mode === 'inherit_workspace';
+    strictLockRow.hidden = !dedicated;
     if (showBox && isCatRelay) {
       void loadDrawerCatRelay(false);
     }
@@ -2205,7 +2213,9 @@ declare const inDesktop: boolean | undefined;
   function readNetworkPolicy(): NetworkPolicy {
     const mode = egressModeSelect.value || 'inherit_workspace';
     let strictLock: boolean;
-    if (mode === 'direct') {
+    if (mode === 'cat_relay') {
+      strictLock = true;
+    } else if (mode === 'direct') {
       strictLock =
         editing && drawerSavedEgressMode === 'direct' && drawerSavedStrictLock !== null
           ? drawerSavedStrictLock
@@ -3227,13 +3237,20 @@ declare const inDesktop: boolean | undefined;
       (customKey || geminiKey || local)
     );
 
+    const original = editing ? connections.find((c) => c.id === editing) : undefined;
+    const lockedOfficialBase =
+      officialApi ||
+      (Boolean(original) &&
+        !catPlatform &&
+        !local &&
+        Boolean(matchOfficialApiPreset(original?.base, original?.protocol)));
     const hideBase = codexOauth || agy || claudeOauth;
     requireById('connection-base-field').hidden = hideBase;
     baseInput.disabled = hideBase;
-    baseInput.readOnly = officialApi && !editing;
+    baseInput.readOnly = lockedOfficialBase;
     baseInput.required = !hideBase && !geminiKey && !catPlatform;
     const baseNote = requireById('connection-base-note');
-    if (officialApi) baseNote.textContent = '已锁定官方端点，接入后支持本机自用与本人私有桥接。';
+    if (lockedOfficialBase) baseNote.textContent = '已锁定官方端点，接入后支持本机自用与远程访问。';
     else if (catPlatform)
       baseNote.textContent =
         '留空默认使用全局 CAT 网关地址（' +
@@ -3290,9 +3307,12 @@ declare const inDesktop: boolean | undefined;
     submitConnection.hidden = waitingOAuth;
     submitConnection.disabled = busyOAuth || savingConnection || globalCatMissingKey;
 
-    const original = connections.find((c) => c.id === editing);
     const normalizedBase = baseInput.value.trim();
-    const sameGeminiBase = geminiKey && (!normalizedBase || normalizedBase === original?.base);
+    const sameGeminiBase =
+      geminiKey &&
+      (!normalizedBase ||
+        normalizedBase === original?.base ||
+        (!original?.base && normalizedBase === OFFICIAL_API_PRESETS.gemini.base));
     const defaultCatBase = catRelayConfig?.effective_gateway_url || DEFAULT_CAT_GATEWAY_URL;
     const effectiveCatBase = (normalizedBase || defaultCatBase).replace(/\/+$/, '');
     const originalCatBase = String(original?.base || '').replace(/\/+$/, '');
@@ -3624,6 +3644,7 @@ declare const inDesktop: boolean | undefined;
     if (backToPickerBtn) backToPickerBtn.hidden = true;
     form.reset();
     editing = connection.id;
+    let matchedOfficial: ReturnType<typeof matchOfficialApiPreset> = null;
     if (isCatPlatform(connection)) {
       drawerCategory = 'cat_platform';
       authSelect.value = 'cat_platform';
@@ -3638,9 +3659,6 @@ declare const inDesktop: boolean | undefined;
     } else if (isAntigravity(connection)) {
       drawerCategory = 'agy';
       authSelect.value = 'antigravity';
-    } else if (isGeminiKey(connection)) {
-      drawerCategory = 'agy';
-      authSelect.value = 'gemini_api_key';
     } else if (isClaudeOauth(connection)) {
       drawerCategory = 'claude';
       authSelect.value = 'claude_oauth';
@@ -3650,12 +3668,19 @@ declare const inDesktop: boolean | undefined;
     } else if (isLocalOllama(connection)) {
       drawerCategory = 'ollama';
       authSelect.value = 'key';
+    } else if ((matchedOfficial = matchOfficialApiPreset(connection.base, connection.protocol))) {
+      drawerCategory = 'official_api';
+      drawerOfficialProvider = matchedOfficial.provider;
+      authSelect.value = isGeminiKey(connection) ? 'gemini_api_key' : 'key';
+    } else if (isGeminiKey(connection)) {
+      drawerCategory = 'custom';
+      authSelect.value = 'gemini_api_key';
     } else {
       drawerCategory = 'custom';
       authSelect.value = 'key';
     }
     labelInput.value = connection.label;
-    baseInput.value = connection.base || '';
+    baseInput.value = connection.base || matchedOfficial?.base || '';
     protocolSelect.value = connection.protocol;
     enabledInput.checked = connection.enabled !== false;
     populateNetworkPolicy(
@@ -3673,7 +3698,7 @@ declare const inDesktop: boolean | undefined;
         ...detectedModels.map((m) => node('li', displayModelName(connection, m)))
       );
     }
-    wizardTitle.textContent = '编辑 · ' + connection.label;
+    wizardTitle.textContent = '编辑 ' + connection.label;
     window.modelcatVisuals?.setIcon(wizardTitle, protocolInfo(connection).icon);
     form.hidden = false;
     updateProtocol();
