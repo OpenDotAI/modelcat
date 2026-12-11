@@ -844,24 +844,34 @@
         embeddedProxyBadge.hidden = true;
         return;
       }
+      const baseProxyTooltip = "开启后为终端注入本地固定出口代理环境变量，终端内 AI 工具流量统一经固定出口转发";
       if (!available && hasPolicyBlock) {
         const blockLabel = reason === "quota_exhausted" ? "流量已用尽" : reason === "seat_expired" ? "已到期" : reason === "node_offline" ? "节点不可用" : "不可用";
         embeddedProxyBadge.hidden = false;
         embeddedProxyBadge.textContent = blockLabel;
         embeddedProxyBadge.dataset.state = "warn";
         embeddedProxyBadge.title = embeddedProxyStatus.note || "";
+        if (embeddedProxyBox) {
+          embeddedProxyBox.title = embeddedProxyStatus.note ? `${baseProxyTooltip}（${blockLabel}：${embeddedProxyStatus.note}）` : `${baseProxyTooltip}（${blockLabel}）`;
+        }
         return;
       }
       if (!available) {
         embeddedProxyBadge.hidden = true;
         embeddedProxyBadge.title = embeddedProxyStatus.note || "";
+        if (embeddedProxyBox) embeddedProxyBox.title = baseProxyTooltip;
         return;
       }
       const tier = String(embeddedProxyStatus.tier || "").toLowerCase();
       const tierText = tier === "dedicated" ? "独享" : tier === "shared" ? "共享" : "";
       const regionText = embeddedProxyStatus.region ? String(embeddedProxyStatus.region).toUpperCase() : "";
       const detail = [regionText, tierText].filter(Boolean).join(" ");
-      if (detail) {
+      const isProxyOn = Boolean(embeddedProxyToggle?.checked);
+      if (embeddedProxyBox) {
+        const detailNote = [detail, embeddedProxyStatus.note].filter(Boolean).join(" - ");
+        embeddedProxyBox.title = detailNote ? `${baseProxyTooltip}（当前：${detailNote}）` : baseProxyTooltip;
+      }
+      if (detail && isProxyOn) {
         embeddedProxyBadge.hidden = false;
         embeddedProxyBadge.textContent = detail;
         embeddedProxyBadge.dataset.state = "ready";
@@ -1223,10 +1233,32 @@
         hasDirect: directAll.length > 0 || claudeApi.exists
       };
     }
+    function lookupReferenceReleaseDate(snapshot, ...candidates) {
+      const prices = snapshot?.reference_prices?.prices;
+      if (!prices) return "";
+      for (const raw of candidates) {
+        const trimmed = String(raw || "").trim();
+        if (!trimmed) continue;
+        const bare = trimmed.replace(/^(?:my|models)\//i, "");
+        const direct = prices[trimmed]?.release_date || prices[bare]?.release_date;
+        if (direct) return String(direct).trim();
+      }
+      return "";
+    }
+    function compareByReleaseDateThenName(aName, aDate, bName, bDate) {
+      const hasA = aDate.length > 0;
+      const hasB = bDate.length > 0;
+      if (hasA !== hasB) return hasA ? -1 : 1;
+      if (hasA && hasB && aDate !== bDate) {
+        return bDate.localeCompare(aDate);
+      }
+      return aName.localeCompare(bName);
+    }
     function buildModelGroups(snapshot, tool) {
       const connections = Array.isArray(snapshot?.connections) ? snapshot.connections : [];
       const matchingDirect = connections.filter((conn) => conn.enabled !== false && isDirectToolConn(conn, tool));
       const pooledMap = /* @__PURE__ */ new Map();
+      const releaseDateByDirectName = /* @__PURE__ */ new Map();
       const pinnedItems = [];
       const legacyIdMap = /* @__PURE__ */ new Map();
       for (const conn of matchingDirect) {
@@ -1239,6 +1271,13 @@
         for (const model of conn.models || []) {
           const rawName = (tool === "agy" ? String(model.name || "").replace(/^models\//, "") : String(model.name || "")).trim();
           if (!rawName) continue;
+          const releaseDate = String(model.release_date || "").trim() || lookupReferenceReleaseDate(snapshot, rawName, model.name);
+          if (releaseDate) {
+            const prevDate = releaseDateByDirectName.get(rawName) || "";
+            if (!prevDate || releaseDate > prevDate) {
+              releaseDateByDirectName.set(rawName, releaseDate);
+            }
+          }
           const legacyId = String(model.id || "").trim();
           const cliModel = String(model.cli_model || legacyId).trim();
           if (!cliModel) continue;
@@ -1272,6 +1311,7 @@
           pinnedItems.push({
             value: cliModel,
             label: rawName + "（" + conn.label + " 固定单号）",
+            releaseDate,
             routeMeta: pinRouteMeta
           });
         }
@@ -1282,10 +1322,19 @@
         if (claudeApi.active) {
           for (const rawName of claudeApi.models) {
             claudeApiModels.add(rawName);
+            const rd = lookupReferenceReleaseDate(snapshot, rawName);
+            if (rd && !(releaseDateByDirectName.get(rawName) || "")) {
+              releaseDateByDirectName.set(rawName, rd);
+            }
           }
         }
       }
-      const allDirectNames = [.../* @__PURE__ */ new Set([...pooledMap.keys(), ...claudeApiModels])].sort((a, b) => a.localeCompare(b));
+      const allDirectNames = [.../* @__PURE__ */ new Set([...pooledMap.keys(), ...claudeApiModels])].sort((a, b) => compareByReleaseDateThenName(
+        a,
+        releaseDateByDirectName.get(a) || "",
+        b,
+        releaseDateByDirectName.get(b) || ""
+      ));
       const pooledItems = [];
       const emittedIds = /* @__PURE__ */ new Set();
       for (const name of allDirectNames) {
@@ -1344,7 +1393,12 @@
           }
         }
       }
-      const filteredPinnedItems = emittedIds.size > 0 ? pinnedItems.filter((item) => !emittedIds.has(item.value)) : pinnedItems;
+      const filteredPinnedItems = (emittedIds.size > 0 ? pinnedItems.filter((item) => !emittedIds.has(item.value)) : pinnedItems).sort((a, b) => compareByReleaseDateThenName(
+        a.label,
+        a.releaseDate || "",
+        b.label,
+        b.releaseDate || ""
+      ));
       const catSelfFreeRaw = [];
       const catPaidRaw = [];
       const selfFreeNameCounts = /* @__PURE__ */ new Map();
@@ -1360,6 +1414,7 @@
           if (legacyId && legacyId !== cliModel) {
             legacyIdMap.set(legacyId, cliModel);
           }
+          const releaseDate = String(model.release_date || "").trim() || lookupReferenceReleaseDate(snapshot, model.name, model.invoke_model);
           if (isCatSelfFree(model)) {
             const displayName = String(model.invoke_model || model.name || "").trim();
             if (!displayName) continue;
@@ -1369,6 +1424,7 @@
               displayName,
               connLabel: conn.label || "CAT 平台",
               hasHealthy: catHealthy,
+              releaseDate,
               routeMeta: resolveModelOptionRoute("cat_my", cliModel, model)
             });
           } else {
@@ -1380,12 +1436,18 @@
               displayName,
               connLabel: conn.label || "CAT 平台",
               hasHealthy: catHealthy,
+              releaseDate,
               routeMeta: resolveModelOptionRoute("cat_paid", cliModel, model)
             });
           }
         }
       }
-      const catSelfFreeItems = catSelfFreeRaw.sort((a, b) => a.displayName.localeCompare(b.displayName)).map((item) => {
+      const catSelfFreeItems = catSelfFreeRaw.sort((a, b) => compareByReleaseDateThenName(
+        a.displayName,
+        a.releaseDate,
+        b.displayName,
+        b.releaseDate
+      )).map((item) => {
         const dup = (selfFreeNameCounts.get(item.displayName) || 0) > 1;
         return {
           value: item.value,
@@ -1394,7 +1456,12 @@
           label: dup ? item.displayName + "（" + item.connLabel + " CAT 私有 $0）" : item.displayName + "（CAT 私有 $0）"
         };
       });
-      const catPaidItems = catPaidRaw.sort((a, b) => a.displayName.localeCompare(b.displayName)).map((item) => {
+      const catPaidItems = catPaidRaw.sort((a, b) => compareByReleaseDateThenName(
+        a.displayName,
+        a.releaseDate,
+        b.displayName,
+        b.releaseDate
+      )).map((item) => {
         const dup = (paidNameCounts.get(item.displayName) || 0) > 1;
         return {
           value: item.value,
@@ -1949,6 +2016,7 @@
     embeddedProxyToggle?.addEventListener("change", () => {
       userToggledEmbeddedProxy = true;
       rememberedEmbeddedProxy = Boolean(embeddedProxyToggle.checked);
+      renderEmbeddedProxyUi();
       persistLauncherPrefs({ embedded_proxy: rememberedEmbeddedProxy });
     });
     terminalSelect?.addEventListener("change", () => {

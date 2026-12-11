@@ -1,15 +1,22 @@
-//! Public base list prices in USD per million text tokens. A service task owns
-//! all external requests; management clients only read the in-memory snapshot.
+//! Public base list prices and curated official model catalog (SSOT via CAT
+//! `GET <cat_gateway_url>/market/api/pricing`, with disk cache and optional
+//! `models.dev` price-only fallback). A service task owns background refresh;
+//! management clients read the in-memory snapshot.
 use crate::{
     connections,
     state::{data_dir, now, App},
 };
-use anyhow::{ensure, Result};
+use anyhow::{anyhow, ensure, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
-const URL: &str = "https://models.dev/api.json";
+const MODELS_DEV_URL: &str = "https://models.dev/api.json";
 const DAY: i64 = 86400;
 const VENDORS: &[&str] = &[
     "openai",
@@ -24,24 +31,98 @@ const VENDORS: &[&str] = &[
     "alibaba",
 ];
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct Price {
     vendor: String,
     input: f64,
     output: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    release_date: Option<String>,
 }
 
 #[derive(Default, Clone, Deserialize, Serialize)]
 pub(crate) struct Catalog {
     checked: i64,
     etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_url: Option<String>,
+    #[serde(default)]
+    curated_official: bool,
     models: BTreeMap<String, Vec<Price>>,
     #[serde(skip)]
     failed: bool,
 }
 
 impl Catalog {
-    fn parse(body: &[u8]) -> Result<Self> {
+    /// Parse CAT `GET /market/api/pricing` JSON payload.
+    pub(crate) fn parse_cat_pricing(body: &[u8]) -> Result<Self> {
+        let source: Value = serde_json::from_slice(body)?;
+        let rows = source
+            .get("models")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow!("missing models array in CAT pricing response"))?;
+        let mut catalog = Self {
+            curated_official: true,
+            ..Self::default()
+        };
+        for item in rows {
+            let Some(id) = item
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let official = item.get("official").filter(|v| v.is_object());
+            let current = item.get("current").filter(|v| v.is_object());
+            let vendor = official
+                .and_then(|o| o.get("provider"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let input_micros = official
+                .and_then(|o| o.get("input_micros_per_m"))
+                .and_then(Value::as_f64)
+                .or_else(|| {
+                    current
+                        .and_then(|c| c.get("input_micros_per_m"))
+                        .and_then(Value::as_f64)
+                });
+            let output_micros = official
+                .and_then(|o| o.get("output_micros_per_m"))
+                .and_then(Value::as_f64)
+                .or_else(|| {
+                    current
+                        .and_then(|c| c.get("output_micros_per_m"))
+                        .and_then(Value::as_f64)
+                });
+            let (Some(input_micros), Some(output_micros)) = (input_micros, output_micros) else {
+                continue;
+            };
+            if input_micros < 0.0 || output_micros < 0.0 {
+                continue;
+            }
+            let release_date = item
+                .get("release_date")
+                .and_then(Value::as_str)
+                .or_else(|| official.and_then(|o| o.get("release_date")).and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let price = Price {
+                vendor,
+                input: input_micros / 1_000_000.0,
+                output: output_micros / 1_000_000.0,
+                release_date,
+            };
+            catalog.models.entry(id.to_owned()).or_default().push(price);
+        }
+        ensure!(!catalog.models.is_empty(), "empty CAT pricing catalog");
+        Ok(catalog)
+    }
+
+    fn parse_models_dev(body: &[u8]) -> Result<Self> {
         let source: Value = serde_json::from_slice(body)?;
         let mut catalog = Self::default();
         for &vendor in VENDORS {
@@ -63,10 +144,17 @@ impl Catalog {
                 if input < 0.0 || output < 0.0 {
                     continue;
                 }
+                let release_date = model
+                    .get("release_date")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
                 let price = Price {
                     vendor: vendor.into(),
                     input,
                     output,
+                    release_date,
                 };
                 catalog.models.entry(id.clone()).or_default().push(price);
             }
@@ -77,7 +165,14 @@ impl Catalog {
 
     fn lookup(&self, name: &str) -> Option<&Price> {
         if let Some((vendor, id)) = name.split_once('/') {
-            return self.models.get(id)?.iter().find(|p| p.vendor == vendor);
+            if vendor.eq_ignore_ascii_case("my") || vendor.eq_ignore_ascii_case("models") {
+                return self.lookup(id);
+            }
+            return self
+                .models
+                .get(id)?
+                .iter()
+                .find(|p| p.vendor.eq_ignore_ascii_case(vendor));
         }
         match self.models.get(name)?.as_slice() {
             [only] => Some(only),
@@ -89,6 +184,113 @@ impl Catalog {
         self.lookup(id).map(|p| (p.input, p.output))
     }
 
+    /// Look up the SSOT `release_date` (`YYYY-MM-DD`) for a model ID, accepting
+    /// bare IDs, `my/<id>`, `models/<id>`, and `<provider>/<id>` forms.
+    pub(crate) fn release_date(&self, id: &str) -> Option<&str> {
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let (vendor_hint, bare) = if let Some((prefix, rest)) = trimmed.split_once('/') {
+            if prefix.eq_ignore_ascii_case("my") || prefix.eq_ignore_ascii_case("models") {
+                (None, rest.trim())
+            } else {
+                (Some(prefix.trim()), rest.trim())
+            }
+        } else {
+            (None, trimmed)
+        };
+        if bare.is_empty() {
+            return None;
+        }
+        let entries = self.models.get(bare).or_else(|| {
+            self.models
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(bare))
+                .map(|(_, v)| v)
+        })?;
+        if let Some(vendor) = vendor_hint {
+            if let Some(rd) = entries
+                .iter()
+                .filter(|p| p.vendor.eq_ignore_ascii_case(vendor))
+                .filter_map(|p| p.release_date.as_deref())
+                .max()
+            {
+                return Some(rd);
+            }
+        }
+        entries.iter().filter_map(|p| p.release_date.as_deref()).max()
+    }
+
+    /// Filter & sort official cloud API models against CAT's curated SSOT catalog
+    /// for `provider` (e.g. `"google"`, `"openai"`, `"anthropic"`).
+    ///
+    /// Safe fail-open semantics:
+    /// - If this catalog is not hydrated from CAT SSOT or has no entries for `provider`,
+    ///   returns `raw` unchanged.
+    /// - If the intersection with `raw` is empty (e.g. brand-new model not yet in CAT),
+    ///   returns `raw` unchanged so users are never locked out of their own API key.
+    /// - Otherwise returns matched models sorted newest `release_date` first, then
+    ///   lexicographically ascending.
+    pub(crate) fn filter_and_sort_official_models(
+        &self,
+        provider: &str,
+        raw: Vec<String>,
+    ) -> Vec<String> {
+        if !self.curated_official || raw.is_empty() {
+            return raw;
+        }
+        let provider_norm = provider.trim().to_ascii_lowercase();
+        if provider_norm.is_empty() {
+            return raw;
+        }
+        let mut allowed: HashMap<String, Option<&str>> = HashMap::new();
+        for (model_id, prices) in &self.models {
+            let best_date = prices
+                .iter()
+                .filter(|p| !p.vendor.is_empty() && p.vendor.eq_ignore_ascii_case(&provider_norm))
+                .map(|p| p.release_date.as_deref())
+                .max();
+            if let Some(release_date) = best_date {
+                let key = model_id.to_ascii_lowercase();
+                allowed
+                    .entry(key)
+                    .and_modify(|existing| {
+                        if release_date > *existing {
+                            *existing = release_date;
+                        }
+                    })
+                    .or_insert(release_date);
+            }
+        }
+        if allowed.is_empty() {
+            return raw;
+        }
+
+        let mut seen = HashSet::new();
+        let mut matched: Vec<(String, Option<&str>)> = Vec::new();
+        for item in &raw {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key = trimmed.to_ascii_lowercase();
+            if let Some(&release_date) = allowed.get(&key) {
+                if seen.insert(key) {
+                    matched.push((trimmed.to_owned(), release_date));
+                }
+            }
+        }
+        if matched.is_empty() {
+            return raw;
+        }
+
+        matched.sort_by(|(a_id, a_date), (b_id, b_date)| {
+            b_date.cmp(a_date).then_with(|| a_id.cmp(b_id))
+        });
+        matched.into_iter().map(|(id, _)| id).collect()
+    }
+
     pub(crate) fn view<'a>(&self, names: impl Iterator<Item = &'a str>) -> Value {
         let prices: BTreeMap<_, _> = names
             .filter_map(|id| self.lookup(id).map(|p| (id, p)))
@@ -97,13 +299,79 @@ impl Catalog {
     }
 }
 
-async fn update(app: &App, previous: &Catalog) -> Result<Catalog> {
+fn cache_path() -> PathBuf {
+    PathBuf::from(data_dir()).join("reference-prices-v1.json")
+}
+
+async fn save_cache(catalog: &Catalog) {
+    let path = cache_path();
+    let tmp = path.with_extension("tmp");
+    let saved: Result<()> = async {
+        tokio::fs::write(&tmp, serde_json::to_vec(catalog)?).await?;
+        tokio::fs::rename(&tmp, &path).await?;
+        Ok(())
+    }
+    .await;
+    if let Err(e) = saved {
+        tracing::warn!("price cache write failed: {e}");
+    }
+}
+
+async fn cat_pricing_url(app: &App) -> String {
     let cfg = app.config.read().await.clone();
-    let mut request = connections::client(&cfg, URL)?
-        .get(URL)
+    let binding = app.binding.read().await.clone();
+    let gateway = app.effective_global_cat_gateway(&cfg, binding.as_ref());
+    format!("{}/market/api/pricing", gateway.trim_end_matches('/'))
+}
+
+async fn fetch_cat_pricing(url: &str, previous: &Catalog, timeout: Duration) -> Result<Catalog> {
+    let http = reqwest::Client::builder().no_proxy().build()?;
+    let mut request = http.get(url).timeout(timeout);
+    if previous.source_url.as_deref() == Some(url) {
+        if let Some(tag) = &previous.etag {
+            request = request.header("If-None-Match", tag);
+        }
+    }
+    let mut response = request.send().await?.error_for_status()?;
+    let mut next = if response.status() == reqwest::StatusCode::NOT_MODIFIED
+        && previous.checked > 0
+        && previous.curated_official
+    {
+        previous.clone()
+    } else {
+        let etag = response
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            ensure!(
+                body.len() + chunk.len() <= 32 << 20,
+                "pricing catalog exceeds size limit"
+            );
+            body.extend_from_slice(&chunk);
+        }
+        let mut next = Catalog::parse_cat_pricing(&body)?;
+        next.etag = etag;
+        next
+    };
+    next.source_url = Some(url.to_owned());
+    next.curated_official = true;
+    next.checked = now();
+    next.failed = false;
+    Ok(next)
+}
+
+async fn fetch_models_dev_fallback(app: &App, previous: &Catalog) -> Result<Catalog> {
+    let cfg = app.config.read().await.clone();
+    let mut request = connections::client(&cfg, MODELS_DEV_URL)?
+        .get(MODELS_DEV_URL)
         .timeout(Duration::from_secs(40));
-    if let Some(tag) = &previous.etag {
-        request = request.header("If-None-Match", tag);
+    if previous.source_url.as_deref() == Some(MODELS_DEV_URL) {
+        if let Some(tag) = &previous.etag {
+            request = request.header("If-None-Match", tag);
+        }
     }
     let mut response = request.send().await?.error_for_status()?;
     let mut next = if response.status() == reqwest::StatusCode::NOT_MODIFIED && previous.checked > 0
@@ -123,25 +391,95 @@ async fn update(app: &App, previous: &Catalog) -> Result<Catalog> {
             );
             body.extend_from_slice(&chunk);
         }
-        let mut next = Catalog::parse(&body)?;
+        let mut next = Catalog::parse_models_dev(&body)?;
         next.etag = etag;
         next
     };
+    next.source_url = Some(MODELS_DEV_URL.to_owned());
+    next.curated_official = false;
     next.checked = now();
     next.failed = false;
     Ok(next)
 }
 
+async fn update(app: &App, previous: &Catalog) -> Result<Catalog> {
+    let url = cat_pricing_url(app).await;
+    match fetch_cat_pricing(&url, previous, Duration::from_secs(20)).await {
+        Ok(next) => Ok(next),
+        Err(cat_err) => {
+            if previous.models.is_empty() {
+                tracing::warn!(
+                    url = %url,
+                    error = %cat_err,
+                    "CAT /market/api/pricing fetch failed on empty catalog; trying models.dev price fallback"
+                );
+                fetch_models_dev_fallback(app, previous)
+                    .await
+                    .map_err(|_| cat_err)
+            } else {
+                Err(cat_err)
+            }
+        }
+    }
+}
+
+fn is_loopback_url(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .is_some_and(|host| {
+            host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+        })
+}
+
+/// Ensure the CAT SSOT pricing catalog is hydrated when possible (fast path if
+/// already loaded; otherwise checks disk cache and performs at most one short
+/// direct fetch so even an immediate first-add benefits from SSOT filtering).
+pub(crate) async fn ensure_hydrated(app: &App) -> Catalog {
+    let current = app.pricing.read().await.clone();
+    if current.curated_official && !current.models.is_empty() {
+        return current;
+    }
+    if let Ok(bytes) = tokio::fs::read(cache_path()).await {
+        if let Ok(cached) = serde_json::from_slice::<Catalog>(&bytes) {
+            if cached.curated_official && !cached.models.is_empty() {
+                *app.pricing.write().await = cached.clone();
+                return cached;
+            }
+        }
+    }
+    let url = cat_pricing_url(app).await;
+    if cfg!(test) && !is_loopback_url(&url) {
+        return current;
+    }
+    match fetch_cat_pricing(&url, &current, Duration::from_secs(4)).await {
+        Ok(next) => {
+            save_cache(&next).await;
+            *app.pricing.write().await = next.clone();
+            next
+        }
+        Err(err) => {
+            tracing::debug!(url = %url, error = %err, "on-demand CAT pricing hydration skipped (fail-open)");
+            current
+        }
+    }
+}
+
 pub async fn maintain(app: Arc<App>) {
-    let path = PathBuf::from(data_dir()).join("reference-prices-v1.json");
+    let path = cache_path();
     let mut catalog: Catalog = tokio::fs::read(&path)
         .await
         .ok()
         .and_then(|v| serde_json::from_slice(&v).ok())
         .unwrap_or_default();
     *app.pricing.write().await = catalog.clone();
+    let target_url = cat_pricing_url(&app).await;
     let age = now().saturating_sub(catalog.checked);
-    if (0..DAY).contains(&age) && !catalog.models.is_empty() {
+    if (0..DAY).contains(&age)
+        && !catalog.models.is_empty()
+        && catalog.curated_official
+        && catalog.source_url.as_deref() == Some(target_url.as_str())
+    {
         tokio::time::sleep(Duration::from_secs((DAY - age) as u64)).await;
     }
     let mut retry = 900;
@@ -149,16 +487,7 @@ pub async fn maintain(app: Arc<App>) {
         let wait = match update(&app, &catalog).await {
             Ok(next) => {
                 catalog = next;
-                let tmp = path.with_extension("tmp");
-                let saved: Result<()> = async {
-                    tokio::fs::write(&tmp, serde_json::to_vec(&catalog)?).await?;
-                    tokio::fs::rename(&tmp, &path).await?;
-                    Ok(())
-                }
-                .await;
-                if let Err(e) = saved {
-                    tracing::warn!("price cache write failed: {e}");
-                }
+                save_cache(&catalog).await;
                 retry = 900;
                 DAY as u64
             }
@@ -172,5 +501,137 @@ pub async fn maintain(app: Arc<App>) {
         };
         *app.pricing.write().await = catalog.clone();
         tokio::time::sleep(Duration::from_secs(wait)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_cat_pricing_json() -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "currency": "USD",
+            "models": [
+                {
+                    "model": "gemini-4-neon",
+                    "release_date": "2026-11-18",
+                    "official": {
+                        "provider": "google",
+                        "input_micros_per_m": 3000000,
+                        "output_micros_per_m": 15000000,
+                        "release_date": "2026-11-18"
+                    },
+                    "current": {
+                        "input_micros_per_m": 2500000,
+                        "output_micros_per_m": 12000000
+                    }
+                },
+                {
+                    "model": "gemini-3.1-pro-preview",
+                    "release_date": "2026-02-19",
+                    "official": {
+                        "provider": "google",
+                        "input_micros_per_m": 2000000,
+                        "output_micros_per_m": 12000000,
+                        "release_date": "2026-02-19"
+                    }
+                },
+                {
+                    "model": "gemini-3.1-flash-lite-preview",
+                    "release_date": "2026-03-03",
+                    "official": {
+                        "provider": "google",
+                        "input_micros_per_m": 250000,
+                        "output_micros_per_m": 1500000,
+                        "release_date": "2026-03-03"
+                    }
+                },
+                {
+                    "model": "gemini-3.1-flash-image",
+                    "current": {
+                        "input_micros_per_m": 500000,
+                        "output_micros_per_m": 3000000
+                    }
+                },
+                {
+                    "model": "gpt-6.2-astra",
+                    "release_date": "2026-11-17",
+                    "official": {
+                        "provider": "openai",
+                        "input_micros_per_m": 2500000,
+                        "output_micros_per_m": 10000000,
+                        "release_date": "2026-11-17"
+                    }
+                },
+                {
+                    "model": "gpt-5.2",
+                    "release_date": "2025-12-10",
+                    "official": {
+                        "provider": "openai",
+                        "input_micros_per_m": 1750000,
+                        "output_micros_per_m": 14000000,
+                        "release_date": "2025-12-10"
+                    }
+                }
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn parse_cat_pricing_extracts_provider_usd_and_release_date() {
+        let catalog = Catalog::parse_cat_pricing(&sample_cat_pricing_json()).unwrap();
+        assert!(catalog.curated_official);
+        assert_eq!(catalog.price("gemini-4-neon"), Some((3.0, 15.0)));
+        assert_eq!(catalog.price("google/gemini-4-neon"), Some((3.0, 15.0)));
+        assert_eq!(catalog.price("gemini-3.1-flash-image"), Some((0.5, 3.0)));
+        assert_eq!(catalog.price("my/gpt-6.2-astra"), Some((2.5, 10.0)));
+        assert_eq!(catalog.release_date("gemini-4-neon"), Some("2026-11-18"));
+        assert_eq!(catalog.release_date("my/gpt-6.2-astra"), Some("2026-11-17"));
+        assert_eq!(catalog.release_date("openai/gpt-5.2"), Some("2025-12-10"));
+        assert_eq!(catalog.release_date("gpt-6-luna"), None);
+    }
+
+    #[test]
+    fn filter_and_sort_official_models_drops_non_text_noise_and_sorts_newest_first() {
+        let catalog = Catalog::parse_cat_pricing(&sample_cat_pricing_json()).unwrap();
+        let raw = vec![
+            "gemini-3.1-pro-preview".to_owned(),
+            "lyria-3-clip-preview".to_owned(),
+            "gemini-3.1-flash-image".to_owned(),
+            "gemini-3.8-flash-tts".to_owned(),
+            "gemini-3.5-transcribe".to_owned(),
+            "gemini-3.1-flash-lite-preview".to_owned(),
+            "gemini-4-neon".to_owned(),
+        ];
+        let filtered = catalog.filter_and_sort_official_models("google", raw);
+        assert_eq!(
+            filtered,
+            vec![
+                "gemini-4-neon",
+                "gemini-3.1-flash-lite-preview",
+                "gemini-3.1-pro-preview",
+            ]
+        );
+    }
+
+    #[test]
+    fn filter_and_sort_official_models_fails_open_when_empty_or_no_intersection() {
+        let empty = Catalog::default();
+        let raw = vec!["gemini-next-99".to_owned(), "lyria-3-clip-preview".to_owned()];
+        assert_eq!(empty.filter_and_sort_official_models("google", raw.clone()), raw);
+
+        let catalog = Catalog::parse_cat_pricing(&sample_cat_pricing_json()).unwrap();
+        let brand_new = vec!["gemini-brand-new-2027".to_owned()];
+        assert_eq!(
+            catalog.filter_and_sort_official_models("google", brand_new.clone()),
+            brand_new
+        );
+
+        let unknown_provider = vec!["custom-x".to_owned()];
+        assert_eq!(
+            catalog.filter_and_sort_official_models("unknown_vendor", unknown_provider.clone()),
+            unknown_provider
+        );
     }
 }

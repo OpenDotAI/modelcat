@@ -41,7 +41,7 @@
     });
 })();
 </script>
-<link rel="stylesheet" href="workspace.css?v=ux39">
+<link rel="stylesheet" href="workspace.css?v=ux40">
 <link rel="stylesheet" href="vendor/xterm/xterm.css?v=1">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <script>
@@ -441,7 +441,7 @@ window.modelcatApiUrl = (path) => {
             <label class="policy-toggle-row" id="connection-enabled-row" hidden>
                 <span>
                     <strong>启用此连接</strong>
-                    <small>关闭后该账号暂停参与多号池轮换与托管调用。</small>
+                    <small>关闭后该连接暂停参与自动路由与远程调用。</small>
                 </span>
                 <input id="connection-enabled" name="enabled" type="checkbox" switch role="switch" checked>
             </label>
@@ -523,7 +523,7 @@ window.modelcatApiUrl = (path) => {
 
                 <label class="policy-toggle-row" id="connection-strict-lock-row">
                     <span>
-                        <strong>严格出口锁</strong>
+                        <strong>代理断连不直连</strong>
                         <small class="policy-lock-warning">代理断连时立即中止请求，绝不改为直连</small>
                     </span>
                     <input id="connection-strict-lock" name="strictEgressLock" type="checkbox" switch role="switch" checked>
@@ -1123,7 +1123,14 @@ window.modelcatApiUrl = (path) => {
                 <div class="form-field" id="launcher-terminal-field">
                     <div class="field-label-row">
                         <label for="launcher-terminal-select" class="field-label" data-icon="terminal">终端</label>
-                        <button type="button" class="quiet-button launcher-refresh-icon" id="launcher-refresh-terminals" data-icon="refresh" title="刷新已安装外部终端" aria-label="刷新外部终端" hidden></button>
+                        <div class="launcher-terminal-header-actions">
+                            <label id="launcher-embedded-proxy-box" class="launcher-proxy-inline" for="launcher-embedded-proxy" title="开启后为终端注入本地固定出口代理环境变量，终端内 AI 工具流量统一经固定出口转发" hidden>
+                                <span class="launcher-proxy-label">走固定出口</span>
+                                <output id="launcher-embedded-proxy-badge" class="launcher-proxy-pill" data-state="idle" hidden></output>
+                                <input id="launcher-embedded-proxy" type="checkbox" switch role="switch" aria-label="终端走固定出口代理">
+                            </label>
+                            <button type="button" class="quiet-button launcher-refresh-icon" id="launcher-refresh-terminals" data-icon="refresh" title="刷新已安装外部终端" aria-label="刷新外部终端" hidden></button>
+                        </div>
                     </div>
                     <span class="choice-menu launcher-terminal-row" title="选择启动目标终端（默认使用 ModelCat 内置终端）">
                         <select id="launcher-terminal-select" aria-label="选择终端">
@@ -1148,11 +1155,6 @@ window.modelcatApiUrl = (path) => {
                 <button type="button" class="quiet-button launcher-copy-btn" id="launcher-copy-btn" data-icon="copy" disabled>复制命令</button>
                 <span id="launcher-status" class="launcher-status" role="status"></span>
             </div>
-            <label id="launcher-embedded-proxy-box" class="launcher-proxy-inline" for="launcher-embedded-proxy" title="开启后为终端注入本地固定出口代理环境变量，终端内 AI 工具流量统一经固定出口转发" hidden>
-                <span class="launcher-proxy-label">终端代理</span>
-                <output id="launcher-embedded-proxy-badge" class="launcher-proxy-pill" data-state="idle" hidden></output>
-                <input id="launcher-embedded-proxy" type="checkbox" switch role="switch" aria-label="终端走固定出口代理">
-            </label>
         </div>
 
         <div class="launcher-footer">
@@ -1240,16 +1242,35 @@ window.modelcatApiUrl = (path) => {
                 </g>
             </svg>
         </template>
+        <div class="trial-model-bar">
+            <label class="trial-model-label" for="trial-model-picker-trigger">调试模型</label>
+            <div class="trial-model-picker" id="trial-model-picker">
+                <button id="trial-model-picker-trigger" class="trial-model-trigger" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="trial-model-picker-panel" disabled>
+                    <span class="trial-model-trigger-name" id="trial-model-trigger-name">暂无可用模型</span>
+                    <span class="trial-model-trigger-source" id="trial-model-trigger-source" hidden></span>
+                    <span class="trial-model-trigger-chevron" aria-hidden="true"></span>
+                </button>
+                <div id="trial-model-picker-panel" class="trial-model-panel" role="dialog" aria-label="选择调试模型" hidden>
+                    <div class="trial-model-search-wrap">
+                        <input id="trial-model-picker-search" type="search" placeholder="搜索模型或连接…" aria-label="搜索模型或连接" aria-controls="trial-model-picker-results" autocomplete="off" spellcheck="false">
+                    </div>
+                    <div id="trial-model-picker-results" class="trial-model-results" role="listbox" aria-label="可用模型列表"></div>
+                </div>
+            </div>
+        </div>
         <div class="trial-reader">
             <div class="workspace-summary trial-route">
                 <div class="trial-map">
                     <span class="trial-wire" aria-hidden="true"><i></i><i></i></span>
                     <label class="trial-station trial-origin" for="trial-prompt"><span class="station-icon" data-icon="mac"></span><b>此页面</b></label>
                     <div class="trial-station"><span class="station-core" data-trial-cat></span><b>ModelCat</b></div>
-                    <div class="trial-station model-destination">
+                    <button type="button" id="trial-destination-trigger" class="trial-station model-destination" aria-haspopup="dialog" aria-expanded="false" aria-controls="trial-model-picker-panel" title="点击切换调试模型" disabled>
                         <span class="station-icon" aria-hidden="true" id="trial-target-icon" data-icon="models"></span>
-                        <div class="destination-caption"><b id="destination-model">选择模型</b><small id="destination-source"></small></div>
-                    </div>
+                        <div class="destination-caption">
+                            <b id="destination-model">选择模型</b>
+                            <small id="destination-source"></small>
+                        </div>
+                    </button>
                 </div>
             </div>
             <div class="trial-status">
@@ -1283,7 +1304,7 @@ window.modelcatApiUrl = (path) => {
             <form id="inference-form">
                 <textarea id="trial-prompt" aria-label="消息" name="prompt" rows="3" maxlength="2000" required placeholder="输入消息…"></textarea>
                 <button type="button" id="prompt-expand" class="quiet-button" data-icon="expand" aria-label="展开输入框" title="展开输入框" aria-haspopup="dialog"></button>
-                <span class="prompt-shortcuts">Enter 发送 · Shift+Enter 换行</span>
+                <span class="prompt-shortcuts"><span>Enter 发送</span><span>Shift+Enter 换行</span></span>
                 <button title="Enter 发送，Shift+Enter 换行" id="inference-submit" class="primary" type="submit" data-icon="send" disabled>发送</button>
                 <button id="inference-stop" class="quiet-button" type="button" data-icon="stop" hidden>停止生成</button>
             </form>
@@ -1418,8 +1439,8 @@ function updateStopCoreLink() {
     stopCoreLink.title = label;
     stopCoreLink.setAttribute('aria-label', label);
     stopCoreLink.dataset.armed = stopCoreArmed ? 'true' : 'false';
-    const captionSpans = stopCoreLink.querySelectorAll('.topology-core-caption span');
-    if (captionSpans.length >= 2) captionSpans[1].textContent = label;
+    const caption = stopCoreLink.querySelector('.topology-core-caption');
+    if (caption) caption.textContent = label;
 }
 if (stopCoreLink) {
     if (!embedded) {

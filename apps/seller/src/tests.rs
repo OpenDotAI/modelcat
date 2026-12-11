@@ -11308,7 +11308,7 @@ fn ui_polish_invariants_egress_launcher_and_fullbleed_terminal() {
     // 2. Full-width aligned 启动器 with 2-column model+terminal grid
     assert!(index_html.contains("class=\"launcher-model-terminal-grid\""));
     assert!(index_html.contains("class=\"launcher-cta-primary-group\""));
-    assert!(workspace_css.contains("grid-template-columns: minmax(0, 1fr) 180px;"));
+    assert!(workspace_css.contains("grid-template-columns: minmax(0, 1fr) minmax(256px, 34%);"));
     assert!(workspace_css.contains("grid-template-columns: repeat(3, minmax(0, 1fr));"));
 
     // 3. Full-bleed 终端 + single-layer clean tabs + hidden return-bar on top-level sidebar pages (including terminal)
@@ -12163,7 +12163,7 @@ fn connections_empty_state_no_duplicate_primary_cta_and_bounded_desktop_quit() {
             && !proxy_box_html.contains("独享支持全局"),
         "launcher proxy tooltip must use updated clean copy"
     );
-    let label_pos = proxy_box_html.find("终端代理").expect("label text");
+    let label_pos = proxy_box_html.find("走固定出口").expect("label text");
     let badge_pos = proxy_box_html
         .find("id=\"launcher-embedded-proxy-badge\"")
         .expect("status output");
@@ -12173,6 +12173,16 @@ fn connections_empty_state_no_duplicate_primary_cta_and_bounded_desktop_quit() {
     assert!(
         label_pos < badge_pos && badge_pos < switch_pos,
         "launcher proxy control must follow HIG order: label -> status text -> switch"
+    );
+    let term_field_idx = index_html
+        .find("id=\"launcher-terminal-field\"")
+        .expect("index.html must contain #launcher-terminal-field");
+    let cta_row_idx = index_html
+        .find("class=\"launcher-cta-row\"")
+        .expect("index.html must contain .launcher-cta-row");
+    assert!(
+        term_field_idx < proxy_box_idx && proxy_box_idx < cta_row_idx,
+        "#launcher-embedded-proxy-box must live in the 终端 field header row above .launcher-cta-row"
     );
     let proxy_css_idx = workspace_css
         .find(".launcher-proxy-inline {")
@@ -12243,11 +12253,10 @@ fn idle_energy_visibility_animations_and_adaptive_polling_guards() {
         "workspace.css must gate circuit-flow stroke-dashoffset repaints to active/warm/pending states only and omit legacy tunnel-sheath/tunnel-dash-flow pipes"
     );
     assert!(
-        workspace_css.contains("will-change: transform;")
-            && workspace_css.contains("will-change: transform, opacity;")
+        workspace_css.contains("will-change: transform, opacity;")
             && workspace_css.contains(":root[data-window-hidden=\"true\"] *")
             && workspace_css.contains("animation: none !important;"),
-        "workspace.css must GPU-hint focused orbit/breath and pause all animations when window is hidden/unfocused"
+        "workspace.css must GPU-hint active core glow and pause all animations when window is hidden/unfocused"
     );
 
     // 5. Connections & terminal timers are gated by visibility and active state
@@ -12280,25 +12289,64 @@ fn overview_topology_is_simplified_and_free_of_middle_dots() {
     let visuals_js = include_str!("../web/visuals.js");
     let workspace_css = include_str!("../web/workspace.css");
 
-    // 1. Simplified single right-side wire + circular lock badge, no legacy double pill pipes
+    // 1. Flagship 3-layer Bézier hardware stage: unified full-bleed Hero canvas + dock plate + wire shadows + symmetric cubic S-curves + uniform-width floating pills & coin badges
     assert!(
-        visuals_js.contains("gateway: \"M225 105H386\"")
-            || visuals_js.contains("gateway: 'M225 105H386'"),
-        "visuals.js must connect ModelCat core directly to 本人跨端 with a single right-side wire"
+        (visuals_js.contains("gateway: \"M309 102H432\"")
+            || visuals_js.contains("gateway: 'M309 102H432'"))
+            && (visuals_js.contains("agent: \"M108 37C170 37 170 86 231 86\"")
+                || visuals_js.contains("agent: 'M108 37C170 37 170 86 231 86'"))
+            && visuals_js.contains("mc-wire-online-left")
+            && visuals_js.contains("mc-wire-shadow-blur")
+            && visuals_js.contains("topology-dock-plate")
+            && visuals_js.contains("route-shadow")
+            && visuals_js.contains("route-port"),
+        "visuals.js must render 3-layer dock plate, wire cast shadows, symmetric cubic Bézier S-curves, gradient wire defs, and terminal ports"
     );
     assert!(
-        visuals_js.contains("topology-badge-dot")
+        visuals_js.contains("topology-pill")
+            && visuals_js.contains("topology-stage-grid")
+            && visuals_js.contains("topology-stage-halo")
+            && visuals_js.contains("topology-badge-dot")
             && visuals_js.contains("topology-badge-label")
             && !visuals_js.contains("tunnel-sheath")
             && !visuals_js.contains("tunnel-chevron")
             && !visuals_js.contains("topology-tunnel-overlays"),
-        "visuals.js must render a single minimalist circular lock badge without legacy tunnel sheaths or chevrons"
+        "visuals.js must render sleek horizontal pills, dot-grid/halo stage, and circular coin badges without legacy tunnel sheaths or chevrons"
     );
     assert!(
         workspace_css.contains(".topology-badge-dot")
+            && workspace_css.contains(".topology-stage-grid")
+            && workspace_css.contains(".topology-dock-plate")
+            && workspace_css.contains(".route-shadow")
+            && workspace_css.contains("--hero-canvas-bg")
+            && workspace_css.contains("--hero-grid-dot")
+            && !workspace_css.contains("--stage-tray-bg")
+            && workspace_css.contains("--core-lip")
+            && workspace_css.contains("--pill-lip")
+            && workspace_css.contains(".topology-pill")
+            && workspace_css.contains("width: 96px;")
             && !workspace_css.contains(".tunnel-sheath")
             && !workspace_css.contains(".tunnel-flow"),
-        "workspace.css must style the circular lock badge and remove dead tunnel-sheath/tunnel-flow rules"
+        "workspace.css must style the unified full-bleed 3-layer Hero stage with fixed-width aligned pills and no inner tray box or legacy tunnel rules"
+    );
+
+    // 1b. Connections edit drawer & diagnostics UX polish
+    let connections_js = include_str!("../web/connections.js");
+    assert!(
+        connections_js.contains("matchOfficialApiPreset")
+            && connections_js.contains("已锁定官方端点，接入后支持本机自用与远程访问。")
+            && connections_js.contains("strictLockRow.hidden = !dedicated")
+            && connections_js.contains("connection-remote-id-row")
+            && connections_js.contains("formatCooldownRemaining")
+            && connections_js.contains("触发限流")
+            && !connections_js.contains("'编辑 · '")
+            && !connections_js.contains("\"编辑 · \""),
+        "connections.js must lock official endpoints on edit, hide strict-lock row for cat_relay, keep remote ID copy on its own row, and format cooldowns cleanly"
+    );
+    assert!(
+        index_html.contains("<strong>代理断连不直连</strong>")
+            && !index_html.contains("<strong>严格出口锁</strong>"),
+        "index.html must use plain Chinese label 代理断连不直连 instead of jargon 严格出口锁"
     );
 
     // 2. Overview HTML & personal hub renderer must not contain decorative middle dots
@@ -12392,5 +12440,127 @@ fn overview_plan_a_consolidates_into_two_cards_with_four_column_strip() {
             && strip_js.contains("activeRequests === null")
             && strip_js.contains("String(activeNum)"),
         "renderOverviewStatusStrip must render connection count without model count and numeric 0 for idle requests"
+    );
+}
+
+#[test]
+fn trial_drawer_embeds_searchable_model_picker_and_removes_middle_dots() {
+    let index_html = include_str!("../web/index.html");
+    let connections_js = include_str!("../web/connections.js");
+    let workspace_css = include_str!("../web/workspace.css");
+
+    let drawer_start = index_html
+        .find("<dialog id=\"model-trial-drawer\"")
+        .expect("#model-trial-drawer must exist");
+    let drawer_end = index_html[drawer_start..]
+        .find("</dialog>")
+        .map(|offset| drawer_start + offset + "</dialog>".len())
+        .expect("#model-trial-drawer closing tag must exist");
+    let drawer_html = &index_html[drawer_start..drawer_end];
+
+    // 1. Searchable model picker & popover live INSIDE #model-trial-drawer (top-layer safe)
+    assert!(
+        drawer_html.contains("class=\"trial-model-bar\"")
+            && drawer_html.contains("id=\"trial-model-picker-trigger\"")
+            && drawer_html.contains("id=\"trial-model-picker-panel\"")
+            && drawer_html.contains("id=\"trial-model-picker-search\"")
+            && drawer_html.contains("id=\"trial-model-picker-results\"")
+            && drawer_html.contains("<button type=\"button\" id=\"trial-destination-trigger\""),
+        "#model-trial-drawer must embed the searchable model selector trigger, top-layer-safe popover, and clickable destination trigger"
+    );
+
+    // 2. Zero decorative · middle dots anywhere in #model-trial-drawer (including composer shortcuts)
+    assert!(
+        !drawer_html.contains('·'),
+        "#model-trial-drawer must not contain decorative · middle dots"
+    );
+    assert!(
+        drawer_html.contains("<span>Enter 发送</span><span>Shift+Enter 换行</span>"),
+        "#model-trial-drawer composer footer must render spaced spans instead of a middle dot"
+    );
+
+    // 3. Compiled connections.js wires in-drawer picker selection, filtering, and Escape/cancel isolation
+    assert!(
+        connections_js.contains("trial-model-picker-trigger")
+            && connections_js.contains("trial-model-picker-panel")
+            && connections_js.contains("trial-destination-trigger")
+            && connections_js.contains("selectTrialModel")
+            && connections_js.contains("refreshTrialPicker")
+            && connections_js.contains("closeTrialPicker")
+            && connections_js.contains("stopImmediatePropagation"),
+        "connections.js must wire in-drawer model picker selection, search, and Escape/cancel guard"
+    );
+
+    // 4. workspace.css styles the in-drawer model bar, popover, and clickable destination station
+    assert!(
+        workspace_css.contains("#model-trial-drawer .trial-model-bar")
+            && workspace_css.contains("#model-trial-drawer #trial-model-picker-panel")
+            && workspace_css.contains("button.model-destination")
+            && !workspace_css.contains(".destination-caret"),
+        "workspace.css must style the in-drawer model selector bar, popover, and clickable destination trigger without a duplicate route chevron"
+    );
+
+    // 4b. #trial-details-popover clamps inside #model-trial-drawer/viewport and #trial-destination-trigger omits duplicate chevron
+    assert!(
+        !drawer_html.contains("destination-caret")
+            && drawer_html.contains("<b id=\"destination-model\">选择模型</b>"),
+        "#trial-destination-trigger must omit duplicate chevron while keeping #destination-model"
+    );
+    assert!(
+        connections_js.contains("positionTrialDetailsPopover")
+            && connections_js.contains("isTrialDetailsPopoverOpen")
+            && connections_js.contains("beforetoggle")
+            && connections_js.contains("trialDetailsSuppressNextCancel")
+            && connections_js.contains("cleanDestinationModel"),
+        "connections.js must dynamically clamp #trial-details-popover inside the drawer/viewport and render clean destination model IDs"
+    );
+    assert!(
+        workspace_css.contains("width: min(24rem, calc(100vw - 32px))")
+            && workspace_css.contains("max-height: min(26rem, calc(100vh - 32px))"),
+        "workspace.css must clamp #trial-details-popover width and height within the viewport"
+    );
+
+    // 4c. Launcher sorts models by SSOT release_date newest-first and terminal tabs omit · middle dot
+    let launcher_js = include_str!("../web/launcher.js");
+    let terminal_js = include_str!("../web/terminal.js");
+    assert!(
+        launcher_js.contains("compareByReleaseDateThenName")
+            && launcher_js.contains("release_date"),
+        "launcher.js must sort models newest release_date first ahead of undated slugs"
+    );
+    assert!(
+        terminal_js.contains("term-tab-tool")
+            && terminal_js.contains("term-tab-dir")
+            && !terminal_js.contains("} · ${dirName}"),
+        "terminal.js must render terminal tab titles with separate spans and zero · middle dot"
+    );
+
+    // 5. Overview topology center hub removes redundant ModelCat caption text and uses sculpted macOS ceramic/obsidian elevation
+    let visuals_js = include_str!("../web/visuals.js");
+    assert!(
+        visuals_js.contains(
+            "<span class=\"topology-core-caption\" aria-hidden=\"true\">停止工作区</span>"
+        ) && !visuals_js.contains("<span>ModelCat</span>"),
+        "overview topology-core must omit redundant ModelCat text at rest and keep hover stop caption"
+    );
+    assert!(
+        workspace_css
+            .contains(".topology-panel .topology[data-topology=\"workspace\"] .topology-core")
+            && workspace_css.contains("linear-gradient(170deg, #ffffff 0%, #fdfbf8 58%, #f3ede3 100%)")
+            && workspace_css.contains("linear-gradient(170deg, #3a3d43 0%, #2c2f34 60%, #23252a 100%)")
+            && workspace_css.contains("border-bottom: 3px solid var(--core-lip)"),
+        "workspace.css must apply sculpted light ceramic and dark obsidian 3-layer elevation exclusively to the workspace center topology-core"
+    );
+
+    // 6. Connections diagnostics card avoids internal jargon/middle dots and uses consistent 远程访问 terminology
+    assert!(
+        !connections_js.contains("未命中冷却")
+            && !connections_js.contains("· 严格锁")
+            && !connections_js.contains("检测异常 · ")
+            && !connections_js.contains("私有桥接（已开）")
+            && connections_js.contains("远程已开")
+            && connections_js.contains("开放远程")
+            && connections_js.contains("远程调用 ID"),
+        "connections.js must omit 严格锁/未命中冷却/middle dots in diagnostics and use 远程已开/开放远程/远程调用 ID terminology"
     );
 }

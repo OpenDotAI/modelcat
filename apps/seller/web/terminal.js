@@ -549,8 +549,9 @@
         const isActive = id === activeSessionId;
         const isExited = s.status === "exited";
         const dirName = pathBasename(s.cwd);
-        const titleText = dirName ? `${toolBadgeText(s.tool_kind)} · ${dirName}` : toolBadgeText(s.tool_kind);
-        const tooltip = `${s.title || toolBadgeText(s.tool_kind)}
+        const toolName = toolBadgeText(s.tool_kind);
+        const titleKey = dirName ? `${toolName}\0${dirName}` : toolName;
+        const tooltip = `${s.title || toolName}
 ${s.cwd || ""}`;
         const statusAttr = isExited ? "exited" : tab.unread ? "unread" : "running";
         let item = existingById.get(id);
@@ -613,8 +614,19 @@ ${s.cwd || ""}`;
           mainBtn.tabIndex = isActive ? 0 : -1;
           if (mainBtn.title !== tooltip) mainBtn.title = tooltip;
         }
-        if (titleSpan && titleSpan.textContent !== titleText) {
-          titleSpan.textContent = titleText;
+        if (titleSpan && titleSpan.dataset.titleKey !== titleKey) {
+          titleSpan.dataset.titleKey = titleKey;
+          const toolEl = document.createElement("span");
+          toolEl.className = "term-tab-tool";
+          toolEl.textContent = toolName;
+          if (dirName) {
+            const dirEl = document.createElement("span");
+            dirEl.className = "term-tab-dir";
+            dirEl.textContent = dirName;
+            titleSpan.replaceChildren(toolEl, dirEl);
+          } else {
+            titleSpan.replaceChildren(toolEl);
+          }
         }
         if (closeTabBtn) {
           const closeLabel = `关闭 ${s.title || toolBadgeText(s.tool_kind)}`;

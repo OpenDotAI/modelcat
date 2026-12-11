@@ -129,6 +129,7 @@ export interface ConnectionModel {
   currency?: string;
   enabled?: boolean;
   available?: boolean;
+  release_date?: string;
   context_window?: number;
   reasoning?: boolean;
   [key: string]: unknown;
@@ -160,11 +161,14 @@ export interface ConnectionItem {
 
 export interface ModelChoice {
   name: string;
+  rawName?: string;
   source: string;
   label: string;
   protocol: string;
   wire: string;
   catSource?: string;
+  badgeText?: string;
+  badgeTone?: 'free' | 'paid';
   cliModel: string;
 }
 

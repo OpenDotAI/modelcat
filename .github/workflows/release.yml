@@ -70,6 +70,11 @@ jobs:
       - run: cargo test --locked --manifest-path apps/seller/Cargo.toml
       - name: Build release binary
         shell: bash
+        env:
+          # Baked in via option_env! in vendor/asale/daemon/src/oauth.rs.
+          # Do not pass an empty ASALE_OAUTH_CLIENT_ID_ANTIGRAVITY here: option_env!
+          # would return Some("") and shadow the built-in default client ID.
+          ASALE_OAUTH_CLIENT_SECRET_ANTIGRAVITY: ${{ secrets.ASALE_OAUTH_CLIENT_SECRET_ANTIGRAVITY }}
         run: |
           if [ "${{ matrix.desktop }}" = "true" ]; then
             cargo build --release --locked --manifest-path apps/seller/Cargo.toml --features desktop --target ${{ matrix.target }}

@@ -63,6 +63,7 @@ import {
   formatCatModelPriceTag,
   formatCatRegion,
   formatCatWireLabel,
+  formatCooldownRemaining,
   formatHost,
   formatMicrosPrice,
   formatPlanLabel,
@@ -79,6 +80,7 @@ import {
   isLocalOllama,
   isOfficialApiProvider,
   isSubscription,
+  matchOfficialApiPreset,
   normalizeProxyUrl,
   normalizeSource,
   pickerGroupForCategory,
@@ -245,6 +247,7 @@ declare const inDesktop: boolean | undefined;
       if (draggingReader && top < lastReaderTop) followReply = false;
       if (top > lastReaderTop && bottomGap() <= 4) followReply = true;
       lastReaderTop = top;
+      if (isTrialDetailsPopoverOpen()) positionTrialDetailsPopover();
     },
     { passive: true }
   );
@@ -260,8 +263,91 @@ declare const inDesktop: boolean | undefined;
 
   const metrics = requireById<HTMLDivElement>('trial-metrics');
   const currentFacts = requireById<HTMLDListElement>('trial-current-facts');
+  const detailsToggle = requireById<HTMLButtonElement>('trial-details-toggle');
   const detailsPopover = requireById<HTMLElement>('trial-details-popover');
   const currentDetails = requireById<HTMLDivElement>('trial-current-details');
+
+  function toggleNewState(event: Event): string {
+    return 'newState' in event && typeof event.newState === 'string' ? event.newState : '';
+  }
+
+  function isTrialDetailsPopoverOpen(): boolean {
+    try {
+      return detailsPopover.matches(':popover-open');
+    } catch {
+      return false;
+    }
+  }
+
+  function clearTrialDetailsPopoverPosition(): void {
+    detailsPopover.style.left = '';
+    detailsPopover.style.top = '';
+    detailsPopover.style.right = '';
+    detailsPopover.style.bottom = '';
+    detailsPopover.style.width = '';
+  }
+
+  function positionTrialDetailsPopover(force = false): void {
+    if (!force && !isTrialDetailsPopoverOpen()) return;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    if (!vw || !vh) return;
+    const toggleRect = detailsToggle.getBoundingClientRect();
+    const drawerRect = trialDrawer.getBoundingClientRect();
+    const hasDrawerBounds = drawerRect.width > 0 && drawerRect.height > 0;
+    const boundLeft = hasDrawerBounds ? Math.max(12, drawerRect.left + 16) : 12;
+    const boundRight = hasDrawerBounds ? Math.min(vw - 12, drawerRect.right - 16) : vw - 12;
+    const popWidth = Math.min(
+      384,
+      Math.max(240, hasDrawerBounds ? drawerRect.width - 32 : vw - 24),
+      Math.max(160, boundRight - boundLeft),
+      vw - 24
+    );
+    detailsPopover.style.width = `${Math.round(popWidth)}px`;
+    detailsPopover.style.right = 'auto';
+    detailsPopover.style.bottom = 'auto';
+
+    const measuredRect = detailsPopover.getBoundingClientRect();
+    const popHeight = Math.min(
+      measuredRect.height || detailsPopover.offsetHeight || 160,
+      Math.max(120, vh - 24)
+    );
+
+    const anchorRight = Math.min(
+      toggleRect.width > 0 ? toggleRect.right : boundRight,
+      boundRight
+    );
+    const left = Math.max(
+      boundLeft,
+      Math.max(12, Math.min(anchorRight - popWidth, boundRight - popWidth))
+    );
+
+    let top = (toggleRect.height > 0 ? toggleRect.bottom : 12) + 8;
+    if (top + popHeight > vh - 12) {
+      const aboveTop = (toggleRect.height > 0 ? toggleRect.top : vh - 12) - popHeight - 8;
+      top = aboveTop >= 12 ? aboveTop : Math.max(12, vh - popHeight - 12);
+    }
+    top = Math.max(12, Math.min(top, Math.max(12, vh - popHeight - 12)));
+
+    detailsPopover.style.left = `${Math.round(left)}px`;
+    detailsPopover.style.top = `${Math.round(top)}px`;
+  }
+
+  detailsPopover.addEventListener('beforetoggle', (event: Event) => {
+    if (toggleNewState(event) === 'open') {
+      positionTrialDetailsPopover(true);
+      requestAnimationFrame(() => positionTrialDetailsPopover());
+    }
+  });
+  detailsPopover.addEventListener('toggle', (event: Event) => {
+    const state = toggleNewState(event);
+    if (state === 'open') {
+      positionTrialDetailsPopover();
+      requestAnimationFrame(() => positionTrialDetailsPopover());
+    } else if (state === 'closed') {
+      clearTrialDetailsPopoverPosition();
+    }
+  });
 
   function resetTrialDetails(): void {
     try {
@@ -269,6 +355,7 @@ declare const inDesktop: boolean | undefined;
     } catch {
       // Popover may already be hidden or unsupported.
     }
+    clearTrialDetailsPopoverPosition();
     currentDetails.hidden = true;
   }
 
@@ -508,12 +595,36 @@ declare const inDesktop: boolean | undefined;
     }
   }
 
-  function renderDiagnosticsBox(connectionId: string): HTMLDivElement | null {
+  function formatDiagnosticsEgress(
+    r: ConnectionTestResult,
+    connection?: ExtendedConnectionItem
+  ): string {
+    if (r.egress_mode === 'cat_relay') {
+      const policyRegion =
+        connection?.network_policy?.mode === 'cat_relay' ? connection.network_policy.region : '';
+      const rawProxy = r.egress_proxy || '';
+      const regionMatch = /\(([a-zA-Z]{2,8})\)\s*$/.exec(rawProxy);
+      const regionCode = policyRegion || (regionMatch ? regionMatch[1] : '');
+      const regionLabel = regionCode ? formatCatRegion(regionCode) : '';
+      return regionLabel ? regionLabel + ' 固定出口' : 'CAT 固定出口';
+    }
+    if (r.egress_proxy) {
+      return r.egress_proxy.replace(/\s*·\s*/g, ' ').trim();
+    }
+    return r.egress_mode === 'direct'
+      ? '强制直连'
+      : r.egress_mode === 'dedicated_proxy'
+        ? '自定义代理'
+        : '跟随系统';
+  }
+
+  function renderDiagnosticsBox(connection: ExtendedConnectionItem): HTMLDivElement | null {
+    const connectionId = connection.id;
     if (testingConnections.has(connectionId)) {
       const box = document.createElement('div');
       box.className = 'connection-diagnostics';
       box.dataset.state = 'pending';
-      box.append(node('p', '正在通过该账号出口策略执行定向测试（出口 IP · 令牌 · 首字延迟）…'));
+      box.append(node('p', '正在测试账号连通性（出口 IP、密钥与首字延迟）…'));
       return box;
     }
     const entry = testResults.get(connectionId);
@@ -546,7 +657,12 @@ declare const inDesktop: boolean | undefined;
     const meta = testStatusMeta(r.status, r.ok);
     box.dataset.state = meta.state;
 
-    const badge = node('span', (r.ok ? '测试通过 · ' : '检测异常 · ') + meta.label);
+    const badgeText = r.ok
+      ? '测试通过'
+      : meta.label && meta.label !== '上游错误'
+        ? '测试失败（' + meta.label + '）'
+        : '测试失败';
+    const badge = node('span', badgeText);
     badge.className = 'diagnostics-badge';
     badge.dataset.state = meta.state;
 
@@ -563,18 +679,8 @@ declare const inDesktop: boolean | undefined;
         '出口 IP',
         r.egress_ip + (r.proxy_latency_ms != null ? ' (' + duration(r.proxy_latency_ms) + ')' : ''),
       ]);
-    } else if (r.egress_proxy) {
-      items.push(['出口代理', r.egress_proxy + (r.strict_egress_lock ? ' · 严格锁' : '')]);
     } else {
-      const modeLabel =
-        r.egress_mode === 'direct'
-          ? '强制直连'
-          : r.egress_mode === 'cat_relay'
-            ? 'CAT 托管'
-            : r.egress_mode === 'dedicated_proxy'
-              ? '自定义代理'
-              : '跟随系统';
-      items.push(['出口模式', modeLabel]);
+      items.push(['网络出口', formatDiagnosticsEgress(r, connection)]);
     }
     items.push([
       '首字延迟 (TTFT)',
@@ -582,23 +688,32 @@ declare const inDesktop: boolean | undefined;
     ]);
     items.push([
       'HTTP 状态',
-      r.http_status != null ? 'HTTP ' + r.http_status + ' · ' + meta.label : meta.label,
+      r.http_status != null
+        ? r.ok
+          ? '正常 (' + r.http_status + ')'
+          : 'HTTP ' + r.http_status
+        : r.ok
+          ? '正常'
+          : meta.label,
     ]);
-    items.push([
-      '冷却状态',
-      r.cooldown_until || r.retry_after_secs
-        ? '命中冷却（剩余 ' +
-          (r.retry_after_secs ||
-            Math.max(1, (r.cooldown_until ?? 0) - Math.floor(Date.now() / 1000))) +
-          's）'
-        : '未命中冷却',
-    ]);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const remainingCooldown =
+      typeof r.retry_after_secs === 'number' && r.retry_after_secs > 0
+        ? r.retry_after_secs
+        : typeof r.cooldown_until === 'number' && r.cooldown_until > nowSec
+          ? Math.max(1, r.cooldown_until - nowSec)
+          : 0;
+    if (remainingCooldown > 0) {
+      items.push(['限流冷却', formatCooldownRemaining(remainingCooldown)]);
+    }
     if (r.model_tested) items.push(['测试模型', r.model_tested]);
     if (r.project) items.push(['托管项目', r.project]);
 
     for (const [label, value] of items) {
       const cell = document.createElement('div');
-      cell.append(node('dt', label), node('dd', value));
+      const dd = node('dd', value);
+      dd.title = value;
+      cell.append(node('dt', label), dd);
       grid.append(cell);
     }
 
@@ -866,7 +981,7 @@ declare const inDesktop: boolean | undefined;
         confirmChange(
           connection.label +
             ' 测试通过' +
-            (result.ttft_ms != null ? ' · TTFT ' + duration(result.ttft_ms) : '')
+            (result.ttft_ms != null ? '（首字延迟 ' + duration(result.ttft_ms) + '）' : '')
         );
       }
       if (isCatPlatform(connection) && connection.enabled !== false) {
@@ -1103,45 +1218,51 @@ declare const inDesktop: boolean | undefined;
         if (privateModels.length > 0) {
           const primary = privateModels[0];
           const extra = privateModels.length - 1;
-          const defaultLabel = '复制 ' + primary;
           let copyResetTimer = 0;
           const copyPill = node('button', '');
           copyPill.type = 'button';
           copyPill.className = 'meta-chip-private-copy';
-          const copyText = node('span', defaultLabel);
+          const copyPrefix = node('span', '远程调用 ID');
+          copyPrefix.className = 'meta-chip-copy-prefix';
+          const copyText = node('span', primary);
           copyText.className = 'meta-chip-copy-text';
-          copyPill.append(copyText);
+          copyPill.append(copyPrefix, copyText);
           window.modelcatVisuals?.setIcon(copyPill, 'copy');
           copyPill.title =
             extra > 0
-              ? '点击复制私有调用名 ' +
+              ? '点击复制远程调用 ID ' +
                 primary +
-                '\n全部私有模型（' +
+                '\n全部远程调用 ID（' +
                 privateModels.length +
                 ' 个）：\n' +
                 privateModels.join('\n')
-              : '点击复制私有调用名 ' + primary;
-          copyPill.setAttribute('aria-label', '复制私有模型名 ' + primary);
+              : '点击复制远程调用 ID ' + primary;
+          copyPill.setAttribute('aria-label', '复制远程调用 ID ' + primary);
           copyPill.addEventListener('click', async (event) => {
             event.stopPropagation();
             const copied = await copyTextWithFallback(primary);
             if (copied) {
               window.clearTimeout(copyResetTimer);
               copyPill.dataset.copied = 'true';
-              copyText.textContent = '已复制 ' + primary;
+              copyPrefix.textContent = '已复制';
+              copyText.textContent = primary;
               window.modelcatVisuals?.setIcon(copyPill, 'check');
-              confirmChange('已复制私有模型名 ' + primary);
+              confirmChange('已复制远程调用 ID ' + primary);
               copyResetTimer = window.setTimeout(() => {
                 if (!copyPill.isConnected) return;
                 delete copyPill.dataset.copied;
-                copyText.textContent = defaultLabel;
+                copyPrefix.textContent = '远程调用 ID';
+                copyText.textContent = primary;
                 window.modelcatVisuals?.setIcon(copyPill, 'copy');
               }, 2000);
             } else {
               confirmChange('复制失败，请手动复制 ' + primary);
             }
           });
-          metaRow.append(copyPill);
+          const copyRow = document.createElement('div');
+          copyRow.className = 'connection-remote-id-row';
+          copyRow.append(copyPill);
+          metaRow.append(copyRow);
         }
       }
 
@@ -1187,10 +1308,10 @@ declare const inDesktop: boolean | undefined;
         const bridgeEligible = connection.private_bridge_eligible !== false;
         const bridgeOn = Boolean(connection.private_bridge_enabled) && bridgeEligible;
         const bridgeBtn = button(
-          bridgeOn ? '私有桥接（已开）' : bridgeEligible ? '私有桥接' : '私有桥接（受限）',
+          bridgeOn ? '远程已开' : bridgeEligible ? '开放远程' : '远程受限',
           () =>
             void run(bridgeBtn, feedback, async () => {
-              if (!api?.put) throw new Error('当前客户端不支持私有桥接切换');
+              if (!api?.put) throw new Error('当前客户端不支持远程访问切换');
               const nextEnabled = !bridgeOn;
               await api.put('/api/connections/' + connection.id + '/private-bridge', {
                 enabled: nextEnabled,
@@ -1198,8 +1319,7 @@ declare const inDesktop: boolean | undefined;
               await refreshAsync();
               onCatRelayConfigChangedCb?.({ kind: 'bridge' });
               confirmChange(
-                connection.label +
-                  (nextEnabled ? ' 已开启私有桥接（独占通道）' : ' 已关闭私有桥接')
+                connection.label + (nextEnabled ? ' 已开启远程访问' : ' 已关闭远程访问')
               );
             }),
           'link'
@@ -1210,9 +1330,11 @@ declare const inDesktop: boolean | undefined;
           bridgeBtn.disabled = true;
           bridgeBtn.title =
             connection.private_bridge_ineligible_reason ||
-            '此连接指向防回环受限地址，禁止开启私有桥接';
+            '此连接指向防回环受限地址，暂不支持开启远程访问';
         } else {
-          bridgeBtn.title = '私有桥接（独占通道）：允许通过你的专属端点跨端自用（$0 Token）';
+          bridgeBtn.title = bridgeOn
+            ? '已映射到你的 CAT 账号，可在其他设备通过下方远程调用 ID 使用本连接，不扣余额；点击关闭'
+            : '开启后可在其他设备通过你的 CAT 账号远程调用本连接，不扣余额';
         }
         toolbar.append(bridgeBtn);
       }
@@ -1326,7 +1448,7 @@ declare const inDesktop: boolean | undefined;
 
       header.append(main, toolbar);
 
-      const diagBox = renderDiagnosticsBox(connection.id);
+      const diagBox = renderDiagnosticsBox(connection);
 
       const content = document.createElement('div');
       content.className = 'connection-expanded';
@@ -1737,18 +1859,19 @@ declare const inDesktop: boolean | undefined;
         const opt = document.createElement('option');
         opt.value = id;
         const labelText = reg.label || formatCatRegion(id);
-        const countText =
-          typeof reg.count === 'number' && Number.isFinite(reg.count)
-            ? ' · ' + reg.count + ' 条可用'
-            : '';
+        const hasCount = typeof reg.count === 'number' && Number.isFinite(reg.count);
         const isDef = Boolean(defaultRegion && id === defaultRegion);
-        opt.textContent = labelText + countText + (isDef ? ' (默认)' : '');
+        const suffixParts: string[] = [];
+        if (hasCount) suffixParts.push(reg.count + ' 条可用');
+        if (isDef) suffixParts.push('默认');
+        opt.textContent =
+          suffixParts.length > 0 ? labelText + '（' + suffixParts.join('，') + '）' : labelText;
         catRegionSelect.append(opt);
       }
       if (savedRegion && !liveIds.has(savedRegion)) {
         const lockedOpt = document.createElement('option');
         lockedOpt.value = savedRegion;
-        lockedOpt.textContent = formatCatRegion(savedRegion) + '（当前不可用 · 已锁定）';
+        lockedOpt.textContent = formatCatRegion(savedRegion) + '（当前不可用，已锁定）';
         catRegionSelect.prepend(lockedOpt);
       }
       const targetVal =
@@ -1999,7 +2122,7 @@ declare const inDesktop: boolean | undefined;
     proxyUrlField.hidden = !dedicated;
     proxyUrlInput.required = showBox && dedicated;
     proxyUrlInput.setCustomValidity('');
-    strictLockRow.hidden = mode === 'direct' || mode === 'inherit_workspace';
+    strictLockRow.hidden = !dedicated;
     if (showBox && isCatRelay) {
       void loadDrawerCatRelay(false);
     }
@@ -2090,7 +2213,9 @@ declare const inDesktop: boolean | undefined;
   function readNetworkPolicy(): NetworkPolicy {
     const mode = egressModeSelect.value || 'inherit_workspace';
     let strictLock: boolean;
-    if (mode === 'direct') {
+    if (mode === 'cat_relay') {
+      strictLock = true;
+    } else if (mode === 'direct') {
       strictLock =
         editing && drawerSavedEgressMode === 'direct' && drawerSavedStrictLock !== null
           ? drawerSavedStrictLock
@@ -2312,7 +2437,9 @@ declare const inDesktop: boolean | undefined;
       !codexPendingBox.hidden ||
       !agyPendingBox.hidden ||
       Boolean(claudePendingBox && !claudePendingBox.hidden);
-    submitConnection.hidden = waiting;
+    const agySecretBlocked =
+      !editing && authSelect.value === 'antigravity' && !agySecretHint.hidden;
+    submitConnection.hidden = waiting || agySecretBlocked;
     if (waiting) reauthorize.hidden = true;
   }
 
@@ -3112,13 +3239,20 @@ declare const inDesktop: boolean | undefined;
       (customKey || geminiKey || local)
     );
 
+    const original = editing ? connections.find((c) => c.id === editing) : undefined;
+    const lockedOfficialBase =
+      officialApi ||
+      (Boolean(original) &&
+        !catPlatform &&
+        !local &&
+        Boolean(matchOfficialApiPreset(original?.base, original?.protocol)));
     const hideBase = codexOauth || agy || claudeOauth;
     requireById('connection-base-field').hidden = hideBase;
     baseInput.disabled = hideBase;
-    baseInput.readOnly = officialApi && !editing;
+    baseInput.readOnly = lockedOfficialBase;
     baseInput.required = !hideBase && !geminiKey && !catPlatform;
     const baseNote = requireById('connection-base-note');
-    if (officialApi) baseNote.textContent = '已锁定官方端点，接入后支持本机自用与本人私有桥接。';
+    if (lockedOfficialBase) baseNote.textContent = '已锁定官方端点，接入后支持本机自用与远程访问。';
     else if (catPlatform)
       baseNote.textContent =
         '留空默认使用全局 CAT 网关地址（' +
@@ -3151,9 +3285,11 @@ declare const inDesktop: boolean | undefined;
       !codexPendingBox.hidden ||
       !agyPendingBox.hidden ||
       Boolean(claudePendingBox && !claudePendingBox.hidden);
+    const agyOAuthUnconfigured = agy && !agySecretHint.hidden;
+    const agySecretBlocked = !editing && agyOAuthUnconfigured;
     enabledRow.hidden = !editing;
     reauthorize.hidden = !(codexOauth || agy || claudeOauth) || !editing || waitingOAuth;
-    reauthorize.disabled = busyOAuth;
+    reauthorize.disabled = busyOAuth || agyOAuthUnconfigured;
 
     if (catPlatform) {
       submitConnection.textContent = editing ? '检测目录并保存' : '检测目录并添加';
@@ -3172,12 +3308,16 @@ declare const inDesktop: boolean | undefined;
     } else {
       submitConnection.textContent = '测试并保存';
     }
-    submitConnection.hidden = waitingOAuth;
-    submitConnection.disabled = busyOAuth || savingConnection || globalCatMissingKey;
+    submitConnection.hidden = waitingOAuth || agySecretBlocked;
+    submitConnection.disabled =
+      busyOAuth || savingConnection || globalCatMissingKey || agySecretBlocked;
 
-    const original = connections.find((c) => c.id === editing);
     const normalizedBase = baseInput.value.trim();
-    const sameGeminiBase = geminiKey && (!normalizedBase || normalizedBase === original?.base);
+    const sameGeminiBase =
+      geminiKey &&
+      (!normalizedBase ||
+        normalizedBase === original?.base ||
+        (!original?.base && normalizedBase === OFFICIAL_API_PRESETS.gemini.base));
     const defaultCatBase = catRelayConfig?.effective_gateway_url || DEFAULT_CAT_GATEWAY_URL;
     const effectiveCatBase = (normalizedBase || defaultCatBase).replace(/\/+$/, '');
     const originalCatBase = String(original?.base || '').replace(/\/+$/, '');
@@ -3509,6 +3649,7 @@ declare const inDesktop: boolean | undefined;
     if (backToPickerBtn) backToPickerBtn.hidden = true;
     form.reset();
     editing = connection.id;
+    let matchedOfficial: ReturnType<typeof matchOfficialApiPreset> = null;
     if (isCatPlatform(connection)) {
       drawerCategory = 'cat_platform';
       authSelect.value = 'cat_platform';
@@ -3523,9 +3664,6 @@ declare const inDesktop: boolean | undefined;
     } else if (isAntigravity(connection)) {
       drawerCategory = 'agy';
       authSelect.value = 'antigravity';
-    } else if (isGeminiKey(connection)) {
-      drawerCategory = 'agy';
-      authSelect.value = 'gemini_api_key';
     } else if (isClaudeOauth(connection)) {
       drawerCategory = 'claude';
       authSelect.value = 'claude_oauth';
@@ -3535,12 +3673,19 @@ declare const inDesktop: boolean | undefined;
     } else if (isLocalOllama(connection)) {
       drawerCategory = 'ollama';
       authSelect.value = 'key';
+    } else if ((matchedOfficial = matchOfficialApiPreset(connection.base, connection.protocol))) {
+      drawerCategory = 'official_api';
+      drawerOfficialProvider = matchedOfficial.provider;
+      authSelect.value = isGeminiKey(connection) ? 'gemini_api_key' : 'key';
+    } else if (isGeminiKey(connection)) {
+      drawerCategory = 'custom';
+      authSelect.value = 'gemini_api_key';
     } else {
       drawerCategory = 'custom';
       authSelect.value = 'key';
     }
     labelInput.value = connection.label;
-    baseInput.value = connection.base || '';
+    baseInput.value = connection.base || matchedOfficial?.base || '';
     protocolSelect.value = connection.protocol;
     enabledInput.checked = connection.enabled !== false;
     populateNetworkPolicy(
@@ -3558,7 +3703,7 @@ declare const inDesktop: boolean | undefined;
         ...detectedModels.map((m) => node('li', displayModelName(connection, m)))
       );
     }
-    wizardTitle.textContent = '编辑 · ' + connection.label;
+    wizardTitle.textContent = '编辑 ' + connection.label;
     window.modelcatVisuals?.setIcon(wizardTitle, protocolInfo(connection).icon);
     form.hidden = false;
     updateProtocol();
@@ -3605,11 +3750,72 @@ declare const inDesktop: boolean | undefined;
     abortTrialStream();
   });
 
+  // In-drawer searchable model picker refs (wired before trialPanel so Escape closes popover first)
+  const trialPickerWrap = requireById<HTMLDivElement>('trial-model-picker');
+  const trialModelBar =
+    trialPickerWrap.closest<HTMLElement>('.trial-model-bar') || trialPickerWrap;
+  const trialPickerTrigger = requireById<HTMLButtonElement>('trial-model-picker-trigger');
+  const trialPickerName = requireById<HTMLSpanElement>('trial-model-trigger-name');
+  const trialPickerSource = requireById<HTMLSpanElement>('trial-model-trigger-source');
+  const trialPickerPanel = requireById<HTMLDivElement>('trial-model-picker-panel');
+  const trialPickerSearch = requireById<HTMLInputElement>('trial-model-picker-search');
+  const trialPickerResults = requireById<HTMLDivElement>('trial-model-picker-results');
+  const trialDestinationTrigger = requireById<HTMLButtonElement>('trial-destination-trigger');
+  let trialPickerActiveIndex = -1;
+  let trialPickerOpener: HTMLButtonElement | null = null;
+  let trialPickerSuppressNextCancel = false;
+  let trialDetailsSuppressNextCancel = false;
+
+  function closeTrialPicker(restoreFocus = false): void {
+    const wasOpen = !trialPickerPanel.hidden;
+    trialPickerPanel.hidden = true;
+    trialPickerResults.style.maxHeight = '';
+    trialPickerTrigger.setAttribute('aria-expanded', 'false');
+    trialDestinationTrigger.setAttribute('aria-expanded', 'false');
+    trialPickerSearch.removeAttribute('aria-activedescendant');
+    trialPickerActiveIndex = -1;
+    const opener = trialPickerOpener;
+    trialPickerOpener = null;
+    if (wasOpen && restoreFocus) {
+      const target =
+        opener && opener.isConnected && !opener.disabled ? opener : trialPickerTrigger;
+      if (!target.disabled) target.focus({ preventScroll: true });
+    }
+  }
+
+  trialDrawer.addEventListener(
+    'cancel',
+    (event: Event) => {
+      if (isTrialDetailsPopoverOpen() || trialDetailsSuppressNextCancel) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        trialDetailsSuppressNextCancel = false;
+        if (isTrialDetailsPopoverOpen()) {
+          try {
+            detailsPopover.hidePopover();
+          } catch {
+            // Popover may already be hidden.
+          }
+          detailsToggle.focus({ preventScroll: true });
+        }
+        return;
+      }
+      if (!trialPickerPanel.hidden || trialPickerSuppressNextCancel) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        trialPickerSuppressNextCancel = false;
+        if (!trialPickerPanel.hidden) closeTrialPicker(true);
+      }
+    },
+    true
+  );
+
   const trialPanel = createDrawer(
     trialDrawer,
     requireById<HTMLButtonElement>('model-trial-close'),
     {
       beforeClose: () => {
+        closeTrialPicker(false);
         collapseComposer();
         abortTrialStream();
         resetTrialSession();
@@ -3784,6 +3990,7 @@ declare const inDesktop: boolean | undefined;
     const claudeOauth = !catPlatform && !local && authSelect.value === 'claude_oauth';
 
     if (agy && !editing) {
+      if (!agySecretHint.hidden) return;
       void authorizeAntigravity();
       return;
     }
@@ -3946,11 +4153,14 @@ declare const inDesktop: boolean | undefined;
           const cleanLabel = shownName + ' (' + tag + ')';
           return {
             name: cleanLabel,
+            rawName: shownName,
             source: connection.label,
             label: cleanLabel,
             protocol: connection.protocol,
             wire: model.wire || 'chat_completions',
             catSource: model.source || 'market_paid',
+            badgeText: tag,
+            badgeTone: isFree ? 'free' : 'paid',
             cliModel: model.cli_model || '',
           };
         }
@@ -3958,6 +4168,7 @@ declare const inDesktop: boolean | undefined;
         const cleanLabel = connLabel ? model.name + ' (' + connLabel + ')' : model.name;
         return {
           name: model.name,
+          rawName: model.name,
           source: connection.label,
           label: cleanLabel,
           protocol: connection.protocol,
@@ -3969,7 +4180,331 @@ declare const inDesktop: boolean | undefined;
     return undefined;
   }
 
+  interface TrialPickerItem {
+    id: string;
+    rawName: string;
+    source: string;
+    badgeText: string;
+    badgeTone?: 'free' | 'paid';
+  }
+
+  function hasSelectableTrialModels(): boolean {
+    return [...modelSelect.options].some((option) => Boolean(option.value));
+  }
+
+  function activeTrialModelId(): string {
+    return debugTarget?.id || modelSelect.value;
+  }
+
+  function trialPickerOptions(): HTMLButtonElement[] {
+    return [...trialPickerResults.querySelectorAll<HTMLButtonElement>('.trial-model-option')];
+  }
+
+  function setTrialPickerActiveIndex(nextIndex: number, scrollIntoView = true): void {
+    const options = trialPickerOptions();
+    if (!options.length) {
+      trialPickerActiveIndex = -1;
+      trialPickerSearch.removeAttribute('aria-activedescendant');
+      return;
+    }
+    const clamped = ((nextIndex % options.length) + options.length) % options.length;
+    trialPickerActiveIndex = clamped;
+    for (let i = 0; i < options.length; i++) {
+      options[i].toggleAttribute('data-active', i === clamped);
+    }
+    const activeOption = options[clamped];
+    trialPickerSearch.setAttribute('aria-activedescendant', activeOption.id);
+    if (scrollIntoView) activeOption.scrollIntoView({ block: 'nearest' });
+  }
+
+  function sizeTrialPickerPanel(): void {
+    if (trialPickerPanel.hidden) return;
+    const drawerBottom = trialDrawer.getBoundingClientRect().bottom;
+    const resultsTop = trialPickerResults.getBoundingClientRect().top;
+    if (!drawerBottom || !resultsTop) return;
+    const available = Math.floor(drawerBottom - resultsTop - 22);
+    const maxHeight = Math.max(96, Math.min(336, available));
+    trialPickerResults.style.maxHeight = maxHeight + 'px';
+  }
+
+  function refreshTrialPicker(preferSelected = false): void {
+    if (trialPickerPanel.hidden) return;
+    const previousActiveId = preferSelected
+      ? ''
+      : trialPickerOptions()[trialPickerActiveIndex]?.dataset.value || '';
+    const rawQuery = trialPickerSearch.value.trim().toLowerCase();
+    const tokens = rawQuery ? rawQuery.split(/\s+/).filter(Boolean) : [];
+    const selectedId = activeTrialModelId();
+    const groups = new Map<string, TrialPickerItem[]>();
+    for (const option of modelSelect.options) {
+      if (!option.value) continue;
+      const choice = choiceForModel(option.value);
+      const rawName = choice?.rawName || choice?.name || option.label;
+      const src = choice?.source || '可用模型';
+      const badgeText = choice?.badgeText || '';
+      const clientId = option.dataset.clientId || option.value;
+      const catHint =
+        choice?.catSource === 'self_free'
+          ? '自有免费 self_free'
+          : choice?.catSource
+            ? 'CAT 付费 market_paid'
+            : '';
+      if (tokens.length) {
+        const haystack = [option.value, clientId, option.label, rawName, src, badgeText, catHint]
+          .join(' ')
+          .toLowerCase();
+        if (!tokens.every((token) => haystack.includes(token))) continue;
+      }
+      let listForSrc = groups.get(src);
+      if (!listForSrc) {
+        listForSrc = [];
+        groups.set(src, listForSrc);
+      }
+      listForSrc.push({
+        id: option.value,
+        rawName,
+        source: src,
+        badgeText,
+        badgeTone: choice?.badgeTone,
+      });
+    }
+
+    const content = document.createDocumentFragment();
+    let optionSeq = 0;
+    let selectedOptionIndex = -1;
+    let preservedActiveIndex = -1;
+    for (const [src, models] of groups) {
+      const group = document.createElement('div');
+      group.className = 'trial-model-group';
+      group.setAttribute('role', 'group');
+      group.setAttribute('aria-label', src);
+
+      const head = document.createElement('div');
+      head.className = 'trial-model-group-head';
+      const title = document.createElement('span');
+      title.textContent = src;
+      const count = document.createElement('span');
+      count.className = 'trial-model-group-count';
+      count.textContent = String(models.length);
+      head.append(title, count);
+      group.append(head);
+
+      for (const model of models) {
+        const isSelected = model.id === selectedId;
+        if (isSelected) selectedOptionIndex = optionSeq;
+        if (previousActiveId && model.id === previousActiveId) preservedActiveIndex = optionSeq;
+        const item = document.createElement('button');
+        item.type = 'button';
+        item.tabIndex = -1;
+        item.className = 'trial-model-option';
+        item.id = 'trial-model-opt-' + optionSeq;
+        item.setAttribute('role', 'option');
+        item.dataset.value = model.id;
+        item.setAttribute('aria-selected', String(isSelected));
+        optionSeq++;
+
+        const nameEl = document.createElement('span');
+        nameEl.className = 'trial-model-option-name';
+        nameEl.textContent = model.rawName;
+
+        const metaEl = document.createElement('span');
+        metaEl.className = 'trial-model-option-meta';
+        if (model.badgeText) {
+          const badgeEl = document.createElement('span');
+          badgeEl.className = 'trial-model-badge';
+          if (model.badgeTone) badgeEl.dataset.tone = model.badgeTone;
+          badgeEl.textContent = model.badgeText;
+          metaEl.append(badgeEl);
+        }
+        const checkEl = document.createElement('span');
+        checkEl.className = 'trial-model-check';
+        checkEl.setAttribute('aria-hidden', 'true');
+        if (isSelected) checkEl.textContent = '✓';
+        metaEl.append(checkEl);
+
+        item.append(nameEl, metaEl);
+        group.append(item);
+      }
+      content.append(group);
+    }
+    if (!groups.size) {
+      const empty = document.createElement('p');
+      empty.className = 'trial-model-empty';
+      empty.textContent = '没有匹配的模型';
+      content.append(empty);
+    }
+    trialPickerResults.replaceChildren(content);
+    sizeTrialPickerPanel();
+    if (!optionSeq) {
+      setTrialPickerActiveIndex(-1, false);
+      return;
+    }
+    const targetIdx =
+      preservedActiveIndex >= 0
+        ? preservedActiveIndex
+        : (preferSelected || !tokens.length) && selectedOptionIndex >= 0
+          ? selectedOptionIndex
+          : 0;
+    setTrialPickerActiveIndex(targetIdx, preferSelected);
+  }
+
+  function openTrialPicker(opener: HTMLButtonElement): void {
+    if (testing || !hasSelectableTrialModels()) return;
+    if (isTrialDetailsPopoverOpen()) {
+      try {
+        detailsPopover.hidePopover();
+      } catch {
+        // Ignore if already closed.
+      }
+    }
+    if (!trialPickerPanel.hidden) {
+      closeTrialPicker(true);
+      return;
+    }
+    trialPickerOpener = opener;
+    trialPickerSearch.value = '';
+    trialPickerPanel.hidden = false;
+    trialPickerTrigger.setAttribute('aria-expanded', 'true');
+    trialDestinationTrigger.setAttribute('aria-expanded', 'true');
+    refreshTrialPicker(true);
+    trialPickerSearch.focus({ preventScroll: true });
+  }
+
+  function selectTrialModel(id: string): void {
+    if (testing || !id) return;
+    const exists = [...modelSelect.options].some((option) => option.value === id);
+    if (!exists) return;
+    debugTarget = { id, ...choiceForModel(id) };
+    modelSelect.value = id;
+    modelSelect.dispatchEvent(new Event('change'));
+    closeTrialPicker(false);
+    promptField.focus({ preventScroll: true });
+  }
+
+  function syncTrialPickerTrigger(
+    id: string,
+    choice: ModelChoice | Partial<ModelChoice> | undefined,
+    hasAnyModel: boolean
+  ): void {
+    const disabled = testing || !hasAnyModel;
+    trialPickerTrigger.disabled = disabled;
+    trialDestinationTrigger.disabled = disabled;
+    if (disabled) closeTrialPicker(false);
+    if (!hasAnyModel) {
+      trialPickerName.textContent = '暂无可用模型';
+      trialPickerSource.textContent = '';
+      trialPickerSource.hidden = true;
+      trialPickerTrigger.title = '暂无可用模型';
+      trialDestinationTrigger.title = '';
+      return;
+    }
+    const shownName =
+      choice?.rawName || choice?.name || modelSelect.selectedOptions[0]?.text || id || '选择模型';
+    const srcText = choice?.source || '';
+    trialPickerName.textContent = shownName;
+    trialPickerSource.textContent = srcText;
+    trialPickerSource.hidden = !srcText;
+    trialPickerTrigger.title = srcText ? shownName + ' ' + srcText : shownName;
+    trialDestinationTrigger.title = disabled ? '' : '点击切换调试模型';
+  }
+
+  trialPickerTrigger.onclick = () => openTrialPicker(trialPickerTrigger);
+  trialDestinationTrigger.onclick = () => openTrialPicker(trialDestinationTrigger);
+  trialPickerSearch.oninput = () => refreshTrialPicker(false);
+  trialPickerResults.onclick = (event: MouseEvent) => {
+    const target = event.target instanceof Element ? event.target : null;
+    const item = target?.closest<HTMLButtonElement>('.trial-model-option');
+    if (!item || !item.dataset.value) return;
+    selectTrialModel(item.dataset.value);
+  };
+  trialPickerResults.addEventListener('pointermove', (event: PointerEvent) => {
+    const target = event.target instanceof Element ? event.target : null;
+    const item = target?.closest<HTMLButtonElement>('.trial-model-option');
+    if (!item) return;
+    const idx = trialPickerOptions().indexOf(item);
+    if (idx >= 0 && idx !== trialPickerActiveIndex) {
+      setTrialPickerActiveIndex(idx, false);
+    }
+  });
+  trialPickerPanel.addEventListener('keydown', (event: KeyboardEvent) => {
+    if (trialPickerPanel.hidden || event.isComposing || event.keyCode === 229) return;
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      setTrialPickerActiveIndex(trialPickerActiveIndex + 1, true);
+      return;
+    }
+    if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      setTrialPickerActiveIndex(
+        trialPickerActiveIndex < 0 ? 0 : trialPickerActiveIndex - 1,
+        true
+      );
+      return;
+    }
+    if (event.key === 'Home' && (event.target !== trialPickerSearch || !trialPickerSearch.value)) {
+      event.preventDefault();
+      setTrialPickerActiveIndex(0, true);
+      return;
+    }
+    if (event.key === 'End' && (event.target !== trialPickerSearch || !trialPickerSearch.value)) {
+      event.preventDefault();
+      const opts = trialPickerOptions();
+      if (opts.length) setTrialPickerActiveIndex(opts.length - 1, true);
+      return;
+    }
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      const opts = trialPickerOptions();
+      const picked = opts[trialPickerActiveIndex] || opts[0];
+      if (picked?.dataset.value) selectTrialModel(picked.dataset.value);
+    }
+  });
+  trialDrawer.addEventListener('keydown', (event: KeyboardEvent) => {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (event.key === 'Escape' && isTrialDetailsPopoverOpen()) {
+      trialDetailsSuppressNextCancel = true;
+      setTimeout(() => {
+        trialDetailsSuppressNextCancel = false;
+      }, 0);
+      return;
+    }
+    if (event.key === 'Escape' && !trialPickerPanel.hidden) {
+      trialPickerSuppressNextCancel = true;
+      setTimeout(() => {
+        trialPickerSuppressNextCancel = false;
+      }, 0);
+      event.preventDefault();
+      event.stopPropagation();
+      closeTrialPicker(true);
+    }
+  });
+  trialDrawer.addEventListener('keyup', (event: KeyboardEvent) => {
+    if (event.key === 'Escape') {
+      trialPickerSuppressNextCancel = false;
+      trialDetailsSuppressNextCancel = false;
+    }
+  });
+  trialDrawer.addEventListener('pointerdown', (event: PointerEvent) => {
+    if (trialPickerPanel.hidden) return;
+    const target = event.target instanceof Node ? event.target : null;
+    if (!target) return;
+    if (trialModelBar.contains(target) || trialDestinationTrigger.contains(target)) return;
+    closeTrialPicker(false);
+  });
+  trialPickerWrap.addEventListener('focusout', (event: FocusEvent) => {
+    if (trialPickerPanel.hidden) return;
+    const next = event.relatedTarget instanceof Node ? event.relatedTarget : null;
+    if (next && !trialModelBar.contains(next) && !trialDestinationTrigger.contains(next)) {
+      closeTrialPicker(false);
+    }
+  });
+  window.addEventListener('resize', () => {
+    if (!trialPickerPanel.hidden) sizeTrialPickerPanel();
+    if (isTrialDetailsPopoverOpen()) positionTrialDetailsPopover();
+  });
+
   function refreshPicker(): void {
+    if (!trialPickerPanel.hidden) refreshTrialPicker(false);
     if (pickerPanel.hidden) return;
     const query = pickerSearch.value.trim().toLowerCase();
     const groups = new Map<string, Array<{ id: string; name: string }>>();
@@ -4063,6 +4598,14 @@ declare const inDesktop: boolean | undefined;
     }
     if (!testing) resetTrialSession();
     debugTarget = { id, ...choiceForModel(id) };
+    if (
+      !testing &&
+      modelSelect.value !== id &&
+      [...modelSelect.options].some((option) => option.value === id)
+    ) {
+      modelSelect.value = id;
+      modelSelect.dispatchEvent(new Event('change'));
+    }
     trialTrigger = trigger;
     updateTrialModel();
     trialPanel.open();
@@ -4103,9 +4646,20 @@ declare const inDesktop: boolean | undefined;
   }
 
   function updateTrialModel(_modelId?: string): void {
+    if (
+      !testing &&
+      debugTarget &&
+      ![...modelSelect.options].some((option) => option.value === debugTarget?.id)
+    ) {
+      debugTarget = modelSelect.value
+        ? { id: modelSelect.value, ...choiceForModel(modelSelect.value) }
+        : undefined;
+    }
     const id = debugTarget?.id || modelSelect.value;
+    const hasAnyModel = hasSelectableTrialModels();
     const available = !!id && [...modelSelect.options].some((option) => option.value === id);
     if (trialModel && trialModel !== id && !testing) {
+      requireById('trial-sent').textContent = '';
       requireById('inference-output').textContent = '';
       requireById('inference-error').textContent = '';
       requireById('trial-limit-note').textContent = '';
@@ -4120,9 +4674,16 @@ declare const inDesktop: boolean | undefined;
       requireById('inference-result-status').textContent = available ? '待发送' : '暂无可用模型';
     }
     workbench.toggleAttribute('data-ready', available);
-    const choice = debugTarget || choiceForModel(modelSelect.value);
-    requireById('destination-model').textContent =
-      choice?.name || modelSelect.selectedOptions[0]?.text || '暂无可用模型';
+    const choice = choiceForModel(id) || debugTarget || choiceForModel(modelSelect.value);
+    const destinationModelEl = requireById('destination-model');
+    const cleanDestinationModel =
+      choice?.rawName ||
+      choice?.name ||
+      modelSelect.selectedOptions[0]?.dataset.clientId ||
+      modelSelect.selectedOptions[0]?.text ||
+      '暂无可用模型';
+    destinationModelEl.textContent = cleanDestinationModel;
+    destinationModelEl.title = cleanDestinationModel;
     requireById('destination-source').textContent = choice?.source || '';
     const targetIcon = byId('trial-target-icon');
     if (targetIcon) {
@@ -4131,6 +4692,8 @@ declare const inDesktop: boolean | undefined;
         choice?.protocol === 'ollama' ? 'chip' : 'models'
       );
     }
+    syncTrialPickerTrigger(id, choice, hasAnyModel);
+    if (!trialPickerPanel.hidden) refreshTrialPicker(false);
     const endpoint = resolveLocalEndpoint(modelSelect.value);
     const apiLabelEl = byId('local-api-label');
     if (apiLabelEl) apiLabelEl.textContent = endpoint.label;
@@ -4181,9 +4744,15 @@ declare const inDesktop: boolean | undefined;
       currentFacts.append(row);
     }
     currentDetails.hidden = false;
+    if (isTrialDetailsPopoverOpen()) positionTrialDetailsPopover();
   }
 
-  modelSelect.addEventListener('change', () => updateTrialModel());
+  modelSelect.addEventListener('change', () => {
+    if (!testing && debugTarget && modelSelect.value && debugTarget.id !== modelSelect.value) {
+      debugTarget = { id: modelSelect.value, ...choiceForModel(modelSelect.value) };
+    }
+    updateTrialModel();
+  });
   promptField.addEventListener('input', () => {
     send.disabled = !workbench.hasAttribute('data-ready') || !promptField.value.trim() || testing;
   });
@@ -4209,6 +4778,13 @@ declare const inDesktop: boolean | undefined;
     requireById('trial-limit-note').textContent = '';
     trialTrace = crypto.randomUUID();
     modelSelect.disabled = true;
+    pickerTrigger.disabled = true;
+    closePicker();
+    syncTrialPickerTrigger(
+      trialModel,
+      choiceForModel(trialModel) || debugTarget,
+      hasSelectableTrialModels()
+    );
     trialRequestId = '';
     resetTrialDetails();
     send.hidden = true;
@@ -4366,6 +4942,7 @@ declare const inDesktop: boolean | undefined;
     dismissEditor(): void {
       abortTrialStream();
       closePicker();
+      closeTrialPicker(false);
       collapseComposer();
       if (wizard.open) void connectionPanel.close(false);
       if (trialDrawer.open) void trialPanel.close(false);
