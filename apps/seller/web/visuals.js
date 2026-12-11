@@ -88,29 +88,29 @@
     const diagramWidth = workspaceDiagram ? 540 : 450;
     const diagramHeight = workspaceDiagram ? 204 : 248;
     const workspaceNodes = {
-      agent: [107, 37],
-      cloud: [107, 102],
-      localModel: [107, 167],
-      egress: [171, 102],
-      gateway: [374, 102],
-      subscriber: [435, 102]
+      agent: [108, 37],
+      cloud: [108, 102],
+      localModel: [108, 167],
+      egress: [170, 102],
+      gateway: [370, 102],
+      subscriber: [432, 102]
     };
     const workspacePorts = {
       agent: [
-        [107, 37],
-        [234, 86]
+        [108, 37],
+        [231, 86]
       ],
       cloud: [
-        [107, 102],
-        [234, 102]
+        [108, 102],
+        [231, 102]
       ],
       localModel: [
-        [107, 167],
-        [234, 118]
+        [108, 167],
+        [231, 118]
       ],
       gateway: [
-        [435, 102],
-        [312, 102]
+        [432, 102],
+        [309, 102]
       ]
     };
     function topologyNode(name, symbol, label, action) {
@@ -138,10 +138,10 @@
       return `<span class="topology-egress-badge"${position} title="固定出口 IP" aria-hidden="true">${icon("shield")}</span>`;
     }
     const routes = workspaceDiagram ? {
-      agent: "M107 37C171 37 171 86 234 86",
-      cloud: "M107 102H234",
-      localModel: "M107 167C171 167 171 118 234 118",
-      gateway: "M312 102H435"
+      agent: "M108 37C170 37 170 86 231 86",
+      cloud: "M108 102H231",
+      localModel: "M108 167C170 167 170 118 231 118",
+      gateway: "M309 102H432"
     } : {
       cloud: "M70 66H104C140 66 117 104 155 104H225",
       localModel: "M70 182H104C140 182 117 144 155 144H225",
@@ -161,29 +161,29 @@
                 <filter id="mc-wire-shadow-blur" filterUnits="userSpaceOnUse" x="0" y="0" width="${diagramWidth}" height="${diagramHeight}">
                     <feGaussianBlur stdDeviation="1.15"/>
                 </filter>
-                <linearGradient id="mc-wire-online-left" x1="107" y1="0" x2="234" y2="0" gradientUnits="userSpaceOnUse">
+                <linearGradient id="mc-wire-online-left" x1="108" y1="0" x2="231" y2="0" gradientUnits="userSpaceOnUse">
                     <stop offset="0%" stop-color="var(--circuit-on)" stop-opacity="0.42"/>
                     <stop offset="52%" stop-color="var(--circuit-on)" stop-opacity="0.78"/>
                     <stop offset="100%" stop-color="var(--circuit-on)" stop-opacity="0.98"/>
                 </linearGradient>
-                <linearGradient id="mc-wire-online-right" x1="312" y1="0" x2="435" y2="0" gradientUnits="userSpaceOnUse">
+                <linearGradient id="mc-wire-online-right" x1="309" y1="0" x2="432" y2="0" gradientUnits="userSpaceOnUse">
                     <stop offset="0%" stop-color="var(--circuit-on)" stop-opacity="0.98"/>
                     <stop offset="48%" stop-color="var(--circuit-on)" stop-opacity="0.78"/>
                     <stop offset="100%" stop-color="var(--circuit-on)" stop-opacity="0.42"/>
                 </linearGradient>
-                <linearGradient id="mc-wire-pending-left" x1="107" y1="0" x2="234" y2="0" gradientUnits="userSpaceOnUse">
+                <linearGradient id="mc-wire-pending-left" x1="108" y1="0" x2="231" y2="0" gradientUnits="userSpaceOnUse">
                     <stop offset="0%" stop-color="var(--circuit-pending)" stop-opacity="0.44"/>
                     <stop offset="52%" stop-color="var(--circuit-pending)" stop-opacity="0.78"/>
                     <stop offset="100%" stop-color="var(--circuit-pending)" stop-opacity="0.98"/>
                 </linearGradient>
-                <linearGradient id="mc-wire-pending-right" x1="312" y1="0" x2="435" y2="0" gradientUnits="userSpaceOnUse">
+                <linearGradient id="mc-wire-pending-right" x1="309" y1="0" x2="432" y2="0" gradientUnits="userSpaceOnUse">
                     <stop offset="0%" stop-color="var(--circuit-pending)" stop-opacity="0.98"/>
                     <stop offset="48%" stop-color="var(--circuit-pending)" stop-opacity="0.78"/>
                     <stop offset="100%" stop-color="var(--circuit-pending)" stop-opacity="0.44"/>
                 </linearGradient>
             </defs>
             <g class="topology-dock">
-                <rect class="topology-dock-plate" x="225" y="54" width="96" height="96" rx="26"/>
+                <rect class="topology-dock-plate" x="222" y="54" width="96" height="96" rx="26"/>
             </g>`;
     }
     function renderDockingStage(container, opts = {}) {
@@ -338,7 +338,7 @@
                     </g>`;
       }).join("")}
             </svg>
-            <div class="topology-core"${workspaceDiagram ? ' style="--core-x:50.5556%;--core-y:50%"' : ""}>
+            <div class="topology-core"${workspaceDiagram ? ' style="--core-x:50%;--core-y:50%"' : ""}>
                 ${workspaceDiagram ? `<a class="stop-workspace" href="tauri://localhost/vm.html?action=stop" aria-label="停止工作区" title="停止工作区">
                     <img src="${logoAttr}" alt="">${icon("stop")}
                     <span class="topology-core-caption" aria-hidden="true">停止工作区</span>

@@ -600,7 +600,7 @@ html:has(> .workspace.embedded) { overscroll-behavior-y: none; }
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));
     border-block-start: 1px solid var(--divider);
-    background: var(--surface-subtle);
+    background: var(--surface);
 }
 .workspace-main .overview-status-strip .status-strip-cell {
     appearance: none;
@@ -1019,6 +1019,9 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 #tool-status:empty { display: none; }
 
 .workspace-main .topology-panel {
+    position: relative;
+    isolation: isolate;
+    overflow: hidden;
     display: grid;
     grid-template-columns: minmax(13.25rem, auto) minmax(0, 1fr);
     align-items: center;
@@ -1027,6 +1030,35 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
     min-height: 204px;
     padding: 8px var(--summary-gutter);
     border: 0;
+    --hero-canvas-bg: linear-gradient(125deg, #faf8f4 0%, #f4f0e8 60%, #f1ece2 100%);
+    --hero-grid-dot: rgba(37, 36, 33, .11);
+    background: var(--hero-canvas-bg);
+}
+.workspace-main .topology-panel::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    pointer-events: none;
+    background-image: radial-gradient(circle, var(--hero-grid-dot) 1px, transparent 1px);
+    background-size: 16px 16px;
+    background-position: 8px 6px;
+    -webkit-mask-image: linear-gradient(90deg, rgba(0, 0, 0, .14) 0%, rgba(0, 0, 0, .42) 26%, rgba(0, 0, 0, .92) 48%, #000 100%);
+    mask-image: linear-gradient(90deg, rgba(0, 0, 0, .14) 0%, rgba(0, 0, 0, .42) 26%, rgba(0, 0, 0, .92) 48%, #000 100%);
+}
+.workspace-main .topology-panel > * {
+    position: relative;
+    z-index: 1;
+}
+@media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) .workspace-main .topology-panel {
+        --hero-canvas-bg: linear-gradient(125deg, #232528 0%, #1d1e22 65%, #1a1b1f 100%);
+        --hero-grid-dot: rgba(255, 255, 255, .07);
+    }
+}
+:root[data-theme="dark"] .workspace-main .topology-panel {
+    --hero-canvas-bg: linear-gradient(125deg, #232528 0%, #1d1e22 65%, #1a1b1f 100%);
+    --hero-grid-dot: rgba(255, 255, 255, .07);
 }
 @container (max-width: 720px) {
     .workspace-main .topology-panel {
@@ -1350,16 +1382,11 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
     aspect-ratio: auto;
     margin-inline: auto 0;
     container-type: inline-size;
-    border-radius: 14px;
-    border: 1px solid var(--stage-tray-border);
-    background: var(--stage-tray-bg);
-    box-shadow: var(--stage-tray-shadow);
-    --stage-tray-bg: linear-gradient(180deg, #f3efe8 0%, #f7f4ee 100%);
-    --stage-tray-border: rgba(37, 36, 33, .07);
-    --stage-tray-shadow:
-        inset 0 1.5px 3px rgba(37, 36, 33, .06),
-        inset 0 -1px 0 rgba(255, 255, 255, .80);
-    --stage-grid-dot: rgba(37, 36, 33, .12);
+    border-radius: 0;
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+    --stage-grid-dot: rgba(37, 36, 33, .11);
     --stage-halo-color: rgba(162, 78, 51, .08);
     --stage-halo-mid: rgba(162, 78, 51, .025);
     --dock-fill: rgba(37, 36, 33, .038);
@@ -1385,12 +1412,7 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
 }
 @media (prefers-color-scheme: dark) {
     :root:not([data-theme="light"]) .topology-panel .topology[data-topology="workspace"] {
-        --stage-tray-bg: linear-gradient(180deg, #1b1c1f 0%, #1e2024 100%);
-        --stage-tray-border: rgba(255, 255, 255, .06);
-        --stage-tray-shadow:
-            inset 0 2px 4px rgba(0, 0, 0, .35),
-            inset 0 -1px 0 rgba(255, 255, 255, .03);
-        --stage-grid-dot: rgba(255, 255, 255, .075);
+        --stage-grid-dot: rgba(255, 255, 255, .07);
         --stage-halo-color: rgba(226, 150, 117, .08);
         --stage-halo-mid: rgba(226, 150, 117, .025);
         --dock-fill: rgba(0, 0, 0, .28);
@@ -1415,12 +1437,7 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
     }
 }
 :root[data-theme="dark"] .topology-panel .topology[data-topology="workspace"] {
-    --stage-tray-bg: linear-gradient(180deg, #1b1c1f 0%, #1e2024 100%);
-    --stage-tray-border: rgba(255, 255, 255, .06);
-    --stage-tray-shadow:
-        inset 0 2px 4px rgba(0, 0, 0, .35),
-        inset 0 -1px 0 rgba(255, 255, 255, .03);
-    --stage-grid-dot: rgba(255, 255, 255, .075);
+    --stage-grid-dot: rgba(255, 255, 255, .07);
     --stage-halo-color: rgba(226, 150, 117, .08);
     --stage-halo-mid: rgba(226, 150, 117, .025);
     --dock-fill: rgba(0, 0, 0, .28);
@@ -1475,7 +1492,7 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
 [data-topology="workspace"] .topology-core { z-index: 4; }
 
 [data-topology="workspace"] .topology-core {
-    left: var(--core-x, 50.5556%);
+    left: var(--core-x, 50%);
     top: var(--core-y, 50%);
     transform: translate(-50%, calc(-50% - 2px));
     width: min(78px, 14.4444cqw);
@@ -1493,28 +1510,23 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
     display: none;
 }
 
-/* Layer 0 — Recessed Stage Floor Dot-Grid, Subtle Studio Halo & Etched Pedestal Dock */
+/* Layer 0 — Unified Hero Studio Canvas Floor, Subtle Center Halo & Etched Pedestal Dock */
 [data-topology="workspace"] .topology-backdrop {
     position: absolute;
     inset: 0;
     z-index: 0;
-    border-radius: inherit;
     pointer-events: none;
-    overflow: hidden;
+    overflow: visible;
 }
 [data-topology="workspace"] .topology-stage-grid {
     position: absolute;
     inset: 0;
-    background-image: radial-gradient(circle, var(--stage-grid-dot) 1px, transparent 1px);
-    background-size: 16px 16px;
-    background-position: 8px 6px;
-    -webkit-mask-image: radial-gradient(ellipse 88% 86% at 50.56% 50%, #000 50%, transparent 100%);
-    mask-image: radial-gradient(ellipse 88% 86% at 50.56% 50%, #000 50%, transparent 100%);
+    opacity: 0;
 }
 [data-topology="workspace"] .topology-stage-halo {
     position: absolute;
     inset: 0;
-    background: radial-gradient(circle at 50.56% 50%, var(--stage-halo-color) 0%, var(--stage-halo-mid) 34%, transparent 56%);
+    background: radial-gradient(closest-side circle at 50% 50%, var(--stage-halo-color) 0%, var(--stage-halo-mid) 56%, transparent 100%);
     transition: opacity 280ms ease;
 }
 [data-topology="workspace"][data-activity="active"] .topology-stage-halo {
@@ -1607,15 +1619,17 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
     position: absolute;
     left: var(--node-x);
     top: var(--node-y);
+    box-sizing: border-box;
     display: inline-flex;
     align-items: center;
+    justify-content: flex-start;
     gap: 6px;
-    width: auto;
+    width: 96px;
     max-width: none;
     height: 32px;
     min-height: 32px;
     margin: 0;
-    padding: 0 11px 0 9px;
+    padding: 0 10px 0 11px;
     border-radius: 10px;
     border: 1px dashed var(--pill-idle-border);
     background: var(--pill-idle-bg);

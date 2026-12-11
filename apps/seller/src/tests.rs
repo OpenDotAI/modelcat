@@ -12289,18 +12289,18 @@ fn overview_topology_is_simplified_and_free_of_middle_dots() {
     let visuals_js = include_str!("../web/visuals.js");
     let workspace_css = include_str!("../web/workspace.css");
 
-    // 1. Flagship 3-layer Bézier hardware stage: recessed floor + dock plate + wire shadows + organic cubic S-curves + floating pills & coin badges
+    // 1. Flagship 3-layer Bézier hardware stage: unified full-bleed Hero canvas + dock plate + wire shadows + symmetric cubic S-curves + uniform-width floating pills & coin badges
     assert!(
-        (visuals_js.contains("gateway: \"M312 102H435\"")
-            || visuals_js.contains("gateway: 'M312 102H435'"))
-            && (visuals_js.contains("agent: \"M107 37C171 37 171 86 234 86\"")
-                || visuals_js.contains("agent: 'M107 37C171 37 171 86 234 86'"))
+        (visuals_js.contains("gateway: \"M309 102H432\"")
+            || visuals_js.contains("gateway: 'M309 102H432'"))
+            && (visuals_js.contains("agent: \"M108 37C170 37 170 86 231 86\"")
+                || visuals_js.contains("agent: 'M108 37C170 37 170 86 231 86'"))
             && visuals_js.contains("mc-wire-online-left")
             && visuals_js.contains("mc-wire-shadow-blur")
             && visuals_js.contains("topology-dock-plate")
             && visuals_js.contains("route-shadow")
             && visuals_js.contains("route-port"),
-        "visuals.js must render 3-layer dock plate, wire cast shadows, organic cubic Bézier S-curves, gradient wire defs, and terminal ports"
+        "visuals.js must render 3-layer dock plate, wire cast shadows, symmetric cubic Bézier S-curves, gradient wire defs, and terminal ports"
     );
     assert!(
         visuals_js.contains("topology-pill")
@@ -12318,13 +12318,16 @@ fn overview_topology_is_simplified_and_free_of_middle_dots() {
             && workspace_css.contains(".topology-stage-grid")
             && workspace_css.contains(".topology-dock-plate")
             && workspace_css.contains(".route-shadow")
-            && workspace_css.contains("--stage-tray-bg")
+            && workspace_css.contains("--hero-canvas-bg")
+            && workspace_css.contains("--hero-grid-dot")
+            && !workspace_css.contains("--stage-tray-bg")
             && workspace_css.contains("--core-lip")
             && workspace_css.contains("--pill-lip")
             && workspace_css.contains(".topology-pill")
+            && workspace_css.contains("width: 96px;")
             && !workspace_css.contains(".tunnel-sheath")
             && !workspace_css.contains(".tunnel-flow"),
-        "workspace.css must style the 3-layer hardware stage and remove dead tunnel-sheath/tunnel-flow rules"
+        "workspace.css must style the unified full-bleed 3-layer Hero stage with fixed-width aligned pills and no inner tray box or legacy tunnel rules"
     );
 
     // 1b. Connections edit drawer & diagnostics UX polish
