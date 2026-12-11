@@ -190,58 +190,96 @@
 </div>
 <div id="remote" hidden>
     <div id="host-remote-offline" class="host-cat-offline-bar" hidden>
-        <span class="muted">工作区未启动，启动后可管理节点绑定与远程访问</span>
+        <span class="muted">工作区未启动，启动后可管理远程访问</span>
         <button type="button" id="host-remote-start-btn" class="primary" data-icon="play">启动工作区</button>
     </div>
 
-    <section class="desktop-panel preference-group settings-section settings-bridge-card" id="host-cat-bridge-card" data-offline="true" aria-labelledby="host-cat-bridge-title">
+    <section class="desktop-panel preference-group settings-section settings-bridge-card" id="host-cat-bridge-card" data-offline="true" data-state="unbound-cat" aria-labelledby="host-cat-bridge-title">
         <div class="section-toolbar settings-section-toolbar">
             <div class="settings-title-group">
                 <h2 class="section-title settings-section-title" id="host-cat-bridge-title">远程访问本机模型</h2>
-                <output id="host-remote-access-badge" class="egress-seat-pill" data-tone="idle">未绑定</output>
-                <span class="inline-info-tip" id="host-remote-access-info-tip" tabindex="0" role="button" data-tooltip="将本机模型映射到你的 CAT 账号，在其他设备远程调用自己本机的模型，不扣 CAT 余额" aria-label="将本机模型映射到你的 CAT 账号，在其他设备远程调用自己本机的模型，不扣 CAT 余额">
-                    <svg class="inline-info-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true" focusable="false">
-                        <circle cx="8" cy="8" r="6.5" stroke="currentColor" stroke-width="1.35"></circle>
-                        <circle cx="8" cy="5.1" r=".85" fill="currentColor"></circle>
-                        <path d="M8 7.4v3.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"></path>
-                    </svg>
-                </span>
+                <output id="host-remote-access-badge" class="egress-seat-pill remote-status-pill" data-tone="idle">未绑定 CAT</output>
             </div>
         </div>
-        <div class="settings-bridge-row" id="host-private-bridge-row" hidden>
-            <div class="cat-account-row-main">
-                <span class="settings-row-label">允许其他设备远程调用</span>
-                <small id="host-private-bridge-summary" class="field-hint">已就绪</small>
-            </div>
-            <div class="cat-account-row-actions">
-                <label class="cat-account-switch-label" for="host-private-bridge-toggle">
-                    <input id="host-private-bridge-toggle" type="checkbox" switch role="switch" aria-label="允许其他设备远程调用" disabled>
-                </label>
+
+        <div id="host-remote-state-unbound-cat" class="remote-state-block">
+            <p class="remote-state-desc">绑定 CAT 账号后，可一键将本机模型映射到你的 CAT 账号，在其他设备远程调用（不扣余额）</p>
+            <div class="remote-state-actions">
+                <button type="button" id="host-remote-go-bind-cat" class="primary">前往绑定 CAT 账号</button>
             </div>
         </div>
-        <hr id="host-private-bridge-divider" class="settings-divider" hidden>
-        <div class="settings-bridge-row" id="host-node-binding-row">
-            <div class="cat-account-row-main">
-                <span id="host-node-binding-status" class="host-binding-summary-text">绑定 CAT 节点后，可在其他设备通过你的 CAT 账号远程调用本机模型</span>
+
+        <div id="host-remote-state-ready" class="remote-state-block" hidden>
+            <p id="host-remote-ready-desc" class="remote-state-desc">将本机模型映射到你的 CAT 账号，在其他设备远程调用本机模型，不扣 CAT 余额</p>
+            <div class="remote-state-actions">
+                <button type="button" id="host-remote-quick-bind" class="primary remote-quick-bind-btn" disabled>
+                    <span class="remote-btn-spinner" aria-hidden="true"></span>
+                    <span class="btn-label">一键开启远程访问</span>
+                </button>
             </div>
-            <div class="cat-account-row-actions">
-                <input type="file" id="host-node-binding-file" accept="application/json,.json" hidden>
-                <button type="button" id="host-node-binding-import" class="quiet-button" data-icon="folder" disabled>导入绑定文件</button>
-                <button type="button" id="host-node-binding-paste-btn" class="quiet-button" data-icon="link" disabled>粘贴绑定配置</button>
-                <button type="button" id="host-node-binding-rebind-toggle" class="quiet-button" aria-expanded="false" hidden>更换节点…</button>
-                <button type="button" id="host-node-binding-unbind" class="quiet-button cat-unbind-button" hidden disabled>解绑节点</button>
+        </div>
+
+        <div id="host-remote-state-active" class="remote-state-block remote-active-block" hidden>
+            <div class="remote-active-row">
+                <div class="remote-active-meta">
+                    <span id="host-remote-device-name" class="remote-meta-device">本机设备</span>
+                    <span id="host-remote-mapped-count" class="remote-meta-count">尚未映射本机模型</span>
+                    <button type="button" id="host-remote-open-models" class="egress-inline-link remote-inline-link" hidden>前往上游连接开启 ›</button>
+                </div>
+                <div class="remote-active-actions">
+                    <button type="button" id="host-remote-pause-btn" class="quiet-button" disabled>暂停</button>
+                    <button type="button" id="host-node-binding-unbind" class="quiet-button cat-unbind-button" disabled>断开</button>
+                </div>
             </div>
             <p id="host-node-binding-unbind-hint" class="cat-binding-preview-line cat-unbind-hint" role="status" hidden></p>
-            <div id="host-node-binding-panel" class="cat-binding-inline-panel" hidden>
-                <textarea id="host-node-binding-textarea" class="cat-binding-textarea" placeholder="粘贴从 CAT 控制台复制的节点绑定 JSON…" spellcheck="false" autocomplete="off" hidden></textarea>
-                <p id="host-node-binding-preview" class="cat-binding-preview-line" role="status"></p>
-                <div class="controls">
-                    <button type="button" id="host-node-binding-confirm" class="primary" data-icon="link" disabled>确认绑定</button>
-                    <button type="button" id="host-node-binding-cancel" class="quiet-button">取消</button>
+        </div>
+
+        <p id="host-cat-account-status" class="cat-account-status-line" role="status" hidden></p>
+
+        <div id="host-remote-manual-footer" class="remote-manual-footer">
+            <button type="button" id="host-remote-manual-toggle" class="egress-inline-link remote-manual-toggle" aria-expanded="false" aria-controls="host-remote-manual-drawer">高级：手动导入绑定配置</button>
+            <div id="host-remote-manual-drawer" class="remote-manual-drawer" hidden>
+                <div class="remote-manual-actions">
+                    <input type="file" id="host-node-binding-file" accept="application/json,.json" hidden>
+                    <button type="button" id="host-node-binding-import" class="quiet-button" data-icon="folder" disabled>导入绑定文件</button>
+                    <button type="button" id="host-node-binding-paste-btn" class="quiet-button" data-icon="link" disabled>粘贴绑定配置</button>
+                </div>
+                <div id="host-node-binding-panel" class="cat-binding-inline-panel" hidden>
+                    <textarea id="host-node-binding-textarea" class="cat-binding-textarea" placeholder="粘贴从 CAT 控制台复制的节点绑定 JSON…" spellcheck="false" autocomplete="off" hidden></textarea>
+                    <p id="host-node-binding-preview" class="cat-binding-preview-line" role="status"></p>
+                    <div class="controls">
+                        <button type="button" id="host-node-binding-confirm" class="primary" data-icon="link" disabled>确认绑定</button>
+                        <button type="button" id="host-node-binding-cancel" class="quiet-button">取消</button>
+                    </div>
                 </div>
             </div>
         </div>
-        <p id="host-cat-account-status" class="cat-account-status-line" role="status" hidden></p>
+    </section>
+
+    <section class="desktop-panel preference-group settings-section remote-usage-card" id="host-remote-usage-card" aria-labelledby="host-remote-usage-title" hidden>
+        <div class="section-toolbar settings-section-toolbar">
+            <div class="settings-title-group">
+                <h2 class="section-title settings-section-title" id="host-remote-usage-title">如何在其他设备调用</h2>
+            </div>
+            <a id="host-remote-cat-private-link" class="cat-portal-link" href="https://token.opendot.pro/market?view=buyer&tab=private" target="_blank" rel="noopener noreferrer">在 CAT 自用模型页查看 ↗</a>
+        </div>
+        <p class="remote-usage-guide">在其他设备的 Codex、Claude Code 或任意支持 OpenAI 接口的客户端中，填入下方接口地址并使用你的 CAT API Key，选择 <code>my/</code> 前缀模型即可调用本机算力（不扣 CAT 余额）。</p>
+        <div class="remote-usage-rows">
+            <div class="remote-usage-kv">
+                <span class="remote-usage-label">CAT 接口地址</span>
+                <div class="remote-usage-value-group">
+                    <code id="host-remote-endpoint-code" class="remote-usage-code">https://token.opendot.pro/v1</code>
+                    <button type="button" id="host-remote-endpoint-copy" class="quiet-button icon-button egress-copy-btn" data-icon="copy" aria-label="复制 CAT 接口地址" title="复制"></button>
+                </div>
+            </div>
+            <div class="remote-usage-kv">
+                <span class="remote-usage-label">示例模型</span>
+                <div class="remote-usage-value-group">
+                    <code id="host-remote-sample-model-code" class="remote-usage-code">my/&lt;模型名&gt;</code>
+                    <button type="button" id="host-remote-sample-model-copy" class="quiet-button icon-button egress-copy-btn" data-icon="copy" aria-label="复制示例模型 ID" title="复制"></button>
+                </div>
+            </div>
+        </div>
     </section>
 </div>
 <div id="settings" hidden>
@@ -383,13 +421,13 @@
             <p id="appearance-error" role="alert" hidden></p>
         </section>
 
-        <!-- Card 2: 运行与节点 -->
+        <!-- Card 2: 运行位置 -->
         <section class="desktop-panel preference-group settings-section" id="host-runtime-panel" aria-labelledby="host-runtime-title">
-            <h2 class="section-title settings-section-title" id="host-runtime-title">运行与节点</h2>
+            <h2 class="section-title settings-section-title" id="host-runtime-title">运行位置</h2>
             <div class="settings-row runtime-summary-row">
                 <div class="settings-row-meta runtime-summary-meta">
                     <div class="runtime-summary-head">
-                        <span class="settings-row-label">运行位置</span>
+                        <span class="settings-row-label">当前模式</span>
                         <output id="target-mode-badge" class="state-badge" data-state="idle">本机模式</output>
                         <code id="target-mode-endpoint" class="settings-inline-code" hidden></code>
                     </div>

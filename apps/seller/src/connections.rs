@@ -443,6 +443,21 @@ pub(crate) fn cat_platform_summary_client(origin: &str) -> Result<Client> {
         .build()?)
 }
 
+pub(crate) fn cat_platform_quick_bind_client(origin: &str) -> Result<Client> {
+    let parsed = Url::parse(origin.trim()).map_err(|_| anyhow!("CAT 网关地址无效"))?;
+    let loopback = matches!(
+        parsed.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]")
+    );
+    Ok(Client::builder()
+        .https_only(!loopback)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(15))
+        .build()?)
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct CatPlatformRemoteSummary {
     pub(crate) display_name: Option<String>,
@@ -5304,6 +5319,22 @@ pub(crate) async fn private_bridge_enabled_count(app: &App, cfg: &Config) -> usi
                 && check_private_bridge_origin_with_ctx(conn, &origin_ctx).is_ok()
         })
         .count()
+}
+
+pub(crate) async fn private_bridge_model_summary(app: &App, cfg: &Config) -> (usize, Option<String>) {
+    let offers = match private_bridge_offers(app, cfg).await {
+        Ok(list) => list,
+        Err(_) => return (0, None),
+    };
+    let mut unique: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for offer in offers {
+        if seen.insert(offer.model.clone()) {
+            unique.push(offer.model);
+        }
+    }
+    let sample = unique.first().map(|m| format!("my/{m}"));
+    (unique.len(), sample)
 }
 
 fn is_valid_private_bridge_model_name(canonical: &str) -> bool {

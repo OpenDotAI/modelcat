@@ -775,22 +775,8 @@ function initLauncher(): void {
         return { routeKind: 'local', scopePrefix: '', bareModel: value, pinned: false };
     }
 
-    const STORAGE_CROSS_POOL_AUTO_KEY = 'modelcat.launcher.crossPoolAuto';
-    let crossPoolAutoEnabled = readStorage(STORAGE_CROSS_POOL_AUTO_KEY) !== '0';
-    let crossPoolBox: HTMLLabelElement | null = null;
-    let crossPoolToggle: HTMLInputElement | null = null;
-
-    function hasMultiPoolForCurrentTool(): boolean {
-        const st = latestAccountStats;
-        if (!st) return false;
-        const hasDirectOwned = (st.oauthCount || 0) > 0 || (st.apiCount || 0) > 0;
-        const hasSelfFree = (st.catSelfFreeCount || 0) > 0;
-        const hasCatPaid = (st.catPaidCount || 0) > 0;
-        return ((hasDirectOwned || hasSelfFree) && hasCatPaid) || (hasDirectOwned && hasSelfFree);
-    }
-
     function isCrossPoolAutoEffective(): boolean {
-        if (!crossPoolAutoEnabled || !hasUsableAccount || !hasMultiPoolForCurrentTool()) {
+        if (!hasUsableAccount) {
             return false;
         }
         const raw = String(modelSelect.value || '').trim();
@@ -798,92 +784,13 @@ function initLauncher(): void {
             return false;
         }
         const meta = selectedModelRouteMeta();
+        if (meta && meta.routeKind === 'pin') {
+            return false;
+        }
         if (meta && meta.routeKind === 'local' && isPinnedClaudeModel(meta.bareModel || raw)) {
             return false;
         }
         return true;
-    }
-
-    function ensureCrossPoolToggleMounted(): void {
-        if (crossPoolBox && crossPoolToggle) return;
-        const ctaRow = launchBtn.closest('.launcher-cta-row');
-        if (!ctaRow) return;
-        let toggleGroup = ctaRow.querySelector<HTMLElement>('.launcher-cta-toggles');
-        if (!toggleGroup) {
-            toggleGroup = document.createElement('div');
-            toggleGroup.className = 'launcher-cta-toggles';
-            toggleGroup.style.display = 'inline-flex';
-            toggleGroup.style.alignItems = 'center';
-            toggleGroup.style.gap = '8px';
-            toggleGroup.style.flexWrap = 'wrap';
-            toggleGroup.style.marginLeft = 'auto';
-            ctaRow.append(toggleGroup);
-        }
-
-        const label = document.createElement('label');
-        label.id = 'launcher-cross-pool-box';
-        label.className = 'launcher-proxy-inline';
-        label.style.marginLeft = '0';
-        label.htmlFor = 'launcher-cross-pool-toggle';
-        label.title = '开启后会话内 /model 可自由切自有与 CAT 付费（自有优先，429 绝不自动扣费）；关闭则锁定当前单池/单账号';
-        label.hidden = true;
-
-        const input = document.createElement('input');
-        input.id = 'launcher-cross-pool-toggle';
-        input.type = 'checkbox';
-        input.setAttribute('switch', '');
-        input.setAttribute('role', 'switch');
-        input.setAttribute('aria-label', '会话内自由切模型');
-        input.checked = crossPoolAutoEnabled;
-
-        const text = document.createElement('span');
-        text.textContent = '自由切模型';
-
-        label.append(input, text);
-        toggleGroup.append(label);
-
-        if (embeddedProxyBox && embeddedProxyBox.parentElement !== toggleGroup) {
-            embeddedProxyBox.style.marginLeft = '0';
-            toggleGroup.append(embeddedProxyBox);
-        }
-
-        input.addEventListener('change', () => {
-            crossPoolAutoEnabled = Boolean(input.checked);
-            writeStorage(STORAGE_CROSS_POOL_AUTO_KEY, crossPoolAutoEnabled ? '1' : '0');
-            renderCrossPoolAutoUi();
-            if (isRemoteTarget() || projectDirInput.value.trim()) {
-                void refreshPreview({ preserveValid: true });
-            }
-        });
-
-        crossPoolBox = label;
-        crossPoolToggle = input;
-    }
-
-    function renderCrossPoolAutoUi(): void {
-        ensureCrossPoolToggleMounted();
-        const showToggle = Boolean(hasUsableAccount && hasMultiPoolForCurrentTool());
-        if (crossPoolBox) crossPoolBox.hidden = !showToggle;
-        if (crossPoolToggle) crossPoolToggle.checked = crossPoolAutoEnabled;
-
-        const existingNote = modelHint.querySelector<HTMLSpanElement>('[data-cross-pool-note="true"]');
-        if (isCrossPoolAutoEffective()) {
-            const note = existingNote || document.createElement('span');
-            note.dataset.crossPoolNote = 'true';
-            note.className = 'launcher-cross-pool-note';
-            note.textContent = '会话内 /model 自由切（自有优先）';
-            note.title = '会话内 /model 可自由切自有与 CAT 付费（自有优先，429 绝不自动扣费）';
-            note.style.fontSize = '11.5px';
-            note.style.color = 'var(--muted)';
-            note.style.whiteSpace = 'nowrap';
-            if (!existingNote) {
-                const manageLink = modelHint.querySelector('.launcher-pool-link');
-                if (manageLink) modelHint.insertBefore(note, manageLink);
-                else modelHint.append(note);
-            }
-        } else if (existingNote) {
-            existingNote.remove();
-        }
     }
 
     function splitRemoteLauncherRouteScope(
@@ -1333,7 +1240,7 @@ function initLauncher(): void {
         const tier = String(embeddedProxyStatus.tier || '').toLowerCase();
         const tierText = tier === 'dedicated' ? '独享' : (tier === 'shared' ? '共享' : '');
         const regionText = embeddedProxyStatus.region ? String(embeddedProxyStatus.region).toUpperCase() : '';
-        const detail = [regionText, tierText].filter(Boolean).join(' · ');
+        const detail = [regionText, tierText].filter(Boolean).join(' ');
         if (detail) {
             embeddedProxyBadge.hidden = false;
             embeddedProxyBadge.textContent = detail;
@@ -1413,7 +1320,6 @@ function initLauncher(): void {
                     : (modelMissing ? modelMissingReason : ''));
         }
         updatePrimaryButtonLabel();
-        renderCrossPoolAutoUi();
         renderReadinessAndCommandBar();
     }
 
@@ -1805,7 +1711,7 @@ function initLauncher(): void {
 
                 pinnedItems.push({
                     value: cliModel,
-                    label: rawName + ' · ' + conn.label + '（固定单号）',
+                    label: rawName + '（' + conn.label + ' 固定单号）',
                     routeMeta: pinRouteMeta,
                 });
             }
@@ -1832,7 +1738,7 @@ function initLauncher(): void {
             if (hasClaudeApi) {
                 pooledItems.push({
                     value: name,
-                    label: name + ' · 官方 API',
+                    label: name + '（官方 API）',
                     count: 1,
                     hasHealthy: true,
                     hasNonAuthFailed: true,
@@ -1844,7 +1750,7 @@ function initLauncher(): void {
                     if (info.count > 1) {
                         pooledItems.push({
                             value: 'pool/' + name,
-                            label: name + '（多号池 · ' + info.count + ' 个账号）',
+                            label: name + '（多号池 ' + info.count + ' 个账号）',
                             count: info.count,
                             hasHealthy: info.hasHealthy,
                             hasNonAuthFailed: info.hasNonAuthFailed,
@@ -1854,7 +1760,7 @@ function initLauncher(): void {
                         const connTag = info.singleLabel || (info.hasOfficialApi ? '官方 API 连接' : '自定义 API');
                         pooledItems.push({
                             value: info.singleModelId,
-                            label: name + ' · ' + connTag,
+                            label: name + '（' + connTag + '）',
                             count: 1,
                             hasHealthy: info.hasHealthy,
                             hasNonAuthFailed: info.hasNonAuthFailed,
@@ -1865,11 +1771,11 @@ function initLauncher(): void {
                 } else {
                     let label = name;
                     if (info.count > 1) {
-                        label = name + '（多号池 · ' + info.count + ' 个账号）';
+                        label = name + '（多号池 ' + info.count + ' 个账号）';
                     } else if (info.hasOfficialApi && !info.hasOAuth) {
-                        label = name + ' · 官方 API';
+                        label = name + '（官方 API）';
                     } else if (info.hasCustomApi && !info.hasOAuth) {
-                        label = name + ' · ' + (info.singleLabel || '自定义 API');
+                        label = name + '（' + (info.singleLabel || '自定义 API') + '）';
                     }
                     pooledItems.push({
                         value: name,
@@ -1938,8 +1844,8 @@ function initLauncher(): void {
                     hasHealthy: item.hasHealthy,
                     routeMeta: item.routeMeta,
                     label: dup
-                        ? item.displayName + ' · ' + item.connLabel + '（CAT 私有 · $0）'
-                        : item.displayName + '（CAT 私有 · $0）',
+                        ? item.displayName + '（' + item.connLabel + ' CAT 私有 $0）'
+                        : item.displayName + '（CAT 私有 $0）',
                 };
             });
 
@@ -1952,7 +1858,7 @@ function initLauncher(): void {
                     hasHealthy: item.hasHealthy,
                     routeMeta: item.routeMeta,
                     label: dup
-                        ? item.displayName + ' · ' + item.connLabel + '（CAT 平台）'
+                        ? item.displayName + '（' + item.connLabel + ' CAT 平台）'
                         : item.displayName + '（CAT 平台）',
                 };
             });
@@ -2000,56 +1906,8 @@ function initLauncher(): void {
         return '';
     }
 
-    function renderModelHintLine(stats: AccountStats, pooledItems: PooledModelOption[]): void {
+    function renderModelHintLine(stats: AccountStats, _pooledItems: PooledModelOption[]): void {
         modelHint.replaceChildren();
-        if (!latestSnapshot || stats.total === 0) {
-            modelHint.textContent = '未配置模型来源';
-            return;
-        }
-        const badge = document.createElement('span');
-        badge.className = 'launcher-pool-badge';
-        if (stalePaidFallback) {
-            badge.dataset.tone = 'warn';
-            badge.textContent = '原已选模型当前离线，请手动确认目标模型';
-        } else if (stats.enabled === 0) {
-            badge.dataset.tone = 'idle';
-            badge.textContent = stats.total + ' 个已停用';
-        } else if (stats.healthy === 0 && stats.authFailed > 0 && stats.cooling === 0) {
-            badge.dataset.tone = 'error';
-            badge.textContent = '需重新授权';
-        } else if (stats.healthy === 0 && stats.issues > 0) {
-            badge.dataset.tone = 'warn';
-            badge.textContent = stats.issues + ' 异常 / 冷却';
-        } else if (stats.issues > 0) {
-            badge.dataset.tone = 'warn';
-            badge.textContent = stats.healthy + ' 可用 / ' + stats.issues + (stats.authFailed > 0 ? ' 异常' : ' 冷却');
-        } else if (pooledItems.some(i => i.count > 1)) {
-            badge.dataset.tone = 'ok';
-            badge.textContent = stats.healthy + ' 健康（多号池切换）';
-        } else if (stats.catCount > 0 && stats.oauthCount === 0 && stats.apiCount === 0) {
-            badge.dataset.tone = 'ok';
-            badge.textContent = stats.catSelfFreeCount > 0 ? 'CAT 私有 $0 就绪' : 'CAT 平台就绪';
-        } else if (stats.catCount > 0) {
-            badge.dataset.tone = 'ok';
-            badge.textContent = stats.healthy + ' 来源就绪（含 CAT）';
-        } else if (stats.apiCount > 0 && stats.oauthCount === 0) {
-            badge.dataset.tone = 'ok';
-            if (stats.officialApiCount > 0 && stats.customApiCount === 0) {
-                badge.textContent = stats.officialApiCount > 1
-                    ? (stats.officialApiCount + ' 个官方 API 就绪')
-                    : '官方 API 就绪';
-            } else if (stats.customApiCount > 0 && stats.officialApiCount === 0) {
-                badge.textContent = stats.customApiCount > 1
-                    ? (stats.customApiCount + ' 个自定义 API 就绪')
-                    : '自定义 API 就绪';
-            } else {
-                badge.textContent = stats.apiCount + ' 个 API 就绪';
-            }
-        } else {
-            badge.dataset.tone = 'ok';
-            badge.textContent = stats.healthy + ' 个可用账号';
-        }
-
         const manageLink = document.createElement('button');
         manageLink.type = 'button';
         manageLink.className = 'launcher-pool-link';
@@ -2058,16 +1916,46 @@ function initLauncher(): void {
             openModelConfig(false);
         });
 
+        let warnTone: 'warn' | 'error' | null = null;
+        let warnText = '';
+        if (!latestSnapshot || stats.total === 0) {
+            warnTone = 'warn';
+            warnText = '未配置模型';
+        } else if (stalePaidFallback) {
+            warnTone = 'warn';
+            warnText = '原模型离线';
+        } else if (stats.enabled === 0) {
+            warnTone = 'warn';
+            warnText = '连接已停用';
+        } else if (stats.healthy === 0 && stats.authFailed > 0 && stats.cooling === 0) {
+            warnTone = 'error';
+            warnText = '需重新授权';
+        } else if (stats.healthy === 0 && stats.issues > 0) {
+            warnTone = 'warn';
+            warnText = '连接离线';
+        } else if (stats.issues > 0) {
+            warnTone = 'warn';
+            warnText = stats.issues + ' 个异常';
+        }
+
+        if (warnTone && warnText) {
+            const badge = document.createElement('span');
+            badge.className = 'launcher-pool-badge';
+            badge.dataset.tone = warnTone;
+            badge.textContent = warnText;
+            modelHint.append(badge);
+        }
+
         const paidRate = !stalePaidFallback ? findSelectedCatPaidRate(latestSnapshot, activeTool, modelSelect.value) : '';
         if (paidRate) {
             const rateEl = document.createElement('span');
             rateEl.className = 'launcher-rate-pill';
             rateEl.textContent = paidRate;
             rateEl.title = 'CAT 平台按量计费单价（输入 / 输出 每百万 Token）';
-            modelHint.append(badge, rateEl, manageLink);
-        } else {
-            modelHint.append(badge, manageLink);
+            modelHint.append(rateEl);
         }
+
+        modelHint.append(manageLink);
     }
 
     function syncEmptyCatShortcut(showEmpty: boolean): void {

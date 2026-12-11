@@ -577,6 +577,35 @@ async fn host_bind_node(
     .await
 }
 
+#[tauri::command]
+async fn host_bridge_quick_bind(
+    window: tauri::WebviewWindow,
+    local_host: tauri::State<'_, Arc<LocalHostState>>,
+    vm_state: tauri::State<'_, Arc<vm::VmState>>,
+    name: Option<String>,
+) -> std::result::Result<serde_json::Value, String> {
+    if window.label() != "main" {
+        return Err("请在 ModelCat 主窗口开启远程访问".into());
+    }
+    let payload = match name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(n) => serde_json::json!({ "name": n }),
+        None => serde_json::json!({}),
+    };
+    workspace_api_request(
+        local_host.inner(),
+        vm_state.inner(),
+        reqwest::Method::POST,
+        "/api/cat-platform/bridge/quick-bind",
+        Some(payload),
+        std::time::Duration::from_secs(20),
+    )
+    .await
+}
+
 async fn desktop_updater_upstream_proxy(local_host: &LocalHostState) -> Option<String> {
     if let Some(app) = local_host.running_app().await {
         return Some(app.config.read().await.upstream_proxy.clone());
@@ -890,6 +919,7 @@ pub fn run() -> Result<()> {
             host_cat_account_summary,
             host_private_bridge_pause,
             host_bind_node,
+            host_bridge_quick_bind,
             host_node_unbind,
             host_update_check,
             host_update_apply,

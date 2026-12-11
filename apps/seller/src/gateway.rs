@@ -677,6 +677,7 @@ mod tests {
             gateway_public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
             currency: "USD".into(),
             owner_user_id: None,
+            node_name: None,
         }
     }
 

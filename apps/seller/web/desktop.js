@@ -1015,6 +1015,7 @@
       if (configDialog?.open) configDialog.close();
     }
     if (previous === "remote" && destination !== "remote") {
+      clearHostRemoteConnectPoll();
       closeHostBindingPanel();
       disarmHostNodeUnbind();
     }
@@ -1684,8 +1685,11 @@
       hostLocalCatBridgeState = null;
       hostCatAccountBusy = false;
       hostPrivateBridgeBusy = false;
+      hostRemoteQuickBindBusy = false;
+      clearHostRemoteConnectPoll();
       hostBindingOpSeq++;
       hostBindingBusy = false;
+      hostRemoteManualOpen = false;
       closeHostBindingPanel();
       resetHostCatAccountWalletDom("尚未读取", "正在同步目标节点的 CAT 余额与路由偏好…");
       setHostCatAccountStatus("");
@@ -3469,7 +3473,7 @@
     }
     const remoteOfflineText = byId("host-remote-offline")?.querySelector(".muted");
     if (remoteOfflineText) {
-      remoteOfflineText.textContent = targetMode === "remote_vps" ? "远程节点暂未连接，请在「设置 → 通用」中检查连接状态" : "工作区未启动，启动后可管理节点绑定与远程访问";
+      remoteOfflineText.textContent = targetMode === "remote_vps" ? "远程节点暂未连接，请在「设置 → 通用」中检查连接状态" : "工作区未启动，启动后可管理远程访问";
     }
     for (const startBtnEl of [offlineStartBtn2, byId("host-egress-start-btn"), byId("host-remote-start-btn")]) {
       if (!startBtnEl) continue;
@@ -3830,13 +3834,24 @@
   var hostCatAccountBusy = false;
   var hostCatRefreshFeedbackTimer = 0;
   var hostPrivateBridgeBusy = false;
+  var hostRemoteQuickBindBusy = false;
   var hostBindingBusy = false;
   var hostBindingOpSeq = 0;
   var hostBindingMode = "";
   var hostBindingCandidate = null;
-  var hostBindingRebindOpen = false;
+  var hostRemoteManualOpen = false;
   var hostNodeUnbindArmed = false;
   var hostNodeUnbindTimer = 0;
+  var hostRemoteConnectPollTimer = 0;
+  var hostRemoteEndpointCopyTimer = 0;
+  var hostRemoteSampleCopyTimer = 0;
+  function clearHostRemoteConnectPoll() {
+    clearTimeout(hostRemoteConnectPollTimer);
+    hostRemoteConnectPollTimer = 0;
+  }
+  function resolveHostRemoteCatPrivateUrl(gatewayUrl) {
+    return normalizeCatGatewayUrl(gatewayUrl) + "/market?view=buyer&tab=private";
+  }
   function disarmHostNodeUnbind() {
     clearTimeout(hostNodeUnbindTimer);
     hostNodeUnbindTimer = 0;
@@ -3844,7 +3859,7 @@
     const unbindBtn = byId("host-node-binding-unbind");
     if (unbindBtn) {
       unbindBtn.removeAttribute("data-armed");
-      unbindBtn.textContent = "解绑节点";
+      unbindBtn.textContent = "断开";
     }
     const hint = byId("host-node-binding-unbind-hint");
     if (hint) {
@@ -4100,55 +4115,151 @@
     hostLocalCatBridgeState = {
       bound: Boolean(local.bound),
       bound_node_id: local.bound_node_id || null,
+      bound_node_name: local.bound_node_name || null,
       bound_gateway_url: local.bound_gateway_url || local.bound_gateway || null,
+      runtime_connection: String(local.runtime_connection || "").trim(),
       private_bridge_paused: Boolean(local.private_bridge_paused),
-      private_bridge_enabled_count: Number(local.private_bridge_enabled_count || 0)
+      private_bridge_enabled_count: Number(local.private_bridge_enabled_count || 0),
+      private_bridge_model_count: Number(local.private_bridge_model_count || 0),
+      private_bridge_sample_model: local.private_bridge_sample_model || null
     };
-    const remoteBadge = byId("host-remote-access-badge");
-    const bridgeRow = byId("host-private-bridge-row");
-    const bridgeDivider = byId("host-private-bridge-divider");
-    const bridgeSummary = byId("host-private-bridge-summary");
-    const bridgeToggle = byId("host-private-bridge-toggle");
-    const bindStatus = byId("host-node-binding-status");
-    const bound = hostLocalCatBridgeState.bound;
-    const paused = hostLocalCatBridgeState.private_bridge_paused;
-    const enabledCount = hostLocalCatBridgeState.private_bridge_enabled_count;
-    if (!bound) {
-      if (remoteBadge) {
-        remoteBadge.dataset.tone = "idle";
-        remoteBadge.textContent = "未绑定";
-      }
-      if (bridgeRow) bridgeRow.hidden = true;
-      if (bridgeDivider) bridgeDivider.hidden = true;
-      if (bridgeToggle) bridgeToggle.checked = false;
-      if (bindStatus) bindStatus.textContent = "绑定 CAT 节点后，可在其他设备通过你的 CAT 账号远程调用本机模型";
-    } else {
-      if (bridgeRow) bridgeRow.hidden = false;
-      if (bridgeDivider) bridgeDivider.hidden = false;
-      if (paused) {
-        if (remoteBadge) {
-          remoteBadge.dataset.tone = "warn";
-          remoteBadge.textContent = "已暂停";
-        }
-        if (bridgeToggle) bridgeToggle.checked = false;
-        if (bridgeSummary) {
-          bridgeSummary.textContent = enabledCount > 0 ? "已映射 " + enabledCount + " 个连接，当前已暂停" : "已暂停远程调用";
-        }
-      } else {
-        if (remoteBadge) {
-          remoteBadge.dataset.tone = "ok";
-          remoteBadge.textContent = "运行中";
-        }
-        if (bridgeToggle) bridgeToggle.checked = true;
-        if (bridgeSummary) {
-          bridgeSummary.textContent = enabledCount > 0 ? "已映射 " + enabledCount + " 个连接" : "已就绪，可在「上游连接」中开启需映射的连接";
-        }
-      }
-      if (bindStatus) {
-        bindStatus.textContent = hostLocalCatBridgeState.bound_node_id ? "已绑定节点：" + hostLocalCatBridgeState.bound_node_id : "已绑定节点";
-      }
-    }
+    renderHostRemoteAccessCard();
     syncHostCatAccountControlsDisabled();
+  }
+  function setHostRemoteStatusPill(badge, tone, text, liveDot = false) {
+    if (!badge) return;
+    badge.dataset.tone = tone;
+    badge.dataset.live = liveDot ? "true" : "false";
+    badge.textContent = text;
+  }
+  function scheduleHostRemoteConnectPoll(delayMs = 2e3) {
+    clearHostRemoteConnectPoll();
+    if (!isHostCatRelayOnline() || !hostLocalCatBridgeState?.bound || hostLocalCatBridgeState.private_bridge_paused) {
+      return;
+    }
+    if (page !== "remote") return;
+    const targetKey = hostCatRelayTargetKey();
+    const loadSeq = hostCatRelayLoadSeq;
+    hostRemoteConnectPollTimer = setTimeout(() => {
+      hostRemoteConnectPollTimer = 0;
+      if (!isHostCatRelayOnline() || hostCatRelayTargetKey() !== targetKey || loadSeq !== hostCatRelayLoadSeq) {
+        return;
+      }
+      if (page !== "remote") return;
+      void invoke("host_cat_relay_config_get").then((cfg) => {
+        if (hostCatRelayTargetKey() !== targetKey || loadSeq !== hostCatRelayLoadSeq || !isHostCatRelayOnline()) {
+          return;
+        }
+        renderHostLocalCatBridgeState(cfg);
+      }).catch(() => {
+        if (hostCatRelayTargetKey() === targetKey && loadSeq === hostCatRelayLoadSeq && isHostCatRelayOnline() && page === "remote") {
+          scheduleHostRemoteConnectPoll(3500);
+        }
+      });
+    }, delayMs);
+  }
+  function hasHostRemoteQuickBindCredential() {
+    return Boolean(
+      hostCatAccountSummary?.configured || hasHostCatBuyerKey() || hostCatRelayState?.has_quick_bind_credential
+    );
+  }
+  function renderHostRemoteAccessCard() {
+    const card = byId("host-cat-bridge-card");
+    const remoteBadge = byId("host-remote-access-badge");
+    const stateUnboundCat = byId("host-remote-state-unbound-cat");
+    const stateReady = byId("host-remote-state-ready");
+    const stateActive = byId("host-remote-state-active");
+    const readyDesc = byId("host-remote-ready-desc");
+    const deviceNameEl = byId("host-remote-device-name");
+    const mappedCountEl = byId("host-remote-mapped-count");
+    const openModelsBtn = byId("host-remote-open-models");
+    const pauseBtn = byId("host-remote-pause-btn");
+    const usageCard = byId("host-remote-usage-card");
+    const endpointCode = byId("host-remote-endpoint-code");
+    const sampleModelCode = byId("host-remote-sample-model-code");
+    const privatePortalLink = byId("host-remote-cat-private-link");
+    const manualToggle = byId("host-remote-manual-toggle");
+    const manualDrawer = byId("host-remote-manual-drawer");
+    const bound = Boolean(hostLocalCatBridgeState?.bound);
+    const catConfigured = hasHostRemoteQuickBindCredential();
+    const paused = Boolean(hostLocalCatBridgeState?.private_bridge_paused);
+    const runtimeConn = hostLocalCatBridgeState?.runtime_connection || "";
+    const modelCount = Math.max(0, Number(hostLocalCatBridgeState?.private_bridge_model_count || 0));
+    const enabledCount = Math.max(0, Number(hostLocalCatBridgeState?.private_bridge_enabled_count || 0));
+    const gatewayOrigin = normalizeCatGatewayUrl(
+      hostLocalCatBridgeState?.bound_gateway_url || hostCatAccountSummary?.gateway_url || hostCatRelayState?.effective_gateway_url || DEFAULT_CAT_GATEWAY_URL
+    );
+    if (bound) {
+      if (card) card.dataset.state = "active";
+      if (stateUnboundCat) stateUnboundCat.hidden = true;
+      if (stateReady) stateReady.hidden = true;
+      if (stateActive) stateActive.hidden = false;
+      if (usageCard) usageCard.hidden = false;
+      if (paused) {
+        setHostRemoteStatusPill(remoteBadge, "warn", "已暂停", true);
+        clearHostRemoteConnectPoll();
+      } else if (runtimeConn === "online" || runtimeConn === "connected") {
+        setHostRemoteStatusPill(remoteBadge, "ok", "已在线", true);
+        scheduleHostRemoteConnectPoll(1e4);
+      } else {
+        setHostRemoteStatusPill(remoteBadge, "warn", "连接中", true);
+        scheduleHostRemoteConnectPoll(2e3);
+      }
+      if (deviceNameEl) {
+        deviceNameEl.textContent = hostLocalCatBridgeState?.bound_node_name || hostLocalCatBridgeState?.bound_node_id || "本机设备";
+      }
+      if (mappedCountEl) {
+        if (modelCount > 0) {
+          mappedCountEl.textContent = "已映射 " + modelCount + " 个本机模型";
+          if (openModelsBtn) openModelsBtn.hidden = true;
+        } else if (enabledCount > 0) {
+          mappedCountEl.textContent = "已映射 " + enabledCount + " 个本地连接";
+          if (openModelsBtn) openModelsBtn.hidden = true;
+        } else {
+          mappedCountEl.textContent = "已映射 0 个本机模型";
+          if (openModelsBtn) openModelsBtn.hidden = false;
+        }
+      }
+      if (pauseBtn) {
+        pauseBtn.textContent = paused ? "恢复" : "暂停";
+      }
+      if (endpointCode) {
+        endpointCode.textContent = gatewayOrigin + "/v1";
+      }
+      if (sampleModelCode) {
+        sampleModelCode.textContent = hostLocalCatBridgeState?.private_bridge_sample_model || "my/<模型名>";
+      }
+      if (privatePortalLink) {
+        privatePortalLink.href = resolveHostRemoteCatPrivateUrl(gatewayOrigin);
+      }
+    } else if (catConfigured) {
+      clearHostRemoteConnectPoll();
+      if (card) card.dataset.state = "ready";
+      if (stateUnboundCat) stateUnboundCat.hidden = true;
+      if (stateReady) stateReady.hidden = false;
+      if (stateActive) stateActive.hidden = true;
+      if (usageCard) usageCard.hidden = true;
+      setHostRemoteStatusPill(remoteBadge, "idle", "未开启", false);
+      if (readyDesc) {
+        const displayName = typeof hostCatAccountSummary?.display_name === "string" ? hostCatAccountSummary.display_name.trim() : "";
+        readyDesc.textContent = displayName ? "将本机模型映射到你的 CAT 账号（" + displayName + "），在其他设备远程调用本机模型，不扣 CAT 余额" : "将本机模型映射到你的 CAT 账号，在其他设备远程调用本机模型，不扣 CAT 余额";
+      }
+    } else {
+      clearHostRemoteConnectPoll();
+      if (card) card.dataset.state = "unbound-cat";
+      if (stateUnboundCat) stateUnboundCat.hidden = false;
+      if (stateReady) stateReady.hidden = true;
+      if (stateActive) stateActive.hidden = true;
+      if (usageCard) usageCard.hidden = true;
+      setHostRemoteStatusPill(remoteBadge, "idle", "未绑定 CAT", false);
+    }
+    if (manualToggle) {
+      manualToggle.setAttribute("aria-expanded", String(hostRemoteManualOpen));
+      manualToggle.textContent = hostRemoteManualOpen ? "收起手动配置" : bound ? "高级：手动更换绑定配置" : "高级：手动导入绑定配置";
+    }
+    if (manualDrawer) {
+      manualDrawer.hidden = !hostRemoteManualOpen;
+    }
   }
   function parseBindingCertificateJson(rawText) {
     const trimmed = String(rawText || "").trim();
@@ -4193,9 +4304,11 @@
   function syncHostCatAccountControlsDisabled() {
     const card = byId("host-cat-account-card");
     const bridgeCard = byId("host-cat-bridge-card");
+    const usageCard = byId("host-remote-usage-card");
     const online = isHostCatRelayOnline();
     if (card) card.dataset.offline = String(!online);
     if (bridgeCard) bridgeCard.dataset.offline = String(!online);
+    if (usageCard) usageCard.dataset.offline = String(!online);
     if (!card && !bridgeCard) return;
     const refreshBtn = byId("host-cat-account-refresh");
     const configured = Boolean(hostCatAccountSummary?.configured || hasHostCatBuyerKey());
@@ -4203,41 +4316,50 @@
       refreshBtn.hidden = !online || !configured;
       refreshBtn.disabled = !online || hostCatAccountBusy || !configured;
     }
-    const bridgeToggle = byId("host-private-bridge-toggle");
     const bound = Boolean(hostLocalCatBridgeState?.bound);
-    if (bridgeToggle) bridgeToggle.disabled = !online || hostPrivateBridgeBusy || !bound;
-    const importBtn = byId("host-node-binding-import");
-    const pasteBtn = byId("host-node-binding-paste-btn");
-    const rebindToggle = byId("host-node-binding-rebind-toggle");
-    if (!bound) hostBindingRebindOpen = false;
-    const showBindingButtons = !bound || hostBindingRebindOpen;
-    if (importBtn) {
-      importBtn.hidden = !showBindingButtons;
-      importBtn.disabled = !online || hostBindingBusy;
+    const anyRemoteBusy = hostBindingBusy || hostRemoteQuickBindBusy || hostPrivateBridgeBusy;
+    const goBindCatBtn = byId("host-remote-go-bind-cat");
+    if (goBindCatBtn) {
+      goBindCatBtn.disabled = !online;
     }
-    if (pasteBtn) {
-      pasteBtn.hidden = !showBindingButtons;
-      pasteBtn.disabled = !online || hostBindingBusy;
+    const quickBindBtn = byId("host-remote-quick-bind");
+    const quickBindReady = hasHostRemoteQuickBindCredential();
+    if (quickBindBtn) {
+      quickBindBtn.disabled = !online || anyRemoteBusy || bound || !quickBindReady;
+      quickBindBtn.classList.toggle("is-loading", hostRemoteQuickBindBusy);
+      const labelEl = quickBindBtn.querySelector(".btn-label");
+      if (labelEl) {
+        labelEl.textContent = hostRemoteQuickBindBusy ? "正在开启…" : "一键开启远程访问";
+      }
     }
-    if (rebindToggle) {
-      rebindToggle.hidden = !bound;
-      rebindToggle.disabled = !online || hostBindingBusy;
-      rebindToggle.setAttribute("aria-expanded", String(hostBindingRebindOpen));
-      rebindToggle.textContent = hostBindingRebindOpen ? "收起" : "更换节点…";
+    const pauseBtn = byId("host-remote-pause-btn");
+    if (pauseBtn) {
+      pauseBtn.disabled = !online || anyRemoteBusy || !bound;
     }
     const unbindBtn = byId("host-node-binding-unbind");
     if (unbindBtn) {
       if ((!online || !bound) && hostNodeUnbindArmed) disarmHostNodeUnbind();
-      unbindBtn.hidden = !bound;
-      unbindBtn.disabled = !online || hostBindingBusy || !bound;
-      unbindBtn.title = hostNodeUnbindArmed ? "再次点击确认解绑当前节点" : "解除当前节点绑定并断开网关连接";
+      unbindBtn.disabled = !online || anyRemoteBusy || !bound;
+      unbindBtn.title = hostNodeUnbindArmed ? "再次点击确认断开远程访问" : "断开远程访问并清除本机绑定";
+    }
+    const manualToggle = byId("host-remote-manual-toggle");
+    if (manualToggle) {
+      manualToggle.disabled = !online || hostRemoteQuickBindBusy;
+    }
+    const importBtn = byId("host-node-binding-import");
+    const pasteBtn = byId("host-node-binding-paste-btn");
+    if (importBtn) {
+      importBtn.disabled = !online || anyRemoteBusy;
+    }
+    if (pasteBtn) {
+      pasteBtn.disabled = !online || anyRemoteBusy;
     }
     const confirmBtn = byId("host-node-binding-confirm");
     const cancelBtn = byId("host-node-binding-cancel");
     const textarea = byId("host-node-binding-textarea");
-    if (confirmBtn) confirmBtn.disabled = !online || hostBindingBusy || !hostBindingCandidate;
+    if (confirmBtn) confirmBtn.disabled = !online || anyRemoteBusy || !hostBindingCandidate;
     if (cancelBtn) cancelBtn.disabled = hostBindingBusy;
-    if (textarea) textarea.disabled = !online || hostBindingBusy;
+    if (textarea) textarea.disabled = !online || anyRemoteBusy;
   }
   function closeHostBindingPanel() {
     disarmHostNodeUnbind();
@@ -4353,30 +4475,20 @@
     updateHostCatPortalLinks();
   }
   function resetHostCatAccountCardOffline() {
+    clearHostRemoteConnectPoll();
     hostCatAccountSeq++;
     hostCatAccountSummary = null;
     hostLocalCatBridgeState = null;
     hostCatAccountBusy = false;
     setHostCatRefreshButtonState("idle");
     hostPrivateBridgeBusy = false;
+    hostRemoteQuickBindBusy = false;
     hostBindingOpSeq++;
     hostBindingBusy = false;
-    hostBindingRebindOpen = false;
+    hostRemoteManualOpen = false;
     closeHostBindingPanel();
     resetHostCatAccountWalletDom("工作区未启动", "启动工作区后可同步可用余额与消费记录", true);
-    const remoteBadge = byId("host-remote-access-badge");
-    const bridgeRow = byId("host-private-bridge-row");
-    const bridgeDivider = byId("host-private-bridge-divider");
-    const bridgeToggle = byId("host-private-bridge-toggle");
-    const bindStatus = byId("host-node-binding-status");
-    if (remoteBadge) {
-      remoteBadge.dataset.tone = "idle";
-      remoteBadge.textContent = "未绑定";
-    }
-    if (bridgeRow) bridgeRow.hidden = true;
-    if (bridgeDivider) bridgeDivider.hidden = true;
-    if (bridgeToggle) bridgeToggle.checked = false;
-    if (bindStatus) bindStatus.textContent = "启动工作区后可管理节点绑定与远程访问";
+    renderHostRemoteAccessCard();
     setHostCatAccountStatus("");
     syncHostCatAccountControlsDisabled();
     renderSidebarCatPill();
@@ -4419,11 +4531,6 @@
     const pillEl = byId("host-cat-account-fallback-pill");
     const optinLink = byId("host-cat-billing-optin-link");
     const subhint = byId("host-cat-account-subhint");
-    const remoteBadge = byId("host-remote-access-badge");
-    const bridgeRow = byId("host-private-bridge-row");
-    const bridgeDivider = byId("host-private-bridge-divider");
-    const bridgeToggle = byId("host-private-bridge-toggle");
-    const bindStatus = byId("host-node-binding-status");
     if (!summary) {
       if (accountNameEl) {
         accountNameEl.textContent = "";
@@ -4440,20 +4547,11 @@
       if (pillEl) pillEl.hidden = true;
       if (optinLink) optinLink.hidden = true;
       if (subhint) {
-        subhint.textContent = hostLocalCatBridgeState ? "暂时无法同步 CAT 远程账户余额，本地远程访问与节点绑定控制仍可正常使用。" : "暂时无法读取 CAT 账户状态，请点击「刷新状态」重试。";
+        subhint.textContent = hostLocalCatBridgeState ? "暂时无法同步 CAT 远程账户余额，本地远程访问控制仍可正常使用。" : "暂时无法读取 CAT 账户状态，请点击「刷新状态」重试。";
         subhint.hidden = false;
       }
       updateHostCatPortalLinks();
-      if (!hostLocalCatBridgeState) {
-        if (remoteBadge) {
-          remoteBadge.dataset.tone = "idle";
-          remoteBadge.textContent = "未绑定";
-        }
-        if (bridgeRow) bridgeRow.hidden = true;
-        if (bridgeDivider) bridgeDivider.hidden = true;
-        if (bridgeToggle) bridgeToggle.checked = false;
-        if (bindStatus) bindStatus.textContent = "暂时无法读取节点绑定状态";
-      }
+      renderHostRemoteAccessCard();
       syncHostCatAccountControlsDisabled();
       renderSidebarCatPill();
       return;
@@ -4606,15 +4704,70 @@
     setHostCatAccountStatus("");
     void loadHostCatAccountSummary({ feedback: true });
   });
-  byId("host-private-bridge-toggle")?.addEventListener("change", async (event) => {
-    const bridgeToggle = event.currentTarget;
-    if (!bridgeToggle || !isHostCatRelayOnline() || hostPrivateBridgeBusy || !hostLocalCatBridgeState?.bound) return;
-    const nextPaused = !bridgeToggle.checked;
+  byId("host-remote-go-bind-cat")?.addEventListener("click", (event) => {
+    rememberOrigin(hostOrigin(event.currentTarget));
+    void openPage("settings", true, void 0, { section: "cat-relay" });
+  });
+  byId("host-remote-open-models")?.addEventListener("click", (event) => {
+    rememberOrigin(hostOrigin(event.currentTarget));
+    void openPage("models", true);
+  });
+  byId("host-remote-quick-bind")?.addEventListener("click", async () => {
+    if (!isHostCatRelayOnline() || hostRemoteQuickBindBusy || hostBindingBusy || hostPrivateBridgeBusy || hostLocalCatBridgeState?.bound) {
+      return;
+    }
+    const targetKey = hostCatRelayTargetKey();
+    const opSeq = ++hostBindingOpSeq;
+    hostRemoteQuickBindBusy = true;
+    closeHostBindingPanel();
+    setHostCatAccountStatus("");
+    syncHostCatAccountControlsDisabled();
+    try {
+      const res = await invoke("host_bridge_quick_bind", {});
+      if (hostCatRelayTargetKey() !== targetKey || opSeq !== hostBindingOpSeq || !isHostCatRelayOnline()) {
+        return;
+      }
+      hostRemoteManualOpen = false;
+      hostLocalCatBridgeState = {
+        bound: true,
+        bound_node_id: res?.node_id || null,
+        bound_node_name: res?.node_name || null,
+        bound_gateway_url: res?.gateway_url || hostCatAccountSummary?.gateway_url || null,
+        runtime_connection: "connecting",
+        private_bridge_paused: false,
+        private_bridge_enabled_count: hostLocalCatBridgeState?.private_bridge_enabled_count || 0,
+        private_bridge_model_count: hostLocalCatBridgeState?.private_bridge_model_count || 0,
+        private_bridge_sample_model: hostLocalCatBridgeState?.private_bridge_sample_model || null
+      };
+      renderHostRemoteAccessCard();
+      setHostCatAccountStatus(res?.reused ? "✓ 已重新连接远程访问" : "✓ 已开启远程访问", "ok");
+      clearHostEgressCheckState();
+      resetHostEgressPrewarmCache();
+      if (guestReady) sendToGuest({ type: "cat-relay-changed", kind: "binding" });
+      await loadHostCatRelaySettings(true);
+      scheduleHostRemoteConnectPoll(1200);
+    } catch (error) {
+      if (hostCatRelayTargetKey() !== targetKey || opSeq !== hostBindingOpSeq) return;
+      const msg = String(error || "").trim();
+      setHostCatAccountStatus(msg || "开启远程访问失败，请检查网络或 CAT 账号配置后重试", "error");
+    } finally {
+      if (hostCatRelayTargetKey() === targetKey && opSeq === hostBindingOpSeq) {
+        hostRemoteQuickBindBusy = false;
+        syncHostCatAccountControlsDisabled();
+      }
+    }
+  });
+  byId("host-remote-pause-btn")?.addEventListener("click", async () => {
+    if (!isHostCatRelayOnline() || hostPrivateBridgeBusy || hostBindingBusy || hostRemoteQuickBindBusy || !hostLocalCatBridgeState?.bound) {
+      return;
+    }
+    disarmHostNodeUnbind();
+    const nextPaused = !hostLocalCatBridgeState.private_bridge_paused;
     const targetKey = hostCatRelayTargetKey();
     const loadSeq = hostCatRelayLoadSeq;
     hostPrivateBridgeBusy = true;
     syncHostCatAccountControlsDisabled();
-    setHostCatAccountStatus(nextPaused ? "正在暂停远程访问…" : "正在开启远程访问…");
+    setHostCatAccountStatus(nextPaused ? "正在暂停远程访问…" : "正在恢复远程访问…");
     try {
       await invoke("host_private_bridge_pause", { paused: nextPaused });
       if (hostCatRelayTargetKey() !== targetKey || loadSeq !== hostCatRelayLoadSeq || !isHostCatRelayOnline()) {
@@ -4627,12 +4780,12 @@
         hostCatAccountSummary = { ...hostCatAccountSummary, private_bridge_paused: nextPaused };
         renderHostCatAccountSummary(hostCatAccountSummary);
       }
-      setHostCatAccountStatus(nextPaused ? "✓ 已暂停远程访问" : "✓ 已开启远程访问", "ok");
+      setHostCatAccountStatus(nextPaused ? "✓ 已暂停远程访问" : "✓ 已恢复远程访问", "ok");
       if (guestReady) sendToGuest({ type: "cat-relay-changed", kind: "bridge" });
       void loadHostCatAccountSummary();
     } catch (error) {
       if (hostCatRelayTargetKey() !== targetKey || loadSeq !== hostCatRelayLoadSeq) return;
-      setHostCatAccountStatus("切换远程访问失败：" + String(error), "error");
+      setHostCatAccountStatus("切换远程访问状态失败：" + String(error), "error");
       void invoke("host_cat_relay_config_get").then((cfg) => {
         if (hostCatRelayTargetKey() === targetKey && loadSeq === hostCatRelayLoadSeq && isHostCatRelayOnline()) {
           renderHostLocalCatBridgeState(cfg);
@@ -4647,15 +4800,52 @@
       }
     }
   });
-  byId("host-node-binding-rebind-toggle")?.addEventListener("click", () => {
-    if (!isHostCatRelayOnline() || hostBindingBusy || !hostLocalCatBridgeState?.bound) return;
+  byId("host-remote-manual-toggle")?.addEventListener("click", () => {
+    if (!isHostCatRelayOnline() || hostRemoteQuickBindBusy) return;
     disarmHostNodeUnbind();
-    hostBindingRebindOpen = !hostBindingRebindOpen;
-    if (!hostBindingRebindOpen) {
+    hostRemoteManualOpen = !hostRemoteManualOpen;
+    if (!hostRemoteManualOpen) {
       closeHostBindingPanel();
-      return;
     }
+    renderHostRemoteAccessCard();
     syncHostCatAccountControlsDisabled();
+  });
+  async function copyHostRemoteCode(btn, codeId, getTimer, setTimer) {
+    const text = byId(codeId)?.textContent?.trim() || "";
+    if (!btn || !text || !navigator.clipboard?.writeText) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      clearTimeout(getTimer());
+      window.modelcatVisuals?.setIcon(btn, "check");
+      btn.dataset.copied = "true";
+      btn.title = "已复制";
+      setTimer(setTimeout(() => {
+        window.modelcatVisuals?.setIcon(btn, "copy");
+        delete btn.dataset.copied;
+        btn.title = "复制";
+      }, 1500));
+    } catch {
+    }
+  }
+  byId("host-remote-endpoint-copy")?.addEventListener("click", (event) => {
+    void copyHostRemoteCode(
+      event.currentTarget,
+      "host-remote-endpoint-code",
+      () => hostRemoteEndpointCopyTimer,
+      (id) => {
+        hostRemoteEndpointCopyTimer = id;
+      }
+    );
+  });
+  byId("host-remote-sample-model-copy")?.addEventListener("click", (event) => {
+    void copyHostRemoteCode(
+      event.currentTarget,
+      "host-remote-sample-model-code",
+      () => hostRemoteSampleCopyTimer,
+      (id) => {
+        hostRemoteSampleCopyTimer = id;
+      }
+    );
   });
   byId("host-node-binding-import")?.addEventListener("click", () => {
     if (!isHostCatRelayOnline() || hostBindingBusy) return;
@@ -4760,12 +4950,13 @@
         return;
       }
       closeHostBindingPanel();
-      hostBindingRebindOpen = false;
+      hostRemoteManualOpen = false;
       setHostCatAccountStatus("✓ 节点绑定已更新", "ok");
       clearHostEgressCheckState();
       resetHostEgressPrewarmCache();
       if (guestReady) sendToGuest({ type: "cat-relay-changed", kind: "binding" });
       await loadHostCatRelaySettings(true);
+      scheduleHostRemoteConnectPoll(1200);
     } catch (error) {
       if (hostCatRelayTargetKey() !== targetKey || opSeq !== hostBindingOpSeq) return;
       const msg = String(error || "");
@@ -4781,7 +4972,7 @@
     }
   });
   byId("host-node-binding-unbind")?.addEventListener("click", async () => {
-    if (!isHostCatRelayOnline() || hostBindingBusy || !hostLocalCatBridgeState?.bound) return;
+    if (!isHostCatRelayOnline() || hostBindingBusy || hostRemoteQuickBindBusy || hostPrivateBridgeBusy || !hostLocalCatBridgeState?.bound) return;
     const unbindBtn = byId("host-node-binding-unbind");
     const hint = byId("host-node-binding-unbind-hint");
     if (!hostNodeUnbindArmed) {
@@ -4789,12 +4980,12 @@
       hostNodeUnbindArmed = true;
       if (unbindBtn) {
         unbindBtn.dataset.armed = "true";
-        unbindBtn.textContent = "再次点击确认解绑";
+        unbindBtn.textContent = "再次点击确认断开";
       }
       const configCount = Array.isArray(hostWorkspaceConfig?.connections) ? hostWorkspaceConfig.connections.filter((c) => c?.private_bridge_enabled).length : 0;
       const bridgeCount = Math.max(Number(hostLocalCatBridgeState?.private_bridge_enabled_count || 0), configCount);
       if (hint) {
-        hint.textContent = bridgeCount > 0 ? "解绑将断开节点并关闭 " + bridgeCount + " 个连接的远程访问" : "再次点击将断开连接并清除本机节点绑定配置";
+        hint.textContent = bridgeCount > 0 ? "断开后将关闭当前 " + bridgeCount + " 个连接的远程访问" : "再次点击将断开远程访问并清除本机绑定配置";
         hint.dataset.tone = "warn";
         hint.hidden = false;
       }
@@ -4809,23 +5000,29 @@
     const targetKey = hostCatRelayTargetKey();
     const opSeq = ++hostBindingOpSeq;
     disarmHostNodeUnbind();
+    clearHostRemoteConnectPoll();
     hostBindingBusy = true;
-    setHostCatAccountStatus("正在解绑节点…");
+    setHostCatAccountStatus("正在断开远程访问…");
     syncHostCatAccountControlsDisabled();
     try {
       await invoke("host_node_unbind");
       if (hostCatRelayTargetKey() !== targetKey || opSeq !== hostBindingOpSeq || !isHostCatRelayOnline()) {
         return;
       }
+      hostRemoteManualOpen = false;
       hostLocalCatBridgeState = {
         bound: false,
         bound_node_id: null,
+        bound_node_name: null,
         bound_gateway_url: null,
+        runtime_connection: "unbound",
         private_bridge_paused: Boolean(hostLocalCatBridgeState?.private_bridge_paused),
-        private_bridge_enabled_count: 0
+        private_bridge_enabled_count: 0,
+        private_bridge_model_count: 0,
+        private_bridge_sample_model: null
       };
       renderHostLocalCatBridgeState(hostLocalCatBridgeState);
-      setHostCatAccountStatus("✓ 已解绑节点", "ok");
+      setHostCatAccountStatus("✓ 已断开远程访问", "ok");
       clearHostEgressCheckState();
       resetHostEgressPrewarmCache();
       if (guestReady) sendToGuest({ type: "cat-relay-changed", kind: "binding" });
@@ -4834,7 +5031,7 @@
       if (hostCatRelayTargetKey() !== targetKey || opSeq !== hostBindingOpSeq) return;
       const msg = String(error || "");
       setHostCatAccountStatus(
-        msg.includes("drain active requests") ? "请等待当前进行中的请求完成后再解绑节点。" : "解绑失败：" + (msg || "请稍后重试"),
+        msg.includes("drain active requests") ? "请等待当前进行中的请求完成后再断开远程访问。" : "断开失败：" + (msg || "请稍后重试"),
         "error"
       );
     } finally {

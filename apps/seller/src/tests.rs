@@ -17,6 +17,7 @@ fn config_rejects_unsafe_gateway_and_invalid_quotes() {
         gateway_public_key: B64.encode(key.verifying_key().to_bytes()),
         currency: "USDT".into(),
         owner_user_id: None,
+        node_name: None,
     };
     assert!(b.validate().is_err());
     b.gateway_url = "http://127.0.0.1:3000".into();
@@ -215,7 +216,7 @@ fn signed_job_is_bound_to_payload_model_and_persistent_replay_guard() {
     crate::testenv::with_temp_data_dir("channel-signature", || {
         tokio::runtime::Runtime::new().unwrap().block_on(async{
             let app=App::open().await.unwrap();let key=SigningKey::generate(&mut rand::rngs::OsRng);
-            let binding=Binding{gateway_url:"http://127.0.0.1:3000".into(),node_id:"n1".into(),node_secret:"secret".into(),gateway_public_key:B64.encode(key.verifying_key().to_bytes()),currency:"USDT".into(),owner_user_id:None};
+            let binding=Binding{gateway_url:"http://127.0.0.1:3000".into(),node_id:"n1".into(),node_secret:"secret".into(),gateway_public_key:B64.encode(key.verifying_key().to_bytes()),currency:"USDT".into(),owner_user_id:None,node_name:None};
             crate::keychain::set("node.binding",&serde_json::to_string(&binding).unwrap()).unwrap();*app.binding.write().await=Some(binding);
             crate::keychain::set("node.model_connections",&json!([{"id":"sig-openai","label":"OpenAI Official","base":"https://api.openai.com/v1/","protocol":"responses","models":["vendor"],"key":"sk-sig","enabled":true}]).to_string()).unwrap();
             let upstream_id = crate::connections::saved().unwrap()[0].model_id(0);
@@ -804,6 +805,7 @@ fn cat_relay_global_config_api_persists_encrypted_key_and_supports_bound_node_fa
                 gateway_public_key: pubkey_b64,
                 currency: "USD".into(),
                 owner_user_id: None,
+                node_name: None,
             });
 
             let clear_resp = router
@@ -1485,6 +1487,7 @@ fn market_pricing_endpoint_and_platform_bid_quote_submission_work_offline() {
                 gateway_public_key: B64.encode(signer.verifying_key().to_bytes()),
                 currency: "USD".into(),
                 owner_user_id: None,
+                node_name: None,
             });
             let expires = crate::state::now() + 3600;
             crate::keychain::set(
@@ -1787,6 +1790,7 @@ fn market_ws_jobs_execute_native_chat_codex_gemini_and_antigravity_with_usage_me
                 gateway_public_key: B64.encode(signer.verifying_key().to_bytes()),
                 currency: "USD".into(),
                 owner_user_id: None,
+                node_name: None,
             });
             app.save_config(Config {
                 paused: false,
@@ -2258,6 +2262,7 @@ fn daily_market_token_cap_halts_market_sales_preserves_local_and_resets_at_midni
                 gateway_public_key: B64.encode(key.verifying_key().to_bytes()),
                 currency: "USD".into(),
                 owner_user_id: None,
+                node_name: None,
             };
             crate::keychain::set("node.binding", &serde_json::to_string(&binding).unwrap()).unwrap();
             *app.binding.write().await = Some(binding);
@@ -2733,6 +2738,7 @@ fn cat_relay_profile_handles_anytls_redaction_wss_fallback_offline_and_unconfigu
                 gateway_public_key: pubkey_b64,
                 currency: "USD".into(),
                 owner_user_id: None,
+                node_name: None,
             });
             let _ = router
                 .clone()
@@ -2877,6 +2883,7 @@ fn earnings_withdraw_proxies_201_and_propagates_400_409_errors() {
                 gateway_public_key: pubkey_b64,
                 currency: "USD".into(),
                 owner_user_id: None,
+                node_name: None,
             });
 
             // 2. 201 Created success returns created draft Invoice JSON.
@@ -3040,6 +3047,7 @@ fn earnings_api_propagates_withdrawable_nanos_and_currency() {
                 gateway_public_key: pubkey_b64,
                 currency: "USD".into(),
                 owner_user_id: None,
+                node_name: None,
             });
             let router = crate::control::router(app.clone());
 
@@ -3228,6 +3236,7 @@ fn default_local_only_oauth_custom_and_ollama_allowed_locally_but_blocked_at_all
                 gateway_public_key: B64.encode(signer.verifying_key().to_bytes()),
                 currency: "USD".into(),
                 owner_user_id: None,
+                node_name: None,
             };
             crate::keychain::set("node.binding", &serde_json::to_string(&binding).unwrap()).unwrap();
             *app.binding.write().await = Some(binding);
@@ -3594,6 +3603,7 @@ fn official_api_keys_are_market_eligible_submit_platform_bid_metadata_upgrade_le
                 gateway_public_key: B64.encode(signer.verifying_key().to_bytes()),
                 currency: "USD".into(),
                 owner_user_id: None,
+                node_name: None,
             });
 
             // Official API Keys + spoofed origins to verify anti-spoofing classifier.
@@ -3850,6 +3860,7 @@ fn editing_official_api_key_connection_base_to_custom_url_disables_saved_market_
                 gateway_public_key: B64.encode(signer.verifying_key().to_bytes()),
                 currency: "USD".into(),
                 owner_user_id: None,
+                node_name: None,
             });
 
             crate::keychain::set(
@@ -4418,6 +4429,7 @@ fn connection_disable_delete_retry_disable_quote_and_submit_validation_and_tocto
                 gateway_public_key: B64.encode(signer.verifying_key().to_bytes()),
                 currency: "USD".into(),
                 owner_user_id: None,
+                node_name: None,
             });
 
             crate::keychain::set(
@@ -4863,6 +4875,7 @@ fn cat_platform_discovery_readonly_test_all_four_wires_and_unique_pins() {
                 gateway_public_key: B64.encode(key.verifying_key().to_bytes()),
                 currency: "USD".into(),
                 owner_user_id: None,
+                node_name: None,
             });
 
             // 1. Origin-binding on cat_relay_regions: requesting `cat_origin` != `legacy_origin` must NOT send global key!
@@ -5554,6 +5567,7 @@ fn cat_platform_and_private_bridge_anti_loop_guardrails() {
                 gateway_public_key: pub_b64.clone(),
                 currency: "USD".into(),
                 owner_user_id: None,
+                node_name: None,
             });
             let rebind_resp = router
                 .clone()
@@ -5669,6 +5683,7 @@ fn private_bridge_signed_private_self_verification_exact_pin_and_spoof_rejection
                 gateway_public_key: B64.encode(key.verifying_key().to_bytes()),
                 currency: "USD".into(),
                 owner_user_id: None,
+                node_name: None,
             };
             *app.binding.write().await = Some(binding);
 
@@ -6273,6 +6288,7 @@ fn m1_m2_p1_security_and_hardening_invariants() {
                 gateway_public_key: pub_b64.clone(),
                 currency: "USD".into(),
                 owner_user_id: None,
+                node_name: None,
             };
             *app.binding.write().await = Some(b1);
             let _ = router
@@ -6994,6 +7010,7 @@ fn cat_platform_account_summary_covers_global_override_isolation_and_bridge_stat
                 gateway_public_key: pubkey_b64,
                 currency: "USD".into(),
                 owner_user_id: Some(7),
+                node_name: None,
             });
             {
                 let mut cfg = app.config.write().await;
@@ -8646,6 +8663,7 @@ fn personal_only_enforces_pause_blocks_public_jobs_and_allows_private_bridge_tog
                 gateway_public_key: B64.encode(signer.verifying_key().to_bytes()),
                 currency: "USD".into(),
                 owner_user_id: None,
+                node_name: None,
             };
             *app.binding.write().await = Some(binding);
             crate::keychain::set(
@@ -10969,10 +10987,14 @@ fn smart_cross_pool_auto_routing_zero_surprise_billing_and_launcher() {
                 // Connection slug `"auto"` remains valid (backward compat for `/r/cat/auto/...`).
                 assert!(crate::connections::is_valid_cat_scope_slug("auto"));
 
-                // 10. Frontend launcher.js invariants (cross-pool toggle + anti-flash readiness guard).
+                // 10. Frontend launcher.js invariants (always-on /r/auto free switch, decluttered model header, anti-flash readiness guard).
                 let launcher_js = include_str!("../web/launcher.js");
-                assert!(launcher_js.contains("modelcat.launcher.crossPoolAuto"));
                 assert!(launcher_js.contains("cross_pool_auto: isCrossPoolAutoEffective()"));
+                assert!(!launcher_js.contains("launcher-cross-pool-toggle"));
+                assert!(!launcher_js.contains("自由切模型"));
+                assert!(!launcher_js.contains("会话内 /model 自由切"));
+                assert!(!launcher_js.contains("CAT 私有 $0 就绪"));
+                assert!(!launcher_js.contains("CAT 私有 · $0"));
                 assert!(launcher_js.contains("preserveValid"));
                 assert!(launcher_js.contains("hideReadiness"));
 
@@ -11551,4 +11573,461 @@ fn software_update_egress_autoprobing_and_launcher_memory_ui_invariants() {
         terminal_js.contains("scrollIntoView?.({ inline: 'nearest', block: 'nearest' })")
             || terminal_js.contains("scrollIntoView?.({ inline: \"nearest\", block: \"nearest\" })")
     );
+}
+
+#[test]
+fn cat_platform_bridge_quick_bind_end_to_end_and_remote_launcher_ui() {
+    use axum::{
+        body::Body,
+        http::{HeaderMap, Request, StatusCode},
+        routing::{get, post},
+        Json, Router,
+    };
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    use ed25519_dalek::SigningKey;
+    use serde_json::Value;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+    use tower::ServiceExt;
+
+    crate::testenv::with_temp_data_dir("quick-bind-e2e", || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let app = App::open().await.unwrap();
+                let router = crate::control::router(app.clone());
+                let auth_header = format!("Bearer {}", app.token);
+
+                // 1. Unbound CAT account -> 400 "请先绑定 CAT 账号"
+                let resp_unbound = router
+                    .clone()
+                    .oneshot(
+                        Request::post("/api/cat-platform/bridge/quick-bind")
+                            .header("authorization", &auth_header)
+                            .header("content-type", "application/json")
+                            .body(Body::from("{}"))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp_unbound.status(), StatusCode::BAD_REQUEST);
+                let body_unbound: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(resp_unbound.into_body(), 1 << 20)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(body_unbound["error"], json!("请先绑定 CAT 账号"));
+
+                // Start mock CAT server handling /market/api/private-bridge/quick-bind and /market/api/balance
+                let signing_key = SigningKey::generate(&mut rand::rngs::OsRng);
+                let gw_pub_b64 = B64.encode(signing_key.verifying_key().to_bytes());
+                let mode = Arc::new(Mutex::new("new".to_owned()));
+                let captured = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+                let gw_origin_slot = Arc::new(Mutex::new(String::new()));
+                let hit_count = Arc::new(AtomicUsize::new(0));
+
+                let mock_router = Router::new()
+                    .route(
+                        "/market/api/private-bridge/quick-bind",
+                        post({
+                            let mode = Arc::clone(&mode);
+                            let captured = Arc::clone(&captured);
+                            let gw_origin_slot = Arc::clone(&gw_origin_slot);
+                            let hit_count = Arc::clone(&hit_count);
+                            let gw_pub_b64 = gw_pub_b64.clone();
+                            move |headers: HeaderMap, Json(payload): Json<Value>| {
+                                let mode = Arc::clone(&mode);
+                                let captured = Arc::clone(&captured);
+                                let gw_origin_slot = Arc::clone(&gw_origin_slot);
+                                let hit_count = Arc::clone(&hit_count);
+                                let gw_pub_b64 = gw_pub_b64.clone();
+                                async move {
+                                    hit_count.fetch_add(1, Ordering::SeqCst);
+                                    let auth = headers
+                                        .get("authorization")
+                                        .and_then(|v| v.to_str().ok())
+                                        .unwrap_or("")
+                                        .to_owned();
+                                    captured.lock().unwrap().push((auth, payload.clone()));
+                                    let current_mode = mode.lock().unwrap().clone();
+                                    let origin = gw_origin_slot.lock().unwrap().clone();
+                                    let ws_url = origin.replacen("http://", "ws://", 1)
+                                        + "/market/node/connect";
+                                    match current_mode.as_str() {
+                                        "new" => (
+                                            StatusCode::CREATED,
+                                            Json(json!({
+                                                "node_id": "priv-node-001",
+                                                "node_name": payload["name"].as_str().unwrap_or("MacBook Pro"),
+                                                "node_secret": "sec-one-time-001",
+                                                "gateway_public_key": gw_pub_b64,
+                                                "gateway_ws_url": ws_url,
+                                                "currency": "USD",
+                                                "owner_user_id": 77,
+                                                "reused": false
+                                            })),
+                                        ),
+                                        "reused" => (
+                                            StatusCode::OK,
+                                            Json(json!({
+                                                "node": {
+                                                    "id": "priv-node-001",
+                                                    "name": "Studio MacBook",
+                                                    "owner_user_id": 77
+                                                },
+                                                "node_secret": "sec-rotated-002",
+                                                "gateway_public_key": gw_pub_b64,
+                                                "currency": "USD",
+                                                "reused": true
+                                            })),
+                                        ),
+                                        "unauthorized" => (
+                                            StatusCode::UNAUTHORIZED,
+                                            Json(json!({ "error": "invalid api key" })),
+                                        ),
+                                        "conflict" => (
+                                            StatusCode::CONFLICT,
+                                            Json(json!({ "error": "该设备已在线，请先断开已有会话" })),
+                                        ),
+                                        "foreign_origin" => (
+                                            StatusCode::CREATED,
+                                            Json(json!({
+                                                "node_id": "priv-node-evil",
+                                                "node_secret": "sec-evil",
+                                                "gateway_public_key": gw_pub_b64,
+                                                "gateway_url": "https://evil.example.com",
+                                                "currency": "USD"
+                                            })),
+                                        ),
+                                        "forbidden_echo" => (
+                                            StatusCode::FORBIDDEN,
+                                            Json(json!({
+                                                "error": "key sk-cat-quickbind-test-key is model-restricted"
+                                            })),
+                                        ),
+                                        "bad_owner" => (
+                                            StatusCode::CREATED,
+                                            Json(json!({
+                                                "node_id": "priv-node-bad-owner",
+                                                "node_secret": "sec-bad-owner",
+                                                "gateway_public_key": gw_pub_b64,
+                                                "currency": "USD",
+                                                "owner_user_id": "not-a-number"
+                                            })),
+                                        ),
+                                        _ => (
+                                            StatusCode::INTERNAL_SERVER_ERROR,
+                                            Json(json!({ "error": "unexpected" })),
+                                        ),
+                                    }
+                                }
+                            }
+                        }),
+                    )
+                    .route(
+                        "/market/api/balance",
+                        get(|| async {
+                            Json(json!({
+                                "display_name": "chaos",
+                                "balance_usd": 4.6,
+                                "remaining_usd": 4.6,
+                                "used_usd": 1.2,
+                                "total_recharged_usd": 5.8,
+                                "currency": "USD"
+                            }))
+                        }),
+                    )
+                    .route(
+                        "/market/api/buyer/models",
+                        get(|| async {
+                            Json(json!({
+                                "allow_paid_fallback": false,
+                                "data": []
+                            }))
+                        }),
+                    );
+
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let cat_origin = format!("http://{}", listener.local_addr().unwrap());
+                *gw_origin_slot.lock().unwrap() = cat_origin.clone();
+                let server = tokio::spawn(async move {
+                    axum::serve(listener, mock_router).await.unwrap();
+                });
+
+                // Configure CAT account global key & gateway URL, and intentionally pause private bridge first.
+                let save_resp = router
+                    .clone()
+                    .oneshot(
+                        Request::put("/api/cat-relay/config")
+                            .header("authorization", &auth_header)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({
+                                    "gateway_url": cat_origin,
+                                    "api_key": "sk-cat-quickbind-test-key"
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(save_resp.status(), StatusCode::OK);
+                app.set_private_bridge_paused(true).await.unwrap();
+                assert!(app.config.read().await.private_bridge_paused);
+
+                // 2. 201 New node quick-bind
+                let resp_new = router
+                    .clone()
+                    .oneshot(
+                        Request::post("/api/cat-platform/bridge/quick-bind")
+                            .header("authorization", &auth_header)
+                            .header("content-type", "application/json")
+                            .body(Body::from(json!({ "name": "  MacBook Pro  " }).to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp_new.status(), StatusCode::OK);
+                let new_json: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(resp_new.into_body(), 1 << 20)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(new_json["ok"], json!(true));
+                assert_eq!(new_json["node_id"], json!("priv-node-001"));
+                assert_eq!(new_json["node_name"], json!("MacBook Pro"));
+                assert_eq!(new_json["gateway_url"], json!(cat_origin));
+                assert_eq!(new_json["currency"], json!("USD"));
+                assert_eq!(new_json["reused"], json!(false));
+                assert!(
+                    new_json.get("node_secret").is_none(),
+                    "quick-bind response must NEVER leak node_secret"
+                );
+                assert!(
+                    !app.config.read().await.private_bridge_paused,
+                    "quick-bind must unpause private_bridge_paused"
+                );
+                let bound_now = app.binding.read().await.clone().expect("binding must be applied");
+                assert_eq!(bound_now.node_id, "priv-node-001");
+                assert_eq!(bound_now.node_secret, "sec-one-time-001");
+                assert_eq!(bound_now.node_name.as_deref(), Some("MacBook Pro"));
+                assert_eq!(bound_now.owner_user_id, Some(77));
+                assert_eq!(bound_now.gateway_url, cat_origin);
+
+                let first_device_id = {
+                    let reqs = captured.lock().unwrap();
+                    assert_eq!(reqs.len(), 1);
+                    assert_eq!(reqs[0].0, "Bearer sk-cat-quickbind-test-key");
+                    assert_eq!(reqs[0].1["name"], json!("MacBook Pro"));
+                    assert_eq!(reqs[0].1["capacity"], json!(4));
+                    let dev_id = reqs[0].1["device_id"].as_str().unwrap().to_owned();
+                    assert!(dev_id.starts_with("mc_dev_") && dev_id.len() <= 64);
+                    dev_id
+                };
+
+                // Check /api/cat-relay/config & /api/cat-platform/account-summary expose bound_node_name + runtime_connection
+                let cfg_resp = router
+                    .clone()
+                    .oneshot(
+                        Request::get("/api/cat-relay/config")
+                            .header("authorization", &auth_header)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let cfg_json: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(cfg_resp.into_body(), 1 << 20)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(cfg_json["bound"], json!(true));
+                assert_eq!(cfg_json["bound_node_name"], json!("MacBook Pro"));
+                assert!(cfg_json["runtime_connection"].is_string());
+                assert_eq!(cfg_json["private_bridge_model_count"], json!(0));
+
+                let sum_resp = router
+                    .clone()
+                    .oneshot(
+                        Request::get("/api/cat-platform/account-summary")
+                            .header("authorization", &auth_header)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let sum_json: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(sum_resp.into_body(), 1 << 20)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(sum_json["display_name"], json!("chaos"));
+                assert_eq!(sum_json["bound_node_name"], json!("MacBook Pro"));
+                assert_eq!(sum_json["private_bridge_model_count"], json!(0));
+
+                // 3. 200 Reused node sends the EXACT SAME stable device_id and rotates secret
+                *mode.lock().unwrap() = "reused".to_owned();
+                let resp_reused = router
+                    .clone()
+                    .oneshot(
+                        Request::post("/api/cat-platform/bridge/quick-bind")
+                            .header("authorization", &auth_header)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp_reused.status(), StatusCode::OK);
+                let reused_json: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(resp_reused.into_body(), 1 << 20)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(reused_json["reused"], json!(true));
+                assert_eq!(reused_json["node_name"], json!("Studio MacBook"));
+                assert!(reused_json.get("node_secret").is_none());
+                let bound_after = app.binding.read().await.clone().unwrap();
+                assert_eq!(bound_after.node_secret, "sec-rotated-002");
+                assert_eq!(bound_after.node_name.as_deref(), Some("Studio MacBook"));
+                {
+                    let reqs = captured.lock().unwrap();
+                    assert_eq!(reqs.len(), 2);
+                    assert_eq!(reqs[1].1["device_id"].as_str(), Some(first_device_id.as_str()));
+                }
+
+                // 4. 401 Invalid API key -> 401 and keeps existing binding untouched
+                *mode.lock().unwrap() = "unauthorized".to_owned();
+                let resp_401 = router
+                    .clone()
+                    .oneshot(
+                        Request::post("/api/cat-platform/bridge/quick-bind")
+                            .header("authorization", &auth_header)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp_401.status(), StatusCode::UNAUTHORIZED);
+                let body_401: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(resp_401.into_body(), 1 << 20)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                assert!(body_401["error"].as_str().unwrap().contains("CAT API Key"));
+                assert_eq!(app.binding.read().await.as_ref().unwrap().node_secret, "sec-rotated-002");
+
+                // 5. 409 Already online -> 409 with sanitized remote message
+                *mode.lock().unwrap() = "conflict".to_owned();
+                let resp_409 = router
+                    .clone()
+                    .oneshot(
+                        Request::post("/api/cat-platform/bridge/quick-bind")
+                            .header("authorization", &auth_header)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp_409.status(), StatusCode::CONFLICT);
+                let body_409: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(resp_409.into_body(), 1 << 20)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(body_409["error"], json!("该设备已在线，请先断开已有会话"));
+
+                // 6. Foreign gateway_url in CAT response -> rejected fail-closed with 502
+                *mode.lock().unwrap() = "foreign_origin".to_owned();
+                let resp_foreign = router
+                    .clone()
+                    .oneshot(
+                        Request::post("/api/cat-platform/bridge/quick-bind")
+                            .header("authorization", &auth_header)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp_foreign.status(), StatusCode::BAD_GATEWAY);
+                assert_eq!(app.binding.read().await.as_ref().unwrap().node_id, "priv-node-001");
+
+                // 7. 403 Forbidden with echoed API key -> returns 403 and redacts echoed key
+                *mode.lock().unwrap() = "forbidden_echo".to_owned();
+                let resp_403 = router
+                    .clone()
+                    .oneshot(
+                        Request::post("/api/cat-platform/bridge/quick-bind")
+                            .header("authorization", &auth_header)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp_403.status(), StatusCode::FORBIDDEN);
+                let body_403: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(resp_403.into_body(), 1 << 20)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                let err_403 = body_403["error"].as_str().unwrap();
+                assert!(
+                    !err_403.contains("sk-cat-quickbind-test-key"),
+                    "403 response must redact echoed API key: {err_403}"
+                );
+                assert!(err_403.contains("权限受限"));
+
+                // 8. Malformed owner_user_id -> rejected fail-closed with 502 (never silently disabled)
+                *mode.lock().unwrap() = "bad_owner".to_owned();
+                let resp_bad_owner = router
+                    .clone()
+                    .oneshot(
+                        Request::post("/api/cat-platform/bridge/quick-bind")
+                            .header("authorization", &auth_header)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp_bad_owner.status(), StatusCode::BAD_GATEWAY);
+                assert_eq!(app.binding.read().await.as_ref().unwrap().node_id, "priv-node-001");
+                assert_eq!(hit_count.load(Ordering::SeqCst), 7);
+
+                server.abort();
+            });
+    });
+
+    // 7. Static WebUI invariants for Remote Access 3-state redesign & Settings General polish
+    let vm_html = include_str!("../web/vm.html");
+    let desktop_js = include_str!("../web/desktop.js");
+    let launcher_js = include_str!("../web/launcher.js");
+    assert!(vm_html.contains("id=\"host-remote-state-unbound-cat\""));
+    assert!(vm_html.contains("id=\"host-remote-state-ready\""));
+    assert!(vm_html.contains("id=\"host-remote-state-active\""));
+    assert!(vm_html.contains("id=\"host-remote-quick-bind\""));
+    assert!(vm_html.contains("id=\"host-remote-usage-card\""));
+    assert!(vm_html.contains("id=\"host-remote-manual-toggle\""));
+    assert!(vm_html.contains("前往绑定 CAT 账号"));
+    assert!(vm_html.contains("一键开启远程访问"));
+    assert!(vm_html.contains("如何在其他设备调用"));
+    assert!(vm_html.contains("在 CAT 自用模型页查看 ↗"));
+    assert!(
+        vm_html.contains(">运行位置</h2>") && !vm_html.contains("运行与节点"),
+        "Settings General must use 运行位置 instead of 运行与节点"
+    );
+    assert!(desktop_js.contains("host_bridge_quick_bind"));
+    assert!(!desktop_js.contains("window.confirm("));
+    assert!(!launcher_js.contains("join(\" · \")") && !launcher_js.contains("join(' · ')"));
 }
