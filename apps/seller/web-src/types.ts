@@ -54,6 +54,7 @@ export interface ModelcatVisuals {
   setIcon(target: Element | null, name: string): void;
   stateBadge(element: HTMLElement | null, state: string, text: string): void;
   topologyState(snapshot: NodeSnapshot | null | undefined, options?: Record<string, unknown>): void;
+  syncTopologyVisibility?(): void;
   renderCharts(snapshot: NodeSnapshot | null | undefined): void;
   flowState(id: string, state?: string, label?: string): void;
   gatewayTraffic(

@@ -662,17 +662,35 @@
     const isEmbeddedDesktop = () => typeof embedded !== "undefined" && Boolean(embedded);
     const isInDesktop = () => typeof inDesktop !== "undefined" && Boolean(inDesktop);
     const settingsPageName = () => isEmbeddedDesktop() ? "「设置」" : "「网络设置」";
-    window.setInterval(() => {
+    let cooldownTimer = 0;
+    function stopCooldownTimer() {
+      if (cooldownTimer) {
+        window.clearInterval(cooldownTimer);
+        cooldownTimer = 0;
+      }
+    }
+    function isConnectionsHostVisible() {
+      return !document.hidden && document.documentElement.dataset.windowHidden !== "true" && !list.closest("[hidden]");
+    }
+    function tickCooldownBadges() {
       const badges = list.querySelectorAll("[data-cooldown-until]");
-      if (!badges.length) return;
+      if (!badges.length) {
+        stopCooldownTimer();
+        return;
+      }
+      if (!isConnectionsHostVisible()) {
+        return;
+      }
       const nowSec = Math.floor(Date.now() / 1e3);
       let expiredAny = false;
+      let remainingCount = 0;
       for (const badge of badges) {
         const until = Number(badge.dataset.cooldownUntil);
         if (!Number.isFinite(until)) continue;
         const rem = until - nowSec;
         if (rem > 0) {
           badge.textContent = "冷却中 " + rem + "s";
+          remainingCount++;
         } else {
           badge.textContent = "可重试";
           badge.dataset.state = "pending";
@@ -680,9 +698,32 @@
           expiredAny = true;
         }
       }
+      if (remainingCount === 0) {
+        stopCooldownTimer();
+      }
       if (expiredAny) void refreshAsync().catch(() => {
       });
-    }, 1e3);
+    }
+    function syncCooldownTimer() {
+      const hasBadges = list.querySelector("[data-cooldown-until]") !== null;
+      if (!hasBadges || !isConnectionsHostVisible()) {
+        stopCooldownTimer();
+        return;
+      }
+      if (!cooldownTimer) {
+        cooldownTimer = window.setInterval(tickCooldownBadges, 1e3);
+      }
+    }
+    const handleVisibilityChange = () => {
+      if (!isConnectionsHostVisible()) {
+        stopCooldownTimer();
+      } else {
+        tickCooldownBadges();
+        syncCooldownTimer();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("modelcat-visibility", handleVisibilityChange);
     let feedbackTimer;
     function confirmChange(message) {
       window.clearTimeout(feedbackTimer);
@@ -1511,6 +1552,7 @@
       }
       list.replaceChildren(rows);
       updateModelResults();
+      syncCooldownTimer();
     }
     function rowSummary(id) {
       if (!id) return null;
@@ -3992,6 +4034,8 @@
       },
       autoRefreshCatPlatformConnections,
       onShow(opts = {}) {
+        tickCooldownBadges();
+        syncCooldownTimer();
         void autoRefreshCatPlatformConnections(opts);
       },
       showSource,

@@ -12181,3 +12181,90 @@ fn connections_empty_state_no_duplicate_primary_cta_and_bounded_desktop_quit() {
         ".launcher-proxy-inline and .launcher-proxy-pill must be borderless with transparent background"
     );
 }
+
+#[test]
+fn idle_energy_visibility_animations_and_adaptive_polling_guards() {
+    let desktop_rs = include_str!("desktop.rs");
+    let traffic_rs = include_str!("traffic.rs");
+    let gateway_rs = include_str!("gateway.rs");
+    let desktop_js = include_str!("../web/desktop.js");
+    let connections_js = include_str!("../web/connections.js");
+    let terminal_js = include_str!("../web/terminal.js");
+    let index_html = include_str!("../web/index.html");
+    let workspace_css = include_str!("../web/workspace.css");
+
+    // 1. Native desktop window emits desktop-window-visibility on focus, hide, quit, and show
+    assert!(
+        desktop_rs.contains("desktop-window-visibility")
+            && desktop_rs.contains("WindowEvent::Focused(focused)")
+            && desktop_rs.contains("emit_main_window_visibility(window.app_handle(), *focused);")
+            && desktop_rs.contains("emit_main_window_visibility(window.app_handle(), false);")
+            && desktop_rs.contains("emit_main_window_visibility(app, true);"),
+        "desktop.rs must emit desktop-window-visibility on focus/blur, hide, quit, and show"
+    );
+
+    // 2. Host shell listens for desktop-window-visibility and propagates visibility to guest
+    assert!(
+        desktop_js.contains("desktop-window-visibility")
+            && desktop_js.contains("type: \"visibility\"")
+            && desktop_js.contains("isHostVisible()"),
+        "desktop.js must listen for desktop-window-visibility, guard polls with isHostVisible(), and forward visibility to guest"
+    );
+
+    // 3. Guest index.html handles visibility message and eliminates raw aggressive setInterval polling
+    assert!(
+        index_html.contains("message?.type === 'visibility'")
+            && index_html.contains("syncWorkspaceHiddenState"),
+        "index.html must handle parent visibility messages and sync topology/timers immediately"
+    );
+    assert!(
+        !index_html.contains("setInterval(refreshActivity, 500)")
+            && !index_html.contains("setInterval(refreshTraffic, 2000)")
+            && !index_html.contains("setInterval(() => { if (token && config) refresh().catch(() => {}); }, 10000)"),
+        "index.html must not use raw unconditional 500ms/2000ms/10000ms setInterval polling"
+    );
+    assert!(
+        index_html.contains("return busy ? 750 : 4000;")
+            && index_html.contains("return (activeRequests ?? 0) > 0 ? 2000 : 5000;")
+            && index_html.contains("!document.hidden && !workspaceHidden && token && config"),
+        "index.html must back off activity/traffic/status polling when idle and pause when hidden"
+    );
+
+    // 4. CSS gates heavy stroke-dashoffset SVG repaints away from idle, keeps GPU-composited breath/orbit when visible, and stops all animations when hidden
+    assert!(
+        !workspace_css.contains("[data-topology=\"workspace\"][data-visible=\"true\"][data-activity=\"idle\"] [data-wire][data-state=\"online\"] .route-trail")
+            && workspace_css.contains("[data-topology=\"workspace\"][data-visible=\"true\"][data-workspace=\"online\"]:is([data-activity=\"warm\"], [data-activity=\"active\"])")
+            && workspace_css.contains("[data-topology=\"workspace\"][data-visible=\"true\"]:is([data-gateway=\"ok\"], [data-gateway=\"active\"]):is([data-activity=\"warm\"], [data-activity=\"active\"]) .tunnel-flow"),
+        "workspace.css must gate circuit-flow and tunnel-dash-flow stroke-dashoffset repaints to active/warm/pending states only"
+    );
+    assert!(
+        workspace_css.contains("will-change: transform;")
+            && workspace_css.contains("will-change: transform, opacity;")
+            && workspace_css.contains(":root[data-window-hidden=\"true\"] *")
+            && workspace_css.contains("animation: none !important;"),
+        "workspace.css must GPU-hint focused orbit/breath and pause all animations when window is hidden/unfocused"
+    );
+
+    // 5. Connections & terminal timers are gated by visibility and active state
+    assert!(
+        connections_js.contains("syncCooldownTimer")
+            && connections_js.contains("isConnectionsHostVisible"),
+        "connections.js must run cooldown ticks on-demand and pause when hidden"
+    );
+    assert!(
+        terminal_js.contains("shouldPollBackgroundSessions")
+            && terminal_js.contains("isWindowVisible"),
+        "terminal.js must gate background session polling by active sessions and window visibility"
+    );
+
+    // 6. Rust backend avoids 2s idle SQLite write churn and 1Hz unbound gateway wakeups
+    assert!(
+        traffic_rs.contains("IDLE_SAMPLE_INTERVAL")
+            && traffic_rs.contains("IDLE_HEARTBEAT_SECS"),
+        "traffic.rs must back off idle SQLite persistence to heartbeat interval"
+    );
+    assert!(
+        gateway_rs.contains("Duration::from_secs(30)"),
+        "gateway.rs must use longer idle wait when unbound"
+    );
+}

@@ -346,18 +346,43 @@ declare const inDesktop: boolean | undefined;
   const isInDesktop = (): boolean => typeof inDesktop !== 'undefined' && Boolean(inDesktop);
   const settingsPageName = (): string => (isEmbeddedDesktop() ? '「设置」' : '「网络设置」');
 
-  // Live 1s cooldown countdown tick
-  window.setInterval(() => {
+  // On-demand 1s cooldown countdown tick (only active while visible & cooldown badges exist)
+  let cooldownTimer = 0;
+
+  function stopCooldownTimer(): void {
+    if (cooldownTimer) {
+      window.clearInterval(cooldownTimer);
+      cooldownTimer = 0;
+    }
+  }
+
+  function isConnectionsHostVisible(): boolean {
+    return (
+      !document.hidden &&
+      document.documentElement.dataset.windowHidden !== 'true' &&
+      !list.closest('[hidden]')
+    );
+  }
+
+  function tickCooldownBadges(): void {
     const badges = list.querySelectorAll<HTMLElement>('[data-cooldown-until]');
-    if (!badges.length) return;
+    if (!badges.length) {
+      stopCooldownTimer();
+      return;
+    }
+    if (!isConnectionsHostVisible()) {
+      return;
+    }
     const nowSec = Math.floor(Date.now() / 1000);
     let expiredAny = false;
+    let remainingCount = 0;
     for (const badge of badges) {
       const until = Number(badge.dataset.cooldownUntil);
       if (!Number.isFinite(until)) continue;
       const rem = until - nowSec;
       if (rem > 0) {
         badge.textContent = '冷却中 ' + rem + 's';
+        remainingCount++;
       } else {
         badge.textContent = '可重试';
         badge.dataset.state = 'pending';
@@ -365,8 +390,33 @@ declare const inDesktop: boolean | undefined;
         expiredAny = true;
       }
     }
+    if (remainingCount === 0) {
+      stopCooldownTimer();
+    }
     if (expiredAny) void refreshAsync().catch(() => {});
-  }, 1000);
+  }
+
+  function syncCooldownTimer(): void {
+    const hasBadges = list.querySelector('[data-cooldown-until]') !== null;
+    if (!hasBadges || !isConnectionsHostVisible()) {
+      stopCooldownTimer();
+      return;
+    }
+    if (!cooldownTimer) {
+      cooldownTimer = window.setInterval(tickCooldownBadges, 1000);
+    }
+  }
+
+  const handleVisibilityChange = (): void => {
+    if (!isConnectionsHostVisible()) {
+      stopCooldownTimer();
+    } else {
+      tickCooldownBadges();
+      syncCooldownTimer();
+    }
+  };
+  document.addEventListener('visibilitychange', handleVisibilityChange);
+  window.addEventListener('modelcat-visibility', handleVisibilityChange);
 
   let feedbackTimer: number | undefined;
   function confirmChange(message: string): void {
@@ -1379,6 +1429,7 @@ declare const inDesktop: boolean | undefined;
 
     list.replaceChildren(rows);
     updateModelResults();
+    syncCooldownTimer();
   }
 
   function rowSummary(id: string | undefined): HTMLButtonElement | null {
@@ -4304,6 +4355,8 @@ declare const inDesktop: boolean | undefined;
     },
     autoRefreshCatPlatformConnections,
     onShow(opts: { force?: boolean; silent?: boolean } = {}): void {
+      tickCooldownBadges();
+      syncCooldownTimer();
       void autoRefreshCatPlatformConnections(opts);
     },
     showSource,

@@ -781,19 +781,56 @@ function skipWorkspaceArrival(): void {
     workspaceArrival?.finishEarly();
 }
 
+let hostWindowVisible = !document.hidden;
+let lastEffectiveHostVisible = hostWindowVisible;
+
+function isHostVisible(): boolean {
+    return hostWindowVisible && !document.hidden;
+}
+
+function syncHostTopologyVisibility(visible: boolean): void {
+    document.documentElement.dataset.windowHidden = visible ? 'false' : 'true';
+    document.querySelectorAll<HTMLElement>('.topology').forEach(el => {
+        if (!visible || el.closest('[hidden]')) {
+            el.dataset.visible = 'false';
+        }
+    });
+    window.modelcatVisuals?.syncTopologyVisibility?.();
+}
+
+function applyHostVisibilityChange(): void {
+    const effectiveVisible = isHostVisible();
+    if (effectiveVisible === lastEffectiveHostVisible) return;
+    lastEffectiveHostVisible = effectiveVisible;
+    syncHostTopologyVisibility(effectiveVisible);
+    if (guestReady) {
+        sendToGuest({ type: 'visibility', hidden: !effectiveVisible });
+    }
+    if (!effectiveVisible) {
+        skipWorkspaceArrival();
+        stopHostEgressPoll();
+        clearHostRemoteConnectPoll();
+        window.vmMonitor?.setVisible(false);
+    } else {
+        window.vmMonitor?.setVisible(isLegacyVm() && verified && running && !stopping && page === 'tools');
+        syncHostEgressPoll();
+        if (shouldPollHostEgress()) void pollHostEgressProfileOnce();
+        if (
+            page === 'remote'
+            && isHostCatRelayOnline()
+            && hostLocalCatBridgeState?.bound
+            && !hostLocalCatBridgeState.private_bridge_paused
+        ) {
+            scheduleHostRemoteConnectPoll(300);
+        }
+    }
+}
+
 window.addEventListener('blur', skipWorkspaceArrival);
 window.addEventListener('focus', () => {
     if (guestReady && usesGuest(page)) sendToGuest({ type: 'window-focus' });
 });
-document.addEventListener('visibilitychange', () => {
-    if (document.hidden) {
-        skipWorkspaceArrival();
-        stopHostEgressPoll();
-    } else {
-        syncHostEgressPoll();
-        if (shouldPollHostEgress()) void pollHostEgressProfileOnce();
-    }
-});
+document.addEventListener('visibilitychange', applyHostVisibilityChange);
 
 function animateWorkspaceArrival(target: WorkspaceArrivalTarget): boolean {
     const start = byId('start');
@@ -885,6 +922,7 @@ window.addEventListener('message', event => {
         sendThemeToGuest();
         sendRuntimeToGuest();
         sendEgressProfileToGuest();
+        sendToGuest({ type: 'visibility', hidden: !isHostVisible() });
         if (usesGuest(page) && message.page !== page) sendToGuest({ type: 'page', page });
         const dockingActive = dockingState === 'active';
         const moving = !dockingActive && handingOff && allowArrivalMotion && !document.hidden && document.hasFocus()
@@ -2821,7 +2859,7 @@ function stopHostEgressPoll(): void {
 
 function shouldPollHostEgress(): boolean {
     return page === 'egress'
-        && !document.hidden
+        && isHostVisible()
         && isHostCatRelayOnline()
         && Boolean(hostCatRelayState?.ready)
         && !hostCatRelayBusy;
@@ -4643,7 +4681,7 @@ function setHostRemoteStatusPill(
 
 function scheduleHostRemoteConnectPoll(delayMs = 2000): void {
     clearHostRemoteConnectPoll();
-    if (!isHostCatRelayOnline() || !hostLocalCatBridgeState?.bound || hostLocalCatBridgeState.private_bridge_paused) {
+    if (!isHostVisible() || !isHostCatRelayOnline() || !hostLocalCatBridgeState?.bound || hostLocalCatBridgeState.private_bridge_paused) {
         return;
     }
     if (page !== 'remote') return;
@@ -4651,7 +4689,7 @@ function scheduleHostRemoteConnectPoll(delayMs = 2000): void {
     const loadSeq = hostCatRelayLoadSeq;
     hostRemoteConnectPollTimer = setTimeout(() => {
         hostRemoteConnectPollTimer = 0;
-        if (!isHostCatRelayOnline() || hostCatRelayTargetKey() !== targetKey || loadSeq !== hostCatRelayLoadSeq) {
+        if (!isHostVisible() || !isHostCatRelayOnline() || hostCatRelayTargetKey() !== targetKey || loadSeq !== hostCatRelayLoadSeq) {
             return;
         }
         if (page !== 'remote') return;
@@ -6637,6 +6675,10 @@ if (tauriApi?.core?.invoke) {
     const listeners = tauriEvent
         ? Promise.all([
               tauriEvent.listen('tauri://blur', skipWorkspaceArrival),
+              tauriEvent.listen<boolean>('desktop-window-visibility', event => {
+                  hostWindowVisible = event.payload !== false;
+                  applyHostVisibilityChange();
+              }),
               tauriEvent.listen('workspace-stopping', showWorkspaceStopping),
               tauriEvent.listen<string>('workspace-start-progress', event => {
                   if (starting && !handingOff) showStartupStage(event.payload);

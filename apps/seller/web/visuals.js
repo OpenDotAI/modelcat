@@ -72,6 +72,18 @@
     }
     const topology = document.querySelector("[data-topology]");
     const workspaceDiagram = topology?.dataset.topology === "workspace";
+    let syncTopologyVisibilityImpl = null;
+    function syncTopologyVisibility() {
+      if (syncTopologyVisibilityImpl) {
+        syncTopologyVisibilityImpl();
+        return;
+      }
+      if (!topology) return;
+      const hostHidden = document.documentElement.dataset.windowHidden === "true";
+      if (document.hidden || hostHidden || topology.closest("[hidden]")) {
+        topology.dataset.visible = "false";
+      }
+    }
     const diagramWidth = 450;
     const diagramHeight = workspaceDiagram ? 226 : 248;
     const workspaceNodes = {
@@ -337,10 +349,22 @@
             ${workspaceDiagram ? topologyNode("agent", "terminal", "本机 Agent / CLI", "打开启动器") + topologyNode("cloud", "cloud", "云端 LLM", "管理云端上游连接") + topologyNode("localModel", "chip", "本地 LLM", "管理本地模型连接") + topologyNode("gateway", "tunnel", "加密隧道", "前往「远程访问本机模型」设置") + topologyNode("subscriber", "account", "本人跨端") : ["cloud", "chip", "terminal", "shield"].map(
         (symbol) => `<span class="intro-node topology-tile" data-symbol="${symbol}" aria-hidden="true">${icon(symbol)}</span>`
       ).join("")}`;
+      let topologyIntersecting = false;
+      const applyTopologyVisibility = () => {
+        if (!topology) return;
+        const hostHidden = document.documentElement.dataset.windowHidden === "true";
+        const visible = topologyIntersecting && !document.hidden && !hostHidden && !topology.closest("[hidden]");
+        topology.dataset.visible = String(visible);
+      };
       const observer = new IntersectionObserver(([entry]) => {
-        if (entry) topology.dataset.visible = String(entry.isIntersecting);
+        if (entry) {
+          topologyIntersecting = entry.isIntersecting;
+          applyTopologyVisibility();
+        }
       });
       observer.observe(topology);
+      document.addEventListener("visibilitychange", applyTopologyVisibility);
+      syncTopologyVisibilityImpl = applyTopologyVisibility;
     }
     function topologyState(input, _options) {
       if (!workspaceDiagram || !topology || !input) return;
@@ -952,6 +976,7 @@
       setIcon,
       stateBadge,
       topologyState,
+      syncTopologyVisibility,
       renderCharts,
       flowState,
       gatewayTraffic,

@@ -678,6 +678,7 @@ function initTerminal(): void {
         if (emptyEl) emptyEl.hidden = hasSessions;
         if (infoBarEl) infoBarEl.hidden = !hasSessions;
         stageEl.hidden = !hasSessions;
+        syncPolling();
     }
 
     function renderTabBar(): void {
@@ -1056,14 +1057,39 @@ function initTerminal(): void {
         if (activeSessionId) void closeSession(activeSessionId);
     });
 
-    function startPolling(): void {
-        if (pollTimer) return;
-        pollTimer = window.setInterval(() => {
-            if (api && sessionsOrder.length > 0 && !isPageVisible) {
-                void syncSessionsFromServer();
-            }
-        }, 12000);
+    function isWindowVisible(): boolean {
+        return !document.hidden && document.documentElement.dataset.windowHidden !== 'true';
     }
+
+    function stopPolling(): void {
+        if (pollTimer) {
+            window.clearInterval(pollTimer);
+            pollTimer = 0;
+        }
+    }
+
+    function shouldPollBackgroundSessions(): boolean {
+        return Boolean(api) && sessionsOrder.length > 0 && !isPageVisible && isWindowVisible();
+    }
+
+    function syncPolling(): void {
+        if (!shouldPollBackgroundSessions()) {
+            stopPolling();
+            return;
+        }
+        if (!pollTimer) {
+            pollTimer = window.setInterval(() => {
+                if (!shouldPollBackgroundSessions()) {
+                    stopPolling();
+                    return;
+                }
+                void syncSessionsFromServer();
+            }, 12000);
+        }
+    }
+
+    document.addEventListener('visibilitychange', syncPolling);
+    window.addEventListener('modelcat-visibility', syncPolling);
 
     function syncRemoteUi(): void {
         if (newShellBtn) newShellBtn.disabled = remoteMode || creatingShell;
@@ -1078,7 +1104,7 @@ function initTerminal(): void {
             api = call;
             if (typeof toast === 'function') notify = toast;
             callbacks = opts || {};
-            startPolling();
+            syncPolling();
             if (!remoteMode) {
                 void syncSessionsFromServer();
                 void refreshProxyStatus();
@@ -1096,6 +1122,7 @@ function initTerminal(): void {
         sync: syncSessionsFromServer,
         onShow(): void {
             isPageVisible = true;
+            syncPolling();
             syncRemoteUi();
             if (remoteMode) return;
             void refreshProxyStatus();
@@ -1109,6 +1136,7 @@ function initTerminal(): void {
         },
         onHide(): void {
             isPageVisible = false;
+            syncPolling();
         },
     };
 }

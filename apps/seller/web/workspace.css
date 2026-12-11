@@ -990,10 +990,11 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
 .embedded[data-workspace-arriving] .topology-panel .topology-core { visibility: hidden; }
 @media (prefers-reduced-motion: no-preference) {
     button.workspace-launch .topology-core { transition: border-color 160ms ease-out; }
-    .workspace-launch:is([data-state="idle"], [data-state="stopped"], [data-state="starting"]) .topology-core::after {
+    .workspace-launch:not([hidden])[data-visible="true"]:is([data-state="idle"], [data-state="stopped"], [data-state="starting"]) .topology-core::after {
         inset: -8%;
         border: 0;
         box-shadow: 0 0 1rem color-mix(in srgb, var(--accent) 24%, transparent);
+        will-change: transform, opacity;
         animation: circuit-core 3.8s ease-in-out infinite;
     }
     .workspace-launch[data-state="starting"] .topology-core::after {
@@ -1268,9 +1269,11 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
 }
 @media (prefers-reduced-motion: no-preference) {
     [data-topology="workspace"][data-visible="true"] .astro-ring-outer {
+        will-change: transform;
         animation: astro-orbit-cw 110s linear infinite;
     }
     [data-topology="workspace"][data-visible="true"] .astro-ring-inner {
+        will-change: transform;
         animation: astro-orbit-ccw 160s linear infinite;
     }
 }
@@ -1376,7 +1379,8 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
     fill: var(--signal);
 }
 @media (prefers-reduced-motion: no-preference) {
-    [data-topology="workspace"][data-visible="true"]:is([data-gateway="ok"], [data-gateway="active"]) .tunnel-flow {
+    [data-topology="workspace"][data-visible="true"]:is([data-gateway="ok"], [data-gateway="active"]):is([data-activity="warm"], [data-activity="active"]) .tunnel-flow,
+    [data-topology="workspace"][data-visible="true"][data-gateway="active"] .tunnel-flow {
         animation: tunnel-dash-flow 1.8s linear infinite;
     }
     [data-topology="workspace"][data-visible="true"][data-gateway="active"] .tunnel-flow {
@@ -1456,7 +1460,7 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
     opacity: .62;
 }
 [data-topology="workspace"] [data-wire][data-state="online"] .route-track {
-    opacity: .56;
+    opacity: .64;
     transition: opacity 260ms ease, stroke 260ms ease;
 }
 [data-topology="workspace"][data-activity="warm"] [data-wire][data-state="online"] .route-track {
@@ -1494,21 +1498,13 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
     [data-topology="workspace"] .topology-core {
         transition: border-color 320ms ease, box-shadow 320ms ease;
     }
+    [data-topology="workspace"][data-visible="true"][data-workspace="online"]:is([data-activity="warm"], [data-activity="active"])
+        [data-wire][data-state="online"] :is(.route-trail, .route-light),
     [data-topology="workspace"][data-visible="true"][data-workspace="online"]
-        [data-wire]:is([data-state="online"], [data-state="pending"]) :is(.route-trail, .route-light) {
+        [data-wire][data-state="pending"] :is(.route-trail, .route-light) {
         display: block;
         animation: circuit-flow var(--flow-speed, 4.8s) linear infinite;
         animation-delay: var(--phase, 0s);
-    }
-    [data-topology="workspace"][data-visible="true"][data-activity="idle"] [data-wire][data-state="online"] .route-trail {
-        stroke-width: 2.3;
-        stroke-dasharray: 9 91;
-        opacity: .48;
-    }
-    [data-topology="workspace"][data-visible="true"][data-activity="idle"] [data-wire][data-state="online"] .route-light {
-        stroke-width: 2.2;
-        stroke-dasharray: 2 98;
-        opacity: .84;
     }
     [data-topology="workspace"][data-visible="true"][data-activity="warm"] [data-wire][data-state="online"] .route-trail {
         stroke-width: 2.8;
@@ -1532,16 +1528,19 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
     }
     [data-topology="workspace"][data-visible="true"][data-workspace="online"] .topology-core::after {
         border-color: color-mix(in srgb, var(--accent) 42%, var(--horizon-amber));
+        will-change: transform, opacity;
         animation: workspace-breath 4.8s ease-in-out infinite;
     }
     [data-topology="workspace"][data-visible="true"][data-activity="warm"] .topology-core::after {
         border-color: color-mix(in srgb, var(--horizon-amber) 56%, var(--core-edge));
         box-shadow: 0 0 12px color-mix(in srgb, var(--horizon-amber) 22%, transparent);
+        will-change: transform, opacity;
         animation: workspace-breath 3s ease-in-out infinite;
     }
     [data-topology="workspace"][data-visible="true"][data-activity="active"] .topology-core::after {
         border-color: color-mix(in srgb, var(--horizon-coral) 74%, var(--horizon-amber));
         box-shadow: 0 0 18px color-mix(in srgb, var(--horizon-coral) 34%, transparent);
+        will-change: transform, opacity;
         animation: core-accretion 1.8s cubic-bezier(.22, .62, .36, 1) infinite;
     }
 }
@@ -5432,20 +5431,20 @@ input, textarea { caret-color: var(--input-focus); }
 }
 
 @media (prefers-reduced-motion: no-preference) {
-    .docking-overlay[data-docking="active"] .warp-ray {
+    .docking-overlay:not([hidden])[data-docking="active"] .warp-ray {
         animation: docking-warp-in var(--ray-dur, 2.6s) cubic-bezier(.38, .08, .62, .94) infinite;
         animation-delay: var(--ray-delay, 0s);
     }
-    .docking-overlay[data-docking="active"] .docking-ring-outer {
+    .docking-overlay:not([hidden])[data-docking="active"] .docking-ring-outer {
         animation: astro-orbit-cw 34s linear infinite;
     }
-    .docking-overlay[data-docking="active"] .docking-ring-inner {
+    .docking-overlay:not([hidden])[data-docking="active"] .docking-ring-inner {
         animation: astro-orbit-ccw 24s linear infinite;
     }
-    .docking-overlay[data-docking="active"] .docking-horizon-ring {
+    .docking-overlay:not([hidden])[data-docking="active"] .docking-horizon-ring {
         animation: astro-orbit-cw 16s linear infinite;
     }
-    .docking-overlay[data-docking="active"] .docking-horizon-glow {
+    .docking-overlay:not([hidden])[data-docking="active"] .docking-horizon-glow {
         animation: docking-horizon-pulse 3.6s ease-in-out infinite;
     }
 }
@@ -9437,6 +9436,13 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     text-overflow: ellipsis;
     white-space: nowrap;
     max-width: 100%;
+}
+
+:root[data-window-hidden="true"] *,
+:root[data-window-hidden="true"] *::before,
+:root[data-window-hidden="true"] *::after {
+    animation: none !important;
+    will-change: auto !important;
 }
 
 @media (prefers-reduced-motion: reduce) {

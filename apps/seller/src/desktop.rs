@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem, MenuItemKind, Submenu};
 use tauri::window::Color;
-use tauri::{Manager, Theme, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Emitter, Manager, Theme, WebviewUrl, WebviewWindowBuilder};
 
 static VM_MONITOR_STARTED: AtomicBool = AtomicBool::new(false);
 
@@ -40,6 +40,12 @@ fn sync_workspace_tools_menu_label(app: &tauri::AppHandle, is_legacy_vm: bool) {
     });
 }
 
+fn emit_main_window_visibility(app: &tauri::AppHandle, visible: bool) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.emit("desktop-window-visibility", visible);
+    }
+}
+
 fn show_main_window(app: &tauri::AppHandle) {
     if app.state::<Arc<LocalHostState>>().is_exiting() {
         return;
@@ -48,12 +54,14 @@ fn show_main_window(app: &tauri::AppHandle) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
+        emit_main_window_visibility(app, true);
     }
 }
 
 fn hide_all_windows_for_quit(app: &tauri::AppHandle) {
     let app_handle = app.clone();
     let _ = app.run_on_main_thread(move || {
+        emit_main_window_visibility(&app_handle, false);
         for (label, window) in app_handle.webview_windows() {
             let _ = window.hide();
             if label != "main" {
@@ -1015,6 +1023,7 @@ pub fn run() -> Result<()> {
                 let _ = window.unminimize();
                 let _ = window.show();
                 let _ = window.set_focus();
+                emit_main_window_visibility(app, true);
             }
         })
         .setup(|app| {
@@ -1088,12 +1097,16 @@ pub fn run() -> Result<()> {
                 api.prevent_close();
                 #[cfg(target_os = "macos")]
                 {
+                    emit_main_window_visibility(window.app_handle(), false);
                     let _ = window.hide();
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
                     handle_desktop_quit(window.app_handle());
                 }
+            }
+            if let tauri::WindowEvent::Focused(focused) = event {
+                emit_main_window_visibility(window.app_handle(), *focused);
             }
             if let tauri::WindowEvent::ThemeChanged(theme) = event {
                 let _ = window.set_background_color(Some(canvas_color(*theme)));

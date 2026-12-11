@@ -523,6 +523,7 @@
       if (emptyEl) emptyEl.hidden = hasSessions;
       if (infoBarEl) infoBarEl.hidden = !hasSessions;
       stageEl.hidden = !hasSessions;
+      syncPolling();
     }
     function renderTabBar() {
       if (!tabListEl) return;
@@ -869,14 +870,35 @@ ${s.cwd || ""}`;
     closeBtn?.addEventListener("click", () => {
       if (activeSessionId) void closeSession(activeSessionId);
     });
-    function startPolling() {
-      if (pollTimer) return;
-      pollTimer = window.setInterval(() => {
-        if (api && sessionsOrder.length > 0 && !isPageVisible) {
-          void syncSessionsFromServer();
-        }
-      }, 12e3);
+    function isWindowVisible() {
+      return !document.hidden && document.documentElement.dataset.windowHidden !== "true";
     }
+    function stopPolling() {
+      if (pollTimer) {
+        window.clearInterval(pollTimer);
+        pollTimer = 0;
+      }
+    }
+    function shouldPollBackgroundSessions() {
+      return Boolean(api) && sessionsOrder.length > 0 && !isPageVisible && isWindowVisible();
+    }
+    function syncPolling() {
+      if (!shouldPollBackgroundSessions()) {
+        stopPolling();
+        return;
+      }
+      if (!pollTimer) {
+        pollTimer = window.setInterval(() => {
+          if (!shouldPollBackgroundSessions()) {
+            stopPolling();
+            return;
+          }
+          void syncSessionsFromServer();
+        }, 12e3);
+      }
+    }
+    document.addEventListener("visibilitychange", syncPolling);
+    window.addEventListener("modelcat-visibility", syncPolling);
     function syncRemoteUi() {
       if (newShellBtn) newShellBtn.disabled = remoteMode || creatingShell;
       if (emptyNewShellBtn) emptyNewShellBtn.disabled = remoteMode || creatingShell;
@@ -889,7 +911,7 @@ ${s.cwd || ""}`;
         api = call;
         if (typeof toast === "function") notify = toast;
         callbacks = opts || {};
-        startPolling();
+        syncPolling();
         if (!remoteMode) {
           void syncSessionsFromServer();
           void refreshProxyStatus();
@@ -907,6 +929,7 @@ ${s.cwd || ""}`;
       sync: syncSessionsFromServer,
       onShow() {
         isPageVisible = true;
+        syncPolling();
         syncRemoteUi();
         if (remoteMode) return;
         void refreshProxyStatus();
@@ -920,6 +943,7 @@ ${s.cwd || ""}`;
       },
       onHide() {
         isPageVisible = false;
+        syncPolling();
       }
     };
   }

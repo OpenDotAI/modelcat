@@ -627,19 +627,47 @@
     allowArrivalMotion = false;
     workspaceArrival?.finishEarly();
   }
+  var hostWindowVisible = !document.hidden;
+  var lastEffectiveHostVisible = hostWindowVisible;
+  function isHostVisible() {
+    return hostWindowVisible && !document.hidden;
+  }
+  function syncHostTopologyVisibility(visible) {
+    document.documentElement.dataset.windowHidden = visible ? "false" : "true";
+    document.querySelectorAll(".topology").forEach((el) => {
+      if (!visible || el.closest("[hidden]")) {
+        el.dataset.visible = "false";
+      }
+    });
+    window.modelcatVisuals?.syncTopologyVisibility?.();
+  }
+  function applyHostVisibilityChange() {
+    const effectiveVisible = isHostVisible();
+    if (effectiveVisible === lastEffectiveHostVisible) return;
+    lastEffectiveHostVisible = effectiveVisible;
+    syncHostTopologyVisibility(effectiveVisible);
+    if (guestReady) {
+      sendToGuest({ type: "visibility", hidden: !effectiveVisible });
+    }
+    if (!effectiveVisible) {
+      skipWorkspaceArrival();
+      stopHostEgressPoll();
+      clearHostRemoteConnectPoll();
+      window.vmMonitor?.setVisible(false);
+    } else {
+      window.vmMonitor?.setVisible(isLegacyVm() && verified && running && !stopping && page === "tools");
+      syncHostEgressPoll();
+      if (shouldPollHostEgress()) void pollHostEgressProfileOnce();
+      if (page === "remote" && isHostCatRelayOnline() && hostLocalCatBridgeState?.bound && !hostLocalCatBridgeState.private_bridge_paused) {
+        scheduleHostRemoteConnectPoll(300);
+      }
+    }
+  }
   window.addEventListener("blur", skipWorkspaceArrival);
   window.addEventListener("focus", () => {
     if (guestReady && usesGuest(page)) sendToGuest({ type: "window-focus" });
   });
-  document.addEventListener("visibilitychange", () => {
-    if (document.hidden) {
-      skipWorkspaceArrival();
-      stopHostEgressPoll();
-    } else {
-      syncHostEgressPoll();
-      if (shouldPollHostEgress()) void pollHostEgressProfileOnce();
-    }
-  });
+  document.addEventListener("visibilitychange", applyHostVisibilityChange);
   function animateWorkspaceArrival(target) {
     const start = byId("start");
     const core = start?.querySelector(".topology-core");
@@ -725,6 +753,7 @@
       sendThemeToGuest();
       sendRuntimeToGuest();
       sendEgressProfileToGuest();
+      sendToGuest({ type: "visibility", hidden: !isHostVisible() });
       if (usesGuest(page) && message.page !== page) sendToGuest({ type: "page", page });
       const dockingActive = dockingState === "active";
       const moving = !dockingActive && handingOff && allowArrivalMotion && !document.hidden && document.hasFocus() && page === "overview" && Boolean(message.arrival) && animateWorkspaceArrival(message.arrival);
@@ -2538,7 +2567,7 @@
     }
   }
   function shouldPollHostEgress() {
-    return page === "egress" && !document.hidden && isHostCatRelayOnline() && Boolean(hostCatRelayState?.ready) && !hostCatRelayBusy;
+    return page === "egress" && isHostVisible() && isHostCatRelayOnline() && Boolean(hostCatRelayState?.ready) && !hostCatRelayBusy;
   }
   async function pollHostEgressProfileOnce() {
     if (hostEgressPollInFlight || !shouldPollHostEgress() || hostCatRelayLoading) return;
@@ -4179,7 +4208,7 @@
   }
   function scheduleHostRemoteConnectPoll(delayMs = 2e3) {
     clearHostRemoteConnectPoll();
-    if (!isHostCatRelayOnline() || !hostLocalCatBridgeState?.bound || hostLocalCatBridgeState.private_bridge_paused) {
+    if (!isHostVisible() || !isHostCatRelayOnline() || !hostLocalCatBridgeState?.bound || hostLocalCatBridgeState.private_bridge_paused) {
       return;
     }
     if (page !== "remote") return;
@@ -4187,7 +4216,7 @@
     const loadSeq = hostCatRelayLoadSeq;
     hostRemoteConnectPollTimer = setTimeout(() => {
       hostRemoteConnectPollTimer = 0;
-      if (!isHostCatRelayOnline() || hostCatRelayTargetKey() !== targetKey || loadSeq !== hostCatRelayLoadSeq) {
+      if (!isHostVisible() || !isHostCatRelayOnline() || hostCatRelayTargetKey() !== targetKey || loadSeq !== hostCatRelayLoadSeq) {
         return;
       }
       if (page !== "remote") return;
@@ -6016,6 +6045,10 @@
     const tauriEvent = tauriApi.event;
     const listeners = tauriEvent ? Promise.all([
       tauriEvent.listen("tauri://blur", skipWorkspaceArrival),
+      tauriEvent.listen("desktop-window-visibility", (event) => {
+        hostWindowVisible = event.payload !== false;
+        applyHostVisibilityChange();
+      }),
       tauriEvent.listen("workspace-stopping", showWorkspaceStopping),
       tauriEvent.listen("workspace-start-progress", (event) => {
         if (starting && !handingOff) showStartupStage(event.payload);

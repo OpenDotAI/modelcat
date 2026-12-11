@@ -163,6 +163,18 @@ interface ChartsRuntime {
 
     const topology = document.querySelector<HTMLElement>('[data-topology]');
     const workspaceDiagram = topology?.dataset.topology === 'workspace';
+    let syncTopologyVisibilityImpl: (() => void) | null = null;
+    function syncTopologyVisibility(): void {
+        if (syncTopologyVisibilityImpl) {
+            syncTopologyVisibilityImpl();
+            return;
+        }
+        if (!topology) return;
+        const hostHidden = document.documentElement.dataset.windowHidden === 'true';
+        if (document.hidden || hostHidden || topology.closest('[hidden]')) {
+            topology.dataset.visible = 'false';
+        }
+    }
     const diagramWidth = 450;
     const diagramHeight = workspaceDiagram ? 226 : 248;
     const workspaceNodes: Record<string, readonly [number, number]> = {
@@ -486,10 +498,23 @@ interface ChartsRuntime {
                           )
                           .join('')
             }`;
+        let topologyIntersecting = false;
+        const applyTopologyVisibility = (): void => {
+            if (!topology) return;
+            const hostHidden = document.documentElement.dataset.windowHidden === 'true';
+            const visible =
+                topologyIntersecting && !document.hidden && !hostHidden && !topology.closest('[hidden]');
+            topology.dataset.visible = String(visible);
+        };
         const observer = new IntersectionObserver(([entry]) => {
-            if (entry) topology.dataset.visible = String(entry.isIntersecting);
+            if (entry) {
+                topologyIntersecting = entry.isIntersecting;
+                applyTopologyVisibility();
+            }
         });
         observer.observe(topology);
+        document.addEventListener('visibilitychange', applyTopologyVisibility);
+        syncTopologyVisibilityImpl = applyTopologyVisibility;
     }
 
     function topologyState(
@@ -1207,6 +1232,7 @@ interface ChartsRuntime {
         setIcon,
         stateBadge,
         topologyState,
+        syncTopologyVisibility,
         renderCharts,
         flowState,
         gatewayTraffic,

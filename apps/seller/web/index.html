@@ -1334,6 +1334,8 @@ const pageParams = new URLSearchParams(location.search);
 const inDesktop = pageParams.get('desktop') === '1';
 const embedded = inDesktop && pageParams.get('embedded') === '1' && parent !== window;
 let reportedReady = false;
+let workspaceRouteHidden = false;
+let hostWindowHidden = false;
 let workspaceHidden = false;
 let currentPage;
 let softwareUpdateReport = null;
@@ -1995,6 +1997,8 @@ async function refresh() {
     window.modelcatVisuals.renderCharts(s);
     syncWarmupPlacement(s);
     renderWarmupCard(s);
+    if (!activityPollTimer && !activityPending && shouldPollActivity()) scheduleActivityPoll();
+    if (!trafficPollTimer && !statsPending && shouldPollTraffic()) scheduleTrafficPoll();
 
     if (configEditBase === null && !configEditSaving) $('#config-json').value = JSON.stringify(config, null, 2);
     if (!settingsDirty && !settingsSaving) {
@@ -2190,8 +2194,41 @@ function currentRange() {
     return $('input[name="traffic-range"]:checked').value;
 }
 
+let trafficPollTimer = 0;
+
+function shouldPollTraffic() {
+    return Boolean(token)
+        && currentPage === 'overview'
+        && !document.hidden
+        && !workspaceHidden;
+}
+
+function stopTrafficPoll() {
+    if (trafficPollTimer) {
+        clearTimeout(trafficPollTimer);
+        trafficPollTimer = 0;
+    }
+}
+
+function nextTrafficPollDelay() {
+    return (activeRequests ?? 0) > 0 ? 2000 : 5000;
+}
+
+function scheduleTrafficPoll(delayMs) {
+    stopTrafficPoll();
+    if (!shouldPollTraffic()) return;
+    const delay = typeof delayMs === 'number' ? delayMs : nextTrafficPollDelay();
+    trafficPollTimer = setTimeout(() => {
+        trafficPollTimer = 0;
+        void refreshTraffic();
+    }, delay);
+}
+
 async function refreshTraffic() {
-    if (!token || currentPage !== 'overview' || document.hidden) return;
+    if (!token || currentPage !== 'overview' || document.hidden || workspaceHidden) {
+        stopTrafficPoll();
+        return;
+    }
     const range = currentRange();
     const tokens = $('input[name="usage-view"]:checked').value === 'tokens';
     const path = (tokens ? '/api/token-usage/' : '/api/traffic/') + range;
@@ -2233,11 +2270,10 @@ async function refreshTraffic() {
     } finally {
         clearTimeout(timeout);
         if (statsPending === controller) statsPending = null;
+        scheduleTrafficPoll();
     }
 }
 $('.usage-tabs').onchange = $('.traffic-ranges').onchange = refreshTraffic;
-document.addEventListener('visibilitychange', refreshTraffic);
-setInterval(refreshTraffic, 2000);
 
 function parseBindingCertificateJson(rawText) {
     const trimmed = String(rawText || '').trim();
@@ -4877,6 +4913,8 @@ function showPage(tab, focus = false, fromHost = false, traceReturn = false) {
     currentPage = tab;
 
     document.querySelectorAll('[data-tab-pane]').forEach(pane => pane.hidden = pane.dataset.tabPane !== tab);
+    window.modelcatVisuals?.syncTopologyVisibility?.();
+    if (tab !== 'overview') stopTrafficPoll();
     syncWarmupPlacement(nodeSnapshot);
     $('#connection').hidden = tab !== 'overview';
     if (nodeSnapshot) renderWorkspaceRuntime();
@@ -4946,12 +4984,53 @@ function showPage(tab, focus = false, fromHost = false, traceReturn = false) {
         void loadCatRelaySettings(true, { silent: Boolean(catEgressProfile) });
         if (!embedded) void loadSoftwareUpdateStatus(false);
     }
-    if (tab === 'overview' || tab === 'models' || tab === 'local' || tab === 'requests') void refreshActivity();
+    if (tab === 'overview' || tab === 'models' || tab === 'local' || tab === 'requests') {
+        void refreshActivity();
+    } else {
+        stopActivityPoll();
+    }
+}
+
+let activityPollTimer = 0;
+
+function shouldPollActivity() {
+    return !document.hidden
+        && !workspaceHidden
+        && Boolean(nodeSnapshot)
+        && (currentPage === 'overview' || currentPage === 'models' || currentPage === 'local' || currentPage === 'requests');
+}
+
+function stopActivityPoll() {
+    if (activityPollTimer) {
+        clearTimeout(activityPollTimer);
+        activityPollTimer = 0;
+    }
+}
+
+function nextActivityPollDelay() {
+    const conn = nodeSnapshot?.runtime?.connection;
+    const busy = (activeRequests ?? 0) > 0
+        || conn === 'connecting'
+        || conn === 'reconnecting';
+    return busy ? 750 : 4000;
+}
+
+function scheduleActivityPoll(delayMs) {
+    stopActivityPoll();
+    if (!shouldPollActivity()) return;
+    const delay = typeof delayMs === 'number' ? delayMs : nextActivityPollDelay();
+    activityPollTimer = setTimeout(() => {
+        activityPollTimer = 0;
+        void refreshActivity();
+    }, delay);
 }
 
 async function refreshActivity() {
     const visible = !document.hidden && !workspaceHidden && (!document.querySelector('.overview').hidden || currentPage === 'models' || currentPage === 'local' || currentPage === 'requests');
-    if (!visible || !nodeSnapshot || activityPending) return;
+    if (!visible || !nodeSnapshot || activityPending) {
+        if (!visible) stopActivityPoll();
+        return;
+    }
     activityPending = true;
     try {
         const snapshot = nodeSnapshot;
@@ -4977,9 +5056,9 @@ async function refreshActivity() {
         if (nodeSnapshot) renderWorkspaceRuntime();
     } finally {
         activityPending = false;
+        scheduleActivityPoll();
     }
 }
-setInterval(refreshActivity, 500);
 
 function openEgressPage() {
     window.modelcatHistory?.dismissDetail?.();
@@ -5468,7 +5547,45 @@ if (token) {
         }, 3000);
     }
 }
-setInterval(() => { if (token && config) refresh().catch(() => {}); }, 10000);
+setInterval(() => {
+    if (!document.hidden && !workspaceHidden && token && config) {
+        refresh().catch(() => {});
+    }
+}, 15000);
+
+function syncWorkspaceHiddenState(triggerRefreshOnShow = false) {
+    const wasEffectiveHidden = document.documentElement.dataset.windowHidden === 'true' || workspaceHidden;
+    workspaceHidden = workspaceRouteHidden || hostWindowHidden;
+    const effectiveHidden = document.hidden || workspaceHidden;
+    document.documentElement.dataset.windowHidden = effectiveHidden ? 'true' : 'false';
+    document.querySelectorAll('.topology').forEach(el => {
+        if (effectiveHidden || el.closest('[hidden]')) {
+            el.setAttribute('data-visible', 'false');
+        }
+    });
+    window.modelcatVisuals?.syncTopologyVisibility?.();
+    window.dispatchEvent(new Event('modelcat-visibility'));
+    if (effectiveHidden) {
+        stopActivityPoll();
+        stopTrafficPoll();
+        stopCatEgressPoll();
+    } else {
+        const resumed = wasEffectiveHidden && triggerRefreshOnShow;
+        if (resumed) {
+            if (token && config) void refresh().catch(() => {});
+            if (currentPage === 'overview') void refreshTraffic();
+            if (currentPage === 'overview' || currentPage === 'models' || currentPage === 'local' || currentPage === 'requests') {
+                void refreshActivity();
+            }
+            triggerCatAutoRefreshIfActive();
+        } else {
+            scheduleActivityPoll();
+            scheduleTrafficPoll();
+        }
+        syncCatEgressPoll();
+        if (resumed && shouldPollCatEgress()) void pollCatEgressProfileOnce();
+    }
+}
 
 function isCatAutoRefreshTabActive() {
     return Boolean(token)
@@ -5482,13 +5599,7 @@ function triggerCatAutoRefreshIfActive() {
 }
 window.addEventListener('focus', triggerCatAutoRefreshIfActive);
 document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') {
-        triggerCatAutoRefreshIfActive();
-        syncCatEgressPoll();
-        if (shouldPollCatEgress()) void pollCatEgressProfileOnce();
-    } else {
-        stopCatEgressPoll();
-    }
+    syncWorkspaceHiddenState(document.visibilityState === 'visible');
 });
 setInterval(triggerCatAutoRefreshIfActive, 60_000);
 
@@ -5496,16 +5607,20 @@ if (embedded) {
     window.addEventListener('message', event => {
         if (event.source !== parent || !['tauri://localhost', 'null'].includes(event.origin)) return;
         const message = event.data;
-        if (message?.type === 'arrival-complete') {
-            workspaceHidden = false;
+        if (message?.type === 'visibility') {
+            hostWindowHidden = Boolean(message.hidden);
+            syncWorkspaceHiddenState(!hostWindowHidden);
+        } else if (message?.type === 'arrival-complete') {
+            workspaceRouteHidden = false;
+            syncWorkspaceHiddenState(false);
             document.body.removeAttribute('data-workspace-arriving');
             parent.postMessage({ type: 'arrival-visible' }, '*');
             if (message.focus && currentPage === 'overview') $('#page-title').focus({ preventScroll: true });
             triggerCatAutoRefreshIfActive();
             syncCatEgressPoll();
         } else if (message?.type === 'workspace-hidden') {
-            workspaceHidden = true;
-            stopCatEgressPoll();
+            workspaceRouteHidden = true;
+            syncWorkspaceHiddenState(false);
             maskLocalKey();
             setUnlockTokenVisible(false);
             setCatRelayKeyVisible(false);
@@ -5558,7 +5673,8 @@ if (embedded) {
             }
         } else if (message?.type === 'page') {
             const wasHidden = workspaceHidden;
-            workspaceHidden = false;
+            workspaceRouteHidden = false;
+            syncWorkspaceHiddenState(false);
             const resolvedId = navigation.resolvePageId ? navigation.resolvePageId(message.page, 'overview') : message.page;
             const destination = navigation.pageFor(resolvedId);
             if (destination?.id === 'overview' || (destination && !destination.host)) {
