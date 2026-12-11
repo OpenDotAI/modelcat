@@ -3,7 +3,7 @@ import type { NavPage } from '../types';
 export type DockingState = 'idle' | 'active' | 'settling';
 export type DockingScope = 'stage' | 'window';
 export type TargetModeKind = 'local_host' | 'remote_vps' | 'legacy_vm';
-export type SettingsTab = 'cat' | 'network' | 'general' | 'update';
+export type SettingsTab = 'cat' | 'general' | 'update';
 export type AppearanceMode = 'system' | 'light' | 'dark';
 export type HostProxyMode = 'auto' | 'off' | 'custom';
 export type RefreshButtonState = 'idle' | 'spinning' | 'done' | 'error';

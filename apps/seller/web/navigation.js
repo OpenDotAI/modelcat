@@ -23,9 +23,10 @@
       { id: "terminal", group: "models", label: "终端", icon: "terminal" },
       { id: "tools", group: "models", label: "工具管理", icon: "tools", host: true, legacyVmOnly: true },
       { id: "egress", group: "network", label: "防封专线", icon: "shield", host: desktop },
+      { id: "remote", group: "network", label: "远程访问", icon: "network", host: desktop },
       { id: "account", group: "", label: "账号", icon: "account", host: true, footer: true, legacyVmOnly: true },
       { id: "settings", group: "", label: "设置", icon: "settings", host: true, footer: true },
-      { id: "network", group: "", label: "网络设置", icon: "network", footer: true }
+      { id: "network", group: "", label: "设置", icon: "settings", footer: true }
     ];
     const logo = document.createElement("img");
     logo.src = "modelcat.svg";
@@ -40,6 +41,7 @@
     const footer = document.createElement("nav");
     footer.className = "sidebar-footer";
     footer.setAttribute("aria-label", desktop ? "账号与设置" : "设置");
+    if (host) footer.dataset.compactFooter = "true";
     const groupEntries = [
       ["run", "运行"],
       ["models", "模型与工具"],
@@ -62,6 +64,8 @@
     for (const page of pages) {
       if (!desktop && page.host || desktop && page.id === "network") continue;
       if (host && page.id === "settings") {
+        const footerRow = document.createElement("div");
+        footerRow.className = "sidebar-footer-row";
         const catPill = document.createElement("button");
         catPill.type = "button";
         catPill.id = "sidebar-cat-pill";
@@ -70,17 +74,43 @@
         catPill.dataset.interactive = "true";
         catPill.title = "CAT 账号未绑定，点击前往绑定";
         catPill.setAttribute("aria-label", "CAT 账号未绑定，点击前往绑定");
+        const avatar = document.createElement("span");
+        avatar.className = "sidebar-cat-avatar";
+        avatar.setAttribute("aria-hidden", "true");
+        const monogram = document.createElement("span");
+        monogram.className = "sidebar-cat-monogram";
+        monogram.textContent = "C";
         const dot = document.createElement("span");
         dot.className = "sidebar-cat-dot";
         dot.setAttribute("aria-hidden", "true");
+        avatar.append(monogram, dot);
+        const meta = document.createElement("span");
+        meta.className = "sidebar-cat-meta";
         const label = document.createElement("span");
         label.className = "sidebar-cat-label";
-        label.textContent = "CAT 账号";
+        label.textContent = "CAT";
         const value = document.createElement("span");
         value.className = "sidebar-cat-value";
-        value.textContent = "去绑定 →";
-        catPill.append(dot, label, value);
-        footer.append(catPill);
+        value.textContent = "未绑定";
+        meta.append(label, value);
+        catPill.append(avatar, meta);
+        const settingsBtn = document.createElement("button");
+        settingsBtn.type = "button";
+        settingsBtn.className = "sidebar-entry sidebar-settings-btn";
+        settingsBtn.dataset.icon = page.icon;
+        settingsBtn.dataset.navId = page.id;
+        settingsBtn.dataset.page = page.id;
+        settingsBtn.setAttribute("aria-label", page.label);
+        settingsBtn.title = page.label;
+        const updateDot = document.createElement("span");
+        updateDot.className = "sidebar-update-dot";
+        updateDot.setAttribute("aria-hidden", "true");
+        updateDot.hidden = true;
+        settingsBtn.append(updateDot);
+        footerRow.append(catPill, settingsBtn);
+        footer.append(footerRow);
+        controls.set(page.id, settingsBtn);
+        continue;
       }
       const forwardsToHost = !host && Boolean(page.host) && page.id !== "overview";
       let control;

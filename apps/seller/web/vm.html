@@ -188,27 +188,83 @@
         </div>
     </section>
 </div>
+<div id="remote" hidden>
+    <div id="host-remote-offline" class="host-cat-offline-bar" hidden>
+        <span class="muted">工作区未启动，启动后可管理节点绑定与远程访问</span>
+        <button type="button" id="host-remote-start-btn" class="primary" data-icon="play">启动工作区</button>
+    </div>
+
+    <section class="desktop-panel preference-group settings-section settings-bridge-card" id="host-cat-bridge-card" data-offline="true" aria-labelledby="host-cat-bridge-title">
+        <div class="section-toolbar settings-section-toolbar">
+            <div class="settings-title-group">
+                <h2 class="section-title settings-section-title" id="host-cat-bridge-title">远程访问本机模型</h2>
+                <output id="host-remote-access-badge" class="egress-seat-pill" data-tone="idle">未绑定</output>
+                <span class="inline-info-tip" id="host-remote-access-info-tip" tabindex="0" role="button" data-tooltip="将本机模型映射到你的 CAT 账号，在其他设备远程调用自己本机的模型，不扣 CAT 余额" aria-label="将本机模型映射到你的 CAT 账号，在其他设备远程调用自己本机的模型，不扣 CAT 余额">
+                    <svg class="inline-info-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true" focusable="false">
+                        <circle cx="8" cy="8" r="6.5" stroke="currentColor" stroke-width="1.35"></circle>
+                        <circle cx="8" cy="5.1" r=".85" fill="currentColor"></circle>
+                        <path d="M8 7.4v3.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"></path>
+                    </svg>
+                </span>
+            </div>
+        </div>
+        <div class="settings-bridge-row" id="host-private-bridge-row" hidden>
+            <div class="cat-account-row-main">
+                <span class="settings-row-label">允许其他设备远程调用</span>
+                <small id="host-private-bridge-summary" class="field-hint">已就绪</small>
+            </div>
+            <div class="cat-account-row-actions">
+                <label class="cat-account-switch-label" for="host-private-bridge-toggle">
+                    <input id="host-private-bridge-toggle" type="checkbox" switch role="switch" aria-label="允许其他设备远程调用" disabled>
+                </label>
+            </div>
+        </div>
+        <hr id="host-private-bridge-divider" class="settings-divider" hidden>
+        <div class="settings-bridge-row" id="host-node-binding-row">
+            <div class="cat-account-row-main">
+                <span id="host-node-binding-status" class="host-binding-summary-text">绑定 CAT 节点后，可在其他设备通过你的 CAT 账号远程调用本机模型</span>
+            </div>
+            <div class="cat-account-row-actions">
+                <input type="file" id="host-node-binding-file" accept="application/json,.json" hidden>
+                <button type="button" id="host-node-binding-import" class="quiet-button" data-icon="folder" disabled>导入绑定文件</button>
+                <button type="button" id="host-node-binding-paste-btn" class="quiet-button" data-icon="link" disabled>粘贴绑定配置</button>
+                <button type="button" id="host-node-binding-rebind-toggle" class="quiet-button" aria-expanded="false" hidden>更换节点…</button>
+                <button type="button" id="host-node-binding-unbind" class="quiet-button cat-unbind-button" hidden disabled>解绑节点</button>
+            </div>
+            <p id="host-node-binding-unbind-hint" class="cat-binding-preview-line cat-unbind-hint" role="status" hidden></p>
+            <div id="host-node-binding-panel" class="cat-binding-inline-panel" hidden>
+                <textarea id="host-node-binding-textarea" class="cat-binding-textarea" placeholder="粘贴从 CAT 控制台复制的节点绑定 JSON…" spellcheck="false" autocomplete="off" hidden></textarea>
+                <p id="host-node-binding-preview" class="cat-binding-preview-line" role="status"></p>
+                <div class="controls">
+                    <button type="button" id="host-node-binding-confirm" class="primary" data-icon="link" disabled>确认绑定</button>
+                    <button type="button" id="host-node-binding-cancel" class="quiet-button">取消</button>
+                </div>
+            </div>
+        </div>
+        <p id="host-cat-account-status" class="cat-account-status-line" role="status" hidden></p>
+    </section>
+</div>
 <div id="settings" hidden>
     <div id="settings-tabs" class="settings-tabs" role="tablist" aria-label="设置分类">
         <button type="button" id="settings-tab-cat" class="settings-tab" role="tab" data-settings-tab="cat" aria-selected="true" aria-controls="settings-panel-cat" tabindex="0">CAT 账号</button>
-        <button type="button" id="settings-tab-network" class="settings-tab" role="tab" data-settings-tab="network" aria-selected="false" aria-controls="settings-panel-network" tabindex="-1">网络与代理</button>
-        <button type="button" id="settings-tab-general" class="settings-tab" role="tab" data-settings-tab="general" aria-selected="false" aria-controls="settings-panel-general" tabindex="-1">通用与运行</button>
+        <button type="button" id="settings-tab-general" class="settings-tab" role="tab" data-settings-tab="general" aria-selected="false" aria-controls="settings-panel-general" tabindex="-1">通用</button>
         <button type="button" id="settings-tab-update" class="settings-tab" role="tab" data-settings-tab="update" aria-selected="false" aria-controls="settings-panel-update" tabindex="-1">软件更新</button>
     </div>
 
     <div id="host-cat-relay-offline" class="host-cat-offline-bar" hidden>
-        <span class="muted">工作区未启动，启动后可配置 CAT 账号、远程访问与默认上游代理</span>
+        <span class="muted">工作区未启动，启动后可配置 CAT 账号与默认上游代理</span>
         <button type="button" id="host-cat-relay-start-btn" class="primary" data-icon="play">启动工作区</button>
     </div>
 
     <!-- Tab 1: CAT 账号 (Default) -->
     <div id="settings-panel-cat" class="settings-tab-panel" role="tabpanel" data-settings-panel="cat" aria-labelledby="settings-tab-cat">
-        <!-- Card 1: CAT 网关与 API Key -->
+        <!-- Card 1: CAT API Key -->
         <section class="desktop-panel preference-group settings-section" id="host-cat-relay-panel" aria-labelledby="host-cat-relay-title">
             <div class="section-toolbar settings-section-toolbar">
                 <div class="settings-title-group">
-                    <h2 class="section-title settings-section-title" id="host-cat-relay-title">CAT 网关与 API Key</h2>
+                    <h2 class="section-title settings-section-title" id="host-cat-relay-title">CAT API Key</h2>
                     <output id="host-cat-relay-status-badge" class="state-badge" data-state="idle">正在检查</output>
+                    <code id="host-cat-relay-key-mask" class="settings-inline-code" hidden></code>
                 </div>
             </div>
             <div id="host-cat-relay-ready-bar" class="host-cat-ready-bar" hidden>
@@ -307,92 +363,7 @@
         </section>
     </div>
 
-    <!-- Tab 2: 网络与代理 -->
-    <div id="settings-panel-network" class="settings-tab-panel" role="tabpanel" data-settings-panel="network" aria-labelledby="settings-tab-network" hidden>
-        <!-- Card 1: 远程访问本机模型 -->
-        <section class="desktop-panel preference-group settings-section settings-bridge-card" id="host-cat-bridge-card" data-offline="true" aria-labelledby="host-cat-bridge-title">
-            <div class="section-toolbar settings-section-toolbar">
-                <div class="settings-title-group">
-                    <h2 class="section-title settings-section-title" id="host-cat-bridge-title">远程访问本机模型</h2>
-                    <output id="host-remote-access-badge" class="egress-seat-pill" data-tone="idle">未绑定</output>
-                    <span class="inline-info-tip" id="host-remote-access-info-tip" tabindex="0" role="button" data-tooltip="将本机模型映射到你的 CAT 账号，在其他设备远程调用自己本机的模型，不扣 CAT 余额" aria-label="将本机模型映射到你的 CAT 账号，在其他设备远程调用自己本机的模型，不扣 CAT 余额">
-                        <svg class="inline-info-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true" focusable="false">
-                            <circle cx="8" cy="8" r="6.5" stroke="currentColor" stroke-width="1.35"></circle>
-                            <circle cx="8" cy="5.1" r=".85" fill="currentColor"></circle>
-                            <path d="M8 7.4v3.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"></path>
-                        </svg>
-                    </span>
-                </div>
-            </div>
-            <div class="settings-bridge-row" id="host-private-bridge-row" hidden>
-                <div class="cat-account-row-main">
-                    <span class="settings-row-label">允许其他设备远程调用</span>
-                    <small id="host-private-bridge-summary" class="field-hint">已就绪</small>
-                </div>
-                <div class="cat-account-row-actions">
-                    <label class="cat-account-switch-label" for="host-private-bridge-toggle">
-                        <input id="host-private-bridge-toggle" type="checkbox" switch role="switch" aria-label="允许其他设备远程调用" disabled>
-                    </label>
-                </div>
-            </div>
-            <hr id="host-private-bridge-divider" class="settings-divider" hidden>
-            <div class="settings-bridge-row" id="host-node-binding-row">
-                <div class="cat-account-row-main">
-                    <span id="host-node-binding-status" class="host-binding-summary-text">绑定 CAT 节点后，可在其他设备远程调用本机模型</span>
-                </div>
-                <div class="cat-account-row-actions">
-                    <input type="file" id="host-node-binding-file" accept="application/json,.json" hidden>
-                    <button type="button" id="host-node-binding-import" class="quiet-button" data-icon="folder" disabled>导入绑定文件</button>
-                    <button type="button" id="host-node-binding-paste-btn" class="quiet-button" data-icon="link" disabled>粘贴绑定配置</button>
-                    <button type="button" id="host-node-binding-rebind-toggle" class="quiet-button" aria-expanded="false" hidden>更换节点…</button>
-                    <button type="button" id="host-node-binding-unbind" class="quiet-button cat-unbind-button" hidden disabled>解绑节点</button>
-                </div>
-                <p id="host-node-binding-unbind-hint" class="cat-binding-preview-line cat-unbind-hint" role="status" hidden></p>
-                <div id="host-node-binding-panel" class="cat-binding-inline-panel" hidden>
-                    <textarea id="host-node-binding-textarea" class="cat-binding-textarea" placeholder="粘贴从 CAT 控制台复制的节点绑定 JSON…" spellcheck="false" autocomplete="off" hidden></textarea>
-                    <p id="host-node-binding-preview" class="cat-binding-preview-line" role="status"></p>
-                    <div class="controls">
-                        <button type="button" id="host-node-binding-confirm" class="primary" data-icon="link" disabled>确认绑定</button>
-                        <button type="button" id="host-node-binding-cancel" class="quiet-button">取消</button>
-                    </div>
-                </div>
-            </div>
-            <p id="host-cat-account-status" class="cat-account-status-line" role="status" hidden></p>
-        </section>
-
-        <!-- Card 3: 默认上游代理 -->
-        <section class="desktop-panel preference-group settings-section" id="host-upstream-proxy-panel" aria-labelledby="host-upstream-proxy-title">
-            <h2 class="section-title settings-section-title" id="host-upstream-proxy-title">默认上游代理</h2>
-            <form id="host-upstream-proxy-form" class="settings-inline-form">
-                <div class="settings-row">
-                    <div class="settings-row-meta">
-                        <span class="settings-row-label" id="host-upstream-proxy-mode-label">代理模式</span>
-                        <small id="host-upstream-proxy-hint" class="field-hint">供「跟随系统」账号与自动更新使用，默认自动检测系统代理</small>
-                    </div>
-                    <div class="settings-inline-control settings-inline-proxy-mode">
-                        <div class="segments host-proxy-segments" id="host-upstream-proxy-mode" role="group" aria-labelledby="host-upstream-proxy-mode-label">
-                            <button type="button" data-proxy-mode="auto" aria-pressed="true" disabled>自动检测</button>
-                            <button type="button" data-proxy-mode="off" aria-pressed="false" disabled>直连</button>
-                            <button type="button" data-proxy-mode="custom" aria-pressed="false" disabled>自定义</button>
-                        </div>
-                        <button type="submit" id="host-upstream-proxy-save" class="primary" disabled><span class="btn-label">保存</span></button>
-                    </div>
-                </div>
-                <div id="host-upstream-proxy-custom-row" class="host-proxy-custom-row" hidden>
-                    <label for="host-upstream-proxy" class="sr-only">自定义代理地址</label>
-                    <input id="host-upstream-proxy" type="text" placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" aria-describedby="host-upstream-proxy-hint" autocomplete="off" autocapitalize="none" spellcheck="false" disabled>
-                </div>
-                <p id="host-upstream-proxy-status" class="cat-save-status settings-inline-status" role="status"></p>
-            </form>
-        </section>
-
-        <div class="settings-egress-redirect" id="settings-egress-redirect">
-            <span class="settings-egress-redirect-text">AI 防封专线已独立至左侧「防封专线」菜单</span>
-            <button type="button" id="settings-goto-egress" class="egress-inline-link">前往防封专线 →</button>
-        </div>
-    </div>
-
-    <!-- Tab 3: 通用与运行 -->
+    <!-- Tab 2: 通用 -->
     <div id="settings-panel-general" class="settings-tab-panel" role="tabpanel" data-settings-panel="general" aria-labelledby="settings-tab-general" hidden>
         <!-- Card 1: 外观 -->
         <section class="desktop-panel preference-group settings-section" id="host-general-panel" aria-labelledby="host-general-title">
@@ -419,10 +390,11 @@
                     <div class="runtime-summary-head">
                         <span class="settings-row-label">运行位置</span>
                         <output id="target-mode-badge" class="state-badge" data-state="idle">本机模式</output>
+                        <code id="target-mode-endpoint" class="settings-inline-code" hidden></code>
                     </div>
                     <small id="target-mode-caption" class="field-hint">本地模型网关运行在此 Mac 上</small>
                 </div>
-                <button type="button" id="target-mode-toggle" class="runtime-toggle-btn" aria-expanded="false" aria-controls="target-mode-editor">修改端口 / 切换远程节点</button>
+                <button type="button" id="target-mode-toggle" class="runtime-toggle-btn" aria-expanded="false" aria-controls="target-mode-editor">编辑</button>
             </div>
             <div id="target-mode-editor" class="target-mode-editor" hidden>
                 <form id="target-mode-form">
@@ -478,6 +450,32 @@
             </form>
         </section>
 
+        <!-- Card 3: 默认上游代理 -->
+        <section class="desktop-panel preference-group settings-section" id="host-upstream-proxy-panel" aria-labelledby="host-upstream-proxy-title">
+            <h2 class="section-title settings-section-title" id="host-upstream-proxy-title">默认上游代理</h2>
+            <form id="host-upstream-proxy-form" class="settings-inline-form">
+                <div class="settings-row">
+                    <div class="settings-row-meta">
+                        <span class="settings-row-label" id="host-upstream-proxy-mode-label">代理模式</span>
+                        <small id="host-upstream-proxy-hint" class="field-hint">供「跟随系统」账号与自动更新使用，默认自动检测系统代理</small>
+                    </div>
+                    <div class="settings-inline-control settings-inline-proxy-mode">
+                        <div class="segments host-proxy-segments" id="host-upstream-proxy-mode" role="group" aria-labelledby="host-upstream-proxy-mode-label">
+                            <button type="button" data-proxy-mode="auto" aria-pressed="true" disabled>自动检测</button>
+                            <button type="button" data-proxy-mode="off" aria-pressed="false" disabled>直连</button>
+                            <button type="button" data-proxy-mode="custom" aria-pressed="false" disabled>自定义</button>
+                        </div>
+                        <button type="submit" id="host-upstream-proxy-save" class="primary" disabled><span class="btn-label">保存</span></button>
+                    </div>
+                </div>
+                <div id="host-upstream-proxy-custom-row" class="host-proxy-custom-row" hidden>
+                    <label for="host-upstream-proxy" class="sr-only">自定义代理地址</label>
+                    <input id="host-upstream-proxy" type="text" placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" aria-describedby="host-upstream-proxy-hint" autocomplete="off" autocapitalize="none" spellcheck="false" disabled>
+                </div>
+                <p id="host-upstream-proxy-status" class="cat-save-status settings-inline-status" role="status"></p>
+            </form>
+        </section>
+
         <section class="desktop-panel preference-group" data-legacy-vm-only hidden>
             <h2 class="section-title" data-icon="folder">工作区存储</h2>
             <div class="pref-line"><div><strong>存储目录</strong><code id="path-label">正在读取</code>
@@ -494,7 +492,7 @@
             <button type="button" id="exit-retry" hidden>重新读取运行偏好</button>
         </section>
 
-        <!-- Card 3: 高级设置 -->
+        <!-- Card 4: 高级设置 -->
         <details class="desktop-panel preference-group settings-advanced" id="host-advanced-panel">
             <summary class="settings-advanced-summary">
                 <span class="section-title">高级设置</span>
@@ -512,7 +510,7 @@
         </details>
     </div>
 
-    <!-- Tab 4: 软件更新 -->
+    <!-- Tab 3: 软件更新 -->
     <div id="settings-panel-update" class="settings-tab-panel" role="tabpanel" data-settings-panel="update" aria-labelledby="settings-tab-update" hidden>
         <div id="host-update-panel">
             <section class="desktop-panel preference-group settings-section" id="software-update-card" aria-labelledby="host-update-title">

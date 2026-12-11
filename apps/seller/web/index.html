@@ -733,7 +733,7 @@ window.modelcatApiUrl = (path) => {
 
         <div id="cat-egress-alert-bar" class="egress-alert-bar" hidden>
             <span id="cat-egress-seat-summary" class="egress-alert-text">配置 CAT API Key 后自动启用防封专线</span>
-            <button type="button" id="cat-egress-goto-network" class="egress-inline-link" hidden>前往网络设置 →</button>
+            <button type="button" id="cat-egress-goto-network" class="egress-inline-link" hidden>前往设置 →</button>
             <a id="cat-egress-action-link" class="egress-inline-link" href="https://token.opendot.pro/market?view=buyer&tab=egress" target="_blank" rel="noopener noreferrer" hidden></a>
         </div>
         <p id="cat-egress-seat-conflict" class="host-egress-seat-conflict" role="note" hidden></p>
@@ -793,13 +793,60 @@ window.modelcatApiUrl = (path) => {
 </section>
 
 <!-- ======================================================================
-     TAB 3: 网络设置 (CAT Credentials, Private Bridge, Buyer Wallet & Local Proxy)
+     TAB 2.5: 远程访问 (Private Bridge & Node Binding)
+     ====================================================================== -->
+<section id="remote-page" data-tab-pane="remote" hidden>
+    <div class="net-group" id="cat-private-bridge-card">
+        <div class="cat-account-card">
+            <div class="cat-account-card-head">
+                <span class="cat-account-card-title" data-icon="link">远程访问本机模型</span>
+            </div>
+            <div class="cat-account-row">
+                <div class="cat-account-row-main">
+                    <span class="settings-row-label">私有桥接（私有直连，$0 Token）</span>
+                    <small id="cat-private-bridge-summary" class="field-hint">正在读取…</small>
+                </div>
+                <div class="cat-account-row-actions">
+                    <label class="cat-account-switch-label" for="cat-private-bridge-toggle">
+                        <span id="cat-private-bridge-toggle-label">读取中</span>
+                        <input id="cat-private-bridge-toggle" type="checkbox" switch role="switch" aria-label="开启私有桥接" disabled>
+                    </label>
+                </div>
+            </div>
+            <div class="cat-account-row">
+                <div class="cat-account-row-main">
+                    <span class="settings-row-label">节点绑定</span>
+                    <small id="cat-node-binding-status" class="field-hint">绑定 CAT 节点后，可在其他设备通过你的 CAT 账号远程调用本机模型</small>
+                </div>
+                <div class="cat-account-row-actions">
+                    <input type="file" id="cat-node-binding-file" accept="application/json,.json" hidden>
+                    <button type="button" id="cat-node-binding-import" class="quiet-button" data-icon="folder">导入绑定文件</button>
+                    <button type="button" id="cat-node-binding-paste-btn" class="quiet-button" data-icon="link">粘贴绑定配置</button>
+                    <button type="button" id="cat-node-binding-unbind" class="quiet-button cat-unbind-button" hidden>解绑节点</button>
+                </div>
+                <p id="cat-node-binding-unbind-hint" class="cat-binding-preview-line cat-unbind-hint" role="status" hidden></p>
+                <div id="cat-node-binding-panel" class="cat-binding-inline-panel" hidden>
+                    <textarea id="cat-node-binding-textarea" class="cat-binding-textarea" placeholder="粘贴从 CAT 控制台复制的节点绑定 JSON…" spellcheck="false" autocomplete="off" hidden></textarea>
+                    <p id="cat-node-binding-preview" class="cat-binding-preview-line" role="status"></p>
+                    <div class="controls">
+                        <button type="button" id="cat-node-binding-confirm" class="primary" data-icon="link" disabled>确认绑定</button>
+                        <button type="button" id="cat-node-binding-cancel" class="quiet-button">取消</button>
+                    </div>
+                </div>
+            </div>
+            <p id="cat-account-status" class="cat-account-status-line" role="status" hidden></p>
+        </div>
+    </div>
+</section>
+
+<!-- ======================================================================
+     TAB 3: 设置 (CAT Credentials, Buyer Wallet, Local Proxy & Software Update)
      ====================================================================== -->
 <section id="network-preferences" data-tab-pane="network" hidden>
     <a class="prefs-back" data-host-link hidden href="tauri://localhost/vm.html?page=settings">‹ 返回设置</a>
     <div class="net-group" id="cat-relay-settings-card">
         <div class="cat-settings-head">
-            <h2 class="section-title" data-icon="shield">CAT 网关与 API Key</h2>
+            <h2 class="section-title" data-icon="shield">CAT API Key</h2>
             <output id="cat-relay-status-badge" class="state-badge" data-state="idle">正在检查</output>
         </div>
         <p class="field-hint settings-subintro">配置 CAT API Key 后，左侧「防封专线」、CAT 平台模型与余额同步将自动就绪。</p>
@@ -823,52 +870,6 @@ window.modelcatApiUrl = (path) => {
                 </div>
             </div>
         </form>
-        <div class="settings-egress-redirect" id="network-egress-redirect">
-            <span class="settings-egress-redirect-text">AI 防封专线已独立至左侧「防封专线」菜单</span>
-            <button type="button" id="network-goto-egress" class="egress-inline-link">前往防封专线 →</button>
-        </div>
-    </div>
-
-    <div class="net-group" id="cat-private-bridge-card">
-        <div class="cat-account-card">
-            <div class="cat-account-card-head">
-                <span class="cat-account-card-title" data-icon="link">CAT 私有通道（本地模型聚合上云·自用）</span>
-            </div>
-            <div class="cat-account-row">
-                <div class="cat-account-row-main">
-                    <span class="settings-row-label">私有桥接（私有直连 · $0 Token）</span>
-                    <small id="cat-private-bridge-summary" class="field-hint">正在读取…</small>
-                </div>
-                <div class="cat-account-row-actions">
-                    <label class="cat-account-switch-label" for="cat-private-bridge-toggle">
-                        <span id="cat-private-bridge-toggle-label">读取中</span>
-                        <input id="cat-private-bridge-toggle" type="checkbox" switch role="switch" aria-label="开启私有桥接" disabled>
-                    </label>
-                </div>
-            </div>
-            <div class="cat-account-row">
-                <div class="cat-account-row-main">
-                    <span class="settings-row-label">节点绑定</span>
-                    <small id="cat-node-binding-status" class="field-hint">未绑定节点</small>
-                </div>
-                <div class="cat-account-row-actions">
-                    <input type="file" id="cat-node-binding-file" accept="application/json,.json" hidden>
-                    <button type="button" id="cat-node-binding-import" class="quiet-button" data-icon="folder">导入绑定文件</button>
-                    <button type="button" id="cat-node-binding-paste-btn" class="quiet-button" data-icon="link">粘贴绑定配置</button>
-                    <button type="button" id="cat-node-binding-unbind" class="quiet-button cat-unbind-button" hidden>解绑节点</button>
-                </div>
-                <p id="cat-node-binding-unbind-hint" class="cat-binding-preview-line cat-unbind-hint" role="status" hidden></p>
-                <div id="cat-node-binding-panel" class="cat-binding-inline-panel" hidden>
-                    <textarea id="cat-node-binding-textarea" class="cat-binding-textarea" placeholder="粘贴从 CAT 控制台复制的节点绑定 JSON…" spellcheck="false" autocomplete="off" hidden></textarea>
-                    <p id="cat-node-binding-preview" class="cat-binding-preview-line" role="status"></p>
-                    <div class="controls">
-                        <button type="button" id="cat-node-binding-confirm" class="primary" data-icon="link" disabled>确认绑定</button>
-                        <button type="button" id="cat-node-binding-cancel" class="quiet-button">取消</button>
-                    </div>
-                </div>
-            </div>
-            <p id="cat-account-status" class="cat-account-status-line" role="status" hidden></p>
-        </div>
     </div>
 
     <div class="net-group">
@@ -2179,7 +2180,7 @@ $('#unlock-form').onsubmit = e => {
     catRelayLoaded = false;
     catRelayConfigFingerprint = '';
     refresh().catch(err => notify(err.message));
-    if (currentPage === 'network' || currentPage === 'egress') {
+    if (currentPage === 'network' || currentPage === 'egress' || currentPage === 'remote') {
         void loadCatRelaySettings(true);
         if (currentPage === 'egress' && !catEgressProxyInFlight) void loadStandaloneEgressProxyStatus();
     }
@@ -3485,9 +3486,6 @@ $('#cat-egress-goto-network')?.addEventListener('click', () => {
     showPage('network', true);
     $('#cat-relay-key-input')?.focus();
 });
-$('#network-goto-egress')?.addEventListener('click', () => {
-    openEgressPage();
-});
 
 async function probeCatRelayProfile(explicitGateway = '', { silent = false, fresh = false, preserveOnError = false } = {}) {
     if (!token) return null;
@@ -3751,6 +3749,7 @@ async function loadCatRelaySettings(probeRegions = true, { silent = false, backg
         if (!backgroundPrewarm) {
             const statusEl = $('#cat-relay-save-status');
             if (statusEl) statusEl.textContent = error.message;
+            if (currentPage === 'remote') setCatAccountStatus('无法读取远程访问状态：' + (error.message || String(error)), 'error');
         }
     } finally {
         if (seq === catRelayLoadSeq) catRelayLoading = false;
@@ -4054,7 +4053,7 @@ function renderCatLocalBridgeState(local) {
         if (bridgeLabel) bridgeLabel.textContent = '已暂停';
         if (bridgeSummary) {
             bridgeSummary.textContent = enabledCount > 0
-                ? ('已暂停 · 待命 ' + enabledCount + ' 个连接的私有桥接')
+                ? ('已暂停，待命 ' + enabledCount + ' 个连接的私有桥接')
                 : '私有桥接总开关已暂停。';
         }
     } else if (enabledCount === 0) {
@@ -4073,10 +4072,10 @@ function renderCatLocalBridgeState(local) {
     }
     if (bindStatus) {
         if (catLocalBridgeState.bound && catLocalBridgeState.bound_node_id) {
-            bindStatus.textContent = '已绑定 · ' + catLocalBridgeState.bound_node_id
+            bindStatus.textContent = '已绑定节点：' + catLocalBridgeState.bound_node_id
                 + (catLocalBridgeState.bound_gateway_url ? ('（' + catLocalBridgeState.bound_gateway_url + '）') : '');
         } else {
-            bindStatus.textContent = '未绑定节点（开启 CAT 私有通道跨端自用需先绑定节点证书）';
+            bindStatus.textContent = '绑定 CAT 节点后，可在其他设备通过你的 CAT 账号远程调用本机模型';
         }
     }
     syncCatAccountControlsDisabled();
@@ -4627,7 +4626,7 @@ $('#save-json').onclick = async () => {
         clearCatEgressCheckState();
         window.modelcatConnections?.invalidateCatRelay?.();
         if (embedded) parent.postMessage({ type: 'cat-relay-changed', kind: 'config' }, '*');
-        if ((currentPage === 'network' || currentPage === 'egress') && token) {
+        if ((currentPage === 'network' || currentPage === 'egress' || currentPage === 'remote') && token) {
             void loadCatRelaySettings(true);
             if (currentPage === 'egress') void loadStandaloneEgressProxyStatus();
         }
@@ -4867,9 +4866,11 @@ function showPage(tab, focus = false, fromHost = false, traceReturn = false) {
     }
     if (currentPage === 'network') {
         setCatRelayKeyVisible(false);
-        closeCatNodeBindingPanel();
         const configDialog = $('#config-editor');
         if (configDialog?.open) configDialog.close();
+    }
+    if (currentPage === 'remote') {
+        closeCatNodeBindingPanel();
     }
     window.modelcatHistory.dismissDetail();
     if (currentPage === 'models' || currentPage === 'local') window.modelcatConnections.dismissEditor();
@@ -4938,6 +4939,9 @@ function showPage(tab, focus = false, fromHost = false, traceReturn = false) {
     if (tab === 'terminal') {
         window.modelcatTerminal?.onShow?.();
     }
+    if (tab === 'remote' && token) {
+        void loadCatRelaySettings(true, { silent: Boolean(catEgressProfile) });
+    }
     if (tab === 'network' && token) {
         void loadCatRelaySettings(true, { silent: Boolean(catEgressProfile) });
         if (!embedded) void loadSoftwareUpdateStatus(false);
@@ -4996,8 +5000,13 @@ function openEgressPage() {
 function openCatRelaySettings(section = 'cat-relay') {
     window.modelcatHistory?.dismissDetail?.();
     const targetSection = typeof section === 'string' && section ? section : 'cat-relay';
-    if (targetSection === 'egress') {
+    const cleanTarget = targetSection.trim().toLowerCase();
+    if (cleanTarget === 'egress') {
         openEgressPage();
+        return;
+    }
+    if (cleanTarget === 'remote' || cleanTarget === 'bridge' || cleanTarget === 'binding' || cleanTarget === 'cat-account') {
+        openBindingSettings();
         return;
     }
     if (embedded) {
@@ -5015,13 +5024,13 @@ function openCatRelaySettings(section = 'cat-relay') {
 function openBindingSettings() {
     window.modelcatHistory?.dismissDetail?.();
     if (embedded) {
-        parent.postMessage({ type: 'host', action: 'settings', section: 'cat-account' }, '*');
+        parent.postMessage({ type: 'host', action: 'settings', section: 'cat-account', origin: guestOrigin() }, '*');
         return;
     }
-    const alreadyNetwork = currentPage === 'network';
-    showPage('network', true);
-    if (alreadyNetwork && token) void loadCatRelaySettings(true, { silent: Boolean(catEgressProfile) });
-    const card = $('#cat-private-bridge-card') || $('#cat-account-card');
+    const alreadyRemote = currentPage === 'remote';
+    showPage('remote', true);
+    if (alreadyRemote && token) void loadCatRelaySettings(true, { silent: Boolean(catEgressProfile) });
+    const card = $('#cat-private-bridge-card');
     if (card) card.scrollIntoView({ block: 'start' });
     const targetBtn = $('#cat-node-binding-import');
     if (targetBtn && !targetBtn.disabled) targetBtn.focus({ preventScroll: true });
@@ -5085,7 +5094,7 @@ window.modelcatConnections.configure(api, refresh, {
                 resetCatEgressPrewarmCache();
                 window.modelcatConnections?.invalidateCatRelay?.();
             }
-            if ((currentPage === 'network' || currentPage === 'egress') && token) {
+            if ((currentPage === 'network' || currentPage === 'egress' || currentPage === 'remote') && token) {
                 if (kind === 'binding') void loadCatRelaySettings(true);
                 else void loadCatAccountSummary();
                 if (currentPage === 'egress' && !catEgressProxyInFlight) void loadStandaloneEgressProxyStatus();
@@ -5097,7 +5106,7 @@ window.modelcatConnections.configure(api, refresh, {
             clearCatEgressCheckState();
             resetCatEgressPrewarmCache();
             window.modelcatConnections?.invalidateCatRelay?.();
-            if ((currentPage === 'network' || currentPage === 'egress') && token) {
+            if ((currentPage === 'network' || currentPage === 'egress' || currentPage === 'remote') && token) {
                 void loadCatRelaySettings(true);
                 if (currentPage === 'egress' && !catEgressProxyInFlight) void loadStandaloneEgressProxyStatus();
             } else if (!embedded && token) {
@@ -5196,7 +5205,14 @@ window.addEventListener('hashchange', handleHashRoute);
 
 const rawHashTab = (location.hash || '').replace(/^#/, '').trim();
 const rawPageParam = (pageParams.get('page') || '').trim();
-const initialTabParam = rawPageParam || (rawHashTab && !rawHashTab.includes('=') ? rawHashTab : '');
+const rawSectionParam = (pageParams.get('section') || pageParams.get('tab') || '').trim().toLowerCase();
+let initialTabParam = rawPageParam || (rawHashTab && !rawHashTab.includes('=') ? rawHashTab : '');
+if (!inDesktop && rawPageParam.toLowerCase() === 'settings') {
+    const sec = rawSectionParam || (rawHashTab && !rawHashTab.includes('=') ? rawHashTab.toLowerCase() : '');
+    if (['remote', 'bridge', 'binding', 'cat-account'].includes(sec)) initialTabParam = 'remote';
+    else if (sec === 'egress') initialTabParam = 'egress';
+    else initialTabParam = 'network';
+}
 let cleanedRetiredUrl = false;
 if (['seller', 'billing', 'earnings'].includes(rawPageParam.toLowerCase())) {
     pageParams.delete('page');
@@ -5225,6 +5241,9 @@ function setSoftwareUpdateBadge(visible) {
     if (!navBtn) return;
     if (visible) navBtn.dataset.updateBadge = 'true';
     else delete navBtn.dataset.updateBadge;
+    const label = visible ? '设置（有新版本可用）' : '设置';
+    navBtn.title = label;
+    navBtn.setAttribute('aria-label', label);
 }
 
 function resetSoftwareUpdateConfirm() {
@@ -5521,7 +5540,7 @@ if (embedded) {
                     window.modelcatConnections?.invalidateCatRelay?.();
                 }
                 if (token) void refresh().catch(() => {});
-                if ((currentPage === 'network' || currentPage === 'egress') && token) {
+                if ((currentPage === 'network' || currentPage === 'egress' || currentPage === 'remote') && token) {
                     if (kind === 'binding') void loadCatRelaySettings(true);
                     else void loadCatAccountSummary();
                     if (currentPage === 'egress' && !catEgressProxyInFlight) void loadStandaloneEgressProxyStatus();
@@ -5532,7 +5551,7 @@ if (embedded) {
                 resetCatEgressPrewarmCache();
                 window.modelcatConnections?.invalidateCatRelay?.();
                 if (token) void refresh().catch(() => {});
-                if ((currentPage === 'network' || currentPage === 'egress') && token) {
+                if ((currentPage === 'network' || currentPage === 'egress' || currentPage === 'remote') && token) {
                     void loadCatRelaySettings(true);
                     if (currentPage === 'egress' && !catEgressProxyInFlight) void loadStandaloneEgressProxyStatus();
                 }

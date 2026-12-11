@@ -8126,7 +8126,7 @@ fn personal_desktop_webui_excludes_seller_market_and_preserves_personal_capabili
         connections_js.contains("'my/'") || connections_js.contains("\"my/\""),
         "connections.js must preserve dynamic my/<model> copy pill helper"
     );
-    for required_nav in ["overview", "requests", "models", "egress", "local", "terminal", "settings", "network"] {
+    for required_nav in ["overview", "requests", "models", "egress", "remote", "local", "terminal", "settings", "network"] {
         assert!(
             navigation_js.contains(&format!("id: '{required_nav}'"))
                 || navigation_js.contains(&format!("id: \"{required_nav}\"")),
@@ -8152,6 +8152,26 @@ fn personal_desktop_webui_excludes_seller_market_and_preserves_personal_capabili
 fn sidebar_cat_pill_guards_overflow_and_formats_compact_balances() {
     let workspace_css = include_str!("../web/workspace.css");
     let desktop_js = include_str!("../web/desktop.js");
+    let navigation_js = include_str!("../web/navigation.js");
+
+    assert!(
+        navigation_js.contains("sidebar-footer-row")
+            && navigation_js.contains("sidebar-cat-avatar")
+            && navigation_js.contains("sidebar-settings-btn")
+            && navigation_js.contains("sidebar-update-dot"),
+        "navigation.js must render single-row compact sidebar footer with avatar, settings icon button, and update dot"
+    );
+
+    let footer_row_block = workspace_css
+        .split(".sidebar-footer-row {")
+        .nth(1)
+        .and_then(|rest| rest.split('}').next())
+        .expect("workspace.css must define .sidebar-footer-row");
+    assert!(
+        footer_row_block.contains("flex-wrap: nowrap;")
+            && footer_row_block.contains("min-width: 0;"),
+        ".sidebar-footer-row must stay single-row without wrapping"
+    );
 
     let label_block = workspace_css
         .split(".sidebar-cat-label {")
@@ -8194,6 +8214,10 @@ fn sidebar_cat_pill_guards_overflow_and_formats_compact_balances() {
                 .map(|(body, _)| body)
         })
         .expect("desktop.js must define formatCompactCatBalance");
+    assert!(
+        compact_fn.contains("abs < 1000") || compact_fn.contains("abs < 1e3"),
+        "formatCompactCatBalance must compact balances >= 1000 to prevent overflow in compact footer"
+    );
     for suffix in ["K", "M", "B", "T"] {
         assert!(
             compact_fn.contains(&format!("suffix: '{suffix}'"))
@@ -8275,17 +8299,25 @@ fn ia_egress_top_level_and_client_debug_in_models() {
             )
         })
         .expect("navigation.js missing top-level egress nav item in network group");
+    let idx_remote = navigation_js
+        .find("{ id: 'remote', group: 'network', label: '远程访问', icon: 'network', host: desktop }")
+        .or_else(|| {
+            navigation_js.find(
+                "{ id: \"remote\", group: \"network\", label: \"远程访问\", icon: \"network\", host: desktop }",
+            )
+        })
+        .expect("navigation.js missing top-level remote nav item in network group");
     assert!(
-        idx_models < idx_local && idx_local < idx_terminal && idx_terminal < idx_egress,
-        "sidebar order must place 模型与工具 (上游连接 -> 启动器 -> 终端) before 网络 (防封专线)"
+        idx_models < idx_local && idx_local < idx_terminal && idx_terminal < idx_egress && idx_egress < idx_remote,
+        "sidebar order must place 模型与工具 (上游连接 -> 启动器 -> 终端) before 网络 (防封专线 -> 远程访问)"
     );
 
-    // 2. Host desktop shell (vm.html): #host-egress-panel lives inside #egress, NOT #settings-panel-network
+    // 2. Host desktop shell (vm.html): #host-egress-panel inside #egress, #host-cat-bridge-card inside #remote, and 3-tab #settings
     let egress_pane = vm_html
         .split("<div id=\"egress\" hidden>")
         .nth(1)
-        .and_then(|rest| rest.split("<div id=\"settings\" hidden>").next())
-        .expect("vm.html must contain top-level #egress pane before #settings");
+        .and_then(|rest| rest.split("<div id=\"remote\" hidden>").next())
+        .expect("vm.html must contain top-level #egress pane before #remote");
     assert!(
         egress_pane.contains("id=\"host-egress-panel\""),
         "vm.html #egress pane must host unified single-card #host-egress-panel"
@@ -8300,23 +8332,57 @@ fn ia_egress_top_level_and_client_debug_in_models() {
             && index_html.contains("id=\"cat-egress-proxy-row\""),
         "index.html #egress-page must merge local proxy into #cat-egress-panel without a redundant second card"
     );
-    let settings_network = vm_html
-        .split("id=\"settings-panel-network\"")
+    let remote_pane = vm_html
+        .split("<div id=\"remote\" hidden>")
         .nth(1)
-        .and_then(|rest| rest.split("id=\"settings-panel-general\"").next())
-        .expect("vm.html must contain #settings-panel-network");
+        .and_then(|rest| rest.split("<div id=\"settings\" hidden>").next())
+        .expect("vm.html must contain top-level #remote pane before #settings");
     assert!(
-        !settings_network.contains("id=\"host-egress-panel\""),
-        "#settings-panel-network must not duplicate #host-egress-panel"
+        remote_pane.contains("id=\"host-cat-bridge-card\"")
+            && remote_pane.contains("远程访问本机模型"),
+        "vm.html #remote pane must house #host-cat-bridge-card"
+    );
+    let settings_pane = vm_html
+        .split("<div id=\"settings\" hidden>")
+        .nth(1)
+        .and_then(|rest| rest.split("<section id=\"offline\"").next())
+        .expect("vm.html must contain #settings pane");
+    assert!(
+        !settings_pane.contains("id=\"settings-tab-network\"")
+            && !settings_pane.contains("id=\"settings-panel-network\"")
+            && !settings_pane.contains("id=\"settings-egress-redirect\"")
+            && !settings_pane.contains("id=\"host-egress-panel\"")
+            && !settings_pane.contains("id=\"host-cat-bridge-card\""),
+        "vm.html #settings must drop 网络与代理 tab, redirect banner, and keep egress/remote top-level"
     );
     assert!(
-        settings_network.contains("id=\"settings-goto-egress\""),
-        "#settings-panel-network should link cleanly to top-level 防封专线"
+        settings_pane.contains(">CAT 账号</button>")
+            && settings_pane.contains(">通用</button>")
+            && settings_pane.contains(">软件更新</button>")
+            && !settings_pane.contains("通用与运行")
+            && !settings_pane.contains("网络与代理"),
+        "vm.html #settings must expose exactly 3 crisp tabs: CAT 账号, 通用, 软件更新"
+    );
+    let settings_general = settings_pane
+        .split("id=\"settings-panel-general\"")
+        .nth(1)
+        .and_then(|rest| rest.split("id=\"settings-panel-update\"").next())
+        .expect("vm.html must contain #settings-panel-general");
+    assert!(
+        settings_general.contains("id=\"host-upstream-proxy-panel\"")
+            && settings_general.contains("<details class=\"desktop-panel preference-group settings-advanced\" id=\"host-advanced-panel\">")
+            && settings_general.contains(">编辑</button>"),
+        "#settings-panel-general must house 默认上游代理, collapsed 高级设置, and crisp 编辑 trigger"
     );
     assert!(
         desktop_js.contains("if (message.action === 'egress')")
             || desktop_js.contains("if (message.action === \"egress\")"),
         "desktop.js must handle iframe postMessage action 'egress'"
+    );
+    assert!(
+        desktop_js.contains("if (message.action === 'remote')")
+            || desktop_js.contains("if (message.action === \"remote\")"),
+        "desktop.js must handle iframe postMessage action 'remote'"
     );
     assert!(
         desktop_js.contains("invoke('host_terminal_proxy_status')")

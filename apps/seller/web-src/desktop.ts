@@ -191,7 +191,7 @@ function completeDocking(): void {
 if (dockingOverlay) {
     const initialAction = params.get('action');
     const initialPageParam = params.get('page');
-    if (initialAction === 'stopped' || initialAction === 'stop' || initialPageParam === 'settings' || initialPageParam === 'egress') {
+    if (initialAction === 'stopped' || initialAction === 'stop' || initialPageParam === 'settings' || initialPageParam === 'egress' || initialPageParam === 'remote') {
         cancelDocking(true);
     } else {
         beginDocking('window', '启动本地服务');
@@ -400,26 +400,36 @@ function syncTargetUi(view: HostTargetView | null | undefined): void {
     }
     updateTargetFormFields(uiMode);
     const badge = byId('target-mode-badge');
+    const endpoint = byId('target-mode-endpoint');
     const caption = byId('target-mode-caption');
     if (badge && window.modelcatVisuals) {
         if (view.mode === 'local_host') {
             window.modelcatVisuals.stateBadge(
                 badge,
                 view.healthy ? 'online' : 'idle',
-                view.healthy ? '本机模式 · ' + (view.bind || '127.0.0.1:19701') : '本机模式（未启动）'
+                view.healthy ? '本机模式' : '本机模式（未启动）'
             );
+            if (endpoint) {
+                const bind = view.healthy ? (view.bind || '127.0.0.1:19701') : '';
+                endpoint.textContent = bind;
+                endpoint.hidden = !bind;
+            }
             if (caption) {
                 caption.textContent = view.healthy
                     ? '本地模型网关运行在此 Mac 上'
                     : '本地节点尚未启动，启动工作区后即可使用';
             }
         } else if (view.mode === 'remote_vps') {
-            const label = view.remote_label ? '远程节点 · ' + view.remote_label : '远程节点 · ' + (view.healthy ? '已连接' : '待连接');
             window.modelcatVisuals.stateBadge(
                 badge,
                 view.healthy ? 'online' : 'pending',
-                label
+                view.healthy ? '远程节点' : '远程节点（待连接）'
             );
+            if (endpoint) {
+                const label = (view.remote_label || '').trim();
+                endpoint.textContent = label;
+                endpoint.hidden = !label;
+            }
             if (caption) {
                 caption.textContent = view.remote_url
                     ? '当前通过远程管理令牌连接到云端节点（' + view.remote_url + '）'
@@ -429,8 +439,12 @@ function syncTargetUi(view: HostTargetView | null | undefined): void {
             window.modelcatVisuals.stateBadge(
                 badge,
                 running ? 'online' : 'idle',
-                running ? '工作区 · 运行中' : '工作区'
+                running ? '工作区运行中' : '工作区'
             );
+            if (endpoint) {
+                endpoint.textContent = '';
+                endpoint.hidden = true;
+            }
             if (caption) caption.textContent = '独立工作区运行环境';
         }
     }
@@ -485,7 +499,7 @@ function render(): void {
     );
     const showGuest = guestReady && usesGuest(page);
     const waitingForDirectGuest = !legacy && !showWorkspace && (!ready || (usesGuest(page) && !guestReady && !bootFailed));
-    const showDirectOffline = !legacy && ready && !showGuest && !waitingForDirectGuest && !showWorkspace && page !== 'settings' && page !== 'egress';
+    const showDirectOffline = !legacy && ready && !showGuest && !waitingForDirectGuest && !showWorkspace && page !== 'settings' && page !== 'egress' && page !== 'remote';
 
     document.body.toggleAttribute('data-guest-visible', showGuest);
     if (guest) guest.inert = !showGuest;
@@ -523,6 +537,8 @@ function render(): void {
     if (platformLogoutBtn) platformLogoutBtn.disabled = !legacy || !verified || busy;
     const egressPane = byId('egress');
     if (egressPane) egressPane.hidden = signIn || page !== 'egress';
+    const remotePane = byId('remote');
+    if (remotePane) remotePane.hidden = signIn || page !== 'remote';
     const settingsEl = byId('settings');
     if (settingsEl) settingsEl.hidden = page !== 'settings';
     const toolsEl = byId('tools');
@@ -633,9 +649,9 @@ function render(): void {
     if (offlineDetail) {
         offlineDetail.textContent = !legacy
             ? (targetMode === 'remote_vps'
-                ? '目标地址：' + (targetInfo?.active_url || '未配置') + '。请在「设置 → 运行与节点」中检查地址与令牌，或切回本机模式。'
+                ? '目标地址：' + (targetInfo?.active_url || '未配置') + '。请在「设置 → 通用」中检查地址与令牌，或切回本机模式。'
                 : bootFailed
-                    ? '未能连接到 ' + (targetInfo?.active_url || 'http://127.0.0.1:19701') + '，请在「设置 → 运行与节点」中检查监听地址或重试。'
+                    ? '未能连接到 ' + (targetInfo?.active_url || 'http://127.0.0.1:19701') + '，请在「设置 → 通用」中检查监听地址或重试。'
                     : starting || running
                         ? '准备就绪后将自动打开此页。'
                         : '启动本机工作区后，即可使用此功能。')
@@ -867,12 +883,12 @@ window.addEventListener('message', event => {
                 if (kind === 'binding') {
                     clearHostEgressCheckState();
                     resetHostEgressPrewarmCache();
-                    if (page === 'settings' || page === 'egress') {
+                    if (page === 'settings' || page === 'egress' || page === 'remote') {
                         void loadHostCatRelaySettings(true);
                     } else {
                         void loadHostCatRelaySettings(true, { silent: true, backgroundPrewarm: true });
                     }
-                } else if (page === 'settings' || page === 'egress') {
+                } else if (page === 'settings' || page === 'egress' || page === 'remote') {
                     const targetKey = hostCatRelayTargetKey();
                     const loadSeq = hostCatRelayLoadSeq;
                     void invoke<HostCatRelayConfig>('host_cat_relay_config_get')
@@ -893,7 +909,7 @@ window.addEventListener('message', event => {
             clearHostEgressCheckState();
             resetHostEgressPrewarmCache();
             if (isHostCatRelayOnline()) {
-                if (page === 'settings' || page === 'egress') {
+                if (page === 'settings' || page === 'egress' || page === 'remote') {
                     void loadHostCatRelaySettings(true);
                 } else {
                     void loadHostCatRelaySettings(true, { silent: true, backgroundPrewarm: true });
@@ -921,10 +937,14 @@ window.addEventListener('message', event => {
             renderNavigation();
         }
     } else if (guestReady && usesGuest(page) && message?.type === 'navigate-settings') {
-        const section = typeof message.section === 'string' && message.section ? message.section : 'cat-account';
-        if (section.trim().toLowerCase() === 'egress') {
+        const section = typeof message.section === 'string' && message.section ? message.section : 'cat-relay';
+        const cleanSection = section.trim().toLowerCase();
+        if (cleanSection === 'egress') {
             if (message.origin?.page === page) rememberOrigin(message.origin);
             void openPage('egress', true);
+        } else if (cleanSection === 'remote' || cleanSection === 'bridge' || cleanSection === 'binding' || cleanSection === 'cat-account' || cleanSection === 'network') {
+            if (message.origin?.page === page) rememberOrigin(message.origin);
+            void openPage('remote', true);
         } else {
             void openPage('settings', true, undefined, { section });
         }
@@ -941,11 +961,19 @@ window.addEventListener('message', event => {
             if (message.origin?.page === page) rememberOrigin(message.origin);
             void openPage('egress', true);
         }
+        if (message.action === 'remote') {
+            if (message.origin?.page === page) rememberOrigin(message.origin);
+            void openPage('remote', true);
+        }
         if (message.action === 'settings') {
             const section = typeof message.section === 'string' ? message.section : '';
-            if (section.trim().toLowerCase() === 'egress') {
+            const cleanSection = section.trim().toLowerCase();
+            if (cleanSection === 'egress') {
                 if (message.origin?.page === page) rememberOrigin(message.origin);
                 void openPage('egress', true);
+            } else if (cleanSection === 'remote' || cleanSection === 'bridge' || cleanSection === 'binding' || cleanSection === 'cat-account' || cleanSection === 'network') {
+                if (message.origin?.page === page) rememberOrigin(message.origin);
+                void openPage('remote', true);
             } else {
                 void openPage('settings', true, undefined, section ? { section } : null);
             }
@@ -961,7 +989,7 @@ window.addEventListener('message', event => {
     }
 });
 
-const SETTINGS_TABS: readonly SettingsTab[] = ['cat', 'network', 'general', 'update'];
+const SETTINGS_TABS: readonly SettingsTab[] = ['cat', 'general', 'update'];
 let activeSettingsTab: SettingsTab = 'cat';
 
 function normalizeSettingsTab(raw: unknown): SettingsTab {
@@ -969,10 +997,7 @@ function normalizeSettingsTab(raw: unknown): SettingsTab {
     if (clean === 'cat' || clean === 'cat-relay' || clean === 'cat-wallet' || clean === 'cat-key' || clean === 'wallet') {
         return 'cat';
     }
-    if (clean === 'network' || clean === 'egress' || clean === 'bridge' || clean === 'binding' || clean === 'cat-account' || clean === 'proxy') {
-        return 'network';
-    }
-    if (clean === 'general' || clean === 'appearance' || clean === 'runtime' || clean === 'advanced') {
+    if (clean === 'general' || clean === 'appearance' || clean === 'runtime' || clean === 'advanced' || clean === 'proxy') {
         return 'general';
     }
     if (clean === 'update' || clean === 'software-update') {
@@ -985,12 +1010,16 @@ function syncSettingsOfflineBar(): void {
     const online = isHostCatRelayOnline();
     const offlineBar = byId('host-cat-relay-offline');
     if (offlineBar) {
-        const needsOnlineNotice = activeSettingsTab === 'cat' || activeSettingsTab === 'network';
+        const needsOnlineNotice = activeSettingsTab === 'cat' || activeSettingsTab === 'general';
         offlineBar.hidden = online || !needsOnlineNotice;
     }
     const egressOfflineBar = byId('host-egress-offline');
     if (egressOfflineBar) {
         egressOfflineBar.hidden = online;
+    }
+    const remoteOfflineBar = byId('host-remote-offline');
+    if (remoteOfflineBar) {
+        remoteOfflineBar.hidden = online;
     }
 }
 
@@ -1052,6 +1081,14 @@ window.openSettingsTab = openSettingsTab;
 function focusSettingsSection(section: string): void {
     if (page !== 'settings' || !section) return;
     const clean = String(section).trim().toLowerCase();
+    if (clean === 'egress') {
+        void openPage('egress', true);
+        return;
+    }
+    if (clean === 'remote' || clean === 'cat-account' || clean === 'bridge' || clean === 'binding' || clean === 'network') {
+        void openPage('remote', true);
+        return;
+    }
     openSettingsTab(clean, { preserveScroll: true });
     requestAnimationFrame(() => {
         if (page !== 'settings') return;
@@ -1097,18 +1134,12 @@ function focusSettingsSection(section: string): void {
         } else if (clean === 'egress') {
             void openPage('egress', true);
             return;
-        } else if (clean === 'cat-account' || clean === 'bridge' || clean === 'binding') {
-            const card = byId('host-cat-bridge-card');
-            card?.scrollIntoView({ behavior, block: 'start' });
-            const importBtn = byId<HTMLButtonElement>('host-node-binding-import');
-            const pasteBtn = byId<HTMLButtonElement>('host-node-binding-paste-btn');
-            const rebindToggle = byId<HTMLButtonElement>('host-node-binding-rebind-toggle');
-            const targetBtn: HTMLButtonElement | null = (importBtn && !importBtn.hidden && !importBtn.disabled)
-                ? importBtn
-                : (rebindToggle && !rebindToggle.hidden && !rebindToggle.disabled)
-                    ? rebindToggle
-                    : (pasteBtn && !pasteBtn.hidden && !pasteBtn.disabled ? pasteBtn : null);
-            targetBtn?.focus({ preventScroll: true });
+        } else if (clean === 'remote' || clean === 'cat-account' || clean === 'bridge' || clean === 'binding' || clean === 'network') {
+            void openPage('remote', true);
+            return;
+        } else if (clean === 'proxy') {
+            const panel = byId('host-upstream-proxy-panel');
+            panel?.scrollIntoView({ behavior, block: 'start' });
         } else if (clean === 'runtime') {
             setTargetModeEditorOpen(true);
             const panel = byId('host-runtime-panel');
@@ -1136,6 +1167,17 @@ async function openPage(
     options: OpenPageOptions | null = null
 ): Promise<void> {
     destination = navigation.resolvePageId ? navigation.resolvePageId(destination, 'overview') : destination;
+    if (destination === 'settings' && options?.section) {
+        const cleanSec = String(options.section).trim().toLowerCase();
+        if (cleanSec === 'egress') {
+            destination = 'egress';
+            options = null;
+        } else if (cleanSec === 'remote' || cleanSec === 'cat-account' || cleanSec === 'bridge' || cleanSec === 'binding' || cleanSec === 'network') {
+            destination = 'remote';
+            options = null;
+        }
+    }
+    if (!isLegacyVm() && destination === 'network') destination = 'remote';
     if (isLegacyVm() && !verified && destination !== 'settings') destination = 'overview';
     if (!isLegacyVm() && destination === 'tools') destination = 'local';
     if (!isLegacyVm() && destination === 'account') destination = 'overview';
@@ -1147,21 +1189,32 @@ async function openPage(
         setTargetRemoteTokenVisible(false);
         setHostCatRelayKeyVisible(false);
         disarmHostCatClearKey();
-        closeHostBindingPanel();
         const configDialog = byId<HTMLDialogElement>('host-config-editor');
         if (configDialog?.open) configDialog.close();
+    }
+    if (previous === 'remote' && destination !== 'remote') {
+        closeHostBindingPanel();
+        disarmHostNodeUnbind();
     }
     if (previous === 'egress' && destination !== 'egress') {
         clearHostEgressProxyWarmupTimer();
         stopHostEgressPoll();
     }
     if (destination !== 'overview') skipWorkspaceArrival();
-    if (destination === 'settings' || destination === 'egress') cancelDocking();
+    if (destination === 'settings' || destination === 'egress' || destination === 'remote') cancelDocking();
     if (guestReady && usesGuest(previous) && !usesGuest(destination)) sendToGuest({ type: 'workspace-hidden' });
     page = destination;
     savePage();
     if (usesGuest(page) && guestReady) {
-        sendToGuest({ type: 'page', page, focus: moveFocus, restore: restoreOrigin });
+        const serializableRestore = restoreOrigin
+            ? {
+                page: restoreOrigin.page,
+                scroll: restoreOrigin.scroll,
+                ...('triggerId' in restoreOrigin ? { triggerId: (restoreOrigin as { triggerId?: unknown }).triggerId } : {}),
+                ...('node' in restoreOrigin ? { node: (restoreOrigin as { node?: unknown }).node } : {}),
+            }
+            : undefined;
+        sendToGuest({ type: 'page', page, focus: moveFocus, restore: serializableRestore });
         return;
     }
     render();
@@ -1218,6 +1271,9 @@ async function openPage(
             maybeAutoProbeHostEgress();
         }
     }
+    if (page === 'remote') {
+        syncHostCatRelayPanel(true);
+    }
     if (page === 'settings') {
         openSettingsTab(options?.section || activeSettingsTab || 'cat', { preserveScroll: Boolean(options?.section) });
         syncHostCatRelayPanel(true);
@@ -1228,7 +1284,7 @@ async function openPage(
     if (page === 'settings' && options?.section) {
         focusSettingsSection(options.section);
     } else if (moveFocus) {
-        const target = restoreOrigin?.trigger || byId(verified || page === 'settings' || page === 'egress' ? 'page-title' : 'key');
+        const target = restoreOrigin?.trigger || byId(verified || page === 'settings' || page === 'egress' || page === 'remote' ? 'page-title' : 'key');
         target?.focus({ preventScroll: true });
         if (stage) stage.scrollTop = restoreOrigin?.scroll || 0;
     }
@@ -1591,20 +1647,30 @@ async function restoreLocalHost(): Promise<void> {
     bootFailed = false;
     runtimeHealth = { vm_running: true, node_running: true };
     if (status) status.textContent = params.get('status') || '';
-    const requestedSection = params.get('section') || params.get('tab') || '';
-    if (params.has('section') || params.has('tab')) {
+    const rawHash = (location.hash || '').replace(/^#/, '').trim().toLowerCase();
+    const hashSection = rawHash && !rawHash.startsWith('token=') ? rawHash : '';
+    const requestedPageRaw = navigation.pageFor(params.get('page'))?.id || 'overview';
+    const requestedSection = params.get('section') || params.get('tab') || (requestedPageRaw === 'settings' ? hashSection : '');
+    if (params.has('section') || params.has('tab') || (requestedPageRaw === 'settings' && hashSection)) {
         params.delete('section');
         params.delete('tab');
         const query = params.toString();
         history.replaceState(null, '', location.pathname + (query ? '?' + query : ''));
     }
-    const requestedPage = navigation.pageFor(params.get('page'))?.id || 'overview';
-    page = requestedPage === 'tools' ? 'local' : requestedPage === 'account' ? 'overview' : requestedPage;
+    page = requestedPageRaw === 'tools'
+        ? 'local'
+        : requestedPageRaw === 'account'
+            ? 'overview'
+            : requestedPageRaw === 'network'
+                ? 'remote'
+                : requestedPageRaw;
     savePage();
     render();
     if (page === 'settings') {
         if (requestedSection) focusSettingsSection(requestedSection);
         else openSettingsTab('cat');
+    } else if (page === 'remote' || page === 'egress') {
+        syncHostCatRelayPanel(true);
     }
     if (usesGuest(page)) {
         advanceDockingToRoute();
@@ -1624,14 +1690,16 @@ async function restoreRemoteVps(target: HostTargetView): Promise<void> {
     bootFailed = !target.active_url;
     runtimeHealth = { vm_running: true, node_running: target.healthy !== false };
     if (status) status.textContent = params.get('status') || '';
-    const requestedSection = params.get('section') || params.get('tab') || '';
-    if (params.has('section') || params.has('tab')) {
+    const rawHash = (location.hash || '').replace(/^#/, '').trim().toLowerCase();
+    const hashSection = rawHash && !rawHash.startsWith('token=') ? rawHash : '';
+    const requestedPageRaw = navigation.pageFor(params.get('page'))?.id || 'overview';
+    const requestedSection = params.get('section') || params.get('tab') || (requestedPageRaw === 'settings' ? hashSection : '');
+    if (params.has('section') || params.has('tab') || (requestedPageRaw === 'settings' && hashSection)) {
         params.delete('section');
         params.delete('tab');
         const query = params.toString();
         history.replaceState(null, '', location.pathname + (query ? '?' + query : ''));
     }
-    const requestedPage = navigation.pageFor(params.get('page'))?.id || 'overview';
     if (!target.active_url) {
         cancelDocking(true);
         page = 'settings';
@@ -1640,12 +1708,20 @@ async function restoreRemoteVps(target: HostTargetView): Promise<void> {
         focusSettingsSection('runtime');
         return;
     }
-    page = requestedPage === 'tools' ? 'local' : requestedPage === 'account' ? 'overview' : requestedPage;
+    page = requestedPageRaw === 'tools'
+        ? 'local'
+        : requestedPageRaw === 'account'
+            ? 'overview'
+            : requestedPageRaw === 'network'
+                ? 'remote'
+                : requestedPageRaw;
     savePage();
     render();
     if (page === 'settings') {
         if (requestedSection) focusSettingsSection(requestedSection);
         else openSettingsTab('cat');
+    } else if (page === 'remote' || page === 'egress') {
+        syncHostCatRelayPanel(true);
     }
     if (usesGuest(page)) {
         advanceDockingToRoute();
@@ -1670,8 +1746,22 @@ async function restoreLegacyVm(): Promise<void> {
     ready = true;
     busy = verified;
     if (status) status.textContent = params.get('status') || '';
+    const rawHash = (location.hash || '').replace(/^#/, '').trim().toLowerCase();
+    const hashSection = rawHash && !rawHash.startsWith('token=') ? rawHash : '';
     const requestedPage = navigation.pageFor(params.get('page'))?.id;
-    await openPage(requestedPage && requestedPage !== 'network' ? requestedPage : 'overview');
+    const requestedSection = params.get('section') || params.get('tab') || (requestedPage === 'settings' ? hashSection : '');
+    if (params.has('section') || params.has('tab') || (requestedPage === 'settings' && hashSection)) {
+        params.delete('section');
+        params.delete('tab');
+        const query = params.toString();
+        history.replaceState(null, '', location.pathname + (query ? '?' + query : ''));
+    }
+    await openPage(
+        requestedPage && requestedPage !== 'network' ? requestedPage : 'overview',
+        false,
+        undefined,
+        requestedSection ? { section: requestedSection } : null
+    );
     if (!verified && page === 'overview') byId<HTMLInputElement>('key')?.focus();
     if (!verified) return;
     running = await invoke<boolean>('vm_attach_workspace', { directory });
@@ -3460,6 +3550,7 @@ function renderHostCatRelayConfig(cfg: HostCatRelayConfig | null | undefined): v
     hostCatRelayState = cfg;
     if (!hasHostCatBuyerKey(cfg)) hostCatRelayEditing = false;
     const badge = byId('host-cat-relay-status-badge');
+    const keyMaskEl = byId('host-cat-relay-key-mask');
     const gatewayInput = byId<HTMLInputElement>('host-cat-relay-gateway-input');
     const gatewayHint = byId('host-cat-relay-gateway-hint');
     const keyInput = byId<HTMLInputElement>('host-cat-relay-key-input');
@@ -3468,11 +3559,23 @@ function renderHostCatRelayConfig(cfg: HostCatRelayConfig | null | undefined): v
 
     if (badge && window.modelcatVisuals) {
         if (hasHostCatBuyerKey(cfg)) {
-            window.modelcatVisuals.stateBadge(badge, 'online', masked ? ('已就绪 · ' + masked) : '已就绪 · 全局 Key');
+            window.modelcatVisuals.stateBadge(badge, 'online', '已就绪');
+            if (keyMaskEl) {
+                keyMaskEl.textContent = masked || '全局 Key';
+                keyMaskEl.hidden = false;
+            }
         } else if (cfg.token_source === 'bound_node') {
             window.modelcatVisuals.stateBadge(badge, 'idle', '未配买家 Key');
+            if (keyMaskEl) {
+                keyMaskEl.textContent = '';
+                keyMaskEl.hidden = true;
+            }
         } else {
             window.modelcatVisuals.stateBadge(badge, 'idle', '未配置');
+            if (keyMaskEl) {
+                keyMaskEl.textContent = '';
+                keyMaskEl.hidden = true;
+            }
         }
     }
     if (gatewayInput && !hostCatRelayDirty) {
@@ -3715,8 +3818,14 @@ async function loadHostCatRelaySettings(
         }
         const badge = byId('host-cat-relay-status-badge');
         if (badge && window.modelcatVisuals) window.modelcatVisuals.stateBadge(badge, 'offline', '读取失败');
+        const keyMaskErr = byId('host-cat-relay-key-mask');
+        if (keyMaskErr) {
+            keyMaskErr.textContent = '';
+            keyMaskErr.hidden = true;
+        }
         if (!backgroundPrewarm) {
             setHostCatRelaySaveStatus(String(error), 'error');
+            if (page === 'remote') setHostCatAccountStatus('无法读取远程访问状态：' + String(error), 'error');
         }
         hostCatAccountSeq++;
         hostCatAccountSummary = null;
@@ -3736,10 +3845,16 @@ function syncHostCatRelayPanel(forceLoad = false): void {
     const egressOfflineText = byId('host-egress-offline')?.querySelector('.muted');
     if (egressOfflineText) {
         egressOfflineText.textContent = targetMode === 'remote_vps'
-            ? '远程节点暂未连接，请在「设置 → 通用与运行」中检查连接状态'
+            ? '远程节点暂未连接，请在「设置 → 通用」中检查连接状态'
             : '工作区未启动，启动后可查看与检测 AI 防封专线状态';
     }
-    for (const startBtnEl of [offlineStartBtn, byId<HTMLButtonElement>('host-egress-start-btn')]) {
+    const remoteOfflineText = byId('host-remote-offline')?.querySelector('.muted');
+    if (remoteOfflineText) {
+        remoteOfflineText.textContent = targetMode === 'remote_vps'
+            ? '远程节点暂未连接，请在「设置 → 通用」中检查连接状态'
+            : '工作区未启动，启动后可管理节点绑定与远程访问';
+    }
+    for (const startBtnEl of [offlineStartBtn, byId<HTMLButtonElement>('host-egress-start-btn'), byId<HTMLButtonElement>('host-remote-start-btn')]) {
         if (!startBtnEl) continue;
         startBtnEl.hidden = online || !isLocalHost();
         startBtnEl.disabled = busy || starting || stopping;
@@ -3794,6 +3909,11 @@ function syncHostCatRelayPanel(forceLoad = false): void {
         setHostCatRelayControlsDisabled(true);
         const badge = byId('host-cat-relay-status-badge');
         if (badge && window.modelcatVisuals) window.modelcatVisuals.stateBadge(badge, 'idle', '工作区未启动');
+        const keyMaskOffline = byId('host-cat-relay-key-mask');
+        if (keyMaskOffline) {
+            keyMaskOffline.textContent = '';
+            keyMaskOffline.hidden = true;
+        }
         const regionsBlock = byId('host-cat-regions-block');
         if (regionsBlock) regionsBlock.hidden = true;
         const pills = byId('host-cat-relay-regions-pills');
@@ -3846,7 +3966,7 @@ function syncHostCatRelayPanel(forceLoad = false): void {
         justCameOnline = true;
     }
     if (!hostCatRelayLoading && !hostCatRelayBusy) {
-        if (page === 'settings') {
+        if (page === 'settings' || page === 'remote') {
             if (forceLoad || !hostCatRelayLoaded) {
                 void loadHostCatRelaySettings(true, { silent: hostCatRelayLoaded });
             }
@@ -3867,6 +3987,9 @@ byId('host-cat-relay-start-btn')?.addEventListener('click', () => {
     if (isLocalHost() && !busy) void startWorkspace();
 });
 byId('host-egress-start-btn')?.addEventListener('click', () => {
+    if (isLocalHost() && !busy) void startWorkspace();
+});
+byId('host-remote-start-btn')?.addEventListener('click', () => {
     if (isLocalHost() && !busy) void startWorkspace();
 });
 
@@ -4104,11 +4227,6 @@ byId('host-egress-goto-cat')?.addEventListener('click', event => {
     void openPage('settings', true, undefined, { section: 'cat-relay' });
 });
 
-byId('settings-goto-egress')?.addEventListener('click', event => {
-    rememberOrigin(hostOrigin(event.currentTarget as HTMLElement | null));
-    void openPage('egress', true);
-});
-
 // =========================================================================
 // UNIFIED SETTINGS: CAT ACCOUNT SUMMARY, PRIVATE BRIDGE & NODE BINDING
 // =========================================================================
@@ -4171,11 +4289,8 @@ function formatCompactCatBalance(amount: unknown, currency?: string | null): str
     const abs = Math.abs(normalized);
 
     let body: string;
-    if (abs < 10000) {
-        body = abs.toLocaleString('en-US', {
-            minimumFractionDigits: 2,
-            maximumFractionDigits: 2,
-        });
+    if (abs < 1000) {
+        body = abs.toFixed(2);
     } else {
         const units = [
             { threshold: 1e12, suffix: 'T' },
@@ -4185,21 +4300,35 @@ function formatCompactCatBalance(amount: unknown, currency?: string | null): str
         ];
         let idx = units.findIndex(u => abs >= u.threshold);
         if (idx < 0) idx = units.length - 1;
-        let scaled = abs / units[idx].threshold;
-        let decimals = scaled < 10 ? 2 : 1;
-        let factor = Math.pow(10, decimals);
-        let rounded = Math.round(abs / (units[idx].threshold / factor)) / factor;
+        const decimalsFor = (scaledVal: number): number => (scaledVal < 10 ? 2 : scaledVal < 100 ? 1 : 0);
+        const roundUnit = (value: number, threshold: number, decimals: number): number => {
+            const factor = Math.pow(10, decimals);
+            return Math.round(value / (threshold / factor)) / factor;
+        };
+        let decimals = decimalsFor(abs / units[idx].threshold);
+        let rounded = roundUnit(abs, units[idx].threshold, decimals);
         while (rounded >= 1000 && idx > 0) {
             idx -= 1;
-            scaled = abs / units[idx].threshold;
-            decimals = scaled < 10 ? 2 : 1;
-            factor = Math.pow(10, decimals);
-            rounded = Math.round(abs / (units[idx].threshold / factor)) / factor;
+            decimals = decimalsFor(abs / units[idx].threshold);
+            rounded = roundUnit(abs, units[idx].threshold, decimals);
         }
-        body = rounded.toLocaleString('en-US', {
-            minimumFractionDigits: decimals,
-            maximumFractionDigits: decimals,
-        }) + units[idx].suffix;
+        if (rounded >= 1000 && idx === 0) {
+            body = '999T+';
+        } else {
+            const nextDecimals = decimalsFor(rounded);
+            if (nextDecimals !== decimals) {
+                decimals = nextDecimals;
+                rounded = roundUnit(abs, units[idx].threshold, decimals);
+            }
+            if (rounded >= 1000 && idx > 0) {
+                idx -= 1;
+                decimals = 2;
+                rounded = 1;
+            }
+            body = rounded >= 1000 && idx === 0
+                ? '999T+'
+                : (rounded.toFixed(decimals) + units[idx].suffix);
+        }
     }
 
     if (cur === 'USD') return sign + '$' + body;
@@ -4274,7 +4403,16 @@ function renderSidebarCatPill(): void {
     if (!pill) return;
     const labelEl = pill.querySelector('.sidebar-cat-label');
     const valueEl = pill.querySelector('.sidebar-cat-value');
-    delete pill.dataset.active;
+    const footerEl = pill.closest<HTMLElement>('.sidebar-footer');
+    const online = isHostCatRelayOnline();
+    const isCatSettingsActive = page === 'settings' && activeSettingsTab === 'cat' && online;
+    if (isCatSettingsActive) {
+        pill.dataset.active = 'true';
+        if (footerEl) footerEl.dataset.catActive = 'true';
+    } else {
+        delete pill.dataset.active;
+        if (footerEl) delete footerEl.dataset.catActive;
+    }
 
     const setInteractive = (interactive: boolean): void => {
         pill.dataset.interactive = interactive ? 'true' : 'false';
@@ -4287,11 +4425,11 @@ function renderSidebarCatPill(): void {
         }
     };
 
-    const online = isHostCatRelayOnline();
+    if (labelEl) labelEl.textContent = 'CAT';
+
     if (!online) {
         pill.dataset.state = 'offline';
         setInteractive(false);
-        if (labelEl) labelEl.textContent = 'CAT 账号';
         if (valueEl) valueEl.textContent = '未启动';
         pill.title = 'CAT 账号（工作区未启动）';
         pill.setAttribute('aria-label', 'CAT 账号（工作区未启动）');
@@ -4313,8 +4451,8 @@ function renderSidebarCatPill(): void {
                 const compact = formatCompactCatBalance(eff, currency);
                 const exact = formatHostCatBalanceAmount(eff, currency);
                 const detailLabel = (balanceUsd !== null && remainingUsd !== null && remainingUsd < balanceUsd - 0.005)
-                    ? ('CAT 可用额度：' + exact + '（账户余额 ' + formatHostCatBalanceAmount(balanceUsd, currency) + ' · 当前 Key 限额 ' + formatHostCatBalanceAmount(remainingUsd, currency) + '）· 点击查看与充值')
-                    : ('CAT 账号可用余额：' + exact + ' · 点击查看与充值');
+                    ? ('CAT 可用额度：' + exact + '（账户余额 ' + formatHostCatBalanceAmount(balanceUsd, currency) + '，当前 Key 限额 ' + formatHostCatBalanceAmount(remainingUsd, currency) + '），点击查看与充值')
+                    : ('CAT 账号可用余额：' + exact + '，点击查看与充值');
                 pill.dataset.state = 'connected';
                 setInteractive(true);
                 if (labelEl) labelEl.textContent = 'CAT';
@@ -4326,36 +4464,32 @@ function renderSidebarCatPill(): void {
             if (summary.unlimited) {
                 pill.dataset.state = 'connected';
                 setInteractive(true);
-                if (labelEl) labelEl.textContent = 'CAT 余额';
                 if (valueEl) valueEl.textContent = '不限额';
-                pill.title = 'CAT 账号可用余额：不限额 · 点击查看设置';
-                pill.setAttribute('aria-label', 'CAT 账号可用余额：不限额 · 点击查看设置');
+                pill.title = 'CAT 账号可用余额：不限额，点击查看设置';
+                pill.setAttribute('aria-label', 'CAT 账号可用余额：不限额，点击查看设置');
                 return;
             }
         }
         pill.dataset.state = 'warn';
         setInteractive(true);
-        if (labelEl) labelEl.textContent = 'CAT 余额';
         if (valueEl) valueEl.textContent = '暂不可用';
-        pill.title = 'CAT 账号余额暂不可用 · 点击查看设置';
-        pill.setAttribute('aria-label', 'CAT 账号余额暂不可用 · 点击查看设置');
+        pill.title = 'CAT 账号余额暂不可用，点击查看设置';
+        pill.setAttribute('aria-label', 'CAT 账号余额暂不可用，点击查看设置');
         return;
     }
 
     if (hasHostCatBuyerKey() && (!summary || hostCatAccountBusy)) {
         pill.dataset.state = 'syncing';
         setInteractive(true);
-        if (labelEl) labelEl.textContent = 'CAT 余额';
-        if (valueEl) valueEl.textContent = '同步中…';
-        pill.title = 'CAT 账号已连接，正在同步余额 · 点击查看';
-        pill.setAttribute('aria-label', 'CAT 账号已连接，正在同步余额 · 点击查看');
+        if (valueEl) valueEl.textContent = '同步中';
+        pill.title = 'CAT 账号已连接，正在同步余额，点击查看';
+        pill.setAttribute('aria-label', 'CAT 账号已连接，正在同步余额，点击查看');
         return;
     }
 
     pill.dataset.state = 'unbound';
     setInteractive(true);
-    if (labelEl) labelEl.textContent = 'CAT 账号';
-    if (valueEl) valueEl.textContent = '去绑定 →';
+    if (valueEl) valueEl.textContent = '未绑定';
     pill.title = 'CAT 账号未绑定，点击前往绑定';
     pill.setAttribute('aria-label', 'CAT 账号未绑定，点击前往绑定');
 }
@@ -4420,7 +4554,7 @@ function renderHostLocalCatBridgeState(local: HostLocalCatBridgeInput | null | u
         if (bridgeRow) bridgeRow.hidden = true;
         if (bridgeDivider) bridgeDivider.hidden = true;
         if (bridgeToggle) bridgeToggle.checked = false;
-        if (bindStatus) bindStatus.textContent = '绑定 CAT 节点后，可在其他设备远程调用本机模型';
+        if (bindStatus) bindStatus.textContent = '绑定 CAT 节点后，可在其他设备通过你的 CAT 账号远程调用本机模型';
     } else {
         if (bridgeRow) bridgeRow.hidden = false;
         if (bridgeDivider) bridgeDivider.hidden = false;
@@ -4432,7 +4566,7 @@ function renderHostLocalCatBridgeState(local: HostLocalCatBridgeInput | null | u
             if (bridgeToggle) bridgeToggle.checked = false;
             if (bridgeSummary) {
                 bridgeSummary.textContent = enabledCount > 0
-                    ? ('已映射 ' + enabledCount + ' 个连接 · 当前已暂停')
+                    ? ('已映射 ' + enabledCount + ' 个连接，当前已暂停')
                     : '已暂停远程调用';
             }
         } else {
@@ -4444,12 +4578,12 @@ function renderHostLocalCatBridgeState(local: HostLocalCatBridgeInput | null | u
             if (bridgeSummary) {
                 bridgeSummary.textContent = enabledCount > 0
                     ? ('已映射 ' + enabledCount + ' 个连接')
-                    : '已就绪 · 在「上游连接」中开启需映射的连接';
+                    : '已就绪，可在「上游连接」中开启需映射的连接';
             }
         }
         if (bindStatus) {
             bindStatus.textContent = hostLocalCatBridgeState.bound_node_id
-                ? ('已绑定节点 · ' + hostLocalCatBridgeState.bound_node_id)
+                ? ('已绑定节点：' + hostLocalCatBridgeState.bound_node_id)
                 : '已绑定节点';
         }
     }
@@ -4477,7 +4611,7 @@ function parseBindingCertificateJson(rawText: string): ParsedBindingCertificateR
     return {
         ok: true,
         data: cert,
-        preview: [cert.gateway_url.trim(), cert.node_id.trim(), cert.currency.trim()].filter(Boolean).join(' · '),
+        preview: [cert.gateway_url.trim(), cert.node_id.trim(), cert.currency.trim()].filter(Boolean).join(' / '),
     };
 }
 
@@ -5009,7 +5143,7 @@ byId('host-node-binding-file')?.addEventListener('change', async event => {
             hostBindingCandidate = parsed.data;
             const warn = hostBindingRebindWarning(parsed.data, hostLocalCatBridgeState);
             setHostBindingPreview(
-                '待绑定文件：' + file.name + ' · ' + parsed.preview + (warn ? ' · ' + warn : ''),
+                '待绑定文件：' + file.name + '（' + parsed.preview + '）' + (warn ? '；' + warn : ''),
                 warn ? 'warn' : 'ok'
             );
         } else {
@@ -5054,7 +5188,7 @@ byId('host-node-binding-textarea')?.addEventListener('input', event => {
         textarea.removeAttribute('aria-invalid');
         const warn = hostBindingRebindWarning(parsed.data, hostLocalCatBridgeState);
         setHostBindingPreview(
-            '校验通过：' + parsed.preview + (warn ? ' · ' + warn : ''),
+            '校验通过：' + parsed.preview + (warn ? '；' + warn : ''),
             warn ? 'warn' : 'ok'
         );
     } else if (parsed.empty) {
@@ -5323,16 +5457,17 @@ function updateHostProxyButtons(): void {
     const saveBtn = byId<HTMLButtonElement>('host-upstream-proxy-save');
     const form = byId('host-upstream-proxy-form');
     if (form) form.dataset.offline = String(!online);
+    const readyToEdit = online && Boolean(hostWorkspaceConfig);
     if (modeGroup) {
         for (const btn of modeGroup.querySelectorAll<HTMLButtonElement>('button[data-proxy-mode]')) {
             btn.setAttribute('aria-pressed', String(btn.dataset.proxyMode === hostProxyMode));
-            btn.disabled = !online || hostProxyBusy;
+            btn.disabled = !readyToEdit || hostProxyBusy;
         }
     }
     if (customRow) customRow.hidden = hostProxyMode !== 'custom';
-    if (input) input.disabled = !online || hostProxyBusy || hostProxyMode !== 'custom';
-    hostProxyDirty = online && isHostProxyDirty();
-    if (saveBtn) saveBtn.disabled = !online || hostProxyBusy || !hostProxyDirty;
+    if (input) input.disabled = !readyToEdit || hostProxyBusy || hostProxyMode !== 'custom';
+    hostProxyDirty = readyToEdit && isHostProxyDirty();
+    if (saveBtn) saveBtn.disabled = !readyToEdit || hostProxyBusy || !hostProxyDirty;
 }
 
 function setHostProxyMode(mode: string | undefined, focusInput = false): void {
@@ -5741,6 +5876,16 @@ function handleRetiredHostHash(): void {
         void openPage('overview', false);
         return;
     }
+    if (['settings#network', 'network', 'bridge', 'binding', 'cat-account'].includes(rawHash)) {
+        history.replaceState(null, '', location.pathname + location.search);
+        void openPage('remote', false);
+        return;
+    }
+    if (rawHash === 'proxy') {
+        history.replaceState(null, '', location.pathname + location.search);
+        void openPage('settings', false, undefined, { section: 'proxy' });
+        return;
+    }
     const resolved = navigation.pageFor(rawHash);
     if (resolved) {
         history.replaceState(null, '', location.pathname + location.search);
@@ -5771,6 +5916,13 @@ function setHostUpdateBadge(visible: boolean): void {
         if (!el) continue;
         if (visible) el.dataset.updateBadge = 'true';
         else delete el.dataset.updateBadge;
+    }
+    if (navBtn) {
+        const dot = navBtn.querySelector<HTMLElement>('.sidebar-update-dot');
+        if (dot) dot.hidden = !visible;
+        const label = visible ? '设置（有新版本可用）' : '设置';
+        navBtn.title = label;
+        navBtn.setAttribute('aria-label', label);
     }
 }
 
