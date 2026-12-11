@@ -1132,7 +1132,7 @@
         );
         const desc = node(
           "p",
-          source === "cat_platform" ? "复用全局 CAT API Key，接入平台在售模型与远程私有模型。" : source === "subscription" ? "支持 Codex / Claude / AGY 官方订阅登录，支持 AI 防封专线与多号轮换。" : source === "api_key" ? "接入 OpenAI / Anthropic / Google 官方端点，或自定义兼容接口。" : source === "local" ? "接入本机或局域网 Ollama / LM Studio / vLLM，自动发现模型供本机自用。" : "连接 CAT 平台、订阅账号、API Key 或本地模型后，即可在「启动器」一键使用。"
+          source === "cat_platform" ? "复用全局 CAT API Key，接入平台在售模型与远程私有模型。" : source === "subscription" ? "支持 Codex / Claude / AGY 官方订阅登录，支持固定出口 IP 与多号轮换。" : source === "api_key" ? "接入 OpenAI / Anthropic / Google 官方端点，或自定义兼容接口。" : source === "local" ? "接入本机或局域网 Ollama / LM Studio / vLLM，自动发现模型供本机自用。" : "连接 CAT 平台、订阅账号、API Key 或本地模型后，即可在「启动器」一键使用。"
         );
         if (source === "all") {
           const actions = document.createElement("div");
@@ -1972,8 +1972,8 @@
                 const count = Array.isArray(probeRes.regions) ? probeRes.regions.length : 0;
                 setDrawerCatQuickFeedback("✓ CAT 账号已连接 · 发现 " + count + " 个在线区域", "ok");
               } else {
-                const regionReason = probeRes?.error || "防封专线区域探测暂不可用";
-                setDrawerCatQuickFeedback("✓ CAT 账号已连接（防封专线区域暂不可用：" + regionReason + "）", "ok");
+                const regionReason = probeRes?.error || "固定出口区域探测暂不可用";
+                setDrawerCatQuickFeedback("✓ CAT 账号已连接（固定出口区域暂不可用：" + regionReason + "）", "ok");
               }
             } else {
               const reason = summary?.error || "无法验证 CAT API Key，请检查密钥是否有效";

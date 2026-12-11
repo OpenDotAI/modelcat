@@ -139,7 +139,7 @@
       if (text) {
         statusBannerEl.append(document.createTextNode(text));
         const reason = String(meta?.egress_reason || "").trim().toLowerCase();
-        const isProxyError = meta?.code === "proxy_unavailable" || Boolean(reason) || text.includes("防封专线");
+        const isProxyError = meta?.code === "proxy_unavailable" || Boolean(reason) || text.includes("固定出口");
         if (isProxyError) {
           if ((reason === "quota_exhausted" || reason === "seat_expired") && typeof callbacks.getCatEgressUrl === "function") {
             const link = document.createElement("a");
@@ -153,7 +153,7 @@
             const link = document.createElement("button");
             link.type = "button";
             link.className = "egress-inline-link";
-            link.textContent = "前往防封专线 →";
+            link.textContent = "前往固定出口 →";
             link.addEventListener("click", () => callbacks.openEgress?.());
             statusBannerEl.append(" ", link);
           }
@@ -675,15 +675,15 @@ ${s.cwd || ""}`;
       if (infoProxyBadgeEl) {
         if (s.proxy_enabled) {
           const tier = String(s.proxy_tier || "").toLowerCase();
-          const region = s.proxy_region ? ` · ${String(s.proxy_region).toUpperCase()}` : "";
+          const region = s.proxy_region ? ` ${String(s.proxy_region).toUpperCase()}` : "";
           const tierLabel = tier === "dedicated" ? "独享" : tier === "shared" ? "共享" : "";
-          infoProxyBadgeEl.textContent = `专线代理${region}${tierLabel ? " " + tierLabel : ""}`;
+          infoProxyBadgeEl.textContent = `固定出口${region}${tierLabel ? " " + tierLabel : ""}`;
           infoProxyBadgeEl.dataset.mode = "proxy";
-          infoProxyBadgeEl.title = tier === "dedicated" ? "终端代理已开启 · 独享专线支持全局" : tier === "shared" ? "终端代理已开启 · 共享专线仅放行 AI 域名" : "终端代理已开启 · 共享专线仅放行 AI 域名 / 独享支持全局";
+          infoProxyBadgeEl.title = tier === "dedicated" ? "终端代理已开启，独享出口支持全局" : tier === "shared" ? "终端代理已开启，共享出口仅放行 AI 域名" : "终端代理已开启，共享出口仅放行 AI 域名 / 独享支持全局";
         } else {
           infoProxyBadgeEl.textContent = "本机直连";
           infoProxyBadgeEl.dataset.mode = "direct";
-          infoProxyBadgeEl.title = "仅 AI 模型请求经 ModelCat 走防封专线，其他命令直连本机网络";
+          infoProxyBadgeEl.title = "仅 AI 模型请求经 ModelCat 走固定出口，其他命令直连本机网络";
         }
       }
       if (infoProxyNoteEl) {
@@ -693,7 +693,7 @@ ${s.cwd || ""}`;
     function renderShellProxyHint() {
       if (!shellProxyWrap || !shellProxyToggle) return;
       if (!proxyStatus) {
-        shellProxyWrap.title = "开启后为新建 Shell 注入本地防封代理环境变量";
+        shellProxyWrap.title = "开启后为新建 Shell 注入本地固定出口代理环境变量";
         return;
       }
       shellProxyWrap.dataset.available = String(Boolean(proxyStatus.available));

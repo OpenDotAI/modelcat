@@ -319,7 +319,7 @@ export function connectionScopeInfo(
     scope: 'local-only',
     title:
       kind === 'oauth_codex' || kind === 'oauth_antigravity' || kind === 'oauth_claude'
-        ? '个人订阅账号，支持本机调用、CAT 海外防封出口与本人私有桥接'
+        ? '个人订阅账号，支持本机调用、CAT 固定出口 IP 与本人私有桥接'
         : '本地模型或自定义兼容端点，支持本机调用与本人私有桥接',
   };
 }

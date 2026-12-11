@@ -4137,7 +4137,7 @@ async fn ensure_active_terminal_proxy(
             .map_err(|_| {
                 (
                     TerminalProxyFailureReason::Unconfigured,
-                    "当前未配置可用的 AI 防封专线，请先在左侧「防封专线」配置后重试。"
+                    "当前未配置可用的固定出口 IP，请先在左侧「固定出口」配置后重试。"
                         .to_owned(),
                 )
             })?;
@@ -4200,9 +4200,9 @@ async fn terminal_proxy_status(State(app): State<Arc<App>>, headers: HeaderMap) 
                     .egress_warmup_inflight
                     .load(std::sync::atomic::Ordering::Acquire);
                 status.note = if status.starting {
-                    "已配置防封专线，正在启动本地防封代理…".to_owned()
+                    "已配置固定出口，正在启动本地出口代理…".to_owned()
                 } else {
-                    "已配置防封专线，点击「检测」或启动终端时将自动拉起本地代理。".to_owned()
+                    "已配置固定出口，点击「检测」或启动终端时将自动拉起本地代理。".to_owned()
                 };
             }
         } else {
@@ -6951,7 +6951,7 @@ mod compatibility_tests {
                         pf_body["error"]
                             .as_str()
                             .unwrap_or("")
-                            .contains("AI 防封专线"),
+                            .contains("固定出口 IP"),
                         "pf_body={pf_body}"
                     );
 
@@ -7189,21 +7189,21 @@ mod terminal_proxy_policy_tests {
         assert_eq!(
             classify_egress_proxy_error(&EnsureProxyError::SeatForbidden {
                 code: Some("expired".into()),
-                message: "专线已到期".into(),
+                message: "固定出口已到期".into(),
             }),
             TerminalProxyFailureReason::SeatExpired
         );
         assert_eq!(
             classify_egress_proxy_error(&EnsureProxyError::SeatForbidden {
                 code: Some("grace".into()),
-                message: "专线宽限期已过".into(),
+                message: "固定出口宽限期已过".into(),
             }),
             TerminalProxyFailureReason::SeatExpired
         );
         assert_eq!(
             classify_egress_proxy_error(&EnsureProxyError::SeatForbidden {
                 code: Some("no_seat".into()),
-                message: "当前账号尚未开通防封专线".into(),
+                message: "当前账号尚未开通固定出口".into(),
             }),
             TerminalProxyFailureReason::SeatSuspended
         );

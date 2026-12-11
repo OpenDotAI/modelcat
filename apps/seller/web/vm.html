@@ -36,7 +36,7 @@
     <div class="entry-visual">
         <div class="brand"><img src="modelcat.svg" width="38" height="38" alt="">ModelCat</div>
         <div class="topology" data-topology="intro" data-logo="modelcat.svg" role="img"
-             aria-label="接入云端与本地模型供个人自用，并支持 CAT 海外防封出口与跨端私有桥接。"></div>
+             aria-label="接入云端与本地模型供个人自用，并支持 CAT 固定出口 IP 与跨端私有桥接。"></div>
     </div>
     <div id="platform" class="entry-content" hidden>
         <h1 id="login-title" tabindex="-1">登录 ModelCat</h1>
@@ -105,8 +105,9 @@
     </section>
 </div>
 <div id="egress" hidden>
+    <p class="egress-page-subtitle">多端共用同一 IP，降低地址变动触发验证的风险。</p>
     <div id="host-egress-offline" class="host-cat-offline-bar" hidden>
-        <span class="muted">工作区未启动，启动后可查看与检测 AI 防封专线状态</span>
+        <span class="muted">工作区未启动，启动后可查看与检测固定出口 IP 状态</span>
         <button type="button" id="host-egress-start-btn" class="primary" data-icon="play">启动工作区</button>
     </div>
 
@@ -114,9 +115,9 @@
         <div class="egress-card-head">
             <div class="egress-head-main">
                 <span id="host-egress-status-dot" class="egress-status-dot" data-tone="idle" aria-hidden="true"></span>
-                <h2 class="egress-primary-title" id="host-egress-title">防封专线</h2>
+                <h2 class="egress-primary-title" id="host-egress-title">固定出口 IP</h2>
                 <output id="host-egress-seat-badge" class="egress-seat-pill" data-tone="idle">未连接</output>
-                <span class="inline-info-tip" id="host-egress-info-tip" tabindex="0" role="button" data-tooltip="默认自动启动；共享专线仅放行 AI 域名，独享支持全局" aria-label="默认自动启动；共享专线仅放行 AI 域名，独享支持全局">
+                <span class="inline-info-tip" id="host-egress-info-tip" tabindex="0" role="button" data-tooltip="默认自动启动；共享出口仅放行 AI 域名，独享支持全局" aria-label="默认自动启动；共享出口仅放行 AI 域名，独享支持全局">
                     <svg class="inline-info-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true" focusable="false">
                         <circle cx="8" cy="8" r="6.5" stroke="currentColor" stroke-width="1.35"></circle>
                         <circle cx="8" cy="5.1" r=".85" fill="currentColor"></circle>
@@ -130,7 +131,7 @@
         </div>
 
         <div id="host-egress-alert-bar" class="egress-alert-bar" hidden>
-            <span id="host-egress-seat-summary" class="egress-alert-text">配置 CAT API Key 后自动启用防封专线</span>
+            <span id="host-egress-seat-summary" class="egress-alert-text">配置 CAT API Key 后自动启用固定出口 IP</span>
             <button type="button" id="host-egress-goto-cat" class="egress-inline-link" hidden>前往 CAT 账号 →</button>
             <a id="host-egress-action-link" class="egress-inline-link" href="https://token.opendot.pro/market?view=buyer&tab=egress" target="_blank" rel="noopener noreferrer" hidden></a>
         </div>
@@ -163,7 +164,7 @@
                             <a id="host-egress-traffic-action" class="egress-inline-link egress-traffic-action" href="https://token.opendot.pro/market?view=buyer&tab=egress" target="_blank" rel="noopener noreferrer" hidden>续费 / 加油包 ↗</a>
                         </span>
                     </div>
-                    <div class="egress-traffic-track" role="progressbar" id="host-egress-traffic-bar" aria-label="防封专线流量使用进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                    <div class="egress-traffic-track" role="progressbar" id="host-egress-traffic-bar" aria-label="固定出口流量使用进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
                         <div id="host-egress-traffic-fill" class="egress-traffic-fill" data-tone="ok"></div>
                     </div>
                 </div>

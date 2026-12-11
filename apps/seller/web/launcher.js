@@ -763,7 +763,7 @@
       if (text) {
         statusEl.append(document.createTextNode(text));
         const reason = String(meta?.egress_reason || "").trim().toLowerCase();
-        const isProxyError = meta?.code === "proxy_unavailable" || Boolean(reason) || text.includes("防封专线");
+        const isProxyError = meta?.code === "proxy_unavailable" || Boolean(reason) || text.includes("固定出口");
         if (isProxyError) {
           if ((reason === "quota_exhausted" || reason === "seat_expired") && typeof callbacks.getCatEgressUrl === "function") {
             const link = document.createElement("a");
@@ -777,7 +777,7 @@
             const link = document.createElement("button");
             link.type = "button";
             link.className = "egress-inline-link";
-            link.textContent = "前往防封专线 →";
+            link.textContent = "前往固定出口 →";
             link.addEventListener("click", () => callbacks.openEgress?.());
             statusEl.append(" ", link);
           }

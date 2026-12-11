@@ -457,11 +457,11 @@ struct AnyTlsCacheEntry {
 pub(crate) fn sanitize_egress_user_error(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return "防封出口检测失败，请稍后重试".to_owned();
+        return "固定出口检测失败，请稍后重试".to_owned();
     }
     let lower = trimmed.to_ascii_lowercase();
     if lower.contains("sing-box") {
-        return "内置防封出口组件未就绪或启动失败，请重启客户端后重试".to_owned();
+        return "内置固定出口组件未就绪或启动失败，请重启客户端后重试".to_owned();
     }
     if lower.contains("anytls.server")
         || lower.contains("anytls.")
@@ -1022,7 +1022,7 @@ impl CatRelayManager {
                         );
                         self.stop_wss_bridge(&key);
                         return Err(EnsureProxyError::Other(
-                            "已分配专属防封出口节点，但内置出口组件未就绪，且服务端未允许使用备用通道"
+                            "已分配专属固定出口节点，但内置出口组件未就绪，且服务端未允许使用备用通道"
                                 .into(),
                         ));
                     }

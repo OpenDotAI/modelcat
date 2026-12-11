@@ -36,7 +36,7 @@ interface ChooseProjectDirMessage {
         { id: 'local', group: 'models', label: '启动器', icon: 'play' },
         { id: 'terminal', group: 'models', label: '终端', icon: 'terminal' },
         { id: 'tools', group: 'models', label: '工具管理', icon: 'tools', host: true, legacyVmOnly: true },
-        { id: 'egress', group: 'network', label: '防封专线', icon: 'shield', host: desktop },
+        { id: 'egress', group: 'network', label: '固定出口', icon: 'shield', host: desktop },
         { id: 'remote', group: 'network', label: '远程访问', icon: 'network', host: desktop },
         { id: 'account', group: '', label: '账号', icon: 'account', host: true, footer: true, legacyVmOnly: true },
         { id: 'settings', group: '', label: '设置', icon: 'settings', host: true, footer: true },
@@ -180,7 +180,8 @@ interface ChooseProjectDirMessage {
         }
         const title = document.getElementById('page-title');
         if (title) {
-            if (title.textContent !== page.label) title.textContent = page.label;
+            const heading = page.id === 'egress' ? '固定出口 IP' : page.label;
+            if (title.textContent !== heading) title.textContent = heading;
             title.querySelector(':scope > .glyph')?.remove();
             delete title.dataset.glyph;
             if (focus) title.focus({ preventScroll: true });

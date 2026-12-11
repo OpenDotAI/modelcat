@@ -429,7 +429,7 @@
         }
         topology.setAttribute(
           "aria-label",
-          `${agentLabel} 调用 ModelCat API。ModelCat 接入云端 LLM（${hasCloud ? "已配置" : "未配置"}${egressReady ? "，AI 防封专线已就绪" : ""}）和本地 LLM（${hasLocal ? "已配置" : "未配置"}），并可通过${label}远程访问本机模型。`
+          `${agentLabel} 调用 ModelCat API。ModelCat 接入云端 LLM（${hasCloud ? "已配置" : "未配置"}${egressReady ? "，固定出口 IP 已就绪" : ""}）和本地 LLM（${hasLocal ? "已配置" : "未配置"}），并可通过${label}远程访问本机模型。`
         );
       }
       for (const [node, state] of Object.entries(states)) {

@@ -66,7 +66,7 @@ window.modelcatApiUrl = (path) => {
     <output id="connection" class="state-badge" data-state="idle" data-icon="idle">通道状态未知</output>
 </header>
 <div class="notice-stack">
-    <p id="internet-status" class="connection-status" role="status" hidden>当前离线。已配置的本地模型可继续使用，云端模型、海外防封出口和私有桥接需要联网。</p>
+    <p id="internet-status" class="connection-status" role="status" hidden>当前离线。已配置的本地模型可继续使用，云端模型、固定出口 IP 和私有桥接需要联网。</p>
     <div id="notice" role="status"></div>
     <p id="runtime-issue" class="runtime-issue" role="status" data-tab-pane="overview" hidden></p>
     <p id="connection-feedback" role="status" data-tab-pane="models" hidden></p>
@@ -119,7 +119,7 @@ window.modelcatApiUrl = (path) => {
 
         <button type="button" class="personal-hub-card" id="hub-card-egress">
             <span class="personal-hub-card-head">
-                <span class="personal-hub-card-title">AI 防封专线</span>
+                <span class="personal-hub-card-title">固定出口 IP</span>
                 <output id="hub-egress-badge" class="state-badge" data-state="idle">未配置</output>
             </span>
             <strong class="personal-hub-card-value" id="hub-egress-value">—</strong>
@@ -141,7 +141,7 @@ window.modelcatApiUrl = (path) => {
                 <output id="hub-wallet-badge" class="state-badge" data-state="idle">未同步</output>
             </span>
             <strong class="personal-hub-card-value" id="hub-wallet-value">—</strong>
-            <p class="personal-hub-card-desc" id="hub-wallet-summary">防封专线与 CAT 云端模型</p>
+            <p class="personal-hub-card-desc" id="hub-wallet-summary">固定出口与 CAT 云端模型</p>
         </button>
     </section>
 
@@ -243,7 +243,7 @@ window.modelcatApiUrl = (path) => {
                         <span class="connection-type-icon" data-icon="shield" aria-hidden="true"></span>
                         <span class="connection-type-copy">
                             <strong>订阅账号登录</strong>
-                            <small>Codex / Claude / AGY 官方订阅登录，支持 AI 防封专线与多号轮换</small>
+                            <small>Codex / Claude / AGY 官方订阅登录，支持固定出口 IP 与多号轮换</small>
                         </span>
                         <span class="connection-type-arrow" aria-hidden="true">›</span>
                     </button>
@@ -281,7 +281,7 @@ window.modelcatApiUrl = (path) => {
                         <span class="connection-type-icon" data-icon="sparkle" aria-hidden="true"></span>
                         <span class="connection-type-copy">
                             <strong>Claude 账号</strong>
-                            <small>Anthropic Claude Pro / Max 订阅登录，支持 AI 防封专线</small>
+                            <small>Anthropic Claude Pro / Max 订阅登录，支持固定出口 IP</small>
                         </span>
                         <span class="connection-type-arrow" aria-hidden="true">›</span>
                     </button>
@@ -289,7 +289,7 @@ window.modelcatApiUrl = (path) => {
                         <span class="connection-type-icon" data-icon="shield" aria-hidden="true"></span>
                         <span class="connection-type-copy">
                             <strong>AGY 账号</strong>
-                            <small>Google / Antigravity 订阅登录，支持独立防封专线</small>
+                            <small>Google / Antigravity 订阅登录，支持独立固定出口 IP</small>
                         </span>
                         <span class="connection-type-arrow" aria-hidden="true">›</span>
                     </button>
@@ -709,16 +709,17 @@ window.modelcatApiUrl = (path) => {
 </section>
 
 <!-- ======================================================================
-     TAB 2.5: 防封专线 (Standalone Web Mode Egress Panel — Unified Minimalist Card)
+     TAB 2.5: 固定出口 IP (Standalone Web Mode Egress Panel — Unified Minimalist Card)
      ====================================================================== -->
-<section id="egress-page" class="egress-standalone-page" data-tab-pane="egress" aria-label="防封专线" hidden>
+<section id="egress-page" class="egress-standalone-page" data-tab-pane="egress" aria-label="固定出口 IP" hidden>
+    <p class="egress-page-subtitle">多端共用同一 IP，降低地址变动触发验证的风险。</p>
     <div class="egress-card egress-standalone-card" id="cat-egress-panel" data-mode="idle">
         <div class="egress-card-head">
             <div class="egress-head-main">
                 <span id="cat-egress-status-dot" class="egress-status-dot" data-tone="idle" aria-hidden="true"></span>
-                <h2 class="egress-primary-title" id="cat-egress-title">防封专线</h2>
+                <h2 class="egress-primary-title" id="cat-egress-title">固定出口 IP</h2>
                 <output id="cat-egress-seat-badge" class="egress-seat-pill" data-tone="idle">未连接</output>
-                <span class="inline-info-tip" id="cat-egress-info-tip" tabindex="0" role="button" data-tooltip="默认自动启动；共享专线仅放行 AI 域名，独享支持全局" aria-label="默认自动启动；共享专线仅放行 AI 域名，独享支持全局">
+                <span class="inline-info-tip" id="cat-egress-info-tip" tabindex="0" role="button" data-tooltip="默认自动启动；共享出口仅放行 AI 域名，独享支持全局" aria-label="默认自动启动；共享出口仅放行 AI 域名，独享支持全局">
                     <svg class="inline-info-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true" focusable="false">
                         <circle cx="8" cy="8" r="6.5" stroke="currentColor" stroke-width="1.35"></circle>
                         <circle cx="8" cy="5.1" r=".85" fill="currentColor"></circle>
@@ -732,7 +733,7 @@ window.modelcatApiUrl = (path) => {
         </div>
 
         <div id="cat-egress-alert-bar" class="egress-alert-bar" hidden>
-            <span id="cat-egress-seat-summary" class="egress-alert-text">配置 CAT API Key 后自动启用防封专线</span>
+            <span id="cat-egress-seat-summary" class="egress-alert-text">配置 CAT API Key 后自动启用固定出口 IP</span>
             <button type="button" id="cat-egress-goto-network" class="egress-inline-link" hidden>前往设置 →</button>
             <a id="cat-egress-action-link" class="egress-inline-link" href="https://token.opendot.pro/market?view=buyer&tab=egress" target="_blank" rel="noopener noreferrer" hidden></a>
         </div>
@@ -765,7 +766,7 @@ window.modelcatApiUrl = (path) => {
                             <a id="cat-egress-traffic-action" class="egress-inline-link egress-traffic-action" href="https://token.opendot.pro/market?view=buyer&tab=egress" target="_blank" rel="noopener noreferrer" hidden>续费 / 加油包 ↗</a>
                         </span>
                     </div>
-                    <div class="egress-traffic-track" role="progressbar" id="cat-egress-traffic-bar" aria-label="防封专线流量使用进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                    <div class="egress-traffic-track" role="progressbar" id="cat-egress-traffic-bar" aria-label="固定出口流量使用进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
                         <div id="cat-egress-traffic-fill" class="egress-traffic-fill" data-tone="ok"></div>
                     </div>
                 </div>
@@ -849,14 +850,14 @@ window.modelcatApiUrl = (path) => {
             <h2 class="section-title" data-icon="shield">CAT API Key</h2>
             <output id="cat-relay-status-badge" class="state-badge" data-state="idle">正在检查</output>
         </div>
-        <p class="field-hint settings-subintro">配置 CAT API Key 后，左侧「防封专线」、CAT 平台模型与余额同步将自动就绪。</p>
+        <p class="field-hint settings-subintro">配置 CAT API Key 后，左侧「固定出口」、CAT 平台模型与余额同步将自动就绪。</p>
         <form id="cat-relay-settings-form" class="net-box">
             <label class="net-row" for="cat-relay-gateway-input">
                 <span>CAT 网关地址<small id="cat-relay-gateway-hint">全局 CAT 网关地址，留空默认使用已绑定节点网关或 https://token.opendot.pro。</small></span>
                 <input id="cat-relay-gateway-input" type="url" placeholder="https://token.opendot.pro" autocomplete="off" autocapitalize="none" spellcheck="false">
             </label>
             <div class="net-row">
-                <label for="cat-relay-key-input">CAT API Key<small id="cat-relay-key-hint">加密保存在本机凭据库，全局所有防封出口连接共用，绝不以明文存储或返回。</small></label>
+                <label for="cat-relay-key-input">CAT API Key<small id="cat-relay-key-hint">加密保存在本机凭据库，全局所有固定出口连接共用，绝不以明文存储或返回。</small></label>
                 <div class="secret-input cat-key-input-wrap">
                     <input id="cat-relay-key-input" type="password" placeholder="粘贴 CAT API Key (sk-...)" autocomplete="off" autocapitalize="none" spellcheck="false">
                     <button type="button" id="cat-relay-key-toggle" class="quiet-button icon-button secret-toggle" data-icon="eye" aria-controls="cat-relay-key-input" aria-pressed="false" aria-label="显示 CAT API Key" title="显示 CAT API Key" hidden disabled></button>
@@ -1141,10 +1142,10 @@ window.modelcatApiUrl = (path) => {
                 <button type="button" class="quiet-button launcher-copy-btn" id="launcher-copy-btn" data-icon="copy" disabled>复制命令</button>
                 <span id="launcher-status" class="launcher-status" role="status"></span>
             </div>
-            <label id="launcher-embedded-proxy-box" class="launcher-proxy-inline" for="launcher-embedded-proxy" title="开启后为终端注入本地防封代理环境变量，终端内 AI 工具流量统一经防封专线转发" hidden>
+            <label id="launcher-embedded-proxy-box" class="launcher-proxy-inline" for="launcher-embedded-proxy" title="开启后为终端注入本地固定出口代理环境变量，终端内 AI 工具流量统一经固定出口转发" hidden>
                 <span class="launcher-proxy-label">终端代理</span>
                 <output id="launcher-embedded-proxy-badge" class="launcher-proxy-pill" data-state="idle" hidden></output>
-                <input id="launcher-embedded-proxy" type="checkbox" switch role="switch" aria-label="终端走防封代理">
+                <input id="launcher-embedded-proxy" type="checkbox" switch role="switch" aria-label="终端走固定出口代理">
             </label>
         </div>
 
@@ -1782,38 +1783,38 @@ function renderPersonalHub(s) {
         if (!ep) {
             visuals?.stateBadge?.(egressBadge, 'pending', '待检测');
             if (egressVal) egressVal.textContent = '检测中…';
-            if (egressSummary) egressSummary.textContent = '正在同步防封专线状态';
+            if (egressSummary) egressSummary.textContent = '正在同步固定出口状态';
         } else if (ep.mode === 'anytls') {
             const tierLabel = resolveCatEgressTierBadgeBase(ep.tier);
             const regionLabel = formatCatEgressRegionLabel(ep.region);
             visuals?.stateBadge?.(egressBadge, ep.singbox_ready === false ? 'pending' : 'online', tierLabel);
             if (egressVal) egressVal.textContent = regionLabel || (relayConnCount > 0 ? `${relayConnCount} 连接使用中` : tierLabel);
-            if (egressSummary) egressSummary.textContent = relayConnCount > 0 ? `${relayConnCount} 连接使用中 · 纯净海外出口` : '纯净 AI 出口 · 防封防漏 IP';
+            if (egressSummary) egressSummary.textContent = relayConnCount > 0 ? `${relayConnCount} 连接使用中，多端共用同一 IP` : '多端共用同一 IP';
         } else if (ep.mode === 'wss_relay' || ep.mode === 'standard') {
-            visuals?.stateBadge?.(egressBadge, 'online', '标准专线');
-            if (egressVal) egressVal.textContent = relayConnCount > 0 ? `${relayConnCount} 连接使用中` : '标准专线';
-            if (egressSummary) egressSummary.textContent = '标准海外出口 · 可升级专属专线';
+            visuals?.stateBadge?.(egressBadge, 'online', '标准出口');
+            if (egressVal) egressVal.textContent = relayConnCount > 0 ? `${relayConnCount} 连接使用中` : '标准出口';
+            if (egressSummary) egressSummary.textContent = '标准海外出口，可升级专属出口';
         } else if (ep.mode === 'suspended') {
             const info = classifyCatSuspendedEgress(ep.error_code);
             visuals?.stateBadge?.(egressBadge, info.kind === 'no_seat' ? 'idle' : 'pending', info.badge);
             if (egressVal) egressVal.textContent = info.badge;
             if (egressSummary) {
                 egressSummary.textContent = info.kind === 'no_seat'
-                    ? '纯净海外防封出口 · 点击开通'
+                    ? '多端共用同一 IP，点击开通'
                     : info.kind === 'quota'
                         ? '购买加油包后立即恢复'
                         : info.kind === 'expired'
-                            ? '续费后自动恢复防封专线'
-                            : '前往防封专线查看详情';
+                            ? '续费后自动恢复固定出口'
+                            : '前往固定出口查看详情';
             }
         } else if (ep.mode === 'offline') {
             visuals?.stateBadge?.(egressBadge, 'offline', '节点不可用');
             if (egressVal) egressVal.textContent = '节点离线';
-            if (egressSummary) egressSummary.textContent = '已按防漏策略阻断直连 · 点击排查';
+            if (egressSummary) egressSummary.textContent = '已阻断直连以保持固定 IP，点击排查';
         } else {
             visuals?.stateBadge?.(egressBadge, 'pending', '连接异常');
             if (egressVal) egressVal.textContent = '检测异常';
-            if (egressSummary) egressSummary.textContent = '前往防封专线重新检测';
+            if (egressSummary) egressSummary.textContent = '前往固定出口重新检测';
         }
     } else if (relayConnCount > 0 || Boolean(s?.config?.cat_relay?.gateway_url)) {
         visuals?.stateBadge?.(egressBadge, 'pending', '待配置');
@@ -1868,7 +1869,7 @@ function renderPersonalHub(s) {
         if (typeof wallet.used_usd === 'number' && Number.isFinite(wallet.used_usd)) {
             parts.push('已消费 ' + formatCatBalanceAmount(wallet.used_usd, cur));
         }
-        if (walletSummary) walletSummary.textContent = parts.length ? parts.join(' · ') : '防封专线与 CAT 云端模型';
+        if (walletSummary) walletSummary.textContent = parts.length ? parts.join('，') : '固定出口与 CAT 云端模型';
     } else {
         visuals?.stateBadge?.(walletBadge, 'pending', '查询失败');
         if (walletVal) walletVal.textContent = '暂不可用';
@@ -2543,7 +2544,7 @@ function renderCatRelayConfigCard(cfg) {
     if (keyHint) {
         keyHint.textContent = cfg.has_api_key && masked
             ? ('已配置 · ' + masked + '（加密保存在本机凭据库，留空保持不变，绝不返回明文）。')
-            : '加密保存在本机凭据库，全局所有防封出口连接共用，绝不以明文存储或返回。';
+            : '加密保存在本机凭据库，全局所有固定出口连接共用，绝不以明文存储或返回。';
     }
     if (clearBtn) clearBtn.hidden = !cfg.has_api_key;
     syncCatRelayKeyToggle();
@@ -2851,12 +2852,12 @@ function updateCatEgressManageLink(explicitGateway = '') {
 function resolveCatEgressTierBadgeBase(tier) {
     const lower = String(tier || '').trim().toLowerCase();
     if (lower === 'shared' || lower === 'pool' || lower === 'carpool' || lower === 'group') {
-        return '共享专线';
+        return '共享出口';
     }
     if (lower === 'dedicated' || lower === 'exclusive' || lower === 'solo') {
-        return '独享专线';
+        return '独享出口';
     }
-    return '独享专线';
+    return '独享出口';
 }
 
 function classifyCatSuspendedEgress(code) {
@@ -2868,8 +2869,8 @@ function classifyCatSuspendedEgress(code) {
             badgeTone: 'idle',
             dotTone: 'idle',
             alertTone: 'muted',
-            defaultMessage: '纯净海外防封出口，支持 Claude / Codex / AGY',
-            actionLabel: '开通防封专线 ↗',
+            defaultMessage: '多端共用同一 IP，降低地址变动触发验证的风险，支持 Claude / Codex / AGY',
+            actionLabel: '开通固定出口 ↗',
         };
     }
     if (c === 'suspended_quota' || c === 'quota_exhausted' || c.includes('quota')) {
@@ -2879,7 +2880,7 @@ function classifyCatSuspendedEgress(code) {
             badgeTone: 'warn',
             dotTone: 'warn',
             alertTone: 'warn',
-            defaultMessage: '防封专线流量已用尽，购买加油包后立即恢复',
+            defaultMessage: '固定出口流量已用尽，购买加油包后立即恢复',
             actionLabel: '购买加油包 ↗',
         };
     }
@@ -2890,7 +2891,7 @@ function classifyCatSuspendedEgress(code) {
             badgeTone: 'warn',
             dotTone: 'warn',
             alertTone: 'warn',
-            defaultMessage: '防封专线已到期，续费后自动恢复',
+            defaultMessage: '固定出口已到期，续费后自动恢复',
             actionLabel: '立即续费 ↗',
         };
     }
@@ -2901,17 +2902,17 @@ function classifyCatSuspendedEgress(code) {
             badgeTone: 'warn',
             dotTone: 'warn',
             alertTone: 'warn',
-            defaultMessage: '专属专线节点暂不可用，请前往 CAT 控制台查看',
+            defaultMessage: '专属出口节点暂不可用，请前往 CAT 控制台查看',
             actionLabel: '前往管理 ↗',
         };
     }
     return {
         kind: 'suspended',
-        badge: '专线已暂停',
+        badge: '出口已暂停',
         badgeTone: 'warn',
         dotTone: 'warn',
         alertTone: 'warn',
-        defaultMessage: '防封专线当前已暂停，请前往 CAT 控制台查看或续费',
+        defaultMessage: '固定出口当前已暂停，请前往 CAT 控制台查看或续费',
         actionLabel: '前往管理 ↗',
     };
 }
@@ -3316,7 +3317,7 @@ function renderCatEgressProfile(profile) {
     if (!profile) {
         if (panel) panel.dataset.mode = 'idle';
         row.dataset.mode = 'idle';
-        if (titleEl) titleEl.textContent = '防封专线';
+        if (titleEl) titleEl.textContent = '固定出口 IP';
         if (dotEl) dotEl.dataset.tone = 'idle';
         badge.dataset.tone = 'idle';
         badge.textContent = '未连接';
@@ -3329,7 +3330,7 @@ function renderCatEgressProfile(profile) {
         }
         if (telemetryAction) telemetryAction.hidden = true;
         renderCatEgressTraffic(null);
-        setCatEgressAlert('配置 CAT API Key 后自动启用防封专线', true, 'muted');
+        setCatEgressAlert('配置 CAT API Key 后自动启用固定出口 IP', true, 'muted');
         clearCatEgressCheckState();
         setCatEgressConflictNote('');
         updateCatEgressCheckButton();
@@ -3341,7 +3342,7 @@ function renderCatEgressProfile(profile) {
     row.dataset.mode = mode;
     if (manageLink) {
         manageLink.href = egressUrl;
-        manageLink.textContent = (mode === 'wss_relay' || mode === 'standard') ? '查看专线方案 ↗' : '管理 ↗';
+        manageLink.textContent = (mode === 'wss_relay' || mode === 'standard') ? '查看出口方案 ↗' : '管理 ↗';
     }
 
     let telemetryParts = [];
@@ -3357,8 +3358,8 @@ function renderCatEgressProfile(profile) {
         setCatEgressAlert(ready ? '' : '内置出口组件未就绪，请重启客户端后重试', false, 'warn');
     } else if (mode === 'suspended') {
         const info = classifyCatSuspendedEgress(profile.error_code);
-        const regionLabel = formatCatEgressRegionLabel(profile.region) || '防封专线';
-        if (titleEl) titleEl.textContent = info.kind === 'no_seat' ? '防封专线' : regionLabel;
+        const regionLabel = formatCatEgressRegionLabel(profile.region) || '固定出口 IP';
+        if (titleEl) titleEl.textContent = info.kind === 'no_seat' ? '固定出口 IP' : regionLabel;
         if (dotEl) dotEl.dataset.tone = info.dotTone;
         badge.dataset.tone = info.badgeTone;
         badge.textContent = info.badge;
@@ -3370,31 +3371,31 @@ function renderCatEgressProfile(profile) {
             actionHref: egressUrl,
         });
     } else if (mode === 'offline') {
-        const regionLabel = formatCatEgressRegionLabel(profile.region) || '防封专线';
+        const regionLabel = formatCatEgressRegionLabel(profile.region) || '固定出口 IP';
         if (titleEl) titleEl.textContent = regionLabel;
         if (dotEl) dotEl.dataset.tone = 'error';
         badge.dataset.tone = 'error';
         badge.textContent = '节点不可用';
-        setCatEgressAlert(profile.error || '专属专线节点当前不可达，已按严格防漏策略阻断直连', false, 'error');
+        setCatEgressAlert(profile.error || '专属出口节点当前不可达，已阻断直连以保持固定出口 IP', false, 'error');
     } else if (mode === 'wss_relay' || mode === 'standard') {
         const activeRegion = resolveCatActiveStandardRegionLabel();
-        if (titleEl) titleEl.textContent = activeRegion || '标准专线';
+        if (titleEl) titleEl.textContent = activeRegion || '标准出口';
         if (dotEl) dotEl.dataset.tone = 'ok';
         badge.dataset.tone = 'info';
-        badge.textContent = '标准专线';
+        badge.textContent = '标准出口';
         setCatEgressAlert('', false);
     } else if (mode === 'unconfigured') {
-        if (titleEl) titleEl.textContent = '防封专线';
+        if (titleEl) titleEl.textContent = '固定出口 IP';
         if (dotEl) dotEl.dataset.tone = 'idle';
         badge.dataset.tone = 'idle';
         badge.textContent = '未连接';
-        setCatEgressAlert('配置 CAT API Key 后自动启用防封专线', true, 'muted');
+        setCatEgressAlert('配置 CAT API Key 后自动启用固定出口 IP', true, 'muted');
     } else {
         if (titleEl) titleEl.textContent = '连接异常';
         if (dotEl) dotEl.dataset.tone = 'error';
         badge.dataset.tone = 'error';
         badge.textContent = '连接异常';
-        setCatEgressAlert(profile.error || '暂时无法读取防封专线状态', false, 'error');
+        setCatEgressAlert(profile.error || '暂时无法读取固定出口状态', false, 'error');
     }
     const trafficVisible = renderCatEgressTraffic(profile);
     const expiryState = computeCatEgressExpiryState(profile.expires_at);
@@ -3600,7 +3601,7 @@ async function runCatEgressCheck({ silent = false, skipPrefetch = false } = {}) 
     if (pendingKey) {
         if (silent) return;
         if (currentPage !== 'network') showPage('network', true);
-        setCatRelaySaveStatus('请先点击「保存配置」保存新 Key 后再检测专线', 'warn');
+        setCatRelaySaveStatus('请先点击「保存配置」保存新 Key 后再检测出口', 'warn');
         $('#cat-relay-save-btn')?.focus();
         return;
     }
@@ -3644,14 +3645,14 @@ async function runCatEgressCheck({ silent = false, skipPrefetch = false } = {}) 
             catEgressLastCheckAt = Date.now();
             catEgressLastCheckRegion = resolveCatEgressRegionKey();
             catEgressLastCheckFingerprint = startFingerprint;
-            setCatEgressCheckLine(parts.length ? parts : '专线连通正常', 'ok');
+            setCatEgressCheckLine(parts.length ? parts : '固定出口连通正常', 'ok');
         } else {
             if (res?.mode === 'suspended' || res?.mode === 'offline') {
                 renderCatEgressProfile({ ...(catEgressProfile || {}), ...res });
             }
             catEgressLastCheckAt = 0;
             catEgressLastCheckFingerprint = '';
-            setCatEgressCheckLine('检测未通过：' + (res?.error || '无法连通专线节点'), 'error');
+            setCatEgressCheckLine('检测未通过：' + (res?.error || '无法连通固定出口节点'), 'error');
         }
     } catch (error) {
         if (!isCurrent()) return;

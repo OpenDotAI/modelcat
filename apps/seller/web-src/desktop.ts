@@ -2555,9 +2555,9 @@ function formatRegionPillLabel(region: HostEgressRegion | null | undefined): str
 function resolveEgressTierBadgeBase(tier: unknown): string {
     const lower = String(tier || '').trim().toLowerCase();
     if (lower === 'shared' || lower === 'pool' || lower === 'carpool' || lower === 'group') {
-        return '共享专线';
+        return '共享出口';
     }
-    return '独享专线';
+    return '独享出口';
 }
 
 function classifySuspendedEgress(code: unknown): SuspendedEgressClassification {
@@ -2569,8 +2569,8 @@ function classifySuspendedEgress(code: unknown): SuspendedEgressClassification {
             badgeTone: 'idle',
             dotTone: 'idle',
             alertTone: 'muted',
-            defaultMessage: '纯净海外防封出口，支持 Claude / Codex / AGY',
-            actionLabel: '开通防封专线 ↗',
+            defaultMessage: '多端共用同一 IP，降低地址变动触发验证的风险，支持 Claude / Codex / AGY',
+            actionLabel: '开通固定出口 ↗',
         };
     }
     if (c === 'suspended_quota' || c === 'quota_exhausted' || c.includes('quota')) {
@@ -2580,7 +2580,7 @@ function classifySuspendedEgress(code: unknown): SuspendedEgressClassification {
             badgeTone: 'warn',
             dotTone: 'warn',
             alertTone: 'warn',
-            defaultMessage: '防封专线流量已用尽，购买加油包后立即恢复',
+            defaultMessage: '固定出口流量已用尽，购买加油包后立即恢复',
             actionLabel: '购买加油包 ↗',
         };
     }
@@ -2591,7 +2591,7 @@ function classifySuspendedEgress(code: unknown): SuspendedEgressClassification {
             badgeTone: 'warn',
             dotTone: 'warn',
             alertTone: 'warn',
-            defaultMessage: '防封专线已到期，续费后自动恢复',
+            defaultMessage: '固定出口已到期，续费后自动恢复',
             actionLabel: '立即续费 ↗',
         };
     }
@@ -2602,17 +2602,17 @@ function classifySuspendedEgress(code: unknown): SuspendedEgressClassification {
             badgeTone: 'warn',
             dotTone: 'warn',
             alertTone: 'warn',
-            defaultMessage: '专属专线节点暂不可用，请前往 CAT 控制台查看',
+            defaultMessage: '专属出口节点暂不可用，请前往 CAT 控制台查看',
             actionLabel: '前往管理 ↗',
         };
     }
     return {
         kind: 'suspended',
-        badge: '专线已暂停',
+        badge: '出口已暂停',
         badgeTone: 'warn',
         dotTone: 'warn',
         alertTone: 'warn',
-        defaultMessage: '防封专线当前已暂停，请前往 CAT 控制台查看或续费',
+        defaultMessage: '固定出口当前已暂停，请前往 CAT 控制台查看或续费',
         actionLabel: '前往管理 ↗',
     };
 }
@@ -3072,7 +3072,7 @@ function renderHostEgressProfile(profile: HostEgressProfile | null | undefined):
     if (!profile) {
         if (panel) panel.dataset.mode = 'idle';
         card.dataset.mode = 'idle';
-        if (titleEl) titleEl.textContent = '防封专线';
+        if (titleEl) titleEl.textContent = '固定出口 IP';
         if (dotEl) dotEl.dataset.tone = 'idle';
         badge.dataset.tone = 'idle';
         badge.textContent = '未连接';
@@ -3085,7 +3085,7 @@ function renderHostEgressProfile(profile: HostEgressProfile | null | undefined):
         }
         if (telemetryAction) telemetryAction.hidden = true;
         renderHostEgressTraffic(null);
-        setHostEgressAlert('配置 CAT API Key 后自动启用防封专线', true, 'muted');
+        setHostEgressAlert('配置 CAT API Key 后自动启用固定出口 IP', true, 'muted');
         clearHostEgressCheckState();
         setHostEgressConflictNote('');
         updateHostEgressCheckButton();
@@ -3098,7 +3098,7 @@ function renderHostEgressProfile(profile: HostEgressProfile | null | undefined):
     card.dataset.mode = mode;
     if (manageLink) {
         manageLink.href = egressUrl;
-        manageLink.textContent = mode === 'wss_relay' ? '查看专线方案 ↗' : '管理 ↗';
+        manageLink.textContent = mode === 'wss_relay' ? '查看出口方案 ↗' : '管理 ↗';
     }
 
     let telemetryParts: string[] = [];
@@ -3114,8 +3114,8 @@ function renderHostEgressProfile(profile: HostEgressProfile | null | undefined):
         setHostEgressAlert(isReady ? '' : '内置出口组件未就绪，请重启客户端后重试', false, 'warn');
     } else if (mode === 'suspended') {
         const info = classifySuspendedEgress(profile.error_code);
-        const regionLabel = formatEgressRegionLabel(profile.region) || '防封专线';
-        if (titleEl) titleEl.textContent = info.kind === 'no_seat' ? '防封专线' : regionLabel;
+        const regionLabel = formatEgressRegionLabel(profile.region) || '固定出口 IP';
+        if (titleEl) titleEl.textContent = info.kind === 'no_seat' ? '固定出口 IP' : regionLabel;
         if (dotEl) dotEl.dataset.tone = info.dotTone;
         badge.dataset.tone = info.badgeTone;
         badge.textContent = info.badge;
@@ -3127,31 +3127,31 @@ function renderHostEgressProfile(profile: HostEgressProfile | null | undefined):
             actionHref: egressUrl,
         });
     } else if (mode === 'offline') {
-        const regionLabel = formatEgressRegionLabel(profile.region) || '防封专线';
+        const regionLabel = formatEgressRegionLabel(profile.region) || '固定出口 IP';
         if (titleEl) titleEl.textContent = regionLabel;
         if (dotEl) dotEl.dataset.tone = 'error';
         badge.dataset.tone = 'error';
         badge.textContent = '节点不可用';
-        setHostEgressAlert(profile.error || '专属专线节点当前不可达，已按严格防漏策略阻断直连', false, 'error');
+        setHostEgressAlert(profile.error || '专属出口节点当前不可达，已阻断直连以保持固定出口 IP', false, 'error');
     } else if (mode === 'wss_relay') {
         const activeRegion = resolveActiveStandardEgressRegionLabel();
-        if (titleEl) titleEl.textContent = activeRegion || '标准专线';
+        if (titleEl) titleEl.textContent = activeRegion || '标准出口';
         if (dotEl) dotEl.dataset.tone = 'ok';
         badge.dataset.tone = 'info';
-        badge.textContent = '标准专线';
+        badge.textContent = '标准出口';
         setHostEgressAlert('', false);
     } else if (mode === 'unconfigured') {
-        if (titleEl) titleEl.textContent = '防封专线';
+        if (titleEl) titleEl.textContent = '固定出口 IP';
         if (dotEl) dotEl.dataset.tone = 'idle';
         badge.dataset.tone = 'idle';
         badge.textContent = '未连接';
-        setHostEgressAlert('配置 CAT API Key 后自动启用防封专线', true, 'muted');
+        setHostEgressAlert('配置 CAT API Key 后自动启用固定出口 IP', true, 'muted');
     } else {
         if (titleEl) titleEl.textContent = '连接异常';
         if (dotEl) dotEl.dataset.tone = 'error';
         badge.dataset.tone = 'error';
         badge.textContent = '连接异常';
-        setHostEgressAlert(profile.error || '暂时无法读取防封专线状态', false, 'error');
+        setHostEgressAlert(profile.error || '暂时无法读取固定出口状态', false, 'error');
     }
 
     const trafficVisible = renderHostEgressTraffic(profile);
@@ -3270,7 +3270,7 @@ async function runHostCatRelayCheck(
         } else {
             openSettingsTab('cat');
         }
-        setHostCatRelaySaveStatus('请先点击「保存配置」保存新 Key 后再检测专线', 'warn');
+        setHostCatRelaySaveStatus('请先点击「保存配置」保存新 Key 后再检测出口', 'warn');
         byId('host-cat-relay-save-btn')?.focus();
         return;
     }
@@ -3320,7 +3320,7 @@ async function runHostCatRelayCheck(
             hostEgressLastCheckAt = Date.now();
             hostEgressLastCheckRegion = resolveHostEgressRegionKey();
             hostEgressLastCheckFingerprint = startFingerprint;
-            setHostEgressCheckLine(parts.length ? parts : '专线连通正常', 'ok');
+            setHostEgressCheckLine(parts.length ? parts : '固定出口连通正常', 'ok');
             outcome = silent ? 'idle' : 'done';
         } else {
             if (res?.mode === 'suspended' || res?.mode === 'offline') {
@@ -3328,7 +3328,7 @@ async function runHostCatRelayCheck(
             }
             hostEgressLastCheckAt = 0;
             hostEgressLastCheckFingerprint = '';
-            setHostEgressCheckLine('检测未通过：' + (res?.error || '无法连通专线节点'), 'error');
+            setHostEgressCheckLine('检测未通过：' + (res?.error || '无法连通固定出口节点'), 'error');
             outcome = 'error';
         }
     } catch (error) {
@@ -3940,7 +3940,7 @@ function syncHostCatRelayPanel(forceLoad = false): void {
     if (egressOfflineText) {
         egressOfflineText.textContent = targetMode === 'remote_vps'
             ? '远程节点暂未连接，请在「设置 → 通用」中检查连接状态'
-            : '工作区未启动，启动后可查看与检测 AI 防封专线状态';
+            : '工作区未启动，启动后可查看与检测固定出口 IP 状态';
     }
     const remoteOfflineText = byId('host-remote-offline')?.querySelector('.muted');
     if (remoteOfflineText) {
@@ -4025,7 +4025,7 @@ function syncHostCatRelayPanel(forceLoad = false): void {
         const telemetryAction = byId('host-egress-telemetry-action');
         if (seatPanel) seatPanel.dataset.mode = 'idle';
         if (seatCard) seatCard.dataset.mode = 'idle';
-        if (seatTitle) seatTitle.textContent = '防封专线';
+        if (seatTitle) seatTitle.textContent = '固定出口 IP';
         if (seatDot) seatDot.dataset.tone = 'idle';
         if (seatBadge) {
             seatBadge.dataset.tone = 'idle';

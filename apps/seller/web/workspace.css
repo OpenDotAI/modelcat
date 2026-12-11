@@ -1392,7 +1392,7 @@ button.workspace-launch[aria-disabled="false"]:hover .topology-core { border-col
     to { stroke-dashoffset: 0; }
 }
 
-/* Outbound AI 防封专线 shield badge on 云端 LLM wire */
+/* Outbound 固定出口 IP shield badge on 云端 LLM wire */
 [data-topology="workspace"] .topology-egress-badge {
     opacity: 0;
     transition: opacity 240ms ease;
@@ -6140,7 +6140,13 @@ pre.update-notes-box {
     }
 }
 
-/* Unified Minimalist Single-Card AI Egress Page */
+/* Unified Minimalist Single-Card Fixed Egress IP Page */
+.egress-page-subtitle {
+    margin: -8px 0 14px;
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--muted);
+}
 .workspace-main .egress-card,
 .egress-standalone-card {
     padding: 18px 20px;
@@ -9076,7 +9082,7 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     }
 }
 
-/* Settings dot-style badges matching 防封专线 restraint */
+/* Settings dot-style badges matching 固定出口 restraint */
 #host-cat-relay-status-badge,
 #target-mode-badge {
     display: inline-flex;

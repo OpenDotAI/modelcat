@@ -505,7 +505,7 @@ async fn host_terminal_proxy_status(
     vm_state: tauri::State<'_, Arc<vm::VmState>>,
 ) -> std::result::Result<serde_json::Value, String> {
     if window.label() != "main" {
-        return Err("请在 ModelCat 主窗口读取本地防封代理状态".into());
+        return Err("请在 ModelCat 主窗口读取本地固定出口代理状态".into());
     }
     workspace_api_request(
         local_host.inner(),

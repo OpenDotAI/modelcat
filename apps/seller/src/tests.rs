@@ -8134,7 +8134,7 @@ fn personal_desktop_webui_excludes_seller_market_and_preserves_personal_capabili
         "请求记录",
         "私有桥接",
         "$0 Token",
-        "防封",
+        "固定出口",
         "账户余额",
         "可用余额",
     ] {
@@ -8328,7 +8328,7 @@ fn ia_egress_top_level_and_client_debug_in_models() {
     let embedded_terminal_rs = include_str!("embedded_terminal.rs");
     let control_rs = include_str!("control.rs");
 
-    // 1. Sidebar groups & order: 运行 -> 模型与工具 (上游连接 -> 启动器 -> 终端) -> 网络 (防封专线)
+    // 1. Sidebar groups & order: 运行 -> 模型与工具 (上游连接 -> 启动器 -> 终端) -> 网络 (固定出口)
     let idx_group_run = navigation_js
         .find("['run', '运行']")
         .or_else(|| navigation_js.find("[\"run\", \"运行\"]"))
@@ -8359,10 +8359,10 @@ fn ia_egress_top_level_and_client_debug_in_models() {
         .or_else(|| navigation_js.find("id: \"terminal\""))
         .expect("navigation.js missing terminal");
     let idx_egress = navigation_js
-        .find("{ id: 'egress', group: 'network', label: '防封专线', icon: 'shield', host: desktop }")
+        .find("{ id: 'egress', group: 'network', label: '固定出口', icon: 'shield', host: desktop }")
         .or_else(|| {
             navigation_js.find(
-                "{ id: \"egress\", group: \"network\", label: \"防封专线\", icon: \"shield\", host: desktop }",
+                "{ id: \"egress\", group: \"network\", label: \"固定出口\", icon: \"shield\", host: desktop }",
             )
         })
         .expect("navigation.js missing top-level egress nav item in network group");
@@ -8376,7 +8376,7 @@ fn ia_egress_top_level_and_client_debug_in_models() {
         .expect("navigation.js missing top-level remote nav item in network group");
     assert!(
         idx_models < idx_local && idx_local < idx_terminal && idx_terminal < idx_egress && idx_egress < idx_remote,
-        "sidebar order must place 模型与工具 (上游连接 -> 启动器 -> 终端) before 网络 (防封专线 -> 远程访问)"
+        "sidebar order must place 模型与工具 (上游连接 -> 启动器 -> 终端) before 网络 (固定出口 -> 远程访问)"
     );
 
     // 2. Host desktop shell (vm.html): #host-egress-panel inside #egress, #host-cat-bridge-card inside #remote, and 3-tab #settings
@@ -8489,16 +8489,16 @@ fn ia_egress_top_level_and_client_debug_in_models() {
         "leaving models tab must re-mask #local-api-key"
     );
 
-    // 4. Backend error/status copy references 左侧「防封专线」 instead of old Settings path
+    // 4. Backend error/status copy references 左侧「固定出口」 instead of old Settings path
     assert!(
-        embedded_terminal_rs.contains("左侧「防封专线」")
-            && !embedded_terminal_rs.contains("设置 → AI 防封专线"),
-        "embedded_terminal.rs must reference 左侧「防封专线」"
+        embedded_terminal_rs.contains("左侧「固定出口」")
+            && !embedded_terminal_rs.contains("设置 → AI"),
+        "embedded_terminal.rs must reference 左侧「固定出口」"
     );
     assert!(
-        control_rs.contains("左侧「防封专线」")
-            && !control_rs.contains("设置 → AI 防封专线"),
-        "control.rs must reference 左侧「防封专线」"
+        control_rs.contains("左侧「固定出口」")
+            && !control_rs.contains("设置 → AI"),
+        "control.rs must reference 左侧「固定出口」"
     );
 
     // 5. Codex-audited regressions stay fixed & calm empty history state
@@ -11294,7 +11294,11 @@ fn ui_polish_invariants_egress_launcher_and_fullbleed_terminal() {
     let terminal_js = include_str!("../web/terminal.js");
     let workspace_css = include_str!("../web/workspace.css");
 
-    // 1. Minimalist single-card 防封专线 in vm.html & index.html
+    // 1. Minimalist single-card 固定出口 IP in vm.html & index.html
+    assert!(vm_html.contains("固定出口 IP"));
+    assert!(vm_html.contains("多端共用同一 IP，降低地址变动触发验证的风险。"));
+    assert!(index_html.contains("固定出口 IP"));
+    assert!(index_html.contains("多端共用同一 IP，降低地址变动触发验证的风险。"));
     assert!(vm_html.contains("class=\"egress-kv-list\""));
     assert!(vm_html.contains("egress-action-btn"));
     assert!(!vm_html.contains("id=\"host-egress-proxy-note\""));
@@ -12155,7 +12159,7 @@ fn connections_empty_state_no_duplicate_primary_cta_and_bounded_desktop_quit() {
         .expect("#launcher-embedded-proxy-box must close with </label>");
     let proxy_box_html = &index_html[proxy_box_idx..proxy_box_idx + proxy_box_end];
     assert!(
-        proxy_box_html.contains("开启后为终端注入本地防封代理环境变量，终端内 AI 工具流量统一经防封专线转发")
+        proxy_box_html.contains("开启后为终端注入本地固定出口代理环境变量，终端内 AI 工具流量统一经固定出口转发")
             && !proxy_box_html.contains("独享支持全局"),
         "launcher proxy tooltip must use updated clean copy"
     );

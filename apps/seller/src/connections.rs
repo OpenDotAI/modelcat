@@ -38,7 +38,7 @@ const CONNECTIONS: &str = "node.model_connections";
 const MAX_CATALOG_BYTES: usize = 2 << 20;
 
 pub(crate) const ERR_OAUTH_LOCAL_ONLY: &str =
-    "本地 OAuth 订阅账号仅限本机自用与防封专线，不向公开市场流通";
+    "本地 OAuth 订阅账号仅限本机自用与固定出口，不向公开市场流通";
 pub(crate) const ERR_CUSTOM_LOCAL_ONLY: &str =
     "自定义端点与本地模型仅限本机自用，不支持公开市场自动接单";
 pub(crate) const ERR_CAT_PLATFORM_LOCAL_ONLY: &str =

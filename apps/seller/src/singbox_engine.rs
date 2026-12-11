@@ -493,7 +493,7 @@ pub async fn fetch_egress_profile_with_options(
                 status: 403,
                 code: err_code,
                 message: err_msg
-                    .unwrap_or_else(|| "防封专线当前不可用，请前往 CAT 控制台查看状态".to_owned()),
+                    .unwrap_or_else(|| "固定出口当前不可用，请前往 CAT 控制台查看状态".to_owned()),
             })
         }
         _ => {
@@ -2219,8 +2219,8 @@ default            10.8.0.1           UGScg               utun4
 
         // 3) Top-level code + message without error wrapper
         assert_eq!(
-            extract_error_fields(r#"{"code":"seat_expired","message":"专线已到期，请续费"}"#),
-            (Some("seat_expired".into()), Some("专线已到期，请续费".into()))
+            extract_error_fields(r#"{"code":"seat_expired","message":"固定出口已到期，请续费"}"#),
+            (Some("seat_expired".into()), Some("固定出口已到期，请续费".into()))
         );
 
         // 4) Unrecognized valid JSON or truncated JSON NEVER dumps raw JSON to user
