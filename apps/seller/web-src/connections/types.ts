@@ -147,6 +147,7 @@ export interface TestResultEntry {
 export interface CatAccountSummary {
   configured?: boolean;
   gateway_url?: string;
+  display_name?: string | null;
   balance_ok?: boolean;
   balance_usd?: number | null;
   remaining_usd?: number | null;
@@ -218,6 +219,7 @@ export interface TestStatusMeta {
 
 export interface CatModelPriceTag {
   text: string;
+  rate?: string;
   kind: 'self-free' | 'market-paid';
 }
 

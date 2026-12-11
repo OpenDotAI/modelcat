@@ -208,6 +208,7 @@ pub struct App {
     pub(crate) codex_device: tokio::sync::Mutex<Option<crate::connections::codex::Pending>>,
     pub(crate) quote_submission: tokio::sync::Mutex<()>,
     pub(crate) private_offers_sync: tokio::sync::Mutex<()>,
+    pub(crate) quick_bind_in_flight: std::sync::atomic::AtomicBool,
     pub(crate) connection_setup: tokio::sync::Mutex<()>,
     pub(crate) connection_requests: Mutex<std::collections::HashMap<String, crate::connections::ActiveRequest>>,
     pub token: String,
@@ -356,6 +357,7 @@ impl App {
             codex_device: Default::default(),
             quote_submission: Default::default(),
             private_offers_sync: Default::default(),
+            quick_bind_in_flight: std::sync::atomic::AtomicBool::new(false),
             connection_setup: Default::default(),
             connection_requests: Default::default(),
             token,
@@ -842,6 +844,9 @@ impl App {
     }
     pub async fn set_private_bridge_paused(&self, paused: bool) -> Result<()> {
         let _guard = self.mutation.lock().await;
+        self.set_private_bridge_paused_locked(paused).await
+    }
+    pub(crate) async fn set_private_bridge_paused_locked(&self, paused: bool) -> Result<()> {
         let mut cfg = self.config.read().await.clone();
         cfg.private_bridge_paused = paused;
         self.persist_config(cfg).await?;

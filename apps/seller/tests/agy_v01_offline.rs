@@ -2226,6 +2226,7 @@ async fn t11_cat_relay_end_to_end_agy_gemini_inference_and_targeted_test() {
         gateway_public_key: String::new(),
         currency: "USD".into(),
         owner_user_id: None,
+        node_name: None,
     });
 
     let router = control::router(app.clone());

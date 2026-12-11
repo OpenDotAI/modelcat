@@ -17,6 +17,7 @@ fn config_rejects_unsafe_gateway_and_invalid_quotes() {
         gateway_public_key: B64.encode(key.verifying_key().to_bytes()),
         currency: "USDT".into(),
         owner_user_id: None,
+        node_name: None,
     };
     assert!(b.validate().is_err());
     b.gateway_url = "http://127.0.0.1:3000".into();
@@ -215,7 +216,7 @@ fn signed_job_is_bound_to_payload_model_and_persistent_replay_guard() {
     crate::testenv::with_temp_data_dir("channel-signature", || {
         tokio::runtime::Runtime::new().unwrap().block_on(async{
             let app=App::open().await.unwrap();let key=SigningKey::generate(&mut rand::rngs::OsRng);
-            let binding=Binding{gateway_url:"http://127.0.0.1:3000".into(),node_id:"n1".into(),node_secret:"secret".into(),gateway_public_key:B64.encode(key.verifying_key().to_bytes()),currency:"USDT".into(),owner_user_id:None};
+            let binding=Binding{gateway_url:"http://127.0.0.1:3000".into(),node_id:"n1".into(),node_secret:"secret".into(),gateway_public_key:B64.encode(key.verifying_key().to_bytes()),currency:"USDT".into(),owner_user_id:None,node_name:None};
             crate::keychain::set("node.binding",&serde_json::to_string(&binding).unwrap()).unwrap();*app.binding.write().await=Some(binding);
             crate::keychain::set("node.model_connections",&json!([{"id":"sig-openai","label":"OpenAI Official","base":"https://api.openai.com/v1/","protocol":"responses","models":["vendor"],"key":"sk-sig","enabled":true}]).to_string()).unwrap();
             let upstream_id = crate::connections::saved().unwrap()[0].model_id(0);
@@ -804,6 +805,7 @@ fn cat_relay_global_config_api_persists_encrypted_key_and_supports_bound_node_fa
                 gateway_public_key: pubkey_b64,
                 currency: "USD".into(),
                 owner_user_id: None,
+                node_name: None,
             });
 
             let clear_resp = router
@@ -1485,6 +1487,7 @@ fn market_pricing_endpoint_and_platform_bid_quote_submission_work_offline() {
                 gateway_public_key: B64.encode(signer.verifying_key().to_bytes()),
                 currency: "USD".into(),
                 owner_user_id: None,
+                node_name: None,
             });
             let expires = crate::state::now() + 3600;
             crate::keychain::set(
@@ -1787,6 +1790,7 @@ fn market_ws_jobs_execute_native_chat_codex_gemini_and_antigravity_with_usage_me
                 gateway_public_key: B64.encode(signer.verifying_key().to_bytes()),
                 currency: "USD".into(),
                 owner_user_id: None,
+                node_name: None,
             });
             app.save_config(Config {
                 paused: false,
@@ -2258,6 +2262,7 @@ fn daily_market_token_cap_halts_market_sales_preserves_local_and_resets_at_midni
                 gateway_public_key: B64.encode(key.verifying_key().to_bytes()),
                 currency: "USD".into(),
                 owner_user_id: None,
+                node_name: None,
             };
             crate::keychain::set("node.binding", &serde_json::to_string(&binding).unwrap()).unwrap();
             *app.binding.write().await = Some(binding);
@@ -2733,6 +2738,7 @@ fn cat_relay_profile_handles_anytls_redaction_wss_fallback_offline_and_unconfigu
                 gateway_public_key: pubkey_b64,
                 currency: "USD".into(),
                 owner_user_id: None,
+                node_name: None,
             });
             let _ = router
                 .clone()
@@ -2877,6 +2883,7 @@ fn earnings_withdraw_proxies_201_and_propagates_400_409_errors() {
                 gateway_public_key: pubkey_b64,
                 currency: "USD".into(),
                 owner_user_id: None,
+                node_name: None,
             });
 
             // 2. 201 Created success returns created draft Invoice JSON.
@@ -3040,6 +3047,7 @@ fn earnings_api_propagates_withdrawable_nanos_and_currency() {
                 gateway_public_key: pubkey_b64,
                 currency: "USD".into(),
                 owner_user_id: None,
+                node_name: None,
             });
             let router = crate::control::router(app.clone());
 
@@ -3228,6 +3236,7 @@ fn default_local_only_oauth_custom_and_ollama_allowed_locally_but_blocked_at_all
                 gateway_public_key: B64.encode(signer.verifying_key().to_bytes()),
                 currency: "USD".into(),
                 owner_user_id: None,
+                node_name: None,
             };
             crate::keychain::set("node.binding", &serde_json::to_string(&binding).unwrap()).unwrap();
             *app.binding.write().await = Some(binding);
@@ -3594,6 +3603,7 @@ fn official_api_keys_are_market_eligible_submit_platform_bid_metadata_upgrade_le
                 gateway_public_key: B64.encode(signer.verifying_key().to_bytes()),
                 currency: "USD".into(),
                 owner_user_id: None,
+                node_name: None,
             });
 
             // Official API Keys + spoofed origins to verify anti-spoofing classifier.
@@ -3850,6 +3860,7 @@ fn editing_official_api_key_connection_base_to_custom_url_disables_saved_market_
                 gateway_public_key: B64.encode(signer.verifying_key().to_bytes()),
                 currency: "USD".into(),
                 owner_user_id: None,
+                node_name: None,
             });
 
             crate::keychain::set(
@@ -4418,6 +4429,7 @@ fn connection_disable_delete_retry_disable_quote_and_submit_validation_and_tocto
                 gateway_public_key: B64.encode(signer.verifying_key().to_bytes()),
                 currency: "USD".into(),
                 owner_user_id: None,
+                node_name: None,
             });
 
             crate::keychain::set(
@@ -4863,6 +4875,7 @@ fn cat_platform_discovery_readonly_test_all_four_wires_and_unique_pins() {
                 gateway_public_key: B64.encode(key.verifying_key().to_bytes()),
                 currency: "USD".into(),
                 owner_user_id: None,
+                node_name: None,
             });
 
             // 1. Origin-binding on cat_relay_regions: requesting `cat_origin` != `legacy_origin` must NOT send global key!
@@ -5554,6 +5567,7 @@ fn cat_platform_and_private_bridge_anti_loop_guardrails() {
                 gateway_public_key: pub_b64.clone(),
                 currency: "USD".into(),
                 owner_user_id: None,
+                node_name: None,
             });
             let rebind_resp = router
                 .clone()
@@ -5669,6 +5683,7 @@ fn private_bridge_signed_private_self_verification_exact_pin_and_spoof_rejection
                 gateway_public_key: B64.encode(key.verifying_key().to_bytes()),
                 currency: "USD".into(),
                 owner_user_id: None,
+                node_name: None,
             };
             *app.binding.write().await = Some(binding);
 
@@ -6273,6 +6288,7 @@ fn m1_m2_p1_security_and_hardening_invariants() {
                 gateway_public_key: pub_b64.clone(),
                 currency: "USD".into(),
                 owner_user_id: None,
+                node_name: None,
             };
             *app.binding.write().await = Some(b1);
             let _ = router
@@ -6869,6 +6885,7 @@ fn cat_platform_account_summary_covers_global_override_isolation_and_bridge_stat
                                 return StatusCode::UNAUTHORIZED.into_response();
                             }
                             Json(json!({
+                                "display_name": "  chaos  ",
                                 "currency": "USD",
                                 "balance_usd": 18.75,
                                 "remaining": 12.5,
@@ -6993,6 +7010,7 @@ fn cat_platform_account_summary_covers_global_override_isolation_and_bridge_stat
                 gateway_public_key: pubkey_b64,
                 currency: "USD".into(),
                 owner_user_id: Some(7),
+                node_name: None,
             });
             {
                 let mut cfg = app.config.write().await;
@@ -7092,6 +7110,7 @@ fn cat_platform_account_summary_covers_global_override_isolation_and_bridge_stat
             let v1: Value = serde_json::from_str(&raw1).unwrap();
             assert_eq!(v1["configured"], json!(false));
             assert_eq!(v1["gateway_url"], json!(gw_a_origin));
+            assert_eq!(v1["display_name"], json!(null));
             assert_eq!(v1["balance_ok"], json!(false));
             assert_eq!(v1["preferences_ok"], json!(false));
             assert_eq!(v1["bound"], json!(true));
@@ -7150,6 +7169,7 @@ fn cat_platform_account_summary_covers_global_override_isolation_and_bridge_stat
             assert!(!raw2.contains("secret-node-only-do-not-leak"));
             let v2: Value = serde_json::from_str(&raw2).unwrap();
             assert_eq!(v2["configured"], json!(true));
+            assert_eq!(v2["display_name"], json!("chaos"));
             assert_eq!(v2["balance_ok"], json!(true));
             assert_eq!(v2["balance_usd"], json!(18.75));
             assert_eq!(v2["remaining_usd"], json!(12.5));
@@ -7195,6 +7215,7 @@ fn cat_platform_account_summary_covers_global_override_isolation_and_bridge_stat
             let v3: Value = serde_json::from_str(&raw3).unwrap();
             assert_eq!(v3["configured"], json!(true));
             assert_eq!(v3["gateway_url"], json!(gw_b_origin));
+            assert_eq!(v3["display_name"], json!(null));
             assert_eq!(v3["balance_ok"], json!(true));
             assert_eq!(v3["used_usd"], json!(null));
             assert_eq!(v3["total_recharged_usd"], json!(null));
@@ -8113,7 +8134,7 @@ fn personal_desktop_webui_excludes_seller_market_and_preserves_personal_capabili
         "请求记录",
         "私有桥接",
         "$0 Token",
-        "防封",
+        "固定出口",
         "账户余额",
         "可用余额",
     ] {
@@ -8126,7 +8147,7 @@ fn personal_desktop_webui_excludes_seller_market_and_preserves_personal_capabili
         connections_js.contains("'my/'") || connections_js.contains("\"my/\""),
         "connections.js must preserve dynamic my/<model> copy pill helper"
     );
-    for required_nav in ["overview", "requests", "models", "egress", "local", "terminal", "settings", "network"] {
+    for required_nav in ["overview", "requests", "models", "egress", "remote", "local", "terminal", "settings", "network"] {
         assert!(
             navigation_js.contains(&format!("id: '{required_nav}'"))
                 || navigation_js.contains(&format!("id: \"{required_nav}\"")),
@@ -8152,20 +8173,75 @@ fn personal_desktop_webui_excludes_seller_market_and_preserves_personal_capabili
 fn sidebar_cat_pill_guards_overflow_and_formats_compact_balances() {
     let workspace_css = include_str!("../web/workspace.css");
     let desktop_js = include_str!("../web/desktop.js");
+    let navigation_js = include_str!("../web/navigation.js");
+
+    assert!(
+        navigation_js.contains("sidebar-footer-row")
+            && navigation_js.contains("sidebar-cat-dot")
+            && navigation_js.contains("sidebar-cat-label")
+            && navigation_js.contains("sidebar-cat-value")
+            && navigation_js.contains("sidebar-settings-btn")
+            && navigation_js.contains("sidebar-update-dot"),
+        "navigation.js must render single-row compact sidebar footer with status dot, label, value, settings icon button, and update dot"
+    );
+    for dead_symbol in [
+        "sidebar-cat-avatar",
+        "sidebar-cat-monogram",
+        "sidebar-cat-icon",
+        "extractSidebarCatMonogram",
+    ] {
+        assert!(
+            !navigation_js.contains(dead_symbol)
+                && !desktop_js.contains(dead_symbol)
+                && !workspace_css.contains(dead_symbol),
+            "dead avatar/monogram symbol {dead_symbol:?} must be completely removed"
+        );
+    }
+
+    let dot_block = workspace_css
+        .split(".sidebar-cat-dot {")
+        .nth(1)
+        .and_then(|rest| rest.split('}').next())
+        .expect("workspace.css must define .sidebar-cat-dot");
+    for required_rule in [
+        "flex-shrink: 0;",
+        "border-radius: 999px;",
+        "background: transparent;",
+    ] {
+        assert!(
+            dot_block.contains(required_rule),
+            ".sidebar-cat-dot missing rule {required_rule:?}"
+        );
+    }
+
+    let footer_row_block = workspace_css
+        .split(".sidebar-footer-row {")
+        .nth(1)
+        .and_then(|rest| rest.split('}').next())
+        .expect("workspace.css must define .sidebar-footer-row");
+    assert!(
+        footer_row_block.contains("flex-wrap: nowrap;")
+            && footer_row_block.contains("min-width: 0;"),
+        ".sidebar-footer-row must stay single-row without wrapping"
+    );
 
     let label_block = workspace_css
         .split(".sidebar-cat-label {")
         .nth(1)
         .and_then(|rest| rest.split('}').next())
         .expect("workspace.css must define .sidebar-cat-label");
-    assert!(
-        label_block.contains("flex-shrink: 0;"),
-        ".sidebar-cat-label must never shrink under long balances"
-    );
-    assert!(
-        label_block.contains("white-space: nowrap;"),
-        ".sidebar-cat-label must stay single-line"
-    );
+    for required_rule in [
+        "flex: 1 1 auto;",
+        "min-width: 0;",
+        "overflow: hidden;",
+        "text-overflow: ellipsis;",
+        "white-space: nowrap;",
+    ] {
+        assert!(
+            label_block.contains(required_rule),
+            ".sidebar-cat-label missing truncation guard {required_rule:?}"
+        );
+    }
 
     let value_block = workspace_css
         .split(".sidebar-cat-value {")
@@ -8173,15 +8249,14 @@ fn sidebar_cat_pill_guards_overflow_and_formats_compact_balances() {
         .and_then(|rest| rest.split('}').next())
         .expect("workspace.css must define .sidebar-cat-value");
     for required_rule in [
-        "min-width: 0;",
-        "overflow: hidden;",
-        "text-overflow: ellipsis;",
+        "flex: 0 0 auto;",
+        "flex-shrink: 0;",
         "white-space: nowrap;",
         "font-variant-numeric: tabular-nums;",
     ] {
         assert!(
             value_block.contains(required_rule),
-            ".sidebar-cat-value missing overflow guard {required_rule:?}"
+            ".sidebar-cat-value missing unclipped balance rule {required_rule:?}"
         );
     }
 
@@ -8194,6 +8269,10 @@ fn sidebar_cat_pill_guards_overflow_and_formats_compact_balances() {
                 .map(|(body, _)| body)
         })
         .expect("desktop.js must define formatCompactCatBalance");
+    assert!(
+        compact_fn.contains("abs < 1000") || compact_fn.contains("abs < 1e3"),
+        "formatCompactCatBalance must compact balances >= 1000 to prevent overflow in compact footer"
+    );
     for suffix in ["K", "M", "B", "T"] {
         assert!(
             compact_fn.contains(&format!("suffix: '{suffix}'"))
@@ -8212,9 +8291,12 @@ fn sidebar_cat_pill_guards_overflow_and_formats_compact_balances() {
         })
         .expect("desktop.js must define renderSidebarCatPill");
     assert!(
-        pill_fn.contains("labelEl.textContent = 'CAT'")
-            || pill_fn.contains("labelEl.textContent = \"CAT\""),
-        "connected sidebar balance pill must use crisp 'CAT' label"
+        pill_fn.contains("summary.display_name"),
+        "renderSidebarCatPill must propagate summary.display_name"
+    );
+    assert!(
+        pill_fn.contains("cleanName || \"CAT\"") || pill_fn.contains("cleanName || 'CAT'"),
+        "renderSidebarCatPill must fall back to 'CAT' when display_name is absent"
     );
     assert!(
         pill_fn.contains("pill.title = detailLabel;"),
@@ -8223,6 +8305,15 @@ fn sidebar_cat_pill_guards_overflow_and_formats_compact_balances() {
     assert!(
         pill_fn.contains("formatHostCatBalanceAmount(eff, currency)"),
         "connected sidebar balance pill tooltip must format exact balance"
+    );
+    assert!(
+        !workspace_css.contains(".cat-model-badge + .cat-model-badge::before"),
+        "expanded CAT model badges must use clean gap spacing without middle-dot pseudo-elements"
+    );
+    let connections_js = include_str!("../web/connections.js");
+    assert!(
+        !connections_js.contains("$0 Token（仅流量费）"),
+        "expanded CAT self-free model rows must omit repetitive '$0 Token（仅流量费）' copy"
     );
 }
 
@@ -8237,7 +8328,7 @@ fn ia_egress_top_level_and_client_debug_in_models() {
     let embedded_terminal_rs = include_str!("embedded_terminal.rs");
     let control_rs = include_str!("control.rs");
 
-    // 1. Sidebar groups & order: 运行 -> 模型与工具 (上游连接 -> 启动器 -> 终端) -> 网络 (防封专线)
+    // 1. Sidebar groups & order: 运行 -> 模型与工具 (上游连接 -> 启动器 -> 终端) -> 网络 (固定出口)
     let idx_group_run = navigation_js
         .find("['run', '运行']")
         .or_else(|| navigation_js.find("[\"run\", \"运行\"]"))
@@ -8268,24 +8359,32 @@ fn ia_egress_top_level_and_client_debug_in_models() {
         .or_else(|| navigation_js.find("id: \"terminal\""))
         .expect("navigation.js missing terminal");
     let idx_egress = navigation_js
-        .find("{ id: 'egress', group: 'network', label: '防封专线', icon: 'shield', host: desktop }")
+        .find("{ id: 'egress', group: 'network', label: '固定出口', icon: 'shield', host: desktop }")
         .or_else(|| {
             navigation_js.find(
-                "{ id: \"egress\", group: \"network\", label: \"防封专线\", icon: \"shield\", host: desktop }",
+                "{ id: \"egress\", group: \"network\", label: \"固定出口\", icon: \"shield\", host: desktop }",
             )
         })
         .expect("navigation.js missing top-level egress nav item in network group");
+    let idx_remote = navigation_js
+        .find("{ id: 'remote', group: 'network', label: '远程访问', icon: 'network', host: desktop }")
+        .or_else(|| {
+            navigation_js.find(
+                "{ id: \"remote\", group: \"network\", label: \"远程访问\", icon: \"network\", host: desktop }",
+            )
+        })
+        .expect("navigation.js missing top-level remote nav item in network group");
     assert!(
-        idx_models < idx_local && idx_local < idx_terminal && idx_terminal < idx_egress,
-        "sidebar order must place 模型与工具 (上游连接 -> 启动器 -> 终端) before 网络 (防封专线)"
+        idx_models < idx_local && idx_local < idx_terminal && idx_terminal < idx_egress && idx_egress < idx_remote,
+        "sidebar order must place 模型与工具 (上游连接 -> 启动器 -> 终端) before 网络 (固定出口 -> 远程访问)"
     );
 
-    // 2. Host desktop shell (vm.html): #host-egress-panel lives inside #egress, NOT #settings-panel-network
+    // 2. Host desktop shell (vm.html): #host-egress-panel inside #egress, #host-cat-bridge-card inside #remote, and 3-tab #settings
     let egress_pane = vm_html
         .split("<div id=\"egress\" hidden>")
         .nth(1)
-        .and_then(|rest| rest.split("<div id=\"settings\" hidden>").next())
-        .expect("vm.html must contain top-level #egress pane before #settings");
+        .and_then(|rest| rest.split("<div id=\"remote\" hidden>").next())
+        .expect("vm.html must contain top-level #egress pane before #remote");
     assert!(
         egress_pane.contains("id=\"host-egress-panel\""),
         "vm.html #egress pane must host unified single-card #host-egress-panel"
@@ -8300,23 +8399,57 @@ fn ia_egress_top_level_and_client_debug_in_models() {
             && index_html.contains("id=\"cat-egress-proxy-row\""),
         "index.html #egress-page must merge local proxy into #cat-egress-panel without a redundant second card"
     );
-    let settings_network = vm_html
-        .split("id=\"settings-panel-network\"")
+    let remote_pane = vm_html
+        .split("<div id=\"remote\" hidden>")
         .nth(1)
-        .and_then(|rest| rest.split("id=\"settings-panel-general\"").next())
-        .expect("vm.html must contain #settings-panel-network");
+        .and_then(|rest| rest.split("<div id=\"settings\" hidden>").next())
+        .expect("vm.html must contain top-level #remote pane before #settings");
     assert!(
-        !settings_network.contains("id=\"host-egress-panel\""),
-        "#settings-panel-network must not duplicate #host-egress-panel"
+        remote_pane.contains("id=\"host-cat-bridge-card\"")
+            && remote_pane.contains("远程访问本机模型"),
+        "vm.html #remote pane must house #host-cat-bridge-card"
+    );
+    let settings_pane = vm_html
+        .split("<div id=\"settings\" hidden>")
+        .nth(1)
+        .and_then(|rest| rest.split("<section id=\"offline\"").next())
+        .expect("vm.html must contain #settings pane");
+    assert!(
+        !settings_pane.contains("id=\"settings-tab-network\"")
+            && !settings_pane.contains("id=\"settings-panel-network\"")
+            && !settings_pane.contains("id=\"settings-egress-redirect\"")
+            && !settings_pane.contains("id=\"host-egress-panel\"")
+            && !settings_pane.contains("id=\"host-cat-bridge-card\""),
+        "vm.html #settings must drop 网络与代理 tab, redirect banner, and keep egress/remote top-level"
     );
     assert!(
-        settings_network.contains("id=\"settings-goto-egress\""),
-        "#settings-panel-network should link cleanly to top-level 防封专线"
+        settings_pane.contains(">CAT 账号</button>")
+            && settings_pane.contains(">通用</button>")
+            && settings_pane.contains(">软件更新</button>")
+            && !settings_pane.contains("通用与运行")
+            && !settings_pane.contains("网络与代理"),
+        "vm.html #settings must expose exactly 3 crisp tabs: CAT 账号, 通用, 软件更新"
+    );
+    let settings_general = settings_pane
+        .split("id=\"settings-panel-general\"")
+        .nth(1)
+        .and_then(|rest| rest.split("id=\"settings-panel-update\"").next())
+        .expect("vm.html must contain #settings-panel-general");
+    assert!(
+        settings_general.contains("id=\"host-upstream-proxy-panel\"")
+            && settings_general.contains("<details class=\"desktop-panel preference-group settings-advanced\" id=\"host-advanced-panel\">")
+            && settings_general.contains(">编辑</button>"),
+        "#settings-panel-general must house 默认上游代理, collapsed 高级设置, and crisp 编辑 trigger"
     );
     assert!(
         desktop_js.contains("if (message.action === 'egress')")
             || desktop_js.contains("if (message.action === \"egress\")"),
         "desktop.js must handle iframe postMessage action 'egress'"
+    );
+    assert!(
+        desktop_js.contains("if (message.action === 'remote')")
+            || desktop_js.contains("if (message.action === \"remote\")"),
+        "desktop.js must handle iframe postMessage action 'remote'"
     );
     assert!(
         desktop_js.contains("invoke('host_terminal_proxy_status')")
@@ -8356,24 +8489,28 @@ fn ia_egress_top_level_and_client_debug_in_models() {
         "leaving models tab must re-mask #local-api-key"
     );
 
-    // 4. Backend error/status copy references 左侧「防封专线」 instead of old Settings path
+    // 4. Backend error/status copy references 左侧「固定出口」 instead of old Settings path
     assert!(
-        embedded_terminal_rs.contains("左侧「防封专线」")
-            && !embedded_terminal_rs.contains("设置 → AI 防封专线"),
-        "embedded_terminal.rs must reference 左侧「防封专线」"
+        embedded_terminal_rs.contains("左侧「固定出口」")
+            && !embedded_terminal_rs.contains("设置 → AI"),
+        "embedded_terminal.rs must reference 左侧「固定出口」"
     );
     assert!(
-        control_rs.contains("左侧「防封专线」")
-            && !control_rs.contains("设置 → AI 防封专线"),
-        "control.rs must reference 左侧「防封专线」"
+        control_rs.contains("左侧「固定出口」")
+            && !control_rs.contains("设置 → AI"),
+        "control.rs must reference 左侧「固定出口」"
     );
 
-    // 5. Codex-audited regressions stay fixed
+    // 5. Codex-audited regressions stay fixed & calm empty history state
     assert!(
-        request_history_js.contains("window.modelcatOpenTrial()")
+        request_history_js.contains("history-empty-sub")
+            && request_history_js.contains("在启动器、终端或外部客户端发起请求后会自动记录在这里")
+            && request_history_js.contains("添加连接")
+            && request_history_js.contains("清除筛选")
+            && !request_history_js.contains("调试模型")
             && !request_history_js.contains("window.modelcatNavigateTo?.('local')")
             && !request_history_js.contains("window.modelcatNavigateTo?.(\"local\")"),
-        "request-history.js empty-state 调试模型 CTA must open trial under models, not local launcher"
+        "request-history.js empty state must omit redundant 调试模型 CTA and show calm secondary hint while keeping 添加连接 and 清除筛选"
     );
     assert!(
         workspace_css.contains("#host-egress-offline")
@@ -8526,6 +8663,7 @@ fn personal_only_enforces_pause_blocks_public_jobs_and_allows_private_bridge_tog
                 gateway_public_key: B64.encode(signer.verifying_key().to_bytes()),
                 currency: "USD".into(),
                 owner_user_id: None,
+                node_name: None,
             };
             *app.binding.write().await = Some(binding);
             crate::keychain::set(
@@ -8939,6 +9077,36 @@ fn parse_cat_platform_remote_summary_counts_only_online_routable_models() {
         malformed.models.is_none(),
         "non-array self_free:null must not produce an empty catalog"
     );
+}
+
+#[test]
+fn parse_cat_platform_remote_summary_extracts_trimmed_display_name() {
+    use serde_json::json;
+
+    let named = crate::connections::parse_cat_platform_remote_summary(
+        Some(&json!({"display_name": "  chaos  ", "balance_usd": 4.6, "currency": "USD"})),
+        None,
+    );
+    assert_eq!(named.display_name.as_deref(), Some("chaos"));
+    assert!(named.balance_ok);
+
+    let cjk = crate::connections::parse_cat_platform_remote_summary(
+        Some(&json!({"display_name": " 小明 ", "balance_usd": 999.99})),
+        None,
+    );
+    assert_eq!(cjk.display_name.as_deref(), Some("小明"));
+
+    let blank = crate::connections::parse_cat_platform_remote_summary(
+        Some(&json!({"display_name": "   ", "balance_usd": 1.0})),
+        None,
+    );
+    assert_eq!(blank.display_name, None);
+
+    let omitted = crate::connections::parse_cat_platform_remote_summary(
+        Some(&json!({"balance_usd": 1.0})),
+        None,
+    );
+    assert_eq!(omitted.display_name, None);
 }
 
 #[test]
@@ -10819,10 +10987,14 @@ fn smart_cross_pool_auto_routing_zero_surprise_billing_and_launcher() {
                 // Connection slug `"auto"` remains valid (backward compat for `/r/cat/auto/...`).
                 assert!(crate::connections::is_valid_cat_scope_slug("auto"));
 
-                // 10. Frontend launcher.js invariants (cross-pool toggle + anti-flash readiness guard).
+                // 10. Frontend launcher.js invariants (always-on /r/auto free switch, decluttered model header, anti-flash readiness guard).
                 let launcher_js = include_str!("../web/launcher.js");
-                assert!(launcher_js.contains("modelcat.launcher.crossPoolAuto"));
                 assert!(launcher_js.contains("cross_pool_auto: isCrossPoolAutoEffective()"));
+                assert!(!launcher_js.contains("launcher-cross-pool-toggle"));
+                assert!(!launcher_js.contains("自由切模型"));
+                assert!(!launcher_js.contains("会话内 /model 自由切"));
+                assert!(!launcher_js.contains("CAT 私有 $0 就绪"));
+                assert!(!launcher_js.contains("CAT 私有 · $0"));
                 assert!(launcher_js.contains("preserveValid"));
                 assert!(launcher_js.contains("hideReadiness"));
 
@@ -11122,7 +11294,11 @@ fn ui_polish_invariants_egress_launcher_and_fullbleed_terminal() {
     let terminal_js = include_str!("../web/terminal.js");
     let workspace_css = include_str!("../web/workspace.css");
 
-    // 1. Minimalist single-card 防封专线 in vm.html & index.html
+    // 1. Minimalist single-card 固定出口 IP in vm.html & index.html
+    assert!(vm_html.contains("固定出口 IP"));
+    assert!(vm_html.contains("多端共用同一 IP，降低地址变动触发验证的风险。"));
+    assert!(index_html.contains("固定出口 IP"));
+    assert!(index_html.contains("多端共用同一 IP，降低地址变动触发验证的风险。"));
     assert!(vm_html.contains("class=\"egress-kv-list\""));
     assert!(vm_html.contains("egress-action-btn"));
     assert!(!vm_html.contains("id=\"host-egress-proxy-note\""));
@@ -11135,13 +11311,14 @@ fn ui_polish_invariants_egress_launcher_and_fullbleed_terminal() {
     assert!(workspace_css.contains("grid-template-columns: minmax(0, 1fr) 180px;"));
     assert!(workspace_css.contains("grid-template-columns: repeat(3, minmax(0, 1fr));"));
 
-    // 3. Full-bleed 终端 + single-layer clean tabs + hidden return-bar on terminal
+    // 3. Full-bleed 终端 + single-layer clean tabs + hidden return-bar on top-level sidebar pages (including terminal)
     assert!(index_html.contains("document.body.dataset.activePage = tab;"));
     assert!(workspace_css.contains("body[data-active-page=\"terminal\"] > .workspace-main"));
     assert!(
-        desktop_js.contains("page === 'terminal' || (!origin && !fallbackToSettings)")
-            || desktop_js.contains("page === \"terminal\" || !origin && !fallbackToSettings")
-            || desktop_js.contains("page === \"terminal\" || (!origin && !fallbackToSettings)")
+        desktop_js.contains("SUBVIEW_RETURN_PAGES")
+            && desktop_js.contains("new Set([\"settings\", \"network\"])")
+            && desktop_js.contains("!canReturn || !origin && !fallbackToSettings"),
+        "return-bar must be restricted to settings/network subviews (hidden on terminal & top-level pages)"
     );
     assert!(terminal_js.contains("term-tab-title"));
     assert!(
@@ -11354,13 +11531,13 @@ fn software_update_egress_autoprobing_and_launcher_memory_ui_invariants() {
     assert!(launcher_js.contains("data?.last_models"));
     assert!(launcher_js.contains("rememberedModels"));
 
-    // 4. Silent egress re-entry refresh preserves 60s check cache when target/config/region are unchanged,
-    //    and supports fresh-bypass 30s live traffic polling + Warm-Neutral progress bar row.
+    // 4. App-boot background pre-warm + silent egress re-entry refresh preserves 60s check cache
+    //    when target/config/region are unchanged, locks row heights (CLS = 0), removes middle dots
+    //    on egress exit/traffic meta, and supports fresh-bypass 30s live traffic polling.
     assert!(desktop_js.contains("loadHostCatRelaySettings(true, { silent: hostCatRelayLoaded })"));
-    assert!(
-        desktop_js.contains("probeHostCatRelayProfile('', { silent: silentRefresh, fresh: page === 'egress' })")
-            || desktop_js.contains("probeHostCatRelayProfile(\"\", { silent: silentRefresh, fresh: page === \"egress\" })")
-    );
+    assert!(desktop_js.contains("backgroundPrewarm: true"));
+    assert!(desktop_js.contains("isHostEgressPrewarmFresh"));
+    assert!(desktop_js.contains("probeHostCatRelayProfile("));
     assert!(desktop_js.contains("hostEgressCheckFingerprint"));
     assert!(
         desktop_js.contains("HOST_EGRESS_POLL_INTERVAL_MS = 30_000;")
@@ -11368,13 +11545,18 @@ fn software_update_egress_autoprobing_and_launcher_memory_ui_invariants() {
             || desktop_js.contains("HOST_EGRESS_POLL_INTERVAL_MS = 30000;")
     );
     assert!(desktop_js.contains("renderHostEgressTraffic"));
+    assert!(desktop_js.contains("renderEgressMetaItems"));
     assert!(vm_html.contains("host-egress-traffic-row"));
+    assert!(vm_html.contains("egress-kv-row--traffic"));
     assert!(index_html.contains("probeCatRelayProfile(explicitGateway = '', { silent = false, fresh = false, preserveOnError = false } = {})"));
-    assert!(index_html.contains("probeCatRelayProfile('', { silent: silentRefresh, fresh: currentPage === 'egress' })"));
+    assert!(index_html.contains("isCatEgressPrewarmFresh"));
+    assert!(index_html.contains("backgroundPrewarm: true"));
     assert!(index_html.contains("catEgressCheckFingerprint"));
     assert!(index_html.contains("CAT_EGRESS_POLL_INTERVAL_MS = 30_000"));
     assert!(index_html.contains("renderCatEgressTraffic"));
+    assert!(index_html.contains("renderCatEgressMetaItems"));
     assert!(index_html.contains("cat-egress-traffic-row"));
+    assert!(index_html.contains("egress-kv-row--traffic"));
 
     // 5. Narrow connection cards reset flex-basis on column flip, span full-width toolbar border-top,
     //    and avoid stranded leading middle-dot separators when metadata wraps.
@@ -11395,5 +11577,820 @@ fn software_update_egress_autoprobing_and_launcher_memory_ui_invariants() {
     assert!(
         terminal_js.contains("scrollIntoView?.({ inline: 'nearest', block: 'nearest' })")
             || terminal_js.contains("scrollIntoView?.({ inline: \"nearest\", block: \"nearest\" })")
+    );
+}
+
+#[test]
+fn cat_platform_bridge_quick_bind_end_to_end_and_remote_launcher_ui() {
+    use axum::{
+        body::Body,
+        http::{HeaderMap, Request, StatusCode},
+        routing::{get, post},
+        Json, Router,
+    };
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    use ed25519_dalek::SigningKey;
+    use serde_json::Value;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+    use tower::ServiceExt;
+
+    crate::testenv::with_temp_data_dir("quick-bind-e2e", || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let app = App::open().await.unwrap();
+                let router = crate::control::router(app.clone());
+                let auth_header = format!("Bearer {}", app.token);
+
+                // 1. Unbound CAT account -> 400 "请先绑定 CAT 账号"
+                let resp_unbound = router
+                    .clone()
+                    .oneshot(
+                        Request::post("/api/cat-platform/bridge/quick-bind")
+                            .header("authorization", &auth_header)
+                            .header("content-type", "application/json")
+                            .body(Body::from("{}"))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp_unbound.status(), StatusCode::BAD_REQUEST);
+                let body_unbound: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(resp_unbound.into_body(), 1 << 20)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(body_unbound["error"], json!("请先绑定 CAT 账号"));
+
+                // Start mock CAT server handling /market/api/private-bridge/quick-bind and /market/api/balance
+                let signing_key = SigningKey::generate(&mut rand::rngs::OsRng);
+                let gw_pub_b64 = B64.encode(signing_key.verifying_key().to_bytes());
+                let mode = Arc::new(Mutex::new("new".to_owned()));
+                let captured = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+                let gw_origin_slot = Arc::new(Mutex::new(String::new()));
+                let hit_count = Arc::new(AtomicUsize::new(0));
+
+                let mock_router = Router::new()
+                    .route(
+                        "/market/api/private-bridge/quick-bind",
+                        post({
+                            let mode = Arc::clone(&mode);
+                            let captured = Arc::clone(&captured);
+                            let gw_origin_slot = Arc::clone(&gw_origin_slot);
+                            let hit_count = Arc::clone(&hit_count);
+                            let gw_pub_b64 = gw_pub_b64.clone();
+                            move |headers: HeaderMap, Json(payload): Json<Value>| {
+                                let mode = Arc::clone(&mode);
+                                let captured = Arc::clone(&captured);
+                                let gw_origin_slot = Arc::clone(&gw_origin_slot);
+                                let hit_count = Arc::clone(&hit_count);
+                                let gw_pub_b64 = gw_pub_b64.clone();
+                                async move {
+                                    hit_count.fetch_add(1, Ordering::SeqCst);
+                                    let auth = headers
+                                        .get("authorization")
+                                        .and_then(|v| v.to_str().ok())
+                                        .unwrap_or("")
+                                        .to_owned();
+                                    captured.lock().unwrap().push((auth, payload.clone()));
+                                    let current_mode = mode.lock().unwrap().clone();
+                                    let origin = gw_origin_slot.lock().unwrap().clone();
+                                    let ws_url = origin.replacen("http://", "ws://", 1)
+                                        + "/market/node/connect";
+                                    match current_mode.as_str() {
+                                        "new" => (
+                                            StatusCode::CREATED,
+                                            Json(json!({
+                                                "node_id": "priv-node-001",
+                                                "node_name": payload["name"].as_str().unwrap_or("MacBook Pro"),
+                                                "node_secret": "sec-one-time-001",
+                                                "gateway_public_key": gw_pub_b64,
+                                                "gateway_ws_url": ws_url,
+                                                "currency": "USD",
+                                                "owner_user_id": 77,
+                                                "reused": false
+                                            })),
+                                        ),
+                                        "reused" => (
+                                            StatusCode::OK,
+                                            Json(json!({
+                                                "node": {
+                                                    "id": "priv-node-001",
+                                                    "name": "Studio MacBook",
+                                                    "owner_user_id": 77
+                                                },
+                                                "node_secret": "sec-rotated-002",
+                                                "gateway_public_key": gw_pub_b64,
+                                                "currency": "USD",
+                                                "reused": true
+                                            })),
+                                        ),
+                                        "unauthorized" => (
+                                            StatusCode::UNAUTHORIZED,
+                                            Json(json!({ "error": "invalid api key" })),
+                                        ),
+                                        "conflict" => (
+                                            StatusCode::CONFLICT,
+                                            Json(json!({ "error": "该设备已在线，请先断开已有会话" })),
+                                        ),
+                                        "foreign_origin" => (
+                                            StatusCode::CREATED,
+                                            Json(json!({
+                                                "node_id": "priv-node-evil",
+                                                "node_secret": "sec-evil",
+                                                "gateway_public_key": gw_pub_b64,
+                                                "gateway_url": "https://evil.example.com",
+                                                "currency": "USD"
+                                            })),
+                                        ),
+                                        "forbidden_echo" => (
+                                            StatusCode::FORBIDDEN,
+                                            Json(json!({
+                                                "error": "key sk-cat-quickbind-test-key is model-restricted"
+                                            })),
+                                        ),
+                                        "bad_owner" => (
+                                            StatusCode::CREATED,
+                                            Json(json!({
+                                                "node_id": "priv-node-bad-owner",
+                                                "node_secret": "sec-bad-owner",
+                                                "gateway_public_key": gw_pub_b64,
+                                                "currency": "USD",
+                                                "owner_user_id": "not-a-number"
+                                            })),
+                                        ),
+                                        _ => (
+                                            StatusCode::INTERNAL_SERVER_ERROR,
+                                            Json(json!({ "error": "unexpected" })),
+                                        ),
+                                    }
+                                }
+                            }
+                        }),
+                    )
+                    .route(
+                        "/market/api/balance",
+                        get(|| async {
+                            Json(json!({
+                                "display_name": "chaos",
+                                "balance_usd": 4.6,
+                                "remaining_usd": 4.6,
+                                "used_usd": 1.2,
+                                "total_recharged_usd": 5.8,
+                                "currency": "USD"
+                            }))
+                        }),
+                    )
+                    .route(
+                        "/market/api/buyer/models",
+                        get(|| async {
+                            Json(json!({
+                                "allow_paid_fallback": false,
+                                "data": []
+                            }))
+                        }),
+                    );
+
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let cat_origin = format!("http://{}", listener.local_addr().unwrap());
+                *gw_origin_slot.lock().unwrap() = cat_origin.clone();
+                let server = tokio::spawn(async move {
+                    axum::serve(listener, mock_router).await.unwrap();
+                });
+
+                // Configure CAT account global key & gateway URL, and intentionally pause private bridge first.
+                let save_resp = router
+                    .clone()
+                    .oneshot(
+                        Request::put("/api/cat-relay/config")
+                            .header("authorization", &auth_header)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({
+                                    "gateway_url": cat_origin,
+                                    "api_key": "sk-cat-quickbind-test-key"
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(save_resp.status(), StatusCode::OK);
+                app.set_private_bridge_paused(true).await.unwrap();
+                assert!(app.config.read().await.private_bridge_paused);
+
+                // 2. 201 New node quick-bind
+                let resp_new = router
+                    .clone()
+                    .oneshot(
+                        Request::post("/api/cat-platform/bridge/quick-bind")
+                            .header("authorization", &auth_header)
+                            .header("content-type", "application/json")
+                            .body(Body::from(json!({ "name": "  MacBook Pro  " }).to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp_new.status(), StatusCode::OK);
+                let new_json: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(resp_new.into_body(), 1 << 20)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(new_json["ok"], json!(true));
+                assert_eq!(new_json["node_id"], json!("priv-node-001"));
+                assert_eq!(new_json["node_name"], json!("MacBook Pro"));
+                assert_eq!(new_json["gateway_url"], json!(cat_origin));
+                assert_eq!(new_json["currency"], json!("USD"));
+                assert_eq!(new_json["reused"], json!(false));
+                assert!(
+                    new_json.get("node_secret").is_none(),
+                    "quick-bind response must NEVER leak node_secret"
+                );
+                assert!(
+                    !app.config.read().await.private_bridge_paused,
+                    "quick-bind must unpause private_bridge_paused"
+                );
+                let bound_now = app.binding.read().await.clone().expect("binding must be applied");
+                assert_eq!(bound_now.node_id, "priv-node-001");
+                assert_eq!(bound_now.node_secret, "sec-one-time-001");
+                assert_eq!(bound_now.node_name.as_deref(), Some("MacBook Pro"));
+                assert_eq!(bound_now.owner_user_id, Some(77));
+                assert_eq!(bound_now.gateway_url, cat_origin);
+
+                let first_device_id = {
+                    let reqs = captured.lock().unwrap();
+                    assert_eq!(reqs.len(), 1);
+                    assert_eq!(reqs[0].0, "Bearer sk-cat-quickbind-test-key");
+                    assert_eq!(reqs[0].1["name"], json!("MacBook Pro"));
+                    assert_eq!(reqs[0].1["capacity"], json!(4));
+                    let dev_id = reqs[0].1["device_id"].as_str().unwrap().to_owned();
+                    assert!(dev_id.starts_with("mc_dev_") && dev_id.len() <= 64);
+                    dev_id
+                };
+
+                // Check /api/cat-relay/config & /api/cat-platform/account-summary expose bound_node_name + runtime_connection
+                let cfg_resp = router
+                    .clone()
+                    .oneshot(
+                        Request::get("/api/cat-relay/config")
+                            .header("authorization", &auth_header)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let cfg_json: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(cfg_resp.into_body(), 1 << 20)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(cfg_json["bound"], json!(true));
+                assert_eq!(cfg_json["bound_node_name"], json!("MacBook Pro"));
+                assert!(cfg_json["runtime_connection"].is_string());
+                assert_eq!(cfg_json["private_bridge_model_count"], json!(0));
+
+                let sum_resp = router
+                    .clone()
+                    .oneshot(
+                        Request::get("/api/cat-platform/account-summary")
+                            .header("authorization", &auth_header)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let sum_json: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(sum_resp.into_body(), 1 << 20)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(sum_json["display_name"], json!("chaos"));
+                assert_eq!(sum_json["bound_node_name"], json!("MacBook Pro"));
+                assert_eq!(sum_json["private_bridge_model_count"], json!(0));
+
+                // 3. 200 Reused node sends the EXACT SAME stable device_id and rotates secret
+                *mode.lock().unwrap() = "reused".to_owned();
+                let resp_reused = router
+                    .clone()
+                    .oneshot(
+                        Request::post("/api/cat-platform/bridge/quick-bind")
+                            .header("authorization", &auth_header)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp_reused.status(), StatusCode::OK);
+                let reused_json: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(resp_reused.into_body(), 1 << 20)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(reused_json["reused"], json!(true));
+                assert_eq!(reused_json["node_name"], json!("Studio MacBook"));
+                assert!(reused_json.get("node_secret").is_none());
+                let bound_after = app.binding.read().await.clone().unwrap();
+                assert_eq!(bound_after.node_secret, "sec-rotated-002");
+                assert_eq!(bound_after.node_name.as_deref(), Some("Studio MacBook"));
+                {
+                    let reqs = captured.lock().unwrap();
+                    assert_eq!(reqs.len(), 2);
+                    assert_eq!(reqs[1].1["device_id"].as_str(), Some(first_device_id.as_str()));
+                }
+
+                // 4. 401 Invalid API key -> 401 and keeps existing binding untouched
+                *mode.lock().unwrap() = "unauthorized".to_owned();
+                let resp_401 = router
+                    .clone()
+                    .oneshot(
+                        Request::post("/api/cat-platform/bridge/quick-bind")
+                            .header("authorization", &auth_header)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp_401.status(), StatusCode::UNAUTHORIZED);
+                let body_401: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(resp_401.into_body(), 1 << 20)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                assert!(body_401["error"].as_str().unwrap().contains("CAT API Key"));
+                assert_eq!(app.binding.read().await.as_ref().unwrap().node_secret, "sec-rotated-002");
+
+                // 5. 409 Already online -> 409 with sanitized remote message
+                *mode.lock().unwrap() = "conflict".to_owned();
+                let resp_409 = router
+                    .clone()
+                    .oneshot(
+                        Request::post("/api/cat-platform/bridge/quick-bind")
+                            .header("authorization", &auth_header)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp_409.status(), StatusCode::CONFLICT);
+                let body_409: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(resp_409.into_body(), 1 << 20)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(body_409["error"], json!("该设备已在线，请先断开已有会话"));
+
+                // 6. Foreign gateway_url in CAT response -> rejected fail-closed with 502
+                *mode.lock().unwrap() = "foreign_origin".to_owned();
+                let resp_foreign = router
+                    .clone()
+                    .oneshot(
+                        Request::post("/api/cat-platform/bridge/quick-bind")
+                            .header("authorization", &auth_header)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp_foreign.status(), StatusCode::BAD_GATEWAY);
+                assert_eq!(app.binding.read().await.as_ref().unwrap().node_id, "priv-node-001");
+
+                // 7. 403 Forbidden with echoed API key -> returns 403 and redacts echoed key
+                *mode.lock().unwrap() = "forbidden_echo".to_owned();
+                let resp_403 = router
+                    .clone()
+                    .oneshot(
+                        Request::post("/api/cat-platform/bridge/quick-bind")
+                            .header("authorization", &auth_header)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp_403.status(), StatusCode::FORBIDDEN);
+                let body_403: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(resp_403.into_body(), 1 << 20)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                let err_403 = body_403["error"].as_str().unwrap();
+                assert!(
+                    !err_403.contains("sk-cat-quickbind-test-key"),
+                    "403 response must redact echoed API key: {err_403}"
+                );
+                assert!(err_403.contains("权限受限"));
+
+                // 8. Malformed owner_user_id -> rejected fail-closed with 502 (never silently disabled)
+                *mode.lock().unwrap() = "bad_owner".to_owned();
+                let resp_bad_owner = router
+                    .clone()
+                    .oneshot(
+                        Request::post("/api/cat-platform/bridge/quick-bind")
+                            .header("authorization", &auth_header)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp_bad_owner.status(), StatusCode::BAD_GATEWAY);
+                assert_eq!(app.binding.read().await.as_ref().unwrap().node_id, "priv-node-001");
+                assert_eq!(hit_count.load(Ordering::SeqCst), 7);
+
+                server.abort();
+            });
+    });
+
+    // 7. Static WebUI invariants for Remote Access 3-state redesign & Settings General polish
+    let vm_html = include_str!("../web/vm.html");
+    let desktop_js = include_str!("../web/desktop.js");
+    let launcher_js = include_str!("../web/launcher.js");
+    assert!(vm_html.contains("id=\"host-remote-state-unbound-cat\""));
+    assert!(vm_html.contains("id=\"host-remote-state-ready\""));
+    assert!(vm_html.contains("id=\"host-remote-state-active\""));
+    assert!(vm_html.contains("id=\"host-remote-quick-bind\""));
+    assert!(vm_html.contains("id=\"host-remote-usage-card\""));
+    assert!(vm_html.contains("id=\"host-remote-manual-toggle\""));
+    assert!(vm_html.contains("前往绑定 CAT 账号"));
+    assert!(vm_html.contains("一键开启远程访问"));
+    assert!(vm_html.contains("如何在其他设备调用"));
+    assert!(vm_html.contains("在 CAT 自用模型页查看 ↗"));
+    assert!(
+        vm_html.contains(">运行位置</h2>") && !vm_html.contains("运行与节点"),
+        "Settings General must use 运行位置 instead of 运行与节点"
+    );
+    assert!(desktop_js.contains("host_bridge_quick_bind"));
+    assert!(!desktop_js.contains("window.confirm("));
+    assert!(!launcher_js.contains("join(\" · \")") && !launcher_js.contains("join(' · ')"));
+}
+
+#[test]
+fn return_bar_subview_isolation_and_guest_iframe_focus_invariants() {
+    let desktop_js = include_str!("../web/desktop.js");
+    let connections_js = include_str!("../web/connections.js");
+    let workspace_css = include_str!("../web/workspace.css");
+
+    // Bug 1: #return-bar must only appear on settings/network subviews, never top-level pages like models
+    assert!(desktop_js.contains("SUBVIEW_RETURN_PAGES"));
+    assert!(desktop_js.contains("new Set([\"settings\", \"network\"])"));
+    assert!(desktop_js.contains("const canReturn = SUBVIEW_RETURN_PAGES.has(page);"));
+    assert!(desktop_js.contains("if (returnBar) returnBar.hidden = !canReturn || !origin && !fallbackToSettings;"));
+    assert!(desktop_js.contains("if (!SUBVIEW_RETURN_PAGES.has(page)) {\n      returnPath.length = 0;\n    }"));
+
+    // host-remote-open-models must navigate to top-level models without pushing onto returnPath
+    let open_models_idx = desktop_js
+        .find("byId(\"host-remote-open-models\")?.addEventListener(\"click\"")
+        .expect("host-remote-open-models click listener must exist");
+    let open_models_slice = &desktop_js[open_models_idx..(open_models_idx + 120).min(desktop_js.len())];
+    assert!(
+        open_models_slice.contains("openPage(\"models\", true)"),
+        "host-remote-open-models must open models page: {open_models_slice}"
+    );
+    assert!(
+        !open_models_slice.contains("rememberOrigin"),
+        "host-remote-open-models must not push onto returnPath: {open_models_slice}"
+    );
+
+    // Bug 2: switching from host page to guest iframe must focus guest iframe, never hidden host #page-title
+    assert!(desktop_js.contains("function focusGuestFrame("));
+    assert!(desktop_js.contains("guest.inert = false;"));
+    assert!(desktop_js.contains("guest.focus({ preventScroll: true });"));
+    assert!(desktop_js.contains("guest.contentWindow?.focus?.();"));
+    assert!(
+        desktop_js.contains("else if (!usesGuest(page)) {"),
+        "openPage must guard host #page-title/#key focus behind !usesGuest(page)"
+    );
+
+    // .desktop-stage > iframe must not carry user-select: none, and text inputs must explicitly allow selection
+    assert!(workspace_css.contains(".desktop-stage > iframe { isolation: isolate; }"));
+    assert!(
+        !workspace_css.contains(".desktop-stage > iframe { -webkit-user-select:none"),
+        ".desktop-stage > iframe must not set user-select: none"
+    );
+    assert!(workspace_css.contains("input:not([type=\"checkbox\"], [type=\"radio\"]), textarea {"));
+    assert!(workspace_css.contains("-webkit-user-select: text;"));
+    assert!(workspace_css.contains("user-select: text;"));
+
+    // Drawer inputs must use focusDrawerField with RAF settlement and reclaim frame focus on pointerdown
+    assert!(connections_js.contains("function focusDrawerField("));
+    assert!(connections_js.contains("if (!document.hasFocus()) window.focus();"));
+    assert!(connections_js.contains("focusDrawerField(keyInput);"));
+}
+
+#[test]
+fn connections_empty_state_no_duplicate_primary_cta_and_bounded_desktop_quit() {
+    let connections_js = include_str!("../web/connections.js");
+    let desktop_rs = include_str!("desktop.rs");
+    let local_host_rs = include_str!("local_host.rs");
+
+    let empty_idx = connections_js
+        .find("card.id = \"connections-empty\";")
+        .expect("connections.js must render #connections-empty");
+    let empty_end = connections_js[empty_idx..]
+        .find("list.replaceChildren(card);")
+        .expect("connections.js must mount #connections-empty card");
+    let empty_block = &connections_js[empty_idx..empty_idx + empty_end];
+
+    assert!(
+        !empty_block.contains(".className = \"primary\"")
+            && !empty_block.contains(".className = 'primary'"),
+        "#connections-empty must never render competing .primary buttons: {empty_block}"
+    );
+    assert!(
+        empty_block.contains("if (source === \"all\")")
+            && empty_block.contains("card.append(title, desc, actions);")
+            && empty_block.contains("} else {\n          card.append(title, desc);\n        }"),
+        "single-category empty tabs must render only title + desc without duplicate CTA buttons: {empty_block}"
+    );
+    assert!(
+        !empty_block.contains("source === \"api_key\" ?")
+            || !empty_block.contains("else if (source === \"api_key\")"),
+        "single-category empty tabs must not append duplicate action buttons"
+    );
+
+    // handle_desktop_quit must bound shutdown_local_host() with a 3-second timeout before app.exit(0)
+    assert!(desktop_rs.contains("const DESKTOP_QUIT_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);"));
+    let quit_idx = desktop_rs
+        .find("fn handle_desktop_quit(")
+        .expect("desktop.rs must define handle_desktop_quit");
+    let quit_end = desktop_rs[quit_idx..]
+        .find("fn handle_system_exit(")
+        .expect("desktop.rs must define handle_system_exit after handle_desktop_quit");
+    let quit_block = &desktop_rs[quit_idx..quit_idx + quit_end];
+    assert!(
+        quit_block.contains("tokio::time::timeout(\n            DESKTOP_QUIT_SHUTDOWN_TIMEOUT,\n            local_host.shutdown_local_host(),\n        )")
+            && quit_block.contains("app.exit(0);"),
+        "handle_desktop_quit must bound shutdown_local_host with a 3s timeout before app.exit(0): {quit_block}"
+    );
+
+    // shutdown_local_host_blocking must also bound shutdown to 3s so Dock -> Quit never hangs
+    let blocking_idx = local_host_rs
+        .find("pub fn shutdown_local_host_blocking(")
+        .expect("local_host.rs must define shutdown_local_host_blocking");
+    let blocking_slice = &local_host_rs[blocking_idx..(blocking_idx + 1200).min(local_host_rs.len())];
+    assert!(
+        blocking_slice.contains("Duration::from_secs(3)")
+            && blocking_slice.contains("tokio::time::timeout(")
+            && blocking_slice.contains("recv_timeout(BLOCKING_SHUTDOWN_TIMEOUT)"),
+        "shutdown_local_host_blocking must bound both async shutdown and thread wait to 3s"
+    );
+
+    // Launcher proxy inline control: borderless, Apple HIG order (label -> status text -> switch), updated tooltip
+    let index_html = include_str!("../web/index.html");
+    let workspace_css = include_str!("../web/workspace.css");
+    let proxy_box_idx = index_html
+        .find("id=\"launcher-embedded-proxy-box\"")
+        .expect("index.html must contain #launcher-embedded-proxy-box");
+    let proxy_box_end = index_html[proxy_box_idx..]
+        .find("</label>")
+        .expect("#launcher-embedded-proxy-box must close with </label>");
+    let proxy_box_html = &index_html[proxy_box_idx..proxy_box_idx + proxy_box_end];
+    assert!(
+        proxy_box_html.contains("开启后为终端注入本地固定出口代理环境变量，终端内 AI 工具流量统一经固定出口转发")
+            && !proxy_box_html.contains("独享支持全局"),
+        "launcher proxy tooltip must use updated clean copy"
+    );
+    let label_pos = proxy_box_html.find("终端代理").expect("label text");
+    let badge_pos = proxy_box_html
+        .find("id=\"launcher-embedded-proxy-badge\"")
+        .expect("status output");
+    let switch_pos = proxy_box_html
+        .find("id=\"launcher-embedded-proxy\"")
+        .expect("switch input");
+    assert!(
+        label_pos < badge_pos && badge_pos < switch_pos,
+        "launcher proxy control must follow HIG order: label -> status text -> switch"
+    );
+    let proxy_css_idx = workspace_css
+        .find(".launcher-proxy-inline {")
+        .expect("workspace.css must define .launcher-proxy-inline");
+    let proxy_css_slice = &workspace_css[proxy_css_idx..(proxy_css_idx + 1900).min(workspace_css.len())];
+    assert!(
+        proxy_css_slice.contains("border: 0;")
+            && proxy_css_slice.contains("background: transparent;")
+            && proxy_css_slice.contains("padding: 0;"),
+        ".launcher-proxy-inline and .launcher-proxy-pill must be borderless with transparent background"
+    );
+}
+
+#[test]
+fn idle_energy_visibility_animations_and_adaptive_polling_guards() {
+    let desktop_rs = include_str!("desktop.rs");
+    let traffic_rs = include_str!("traffic.rs");
+    let gateway_rs = include_str!("gateway.rs");
+    let desktop_js = include_str!("../web/desktop.js");
+    let connections_js = include_str!("../web/connections.js");
+    let terminal_js = include_str!("../web/terminal.js");
+    let index_html = include_str!("../web/index.html");
+    let workspace_css = include_str!("../web/workspace.css");
+
+    // 1. Native desktop window emits desktop-window-visibility on focus, hide, quit, and show
+    assert!(
+        desktop_rs.contains("desktop-window-visibility")
+            && desktop_rs.contains("WindowEvent::Focused(focused)")
+            && desktop_rs.contains("emit_main_window_visibility(window.app_handle(), *focused);")
+            && desktop_rs.contains("emit_main_window_visibility(window.app_handle(), false);")
+            && desktop_rs.contains("emit_main_window_visibility(app, true);"),
+        "desktop.rs must emit desktop-window-visibility on focus/blur, hide, quit, and show"
+    );
+
+    // 2. Host shell listens for desktop-window-visibility and propagates visibility to guest
+    assert!(
+        desktop_js.contains("desktop-window-visibility")
+            && desktop_js.contains("type: \"visibility\"")
+            && desktop_js.contains("isHostVisible()"),
+        "desktop.js must listen for desktop-window-visibility, guard polls with isHostVisible(), and forward visibility to guest"
+    );
+
+    // 3. Guest index.html handles visibility message and eliminates raw aggressive setInterval polling
+    assert!(
+        index_html.contains("message?.type === 'visibility'")
+            && index_html.contains("syncWorkspaceHiddenState"),
+        "index.html must handle parent visibility messages and sync topology/timers immediately"
+    );
+    assert!(
+        !index_html.contains("setInterval(refreshActivity, 500)")
+            && !index_html.contains("setInterval(refreshTraffic, 2000)")
+            && !index_html.contains("setInterval(() => { if (token && config) refresh().catch(() => {}); }, 10000)"),
+        "index.html must not use raw unconditional 500ms/2000ms/10000ms setInterval polling"
+    );
+    assert!(
+        index_html.contains("return busy ? 750 : 4000;")
+            && index_html.contains("return (activeRequests ?? 0) > 0 ? 2000 : 5000;")
+            && index_html.contains("!document.hidden && !workspaceHidden && token && config"),
+        "index.html must back off activity/traffic/status polling when idle and pause when hidden"
+    );
+
+    // 4. CSS gates heavy stroke-dashoffset SVG repaints away from idle, keeps GPU-composited breath/orbit when visible, and stops all animations when hidden
+    assert!(
+        !workspace_css.contains("[data-topology=\"workspace\"][data-visible=\"true\"][data-activity=\"idle\"] [data-wire][data-state=\"online\"] .route-trail")
+            && workspace_css.contains("[data-topology=\"workspace\"][data-visible=\"true\"][data-workspace=\"online\"]:is([data-activity=\"warm\"], [data-activity=\"active\"])")
+            && !workspace_css.contains("tunnel-dash-flow")
+            && !workspace_css.contains("tunnel-sheath"),
+        "workspace.css must gate circuit-flow stroke-dashoffset repaints to active/warm/pending states only and omit legacy tunnel-sheath/tunnel-dash-flow pipes"
+    );
+    assert!(
+        workspace_css.contains("will-change: transform;")
+            && workspace_css.contains("will-change: transform, opacity;")
+            && workspace_css.contains(":root[data-window-hidden=\"true\"] *")
+            && workspace_css.contains("animation: none !important;"),
+        "workspace.css must GPU-hint focused orbit/breath and pause all animations when window is hidden/unfocused"
+    );
+
+    // 5. Connections & terminal timers are gated by visibility and active state
+    assert!(
+        connections_js.contains("syncCooldownTimer")
+            && connections_js.contains("isConnectionsHostVisible"),
+        "connections.js must run cooldown ticks on-demand and pause when hidden"
+    );
+    assert!(
+        terminal_js.contains("shouldPollBackgroundSessions")
+            && terminal_js.contains("isWindowVisible"),
+        "terminal.js must gate background session polling by active sessions and window visibility"
+    );
+
+    // 6. Rust backend avoids 2s idle SQLite write churn and 1Hz unbound gateway wakeups
+    assert!(
+        traffic_rs.contains("IDLE_SAMPLE_INTERVAL")
+            && traffic_rs.contains("IDLE_HEARTBEAT_SECS"),
+        "traffic.rs must back off idle SQLite persistence to heartbeat interval"
+    );
+    assert!(
+        gateway_rs.contains("Duration::from_secs(30)"),
+        "gateway.rs must use longer idle wait when unbound"
+    );
+}
+
+#[test]
+fn overview_topology_is_simplified_and_free_of_middle_dots() {
+    let index_html = include_str!("../web/index.html");
+    let visuals_js = include_str!("../web/visuals.js");
+    let workspace_css = include_str!("../web/workspace.css");
+
+    // 1. Simplified single right-side wire + circular lock badge, no legacy double pill pipes
+    assert!(
+        visuals_js.contains("gateway: \"M225 105H386\"")
+            || visuals_js.contains("gateway: 'M225 105H386'"),
+        "visuals.js must connect ModelCat core directly to 本人跨端 with a single right-side wire"
+    );
+    assert!(
+        visuals_js.contains("topology-badge-dot")
+            && visuals_js.contains("topology-badge-label")
+            && !visuals_js.contains("tunnel-sheath")
+            && !visuals_js.contains("tunnel-chevron")
+            && !visuals_js.contains("topology-tunnel-overlays"),
+        "visuals.js must render a single minimalist circular lock badge without legacy tunnel sheaths or chevrons"
+    );
+    assert!(
+        workspace_css.contains(".topology-badge-dot")
+            && !workspace_css.contains(".tunnel-sheath")
+            && !workspace_css.contains(".tunnel-flow"),
+        "workspace.css must style the circular lock badge and remove dead tunnel-sheath/tunnel-flow rules"
+    );
+
+    // 2. Overview HTML & personal hub renderer must not contain decorative middle dots
+    let overview_start = index_html
+        .find("<div class=\"overview\" data-tab-pane=\"overview\">")
+        .expect("overview pane must exist");
+    let overview_end = index_html
+        .find("<section class=\"connections-panel\" data-tab-pane=\"models\"")
+        .expect("models pane must follow overview");
+    let overview_html = &index_html[overview_start..overview_end];
+    assert!(
+        !overview_html.contains('·'),
+        "overview static HTML must not contain decorative · middle dots"
+    );
+    assert!(
+        overview_html.contains("上游模型调用")
+            && !overview_html.contains("上游模型 · 调用")
+            && !overview_html.contains("跨端远程调用 · 不扣余额"),
+        "overview HTML must use clean spacing/punctuation instead of middle dots"
+    );
+
+    let strip_start = index_html
+        .find("function renderOverviewStatusStrip(s, nodeRunning)")
+        .expect("renderOverviewStatusStrip must exist");
+    let strip_end = index_html
+        .find("function renderWorkspaceRuntime()")
+        .expect("renderWorkspaceRuntime must follow renderOverviewStatusStrip");
+    let strip_js = &index_html[strip_start..strip_end];
+    assert!(
+        !strip_js.contains('·'),
+        "renderOverviewStatusStrip must not emit decorative · middle dots"
+    );
+    assert!(
+        !index_html.contains("'远程访问 · '"),
+        "overview header badge must not contain decorative · middle dots"
+    );
+}
+
+#[test]
+fn overview_plan_a_consolidates_into_two_cards_with_four_column_strip() {
+    let index_html = include_str!("../web/index.html");
+    let workspace_css = include_str!("../web/workspace.css");
+
+    let overview_start = index_html
+        .find("<div class=\"overview\" data-tab-pane=\"overview\">")
+        .expect("overview pane must exist");
+    let overview_end = index_html
+        .find("<section class=\"connections-panel\" data-tab-pane=\"models\"")
+        .expect("models pane must follow overview");
+    let overview_html = &index_html[overview_start..overview_end];
+
+    // 1. Primary CTA is 打开启动器, secondary quiet CTA is 调试模型
+    assert!(
+        overview_html.contains("id=\"workspace-launcher\" class=\"primary\" data-icon=\"play\">打开启动器</button>")
+            && overview_html.contains("id=\"workspace-next\" class=\"quiet-button\""),
+        "overview hero must make 打开启动器 the sole primary CTA and 调试模型 a quiet secondary button"
+    );
+
+    // 2. Old 3-col runtime-strip and 2x2 personal-hub-grid + duplicate CAT balance card are removed
+    assert!(
+        !overview_html.contains("personal-hub-grid")
+            && !overview_html.contains("CAT 账户余额")
+            && !overview_html.contains("runtime-strip")
+            && !workspace_css.contains(".personal-hub-grid"),
+        "overview must remove legacy personal-hub-grid, duplicate CAT balance card, and runtime-strip"
+    );
+
+    // 3. Unified 4-col clickable status strip anchored inside Card 1
+    assert!(
+        overview_html.contains("id=\"overview-status-strip\"")
+            && overview_html.contains("id=\"strip-card-connections\"")
+            && overview_html.contains("id=\"strip-card-egress\"")
+            && overview_html.contains("id=\"strip-card-remote\"")
+            && overview_html.contains("id=\"strip-card-requests\"")
+            && workspace_css.contains(".overview-status-strip")
+            && workspace_css.contains("grid-template-columns: repeat(4, minmax(0, 1fr));"),
+        "overview Card 1 must include the unified single-row 4-column clickable status strip"
+    );
+
+    // 4. Col 1 shows N 个连接 (never model count); Col 4 shows integer 0 when idle and — only when null
+    let strip_start = index_html
+        .find("function renderOverviewStatusStrip(s, nodeRunning)")
+        .expect("renderOverviewStatusStrip must exist");
+    let strip_end = index_html
+        .find("function renderWorkspaceRuntime()")
+        .expect("renderWorkspaceRuntime must follow renderOverviewStatusStrip");
+    let strip_js = &index_html[strip_start..strip_end];
+    assert!(
+        strip_js.contains("`${enabledConns.length} 个连接`")
+            && !strip_js.contains("${modelCount} 模型")
+            && strip_js.contains("activeRequests === null")
+            && strip_js.contains("String(activeNum)"),
+        "renderOverviewStatusStrip must render connection count without model count and numeric 0 for idle requests"
     );
 }

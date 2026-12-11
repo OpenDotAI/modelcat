@@ -95,10 +95,11 @@ interface ChartsRuntime {
         tools: '<path d="M14 7a4.5 4.5 0 0 0-5.8 5.8L3.6 17.4a2 2 0 1 0 3 3l4.6-4.6A4.5 4.5 0 0 0 17 10l-2 2-3-3 2-2Z"/><path d="M17 3v4m-2-2h4m2 10v4m-2-2h4"/>',
         seller: '<path d="M4 11v9h16v-9M3 8l2-4h14l2 4v2a3 3 0 0 1-6 0 3 3 0 0 1-6 0 3 3 0 0 1-6 0V8Z"/><path d="M10 20v-5h4v5"/>',
         billing: '<path d="M4 20h16M7 16v-5m5 5V6m5 10V9"/>',
-        settings: '<path d="M4 6h7m4 0h5M4 12h3m4 0h9M4 18h10m4 0h2"/><circle cx="13" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="16" cy="18" r="2"/>',
+        settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/>',
         network: '<circle cx="12" cy="6" r="2.5"/><circle cx="5" cy="18" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="m10.7 8.2-4.4 7.6m7-7.6 4.4 7.6M7.5 18h9"/>',
         gateway: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18m-9-9c5 4 5 14 0 18-5-4-5-14 0-18Z"/>',
         tunnel: '<path d="M12 3 20 6v5c0 5-4 8-8 10-4-2-8-5-8-10V6l8-3Z"/><rect x="8.5" y="11" width="7" height="5.5" rx="1.4"/><path d="M10 11V9.5a2 2 0 0 1 4 0V11"/>',
+        lock: '<rect x="5" y="11" width="14" height="10" rx="2.5"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
         mac: '<rect x="4" y="4" width="16" height="12" rx="2"/><path d="M2 17v1a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-1H2Z"/>',
         chip: '<rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 3v3m6-3v3m-6 12v3m6-3v3M3 9h3m-3 6h3m12-6h3m-3 6h3"/>',
         docker: '<rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 7h.01M7 17h.01m4-10h6m-6 10h6"/>',
@@ -163,14 +164,26 @@ interface ChartsRuntime {
 
     const topology = document.querySelector<HTMLElement>('[data-topology]');
     const workspaceDiagram = topology?.dataset.topology === 'workspace';
+    let syncTopologyVisibilityImpl: (() => void) | null = null;
+    function syncTopologyVisibility(): void {
+        if (syncTopologyVisibilityImpl) {
+            syncTopologyVisibilityImpl();
+            return;
+        }
+        if (!topology) return;
+        const hostHidden = document.documentElement.dataset.windowHidden === 'true';
+        if (document.hidden || hostHidden || topology.closest('[hidden]')) {
+            topology.dataset.visible = 'false';
+        }
+    }
     const diagramWidth = 450;
     const diagramHeight = workspaceDiagram ? 226 : 248;
     const workspaceNodes: Record<string, readonly [number, number]> = {
-        agent: [54, 33],
-        cloud: [54, 105],
-        localModel: [54, 177],
-        gateway: [302, 105],
-        subscriber: [412, 105]
+        agent: [64, 33],
+        cloud: [64, 105],
+        localModel: [64, 177],
+        gateway: [316, 105],
+        subscriber: [386, 105]
     };
 
     function topologyNode(name: string, symbol: string, label: string, action?: string): string {
@@ -184,13 +197,21 @@ interface ChartsRuntime {
             <span class="topology-tile">${icon(symbol)}</span><span>${label}</span></${tag}>`;
     }
 
+    function topologyBadge(name: string, symbol: string, label: string, action: string): string {
+        const coords = workspaceNodes[name];
+        const position = workspaceDiagram && coords
+            ? ` style="--node-x:${(coords[0] / diagramWidth) * 100}%;--node-y:${(coords[1] / diagramHeight) * 100}%"`
+            : '';
+        return `<button type="button" class="topology-node topology-badge" data-node="${name}"${position} title="${action}" aria-label="${label}，${action}">
+            <span class="topology-badge-dot">${icon(symbol)}</span><span class="topology-badge-label">${label}</span></button>`;
+    }
+
     const routes: Record<string, string> = workspaceDiagram
         ? {
-              agent: 'M54 33H94Q108 33 108 47V80Q108 94 122 94H177',
-              cloud: 'M54 105H177',
-              localModel: 'M54 177H94Q108 177 108 163V130Q108 116 122 116H177',
-              gateway: 'M177 105H302',
-              subscriber: 'M302 105H412'
+              agent: 'M64 33H148Q162 33 162 47V78Q162 92 176 92H225',
+              cloud: 'M64 105H225',
+              localModel: 'M64 177H148Q162 177 162 163V132Q162 118 176 118H225',
+              gateway: 'M225 105H386'
           }
         : {
               cloud: 'M70 66H104C140 66 117 104 155 104H225',
@@ -423,12 +444,7 @@ interface ChartsRuntime {
             <svg class="topology-wires" viewBox="0 0 ${diagramWidth} ${diagramHeight}" preserveAspectRatio="none" aria-hidden="true">
                 ${
                     workspaceDiagram
-                        ? `<g class="topology-tunnel-sheaths" aria-hidden="true">
-                        <rect class="tunnel-sheath tunnel-sheath--primary" x="220" y="95" width="62" height="20" rx="10"/>
-                        <rect class="tunnel-sheath tunnel-sheath--secondary" x="322" y="97" width="70" height="16" rx="8"/>
-                        <line class="tunnel-flow tunnel-flow--primary" x1="224" y1="105" x2="278" y2="105"/>
-                        <line class="tunnel-flow tunnel-flow--secondary" x1="326" y1="105" x2="388" y2="105"/>
-                    </g>`
+                        ? ''
                         : `<ellipse class="orbit" cx="225" cy="124" rx="81" ry="74"/>
                        <ellipse class="orbit orbit-outer" cx="225" cy="124" rx="112" ry="101"/>
                        <path class="topology-guides" d="M103 124H347M225 14V234"/>`
@@ -445,19 +461,10 @@ interface ChartsRuntime {
                     .join('')}
                 ${
                     workspaceDiagram
-                        ? `<g class="topology-tunnel-overlays" aria-hidden="true">
-                        <path class="tunnel-chevron" d="m356 102.5 2.8 2.5-2.8 2.5"/>
-                        <g class="tunnel-lock">
-                            <circle class="tunnel-lock-bg" cx="250" cy="105" r="9"/>
-                            <path class="tunnel-lock-shackle" d="M247.6 104.2v-1.6a2.4 2.4 0 0 1 4.8 0v1.6"/>
-                            <rect class="tunnel-lock-body" x="246.3" y="104.2" width="7.4" height="5.6" rx="1.4"/>
-                            <circle class="tunnel-lock-dot" cx="250" cy="107" r="0.8"/>
-                        </g>
-                    </g>
-                    <g class="topology-egress-badge" aria-hidden="true">
-                        <circle class="egress-badge-bg" cx="91" cy="105" r="8"/>
-                        <path class="egress-badge-shield" d="M91 99.8 95.3 101.4v2.8c0 2.7-1.9 4.4-4.3 5.5-2.4-1.1-4.3-2.8-4.3-5.5v-2.8L91 99.8Z"/>
-                        <path class="egress-badge-check" d="m89.2 104.8 1.2 1.2 2.4-2.5"/>
+                        ? `<g class="topology-egress-badge" aria-hidden="true">
+                        <circle class="egress-badge-bg" cx="134" cy="105" r="10"/>
+                        <path class="egress-badge-shield" d="M134 99.4 138.8 101.2v3.1c0 3-2.1 4.9-4.8 6.1-2.7-1.2-4.8-3.1-4.8-6.1v-3.1L134 99.4Z"/>
+                        <path class="egress-badge-check" d="m132 104.8 1.4 1.4 2.7-2.8"/>
                     </g>`
                         : ''
                 }
@@ -477,7 +484,7 @@ interface ChartsRuntime {
                     ? topologyNode('agent', 'terminal', '本机 Agent / CLI', '打开启动器') +
                       topologyNode('cloud', 'cloud', '云端 LLM', '管理云端上游连接') +
                       topologyNode('localModel', 'chip', '本地 LLM', '管理本地模型连接') +
-                      topologyNode('gateway', 'tunnel', '加密隧道', '前往「远程访问本机模型」设置') +
+                      topologyBadge('gateway', 'lock', '加密隧道', '前往「远程访问本机模型」设置') +
                       topologyNode('subscriber', 'account', '本人跨端')
                     : ['cloud', 'chip', 'terminal', 'shield']
                           .map(
@@ -486,10 +493,23 @@ interface ChartsRuntime {
                           )
                           .join('')
             }`;
+        let topologyIntersecting = false;
+        const applyTopologyVisibility = (): void => {
+            if (!topology) return;
+            const hostHidden = document.documentElement.dataset.windowHidden === 'true';
+            const visible =
+                topologyIntersecting && !document.hidden && !hostHidden && !topology.closest('[hidden]');
+            topology.dataset.visible = String(visible);
+        };
         const observer = new IntersectionObserver(([entry]) => {
-            if (entry) topology.dataset.visible = String(entry.isIntersecting);
+            if (entry) {
+                topologyIntersecting = entry.isIntersecting;
+                applyTopologyVisibility();
+            }
         });
         observer.observe(topology);
+        document.addEventListener('visibilitychange', applyTopologyVisibility);
+        syncTopologyVisibilityImpl = applyTopologyVisibility;
     }
 
     function topologyState(
@@ -555,7 +575,7 @@ interface ChartsRuntime {
                     gatewayTile.lastElementChild.textContent = label;
                 }
                 gatewayTile.title = host
-                    ? `${host} · 前往「远程访问本机模型」设置`
+                    ? `${host}，前往「远程访问本机模型」设置`
                     : '前往「远程访问本机模型」设置';
                 gatewayTile.setAttribute(
                     'aria-label',
@@ -566,7 +586,7 @@ interface ChartsRuntime {
             }
             topology.setAttribute(
                 'aria-label',
-                `${agentLabel} 调用 ModelCat API。ModelCat 接入云端 LLM（${hasCloud ? '已配置' : '未配置'}${egressReady ? '，AI 防封专线已就绪' : ''}）和本地 LLM（${hasLocal ? '已配置' : '未配置'}），并可通过${label}远程访问本机模型。`
+                `${agentLabel} 调用 ModelCat API。ModelCat 接入云端 LLM（${hasCloud ? '已配置' : '未配置'}${egressReady ? '，固定出口 IP 已就绪' : ''}）和本地 LLM（${hasLocal ? '已配置' : '未配置'}），并可通过${label}远程访问本机模型。`
             );
         }
         for (const [node, state] of Object.entries(states)) {
@@ -1207,6 +1227,7 @@ interface ChartsRuntime {
         setIcon,
         stateBadge,
         topologyState,
+        syncTopologyVisibility,
         renderCharts,
         flowState,
         gatewayTraffic,

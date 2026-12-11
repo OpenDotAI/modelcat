@@ -178,15 +178,15 @@ export function formatCatModelPriceTag(
   model: ExtendedConnectionModel | null | undefined
 ): CatModelPriceTag {
   if (model?.source === 'self_free') {
-    return { text: '自有免费 · $0 Token（仅流量费）', kind: 'self-free' };
+    return { text: '自有免费', kind: 'self-free' };
   }
   const cur = model?.currency || 'USD';
   const inp = formatMicrosPrice(model?.ask_input_micros_per_m, cur);
   const out = formatMicrosPrice(model?.ask_output_micros_per_m, cur);
   if (inp && out) {
-    return { text: '平台计费 · ' + inp + '/' + out + ' /M', kind: 'market-paid' };
+    return { text: 'CAT 付费', rate: inp + '/' + out + ' /M', kind: 'market-paid' };
   }
-  return { text: '平台计费', kind: 'market-paid' };
+  return { text: 'CAT 付费', kind: 'market-paid' };
 }
 
 export function privateBridgeModelNames(
@@ -319,7 +319,7 @@ export function connectionScopeInfo(
     scope: 'local-only',
     title:
       kind === 'oauth_codex' || kind === 'oauth_antigravity' || kind === 'oauth_claude'
-        ? '个人订阅账号，支持本机调用、CAT 海外防封出口与本人私有桥接'
+        ? '个人订阅账号，支持本机调用、CAT 固定出口 IP 与本人私有桥接'
         : '本地模型或自定义兼容端点，支持本机调用与本人私有桥接',
   };
 }
@@ -352,16 +352,16 @@ export function proxyChipInfo(policy: NetworkPolicy | null | undefined): ProxyCh
     const host = formatHost(policy.gateway_url);
     const strict = policy.strict_egress_lock !== false;
     const text = regionLabel
-      ? 'CAT 托管 · ' + regionLabel
+      ? 'CAT 托管 ' + regionLabel
       : host
-        ? 'CAT 托管 · ' + host
-        : 'CAT 托管 · 默认区域';
+        ? 'CAT 托管 ' + host
+        : 'CAT 托管（默认区域）';
     return { text, strict };
   }
   if (policy.mode === 'dedicated_proxy') {
     const addr = policy.proxy_url || '未配置代理';
     const strict = policy.strict_egress_lock !== false;
-    return { text: '自定义代理 · ' + addr + (strict ? ' · 严格锁' : ''), strict };
+    return { text: '自定义代理 ' + addr + (strict ? '（严格锁）' : ''), strict };
   }
   return { text: '跟随系统', strict: false };
 }
@@ -381,7 +381,7 @@ export function poolHealthInfo(connection: ExtendedConnectionItem): PoolHealthIn
     const nowSec = Math.floor(Date.now() / 1000);
     const until = ph.cooldown_until || nowSec + Math.max(1, ph.retry_after_secs || 1);
     const rem = Math.max(1, until - nowSec);
-    return { label: '冷却中 · ' + rem + 's', state: 'pending', cooldownUntil: until };
+    return { label: '冷却中 ' + rem + 's', state: 'pending', cooldownUntil: until };
   }
   return { label: '健康', state: 'ok', cooldownUntil: null };
 }

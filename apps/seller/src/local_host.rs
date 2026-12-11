@@ -948,16 +948,35 @@ impl LocalHostState {
     }
 
     pub fn shutdown_local_host_blocking(self: &Arc<Self>) {
+        const BLOCKING_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
         let state = Arc::clone(self);
-        let _ = std::thread::spawn(move || {
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
             if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
             {
-                rt.block_on(state.shutdown_local_host());
+                if rt
+                    .block_on(tokio::time::timeout(
+                        BLOCKING_SHUTDOWN_TIMEOUT,
+                        state.shutdown_local_host(),
+                    ))
+                    .is_err()
+                {
+                    tracing::warn!(
+                        "blocking local host shutdown timed out after {:?}",
+                        BLOCKING_SHUTDOWN_TIMEOUT
+                    );
+                }
             }
-        })
-        .join();
+            let _ = done_tx.send(());
+        });
+        if done_rx.recv_timeout(BLOCKING_SHUTDOWN_TIMEOUT).is_err() {
+            tracing::warn!(
+                "blocking local host shutdown waiter timed out after {:?}",
+                BLOCKING_SHUTDOWN_TIMEOUT
+            );
+        }
     }
 }
 

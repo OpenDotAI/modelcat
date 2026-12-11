@@ -29,6 +29,7 @@ const PROFILE_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const SINGBOX_READY_TIMEOUT: Duration = Duration::from_secs(5);
 const SINGBOX_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const SINGBOX_TERM_GRACE: Duration = Duration::from_millis(500);
+const SINGBOX_ORPHAN_TERM_GRACE: Duration = Duration::from_millis(300);
 const SINGBOX_TERM_POLL: Duration = Duration::from_millis(20);
 #[cfg(debug_assertions)]
 const FALLBACK_DEV_SINGBOX_PATH: &str = "/Volumes/Lexar SSD/Dev/modelcat/builds/sing-box-trimmed";
@@ -37,6 +38,8 @@ const FALLBACK_DEV_SINGBOX_PATH: &str = "/Volumes/Lexar SSD/Dev/modelcat/builds/
 extern "C" {
     fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
 }
+#[cfg(unix)]
+const SIGKILL: std::ffi::c_int = 9;
 #[cfg(unix)]
 const SIGTERM: std::ffi::c_int = 15;
 
@@ -490,7 +493,7 @@ pub async fn fetch_egress_profile_with_options(
                 status: 403,
                 code: err_code,
                 message: err_msg
-                    .unwrap_or_else(|| "防封专线当前不可用，请前往 CAT 控制台查看状态".to_owned()),
+                    .unwrap_or_else(|| "固定出口当前不可用，请前往 CAT 控制台查看状态".to_owned()),
             })
         }
         _ => {
@@ -849,11 +852,19 @@ pub struct ActiveSingBoxProxy {
     pub tier: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct SingBoxPidMeta {
+    pid: u32,
+    parent_pid: u32,
+    config_path: String,
+}
+
 /// Running embedded `sing-box` child process and its private `0600` config file.
 pub struct SingBoxInstance {
     child: Child,
     config_path: PathBuf,
     log_path: Option<PathBuf>,
+    pid_path: Option<PathBuf>,
     listen_port: u16,
     mode: EngineMode,
     seat_id: String,
@@ -922,6 +933,9 @@ impl SingBoxInstance {
         if let Some(ref lp) = self.log_path {
             let _ = fs::remove_file(lp);
         }
+        if let Some(ref pp) = self.pid_path {
+            let _ = fs::remove_file(pp);
+        }
     }
 }
 
@@ -931,7 +945,136 @@ impl Drop for SingBoxInstance {
     }
 }
 
-fn sweep_stale_runtime_files(dir: &Path) {
+#[cfg(unix)]
+fn unix_pid_is_alive(pid: u32) -> bool {
+    let Ok(raw_pid) = std::ffi::c_int::try_from(pid) else {
+        return false;
+    };
+    if raw_pid <= 0 {
+        return false;
+    }
+    let rc = unsafe { kill(raw_pid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    // EPERM (1 on macOS & Linux) means the process exists under another owner.
+    std::io::Error::last_os_error().raw_os_error() == Some(1)
+}
+
+#[cfg(unix)]
+fn process_command_line(pid: u32) -> Option<String> {
+    let output = Command::new("ps")
+        .args(["-o", "command=", "-p", &pid.to_string()])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn command_matches_managed_singbox(cmdline: &str, config_path: &str) -> bool {
+    let config_filename = Path::new(config_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if !config_filename.starts_with("modelcat-singbox-") {
+        return false;
+    }
+    cmdline.contains("sing-box")
+        && cmdline.contains("modelcat-singbox-")
+        && cmdline.contains(config_filename)
+}
+
+fn reap_orphaned_singbox_processes(dir: &Path) -> BTreeSet<String> {
+    let mut protected_stems = BTreeSet::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return protected_stems;
+    };
+    let current_pid = std::process::id();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !(name.starts_with("modelcat-singbox-") && name.ends_with(".pid")) {
+            continue;
+        }
+        let stem = name.trim_end_matches(".pid").to_owned();
+
+        let Ok(raw) = fs::read_to_string(&path) else {
+            let _ = fs::remove_file(&path);
+            continue;
+        };
+        let Ok(meta) = serde_json::from_str::<SingBoxPidMeta>(&raw) else {
+            let _ = fs::remove_file(&path);
+            continue;
+        };
+
+        if meta.parent_pid == current_pid {
+            protected_stems.insert(stem);
+            continue;
+        }
+
+        #[cfg(unix)]
+        {
+            if meta.parent_pid > 1 && unix_pid_is_alive(meta.parent_pid) {
+                protected_stems.insert(stem);
+                continue;
+            }
+            if meta.pid > 0 && meta.pid != current_pid && unix_pid_is_alive(meta.pid) {
+                if let Some(cmdline) = process_command_line(meta.pid) {
+                    if command_matches_managed_singbox(&cmdline, &meta.config_path) {
+                        tracing::warn!(
+                            pid = meta.pid,
+                            parent_pid = meta.parent_pid,
+                            config_path = %meta.config_path,
+                            "reaping orphaned sing-box process from dead ModelCat parent"
+                        );
+                        if let Ok(raw_pid) = std::ffi::c_int::try_from(meta.pid) {
+                            if raw_pid > 0 {
+                                unsafe {
+                                    kill(raw_pid, SIGTERM);
+                                }
+                                let deadline = Instant::now() + SINGBOX_ORPHAN_TERM_GRACE;
+                                while Instant::now() < deadline && unix_pid_is_alive(meta.pid) {
+                                    std::thread::sleep(SINGBOX_TERM_POLL);
+                                }
+                                if unix_pid_is_alive(meta.pid) {
+                                    unsafe {
+                                        kill(raw_pid, SIGKILL);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        tracing::debug!(
+                            pid = meta.pid,
+                            parent_pid = meta.parent_pid,
+                            "skipping stale sing-box pid file whose PID no longer matches managed sing-box command"
+                        );
+                    }
+                }
+            }
+        }
+
+        let _ = fs::remove_file(&path);
+    }
+
+    protected_stems
+}
+
+fn sweep_stale_runtime_files(dir: &Path, protected_stems: &BTreeSet<String>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -943,8 +1086,13 @@ fn sweep_stale_runtime_files(dir: &Path) {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            if protected_stems.contains(stem) {
+                continue;
+            }
+        }
         let is_managed = (name.starts_with("modelcat-singbox-")
-            && (name.ends_with(".json") || name.ends_with(".log")))
+            && (name.ends_with(".json") || name.ends_with(".log") || name.ends_with(".pid")))
             || (name.starts_with("cfg-") && name.ends_with(".json"))
             || (name.starts_with("sb-") && name.ends_with(".log"));
         if is_managed {
@@ -970,7 +1118,8 @@ impl Default for SingBoxManager {
 impl SingBoxManager {
     pub fn new() -> Self {
         let default_dir = PathBuf::from(crate::state::data_dir()).join("singbox-runtime");
-        sweep_stale_runtime_files(&default_dir);
+        let protected = reap_orphaned_singbox_processes(&default_dir);
+        sweep_stale_runtime_files(&default_dir, &protected);
         Self {
             runtime_dir: None,
             instances: Mutex::new(HashMap::new()),
@@ -980,7 +1129,8 @@ impl SingBoxManager {
     }
 
     pub fn with_runtime_dir(runtime_dir: PathBuf) -> Self {
-        sweep_stale_runtime_files(&runtime_dir);
+        let protected = reap_orphaned_singbox_processes(&runtime_dir);
+        sweep_stale_runtime_files(&runtime_dir, &protected);
         Self {
             runtime_dir: Some(runtime_dir),
             instances: Mutex::new(HashMap::new()),
@@ -1354,6 +1504,7 @@ async fn spawn_singbox_instance_on_port(
     let id = uuid::Uuid::new_v4().simple().to_string();
     let config_path = runtime_dir.join(format!("modelcat-singbox-{id}.json"));
     let log_path = runtime_dir.join(format!("modelcat-singbox-{id}.log"));
+    let pid_path = runtime_dir.join(format!("modelcat-singbox-{id}.pid"));
 
     let config_json = build_singbox_config(profile, port, mode);
     let config_bytes = serde_json::to_vec_pretty(&config_json)
@@ -1387,10 +1538,27 @@ async fn spawn_singbox_instance_on_port(
         }
     };
 
+    let pid_meta = SingBoxPidMeta {
+        pid: child.id(),
+        parent_pid: std::process::id(),
+        config_path: config_path.to_string_lossy().into_owned(),
+    };
+    let pid_path_saved = match serde_json::to_vec(&pid_meta)
+        .map_err(|e| format!("序列化 sing-box PID 元数据失败：{e}"))
+        .and_then(|bytes| write_private_file(&pid_path, &bytes))
+    {
+        Ok(()) => Some(pid_path),
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to write sing-box pid sidecar metadata");
+            None
+        }
+    };
+
     let mut inst = SingBoxInstance {
         child,
         config_path,
         log_path: Some(log_path.clone()),
+        pid_path: pid_path_saved,
         listen_port: port,
         mode,
         seat_id: profile.seat_id.clone(),
@@ -2051,8 +2219,8 @@ default            10.8.0.1           UGScg               utun4
 
         // 3) Top-level code + message without error wrapper
         assert_eq!(
-            extract_error_fields(r#"{"code":"seat_expired","message":"专线已到期，请续费"}"#),
-            (Some("seat_expired".into()), Some("专线已到期，请续费".into()))
+            extract_error_fields(r#"{"code":"seat_expired","message":"固定出口已到期，请续费"}"#),
+            (Some("seat_expired".into()), Some("固定出口已到期，请续费".into()))
         );
 
         // 4) Unrecognized valid JSON or truncated JSON NEVER dumps raw JSON to user
@@ -2182,6 +2350,16 @@ while True:
         let file_mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(file_mode, 0o600, "sing-box config must be 0600");
 
+        let pid_path = cfg_path.with_extension("pid");
+        assert!(pid_path.exists(), "sing-box pid sidecar must be created on spawn");
+        let pid_mode = fs::metadata(&pid_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(pid_mode, 0o600, "sing-box pid sidecar must be 0600");
+        let pid_meta: SingBoxPidMeta =
+            serde_json::from_str(&fs::read_to_string(&pid_path).unwrap()).unwrap();
+        assert_eq!(pid_meta.parent_pid, std::process::id());
+        assert_eq!(pid_meta.config_path, cfg_path.to_string_lossy());
+        assert!(unix_pid_is_alive(pid_meta.pid));
+
         // Second call with identical key reuses the exact same instance.
         let proxy2 = manager
             .ensure_proxy_with_binary(
@@ -2211,17 +2389,137 @@ while True:
         assert_eq!(manager.active_count(), 1);
         assert!(!manager.is_proxy_url_alive(&proxy1));
         assert!(!cfg_path.exists(), "superseded config must be deleted");
+        assert!(!pid_path.exists(), "superseded pid sidecar must be deleted");
 
         let rotated_cfg_path = manager.active_config_paths()[0].clone();
+        let rotated_pid_path = rotated_cfg_path.with_extension("pid");
+        assert!(rotated_pid_path.exists(), "rotated pid sidecar must exist");
 
-        // Shutdown terminates child and removes temp config file.
+        // Shutdown terminates child and removes temp config & pid files.
         manager.shutdown();
         assert_eq!(manager.active_count(), 0);
         assert!(
             !rotated_cfg_path.exists(),
             "temp config must be deleted on shutdown"
         );
+        assert!(
+            !rotated_pid_path.exists(),
+            "temp pid sidecar must be deleted on shutdown"
+        );
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reap_orphaned_singbox_processes_reaps_dead_parent_orphan_and_protects_live_or_unrelated() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!("mc-sb-reap-{}", uuid::Uuid::new_v4()));
+        let runtime_dir = tmp.join("runtime");
+        fs::create_dir_all(&runtime_dir).unwrap();
+
+        // Obtain a guaranteed-dead PID by spawning and immediately waiting on `true`.
+        let mut short_lived = Command::new("/usr/bin/true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn /usr/bin/true");
+        let dead_parent_pid = short_lived.id();
+        let _ = short_lived.wait();
+
+        // 1) Genuine orphaned mock sing-box whose parent_pid is dead -> MUST be reaped.
+        let mock_singbox = tmp.join("mock-sing-box");
+        fs::write(&mock_singbox, "#!/usr/bin/env python3\nimport time\ntime.sleep(30)\n").unwrap();
+        fs::set_permissions(&mock_singbox, fs::Permissions::from_mode(0o755)).unwrap();
+        let orphan_cfg = runtime_dir.join("modelcat-singbox-orphan1.json");
+        let orphan_pid_file = runtime_dir.join("modelcat-singbox-orphan1.pid");
+        fs::write(&orphan_cfg, b"{}").unwrap();
+        let mut orphan_child = Command::new(&mock_singbox)
+            .args(["run", "-c"])
+            .arg(&orphan_cfg)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn orphan mock sing-box");
+        let orphan_pid = orphan_child.id();
+        assert!(unix_pid_is_alive(orphan_pid));
+        fs::write(
+            &orphan_pid_file,
+            serde_json::to_vec(&SingBoxPidMeta {
+                pid: orphan_pid,
+                parent_pid: dead_parent_pid,
+                config_path: orphan_cfg.to_string_lossy().into_owned(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 2) Unrelated process (PID reuse simulation) with dead parent_pid -> MUST NOT be killed,
+        //    but stale .pid metadata must still be removed.
+        let mut unrelated_child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn unrelated sleep");
+        let unrelated_pid = unrelated_child.id();
+        let unrelated_cfg = runtime_dir.join("modelcat-singbox-reused.json");
+        let unrelated_pid_file = runtime_dir.join("modelcat-singbox-reused.pid");
+        fs::write(&unrelated_cfg, b"{}").unwrap();
+        fs::write(
+            &unrelated_pid_file,
+            serde_json::to_vec(&SingBoxPidMeta {
+                pid: unrelated_pid,
+                parent_pid: dead_parent_pid,
+                config_path: unrelated_cfg.to_string_lossy().into_owned(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 3) Live parent (current process) -> MUST NOT be reaped and its files MUST remain protected.
+        let live_cfg = runtime_dir.join("modelcat-singbox-liveparent.json");
+        let live_pid_file = runtime_dir.join("modelcat-singbox-liveparent.pid");
+        fs::write(&live_cfg, b"{}").unwrap();
+        fs::write(
+            &live_pid_file,
+            serde_json::to_vec(&SingBoxPidMeta {
+                pid: unrelated_pid,
+                parent_pid: std::process::id(),
+                config_path: live_cfg.to_string_lossy().into_owned(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Trigger reaping + sweep via SingBoxManager::with_runtime_dir.
+        let _manager = SingBoxManager::with_runtime_dir(runtime_dir.clone());
+
+        // Reap zombie status of our test child so kill(pid, 0) reflects real exit.
+        let orphan_status = orphan_child.wait().expect("orphan should have been terminated");
+        assert!(!orphan_status.success(), "orphan mock sing-box must be terminated");
+        assert!(!orphan_pid_file.exists(), "orphan pid file must be removed");
+        assert!(!orphan_cfg.exists(), "orphan config file must be swept");
+
+        // Unrelated PID must STILL be alive!
+        assert!(
+            matches!(unrelated_child.try_wait(), Ok(None)),
+            "unrelated PID must never be killed on PID-reuse mismatch"
+        );
+        assert!(!unrelated_pid_file.exists(), "stale unrelated pid file must be removed");
+        assert!(!unrelated_cfg.exists(), "stale unrelated config must be swept");
+
+        // Live-parent metadata and config must remain untouched!
+        assert!(live_pid_file.exists(), "live parent pid file must be protected");
+        assert!(live_cfg.exists(), "live parent config file must be protected");
+
+        // Clean up unrelated test child and temp dir.
+        let _ = unrelated_child.kill();
+        let _ = unrelated_child.wait();
         let _ = fs::remove_dir_all(&tmp);
     }
 

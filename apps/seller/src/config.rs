@@ -43,6 +43,8 @@ pub struct Binding {
         deserialize_with = "deserialize_optional_u64"
     )]
     pub owner_user_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_name: Option<String>,
 }
 impl Binding {
     pub fn validate(&self) -> Result<()> {

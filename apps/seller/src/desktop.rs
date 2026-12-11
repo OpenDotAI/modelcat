@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem, MenuItemKind, Submenu};
 use tauri::window::Color;
-use tauri::{Manager, Theme, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Emitter, Manager, Theme, WebviewUrl, WebviewWindowBuilder};
 
 static VM_MONITOR_STARTED: AtomicBool = AtomicBool::new(false);
 
@@ -40,6 +40,12 @@ fn sync_workspace_tools_menu_label(app: &tauri::AppHandle, is_legacy_vm: bool) {
     });
 }
 
+fn emit_main_window_visibility(app: &tauri::AppHandle, visible: bool) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.emit("desktop-window-visibility", visible);
+    }
+}
+
 fn show_main_window(app: &tauri::AppHandle) {
     if app.state::<Arc<LocalHostState>>().is_exiting() {
         return;
@@ -48,12 +54,14 @@ fn show_main_window(app: &tauri::AppHandle) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
+        emit_main_window_visibility(app, true);
     }
 }
 
 fn hide_all_windows_for_quit(app: &tauri::AppHandle) {
     let app_handle = app.clone();
     let _ = app.run_on_main_thread(move || {
+        emit_main_window_visibility(&app_handle, false);
         for (label, window) in app_handle.webview_windows() {
             let _ = window.hide();
             if label != "main" {
@@ -62,6 +70,8 @@ fn hide_all_windows_for_quit(app: &tauri::AppHandle) {
         }
     });
 }
+
+const DESKTOP_QUIT_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 fn handle_desktop_quit(app: &tauri::AppHandle) {
     let local_host = app.state::<Arc<LocalHostState>>().inner().clone();
@@ -76,7 +86,18 @@ fn handle_desktop_quit(app: &tauri::AppHandle) {
     hide_all_windows_for_quit(app);
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        local_host.shutdown_local_host().await;
+        if tokio::time::timeout(
+            DESKTOP_QUIT_SHUTDOWN_TIMEOUT,
+            local_host.shutdown_local_host(),
+        )
+        .await
+        .is_err()
+        {
+            tracing::warn!(
+                "desktop quit local host shutdown timed out after {:?}; forcing exit",
+                DESKTOP_QUIT_SHUTDOWN_TIMEOUT
+            );
+        }
         app.exit(0);
     });
 }
@@ -484,7 +505,7 @@ async fn host_terminal_proxy_status(
     vm_state: tauri::State<'_, Arc<vm::VmState>>,
 ) -> std::result::Result<serde_json::Value, String> {
     if window.label() != "main" {
-        return Err("请在 ModelCat 主窗口读取本地防封代理状态".into());
+        return Err("请在 ModelCat 主窗口读取本地固定出口代理状态".into());
     }
     workspace_api_request(
         local_host.inner(),
@@ -577,6 +598,35 @@ async fn host_bind_node(
     .await
 }
 
+#[tauri::command]
+async fn host_bridge_quick_bind(
+    window: tauri::WebviewWindow,
+    local_host: tauri::State<'_, Arc<LocalHostState>>,
+    vm_state: tauri::State<'_, Arc<vm::VmState>>,
+    name: Option<String>,
+) -> std::result::Result<serde_json::Value, String> {
+    if window.label() != "main" {
+        return Err("请在 ModelCat 主窗口开启远程访问".into());
+    }
+    let payload = match name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(n) => serde_json::json!({ "name": n }),
+        None => serde_json::json!({}),
+    };
+    workspace_api_request(
+        local_host.inner(),
+        vm_state.inner(),
+        reqwest::Method::POST,
+        "/api/cat-platform/bridge/quick-bind",
+        Some(payload),
+        std::time::Duration::from_secs(20),
+    )
+    .await
+}
+
 async fn desktop_updater_upstream_proxy(local_host: &LocalHostState) -> Option<String> {
     if let Some(app) = local_host.running_app().await {
         return Some(app.config.read().await.upstream_proxy.clone());
@@ -635,7 +685,18 @@ async fn host_update_apply(
                     let app_handle = app.clone();
                     tauri::async_runtime::spawn(async move {
                         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                        local_host.shutdown_local_host().await;
+                        if tokio::time::timeout(
+                            DESKTOP_QUIT_SHUTDOWN_TIMEOUT,
+                            local_host.shutdown_local_host(),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            tracing::warn!(
+                                "update relaunch local host shutdown timed out after {:?}; forcing exit",
+                                DESKTOP_QUIT_SHUTDOWN_TIMEOUT
+                            );
+                        }
                         app_handle.exit(0);
                     });
                     Ok(serde_json::json!({
@@ -890,6 +951,7 @@ pub fn run() -> Result<()> {
             host_cat_account_summary,
             host_private_bridge_pause,
             host_bind_node,
+            host_bridge_quick_bind,
             host_node_unbind,
             host_update_check,
             host_update_apply,
@@ -961,6 +1023,7 @@ pub fn run() -> Result<()> {
                 let _ = window.unminimize();
                 let _ = window.show();
                 let _ = window.set_focus();
+                emit_main_window_visibility(app, true);
             }
         })
         .setup(|app| {
@@ -1034,12 +1097,16 @@ pub fn run() -> Result<()> {
                 api.prevent_close();
                 #[cfg(target_os = "macos")]
                 {
+                    emit_main_window_visibility(window.app_handle(), false);
                     let _ = window.hide();
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
                     handle_desktop_quit(window.app_handle());
                 }
+            }
+            if let tauri::WindowEvent::Focused(focused) = event {
+                emit_main_window_visibility(window.app_handle(), *focused);
             }
             if let tauri::WindowEvent::ThemeChanged(theme) = event {
                 let _ = window.set_background_color(Some(canvas_color(*theme)));

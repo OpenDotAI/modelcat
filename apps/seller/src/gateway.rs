@@ -37,8 +37,12 @@ pub async fn supervise(app: Arc<App>) {
                 rt.retry_at = 0;
                 rt.last_error.clear();
             }
+            #[cfg(test)]
+            let unbound_wait = Duration::from_secs(1);
+            #[cfg(not(test))]
+            let unbound_wait = Duration::from_secs(30);
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                _ = tokio::time::sleep(unbound_wait) => {}
                 _ = app.private_offers_changed.notified() => {}
                 _ = app.network_stop.notified() => {}
             }
@@ -677,6 +681,7 @@ mod tests {
             gateway_public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
             currency: "USD".into(),
             owner_user_id: None,
+            node_name: None,
         }
     }
 

@@ -3,7 +3,7 @@ import type { NavPage } from '../types';
 export type DockingState = 'idle' | 'active' | 'settling';
 export type DockingScope = 'stage' | 'window';
 export type TargetModeKind = 'local_host' | 'remote_vps' | 'legacy_vm';
-export type SettingsTab = 'cat' | 'network' | 'general' | 'update';
+export type SettingsTab = 'cat' | 'general' | 'update';
 export type AppearanceMode = 'system' | 'light' | 'dark';
 export type HostProxyMode = 'auto' | 'off' | 'custom';
 export type RefreshButtonState = 'idle' | 'spinning' | 'done' | 'error';
@@ -106,18 +106,35 @@ export interface VmResourcesResponse {
 export interface HostLocalCatBridgeInput {
     bound?: boolean;
     bound_node_id?: string | null;
+    bound_node_name?: string | null;
     bound_gateway_url?: string | null;
     bound_gateway?: string | null;
+    runtime_connection?: string | null;
     private_bridge_paused?: boolean;
     private_bridge_enabled_count?: number;
+    private_bridge_model_count?: number;
+    private_bridge_sample_model?: string | null;
 }
 
 export interface HostLocalCatBridgeState {
     bound: boolean;
     bound_node_id: string | null;
+    bound_node_name: string | null;
     bound_gateway_url: string | null;
+    runtime_connection: string;
     private_bridge_paused: boolean;
     private_bridge_enabled_count: number;
+    private_bridge_model_count: number;
+    private_bridge_sample_model: string | null;
+}
+
+export interface HostBridgeQuickBindResponse {
+    ok: boolean;
+    node_id?: string | null;
+    node_name?: string | null;
+    gateway_url?: string | null;
+    currency?: string | null;
+    reused?: boolean;
 }
 
 export interface HostCatRelayConfig extends HostLocalCatBridgeInput {
@@ -126,6 +143,7 @@ export interface HostCatRelayConfig extends HostLocalCatBridgeInput {
     token_source?: string | null;
     api_key_masked?: string | null;
     has_api_key?: boolean;
+    has_quick_bind_credential?: boolean;
     ready?: boolean;
     [key: string]: unknown;
 }
@@ -208,7 +226,7 @@ export interface EgressExpiryState {
 export interface EgressTrafficModel {
     usageText: string;
     pctText: string;
-    metaText: string;
+    metaParts: string[];
     tone: 'ok' | 'warn' | 'danger';
     clampedPct: number;
     visualPct: number;
@@ -220,6 +238,7 @@ export interface EgressTrafficModel {
 export interface HostCatAccountSummary extends HostLocalCatBridgeInput {
     configured?: boolean;
     gateway_url?: string | null;
+    display_name?: string | null;
     currency?: string | null;
     balance_ok?: boolean;
     balance_usd?: number | null;

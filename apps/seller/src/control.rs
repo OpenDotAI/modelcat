@@ -91,6 +91,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/cat-relay/profile", get(cat_relay_profile))
         .route("/api/cat-relay/check", post(cat_relay_check))
         .route("/api/cat-platform/account-summary", get(cat_platform_account_summary))
+        .route(
+            "/api/cat-platform/bridge/quick-bind",
+            post(cat_platform_bridge_quick_bind),
+        )
         .route("/api/bind", post(bind))
         .route("/api/unbind", post(unbind))
         .route("/api/import", post(import))
@@ -715,7 +719,7 @@ async fn status(State(app): State<Arc<App>>) -> Response {
         "max_observed_7d_used_percent": max_observed_7d,
     });
     let private_bridge_enabled_count = connections::private_bridge_enabled_count(&app, &cfg).await;
-    Json(json!({"version":env!("CARGO_PKG_VERSION"),"scoped_route_prefixes":true,"auto_route_prefix":true,"runtime":app.runtime.read().await.clone(),"config":cfg,"accounts":accounts,"account_status":pool,"records":records,"binding":binding.map(|b|json!({"gateway_url":b.gateway_url,"node_id":b.node_id,"currency":b.currency})),"available_models":app.available_models().await,"local_models":local_models,"local_aliases":local_aliases,"connections":connections,"quote_candidates":candidates,"oauth_market_allowed":oauth_market_allowed,"local_only_oauth_count":local_only_oauth_count,"reference_prices":pricing,"ollama_models":ollama_models,"claude_api":claude,"vm_workspace":workspace,"oauth_preview":workspace&&cfg!(feature="oauth-preview"),"warmup_status":warmup_status,"quota_guard":quota_guard,"private_bridge_enabled_count":private_bridge_enabled_count})).into_response()
+    Json(json!({"version":env!("CARGO_PKG_VERSION"),"scoped_route_prefixes":true,"auto_route_prefix":true,"runtime":app.runtime.read().await.clone(),"config":cfg,"accounts":accounts,"account_status":pool,"records":records,"binding":binding.map(|b|json!({"gateway_url":b.gateway_url,"node_id":b.node_id,"node_name":b.node_name,"currency":b.currency})),"available_models":app.available_models().await,"local_models":local_models,"local_aliases":local_aliases,"connections":connections,"quote_candidates":candidates,"oauth_market_allowed":oauth_market_allowed,"local_only_oauth_count":local_only_oauth_count,"reference_prices":pricing,"ollama_models":ollama_models,"claude_api":claude,"vm_workspace":workspace,"oauth_preview":workspace&&cfg!(feature="oauth-preview"),"warmup_status":warmup_status,"quota_guard":quota_guard,"private_bridge_enabled_count":private_bridge_enabled_count})).into_response()
 }
 async fn config(State(app): State<Arc<App>>) -> Response {
     Json(json!(app.config.read().await.clone())).into_response()
@@ -875,6 +879,28 @@ async fn cat_relay_config_view(app: &App) -> Value {
         .ok()
         .flatten();
     let has_api_key = global_key.is_some();
+    let has_quick_bind_credential = if has_api_key {
+        true
+    } else {
+        let mut found = false;
+        if let Ok(saved_conns) = connections::saved() {
+            for conn in saved_conns {
+                if !conn.enabled || conn.protocol != connections::Protocol::CatPlatform {
+                    continue;
+                }
+                if crate::cat_relay::validate_gateway_url(&conn.base).is_err() {
+                    continue;
+                }
+                if let Ok(k) = connections::resolve_cat_platform_key(app, &conn, &cfg, None).await {
+                    if !k.trim().is_empty() {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        }
+        found
+    };
     let api_key_masked = global_key
         .as_deref()
         .and_then(crate::cat_relay::mask_api_key);
@@ -889,20 +915,34 @@ async fn cat_relay_config_view(app: &App) -> Value {
         });
     let bound = binding.is_some();
     let bound_node_id = binding.as_ref().map(|b| b.node_id.clone());
+    let bound_node_name = binding
+        .as_ref()
+        .and_then(|b| b.node_name.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let runtime_connection = app.runtime.read().await.connection.clone();
     let private_bridge_paused = cfg.private_bridge_paused;
     let private_bridge_enabled_count = connections::private_bridge_enabled_count(app, &cfg).await;
+    let (private_bridge_model_count, private_bridge_sample_model) =
+        connections::private_bridge_model_summary(app, &cfg).await;
     json!({
         "gateway_url": cfg.cat_relay.gateway_url,
         "effective_gateway_url": effective_gateway_url,
         "has_api_key": has_api_key,
+        "has_quick_bind_credential": has_quick_bind_credential,
         "api_key_masked": api_key_masked,
         "using_bound_node": token_source == "bound_node",
         "bound_gateway": bound_gateway,
         "bound": bound,
         "bound_node_id": bound_node_id,
+        "bound_node_name": bound_node_name,
         "bound_gateway_url": bound_gateway,
+        "runtime_connection": runtime_connection,
         "private_bridge_paused": private_bridge_paused,
         "private_bridge_enabled_count": private_bridge_enabled_count,
+        "private_bridge_model_count": private_bridge_model_count,
+        "private_bridge_sample_model": private_bridge_sample_model,
         "token_source": token_source,
         "ready": token.is_some(),
     })
@@ -1138,21 +1178,62 @@ struct CatPlatformAccountSummaryQuery {
     connection_id: Option<String>,
 }
 
+struct CatAccountLocalBridgeSnapshot {
+    bound: bool,
+    bound_node_id: Option<String>,
+    bound_node_name: Option<String>,
+    bound_gateway_url: Option<String>,
+    runtime_connection: String,
+    private_bridge_paused: bool,
+    private_bridge_enabled_count: usize,
+    private_bridge_model_count: usize,
+    private_bridge_sample_model: Option<String>,
+}
+
+async fn snapshot_local_bridge_state(
+    app: &App,
+    cfg: &Config,
+    binding: Option<&Binding>,
+) -> CatAccountLocalBridgeSnapshot {
+    let bound = binding.is_some();
+    let bound_node_id = binding.map(|b| b.node_id.clone());
+    let bound_node_name = binding
+        .and_then(|b| b.node_name.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let bound_gateway_url = binding.and_then(|b| {
+        crate::cat_relay::validate_gateway_url(&b.gateway_url)
+            .ok()
+            .or_else(|| {
+                let s = b.gateway_url.trim();
+                (!s.is_empty()).then(|| s.to_owned())
+            })
+    });
+    let runtime_connection = app.runtime.read().await.connection.clone();
+    let private_bridge_paused = cfg.private_bridge_paused;
+    let private_bridge_enabled_count = connections::private_bridge_enabled_count(app, cfg).await;
+    let (private_bridge_model_count, private_bridge_sample_model) =
+        connections::private_bridge_model_summary(app, cfg).await;
+    CatAccountLocalBridgeSnapshot {
+        bound,
+        bound_node_id,
+        bound_node_name,
+        bound_gateway_url,
+        runtime_connection,
+        private_bridge_paused,
+        private_bridge_enabled_count,
+        private_bridge_model_count,
+        private_bridge_sample_model,
+    }
+}
+
 async fn cat_platform_account_summary(
     State(app): State<Arc<App>>,
     Query(query): Query<CatPlatformAccountSummaryQuery>,
 ) -> Response {
     // Atomically snapshot (origin, key, local_state) under lock and drop locks BEFORE any network await.
-    let (
-        bound,
-        bound_node_id,
-        bound_gateway_url,
-        private_bridge_paused,
-        private_bridge_enabled_count,
-        gateway_url,
-        maybe_key,
-        used_global_key,
-    ) = if let Some(conn_id) = query
+    let (local_bridge, gateway_url, maybe_key, used_global_key) = if let Some(conn_id) = query
         .connection_id
         .as_deref()
         .map(str::trim)
@@ -1162,19 +1243,7 @@ async fn cat_platform_account_summary(
         let _setup_guard = app.connection_setup.lock().await;
         let cfg = app.config.read().await.clone();
         let binding = app.binding.read().await.clone();
-        let bound = binding.is_some();
-        let bound_node_id = binding.as_ref().map(|b| b.node_id.clone());
-        let bound_gateway_url = binding.as_ref().and_then(|b| {
-            crate::cat_relay::validate_gateway_url(&b.gateway_url)
-                .ok()
-                .or_else(|| {
-                    let s = b.gateway_url.trim();
-                    (!s.is_empty()).then(|| s.to_owned())
-                })
-        });
-        let private_bridge_paused = cfg.private_bridge_paused;
-        let private_bridge_enabled_count =
-            connections::private_bridge_enabled_count(&app, &cfg).await;
+        let local_bridge = snapshot_local_bridge_state(&app, &cfg, binding.as_ref()).await;
 
         let conn = match connections::find_by_id(conn_id) {
             Ok(c) => c,
@@ -1203,49 +1272,19 @@ async fn cat_platform_account_summary(
         } else {
             None
         };
-        (
-            bound,
-            bound_node_id,
-            bound_gateway_url,
-            private_bridge_paused,
-            private_bridge_enabled_count,
-            origin,
-            key,
-            is_global_key,
-        )
+        (local_bridge, origin, key, is_global_key)
     } else {
         let _mut_guard = app.mutation.lock().await;
         let cfg = app.config.read().await.clone();
         let binding = app.binding.read().await.clone();
-        let bound = binding.is_some();
-        let bound_node_id = binding.as_ref().map(|b| b.node_id.clone());
-        let bound_gateway_url = binding.as_ref().and_then(|b| {
-            crate::cat_relay::validate_gateway_url(&b.gateway_url)
-                .ok()
-                .or_else(|| {
-                    let s = b.gateway_url.trim();
-                    (!s.is_empty()).then(|| s.to_owned())
-                })
-        });
-        let private_bridge_paused = cfg.private_bridge_paused;
-        let private_bridge_enabled_count =
-            connections::private_bridge_enabled_count(&app, &cfg).await;
+        let local_bridge = snapshot_local_bridge_state(&app, &cfg, binding.as_ref()).await;
         let effective_gateway = app.effective_global_cat_gateway(&cfg, binding.as_ref());
         // Strictly uses buyer global key for this origin; NEVER falls back to binding.node_secret.
         let key = app
             .global_cat_key_for_origin(&effective_gateway, &effective_gateway)
             .ok()
             .flatten();
-        (
-            bound,
-            bound_node_id,
-            bound_gateway_url,
-            private_bridge_paused,
-            private_bridge_enabled_count,
-            effective_gateway,
-            key,
-            true,
-        )
+        (local_bridge, effective_gateway, key, true)
     };
 
     let (configured, remote, models_synced) = if let Some(api_key) = maybe_key {
@@ -1289,6 +1328,7 @@ async fn cat_platform_account_summary(
     Json(json!({
         "configured": configured,
         "gateway_url": gateway_url,
+        "display_name": remote.display_name,
         "balance_ok": remote.balance_ok,
         "balance_usd": remote.balance_usd,
         "remaining_usd": remote.remaining_usd,
@@ -1301,11 +1341,15 @@ async fn cat_platform_account_summary(
         "self_free_count": remote.self_free_count,
         "market_paid_count": remote.market_paid_count,
         "models_synced": models_synced,
-        "bound": bound,
-        "bound_node_id": bound_node_id,
-        "bound_gateway_url": bound_gateway_url,
-        "private_bridge_paused": private_bridge_paused,
-        "private_bridge_enabled_count": private_bridge_enabled_count,
+        "bound": local_bridge.bound,
+        "bound_node_id": local_bridge.bound_node_id,
+        "bound_node_name": local_bridge.bound_node_name,
+        "bound_gateway_url": local_bridge.bound_gateway_url,
+        "runtime_connection": local_bridge.runtime_connection,
+        "private_bridge_paused": local_bridge.private_bridge_paused,
+        "private_bridge_enabled_count": local_bridge.private_bridge_enabled_count,
+        "private_bridge_model_count": local_bridge.private_bridge_model_count,
+        "private_bridge_sample_model": local_bridge.private_bridge_sample_model,
     }))
     .into_response()
 }
@@ -1767,57 +1811,721 @@ async fn cat_relay_check(
     }
 }
 
-async fn bind(State(app): State<Arc<App>>, Json(binding): Json<Binding>) -> Response {
+const MAX_QUICK_BIND_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_QUICK_BIND_ERROR_CHARS: usize = 240;
+
+fn sanitize_bridge_device_name(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed: String = collapsed.chars().take(64).collect();
+    let final_name = trimmed.trim();
+    (!final_name.is_empty()).then(|| final_name.to_owned())
+}
+
+fn default_bridge_device_name(override_name: Option<&str>) -> String {
+    if let Some(name) = override_name.and_then(sanitize_bridge_device_name) {
+        return name;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for key in ["ComputerName", "LocalHostName"] {
+            if let Ok(out) = std::process::Command::new("/usr/sbin/scutil")
+                .args(["--get", key])
+                .output()
+            {
+                if out.status.success() {
+                    if let Ok(text) = String::from_utf8(out.stdout) {
+                        if let Some(name) = sanitize_bridge_device_name(&text) {
+                            return name;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for env_key in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Ok(val) = std::env::var(env_key) {
+            if let Some(name) = sanitize_bridge_device_name(&val) {
+                return name;
+            }
+        }
+    }
+    "ModelCat Desktop".to_owned()
+}
+
+fn is_valid_bridge_device_id(id: &str) -> bool {
+    id.starts_with("mc_dev_")
+        && id.len() > "mc_dev_".len()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn load_or_create_bridge_device_id() -> anyhow::Result<String> {
+    use std::io::Write;
+
+    let dir = std::path::PathBuf::from(crate::state::data_dir());
+    let path = dir.join("bridge_device_id");
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        let trimmed = existing.trim();
+        if is_valid_bridge_device_id(trimmed) {
+            return Ok(trimmed.to_owned());
+        }
+    }
+    std::fs::create_dir_all(&dir)?;
+    let generated = format!("mc_dev_{}", uuid::Uuid::new_v4().simple());
+
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+    match open_opts.open(&path) {
+        Ok(mut file) => {
+            file.write_all(format!("{generated}\n").as_bytes())?;
+            file.sync_all().ok();
+            return Ok(generated);
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            if let Ok(existing) = std::fs::read_to_string(&path) {
+                let trimmed = existing.trim();
+                if is_valid_bridge_device_id(trimmed) {
+                    return Ok(trimmed.to_owned());
+                }
+            }
+        }
+        Err(err) => return Err(err.into()),
+    }
+
+    // Existing file was corrupted/invalid; replace atomically.
+    let tmp = dir.join(format!("bridge_device_id.{}.tmp", uuid::Uuid::new_v4().simple()));
+    std::fs::write(&tmp, format!("{generated}\n"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    if let Err(err) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(generated)
+}
+
+fn json_non_empty_str(v: &Value, path: &[&str]) -> Option<String> {
+    let mut cur = v;
+    for key in path {
+        cur = cur.get(*key)?;
+    }
+    let trimmed = cur.as_str()?.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn parse_strict_optional_u64_at(v: &Value, path: &[&str]) -> Result<Option<u64>, &'static str> {
+    let mut cur = v;
+    for key in path {
+        let Some(next) = cur.get(*key) else {
+            return Ok(None);
+        };
+        cur = next;
+    }
+    if cur.is_null() {
+        return Ok(None);
+    }
+    if let Some(n) = cur.as_u64() {
+        return (n > 0)
+            .then_some(Some(n))
+            .ok_or("CAT 返回了无效的账号标识");
+    }
+    if let Some(s) = cur.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Err("CAT 返回了无效的账号标识");
+        }
+        let parsed = trimmed
+            .parse::<u64>()
+            .map_err(|_| "CAT 返回了无效的账号标识")?;
+        return (parsed > 0)
+            .then_some(Some(parsed))
+            .ok_or("CAT 返回了无效的账号标识");
+    }
+    Err("CAT 返回了无效的账号标识")
+}
+
+fn parse_quick_bind_owner_user_id(payload: &Value) -> Result<Option<u64>, &'static str> {
+    for path in [
+        &["owner_user_id"][..],
+        &["node", "owner_user_id"][..],
+        &["binding", "owner_user_id"][..],
+    ] {
+        if let Some(id) = parse_strict_optional_u64_at(payload, path)? {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
+fn normalize_quick_bind_gateway_origin(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let mut parsed =
+        reqwest::Url::parse(trimmed).map_err(|_| "CAT 返回的网关地址格式无效".to_owned())?;
+    let next_scheme = match parsed.scheme() {
+        "https" | "wss" => "https",
+        "http" | "ws" => "http",
+        _ => return Err("CAT 返回的网关协议无效".to_owned()),
+    };
+    parsed
+        .set_scheme(next_scheme)
+        .map_err(|_| "CAT 返回的网关协议无效".to_owned())?;
+    parsed.set_path("");
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    crate::cat_relay::validate_gateway_url(parsed.as_str().trim_end_matches('/'))
+        .map_err(|e| format!("CAT 返回的网关地址无效：{e}"))
+}
+
+fn looks_like_sensitive_secret(msg: &str, api_key: &str) -> bool {
+    if !api_key.is_empty() && msg.contains(api_key) {
+        return true;
+    }
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("bearer ") || lower.contains("sk-") || lower.contains("node_secret")
+}
+
+fn extract_sanitized_remote_error(body: &[u8], api_key: &str) -> Option<String> {
+    let parsed = serde_json::from_slice::<Value>(body).ok()?;
+    let raw = json_non_empty_str(&parsed, &["error"])
+        .or_else(|| json_non_empty_str(&parsed, &["message"]))
+        .or_else(|| json_non_empty_str(&parsed, &["detail"]))?;
+    if looks_like_sensitive_secret(&raw, api_key) {
+        return None;
+    }
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let truncated: String = collapsed.chars().take(MAX_QUICK_BIND_ERROR_CHARS).collect();
+    let final_msg = truncated.trim();
+    (!final_msg.is_empty() && !looks_like_sensitive_secret(final_msg, api_key))
+        .then(|| final_msg.to_owned())
+}
+
+async fn read_bounded_bytes(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, &'static str> {
+    let mut data = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| "读取 CAT 响应失败")? {
+        if data.len().saturating_add(chunk.len()) > max_bytes {
+            return Err("CAT 响应体过大");
+        }
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data)
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct BindingFingerprint {
+    gateway_url: String,
+    node_id: String,
+    node_secret: String,
+}
+
+impl BindingFingerprint {
+    fn from_opt(binding: Option<&Binding>) -> Option<Self> {
+        binding.map(|b| Self {
+            gateway_url: b.gateway_url.clone(),
+            node_id: b.node_id.clone(),
+            node_secret: b.node_secret.clone(),
+        })
+    }
+}
+
+enum QuickBindSource {
+    Global {
+        origin: String,
+        key: String,
+    },
+    OverrideConn {
+        conn_id: String,
+        origin: String,
+        key: String,
+    },
+}
+
+impl QuickBindSource {
+    fn origin(&self) -> &str {
+        match self {
+            Self::Global { origin, .. } | Self::OverrideConn { origin, .. } => origin,
+        }
+    }
+    fn key(&self) -> &str {
+        match self {
+            Self::Global { key, .. } | Self::OverrideConn { key, .. } => key,
+        }
+    }
+}
+
+struct QuickBindCommitGuard<'a> {
+    source: &'a QuickBindSource,
+    expected_prev_binding: &'a Option<BindingFingerprint>,
+}
+
+struct QuickBindFlightGuard {
+    app: Arc<App>,
+}
+
+impl QuickBindFlightGuard {
+    fn try_acquire(app: Arc<App>) -> Option<Self> {
+        app.quick_bind_in_flight
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .ok()
+            .map(|_| Self { app })
+    }
+}
+
+impl Drop for QuickBindFlightGuard {
+    fn drop(&mut self) {
+        self.app
+            .quick_bind_in_flight
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+async fn apply_binding_internal(
+    app: &Arc<App>,
+    binding: Binding,
+    unpause_private_bridge: bool,
+    commit_guard: Option<QuickBindCommitGuard<'_>>,
+) -> Result<Binding, (StatusCode, String)> {
     if let Err(e) = binding.validate() {
-        return error(e);
+        return Err((StatusCode::BAD_REQUEST, e.to_string()));
     }
     let _guard = app.mutation.lock().await;
+    let _setup_guard = if commit_guard.is_some() {
+        Some(app.connection_setup.lock().await)
+    } else {
+        None
+    };
     if app.runtime.read().await.active > 0 {
-        return error("pause and drain active requests before rebinding");
+        return Err((
+            StatusCode::CONFLICT,
+            "pause and drain active requests before rebinding".to_owned(),
+        ));
     }
     let prev = app.binding.read().await.clone();
+    let cfg = app.config.read().await.clone();
+    if let Some(guard) = commit_guard {
+        if &BindingFingerprint::from_opt(prev.as_ref()) != guard.expected_prev_binding {
+            return Err((
+                StatusCode::CONFLICT,
+                "节点绑定状态已变更，请重试".to_owned(),
+            ));
+        }
+        match guard.source {
+            QuickBindSource::Global { origin, key } => {
+                let current_origin = app.effective_global_cat_gateway(&cfg, prev.as_ref());
+                let current_key = app
+                    .global_cat_key_for_origin(&current_origin, &current_origin)
+                    .ok()
+                    .flatten();
+                if current_origin != *origin || current_key.as_deref() != Some(key.as_str()) {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        "CAT 账号配置已变更，请重试".to_owned(),
+                    ));
+                }
+            }
+            QuickBindSource::OverrideConn {
+                conn_id,
+                origin,
+                key,
+            } => {
+                let valid = connections::find_by_id(conn_id)
+                    .ok()
+                    .filter(|c| c.enabled && c.protocol == connections::Protocol::CatPlatform)
+                    .and_then(|c| {
+                        let cur_origin = crate::cat_relay::validate_gateway_url(&c.base).ok()?;
+                        (cur_origin == *origin).then_some(c)
+                    });
+                let still_matches = match valid {
+                    Some(conn) => connections::resolve_cat_platform_key(app, &conn, &cfg, None)
+                        .await
+                        .ok()
+                        .as_deref()
+                        == Some(key.as_str()),
+                    None => false,
+                };
+                if !still_matches {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        "CAT 账号配置已变更，请重试".to_owned(),
+                    ));
+                }
+            }
+        }
+    }
     let is_rebind = prev.as_ref().is_some_and(|old| {
         old.gateway_url != binding.gateway_url || old.node_id != binding.node_id
     });
+    let secret_changed = prev
+        .as_ref()
+        .is_some_and(|old| old.node_secret != binding.node_secret);
     if is_rebind {
-        if let Err(e) = connections::reset_all_private_bridges(&app).await {
-            return error(format!("重置私有桥接失败，已取消重新绑定：{e}"));
+        if let Err(e) = connections::reset_all_private_bridges(app).await {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("重置私有桥接失败，已取消重新绑定：{e}"),
+            ));
         }
     }
-    let cfg = app.config.read().await.clone();
     let old_effective_gw = app.effective_global_cat_gateway(&cfg, prev.as_ref());
     let new_effective_gw = app.effective_global_cat_gateway(&cfg, Some(&binding));
     let clear_global_cat_key =
         cfg.cat_relay.gateway_url.trim().is_empty() && old_effective_gw != new_effective_gw;
-    match serde_json::to_string(&binding)
-        .map_err(anyhow::Error::from)
-        .and_then(|s| keychain::set("node.binding", &s))
-    {
-        Ok(()) => {
-            if clear_global_cat_key {
-                match keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF) {
-                    Ok(()) => {
-                        let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF);
+    if unpause_private_bridge && cfg.private_bridge_paused {
+        if let Err(e) = app.set_private_bridge_paused_locked(false).await {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("恢复远程访问状态失败：{e}"),
+            ));
+        }
+    }
+    let serialized = serde_json::to_string(&binding)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    if let Err(e) = keychain::set("node.binding", &serialized) {
+        return Err((StatusCode::BAD_REQUEST, e.to_string()));
+    }
+    if clear_global_cat_key {
+        match keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF) {
+            Ok(()) => {
+                let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to delete global CAT relay key during rebind; keeping origin ref");
+            }
+        }
+    }
+    *app.binding.write().await = Some(binding.clone());
+    app.shutdown_cat_relays();
+    drop(_setup_guard);
+    drop(_guard);
+    app.clear_all_pending_quote_disables();
+    #[cfg(not(test))]
+    spawn_egress_proxy_warmup(Arc::clone(app), "node_bound");
+    app.private_offers_changed.notify_one();
+    if is_rebind || secret_changed {
+        app.network_stop.notify_one();
+    }
+    gateway::sync_private_offers_best_effort(Arc::clone(app));
+    Ok(binding)
+}
+
+async fn bind(State(app): State<Arc<App>>, Json(binding): Json<Binding>) -> Response {
+    match apply_binding_internal(&app, binding, false, None).await {
+        Ok(_) => Json(json!({"ok":true})).into_response(),
+        Err((_, msg)) => error(msg),
+    }
+}
+
+#[derive(Default, serde::Deserialize)]
+struct QuickBindRequest {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+async fn cat_platform_bridge_quick_bind(
+    State(app): State<Arc<App>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let req: QuickBindRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        QuickBindRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("请求体格式无效：{err}") })),
+                )
+                    .into_response();
+            }
+        }
+    };
+
+    let Some(_flight_guard) = QuickBindFlightGuard::try_acquire(Arc::clone(&app)) else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "正在开启远程访问，请稍候" })),
+        )
+            .into_response();
+    };
+
+    // Snapshot CAT credentials, current binding fingerprint, and stable device_id under locks,
+    // then drop locks BEFORE network I/O.
+    let (source, prev_binding_fp, device_id) = {
+        let _guard = app.mutation.lock().await;
+        let _setup_guard = app.connection_setup.lock().await;
+        if app.runtime.read().await.active > 0 {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "请等待当前进行中的请求完成后再开启远程访问" })),
+            )
+                .into_response();
+        }
+        let cfg = app.config.read().await.clone();
+        let binding = app.binding.read().await.clone();
+        let prev_fp = BindingFingerprint::from_opt(binding.as_ref());
+        let effective_gateway = app.effective_global_cat_gateway(&cfg, binding.as_ref());
+        let global_key = app
+            .global_cat_key_for_origin(&effective_gateway, &effective_gateway)
+            .ok()
+            .flatten();
+
+        let resolved = if let Some(key) = global_key {
+            match crate::cat_relay::validate_gateway_url(&effective_gateway) {
+                Ok(origin) => Some(QuickBindSource::Global { origin, key }),
+                Err(reason) => {
+                    return (StatusCode::BAD_REQUEST, Json(json!({ "error": reason })))
+                        .into_response();
+                }
+            }
+        } else {
+            let mut fallback = None;
+            if let Ok(saved_conns) = connections::saved() {
+                for conn in saved_conns {
+                    if !conn.enabled || conn.protocol != connections::Protocol::CatPlatform {
+                        continue;
                     }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "failed to delete global CAT relay key during rebind; keeping origin ref");
+                    let Ok(origin) = crate::cat_relay::validate_gateway_url(&conn.base) else {
+                        continue;
+                    };
+                    if let Ok(key) =
+                        connections::resolve_cat_platform_key(&app, &conn, &cfg, None).await
+                    {
+                        if !key.trim().is_empty() {
+                            fallback = Some(QuickBindSource::OverrideConn {
+                                conn_id: conn.id.clone(),
+                                origin,
+                                key,
+                            });
+                            break;
+                        }
                     }
                 }
             }
-            *app.binding.write().await = Some(binding);
-            app.shutdown_cat_relays();
-            drop(_guard);
-            app.clear_all_pending_quote_disables();
-            #[cfg(not(test))]
-            spawn_egress_proxy_warmup(Arc::clone(&app), "node_bound");
-            app.private_offers_changed.notify_one();
-            if is_rebind {
-                app.network_stop.notify_one();
+            fallback
+        };
+
+        let Some(src) = resolved else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "请先绑定 CAT 账号" })),
+            )
+                .into_response();
+        };
+
+        let device_id = match load_or_create_bridge_device_id() {
+            Ok(id) => id,
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("初始化本机设备标识失败：{err}") })),
+                )
+                    .into_response();
             }
-            gateway::sync_private_offers_best_effort(Arc::clone(&app));
-            Json(json!({"ok":true})).into_response()
+        };
+        (src, prev_fp, device_id)
+    };
+
+    let gateway_origin = source.origin().to_owned();
+    let api_key = source.key();
+    let device_name = default_bridge_device_name(req.name.as_deref());
+    let client = match connections::cat_platform_quick_bind_client(&gateway_origin) {
+        Ok(c) => c,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("创建 CAT 请求客户端失败：{err}") })),
+            )
+                .into_response();
         }
-        Err(e) => error(e),
+    };
+    let endpoint = format!("{gateway_origin}/market/api/private-bridge/quick-bind");
+    let resp = match client
+        .post(&endpoint)
+        .bearer_auth(api_key)
+        .header(reqwest::header::USER_AGENT, "ModelCat/0.2")
+        .json(&json!({
+            "name": device_name,
+            "device_id": device_id,
+            "capacity": 4,
+        }))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": "无法连接到 CAT 服务，请检查网络后重试" })),
+            )
+                .into_response();
+        }
+    };
+
+    let status = resp.status();
+    let raw_bytes = match read_bounded_bytes(resp, MAX_QUICK_BIND_RESPONSE_BYTES).await {
+        Ok(b) => b,
+        Err(reason) => {
+            return (StatusCode::BAD_GATEWAY, Json(json!({ "error": reason }))).into_response();
+        }
+    };
+
+    if !status.is_success() {
+        let remote_msg = extract_sanitized_remote_error(&raw_bytes, api_key);
+        let (out_status, message) = match status {
+            StatusCode::UNAUTHORIZED => (
+                StatusCode::UNAUTHORIZED,
+                "CAT API Key 无效或已过期，请前往「设置 → CAT 账号」重新配置".to_owned(),
+            ),
+            StatusCode::FORBIDDEN => (
+                StatusCode::FORBIDDEN,
+                remote_msg.unwrap_or_else(|| {
+                    "当前 CAT API Key 权限受限（如限制了可用模型），请前往「设置 → CAT 账号」更换完整权限的 Key 后重试".to_owned()
+                }),
+            ),
+            StatusCode::CONFLICT => (
+                StatusCode::CONFLICT,
+                remote_msg.unwrap_or_else(|| {
+                    "该设备已有在线远程会话，请先断开已有连接后重试".to_owned()
+                }),
+            ),
+            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => (
+                StatusCode::BAD_REQUEST,
+                remote_msg.unwrap_or_else(|| "CAT 拒绝了当前绑定参数，请检查后重试".to_owned()),
+            ),
+            StatusCode::TOO_MANY_REQUESTS => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "请求过于频繁，请稍后重试".to_owned(),
+            ),
+            StatusCode::NOT_FOUND => (
+                StatusCode::BAD_GATEWAY,
+                "当前 CAT 网关暂不支持一键开启，请使用下方「高级：手动导入绑定配置」".to_owned(),
+            ),
+            _ => (
+                StatusCode::BAD_GATEWAY,
+                format!("CAT 服务返回异常（HTTP {}），请稍后重试", status.as_u16()),
+            ),
+        };
+        return (out_status, Json(json!({ "error": message }))).into_response();
+    }
+
+    let payload: Value = match serde_json::from_slice::<Value>(&raw_bytes) {
+        Ok(v) if v.is_object() => v,
+        _ => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": "CAT 返回了无效的绑定响应格式" })),
+            )
+                .into_response();
+        }
+    };
+
+    let node_id = json_non_empty_str(&payload, &["node_id"])
+        .or_else(|| json_non_empty_str(&payload, &["node", "id"]))
+        .or_else(|| json_non_empty_str(&payload, &["binding", "node_id"]));
+    let node_secret = json_non_empty_str(&payload, &["node_secret"])
+        .or_else(|| json_non_empty_str(&payload, &["binding", "node_secret"]));
+    let gateway_public_key = json_non_empty_str(&payload, &["gateway_public_key"])
+        .or_else(|| json_non_empty_str(&payload, &["binding", "gateway_public_key"]));
+    let (Some(node_id), Some(node_secret), Some(gateway_public_key)) =
+        (node_id, node_secret, gateway_public_key)
+    else {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": "CAT 返回的绑定配置缺少必要凭据字段" })),
+        )
+            .into_response();
+    };
+
+    let raw_gateway_url = json_non_empty_str(&payload, &["gateway_url"])
+        .or_else(|| json_non_empty_str(&payload, &["binding", "gateway_url"]))
+        .or_else(|| json_non_empty_str(&payload, &["gateway_ws_url"]))
+        .or_else(|| json_non_empty_str(&payload, &["binding", "gateway_ws_url"]));
+    let resolved_gateway_url = match raw_gateway_url {
+        Some(raw) => match normalize_quick_bind_gateway_origin(&raw) {
+            Ok(origin) if origin == gateway_origin => origin,
+            Ok(_) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "error": "CAT 返回的网关地址与当前账号网关不一致，已取消绑定" })),
+                )
+                    .into_response();
+            }
+            Err(msg) => {
+                return (StatusCode::BAD_GATEWAY, Json(json!({ "error": msg }))).into_response();
+            }
+        },
+        None => gateway_origin.clone(),
+    };
+
+    let currency = json_non_empty_str(&payload, &["currency"])
+        .or_else(|| json_non_empty_str(&payload, &["binding", "currency"]))
+        .unwrap_or_else(|| "USD".to_owned());
+    let owner_user_id = match parse_quick_bind_owner_user_id(&payload) {
+        Ok(id) => id,
+        Err(msg) => {
+            return (StatusCode::BAD_GATEWAY, Json(json!({ "error": msg }))).into_response();
+        }
+    };
+    let node_name = json_non_empty_str(&payload, &["node_name"])
+        .or_else(|| json_non_empty_str(&payload, &["node", "name"]))
+        .or_else(|| json_non_empty_str(&payload, &["binding", "node_name"]))
+        .and_then(|s| sanitize_bridge_device_name(&s))
+        .unwrap_or_else(|| device_name.clone());
+    let reused = payload
+        .get("reused")
+        .and_then(Value::as_bool)
+        .unwrap_or(status == StatusCode::OK);
+
+    let binding = Binding {
+        gateway_url: resolved_gateway_url,
+        node_id,
+        node_secret,
+        gateway_public_key,
+        currency,
+        owner_user_id,
+        node_name: Some(node_name),
+    };
+
+    let commit_guard = QuickBindCommitGuard {
+        source: &source,
+        expected_prev_binding: &prev_binding_fp,
+    };
+    match apply_binding_internal(&app, binding, true, Some(commit_guard)).await {
+        Ok(applied) => Json(json!({
+            "ok": true,
+            "node_id": applied.node_id,
+            "node_name": applied.node_name,
+            "gateway_url": applied.gateway_url,
+            "currency": applied.currency,
+            "reused": reused,
+        }))
+        .into_response(),
+        Err((code, msg)) => (code, Json(json!({ "error": msg }))).into_response(),
     }
 }
 async fn unbind(State(app): State<Arc<App>>) -> Response {
@@ -3429,7 +4137,7 @@ async fn ensure_active_terminal_proxy(
             .map_err(|_| {
                 (
                     TerminalProxyFailureReason::Unconfigured,
-                    "当前未配置可用的 AI 防封专线，请先在左侧「防封专线」配置后重试。"
+                    "当前未配置可用的固定出口 IP，请先在左侧「固定出口」配置后重试。"
                         .to_owned(),
                 )
             })?;
@@ -3492,9 +4200,9 @@ async fn terminal_proxy_status(State(app): State<Arc<App>>, headers: HeaderMap) 
                     .egress_warmup_inflight
                     .load(std::sync::atomic::Ordering::Acquire);
                 status.note = if status.starting {
-                    "已配置防封专线，正在启动本地防封代理…".to_owned()
+                    "已配置固定出口，正在启动本地出口代理…".to_owned()
                 } else {
-                    "已配置防封专线，点击「检测」或启动终端时将自动拉起本地代理。".to_owned()
+                    "已配置固定出口，点击「检测」或启动终端时将自动拉起本地代理。".to_owned()
                 };
             }
         } else {
@@ -6243,7 +6951,7 @@ mod compatibility_tests {
                         pf_body["error"]
                             .as_str()
                             .unwrap_or("")
-                            .contains("AI 防封专线"),
+                            .contains("固定出口 IP"),
                         "pf_body={pf_body}"
                     );
 
@@ -6481,21 +7189,21 @@ mod terminal_proxy_policy_tests {
         assert_eq!(
             classify_egress_proxy_error(&EnsureProxyError::SeatForbidden {
                 code: Some("expired".into()),
-                message: "专线已到期".into(),
+                message: "固定出口已到期".into(),
             }),
             TerminalProxyFailureReason::SeatExpired
         );
         assert_eq!(
             classify_egress_proxy_error(&EnsureProxyError::SeatForbidden {
                 code: Some("grace".into()),
-                message: "专线宽限期已过".into(),
+                message: "固定出口宽限期已过".into(),
             }),
             TerminalProxyFailureReason::SeatExpired
         );
         assert_eq!(
             classify_egress_proxy_error(&EnsureProxyError::SeatForbidden {
                 code: Some("no_seat".into()),
-                message: "当前账号尚未开通防封专线".into(),
+                message: "当前账号尚未开通固定出口".into(),
             }),
             TerminalProxyFailureReason::SeatSuspended
         );

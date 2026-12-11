@@ -986,7 +986,7 @@ pub(crate) fn resolve_pty_command_with_path(
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
                 TerminalError::ProxyUnavailable(
-                    "当前未检测到可用的本地 AI 防封专线代理，请先在左侧「防封专线」启用后再开启终端代理。"
+                    "当前未检测到可用的本地固定出口代理，请先在左侧「固定出口」启用后再开启终端代理。"
                         .into(),
                 )
             })?;
@@ -1296,9 +1296,9 @@ pub fn build_proxy_status(active: Option<crate::cat_relay::ActiveLocalProxy>) ->
                 .map(crate::cat_relay::region_label)
                 .unwrap_or_else(|| "默认区域".to_owned());
             let note = if is_dedicated {
-                format!("本地防封代理已就绪（{region_text} · 独享支持全局流量）")
+                format!("本地固定出口代理已就绪（{region_text}，独享支持全局流量）")
             } else {
-                format!("本地防封代理已就绪（{region_text} · 共享专线仅放行 AI 域名）")
+                format!("本地固定出口代理已就绪（{region_text}，共享出口仅放行 AI 域名）")
             };
             TerminalProxyStatus {
                 available: true,
@@ -1319,7 +1319,7 @@ pub fn build_proxy_status(active: Option<crate::cat_relay::ActiveLocalProxy>) ->
             region: None,
             tier: None,
             egress_reason: None,
-            note: "当前未配置可用的 AI 防封专线；请先在左侧「防封专线」配置后开启。".to_owned(),
+            note: "当前未配置可用的固定出口 IP；请先在左侧「固定出口」配置后开启。".to_owned(),
         },
     }
 }

@@ -38,7 +38,7 @@ const CONNECTIONS: &str = "node.model_connections";
 const MAX_CATALOG_BYTES: usize = 2 << 20;
 
 pub(crate) const ERR_OAUTH_LOCAL_ONLY: &str =
-    "本地 OAuth 订阅账号仅限本机自用与防封专线，不向公开市场流通";
+    "本地 OAuth 订阅账号仅限本机自用与固定出口，不向公开市场流通";
 pub(crate) const ERR_CUSTOM_LOCAL_ONLY: &str =
     "自定义端点与本地模型仅限本机自用，不支持公开市场自动接单";
 pub(crate) const ERR_CAT_PLATFORM_LOCAL_ONLY: &str =
@@ -443,8 +443,24 @@ pub(crate) fn cat_platform_summary_client(origin: &str) -> Result<Client> {
         .build()?)
 }
 
+pub(crate) fn cat_platform_quick_bind_client(origin: &str) -> Result<Client> {
+    let parsed = Url::parse(origin.trim()).map_err(|_| anyhow!("CAT 网关地址无效"))?;
+    let loopback = matches!(
+        parsed.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]")
+    );
+    Ok(Client::builder()
+        .https_only(!loopback)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(15))
+        .build()?)
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct CatPlatformRemoteSummary {
+    pub(crate) display_name: Option<String>,
     pub(crate) balance_ok: bool,
     pub(crate) balance_usd: Option<f64>,
     pub(crate) remaining_usd: Option<f64>,
@@ -481,6 +497,11 @@ fn parse_finite_f64(v: &Value, key: &str) -> Option<f64> {
     v.get(key).and_then(Value::as_f64).filter(|n| n.is_finite())
 }
 
+fn parse_non_empty_string(v: &Value, key: &str) -> Option<String> {
+    let trimmed = v.get(key).and_then(Value::as_str)?.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 fn parse_valid_currency(v: &Value) -> Option<String> {
     let raw = v.get("currency").and_then(Value::as_str)?.trim();
     if (1..=12).contains(&raw.len()) && raw.bytes().all(|b| b.is_ascii_uppercase()) {
@@ -510,6 +531,7 @@ pub(crate) fn parse_cat_platform_remote_summary(
 
     let mut balance_currency: Option<String> = None;
     if let Some(v) = balance_json.filter(|v| v.is_object()) {
+        summary.display_name = parse_non_empty_string(v, "display_name");
         summary.balance_usd =
             parse_finite_f64(v, "balance_usd").or_else(|| parse_finite_f64(v, "total_available"));
         summary.remaining_usd =
@@ -528,6 +550,9 @@ pub(crate) fn parse_cat_platform_remote_summary(
 
     let mut models_currency: Option<String> = None;
     if let Some(v) = models_json.filter(|v| v.is_object()) {
+        if summary.display_name.is_none() {
+            summary.display_name = parse_non_empty_string(v, "display_name");
+        }
         summary.allow_paid_fallback = v.get("allow_paid_fallback").and_then(Value::as_bool);
         summary.preferences_ok = summary.allow_paid_fallback.is_some();
         if v.get("self_free").is_some_and(Value::is_array)
@@ -5294,6 +5319,22 @@ pub(crate) async fn private_bridge_enabled_count(app: &App, cfg: &Config) -> usi
                 && check_private_bridge_origin_with_ctx(conn, &origin_ctx).is_ok()
         })
         .count()
+}
+
+pub(crate) async fn private_bridge_model_summary(app: &App, cfg: &Config) -> (usize, Option<String>) {
+    let offers = match private_bridge_offers(app, cfg).await {
+        Ok(list) => list,
+        Err(_) => return (0, None),
+    };
+    let mut unique: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for offer in offers {
+        if seen.insert(offer.model.clone()) {
+            unique.push(offer.model);
+        }
+    }
+    let sample = unique.first().map(|m| format!("my/{m}"));
+    (unique.len(), sample)
 }
 
 fn is_valid_private_bridge_model_name(canonical: &str) -> bool {

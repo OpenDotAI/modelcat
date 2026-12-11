@@ -8,6 +8,8 @@ use tokio::sync::oneshot;
 const RETENTION: i64 = 24 * 60 * 60;
 const MAX_SAMPLE_GAP: i64 = 30;
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
+const IDLE_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
+const IDLE_HEARTBEAT_SECS: i64 = 20;
 
 #[derive(Clone, Copy)]
 struct Sample {
@@ -85,6 +87,12 @@ impl History {
         self.samples
             .last()
             .map_or((0, 0), |sample| (sample.rx, sample.tx))
+    }
+
+    fn last_sample(&self) -> Option<(i64, u64, u64)> {
+        self.samples
+            .last()
+            .map(|sample| (sample.at, sample.rx, sample.tx))
     }
 
     async fn persist(&mut self, pool: &SqlitePool, sample: Sample) -> Result<()> {
@@ -180,13 +188,37 @@ pub async fn checkpoint(app: &App, session_start: bool) -> Result<()> {
 }
 
 pub async fn collect(app: Arc<App>, mut shutdown: oneshot::Receiver<()>) -> Result<()> {
+    let mut last_persisted = app.traffic.read().await.last_sample();
+    let mut next_wait = SAMPLE_INTERVAL;
     loop {
         tokio::select! {
             _ = &mut shutdown => return checkpoint(&app, false).await,
-            _ = tokio::time::sleep(SAMPLE_INTERVAL) => {
-                if let Err(error) = checkpoint(&app, false).await {
-                    tracing::warn!(%error, "could not save gateway traffic");
+            _ = tokio::time::sleep(next_wait) => {
+                let (rx, tx, active) = {
+                    let runtime = app.runtime.read().await;
+                    (runtime.gw_bytes_in, runtime.gw_bytes_out, runtime.active)
+                };
+                let current_time = now();
+                let changed = match last_persisted {
+                    Some((_, prev_rx, prev_tx)) => rx != prev_rx || tx != prev_tx,
+                    None => true,
+                };
+                let heartbeat_due = match last_persisted {
+                    Some((prev_at, _, _)) => current_time - prev_at >= IDLE_HEARTBEAT_SECS,
+                    None => true,
+                };
+                if changed || active > 0 || heartbeat_due {
+                    if let Err(error) = checkpoint(&app, false).await {
+                        tracing::warn!(%error, "could not save gateway traffic");
+                    } else {
+                        last_persisted = Some((current_time, rx, tx));
+                    }
                 }
+                next_wait = if changed || active > 0 {
+                    SAMPLE_INTERVAL
+                } else {
+                    IDLE_SAMPLE_INTERVAL
+                };
             }
         }
     }

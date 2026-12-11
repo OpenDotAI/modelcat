@@ -54,6 +54,7 @@ export interface ModelcatVisuals {
   setIcon(target: Element | null, name: string): void;
   stateBadge(element: HTMLElement | null, state: string, text: string): void;
   topologyState(snapshot: NodeSnapshot | null | undefined, options?: Record<string, unknown>): void;
+  syncTopologyVisibility?(): void;
   renderCharts(snapshot: NodeSnapshot | null | undefined): void;
   flowState(id: string, state?: string, label?: string): void;
   gatewayTraffic(
@@ -64,6 +65,20 @@ export interface ModelcatVisuals {
   ): void;
   renderDockingStage(container: HTMLElement | null, opts?: Record<string, unknown>): void;
   setDockingStep(container: HTMLElement | null, stepIndex: number, label?: string): void;
+}
+
+export interface CatAccountSummary {
+  configured?: boolean;
+  gateway_url?: string | null;
+  display_name?: string | null;
+  balance_ok?: boolean;
+  balance_usd?: number | null;
+  remaining_usd?: number | null;
+  currency?: string | null;
+  unlimited?: boolean;
+  preferences_ok?: boolean;
+  allow_paid_fallback?: boolean;
+  models_synced?: boolean;
 }
 
 export interface RequestRecord {
