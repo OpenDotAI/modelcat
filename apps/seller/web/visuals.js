@@ -335,7 +335,7 @@
             <div class="topology-core"${workspaceDiagram ? ' style="--core-y:46.46%"' : ""}>
                 ${workspaceDiagram ? `<a class="stop-workspace" href="tauri://localhost/vm.html?action=stop" aria-label="停止工作区" title="停止工作区">
                     <img src="${logoAttr}" alt="">${icon("stop")}
-                    <span class="topology-core-caption" aria-hidden="true"><span>ModelCat</span><span>停止工作区</span></span>
+                    <span class="topology-core-caption" aria-hidden="true">停止工作区</span>
                 </a>` : `<img src="${logoAttr}" alt="">`}
             </div>
             ${workspaceDiagram ? topologyNode("agent", "terminal", "本机 Agent / CLI", "打开启动器") + topologyNode("cloud", "cloud", "云端 LLM", "管理云端上游连接") + topologyNode("localModel", "chip", "本地 LLM", "管理本地模型连接") + topologyBadge("gateway", "lock", "加密隧道", "前往「远程访问本机模型」设置") + topologyNode("subscriber", "account", "本人跨端") : ["cloud", "chip", "terminal", "shield"].map(

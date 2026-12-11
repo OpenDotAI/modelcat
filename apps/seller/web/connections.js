@@ -3377,11 +3377,51 @@
     stopTrialBtn?.addEventListener("click", () => {
       abortTrialStream();
     });
+    const trialPickerWrap = requireById("trial-model-picker");
+    const trialModelBar = trialPickerWrap.closest(".trial-model-bar") || trialPickerWrap;
+    const trialPickerTrigger = requireById("trial-model-picker-trigger");
+    const trialPickerName = requireById("trial-model-trigger-name");
+    const trialPickerSource = requireById("trial-model-trigger-source");
+    const trialPickerPanel = requireById("trial-model-picker-panel");
+    const trialPickerSearch = requireById("trial-model-picker-search");
+    const trialPickerResults = requireById("trial-model-picker-results");
+    const trialDestinationTrigger = requireById("trial-destination-trigger");
+    let trialPickerActiveIndex = -1;
+    let trialPickerOpener = null;
+    let trialPickerSuppressNextCancel = false;
+    function closeTrialPicker(restoreFocus = false) {
+      const wasOpen = !trialPickerPanel.hidden;
+      trialPickerPanel.hidden = true;
+      trialPickerResults.style.maxHeight = "";
+      trialPickerTrigger.setAttribute("aria-expanded", "false");
+      trialDestinationTrigger.setAttribute("aria-expanded", "false");
+      trialPickerSearch.removeAttribute("aria-activedescendant");
+      trialPickerActiveIndex = -1;
+      const opener = trialPickerOpener;
+      trialPickerOpener = null;
+      if (wasOpen && restoreFocus) {
+        const target = opener && opener.isConnected && !opener.disabled ? opener : trialPickerTrigger;
+        if (!target.disabled) target.focus({ preventScroll: true });
+      }
+    }
+    trialDrawer.addEventListener(
+      "cancel",
+      (event) => {
+        if (!trialPickerPanel.hidden || trialPickerSuppressNextCancel) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          trialPickerSuppressNextCancel = false;
+          if (!trialPickerPanel.hidden) closeTrialPicker(true);
+        }
+      },
+      true
+    );
     const trialPanel = createDrawer(
       trialDrawer,
       requireById("model-trial-close"),
       {
         beforeClose: () => {
+          closeTrialPicker(false);
           collapseComposer();
           abortTrialStream();
           resetTrialSession();
@@ -3666,11 +3706,14 @@
             const cleanLabel2 = shownName + " (" + tag + ")";
             return {
               name: cleanLabel2,
+              rawName: shownName,
               source: connection.label,
               label: cleanLabel2,
               protocol: connection.protocol,
               wire: model.wire || "chat_completions",
               catSource: model.source || "market_paid",
+              badgeText: tag,
+              badgeTone: isFree ? "free" : "paid",
               cliModel: model.cli_model || ""
             };
           }
@@ -3678,6 +3721,7 @@
           const cleanLabel = connLabel ? model.name + " (" + connLabel + ")" : model.name;
           return {
             name: model.name,
+            rawName: model.name,
             source: connection.label,
             label: cleanLabel,
             protocol: connection.protocol,
@@ -3688,7 +3732,270 @@
       }
       return void 0;
     }
+    function hasSelectableTrialModels() {
+      return [...modelSelect.options].some((option) => Boolean(option.value));
+    }
+    function activeTrialModelId() {
+      return debugTarget?.id || modelSelect.value;
+    }
+    function trialPickerOptions() {
+      return [...trialPickerResults.querySelectorAll(".trial-model-option")];
+    }
+    function setTrialPickerActiveIndex(nextIndex, scrollIntoView = true) {
+      const options = trialPickerOptions();
+      if (!options.length) {
+        trialPickerActiveIndex = -1;
+        trialPickerSearch.removeAttribute("aria-activedescendant");
+        return;
+      }
+      const clamped = (nextIndex % options.length + options.length) % options.length;
+      trialPickerActiveIndex = clamped;
+      for (let i = 0; i < options.length; i++) {
+        options[i].toggleAttribute("data-active", i === clamped);
+      }
+      const activeOption = options[clamped];
+      trialPickerSearch.setAttribute("aria-activedescendant", activeOption.id);
+      if (scrollIntoView) activeOption.scrollIntoView({ block: "nearest" });
+    }
+    function sizeTrialPickerPanel() {
+      if (trialPickerPanel.hidden) return;
+      const drawerBottom = trialDrawer.getBoundingClientRect().bottom;
+      const resultsTop = trialPickerResults.getBoundingClientRect().top;
+      if (!drawerBottom || !resultsTop) return;
+      const available = Math.floor(drawerBottom - resultsTop - 22);
+      const maxHeight = Math.max(96, Math.min(336, available));
+      trialPickerResults.style.maxHeight = maxHeight + "px";
+    }
+    function refreshTrialPicker(preferSelected = false) {
+      if (trialPickerPanel.hidden) return;
+      const previousActiveId = preferSelected ? "" : trialPickerOptions()[trialPickerActiveIndex]?.dataset.value || "";
+      const rawQuery = trialPickerSearch.value.trim().toLowerCase();
+      const tokens = rawQuery ? rawQuery.split(/\s+/).filter(Boolean) : [];
+      const selectedId = activeTrialModelId();
+      const groups = /* @__PURE__ */ new Map();
+      for (const option of modelSelect.options) {
+        if (!option.value) continue;
+        const choice = choiceForModel(option.value);
+        const rawName = choice?.rawName || choice?.name || option.label;
+        const src = choice?.source || "可用模型";
+        const badgeText = choice?.badgeText || "";
+        const clientId = option.dataset.clientId || option.value;
+        const catHint = choice?.catSource === "self_free" ? "自有免费 self_free" : choice?.catSource ? "CAT 付费 market_paid" : "";
+        if (tokens.length) {
+          const haystack = [option.value, clientId, option.label, rawName, src, badgeText, catHint].join(" ").toLowerCase();
+          if (!tokens.every((token) => haystack.includes(token))) continue;
+        }
+        let listForSrc = groups.get(src);
+        if (!listForSrc) {
+          listForSrc = [];
+          groups.set(src, listForSrc);
+        }
+        listForSrc.push({
+          id: option.value,
+          rawName,
+          source: src,
+          badgeText,
+          badgeTone: choice?.badgeTone
+        });
+      }
+      const content = document.createDocumentFragment();
+      let optionSeq = 0;
+      let selectedOptionIndex = -1;
+      let preservedActiveIndex = -1;
+      for (const [src, models] of groups) {
+        const group = document.createElement("div");
+        group.className = "trial-model-group";
+        group.setAttribute("role", "group");
+        group.setAttribute("aria-label", src);
+        const head = document.createElement("div");
+        head.className = "trial-model-group-head";
+        const title = document.createElement("span");
+        title.textContent = src;
+        const count = document.createElement("span");
+        count.className = "trial-model-group-count";
+        count.textContent = String(models.length);
+        head.append(title, count);
+        group.append(head);
+        for (const model of models) {
+          const isSelected = model.id === selectedId;
+          if (isSelected) selectedOptionIndex = optionSeq;
+          if (previousActiveId && model.id === previousActiveId) preservedActiveIndex = optionSeq;
+          const item = document.createElement("button");
+          item.type = "button";
+          item.tabIndex = -1;
+          item.className = "trial-model-option";
+          item.id = "trial-model-opt-" + optionSeq;
+          item.setAttribute("role", "option");
+          item.dataset.value = model.id;
+          item.setAttribute("aria-selected", String(isSelected));
+          optionSeq++;
+          const nameEl = document.createElement("span");
+          nameEl.className = "trial-model-option-name";
+          nameEl.textContent = model.rawName;
+          const metaEl = document.createElement("span");
+          metaEl.className = "trial-model-option-meta";
+          if (model.badgeText) {
+            const badgeEl = document.createElement("span");
+            badgeEl.className = "trial-model-badge";
+            if (model.badgeTone) badgeEl.dataset.tone = model.badgeTone;
+            badgeEl.textContent = model.badgeText;
+            metaEl.append(badgeEl);
+          }
+          const checkEl = document.createElement("span");
+          checkEl.className = "trial-model-check";
+          checkEl.setAttribute("aria-hidden", "true");
+          if (isSelected) checkEl.textContent = "✓";
+          metaEl.append(checkEl);
+          item.append(nameEl, metaEl);
+          group.append(item);
+        }
+        content.append(group);
+      }
+      if (!groups.size) {
+        const empty = document.createElement("p");
+        empty.className = "trial-model-empty";
+        empty.textContent = "没有匹配的模型";
+        content.append(empty);
+      }
+      trialPickerResults.replaceChildren(content);
+      sizeTrialPickerPanel();
+      if (!optionSeq) {
+        setTrialPickerActiveIndex(-1, false);
+        return;
+      }
+      const targetIdx = preservedActiveIndex >= 0 ? preservedActiveIndex : (preferSelected || !tokens.length) && selectedOptionIndex >= 0 ? selectedOptionIndex : 0;
+      setTrialPickerActiveIndex(targetIdx, preferSelected);
+    }
+    function openTrialPicker(opener) {
+      if (testing || !hasSelectableTrialModels()) return;
+      if (!trialPickerPanel.hidden) {
+        closeTrialPicker(true);
+        return;
+      }
+      trialPickerOpener = opener;
+      trialPickerSearch.value = "";
+      trialPickerPanel.hidden = false;
+      trialPickerTrigger.setAttribute("aria-expanded", "true");
+      trialDestinationTrigger.setAttribute("aria-expanded", "true");
+      refreshTrialPicker(true);
+      trialPickerSearch.focus({ preventScroll: true });
+    }
+    function selectTrialModel(id) {
+      if (testing || !id) return;
+      const exists = [...modelSelect.options].some((option) => option.value === id);
+      if (!exists) return;
+      debugTarget = { id, ...choiceForModel(id) };
+      modelSelect.value = id;
+      modelSelect.dispatchEvent(new Event("change"));
+      closeTrialPicker(false);
+      promptField.focus({ preventScroll: true });
+    }
+    function syncTrialPickerTrigger(id, choice, hasAnyModel) {
+      const disabled = testing || !hasAnyModel;
+      trialPickerTrigger.disabled = disabled;
+      trialDestinationTrigger.disabled = disabled;
+      if (disabled) closeTrialPicker(false);
+      if (!hasAnyModel) {
+        trialPickerName.textContent = "暂无可用模型";
+        trialPickerSource.textContent = "";
+        trialPickerSource.hidden = true;
+        trialPickerTrigger.title = "暂无可用模型";
+        trialDestinationTrigger.title = "";
+        return;
+      }
+      const shownName = choice?.rawName || choice?.name || modelSelect.selectedOptions[0]?.text || id || "选择模型";
+      const srcText = choice?.source || "";
+      trialPickerName.textContent = shownName;
+      trialPickerSource.textContent = srcText;
+      trialPickerSource.hidden = !srcText;
+      trialPickerTrigger.title = srcText ? shownName + " " + srcText : shownName;
+      trialDestinationTrigger.title = disabled ? "" : "点击切换调试模型";
+    }
+    trialPickerTrigger.onclick = () => openTrialPicker(trialPickerTrigger);
+    trialDestinationTrigger.onclick = () => openTrialPicker(trialDestinationTrigger);
+    trialPickerSearch.oninput = () => refreshTrialPicker(false);
+    trialPickerResults.onclick = (event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      const item = target?.closest(".trial-model-option");
+      if (!item || !item.dataset.value) return;
+      selectTrialModel(item.dataset.value);
+    };
+    trialPickerResults.addEventListener("pointermove", (event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      const item = target?.closest(".trial-model-option");
+      if (!item) return;
+      const idx = trialPickerOptions().indexOf(item);
+      if (idx >= 0 && idx !== trialPickerActiveIndex) {
+        setTrialPickerActiveIndex(idx, false);
+      }
+    });
+    trialPickerPanel.addEventListener("keydown", (event) => {
+      if (trialPickerPanel.hidden || event.isComposing || event.keyCode === 229) return;
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        setTrialPickerActiveIndex(trialPickerActiveIndex + 1, true);
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        setTrialPickerActiveIndex(
+          trialPickerActiveIndex < 0 ? 0 : trialPickerActiveIndex - 1,
+          true
+        );
+        return;
+      }
+      if (event.key === "Home" && (event.target !== trialPickerSearch || !trialPickerSearch.value)) {
+        event.preventDefault();
+        setTrialPickerActiveIndex(0, true);
+        return;
+      }
+      if (event.key === "End" && (event.target !== trialPickerSearch || !trialPickerSearch.value)) {
+        event.preventDefault();
+        const opts = trialPickerOptions();
+        if (opts.length) setTrialPickerActiveIndex(opts.length - 1, true);
+        return;
+      }
+      if (event.key === "Enter") {
+        event.preventDefault();
+        const opts = trialPickerOptions();
+        const picked = opts[trialPickerActiveIndex] || opts[0];
+        if (picked?.dataset.value) selectTrialModel(picked.dataset.value);
+      }
+    });
+    trialDrawer.addEventListener("keydown", (event) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === "Escape" && !trialPickerPanel.hidden) {
+        trialPickerSuppressNextCancel = true;
+        setTimeout(() => {
+          trialPickerSuppressNextCancel = false;
+        }, 0);
+        event.preventDefault();
+        event.stopPropagation();
+        closeTrialPicker(true);
+      }
+    });
+    trialDrawer.addEventListener("keyup", (event) => {
+      if (event.key === "Escape") trialPickerSuppressNextCancel = false;
+    });
+    trialDrawer.addEventListener("pointerdown", (event) => {
+      if (trialPickerPanel.hidden) return;
+      const target = event.target instanceof Node ? event.target : null;
+      if (!target) return;
+      if (trialModelBar.contains(target) || trialDestinationTrigger.contains(target)) return;
+      closeTrialPicker(false);
+    });
+    trialPickerWrap.addEventListener("focusout", (event) => {
+      if (trialPickerPanel.hidden) return;
+      const next = event.relatedTarget instanceof Node ? event.relatedTarget : null;
+      if (next && !trialModelBar.contains(next) && !trialDestinationTrigger.contains(next)) {
+        closeTrialPicker(false);
+      }
+    });
+    window.addEventListener("resize", () => {
+      if (!trialPickerPanel.hidden) sizeTrialPickerPanel();
+    });
     function refreshPicker() {
+      if (!trialPickerPanel.hidden) refreshTrialPicker(false);
       if (pickerPanel.hidden) return;
       const query = pickerSearch.value.trim().toLowerCase();
       const groups = /* @__PURE__ */ new Map();
@@ -3777,6 +4084,10 @@
       }
       if (!testing) resetTrialSession();
       debugTarget = { id, ...choiceForModel(id) };
+      if (!testing && modelSelect.value !== id && [...modelSelect.options].some((option) => option.value === id)) {
+        modelSelect.value = id;
+        modelSelect.dispatchEvent(new Event("change"));
+      }
       trialTrigger = trigger;
       updateTrialModel();
       trialPanel.open();
@@ -3810,9 +4121,14 @@
       return { label: "接口地址 (OpenAI)", url: origin + "/v1" };
     }
     function updateTrialModel(_modelId) {
+      if (!testing && debugTarget && ![...modelSelect.options].some((option) => option.value === debugTarget?.id)) {
+        debugTarget = modelSelect.value ? { id: modelSelect.value, ...choiceForModel(modelSelect.value) } : void 0;
+      }
       const id = debugTarget?.id || modelSelect.value;
+      const hasAnyModel = hasSelectableTrialModels();
       const available = !!id && [...modelSelect.options].some((option) => option.value === id);
       if (trialModel && trialModel !== id && !testing) {
+        requireById("trial-sent").textContent = "";
         requireById("inference-output").textContent = "";
         requireById("inference-error").textContent = "";
         requireById("trial-limit-note").textContent = "";
@@ -3827,7 +4143,7 @@
         requireById("inference-result-status").textContent = available ? "待发送" : "暂无可用模型";
       }
       workbench.toggleAttribute("data-ready", available);
-      const choice = debugTarget || choiceForModel(modelSelect.value);
+      const choice = choiceForModel(id) || debugTarget || choiceForModel(modelSelect.value);
       requireById("destination-model").textContent = choice?.name || modelSelect.selectedOptions[0]?.text || "暂无可用模型";
       requireById("destination-source").textContent = choice?.source || "";
       const targetIcon = byId("trial-target-icon");
@@ -3837,6 +4153,8 @@
           choice?.protocol === "ollama" ? "chip" : "models"
         );
       }
+      syncTrialPickerTrigger(id, choice, hasAnyModel);
+      if (!trialPickerPanel.hidden) refreshTrialPicker(false);
       const endpoint = resolveLocalEndpoint(modelSelect.value);
       const apiLabelEl = byId("local-api-label");
       if (apiLabelEl) apiLabelEl.textContent = endpoint.label;
@@ -3885,7 +4203,12 @@
       }
       currentDetails.hidden = false;
     }
-    modelSelect.addEventListener("change", () => updateTrialModel());
+    modelSelect.addEventListener("change", () => {
+      if (!testing && debugTarget && modelSelect.value && debugTarget.id !== modelSelect.value) {
+        debugTarget = { id: modelSelect.value, ...choiceForModel(modelSelect.value) };
+      }
+      updateTrialModel();
+    });
     promptField.addEventListener("input", () => {
       send.disabled = !workbench.hasAttribute("data-ready") || !promptField.value.trim() || testing;
     });
@@ -3910,6 +4233,13 @@
       requireById("trial-limit-note").textContent = "";
       trialTrace = crypto.randomUUID();
       modelSelect.disabled = true;
+      pickerTrigger.disabled = true;
+      closePicker();
+      syncTrialPickerTrigger(
+        trialModel,
+        choiceForModel(trialModel) || debugTarget,
+        hasSelectableTrialModels()
+      );
       trialRequestId = "";
       resetTrialDetails();
       send.hidden = true;
@@ -4045,6 +4375,7 @@
       dismissEditor() {
         abortTrialStream();
         closePicker();
+        closeTrialPicker(false);
         collapseComposer();
         if (wizard.open) void connectionPanel.close(false);
         if (trialDrawer.open) void trialPanel.close(false);

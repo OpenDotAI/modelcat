@@ -1240,16 +1240,35 @@ window.modelcatApiUrl = (path) => {
                 </g>
             </svg>
         </template>
+        <div class="trial-model-bar">
+            <label class="trial-model-label" for="trial-model-picker-trigger">调试模型</label>
+            <div class="trial-model-picker" id="trial-model-picker">
+                <button id="trial-model-picker-trigger" class="trial-model-trigger" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="trial-model-picker-panel" disabled>
+                    <span class="trial-model-trigger-name" id="trial-model-trigger-name">暂无可用模型</span>
+                    <span class="trial-model-trigger-source" id="trial-model-trigger-source" hidden></span>
+                    <span class="trial-model-trigger-chevron" aria-hidden="true"></span>
+                </button>
+                <div id="trial-model-picker-panel" class="trial-model-panel" role="dialog" aria-label="选择调试模型" hidden>
+                    <div class="trial-model-search-wrap">
+                        <input id="trial-model-picker-search" type="search" placeholder="搜索模型或连接…" aria-label="搜索模型或连接" aria-controls="trial-model-picker-results" autocomplete="off" spellcheck="false">
+                    </div>
+                    <div id="trial-model-picker-results" class="trial-model-results" role="listbox" aria-label="可用模型列表"></div>
+                </div>
+            </div>
+        </div>
         <div class="trial-reader">
             <div class="workspace-summary trial-route">
                 <div class="trial-map">
                     <span class="trial-wire" aria-hidden="true"><i></i><i></i></span>
                     <label class="trial-station trial-origin" for="trial-prompt"><span class="station-icon" data-icon="mac"></span><b>此页面</b></label>
                     <div class="trial-station"><span class="station-core" data-trial-cat></span><b>ModelCat</b></div>
-                    <div class="trial-station model-destination">
+                    <button type="button" id="trial-destination-trigger" class="trial-station model-destination" aria-haspopup="dialog" aria-expanded="false" aria-controls="trial-model-picker-panel" title="点击切换调试模型" disabled>
                         <span class="station-icon" aria-hidden="true" id="trial-target-icon" data-icon="models"></span>
-                        <div class="destination-caption"><b id="destination-model">选择模型</b><small id="destination-source"></small></div>
-                    </div>
+                        <div class="destination-caption">
+                            <span class="destination-model-line"><b id="destination-model">选择模型</b><span class="destination-caret" aria-hidden="true"></span></span>
+                            <small id="destination-source"></small>
+                        </div>
+                    </button>
                 </div>
             </div>
             <div class="trial-status">
@@ -1283,7 +1302,7 @@ window.modelcatApiUrl = (path) => {
             <form id="inference-form">
                 <textarea id="trial-prompt" aria-label="消息" name="prompt" rows="3" maxlength="2000" required placeholder="输入消息…"></textarea>
                 <button type="button" id="prompt-expand" class="quiet-button" data-icon="expand" aria-label="展开输入框" title="展开输入框" aria-haspopup="dialog"></button>
-                <span class="prompt-shortcuts">Enter 发送 · Shift+Enter 换行</span>
+                <span class="prompt-shortcuts"><span>Enter 发送</span><span>Shift+Enter 换行</span></span>
                 <button title="Enter 发送，Shift+Enter 换行" id="inference-submit" class="primary" type="submit" data-icon="send" disabled>发送</button>
                 <button id="inference-stop" class="quiet-button" type="button" data-icon="stop" hidden>停止生成</button>
             </form>
@@ -1418,8 +1437,8 @@ function updateStopCoreLink() {
     stopCoreLink.title = label;
     stopCoreLink.setAttribute('aria-label', label);
     stopCoreLink.dataset.armed = stopCoreArmed ? 'true' : 'false';
-    const captionSpans = stopCoreLink.querySelectorAll('.topology-core-caption span');
-    if (captionSpans.length >= 2) captionSpans[1].textContent = label;
+    const caption = stopCoreLink.querySelector('.topology-core-caption');
+    if (caption) caption.textContent = label;
 }
 if (stopCoreLink) {
     if (!embedded) {

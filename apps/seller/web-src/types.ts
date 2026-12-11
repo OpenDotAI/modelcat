@@ -160,11 +160,14 @@ export interface ConnectionItem {
 
 export interface ModelChoice {
   name: string;
+  rawName?: string;
   source: string;
   label: string;
   protocol: string;
   wire: string;
   catSource?: string;
+  badgeText?: string;
+  badgeTone?: 'free' | 'paid';
   cliModel: string;
 }
 

@@ -12394,3 +12394,76 @@ fn overview_plan_a_consolidates_into_two_cards_with_four_column_strip() {
         "renderOverviewStatusStrip must render connection count without model count and numeric 0 for idle requests"
     );
 }
+
+#[test]
+fn trial_drawer_embeds_searchable_model_picker_and_removes_middle_dots() {
+    let index_html = include_str!("../web/index.html");
+    let connections_js = include_str!("../web/connections.js");
+    let workspace_css = include_str!("../web/workspace.css");
+
+    let drawer_start = index_html
+        .find("<dialog id=\"model-trial-drawer\"")
+        .expect("#model-trial-drawer must exist");
+    let drawer_end = index_html[drawer_start..]
+        .find("</dialog>")
+        .map(|offset| drawer_start + offset + "</dialog>".len())
+        .expect("#model-trial-drawer closing tag must exist");
+    let drawer_html = &index_html[drawer_start..drawer_end];
+
+    // 1. Searchable model picker & popover live INSIDE #model-trial-drawer (top-layer safe)
+    assert!(
+        drawer_html.contains("class=\"trial-model-bar\"")
+            && drawer_html.contains("id=\"trial-model-picker-trigger\"")
+            && drawer_html.contains("id=\"trial-model-picker-panel\"")
+            && drawer_html.contains("id=\"trial-model-picker-search\"")
+            && drawer_html.contains("id=\"trial-model-picker-results\"")
+            && drawer_html.contains("<button type=\"button\" id=\"trial-destination-trigger\""),
+        "#model-trial-drawer must embed the searchable model selector trigger, top-layer-safe popover, and clickable destination trigger"
+    );
+
+    // 2. Zero decorative · middle dots anywhere in #model-trial-drawer (including composer shortcuts)
+    assert!(
+        !drawer_html.contains('·'),
+        "#model-trial-drawer must not contain decorative · middle dots"
+    );
+    assert!(
+        drawer_html.contains("<span>Enter 发送</span><span>Shift+Enter 换行</span>"),
+        "#model-trial-drawer composer footer must render spaced spans instead of a middle dot"
+    );
+
+    // 3. Compiled connections.js wires in-drawer picker selection, filtering, and Escape/cancel isolation
+    assert!(
+        connections_js.contains("trial-model-picker-trigger")
+            && connections_js.contains("trial-model-picker-panel")
+            && connections_js.contains("trial-destination-trigger")
+            && connections_js.contains("selectTrialModel")
+            && connections_js.contains("refreshTrialPicker")
+            && connections_js.contains("closeTrialPicker")
+            && connections_js.contains("stopImmediatePropagation"),
+        "connections.js must wire in-drawer model picker selection, search, and Escape/cancel guard"
+    );
+
+    // 4. workspace.css styles the in-drawer model bar, popover, and clickable destination station
+    assert!(
+        workspace_css.contains("#model-trial-drawer .trial-model-bar")
+            && workspace_css.contains("#model-trial-drawer #trial-model-picker-panel")
+            && workspace_css.contains("button.model-destination"),
+        "workspace.css must style the in-drawer model selector bar, popover, and clickable destination trigger"
+    );
+
+    // 5. Overview topology center hub removes redundant ModelCat caption text and uses matte ceramic elevation
+    let visuals_js = include_str!("../web/visuals.js");
+    assert!(
+        visuals_js.contains(
+            "<span class=\"topology-core-caption\" aria-hidden=\"true\">停止工作区</span>"
+        ) && !visuals_js.contains("<span>ModelCat</span>"),
+        "overview topology-core must omit redundant ModelCat text at rest and keep hover stop caption"
+    );
+    assert!(
+        workspace_css
+            .contains(".topology-panel .topology[data-topology=\"workspace\"] .topology-core")
+            && workspace_css.contains("linear-gradient(180deg, #ffffff 0%, #f7f5f1 100%)")
+            && workspace_css.contains("linear-gradient(180deg, #2b2d30 0%, #252729 100%)"),
+        "workspace.css must apply light and dark matte-ceramic elevation exclusively to the workspace center topology-core"
+    );
+}

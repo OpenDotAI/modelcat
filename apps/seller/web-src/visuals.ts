@@ -474,7 +474,7 @@ interface ChartsRuntime {
                     workspaceDiagram
                         ? `<a class="stop-workspace" href="tauri://localhost/vm.html?action=stop" aria-label="停止工作区" title="停止工作区">
                     <img src="${logoAttr}" alt="">${icon('stop')}
-                    <span class="topology-core-caption" aria-hidden="true"><span>ModelCat</span><span>停止工作区</span></span>
+                    <span class="topology-core-caption" aria-hidden="true">停止工作区</span>
                 </a>`
                         : `<img src="${logoAttr}" alt="">`
                 }
