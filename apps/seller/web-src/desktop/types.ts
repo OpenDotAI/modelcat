@@ -208,7 +208,7 @@ export interface EgressExpiryState {
 export interface EgressTrafficModel {
     usageText: string;
     pctText: string;
-    metaText: string;
+    metaParts: string[];
     tone: 'ok' | 'warn' | 'danger';
     clampedPct: number;
     visualPct: number;

@@ -150,7 +150,7 @@
                     </span>
                 </div>
             </div>
-            <div class="egress-kv-row egress-traffic-row" id="host-egress-traffic-row" hidden>
+            <div class="egress-kv-row egress-kv-row--traffic egress-traffic-row" id="host-egress-traffic-row" hidden>
                 <span class="egress-kv-label">流量</span>
                 <div class="egress-kv-value egress-traffic-value">
                     <div class="egress-traffic-head">
@@ -182,7 +182,7 @@
                         <span class="egress-proxy-state-text">未启动</span>
                     </span>
                     <code id="host-egress-proxy-url" class="egress-proxy-url" hidden></code>
-                    <button type="button" id="host-egress-proxy-copy" class="quiet-button icon-button egress-copy-btn" data-icon="copy" aria-label="复制代理地址" title="复制" hidden></button>
+                    <button type="button" id="host-egress-proxy-copy" class="quiet-button icon-button egress-copy-btn" data-icon="copy" aria-label="复制代理地址" title="复制" data-unavailable="true" aria-hidden="true" tabindex="-1" disabled></button>
                 </div>
             </div>
         </div>

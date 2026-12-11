@@ -11354,13 +11354,13 @@ fn software_update_egress_autoprobing_and_launcher_memory_ui_invariants() {
     assert!(launcher_js.contains("data?.last_models"));
     assert!(launcher_js.contains("rememberedModels"));
 
-    // 4. Silent egress re-entry refresh preserves 60s check cache when target/config/region are unchanged,
-    //    and supports fresh-bypass 30s live traffic polling + Warm-Neutral progress bar row.
+    // 4. App-boot background pre-warm + silent egress re-entry refresh preserves 60s check cache
+    //    when target/config/region are unchanged, locks row heights (CLS = 0), removes middle dots
+    //    on egress exit/traffic meta, and supports fresh-bypass 30s live traffic polling.
     assert!(desktop_js.contains("loadHostCatRelaySettings(true, { silent: hostCatRelayLoaded })"));
-    assert!(
-        desktop_js.contains("probeHostCatRelayProfile('', { silent: silentRefresh, fresh: page === 'egress' })")
-            || desktop_js.contains("probeHostCatRelayProfile(\"\", { silent: silentRefresh, fresh: page === \"egress\" })")
-    );
+    assert!(desktop_js.contains("backgroundPrewarm: true"));
+    assert!(desktop_js.contains("isHostEgressPrewarmFresh"));
+    assert!(desktop_js.contains("probeHostCatRelayProfile("));
     assert!(desktop_js.contains("hostEgressCheckFingerprint"));
     assert!(
         desktop_js.contains("HOST_EGRESS_POLL_INTERVAL_MS = 30_000;")
@@ -11368,13 +11368,18 @@ fn software_update_egress_autoprobing_and_launcher_memory_ui_invariants() {
             || desktop_js.contains("HOST_EGRESS_POLL_INTERVAL_MS = 30000;")
     );
     assert!(desktop_js.contains("renderHostEgressTraffic"));
+    assert!(desktop_js.contains("renderEgressMetaItems"));
     assert!(vm_html.contains("host-egress-traffic-row"));
+    assert!(vm_html.contains("egress-kv-row--traffic"));
     assert!(index_html.contains("probeCatRelayProfile(explicitGateway = '', { silent = false, fresh = false, preserveOnError = false } = {})"));
-    assert!(index_html.contains("probeCatRelayProfile('', { silent: silentRefresh, fresh: currentPage === 'egress' })"));
+    assert!(index_html.contains("isCatEgressPrewarmFresh"));
+    assert!(index_html.contains("backgroundPrewarm: true"));
     assert!(index_html.contains("catEgressCheckFingerprint"));
     assert!(index_html.contains("CAT_EGRESS_POLL_INTERVAL_MS = 30_000"));
     assert!(index_html.contains("renderCatEgressTraffic"));
+    assert!(index_html.contains("renderCatEgressMetaItems"));
     assert!(index_html.contains("cat-egress-traffic-row"));
+    assert!(index_html.contains("egress-kv-row--traffic"));
 
     // 5. Narrow connection cards reset flex-basis on column flip, span full-width toolbar border-top,
     //    and avoid stranded leading middle-dot separators when metadata wraps.
