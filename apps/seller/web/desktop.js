@@ -3977,19 +3977,9 @@
       optinLink.href = resolveHostCatProfileUrl(gatewayUrl);
     }
   }
-  function extractSidebarCatMonogram(displayName) {
-    const trimmed = displayName.trim();
-    if (!trimmed) return "";
-    const first = Array.from(trimmed)[0] || "";
-    if (!first) return "";
-    return /^[a-z]$/.test(first) ? first.toUpperCase() : first;
-  }
   function renderSidebarCatPill() {
     const pill = byId("sidebar-cat-pill");
     if (!pill) return;
-    const avatarEl = pill.querySelector(".sidebar-cat-avatar");
-    const monogramEl = pill.querySelector(".sidebar-cat-monogram");
-    const iconEl = pill.querySelector(".sidebar-cat-icon");
     const labelEl = pill.querySelector(".sidebar-cat-label");
     const valueEl = pill.querySelector(".sidebar-cat-value");
     const footerEl = pill.closest(".sidebar-footer");
@@ -4014,18 +4004,6 @@
     };
     const setIdentity = (rawDisplayName) => {
       const cleanName = typeof rawDisplayName === "string" ? rawDisplayName.trim() : "";
-      const monogram = extractSidebarCatMonogram(cleanName);
-      if (avatarEl) {
-        avatarEl.dataset.mode = monogram ? "monogram" : "icon";
-      }
-      if (monogramEl) {
-        monogramEl.textContent = monogram;
-        monogramEl.hidden = !monogram;
-      }
-      if (iconEl) {
-        if (monogram) iconEl.setAttribute("hidden", "");
-        else iconEl.removeAttribute("hidden");
-      }
       if (labelEl) {
         labelEl.textContent = cleanName || "CAT";
       }

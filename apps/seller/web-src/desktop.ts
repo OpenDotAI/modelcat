@@ -4398,20 +4398,9 @@ function updateHostCatPortalLinks(gatewayUrl = ''): void {
     }
 }
 
-function extractSidebarCatMonogram(displayName: string): string {
-    const trimmed = displayName.trim();
-    if (!trimmed) return '';
-    const first = Array.from(trimmed)[0] || '';
-    if (!first) return '';
-    return /^[a-z]$/.test(first) ? first.toUpperCase() : first;
-}
-
 function renderSidebarCatPill(): void {
     const pill = byId<HTMLButtonElement>('sidebar-cat-pill');
     if (!pill) return;
-    const avatarEl = pill.querySelector<HTMLElement>('.sidebar-cat-avatar');
-    const monogramEl = pill.querySelector<HTMLElement>('.sidebar-cat-monogram');
-    const iconEl = pill.querySelector<SVGElement>('.sidebar-cat-icon');
     const labelEl = pill.querySelector<HTMLElement>('.sidebar-cat-label');
     const valueEl = pill.querySelector<HTMLElement>('.sidebar-cat-value');
     const footerEl = pill.closest<HTMLElement>('.sidebar-footer');
@@ -4438,18 +4427,6 @@ function renderSidebarCatPill(): void {
 
     const setIdentity = (rawDisplayName?: string | null): string => {
         const cleanName = typeof rawDisplayName === 'string' ? rawDisplayName.trim() : '';
-        const monogram = extractSidebarCatMonogram(cleanName);
-        if (avatarEl) {
-            avatarEl.dataset.mode = monogram ? 'monogram' : 'icon';
-        }
-        if (monogramEl) {
-            monogramEl.textContent = monogram;
-            monogramEl.hidden = !monogram;
-        }
-        if (iconEl) {
-            if (monogram) iconEl.setAttribute('hidden', '');
-            else iconEl.removeAttribute('hidden');
-        }
         if (labelEl) {
             labelEl.textContent = cleanName || 'CAT';
         }

@@ -412,14 +412,17 @@
             !hasConnections ? "添加第一个模型连接后，调用记录会显示在这里" : hasActiveFilter ? "没有符合条件的请求" : "还没有调用记录"
           );
           msgText.className = "history-empty-title";
-          const cta = document.createElement("button");
-          cta.type = "button";
           if (!hasConnections) {
+            const cta = document.createElement("button");
+            cta.type = "button";
             cta.className = "primary";
             cta.textContent = "添加连接";
             window.modelcatVisuals?.setIcon?.(cta, "plus");
             cta.onclick = () => window.modelcatNavigateTo?.("models", { openAdd: true });
+            card.append(msgText, cta);
           } else if (hasActiveFilter) {
+            const cta = document.createElement("button");
+            cta.type = "button";
             cta.textContent = "清除筛选";
             cta.onclick = () => {
               sourceEl.value = "*";
@@ -428,16 +431,15 @@
               if (allRange) allRange.checked = true;
               void load();
             };
+            card.append(msgText, cta);
           } else {
-            cta.className = "primary";
-            cta.textContent = "调试模型";
-            window.modelcatVisuals?.setIcon?.(cta, "play");
-            cta.onclick = () => {
-              if (typeof window.modelcatOpenTrial === "function") window.modelcatOpenTrial();
-              else window.modelcatNavigateTo?.("models");
-            };
+            const subText = text(
+              "p",
+              "在启动器、终端或外部客户端发起请求后会自动记录在这里"
+            );
+            subText.className = "history-empty-sub";
+            card.append(msgText, subText);
           }
-          card.append(msgText, cta);
           msgBox.replaceChildren(card);
         }
       }

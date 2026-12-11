@@ -8160,17 +8160,42 @@ fn sidebar_cat_pill_guards_overflow_and_formats_compact_balances() {
 
     assert!(
         navigation_js.contains("sidebar-footer-row")
-            && navigation_js.contains("sidebar-cat-avatar")
-            && navigation_js.contains("sidebar-cat-icon")
+            && navigation_js.contains("sidebar-cat-dot")
+            && navigation_js.contains("sidebar-cat-label")
+            && navigation_js.contains("sidebar-cat-value")
             && navigation_js.contains("sidebar-settings-btn")
             && navigation_js.contains("sidebar-update-dot"),
-        "navigation.js must render single-row compact sidebar footer with avatar, fallback icon, settings icon button, and update dot"
+        "navigation.js must render single-row compact sidebar footer with status dot, label, value, settings icon button, and update dot"
     );
-    assert!(
-        !navigation_js.contains("monogram.textContent = \"C\"")
-            && !navigation_js.contains("monogram.textContent = 'C'"),
-        "navigation.js must not hardcode redundant 'C' monogram next to 'CAT'"
-    );
+    for dead_symbol in [
+        "sidebar-cat-avatar",
+        "sidebar-cat-monogram",
+        "sidebar-cat-icon",
+        "extractSidebarCatMonogram",
+    ] {
+        assert!(
+            !navigation_js.contains(dead_symbol)
+                && !desktop_js.contains(dead_symbol)
+                && !workspace_css.contains(dead_symbol),
+            "dead avatar/monogram symbol {dead_symbol:?} must be completely removed"
+        );
+    }
+
+    let dot_block = workspace_css
+        .split(".sidebar-cat-dot {")
+        .nth(1)
+        .and_then(|rest| rest.split('}').next())
+        .expect("workspace.css must define .sidebar-cat-dot");
+    for required_rule in [
+        "flex-shrink: 0;",
+        "border-radius: 999px;",
+        "background: transparent;",
+    ] {
+        assert!(
+            dot_block.contains(required_rule),
+            ".sidebar-cat-dot missing rule {required_rule:?}"
+        );
+    }
 
     let footer_row_block = workspace_css
         .split(".sidebar-footer-row {")
@@ -8253,8 +8278,8 @@ fn sidebar_cat_pill_guards_overflow_and_formats_compact_balances() {
         "renderSidebarCatPill must propagate summary.display_name"
     );
     assert!(
-        pill_fn.contains("extractSidebarCatMonogram"),
-        "renderSidebarCatPill must derive monogram from display_name"
+        pill_fn.contains("cleanName || \"CAT\"") || pill_fn.contains("cleanName || 'CAT'"),
+        "renderSidebarCatPill must fall back to 'CAT' when display_name is absent"
     );
     assert!(
         pill_fn.contains("pill.title = detailLabel;"),
@@ -8459,12 +8484,16 @@ fn ia_egress_top_level_and_client_debug_in_models() {
         "control.rs must reference 左侧「防封专线」"
     );
 
-    // 5. Codex-audited regressions stay fixed
+    // 5. Codex-audited regressions stay fixed & calm empty history state
     assert!(
-        request_history_js.contains("window.modelcatOpenTrial()")
+        request_history_js.contains("history-empty-sub")
+            && request_history_js.contains("在启动器、终端或外部客户端发起请求后会自动记录在这里")
+            && request_history_js.contains("添加连接")
+            && request_history_js.contains("清除筛选")
+            && !request_history_js.contains("调试模型")
             && !request_history_js.contains("window.modelcatNavigateTo?.('local')")
             && !request_history_js.contains("window.modelcatNavigateTo?.(\"local\")"),
-        "request-history.js empty-state 调试模型 CTA must open trial under models, not local launcher"
+        "request-history.js empty state must omit redundant 调试模型 CTA and show calm secondary hint while keeping 添加连接 and 清除筛选"
     );
     assert!(
         workspace_css.contains("#host-egress-offline")
