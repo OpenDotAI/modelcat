@@ -898,33 +898,18 @@ declare const inDesktop: boolean | undefined;
                 ? '接入本机或局域网 Ollama / LM Studio / vLLM，自动发现模型供本机自用。'
                 : '连接 CAT 平台、订阅账号、API Key 或本地模型后，即可在「启动器」一键使用。'
       );
-      const actions = document.createElement('div');
-      actions.className = 'controls';
       if (source === 'all') {
+        const actions = document.createElement('div');
+        actions.className = 'controls';
         const catBtn = button('CAT 平台', () => openAdd('cat_platform', catBtn), 'gateway');
-        catBtn.className = 'primary';
         const oauthBtn = button('订阅账号登录', () => openTypePicker(oauthBtn, 'oauth'), 'shield');
         const apiKeyBtn = button('API Key 接入', () => openTypePicker(apiKeyBtn, 'api_key'), 'key');
         const ollamaBtn = button('本地模型', () => openAdd('ollama', ollamaBtn), 'chip');
         actions.append(catBtn, oauthBtn, apiKeyBtn, ollamaBtn);
-      } else if (source === 'cat_platform') {
-        const btn = button('添加 CAT 平台', () => openAdd('cat_platform', btn), 'gateway');
-        btn.className = 'primary';
-        actions.append(btn);
-      } else if (source === 'subscription') {
-        const btn = button('订阅账号登录', () => openTypePicker(btn, 'oauth'), 'shield');
-        btn.className = 'primary';
-        actions.append(btn);
-      } else if (source === 'api_key') {
-        const btn = button('API Key 接入', () => openTypePicker(btn, 'api_key'), 'key');
-        btn.className = 'primary';
-        actions.append(btn);
-      } else if (source === 'local') {
-        const btn = button('添加本地模型', () => openAdd('ollama', btn), 'chip');
-        btn.className = 'primary';
-        actions.append(btn);
+        card.append(title, desc, actions);
+      } else {
+        card.append(title, desc);
       }
-      card.append(title, desc, actions);
       list.replaceChildren(card);
       return;
     }

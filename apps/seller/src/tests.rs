@@ -12085,3 +12085,62 @@ fn return_bar_subview_isolation_and_guest_iframe_focus_invariants() {
     assert!(connections_js.contains("if (!document.hasFocus()) window.focus();"));
     assert!(connections_js.contains("focusDrawerField(keyInput);"));
 }
+
+#[test]
+fn connections_empty_state_no_duplicate_primary_cta_and_bounded_desktop_quit() {
+    let connections_js = include_str!("../web/connections.js");
+    let desktop_rs = include_str!("desktop.rs");
+    let local_host_rs = include_str!("local_host.rs");
+
+    let empty_idx = connections_js
+        .find("card.id = \"connections-empty\";")
+        .expect("connections.js must render #connections-empty");
+    let empty_end = connections_js[empty_idx..]
+        .find("list.replaceChildren(card);")
+        .expect("connections.js must mount #connections-empty card");
+    let empty_block = &connections_js[empty_idx..empty_idx + empty_end];
+
+    assert!(
+        !empty_block.contains(".className = \"primary\"")
+            && !empty_block.contains(".className = 'primary'"),
+        "#connections-empty must never render competing .primary buttons: {empty_block}"
+    );
+    assert!(
+        empty_block.contains("if (source === \"all\")")
+            && empty_block.contains("card.append(title, desc, actions);")
+            && empty_block.contains("} else {\n          card.append(title, desc);\n        }"),
+        "single-category empty tabs must render only title + desc without duplicate CTA buttons: {empty_block}"
+    );
+    assert!(
+        !empty_block.contains("source === \"api_key\" ?")
+            || !empty_block.contains("else if (source === \"api_key\")"),
+        "single-category empty tabs must not append duplicate action buttons"
+    );
+
+    // handle_desktop_quit must bound shutdown_local_host() with a 3-second timeout before app.exit(0)
+    assert!(desktop_rs.contains("const DESKTOP_QUIT_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);"));
+    let quit_idx = desktop_rs
+        .find("fn handle_desktop_quit(")
+        .expect("desktop.rs must define handle_desktop_quit");
+    let quit_end = desktop_rs[quit_idx..]
+        .find("fn handle_system_exit(")
+        .expect("desktop.rs must define handle_system_exit after handle_desktop_quit");
+    let quit_block = &desktop_rs[quit_idx..quit_idx + quit_end];
+    assert!(
+        quit_block.contains("tokio::time::timeout(\n            DESKTOP_QUIT_SHUTDOWN_TIMEOUT,\n            local_host.shutdown_local_host(),\n        )")
+            && quit_block.contains("app.exit(0);"),
+        "handle_desktop_quit must bound shutdown_local_host with a 3s timeout before app.exit(0): {quit_block}"
+    );
+
+    // shutdown_local_host_blocking must also bound shutdown to 3s so Dock -> Quit never hangs
+    let blocking_idx = local_host_rs
+        .find("pub fn shutdown_local_host_blocking(")
+        .expect("local_host.rs must define shutdown_local_host_blocking");
+    let blocking_slice = &local_host_rs[blocking_idx..(blocking_idx + 1200).min(local_host_rs.len())];
+    assert!(
+        blocking_slice.contains("Duration::from_secs(3)")
+            && blocking_slice.contains("tokio::time::timeout(")
+            && blocking_slice.contains("recv_timeout(BLOCKING_SHUTDOWN_TIMEOUT)"),
+        "shutdown_local_host_blocking must bound both async shutdown and thread wait to 3s"
+    );
+}

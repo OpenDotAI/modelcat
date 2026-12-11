@@ -63,6 +63,8 @@ fn hide_all_windows_for_quit(app: &tauri::AppHandle) {
     });
 }
 
+const DESKTOP_QUIT_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 fn handle_desktop_quit(app: &tauri::AppHandle) {
     let local_host = app.state::<Arc<LocalHostState>>().inner().clone();
     if local_host.is_legacy_vm() {
@@ -76,7 +78,18 @@ fn handle_desktop_quit(app: &tauri::AppHandle) {
     hide_all_windows_for_quit(app);
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        local_host.shutdown_local_host().await;
+        if tokio::time::timeout(
+            DESKTOP_QUIT_SHUTDOWN_TIMEOUT,
+            local_host.shutdown_local_host(),
+        )
+        .await
+        .is_err()
+        {
+            tracing::warn!(
+                "desktop quit local host shutdown timed out after {:?}; forcing exit",
+                DESKTOP_QUIT_SHUTDOWN_TIMEOUT
+            );
+        }
         app.exit(0);
     });
 }
@@ -664,7 +677,18 @@ async fn host_update_apply(
                     let app_handle = app.clone();
                     tauri::async_runtime::spawn(async move {
                         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                        local_host.shutdown_local_host().await;
+                        if tokio::time::timeout(
+                            DESKTOP_QUIT_SHUTDOWN_TIMEOUT,
+                            local_host.shutdown_local_host(),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            tracing::warn!(
+                                "update relaunch local host shutdown timed out after {:?}; forcing exit",
+                                DESKTOP_QUIT_SHUTDOWN_TIMEOUT
+                            );
+                        }
                         app_handle.exit(0);
                     });
                     Ok(serde_json::json!({

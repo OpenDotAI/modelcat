@@ -9,6 +9,75 @@ use serde_json::Value;
 use std::time::Duration;
 
 pub(crate) const DEFAULT_GEMINI_BASE: &str = "https://generativelanguage.googleapis.com";
+const MAX_GEMINI_ERROR_BYTES: usize = 4 * 1024;
+const MAX_GEMINI_ERROR_MESSAGE_CHARS: usize = 200;
+
+fn sanitize_gemini_error_message(raw: &str, secret_key: &str) -> String {
+    let mut sanitized = raw.to_owned();
+    let trimmed_key = secret_key.trim();
+    if !trimmed_key.is_empty() {
+        sanitized = sanitized.replace(trimmed_key, "[REDACTED]");
+    }
+    if !secret_key.is_empty() && secret_key != trimmed_key {
+        sanitized = sanitized.replace(secret_key, "[REDACTED]");
+    }
+    let single_line = sanitized
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut chars = single_line.chars();
+    let head: String = chars.by_ref().take(MAX_GEMINI_ERROR_MESSAGE_CHARS).collect();
+    if chars.next().is_some() {
+        let mut truncated: String = head
+            .chars()
+            .take(MAX_GEMINI_ERROR_MESSAGE_CHARS.saturating_sub(1))
+            .collect();
+        truncated.push('…');
+        truncated
+    } else {
+        head
+    }
+}
+
+fn format_gemini_discover_error(status: StatusCode, body: &[u8], secret_key: &str) -> String {
+    let parsed = serde_json::from_slice::<Value>(body).ok();
+    let error_obj = parsed.as_ref().and_then(|v| v.get("error"));
+    let raw_message = error_obj
+        .and_then(|e| e.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let raw_message_lower = raw_message.to_ascii_lowercase();
+    let has_invalid_key_reason = error_obj
+        .and_then(|e| e.get("details"))
+        .and_then(Value::as_array)
+        .map(|details| {
+            details.iter().any(|detail| {
+                detail
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(|reason| reason.eq_ignore_ascii_case("API_KEY_INVALID"))
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false);
+
+    if has_invalid_key_reason || raw_message_lower.contains("api key not valid") {
+        return "Gemini API Key 无效，请检查是否复制完整或已在 Google AI Studio 启用。".to_owned();
+    }
+    if raw_message_lower.contains("user location is not supported") {
+        return "当前网络出口地区暂不支持 Gemini API（Google 返回地域限制），请切换其他合规区域或代理。"
+            .to_owned();
+    }
+
+    let safe_msg = sanitize_gemini_error_message(raw_message, secret_key);
+    if !safe_msg.is_empty() {
+        return format!("读取 Gemini 模型列表失败（HTTP {}）：{safe_msg}", status.as_u16());
+    }
+    if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        return "Gemini API 拒绝了该 API Key。请检查密钥是否有效及权限是否正确。".to_owned();
+    }
+    format!("读取 Gemini 模型列表失败（HTTP {}）", status.as_u16())
+}
 
 /// Validate and normalize a Gemini API Key base URL.
 /// Empty input defaults to [`DEFAULT_GEMINI_BASE`]. Any trailing `/` or `/v1beta`
@@ -52,27 +121,36 @@ pub(crate) fn normalize_base(raw: &str) -> Result<String> {
 pub(crate) async fn discover(conn: &Connection, http: &Client) -> Result<Vec<String>> {
     let base = normalize_base(&conn.base)?;
     let url = format!("{base}/v1beta/models");
+    let api_key = conn.key.trim();
     let response = http
         .get(&url)
-        .header("x-goog-api-key", &conn.key)
+        .header("x-goog-api-key", api_key)
         .timeout(Duration::from_secs(15))
         .send()
         .await
         .context("无法连接 Gemini API 服务，请检查网络或代理设置")?;
 
-    if matches!(
-        response.status(),
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-    ) {
-        return Err(anyhow!(
-            "Gemini API 拒绝了该 API Key。请检查密钥是否有效及权限是否正确。"
-        ));
+    let status = response.status();
+    if !status.is_success() {
+        let mut err_stream = response.bytes_stream();
+        let mut err_body = Vec::new();
+        while let Some(chunk) = err_stream.next().await {
+            let Ok(chunk) = chunk else { break };
+            let remaining = MAX_GEMINI_ERROR_BYTES.saturating_sub(err_body.len());
+            if remaining == 0 {
+                break;
+            }
+            err_body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+            if err_body.len() >= MAX_GEMINI_ERROR_BYTES {
+                break;
+            }
+        }
+        return Err(anyhow!(format_gemini_discover_error(
+            status,
+            &err_body,
+            &conn.key,
+        )));
     }
-    ensure!(
-        response.status().is_success(),
-        "读取 Gemini 模型列表失败（HTTP {}）",
-        response.status().as_u16()
-    );
 
     let mut stream = response.bytes_stream();
     let mut data = Vec::new();
@@ -233,6 +311,134 @@ mod tests {
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
         let models = discover(&conn, &http).await.unwrap();
         assert_eq!(models, vec!["gemini-2.5-flash", "gemini-2.5-pro"]);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn discover_maps_http_400_invalid_key_region_block_and_redacts_key() {
+        let secret_key = "AIzaSyTestSecretKey987654";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = Router::new()
+            .route(
+                "/invalid-key/v1beta/models",
+                get(|headers: HeaderMap| async move {
+                    assert_eq!(headers["x-goog-api-key"], "AIzaSyTestSecretKey987654");
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({
+                            "error": {
+                                "code": 400,
+                                "message": "API key not valid. Please pass a valid API key.",
+                                "status": "INVALID_ARGUMENT",
+                                "details": [
+                                    {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "API_KEY_INVALID"}
+                                ]
+                            }
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/region-block/v1beta/models",
+                get(|| async {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({
+                            "error": {
+                                "code": 400,
+                                "message": "User location is not supported for the API use.",
+                                "status": "FAILED_PRECONDITION"
+                            }
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/redact-key/v1beta/models",
+                get(|| async {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({
+                            "error": {
+                                "code": 400,
+                                "message": format!(
+                                    "Request rejected for credential AIzaSyTestSecretKey987654\nwith extra details: {}",
+                                    "x".repeat(260)
+                                ),
+                                "status": "INVALID_ARGUMENT"
+                            }
+                        })),
+                    )
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let make_conn = |prefix: &str| Connection {
+            id: "gem-err".into(),
+            label: "Gemini".into(),
+            base: format!("http://{addr}/{prefix}"),
+            protocol: Protocol::GeminiApiKey,
+            models: vec![],
+            key: format!("  {secret_key}  "),
+            oauth: None,
+            antigravity: None,
+            claude_oauth: None,
+            network_policy: AccountNetworkPolicy::default(),
+            enabled: true,
+            private_bridge_enabled: false,
+            cat_models: vec![],
+            cat_key_mode: crate::connections::CatKeyMode::Global,
+        };
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let err_invalid = discover(&make_conn("invalid-key"), &http)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err_invalid,
+            "Gemini API Key 无效，请检查是否复制完整或已在 Google AI Studio 启用。"
+        );
+
+        let err_region = discover(&make_conn("region-block"), &http)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err_region,
+            "当前网络出口地区暂不支持 Gemini API（Google 返回地域限制），请切换其他合规区域或代理。"
+        );
+
+        let err_redacted = discover(&make_conn("redact-key"), &http)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_redacted.starts_with("读取 Gemini 模型列表失败（HTTP 400）："),
+            "unexpected redacted error prefix: {err_redacted}"
+        );
+        assert!(
+            !err_redacted.contains(secret_key),
+            "error message must never echo API key: {err_redacted}"
+        );
+        assert!(
+            err_redacted.contains("[REDACTED]"),
+            "error message should redact echoed API key: {err_redacted}"
+        );
+        assert!(
+            !err_redacted.contains('\n') && !err_redacted.contains('\r'),
+            "error message must be single-line: {err_redacted}"
+        );
+        let suffix = err_redacted
+            .strip_prefix("读取 Gemini 模型列表失败（HTTP 400）：")
+            .unwrap();
+        assert!(
+            suffix.chars().count() <= MAX_GEMINI_ERROR_MESSAGE_CHARS,
+            "sanitized upstream message must be <= 200 chars, got {}",
+            suffix.chars().count()
+        );
+
         server.abort();
     }
 }
