@@ -532,7 +532,7 @@
           id: "5h",
           label: "5h",
           pct,
-          valueText: pct + "%",
+          valueText: "剩 " + pct + "%",
           tone: quotaTone(pct),
           resetLabel,
           tooltip: "5 小时额度剩余 " + pct + "%" + (resetLabel ? "，" + resetLabel + "后重置" : "")
@@ -547,7 +547,7 @@
           id: "7d",
           label: "7d",
           pct,
-          valueText: pct + "%",
+          valueText: "剩 " + pct + "%",
           tone: quotaTone(pct),
           resetLabel,
           tooltip: "7 天额度剩余 " + pct + "%" + (resetLabel ? "，" + resetLabel + "后重置" : "")
@@ -559,12 +559,16 @@
       const fractions = connection.antigravity_meta?.remaining_fraction;
       const resets = connection.antigravity_meta?.model_resets;
       if (!fractions || typeof fractions !== "object") return chips;
-      const emptyAgg = () => ({ minFrac: 1, earliestReset: null, count: 0 });
+      const emptyAgg = () => ({
+        minFrac: 1,
+        minModels: [],
+        earliestReset: null,
+        count: 0
+      });
       const claude = emptyAgg();
-      const geminiPro = emptyAgg();
+      const geminiMain = emptyAgg();
       const geminiFlash = emptyAgg();
-      const geminiOther = emptyAgg();
-      const record = (agg, rawFrac, resetAt) => {
+      const record = (agg, modelId, rawFrac, resetAt) => {
         let frac = Math.max(0, Math.min(1, rawFrac));
         let effectiveReset = null;
         if (typeof resetAt === "number" && Number.isFinite(resetAt) && resetAt > 0) {
@@ -574,63 +578,91 @@
             effectiveReset = resetAt;
           }
         }
-        agg.minFrac = agg.count === 0 ? frac : Math.min(agg.minFrac, frac);
+        if (agg.count === 0 || frac < agg.minFrac - 1e-9) {
+          agg.minFrac = frac;
+          agg.minModels = [modelId];
+        } else if (Math.abs(frac - agg.minFrac) <= 1e-9) {
+          if (!agg.minModels.includes(modelId)) {
+            agg.minModels.push(modelId);
+          }
+        }
         agg.count += 1;
         if (effectiveReset !== null) {
           agg.earliestReset = agg.earliestReset === null ? effectiveReset : Math.min(agg.earliestReset, effectiveReset);
         }
+      };
+      const mergeAgg = (a, b) => {
+        let minFrac;
+        let minModels;
+        if (a.minFrac < b.minFrac - 1e-9) {
+          minFrac = a.minFrac;
+          minModels = [...a.minModels];
+        } else if (b.minFrac < a.minFrac - 1e-9) {
+          minFrac = b.minFrac;
+          minModels = [...b.minModels];
+        } else {
+          minFrac = Math.min(a.minFrac, b.minFrac);
+          minModels = Array.from(/* @__PURE__ */ new Set([...a.minModels, ...b.minModels]));
+        }
+        return {
+          minFrac,
+          minModels,
+          earliestReset: a.earliestReset !== null && b.earliestReset !== null ? Math.min(a.earliestReset, b.earliestReset) : a.earliestReset ?? b.earliestReset,
+          count: a.count + b.count
+        };
       };
       for (const [modelId, rawVal] of Object.entries(fractions)) {
         if (typeof rawVal !== "number" || !Number.isFinite(rawVal)) continue;
         const lower = modelId.toLowerCase();
         const resetVal = resets?.[modelId];
         if (lower.includes("claude")) {
-          record(claude, rawVal, resetVal);
-        } else if (lower.includes("gemini") && lower.includes("pro")) {
-          record(geminiPro, rawVal, resetVal);
+          record(claude, modelId, rawVal, resetVal);
         } else if (lower.includes("gemini") && lower.includes("flash")) {
-          record(geminiFlash, rawVal, resetVal);
+          record(geminiFlash, modelId, rawVal, resetVal);
         } else if (lower.includes("gemini")) {
-          record(geminiOther, rawVal, resetVal);
+          record(geminiMain, modelId, rawVal, resetVal);
         }
       }
       const pushGroup = (id, label, agg) => {
         if (agg.count === 0) return;
         const pct = Math.round(Math.max(0, Math.min(100, agg.minFrac * 100)));
         const resetLabel = formatResetCountdown(agg.earliestReset, nowSecs);
+        const sortedModels = agg.minModels.slice().sort();
+        let modelSummary = "";
+        if (sortedModels.length === 1) {
+          modelSummary = sortedModels[0];
+        } else if (sortedModels.length === 2) {
+          modelSummary = sortedModels[0] + "、" + sortedModels[1];
+        } else if (sortedModels.length > 2) {
+          modelSummary = sortedModels[0] + "、" + sortedModels[1] + " 等 " + sortedModels.length + " 个模型";
+        }
+        const modelDetail = modelSummary ? pct < 100 ? "（最低：" + modelSummary + "）" : "（" + modelSummary + "）" : "";
         chips.push({
           id,
           label,
           pct,
-          valueText: pct + "%",
+          valueText: "剩 " + pct + "%",
           tone: quotaTone(pct),
           resetLabel,
-          tooltip: label + " 模型组剩余 " + pct + "%" + (resetLabel ? "，" + resetLabel + "后重置" : "")
+          tooltip: label + " 剩余 " + pct + "%" + modelDetail + (resetLabel ? "，" + resetLabel + "后重置" : "")
         });
       };
       pushGroup("claude", "Claude", claude);
-      if (geminiPro.count > 0 && geminiFlash.count > 0) {
-        const proPct = Math.round(geminiPro.minFrac * 100);
-        const flashPct = Math.round(geminiFlash.minFrac * 100);
-        const proReset = formatResetCountdown(geminiPro.earliestReset, nowSecs);
+      if (geminiMain.count > 0 && geminiFlash.count > 0) {
+        const mainPct = Math.round(Math.max(0, Math.min(100, geminiMain.minFrac * 100)));
+        const flashPct = Math.round(Math.max(0, Math.min(100, geminiFlash.minFrac * 100)));
+        const mainReset = formatResetCountdown(geminiMain.earliestReset, nowSecs);
         const flashReset = formatResetCountdown(geminiFlash.earliestReset, nowSecs);
-        if (proPct === flashPct && proReset === flashReset) {
-          const merged = {
-            minFrac: Math.min(geminiPro.minFrac, geminiFlash.minFrac),
-            earliestReset: geminiPro.earliestReset !== null && geminiFlash.earliestReset !== null ? Math.min(geminiPro.earliestReset, geminiFlash.earliestReset) : geminiPro.earliestReset ?? geminiFlash.earliestReset,
-            count: geminiPro.count + geminiFlash.count
-          };
-          pushGroup("gemini", "Gemini", merged);
+        if (mainPct === flashPct && mainReset === flashReset) {
+          pushGroup("gemini", "Gemini", mergeAgg(geminiMain, geminiFlash));
         } else {
-          pushGroup("gemini-pro", "Gemini Pro", geminiPro);
+          pushGroup("gemini", "Gemini", geminiMain);
           pushGroup("gemini-flash", "Gemini Flash", geminiFlash);
         }
-      } else if (geminiPro.count > 0) {
-        pushGroup("gemini-pro", "Gemini Pro", geminiPro);
+      } else if (geminiMain.count > 0) {
+        pushGroup("gemini", "Gemini", geminiMain);
       } else if (geminiFlash.count > 0) {
         pushGroup("gemini-flash", "Gemini Flash", geminiFlash);
-      } else if (geminiOther.count > 0) {
-        pushGroup("gemini", "Gemini", geminiOther);
       }
       return chips.slice(0, 3);
     }
