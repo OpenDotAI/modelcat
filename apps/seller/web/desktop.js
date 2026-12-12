@@ -628,12 +628,18 @@
     workspaceArrival?.finishEarly();
   }
   var hostWindowVisible = !document.hidden;
+  var hostWindowFocused = typeof document.hasFocus === "function" ? document.hasFocus() : true;
   var lastEffectiveHostVisible = hostWindowVisible;
+  var lastEffectiveHostFocused = hostWindowVisible && hostWindowFocused;
   function isHostVisible() {
     return hostWindowVisible && !document.hidden;
   }
-  function syncHostTopologyVisibility(visible) {
+  function isHostFocused() {
+    return isHostVisible() && hostWindowFocused;
+  }
+  function syncHostTopologyVisibility(visible, blurred) {
     document.documentElement.dataset.windowHidden = visible ? "false" : "true";
+    document.documentElement.dataset.windowBlurred = visible && blurred ? "true" : "false";
     document.querySelectorAll(".topology").forEach((el) => {
       if (!visible || el.closest("[hidden]")) {
         el.dataset.visible = "false";
@@ -643,28 +649,50 @@
   }
   function applyHostVisibilityChange() {
     const effectiveVisible = isHostVisible();
-    if (effectiveVisible === lastEffectiveHostVisible) return;
+    const effectiveFocused = isHostFocused();
+    const effectiveBlurred = effectiveVisible && !effectiveFocused;
+    if (effectiveVisible === lastEffectiveHostVisible && effectiveFocused === lastEffectiveHostFocused) return;
+    const wasVisible = lastEffectiveHostVisible;
+    const wasFocused = lastEffectiveHostFocused;
     lastEffectiveHostVisible = effectiveVisible;
-    syncHostTopologyVisibility(effectiveVisible);
+    lastEffectiveHostFocused = effectiveFocused;
+    syncHostTopologyVisibility(effectiveVisible, effectiveBlurred);
     if (guestReady) {
-      sendToGuest({ type: "visibility", hidden: !effectiveVisible });
+      sendToGuest({ type: "visibility", hidden: !effectiveVisible, blurred: effectiveBlurred });
     }
     if (!effectiveVisible) {
       skipWorkspaceArrival();
       stopHostEgressPoll();
+      clearHostEgressProxyWarmupTimer();
       clearHostRemoteConnectPoll();
       window.vmMonitor?.setVisible(false);
-    } else {
+    } else if (!wasVisible) {
       window.vmMonitor?.setVisible(isLegacyVm() && verified && running && !stopping && page === "tools");
       syncHostEgressPoll();
       if (shouldPollHostEgress()) void pollHostEgressProfileOnce();
       if (page === "remote" && isHostCatRelayOnline() && hostLocalCatBridgeState?.bound && !hostLocalCatBridgeState.private_bridge_paused) {
-        scheduleHostRemoteConnectPoll(300);
+        scheduleHostRemoteConnectPoll(effectiveFocused ? 300 : 12e3);
       }
+    } else if (!wasFocused && effectiveFocused) {
+      if (page === "remote" && isHostCatRelayOnline() && hostLocalCatBridgeState?.bound && !hostLocalCatBridgeState.private_bridge_paused) {
+        scheduleHostRemoteConnectPoll(500);
+      }
+    } else if (wasFocused && !effectiveFocused) {
+      skipWorkspaceArrival();
     }
   }
-  window.addEventListener("blur", skipWorkspaceArrival);
+  window.addEventListener("blur", () => {
+    skipWorkspaceArrival();
+    if (!window.__TAURI__?.event) {
+      hostWindowFocused = false;
+      applyHostVisibilityChange();
+    }
+  });
   window.addEventListener("focus", () => {
+    if (!window.__TAURI__?.event) {
+      hostWindowFocused = true;
+      applyHostVisibilityChange();
+    }
     if (guestReady && usesGuest(page)) sendToGuest({ type: "window-focus" });
   });
   document.addEventListener("visibilitychange", applyHostVisibilityChange);
@@ -753,7 +781,11 @@
       sendThemeToGuest();
       sendRuntimeToGuest();
       sendEgressProfileToGuest();
-      sendToGuest({ type: "visibility", hidden: !isHostVisible() });
+      sendToGuest({
+        type: "visibility",
+        hidden: !isHostVisible(),
+        blurred: isHostVisible() && !isHostFocused()
+      });
       if (usesGuest(page) && message.page !== page) sendToGuest({ type: "page", page });
       const dockingActive = dockingState === "active";
       const moving = !dockingActive && handingOff && allowArrivalMotion && !document.hidden && document.hasFocus() && page === "overview" && Boolean(message.arrival) && animateWorkspaceArrival(message.arrival);
@@ -1756,8 +1788,11 @@
       setHostCatRefreshButtonState("idle");
       hostCatAccountSeq++;
       hostCatAccountSummary = null;
+      hostCatAccountState = "idle";
+      hostCatAccountRefreshSpinning = false;
       hostLocalCatBridgeState = null;
       hostCatAccountBusy = false;
+      hostPrivateBridgeMutationSeq++;
       hostPrivateBridgeBusy = false;
       hostRemoteQuickBindBusy = false;
       clearHostRemoteConnectPoll();
@@ -3093,12 +3128,12 @@
       }
       setHostProxyCopyButtonAvailable(copyBtn, false);
       const maxAttempts = page === "egress" ? 10 : 6;
-      if (hostEgressProxyWarmupAttempts < maxAttempts && !hostEgressProxyWarmupTimer) {
+      if (isHostVisible() && hostEgressProxyWarmupAttempts < maxAttempts && !hostEgressProxyWarmupTimer) {
         const delayMs = Math.min(2500, 1200 + hostEgressProxyWarmupAttempts * 300);
         hostEgressProxyWarmupAttempts += 1;
         hostEgressProxyWarmupTimer = setTimeout(() => {
           hostEgressProxyWarmupTimer = 0;
-          if (isHostCatRelayOnline() && isLocalHost()) {
+          if (isHostVisible() && isHostCatRelayOnline() && isLocalHost()) {
             void probeHostTerminalProxyStatus();
           }
         }, delayMs);
@@ -3529,7 +3564,9 @@
       }
       hostCatAccountSeq++;
       hostCatAccountSummary = null;
+      hostCatAccountState = "error";
       resetHostCatAccountWalletDom("无法读取 CAT 账户状态", "暂时无法读取 CAT 账户摘要，请点击「刷新」重试。");
+      renderSidebarCatPill();
     } finally {
       if (seq === hostCatRelayLoadSeq) hostCatRelayLoading = false;
       if (backgroundPrewarm && prewarmSeq === hostEgressPrewarmSeq) hostEgressPrewarmInFlight = false;
@@ -3903,10 +3940,13 @@
     void openPage("settings", true, void 0, { section: "cat-relay" });
   });
   var hostCatAccountSummary = null;
+  var hostCatAccountState = "idle";
+  var hostCatAccountRefreshSpinning = false;
   var hostLocalCatBridgeState = null;
   var hostCatAccountSeq = 0;
   var hostCatAccountBusy = false;
   var hostCatRefreshFeedbackTimer = 0;
+  var hostPrivateBridgeMutationSeq = 0;
   var hostPrivateBridgeBusy = false;
   var hostRemoteQuickBindBusy = false;
   var hostBindingBusy = false;
@@ -4180,12 +4220,30 @@
       pill.setAttribute("aria-label", warnLabel);
       return;
     }
-    if (hasHostCatBuyerKey() && (!summary || hostCatAccountBusy)) {
+    if (hostCatAccountState === "error" && hasHostCatBuyerKey()) {
+      const warnLabel = "CAT 账号余额暂不可用，点击查看设置";
+      pill.dataset.state = "warn";
+      setInteractive(true);
+      if (valueEl) valueEl.textContent = "暂不可用";
+      pill.title = warnLabel;
+      pill.setAttribute("aria-label", warnLabel);
+      return;
+    }
+    if (hasHostCatBuyerKey() && (hostCatAccountState === "loading" || hostCatAccountBusy)) {
       pill.dataset.state = "syncing";
       setInteractive(true);
       if (valueEl) valueEl.textContent = "同步中";
       pill.title = "CAT 账号已连接，正在同步余额，点击查看";
       pill.setAttribute("aria-label", "CAT 账号已连接，正在同步余额，点击查看");
+      return;
+    }
+    if (hasHostCatBuyerKey() && !summary) {
+      const warnLabel = "CAT 账号余额暂不可用，点击查看设置";
+      pill.dataset.state = "warn";
+      setInteractive(true);
+      if (valueEl) valueEl.textContent = "暂不可用";
+      pill.title = warnLabel;
+      pill.setAttribute("aria-label", warnLabel);
       return;
     }
     pill.dataset.state = "unbound";
@@ -4250,6 +4308,7 @@
     if (page !== "remote") return;
     const targetKey = hostCatRelayTargetKey();
     const loadSeq = hostCatRelayLoadSeq;
+    const effectiveDelay = isHostFocused() ? delayMs : Math.max(delayMs, 12e3);
     hostRemoteConnectPollTimer = setTimeout(() => {
       hostRemoteConnectPollTimer = 0;
       if (!isHostVisible() || !isHostCatRelayOnline() || hostCatRelayTargetKey() !== targetKey || loadSeq !== hostCatRelayLoadSeq) {
@@ -4266,7 +4325,7 @@
           scheduleHostRemoteConnectPoll(3500);
         }
       });
-    }, delayMs);
+    }, effectiveDelay);
   }
   function hasHostRemoteQuickBindCredential() {
     return Boolean(
@@ -4609,9 +4668,12 @@
     clearHostRemoteConnectPoll();
     hostCatAccountSeq++;
     hostCatAccountSummary = null;
+    hostCatAccountState = "idle";
+    hostCatAccountRefreshSpinning = false;
     hostLocalCatBridgeState = null;
     hostCatAccountBusy = false;
     setHostCatRefreshButtonState("idle");
+    hostPrivateBridgeMutationSeq++;
     hostPrivateBridgeBusy = false;
     hostRemoteQuickBindBusy = false;
     hostBindingOpSeq++;
@@ -4805,19 +4867,26 @@
     const loadSeq = hostCatRelayLoadSeq;
     const targetKey = hostCatRelayTargetKey();
     hostCatAccountBusy = true;
-    if (feedback) setHostCatRefreshButtonState("spinning");
+    hostCatAccountState = "loading";
+    if (feedback) {
+      hostCatAccountRefreshSpinning = true;
+      setHostCatRefreshButtonState("spinning");
+    }
     syncHostCatAccountControlsDisabled();
+    renderSidebarCatPill();
     let outcome = "idle";
     try {
       const res = await invoke("host_cat_account_summary", {});
       if (seq !== hostCatAccountSeq || loadSeq !== hostCatRelayLoadSeq || !isHostCatRelayOnline() || hostCatRelayTargetKey() !== targetKey) {
         return null;
       }
+      hostCatAccountState = res ? "ready" : "error";
       renderHostCatAccountSummary(res);
       outcome = !res || res.configured && res.balance_ok === false ? "error" : "done";
       return res;
     } catch (error) {
       if (seq !== hostCatAccountSeq) return null;
+      hostCatAccountState = "error";
       renderHostCatAccountSummary(null);
       setHostCatAccountStatus("读取 CAT 账户摘要失败：" + String(error), "error");
       outcome = "error";
@@ -4826,7 +4895,11 @@
       if (seq === hostCatAccountSeq) {
         hostCatAccountBusy = false;
         syncHostCatAccountControlsDisabled();
-        if (feedback) setHostCatRefreshButtonState(outcome);
+        renderSidebarCatPill();
+        if (feedback || hostCatAccountRefreshSpinning) {
+          hostCatAccountRefreshSpinning = false;
+          setHostCatRefreshButtonState(outcome);
+        }
       }
     }
   }
@@ -4894,13 +4967,13 @@
     disarmHostNodeUnbind();
     const nextPaused = !hostLocalCatBridgeState.private_bridge_paused;
     const targetKey = hostCatRelayTargetKey();
-    const loadSeq = hostCatRelayLoadSeq;
+    const mutationSeq = ++hostPrivateBridgeMutationSeq;
     hostPrivateBridgeBusy = true;
     syncHostCatAccountControlsDisabled();
     setHostCatAccountStatus(nextPaused ? "正在暂停远程访问…" : "正在恢复远程访问…");
     try {
       await invoke("host_private_bridge_pause", { paused: nextPaused });
-      if (hostCatRelayTargetKey() !== targetKey || loadSeq !== hostCatRelayLoadSeq || !isHostCatRelayOnline()) {
+      if (hostCatRelayTargetKey() !== targetKey || mutationSeq !== hostPrivateBridgeMutationSeq || !isHostCatRelayOnline()) {
         return;
       }
       if (hostLocalCatBridgeState) {
@@ -4914,17 +4987,17 @@
       if (guestReady) sendToGuest({ type: "cat-relay-changed", kind: "bridge" });
       void loadHostCatAccountSummary();
     } catch (error) {
-      if (hostCatRelayTargetKey() !== targetKey || loadSeq !== hostCatRelayLoadSeq) return;
+      if (hostCatRelayTargetKey() !== targetKey || mutationSeq !== hostPrivateBridgeMutationSeq) return;
       setHostCatAccountStatus("切换远程访问状态失败：" + String(error), "error");
       void invoke("host_cat_relay_config_get").then((cfg) => {
-        if (hostCatRelayTargetKey() === targetKey && loadSeq === hostCatRelayLoadSeq && isHostCatRelayOnline()) {
+        if (hostCatRelayTargetKey() === targetKey && mutationSeq === hostPrivateBridgeMutationSeq && isHostCatRelayOnline()) {
           renderHostLocalCatBridgeState(cfg);
         }
       }).catch(() => {
       });
       void loadHostCatAccountSummary();
     } finally {
-      if (hostCatRelayTargetKey() === targetKey && loadSeq === hostCatRelayLoadSeq) {
+      if (hostCatRelayTargetKey() === targetKey && mutationSeq === hostPrivateBridgeMutationSeq) {
         hostPrivateBridgeBusy = false;
         syncHostCatAccountControlsDisabled();
       }
@@ -5562,6 +5635,11 @@
     );
     return configObj;
   }
+  var hostConfigEditorSeq = 0;
+  byId("host-config-editor")?.addEventListener("close", () => {
+    hostConfigEditorSeq++;
+    hostConfigJsonLoading = false;
+  });
   byId("host-open-config-json")?.addEventListener("click", async () => {
     if (!isHostCatRelayOnline()) return;
     const dialog = byId("host-config-editor");
@@ -5569,6 +5647,7 @@
     const saveBtn = byId("host-config-save");
     const discardBtn = byId("host-config-discard");
     if (!dialog || !field) return;
+    const seq = ++hostConfigEditorSeq;
     hostConfigJsonLoading = true;
     hostConfigConflict = false;
     hostConfigJsonLatestRaw = null;
@@ -5582,6 +5661,7 @@
     if (!dialog.open) dialog.showModal();
     try {
       const cfg = await invoke("host_workspace_config_get");
+      if (seq !== hostConfigEditorSeq || !dialog.open) return;
       hostWorkspaceConfig = cfg;
       hostWorkspaceConfigLoaded = true;
       hostConfigJsonBase = JSON.stringify(cfg);
@@ -5591,10 +5671,13 @@
       setInlineSettingsStatus("host-config-status", "已加载当前配置");
       field.focus();
     } catch (error) {
+      if (seq !== hostConfigEditorSeq || !dialog.open) return;
       setInlineSettingsStatus("host-config-status", "读取失败：" + String(error), "error");
     } finally {
-      hostConfigJsonLoading = false;
-      if (hostConfigJsonBase !== null && saveBtn) saveBtn.disabled = true;
+      if (seq === hostConfigEditorSeq) {
+        hostConfigJsonLoading = false;
+        if (hostConfigJsonBase !== null && saveBtn) saveBtn.disabled = true;
+      }
     }
   });
   byId("host-config-json")?.addEventListener("input", () => {
@@ -6057,55 +6140,29 @@
       if (applyBtn) applyBtn.disabled = !hostUpdateReport?.can_apply;
     }
   });
-  function closeAllTooltips(exceptEl = null) {
-    document.querySelectorAll('[data-tooltip][data-tip-open="true"]').forEach((el) => {
-      if (el !== exceptEl) delete el.dataset.tipOpen;
-    });
-  }
-  document.addEventListener("click", (event) => {
-    const tipTrigger = event.target instanceof Element ? event.target.closest("[data-tooltip]") : null;
-    if (!tipTrigger || !tipTrigger.dataset.tooltip) {
-      closeAllTooltips();
-      return;
-    }
-    const willOpen = tipTrigger.dataset.tipOpen !== "true";
-    closeAllTooltips(willOpen ? tipTrigger : null);
-    if (willOpen) {
-      tipTrigger.dataset.tipOpen = "true";
-    } else {
-      delete tipTrigger.dataset.tipOpen;
-      tipTrigger.blur();
-    }
-  });
-  document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") {
-      closeAllTooltips();
-      if (document.activeElement instanceof HTMLElement && document.activeElement.closest("[data-tooltip]")) {
-        document.activeElement.blur();
-      }
-      return;
-    }
-    if ((event.key === "Enter" || event.key === " ") && event.target instanceof Element) {
-      const tipTrigger = event.target.closest('[data-tooltip][role="button"]');
-      if (tipTrigger && tipTrigger.dataset.tooltip) {
-        event.preventDefault();
-        const willOpen = tipTrigger.dataset.tipOpen !== "true";
-        closeAllTooltips(willOpen ? tipTrigger : null);
-        if (willOpen) tipTrigger.dataset.tipOpen = "true";
-        else delete tipTrigger.dataset.tipOpen;
-      }
-    }
-  });
   var tauriApi = window.__TAURI__;
   if (tauriApi?.core?.invoke) {
     void updateAppearance();
     const tauriEvent = tauriApi.event;
     const listeners = tauriEvent ? Promise.all([
       tauriEvent.listen("tauri://blur", skipWorkspaceArrival),
-      tauriEvent.listen("desktop-window-visibility", (event) => {
-        hostWindowVisible = event.payload !== false;
-        applyHostVisibilityChange();
-      }),
+      tauriEvent.listen(
+        "desktop-window-visibility",
+        (event) => {
+          const payload = event.payload;
+          if (typeof payload === "boolean") {
+            hostWindowVisible = payload;
+            hostWindowFocused = payload;
+          } else if (payload && typeof payload === "object") {
+            hostWindowVisible = payload.visible !== false;
+            hostWindowFocused = hostWindowVisible && payload.focused !== false;
+          } else {
+            hostWindowVisible = true;
+            hostWindowFocused = true;
+          }
+          applyHostVisibilityChange();
+        }
+      ),
       tauriEvent.listen("workspace-stopping", showWorkspaceStopping),
       tauriEvent.listen("workspace-start-progress", (event) => {
         if (starting && !handingOff) showStartupStage(event.payload);

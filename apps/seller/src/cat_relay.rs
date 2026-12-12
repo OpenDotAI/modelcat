@@ -1422,8 +1422,20 @@ async fn run_bridge_listener(
                 }
             }
             accepted = listener.accept() => {
-                let Ok((socket, _)) = accepted else {
-                    break;
+                let (socket, _) = match accepted {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "cat relay bridge accept failed; backing off");
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(50)) => continue,
+                            changed = shutdown_rx.changed() => {
+                                if changed.is_err() || *shutdown_rx.borrow() {
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                    }
                 };
                 let _ = socket.set_nodelay(true);
                 let conn_cfg = Arc::clone(&cfg);

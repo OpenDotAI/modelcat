@@ -1247,7 +1247,6 @@ window.modelcatApiUrl = (path) => {
                 </div>
             </div>
             <div class="trial-status">
-                <span class="trial-mascot" data-trial-cat></span>
                 <span id="inference-result-status" role="status">待发送</span>
                 <div id="trial-metrics" hidden>
                     <dl aria-label="本次调用统计">
@@ -1411,7 +1410,9 @@ const embedded = inDesktop && pageParams.get('embedded') === '1' && parent !== w
 let reportedReady = false;
 let workspaceRouteHidden = false;
 let hostWindowHidden = false;
+let hostWindowBlurred = false;
 let workspaceHidden = false;
+let workspaceBlurred = false;
 let currentPage;
 let softwareUpdateReport = null;
 let softwareUpdateChecking = false;
@@ -2024,8 +2025,21 @@ async function refreshOverviewCatStatus(force = false) {
     if (nodeSnapshot) renderWorkspaceRuntime();
 }
 
+let refreshSeq = 0;
+let refreshController = null;
+
 async function refresh() {
-    const s = await api('/api/status', undefined, AbortSignal.timeout(8000)).catch(error => {
+    const seq = ++refreshSeq;
+    refreshController?.abort();
+    const controller = new AbortController();
+    refreshController = controller;
+    const timeout = setTimeout(() => controller.abort(), 8000);
+    let s;
+    try {
+        s = await api('/api/status', undefined, controller.signal);
+    } catch (error) {
+        clearTimeout(timeout);
+        if (seq !== refreshSeq || controller.signal.aborted) return;
         nodeSnapshot = null;
         activeRequests = null;
         recentRequestCount = 0;
@@ -2035,7 +2049,10 @@ async function refresh() {
         if (config) renderWorkspaceRuntime();
         reportWorkspaceReady();
         throw error;
-    });
+    }
+    clearTimeout(timeout);
+    if (seq !== refreshSeq || controller.signal.aborted) return;
+    if (refreshController === controller) refreshController = null;
     config = s.config;
     nodeSnapshot = s;
     if (activeRequests == null) {
@@ -2047,42 +2064,51 @@ async function refresh() {
     reportWorkspaceReady(true);
     finishStandaloneDocking();
 
-    window.modelcatVisuals.renderCharts(s);
+    const usagePanelVisible = currentPage === 'requests' && requestsView === 'usage';
+    if (usagePanelVisible) {
+        window.modelcatVisuals.renderCharts(s);
+    }
     syncWarmupPlacement(s);
-    renderWarmupCard(s);
+    if (currentPage === 'models') {
+        renderWarmupCard(s);
+    }
     if (!activityPollTimer && !activityPending && shouldPollActivity()) {
         if (activeRequests === null) void refreshActivity();
         else scheduleActivityPoll();
     }
     if (!trafficPollTimer && !statsPending && shouldPollTraffic()) scheduleTrafficPoll();
 
-    if (configEditBase === null && !configEditSaving) $('#config-json').value = JSON.stringify(config, null, 2);
-    if (!settingsDirty && !settingsSaving) {
-        const proxy = config.upstream_proxy || 'auto';
-        const manual = !['auto', 'off'].includes(proxy);
-        const choice = manual ? 'manual' : proxy;
-        const radio = document.querySelector('#proxy-choice input[value="' + choice + '"]');
-        if (radio) radio.checked = true;
-        $('#proxy').value = manual ? proxy : '';
-        $('#concurrency').value = config.concurrency;
-        const modeRadio = document.querySelector('input[name="proxy-mode"][value="' + (config.proxy_mode || 'rules') + '"]');
-        if (modeRadio) modeRadio.checked = true;
-        $('#claude-api-direct').checked = Boolean(config.claude_api_direct);
+    if (!embedded) {
+        if (configEditBase === null && !configEditSaving) $('#config-json').value = JSON.stringify(config, null, 2);
+        if (!settingsDirty && !settingsSaving) {
+            const proxy = config.upstream_proxy || 'auto';
+            const manual = !['auto', 'off'].includes(proxy);
+            const choice = manual ? 'manual' : proxy;
+            const radio = document.querySelector('#proxy-choice input[value="' + choice + '"]');
+            if (radio) radio.checked = true;
+            $('#proxy').value = manual ? proxy : '';
+            $('#concurrency').value = config.concurrency;
+            const modeRadio = document.querySelector('input[name="proxy-mode"][value="' + (config.proxy_mode || 'rules') + '"]');
+            if (modeRadio) modeRadio.checked = true;
+            $('#claude-api-direct').checked = Boolean(config.claude_api_direct);
+        }
+        renderProxyMode();
     }
-    renderProxyMode();
 
     window.modelcatConnections.sync(s.connections || [], s.records || [], {
         oauthMarketAllowed: false,
         remoteAccessActive: Boolean(s.binding) && !Boolean(s.config?.private_bridge_paused),
     });
-    renderCatLocalBridgeState({
-        bound: Boolean(s.binding),
-        bound_node_id: s.binding?.node_id || null,
-        bound_gateway_url: s.binding?.gateway_url || null,
-        private_bridge_paused: Boolean(s.config?.private_bridge_paused),
-        private_bridge_enabled_count: Number(s.private_bridge_enabled_count || 0),
-    });
-    syncCatAccountControlsDisabled();
+    if (!embedded) {
+        renderCatLocalBridgeState({
+            bound: Boolean(s.binding),
+            bound_node_id: s.binding?.node_id || null,
+            bound_gateway_url: s.binding?.gateway_url || null,
+            private_bridge_paused: Boolean(s.config?.private_bridge_paused),
+            private_bridge_enabled_count: Number(s.private_bridge_enabled_count || 0),
+        });
+        syncCatAccountControlsDisabled();
+    }
     renderLocalModels(s.local_models || [], s.local_aliases || {}, s.scoped_route_prefixes !== false);
     window.modelcatLauncher?.sync(s);
     if (!embedded && token && catEgressPrewarmToken !== token && !catRelayLoading && !catRelaySettingsBusy && !catEgressPrewarmInFlight) {
@@ -2166,6 +2192,7 @@ function stopTrafficPoll() {
 }
 
 function nextTrafficPollDelay() {
+    if (workspaceBlurred) return 12000;
     return (activeRequests ?? 0) > 0 ? 2000 : 5000;
 }
 
@@ -2871,10 +2898,6 @@ function classifyCatSuspendedEgress(code) {
     };
 }
 
-function resolveCatSuspendedEgressBadge(code) {
-    return classifyCatSuspendedEgress(code).badge;
-}
-
 function computeCatEgressExpiryState(expiresAt) {
     const raw = String(expiresAt || '').trim();
     if (!raw) return { expiringSoon: false, expired: false, diffMs: NaN };
@@ -3421,12 +3444,14 @@ function renderStandaloneEgressProxyStatus(status) {
         if (urlEl) { urlEl.textContent = ''; urlEl.hidden = true; }
         setStandaloneProxyCopyButtonAvailable(copyBtn, false);
         const maxAttempts = currentPage === 'egress' ? 10 : 6;
-        if (!embedded && token && catEgressProxyWarmupAttempts < maxAttempts && !catEgressProxyWarmupTimer) {
+        if (!embedded && token && !document.hidden && !workspaceHidden && catEgressProxyWarmupAttempts < maxAttempts && !catEgressProxyWarmupTimer) {
             const delayMs = Math.min(2500, 1200 + catEgressProxyWarmupAttempts * 300);
             catEgressProxyWarmupAttempts += 1;
             catEgressProxyWarmupTimer = setTimeout(() => {
                 catEgressProxyWarmupTimer = 0;
-                if (!embedded && token && !isRemoteTarget()) void loadStandaloneEgressProxyStatus();
+                if (!embedded && token && !document.hidden && !workspaceHidden && !isRemoteTarget()) {
+                    void loadStandaloneEgressProxyStatus();
+                }
             }, delayMs);
         }
     } else {
@@ -4727,7 +4752,11 @@ function renderWarmupCard(snapshot) {
 }
 
 async function saveWarmupConfig(nextEnabled, rawHours) {
+    if (warmupSaving) return;
     const statusEl = $('#warmup-status-text');
+    const enabledEl = $('#warmup-enabled');
+    const hoursEl = $('#warmup-hours');
+    const saveBtn = $('#warmup-save');
     const parsed = parseWarmupHours(rawHours);
     if (!parsed.ok) {
         warmupError = parsed.error;
@@ -4737,7 +4766,6 @@ async function saveWarmupConfig(nextEnabled, rawHours) {
                 ?? config?.warmup?.enabled
                 ?? false
         );
-        const enabledEl = $('#warmup-enabled');
         if (enabledEl) enabledEl.checked = savedEnabled;
         const toggleLabel = $('#warmup-toggle-label');
         if (toggleLabel) toggleLabel.textContent = savedEnabled ? '已开启' : '未开启';
@@ -4746,6 +4774,10 @@ async function saveWarmupConfig(nextEnabled, rawHours) {
     }
     warmupError = '';
     warmupSaving = true;
+    const submittedRaw = String(rawHours ?? '');
+    if (enabledEl) enabledEl.disabled = true;
+    if (hoursEl) hoursEl.disabled = true;
+    if (saveBtn) saveBtn.disabled = true;
     statusEl.textContent = '正在保存预热设置…';
     try {
         const fresh = await api('/api/config');
@@ -4754,8 +4786,10 @@ async function saveWarmupConfig(nextEnabled, rawHours) {
         fresh.warmup = { enabled: Boolean(nextEnabled), hours: parsed.hours };
         await api('/api/config', fresh);
         config = fresh;
-        warmupDirty = false;
-        $('#warmup-hours').value = parsed.hours.join(', ');
+        if (!hoursEl || hoursEl.value === submittedRaw) {
+            warmupDirty = false;
+            if (hoursEl) hoursEl.value = parsed.hours.join(', ');
+        }
         $('#warmup-toggle-label').textContent = nextEnabled ? '已开启' : '未开启';
         syncWarmupSummaryState(Boolean(nextEnabled), parsed.hours, warmupRunning);
         notify(
@@ -4770,6 +4804,9 @@ async function saveWarmupConfig(nextEnabled, rawHours) {
         statusEl.textContent = warmupError;
     } finally {
         warmupSaving = false;
+        if (enabledEl) enabledEl.disabled = false;
+        if (hoursEl) hoursEl.disabled = false;
+        if (saveBtn) saveBtn.disabled = false;
         if (nodeSnapshot) renderWarmupCard(nodeSnapshot);
     }
 }
@@ -4819,6 +4856,8 @@ function showRequestsView(view) {
     }
     if (normalized === 'usage' && nodeSnapshot) {
         window.modelcatVisuals.renderCharts(nodeSnapshot);
+    } else if (normalized === 'log') {
+        window.modelcatHistory?.onLogShow?.();
     }
 }
 document.querySelectorAll('[data-requests-view]').forEach(button => {
@@ -4850,6 +4889,7 @@ function showPage(tab, focus = false, fromHost = false, traceReturn = false) {
     }
     const origin = guestOrigin();
     if (currentPage === 'models') maskLocalKey();
+    if (currentPage === 'models') window.modelcatConnections?.onHide?.();
     if (currentPage === 'terminal') window.modelcatTerminal?.onHide?.();
     if (currentPage === 'egress' && tab !== 'egress') {
         clearCatEgressProxyWarmupTimer();
@@ -4892,9 +4932,12 @@ function showPage(tab, focus = false, fromHost = false, traceReturn = false) {
     }
     if (tab === 'requests' && nodeSnapshot) {
         if (requestsView === 'usage') window.modelcatVisuals.renderCharts(nodeSnapshot);
-        void window.modelcatHistory.load();
+        else void window.modelcatHistory.load();
     }
-    if (tab === 'models') window.modelcatConnections?.onShow?.();
+    if (tab === 'models') {
+        if (nodeSnapshot) renderWarmupCard(nodeSnapshot);
+        window.modelcatConnections?.onShow?.();
+    }
     if (tab === 'egress' && token) {
         if (!catRelayLoading && !catRelaySettingsBusy) {
             if (!catRelayLoaded) {
@@ -4919,7 +4962,6 @@ function showPage(tab, focus = false, fromHost = false, traceReturn = false) {
     }
     if (tab === 'local') {
         window.modelcatLauncher?.onShow();
-        window.modelcatConnections?.autoRefreshCatPlatformConnections?.();
         if (token && !catRelaySettingsState) {
             void api('/api/cat-relay/config')
                 .then(cfg => {
@@ -4963,6 +5005,7 @@ function stopActivityPoll() {
 }
 
 function nextActivityPollDelay() {
+    if (workspaceBlurred) return 10000;
     const conn = nodeSnapshot?.runtime?.connection;
     const busy = (activeRequests ?? 0) > 0
         || conn === 'connecting'
@@ -5102,7 +5145,7 @@ document.querySelectorAll('[data-open-tab]').forEach(button => {
             return;
         }
         if (embedded && targetTab === 'network') {
-            parent.postMessage({ type: 'host', action: 'settings', section: 'cat-relay' }, '*');
+            parent.postMessage({ type: 'host', action: 'settings', section: 'proxy' }, '*');
             return;
         }
         showPage(targetTab, true);
@@ -5515,9 +5558,12 @@ setInterval(() => {
 
 function syncWorkspaceHiddenState(triggerRefreshOnShow = false) {
     const wasEffectiveHidden = document.documentElement.dataset.windowHidden === 'true' || workspaceHidden;
+    const wasBlurred = workspaceBlurred;
     workspaceHidden = workspaceRouteHidden || hostWindowHidden;
     const effectiveHidden = document.hidden || workspaceHidden;
+    workspaceBlurred = !effectiveHidden && hostWindowBlurred;
     document.documentElement.dataset.windowHidden = effectiveHidden ? 'true' : 'false';
+    document.documentElement.dataset.windowBlurred = workspaceBlurred ? 'true' : 'false';
     document.querySelectorAll('.topology').forEach(el => {
         if (effectiveHidden || el.closest('[hidden]')) {
             el.setAttribute('data-visible', 'false');
@@ -5529,8 +5575,10 @@ function syncWorkspaceHiddenState(triggerRefreshOnShow = false) {
         stopActivityPoll();
         stopTrafficPoll();
         stopCatEgressPoll();
+        clearCatEgressProxyWarmupTimer();
     } else {
         const resumed = wasEffectiveHidden && triggerRefreshOnShow;
+        const refocused = !wasEffectiveHidden && wasBlurred && !workspaceBlurred;
         if (resumed) {
             if (token && config) void refresh().catch(() => {});
             if (currentPage === 'overview') void refreshTraffic();
@@ -5538,6 +5586,9 @@ function syncWorkspaceHiddenState(triggerRefreshOnShow = false) {
                 void refreshActivity();
             }
             triggerCatAutoRefreshIfActive();
+        } else if (refocused) {
+            scheduleActivityPoll();
+            scheduleTrafficPoll();
         } else {
             scheduleActivityPoll();
             scheduleTrafficPoll();
@@ -5557,7 +5608,19 @@ function triggerCatAutoRefreshIfActive() {
     if (!isCatAutoRefreshTabActive()) return;
     void window.modelcatConnections?.autoRefreshCatPlatformConnections?.();
 }
-window.addEventListener('focus', triggerCatAutoRefreshIfActive);
+window.addEventListener('focus', () => {
+    if (!embedded) {
+        hostWindowBlurred = false;
+        syncWorkspaceHiddenState(false);
+    }
+    triggerCatAutoRefreshIfActive();
+});
+window.addEventListener('blur', () => {
+    if (!embedded) {
+        hostWindowBlurred = true;
+        syncWorkspaceHiddenState(false);
+    }
+});
 document.addEventListener('visibilitychange', () => {
     syncWorkspaceHiddenState(document.visibilityState === 'visible');
 });
@@ -5569,6 +5632,7 @@ if (embedded) {
         const message = event.data;
         if (message?.type === 'visibility') {
             hostWindowHidden = Boolean(message.hidden);
+            hostWindowBlurred = !hostWindowHidden && Boolean(message.blurred);
             syncWorkspaceHiddenState(!hostWindowHidden);
         } else if (message?.type === 'arrival-complete') {
             workspaceRouteHidden = false;
@@ -5587,6 +5651,7 @@ if (embedded) {
             closeCatNodeBindingPanel();
             const configDialog = $('#config-editor');
             if (configDialog?.open) configDialog.close();
+            window.modelcatConnections?.onHide?.();
             window.modelcatConnections?.dismissEditor?.();
             window.modelcatHistory.dismissDetail();
             window.modelcatTerminal?.onHide?.();
@@ -5644,7 +5709,6 @@ if (embedded) {
                     if (destination.id === 'models') window.modelcatConnections?.onShow?.();
                     if (destination.id === 'local') {
                         window.modelcatLauncher?.onShow?.();
-                        window.modelcatConnections?.autoRefreshCatPlatformConnections?.();
                     }
                     if (destination.id === 'terminal') {
                         window.modelcatTerminal?.onShow?.();

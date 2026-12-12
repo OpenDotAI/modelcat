@@ -24,7 +24,9 @@ window.modelcatDrawer = function (
         if (!dialog.open || dialog.inert) return;
         dialog.inert = true;
         beforeClose?.();
-        dialog.style.setProperty('--drawer-from', getComputedStyle(dialog).transform);
+        const computed = getComputedStyle(dialog);
+        dialog.style.setProperty('--drawer-from', computed.transform === 'none' ? 'translateX(0)' : computed.transform);
+        dialog.style.setProperty('--drawer-from-opacity', computed.opacity || '1');
         dialog.dataset.closing = '';
         const exit = dialog.getAnimations().find(
             animation => isNamedAnimation(animation) && animation.animationName === 'drawer-leave'
@@ -39,6 +41,7 @@ window.modelcatDrawer = function (
         dialog.close();
         delete dialog.dataset.closing;
         dialog.style.removeProperty('--drawer-from');
+        dialog.style.removeProperty('--drawer-from-opacity');
         dialog.inert = false;
         afterClose?.(restoreFocus);
     }

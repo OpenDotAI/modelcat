@@ -645,9 +645,9 @@ async fn status(State(app): State<Arc<App>>) -> Response {
         .clone();
     let claude = claude_view(&cfg);
     let workspace = app.vm_workspace;
-    let connections = connections::views_for_app(&app, None)
-        .await
-        .unwrap_or_default();
+    let saved_connections = connections::saved().unwrap_or_default();
+    let connections =
+        connections::views_for_app_with_entries(&app, &cfg, &saved_connections, None).await;
     let pricing = {
         let catalog = app.pricing.read().await;
         let connection_names = connections
@@ -672,7 +672,12 @@ async fn status(State(app): State<Arc<App>>) -> Response {
         .count();
     let ollama_models: Vec<_> = app.ollama_models.read().await.iter().map(|model| model.id()).collect();
     let candidates = crate::offers::candidates(&cfg, &connections, &claude, workspace, oauth_market_allowed);
-    let (local_models, local_aliases) = app.local_catalog().await;
+    let (local_models, local_aliases) = app
+        .local_catalog_with_entries(&cfg, &saved_connections)
+        .await;
+    let available_models = app
+        .available_models_with_entries(&cfg, &saved_connections)
+        .await;
     let warmup_status = crate::warmup::status_view(&app, &cfg);
     let codex_conns: Vec<&Value> = connections
         .iter()
@@ -718,8 +723,10 @@ async fn status(State(app): State<Arc<App>>) -> Response {
         "max_observed_5h_used_percent": max_observed_5h,
         "max_observed_7d_used_percent": max_observed_7d,
     });
-    let private_bridge_enabled_count = connections::private_bridge_enabled_count(&app, &cfg).await;
-    Json(json!({"version":env!("CARGO_PKG_VERSION"),"scoped_route_prefixes":true,"auto_route_prefix":true,"runtime":app.runtime.read().await.clone(),"config":cfg,"accounts":accounts,"account_status":pool,"records":records,"binding":binding.map(|b|json!({"gateway_url":b.gateway_url,"node_id":b.node_id,"node_name":b.node_name,"currency":b.currency})),"available_models":app.available_models().await,"local_models":local_models,"local_aliases":local_aliases,"connections":connections,"quote_candidates":candidates,"oauth_market_allowed":oauth_market_allowed,"local_only_oauth_count":local_only_oauth_count,"reference_prices":pricing,"ollama_models":ollama_models,"claude_api":claude,"vm_workspace":workspace,"oauth_preview":workspace&&cfg!(feature="oauth-preview"),"warmup_status":warmup_status,"quota_guard":quota_guard,"private_bridge_enabled_count":private_bridge_enabled_count})).into_response()
+    let private_bridge_enabled_count =
+        connections::private_bridge_enabled_count_from_entries(&app, &cfg, &saved_connections)
+            .await;
+    Json(json!({"version":env!("CARGO_PKG_VERSION"),"scoped_route_prefixes":true,"auto_route_prefix":true,"runtime":app.runtime.read().await.clone(),"config":cfg,"accounts":accounts,"account_status":pool,"records":records,"binding":binding.map(|b|json!({"gateway_url":b.gateway_url,"node_id":b.node_id,"node_name":b.node_name,"currency":b.currency})),"available_models":available_models,"local_models":local_models,"local_aliases":local_aliases,"connections":connections,"quote_candidates":candidates,"oauth_market_allowed":oauth_market_allowed,"local_only_oauth_count":local_only_oauth_count,"reference_prices":pricing,"ollama_models":ollama_models,"claude_api":claude,"vm_workspace":workspace,"oauth_preview":workspace&&cfg!(feature="oauth-preview"),"warmup_status":warmup_status,"quota_guard":quota_guard,"private_bridge_enabled_count":private_bridge_enabled_count})).into_response()
 }
 async fn config(State(app): State<Arc<App>>) -> Response {
     Json(json!(app.config.read().await.clone())).into_response()
@@ -2637,7 +2644,7 @@ async fn oauth_result(State(app): State<Arc<App>>, Path(id): Path<String>) -> Re
     let mut flows = app.flows.write().await;
     let value = flows
         .get(&id)
-        .cloned()
+        .map(|entry| entry.value.clone())
         .unwrap_or(json!({"status":"missing"}));
     if value["status"] != "pending" {
         flows.remove(&id);
@@ -4587,7 +4594,8 @@ async fn handle_terminal_ws(
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        // Resync lagged client cleanly so dropped bytes never corrupt UTF-8/ANSI state.
+                        // Resync lagged client atomically under the scrollback lock so buffered
+                        // chunks already present in the snapshot are never replayed twice.
                         if socket
                             .send(WsMessage::Text(json!({ "type": "reset" }).to_string()))
                             .await
@@ -4595,9 +4603,22 @@ async fn handle_terminal_ws(
                         {
                             break;
                         }
-                        let snap = session.snapshot_scrollback();
+                        let (snap, fresh_rx, latest_status) = session.resync_scrollback();
+                        sub.receiver = fresh_rx;
                         if !snap.is_empty() && socket.send(WsMessage::Binary(snap)).await.is_err() {
                             break;
+                        }
+                        if !exit_sent {
+                            if let TerminalStatus::Exited(code) = latest_status {
+                                exit_sent = true;
+                                if socket
+                                    .send(WsMessage::Text(json!({ "type": "exit", "code": code }).to_string()))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {

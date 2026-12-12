@@ -367,13 +367,47 @@ impl App {
         }
         self.save_accounts(accounts).await
     }
+    pub const OAUTH_COMPLETED_FLOW_TTL_SECS: i64 = 120;
+
+    /// Prune completed OAuth flows older than `ttl_secs`, and if completed unpolled flows
+    /// would still block the 8-flow cap, evict oldest completed entries while keeping active
+    /// pending flows intact.
+    pub(crate) fn prune_oauth_flows_map(
+        flows: &mut std::collections::HashMap<String, crate::state::OAuthFlowEntry>,
+        current_ts: i64,
+        ttl_secs: i64,
+    ) {
+        flows.retain(|_, entry| {
+            entry
+                .finished_at
+                .is_none_or(|done_at| current_ts.saturating_sub(done_at) < ttl_secs)
+        });
+        while flows.len() >= 8 {
+            let oldest_completed = flows
+                .iter()
+                .filter_map(|(id, entry)| entry.finished_at.map(|ts| (id.clone(), ts)))
+                .min_by_key(|(_, ts)| *ts)
+                .map(|(id, _)| id);
+            match oldest_completed {
+                Some(id) => {
+                    flows.remove(&id);
+                }
+                None => break,
+            }
+        }
+    }
+
     pub async fn begin_oauth(self: &Arc<Self>, provider: &str) -> Result<Value> {
         self.require_legacy_accounts()?;
         ensure!(
             matches!(provider, "claude" | "codex"),
             "unsupported provider"
         );
-        ensure!(self.flows.read().await.len() < 8, "too many active flows");
+        {
+            let mut flows = self.flows.write().await;
+            Self::prune_oauth_flows_map(&mut flows, now(), Self::OAUTH_COMPLETED_FLOW_TTL_SECS);
+            ensure!(flows.len() < 8, "too many active flows");
+        }
         let p =
             oauth::provider(provider).ok_or_else(|| anyhow::anyhow!("provider not configured"))?;
         let (url, future) = oauth::begin(&p).await?;
@@ -385,7 +419,7 @@ impl App {
         self.flows
             .write()
             .await
-            .insert(id.clone(), json!({"status":"pending"}));
+            .insert(id.clone(), crate::state::OAuthFlowEntry::pending());
         let app = self.clone();
         let flow = id.clone();
         let provider = provider.to_string();
@@ -424,7 +458,23 @@ impl App {
                     json!({"status":"error","error":e.to_string()})
                 }
             };
-            app.flows.write().await.insert(flow, value);
+            let finished_at = now();
+            app.flows.write().await.insert(
+                flow.clone(),
+                crate::state::OAuthFlowEntry::completed(value, finished_at),
+            );
+            // TTL-prune completed unpolled flows independently of client polling.
+            tokio::time::sleep(std::time::Duration::from_secs(
+                Self::OAUTH_COMPLETED_FLOW_TTL_SECS as u64,
+            ))
+            .await;
+            let mut flows = app.flows.write().await;
+            if flows
+                .get(&flow)
+                .is_some_and(|e| e.finished_at == Some(finished_at))
+            {
+                flows.remove(&flow);
+            }
         });
         Ok(json!({"flow_id":id,"auth_url":url}))
     }
@@ -490,13 +540,32 @@ impl App {
         if cfg.paused {
             return vec![];
         }
-        self.available_offers(&cfg, true).await
+        let entries = crate::connections::saved().unwrap_or_default();
+        self.available_offers_with_entries(&cfg, &entries, true).await
+    }
+    pub(crate) async fn available_models_with_entries(
+        &self,
+        cfg: &crate::config::Config,
+        entries: &[crate::connections::Connection],
+    ) -> Vec<String> {
+        if self.personal_only || cfg.paused {
+            return vec![];
+        }
+        self.available_offers_with_entries(cfg, entries, true).await
     }
     pub(crate) async fn local_catalog(&self) -> (Vec<String>, std::collections::BTreeMap<String, String>) {
         let cfg = self.config.read().await.clone();
-        let mut models = self.available_offers(&cfg, false).await;
+        let entries = crate::connections::saved().unwrap_or_default();
+        self.local_catalog_with_entries(&cfg, &entries).await
+    }
+    pub(crate) async fn local_catalog_with_entries(
+        &self,
+        cfg: &crate::config::Config,
+        entries: &[crate::connections::Connection],
+    ) -> (Vec<String>, std::collections::BTreeMap<String, String>) {
+        let mut models = self.available_offers_with_entries(cfg, entries, false).await;
         if let Ok(Some(source)) = crate::claude_api::source() {
-            if !source.paused(&cfg) {
+            if !source.paused(cfg) {
                 models.extend(source.models);
             }
         }
@@ -523,7 +592,7 @@ impl App {
                 reserved.extend([offer.model.as_str(), offer.upstream_model.as_str()]);
             }
         }
-        let (ids, aliases) = crate::connections::local_ids(&reserved);
+        let (ids, aliases) = crate::connections::local_ids_from_entries(entries, &reserved);
         models.extend(ids);
         models.sort_unstable();
         models.dedup();
@@ -532,9 +601,10 @@ impl App {
     pub async fn local_models(&self) -> Vec<String> {
         self.local_catalog().await.0
     }
-    async fn available_offers(
+    async fn available_offers_with_entries(
         &self,
         cfg: &crate::config::Config,
+        entries: &[crate::connections::Connection],
         for_market: bool,
     ) -> Vec<String> {
         if for_market && self.is_daily_market_cap_reached_for(&cfg.quota_guard) {
@@ -574,7 +644,8 @@ impl App {
                 continue;
             }
             let conn_ready = if for_market {
-                crate::connections::can_serve_market_healthy(
+                crate::connections::can_serve_market_healthy_in_entries(
+                    entries,
                     &self.connection_pool,
                     &o.provider,
                     &o.upstream_model,
@@ -583,7 +654,8 @@ impl App {
                     now_ts,
                 )
             } else {
-                crate::connections::can_serve_healthy(
+                crate::connections::can_serve_healthy_in_entries(
+                    entries,
                     &self.connection_pool,
                     &o.provider,
                     &o.upstream_model,
@@ -705,4 +777,37 @@ pub fn validate_custom_base(base: &str, allow_loopback: bool) -> Result<()> {
         "invalid upstream URL"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::OAuthFlowEntry;
+
+    #[test]
+    fn prune_oauth_flows_evicts_expired_and_unpolled_completed_flows_without_dropping_pending() {
+        let mut flows = std::collections::HashMap::new();
+        // 8 completed unpolled flows at t=100..107
+        for i in 0..8 {
+            flows.insert(
+                format!("done-{i}"),
+                OAuthFlowEntry::completed(json!({"status": "ok"}), 100 + i),
+            );
+        }
+
+        // Before TTL expires, pruning still frees at least 1 slot so the 8-flow cap cannot lock up.
+        App::prune_oauth_flows_map(&mut flows, 150, App::OAUTH_COMPLETED_FLOW_TTL_SECS);
+        assert_eq!(flows.len(), 7, "oldest completed flow should be evicted when at 8-flow cap");
+        assert!(!flows.contains_key("done-0"));
+
+        // Past TTL, all completed unpolled flows are pruned automatically.
+        flows.insert("active-1".into(), OAuthFlowEntry::pending());
+        App::prune_oauth_flows_map(
+            &mut flows,
+            100 + 8 + App::OAUTH_COMPLETED_FLOW_TTL_SECS,
+            App::OAUTH_COMPLETED_FLOW_TTL_SECS,
+        );
+        assert_eq!(flows.len(), 1);
+        assert!(flows.contains_key("active-1"));
+    }
 }

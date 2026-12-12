@@ -1835,14 +1835,17 @@ pub(crate) fn views_with_context(
         .collect())
 }
 
-pub(crate) async fn views_for_app(app: &App, host_header: Option<&str>) -> Result<Vec<Value>> {
-    let cfg = app.config.read().await.clone();
-    let origin_ctx = build_private_bridge_origin_ctx(app, &cfg, host_header).await;
+pub(crate) async fn views_for_app_with_entries(
+    app: &App,
+    cfg: &Config,
+    entries: &[Connection],
+    host_header: Option<&str>,
+) -> Vec<Value> {
+    let origin_ctx = build_private_bridge_origin_ctx(app, cfg, host_header).await;
     let pricing = app.pricing.read().await.clone();
     let now_ts = crate::state::now();
-    let entries = saved()?;
-    let aliases = compute_readable_aliases(&entries);
-    Ok(entries
+    let aliases = compute_readable_aliases(entries);
+    entries
         .iter()
         .map(|c| {
             c.view_with_context_origin_and_aliases(
@@ -1855,7 +1858,13 @@ pub(crate) async fn views_for_app(app: &App, host_header: Option<&str>) -> Resul
                 now_ts,
             )
         })
-        .collect())
+        .collect()
+}
+
+pub(crate) async fn views_for_app(app: &App, host_header: Option<&str>) -> Result<Vec<Value>> {
+    let cfg = app.config.read().await.clone();
+    let entries = saved()?;
+    Ok(views_for_app_with_entries(app, &cfg, &entries, host_header).await)
 }
 
 pub(crate) async fn list(
@@ -2624,10 +2633,10 @@ pub(crate) async fn remove(State(app): State<Arc<App>>, Path(id): Path<String>) 
 /// Zero-surprise-billing invariant: `Protocol::CatPlatform` models are emitted ONLY as explicit
 /// pinned IDs (`connection/<conn_id>/<sha256(route_id)>`) and NEVER registered as bare names or
 /// `pool/<name>` aliases.
-pub(crate) fn local_ids(reserved: &std::collections::HashSet<&str>)
-    -> (Vec<String>, std::collections::BTreeMap<String, String>)
-{
-    let entries = saved().unwrap_or_default();
+pub(crate) fn local_ids_from_entries(
+    entries: &[Connection],
+    reserved: &std::collections::HashSet<&str>,
+) -> (Vec<String>, std::collections::BTreeMap<String, String>) {
     let mut ids = Vec::new();
     let mut aliases = std::collections::BTreeMap::new();
     let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -2655,6 +2664,14 @@ pub(crate) fn local_ids(reserved: &std::collections::HashSet<&str>)
     (ids, aliases)
 }
 
+#[cfg(test)]
+pub(crate) fn local_ids(reserved: &std::collections::HashSet<&str>)
+    -> (Vec<String>, std::collections::BTreeMap<String, String>)
+{
+    let entries = saved().unwrap_or_default();
+    local_ids_from_entries(&entries, reserved)
+}
+
 pub(crate) fn resolve_cat_model(id: &str) -> Result<(Connection, CatModel)> {
     let suffix = id.strip_prefix("connection/").context("模型来源无效")?;
     let (connection_id, _) = suffix.split_once('/').context("模型来源无效")?;
@@ -2679,11 +2696,11 @@ pub(crate) fn resolve_connection_model(id: &str) -> Result<(Connection, String)>
     resolve(id)
 }
 
-fn resolve(id: &str) -> Result<(Connection, String)> {
+fn resolve_in_entries<'a>(entries: &'a [Connection], id: &str) -> Result<(&'a Connection, String)> {
     let suffix = id.strip_prefix("connection/").context("模型来源无效")?;
     let (connection_id, _) = suffix.split_once('/').context("模型来源无效")?;
-    let connection = saved()?
-        .into_iter()
+    let connection = entries
+        .iter()
         .find(|entry| entry.id == connection_id)
         .context("模型连接已删除")?;
     if connection.protocol == Protocol::CatPlatform {
@@ -2703,6 +2720,12 @@ fn resolve(id: &str) -> Result<(Connection, String)> {
         .map(|(_, model)| model.clone())
         .context("此连接已不提供该模型")?;
     Ok((connection, model))
+}
+
+fn resolve(id: &str) -> Result<(Connection, String)> {
+    let entries = saved()?;
+    let (connection, model) = resolve_in_entries(&entries, id)?;
+    Ok((connection.clone(), model))
 }
 
 pub(crate) fn is_model_id(id: &str) -> bool {
@@ -3788,17 +3811,19 @@ pub(crate) fn can_serve(provider: &str, id: &str) -> bool {
     })
 }
 
-pub(crate) fn can_serve_healthy(
+pub(crate) fn can_serve_healthy_in_entries(
+    entries: &[Connection],
     pool: &ConnectionPool,
     provider: &str,
     id: &str,
     quota_guard: Option<&crate::config::QuotaGuardConfig>,
     now: i64,
 ) -> bool {
-    can_serve_healthy_inner(pool, provider, id, quota_guard, false, false, now)
+    can_serve_healthy_with_entries(entries, pool, provider, id, quota_guard, false, false, now)
 }
 
-pub(crate) fn can_serve_market_healthy(
+pub(crate) fn can_serve_market_healthy_in_entries(
+    entries: &[Connection],
     pool: &ConnectionPool,
     provider: &str,
     id: &str,
@@ -3806,7 +3831,8 @@ pub(crate) fn can_serve_market_healthy(
     oauth_market_allowed: bool,
     now: i64,
 ) -> bool {
-    can_serve_healthy_inner(
+    can_serve_healthy_with_entries(
+        entries,
         pool,
         provider,
         id,
@@ -3817,7 +3843,8 @@ pub(crate) fn can_serve_market_healthy(
     )
 }
 
-fn can_serve_healthy_inner(
+fn can_serve_healthy_with_entries(
+    entries: &[Connection],
     pool: &ConnectionPool,
     provider: &str,
     id: &str,
@@ -3826,7 +3853,7 @@ fn can_serve_healthy_inner(
     oauth_market_allowed: bool,
     now: i64,
 ) -> bool {
-    let Ok((connection, model)) = resolve(id) else {
+    let Ok((connection, model)) = resolve_in_entries(entries, id) else {
         return false;
     };
     if !connection.enabled
@@ -5374,14 +5401,14 @@ pub(crate) async fn reset_all_private_bridges(app: &App) -> Result<usize> {
     Ok(changed)
 }
 
-pub(crate) async fn private_bridge_enabled_count(app: &App, cfg: &Config) -> usize {
-    let entries = match saved() {
-        Ok(list) => list,
-        Err(_) => return 0,
-    };
+pub(crate) async fn private_bridge_enabled_count_from_entries(
+    app: &App,
+    cfg: &Config,
+    entries: &[Connection],
+) -> usize {
     let origin_ctx = build_private_bridge_origin_ctx(app, cfg, None).await;
     entries
-        .into_iter()
+        .iter()
         .filter(|conn| {
             conn.enabled
                 && conn.private_bridge_enabled
@@ -5389,6 +5416,14 @@ pub(crate) async fn private_bridge_enabled_count(app: &App, cfg: &Config) -> usi
                 && check_private_bridge_origin_with_ctx(conn, &origin_ctx).is_ok()
         })
         .count()
+}
+
+pub(crate) async fn private_bridge_enabled_count(app: &App, cfg: &Config) -> usize {
+    let entries = match saved() {
+        Ok(list) => list,
+        Err(_) => return 0,
+    };
+    private_bridge_enabled_count_from_entries(app, cfg, &entries).await
 }
 
 pub(crate) async fn private_bridge_model_summary(app: &App, cfg: &Config) -> (usize, Option<String>) {

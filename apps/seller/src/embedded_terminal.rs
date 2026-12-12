@@ -340,6 +340,20 @@ impl TerminalSession {
         }
     }
 
+    /// Atomically snapshot current 128 KiB scrollback buffer and subscribe a fresh broadcast
+    /// receiver under the same scrollback lock so lagged clients never replay buffered chunks twice.
+    pub fn resync_scrollback(
+        &self,
+    ) -> (Vec<u8>, broadcast::Receiver<TerminalEvent>, TerminalStatus) {
+        let (scrollback, receiver) = {
+            let sb = self.scrollback.lock().unwrap_or_else(|e| e.into_inner());
+            let rx = self.events.subscribe();
+            (sb.snapshot(), rx)
+        };
+        let status = self.meta.lock().unwrap_or_else(|e| e.into_inner()).status;
+        (scrollback, receiver, status)
+    }
+
     /// Snapshot current 128 KiB scrollback buffer (used for resyncing lagged clients).
     pub fn snapshot_scrollback(&self) -> Vec<u8> {
         self.scrollback

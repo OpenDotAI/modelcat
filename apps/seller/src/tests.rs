@@ -12219,14 +12219,14 @@ fn idle_energy_visibility_animations_and_adaptive_polling_guards() {
     let index_html = include_str!("../web/index.html");
     let workspace_css = include_str!("../web/workspace.css");
 
-    // 1. Native desktop window emits desktop-window-visibility on focus, hide, quit, and show
+    // 1. Native desktop window emits desktop-window-visibility on focus, minimize/resize, hide, quit, and show
     assert!(
         desktop_rs.contains("desktop-window-visibility")
             && desktop_rs.contains("WindowEvent::Focused(focused)")
-            && desktop_rs.contains("emit_main_window_visibility(window.app_handle(), *focused);")
-            && desktop_rs.contains("emit_main_window_visibility(window.app_handle(), false);")
-            && desktop_rs.contains("emit_main_window_visibility(app, true);"),
-        "desktop.rs must emit desktop-window-visibility on focus/blur, hide, quit, and show"
+            && desktop_rs.contains("emit_main_window_visibility(window.app_handle(), visible, *focused);")
+            && desktop_rs.contains("emit_main_window_visibility(window.app_handle(), false, false);")
+            && desktop_rs.contains("emit_main_window_visibility(app, true, true);"),
+        "desktop.rs must emit desktop-window-visibility with distinct visible/focused state on focus/blur, hide, quit, and show"
     );
 
     // 2. Host shell listens for desktop-window-visibility and propagates visibility to guest

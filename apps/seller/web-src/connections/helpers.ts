@@ -135,13 +135,6 @@ export function matchOfficialApiPreset(
   return null;
 }
 
-export const VALID_EGRESS_MODES: readonly EgressMode[] = [
-  'cat_relay',
-  'dedicated_proxy',
-  'inherit_workspace',
-  'direct',
-];
-
 export function isAntigravity(c: ExtendedConnectionItem | null | undefined): boolean {
   return c?.protocol === 'antigravity';
 }
@@ -621,58 +614,6 @@ export function protocolInfo(connection: ExtendedConnectionItem): ProtocolInfo {
   if (connection.protocol === 'messages') return { badge: 'Anthropic', tone: 'cloud', icon: 'cloud' };
   if (connection.protocol === 'responses') return { badge: 'Responses', tone: 'cloud', icon: 'cloud' };
   return { badge: 'OpenAI API', tone: 'cloud', icon: 'cloud' };
-}
-
-export function connectionScopeInfo(
-  connection: ExtendedConnectionItem | null | undefined
-): ConnectionScopeInfo {
-  if (isCatPlatform(connection)) {
-    return {
-      label: 'CAT 云端',
-      scope: 'local-only',
-      title: '通过 CAT 平台调用云端模型，仅用于本机自用',
-    };
-  }
-  let kind = String(connection?.source_kind || '');
-  if (!kind) {
-    if (isAntigravity(connection)) kind = 'oauth_antigravity';
-    else if (isClaudeOauth(connection)) kind = 'oauth_claude';
-    else if (isCodexOauth(connection)) kind = 'oauth_codex';
-    else if (connection?.protocol === 'ollama') kind = 'ollama';
-    else {
-      const host = formatHost(connection?.base || '').toLowerCase();
-      if (
-        connection?.protocol === 'gemini_api_key' &&
-        (!connection?.base || host === 'generativelanguage.googleapis.com')
-      ) {
-        kind = 'gemini_api';
-      } else if (connection?.protocol === 'messages' && host === 'api.anthropic.com') {
-        kind = 'anthropic_api';
-      } else if (
-        (connection?.protocol === 'responses' || connection?.protocol === 'chat_completions') &&
-        host === 'api.openai.com'
-      ) {
-        kind = 'openai_api';
-      } else {
-        kind = 'custom_url';
-      }
-    }
-  }
-  if (kind === 'openai_api' || kind === 'anthropic_api' || kind === 'gemini_api') {
-    return {
-      label: '官方 API',
-      scope: 'local-only',
-      title: '官方 API Key 连接，支持本机调用与映射到 CAT 自用',
-    };
-  }
-  return {
-    label: '本机自用',
-    scope: 'local-only',
-    title:
-      kind === 'oauth_codex' || kind === 'oauth_antigravity' || kind === 'oauth_claude'
-        ? '个人订阅账号，支持本机调用、CAT 固定出口 IP 与映射到 CAT'
-        : '本地模型或自定义兼容端点，支持本机调用与映射到 CAT',
-  };
 }
 
 export function formatPlanLabel(plan: string | null | undefined): string {

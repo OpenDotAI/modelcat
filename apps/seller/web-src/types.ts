@@ -206,6 +206,7 @@ export interface HistoryCallbacks {
 export interface ModelcatHistory {
   configure(opts?: HistoryCallbacks): void;
   load(more?: boolean, silent?: boolean): Promise<void>;
+  onLogShow(): void;
   dismissDetail(): void;
   openRecord(record: RequestRecord): void;
   update(items: ConnectionItem[], records: RequestRecord[], active: RequestRecord[]): void;
@@ -221,6 +222,7 @@ export interface ModelcatConnections {
   invalidateCatRelay(): void;
   autoRefreshCatPlatformConnections(opts?: { force?: boolean; silent?: boolean }): Promise<boolean>;
   onShow(opts?: { force?: boolean; silent?: boolean }): void;
+  onHide(): void;
   showSource(filter: string, focus?: boolean): void;
   openAdd(kind?: string, trigger?: HTMLElement | null): void;
   openTrial(trigger?: HTMLElement | null, modelId?: string): void;
@@ -289,7 +291,6 @@ export interface ModelcatTerminal {
   configure(call: ApiCallFn, toast?: NotifyFn, opts?: TerminalCallbacks): void;
   setRemoteMode(isRemote: boolean): void;
   attachSession(session: TerminalSessionSummary): void;
-  refreshProxyStatus(): Promise<unknown>;
   applyTheme(theme?: string, mode?: string): void;
   sync(): Promise<void>;
   onShow(): void;

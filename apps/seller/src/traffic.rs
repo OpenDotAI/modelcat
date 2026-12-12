@@ -11,6 +11,44 @@ const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 const IDLE_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 const IDLE_HEARTBEAT_SECS: i64 = 20;
 
+#[derive(Debug, Default, Clone)]
+struct CollectState {
+    last_persisted: Option<(i64, u64, u64)>,
+    last_connection: Option<String>,
+    had_recent_activity: bool,
+}
+
+fn should_persist_sample(
+    state: &CollectState,
+    current_time: i64,
+    rx: u64,
+    tx: u64,
+    active: usize,
+    connection: &str,
+) -> (bool, bool) {
+    let bytes_changed = match state.last_persisted {
+        Some((_, prev_rx, prev_tx)) => rx != prev_rx || tx != prev_tx,
+        None => true,
+    };
+    let connection_changed = state
+        .last_connection
+        .as_deref()
+        .is_some_and(|prev| prev != connection);
+    let busy = bytes_changed || active > 0;
+    if busy || connection_changed {
+        return (true, busy);
+    }
+    // Emit one trailing zero-rate checkpoint after traffic subsides so charts settle cleanly to 0,
+    // then skip redundant IDLE_HEARTBEAT_SECS writes while completely idle.
+    if state.had_recent_activity {
+        let ready = state
+            .last_persisted
+            .is_none_or(|(prev_at, _, _)| current_time > prev_at || current_time - prev_at >= IDLE_HEARTBEAT_SECS);
+        return (ready, false);
+    }
+    (false, false)
+}
+
 #[derive(Clone, Copy)]
 struct Sample {
     at: i64,
@@ -188,33 +226,39 @@ pub async fn checkpoint(app: &App, session_start: bool) -> Result<()> {
 }
 
 pub async fn collect(app: Arc<App>, mut shutdown: oneshot::Receiver<()>) -> Result<()> {
-    let mut last_persisted = app.traffic.read().await.last_sample();
+    let initial_connection = app.runtime.read().await.connection.clone();
+    let mut state = CollectState {
+        last_persisted: app.traffic.read().await.last_sample(),
+        last_connection: Some(initial_connection),
+        had_recent_activity: false,
+    };
     let mut next_wait = SAMPLE_INTERVAL;
     loop {
         tokio::select! {
             _ = &mut shutdown => return checkpoint(&app, false).await,
             _ = tokio::time::sleep(next_wait) => {
-                let (rx, tx, active) = {
+                let (rx, tx, active, connection) = {
                     let runtime = app.runtime.read().await;
-                    (runtime.gw_bytes_in, runtime.gw_bytes_out, runtime.active)
+                    (
+                        runtime.gw_bytes_in,
+                        runtime.gw_bytes_out,
+                        runtime.active,
+                        runtime.connection.clone(),
+                    )
                 };
                 let current_time = now();
-                let changed = match last_persisted {
-                    Some((_, prev_rx, prev_tx)) => rx != prev_rx || tx != prev_tx,
-                    None => true,
-                };
-                let heartbeat_due = match last_persisted {
-                    Some((prev_at, _, _)) => current_time - prev_at >= IDLE_HEARTBEAT_SECS,
-                    None => true,
-                };
-                if changed || active > 0 || heartbeat_due {
+                let (persist_now, busy) =
+                    should_persist_sample(&state, current_time, rx, tx, active, &connection);
+                if persist_now {
                     if let Err(error) = checkpoint(&app, false).await {
                         tracing::warn!(%error, "could not save gateway traffic");
                     } else {
-                        last_persisted = Some((current_time, rx, tx));
+                        state.last_persisted = Some((current_time, rx, tx));
+                        state.last_connection = Some(connection);
+                        state.had_recent_activity = busy;
                     }
                 }
-                next_wait = if changed || active > 0 {
+                next_wait = if busy {
                     SAMPLE_INTERVAL
                 } else {
                     IDLE_SAMPLE_INTERVAL
@@ -318,5 +362,50 @@ mod tests {
         assert_eq!(later.totals(), (210, 420));
         assert!(later.rates(200_000, 86400).is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn idle_unbound_skips_redundant_writes_and_writes_immediately_on_change() {
+        let mut state = CollectState {
+            last_persisted: Some((1000, 0, 0)),
+            last_connection: Some("unbound".into()),
+            had_recent_activity: false,
+        };
+
+        // Completely idle & unbound: skip writes even well past IDLE_HEARTBEAT_SECS.
+        for t in [1005, 1025, 1100, 4600] {
+            let (persist, busy) = should_persist_sample(&state, t, 0, 0, 0, "unbound");
+            assert!(!persist, "idle unbound at t={t} must skip SQLite write");
+            assert!(!busy);
+        }
+
+        // Gateway state transition triggers an immediate write.
+        let (persist, busy) = should_persist_sample(&state, 4605, 0, 0, 0, "online");
+        assert!(persist, "connection state change must persist immediately");
+        assert!(!busy);
+        state.last_persisted = Some((4605, 0, 0));
+        state.last_connection = Some("online".into());
+        state.had_recent_activity = busy;
+
+        // Still 0 traffic while state unchanged -> skip write.
+        let (persist, _) = should_persist_sample(&state, 4630, 0, 0, 0, "online");
+        assert!(!persist, "unchanged 0-traffic state must skip redundant write");
+
+        // Traffic bytes change -> immediate write and busy=true.
+        let (persist, busy) = should_persist_sample(&state, 4635, 128, 64, 1, "online");
+        assert!(persist);
+        assert!(busy);
+        state.last_persisted = Some((4635, 128, 64));
+        state.had_recent_activity = busy;
+
+        // Traffic stops -> one trailing zero-rate settle checkpoint, then silent again.
+        let (persist, busy) = should_persist_sample(&state, 4640, 128, 64, 0, "online");
+        assert!(persist, "trailing zero-rate sample should flush once after activity");
+        assert!(!busy);
+        state.last_persisted = Some((4640, 128, 64));
+        state.had_recent_activity = busy;
+
+        let (persist, _) = should_persist_sample(&state, 4700, 128, 64, 0, "online");
+        assert!(!persist, "subsequent idle ticks must skip SQLite writes");
     }
 }

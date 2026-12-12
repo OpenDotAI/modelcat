@@ -1205,6 +1205,49 @@ interface ChartsRuntime {
         if (close) close.closest('dialog')?.close();
     });
 
+    function closeAllTooltips(except: HTMLElement | null = null): void {
+        document.querySelectorAll<HTMLElement>('[data-tooltip][data-tip-open="true"]').forEach(el => {
+            if (el !== except) delete el.dataset.tipOpen;
+        });
+    }
+
+    document.addEventListener('click', event => {
+        const target = event.target instanceof Element ? event.target : null;
+        const tipTrigger = target?.closest<HTMLElement>('[data-tooltip]') ?? null;
+        if (!tipTrigger || !tipTrigger.dataset.tooltip) {
+            closeAllTooltips(null);
+            return;
+        }
+        const willOpen = tipTrigger.dataset.tipOpen !== 'true';
+        closeAllTooltips(willOpen ? tipTrigger : null);
+        if (willOpen) {
+            tipTrigger.dataset.tipOpen = 'true';
+        } else {
+            delete tipTrigger.dataset.tipOpen;
+            tipTrigger.blur();
+        }
+    });
+
+    document.addEventListener('keydown', event => {
+        if (event.key === 'Escape') {
+            closeAllTooltips(null);
+            if (document.activeElement instanceof HTMLElement && document.activeElement.closest('[data-tooltip]')) {
+                document.activeElement.blur();
+            }
+            return;
+        }
+        if ((event.key === 'Enter' || event.key === ' ') && event.target instanceof Element) {
+            const tipTrigger = event.target.closest<HTMLElement>('[data-tooltip][role="button"]');
+            if (tipTrigger && tipTrigger.dataset.tooltip) {
+                event.preventDefault();
+                const willOpen = tipTrigger.dataset.tipOpen !== 'true';
+                closeAllTooltips(willOpen ? tipTrigger : null);
+                if (willOpen) tipTrigger.dataset.tipOpen = 'true';
+                else delete tipTrigger.dataset.tipOpen;
+            }
+        }
+    });
+
     function setDockingStep(container: HTMLElement | null, stepIndex: number, label?: string): void {
         if (!container) return;
         const clamped = Math.max(0, Math.min(2, Number(stepIndex) || 0));

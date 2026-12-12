@@ -439,6 +439,69 @@ declare const inDesktop: boolean | undefined;
 
   // On-demand 1s cooldown countdown tick (only active while visible & cooldown badges exist)
   let cooldownTimer = 0;
+  const pendingBridgeToggleIds = new Set<string>();
+  const OAUTH_POLL_MAX_MS = 10 * 60 * 1000;
+  const LOCAL_SAVE_POLL_MAX_MS = 10 * 60 * 1000;
+
+  function isWindowAwake(): boolean {
+    return !document.hidden && document.documentElement.dataset.windowHidden !== 'true';
+  }
+
+  async function waitWhileAwake(
+    delayMs: number,
+    deadline: number,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return;
+    const sleepMs = Math.min(delayMs, remaining);
+    await new Promise<void>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(signal.reason);
+        return;
+      }
+      const onAbort = (): void => {
+        window.clearTimeout(timer);
+        reject(signal?.reason);
+      };
+      const timer = window.setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, sleepMs);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+    if (isWindowAwake() || Date.now() >= deadline) return;
+    await new Promise<void>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(signal.reason);
+        return;
+      }
+      const cleanup = (): void => {
+        window.clearTimeout(deadlineTimer);
+        document.removeEventListener('visibilitychange', onWake);
+        window.removeEventListener('modelcat-visibility', onWake);
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const onWake = (): void => {
+        if (isWindowAwake()) {
+          cleanup();
+          resolve();
+        }
+      };
+      const onAbort = (): void => {
+        cleanup();
+        reject(signal?.reason);
+      };
+      const left = Math.max(0, deadline - Date.now());
+      const deadlineTimer = window.setTimeout(() => {
+        cleanup();
+        resolve();
+      }, left);
+      document.addEventListener('visibilitychange', onWake);
+      window.addEventListener('modelcat-visibility', onWake);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  }
 
   function stopCooldownTimer(): void {
     if (cooldownTimer) {
@@ -462,6 +525,7 @@ declare const inDesktop: boolean | undefined;
       return;
     }
     if (!isConnectionsHostVisible()) {
+      stopCooldownTimer();
       return;
     }
     const nowSec = Math.floor(Date.now() / 1000);
@@ -1432,8 +1496,9 @@ declare const inDesktop: boolean | undefined;
         const bridgeBtn = button(
           '',
           () => {
-            if (bridgeBtn.dataset.busy === 'true') return;
+            if (pendingBridgeToggleIds.has(connectionId)) return;
             void (async () => {
+              pendingBridgeToggleIds.add(connectionId);
               bridgeBtn.dataset.busy = 'true';
               bridgeBtn.setAttribute('aria-busy', 'true');
               feedback.textContent = '';
@@ -1447,7 +1512,14 @@ declare const inDesktop: boolean | undefined;
                   enabled: nextEnabled,
                 });
                 current.private_bridge_enabled = nextEnabled;
-                syncBridgeToggleDom(bridgeBtn, remoteIdRow, nextEnabled, currentEligible, current);
+                const liveRow = list.querySelector<HTMLElement>(
+                  `.connection-row[data-id="${CSS.escape(connectionId)}"]`
+                );
+                const liveBtn =
+                  liveRow?.querySelector<HTMLButtonElement>('.private-bridge-toggle') ?? bridgeBtn;
+                const liveRemoteRow =
+                  liveRow?.querySelector<HTMLElement>('.connection-remote-id-row') ?? remoteIdRow;
+                syncBridgeToggleDom(liveBtn, liveRemoteRow, nextEnabled, currentEligible, current);
                 signature = JSON.stringify([oauthMarketAllowed, connections]);
                 if (clientConnectDrawer.open) renderClientConnectDrawer();
                 await refreshAsync();
@@ -1463,14 +1535,23 @@ declare const inDesktop: boolean | undefined;
                 feedback.textContent = getErrorMessage(error);
                 feedback.hidden = false;
               } finally {
-                delete bridgeBtn.dataset.busy;
-                bridgeBtn.removeAttribute('aria-busy');
+                pendingBridgeToggleIds.delete(connectionId);
+                const liveBtn =
+                  list.querySelector<HTMLButtonElement>(
+                    `.connection-row[data-id="${CSS.escape(connectionId)}"] .private-bridge-toggle`
+                  ) ?? bridgeBtn;
+                delete liveBtn.dataset.busy;
+                liveBtn.removeAttribute('aria-busy');
               }
             })();
           },
           'link'
         );
         bridgeBtn.className = 'private-bridge-toggle';
+        if (pendingBridgeToggleIds.has(connectionId)) {
+          bridgeBtn.dataset.busy = 'true';
+          bridgeBtn.setAttribute('aria-busy', 'true');
+        }
         syncBridgeToggleDom(
           bridgeBtn,
           remoteIdRow,
@@ -2261,6 +2342,7 @@ declare const inDesktop: boolean | undefined;
 
   drawerCatQuickSave.addEventListener('click', async () => {
     if (!api?.put) return;
+    const sessionSeq = formSessionSeq;
     const gw = drawerCatQuickGateway.value.trim();
     const key = drawerCatQuickKey.value.trim();
     if (!key && !catRelayConfig?.ready) {
@@ -2275,13 +2357,14 @@ declare const inDesktop: boolean | undefined;
       if (key) payload.api_key = key;
       const updated = await api.put<CatRelayConfig>('/api/cat-relay/config', payload);
       catRelayConfig = updated;
+      onCatRelayConfigChangedCb?.({ kind: 'config' });
+      void refreshAsync().catch(() => {});
+      if (sessionSeq !== formSessionSeq) return;
       drawerCatQuickKey.value = '';
       showDrawerCatQuickKey(false);
       syncDrawerCatQuickKeyToggle();
       formError.textContent = '';
       drawerCatQuickOpen = true;
-      onCatRelayConfigChangedCb?.({ kind: 'config' });
-      void refreshAsync().catch(() => {});
 
       if (updated?.ready) {
         const seq = ++catRelayLoadSeq;
@@ -2311,8 +2394,9 @@ declare const inDesktop: boolean | undefined;
             catRelayLoaded = true;
             catRelayLoadedAt = Date.now();
             catRelayLoading = false;
-            renderDrawerCatStatusAndRegions();
+            if (sessionSeq === formSessionSeq) renderDrawerCatStatusAndRegions();
           }
+          if (sessionSeq !== formSessionSeq) return;
           const buyerVerified = Boolean(summary?.configured && (summary.balance_ok || summary.preferences_ok));
           if (buyerVerified) {
             if (probeRes?.ok) {
@@ -2333,8 +2417,9 @@ declare const inDesktop: boolean | undefined;
             catRelayLoaded = true;
             catRelayLoadedAt = Date.now();
             catRelayLoading = false;
-            renderDrawerCatStatusAndRegions();
+            if (sessionSeq === formSessionSeq) renderDrawerCatStatusAndRegions();
           }
+          if (sessionSeq !== formSessionSeq) return;
           if (probeRes?.ok) {
             const count = Array.isArray(probeRes.regions) ? probeRes.regions.length : 0;
             setDrawerCatQuickFeedback('✓ 已保存并验证通过，发现 ' + count + ' 个在线区域', 'ok');
@@ -2352,13 +2437,19 @@ declare const inDesktop: boolean | undefined;
         };
         catRelayLoaded = true;
         catRelayLoadedAt = Date.now();
-        renderDrawerCatStatusAndRegions();
-        setDrawerCatQuickFeedback('已保存网关地址（尚未配置 CAT 鉴权 Key）', 'warn');
+        if (sessionSeq === formSessionSeq) {
+          renderDrawerCatStatusAndRegions();
+          setDrawerCatQuickFeedback('已保存网关地址（尚未配置 CAT 鉴权 Key）', 'warn');
+        }
       }
     } catch (error) {
-      setDrawerCatQuickFeedback('保存失败：' + getErrorMessage(error), 'error');
+      if (sessionSeq === formSessionSeq) {
+        setDrawerCatQuickFeedback('保存失败：' + getErrorMessage(error), 'error');
+      }
     } finally {
-      drawerCatQuickSave.disabled = false;
+      if (sessionSeq === formSessionSeq) {
+        drawerCatQuickSave.disabled = false;
+      }
     }
   });
 
@@ -3180,17 +3271,28 @@ declare const inDesktop: boolean | undefined;
         if (attempt === antigravityAttempt) formError.textContent = getErrorMessage(error);
       }
 
+      const pollDeadline = Date.now() + OAUTH_POLL_MAX_MS;
+      let netFailures = 0;
       while (attempt === antigravityAttempt) {
-        await new Promise<void>((resolve) => window.setTimeout(resolve, 1500));
+        if (Date.now() >= pollDeadline) {
+          throw new Error('授权等待已超时，请重新发起授权');
+        }
+        const waitMs = netFailures > 0 ? Math.min(15000, 1500 * Math.pow(2, netFailures - 1)) : 1500;
+        await waitWhileAwake(waitMs, pollDeadline);
         if (attempt !== antigravityAttempt) return;
+        if (Date.now() >= pollDeadline) {
+          throw new Error('授权等待已超时，请重新发起授权');
+        }
         let result: AntigravityPollResult;
         try {
           result = await api<AntigravityPollResult>(
             '/api/connections/antigravity/' + flow.id + '/poll',
             {}
           );
+          netFailures = 0;
         } catch (error) {
           if (!(error instanceof TypeError)) throw error;
+          netFailures += 1;
           if (attempt === antigravityAttempt) {
             formError.textContent = '节点连接中断，正在重试检查回调…';
           }
@@ -3316,19 +3418,32 @@ declare const inDesktop: boolean | undefined;
       } catch (error) {
         if (attempt === deviceAttempt) formError.textContent = getErrorMessage(error);
       }
+      const pollDeadline = Date.now() + OAUTH_POLL_MAX_MS;
+      const baseIntervalMs = Math.max(1500, (flow.interval || 2) * 1000);
+      let netFailures = 0;
       while (attempt === deviceAttempt) {
-        await new Promise<void>((resolve) =>
-          window.setTimeout(resolve, (flow.interval || 2) * 1000)
-        );
+        if (Date.now() >= pollDeadline) {
+          throw new Error('授权等待已超时，请重新发起授权');
+        }
+        const waitMs =
+          netFailures > 0
+            ? Math.min(15000, baseIntervalMs * Math.pow(2, netFailures - 1))
+            : baseIntervalMs;
+        await waitWhileAwake(waitMs, pollDeadline);
         if (attempt !== deviceAttempt) return;
+        if (Date.now() >= pollDeadline) {
+          throw new Error('授权等待已超时，请重新发起授权');
+        }
         let connection: CodexPollResult;
         try {
           connection = await api<CodexPollResult>(
             '/api/connections/codex/' + flow.id + '/poll',
             {}
           );
+          netFailures = 0;
         } catch (error) {
           if (!(error instanceof TypeError)) throw error;
+          netFailures += 1;
           if (attempt === deviceAttempt) {
             formError.textContent = '节点连接中断，正在重试查询授权结果…';
           }
@@ -4217,9 +4332,14 @@ declare const inDesktop: boolean | undefined;
     const { signal } = controller;
     stopWaiting.onclick = () => controller.abort();
     let probe = false;
+    let probeAttempt = 0;
+    const deadline = Date.now() + LOCAL_SAVE_POLL_MAX_MS;
     try {
       for (;;) {
         if (signal.aborted || sessionSeq !== formSessionSeq) return null;
+        if (probe && Date.now() >= deadline) {
+          throw new Error('等待本地服务超时，请确认服务已启动后重试');
+        }
         try {
           if (!probe) {
             const saved = await api<ExtendedConnectionItem>(endpoint, payload, signal);
@@ -4231,24 +4351,20 @@ declare const inDesktop: boolean | undefined;
           if (sessionSeq !== formSessionSeq) return null;
           waitNotice.hidden = true;
           probe = false;
+          probeAttempt = 0;
         } catch (error) {
           if (signal.aborted || sessionSeq !== formSessionSeq || isAbortError(error)) return null;
           const apiErr = asApiError(error);
           if (!isInDesktop() || apiErr.code !== 'local_service_unreachable') throw error;
           probe = true;
+          probeAttempt += 1;
+          if (Date.now() >= deadline) {
+            throw new Error('等待本地服务超时，请确认服务已启动后重试');
+          }
           waitNotice.hidden = false;
           stopWaiting.disabled = false;
-          await new Promise<void>((resolve, reject) => {
-            const cancel = (): void => {
-              window.clearTimeout(timer);
-              reject(signal.reason);
-            };
-            const timer = window.setTimeout(() => {
-              signal.removeEventListener('abort', cancel);
-              resolve();
-            }, 2000);
-            signal.addEventListener('abort', cancel, { once: true });
-          });
+          const backoffMs = Math.min(15000, Math.round(2000 * Math.pow(1.5, Math.min(probeAttempt - 1, 6))));
+          await waitWhileAwake(backoffMs, deadline, signal);
         }
       }
     } catch (error) {
@@ -5741,6 +5857,9 @@ declare const inDesktop: boolean | undefined;
       tickCooldownBadges();
       syncCooldownTimer();
       void autoRefreshCatPlatformConnections(opts);
+    },
+    onHide(): void {
+      stopCooldownTimer();
     },
     showSource,
     openAdd,

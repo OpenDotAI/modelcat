@@ -1871,28 +1871,40 @@
         projectDirInput.focus();
         return;
       }
+      const launchSnapshot = {
+        tool: activeTool,
+        label: toolLabel(),
+        model: modelSelect.value || "",
+        allowEmptyAuto: allowEmptyAutoModel,
+        terminal: selectedTerminal,
+        embedded: isEmbeddedTerminalSelected(),
+        embeddedProxy: Boolean(embeddedProxyToggle?.checked),
+        crossPoolAuto: isCrossPoolAutoEffective(),
+        endpoint: endpointBase(),
+        payload: buildPayload()
+      };
       launching = true;
       updateActionButtons();
-      if (isEmbeddedTerminalSelected()) {
-        setStatus("正在内置终端中启动 " + toolLabel() + "…");
+      if (launchSnapshot.embedded) {
+        setStatus("正在内置终端中启动 " + launchSnapshot.label + "…");
         try {
           const session = await api("/api/terminal/sessions", {
-            tool: activeTool,
+            tool: launchSnapshot.tool,
             cwd: dir,
-            model_id: modelSelect.value || null,
-            cross_pool_auto: isCrossPoolAutoEffective(),
-            proxy_enabled: Boolean(embeddedProxyToggle?.checked),
+            model_id: launchSnapshot.model || null,
+            cross_pool_auto: launchSnapshot.crossPoolAuto,
+            proxy_enabled: launchSnapshot.embeddedProxy,
             cols: 120,
             rows: 36
           });
           rememberRecentDir(dir);
           persistLauncherPrefs({
-            tool: activeTool,
-            model: modelSelect.value || (allowEmptyAutoModel ? AUTO_MODEL_SENTINEL : ""),
-            last_tool: activeTool,
-            embedded_proxy: Boolean(embeddedProxyToggle?.checked)
+            tool: launchSnapshot.tool,
+            model: launchSnapshot.model || (launchSnapshot.allowEmptyAuto ? AUTO_MODEL_SENTINEL : ""),
+            last_tool: launchSnapshot.tool,
+            embedded_proxy: launchSnapshot.embeddedProxy
           });
-          const msg = "已在内置终端中启动 " + toolLabel();
+          const msg = "已在内置终端中启动 " + launchSnapshot.label;
           setStatus(msg, "ok");
           callbacks.openEmbeddedTerminal?.(session);
         } catch (error) {
@@ -1916,17 +1928,17 @@
         }
         return;
       }
-      setStatus("正在向 " + terminalDisplayName() + " 发送 " + toolLabel() + " 启动命令…");
+      setStatus("正在向 " + terminalDisplayName(launchSnapshot.terminal) + " 发送 " + launchSnapshot.label + " 启动命令…");
       try {
-        const result = await api(endpointBase() + "/launch", buildPayload());
+        const result = await api(launchSnapshot.endpoint + "/launch", launchSnapshot.payload);
         rememberRecentDir(dir);
         persistLauncherPrefs({
-          tool: activeTool,
-          model: modelSelect.value || (allowEmptyAutoModel ? AUTO_MODEL_SENTINEL : ""),
-          last_tool: activeTool
+          tool: launchSnapshot.tool,
+          model: launchSnapshot.model || (launchSnapshot.allowEmptyAuto ? AUTO_MODEL_SENTINEL : ""),
+          last_tool: launchSnapshot.tool
         });
-        const termName = terminalDisplayName(result?.terminal || selectedTerminal) || "终端";
-        const msg = "已向 " + termName + " 发送 " + toolLabel() + " 启动命令";
+        const termName = terminalDisplayName(result?.terminal || launchSnapshot.terminal) || "终端";
+        const msg = "已向 " + termName + " 发送 " + launchSnapshot.label + " 启动命令";
         setStatus(msg, "ok");
         notify(msg);
       } catch (error) {

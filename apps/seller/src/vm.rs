@@ -557,9 +557,18 @@ fi
     }
 }
 
-pub async fn monitor_workspace(app: tauri::AppHandle) {
+pub async fn monitor_workspace(
+    app: tauri::AppHandle,
+    mut visible_rx: tokio::sync::watch::Receiver<bool>,
+) {
     let state = app.state::<Arc<VmState>>().inner().clone();
     while let Some(window) = app.get_webview_window("main") {
+        if !*visible_rx.borrow() {
+            if visible_rx.changed().await.is_err() {
+                break;
+            }
+            continue;
+        }
         let driver = state.workspace.try_lock().ok().and_then(|workspace| {
             workspace.as_ref().map(|workspace| workspace.driver.clone())
         });
@@ -575,7 +584,14 @@ pub async fn monitor_workspace(app: tauri::AppHandle) {
                 ));
             }
         }
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+            changed = visible_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+            }
+        }
     }
 }
 

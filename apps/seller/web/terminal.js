@@ -20,13 +20,10 @@
     const tabBarEl = byId("term-tabbar");
     const tabListEl = byId("term-tab-list");
     const newShellBtn = byId("term-new-shell");
-    const shellProxyToggle = byId("term-shell-proxy-toggle");
-    const shellProxyWrap = byId("term-shell-proxy-wrap");
     const infoBarEl = byId("term-infobar");
     const infoCwdEl = byId("term-info-cwd");
     const infoModelEl = byId("term-info-model");
     const infoProxyBadgeEl = byId("term-info-proxy-badge");
-    const infoProxyNoteEl = byId("term-info-proxy-note");
     const restartBtn = byId("term-action-restart");
     const clearBtn = byId("term-action-clear");
     const closeBtn = byId("term-action-close");
@@ -45,7 +42,7 @@
     let activeSessionId = null;
     let sessionsOrder = [];
     const tabs = /* @__PURE__ */ new Map();
-    let proxyStatus = null;
+    let sessionListSeq = 0;
     let creatingShell = false;
     let remoteMode = false;
     let resizeDebounceTimer = 0;
@@ -326,7 +323,10 @@
         ws: null,
         connecting: false,
         hasConnectedOnce: false,
+        suspended: false,
+        disconnected: false,
         reconnectTimer: 0,
+        stableOpenTimer: 0,
         reconnectAttempts: 0,
         pendingInput: [],
         pendingInputBytes: 0,
@@ -356,40 +356,110 @@
         });
       }
       tabs.set(session.id, entry);
-      void connectTabWs(entry);
+      if (shouldStreamTab(entry)) {
+        void connectTabWs(entry);
+      }
       return entry;
     }
+    function shouldStreamTab(tab) {
+      return Boolean(
+        tab && !tab.disposed && !remoteMode && tab.session.status === "running" && isPageVisible && isWindowVisible() && activeSessionId === tab.id
+      );
+    }
+    function showReconnectBanner(tab) {
+      if (!statusBannerEl || activeSessionId !== tab.id || !isPageVisible) return;
+      window.clearTimeout(bannerTimer);
+      statusBannerEl.replaceChildren();
+      statusBannerEl.hidden = false;
+      statusBannerEl.dataset.tone = "error";
+      statusBannerEl.append(document.createTextNode("终端连接已中断"));
+      const retryBtn = document.createElement("button");
+      retryBtn.type = "button";
+      retryBtn.className = "egress-inline-link";
+      retryBtn.textContent = "重新连接";
+      retryBtn.addEventListener("click", () => {
+        if (tab.disposed || tab.session.status !== "running") return;
+        tab.reconnectAttempts = 0;
+        tab.disconnected = false;
+        tab.suspended = false;
+        setBanner("");
+        void connectTabWs(tab);
+      });
+      statusBannerEl.append(" ", retryBtn);
+    }
+    function suspendTabWs(tab) {
+      window.clearTimeout(tab.reconnectTimer);
+      tab.reconnectTimer = 0;
+      window.clearTimeout(tab.stableOpenTimer);
+      tab.stableOpenTimer = 0;
+      tab.suspended = true;
+      if (tab.ws) {
+        const ws = tab.ws;
+        tab.ws = null;
+        try {
+          ws.close();
+        } catch {
+        }
+      }
+    }
+    function syncTabStreams() {
+      for (const tab of tabs.values()) {
+        if (shouldStreamTab(tab)) {
+          tab.suspended = false;
+          if (tab.disconnected) {
+            showReconnectBanner(tab);
+          } else if (!tab.ws && !tab.connecting && !tab.reconnectTimer) {
+            void connectTabWs(tab);
+          }
+        } else if (tab.ws || tab.reconnectTimer || tab.stableOpenTimer) {
+          suspendTabWs(tab);
+        }
+      }
+    }
     function scheduleReconnect(tab) {
-      if (!tab || tab.disposed || tab.session.status !== "running") return;
-      if (tab.reconnectTimer || tab.reconnectAttempts >= 5) return;
+      if (!tab || tab.disposed || tab.suspended || tab.session.status !== "running") return;
+      if (!shouldStreamTab(tab)) {
+        tab.suspended = true;
+        return;
+      }
+      if (tab.reconnectTimer) return;
+      if (tab.reconnectAttempts >= 5) {
+        tab.disconnected = true;
+        showReconnectBanner(tab);
+        return;
+      }
       tab.reconnectAttempts += 1;
       const delay = Math.min(4e3, 350 * Math.pow(2, tab.reconnectAttempts - 1));
       tab.reconnectTimer = window.setTimeout(() => {
         tab.reconnectTimer = 0;
+        if (!shouldStreamTab(tab) || tab.disconnected) return;
         void connectTabWs(tab);
       }, delay);
     }
     async function connectTabWs(tab) {
-      if (!api || tab.disposed || tab.connecting || remoteMode) return;
+      if (!api || tab.disposed || tab.connecting || !shouldStreamTab(tab)) return;
       if (tab.ws && (tab.ws.readyState === WebSocket.OPEN || tab.ws.readyState === WebSocket.CONNECTING)) {
         return;
       }
       window.clearTimeout(tab.reconnectTimer);
       tab.reconnectTimer = 0;
+      window.clearTimeout(tab.stableOpenTimer);
+      tab.stableOpenTimer = 0;
+      tab.suspended = false;
       tab.connecting = true;
       try {
         const ticketResp = await api(
           `/api/terminal/sessions/${encodeURIComponent(tab.id)}/ticket`,
           {}
         );
-        if (tab.disposed) return;
+        if (tab.disposed || !shouldStreamTab(tab)) return;
         const ticket = ticketResp?.ticket;
         if (!ticket) throw new Error("未能获取终端连接凭据");
         const ws = new WebSocket(wsUrlForSession(tab.id, ticket));
         ws.binaryType = "arraybuffer";
         tab.ws = ws;
         ws.addEventListener("open", () => {
-          if (tab.disposed) {
+          if (tab.disposed || !shouldStreamTab(tab) || tab.ws !== ws) {
             ws.close();
             return;
           }
@@ -397,25 +467,37 @@
             tab.term.reset();
           }
           tab.hasConnectedOnce = true;
-          tab.reconnectAttempts = 0;
+          tab.disconnected = false;
           tab.pendingInputOverflow = false;
+          if (statusBannerEl?.dataset.tone === "error" && statusBannerEl.textContent?.includes("终端连接已中断")) {
+            setBanner("");
+          }
+          window.clearTimeout(tab.stableOpenTimer);
+          tab.stableOpenTimer = window.setTimeout(() => {
+            tab.stableOpenTimer = 0;
+            if (!tab.disposed && tab.ws === ws && ws.readyState === WebSocket.OPEN) {
+              tab.reconnectAttempts = 0;
+            }
+          }, 4e3);
           flushPendingInput(tab);
           if (isPageVisible && activeSessionId === tab.id) {
             fitTab(tab, true);
           }
         });
         ws.addEventListener("message", (event) => {
-          if (tab.disposed) return;
+          if (tab.disposed || tab.ws !== ws) return;
           if (event.data instanceof ArrayBuffer) {
             const bytes = new Uint8Array(event.data);
             if (bytes.length > 0) {
-              tab.term?.write(bytes);
-              if (!isPageVisible || activeSessionId !== tab.id) {
+              if (isPageVisible && isWindowVisible() && activeSessionId === tab.id) {
+                tab.term?.write(bytes);
+              } else {
                 if (!tab.unread) {
                   tab.unread = true;
                   renderTabBar();
                   emitBadgeUpdate();
                 }
+                suspendTabWs(tab);
               }
             }
             return;
@@ -438,7 +520,7 @@
               tab.session.exit_code = msg.code ?? null;
               const codeLabel = msg.code == null ? "未知" : String(msg.code);
               tab.term?.write(`\r
-\x1B[90m[进程已退出 · 退出码 ${codeLabel}]\x1B[0m\r
+\x1B[90m[进程已退出 退出码 ${codeLabel}]\x1B[0m\r
 `);
               renderTabBar();
               if (activeSessionId === tab.id) renderInfoBar();
@@ -448,13 +530,15 @@
           }
         });
         ws.addEventListener("close", () => {
+          window.clearTimeout(tab.stableOpenTimer);
+          tab.stableOpenTimer = 0;
           if (tab.ws === ws) tab.ws = null;
-          if (tab.disposed) return;
+          if (tab.disposed || tab.suspended) return;
           scheduleReconnect(tab);
         });
       } catch (err) {
         const errInfo = asApiError(err);
-        if (!tab.disposed && errInfo.status !== 404 && errInfo.status !== 403) {
+        if (!tab.disposed && !tab.suspended && errInfo.status !== 404 && errInfo.status !== 403) {
           setBanner("终端连接失败，正在重试：" + errorMessage(err), "error");
           scheduleReconnect(tab);
         }
@@ -467,6 +551,7 @@
       if (!tab) return;
       tab.disposed = true;
       window.clearTimeout(tab.reconnectTimer);
+      window.clearTimeout(tab.stableOpenTimer);
       if (tab.ws) {
         try {
           tab.ws.close();
@@ -505,10 +590,12 @@
       scrollActiveTabIntoView();
       emitBadgeUpdate();
       const active = activeSessionId ? tabs.get(activeSessionId) : null;
+      syncTabStreams();
       if (active && isPageVisible) {
-        if (active.session.status === "running" && !active.ws && !active.connecting && !active.reconnectTimer) {
-          active.reconnectAttempts = 0;
-          void connectTabWs(active);
+        if (active.disconnected) {
+          showReconnectBanner(active);
+        } else if (statusBannerEl?.dataset.tone === "error" && statusBannerEl.textContent?.includes("终端连接已中断")) {
+          setBanner("");
         }
         requestAnimationFrame(() => {
           scrollActiveTabIntoView();
@@ -698,33 +785,13 @@ ${s.cwd || ""}`;
           infoProxyBadgeEl.title = "仅 AI 模型请求经 ModelCat 走固定出口，其他命令直连本机网络";
         }
       }
-      if (infoProxyNoteEl) {
-        infoProxyNoteEl.hidden = true;
-      }
-    }
-    function renderShellProxyHint() {
-      if (!shellProxyWrap || !shellProxyToggle) return;
-      if (!proxyStatus) {
-        shellProxyWrap.title = "开启后为新建 Shell 注入本地固定出口代理环境变量";
-        return;
-      }
-      shellProxyWrap.dataset.available = String(Boolean(proxyStatus.available));
-      shellProxyWrap.title = proxyStatus.note || "";
-    }
-    async function refreshProxyStatus() {
-      if (!api || !shellProxyWrap && !shellProxyToggle) return null;
-      try {
-        proxyStatus = await api("/api/terminal/proxy-status");
-        renderShellProxyHint();
-        return proxyStatus;
-      } catch {
-        return null;
-      }
     }
     async function syncSessionsFromServer() {
       if (!api || remoteMode) return;
+      const seq = ++sessionListSeq;
       try {
         const data = await api("/api/terminal/sessions");
+        if (seq !== sessionListSeq) return;
         const list = Array.isArray(data?.sessions) ? data.sessions : [];
         const seen = /* @__PURE__ */ new Set();
         const nextOrder = [];
@@ -732,11 +799,7 @@ ${s.cwd || ""}`;
           if (!s?.id) continue;
           seen.add(s.id);
           nextOrder.push(s.id);
-          const tab = ensureTab(s);
-          if (s.status === "running" && !tab.ws && !tab.connecting && !tab.reconnectTimer) {
-            tab.reconnectAttempts = 0;
-            void connectTabWs(tab);
-          }
+          ensureTab(s);
         }
         for (const id of [...tabs.keys()]) {
           if (!seen.has(id)) {
@@ -760,11 +823,10 @@ ${s.cwd || ""}`;
       try {
         const activeTab = activeSessionId ? tabs.get(activeSessionId) : null;
         const preferredCwd = activeTab?.session?.cwd || null;
-        const proxyEnabled = Boolean(shellProxyToggle?.checked);
         const session = await api("/api/terminal/sessions", {
           tool: "shell",
           cwd: preferredCwd,
-          proxy_enabled: proxyEnabled,
+          proxy_enabled: false,
           cols: 120,
           rows: 36
         });
@@ -782,16 +844,20 @@ ${s.cwd || ""}`;
     }
     function attachSession(session) {
       if (!session?.id) return;
+      sessionListSeq++;
       const termSession = session;
       if (!sessionsOrder.includes(termSession.id)) {
         sessionsOrder.push(termSession.id);
       }
       const tab = ensureTab(termSession);
       tab.unread = false;
+      tab.disconnected = false;
+      tab.reconnectAttempts = 0;
       selectSession(termSession.id, true);
     }
     async function closeSession(id) {
       if (!api || !id) return;
+      sessionListSeq++;
       const idx = sessionsOrder.indexOf(id);
       try {
         await api.delete(`/api/terminal/sessions/${encodeURIComponent(id)}`);
@@ -804,6 +870,7 @@ ${s.cwd || ""}`;
           return;
         }
       }
+      sessionListSeq++;
       disposeTab(id);
       sessionsOrder = sessionsOrder.filter((sid) => sid !== id);
       if (activeSessionId === id) {
@@ -816,6 +883,7 @@ ${s.cwd || ""}`;
       if (!api || !activeSessionId) return;
       const tab = tabs.get(activeSessionId);
       if (!tab) return;
+      sessionListSeq++;
       const s = tab.session;
       const oldId = tab.id;
       if (restartBtn) restartBtn.disabled = true;
@@ -841,6 +909,7 @@ ${s.cwd || ""}`;
             setBanner("已启动新会话，但关闭旧会话失败：" + errorMessage(delErr), "error");
           }
         }
+        sessionListSeq++;
         if (oldDeleted) {
           disposeTab(oldId);
           const idx = sessionsOrder.indexOf(oldId);
@@ -851,6 +920,8 @@ ${s.cwd || ""}`;
         }
         const nextTab = ensureTab(created);
         nextTab.unread = false;
+        nextTab.disconnected = false;
+        nextTab.reconnectAttempts = 0;
         selectSession(created.id, true);
       } catch (err) {
         const errInfo = asApiError(err);
@@ -909,8 +980,12 @@ ${s.cwd || ""}`;
         }, 12e3);
       }
     }
-    document.addEventListener("visibilitychange", syncPolling);
-    window.addEventListener("modelcat-visibility", syncPolling);
+    function handleVisibilityChange() {
+      syncPolling();
+      syncTabStreams();
+    }
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("modelcat-visibility", handleVisibilityChange);
     function syncRemoteUi() {
       if (newShellBtn) newShellBtn.disabled = remoteMode || creatingShell;
       if (emptyNewShellBtn) emptyNewShellBtn.disabled = remoteMode || creatingShell;
@@ -926,7 +1001,6 @@ ${s.cwd || ""}`;
         syncPolling();
         if (!remoteMode) {
           void syncSessionsFromServer();
-          void refreshProxyStatus();
         }
       },
       setRemoteMode(isRemote) {
@@ -934,9 +1008,9 @@ ${s.cwd || ""}`;
         if (next === remoteMode) return;
         remoteMode = next;
         syncRemoteUi();
+        syncTabStreams();
       },
       attachSession,
-      refreshProxyStatus,
       applyTheme: applyThemeToAll,
       sync: syncSessionsFromServer,
       onShow() {
@@ -944,7 +1018,7 @@ ${s.cwd || ""}`;
         syncPolling();
         syncRemoteUi();
         if (remoteMode) return;
-        void refreshProxyStatus();
+        syncTabStreams();
         const currentTab = activeSessionId ? tabs.get(activeSessionId) : null;
         if (currentTab) {
           requestAnimationFrame(() => fitTab(currentTab, true));
@@ -956,6 +1030,7 @@ ${s.cwd || ""}`;
       onHide() {
         isPageVisible = false;
         syncPolling();
+        syncTabStreams();
       }
     };
   }
