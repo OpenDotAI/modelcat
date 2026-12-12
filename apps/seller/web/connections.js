@@ -1712,11 +1712,17 @@
           );
           bridgeBtn.className = "private-bridge-toggle";
           bridgeBtn.setAttribute("aria-pressed", String(bridgeOn));
+          bridgeBtn.removeAttribute("title");
+          bridgeBtn.dataset.tooltipAlign = "end";
           if (!bridgeEligible && !bridgeOn) {
             bridgeBtn.disabled = true;
-            bridgeBtn.title = connection.private_bridge_ineligible_reason || "此连接指向防回环受限地址，暂不支持开启远程访问";
+            const tip = connection.private_bridge_ineligible_reason || "此连接指向防回环受限地址，暂不支持开启远程访问";
+            bridgeBtn.dataset.tooltip = tip;
+            bridgeBtn.setAttribute("aria-label", "远程受限：" + tip);
           } else {
-            bridgeBtn.title = bridgeOn ? "已映射到你的 CAT 账号，可在其他设备通过下方远程调用 ID 使用本连接，不扣余额；点击关闭" : "开启后可在其他设备通过你的 CAT 账号远程调用本连接，不扣余额";
+            const tip = bridgeOn ? "已映射到你的 CAT 账号，可在其他设备通过下方远程调用 ID 使用本连接，不扣余额；点击关闭" : "开启后可在其他设备通过你的 CAT 账号远程调用本连接，不扣余额";
+            bridgeBtn.dataset.tooltip = tip;
+            bridgeBtn.setAttribute("aria-label", (bridgeOn ? "远程已开：" : "开放远程：") + tip);
           }
           toolbar.append(bridgeBtn);
         }
@@ -2004,11 +2010,13 @@
     let claudeAttempt = null;
     let openCatRelaySettingsCb = null;
     let onCatRelayConfigChangedCb = null;
+    const CAT_RELAY_REGIONS_TTL_MS = 6e4;
     let catRelayConfig = null;
     let catRelayRegions = null;
     let catRelayLoading = false;
     let catRelayLoadSeq = 0;
     let catRelayLoaded = false;
+    let catRelayLoadedAt = 0;
     let drawerSavedCatRegion = "";
     let drawerSavedCatGatewayUrl = "";
     let drawerSavedCatAccountSlot = "";
@@ -2020,14 +2028,27 @@
     let policyUserExpanded = false;
     let egressModeUserTouched = false;
     let catRelayPrefetched = false;
+    let catRelayPrefetchPromise = null;
+    let catRelayUpgradeOnPrefetch = false;
+    function isCatRelayCacheFresh() {
+      return catRelayLoaded && Boolean(catRelayRegions?.ok) && catRelayLoadedAt > 0 && Date.now() - catRelayLoadedAt < CAT_RELAY_REGIONS_TTL_MS;
+    }
     function syncPolicyCompactState() {
       if (!policyCompactBar || !policyCardBody || !networkPolicyBox) return;
       const mode = egressModeSelect.value;
       const selectedRegionId = catRegionSelect.value.trim().toLowerCase();
       const regionLabel = selectedRegionId ? formatCatRegion(selectedRegionId) : "";
-      const canCollapse = !editing && !networkPolicyBox.hidden && mode === "cat_relay" && Boolean(catRelayConfig?.ready) && Boolean(catRelayRegions?.ok) && Boolean(selectedRegionId) && !drawerCatQuickOpen;
+      const baseEligible = !editing && !networkPolicyBox.hidden && mode === "cat_relay" && Boolean(catRelayConfig?.ready) && !drawerCatQuickOpen;
+      const hasResolvedRegion = Boolean(catRelayRegions?.ok) && Boolean(selectedRegionId);
+      const canCollapse = baseEligible && (hasResolvedRegion || catRelayLoading);
       if (policyCompactSummary) {
-        policyCompactSummary.textContent = "网络出口：CAT 托管" + (regionLabel ? "（" + regionLabel + "）" : "");
+        if (hasResolvedRegion) {
+          policyCompactSummary.textContent = "网络出口：CAT 托管" + (regionLabel ? "（" + regionLabel + "）" : "");
+        } else if (catRelayLoading) {
+          policyCompactSummary.textContent = "网络出口：CAT 托管（正在读取区域…）";
+        } else {
+          policyCompactSummary.textContent = "网络出口：CAT 托管" + (regionLabel ? "（" + regionLabel + "）" : "");
+        }
       }
       const collapsed = canCollapse && !policyUserExpanded;
       policyCompactBar.hidden = !collapsed;
@@ -2050,14 +2071,88 @@
     }
     async function prefetchCatRelayReady(upgradeAddForm = false) {
       if (!api) return;
-      try {
-        const cfg = await api("/api/cat-relay/config");
-        catRelayConfig = cfg;
-        catRelayPrefetched = true;
-        if (upgradeAddForm && !editing && wizard.open && (drawerCategory === "agy" || drawerCategory === "codex" || drawerCategory === "claude") && !egressModeUserTouched && cfg?.ready && egressModeSelect.value === "inherit_workspace") {
-          setEgressMode("cat_relay");
+      if (upgradeAddForm) catRelayUpgradeOnPrefetch = true;
+      if (catRelayPrefetchPromise) return catRelayPrefetchPromise;
+      const runPrefetch = (async () => {
+        const startSeq = catRelayLoadSeq;
+        try {
+          const cfg = await api("/api/cat-relay/config");
+          if (startSeq !== catRelayLoadSeq) return;
+          catRelayConfig = cfg;
+          catRelayPrefetched = true;
+          const wantUpgrade = upgradeAddForm || catRelayUpgradeOnPrefetch;
+          catRelayUpgradeOnPrefetch = false;
+          const shouldUpgrade = wantUpgrade && !editing && wizard.open && (drawerCategory === "agy" || drawerCategory === "codex" || drawerCategory === "claude") && !egressModeUserTouched && Boolean(cfg?.ready) && egressModeSelect.value === "inherit_workspace";
+          if (cfg?.ready) {
+            const hasValidCache = catRelayLoaded && Boolean(catRelayRegions?.ok);
+            if (isCatRelayCacheFresh()) {
+              if (shouldUpgrade) {
+                setEgressMode("cat_relay");
+              } else if (wizard.open && egressModeSelect.value === "cat_relay") {
+                renderDrawerCatStatusAndRegions();
+              }
+              return;
+            }
+            const seq = ++catRelayLoadSeq;
+            const silentPrefetch = hasValidCache;
+            if (!silentPrefetch) {
+              catRelayLoading = true;
+            }
+            if (shouldUpgrade) {
+              setEgressMode("cat_relay");
+            } else if (wizard.open && egressModeSelect.value === "cat_relay") {
+              renderDrawerCatStatusAndRegions();
+            }
+            try {
+              const res = await api("/api/cat-relay/regions");
+              if (seq !== catRelayLoadSeq) return;
+              catRelayRegions = res;
+              catRelayLoaded = true;
+              catRelayLoadedAt = Date.now();
+            } catch (error) {
+              if (seq !== catRelayLoadSeq) return;
+              if (!silentPrefetch) {
+                catRelayRegions = {
+                  ok: false,
+                  configured: Boolean(catRelayConfig?.ready),
+                  regions: [],
+                  error: getErrorMessage(error)
+                };
+              }
+            } finally {
+              if (seq === catRelayLoadSeq) {
+                if (!silentPrefetch) {
+                  catRelayLoading = false;
+                }
+                if (wizard.open && egressModeSelect.value === "cat_relay") {
+                  renderDrawerCatStatusAndRegions();
+                }
+              }
+            }
+          } else {
+            const seq = ++catRelayLoadSeq;
+            catRelayRegions = {
+              ok: false,
+              configured: false,
+              regions: [],
+              error: "尚未配置全局 CAT 凭据"
+            };
+            catRelayLoaded = true;
+            catRelayLoadedAt = Date.now();
+            if (seq === catRelayLoadSeq && wizard.open && egressModeSelect.value === "cat_relay") {
+              renderDrawerCatStatusAndRegions();
+            }
+          }
+        } catch {
         }
-      } catch {
+      })();
+      catRelayPrefetchPromise = runPrefetch;
+      try {
+        await runPrefetch;
+      } finally {
+        if (catRelayPrefetchPromise === runPrefetch) {
+          catRelayPrefetchPromise = null;
+        }
       }
     }
     function setDrawerCatQuickFeedback(text, tone = "") {
@@ -2226,20 +2321,34 @@
       }
       syncPolicyCompactState();
     }
-    async function loadDrawerCatRelay(force = false) {
+    async function loadDrawerCatRelay(force = false, silent = false) {
       if (!api) return;
-      if (catRelayLoading && !force) return;
-      if (catRelayLoaded && !force) {
-        renderDrawerCatStatusAndRegions();
-        return;
+      const hasValidCache = catRelayLoaded && Boolean(catRelayRegions?.ok);
+      if (!force) {
+        if (catRelayLoading) {
+          renderDrawerCatStatusAndRegions();
+          return;
+        }
+        if (hasValidCache) {
+          renderDrawerCatStatusAndRegions();
+          if (!isCatRelayCacheFresh()) {
+            void loadDrawerCatRelay(true, true);
+          }
+          return;
+        }
       }
+      if (silent && catRelayLoading) return;
+      const effectiveSilent = Boolean(silent && hasValidCache);
       const seq = ++catRelayLoadSeq;
-      catRelayLoading = true;
-      renderDrawerCatStatusAndRegions();
+      if (!effectiveSilent) {
+        catRelayLoading = true;
+        renderDrawerCatStatusAndRegions();
+      }
       try {
         const cfg = await api("/api/cat-relay/config");
         if (seq !== catRelayLoadSeq) return;
         catRelayConfig = cfg;
+        catRelayPrefetched = true;
         if (cfg?.ready) {
           const res = await api("/api/cat-relay/regions");
           if (seq !== catRelayLoadSeq) return;
@@ -2253,18 +2362,25 @@
           };
         }
         catRelayLoaded = true;
+        catRelayLoadedAt = Date.now();
       } catch (error) {
         if (seq !== catRelayLoadSeq) return;
-        catRelayRegions = {
-          ok: false,
-          configured: Boolean(catRelayConfig?.ready),
-          regions: [],
-          error: getErrorMessage(error)
-        };
+        if (!effectiveSilent) {
+          catRelayRegions = {
+            ok: false,
+            configured: Boolean(catRelayConfig?.ready),
+            regions: [],
+            error: getErrorMessage(error)
+          };
+        }
       } finally {
         if (seq === catRelayLoadSeq) {
-          catRelayLoading = false;
-          renderDrawerCatStatusAndRegions();
+          if (!effectiveSilent) {
+            catRelayLoading = false;
+          }
+          if (!effectiveSilent || wizard.open && egressModeSelect.value === "cat_relay") {
+            renderDrawerCatStatusAndRegions();
+          }
         }
       }
     }
@@ -2274,7 +2390,8 @@
       syncPolicyCompactState();
     });
     drawerCatRefreshBtn.addEventListener("click", () => {
-      void loadDrawerCatRelay(true);
+      policyUserExpanded = true;
+      void loadDrawerCatRelay(true, false);
     });
     drawerCatQuickToggle.addEventListener("click", () => {
       drawerCatQuickOpen = !drawerCatQuickOpen;
@@ -2332,6 +2449,7 @@
             if (seq === catRelayLoadSeq) {
               catRelayRegions = probeRes;
               catRelayLoaded = true;
+              catRelayLoadedAt = Date.now();
               catRelayLoading = false;
               renderDrawerCatStatusAndRegions();
             }
@@ -2353,6 +2471,7 @@
             if (seq === catRelayLoadSeq) {
               catRelayRegions = probeRes;
               catRelayLoaded = true;
+              catRelayLoadedAt = Date.now();
               catRelayLoading = false;
               renderDrawerCatStatusAndRegions();
             }
@@ -2372,6 +2491,7 @@
             error: "尚未配置全局 CAT 凭据"
           };
           catRelayLoaded = true;
+          catRelayLoadedAt = Date.now();
           renderDrawerCatStatusAndRegions();
           setDrawerCatQuickFeedback("已保存网关地址（尚未配置 CAT 鉴权 Key）", "warn");
         }
@@ -2409,7 +2529,15 @@
       proxyUrlInput.setCustomValidity("");
       strictLockRow.hidden = !dedicated;
       if (showBox && isCatRelay) {
-        void loadDrawerCatRelay(false);
+        if (catRelayLoaded && catRelayRegions?.ok) {
+          renderDrawerCatStatusAndRegions();
+          if (!isCatRelayCacheFresh()) {
+            void loadDrawerCatRelay(true, true);
+          }
+          return;
+        }
+        void loadDrawerCatRelay(false, false);
+        return;
       }
       syncPolicyCompactState();
     }
@@ -2474,8 +2602,8 @@
       ipProbeInput.value = policy?.ip_probe_url || "";
       policyAdvancedDetails.open = Boolean(policy?.ip_probe_url);
       setEgressMode(mode);
-      if (mode === "cat_relay") {
-        void loadDrawerCatRelay(true);
+      if (mode === "cat_relay" && networkPolicyBox.hidden && catRelayLoaded && catRelayRegions?.ok) {
+        renderDrawerCatStatusAndRegions();
       }
     }
     function readNetworkPolicy() {
@@ -3587,26 +3715,26 @@
       editing = "";
       drawerCategory = category === "cat_platform" || category === "agy" || category === "codex" || category === "claude" || category === "official_api" || category === "custom" || category === "ollama" ? category : "custom";
       pickerReturnGroup = fromPicker ? typeof fromPicker === "string" ? fromPicker === "oauth" || fromPicker === "api_key" || fromPicker === "root" ? fromPicker : "root" : pickerGroupForCategory(category) : "";
+      form.hidden = true;
       form.reset();
-      openWizard(trigger || addConnectionBtn);
       if (typePicker) typePicker.hidden = true;
       if (backToPickerBtn) backToPickerBtn.hidden = !pickerReturnGroup;
       requireById("detected-models").hidden = true;
-      form.hidden = false;
       enabledInput.checked = true;
+      openWizard(trigger || addConnectionBtn);
+      let initialFocus = labelInput;
       if (category === "official_api") {
         wizardTitle.textContent = "添加官方 API Key";
         window.modelcatVisuals?.setIcon(wizardTitle, "key");
         populateNetworkPolicy(null, "inherit_workspace", true);
         applyOfficialProvider("openai");
-        focusDrawerField(keyInput);
-        return;
+        initialFocus = keyInput;
       } else if (category === "agy") {
         wizardTitle.textContent = "添加 AGY 账号";
         window.modelcatVisuals?.setIcon(wizardTitle, "shield");
-        setAgyAuth("antigravity");
         populateNetworkPolicy(null, defaultEgressModeForOAuthAccount(), true);
-        if (!catRelayPrefetched) void prefetchCatRelayReady(true);
+        setAgyAuth("antigravity");
+        if (!catRelayPrefetched || !catRelayConfig) void prefetchCatRelayReady(true);
       } else if (category === "codex") {
         wizardTitle.textContent = "添加 Codex 账号";
         window.modelcatVisuals?.setIcon(wizardTitle, "terminal");
@@ -3614,7 +3742,7 @@
         protocolSelect.value = "responses";
         populateNetworkPolicy(null, defaultEgressModeForOAuthAccount(), true);
         updateProtocol();
-        if (!catRelayPrefetched) void prefetchCatRelayReady(true);
+        if (!catRelayPrefetched || !catRelayConfig) void prefetchCatRelayReady(true);
       } else if (category === "claude") {
         wizardTitle.textContent = "添加 Claude 账号";
         window.modelcatVisuals?.setIcon(wizardTitle, "sparkle");
@@ -3623,7 +3751,7 @@
         labelInput.value = "Claude 账号";
         populateNetworkPolicy(null, defaultEgressModeForOAuthAccount(), true);
         updateProtocol();
-        if (!catRelayPrefetched) void prefetchCatRelayReady(true);
+        if (!catRelayPrefetched || !catRelayConfig) void prefetchCatRelayReady(true);
       } else if (category === "cat_platform") {
         wizardTitle.textContent = "添加 CAT 平台连接";
         window.modelcatVisuals?.setIcon(wizardTitle, "gateway");
@@ -3661,15 +3789,17 @@
         populateNetworkPolicy(null, "inherit_workspace", true);
         updateProtocol();
       }
-      focusDrawerField(labelInput);
+      form.hidden = false;
+      focusDrawerField(initialFocus);
     }
     function openForm(connection, trigger) {
       cancelActiveOAuth();
-      openWizard(trigger);
+      form.hidden = true;
       pickerReturnGroup = "";
       if (typePicker) typePicker.hidden = true;
       if (backToPickerBtn) backToPickerBtn.hidden = true;
       form.reset();
+      openWizard(trigger);
       editing = connection.id;
       let matchedOfficial = null;
       if (isCatPlatform(connection)) {
@@ -3726,8 +3856,8 @@
       }
       wizardTitle.textContent = "编辑 " + connection.label;
       window.modelcatVisuals?.setIcon(wizardTitle, protocolInfo(connection).icon);
-      form.hidden = false;
       updateProtocol();
+      form.hidden = false;
       focusDrawerField(labelInput);
     }
     let waitSaveController = null;
@@ -4375,6 +4505,15 @@
       trialPickerTrigger.title = srcText ? shownName + " " + srcText : shownName;
       trialDestinationTrigger.title = disabled ? "" : "点击切换调试模型";
     }
+    const trialModelLabel = trialModelBar.querySelector(
+      'label[for="trial-model-picker-trigger"]'
+    );
+    const preventTrialPickerBlurWhileOpen = (event) => {
+      if (!trialPickerPanel.hidden) event.preventDefault();
+    };
+    trialPickerTrigger.addEventListener("mousedown", preventTrialPickerBlurWhileOpen);
+    trialModelLabel?.addEventListener("mousedown", preventTrialPickerBlurWhileOpen);
+    trialDestinationTrigger.addEventListener("mousedown", preventTrialPickerBlurWhileOpen);
     trialPickerTrigger.onclick = () => openTrialPicker(trialPickerTrigger);
     trialDestinationTrigger.onclick = () => openTrialPicker(trialDestinationTrigger);
     trialPickerSearch.oninput = () => refreshTrialPicker(false);
@@ -4837,6 +4976,17 @@
       await clientConnectPanel.close(false);
       openAdd("picker", addConnectionBtn);
     };
+    const clientConnectModelField = clientConnectPickerWrap.closest(
+      ".client-connect-model-field"
+    );
+    const clientConnectModelLabel = clientConnectModelField?.querySelector(
+      'label[for="client-connect-model-trigger"]'
+    );
+    const preventClientConnectPickerBlurWhileOpen = (event) => {
+      if (!clientConnectPickerPanel.hidden) event.preventDefault();
+    };
+    clientConnectModelTrigger.addEventListener("mousedown", preventClientConnectPickerBlurWhileOpen);
+    clientConnectModelLabel?.addEventListener("mousedown", preventClientConnectPickerBlurWhileOpen);
     clientConnectModelTrigger.onclick = openClientConnectPicker;
     clientConnectPickerSearch.oninput = () => refreshClientConnectPicker(false);
     clientConnectPickerResults.onclick = (event) => {
@@ -4908,13 +5058,15 @@
       if (clientConnectPickerPanel.hidden) return;
       const target = event.target instanceof Node ? event.target : null;
       if (!target) return;
-      if (clientConnectPickerWrap.contains(target)) return;
+      if (clientConnectPickerWrap.contains(target) || clientConnectModelField?.contains(target)) {
+        return;
+      }
       closeClientConnectPicker(false);
     });
     clientConnectPickerWrap.addEventListener("focusout", (event) => {
       if (clientConnectPickerPanel.hidden) return;
       const next = event.relatedTarget instanceof Node ? event.relatedTarget : null;
-      if (next && !clientConnectPickerWrap.contains(next)) {
+      if (next && !clientConnectPickerWrap.contains(next) && !clientConnectModelField?.contains(next)) {
         closeClientConnectPicker(false);
       }
     });
@@ -5210,7 +5362,10 @@
       },
       invalidateCatRelay() {
         catRelayLoaded = false;
+        catRelayLoadedAt = 0;
         catRelayPrefetched = false;
+        catRelayPrefetchPromise = null;
+        catRelayUpgradeOnPrefetch = false;
         catSummarySeq++;
         catAccountSummaries.clear();
         catLastRefreshAt.clear();
@@ -5221,7 +5376,7 @@
           }
         }
         if (wizard.open && egressModeSelect.value === "cat_relay") {
-          void loadDrawerCatRelay(true);
+          void loadDrawerCatRelay(true, false);
         }
       },
       autoRefreshCatPlatformConnections,
@@ -5261,8 +5416,7 @@
         updateModelResults();
         window.modelcatHistory?.update(connections, latest, active);
         updateTrialDetails();
-        if (!catRelayPrefetched && api) {
-          catRelayPrefetched = true;
+        if (!catRelayPrefetched && !catRelayPrefetchPromise && api) {
           void prefetchCatRelayReady(false);
         }
         if (pendingAutoRefreshOnSync) {

@@ -7608,6 +7608,9 @@ pre.update-notes-box {
     -webkit-user-select: none;
 }
 /* Custom instant tooltip for macOS WKWebView (native title tooltips are suppressed/delayed). */
+[data-tooltip] {
+    position: relative;
+}
 [data-tooltip]::after {
     content: attr(data-tooltip);
     position: absolute;
@@ -7632,6 +7635,10 @@ pre.update-notes-box {
     transform: translateY(-2px);
     pointer-events: none;
     transition: opacity 120ms ease, transform 120ms ease, visibility 120ms ease;
+}
+[data-tooltip-align="end"]::after {
+    left: auto;
+    right: 0;
 }
 @media (prefers-color-scheme: dark) {
     :root:not([data-theme="light"]) [data-tooltip]::after {
@@ -8767,14 +8774,20 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: 10px;
-    overflow: hidden;
+    overflow: visible;
 }
 .connection-row {
+    position: relative;
+    z-index: 0;
     margin-top: 0;
     border: 0;
     border-radius: 0;
     background: transparent;
     box-shadow: none;
+}
+.connection-row:hover,
+.connection-row:focus-within {
+    z-index: 20;
 }
 .connection-row + .connection-row {
     border-top: 1px solid var(--divider);
@@ -8792,6 +8805,18 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
 }
 .connection-row:not(:has(.connection-heading[aria-expanded="true"])) .connection-head {
     border-radius: 0;
+}
+.connection-row:first-child > .connection-head {
+    border-top-left-radius: 9px;
+    border-top-right-radius: 9px;
+}
+.connection-row:last-child:not(:has(.connection-heading[aria-expanded="true"])) > .connection-head {
+    border-bottom-left-radius: 9px;
+    border-bottom-right-radius: 9px;
+}
+.connection-row:last-child > .connection-models {
+    border-bottom-left-radius: 9px;
+    border-bottom-right-radius: 9px;
 }
 .connection-head:hover {
     background: color-mix(in srgb, var(--hover) 55%, transparent);
