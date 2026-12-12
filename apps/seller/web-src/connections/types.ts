@@ -95,6 +95,9 @@ export interface ClaudeMeta {
 export interface ExtendedConnectionModel extends ConnectionModel {
   online?: boolean;
   invoke_model?: string;
+  route_scope?: string | null;
+  bare_model?: string | null;
+  auto_model?: string | null;
 }
 
 export interface ExtendedConnectionItem extends ConnectionItem {
@@ -348,9 +351,10 @@ export interface DebugTarget extends Partial<ModelChoice> {
   id: string;
 }
 
-export interface LocalEndpointInfo {
-  label: string;
-  url: string;
+export interface LocalClientGuide {
+  clientName: string;
+  baseUrl: string;
+  modelId: string;
 }
 
 export interface CatRelayConfigChangeDetail {

@@ -31,11 +31,18 @@
     direct: "跳过全局工作区代理与系统代理，此账号始终直连上游接口（适合海外节点或无需代理的端点）"
   };
   var TOOLBAR_ACTION_META = {
-    all: { label: "添加连接", icon: "plus", category: "picker" },
+    all: { label: "添加来源", icon: "plus", category: "picker" },
     cat_platform: { label: "添加 CAT 平台", icon: "plus", category: "cat_platform" },
     subscription: { label: "添加订阅账号", icon: "plus", category: "picker:oauth" },
     api_key: { label: "添加 API Key", icon: "plus", category: "picker:api_key" },
-    local: { label: "添加本地模型", icon: "plus", category: "ollama" }
+    local: { label: "接入 Ollama", icon: "plus", category: "ollama" }
+  };
+  var SOURCE_FILTER_LABELS = {
+    all: "全部来源",
+    cat_platform: "CAT 平台",
+    subscription: "订阅账号",
+    api_key: "API Key",
+    local: "本地模型"
   };
   var OFFICIAL_API_PRESETS = {
     openai: {
@@ -114,6 +121,237 @@
   }
   function isApiKey(c) {
     return !isCatPlatform(c) && !isSubscription(c) && !isLocalOllama(c);
+  }
+  function sourceFilterForConnection(c) {
+    if (isCatPlatform(c)) return "cat_platform";
+    if (isSubscription(c)) return "subscription";
+    if (isLocalOllama(c)) return "local";
+    return "api_key";
+  }
+  function isValidScopeSegment(seg) {
+    return Boolean(seg) && seg.length <= 64 && seg !== "." && seg !== ".." && !seg.includes("..") && /^[A-Za-z0-9._-]+$/.test(seg);
+  }
+  function isValidCatScopeSlug(seg) {
+    return isValidScopeSegment(seg) && !["my", "cat", "pin", "pool", "connection", "models", "v1", "v1beta", "r"].includes(seg);
+  }
+  function isValidRouteScopePrefix(prefix) {
+    const clean = String(prefix || "").trim();
+    if (clean === "/r/my" || clean === "/r/cat") return true;
+    if (clean.startsWith("/r/pin/")) {
+      const slug = clean.slice("/r/pin/".length);
+      return !slug.includes("/") && isValidScopeSegment(slug);
+    }
+    if (clean.startsWith("/r/cat/")) {
+      const rest = clean.slice("/r/cat/".length);
+      if (rest.endsWith("/my")) {
+        const slug = rest.slice(0, -3);
+        return !slug.includes("/") && isValidCatScopeSlug(slug);
+      }
+      return !rest.includes("/") && isValidCatScopeSlug(rest);
+    }
+    return false;
+  }
+  function isValidBareModel(bare) {
+    const clean = String(bare || "").trim();
+    return Boolean(clean) && clean !== "." && clean !== ".." && !clean.startsWith("/") && !clean.split("/").some((seg) => !seg || seg === "." || seg === "..");
+  }
+  function hasReservedScopedPrefix(value) {
+    return value.startsWith("pin/") || value.startsWith("my/") || value.startsWith("cat/") || value.startsWith("pool/") || value.startsWith("connection/");
+  }
+  function parseScopedRouteFromAlias(cliModel, protocol, catSource, rawName) {
+    const value = String(cliModel || "").trim();
+    if (!value) return null;
+    if (value.startsWith("pin/")) {
+      const rest = value.slice(4);
+      const slash = rest.indexOf("/");
+      if (slash > 0) {
+        const slug = rest.slice(0, slash);
+        const bare = rest.slice(slash + 1);
+        if (isValidScopeSegment(slug) && isValidBareModel(bare) && !hasReservedScopedPrefix(bare)) {
+          return { scopePrefix: "/r/pin/" + slug, bareModel: bare };
+        }
+      }
+      return null;
+    }
+    if (protocol === "cat_platform" && catSource === "self_free") {
+      if (value.startsWith("my/")) {
+        const bare = value.slice(3);
+        if (isValidBareModel(bare) && !hasReservedScopedPrefix(bare)) {
+          return { scopePrefix: "/r/my", bareModel: bare };
+        }
+      } else if (value.startsWith("cat/")) {
+        const rest = value.slice(4);
+        const marker = rest.indexOf("/my/");
+        if (marker > 0) {
+          const slug = rest.slice(0, marker);
+          const bare = rest.slice(marker + 4);
+          if (isValidCatScopeSlug(slug) && isValidBareModel(bare) && !hasReservedScopedPrefix(bare)) {
+            return { scopePrefix: "/r/cat/" + slug + "/my", bareModel: bare };
+          }
+        }
+      }
+      return null;
+    }
+    if (protocol === "cat_platform" && value.startsWith("cat/")) {
+      const expectedBare = String(rawName || "").trim().replace(/^models\//, "");
+      if (expectedBare && value === "cat/" + expectedBare && isValidBareModel(expectedBare)) {
+        return { scopePrefix: "/r/cat", bareModel: expectedBare };
+      }
+      if (expectedBare && value.endsWith("/" + expectedBare)) {
+        const slug = value.slice(4, value.length - expectedBare.length - 1);
+        if (!slug.includes("/") && isValidCatScopeSlug(slug) && isValidBareModel(expectedBare)) {
+          return { scopePrefix: "/r/cat/" + slug, bareModel: expectedBare };
+        }
+      }
+      const rest = value.slice(4);
+      if (isValidBareModel(rest) && !hasReservedScopedPrefix(rest)) {
+        return { scopePrefix: "/r/cat", bareModel: rest };
+      }
+    }
+    return null;
+  }
+  function stripModelRoutePrefixes(raw) {
+    let clean = String(raw || "").trim();
+    if (clean.startsWith("connection/")) {
+      const rest = clean.slice("connection/".length);
+      const slash = rest.indexOf("/");
+      if (slash > 0) clean = rest.slice(slash + 1);
+    }
+    if (clean.startsWith("pin/")) {
+      const rest = clean.slice("pin/".length);
+      const slash = rest.indexOf("/");
+      if (slash > 0) clean = rest.slice(slash + 1);
+    }
+    if (clean.startsWith("cat/")) {
+      const rest = clean.slice("cat/".length);
+      const myMarker = rest.indexOf("/my/");
+      if (myMarker > 0) {
+        clean = rest.slice(myMarker + 4);
+      } else {
+        const slash = rest.indexOf("/");
+        clean = slash > 0 ? rest.slice(slash + 1) : rest;
+      }
+    }
+    clean = clean.replace(/^(?:my|pool|models)\//i, "");
+    return clean.trim();
+  }
+  function compareModelsByReleaseDate(aReleaseDate, bReleaseDate, aName, bName) {
+    const ad = String(aReleaseDate || "").trim();
+    const bd = String(bReleaseDate || "").trim();
+    if (ad && bd && ad !== bd) return bd.localeCompare(ad);
+    if (ad && !bd) return -1;
+    if (!ad && bd) return 1;
+    return aName.localeCompare(bName, void 0, { sensitivity: "base" });
+  }
+  function resolveLocalClientGuide(modelId, choice, rawOrigin, scopedRoutePrefixes, fallbackClientId = "") {
+    const cleanOrigin = String(rawOrigin || "").replace(/\/+$/, "");
+    if (!modelId) {
+      return {
+        clientName: "对应模型的原生客户端",
+        baseUrl: cleanOrigin + "/v1",
+        modelId: ""
+      };
+    }
+    const protocol = String(choice?.protocol || "").toLowerCase();
+    const wire = String(choice?.wire || "").toLowerCase();
+    const catSource = String(choice?.catSource || "").toLowerCase();
+    let scopedOrigin = cleanOrigin;
+    let clientModelId = String(choice?.cliModel || fallbackClientId || modelId).trim();
+    if (scopedRoutePrefixes) {
+      const serverScope = String(choice?.routeScope || "").trim();
+      const serverBare = String(choice?.bareModel || "").trim();
+      if (serverScope && serverBare && isValidRouteScopePrefix(serverScope) && isValidBareModel(serverBare) && !hasReservedScopedPrefix(serverBare)) {
+        scopedOrigin = cleanOrigin + serverScope;
+        clientModelId = serverBare;
+      } else {
+        const parsed = parseScopedRouteFromAlias(
+          choice?.cliModel || fallbackClientId || "",
+          protocol,
+          catSource,
+          choice?.rawName || choice?.name || ""
+        );
+        if (parsed) {
+          scopedOrigin = cleanOrigin + parsed.scopePrefix;
+          clientModelId = parsed.bareModel;
+        }
+      }
+    }
+    if (protocol === "ollama") {
+      return {
+        clientName: "OpenAI 兼容接口",
+        baseUrl: scopedOrigin + "/v1",
+        modelId: clientModelId
+      };
+    }
+    const bareLower = stripModelRoutePrefixes(
+      choice?.bareModel || choice?.rawName || choice?.name || clientModelId || modelId
+    ).toLowerCase();
+    const isCat = protocol === "cat_platform";
+    const isGeminiFamily = bareLower.startsWith("gemini") || bareLower.includes("gemini") || bareLower.startsWith("antigravity") || bareLower.startsWith("agy");
+    const isClaudeFamily = bareLower.startsWith("claude") || bareLower.includes("claude");
+    const isOpenAiFamily = bareLower.startsWith("gpt") || bareLower.startsWith("o1") || bareLower.startsWith("o3") || bareLower.startsWith("o4") || bareLower.startsWith("codex") || bareLower.startsWith("chatgpt");
+    if (isGeminiFamily) {
+      if (protocol === "chat_completions" || protocol === "responses") {
+        return {
+          clientName: "OpenAI 兼容接口",
+          baseUrl: scopedOrigin + "/v1",
+          modelId: clientModelId
+        };
+      }
+      return {
+        clientName: "Gemini CLI（Gemini 原生客户端）",
+        baseUrl: scopedOrigin,
+        modelId: clientModelId
+      };
+    }
+    if (isClaudeFamily) {
+      if (protocol === "antigravity" || protocol === "gemini_api_key") {
+        return {
+          clientName: "Gemini CLI（Gemini 原生客户端）",
+          baseUrl: scopedOrigin,
+          modelId: clientModelId
+        };
+      }
+      if (protocol === "chat_completions" || protocol === "responses") {
+        return {
+          clientName: "OpenAI 兼容接口",
+          baseUrl: scopedOrigin + "/v1",
+          modelId: clientModelId
+        };
+      }
+      return {
+        clientName: "Claude Code（Anthropic 原生客户端）",
+        baseUrl: scopedOrigin,
+        modelId: clientModelId
+      };
+    }
+    if (isOpenAiFamily) {
+      const supportsResponses = protocol === "responses" || isCat && wire !== "chat_completions" && wire !== "messages" && wire !== "gemini";
+      return {
+        clientName: supportsResponses ? "Codex（OpenAI 原生客户端）" : "OpenAI 兼容接口",
+        baseUrl: scopedOrigin + "/v1",
+        modelId: clientModelId
+      };
+    }
+    if (protocol === "antigravity" || protocol === "gemini_api_key" || wire === "gemini") {
+      return {
+        clientName: "Gemini CLI（Gemini 原生客户端）",
+        baseUrl: scopedOrigin,
+        modelId: clientModelId
+      };
+    }
+    if (protocol === "messages" || wire === "messages") {
+      return {
+        clientName: "Claude Code（Anthropic 原生客户端）",
+        baseUrl: scopedOrigin,
+        modelId: clientModelId
+      };
+    }
+    return {
+      clientName: "OpenAI 兼容接口",
+      baseUrl: scopedOrigin + "/v1",
+      modelId: clientModelId
+    };
   }
   function isCatModelOnline(m) {
     return m?.online !== false && m?.available !== false;
@@ -539,6 +777,7 @@
         }
       };
     }
+    const openClientConnectBtn = byId("open-client-connect-btn");
     const addConnectionBtn = byId("add-connection-btn");
     const typePicker = byId("connection-type-picker");
     const pickerLevel1 = byId("connection-picker-level1");
@@ -562,7 +801,6 @@
       return value;
     };
     const trial = requireById("inference-form");
-    const modelSelect = requireById("local-model");
     const send = requireById("inference-submit");
     const stopTrialBtn = byId("inference-stop");
     const workbench = requireValue(
@@ -901,7 +1139,7 @@
         const record = rowId && modelName ? byConnection.get(rowId)?.get(modelName) : void 0;
         const phase = record?.status;
         const detail = phase === "ok" ? "成功" : phase === "cancelled" ? "已取消" : "失败";
-        const value = phase ? "最近 " + detail + (record?.duration_ms == null ? "" : " · " + duration(record.duration_ms)) : "暂无调用";
+        const value = phase ? "最近 " + detail + (record?.duration_ms == null ? "" : " " + duration(record.duration_ms)) : "暂无调用";
         if (cell.textContent !== value) cell.textContent = value;
       }
     }
@@ -1482,7 +1720,7 @@
           }
           toolbar.append(bridgeBtn);
         }
-        const testBtn = button(isTesting ? "测试中…" : "测试", () => {
+        const testBtn = button(isTesting ? "测试中…" : "测试连接", () => {
           void runConnectionTest(connection, testBtn);
         });
         testBtn.disabled = isTesting;
@@ -1627,7 +1865,7 @@
           mRes.className = "model-entry-status";
           mRes.dataset.modelResult = model.name;
           info.append(mainGroup, mRes);
-          const useModel = button("调试", () => openModelTest(model.id, useModel), "play");
+          const useModel = button("调试模型", () => openModelTest(model.id, useModel), "play");
           useModel.className = "model-try";
           useModel.dataset.model = model.id;
           if (connection.enabled === false) {
@@ -1885,8 +2123,8 @@
         const badgeText = cfg.token_source === "bound_node" ? "已绑定节点" : masked || "全局 Key";
         const authFailed = Boolean(res && res.configured && !res.ok);
         drawerCatStatusBar.dataset.state = authFailed ? "warn" : "ready";
-        drawerCatStatusText.textContent = authFailed ? host + " · 校验失败" : host;
-        drawerCatStatusBar.title = "已接入 " + host + " · " + badgeText + (authFailed ? "（校验未通过）" : "");
+        drawerCatStatusText.textContent = authFailed ? host + "（校验失败）" : host;
+        drawerCatStatusBar.title = "已接入 " + host + "（" + badgeText + (authFailed ? "，校验未通过" : "") + "）";
         if (drawerCatStatusBadge) {
           drawerCatStatusBadge.textContent = badgeText;
           drawerCatStatusBadge.hidden = false;
@@ -1904,7 +2142,7 @@
         if (!drawerCatQuickGateway.value.trim()) {
           drawerCatQuickGateway.value = cfg.gateway_url || cfg.effective_gateway_url || DEFAULT_CAT_GATEWAY_URL;
         }
-        drawerCatQuickKey.placeholder = masked ? "已配置 · " + masked + "（留空保持不变）" : "粘贴平台 API Key (sk-...)";
+        drawerCatQuickKey.placeholder = masked ? "已配置 " + masked + "（留空保持不变）" : "粘贴平台 API Key (sk-...)";
       } else {
         drawerCatStatusBar.dataset.state = "warn";
         drawerCatStatusText.textContent = "未配置 CAT 凭据";
@@ -1961,7 +2199,7 @@
       } else if (savedRegion) {
         const lockedOpt = document.createElement("option");
         lockedOpt.value = savedRegion;
-        lockedOpt.textContent = formatCatRegion(savedRegion) + "（当前不可用 · 已锁定）";
+        lockedOpt.textContent = formatCatRegion(savedRegion) + "（当前不可用，已锁定）";
         catRegionSelect.append(lockedOpt);
         catRegionSelect.value = savedRegion;
         catRegionSelect.disabled = policyLocked;
@@ -2101,7 +2339,7 @@
             if (buyerVerified) {
               if (probeRes?.ok) {
                 const count = Array.isArray(probeRes.regions) ? probeRes.regions.length : 0;
-                setDrawerCatQuickFeedback("✓ CAT 账号已连接 · 发现 " + count + " 个在线区域", "ok");
+                setDrawerCatQuickFeedback("✓ CAT 账号已连接，发现 " + count + " 个在线区域", "ok");
               } else {
                 const regionReason = probeRes?.error || "固定出口区域探测暂不可用";
                 setDrawerCatQuickFeedback("✓ CAT 账号已连接（固定出口区域暂不可用：" + regionReason + "）", "ok");
@@ -2120,7 +2358,7 @@
             }
             if (probeRes?.ok) {
               const count = Array.isArray(probeRes.regions) ? probeRes.regions.length : 0;
-              setDrawerCatQuickFeedback("✓ 已保存并验证通过 · 发现 " + count + " 个在线区域", "ok");
+              setDrawerCatQuickFeedback("✓ 已保存并验证通过，发现 " + count + " 个在线区域", "ok");
             } else {
               const reason = probeRes?.error || "无法连通 CAT 网关";
               setDrawerCatQuickFeedback("已保存，但鉴权校验失败：" + reason, "error");
@@ -2591,7 +2829,7 @@
       if (info?.proxy_display || info?.proxy) {
         parts.push("授权与令牌换取均锁定经由 " + (info.proxy_display || info.proxy));
       }
-      agyFlowHint.textContent = parts.join(" · ");
+      agyFlowHint.textContent = parts.join("；");
       if (isEmbeddedDesktop()) {
         await launchBrowser(attempt, "antigravity");
       } else if (targetUrl) {
@@ -2763,14 +3001,14 @@
         const parts = ["AGY OAuth"];
         if (connection.antigravity_meta?.email) parts.push(connection.antigravity_meta.email);
         if (connection.antigravity_meta?.project) parts.push(connection.antigravity_meta.project);
-        requireById("connection-saved-plan").textContent = parts.join(" · ");
+        requireById("connection-saved-plan").textContent = parts.join(" ");
       } else if (isClaudeOauth(connection)) {
         const parts = ["Claude OAuth"];
         if (connection.claude_meta?.email) parts.push(connection.claude_meta.email);
-        requireById("connection-saved-plan").textContent = parts.join(" · ");
+        requireById("connection-saved-plan").textContent = parts.join(" ");
       } else {
         const planLabel = formatPlanLabel(connection.plan);
-        requireById("connection-saved-plan").textContent = planLabel ? "Codex · " + planLabel : "Codex OAuth";
+        requireById("connection-saved-plan").textContent = planLabel ? "Codex " + planLabel : "Codex OAuth";
       }
       requireById("connection-saved-list").replaceChildren(
         ...(connection.models || []).map((m) => node("li", m.name))
@@ -3148,6 +3386,14 @@
       baseInput.disabled = hideBase;
       baseInput.readOnly = lockedOfficialBase;
       baseInput.required = !hideBase && !geminiKey && !catPlatform;
+      const baseLabelEl = byId("connection-base-label");
+      if (baseLabelEl) {
+        const nextBaseLabel = local ? "Ollama 服务地址" : "服务地址";
+        if (baseLabelEl.textContent?.trim() !== nextBaseLabel) {
+          baseLabelEl.textContent = nextBaseLabel;
+          window.modelcatVisuals?.setIcon(baseLabelEl, "link");
+        }
+      }
       const baseNote = requireById("connection-base-note");
       if (lockedOfficialBase) baseNote.textContent = "已锁定官方端点，接入后支持本机自用与远程访问。";
       else if (catPlatform)
@@ -3304,7 +3550,7 @@
         wizardTitle.textContent = "API Key 接入";
         window.modelcatVisuals?.setIcon(wizardTitle, "key");
       } else {
-        wizardTitle.textContent = "添加连接";
+        wizardTitle.textContent = "添加来源";
         window.modelcatVisuals?.setIcon(wizardTitle, "plus");
       }
       const activePanel = view === "oauth" ? pickerOauth : view === "api_key" ? pickerApiKey : pickerLevel1;
@@ -3399,7 +3645,7 @@
           }
         });
       } else if (category === "ollama") {
-        wizardTitle.textContent = "添加本地模型";
+        wizardTitle.textContent = "接入 Ollama";
         window.modelcatVisuals?.setIcon(wizardTitle, "chip");
         authSelect.value = "key";
         protocolSelect.value = "ollama";
@@ -3607,7 +3853,6 @@
     function finishTrial(restoreFocus) {
       debugTarget = void 0;
       resetTrialSession();
-      if (!modelSelect.value && modelSelect.options.length) modelSelect.selectedIndex = 0;
       updateTrialModel();
       if (restoreFocus && trialTrigger?.isConnected) trialTrigger.focus({ preventScroll: true });
     }
@@ -3825,13 +4070,13 @@
           if (sessionSeq !== formSessionSeq) {
             await refreshAsync();
             confirmChange(
-              (wasEditing ? "已保存 " : "已添加 ") + value.label + " · " + savedCountText
+              (wasEditing ? "已保存 " : "已添加 ") + value.label + "（" + savedCountText + "）"
             );
             return;
           }
           await connectionPanel.close(false);
           await refreshAsync();
-          confirmChange((wasEditing ? "已保存 " : "已添加 ") + value.label + " · " + savedCountText);
+          confirmChange((wasEditing ? "已保存 " : "已添加 ") + value.label + "（" + savedCountText + "）");
           (rowSummary(value.id) || addConnectionBtn)?.focus();
         } finally {
           if (sessionSeq === formSessionSeq) {
@@ -3842,14 +4087,43 @@
         }
       });
     };
-    const pickerTrigger = requireById("model-picker-trigger");
-    const pickerPanel = requireById("model-picker-panel");
-    const pickerSearch = requireById("model-picker-search");
-    const pickerResults = requireById("model-picker-results");
+    const TRIAL_LAST_MODEL_KEY = "modelcat.trial.lastModel";
+    const CLIENT_CONNECT_LAST_MODEL_PREFIX = "modelcat.clientConnect.lastModel.";
+    let localModels = [];
+    let localAliases = {};
+    let scopedRoutePrefixes = true;
+    let trialSelectedModel = "";
+    function readStorageItem(key) {
+      try {
+        return localStorage.getItem(key) || "";
+      } catch {
+        return "";
+      }
+    }
+    function writeStorageItem(key, value) {
+      if (!value) return;
+      try {
+        localStorage.setItem(key, value);
+      } catch {
+      }
+    }
+    function fallbackClientIdForModel(modelId, choice) {
+      const publicByRoute = new Map(
+        Object.entries(localAliases).map(([name, route]) => [route, name])
+      );
+      const pooledNames = new Set(
+        Object.entries(localAliases).filter(([name, route]) => route === "pool/" + name).map(([name]) => name)
+      );
+      if (choice?.protocol === "cat_platform") {
+        return choice.cliModel || modelId;
+      }
+      return publicByRoute.get(modelId) || (choice?.name && pooledNames.has(choice.name) ? choice.name : choice?.cliModel || modelId);
+    }
     function choiceForModel(id) {
       for (const connection of connections) {
         const model = (connection.models || []).find((item) => item.id === id);
         if (model) {
+          const filterBucket = sourceFilterForConnection(connection);
           if (isCatPlatform(connection)) {
             const shownName = displayModelName(connection, model);
             const isFree = model.source === "self_free";
@@ -3867,11 +4141,16 @@
               source: connection.label,
               label: cleanLabel2,
               protocol: connection.protocol,
-              wire: model.wire || "chat_completions",
+              wire: model.wire || "",
               catSource: model.source || "market_paid",
               badgeText: tag,
               badgeTone: isFree ? "free" : "paid",
-              cliModel: model.cli_model || ""
+              cliModel: model.cli_model || "",
+              connectionId: connection.id,
+              sourceFilter: filterBucket,
+              routeScope: model.route_scope || "",
+              bareModel: model.bare_model || "",
+              releaseDate: model.release_date || ""
             };
           }
           const connLabel = String(connection.label || "").trim();
@@ -3883,17 +4162,38 @@
             label: cleanLabel,
             protocol: connection.protocol,
             wire: connection.wire || "",
-            cliModel: model.cli_model || ""
+            cliModel: model.cli_model || "",
+            connectionId: connection.id,
+            sourceFilter: filterBucket,
+            routeScope: model.route_scope || "",
+            bareModel: model.bare_model || "",
+            releaseDate: model.release_date || ""
           };
         }
       }
       return void 0;
     }
     function hasSelectableTrialModels() {
-      return [...modelSelect.options].some((option) => Boolean(option.value));
+      return localModels.length > 0;
+    }
+    function resolveTrialSelectedModel() {
+      if (trialSelectedModel && localModels.includes(trialSelectedModel)) {
+        return trialSelectedModel;
+      }
+      const saved = readStorageItem(TRIAL_LAST_MODEL_KEY);
+      if (saved && localModels.includes(saved)) {
+        trialSelectedModel = saved;
+        return saved;
+      }
+      const fallback = localModels[0] || "";
+      trialSelectedModel = fallback;
+      return fallback;
     }
     function activeTrialModelId() {
-      return debugTarget?.id || modelSelect.value;
+      if (debugTarget?.id && (testing || localModels.includes(debugTarget.id))) {
+        return debugTarget.id;
+      }
+      return resolveTrialSelectedModel();
     }
     function trialPickerOptions() {
       return [...trialPickerResults.querySelectorAll(".trial-model-option")];
@@ -3930,16 +4230,17 @@
       const tokens = rawQuery ? rawQuery.split(/\s+/).filter(Boolean) : [];
       const selectedId = activeTrialModelId();
       const groups = /* @__PURE__ */ new Map();
-      for (const option of modelSelect.options) {
-        if (!option.value) continue;
-        const choice = choiceForModel(option.value);
-        const rawName = choice?.rawName || choice?.name || option.label;
+      for (const modelId of localModels) {
+        if (!modelId) continue;
+        const choice = choiceForModel(modelId);
+        const rawName = choice?.rawName || choice?.name || modelId;
         const src = choice?.source || "可用模型";
         const badgeText = choice?.badgeText || "";
-        const clientId = option.dataset.clientId || option.value;
+        const clientId = fallbackClientIdForModel(modelId, choice);
+        const labelText = choice?.label || modelId;
         const catHint = choice?.catSource === "self_free" ? "自有免费 self_free" : choice?.catSource ? "CAT 付费 market_paid" : "";
         if (tokens.length) {
-          const haystack = [option.value, clientId, option.label, rawName, src, badgeText, catHint].join(" ").toLowerCase();
+          const haystack = [modelId, clientId, labelText, rawName, src, badgeText, catHint].join(" ").toLowerCase();
           if (!tokens.every((token) => haystack.includes(token))) continue;
         }
         let listForSrc = groups.get(src);
@@ -3948,7 +4249,7 @@
           groups.set(src, listForSrc);
         }
         listForSrc.push({
-          id: option.value,
+          id: modelId,
           rawName,
           source: src,
           badgeText,
@@ -4045,11 +4346,11 @@
     }
     function selectTrialModel(id) {
       if (testing || !id) return;
-      const exists = [...modelSelect.options].some((option) => option.value === id);
-      if (!exists) return;
+      if (!localModels.includes(id)) return;
+      trialSelectedModel = id;
+      writeStorageItem(TRIAL_LAST_MODEL_KEY, id);
       debugTarget = { id, ...choiceForModel(id) };
-      modelSelect.value = id;
-      modelSelect.dispatchEvent(new Event("change"));
+      updateTrialModel();
       closeTrialPicker(false);
       promptField.focus({ preventScroll: true });
     }
@@ -4066,7 +4367,7 @@
         trialDestinationTrigger.title = "";
         return;
       }
-      const shownName = choice?.rawName || choice?.name || modelSelect.selectedOptions[0]?.text || id || "选择模型";
+      const shownName = choice?.rawName || choice?.name || id || "选择模型";
       const srcText = choice?.source || "";
       trialPickerName.textContent = shownName;
       trialPickerSource.textContent = srcText;
@@ -4168,100 +4469,522 @@
       if (!trialPickerPanel.hidden) sizeTrialPickerPanel();
       if (isTrialDetailsPopoverOpen()) positionTrialDetailsPopover();
     });
-    function refreshPicker() {
-      if (!trialPickerPanel.hidden) refreshTrialPicker(false);
-      if (pickerPanel.hidden) return;
-      const query = pickerSearch.value.trim().toLowerCase();
+    const clientConnectDrawer = requireById("local-client-connect-drawer");
+    const clientConnectCloseBtn = requireById("client-connect-close");
+    const clientConnectScopeBar = requireById("client-connect-scope-bar");
+    const clientConnectScopeLabel = requireById("client-connect-scope-label");
+    const clientConnectShowAllBtn = requireById("client-connect-show-all");
+    const clientConnectEmpty = requireById("client-connect-empty");
+    const clientConnectEmptyText = requireById("client-connect-empty-text");
+    const clientConnectResetScopeBtn = requireById("client-connect-reset-scope");
+    const clientConnectAddSourceBtn = requireById("client-connect-add-source");
+    const clientConnectContent = requireById("client-connect-content");
+    const clientConnectPickerWrap = requireById("client-connect-picker");
+    const clientConnectModelTrigger = requireById("client-connect-model-trigger");
+    const clientConnectTriggerName = requireById("client-connect-trigger-name");
+    const clientConnectTriggerSource = requireById("client-connect-trigger-source");
+    const clientConnectPickerPanel = requireById("client-connect-picker-panel");
+    const clientConnectPickerSearch = requireById("client-connect-picker-search");
+    const clientConnectPickerResults = requireById("client-connect-picker-results");
+    const clientConnectClientName = requireById("client-connect-client-name");
+    const clientConnectBaseUrl = requireById("client-connect-base-url");
+    const clientConnectModelId = requireById("client-connect-model-id");
+    const clientConnectGatewayKey = requireById("client-connect-gateway-key");
+    const clientConnectCopyUrlBtn = requireById("client-connect-copy-url");
+    const clientConnectCopyModelBtn = requireById("client-connect-copy-model");
+    const clientConnectToggleKeyBtn = requireById("client-connect-toggle-key");
+    const clientConnectCopyKeyBtn = requireById("client-connect-copy-key");
+    let clientConnectScope = "all";
+    let clientConnectSelectedModel = "";
+    let clientConnectTrigger;
+    let clientConnectPickerActiveIndex = -1;
+    let clientConnectPickerSuppressNextCancel = false;
+    let clientConnectKeyRequest = null;
+    let clientConnectKeyRevealed = false;
+    const clientConnectCopyTimers = /* @__PURE__ */ new WeakMap();
+    function maskClientConnectKey() {
+      if (clientConnectKeyRequest) {
+        clientConnectKeyRequest.abort();
+        clientConnectKeyRequest = null;
+      }
+      clientConnectKeyRevealed = false;
+      clientConnectGatewayKey.textContent = "••••••••";
+      clientConnectGatewayKey.setAttribute("aria-label", "本地网关密钥，已隐藏");
+      clientConnectToggleKeyBtn.disabled = false;
+      clientConnectToggleKeyBtn.setAttribute("aria-pressed", "false");
+      clientConnectToggleKeyBtn.setAttribute("aria-label", "显示或隐藏本地网关密钥");
+      clientConnectToggleKeyBtn.title = "显示或隐藏本地网关密钥";
+      window.modelcatVisuals?.setIcon(clientConnectToggleKeyBtn, "eye");
+    }
+    function closeClientConnectPicker(restoreFocus = false) {
+      const wasOpen = !clientConnectPickerPanel.hidden;
+      clientConnectPickerPanel.hidden = true;
+      clientConnectPickerResults.style.maxHeight = "";
+      clientConnectModelTrigger.setAttribute("aria-expanded", "false");
+      clientConnectPickerSearch.removeAttribute("aria-activedescendant");
+      clientConnectPickerActiveIndex = -1;
+      if (wasOpen && restoreFocus && !clientConnectModelTrigger.disabled) {
+        clientConnectModelTrigger.focus({ preventScroll: true });
+      }
+    }
+    clientConnectDrawer.addEventListener(
+      "cancel",
+      (event) => {
+        if (!clientConnectPickerPanel.hidden || clientConnectPickerSuppressNextCancel) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          clientConnectPickerSuppressNextCancel = false;
+          if (!clientConnectPickerPanel.hidden) closeClientConnectPicker(true);
+        }
+      },
+      true
+    );
+    const clientConnectPanel = createDrawer(clientConnectDrawer, clientConnectCloseBtn, {
+      beforeClose: () => {
+        closeClientConnectPicker(false);
+        maskClientConnectKey();
+      },
+      afterClose: (restoreFocus) => {
+        if (restoreFocus && clientConnectTrigger?.isConnected) {
+          clientConnectTrigger.focus({ preventScroll: true });
+        }
+      }
+    });
+    function modelsForClientConnectScope(scope) {
+      const filtered = scope === "all" ? localModels.slice() : localModels.filter((modelId) => {
+        const choice = choiceForModel(modelId);
+        return choice?.sourceFilter === scope;
+      });
+      filtered.sort((a, b) => {
+        const ca = choiceForModel(a);
+        const cb = choiceForModel(b);
+        return compareModelsByReleaseDate(
+          ca?.releaseDate,
+          cb?.releaseDate,
+          ca?.rawName || ca?.name || a,
+          cb?.rawName || cb?.name || b
+        );
+      });
+      return filtered;
+    }
+    function clientConnectPickerOptions() {
+      return [
+        ...clientConnectPickerResults.querySelectorAll(".trial-model-option")
+      ];
+    }
+    function setClientConnectPickerActiveIndex(nextIndex, scrollIntoView = true) {
+      const options = clientConnectPickerOptions();
+      if (!options.length) {
+        clientConnectPickerActiveIndex = -1;
+        clientConnectPickerSearch.removeAttribute("aria-activedescendant");
+        return;
+      }
+      const clamped = (nextIndex % options.length + options.length) % options.length;
+      clientConnectPickerActiveIndex = clamped;
+      for (let i = 0; i < options.length; i++) {
+        options[i].toggleAttribute("data-active", i === clamped);
+      }
+      const activeOption = options[clamped];
+      clientConnectPickerSearch.setAttribute("aria-activedescendant", activeOption.id);
+      if (scrollIntoView) activeOption.scrollIntoView({ block: "nearest" });
+    }
+    function sizeClientConnectPickerPanel() {
+      if (clientConnectPickerPanel.hidden) return;
+      const drawerBottom = clientConnectDrawer.getBoundingClientRect().bottom;
+      const resultsTop = clientConnectPickerResults.getBoundingClientRect().top;
+      if (!drawerBottom || !resultsTop) return;
+      const available = Math.floor(drawerBottom - resultsTop - 22);
+      const maxHeight = Math.max(96, Math.min(320, available));
+      clientConnectPickerResults.style.maxHeight = maxHeight + "px";
+    }
+    function refreshClientConnectPicker(preferSelected = false) {
+      if (clientConnectPickerPanel.hidden) return;
+      const previousActiveId = preferSelected ? "" : clientConnectPickerOptions()[clientConnectPickerActiveIndex]?.dataset.value || "";
+      const rawQuery = clientConnectPickerSearch.value.trim().toLowerCase();
+      const tokens = rawQuery ? rawQuery.split(/\s+/).filter(Boolean) : [];
+      const scopedModels = modelsForClientConnectScope(clientConnectScope);
       const groups = /* @__PURE__ */ new Map();
-      for (const option of modelSelect.options) {
-        if (!option.value || !option.label.toLowerCase().includes(query)) continue;
-        const choice = choiceForModel(option.value);
-        const src = choice?.source || "";
+      for (const modelId of scopedModels) {
+        const choice = choiceForModel(modelId);
+        const rawName = choice?.rawName || choice?.name || modelId;
+        const src = choice?.source || "可用模型";
+        const badgeText = choice?.badgeText || "";
+        const clientId = fallbackClientIdForModel(modelId, choice);
+        const labelText = choice?.label || modelId;
+        const catHint = choice?.catSource === "self_free" ? "自有免费 self_free" : choice?.catSource ? "CAT 付费 market_paid" : "";
+        if (tokens.length) {
+          const haystack = [modelId, clientId, labelText, rawName, src, badgeText, catHint].join(" ").toLowerCase();
+          if (!tokens.every((token) => haystack.includes(token))) continue;
+        }
         let listForSrc = groups.get(src);
         if (!listForSrc) {
           listForSrc = [];
           groups.set(src, listForSrc);
         }
-        listForSrc.push({ id: option.value, name: choice?.name || option.label });
+        listForSrc.push({
+          id: modelId,
+          rawName,
+          source: src,
+          badgeText,
+          badgeTone: choice?.badgeTone
+        });
       }
       const content = document.createDocumentFragment();
+      let optionSeq = 0;
+      let selectedOptionIndex = -1;
+      let preservedActiveIndex = -1;
       for (const [src, models] of groups) {
-        const group = node("div", "");
+        const group = document.createElement("div");
+        group.className = "trial-model-group";
         group.setAttribute("role", "group");
-        if (src) group.append(node("strong", src));
+        group.setAttribute("aria-label", src);
+        const head = document.createElement("div");
+        head.className = "trial-model-group-head";
+        const title = document.createElement("span");
+        title.textContent = src;
+        const count = document.createElement("span");
+        count.className = "trial-model-group-count";
+        count.textContent = String(models.length);
+        head.append(title, count);
+        group.append(head);
         for (const model of models) {
-          const item = node("button", model.name);
+          const isSelected = model.id === clientConnectSelectedModel;
+          if (isSelected) selectedOptionIndex = optionSeq;
+          if (previousActiveId && model.id === previousActiveId) preservedActiveIndex = optionSeq;
+          const item = document.createElement("button");
           item.type = "button";
+          item.tabIndex = -1;
+          item.className = "trial-model-option";
+          item.id = "client-connect-opt-" + optionSeq;
+          item.setAttribute("role", "option");
           item.dataset.value = model.id;
-          item.setAttribute("aria-pressed", String(model.id === modelSelect.value));
+          item.setAttribute("aria-selected", String(isSelected));
+          optionSeq++;
+          const nameEl = document.createElement("span");
+          nameEl.className = "trial-model-option-name";
+          nameEl.textContent = model.rawName;
+          const metaEl = document.createElement("span");
+          metaEl.className = "trial-model-option-meta";
+          if (model.badgeText) {
+            const badgeEl = document.createElement("span");
+            badgeEl.className = "trial-model-badge";
+            if (model.badgeTone) badgeEl.dataset.tone = model.badgeTone;
+            badgeEl.textContent = model.badgeText;
+            metaEl.append(badgeEl);
+          }
+          const checkEl = document.createElement("span");
+          checkEl.className = "trial-model-check";
+          checkEl.setAttribute("aria-hidden", "true");
+          if (isSelected) checkEl.textContent = "✓";
+          metaEl.append(checkEl);
+          item.append(nameEl, metaEl);
           group.append(item);
         }
         content.append(group);
       }
-      if (!groups.size) content.append(node("p", "没有匹配的模型"));
-      pickerResults.replaceChildren(content);
-    }
-    function closePicker() {
-      pickerPanel.hidden = true;
-      pickerTrigger.setAttribute("aria-expanded", "false");
-    }
-    pickerTrigger.onclick = () => {
-      if (!pickerPanel.hidden) {
-        closePicker();
+      if (!groups.size) {
+        const empty = document.createElement("p");
+        empty.className = "trial-model-empty";
+        empty.textContent = "没有匹配的模型";
+        content.append(empty);
+      }
+      clientConnectPickerResults.replaceChildren(content);
+      sizeClientConnectPickerPanel();
+      if (!optionSeq) {
+        setClientConnectPickerActiveIndex(-1, false);
         return;
       }
-      pickerSearch.value = "";
-      pickerPanel.hidden = false;
-      pickerTrigger.setAttribute("aria-expanded", "true");
-      refreshPicker();
-      pickerSearch.focus({ preventScroll: true });
+      const targetIdx = preservedActiveIndex >= 0 ? preservedActiveIndex : (preferSelected || !tokens.length) && selectedOptionIndex >= 0 ? selectedOptionIndex : 0;
+      setClientConnectPickerActiveIndex(targetIdx, preferSelected);
+    }
+    function renderClientConnectDrawer() {
+      const scopedModels = modelsForClientConnectScope(clientConnectScope);
+      const hasAnyOverall = localModels.length > 0;
+      const isFiltered = clientConnectScope !== "all";
+      clientConnectScopeBar.hidden = !isFiltered;
+      if (isFiltered) {
+        clientConnectScopeLabel.textContent = "当前范围：" + (SOURCE_FILTER_LABELS[clientConnectScope] || clientConnectScope);
+        clientConnectShowAllBtn.hidden = !(hasAnyOverall && scopedModels.length > 0);
+      } else {
+        clientConnectScopeLabel.textContent = "";
+        clientConnectShowAllBtn.hidden = true;
+      }
+      if (!scopedModels.length) {
+        clientConnectSelectedModel = "";
+        closeClientConnectPicker(false);
+        clientConnectContent.hidden = true;
+        clientConnectEmpty.hidden = false;
+        clientConnectEmptyText.textContent = isFiltered ? "当前筛选下没有可接入的模型" : "尚未添加可用的模型来源";
+        clientConnectResetScopeBtn.hidden = !(isFiltered && hasAnyOverall);
+        clientConnectAddSourceBtn.hidden = hasAnyOverall;
+        return;
+      }
+      clientConnectEmpty.hidden = true;
+      clientConnectContent.hidden = false;
+      if (!clientConnectSelectedModel || !scopedModels.includes(clientConnectSelectedModel)) {
+        const saved = readStorageItem(CLIENT_CONNECT_LAST_MODEL_PREFIX + clientConnectScope);
+        clientConnectSelectedModel = saved && scopedModels.includes(saved) ? saved : scopedModels[0];
+      }
+      const modelId = clientConnectSelectedModel;
+      const choice = choiceForModel(modelId);
+      const shownName = choice?.rawName || choice?.name || modelId;
+      const srcText = choice?.source || "";
+      clientConnectModelTrigger.disabled = false;
+      clientConnectTriggerName.textContent = shownName;
+      clientConnectTriggerSource.textContent = srcText;
+      clientConnectTriggerSource.hidden = !srcText;
+      clientConnectModelTrigger.title = srcText ? shownName + " " + srcText : shownName;
+      const origin = location.origin.replace(/\/+$/, "") + (window.MODELCAT_BASE_PATH || "");
+      const guide = resolveLocalClientGuide(
+        modelId,
+        choice,
+        origin,
+        scopedRoutePrefixes,
+        fallbackClientIdForModel(modelId, choice)
+      );
+      clientConnectClientName.textContent = guide.clientName;
+      clientConnectBaseUrl.textContent = guide.baseUrl;
+      clientConnectModelId.textContent = guide.modelId || "暂无可用模型";
+      clientConnectCopyUrlBtn.disabled = !guide.baseUrl;
+      clientConnectCopyModelBtn.disabled = !guide.modelId;
+      clientConnectToggleKeyBtn.disabled = false;
+      clientConnectCopyKeyBtn.disabled = false;
+      if (!clientConnectPickerPanel.hidden) refreshClientConnectPicker(false);
+    }
+    function selectClientConnectModel(id) {
+      const scopedModels = modelsForClientConnectScope(clientConnectScope);
+      if (!id || !scopedModels.includes(id)) return;
+      clientConnectSelectedModel = id;
+      writeStorageItem(CLIENT_CONNECT_LAST_MODEL_PREFIX + clientConnectScope, id);
+      renderClientConnectDrawer();
+      closeClientConnectPicker(true);
+    }
+    function openClientConnectPicker() {
+      if (clientConnectModelTrigger.disabled) return;
+      if (!clientConnectPickerPanel.hidden) {
+        closeClientConnectPicker(true);
+        return;
+      }
+      clientConnectPickerSearch.value = "";
+      clientConnectPickerPanel.hidden = false;
+      clientConnectModelTrigger.setAttribute("aria-expanded", "true");
+      refreshClientConnectPicker(true);
+      clientConnectPickerSearch.focus({ preventScroll: true });
+    }
+    function openClientConnect(trigger = null) {
+      clientConnectTrigger = trigger || openClientConnectBtn;
+      clientConnectScope = source;
+      clientConnectSelectedModel = "";
+      maskClientConnectKey();
+      closeClientConnectPicker(false);
+      renderClientConnectDrawer();
+      clientConnectPanel.open();
+      if (!clientConnectContent.hidden && !clientConnectModelTrigger.disabled) {
+        clientConnectModelTrigger.focus({ preventScroll: true });
+      } else if (!clientConnectResetScopeBtn.hidden) {
+        clientConnectResetScopeBtn.focus({ preventScroll: true });
+      } else if (!clientConnectAddSourceBtn.hidden) {
+        clientConnectAddSourceBtn.focus({ preventScroll: true });
+      } else {
+        clientConnectCloseBtn.focus({ preventScroll: true });
+      }
+    }
+    async function copyClientConnectValue(btn, getText, toastLabel) {
+      try {
+        const value = await getText();
+        if (!value) return;
+        const ok = await copyTextWithFallback(value);
+        if (!ok) throw new Error("剪贴板不可用");
+        const prevTimer = clientConnectCopyTimers.get(btn);
+        if (prevTimer) window.clearTimeout(prevTimer);
+        window.modelcatVisuals?.setIcon(btn, "check");
+        btn.title = "已复制";
+        confirmChange("已复制" + toastLabel);
+        const restoreTitle = btn.getAttribute("aria-label") || toastLabel;
+        clientConnectCopyTimers.set(
+          btn,
+          window.setTimeout(() => {
+            window.modelcatVisuals?.setIcon(btn, "copy");
+            btn.title = restoreTitle;
+          }, 1500)
+        );
+      } catch (error) {
+        confirmChange("复制失败：" + getErrorMessage(error));
+      }
+    }
+    openClientConnectBtn?.addEventListener("click", () => {
+      openClientConnect(openClientConnectBtn);
+    });
+    clientConnectShowAllBtn.onclick = () => {
+      clientConnectScope = "all";
+      clientConnectSelectedModel = "";
+      closeClientConnectPicker(false);
+      renderClientConnectDrawer();
+      if (!clientConnectModelTrigger.disabled) {
+        clientConnectModelTrigger.focus({ preventScroll: true });
+      }
     };
-    pickerSearch.oninput = refreshPicker;
-    pickerResults.onclick = (event) => {
+    clientConnectResetScopeBtn.onclick = () => {
+      clientConnectScope = "all";
+      clientConnectSelectedModel = "";
+      closeClientConnectPicker(false);
+      renderClientConnectDrawer();
+      if (!clientConnectModelTrigger.disabled) {
+        clientConnectModelTrigger.focus({ preventScroll: true });
+      }
+    };
+    clientConnectAddSourceBtn.onclick = async () => {
+      await clientConnectPanel.close(false);
+      openAdd("picker", addConnectionBtn);
+    };
+    clientConnectModelTrigger.onclick = openClientConnectPicker;
+    clientConnectPickerSearch.oninput = () => refreshClientConnectPicker(false);
+    clientConnectPickerResults.onclick = (event) => {
       const target = event.target instanceof Element ? event.target : null;
-      const item = target?.closest("button");
-      if (!item || modelSelect.disabled || !item.dataset.value) return;
-      modelSelect.value = item.dataset.value;
-      modelSelect.dispatchEvent(new Event("change"));
-      closePicker();
-      pickerTrigger.focus({ preventScroll: true });
+      const item = target?.closest(".trial-model-option");
+      if (!item || !item.dataset.value) return;
+      selectClientConnectModel(item.dataset.value);
     };
-    const pickerParent = pickerTrigger.parentElement;
-    document.addEventListener("pointerdown", (event) => {
-      const target = event.target instanceof Node ? event.target : null;
-      if (!pickerPanel.hidden && pickerParent && target && !pickerParent.contains(target)) {
-        closePicker();
+    clientConnectPickerResults.addEventListener("pointermove", (event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      const item = target?.closest(".trial-model-option");
+      if (!item) return;
+      const idx = clientConnectPickerOptions().indexOf(item);
+      if (idx >= 0 && idx !== clientConnectPickerActiveIndex) {
+        setClientConnectPickerActiveIndex(idx, false);
       }
     });
-    pickerParent?.addEventListener("keydown", (event) => {
-      if (event.key === "Escape" && !pickerPanel.hidden) {
+    clientConnectPickerPanel.addEventListener("keydown", (event) => {
+      if (clientConnectPickerPanel.hidden || event.isComposing || event.keyCode === 229) return;
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        setClientConnectPickerActiveIndex(clientConnectPickerActiveIndex + 1, true);
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        setClientConnectPickerActiveIndex(
+          clientConnectPickerActiveIndex < 0 ? 0 : clientConnectPickerActiveIndex - 1,
+          true
+        );
+        return;
+      }
+      if (event.key === "Home" && (event.target !== clientConnectPickerSearch || !clientConnectPickerSearch.value)) {
+        event.preventDefault();
+        setClientConnectPickerActiveIndex(0, true);
+        return;
+      }
+      if (event.key === "End" && (event.target !== clientConnectPickerSearch || !clientConnectPickerSearch.value)) {
+        event.preventDefault();
+        const opts = clientConnectPickerOptions();
+        if (opts.length) setClientConnectPickerActiveIndex(opts.length - 1, true);
+        return;
+      }
+      if (event.key === "Enter") {
+        event.preventDefault();
+        const opts = clientConnectPickerOptions();
+        const picked = opts[clientConnectPickerActiveIndex] || opts[0];
+        if (picked?.dataset.value) selectClientConnectModel(picked.dataset.value);
+      }
+    });
+    clientConnectDrawer.addEventListener("keydown", (event) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === "Escape" && !clientConnectPickerPanel.hidden) {
+        clientConnectPickerSuppressNextCancel = true;
+        setTimeout(() => {
+          clientConnectPickerSuppressNextCancel = false;
+        }, 0);
         event.preventDefault();
         event.stopPropagation();
-        closePicker();
-        pickerTrigger.focus({ preventScroll: true });
+        closeClientConnectPicker(true);
       }
     });
-    pickerParent?.addEventListener("focusout", (event) => {
-      if (pickerPanel.hidden) return;
+    clientConnectDrawer.addEventListener("keyup", (event) => {
+      if (event.key === "Escape") {
+        clientConnectPickerSuppressNextCancel = false;
+      }
+    });
+    clientConnectDrawer.addEventListener("pointerdown", (event) => {
+      if (clientConnectPickerPanel.hidden) return;
+      const target = event.target instanceof Node ? event.target : null;
+      if (!target) return;
+      if (clientConnectPickerWrap.contains(target)) return;
+      closeClientConnectPicker(false);
+    });
+    clientConnectPickerWrap.addEventListener("focusout", (event) => {
+      if (clientConnectPickerPanel.hidden) return;
       const next = event.relatedTarget instanceof Node ? event.relatedTarget : null;
-      if (next && pickerParent && !pickerParent.contains(next)) {
-        closePicker();
+      if (next && !clientConnectPickerWrap.contains(next)) {
+        closeClientConnectPicker(false);
       }
     });
-    const localTest = requireById("local-test");
-    localTest.onclick = () => openModelTest(modelSelect.value, localTest);
+    window.addEventListener("resize", () => {
+      if (!clientConnectPickerPanel.hidden) sizeClientConnectPickerPanel();
+    });
+    clientConnectCopyUrlBtn.onclick = () => void copyClientConnectValue(
+      clientConnectCopyUrlBtn,
+      () => clientConnectBaseUrl.textContent || "",
+      "客户端基础地址"
+    );
+    clientConnectCopyModelBtn.onclick = () => void copyClientConnectValue(
+      clientConnectCopyModelBtn,
+      () => clientConnectModelId.textContent || "",
+      "模型 ID"
+    );
+    clientConnectCopyKeyBtn.onclick = () => void copyClientConnectValue(
+      clientConnectCopyKeyBtn,
+      async () => {
+        if (!api) throw new Error("节点尚未就绪");
+        const result = await api("/api/local-key");
+        return result.key;
+      },
+      "本地网关密钥"
+    );
+    clientConnectToggleKeyBtn.onclick = async () => {
+      if (clientConnectKeyRevealed) {
+        maskClientConnectKey();
+        return;
+      }
+      if (!api) return;
+      const request = new AbortController();
+      clientConnectKeyRequest = request;
+      clientConnectToggleKeyBtn.disabled = true;
+      try {
+        const { key } = await api("/api/local-key", void 0, request.signal);
+        if (request.signal.aborted) return;
+        clientConnectKeyRevealed = true;
+        clientConnectGatewayKey.textContent = key;
+        clientConnectGatewayKey.removeAttribute("aria-label");
+        clientConnectToggleKeyBtn.setAttribute("aria-pressed", "true");
+        clientConnectToggleKeyBtn.setAttribute("aria-label", "显示或隐藏本地网关密钥");
+        clientConnectToggleKeyBtn.title = "显示或隐藏本地网关密钥";
+        window.modelcatVisuals?.setIcon(clientConnectToggleKeyBtn, "eyeOff");
+      } catch (error) {
+        if (!request.signal.aborted) {
+          confirmChange("读取本地网关密钥失败：" + getErrorMessage(error));
+        }
+      } finally {
+        if (clientConnectKeyRequest === request) {
+          clientConnectKeyRequest = null;
+          clientConnectToggleKeyBtn.disabled = false;
+        }
+      }
+    };
+    window.addEventListener("pagehide", maskClientConnectKey);
     function openModelTest(id, trigger) {
-      if (!id) return;
-      if (testing && trialModel !== id) {
+      const resolvedId = id || resolveTrialSelectedModel();
+      if (!resolvedId) {
+        confirmChange("暂无可调试的模型，请先添加模型来源");
+        return;
+      }
+      if (testing && trialModel !== resolvedId) {
         confirmChange("请等待当前回复完成后再切换模型");
         return;
       }
       if (!testing) resetTrialSession();
-      debugTarget = { id, ...choiceForModel(id) };
-      if (!testing && modelSelect.value !== id && [...modelSelect.options].some((option) => option.value === id)) {
-        modelSelect.value = id;
-        modelSelect.dispatchEvent(new Event("change"));
-      }
+      trialSelectedModel = resolvedId;
+      writeStorageItem(TRIAL_LAST_MODEL_KEY, resolvedId);
+      debugTarget = { id: resolvedId, ...choiceForModel(resolvedId) };
       trialTrigger = trigger;
       updateTrialModel();
       trialPanel.open();
@@ -4269,38 +4992,17 @@
       else reader.scrollTop = 0;
       promptField.focus({ preventScroll: true });
     }
-    function resolveLocalEndpoint(modelId) {
-      const origin = location.origin.replace(/\/+$/, "") + (window.MODELCAT_BASE_PATH || "");
-      if (!modelId) {
-        return { label: "接口地址", url: origin + "/v1" };
-      }
-      const selectedChoice = choiceForModel(modelId);
-      const protocol = String(selectedChoice?.wire || selectedChoice?.protocol || "").toLowerCase();
-      if (protocol === "antigravity" || protocol === "gemini_api_key" || protocol === "gemini") {
-        return { label: "接口地址 (Gemini)", url: origin + "/v1beta" };
-      }
-      if (protocol === "messages" || protocol === "anthropic") {
-        return { label: "接口地址 (Anthropic)", url: origin };
-      }
-      if (protocol === "chat_completions" || protocol === "responses" || protocol === "ollama" || protocol === "openai") {
-        return { label: "接口地址 (OpenAI)", url: origin + "/v1" };
-      }
-      const lowerId = String(modelId).toLowerCase();
-      if (lowerId.startsWith("claude-") || lowerId.includes("/claude-")) {
-        return { label: "接口地址 (Anthropic)", url: origin };
-      }
-      if (lowerId.startsWith("gemini-") || lowerId.includes("/gemini-")) {
-        return { label: "接口地址 (Gemini)", url: origin + "/v1beta" };
-      }
-      return { label: "接口地址 (OpenAI)", url: origin + "/v1" };
+    function openTrial(trigger = null, modelId = "") {
+      openModelTest(modelId || resolveTrialSelectedModel(), trigger);
     }
     function updateTrialModel(_modelId) {
-      if (!testing && debugTarget && ![...modelSelect.options].some((option) => option.value === debugTarget?.id)) {
-        debugTarget = modelSelect.value ? { id: modelSelect.value, ...choiceForModel(modelSelect.value) } : void 0;
+      if (!testing && debugTarget && !localModels.includes(debugTarget.id)) {
+        const nextId = resolveTrialSelectedModel();
+        debugTarget = nextId ? { id: nextId, ...choiceForModel(nextId) } : void 0;
       }
-      const id = debugTarget?.id || modelSelect.value;
+      const id = activeTrialModelId();
       const hasAnyModel = hasSelectableTrialModels();
-      const available = !!id && [...modelSelect.options].some((option) => option.value === id);
+      const available = !!id && localModels.includes(id);
       if (trialModel && trialModel !== id && !testing) {
         requireById("trial-sent").textContent = "";
         requireById("inference-output").textContent = "";
@@ -4317,9 +5019,9 @@
         requireById("inference-result-status").textContent = available ? "待发送" : "暂无可用模型";
       }
       workbench.toggleAttribute("data-ready", available);
-      const choice = choiceForModel(id) || debugTarget || choiceForModel(modelSelect.value);
+      const choice = choiceForModel(id) || debugTarget;
       const destinationModelEl = requireById("destination-model");
-      const cleanDestinationModel = choice?.rawName || choice?.name || modelSelect.selectedOptions[0]?.dataset.clientId || modelSelect.selectedOptions[0]?.text || "暂无可用模型";
+      const cleanDestinationModel = choice?.rawName || choice?.name || fallbackClientIdForModel(id, choice) || "暂无可用模型";
       destinationModelEl.textContent = cleanDestinationModel;
       destinationModelEl.title = cleanDestinationModel;
       requireById("destination-source").textContent = choice?.source || "";
@@ -4332,29 +5034,20 @@
       }
       syncTrialPickerTrigger(id, choice, hasAnyModel);
       if (!trialPickerPanel.hidden) refreshTrialPicker(false);
-      const endpoint = resolveLocalEndpoint(modelSelect.value);
-      const apiLabelEl = byId("local-api-label");
-      if (apiLabelEl) apiLabelEl.textContent = endpoint.label;
-      const apiUrlEl = byId("local-api");
-      if (apiUrlEl) apiUrlEl.textContent = endpoint.url;
-      const copyAddressBtn = byId("copy-address");
-      if (copyAddressBtn) {
-        const copyLabel = "复制" + endpoint.label;
-        copyAddressBtn.setAttribute("aria-label", copyLabel);
-        if (copyAddressBtn.dataset.glyph !== "check") copyAddressBtn.title = copyLabel;
-      }
-      const clientId = modelSelect.selectedOptions[0]?.dataset.clientId || modelSelect.value;
-      requireById("local-model-id").textContent = clientId || "暂无可用模型";
-      modelSelect.disabled = !modelSelect.value || testing;
-      pickerTrigger.textContent = modelSelect.selectedOptions[0]?.label || "暂无可用模型";
-      pickerTrigger.disabled = modelSelect.disabled;
-      if (pickerTrigger.disabled) closePicker();
-      localTest.disabled = !modelSelect.value;
-      requireById("local-setup").hidden = !!modelSelect.value;
       send.hidden = testing;
       send.disabled = !available || !promptField.value.trim() || testing;
       if (stopTrialBtn) stopTrialBtn.hidden = !testing;
-      requireById("copy-model").disabled = !modelSelect.value;
+    }
+    function syncLocalCatalog(models, aliases = {}, opts = {}) {
+      localModels = Array.isArray(models) ? models.filter(Boolean) : [];
+      localAliases = aliases && typeof aliases === "object" ? aliases : {};
+      if (typeof opts?.scopedRoutePrefixes === "boolean") {
+        scopedRoutePrefixes = opts.scopedRoutePrefixes;
+      }
+      updateTrialModel();
+      if (clientConnectDrawer.open) {
+        renderClientConnectDrawer();
+      }
     }
     function updateTrialDetails() {
       if (trialTrace) {
@@ -4381,12 +5074,6 @@
       currentDetails.hidden = false;
       if (isTrialDetailsPopoverOpen()) positionTrialDetailsPopover();
     }
-    modelSelect.addEventListener("change", () => {
-      if (!testing && debugTarget && modelSelect.value && debugTarget.id !== modelSelect.value) {
-        debugTarget = { id: modelSelect.value, ...choiceForModel(modelSelect.value) };
-      }
-      updateTrialModel();
-    });
     promptField.addEventListener("input", () => {
       send.disabled = !workbench.hasAttribute("data-ready") || !promptField.value.trim() || testing;
     });
@@ -4401,7 +5088,7 @@
       trialController = controller;
       workbench.dataset.phase = "sending";
       workbench.removeAttribute("data-has-output");
-      trialModel = debugTarget?.id || modelSelect.value;
+      trialModel = activeTrialModelId();
       const prompt = promptField.value;
       promptField.value = "";
       requireById("trial-sent").textContent = prompt;
@@ -4410,9 +5097,6 @@
       metrics.hidden = false;
       requireById("trial-limit-note").textContent = "";
       trialTrace = crypto.randomUUID();
-      modelSelect.disabled = true;
-      pickerTrigger.disabled = true;
-      closePicker();
       syncTrialPickerTrigger(
         trialModel,
         choiceForModel(trialModel) || debugTarget,
@@ -4548,15 +5232,19 @@
       },
       showSource,
       openAdd,
-      closePicker,
-      refreshPicker,
+      openTrial,
+      openClientConnect,
+      maskLocalKey: maskClientConnectKey,
+      syncLocalCatalog,
       dismissEditor() {
         abortTrialStream();
-        closePicker();
         closeTrialPicker(false);
+        closeClientConnectPicker(false);
+        maskClientConnectKey();
         collapseComposer();
         if (wizard.open) void connectionPanel.close(false);
         if (trialDrawer.open) void trialPanel.close(false);
+        if (clientConnectDrawer.open) void clientConnectPanel.close(false);
       },
       sync(items, records, opts = {}) {
         hasSyncedConnections = true;
@@ -4566,6 +5254,7 @@
           oauthMarketAllowed = nextOauthMarket;
           connections = items;
           renderConnections();
+          if (clientConnectDrawer.open) renderClientConnectDrawer();
           signature = next;
         }
         latest = records;

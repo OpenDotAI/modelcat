@@ -3117,41 +3117,7 @@ button.model-destination:disabled {
 .destination-caption { max-width: 100%; min-width: 0; text-align: center; }
 .destination-caption b, .destination-caption small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .destination-caption small { margin-top: .22rem; color: var(--muted); font-size: .8rem; }
-.workspace-main .local-access {
-    padding: 18px 20px;
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    background: var(--surface);
-    box-shadow: none;
-}
-.connections-panel > .local-access {
-    margin-top: 16px;
-    border-radius: 10px;
-}
-.local-access > h2 { margin: 0; font-size: 15px; font-weight: 600; }
-.local-access > p { color: var(--muted); font-size: 13px; margin: 6px 0 14px; }
-.local-model-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
-.model-picker { position: relative; max-width: 100%; min-width: 0; }
-#model-picker-trigger { display: flex; align-items: center; gap: .7rem; max-width: 100%; min-height: 32px; text-align: start; overflow-wrap: anywhere; font-weight: 500; }
-#model-picker-trigger::after { content: ''; flex: none; width: .4rem; height: .4rem; border: solid var(--ink-tertiary); border-width: 0 1.5px 1.5px 0; transform: translateY(-.12rem) rotate(45deg); }
-#model-picker-panel { position: absolute; top: calc(100% + 4px); left: 0; z-index: 5; width: min(22rem, 68vw); padding: 8px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); box-shadow: var(--popover-shadow); }
-#model-picker-search { box-sizing: border-box; width: 100%; margin: 0; }
-#model-picker-results { max-height: min(16rem, 38vh); overflow: auto; overscroll-behavior: contain; margin-top: .35rem; }
-#model-picker-results strong, #model-picker-results p { display: block; color: var(--ink-tertiary); font-size: 12px; padding: .4rem .55rem .2rem; margin: 0; }
-#model-picker-results button { display: flex; align-items: center; justify-content: space-between; width: 100%; padding: .4rem .55rem; text-align: start; overflow-wrap: anywhere; background: transparent; border: 0; font-weight: 500; }
-#model-picker-results button[aria-pressed="true"]::after { content: '✓'; color: var(--focus); }
-#model-picker-results button:is(:hover,:focus-visible) { background: var(--hover); }
-
-.local-access .connection-rows { border-top: 1px solid var(--divider); }
-.local-access .connection-rows > div { grid-template-columns: 9rem minmax(0, 1fr) auto; padding: 8px 0; border-bottom: 1px solid var(--divider); }
-.local-access .connection-rows dt { grid-column: auto; color: var(--muted); font-size: 13px; white-space: nowrap; }
-.local-key-actions { display: flex; align-items: center; gap: 4px; }
-.local-access .connection-rows code { font-size: 12.5px; font-variant-numeric: tabular-nums; }
-#local-model-id, .request-id-value { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.workspace-main .local-access :is(button, select) { margin: 0; }
-.local-access .icon-button { width: 28px; height: 28px; min-height: 28px; }
-.local-access .connection-rows > div:last-child { border-bottom: 0; }
-.local-access .icon-button[data-glyph="check"] { color: var(--signal); }
+.request-id-value { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #trial-current-details { grid-area: 1 / 3; padding-inline-start: .25rem; }
 #trial-details-toggle { margin: 0; color: var(--muted); border-color: transparent; background: transparent; }
 #trial-details-toggle:hover, #trial-current-details:has(:popover-open) #trial-details-toggle { color: var(--ink); background: var(--hover); }
@@ -8723,10 +8689,10 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
 
 /* ============================================================================
    Structural De-Cluttering & macOS Inset Grouped Polish
-   (上游连接 / 概览 / 请求记录 / 设置)
+   (模型来源 / 概览 / 请求记录 / 设置)
    ============================================================================ */
 
-/* --- 1. 上游连接 (#models): Filter bar, Inset Grouped rows, zero badge soup --- */
+/* --- 1. 模型来源 (#models): Filter bar, Inset Grouped rows, zero badge soup --- */
 .connections-panel .pool-toolbar {
     padding-bottom: 0;
     margin-bottom: 12px;
@@ -8774,12 +8740,24 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     background: var(--surface);
     box-shadow: 0 1px 2px rgba(0, 0, 0, .32);
 }
+.connections-panel #open-client-connect-btn,
 .connections-panel #add-connection-btn {
     height: 32px;
     min-height: 32px;
     padding: 0 12px;
     border-radius: 6px;
     font-size: 13px;
+    white-space: nowrap;
+}
+.connections-panel #open-client-connect-btn {
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--ink);
+    font-weight: 520;
+}
+.connections-panel #open-client-connect-btn:hover:not(:disabled) {
+    background: var(--hover);
+    border-color: var(--control-border);
 }
 
 #connection-list {
@@ -9208,166 +9186,380 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     border: 0;
 }
 
-/* --- 1B. 客户端接入与模型调试 (Inset Grouped card matching connection list) --- */
-.workspace-main .connections-panel > .local-access {
-    margin-top: 20px;
-    padding: 0;
-    border: 0;
-    border-radius: 0;
-    background: transparent;
-    box-shadow: none;
+/* --- 1B. 本机客户端接入 Slide-Over Drawer (#local-client-connect-drawer) --- */
+#local-client-connect-drawer[open] {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
 }
-.local-access-heading {
-    margin: 0 0 8px 2px;
-    font-size: 12px;
-    font-weight: 560;
-    line-height: 1.4;
-    color: var(--ink-tertiary);
-    letter-spacing: .01em;
+#local-client-connect-drawer > header {
+    flex: none;
 }
-.local-access-card {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    overflow: visible;
+#local-client-connect-drawer .client-connect-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding: 16px 0 6px;
 }
-.local-access .local-model-row {
-    display: grid;
-    grid-template-columns: 128px minmax(0, 1fr) auto;
+#local-client-connect-drawer .client-connect-scope-bar {
+    display: flex;
     align-items: center;
-    gap: 12px;
-    padding: 9px 16px;
-    min-height: 48px;
-    margin: 0;
-    box-sizing: border-box;
-}
-.local-access .local-model-row > label {
-    margin: 0;
-    font-size: 13px;
-    font-weight: 500;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 7px 11px;
+    border-radius: 8px;
+    background: var(--surface-subtle);
+    border: 1px solid var(--divider);
+    font-size: 12.5px;
     color: var(--ink-tertiary);
-    white-space: nowrap;
 }
-.local-access .model-picker {
-    width: 100%;
-    max-width: 24rem;
-    min-width: 0;
+#local-client-connect-drawer .client-connect-scope-bar[hidden] {
+    display: none;
 }
-.local-access #model-picker-trigger {
+#local-client-connect-drawer .client-connect-scope-label {
+    font-weight: 520;
+    color: var(--ink-secondary, var(--ink));
+}
+#local-client-connect-drawer .client-connect-empty {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    gap: 12px;
+    padding: 36px 20px;
+    border-radius: 10px;
+    border: 1px dashed var(--border);
+    background: var(--surface-subtle);
+}
+#local-client-connect-drawer .client-connect-empty[hidden] {
+    display: none;
+}
+#local-client-connect-drawer .client-connect-empty p {
+    margin: 0;
+    font-size: 13.5px;
+    color: var(--muted);
+}
+#local-client-connect-drawer .client-connect-empty-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+#local-client-connect-drawer .client-connect-content {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+#local-client-connect-drawer .client-connect-content[hidden] {
+    display: none;
+}
+#local-client-connect-drawer .client-connect-model-field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+#local-client-connect-drawer .client-connect-field-label {
+    margin: 0;
+    font-size: 12.5px;
+    font-weight: 560;
+    color: var(--ink-tertiary);
+}
+#local-client-connect-drawer .client-connect-picker {
     position: relative;
-    display: block;
+    min-width: 0;
     width: 100%;
-    height: 32px;
-    min-height: 32px;
-    line-height: 30px;
-    padding: 0 28px 0 10px;
+}
+#local-client-connect-drawer #client-connect-model-trigger {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    min-width: 0;
+    height: 36px;
+    min-height: 36px;
+    padding: 0 10px 0 11px;
+    margin: 0;
     box-sizing: border-box;
     border: 1px solid var(--control-border);
-    border-radius: 6px;
+    border-radius: 8px;
     background: var(--field);
     color: var(--ink);
-    font-family: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace;
-    font-size: 12.5px;
-    font-weight: 480;
     text-align: start;
+    cursor: pointer;
+    transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+}
+#local-client-connect-drawer #client-connect-model-trigger:hover:not(:disabled) {
+    border-color: var(--control-border-strong);
+    background: var(--surface);
+}
+#local-client-connect-drawer #client-connect-model-trigger[aria-expanded="true"] {
+    border-color: var(--input-focus);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--input-focus) 14%, transparent);
+}
+#local-client-connect-drawer .trial-model-trigger-name {
+    flex: 1 1 auto;
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    font-family: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace;
+    font-size: 12.5px;
+    font-weight: 520;
+    color: var(--ink);
 }
-.local-access #model-picker-trigger::after {
+#local-client-connect-drawer .trial-model-trigger-source {
+    flex: 0 1 auto;
+    max-width: 9.5rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--surface-subtle);
+    border: 1px solid var(--divider);
+    color: var(--ink-tertiary);
+    font-size: 11px;
+    font-weight: 520;
+    line-height: 1.35;
+}
+#local-client-connect-drawer .trial-model-trigger-chevron {
+    flex: none;
+    width: .4rem;
+    height: .4rem;
+    margin-inline-start: 2px;
+    border: solid var(--ink-tertiary);
+    border-width: 0 1.5px 1.5px 0;
+    transform: translateY(-.12rem) rotate(45deg);
+    transition: transform 140ms ease, border-color 140ms ease;
+}
+#local-client-connect-drawer #client-connect-model-trigger[aria-expanded="true"] .trial-model-trigger-chevron {
+    transform: translateY(.08rem) rotate(-135deg);
+    border-color: var(--ink);
+}
+#local-client-connect-drawer #client-connect-picker-panel {
     position: absolute;
-    right: 11px;
-    top: 50%;
-    transform: translateY(-65%) rotate(45deg);
-    pointer-events: none;
+    top: calc(100% + 6px);
+    left: 0;
+    right: 0;
+    z-index: 20;
+    padding: 8px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--surface);
+    box-shadow: var(--popover-shadow);
 }
-.local-access .local-model-actions {
+#local-client-connect-drawer .trial-model-search-wrap {
+    margin-bottom: 6px;
+}
+#local-client-connect-drawer #client-connect-picker-search {
+    box-sizing: border-box;
+    width: 100%;
+    height: 32px;
+    min-height: 32px;
+    margin: 0;
+    padding: 0 10px;
+    border: 1px solid var(--control-border);
+    border-radius: 7px;
+    background: var(--field);
+    color: var(--ink);
+    font-size: 12.5px;
+}
+#local-client-connect-drawer #client-connect-picker-results {
+    max-height: min(20rem, 46vh);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-right: 2px;
+}
+#local-client-connect-drawer .trial-model-group {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+#local-client-connect-drawer .trial-model-group-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 4px 8px 2px;
+    color: var(--ink-tertiary);
+    font-size: 11px;
+    font-weight: 600;
+}
+#local-client-connect-drawer .trial-model-group-count {
+    font-variant-numeric: tabular-nums;
+    font-weight: 500;
+    opacity: .85;
+}
+#local-client-connect-drawer .trial-model-option {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    min-height: 32px;
+    padding: 6px 8px;
+    margin: 0;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--ink);
+    text-align: start;
+    font-weight: 480;
+    cursor: pointer;
+}
+#local-client-connect-drawer .trial-model-option:hover,
+#local-client-connect-drawer .trial-model-option[data-active],
+#local-client-connect-drawer .trial-model-option:focus-visible {
+    background: var(--hover);
+    border-color: transparent;
+    outline: none;
+}
+#local-client-connect-drawer .trial-model-option[aria-selected="true"] {
+    background: color-mix(in srgb, var(--selected) 58%, transparent);
+}
+#local-client-connect-drawer .trial-model-option-name {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace;
+    font-size: 12.5px;
+    color: var(--ink);
+}
+#local-client-connect-drawer .trial-model-option-meta {
+    flex: none;
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    justify-self: end;
 }
-.local-access #local-test,
-.local-access #local-setup {
-    height: 32px;
-    min-height: 32px;
-    padding: 0 12px;
-    border-radius: 6px;
-    border: 1px solid var(--border);
-    background: var(--surface);
-    color: var(--ink);
-    font-size: 12.5px;
+#local-client-connect-drawer .trial-model-badge {
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 11px;
     font-weight: 520;
+    line-height: 1.45;
     white-space: nowrap;
+    border: 1px solid var(--divider);
+    background: var(--surface-subtle);
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
 }
-.local-access #local-test:hover:not(:disabled),
-.local-access #local-setup:hover:not(:disabled) {
-    background: var(--hover);
-    border-color: var(--control-border);
+#local-client-connect-drawer .trial-model-badge[data-tone="free"] {
+    color: var(--signal);
+    background: color-mix(in srgb, var(--signal) 10%, var(--surface));
+    border-color: color-mix(in srgb, var(--signal) 26%, transparent);
 }
-.local-access .connection-rows {
-    border-top: 0;
+#local-client-connect-drawer .trial-model-badge[data-tone="paid"] {
+    color: var(--pending);
+    background: color-mix(in srgb, var(--pending) 11%, var(--surface));
+    border-color: color-mix(in srgb, var(--pending) 28%, transparent);
+}
+#local-client-connect-drawer .trial-model-check {
+    width: 14px;
+    text-align: center;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--focus);
+}
+#local-client-connect-drawer .trial-model-empty {
     margin: 0;
+    padding: 12px 8px;
+    text-align: center;
+    font-size: 12.5px;
+    color: var(--muted);
 }
-.local-access .connection-rows > div {
-    display: grid;
-    grid-template-columns: 128px minmax(0, 1fr) auto;
-    align-items: center;
-    gap: 12px;
-    padding: 8px 16px;
-    min-height: 44px;
-    box-sizing: border-box;
+#local-client-connect-drawer .client-connect-rows {
+    margin: 0;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+}
+#local-client-connect-drawer .client-connect-row {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 10px 14px;
     border-top: 1px solid var(--divider);
-    border-bottom: 0;
 }
-.local-access .connection-rows dt {
-    grid-column: auto;
+#local-client-connect-drawer .client-connect-row:first-child {
+    border-top: 0;
+}
+#local-client-connect-drawer .client-connect-row dt {
+    margin: 0;
+    font-size: 12px;
+    font-weight: 540;
     color: var(--ink-tertiary);
-    font-size: 13px;
-    font-weight: 500;
-    white-space: nowrap;
 }
-.local-access .connection-rows dd {
+#local-client-connect-drawer .client-connect-row dd {
+    margin: 0;
     min-width: 0;
 }
-.local-access .connection-rows code {
+#local-client-connect-drawer .client-connect-text {
+    font-size: 13px;
+    font-weight: 540;
+    color: var(--ink);
+    line-height: 1.45;
+}
+#local-client-connect-drawer .client-connect-value-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+#local-client-connect-drawer .client-connect-value-row code {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     font-family: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace;
     font-size: 12.5px;
     color: var(--ink);
     font-variant-numeric: tabular-nums;
 }
-.local-access .local-row-actions {
+#local-client-connect-drawer .client-connect-key-actions {
+    flex: none;
     display: inline-flex;
     align-items: center;
-    justify-content: flex-end;
     gap: 4px;
-    justify-self: end;
 }
-.local-access .icon-button {
-    width: 26px;
-    height: 26px;
-    min-height: 26px;
+#local-client-connect-drawer .icon-button {
+    flex: none;
+    width: 28px;
+    height: 28px;
+    min-height: 28px;
     padding: 0;
+    margin: 0;
     border-radius: 6px;
     border-color: transparent;
     background: transparent;
     color: var(--muted);
 }
-.local-access .icon-button:hover:not(:disabled) {
+#local-client-connect-drawer .icon-button:hover:not(:disabled) {
     color: var(--ink);
     background: var(--hover);
     border-color: transparent;
 }
-@media (max-width: 560px) {
-    .local-access .local-model-row,
-    .local-access .connection-rows > div {
-        grid-template-columns: minmax(0, 1fr) auto;
-        gap: 4px 10px;
-    }
-    .local-access .local-model-row > label,
-    .local-access .connection-rows dt {
-        grid-column: 1 / -1;
-    }
+#local-client-connect-drawer .icon-button[data-glyph="check"] {
+    color: var(--signal);
+}
+#local-client-connect-drawer .client-connect-note {
+    margin: 0;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: var(--surface-subtle);
+    border: 1px solid var(--divider);
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: var(--muted);
 }
 
 /* --- 3. 请求记录 (#history-page): Uniform 32px controls, 40px tabular rows --- */

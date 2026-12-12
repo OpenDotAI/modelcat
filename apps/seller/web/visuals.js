@@ -344,7 +344,7 @@
                     <span class="topology-core-caption" aria-hidden="true">停止工作区</span>
                 </a>` : `<img src="${logoAttr}" alt="">`}
             </div>
-            ${workspaceDiagram ? topologyNode("agent", "terminal", "本机 CLI", "打开启动器") + topologyNode("cloud", "cloud", "云端 LLM", "管理云端上游连接") + topologyNode("localModel", "chip", "本地 LLM", "管理本地模型连接") + topologyEgressBadge() + topologyBadge("gateway", "lock", "加密隧道", "前往「远程访问本机模型」设置") + topologyNode("subscriber", "account", "本人跨端") : ["cloud", "chip", "terminal", "shield"].map(
+            ${workspaceDiagram ? topologyNode("agent", "terminal", "本机 CLI", "打开启动器") + topologyNode("cloud", "cloud", "云端 LLM", "管理云端模型来源") + topologyNode("localModel", "chip", "本地 LLM", "管理本地模型连接") + topologyEgressBadge() + topologyBadge("gateway", "lock", "加密隧道", "前往「远程访问本机模型」设置") + topologyNode("subscriber", "account", "本人跨端") : ["cloud", "chip", "terminal", "shield"].map(
         (symbol) => `<span class="intro-node topology-tile" data-symbol="${symbol}" aria-hidden="true">${icon(symbol)}</span>`
       ).join("")}`;
       let topologyIntersecting = false;

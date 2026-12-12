@@ -1,5 +1,6 @@
 // Pure helpers, constants, formatters, predicates, and stream parser for Connections.
 
+import type { ModelChoice } from '../types';
 import type {
   ApiError,
   CatAccountSummary,
@@ -8,6 +9,7 @@ import type {
   EgressMode,
   ExtendedConnectionItem,
   ExtendedConnectionModel,
+  LocalClientGuide,
   NetworkPolicy,
   OfficialApiPreset,
   OfficialApiProvider,
@@ -54,11 +56,19 @@ export const EGRESS_MODE_DESCRIPTIONS: Readonly<Record<string, string>> = {
 };
 
 export const TOOLBAR_ACTION_META: Readonly<Record<SourceFilter, ToolbarActionMeta>> = {
-  all: { label: '添加连接', icon: 'plus', category: 'picker' },
+  all: { label: '添加来源', icon: 'plus', category: 'picker' },
   cat_platform: { label: '添加 CAT 平台', icon: 'plus', category: 'cat_platform' },
   subscription: { label: '添加订阅账号', icon: 'plus', category: 'picker:oauth' },
   api_key: { label: '添加 API Key', icon: 'plus', category: 'picker:api_key' },
-  local: { label: '添加本地模型', icon: 'plus', category: 'ollama' },
+  local: { label: '接入 Ollama', icon: 'plus', category: 'ollama' },
+};
+
+export const SOURCE_FILTER_LABELS: Readonly<Record<SourceFilter, string>> = {
+  all: '全部来源',
+  cat_platform: 'CAT 平台',
+  subscription: '订阅账号',
+  api_key: 'API Key',
+  local: '本地模型',
 };
 
 export const OFFICIAL_API_PRESETS: Readonly<Record<OfficialApiProvider, OfficialApiPreset>> = {
@@ -162,6 +172,317 @@ export function isSubscription(c: ExtendedConnectionItem | null | undefined): bo
 
 export function isApiKey(c: ExtendedConnectionItem | null | undefined): boolean {
   return !isCatPlatform(c) && !isSubscription(c) && !isLocalOllama(c);
+}
+
+export function sourceFilterForConnection(
+  c: ExtendedConnectionItem | null | undefined
+): Exclude<SourceFilter, 'all'> {
+  if (isCatPlatform(c)) return 'cat_platform';
+  if (isSubscription(c)) return 'subscription';
+  if (isLocalOllama(c)) return 'local';
+  return 'api_key';
+}
+
+function isValidScopeSegment(seg: string): boolean {
+  return (
+    Boolean(seg) &&
+    seg.length <= 64 &&
+    seg !== '.' &&
+    seg !== '..' &&
+    !seg.includes('..') &&
+    /^[A-Za-z0-9._-]+$/.test(seg)
+  );
+}
+
+function isValidCatScopeSlug(seg: string): boolean {
+  return (
+    isValidScopeSegment(seg) &&
+    !['my', 'cat', 'pin', 'pool', 'connection', 'models', 'v1', 'v1beta', 'r'].includes(seg)
+  );
+}
+
+export function isValidRouteScopePrefix(prefix: string): boolean {
+  const clean = String(prefix || '').trim();
+  if (clean === '/r/my' || clean === '/r/cat') return true;
+  if (clean.startsWith('/r/pin/')) {
+    const slug = clean.slice('/r/pin/'.length);
+    return !slug.includes('/') && isValidScopeSegment(slug);
+  }
+  if (clean.startsWith('/r/cat/')) {
+    const rest = clean.slice('/r/cat/'.length);
+    if (rest.endsWith('/my')) {
+      const slug = rest.slice(0, -3);
+      return !slug.includes('/') && isValidCatScopeSlug(slug);
+    }
+    return !rest.includes('/') && isValidCatScopeSlug(rest);
+  }
+  return false;
+}
+
+function isValidBareModel(bare: string): boolean {
+  const clean = String(bare || '').trim();
+  return (
+    Boolean(clean) &&
+    clean !== '.' &&
+    clean !== '..' &&
+    !clean.startsWith('/') &&
+    !clean.split('/').some((seg) => !seg || seg === '.' || seg === '..')
+  );
+}
+
+function hasReservedScopedPrefix(value: string): boolean {
+  return (
+    value.startsWith('pin/') ||
+    value.startsWith('my/') ||
+    value.startsWith('cat/') ||
+    value.startsWith('pool/') ||
+    value.startsWith('connection/')
+  );
+}
+
+function parseScopedRouteFromAlias(
+  cliModel: string,
+  protocol: string,
+  catSource: string,
+  rawName: string
+): { scopePrefix: string; bareModel: string } | null {
+  const value = String(cliModel || '').trim();
+  if (!value) return null;
+  if (value.startsWith('pin/')) {
+    const rest = value.slice(4);
+    const slash = rest.indexOf('/');
+    if (slash > 0) {
+      const slug = rest.slice(0, slash);
+      const bare = rest.slice(slash + 1);
+      if (isValidScopeSegment(slug) && isValidBareModel(bare) && !hasReservedScopedPrefix(bare)) {
+        return { scopePrefix: '/r/pin/' + slug, bareModel: bare };
+      }
+    }
+    return null;
+  }
+  if (protocol === 'cat_platform' && catSource === 'self_free') {
+    if (value.startsWith('my/')) {
+      const bare = value.slice(3);
+      if (isValidBareModel(bare) && !hasReservedScopedPrefix(bare)) {
+        return { scopePrefix: '/r/my', bareModel: bare };
+      }
+    } else if (value.startsWith('cat/')) {
+      const rest = value.slice(4);
+      const marker = rest.indexOf('/my/');
+      if (marker > 0) {
+        const slug = rest.slice(0, marker);
+        const bare = rest.slice(marker + 4);
+        if (isValidCatScopeSlug(slug) && isValidBareModel(bare) && !hasReservedScopedPrefix(bare)) {
+          return { scopePrefix: '/r/cat/' + slug + '/my', bareModel: bare };
+        }
+      }
+    }
+    return null;
+  }
+  if (protocol === 'cat_platform' && value.startsWith('cat/')) {
+    const expectedBare = String(rawName || '').trim().replace(/^models\//, '');
+    if (expectedBare && value === 'cat/' + expectedBare && isValidBareModel(expectedBare)) {
+      return { scopePrefix: '/r/cat', bareModel: expectedBare };
+    }
+    if (expectedBare && value.endsWith('/' + expectedBare)) {
+      const slug = value.slice(4, value.length - expectedBare.length - 1);
+      if (!slug.includes('/') && isValidCatScopeSlug(slug) && isValidBareModel(expectedBare)) {
+        return { scopePrefix: '/r/cat/' + slug, bareModel: expectedBare };
+      }
+    }
+    const rest = value.slice(4);
+    if (isValidBareModel(rest) && !hasReservedScopedPrefix(rest)) {
+      return { scopePrefix: '/r/cat', bareModel: rest };
+    }
+  }
+  return null;
+}
+
+function stripModelRoutePrefixes(raw: string): string {
+  let clean = String(raw || '').trim();
+  if (clean.startsWith('connection/')) {
+    const rest = clean.slice('connection/'.length);
+    const slash = rest.indexOf('/');
+    if (slash > 0) clean = rest.slice(slash + 1);
+  }
+  if (clean.startsWith('pin/')) {
+    const rest = clean.slice('pin/'.length);
+    const slash = rest.indexOf('/');
+    if (slash > 0) clean = rest.slice(slash + 1);
+  }
+  if (clean.startsWith('cat/')) {
+    const rest = clean.slice('cat/'.length);
+    const myMarker = rest.indexOf('/my/');
+    if (myMarker > 0) {
+      clean = rest.slice(myMarker + 4);
+    } else {
+      const slash = rest.indexOf('/');
+      clean = slash > 0 ? rest.slice(slash + 1) : rest;
+    }
+  }
+  clean = clean.replace(/^(?:my|pool|models)\//i, '');
+  return clean.trim();
+}
+
+export function compareModelsByReleaseDate(
+  aReleaseDate: string | undefined,
+  bReleaseDate: string | undefined,
+  aName: string,
+  bName: string
+): number {
+  const ad = String(aReleaseDate || '').trim();
+  const bd = String(bReleaseDate || '').trim();
+  if (ad && bd && ad !== bd) return bd.localeCompare(ad);
+  if (ad && !bd) return -1;
+  if (!ad && bd) return 1;
+  return aName.localeCompare(bName, undefined, { sensitivity: 'base' });
+}
+
+export function resolveLocalClientGuide(
+  modelId: string,
+  choice: ModelChoice | undefined,
+  rawOrigin: string,
+  scopedRoutePrefixes: boolean,
+  fallbackClientId = ''
+): LocalClientGuide {
+  const cleanOrigin = String(rawOrigin || '').replace(/\/+$/, '');
+  if (!modelId) {
+    return {
+      clientName: '对应模型的原生客户端',
+      baseUrl: cleanOrigin + '/v1',
+      modelId: '',
+    };
+  }
+
+  const protocol = String(choice?.protocol || '').toLowerCase();
+  const wire = String(choice?.wire || '').toLowerCase();
+  const catSource = String(choice?.catSource || '').toLowerCase();
+
+  let scopedOrigin = cleanOrigin;
+  let clientModelId = String(choice?.cliModel || fallbackClientId || modelId).trim();
+
+  if (scopedRoutePrefixes) {
+    const serverScope = String(choice?.routeScope || '').trim();
+    const serverBare = String(choice?.bareModel || '').trim();
+    if (
+      serverScope &&
+      serverBare &&
+      isValidRouteScopePrefix(serverScope) &&
+      isValidBareModel(serverBare) &&
+      !hasReservedScopedPrefix(serverBare)
+    ) {
+      scopedOrigin = cleanOrigin + serverScope;
+      clientModelId = serverBare;
+    } else {
+      const parsed = parseScopedRouteFromAlias(
+        choice?.cliModel || fallbackClientId || '',
+        protocol,
+        catSource,
+        choice?.rawName || choice?.name || ''
+      );
+      if (parsed) {
+        scopedOrigin = cleanOrigin + parsed.scopePrefix;
+        clientModelId = parsed.bareModel;
+      }
+    }
+  }
+
+  if (protocol === 'ollama') {
+    return {
+      clientName: 'OpenAI 兼容接口',
+      baseUrl: scopedOrigin + '/v1',
+      modelId: clientModelId,
+    };
+  }
+
+  const bareLower = stripModelRoutePrefixes(
+    choice?.bareModel || choice?.rawName || choice?.name || clientModelId || modelId
+  ).toLowerCase();
+  const isCat = protocol === 'cat_platform';
+
+  const isGeminiFamily =
+    bareLower.startsWith('gemini') ||
+    bareLower.includes('gemini') ||
+    bareLower.startsWith('antigravity') ||
+    bareLower.startsWith('agy');
+  const isClaudeFamily = bareLower.startsWith('claude') || bareLower.includes('claude');
+  const isOpenAiFamily =
+    bareLower.startsWith('gpt') ||
+    bareLower.startsWith('o1') ||
+    bareLower.startsWith('o3') ||
+    bareLower.startsWith('o4') ||
+    bareLower.startsWith('codex') ||
+    bareLower.startsWith('chatgpt');
+
+  // 1. Model family FIRST, then cross-check protocol compatibility.
+  if (isGeminiFamily) {
+    if (protocol === 'chat_completions' || protocol === 'responses') {
+      return {
+        clientName: 'OpenAI 兼容接口',
+        baseUrl: scopedOrigin + '/v1',
+        modelId: clientModelId,
+      };
+    }
+    return {
+      clientName: 'Gemini CLI（Gemini 原生客户端）',
+      baseUrl: scopedOrigin,
+      modelId: clientModelId,
+    };
+  }
+
+  if (isClaudeFamily) {
+    if (protocol === 'antigravity' || protocol === 'gemini_api_key') {
+      return {
+        clientName: 'Gemini CLI（Gemini 原生客户端）',
+        baseUrl: scopedOrigin,
+        modelId: clientModelId,
+      };
+    }
+    if (protocol === 'chat_completions' || protocol === 'responses') {
+      return {
+        clientName: 'OpenAI 兼容接口',
+        baseUrl: scopedOrigin + '/v1',
+        modelId: clientModelId,
+      };
+    }
+    return {
+      clientName: 'Claude Code（Anthropic 原生客户端）',
+      baseUrl: scopedOrigin,
+      modelId: clientModelId,
+    };
+  }
+
+  if (isOpenAiFamily) {
+    const supportsResponses =
+      protocol === 'responses' ||
+      (isCat && wire !== 'chat_completions' && wire !== 'messages' && wire !== 'gemini');
+    return {
+      clientName: supportsResponses ? 'Codex（OpenAI 原生客户端）' : 'OpenAI 兼容接口',
+      baseUrl: scopedOrigin + '/v1',
+      modelId: clientModelId,
+    };
+  }
+
+  // 2. Fallback to protocol/wire for non-standard model names.
+  if (protocol === 'antigravity' || protocol === 'gemini_api_key' || wire === 'gemini') {
+    return {
+      clientName: 'Gemini CLI（Gemini 原生客户端）',
+      baseUrl: scopedOrigin,
+      modelId: clientModelId,
+    };
+  }
+  if (protocol === 'messages' || wire === 'messages') {
+    return {
+      clientName: 'Claude Code（Anthropic 原生客户端）',
+      baseUrl: scopedOrigin,
+      modelId: clientModelId,
+    };
+  }
+  return {
+    clientName: 'OpenAI 兼容接口',
+    baseUrl: scopedOrigin + '/v1',
+    modelId: clientModelId,
+  };
 }
 
 export function isCatModelOnline(m: ExtendedConnectionModel | null | undefined): boolean {

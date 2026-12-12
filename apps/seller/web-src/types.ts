@@ -170,6 +170,11 @@ export interface ModelChoice {
   badgeText?: string;
   badgeTone?: 'free' | 'paid';
   cliModel: string;
+  connectionId?: string;
+  sourceFilter?: 'cat_platform' | 'subscription' | 'api_key' | 'local';
+  routeScope?: string;
+  bareModel?: string;
+  releaseDate?: string;
 }
 
 export interface NodeSnapshot {
@@ -217,9 +222,15 @@ export interface ModelcatConnections {
   autoRefreshCatPlatformConnections(opts?: { force?: boolean; silent?: boolean }): Promise<boolean>;
   onShow(opts?: { force?: boolean; silent?: boolean }): void;
   showSource(filter: string, focus?: boolean): void;
-  openAdd(kind?: string): void;
-  closePicker(): void;
-  refreshPicker(): void;
+  openAdd(kind?: string, trigger?: HTMLElement | null): void;
+  openTrial(trigger?: HTMLElement | null, modelId?: string): void;
+  openClientConnect(trigger?: HTMLElement | null): void;
+  maskLocalKey(): void;
+  syncLocalCatalog(
+    models: string[],
+    aliases?: Record<string, string>,
+    opts?: { scopedRoutePrefixes?: boolean }
+  ): void;
   dismissEditor(): void;
   sync(items: ConnectionItem[], records: RequestRecord[], opts?: { oauthMarketAllowed?: boolean }): void;
   activity(items: RequestRecord[], recent: RequestRecord[]): void;
@@ -393,7 +404,7 @@ declare global {
       sectionOrTrigger?: string | HTMLElement | null,
       maybeTrigger?: HTMLElement | null
     ) => void;
-    modelcatOpenTrial?: () => void;
+    modelcatOpenTrial?: (trigger?: HTMLElement | null) => void;
     modelcatTerminal?: ModelcatTerminal;
     modelcatUpdateAccount?: () => void;
     modelcatUpdateTools?: (isRunning: boolean) => void;

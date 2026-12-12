@@ -8129,7 +8129,7 @@ fn personal_desktop_webui_excludes_seller_market_and_preserves_personal_capabili
     // Required personal self-use capabilities must remain intact.
     for required in [
         "概览",
-        "上游连接",
+        "模型来源",
         "启动器",
         "请求记录",
         "私有桥接",
@@ -8328,14 +8328,14 @@ fn ia_egress_top_level_and_client_debug_in_models() {
     let embedded_terminal_rs = include_str!("embedded_terminal.rs");
     let control_rs = include_str!("control.rs");
 
-    // 1. Sidebar groups & order: 运行 -> 模型与工具 (上游连接 -> 启动器 -> 终端) -> 网络 (固定出口)
+    // 1. Sidebar groups & order: 运行 -> 工作台 (模型来源 -> 启动器 -> 终端) -> 网络 (固定出口)
     let idx_group_run = navigation_js
         .find("['run', '运行']")
         .or_else(|| navigation_js.find("[\"run\", \"运行\"]"))
         .expect("navigation.js missing run group");
     let idx_group_models = navigation_js
-        .find("['models', '模型与工具']")
-        .or_else(|| navigation_js.find("[\"models\", \"模型与工具\"]"))
+        .find("['models', '工作台']")
+        .or_else(|| navigation_js.find("[\"models\", \"工作台\"]"))
         .expect("navigation.js missing models group");
     let idx_group_network = navigation_js
         .find("['network', '网络']")
@@ -8343,7 +8343,7 @@ fn ia_egress_top_level_and_client_debug_in_models() {
         .expect("navigation.js missing network group");
     assert!(
         idx_group_run < idx_group_models && idx_group_models < idx_group_network,
-        "sidebar group definitions must be ordered 运行 -> 模型与工具 -> 网络"
+        "sidebar group definitions must be ordered 运行 -> 工作台 -> 网络"
     );
 
     let idx_models = navigation_js
@@ -8376,7 +8376,7 @@ fn ia_egress_top_level_and_client_debug_in_models() {
         .expect("navigation.js missing top-level remote nav item in network group");
     assert!(
         idx_models < idx_local && idx_local < idx_terminal && idx_terminal < idx_egress && idx_egress < idx_remote,
-        "sidebar order must place 模型与工具 (上游连接 -> 启动器 -> 终端) before 网络 (固定出口 -> 远程访问)"
+        "sidebar order must place 工作台 (模型来源 -> 启动器 -> 终端) before 网络 (固定出口 -> 远程访问)"
     );
 
     // 2. Host desktop shell (vm.html): #host-egress-panel inside #egress, #host-cat-bridge-card inside #remote, and 3-tab #settings
@@ -8457,7 +8457,7 @@ fn ia_egress_top_level_and_client_debug_in_models() {
         "desktop.js must query existing local proxy status via host_terminal_proxy_status"
     );
 
-    // 3. Standalone web mode (index.html): #egress-page exists, and #local-access-title moved inside #models
+    // 3. Standalone web mode (index.html): #egress-page exists, bottom .local-access card removed, replaced by top 接入客户端 + #local-client-connect-drawer
     assert!(
         index_html.contains("id=\"egress-page\"") && index_html.contains("data-tab-pane=\"egress\""),
         "index.html must include standalone egress tab pane"
@@ -8468,8 +8468,12 @@ fn ia_egress_top_level_and_client_debug_in_models() {
         .and_then(|rest| rest.split("id=\"egress-page\"").next())
         .expect("index.html must contain models pane");
     assert!(
-        models_pane.contains("id=\"local-access-title\""),
-        "客户端接入与模型调试 (#local-access-title) must live inside 上游连接 (#models)"
+        !models_pane.contains("id=\"local-access-title\"")
+            && !models_pane.contains("class=\"local-access\"")
+            && models_pane.contains("id=\"open-client-connect-btn\"")
+            && models_pane.contains(">接入客户端</button>")
+            && models_pane.contains(">添加来源</button>"),
+        "模型来源 (#models) must replace permanent bottom local-access card with top 接入客户端 + 添加来源 actions"
     );
     let local_pane = index_html
         .split("<div class=\"launcher-stack\" id=\"agy-launcher\" data-tab-pane=\"local\"")
@@ -8481,12 +8485,12 @@ fn ia_egress_top_level_and_client_debug_in_models() {
         "启动器 (#local) must not contain 客户端接入与模型调试"
     );
     assert!(
-        index_html.contains("window.modelcatOpenTrial = () => {\n    showPage('models', true);"),
-        "window.modelcatOpenTrial must open models tab where #local-test now lives"
+        index_html.contains("window.modelcatOpenTrial = (trigger = null) => {\n    window.modelcatConnections.openTrial(trigger);"),
+        "window.modelcatOpenTrial must open #model-trial-drawer directly without #local-test"
     );
     assert!(
         index_html.contains("if (currentPage === 'models') maskLocalKey();"),
-        "leaving models tab must re-mask #local-api-key"
+        "leaving models tab must re-mask local gateway key"
     );
 
     // 4. Backend error/status copy references 左侧「固定出口」 instead of old Settings path
@@ -12431,7 +12435,7 @@ fn overview_plan_a_consolidates_into_two_cards_with_four_column_strip() {
         "overview Card 1 must include the unified single-row 4-column clickable status strip"
     );
 
-    // 4. Col 1 shows N 个连接 (never model count); Col 4 shows integer 0 when idle and — only when null
+    // 4. Col 1 shows N 个来源 / 已启用 M 个 (never model count); Col 4 shows integer 0 when idle and — only when null
     let strip_start = index_html
         .find("function renderOverviewStatusStrip(s, nodeRunning)")
         .expect("renderOverviewStatusStrip must exist");
@@ -12440,11 +12444,12 @@ fn overview_plan_a_consolidates_into_two_cards_with_four_column_strip() {
         .expect("renderWorkspaceRuntime must follow renderOverviewStatusStrip");
     let strip_js = &index_html[strip_start..strip_end];
     assert!(
-        strip_js.contains("`${enabledConns.length} 个连接`")
+        strip_js.contains("`${conns.length} 个来源`")
+            && strip_js.contains("`已启用 ${enabledConns.length} 个`")
             && !strip_js.contains("${modelCount} 模型")
             && strip_js.contains("activeRequests === null")
             && strip_js.contains("String(activeNum)"),
-        "renderOverviewStatusStrip must render connection count without model count and numeric 0 for idle requests"
+        "renderOverviewStatusStrip must render source count (N 个来源 / 已启用 M 个) without model count and numeric 0 for idle requests"
     );
 }
 
@@ -12567,5 +12572,111 @@ fn trial_drawer_embeds_searchable_model_picker_and_removes_middle_dots() {
             && connections_js.contains("开放远程")
             && connections_js.contains("远程调用 ID"),
         "connections.js must omit 严格锁/未命中冷却/middle dots in diagnostics and use 远程已开/开放远程/远程调用 ID terminology"
+    );
+}
+
+#[test]
+fn model_sources_ia_and_local_client_connect_drawer_contract() {
+    let index_html = include_str!("../web/index.html");
+    let vm_html = include_str!("../web/vm.html");
+    let navigation_js = include_str!("../web/navigation.js");
+    let desktop_js = include_str!("../web/desktop.js");
+    let launcher_js = include_str!("../web/launcher.js");
+    let connections_js = include_str!("../web/connections.js");
+    let visuals_js = include_str!("../web/visuals.js");
+    let workspace_css = include_str!("../web/workspace.css");
+
+    // 1. Sidebar & cross-page naming: 工作台 / 模型来源 / 账号设置; zero 上游连接 across shipped WebUI assets
+    assert!(
+        navigation_js.contains("工作台")
+            && navigation_js.contains("模型来源")
+            && navigation_js.contains("账号设置")
+            && !navigation_js.contains("模型与工具")
+            && !navigation_js.contains("账号与设置"),
+        "navigation.js must use 工作台, 模型来源, and 账号设置"
+    );
+    for (asset_name, content) in [
+        ("vm.html", vm_html),
+        ("index.html", index_html),
+        ("navigation.js", navigation_js),
+        ("desktop.js", desktop_js),
+        ("launcher.js", launcher_js),
+        ("connections.js", connections_js),
+        ("visuals.js", visuals_js),
+    ] {
+        assert!(
+            !content.contains("上游连接"),
+            "{asset_name} must not contain retired label 上游连接"
+        );
+    }
+    assert!(
+        index_html.contains("aria-label=\"模型来源\"")
+            && !index_html.contains("aria-label=\"连接配置\"")
+            && index_html.contains("`${conns.length} 个来源`")
+            && index_html.contains("`已启用 ${enabledConns.length} 个`")
+            && index_html.contains("已全部停用")
+            && index_html.contains("尚未添加"),
+        "index.html must use 模型来源 aria-label and consistent Overview KPI metric formula"
+    );
+
+    // 2. Plan A: permanent bottom card removed; top 接入客户端 + #local-client-connect-drawer added; API Key tab preserved
+    assert!(
+        !index_html.contains("id=\"local-access-title\"")
+            && !index_html.contains("id=\"local-model\"")
+            && !index_html.contains("id=\"local-test\"")
+            && !index_html.contains("id=\"local-api\"")
+            && index_html.contains("<span>API Key <em class=\"filter-count\"")
+            && index_html.contains("id=\"open-client-connect-btn\"")
+            && index_html.contains(">接入客户端</button>"),
+        "Plan A must remove permanent bottom card/select and expose top 接入客户端 button while keeping API Key filter tab"
+    );
+
+    let drawer_start = index_html
+        .find("<dialog id=\"local-client-connect-drawer\"")
+        .expect("#local-client-connect-drawer must exist");
+    let drawer_end = index_html[drawer_start..]
+        .find("</dialog>")
+        .map(|offset| drawer_start + offset + "</dialog>".len())
+        .expect("#local-client-connect-drawer closing tag must exist");
+    let connect_drawer_html = &index_html[drawer_start..drawer_end];
+    assert!(
+        connect_drawer_html.contains("本机客户端接入")
+            && connect_drawer_html.contains("当前筛选下没有可接入的模型")
+            && connect_drawer_html.contains("查看全部来源")
+            && connect_drawer_html.contains("<label class=\"client-connect-field-label\" for=\"client-connect-model-trigger\">模型</label>")
+            && connect_drawer_html.contains("<dt>推荐客户端</dt>")
+            && connect_drawer_html.contains("<dt>客户端基础地址</dt>")
+            && connect_drawer_html.contains("<dt>模型 ID</dt>")
+            && connect_drawer_html.contains("<dt>本地网关密钥</dt>")
+            && connect_drawer_html.contains("aria-label=\"显示或隐藏本地网关密钥\"")
+            && connect_drawer_html.contains("aria-label=\"复制本地网关密钥\"")
+            && connect_drawer_html.contains("请使用对应模型的原生客户端填入以上配置，避免跨客户端混用模型触发风控。")
+            && !connect_drawer_html.contains('·'),
+        "#local-client-connect-drawer must include all 5 ordered fields, empty-state reset, note, and zero decorative middle dots"
+    );
+
+    // 3. Consistent polish verbs and zero decorative middle dots in index.html
+    assert!(
+        connections_js.contains("测试连接")
+            && connections_js.contains("调试模型")
+            && connections_js.contains("接入 Ollama")
+            && connections_js.contains("Ollama 服务地址")
+            && connections_js.contains("添加来源")
+            && connections_js.contains("resolveLocalClientGuide")
+            && connections_js.contains("syncLocalCatalog")
+            && connections_js.contains("openClientConnect")
+            && !connections_js.contains("origin + '/v1beta'")
+            && !connections_js.contains("origin + \"/v1beta\""),
+        "connections.js must use polished verbs and family-first resolveLocalClientGuide without appending /v1beta for Gemini"
+    );
+    assert!(
+        !index_html.contains('·'),
+        "index.html must not contain residual decorative · middle dots"
+    );
+    assert!(
+        workspace_css.contains("#local-client-connect-drawer")
+            && workspace_css.contains("#open-client-connect-btn")
+            && !workspace_css.contains(".local-access-card"),
+        "workspace.css must style #local-client-connect-drawer and #open-client-connect-btn and drop dead .local-access-card rules"
     );
 }

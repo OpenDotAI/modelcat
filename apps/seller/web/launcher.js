@@ -637,7 +637,7 @@
           readinessAccountValue,
           "error",
           "需要重新授权",
-          "所有已启用的 " + toolLabel() + " 来源均需重新授权，点击管理上游连接"
+          "所有已启用的 " + toolLabel() + " 来源均需重新授权，点击管理模型来源"
         );
       } else if (hasUsableAccount) {
         let readyText = latestAccountStats.enabled + " 个可用";
@@ -1701,7 +1701,7 @@
       emptyCta.hidden = !showEmpty;
       if (showEmpty) {
         if (hasAnyToolAccount) {
-          emptyText.textContent = "所有 " + toolLabel() + " 模型来源已停用或暂停，前往上游连接重新启用后即可启动";
+          emptyText.textContent = "所有 " + toolLabel() + " 模型来源已停用或暂停，前往模型来源重新启用后即可启动";
           emptyBtn.textContent = "去启用连接 →";
         } else if (activeTool === "claude") {
           emptyText.textContent = "尚未配置 Claude / CAT 平台模型";

@@ -18,7 +18,7 @@
     const pages = [
       { id: "overview", group: "run", label: "概览", icon: "overview", host: desktop },
       { id: "requests", group: "run", label: "请求记录", icon: "activity" },
-      { id: "models", group: "models", label: "上游连接", icon: "models" },
+      { id: "models", group: "models", label: "模型来源", icon: "models" },
       { id: "local", group: "models", label: "启动器", icon: "play" },
       { id: "terminal", group: "models", label: "终端", icon: "terminal" },
       { id: "tools", group: "models", label: "工具管理", icon: "tools", host: true, legacyVmOnly: true },
@@ -40,11 +40,11 @@
     primary.setAttribute("aria-label", "主导航");
     const footer = document.createElement("nav");
     footer.className = "sidebar-footer";
-    footer.setAttribute("aria-label", desktop ? "账号与设置" : "设置");
+    footer.setAttribute("aria-label", desktop ? "账号设置" : "设置");
     if (host) footer.dataset.compactFooter = "true";
     const groupEntries = [
       ["run", "运行"],
-      ["models", "模型与工具"],
+      ["models", "工作台"],
       ["network", "网络"]
     ];
     const groups = new Map(

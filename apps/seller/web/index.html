@@ -103,7 +103,7 @@ window.modelcatApiUrl = (path) => {
         <div id="overview-status-strip" class="overview-status-strip" role="group" aria-label="工作区状态总览">
             <button type="button" class="status-strip-cell" id="strip-card-connections" data-open-tab="models" data-state="idle">
                 <span class="status-strip-head">
-                    <span class="status-strip-label">上游连接</span>
+                    <span class="status-strip-label">模型来源</span>
                     <span class="status-strip-arrow" aria-hidden="true">›</span>
                 </span>
                 <span class="status-strip-value-row">
@@ -212,11 +212,11 @@ window.modelcatApiUrl = (path) => {
 </div>
 
 <!-- ======================================================================
-     TAB 2: 上游连接 (Clean AGY / Codex / Official API / CAT / Local Ollama Pool)
+     TAB 2: 模型来源 (Clean AGY / Codex / Official API / CAT / Local Ollama Pool)
      ====================================================================== -->
-<section class="connections-panel" data-tab-pane="models" aria-label="连接配置" hidden>
+<section class="connections-panel" data-tab-pane="models" aria-label="模型来源" hidden>
     <header class="pool-toolbar">
-        <div class="connection-sources" role="group" aria-label="连接类型">
+        <div class="connection-sources" role="group" aria-label="来源类型">
             <label><input type="radio" name="connection-source" value="all" checked><span>全部 <em class="filter-count" id="filter-count-all">0</em></span></label>
             <label><input type="radio" name="connection-source" value="cat_platform"><span>CAT 平台 <em class="filter-count" id="filter-count-cat_platform">0</em></span></label>
             <label><input type="radio" name="connection-source" value="subscription"><span>订阅账号 <em class="filter-count" id="filter-count-subscription">0</em></span></label>
@@ -224,18 +224,19 @@ window.modelcatApiUrl = (path) => {
             <label><input type="radio" name="connection-source" value="local"><span>本地模型 <em class="filter-count" id="filter-count-local">0</em></span></label>
         </div>
         <div class="pool-toolbar-actions">
-            <button id="add-connection-btn" class="primary" data-icon="plus" type="button" aria-haspopup="dialog" aria-controls="connection-wizard">添加连接</button>
+            <button id="open-client-connect-btn" class="quiet-button" data-icon="link" type="button" aria-haspopup="dialog" aria-controls="local-client-connect-drawer">接入客户端</button>
+            <button id="add-connection-btn" class="primary" data-icon="plus" type="button" aria-haspopup="dialog" aria-controls="connection-wizard">添加来源</button>
         </div>
     </header>
 
     <dialog id="connection-wizard" class="app-drawer connection-wizard" aria-labelledby="connection-wizard-title">
         <header>
-            <h3 class="with-glyph" data-icon="shield" id="connection-wizard-title" tabindex="-1">添加账号</h3>
+            <h3 class="with-glyph" data-icon="shield" id="connection-wizard-title" tabindex="-1">添加来源</h3>
             <button class="quiet-button" type="button" id="connection-cancel">取消</button>
         </header>
         <div id="connection-type-picker" class="connection-type-picker" hidden>
             <div id="connection-picker-level1" class="connection-picker-view">
-                <p class="muted">选择要添加的模型连接类型：</p>
+                <p class="muted">选择要添加的模型来源类型：</p>
                 <div class="connection-type-grid">
                     <button type="button" class="connection-type-card" data-pick-category="cat_platform">
                         <span class="connection-type-icon" data-icon="gateway" aria-hidden="true"></span>
@@ -413,11 +414,11 @@ window.modelcatApiUrl = (path) => {
                 <label for="connection-protocol" data-icon="sliders">接口格式</label>
                 <span class="choice-menu">
                     <select name="protocol" id="connection-protocol">
-                        <option value="chat_completions">OpenAI · Chat Completions</option>
-                        <option value="responses">OpenAI · Responses</option>
-                        <option value="messages">Anthropic · Messages</option>
-                        <option value="gemini_api_key">Google · Gemini API (v1beta)</option>
-                        <option value="antigravity" hidden>Google · Antigravity (OAuth)</option>
+                        <option value="chat_completions">OpenAI Chat Completions</option>
+                        <option value="responses">OpenAI Responses</option>
+                        <option value="messages">Anthropic Messages</option>
+                        <option value="gemini_api_key">Google Gemini API (v1beta)</option>
+                        <option value="antigravity" hidden>Google Antigravity (OAuth)</option>
                         <option value="cat_platform" hidden>CAT 平台（多协议）</option>
                         <option value="ollama">Ollama (本机 / 内网)</option>
                     </select>
@@ -433,7 +434,7 @@ window.modelcatApiUrl = (path) => {
             </div>
 
             <div class="form-field" id="connection-base-field" hidden>
-                <label for="connection-base" data-icon="link">服务地址</label>
+                <label id="connection-base-label" for="connection-base" data-icon="link">服务地址</label>
                 <input id="connection-base" name="base" type="url" autocapitalize="none" spellcheck="false">
                 <small id="connection-base-note" class="field-hint"></small>
             </div>
@@ -450,7 +451,7 @@ window.modelcatApiUrl = (path) => {
                 <div id="policy-compact-bar" class="policy-compact-bar" hidden>
                     <div class="policy-compact-main">
                         <span class="policy-compact-dot" aria-hidden="true"></span>
-                        <span id="policy-compact-summary" class="policy-compact-summary">网络出口 · CAT 托管</span>
+                        <span id="policy-compact-summary" class="policy-compact-summary">网络出口：CAT 托管</span>
                     </div>
                     <button type="button" id="policy-compact-toggle" class="quiet-button policy-compact-btn" aria-expanded="false" aria-controls="policy-card-body">修改 <span aria-hidden="true">›</span></button>
                 </div>
@@ -654,7 +655,6 @@ window.modelcatApiUrl = (path) => {
                 <summary class="warmup-compact-summary">
                     <span class="warmup-compact-main">
                         <span class="warmup-compact-title">Codex 定时预热</span>
-                        <span class="warmup-compact-dot" aria-hidden="true">·</span>
                         <span id="warmup-summary-state" class="warmup-compact-state" data-state="off">未开启</span>
                     </span>
                     <span class="warmup-compact-hint" aria-hidden="true">
@@ -685,33 +685,6 @@ window.modelcatApiUrl = (path) => {
         </section>
     </div>
     <div id="connection-list"></div>
-
-    <!-- Client Access & Interactive Model Debugging (co-located under 上游连接) -->
-    <section class="local-access" aria-labelledby="local-access-title">
-        <h2 class="local-access-heading" id="local-access-title">客户端接入与模型调试</h2>
-        <div class="local-access-card">
-            <div class="local-model-row">
-                <label for="model-picker-trigger">模型</label>
-                <div class="model-picker">
-                    <select id="local-model" hidden aria-label="所选模型"></select>
-                    <button id="model-picker-trigger" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="model-picker-panel" disabled>暂无可用模型</button>
-                    <div id="model-picker-panel" role="dialog" aria-label="选择模型" hidden>
-                        <input id="model-picker-search" type="search" placeholder="搜索模型或连接" aria-label="搜索模型或连接" autocomplete="off">
-                        <div id="model-picker-results"></div>
-                    </div>
-                </div>
-                <div class="local-model-actions">
-                    <button type="button" id="local-test" data-icon="play" aria-haspopup="dialog" disabled>测试模型</button>
-                    <button type="button" id="local-setup" hidden>添加连接</button>
-                </div>
-            </div>
-            <dl class="connection-rows">
-                <div><dt id="local-api-label">接口地址</dt><dd><code id="local-api"></code></dd><dd class="local-row-actions"><button class="quiet-button icon-button" id="copy-address" data-icon="copy" aria-label="复制接口地址" title="复制接口地址"></button></dd></div>
-                <div><dt>模型 ID</dt><dd><code id="local-model-id"></code></dd><dd class="local-row-actions"><button class="quiet-button icon-button" id="copy-model" data-icon="copy" aria-label="复制模型 ID" title="复制模型 ID"></button></dd></div>
-                <div><dt>API Key</dt><dd><code id="local-api-key" aria-label="工作区密钥，已隐藏">••••••••</code></dd><dd class="local-row-actions local-key-actions"><button id="toggle-local-key" type="button" class="quiet-button icon-button" data-icon="eye" aria-label="显示 API Key" title="显示 API Key" aria-controls="local-api-key"></button><button class="quiet-button icon-button" id="copy-key" data-icon="copy" aria-label="复制工作区密钥" title="复制工作区密钥"></button></dd></div>
-            </dl>
-        </div>
-    </section>
 </section>
 
 <!-- ======================================================================
@@ -1047,7 +1020,7 @@ window.modelcatApiUrl = (path) => {
                 <ol aria-label="最近 15 天每天的请求次数"></ol>
             </div>
             <div class="plot-dates" aria-hidden="true"><span data-first-day></span><span>今天</span></div>
-            <small>最近 15 天 · 来自最近 1,000 条本地记录</small>
+            <small>最近 15 天，来自最近 1,000 条本地记录</small>
         </section>
         <section class="chart-panel billing-chart" data-token-chart>
             <header class="section-toolbar">
@@ -1243,7 +1216,7 @@ window.modelcatApiUrl = (path) => {
             </svg>
         </template>
         <div class="trial-model-bar">
-            <label class="trial-model-label" for="trial-model-picker-trigger">调试模型</label>
+            <label class="trial-model-label" for="trial-model-picker-trigger">模型</label>
             <div class="trial-model-picker" id="trial-model-picker">
                 <button id="trial-model-picker-trigger" class="trial-model-trigger" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="trial-model-picker-panel" disabled>
                     <span class="trial-model-trigger-name" id="trial-model-trigger-name">暂无可用模型</span>
@@ -1252,7 +1225,7 @@ window.modelcatApiUrl = (path) => {
                 </button>
                 <div id="trial-model-picker-panel" class="trial-model-panel" role="dialog" aria-label="选择调试模型" hidden>
                     <div class="trial-model-search-wrap">
-                        <input id="trial-model-picker-search" type="search" placeholder="搜索模型或连接…" aria-label="搜索模型或连接" aria-controls="trial-model-picker-results" autocomplete="off" spellcheck="false">
+                        <input id="trial-model-picker-search" type="search" placeholder="搜索模型或来源…" aria-label="搜索模型或来源" aria-controls="trial-model-picker-results" autocomplete="off" spellcheck="false">
                     </div>
                     <div id="trial-model-picker-results" class="trial-model-results" role="listbox" aria-label="可用模型列表"></div>
                 </div>
@@ -1313,6 +1286,80 @@ window.modelcatApiUrl = (path) => {
 </dialog>
 <dialog id="prompt-editor" aria-labelledby="prompt-editor-title">
     <header><h3 id="prompt-editor-title">编辑消息</h3><button id="prompt-collapse" class="quiet-button" type="button">收起</button></header>
+</dialog>
+
+<!-- Local Client Integration Slide-Over Drawer (Plan A) -->
+<dialog id="local-client-connect-drawer" class="app-drawer connection-wizard" aria-labelledby="client-connect-title">
+    <header>
+        <h3 id="client-connect-title" class="with-glyph" data-icon="link" tabindex="-1">本机客户端接入</h3>
+        <button id="client-connect-close" class="quiet-button" type="button">关闭</button>
+    </header>
+    <div class="client-connect-body">
+        <div id="client-connect-scope-bar" class="client-connect-scope-bar" hidden>
+            <span id="client-connect-scope-label" class="client-connect-scope-label"></span>
+            <button id="client-connect-show-all" class="egress-inline-link" type="button" hidden>显示全部</button>
+        </div>
+
+        <div id="client-connect-empty" class="client-connect-empty" hidden>
+            <p id="client-connect-empty-text">当前筛选下没有可接入的模型</p>
+            <div class="client-connect-empty-actions">
+                <button id="client-connect-reset-scope" class="primary" type="button" hidden>查看全部来源</button>
+                <button id="client-connect-add-source" class="quiet-button" type="button" hidden>添加来源</button>
+            </div>
+        </div>
+
+        <div id="client-connect-content" class="client-connect-content">
+            <div class="client-connect-model-field">
+                <label class="client-connect-field-label" for="client-connect-model-trigger">模型</label>
+                <div class="client-connect-picker" id="client-connect-picker">
+                    <button id="client-connect-model-trigger" class="trial-model-trigger" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="client-connect-picker-panel" disabled>
+                        <span class="trial-model-trigger-name" id="client-connect-trigger-name">暂无可用模型</span>
+                        <span class="trial-model-trigger-source" id="client-connect-trigger-source" hidden></span>
+                        <span class="trial-model-trigger-chevron" aria-hidden="true"></span>
+                    </button>
+                    <div id="client-connect-picker-panel" class="trial-model-panel" role="dialog" aria-label="选择模型" hidden>
+                        <div class="trial-model-search-wrap">
+                            <input id="client-connect-picker-search" type="search" placeholder="搜索模型或来源…" aria-label="搜索模型或来源" aria-controls="client-connect-picker-results" autocomplete="off" spellcheck="false">
+                        </div>
+                        <div id="client-connect-picker-results" class="trial-model-results" role="listbox" aria-label="可接入模型列表"></div>
+                    </div>
+                </div>
+            </div>
+
+            <dl class="client-connect-rows">
+                <div class="client-connect-row">
+                    <dt>推荐客户端</dt>
+                    <dd><span id="client-connect-client-name" class="client-connect-text">对应模型的原生客户端</span></dd>
+                </div>
+                <div class="client-connect-row">
+                    <dt>客户端基础地址</dt>
+                    <dd class="client-connect-value-row">
+                        <code id="client-connect-base-url"></code>
+                        <button id="client-connect-copy-url" class="quiet-button icon-button" type="button" data-icon="copy" aria-label="复制客户端基础地址" title="复制客户端基础地址"></button>
+                    </dd>
+                </div>
+                <div class="client-connect-row">
+                    <dt>模型 ID</dt>
+                    <dd class="client-connect-value-row">
+                        <code id="client-connect-model-id"></code>
+                        <button id="client-connect-copy-model" class="quiet-button icon-button" type="button" data-icon="copy" aria-label="复制模型 ID" title="复制模型 ID"></button>
+                    </dd>
+                </div>
+                <div class="client-connect-row">
+                    <dt>本地网关密钥</dt>
+                    <dd class="client-connect-value-row">
+                        <code id="client-connect-gateway-key" aria-label="本地网关密钥，已隐藏">••••••••</code>
+                        <span class="client-connect-key-actions">
+                            <button id="client-connect-toggle-key" type="button" class="quiet-button icon-button" data-icon="eye" aria-label="显示或隐藏本地网关密钥" title="显示或隐藏本地网关密钥" aria-controls="client-connect-gateway-key" aria-pressed="false"></button>
+                            <button id="client-connect-copy-key" type="button" class="quiet-button icon-button" data-icon="copy" aria-label="复制本地网关密钥" title="复制本地网关密钥"></button>
+                        </span>
+                    </dd>
+                </div>
+            </dl>
+
+            <p class="client-connect-note">请使用对应模型的原生客户端填入以上配置，避免跨客户端混用模型触发风控。</p>
+        </div>
+    </div>
 </dialog>
 </div>
 </main>
@@ -1780,21 +1827,19 @@ function renderOverviewStatusStrip(s, nodeRunning) {
     const enabledConns = conns.filter(c => c?.enabled !== false);
     if (!s) {
         setOverviewStripCell('#strip-card-connections', '#strip-connections-value', '#strip-connections-sub', 'offline', '暂不可用', '请检查节点连接');
-    } else if (enabledConns.length > 0) {
-        const names = enabledConns.map(c => String(c?.label || '').trim()).filter(Boolean);
-        const namePreview = names.length > 3 ? names.slice(0, 3).join('、') + ' 等' : names.join('、');
+    } else if (conns.length > 0 && enabledConns.length > 0) {
         setOverviewStripCell(
             '#strip-card-connections',
             '#strip-connections-value',
             '#strip-connections-sub',
             'online',
-            `${enabledConns.length} 个连接`,
-            namePreview || '已在启动器就绪'
+            `${conns.length} 个来源`,
+            `已启用 ${enabledConns.length} 个`
         );
     } else if (conns.length > 0) {
-        setOverviewStripCell('#strip-card-connections', '#strip-connections-value', '#strip-connections-sub', 'pending', `${conns.length} 个连接`, '连接未启用，前往检查');
+        setOverviewStripCell('#strip-card-connections', '#strip-connections-value', '#strip-connections-sub', 'pending', `${conns.length} 个来源`, '已全部停用');
     } else {
-        setOverviewStripCell('#strip-card-connections', '#strip-connections-value', '#strip-connections-sub', 'idle', '未配置', '添加上游模型连接');
+        setOverviewStripCell('#strip-card-connections', '#strip-connections-value', '#strip-connections-sub', 'idle', '尚未添加', '添加模型来源后即可使用');
     }
 
     const relayCfg = catRelaySettingsState;
@@ -1936,7 +1981,7 @@ function renderWorkspaceRuntime() {
     const hasModel = Boolean(s?.local_models?.length);
     const next = $('#workspace-next');
     const hasConnections = Boolean(s?.connections?.length);
-    const nextLabel = hasModel ? '调试模型' : hasConnections ? '检查连接' : '添加模型连接';
+    const nextLabel = hasModel ? '调试模型' : hasConnections ? '检查来源' : '添加来源';
     if (next && next.dataset.label !== nextLabel) {
         next.dataset.label = nextLabel;
         next.replaceChildren(nextLabel);
@@ -2030,7 +2075,7 @@ async function refresh() {
         private_bridge_enabled_count: Number(s.private_bridge_enabled_count || 0),
     });
     syncCatAccountControlsDisabled();
-    renderLocalModels(s.local_models || [], s.local_aliases || {});
+    renderLocalModels(s.local_models || [], s.local_aliases || {}, s.scoped_route_prefixes !== false);
     window.modelcatLauncher?.sync(s);
     if (!embedded && token && catEgressPrewarmToken !== token && !catRelayLoading && !catRelaySettingsBusy && !catEgressPrewarmInFlight) {
         void loadCatRelaySettings(true, { silent: true, backgroundPrewarm: true });
@@ -2057,115 +2102,13 @@ function renderProxyMode() {
     $('#settings button.primary').disabled = settingsSaving || !settingsDirty;
 }
 
-const lastLocalModelKey = 'modelcat.local.lastModel';
-$('#local-model').addEventListener('change', event => {
-    const id = event.target.value;
-    if (id) {
-        try { localStorage.setItem(lastLocalModelKey, id); } catch {}
-    }
-});
-
-function renderLocalModels(models, aliases = {}) {
-    const labels = models.map(model => window.modelcatConnections.choice(model)?.label || model);
-    const list = $('#local-model');
-    const selected = list.value;
-    const choices = models.length ? models.map((id, index) => [id, labels[index]]) : [['', '暂无可用模型']];
-    if (choices.length !== list.options.length ||
-        choices.some(([value, label], index) => value !== list.options[index].value || label !== list.options[index].label)) {
-        list.replaceChildren(...choices.map(([value, label]) => new Option(label, value)));
-        if (models.includes(selected)) {
-            list.value = selected;
-        } else {
-            let saved;
-            try { saved = localStorage.getItem(lastLocalModelKey); } catch {}
-            if (models.includes(saved)) list.value = saved;
-        }
-        window.modelcatConnections.refreshPicker();
-    }
-    const publicIds = new Map(Object.entries(aliases).map(([name, route]) => [route, name]));
-    const pooledNames = new Set(
-        Object.entries(aliases)
-            .filter(([name, route]) => route === 'pool/' + name)
-            .map(([name]) => name)
-    );
-    for (const option of list.options) {
-        const choice = window.modelcatConnections.choice(option.value);
-        if (choice?.protocol === 'cat_platform') {
-            option.dataset.clientId = choice.cliModel || option.value;
-        } else {
-            option.dataset.clientId = publicIds.get(option.value)
-                || (choice?.name && pooledNames.has(choice.name) ? choice.name : (choice?.cliModel || option.value));
-        }
-    }
-    window.modelcatConnections.updateTrialModel();
+function renderLocalModels(models, aliases = {}, scopedRoutePrefixes = true) {
+    window.modelcatConnections.syncLocalCatalog(models, aliases, { scopedRoutePrefixes });
 }
 
-$('#local-api').textContent = location.origin.replace(/\/+$/, '') + (window.MODELCAT_BASE_PATH || '') + '/v1';
-
-const copyTimers = new WeakMap();
-async function copyAccessValue(button, write) {
-    const label = button.getAttribute('aria-label') || '内容';
-    try {
-        await write();
-        clearTimeout(copyTimers.get(button));
-        window.modelcatVisuals.setIcon(button, 'check');
-        button.title = '已复制';
-        notify('已复制' + label.replace(/^复制/, ''));
-        copyTimers.set(button, setTimeout(() => {
-            window.modelcatVisuals.setIcon(button, 'copy');
-            button.title = button.getAttribute('aria-label') || label;
-        }, 1500));
-    } catch (error) { notify('复制失败：' + error.message); }
-}
-$('#copy-address').onclick = event => copyAccessValue(event.currentTarget, () => navigator.clipboard.writeText($('#local-api').textContent));
-$('#copy-model').onclick = event => copyAccessValue(event.currentTarget, () => navigator.clipboard.writeText($('#local-model-id').textContent));
-
-const keyValue = $('#local-api-key');
-const keyButton = $('#toggle-local-key');
-let keyRequest;
 function maskLocalKey() {
-    keyRequest?.abort();
-    keyRequest = null;
-    keyValue.textContent = '••••••••';
-    keyValue.setAttribute('aria-label', '工作区密钥，已隐藏');
-    keyButton.disabled = false;
-    keyButton.title = '显示 API Key';
-    keyButton.setAttribute('aria-label', keyButton.title);
-    window.modelcatVisuals.setIcon(keyButton, 'eye');
+    window.modelcatConnections?.maskLocalKey?.();
 }
-keyButton.onclick = async () => {
-    if (!keyValue.hasAttribute('aria-label')) {
-        maskLocalKey();
-        return;
-    }
-    const request = new AbortController();
-    keyRequest = request;
-    keyButton.disabled = true;
-    try {
-        const { key } = await api('/api/local-key', undefined, request.signal);
-        if (request.signal.aborted) return;
-        keyValue.textContent = key;
-        keyValue.removeAttribute('aria-label');
-        keyButton.title = '隐藏 API Key';
-        keyButton.setAttribute('aria-label', keyButton.title);
-        window.modelcatVisuals.setIcon(keyButton, 'eyeOff');
-    } catch (error) {
-        if (!request.signal.aborted) notify('读取 API Key 失败：' + error.message);
-    } finally {
-        if (keyRequest === request) {
-            keyRequest = null;
-            keyButton.disabled = false;
-        }
-    }
-};
-window.addEventListener('pagehide', maskLocalKey);
-$('#copy-key').onclick = event => copyAccessValue(event.currentTarget, async () => {
-    const result = await api('/api/local-key');
-    await navigator.clipboard.writeText(result.key);
-});
-$('#local-setup')?.addEventListener('click', event => {
-    window.modelcatConnections.openAdd('picker', event.currentTarget);
-});
 
 function syncWarmupPlacement(s) {
     const warmupCard = $('#seller-warmup');
@@ -2298,7 +2241,7 @@ function parseBindingCertificateJson(rawText) {
     return {
         ok: true,
         data,
-        preview: [data.gateway_url.trim(), data.node_id.trim(), data.currency.trim()].filter(Boolean).join(' · '),
+        preview: [data.gateway_url.trim(), data.node_id.trim(), data.currency.trim()].filter(Boolean).join(' / '),
     };
 }
 
@@ -2521,7 +2464,7 @@ function renderCatRelayConfigCard(cfg) {
     const hasBuyerKey = Boolean(cfg.has_api_key || cfg.token_source === 'global_key');
     if (badge) {
         if (hasBuyerKey) {
-            window.modelcatVisuals.stateBadge(badge, 'online', masked ? ('已就绪 · ' + masked) : '已就绪 · 全局 Key');
+            window.modelcatVisuals.stateBadge(badge, 'online', masked ? ('已就绪 ' + masked) : '已就绪（全局 Key）');
         } else if (cfg.token_source === 'bound_node') {
             window.modelcatVisuals.stateBadge(badge, 'idle', '未配买家 Key');
         } else {
@@ -2539,14 +2482,14 @@ function renderCatRelayConfigCard(cfg) {
     }
     if (keyInput) {
         keyInput.placeholder = hasBuyerKey
-            ? (masked ? ('已配置 · ' + masked + '（留空保持不变）') : '已配置全局 Key（留空保持不变）')
+            ? (masked ? ('已配置 ' + masked + '（留空保持不变）') : '已配置全局 Key（留空保持不变）')
             : cfg.token_source === 'bound_node'
                 ? '已复用绑定节点凭据（填入 CAT API Key 以解锁余额与云端模型）'
                 : '粘贴 CAT API Key (sk-...)';
     }
     if (keyHint) {
         keyHint.textContent = cfg.has_api_key && masked
-            ? ('已配置 · ' + masked + '（加密保存在本机凭据库，留空保持不变，绝不返回明文）。')
+            ? ('已配置 ' + masked + '（加密保存在本机凭据库，留空保持不变，绝不返回明文）。')
             : '加密保存在本机凭据库，全局所有固定出口连接共用，绝不以明文存储或返回。';
     }
     if (clearBtn) clearBtn.hidden = !cfg.has_api_key;
@@ -3860,7 +3803,7 @@ $('#cat-relay-settings-form')?.addEventListener('submit', async e => {
                         : 0;
                     const totalModels = selfFree + marketPaid;
                     const msg = totalModels > 0
-                        ? ('✓ CAT 账号已连接 · 已同步 ' + totalModels + ' 个可用模型')
+                        ? ('✓ CAT 账号已连接，已同步 ' + totalModels + ' 个可用模型')
                         : '✓ CAT 账号已连接';
                     const actions = [
                         {
@@ -3897,7 +3840,7 @@ $('#cat-relay-settings-form')?.addEventListener('submit', async e => {
                 const [probe] = await Promise.all([regionsPromise, profilePromise, summaryPromise, proxyPromise]);
                 if (probe?.ok) {
                     const count = Array.isArray(probe.regions) ? probe.regions.length : 0;
-                    setCatRelaySaveStatus('✓ 已保存并验证通过 · 发现 ' + count + ' 个在线区域', 'ok');
+                    setCatRelaySaveStatus('✓ 已保存并验证通过，发现 ' + count + ' 个在线区域', 'ok');
                 } else {
                     const reason = probe?.error || '无法连通 CAT 网关';
                     setCatRelaySaveStatus('已保存，但鉴权校验失败：' + reason, 'error');
@@ -4099,7 +4042,7 @@ function renderCatLocalBridgeState(local) {
     } else if (enabledCount === 0) {
         if (bridgeToggle) bridgeToggle.checked = true;
         if (bridgeLabel) bridgeLabel.textContent = '就绪（0 个连接）';
-        if (bridgeSummary) bridgeSummary.textContent = '私有桥接总开关已就绪；请在「上游连接」中为需要的连接开启私有桥接。';
+        if (bridgeSummary) bridgeSummary.textContent = '私有桥接总开关已就绪；请在「模型来源」中为需要的来源开启私有桥接。';
     } else {
         const bridgedModels = countBridgedModels(nodeSnapshot);
         if (bridgeToggle) bridgeToggle.checked = true;
@@ -4338,14 +4281,14 @@ function renderCatAccountSummary(summary) {
                 ? summary.remaining_usd
                 : null;
             if (balanceUsd !== null && remainingUsd !== null && remainingUsd < balanceUsd - 0.005) {
-                parts.push('账户余额 ' + formatCatBalanceAmount(balanceUsd, currency) + ' · 当前 Key 限额 ' + formatCatBalanceAmount(remainingUsd, currency));
+                parts.push('账户余额 ' + formatCatBalanceAmount(balanceUsd, currency) + '，当前 Key 限额 ' + formatCatBalanceAmount(remainingUsd, currency));
             }
             if (summary.preferences_ok) {
                 if (Number.isFinite(summary.self_free_count)) parts.push('自有私有模型 ' + summary.self_free_count);
                 if (Number.isFinite(summary.market_paid_count)) parts.push('CAT 平台模型 ' + summary.market_paid_count);
             }
             if (parts.length) {
-                subhint.textContent = parts.join(' · ');
+                subhint.textContent = parts.join('，');
             } else if (summary.preferences_ok) {
                 subhint.textContent = '可在 CAT 控制台管理余额、API Key 与路由偏好。';
             } else {
@@ -4448,7 +4391,7 @@ $('#cat-node-binding-file')?.addEventListener('change', async event => {
             catNodeBindingCandidate = parsed.data;
             const warn = bindingRebindWarning(parsed.data, catLocalBridgeState);
             setCatNodeBindingPreview(
-                '待绑定文件：' + file.name + ' · ' + parsed.preview + (warn ? ' · ' + warn : ''),
+                '待绑定文件：' + file.name + '（' + parsed.preview + (warn ? '；' + warn : '') + '）',
                 warn ? 'warn' : 'ok'
             );
         } else {
@@ -4495,7 +4438,7 @@ $('#cat-node-binding-textarea')?.addEventListener('input', event => {
         textarea.removeAttribute('aria-invalid');
         const warn = bindingRebindWarning(parsed.data, catLocalBridgeState);
         setCatNodeBindingPreview(
-            '校验通过：' + parsed.preview + (warn ? ' · ' + warn : ''),
+            '校验通过：' + parsed.preview + (warn ? '；' + warn : ''),
             warn ? 'warn' : 'ok'
         );
     } else {
@@ -4767,11 +4710,11 @@ function renderWarmupCard(snapshot) {
             const dt = new Date(ws.last_run_at * 1000);
             const hh = String(dt.getHours()).padStart(2, '0');
             const mm = String(dt.getMinutes()).padStart(2, '0');
-            parts.push(`最近执行 ${hh}:${mm} · ${ws.last_result.message}`);
+            parts.push(`最近执行 ${hh}:${mm} ${ws.last_result.message}`);
         } else if (ws.last_result?.message) {
             parts.push(ws.last_result.message);
         }
-        statusEl.textContent = parts.join(' · ');
+        statusEl.textContent = parts.join('；');
     }
 }
 
@@ -4913,7 +4856,7 @@ function showPage(tab, focus = false, fromHost = false, traceReturn = false) {
         closeCatNodeBindingPanel();
     }
     window.modelcatHistory.dismissDetail();
-    if (currentPage === 'models' || currentPage === 'local') window.modelcatConnections.dismissEditor();
+    window.modelcatConnections.dismissEditor();
     currentPage = tab;
 
     document.querySelectorAll('[data-tab-pane]').forEach(pane => pane.hidden = pane.dataset.tabPane !== tab);
@@ -5259,14 +5202,14 @@ $('.topology-panel .topology').addEventListener('click', event => {
     window.modelcatConnections.showSource(node.dataset.node === 'localModel' ? 'local' : 'all');
 });
 
-window.modelcatOpenTrial = () => {
-    showPage('models', true);
-    $('#local-test').click();
+window.modelcatOpenTrial = (trigger = null) => {
+    window.modelcatConnections.openTrial(trigger);
 };
 
 $('#workspace-next').onclick = () => {
+    const trigger = $('#workspace-next');
     if (nodeSnapshot?.local_models?.length) {
-        window.modelcatOpenTrial();
+        window.modelcatOpenTrial(trigger);
         return;
     }
     showPage('models', true);
