@@ -1315,18 +1315,21 @@ window.modelcatApiUrl = (path) => {
         <div id="client-connect-content" class="client-connect-content">
             <div class="client-connect-model-field">
                 <label class="client-connect-field-label" for="client-connect-model-trigger">模型</label>
-                <div class="client-connect-picker" id="client-connect-picker">
-                    <button id="client-connect-model-trigger" class="trial-model-trigger" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="client-connect-picker-panel" disabled>
-                        <span class="trial-model-trigger-name" id="client-connect-trigger-name">暂无可用模型</span>
-                        <span class="trial-model-trigger-source" id="client-connect-trigger-source" hidden></span>
-                        <span class="trial-model-trigger-chevron" aria-hidden="true"></span>
-                    </button>
-                    <div id="client-connect-picker-panel" class="trial-model-panel" role="dialog" aria-label="选择模型" hidden>
-                        <div class="trial-model-search-wrap">
-                            <input id="client-connect-picker-search" type="search" placeholder="搜索模型或来源…" aria-label="搜索模型或来源" aria-controls="client-connect-picker-results" autocomplete="off" spellcheck="false">
+                <div class="client-connect-model-row">
+                    <div class="client-connect-picker" id="client-connect-picker">
+                        <button id="client-connect-model-trigger" class="trial-model-trigger" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="client-connect-picker-panel" disabled>
+                            <span class="trial-model-trigger-name" id="client-connect-trigger-name">暂无可用模型</span>
+                            <span class="trial-model-trigger-source" id="client-connect-trigger-source" hidden></span>
+                            <span class="trial-model-trigger-chevron" aria-hidden="true"></span>
+                        </button>
+                        <div id="client-connect-picker-panel" class="trial-model-panel" role="dialog" aria-label="选择模型" hidden>
+                            <div class="trial-model-search-wrap">
+                                <input id="client-connect-picker-search" type="search" placeholder="搜索模型或来源…" aria-label="搜索模型或来源" aria-controls="client-connect-picker-results" autocomplete="off" spellcheck="false">
+                            </div>
+                            <div id="client-connect-picker-results" class="trial-model-results" role="listbox" aria-label="可接入模型列表"></div>
                         </div>
-                        <div id="client-connect-picker-results" class="trial-model-results" role="listbox" aria-label="可接入模型列表"></div>
                     </div>
+                    <button id="client-connect-copy-model" class="quiet-button icon-button client-connect-copy-model-btn" type="button" data-icon="copy" aria-label="复制模型 ID" title="复制模型 ID"></button>
                 </div>
             </div>
 
@@ -1340,13 +1343,6 @@ window.modelcatApiUrl = (path) => {
                     <dd class="client-connect-value-row">
                         <code id="client-connect-base-url"></code>
                         <button id="client-connect-copy-url" class="quiet-button icon-button" type="button" data-icon="copy" aria-label="复制客户端基础地址" title="复制客户端基础地址"></button>
-                    </dd>
-                </div>
-                <div class="client-connect-row">
-                    <dt>模型 ID</dt>
-                    <dd class="client-connect-value-row">
-                        <code id="client-connect-model-id"></code>
-                        <button id="client-connect-copy-model" class="quiet-button icon-button" type="button" data-icon="copy" aria-label="复制模型 ID" title="复制模型 ID"></button>
                     </dd>
                 </div>
                 <div class="client-connect-row">

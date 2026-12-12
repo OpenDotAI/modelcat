@@ -12348,12 +12348,15 @@ fn overview_topology_is_simplified_and_free_of_middle_dots() {
         connections_js.contains("matchOfficialApiPreset")
             && connections_js.contains("已锁定官方端点，可在本机调用或映射到 CAT。")
             && connections_js.contains("strictLockRow.hidden = !dedicated")
-            && connections_js.contains("connection-remote-id-row")
+            && !connections_js.contains("connection-remote-id-row")
+            && !workspace_css.contains("connection-remote-id-row")
+            && connections_js.contains("官方端点")
+            && connections_js.contains("已映射到你的 CAT 账号，可在「远程访问」页查看跨设备调用方式；点击取消映射")
             && connections_js.contains("formatCooldownRemaining")
             && connections_js.contains("请求受限")
             && !connections_js.contains("'编辑 · '")
             && !connections_js.contains("\"编辑 · \""),
-        "connections.js must lock official endpoints on edit, hide strict-lock row for cat_relay, keep remote ID copy on its own row, and format cooldowns cleanly"
+        "connections.js must lock official endpoints on edit, hide strict-lock row for cat_relay, omit redundant remote ID row on source cards, declutter official endpoint hosts, and format cooldowns cleanly"
     );
     assert!(
         index_html.contains("<strong>禁止自动直连</strong>")
@@ -12577,8 +12580,8 @@ fn trial_drawer_embeds_searchable_model_picker_and_removes_middle_dots() {
             && connections_js.contains("映射到 CAT")
             && connections_js.contains("已映射")
             && connections_js.contains("不可映射")
-            && connections_js.contains("远程调用 ID"),
-        "connections.js must omit 严格锁/未命中冷却/middle dots/私有桥接/远程已开/开放远程 and use 映射到 CAT/已映射/不可映射/远程调用 ID terminology"
+            && !connections_js.contains("远程调用 ID"),
+        "connections.js must omit 严格锁/未命中冷却/middle dots/私有桥接/远程已开/开放远程 and redundant 远程调用 ID card row, using 映射到 CAT/已映射/不可映射 terminology"
     );
 }
 
@@ -12682,15 +12685,18 @@ fn model_sources_ia_and_local_client_connect_drawer_contract() {
             && connect_drawer_html.contains("当前筛选下没有可接入的模型")
             && connect_drawer_html.contains("查看全部来源")
             && connect_drawer_html.contains("<label class=\"client-connect-field-label\" for=\"client-connect-model-trigger\">模型</label>")
+            && connect_drawer_html.contains("id=\"client-connect-model-trigger\"")
+            && connect_drawer_html.contains("id=\"client-connect-copy-model\"")
             && connect_drawer_html.contains("<dt>推荐客户端</dt>")
             && connect_drawer_html.contains("<dt>客户端基础地址</dt>")
-            && connect_drawer_html.contains("<dt>模型 ID</dt>")
+            && !connect_drawer_html.contains("<dt>模型 ID</dt>")
+            && !connect_drawer_html.contains("id=\"client-connect-model-id\"")
             && connect_drawer_html.contains("<dt>本地网关密钥</dt>")
             && connect_drawer_html.contains("aria-label=\"显示本地网关密钥\"")
             && connect_drawer_html.contains("aria-label=\"复制本地网关密钥\"")
             && connect_drawer_html.contains("请在推荐客户端中填写以上配置。")
             && !connect_drawer_html.contains('·'),
-        "#local-client-connect-drawer must include all 5 ordered fields, empty-state reset, note, and zero decorative middle dots"
+        "#local-client-connect-drawer must include all 4 ordered fields (model trigger + inline copy, recommended client, base URL, local key), empty-state reset, note, and zero decorative middle dots"
     );
 
     // 3. Consistent polish verbs and zero decorative middle dots in index.html

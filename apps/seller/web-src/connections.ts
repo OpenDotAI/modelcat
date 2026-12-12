@@ -89,7 +89,6 @@ import {
   normalizeSource,
   pickerGroupForCategory,
   poolHealthInfo,
-  privateBridgeModelNames,
   protocolInfo,
   proxyChipInfo,
   readTrialResponse,
@@ -1132,13 +1131,11 @@ declare const inDesktop: boolean | undefined;
 
   function syncBridgeToggleDom(
     bridgeBtn: HTMLButtonElement,
-    remoteIdRow: HTMLElement | null,
     enabled: boolean,
     eligible: boolean,
     connection: ExtendedConnectionItem
   ): void {
     const bridgeOn = Boolean(enabled) && eligible;
-    const bridgeActive = !isCatPlatform(connection) && connection.enabled !== false && bridgeOn;
     setBridgeToggleLabel(
       bridgeBtn,
       bridgeOn ? '已映射' : eligible ? '映射到 CAT' : '不可映射'
@@ -1156,13 +1153,10 @@ declare const inDesktop: boolean | undefined;
     } else {
       bridgeBtn.disabled = false;
       const tip = bridgeOn
-        ? '其他设备可使用下方远程调用 ID。点击取消映射。'
+        ? '已映射到你的 CAT 账号，可在「远程访问」页查看跨设备调用方式；点击取消映射'
         : '映射后，你可以在其他设备调用此来源（仅限你的 CAT 账号，不扣 CAT 余额）。';
       bridgeBtn.dataset.tooltip = tip;
       bridgeBtn.setAttribute('aria-label', (bridgeOn ? '已映射：' : '映射到 CAT：') + tip);
-    }
-    if (remoteIdRow) {
-      remoteIdRow.hidden = !bridgeActive;
     }
   }
 
@@ -1212,11 +1206,9 @@ declare const inDesktop: boolean | undefined;
       const rowEl = rowMap.get(conn.id);
       if (!rowEl) continue;
       const bridgeBtn = rowEl.querySelector<HTMLButtonElement>('.private-bridge-toggle');
-      const remoteIdRow = rowEl.querySelector<HTMLElement>('.connection-remote-id-row');
       if (bridgeBtn) {
         syncBridgeToggleDom(
           bridgeBtn,
-          remoteIdRow,
           Boolean(conn.private_bridge_enabled),
           conn.private_bridge_eligible !== false,
           conn
@@ -1339,12 +1331,6 @@ declare const inDesktop: boolean | undefined;
       const caption = document.createElement('span');
       caption.className = 'connection-caption';
 
-      const bridgeActive =
-        !isCatPlatform(connection) &&
-        connection.enabled !== false &&
-        Boolean(connection.private_bridge_enabled) &&
-        connection.private_bridge_eligible !== false;
-
       const health = node('span', isChecking ? '检测中…' : ph.label);
       health.className = 'connection-health';
       health.dataset.state = isChecking ? 'pending' : ph.state;
@@ -1375,17 +1361,20 @@ declare const inDesktop: boolean | undefined;
 
       if (isCatPlatform(connection)) {
         const host = formatHost(connection.base);
+        const defaultCatHost = formatHost(DEFAULT_CAT_GATEWAY_URL).toLowerCase();
+        const isCustomCatHost = Boolean(host) && host.toLowerCase() !== defaultCatHost;
         const keyTooltip =
           connection.cat_key_mode === 'override'
             ? '独立 CAT API Key' + (connection.cat_key_masked ? ' ' + connection.cat_key_masked : '')
             : '使用全局 CAT API Key' + (connection.cat_key_masked ? ' ' + connection.cat_key_masked : '');
-        if (host) appendMeta(metaRow, host, { mono: true, title: keyTooltip });
+        if (isCustomCatHost) appendMeta(metaRow, host, { mono: true, title: keyTooltip });
         if (connection.cat_key_mode === 'override') {
           appendMeta(metaRow, '独立 CAT API Key', { title: keyTooltip });
         }
         const summaryPills = document.createElement('span');
         summaryPills.className = 'cat-summary-pills';
         summaryPills.dataset.catSummaryId = connection.id;
+        summaryPills.title = keyTooltip;
         if (connection.enabled === false) {
           catAccountSummaries.delete(connection.id);
         } else {
@@ -1406,8 +1395,20 @@ declare const inDesktop: boolean | undefined;
           appendMeta(metaRow, connection.account_email);
         }
       } else {
-        const host = formatHost(connection.base);
-        if (host) appendMeta(metaRow, host, { mono: true });
+        const officialPreset = matchOfficialApiPreset(connection.base, connection.protocol);
+        const isOfficial = isGeminiKey(connection) || Boolean(officialPreset);
+        const host =
+          formatHost(connection.base) ||
+          (officialPreset
+            ? formatHost(officialPreset.base)
+            : isGeminiKey(connection)
+              ? formatHost(OFFICIAL_API_PRESETS.gemini.base)
+              : '');
+        if (isOfficial) {
+          appendMeta(metaRow, '官方端点', host ? { title: host } : {});
+        } else if (host) {
+          appendMeta(metaRow, host, { mono: true });
+        }
       }
 
       if (connection.protocol !== 'ollama' && !isCatPlatform(connection)) {
@@ -1420,60 +1421,6 @@ declare const inDesktop: boolean | undefined;
         ? displayModels.length
         : connection.models?.length || 0;
       const modelCountLabel = modelCount + ' 个模型';
-
-      let remoteIdRow: HTMLDivElement | null = null;
-      if (!isCatPlatform(connection)) {
-        const privateModels = privateBridgeModelNames(connection);
-        if (privateModels.length > 0) {
-          const primary = privateModels[0];
-          const extra = privateModels.length - 1;
-          let copyResetTimer = 0;
-          const copyPill = node('button', '');
-          copyPill.type = 'button';
-          copyPill.className = 'meta-chip-private-copy';
-          const copyPrefix = node('span', '远程调用 ID');
-          copyPrefix.className = 'meta-chip-copy-prefix';
-          const copyText = node('span', primary);
-          copyText.className = 'meta-chip-copy-text';
-          copyPill.append(copyPrefix, copyText);
-          window.modelcatVisuals?.setIcon(copyPill, 'copy');
-          copyPill.title =
-            extra > 0
-              ? '点击复制远程调用 ID ' +
-                primary +
-                '\n全部远程调用 ID（' +
-                privateModels.length +
-                ' 个）：\n' +
-                privateModels.join('\n')
-              : '点击复制远程调用 ID ' + primary;
-          copyPill.setAttribute('aria-label', '复制远程调用 ID ' + primary);
-          copyPill.addEventListener('click', async (event) => {
-            event.stopPropagation();
-            const copied = await copyTextWithFallback(primary);
-            if (copied) {
-              window.clearTimeout(copyResetTimer);
-              copyPill.dataset.copied = 'true';
-              copyPrefix.textContent = '已复制';
-              copyText.textContent = primary;
-              window.modelcatVisuals?.setIcon(copyPill, 'check');
-              confirmChange('已复制远程调用 ID ' + primary);
-              copyResetTimer = window.setTimeout(() => {
-                if (!copyPill.isConnected) return;
-                delete copyPill.dataset.copied;
-                copyPrefix.textContent = '远程调用 ID';
-                copyText.textContent = primary;
-                window.modelcatVisuals?.setIcon(copyPill, 'copy');
-              }, 2000);
-            } else {
-              confirmChange('复制失败，请手动复制 ' + primary);
-            }
-          });
-          remoteIdRow = document.createElement('div');
-          remoteIdRow.className = 'connection-remote-id-row';
-          remoteIdRow.hidden = !bridgeActive;
-          remoteIdRow.append(copyPill);
-        }
-      }
 
       const quotaChips = summarizeConnectionQuota(connection);
       let quotaRow: HTMLDivElement | null = null;
@@ -1543,7 +1490,6 @@ declare const inDesktop: boolean | undefined;
       titleRow.append(summary, modelBtn);
       main.append(titleRow, metaRow);
       if (quotaRow) main.append(quotaRow);
-      if (remoteIdRow) main.append(remoteIdRow);
       leading.append(providerMark, main);
 
       const toolbar = document.createElement('div');
@@ -1579,9 +1525,7 @@ declare const inDesktop: boolean | undefined;
                 );
                 const liveBtn =
                   liveRow?.querySelector<HTMLButtonElement>('.private-bridge-toggle') ?? bridgeBtn;
-                const liveRemoteRow =
-                  liveRow?.querySelector<HTMLElement>('.connection-remote-id-row') ?? remoteIdRow;
-                syncBridgeToggleDom(liveBtn, liveRemoteRow, nextEnabled, currentEligible, current);
+                syncBridgeToggleDom(liveBtn, nextEnabled, currentEligible, current);
                 signature = JSON.stringify([oauthMarketAllowed, connections]);
                 if (clientConnectDrawer.open) renderClientConnectDrawer();
                 await refreshAsync();
@@ -1616,7 +1560,6 @@ declare const inDesktop: boolean | undefined;
         }
         syncBridgeToggleDom(
           bridgeBtn,
-          remoteIdRow,
           Boolean(connection.private_bridge_enabled),
           bridgeEligible,
           connection
@@ -5332,7 +5275,6 @@ declare const inDesktop: boolean | undefined;
   const clientConnectPickerResults = requireById<HTMLDivElement>('client-connect-picker-results');
   const clientConnectClientName = requireById<HTMLSpanElement>('client-connect-client-name');
   const clientConnectBaseUrl = requireById<HTMLElement>('client-connect-base-url');
-  const clientConnectModelId = requireById<HTMLElement>('client-connect-model-id');
   const clientConnectGatewayKey = requireById<HTMLElement>('client-connect-gateway-key');
   const clientConnectCopyUrlBtn = requireById<HTMLButtonElement>('client-connect-copy-url');
   const clientConnectCopyModelBtn = requireById<HTMLButtonElement>('client-connect-copy-model');
@@ -5341,6 +5283,7 @@ declare const inDesktop: boolean | undefined;
 
   let clientConnectScope: SourceFilter = 'all';
   let clientConnectSelectedModel = '';
+  let clientConnectGuideModelId = '';
   let clientConnectTrigger: HTMLElement | null | undefined;
   let clientConnectPickerActiveIndex = -1;
   let clientConnectPickerSuppressNextCancel = false;
@@ -5592,6 +5535,8 @@ declare const inDesktop: boolean | undefined;
 
     if (!scopedModels.length) {
       clientConnectSelectedModel = '';
+      clientConnectGuideModelId = '';
+      clientConnectCopyModelBtn.dataset.modelId = '';
       closeClientConnectPicker(false);
       clientConnectContent.hidden = true;
       clientConnectEmpty.hidden = false;
@@ -5608,19 +5553,20 @@ declare const inDesktop: boolean | undefined;
 
     if (!clientConnectSelectedModel || !scopedModels.includes(clientConnectSelectedModel)) {
       const saved = readStorageItem(CLIENT_CONNECT_LAST_MODEL_PREFIX + clientConnectScope);
-      clientConnectSelectedModel = saved && scopedModels.includes(saved) ? saved : scopedModels[0];
+      if (saved && scopedModels.includes(saved)) {
+        clientConnectSelectedModel = saved;
+      } else {
+        const preferredOwn =
+          scopedModels.find((id) => choiceForModel(id)?.sourceFilter !== 'cat_platform') ??
+          scopedModels.find((id) => choiceForModel(id)?.catSource !== 'market_paid');
+        clientConnectSelectedModel = preferredOwn ?? scopedModels[0];
+      }
     }
 
     const modelId = clientConnectSelectedModel;
     const choice = choiceForModel(modelId);
     const shownName = choice?.rawName || choice?.name || modelId;
     const srcText = choice?.source || '';
-
-    clientConnectModelTrigger.disabled = false;
-    clientConnectTriggerName.textContent = shownName;
-    clientConnectTriggerSource.textContent = srcText;
-    clientConnectTriggerSource.hidden = !srcText;
-    clientConnectModelTrigger.title = srcText ? shownName + ' ' + srcText : shownName;
 
     const origin = location.origin.replace(/\/+$/, '') + (window.MODELCAT_BASE_PATH || '');
     const guide = resolveLocalClientGuide(
@@ -5630,11 +5576,20 @@ declare const inDesktop: boolean | undefined;
       scopedRoutePrefixes,
       fallbackClientIdForModel(modelId, choice)
     );
+    const displayedModelId = guide.modelId || shownName;
+    clientConnectGuideModelId = guide.modelId || '';
+    clientConnectCopyModelBtn.dataset.modelId = clientConnectGuideModelId;
+
+    clientConnectModelTrigger.disabled = false;
+    clientConnectTriggerName.textContent = displayedModelId;
+    clientConnectTriggerSource.textContent = srcText;
+    clientConnectTriggerSource.hidden = !srcText;
+    clientConnectModelTrigger.title = srcText ? displayedModelId + ' ' + srcText : displayedModelId;
+
     clientConnectClientName.textContent = guide.clientName;
     clientConnectBaseUrl.textContent = guide.baseUrl;
-    clientConnectModelId.textContent = guide.modelId || '暂无可用模型';
     clientConnectCopyUrlBtn.disabled = !guide.baseUrl;
-    clientConnectCopyModelBtn.disabled = !guide.modelId;
+    clientConnectCopyModelBtn.disabled = !clientConnectGuideModelId;
     clientConnectToggleKeyBtn.disabled = false;
     clientConnectCopyKeyBtn.disabled = false;
 
@@ -5671,8 +5626,9 @@ declare const inDesktop: boolean | undefined;
     closeClientConnectPicker(false);
     renderClientConnectDrawer();
     clientConnectPanel.open();
-    if (!clientConnectContent.hidden && !clientConnectModelTrigger.disabled) {
-      clientConnectModelTrigger.focus({ preventScroll: true });
+    const titleEl = byId('client-connect-title');
+    if (titleEl) {
+      titleEl.focus({ preventScroll: true });
     } else if (!clientConnectResetScopeBtn.hidden) {
       clientConnectResetScopeBtn.focus({ preventScroll: true });
     } else if (!clientConnectAddSourceBtn.hidden) {
@@ -5823,7 +5779,7 @@ declare const inDesktop: boolean | undefined;
     if (clientConnectPickerPanel.hidden) return;
     const target = event.target instanceof Node ? event.target : null;
     if (!target) return;
-    if (clientConnectPickerWrap.contains(target) || clientConnectModelField?.contains(target)) {
+    if (clientConnectPickerWrap.contains(target) || clientConnectModelLabel?.contains(target)) {
       return;
     }
     closeClientConnectPicker(false);
@@ -5831,7 +5787,7 @@ declare const inDesktop: boolean | undefined;
   clientConnectPickerWrap.addEventListener('focusout', (event: FocusEvent) => {
     if (clientConnectPickerPanel.hidden) return;
     const next = event.relatedTarget instanceof Node ? event.relatedTarget : null;
-    if (next && !clientConnectPickerWrap.contains(next) && !clientConnectModelField?.contains(next)) {
+    if (next && !clientConnectPickerWrap.contains(next) && !clientConnectModelLabel?.contains(next)) {
       closeClientConnectPicker(false);
     }
   });
@@ -5848,7 +5804,7 @@ declare const inDesktop: boolean | undefined;
   clientConnectCopyModelBtn.onclick = () =>
     void copyClientConnectValue(
       clientConnectCopyModelBtn,
-      () => clientConnectModelId.textContent || '',
+      () => clientConnectGuideModelId,
       '模型 ID'
     );
   clientConnectCopyKeyBtn.onclick = () =>

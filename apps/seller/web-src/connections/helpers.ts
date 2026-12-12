@@ -537,33 +537,6 @@ export function formatCatModelPriceTag(
   return { text: 'CAT 付费', kind: 'market-paid' };
 }
 
-export function privateBridgeModelNames(
-  connection: ExtendedConnectionItem | null | undefined
-): string[] {
-  if (!Array.isArray(connection?.models) || !connection.models.length) return [];
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const model of connection.models) {
-    const raw = String(model?.name || model?.model || '').trim();
-    const canonical = raw.replace(/^models\//, '');
-    if (
-      !canonical ||
-      canonical.length > 128 ||
-      canonical.startsWith('my/') ||
-      canonical.includes('/') ||
-      canonical.includes('|') ||
-      /[\s\x00-\x1f\x7f]/.test(canonical)
-    ) {
-      continue;
-    }
-    const invoke = 'my/' + canonical;
-    if (seen.has(invoke)) continue;
-    seen.add(invoke);
-    out.push(invoke);
-  }
-  return out;
-}
-
 export function displayModelName(
   connection: ExtendedConnectionItem | null | undefined,
   model: ExtendedConnectionModel | null | undefined

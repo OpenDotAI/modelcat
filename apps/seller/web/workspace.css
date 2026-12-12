@@ -4909,36 +4909,6 @@ input, textarea { caret-color: var(--input-focus); }
     border-color: color-mix(in srgb, var(--ink) 26%, var(--border));
     background: var(--surface);
 }
-.meta-chip-private-copy {
-    min-width: 0;
-    min-height: 0;
-    max-width: min(22rem, 100%);
-    font-weight: 540;
-    color: var(--accent);
-    border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
-    background: color-mix(in srgb, var(--accent) 8%, var(--surface));
-    cursor: pointer;
-    transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
-}
-.meta-chip-private-copy:hover {
-    border-color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 15%, var(--surface));
-}
-.meta-chip-private-copy .glyph {
-    width: .78rem;
-    height: .78rem;
-    flex: none;
-}
-.meta-chip-copy-text {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-}
-.meta-chip-private-copy[data-copied="true"] {
-    color: var(--signal);
-    border-color: color-mix(in srgb, var(--signal) 48%, var(--border));
-    background: color-mix(in srgb, var(--signal) 12%, var(--surface));
-}
 #connection-base[readonly] {
     color: var(--muted);
     background: var(--canvas);
@@ -8961,64 +8931,6 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
 .connection-quota-chip[data-tone="danger"] .connection-quota-value {
     color: var(--danger);
 }
-.connection-main .connection-remote-id-row {
-    display: flex;
-    align-items: center;
-    min-width: 0;
-    margin-top: 2px;
-}
-.connection-remote-id-row[hidden] {
-    display: none;
-}
-.connection-remote-id-row .meta-chip-private-copy {
-    position: relative;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    max-width: min(28rem, 100%);
-    margin: 0;
-    padding: 2px 8px;
-    height: 24px;
-    min-height: 24px;
-    border: 1px solid var(--divider);
-    border-radius: 6px;
-    background: var(--surface-subtle);
-    color: var(--ink);
-    font-family: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace;
-    font-size: 11.5px;
-    font-weight: 500;
-    cursor: pointer;
-    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
-}
-.connection-remote-id-row .meta-chip-copy-prefix {
-    flex: none;
-    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
-    font-size: 11px;
-    font-weight: 500;
-    color: var(--ink-tertiary);
-}
-.connection-remote-id-row .meta-chip-private-copy .glyph {
-    width: 12px;
-    height: 12px;
-    color: var(--ink-tertiary);
-    flex: none;
-}
-.connection-remote-id-row .meta-chip-private-copy:hover {
-    background: var(--hover);
-    border-color: var(--border);
-}
-.connection-remote-id-row .meta-chip-private-copy:hover .glyph {
-    color: var(--ink);
-}
-.connection-remote-id-row .meta-chip-private-copy[data-copied="true"] {
-    color: var(--signal);
-    background: color-mix(in srgb, var(--signal) 10%, var(--surface));
-    border-color: color-mix(in srgb, var(--signal) 35%, var(--divider));
-}
-.connection-remote-id-row .meta-chip-private-copy[data-copied="true"] .meta-chip-copy-prefix,
-.connection-remote-id-row .meta-chip-private-copy[data-copied="true"] .glyph {
-    color: var(--signal);
-}
 
 .connection-models-btn {
     margin: 0;
@@ -9234,6 +9146,10 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
 #local-client-connect-drawer > header {
     flex: none;
 }
+#client-connect-title:focus,
+#client-connect-title:focus-visible {
+    outline: none;
+}
 #local-client-connect-drawer .client-connect-body {
     flex: 1 1 auto;
     min-height: 0;
@@ -9300,6 +9216,12 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     flex-direction: column;
     gap: 6px;
 }
+#local-client-connect-drawer .client-connect-model-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+}
 #local-client-connect-drawer .client-connect-field-label {
     margin: 0;
     font-size: 12.5px;
@@ -9308,8 +9230,26 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
 }
 #local-client-connect-drawer .client-connect-picker {
     position: relative;
+    flex: 1 1 auto;
     min-width: 0;
-    width: 100%;
+}
+#local-client-connect-drawer #client-connect-copy-model {
+    flex: none;
+    width: 36px;
+    height: 36px;
+    min-height: 36px;
+    border-radius: 8px;
+    border: 1px solid var(--control-border);
+    background: var(--field);
+    color: var(--muted);
+}
+#local-client-connect-drawer #client-connect-copy-model:hover:not(:disabled) {
+    color: var(--ink);
+    border-color: var(--control-border-strong);
+    background: var(--surface);
+}
+#local-client-connect-drawer #client-connect-copy-model[data-glyph="check"] {
+    color: var(--signal);
 }
 #local-client-connect-drawer #client-connect-model-trigger {
     display: flex;
@@ -9329,6 +9269,13 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     text-align: start;
     cursor: pointer;
     transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+}
+#local-client-connect-drawer #client-connect-model-trigger:focus {
+    outline: none;
+}
+#local-client-connect-drawer #client-connect-model-trigger:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
 }
 #local-client-connect-drawer #client-connect-model-trigger:hover:not(:disabled) {
     border-color: var(--control-border-strong);

@@ -392,23 +392,6 @@
     }
     return { text: "CAT 付费", kind: "market-paid" };
   }
-  function privateBridgeModelNames(connection) {
-    if (!Array.isArray(connection?.models) || !connection.models.length) return [];
-    const seen = /* @__PURE__ */ new Set();
-    const out = [];
-    for (const model of connection.models) {
-      const raw = String(model?.name || model?.model || "").trim();
-      const canonical = raw.replace(/^models\//, "");
-      if (!canonical || canonical.length > 128 || canonical.startsWith("my/") || canonical.includes("/") || canonical.includes("|") || /[\s\x00-\x1f\x7f]/.test(canonical)) {
-        continue;
-      }
-      const invoke = "my/" + canonical;
-      if (seen.has(invoke)) continue;
-      seen.add(invoke);
-      out.push(invoke);
-    }
-    return out;
-  }
   function displayModelName(connection, model) {
     if (isCatPlatform(connection) && model?.source === "self_free") {
       return model.invoke_model || model.model || model.name || "";
@@ -1845,9 +1828,8 @@
       }
       labelEl.textContent = label;
     }
-    function syncBridgeToggleDom(bridgeBtn, remoteIdRow, enabled, eligible, connection) {
+    function syncBridgeToggleDom(bridgeBtn, enabled, eligible, connection) {
       const bridgeOn = Boolean(enabled) && eligible;
-      const bridgeActive = !isCatPlatform(connection) && connection.enabled !== false && bridgeOn;
       setBridgeToggleLabel(
         bridgeBtn,
         bridgeOn ? "已映射" : eligible ? "映射到 CAT" : "不可映射"
@@ -1862,12 +1844,9 @@
         bridgeBtn.setAttribute("aria-label", "不可映射：" + tip);
       } else {
         bridgeBtn.disabled = false;
-        const tip = bridgeOn ? "其他设备可使用下方远程调用 ID。点击取消映射。" : "映射后，你可以在其他设备调用此来源（仅限你的 CAT 账号，不扣 CAT 余额）。";
+        const tip = bridgeOn ? "已映射到你的 CAT 账号，可在「远程访问」页查看跨设备调用方式；点击取消映射" : "映射后，你可以在其他设备调用此来源（仅限你的 CAT 账号，不扣 CAT 余额）。";
         bridgeBtn.dataset.tooltip = tip;
         bridgeBtn.setAttribute("aria-label", (bridgeOn ? "已映射：" : "映射到 CAT：") + tip);
-      }
-      if (remoteIdRow) {
-        remoteIdRow.hidden = !bridgeActive;
       }
     }
     function stripBridgePatchFields(item) {
@@ -1909,11 +1888,9 @@
         const rowEl = rowMap.get(conn.id);
         if (!rowEl) continue;
         const bridgeBtn = rowEl.querySelector(".private-bridge-toggle");
-        const remoteIdRow = rowEl.querySelector(".connection-remote-id-row");
         if (bridgeBtn) {
           syncBridgeToggleDom(
             bridgeBtn,
-            remoteIdRow,
             Boolean(conn.private_bridge_enabled),
             conn.private_bridge_eligible !== false,
             conn
@@ -2002,7 +1979,6 @@
         identity.className = "connection-identity";
         const caption = document.createElement("span");
         caption.className = "connection-caption";
-        const bridgeActive = !isCatPlatform(connection) && connection.enabled !== false && Boolean(connection.private_bridge_enabled) && connection.private_bridge_eligible !== false;
         const health = node("span", isChecking ? "检测中…" : ph.label);
         health.className = "connection-health";
         health.dataset.state = isChecking ? "pending" : ph.state;
@@ -2029,14 +2005,17 @@
         metaRow.className = "connection-meta-line";
         if (isCatPlatform(connection)) {
           const host = formatHost(connection.base);
+          const defaultCatHost = formatHost(DEFAULT_CAT_GATEWAY_URL).toLowerCase();
+          const isCustomCatHost = Boolean(host) && host.toLowerCase() !== defaultCatHost;
           const keyTooltip = connection.cat_key_mode === "override" ? "独立 CAT API Key" + (connection.cat_key_masked ? " " + connection.cat_key_masked : "") : "使用全局 CAT API Key" + (connection.cat_key_masked ? " " + connection.cat_key_masked : "");
-          if (host) appendMeta(metaRow, host, { mono: true, title: keyTooltip });
+          if (isCustomCatHost) appendMeta(metaRow, host, { mono: true, title: keyTooltip });
           if (connection.cat_key_mode === "override") {
             appendMeta(metaRow, "独立 CAT API Key", { title: keyTooltip });
           }
           const summaryPills = document.createElement("span");
           summaryPills.className = "cat-summary-pills";
           summaryPills.dataset.catSummaryId = connection.id;
+          summaryPills.title = keyTooltip;
           if (connection.enabled === false) {
             catAccountSummaries.delete(connection.id);
           } else {
@@ -2057,8 +2036,14 @@
             appendMeta(metaRow, connection.account_email);
           }
         } else {
-          const host = formatHost(connection.base);
-          if (host) appendMeta(metaRow, host, { mono: true });
+          const officialPreset = matchOfficialApiPreset(connection.base, connection.protocol);
+          const isOfficial = isGeminiKey(connection) || Boolean(officialPreset);
+          const host = formatHost(connection.base) || (officialPreset ? formatHost(officialPreset.base) : isGeminiKey(connection) ? formatHost(OFFICIAL_API_PRESETS.gemini.base) : "");
+          if (isOfficial) {
+            appendMeta(metaRow, "官方端点", host ? { title: host } : {});
+          } else if (host) {
+            appendMeta(metaRow, host, { mono: true });
+          }
         }
         if (connection.protocol !== "ollama" && !isCatPlatform(connection)) {
           const proxy = proxyChipInfo(connection.network_policy);
@@ -2067,51 +2052,6 @@
         const displayModels = visibleConnectionModels(connection);
         const modelCount = isCatPlatform(connection) ? displayModels.length : connection.models?.length || 0;
         const modelCountLabel = modelCount + " 个模型";
-        let remoteIdRow = null;
-        if (!isCatPlatform(connection)) {
-          const privateModels = privateBridgeModelNames(connection);
-          if (privateModels.length > 0) {
-            const primary = privateModels[0];
-            const extra = privateModels.length - 1;
-            let copyResetTimer = 0;
-            const copyPill = node("button", "");
-            copyPill.type = "button";
-            copyPill.className = "meta-chip-private-copy";
-            const copyPrefix = node("span", "远程调用 ID");
-            copyPrefix.className = "meta-chip-copy-prefix";
-            const copyText = node("span", primary);
-            copyText.className = "meta-chip-copy-text";
-            copyPill.append(copyPrefix, copyText);
-            window.modelcatVisuals?.setIcon(copyPill, "copy");
-            copyPill.title = extra > 0 ? "点击复制远程调用 ID " + primary + "\n全部远程调用 ID（" + privateModels.length + " 个）：\n" + privateModels.join("\n") : "点击复制远程调用 ID " + primary;
-            copyPill.setAttribute("aria-label", "复制远程调用 ID " + primary);
-            copyPill.addEventListener("click", async (event) => {
-              event.stopPropagation();
-              const copied = await copyTextWithFallback(primary);
-              if (copied) {
-                window.clearTimeout(copyResetTimer);
-                copyPill.dataset.copied = "true";
-                copyPrefix.textContent = "已复制";
-                copyText.textContent = primary;
-                window.modelcatVisuals?.setIcon(copyPill, "check");
-                confirmChange("已复制远程调用 ID " + primary);
-                copyResetTimer = window.setTimeout(() => {
-                  if (!copyPill.isConnected) return;
-                  delete copyPill.dataset.copied;
-                  copyPrefix.textContent = "远程调用 ID";
-                  copyText.textContent = primary;
-                  window.modelcatVisuals?.setIcon(copyPill, "copy");
-                }, 2e3);
-              } else {
-                confirmChange("复制失败，请手动复制 " + primary);
-              }
-            });
-            remoteIdRow = document.createElement("div");
-            remoteIdRow.className = "connection-remote-id-row";
-            remoteIdRow.hidden = !bridgeActive;
-            remoteIdRow.append(copyPill);
-          }
-        }
         const quotaChips = summarizeConnectionQuota(connection);
         let quotaRow = null;
         if (quotaChips.length > 0) {
@@ -2173,7 +2113,6 @@
         titleRow.append(summary, modelBtn);
         main.append(titleRow, metaRow);
         if (quotaRow) main.append(quotaRow);
-        if (remoteIdRow) main.append(remoteIdRow);
         leading.append(providerMark, main);
         const toolbar = document.createElement("div");
         toolbar.className = "connection-toolbar";
@@ -2204,8 +2143,7 @@
                     `.connection-row[data-id="${CSS.escape(connectionId)}"]`
                   );
                   const liveBtn = liveRow?.querySelector(".private-bridge-toggle") ?? bridgeBtn;
-                  const liveRemoteRow = liveRow?.querySelector(".connection-remote-id-row") ?? remoteIdRow;
-                  syncBridgeToggleDom(liveBtn, liveRemoteRow, nextEnabled, currentEligible, current);
+                  syncBridgeToggleDom(liveBtn, nextEnabled, currentEligible, current);
                   signature = JSON.stringify([oauthMarketAllowed, connections]);
                   if (clientConnectDrawer.open) renderClientConnectDrawer();
                   await refreshAsync();
@@ -2235,7 +2173,6 @@
           }
           syncBridgeToggleDom(
             bridgeBtn,
-            remoteIdRow,
             Boolean(connection.private_bridge_enabled),
             bridgeEligible,
             connection
@@ -5398,7 +5335,6 @@
     const clientConnectPickerResults = requireById("client-connect-picker-results");
     const clientConnectClientName = requireById("client-connect-client-name");
     const clientConnectBaseUrl = requireById("client-connect-base-url");
-    const clientConnectModelId = requireById("client-connect-model-id");
     const clientConnectGatewayKey = requireById("client-connect-gateway-key");
     const clientConnectCopyUrlBtn = requireById("client-connect-copy-url");
     const clientConnectCopyModelBtn = requireById("client-connect-copy-model");
@@ -5406,6 +5342,7 @@
     const clientConnectCopyKeyBtn = requireById("client-connect-copy-key");
     let clientConnectScope = "all";
     let clientConnectSelectedModel = "";
+    let clientConnectGuideModelId = "";
     let clientConnectTrigger;
     let clientConnectPickerActiveIndex = -1;
     let clientConnectPickerSuppressNextCancel = false;
@@ -5621,6 +5558,8 @@
       }
       if (!scopedModels.length) {
         clientConnectSelectedModel = "";
+        clientConnectGuideModelId = "";
+        clientConnectCopyModelBtn.dataset.modelId = "";
         closeClientConnectPicker(false);
         clientConnectContent.hidden = true;
         clientConnectEmpty.hidden = false;
@@ -5633,17 +5572,17 @@
       clientConnectContent.hidden = false;
       if (!clientConnectSelectedModel || !scopedModels.includes(clientConnectSelectedModel)) {
         const saved = readStorageItem(CLIENT_CONNECT_LAST_MODEL_PREFIX + clientConnectScope);
-        clientConnectSelectedModel = saved && scopedModels.includes(saved) ? saved : scopedModels[0];
+        if (saved && scopedModels.includes(saved)) {
+          clientConnectSelectedModel = saved;
+        } else {
+          const preferredOwn = scopedModels.find((id) => choiceForModel(id)?.sourceFilter !== "cat_platform") ?? scopedModels.find((id) => choiceForModel(id)?.catSource !== "market_paid");
+          clientConnectSelectedModel = preferredOwn ?? scopedModels[0];
+        }
       }
       const modelId = clientConnectSelectedModel;
       const choice = choiceForModel(modelId);
       const shownName = choice?.rawName || choice?.name || modelId;
       const srcText = choice?.source || "";
-      clientConnectModelTrigger.disabled = false;
-      clientConnectTriggerName.textContent = shownName;
-      clientConnectTriggerSource.textContent = srcText;
-      clientConnectTriggerSource.hidden = !srcText;
-      clientConnectModelTrigger.title = srcText ? shownName + " " + srcText : shownName;
       const origin = location.origin.replace(/\/+$/, "") + (window.MODELCAT_BASE_PATH || "");
       const guide = resolveLocalClientGuide(
         modelId,
@@ -5652,11 +5591,18 @@
         scopedRoutePrefixes,
         fallbackClientIdForModel(modelId, choice)
       );
+      const displayedModelId = guide.modelId || shownName;
+      clientConnectGuideModelId = guide.modelId || "";
+      clientConnectCopyModelBtn.dataset.modelId = clientConnectGuideModelId;
+      clientConnectModelTrigger.disabled = false;
+      clientConnectTriggerName.textContent = displayedModelId;
+      clientConnectTriggerSource.textContent = srcText;
+      clientConnectTriggerSource.hidden = !srcText;
+      clientConnectModelTrigger.title = srcText ? displayedModelId + " " + srcText : displayedModelId;
       clientConnectClientName.textContent = guide.clientName;
       clientConnectBaseUrl.textContent = guide.baseUrl;
-      clientConnectModelId.textContent = guide.modelId || "暂无可用模型";
       clientConnectCopyUrlBtn.disabled = !guide.baseUrl;
-      clientConnectCopyModelBtn.disabled = !guide.modelId;
+      clientConnectCopyModelBtn.disabled = !clientConnectGuideModelId;
       clientConnectToggleKeyBtn.disabled = false;
       clientConnectCopyKeyBtn.disabled = false;
       if (!clientConnectPickerPanel.hidden) refreshClientConnectPicker(false);
@@ -5689,8 +5635,9 @@
       closeClientConnectPicker(false);
       renderClientConnectDrawer();
       clientConnectPanel.open();
-      if (!clientConnectContent.hidden && !clientConnectModelTrigger.disabled) {
-        clientConnectModelTrigger.focus({ preventScroll: true });
+      const titleEl = byId("client-connect-title");
+      if (titleEl) {
+        titleEl.focus({ preventScroll: true });
       } else if (!clientConnectResetScopeBtn.hidden) {
         clientConnectResetScopeBtn.focus({ preventScroll: true });
       } else if (!clientConnectAddSourceBtn.hidden) {
@@ -5829,7 +5776,7 @@
       if (clientConnectPickerPanel.hidden) return;
       const target = event.target instanceof Node ? event.target : null;
       if (!target) return;
-      if (clientConnectPickerWrap.contains(target) || clientConnectModelField?.contains(target)) {
+      if (clientConnectPickerWrap.contains(target) || clientConnectModelLabel?.contains(target)) {
         return;
       }
       closeClientConnectPicker(false);
@@ -5837,7 +5784,7 @@
     clientConnectPickerWrap.addEventListener("focusout", (event) => {
       if (clientConnectPickerPanel.hidden) return;
       const next = event.relatedTarget instanceof Node ? event.relatedTarget : null;
-      if (next && !clientConnectPickerWrap.contains(next) && !clientConnectModelField?.contains(next)) {
+      if (next && !clientConnectPickerWrap.contains(next) && !clientConnectModelLabel?.contains(next)) {
         closeClientConnectPicker(false);
       }
     });
@@ -5851,7 +5798,7 @@
     );
     clientConnectCopyModelBtn.onclick = () => void copyClientConnectValue(
       clientConnectCopyModelBtn,
-      () => clientConnectModelId.textContent || "",
+      () => clientConnectGuideModelId,
       "模型 ID"
     );
     clientConnectCopyKeyBtn.onclick = () => void copyClientConnectValue(
