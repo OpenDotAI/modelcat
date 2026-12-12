@@ -2,6 +2,169 @@
 
 "use strict";
 (() => {
+  // connections/helpers.ts
+  var OFFICIAL_API_PRESETS = {
+    openai: {
+      provider: "openai",
+      auth: "key",
+      protocol: "responses",
+      base: "https://api.openai.com/v1",
+      defaultLabel: "OpenAI 官方 API",
+      keyPlaceholder: "sk-...",
+      hint: "OpenAI 官方 Responses 端点（https://api.openai.com/v1），可在本机调用或映射到 CAT。"
+    },
+    anthropic: {
+      provider: "anthropic",
+      auth: "key",
+      protocol: "messages",
+      base: "https://api.anthropic.com/v1",
+      defaultLabel: "Anthropic 官方 API",
+      keyPlaceholder: "sk-ant-...",
+      hint: "Anthropic 官方 Messages 端点（https://api.anthropic.com/v1），可在本机调用或映射到 CAT。"
+    },
+    gemini: {
+      provider: "gemini",
+      auth: "gemini_api_key",
+      protocol: "gemini_api_key",
+      base: "https://generativelanguage.googleapis.com",
+      defaultLabel: "Gemini 官方 API",
+      keyPlaceholder: "AIza...",
+      hint: "Google Gemini 官方端点（https://generativelanguage.googleapis.com），可在本机调用或映射到 CAT。"
+    }
+  };
+  var OFFICIAL_API_DEFAULT_LABELS = new Set(
+    Object.values(OFFICIAL_API_PRESETS).map((p) => p.defaultLabel)
+  );
+  function stripModelRoutePrefixes(raw) {
+    let clean = String(raw || "").trim();
+    if (clean.startsWith("connection/")) {
+      const rest = clean.slice("connection/".length);
+      const slash = rest.indexOf("/");
+      if (slash > 0) clean = rest.slice(slash + 1);
+    }
+    if (clean.startsWith("pin/")) {
+      const rest = clean.slice("pin/".length);
+      const slash = rest.indexOf("/");
+      if (slash > 0) clean = rest.slice(slash + 1);
+    }
+    if (clean.startsWith("cat/")) {
+      const rest = clean.slice("cat/".length);
+      const myMarker = rest.indexOf("/my/");
+      if (myMarker > 0) {
+        clean = rest.slice(myMarker + 4);
+      } else {
+        const slash = rest.indexOf("/");
+        clean = slash > 0 ? rest.slice(slash + 1) : rest;
+      }
+    }
+    clean = clean.replace(/^(?:my|pool|models)\//i, "");
+    return clean.trim();
+  }
+  function isNonChatUtilityModel(rawModelId) {
+    const lower = stripModelRoutePrefixes(rawModelId).toLowerCase();
+    if (!lower) return false;
+    if (lower.startsWith("tab_")) return true;
+    if (lower.includes("nano-banana")) return true;
+    if (lower.endsWith("-image") || lower.includes("-image-") || lower.startsWith("imagen-") || lower === "imagen" || lower.startsWith("dall-e") || lower.startsWith("veo-") || lower.startsWith("sora-")) {
+      return true;
+    }
+    if (lower.includes("-tts") || lower.startsWith("tts-") || lower.includes("-audio") || lower.includes("-realtime") || lower.includes("whisper") || lower.includes("embedding") || lower.includes("moderation")) {
+      return true;
+    }
+    return false;
+  }
+  function parseVersionNumber(majorStr, minorStr) {
+    const major = Number.parseInt(majorStr, 10);
+    if (!Number.isFinite(major)) return 0;
+    if (!minorStr) return major;
+    const minor = Number.parseInt(minorStr, 10);
+    if (!Number.isFinite(minor)) return major;
+    return minorStr.length >= 2 ? major + minor / 100 : major + minor / 10;
+  }
+  function computeModelRankInfo(rawName) {
+    const s = stripModelRoutePrefixes(rawName).toLowerCase();
+    let family = "other";
+    let version = 0;
+    let genRank = 0;
+    const geminiMatch = s.match(/(?:^|[-/])gemini-(\d+)(?:[.-](\d{1,2})(?![0-9]))?/);
+    const claudeMatch = s.match(
+      /(?:^|[-/])claude-(?:(?:opus|sonnet|haiku)-)?(\d+)(?:[.-](\d{1,2})(?![0-9]))?/
+    );
+    const gptMatch = s.match(/(?:^|[-/])gpt-(\d+)(?:[.-](\d{1,2})(?![0-9]))?/);
+    const oMatch = s.match(/(?:^|[-/])o(\d+)(?:[.-](\d{1,2})(?![0-9]))?(?:-|$)/);
+    if (claudeMatch) {
+      family = "claude";
+      version = parseVersionNumber(claudeMatch[1], claudeMatch[2]);
+      genRank = version >= 5 ? 4.5 + (version - 5) * 0.2 : version >= 4.5 ? 3.8 + (version - 4.5) * 0.4 : version >= 4 ? 3.2 : version >= 3.7 ? 2.4 : version >= 3.5 ? 2 : 1.2;
+    } else if (geminiMatch) {
+      family = "gemini";
+      version = parseVersionNumber(geminiMatch[1], geminiMatch[2]);
+      genRank = version >= 4 ? 4.5 + (version - 4) * 0.2 : version >= 3.5 ? 3.8 : version >= 3 ? 3.2 + (version - 3) * 0.5 : version >= 2.5 ? 2.2 : version >= 2 ? 1.5 : 0.8;
+    } else if (gptMatch) {
+      family = "gpt";
+      version = parseVersionNumber(gptMatch[1], gptMatch[2]);
+      genRank = version >= 6 ? 4.5 + (version - 6) * 0.2 : version >= 5.3 ? 3.8 + (version - 5.3) * 0.3 : version >= 5 ? 3.2 + (version - 5) * 0.4 : version >= 4.1 ? 2.4 : version >= 4 ? 1.8 : 1;
+    } else if (oMatch) {
+      family = "openai_o";
+      version = parseVersionNumber(oMatch[1], oMatch[2]);
+      genRank = version >= 4 ? 3.5 : version >= 3 ? 2.8 : 1.8;
+    }
+    let tierRank = 20;
+    if (/(?:^|[-_])(lite|nano)(?:$|[-_])/.test(s)) {
+      tierRank = 2;
+    } else if (/(?:^|[-_])(mini|haiku)(?:$|[-_])/.test(s)) {
+      tierRank = 8;
+    } else if (/(?:^|[-_])flash(?:$|[-_])/.test(s)) {
+      tierRank = 10;
+    } else if (/(?:^|[-_])(opus|ultra)(?:$|[-_])/.test(s)) {
+      tierRank = 40;
+    } else if (/(?:^|[-_])(neon|pro|sonnet|codex|astra|luna|max)(?:$|[-_])/.test(s)) {
+      tierRank = 30;
+    }
+    let effortRank = 0;
+    if (/(?:^|[-_])(xhigh|max)(?:$|[-_])/.test(s)) {
+      effortRank = 5;
+    } else if (/(?:^|[-_])(high|thinking)(?:$|[-_])/.test(s)) {
+      effortRank = 4;
+    } else if (/(?:^|[-_])medium(?:$|[-_])/.test(s)) {
+      effortRank = 3;
+    } else if (/(?:^|[-_])low(?:$|[-_])/.test(s)) {
+      effortRank = 2;
+    } else if (/(?:^|[-_])minimal(?:$|[-_])/.test(s)) {
+      effortRank = 1;
+    }
+    return { family, version, genRank, tierRank, effortRank };
+  }
+  function compareModelsByPriority(aName, aReleaseDate, bName, bReleaseDate) {
+    const ad = String(aReleaseDate || "").trim();
+    const bd = String(bReleaseDate || "").trim();
+    const ra = computeModelRankInfo(aName);
+    const rb = computeModelRankInfo(bName);
+    if (ad && bd && ad !== bd) {
+      return bd.localeCompare(ad);
+    }
+    if (Boolean(ad) !== Boolean(bd)) {
+      const datedRank = ad ? ra : rb;
+      const undatedRank = ad ? rb : ra;
+      const undatedIsNewerFamilyVersion = datedRank.family !== "other" && undatedRank.family === datedRank.family && undatedRank.version > datedRank.version;
+      const undatedIsNewerGen = undatedRank.genRank > datedRank.genRank + 0.4;
+      if (undatedIsNewerFamilyVersion || undatedIsNewerGen) {
+        return ad ? 1 : -1;
+      }
+      return ad ? -1 : 1;
+    }
+    if (Math.abs(rb.genRank - ra.genRank) > 1e-6) {
+      return rb.genRank - ra.genRank;
+    }
+    if (rb.tierRank !== ra.tierRank) {
+      return rb.tierRank - ra.tierRank;
+    }
+    if (rb.effortRank !== ra.effortRank) {
+      return rb.effortRank - ra.effortRank;
+    }
+    return aName.localeCompare(bName, void 0, { sensitivity: "base" });
+  }
+
   // launcher.ts
   function asApiError(err) {
     if (err && typeof err === "object") {
@@ -23,6 +186,15 @@
     const rawChooseDirBtn = byId("launcher-choose-dir");
     const rawRecentDirsBox = byId("launcher-recent-dirs");
     const rawModelSelect = byId("launcher-model");
+    const modelField = byId("launcher-model-field");
+    const modelLabel = byId("launcher-model-label") || modelField?.querySelector('label[for="launcher-model"], label[for="launcher-model-trigger"]') || null;
+    const modelPickerWrap = byId("launcher-model-picker");
+    const modelPickerTrigger = byId("launcher-model-trigger");
+    const modelPickerTriggerName = byId("launcher-model-trigger-name");
+    const modelPickerTriggerSource = byId("launcher-model-trigger-source");
+    const modelPickerPanel = byId("launcher-model-panel");
+    const modelPickerSearch = byId("launcher-model-search");
+    const modelPickerResults = byId("launcher-model-results");
     const rawModelHint = byId("launcher-model-hint");
     const rawEmptyCta = byId("launcher-empty-cta");
     const rawEmptyText = byId("launcher-empty-text");
@@ -173,6 +345,10 @@
       hasDirect: false
     };
     let latestPooledItems = [];
+    let pickerAutoItem = null;
+    let pickerGroups = [];
+    let pickerItemsByValue = /* @__PURE__ */ new Map();
+    let modelPickerActiveIndex = -1;
     let cmdExpanded = false;
     let launching = false;
     let copying = false;
@@ -1264,7 +1440,9 @@
       let catSelfFreeCount = 0;
       let catPaidCount = 0;
       for (const conn of catConns) {
-        const matching = (conn.models || []).filter((model) => catModelMatchesTool(model, tool));
+        const matching = (conn.models || []).filter(
+          (model) => catModelMatchesTool(model, tool) && !isNonChatUtilityModel(String(model.invoke_model || model.name || ""))
+        );
         if (!matching.length) continue;
         catAllForTool.push(conn);
         if (conn.enabled === false) continue;
@@ -1347,20 +1525,15 @@
       return "";
     }
     function compareByReleaseDateThenName(aName, aDate, bName, bDate) {
-      const hasA = aDate.length > 0;
-      const hasB = bDate.length > 0;
-      if (hasA !== hasB) return hasA ? -1 : 1;
-      if (hasA && hasB && aDate !== bDate) {
-        return bDate.localeCompare(aDate);
-      }
-      return aName.localeCompare(bName);
+      return compareModelsByPriority(aName, aDate, bName, bDate);
     }
     function buildModelGroups(snapshot, tool) {
       const connections = Array.isArray(snapshot?.connections) ? snapshot.connections : [];
       const matchingDirect = connections.filter((conn) => conn.enabled !== false && isDirectToolConn(conn, tool));
       const pooledMap = /* @__PURE__ */ new Map();
+      const localAccountCountByModel = /* @__PURE__ */ new Map();
       const releaseDateByDirectName = /* @__PURE__ */ new Map();
-      const pinnedItems = [];
+      const pinnedCandidates = [];
       const legacyIdMap = /* @__PURE__ */ new Map();
       for (const conn of matchingDirect) {
         const oauth = isOAuthConn(conn);
@@ -1371,7 +1544,7 @@
         const nonAuthFailedConn = healthStatus !== "auth_failed";
         for (const model of conn.models || []) {
           const rawName = (tool === "agy" ? String(model.name || "").replace(/^models\//, "") : String(model.name || "")).trim();
-          if (!rawName) continue;
+          if (!rawName || isNonChatUtilityModel(rawName)) continue;
           const releaseDate = String(model.release_date || "").trim() || lookupReferenceReleaseDate(snapshot, rawName, model.name);
           if (releaseDate) {
             const prevDate = releaseDateByDirectName.get(rawName) || "";
@@ -1397,6 +1570,7 @@
             singleRouteMeta: resolveModelOptionRoute("pin", cliModel, model)
           };
           entry.count += 1;
+          localAccountCountByModel.set(rawName, (localAccountCountByModel.get(rawName) || 0) + 1);
           if (oauth) entry.hasOAuth = true;
           if (officialApi) entry.hasOfficialApi = true;
           if (customApi) entry.hasCustomApi = true;
@@ -1409,9 +1583,11 @@
             entry.singleRouteMeta = pinRouteMeta;
           }
           pooledMap.set(rawName, entry);
-          pinnedItems.push({
+          pinnedCandidates.push({
+            rawName,
             value: cliModel,
-            label: rawName + "（" + conn.label + " 指定账号）",
+            legacyId,
+            connLabel: conn.label || "",
             releaseDate,
             routeMeta: pinRouteMeta
           });
@@ -1422,6 +1598,7 @@
         const claudeApi = getClaudeApiInfo(snapshot);
         if (claudeApi.active) {
           for (const rawName of claudeApi.models) {
+            if (isNonChatUtilityModel(rawName)) continue;
             claudeApiModels.add(rawName);
             const rd = lookupReferenceReleaseDate(snapshot, rawName);
             if (rd && !(releaseDateByDirectName.get(rawName) || "")) {
@@ -1445,6 +1622,8 @@
           pooledItems.push({
             value: name,
             label: name + "（官方 API）",
+            displayName: name,
+            sourceBadge: "官方 API",
             count: 1,
             hasHealthy: true,
             hasNonAuthFailed: true,
@@ -1457,16 +1636,21 @@
               pooledItems.push({
                 value: "pool/" + name,
                 label: name + "（自动轮换 " + info.count + " 个账号）",
+                displayName: name,
+                sourceBadge: "多号轮换",
+                searchExtra: "自动轮换 " + info.count + " 个账号",
                 count: info.count,
                 hasHealthy: info.hasHealthy,
                 hasNonAuthFailed: info.hasNonAuthFailed,
                 routeMeta: resolveModelOptionRoute("local", "pool/" + name)
               });
             } else if (info.singleModelId) {
-              const connTag = info.singleLabel || (info.hasOfficialApi ? "官方 API 来源" : "自定义 API");
+              const connTag = info.singleLabel || (info.hasOfficialApi ? "官方 API" : "自定义 API");
               pooledItems.push({
                 value: info.singleModelId,
                 label: name + "（" + connTag + "）",
+                displayName: name,
+                sourceBadge: connTag,
                 count: 1,
                 hasHealthy: info.hasHealthy,
                 hasNonAuthFailed: info.hasNonAuthFailed,
@@ -1475,17 +1659,30 @@
               emittedIds.add(info.singleModelId);
             }
           } else {
+            let sourceBadge = "";
+            let searchExtra = "";
             let label = name;
             if (info.count > 1) {
+              sourceBadge = "多号轮换";
+              searchExtra = "自动轮换 " + info.count + " 个账号";
               label = name + "（自动轮换 " + info.count + " 个账号）";
             } else if (info.hasOfficialApi && !info.hasOAuth) {
+              sourceBadge = "官方 API";
+              searchExtra = info.singleLabel && info.singleLabel !== "官方 API" ? info.singleLabel : "";
               label = name + "（官方 API）";
+            } else if (info.singleLabel) {
+              sourceBadge = info.singleLabel;
+              label = name + "（" + info.singleLabel + "）";
             } else if (info.hasCustomApi && !info.hasOAuth) {
-              label = name + "（" + (info.singleLabel || "自定义 API") + "）";
+              sourceBadge = "自定义 API";
+              label = name + "（自定义 API）";
             }
             pooledItems.push({
               value: name,
               label,
+              displayName: name,
+              sourceBadge,
+              searchExtra: searchExtra || void 0,
               count: info.count,
               hasHealthy: info.hasHealthy,
               hasNonAuthFailed: info.hasNonAuthFailed,
@@ -1494,12 +1691,43 @@
           }
         }
       }
-      const filteredPinnedItems = (emittedIds.size > 0 ? pinnedItems.filter((item) => !emittedIds.has(item.value)) : pinnedItems).sort((a, b) => compareByReleaseDateThenName(
-        a.label,
-        a.releaseDate || "",
-        b.label,
-        b.releaseDate || ""
-      ));
+      const filteredPinnedItems = [];
+      for (const candidate of pinnedCandidates) {
+        if (emittedIds.has(candidate.value)) continue;
+        const localCount = localAccountCountByModel.get(candidate.rawName) || 0;
+        if (localCount < 2) {
+          legacyIdMap.set(candidate.value, candidate.rawName);
+          if (candidate.legacyId) {
+            legacyIdMap.set(candidate.legacyId, candidate.rawName);
+          }
+          continue;
+        }
+        const sourceBadge = candidate.connLabel || "指定账号";
+        filteredPinnedItems.push({
+          value: candidate.value,
+          label: candidate.rawName + "（" + sourceBadge + " 指定账号）",
+          displayName: candidate.rawName,
+          sourceBadge,
+          releaseDate: candidate.releaseDate,
+          routeMeta: candidate.routeMeta
+        });
+      }
+      filteredPinnedItems.sort((a, b) => {
+        const cmp = compareByReleaseDateThenName(
+          a.displayName,
+          a.releaseDate || "",
+          b.displayName,
+          b.releaseDate || ""
+        );
+        return cmp !== 0 ? cmp : a.sourceBadge.localeCompare(b.sourceBadge);
+      });
+      const localBareToValue = /* @__PURE__ */ new Map();
+      for (const item of pooledItems) {
+        const bareKey = stripModelRoutePrefixes(item.displayName).toLowerCase();
+        if (bareKey && !localBareToValue.has(bareKey)) {
+          localBareToValue.set(bareKey, item.value);
+        }
+      }
       const catSelfFreeRaw = [];
       const catPaidRaw = [];
       const selfFreeNameCounts = /* @__PURE__ */ new Map();
@@ -1509,6 +1737,9 @@
         const catHealthy = (conn.pool_health?.status || "healthy") === "healthy";
         for (const model of conn.models || []) {
           if (!catModelMatchesTool(model, tool) || !isCatModelUsable(model)) continue;
+          if (isNonChatUtilityModel(String(model.invoke_model || "")) || isNonChatUtilityModel(String(model.name || ""))) {
+            continue;
+          }
           const legacyId = String(model.id || "").trim();
           const cliModel = String(model.cli_model || legacyId).trim();
           if (!cliModel) continue;
@@ -1519,6 +1750,15 @@
           if (isCatSelfFree(model)) {
             const displayName = String(model.invoke_model || model.name || "").trim();
             if (!displayName) continue;
+            const bareKey = stripModelRoutePrefixes(
+              displayName || model.bare_model || cliModel
+            ).toLowerCase();
+            const localMatch = localBareToValue.get(bareKey);
+            if (localMatch) {
+              legacyIdMap.set(cliModel, localMatch);
+              if (legacyId) legacyIdMap.set(legacyId, localMatch);
+              continue;
+            }
             selfFreeNameCounts.set(displayName, (selfFreeNameCounts.get(displayName) || 0) + 1);
             catSelfFreeRaw.push({
               value: cliModel,
@@ -1529,7 +1769,7 @@
               routeMeta: resolveModelOptionRoute("cat_my", cliModel, model)
             });
           } else {
-            const displayName = String(model.name || model.invoke_model || "").trim();
+            const displayName = String(model.name || model.invoke_model || "").trim().replace(/^models\//, "");
             if (!displayName) continue;
             paidNameCounts.set(displayName, (paidNameCounts.get(displayName) || 0) + 1);
             catPaidRaw.push({
@@ -1550,10 +1790,15 @@
         b.releaseDate
       )).map((item) => {
         const dup = (selfFreeNameCounts.get(item.displayName) || 0) > 1;
+        const sourceBadge = dup ? item.connLabel : "远程访问";
         return {
           value: item.value,
           hasHealthy: item.hasHealthy,
           routeMeta: item.routeMeta,
+          displayName: item.displayName,
+          sourceBadge,
+          badgeTone: "free",
+          searchExtra: "远程访问 免费 自有免费 " + item.connLabel,
           label: dup ? item.displayName + "（" + item.connLabel + " 自有模型（免费））" : item.displayName + "（自有模型（免费））"
         };
       });
@@ -1564,10 +1809,15 @@
         b.releaseDate
       )).map((item) => {
         const dup = (paidNameCounts.get(item.displayName) || 0) > 1;
+        const sourceBadge = dup ? item.connLabel : "CAT 平台";
         return {
           value: item.value,
           hasHealthy: item.hasHealthy,
           routeMeta: item.routeMeta,
+          displayName: item.displayName,
+          sourceBadge,
+          badgeTone: "paid",
+          searchExtra: "CAT 平台 按量计费 付费 " + item.connLabel,
           label: dup ? item.displayName + "（" + item.connLabel + " CAT 平台）" : item.displayName + "（CAT 平台）"
         };
       });
@@ -1666,6 +1916,238 @@
       const catBound = Boolean(callbacks.hasCatBuyerKey?.()) || hasCatConn;
       emptyCatBtn.hidden = hasAnyToolAccount || catBound || typeof callbacks.openCatKeySettings !== "function";
     }
+    function modelPickerOptions() {
+      if (!modelPickerResults) return [];
+      return [...modelPickerResults.querySelectorAll(".launcher-model-option")];
+    }
+    function setModelPickerActiveIndex(nextIndex, scrollIntoView = true) {
+      if (!modelPickerSearch) return;
+      const options = modelPickerOptions();
+      if (!options.length) {
+        modelPickerActiveIndex = -1;
+        modelPickerSearch.removeAttribute("aria-activedescendant");
+        return;
+      }
+      const clamped = (nextIndex % options.length + options.length) % options.length;
+      modelPickerActiveIndex = clamped;
+      for (let i = 0; i < options.length; i++) {
+        options[i].toggleAttribute("data-active", i === clamped);
+      }
+      const activeOption = options[clamped];
+      modelPickerSearch.setAttribute("aria-activedescendant", activeOption.id);
+      if (scrollIntoView) activeOption.scrollIntoView({ block: "nearest" });
+    }
+    function sizeModelPickerPanel() {
+      if (!modelPickerPanel || !modelPickerTrigger || !modelPickerResults || modelPickerPanel.hidden) return;
+      const triggerRect = modelPickerTrigger.getBoundingClientRect();
+      const viewportH = window.innerHeight || document.documentElement.clientHeight || 0;
+      if (!viewportH || !triggerRect.top && !triggerRect.bottom) return;
+      const spaceBelow = Math.floor(viewportH - triggerRect.bottom - 16);
+      const spaceAbove = Math.floor(triggerRect.top - 16);
+      const openAbove = spaceBelow < 200 && spaceAbove > spaceBelow;
+      modelPickerPanel.dataset.placement = openAbove ? "top" : "bottom";
+      const availableSpace = openAbove ? spaceAbove : spaceBelow;
+      const chromeHeight = 56;
+      const maxHeight = Math.max(96, Math.min(420, availableSpace - chromeHeight));
+      modelPickerResults.style.maxHeight = maxHeight + "px";
+    }
+    function closeModelPicker(restoreFocus = false) {
+      if (!modelPickerPanel || !modelPickerTrigger || !modelPickerResults || !modelPickerSearch) return;
+      const wasOpen = !modelPickerPanel.hidden;
+      modelPickerPanel.hidden = true;
+      delete modelPickerPanel.dataset.placement;
+      modelPickerResults.style.maxHeight = "";
+      modelPickerTrigger.setAttribute("aria-expanded", "false");
+      modelPickerSearch.removeAttribute("aria-activedescendant");
+      modelPickerActiveIndex = -1;
+      if (wasOpen && restoreFocus && !modelPickerTrigger.disabled) {
+        modelPickerTrigger.focus({ preventScroll: true });
+      }
+    }
+    function syncModelPickerTrigger() {
+      if (!modelPickerTrigger || !modelPickerTriggerName || !modelPickerTriggerSource) return;
+      const currentVal = modelSelect.value;
+      if (stalePaidFallback && !currentVal) {
+        modelPickerTriggerName.textContent = "原模型已离线，请重新选择";
+        modelPickerTriggerName.dataset.auto = "true";
+        modelPickerTriggerSource.textContent = "";
+        modelPickerTriggerSource.hidden = true;
+        delete modelPickerTriggerSource.dataset.tone;
+        modelPickerTrigger.dataset.stale = "true";
+        modelPickerTrigger.title = "原模型已离线，请重新选择";
+        return;
+      }
+      delete modelPickerTrigger.dataset.stale;
+      const item = pickerItemsByValue.get(currentVal);
+      if (item) {
+        modelPickerTriggerName.textContent = item.displayName;
+        if (item.isAuto) {
+          modelPickerTriggerName.dataset.auto = "true";
+        } else {
+          delete modelPickerTriggerName.dataset.auto;
+        }
+        if (item.sourceBadge) {
+          modelPickerTriggerSource.textContent = item.sourceBadge;
+          modelPickerTriggerSource.hidden = false;
+          if (item.badgeTone) modelPickerTriggerSource.dataset.tone = item.badgeTone;
+          else delete modelPickerTriggerSource.dataset.tone;
+          modelPickerTrigger.title = item.displayName + " " + item.sourceBadge;
+        } else {
+          modelPickerTriggerSource.textContent = "";
+          modelPickerTriggerSource.hidden = true;
+          delete modelPickerTriggerSource.dataset.tone;
+          modelPickerTrigger.title = item.displayName;
+        }
+        return;
+      }
+      const autoLabel = "自动（使用 " + toolLabel() + " 默认模型）";
+      modelPickerTriggerName.textContent = currentVal || autoLabel;
+      if (!currentVal) modelPickerTriggerName.dataset.auto = "true";
+      else delete modelPickerTriggerName.dataset.auto;
+      modelPickerTriggerSource.textContent = "";
+      modelPickerTriggerSource.hidden = true;
+      delete modelPickerTriggerSource.dataset.tone;
+      modelPickerTrigger.title = currentVal || autoLabel;
+    }
+    function renderModelPickerOption(item, optionSeq, isSelected) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.tabIndex = -1;
+      btn.className = "launcher-model-option";
+      btn.id = "launcher-model-opt-" + optionSeq;
+      btn.setAttribute("role", "option");
+      btn.dataset.value = item.value;
+      if (item.isAuto) btn.dataset.auto = "true";
+      btn.setAttribute("aria-selected", String(isSelected));
+      const nameEl = document.createElement("span");
+      nameEl.className = "launcher-model-option-name";
+      if (item.isAuto) nameEl.dataset.auto = "true";
+      nameEl.textContent = item.displayName;
+      const metaEl = document.createElement("span");
+      metaEl.className = "launcher-model-option-meta";
+      if (item.sourceBadge) {
+        const badgeEl = document.createElement("span");
+        badgeEl.className = "launcher-model-badge";
+        if (item.badgeTone) badgeEl.dataset.tone = item.badgeTone;
+        badgeEl.textContent = item.sourceBadge;
+        metaEl.append(badgeEl);
+      }
+      const checkEl = document.createElement("span");
+      checkEl.className = "launcher-model-check";
+      checkEl.setAttribute("aria-hidden", "true");
+      if (isSelected) checkEl.textContent = "✓";
+      metaEl.append(checkEl);
+      btn.append(nameEl, metaEl);
+      return btn;
+    }
+    function refreshModelPicker(preferSelected = false) {
+      if (!modelPickerPanel || !modelPickerSearch || !modelPickerResults || modelPickerPanel.hidden) return;
+      const prevActiveBtn = preferSelected ? null : modelPickerOptions()[modelPickerActiveIndex] ?? null;
+      const hasPrevActive = Boolean(prevActiveBtn && prevActiveBtn.dataset.value !== void 0);
+      const prevActiveVal = hasPrevActive ? prevActiveBtn?.dataset.value ?? "" : "";
+      const rawQuery = modelPickerSearch.value.trim().toLowerCase();
+      const tokens = rawQuery ? rawQuery.split(/\s+/).filter(Boolean) : [];
+      const selectedVal = stalePaidFallback && !modelSelect.value ? null : modelSelect.value;
+      const matchesTokens = (item) => {
+        if (!tokens.length) return true;
+        const haystack = [
+          item.displayName,
+          item.value,
+          item.sourceBadge,
+          item.groupLabel,
+          item.searchExtra || ""
+        ].filter(Boolean).join(" ").toLowerCase();
+        return tokens.every((token) => haystack.includes(token));
+      };
+      const content = document.createDocumentFragment();
+      let optionSeq = 0;
+      let selectedOptionIndex = -1;
+      let preservedActiveIndex = -1;
+      if (pickerAutoItem && matchesTokens(pickerAutoItem)) {
+        const isSelected = selectedVal === "";
+        if (isSelected) selectedOptionIndex = optionSeq;
+        if (hasPrevActive && prevActiveVal === "") preservedActiveIndex = optionSeq;
+        const autoWrap = document.createElement("div");
+        autoWrap.className = "launcher-model-group launcher-model-group-auto";
+        autoWrap.append(renderModelPickerOption(pickerAutoItem, optionSeq, isSelected));
+        optionSeq += 1;
+        content.append(autoWrap);
+      }
+      for (const groupSpec of pickerGroups) {
+        const matched = groupSpec.items.filter(matchesTokens);
+        if (!matched.length) continue;
+        const groupEl = document.createElement("div");
+        groupEl.className = "launcher-model-group";
+        groupEl.setAttribute("role", "group");
+        groupEl.setAttribute("aria-label", groupSpec.label);
+        const head = document.createElement("div");
+        head.className = "launcher-model-group-head";
+        const title = document.createElement("span");
+        title.textContent = groupSpec.label;
+        const count = document.createElement("span");
+        count.className = "launcher-model-group-count";
+        count.textContent = String(matched.length);
+        head.append(title, count);
+        groupEl.append(head);
+        for (const item of matched) {
+          const isSelected = selectedVal === item.value;
+          if (isSelected) selectedOptionIndex = optionSeq;
+          if (hasPrevActive && prevActiveVal === item.value) preservedActiveIndex = optionSeq;
+          groupEl.append(renderModelPickerOption(item, optionSeq, isSelected));
+          optionSeq += 1;
+        }
+        content.append(groupEl);
+      }
+      if (!optionSeq) {
+        const empty = document.createElement("p");
+        empty.className = "launcher-model-empty";
+        empty.textContent = "未找到匹配的模型";
+        content.append(empty);
+      }
+      modelPickerResults.replaceChildren(content);
+      sizeModelPickerPanel();
+      if (!optionSeq) {
+        setModelPickerActiveIndex(-1, false);
+        return;
+      }
+      const targetIdx = preservedActiveIndex >= 0 ? preservedActiveIndex : (preferSelected || !tokens.length) && selectedOptionIndex >= 0 ? selectedOptionIndex : 0;
+      setModelPickerActiveIndex(targetIdx, preferSelected);
+    }
+    function openModelPicker() {
+      if (!modelPickerPanel || !modelPickerTrigger || !modelPickerSearch || modelPickerTrigger.disabled) return;
+      if (!modelPickerPanel.hidden) {
+        closeModelPicker(true);
+        return;
+      }
+      modelPickerSearch.value = "";
+      modelPickerPanel.hidden = false;
+      modelPickerTrigger.setAttribute("aria-expanded", "true");
+      refreshModelPicker(true);
+      modelPickerSearch.focus({ preventScroll: true });
+    }
+    function handleModelSelectionChanged() {
+      if (modelSelect.value.trim()) {
+        stalePaidFallback = false;
+        const staleOpt = modelSelect.querySelector('option[data-stale-placeholder="true"]');
+        if (staleOpt) staleOpt.remove();
+      }
+      syncModelPickerTrigger();
+      renderModelHintLine(latestAccountStats, latestPooledItems);
+      userPickedModelTools.add(activeTool);
+      const persistedVal = modelSelect.value || (allowEmptyAutoModel ? AUTO_MODEL_SENTINEL : "");
+      persistLauncherPrefs({
+        tool: activeTool,
+        model: persistedVal,
+        last_tool: activeTool
+      });
+      invalidatePlan();
+      if (isRemoteTarget() || projectDirInput.value.trim()) void refreshPreview();
+    }
+    function selectModelPickerValue(nextVal) {
+      modelSelect.value = nextVal;
+      handleModelSelectionChanged();
+      closeModelPicker(true);
+    }
     function syncModelsForTool(force = false) {
       const {
         stats,
@@ -1689,6 +2171,7 @@
       ]);
       if (!force && nextSignature === modelSignature) {
         syncEmptyCatShortcut(Boolean(latestSnapshot) && !hasUsableAccount);
+        syncModelPickerTrigger();
         renderModelHintLine(stats, pooledItems);
         updateActionButtons();
         return;
@@ -1714,47 +2197,114 @@
         }
         return opt;
       };
+      const nextPickerGroups = [];
+      const nextItemsByValue = /* @__PURE__ */ new Map();
+      const autoLabel = "自动（使用 " + toolLabel() + " 默认模型）";
       const fragment = document.createDocumentFragment();
       if (includeAuto) {
         allValues.add("");
-        fragment.append(new Option("自动（使用 " + toolLabel() + " 默认模型）", ""));
+        fragment.append(new Option(autoLabel, ""));
+        const autoItem = {
+          value: "",
+          displayName: autoLabel,
+          sourceBadge: "",
+          groupLabel: "",
+          searchExtra: "自动 auto default " + toolLabel(),
+          isAuto: true
+        };
+        pickerAutoItem = autoItem;
+        nextItemsByValue.set("", autoItem);
+      } else {
+        pickerAutoItem = null;
       }
       if (pooledItems.length) {
         const group = document.createElement("optgroup");
-        group.label = pooledItems.some((i) => i.count > 1) ? "订阅账号和官方 API（自动切换）" : "订阅账号和官方 API";
+        const groupLabel = pooledItems.some((i) => i.count > 1) ? "订阅账号和官方 API（自动切换）" : "订阅账号和官方 API";
+        group.label = groupLabel;
+        const pickerItems = [];
         for (const item of pooledItems) {
           allValues.add(item.value);
           group.append(makeModelOption(item));
+          const pickerItem = {
+            value: item.value,
+            displayName: item.displayName,
+            sourceBadge: item.sourceBadge,
+            groupLabel,
+            searchExtra: item.searchExtra
+          };
+          pickerItems.push(pickerItem);
+          nextItemsByValue.set(item.value, pickerItem);
         }
+        nextPickerGroups.push({ label: groupLabel, items: pickerItems });
         fragment.append(group);
       }
       if (catSelfFreeItems.length) {
         const group = document.createElement("optgroup");
-        group.label = "远程访问（免费）";
+        const groupLabel = "远程访问（免费）";
+        group.label = groupLabel;
+        const pickerItems = [];
         for (const item of catSelfFreeItems) {
           allValues.add(item.value);
           group.append(makeModelOption(item));
+          const pickerItem = {
+            value: item.value,
+            displayName: item.displayName,
+            sourceBadge: item.sourceBadge,
+            badgeTone: item.badgeTone,
+            groupLabel,
+            searchExtra: item.searchExtra
+          };
+          pickerItems.push(pickerItem);
+          nextItemsByValue.set(item.value, pickerItem);
         }
+        nextPickerGroups.push({ label: groupLabel, items: pickerItems });
         fragment.append(group);
       }
       if (catPaidItems.length) {
         const group = document.createElement("optgroup");
-        group.label = "CAT 平台（按量计费）";
+        const groupLabel = "CAT 平台（按量计费）";
+        group.label = groupLabel;
+        const pickerItems = [];
         for (const item of catPaidItems) {
           allValues.add(item.value);
           group.append(makeModelOption(item));
+          const pickerItem = {
+            value: item.value,
+            displayName: item.displayName,
+            sourceBadge: item.sourceBadge,
+            badgeTone: item.badgeTone,
+            groupLabel,
+            searchExtra: item.searchExtra
+          };
+          pickerItems.push(pickerItem);
+          nextItemsByValue.set(item.value, pickerItem);
         }
+        nextPickerGroups.push({ label: groupLabel, items: pickerItems });
         fragment.append(group);
       }
       if (pinnedItems.length) {
         const group = document.createElement("optgroup");
-        group.label = "指定账号调试";
+        const groupLabel = "指定账号";
+        group.label = groupLabel;
+        const pickerItems = [];
         for (const item of pinnedItems) {
           allValues.add(item.value);
           group.append(makeModelOption(item));
+          const pickerItem = {
+            value: item.value,
+            displayName: item.displayName,
+            sourceBadge: item.sourceBadge,
+            groupLabel,
+            searchExtra: "指定账号 pin " + item.sourceBadge
+          };
+          pickerItems.push(pickerItem);
+          nextItemsByValue.set(item.value, pickerItem);
         }
+        nextPickerGroups.push({ label: groupLabel, items: pickerItems });
         fragment.append(group);
       }
+      pickerGroups = nextPickerGroups;
+      pickerItemsByValue = nextItemsByValue;
       modelSelect.replaceChildren(fragment);
       const firstHealthyPooled = pooledItems.find((item) => item.hasHealthy);
       const firstHealthyCatSelfFree = catSelfFreeItems.find((item) => item.hasHealthy) || catSelfFreeItems[0];
@@ -1816,6 +2366,10 @@
         }
       }
       syncEmptyCatShortcut(showEmpty);
+      syncModelPickerTrigger();
+      if (modelPickerPanel && !modelPickerPanel.hidden) {
+        refreshModelPicker(false);
+      }
       renderModelHintLine(stats, pooledItems);
       updateActionButtons();
       if (isRemoteTarget()) {
@@ -1853,6 +2407,7 @@
         persistLauncherPrefs({ last_tool: next });
       }
       if (next === activeTool) return;
+      closeModelPicker(false);
       activeTool = next;
       for (const btn of toolSwitcher.querySelectorAll("button[data-tool]")) {
         btn.setAttribute("aria-pressed", String(btn.dataset.tool === activeTool));
@@ -1877,7 +2432,7 @@
           stalePaidFallback ? "原模型已离线，请重新选择" : "请先手动选择目标模型",
           "error"
         );
-        modelSelect.focus();
+        (modelPickerTrigger || modelSelect).focus();
         return;
       }
       const remote = isRemoteTarget();
@@ -1959,7 +2514,7 @@
           stalePaidFallback ? "原模型已离线，请重新选择" : "请先手动选择目标模型",
           "error"
         );
-        modelSelect.focus();
+        (modelPickerTrigger || modelSelect).focus();
         return;
       }
       if (isActiveCliMissing()) {
@@ -2114,21 +2669,95 @@
       }
     });
     modelSelect.addEventListener("change", () => {
-      if (modelSelect.value.trim()) {
-        stalePaidFallback = false;
-        const staleOpt = modelSelect.querySelector('option[data-stale-placeholder="true"]');
-        if (staleOpt) staleOpt.remove();
+      handleModelSelectionChanged();
+    });
+    const preventModelPickerBlurWhileOpen = (event) => {
+      if (modelPickerPanel && !modelPickerPanel.hidden) event.preventDefault();
+    };
+    modelPickerTrigger?.addEventListener("mousedown", preventModelPickerBlurWhileOpen);
+    modelLabel?.addEventListener("mousedown", preventModelPickerBlurWhileOpen);
+    modelPickerTrigger?.addEventListener("click", () => openModelPicker());
+    modelPickerSearch?.addEventListener("input", () => refreshModelPicker(false));
+    modelPickerResults?.addEventListener("click", (event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      const item = target?.closest(".launcher-model-option");
+      if (!item || item.dataset.value === void 0) return;
+      selectModelPickerValue(item.dataset.value);
+    });
+    modelPickerResults?.addEventListener("pointermove", (event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      const item = target?.closest(".launcher-model-option");
+      if (!item) return;
+      const idx = modelPickerOptions().indexOf(item);
+      if (idx >= 0 && idx !== modelPickerActiveIndex) {
+        setModelPickerActiveIndex(idx, false);
       }
-      renderModelHintLine(latestAccountStats, latestPooledItems);
-      userPickedModelTools.add(activeTool);
-      const persistedVal = modelSelect.value || (allowEmptyAutoModel ? AUTO_MODEL_SENTINEL : "");
-      persistLauncherPrefs({
-        tool: activeTool,
-        model: persistedVal,
-        last_tool: activeTool
-      });
-      invalidatePlan();
-      if (isRemoteTarget() || projectDirInput.value.trim()) void refreshPreview();
+    });
+    modelPickerPanel?.addEventListener("keydown", (event) => {
+      if (modelPickerPanel.hidden || event.isComposing || event.keyCode === 229) return;
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        setModelPickerActiveIndex(modelPickerActiveIndex + 1, true);
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        setModelPickerActiveIndex(
+          modelPickerActiveIndex < 0 ? 0 : modelPickerActiveIndex - 1,
+          true
+        );
+        return;
+      }
+      if (event.key === "Home" && (event.target !== modelPickerSearch || !modelPickerSearch?.value)) {
+        event.preventDefault();
+        setModelPickerActiveIndex(0, true);
+        return;
+      }
+      if (event.key === "End" && (event.target !== modelPickerSearch || !modelPickerSearch?.value)) {
+        event.preventDefault();
+        const opts = modelPickerOptions();
+        if (opts.length) setModelPickerActiveIndex(opts.length - 1, true);
+        return;
+      }
+      if (event.key === "Enter") {
+        event.preventDefault();
+        const opts = modelPickerOptions();
+        const picked = opts[modelPickerActiveIndex] || opts[0];
+        if (picked && picked.dataset.value !== void 0) {
+          selectModelPickerValue(picked.dataset.value);
+        }
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        closeModelPicker(true);
+      }
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === "Escape" && modelPickerPanel && !modelPickerPanel.hidden) {
+        event.preventDefault();
+        event.stopPropagation();
+        closeModelPicker(true);
+      }
+    });
+    document.addEventListener("pointerdown", (event) => {
+      if (!modelPickerPanel || modelPickerPanel.hidden) return;
+      const target = event.target instanceof Node ? event.target : null;
+      if (!target) return;
+      if (modelPickerWrap?.contains(target) || modelLabel?.contains(target)) return;
+      closeModelPicker(false);
+    });
+    modelPickerWrap?.addEventListener("focusout", (event) => {
+      if (!modelPickerPanel || modelPickerPanel.hidden) return;
+      const next = event.relatedTarget instanceof Node ? event.relatedTarget : null;
+      if (next && !modelPickerWrap.contains(next) && !modelLabel?.contains(next)) {
+        closeModelPicker(false);
+      }
+    });
+    window.addEventListener("resize", () => {
+      if (modelPickerPanel && !modelPickerPanel.hidden) sizeModelPickerPanel();
     });
     embeddedProxyToggle?.addEventListener("change", () => {
       userToggledEmbeddedProxy = true;
@@ -2229,6 +2858,7 @@
     if (savedDir) projectDirInput.value = savedDir;
     renderRecentDirs();
     renderTerminalPills();
+    syncModelPickerTrigger();
     updateActionButtons();
     window.modelcatLauncher = {
       configure(call, toast, opts = {}) {
@@ -2265,6 +2895,9 @@
           void refreshPreview({ preserveValid: true });
         }
         void window.modelcatConnections?.autoRefreshCatPlatformConnections?.();
+      },
+      onHide() {
+        closeModelPicker(false);
       }
     };
   }

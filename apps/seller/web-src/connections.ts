@@ -82,6 +82,7 @@ import {
   isEgressMode,
   isGeminiKey,
   isLocalOllama,
+  isNonChatUtilityModel,
   isOfficialApiProvider,
   isSubscription,
   matchOfficialApiPreset,
@@ -5304,6 +5305,11 @@ declare const inDesktop: boolean | undefined;
     let selectedOptionIndex = -1;
     let preservedActiveIndex = -1;
     for (const [src, models] of groups) {
+      models.sort((a, b) => {
+        const ca = choiceForModel(a.id);
+        const cb = choiceForModel(b.id);
+        return compareModelsByReleaseDate(ca?.releaseDate, cb?.releaseDate, a.rawName, b.rawName);
+      });
       const group = document.createElement('div');
       group.className = 'trial-model-group';
       group.setAttribute('role', 'group');
@@ -5732,6 +5738,11 @@ declare const inDesktop: boolean | undefined;
     let selectedOptionIndex = -1;
     let preservedActiveIndex = -1;
     for (const [src, models] of groups) {
+      models.sort((a, b) => {
+        const ca = choiceForModel(a.id);
+        const cb = choiceForModel(b.id);
+        return compareModelsByReleaseDate(ca?.releaseDate, cb?.releaseDate, a.rawName, b.rawName);
+      });
       const group = document.createElement('div');
       group.className = 'trial-model-group';
       group.setAttribute('role', 'group');
@@ -6213,7 +6224,13 @@ declare const inDesktop: boolean | undefined;
     aliases: Record<string, string> = {},
     opts: { scopedRoutePrefixes?: boolean } = {}
   ): void {
-    localModels = Array.isArray(models) ? models.filter(Boolean) : [];
+    localModels = Array.isArray(models)
+      ? models.filter((id) => {
+          if (!id) return false;
+          const choice = choiceForModel(id);
+          return !isNonChatUtilityModel(id) && !isNonChatUtilityModel(choice?.rawName || '');
+        })
+      : [];
     localAliases = aliases && typeof aliases === 'object' ? aliases : {};
     if (typeof opts?.scopedRoutePrefixes === 'boolean') {
       scopedRoutePrefixes = opts.scopedRoutePrefixes;

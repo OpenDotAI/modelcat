@@ -295,7 +295,7 @@ function parseScopedRouteFromAlias(
   return null;
 }
 
-function stripModelRoutePrefixes(raw: string): string {
+export function stripModelRoutePrefixes(raw: string): string {
   let clean = String(raw || '').trim();
   if (clean.startsWith('connection/')) {
     const rest = clean.slice('connection/'.length);
@@ -321,18 +321,193 @@ function stripModelRoutePrefixes(raw: string): string {
   return clean.trim();
 }
 
+export function isNonChatUtilityModel(rawModelId: string): boolean {
+  const lower = stripModelRoutePrefixes(rawModelId).toLowerCase();
+  if (!lower) return false;
+  if (lower.startsWith('tab_')) return true;
+  if (lower.includes('nano-banana')) return true;
+  if (
+    lower.endsWith('-image') ||
+    lower.includes('-image-') ||
+    lower.startsWith('imagen-') ||
+    lower === 'imagen' ||
+    lower.startsWith('dall-e') ||
+    lower.startsWith('veo-') ||
+    lower.startsWith('sora-')
+  ) {
+    return true;
+  }
+  if (
+    lower.includes('-tts') ||
+    lower.startsWith('tts-') ||
+    lower.includes('-audio') ||
+    lower.includes('-realtime') ||
+    lower.includes('whisper') ||
+    lower.includes('embedding') ||
+    lower.includes('moderation')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+interface ModelRankInfo {
+  family: 'gemini' | 'claude' | 'gpt' | 'openai_o' | 'other';
+  version: number;
+  genRank: number;
+  tierRank: number;
+  effortRank: number;
+}
+
+function parseVersionNumber(majorStr: string, minorStr?: string): number {
+  const major = Number.parseInt(majorStr, 10);
+  if (!Number.isFinite(major)) return 0;
+  if (!minorStr) return major;
+  const minor = Number.parseInt(minorStr, 10);
+  if (!Number.isFinite(minor)) return major;
+  return minorStr.length >= 2 ? major + minor / 100 : major + minor / 10;
+}
+
+function computeModelRankInfo(rawName: string): ModelRankInfo {
+  const s = stripModelRoutePrefixes(rawName).toLowerCase();
+  let family: ModelRankInfo['family'] = 'other';
+  let version = 0;
+  let genRank = 0;
+
+  const geminiMatch = s.match(/(?:^|[-/])gemini-(\d+)(?:[.-](\d{1,2})(?![0-9]))?/);
+  const claudeMatch = s.match(
+    /(?:^|[-/])claude-(?:(?:opus|sonnet|haiku)-)?(\d+)(?:[.-](\d{1,2})(?![0-9]))?/
+  );
+  const gptMatch = s.match(/(?:^|[-/])gpt-(\d+)(?:[.-](\d{1,2})(?![0-9]))?/);
+  const oMatch = s.match(/(?:^|[-/])o(\d+)(?:[.-](\d{1,2})(?![0-9]))?(?:-|$)/);
+
+  if (claudeMatch) {
+    family = 'claude';
+    version = parseVersionNumber(claudeMatch[1], claudeMatch[2]);
+    genRank =
+      version >= 5
+        ? 4.5 + (version - 5) * 0.2
+        : version >= 4.5
+          ? 3.8 + (version - 4.5) * 0.4
+          : version >= 4
+            ? 3.2
+            : version >= 3.7
+              ? 2.4
+              : version >= 3.5
+                ? 2.0
+                : 1.2;
+  } else if (geminiMatch) {
+    family = 'gemini';
+    version = parseVersionNumber(geminiMatch[1], geminiMatch[2]);
+    genRank =
+      version >= 4
+        ? 4.5 + (version - 4) * 0.2
+        : version >= 3.5
+          ? 3.8
+          : version >= 3
+            ? 3.2 + (version - 3) * 0.5
+            : version >= 2.5
+              ? 2.2
+              : version >= 2
+                ? 1.5
+                : 0.8;
+  } else if (gptMatch) {
+    family = 'gpt';
+    version = parseVersionNumber(gptMatch[1], gptMatch[2]);
+    genRank =
+      version >= 6
+        ? 4.5 + (version - 6) * 0.2
+        : version >= 5.3
+          ? 3.8 + (version - 5.3) * 0.3
+          : version >= 5
+            ? 3.2 + (version - 5) * 0.4
+            : version >= 4.1
+              ? 2.4
+              : version >= 4
+                ? 1.8
+                : 1.0;
+  } else if (oMatch) {
+    family = 'openai_o';
+    version = parseVersionNumber(oMatch[1], oMatch[2]);
+    genRank = version >= 4 ? 3.5 : version >= 3 ? 2.8 : 1.8;
+  }
+
+  let tierRank = 20;
+  if (/(?:^|[-_])(lite|nano)(?:$|[-_])/.test(s)) {
+    tierRank = 2;
+  } else if (/(?:^|[-_])(mini|haiku)(?:$|[-_])/.test(s)) {
+    tierRank = 8;
+  } else if (/(?:^|[-_])flash(?:$|[-_])/.test(s)) {
+    tierRank = 10;
+  } else if (/(?:^|[-_])(opus|ultra)(?:$|[-_])/.test(s)) {
+    tierRank = 40;
+  } else if (/(?:^|[-_])(neon|pro|sonnet|codex|astra|luna|max)(?:$|[-_])/.test(s)) {
+    tierRank = 30;
+  }
+
+  let effortRank = 0;
+  if (/(?:^|[-_])(xhigh|max)(?:$|[-_])/.test(s)) {
+    effortRank = 5;
+  } else if (/(?:^|[-_])(high|thinking)(?:$|[-_])/.test(s)) {
+    effortRank = 4;
+  } else if (/(?:^|[-_])medium(?:$|[-_])/.test(s)) {
+    effortRank = 3;
+  } else if (/(?:^|[-_])low(?:$|[-_])/.test(s)) {
+    effortRank = 2;
+  } else if (/(?:^|[-_])minimal(?:$|[-_])/.test(s)) {
+    effortRank = 1;
+  }
+
+  return { family, version, genRank, tierRank, effortRank };
+}
+
+export function compareModelsByPriority(
+  aName: string,
+  aReleaseDate: string | undefined,
+  bName: string,
+  bReleaseDate: string | undefined
+): number {
+  const ad = String(aReleaseDate || '').trim();
+  const bd = String(bReleaseDate || '').trim();
+  const ra = computeModelRankInfo(aName);
+  const rb = computeModelRankInfo(bName);
+
+  if (ad && bd && ad !== bd) {
+    return bd.localeCompare(ad);
+  }
+  if (Boolean(ad) !== Boolean(bd)) {
+    const datedRank = ad ? ra : rb;
+    const undatedRank = ad ? rb : ra;
+    const undatedIsNewerFamilyVersion =
+      datedRank.family !== 'other' &&
+      undatedRank.family === datedRank.family &&
+      undatedRank.version > datedRank.version;
+    const undatedIsNewerGen = undatedRank.genRank > datedRank.genRank + 0.4;
+    if (undatedIsNewerFamilyVersion || undatedIsNewerGen) {
+      return ad ? 1 : -1;
+    }
+    return ad ? -1 : 1;
+  }
+
+  if (Math.abs(rb.genRank - ra.genRank) > 1e-6) {
+    return rb.genRank - ra.genRank;
+  }
+  if (rb.tierRank !== ra.tierRank) {
+    return rb.tierRank - ra.tierRank;
+  }
+  if (rb.effortRank !== ra.effortRank) {
+    return rb.effortRank - ra.effortRank;
+  }
+  return aName.localeCompare(bName, undefined, { sensitivity: 'base' });
+}
+
 export function compareModelsByReleaseDate(
   aReleaseDate: string | undefined,
   bReleaseDate: string | undefined,
   aName: string,
   bName: string
 ): number {
-  const ad = String(aReleaseDate || '').trim();
-  const bd = String(bReleaseDate || '').trim();
-  if (ad && bd && ad !== bd) return bd.localeCompare(ad);
-  if (ad && !bd) return -1;
-  if (!ad && bd) return 1;
-  return aName.localeCompare(bName, undefined, { sensitivity: 'base' });
+  return compareModelsByPriority(aName, aReleaseDate, bName, bReleaseDate);
 }
 
 export function resolveLocalClientGuide(

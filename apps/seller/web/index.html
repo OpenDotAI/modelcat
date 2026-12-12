@@ -1086,16 +1086,27 @@ window.modelcatApiUrl = (path) => {
             </div>
 
             <div class="launcher-model-terminal-grid">
-                <div class="form-field">
+                <div class="form-field" id="launcher-model-field">
                     <div class="field-label-row">
-                        <label for="launcher-model" class="field-label" data-icon="models">模型</label>
+                        <label for="launcher-model-trigger" id="launcher-model-label" class="field-label" data-icon="models">模型</label>
                         <small id="launcher-model-hint" class="muted launcher-model-hint"></small>
                     </div>
-                    <span class="choice-menu launcher-model-row">
-                        <select id="launcher-model" aria-label="启动模型">
-                            <option value="">自动（使用 Antigravity 默认模型）</option>
-                        </select>
-                    </span>
+                    <select id="launcher-model" aria-label="启动模型" hidden>
+                        <option value="">自动（使用 Antigravity 默认模型）</option>
+                    </select>
+                    <div class="launcher-model-picker" id="launcher-model-picker">
+                        <button id="launcher-model-trigger" class="launcher-model-trigger" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="launcher-model-panel">
+                            <span class="launcher-model-trigger-name" id="launcher-model-trigger-name" data-auto="true">自动（使用 Antigravity 默认模型）</span>
+                            <span class="launcher-model-trigger-source" id="launcher-model-trigger-source" hidden></span>
+                            <span class="launcher-model-trigger-chevron" aria-hidden="true"></span>
+                        </button>
+                        <div id="launcher-model-panel" class="launcher-model-panel" role="dialog" aria-label="选择启动模型" hidden>
+                            <div class="launcher-model-search-wrap">
+                                <input id="launcher-model-search" type="search" placeholder="搜索模型或来源…" aria-label="搜索模型或来源" aria-controls="launcher-model-results" autocomplete="off" spellcheck="false">
+                            </div>
+                            <div id="launcher-model-results" class="launcher-model-results" role="listbox" aria-label="可选模型列表"></div>
+                        </div>
+                    </div>
                 </div>
 
                 <div class="form-field" id="launcher-terminal-field">
@@ -4906,6 +4917,7 @@ function showPage(tab, focus = false, fromHost = false, traceReturn = false) {
     const origin = guestOrigin();
     if (currentPage === 'models') maskLocalKey();
     if (currentPage === 'models') window.modelcatConnections?.onHide?.();
+    if (currentPage === 'local') window.modelcatLauncher?.onHide?.();
     if (currentPage === 'terminal') window.modelcatTerminal?.onHide?.();
     if (currentPage === 'egress' && tab !== 'egress') {
         clearCatEgressProxyWarmupTimer();

@@ -277,6 +277,7 @@ export interface ModelcatLauncher {
   sync(snapshot: NodeSnapshot): void;
   refresh(): void;
   onShow(): void;
+  onHide?(): void;
 }
 
 export interface TerminalCallbacks {

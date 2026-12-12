@@ -12812,3 +12812,54 @@ fn model_sources_ia_and_local_client_connect_drawer_contract() {
         "Shipped WebUI assets must enforce Antigravity, 固定出口, 来源 terminology, and clean Google OAuth hint matcher"
     );
 }
+
+#[test]
+fn launcher_searchable_model_picker_filters_utility_models_and_deduplicates_groups() {
+    let index_html = include_str!("../web/index.html");
+    let launcher_js = include_str!("../web/launcher.js");
+    let connections_js = include_str!("../web/connections.js");
+    let workspace_css = include_str!("../web/workspace.css");
+
+    // 1. Launcher upgrades raw select to searchable combobox while keeping hidden <select id="launcher-model">
+    assert!(
+        index_html.contains("id=\"launcher-model-field\"")
+            && index_html.contains("<select id=\"launcher-model\" aria-label=\"启动模型\" hidden>")
+            && index_html.contains("id=\"launcher-model-picker\"")
+            && index_html.contains("id=\"launcher-model-trigger\"")
+            && index_html.contains("id=\"launcher-model-panel\"")
+            && index_html.contains("id=\"launcher-model-search\"")
+            && index_html.contains("id=\"launcher-model-results\"")
+            && index_html.contains("window.modelcatLauncher?.onHide?.()"),
+        "index.html must mount the searchable #launcher-model-picker alongside hidden #launcher-model and call onHide()"
+    );
+
+    // 2. Non-chat & IDE-internal utility models are filtered in both Launcher and Trial/Client-Connect pickers
+    for (name, js) in [("launcher.js", launcher_js), ("connections.js", connections_js)] {
+        assert!(
+            js.contains("isNonChatUtilityModel")
+                && js.contains("tab_")
+                && js.contains("nano-banana")
+                && js.contains("compareModelsByPriority"),
+            "{name} must filter non-chat utility models and sort newest/flagship models first"
+        );
+    }
+
+    // 3. Deduplication (pin only for >=2 local accounts, omit self-loopback my/<bare>) & WKWebView mousedown guard
+    assert!(
+        launcher_js.contains("localAccountCountByModel")
+            && launcher_js.contains("localBareToValue")
+            && launcher_js.contains("preventModelPickerBlurWhileOpen")
+            && launcher_js.contains("未找到匹配的模型")
+            && launcher_js.contains("onHide()"),
+        "launcher.js must deduplicate single-account pin/loopback groups, guard WKWebView mousedown, and close on hide"
+    );
+
+    // 4. Styling aligns trigger height (36px) with #launcher-terminal-select and supports upward placement
+    assert!(
+        workspace_css.contains("#launcher-model-trigger")
+            && workspace_css.contains("#launcher-model-panel[data-placement=\"top\"]")
+            && workspace_css.contains(".launcher-model-badge[data-tone=\"free\"]")
+            && workspace_css.contains(".launcher-model-badge[data-tone=\"paid\"]"),
+        "workspace.css must style #launcher-model-picker with 36px trigger, badges, and upward flip"
+    );
+}
