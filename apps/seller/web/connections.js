@@ -1530,6 +1530,87 @@
       panel.hidden = !open;
       panel.inert = !open;
     }
+    let openMoreMenuId = "";
+    function getMoreMenuElements(connectionId) {
+      if (!connectionId) return { row: null, btn: null, menu: null };
+      const row = list.querySelector(
+        `.connection-row[data-id="${CSS.escape(connectionId)}"]`
+      );
+      if (!row) return { row: null, btn: null, menu: null };
+      return {
+        row,
+        btn: row.querySelector(".connection-more-btn"),
+        menu: row.querySelector(".connection-more-menu")
+      };
+    }
+    function closeAllMoreMenus(restoreFocus = false) {
+      const prevId = openMoreMenuId;
+      openMoreMenuId = "";
+      let triggerToFocus = null;
+      for (const rowEl of list.querySelectorAll(
+        '.connection-row[data-menu-open="true"]'
+      )) {
+        delete rowEl.dataset.menuOpen;
+        const btn = rowEl.querySelector(".connection-more-btn");
+        const menu = rowEl.querySelector(".connection-more-menu");
+        if (btn) {
+          btn.setAttribute("aria-expanded", "false");
+          if (restoreFocus && prevId && rowEl.dataset.id === prevId) {
+            triggerToFocus = btn;
+          }
+        }
+        if (menu) {
+          menu.hidden = true;
+          delete menu.dataset.placement;
+        }
+      }
+      if (restoreFocus && triggerToFocus?.isConnected) {
+        triggerToFocus.focus({ preventScroll: true });
+      }
+    }
+    function openMoreMenu(connectionId, row, btn, menu, focusTarget = "none") {
+      if (openMoreMenuId && openMoreMenuId !== connectionId) {
+        closeAllMoreMenus(false);
+      }
+      openMoreMenuId = connectionId;
+      row.dataset.menuOpen = "true";
+      btn.setAttribute("aria-expanded", "true");
+      delete menu.dataset.placement;
+      menu.hidden = false;
+      const btnRect = btn.getBoundingClientRect();
+      const menuHeight = menu.getBoundingClientRect().height || menu.offsetHeight || 168;
+      if (btnRect.bottom + menuHeight + 12 > window.innerHeight && btnRect.top > window.innerHeight - btnRect.bottom) {
+        menu.dataset.placement = "top";
+      }
+      if (focusTarget !== "none") {
+        const enabledItems = Array.from(
+          menu.querySelectorAll(".connection-more-item:not(:disabled)")
+        );
+        const targetItem = focusTarget === "last" ? enabledItems[enabledItems.length - 1] : enabledItems[0];
+        targetItem?.focus({ preventScroll: true });
+      }
+    }
+    document.addEventListener("pointerdown", (event) => {
+      if (!openMoreMenuId) return;
+      const target = event.target;
+      if (target instanceof Node) {
+        const { row } = getMoreMenuElements(openMoreMenuId);
+        const wrap = row?.querySelector(".connection-more-wrap");
+        if (wrap?.contains(target)) return;
+      }
+      closeAllMoreMenus(false);
+    });
+    document.addEventListener("keydown", (event) => {
+      if (!openMoreMenuId) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        closeAllMoreMenus(true);
+      }
+    });
+    window.addEventListener("resize", () => {
+      if (openMoreMenuId) closeAllMoreMenus(false);
+    });
     function updateModelResults() {
       const byConnection = /* @__PURE__ */ new Map();
       for (const record of latest) {
@@ -1974,6 +2055,7 @@
       return true;
     }
     function renderConnections() {
+      openMoreMenuId = "";
       updateFilterCounts();
       updateToolbarAction();
       const visible = filterConnectionsForSource(connections);
@@ -2020,7 +2102,6 @@
         container.append(el);
         return el;
       };
-      const hasOauthAction = visible.some((c) => Boolean(c.oauth || isClaudeOauth(c)));
       const rows = document.createDocumentFragment();
       for (const connection of visible) {
         const proto = protocolInfo(connection);
@@ -2266,11 +2347,52 @@
         });
         testBtn.disabled = isTesting;
         testBtn.className = "connection-test-btn";
-        const editBtn = button("编辑", () => openForm(latestConnection(), editBtn));
-        editBtn.className = "connection-edit-btn";
-        const checkBtn = button(
-          "",
-          () => void run(checkBtn, feedback, async () => {
+        const moreWrap = document.createElement("div");
+        moreWrap.className = "connection-more-wrap";
+        const moreMenuId = "connection-more-menu-" + connectionId;
+        const moreBtn = document.createElement("button");
+        moreBtn.type = "button";
+        moreBtn.className = "quiet-button icon-action connection-more-btn";
+        moreBtn.dataset.icon = "more";
+        moreBtn.setAttribute("aria-haspopup", "menu");
+        moreBtn.setAttribute("aria-expanded", "false");
+        moreBtn.setAttribute("aria-controls", moreMenuId);
+        moreBtn.setAttribute("aria-label", "更多操作");
+        moreBtn.dataset.tooltip = "更多操作";
+        moreBtn.dataset.tooltipAlign = "end";
+        window.modelcatVisuals?.setIcon(moreBtn, "more");
+        const moreMenu = document.createElement("div");
+        moreMenu.className = "connection-more-menu";
+        moreMenu.id = moreMenuId;
+        moreMenu.setAttribute("role", "menu");
+        moreMenu.setAttribute("aria-label", connection.label + " 更多操作");
+        moreMenu.hidden = true;
+        const createMoreItem = (label, iconName, onSelect, opts = {}) => {
+          const item = document.createElement("button");
+          item.type = "button";
+          item.className = "connection-more-item";
+          item.setAttribute("role", "menuitem");
+          if (opts.danger) item.dataset.tone = "danger";
+          if (opts.disabled) item.disabled = true;
+          const textEl = node("span", label);
+          textEl.className = "connection-more-item-label";
+          item.append(textEl);
+          window.modelcatVisuals?.setIcon(item, iconName);
+          item.addEventListener("click", () => {
+            if (item.disabled) return;
+            closeAllMoreMenus(false);
+            onSelect(item);
+          });
+          return item;
+        };
+        const editItem = createMoreItem("编辑", "edit", () => {
+          openForm(latestConnection(), moreBtn);
+        });
+        const checkItemLabel = isChecking ? "刷新中…" : isSubscription(connection) ? "刷新模型与额度" : "刷新模型列表";
+        const checkItem = createMoreItem(
+          checkItemLabel,
+          "refresh",
+          (itemBtn) => void run(itemBtn, feedback, async () => {
             if (!api) return;
             const current = latestConnection();
             checking.add(current.id);
@@ -2284,20 +2406,41 @@
                 void ensureCatAccountSummary(current.id, true);
               }
               await refreshAsync();
-              confirmChange(current.label + " 模型列表已刷新");
+              confirmChange(
+                current.label + (isSubscription(current) ? " 模型与额度已刷新" : " 模型列表已刷新")
+              );
             } finally {
               checking.delete(current.id);
               renderConnections();
             }
           }),
-          "refresh"
+          { disabled: isChecking }
         );
-        checkBtn.className = "icon-action";
-        checkBtn.title = "刷新模型列表";
-        checkBtn.setAttribute("aria-label", "刷新模型列表");
-        checkBtn.disabled = isChecking;
-        const removeBtn = button(
-          "",
+        moreMenu.append(editItem, checkItem);
+        if (isClaudeOauth(connection)) {
+          const reauthItem = createMoreItem("重新授权", "key", () => {
+            openForm(latestConnection(), moreBtn);
+            if (!claudeAttempt) void authorizeClaude(true);
+          });
+          moreMenu.append(reauthItem);
+        } else if (connection.oauth) {
+          const renewItem = createMoreItem("刷新令牌", "key", () => {
+            void run(moreBtn, feedback, async () => {
+              if (!api) return;
+              const current = latestConnection();
+              await api("/api/connections/" + current.id + "/refresh", {});
+              await refreshAsync();
+              confirmChange(current.label + " 令牌已刷新");
+            });
+          });
+          moreMenu.append(renewItem);
+        }
+        const menuSep = document.createElement("div");
+        menuSep.className = "connection-more-sep";
+        menuSep.setAttribute("role", "separator");
+        const removeItem = createMoreItem(
+          "移除来源",
+          "trash",
           () => {
             const current = latestConnection();
             const dialog = requireById("remove-connection");
@@ -2305,7 +2448,7 @@
             dialog.returnValue = "";
             dialog.onclose = () => {
               if (dialog.returnValue !== "remove") return;
-              void run(removeBtn, feedback, async () => {
+              void run(moreBtn, feedback, async () => {
                 if (!api) return;
                 await api("/api/connections/" + current.id + "/remove", {});
                 testResults.delete(current.id);
@@ -2321,11 +2464,67 @@
             dialog.showModal();
             dialog.querySelector('button[value="cancel"]')?.focus();
           },
-          "trash"
+          { danger: true }
         );
-        removeBtn.className = "icon-action remove-action";
-        removeBtn.title = "移除来源";
-        removeBtn.setAttribute("aria-label", "移除来源");
+        moreMenu.append(menuSep, removeItem);
+        moreBtn.addEventListener("mousedown", (event) => {
+          if (openMoreMenuId === connectionId) {
+            event.preventDefault();
+          }
+        });
+        moreBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          if (openMoreMenuId === connectionId) {
+            closeAllMoreMenus(false);
+          } else {
+            openMoreMenu(
+              connectionId,
+              row,
+              moreBtn,
+              moreMenu,
+              event.detail === 0 ? "first" : "none"
+            );
+          }
+        });
+        moreBtn.addEventListener("keydown", (event) => {
+          if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+            event.preventDefault();
+            openMoreMenu(
+              connectionId,
+              row,
+              moreBtn,
+              moreMenu,
+              event.key === "ArrowUp" ? "last" : "first"
+            );
+          }
+        });
+        moreMenu.addEventListener("keydown", (event) => {
+          const items = Array.from(
+            moreMenu.querySelectorAll(".connection-more-item:not(:disabled)")
+          );
+          if (!items.length) return;
+          const currentIndex = items.indexOf(document.activeElement);
+          if (event.key === "ArrowDown") {
+            event.preventDefault();
+            items[(currentIndex + 1 + items.length) % items.length]?.focus();
+          } else if (event.key === "ArrowUp") {
+            event.preventDefault();
+            items[(currentIndex - 1 + items.length) % items.length]?.focus();
+          } else if (event.key === "Home") {
+            event.preventDefault();
+            items[0]?.focus();
+          } else if (event.key === "End") {
+            event.preventDefault();
+            items[items.length - 1]?.focus();
+          } else if (event.key === "Escape") {
+            event.preventDefault();
+            event.stopPropagation();
+            closeAllMoreMenus(true);
+          } else if (event.key === "Tab") {
+            closeAllMoreMenus(false);
+          }
+        });
+        moreWrap.append(moreBtn, moreMenu);
         const enableWrap = document.createElement("label");
         enableWrap.className = "connection-enable-wrap";
         enableWrap.dataset.tooltipAlign = "end";
@@ -2395,43 +2594,7 @@
           })();
         });
         enableWrap.append(enableSwitch);
-        if (isClaudeOauth(connection)) {
-          const reauthBtn = button(
-            "",
-            () => {
-              openForm(latestConnection(), reauthBtn);
-              if (!claudeAttempt) void authorizeClaude(true);
-            },
-            "key"
-          );
-          reauthBtn.className = "icon-action";
-          reauthBtn.title = "重新授权";
-          reauthBtn.setAttribute("aria-label", "重新授权");
-          toolbar.append(testBtn, editBtn, checkBtn, reauthBtn, removeBtn, enableWrap);
-        } else if (connection.oauth) {
-          const renewBtn = button(
-            "",
-            () => void run(renewBtn, feedback, async () => {
-              if (!api) return;
-              const current = latestConnection();
-              await api("/api/connections/" + current.id + "/refresh", {});
-              await refreshAsync();
-              confirmChange(current.label + " 令牌已刷新");
-            }),
-            "key"
-          );
-          renewBtn.className = "icon-action";
-          renewBtn.title = "刷新 OAuth 令牌";
-          renewBtn.setAttribute("aria-label", "刷新 OAuth 令牌");
-          toolbar.append(testBtn, editBtn, checkBtn, renewBtn, removeBtn, enableWrap);
-        } else if (hasOauthAction) {
-          const spacer = document.createElement("span");
-          spacer.className = "icon-action-spacer";
-          spacer.setAttribute("aria-hidden", "true");
-          toolbar.append(testBtn, editBtn, checkBtn, spacer, removeBtn, enableWrap);
-        } else {
-          toolbar.append(testBtn, editBtn, checkBtn, removeBtn, enableWrap);
-        }
+        toolbar.append(testBtn, moreWrap, enableWrap);
         header.append(leading, toolbar);
         const diagBox = renderDiagnosticsBox(connection);
         const content = document.createElement("div");
@@ -6256,6 +6419,7 @@
       },
       onHide() {
         stopCooldownTimer();
+        closeAllMoreMenus(false);
       },
       showSource,
       openAdd,
@@ -6265,6 +6429,7 @@
       syncLocalCatalog,
       dismissEditor() {
         abortTrialStream();
+        closeAllMoreMenus(false);
         closeTrialPicker(false);
         closeClientConnectPicker(false);
         maskClientConnectKey();

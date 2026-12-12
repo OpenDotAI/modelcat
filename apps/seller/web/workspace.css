@@ -2596,18 +2596,12 @@ button.oauth-cancel-btn:hover:not(:disabled) {
 .connection-health[data-state="ok"] { color: var(--signal); }
 .connection-health[data-state="failed"] { color: var(--danger); }
 .connection-toolbar { flex: none; display: flex; align-items: center; gap: 4px; }
-.connection-toolbar button, .model-try { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 28px; height: 28px; padding: 0 10px; font-weight: 520; font-size: 12.5px; border-radius: 6px; }
-.connection-toolbar button { color: var(--muted); background: transparent; border-color: transparent; }
-.connection-toolbar button:first-child { background: var(--surface); color: var(--ink); border-color: var(--border); }
-.connection-toolbar .remove-action { position: relative; margin-left: 4px; width: 28px; padding: 0; }
-.remove-action::before { content: ''; position: absolute; inset: 20% auto 20% -5px; border-left: 1px solid var(--divider); }
-.connection-toolbar button:hover:not(:disabled) { background: var(--hover); color: var(--ink); }
-.connection-toolbar .remove-action:hover { color: var(--danger); }
+.connection-toolbar > button, .model-try { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 28px; height: 28px; padding: 0 10px; font-weight: 520; font-size: 12.5px; border-radius: 6px; }
+.connection-toolbar > button { color: var(--muted); background: transparent; border-color: transparent; }
+.connection-toolbar > button:hover:not(:disabled) { background: var(--hover); color: var(--ink); }
 @container (max-width: 620px) {
     .connection-head { flex-direction: column; align-items: stretch; gap: 10px; }
     .connection-toolbar { justify-content: flex-start; flex-wrap: wrap; padding-top: 8px; border-top: 1px solid var(--divider); }
-    .connection-toolbar .remove-action { margin-left: auto; }
-    .remove-action::before { display: none; }
 }
 .connection-reveal { overflow:clip; }
 .connection-expanded { padding: 12px 16px 10px; border-top: 1px solid var(--divider); }
@@ -5102,7 +5096,6 @@ input, textarea { caret-color: var(--input-focus); }
 .connection-health[data-state="disabled"] { color: var(--muted); }
 
 .connection-toolbar .icon-action { width: 2.15rem; padding: 0; }
-.connection-toolbar .icon-action-spacer { display: inline-block; width: 2.15rem; flex: none; pointer-events: none; }
 .connection-toolbar .private-bridge-toggle { min-width: 7.75rem; justify-content: center; white-space: nowrap; }
 .connection-toolbar .connection-test-btn { padding-inline: .65rem; }
 
@@ -8570,6 +8563,9 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
 .connection-row:has([data-tip-open="true"]) {
     z-index: 20;
 }
+.connection-row[data-menu-open="true"] {
+    z-index: 30;
+}
 .connection-row + .connection-row {
     border-top: 1px solid var(--divider);
 }
@@ -8999,7 +8995,8 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     flex-wrap: nowrap;
     gap: 3px;
 }
-.connection-toolbar button {
+.connection-toolbar > button,
+.connection-toolbar .connection-more-btn {
     margin: 0;
     min-height: 28px;
     height: 28px;
@@ -9037,22 +9034,124 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     border-color: color-mix(in srgb, var(--signal) 34%, var(--border));
     background: color-mix(in srgb, var(--signal) 8%, transparent);
 }
-.connection-toolbar .icon-action,
-.connection-toolbar .icon-action-spacer {
+.connection-toolbar .icon-action {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     width: 28px;
     height: 28px;
     padding: 0;
     flex: none;
 }
-.connection-toolbar .remove-action {
-    margin-left: 0;
+.connection-toolbar .connection-more-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    flex: none;
 }
-.connection-toolbar .remove-action::before {
+.connection-toolbar .connection-more-btn {
+    color: var(--muted);
+    border-color: transparent;
+    background: transparent;
+}
+.connection-toolbar .connection-more-btn:hover:not(:disabled),
+.connection-toolbar .connection-more-btn[aria-expanded="true"] {
+    background: var(--hover);
+    color: var(--ink);
+}
+.connection-toolbar .connection-more-btn[aria-expanded="true"][data-tooltip]::after {
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+}
+.connection-more-menu {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    z-index: 40;
+    min-width: 158px;
+    padding: 4px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    box-shadow: var(--popover-shadow);
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+}
+.connection-more-menu[hidden] {
     display: none;
 }
-.connection-toolbar .remove-action:hover:not(:disabled) {
+.connection-more-menu[data-placement="top"] {
+    top: auto;
+    bottom: calc(100% + 6px);
+}
+@media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) .connection-more-menu {
+        background: #2b2c2f;
+        border-color: var(--control-border);
+    }
+}
+:root[data-theme="dark"] .connection-more-menu {
+    background: #2b2c2f;
+    border-color: var(--control-border);
+}
+.connection-toolbar .connection-more-menu .connection-more-item {
+    width: 100%;
+    min-height: 30px;
+    height: auto;
+    margin: 0;
+    padding: 5px 9px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--ink);
+    font-size: 12.5px;
+    font-weight: 480;
+    line-height: 1.35;
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 8px;
+    text-align: left;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color 110ms ease, color 110ms ease;
+}
+.connection-toolbar .connection-more-menu .connection-more-item .glyph {
+    width: 14px;
+    height: 14px;
+    color: var(--muted);
+    flex: none;
+}
+.connection-toolbar .connection-more-menu .connection-more-item:hover:not(:disabled),
+.connection-toolbar .connection-more-menu .connection-more-item:focus-visible:not(:disabled) {
+    background: var(--hover);
+    color: var(--ink);
+}
+.connection-toolbar .connection-more-menu .connection-more-item:hover:not(:disabled) .glyph,
+.connection-toolbar .connection-more-menu .connection-more-item:focus-visible:not(:disabled) .glyph {
+    color: var(--ink);
+}
+.connection-toolbar .connection-more-menu .connection-more-item:disabled {
+    opacity: 0.5;
+    cursor: default;
+}
+.connection-toolbar .connection-more-menu .connection-more-item[data-tone="danger"] {
     color: var(--danger);
-    background: color-mix(in srgb, var(--danger) 10%, transparent);
+}
+.connection-toolbar .connection-more-menu .connection-more-item[data-tone="danger"] .glyph {
+    color: var(--danger);
+}
+.connection-toolbar .connection-more-menu .connection-more-item[data-tone="danger"]:hover:not(:disabled),
+.connection-toolbar .connection-more-menu .connection-more-item[data-tone="danger"]:focus-visible:not(:disabled) {
+    background: color-mix(in srgb, var(--danger) 11%, transparent);
+    color: var(--danger);
+}
+.connection-more-sep {
+    height: 1px;
+    margin: 4px 6px;
+    background: var(--divider);
 }
 .connection-toolbar .connection-enable-wrap {
     position: relative;
@@ -9137,9 +9236,6 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
         flex-wrap: nowrap;
         padding-top: 0;
         border-top: 0;
-    }
-    .connection-toolbar .remove-action {
-        margin-left: 0;
     }
     .connection-row .connection-meta-line,
     .connection-row .cat-summary-pills {
