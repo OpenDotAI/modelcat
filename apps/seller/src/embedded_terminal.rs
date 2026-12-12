@@ -217,6 +217,35 @@ pub struct ResolvedPtyCommand {
 struct ScrollbackBuffer {
     buf: VecDeque<u8>,
     capacity: usize,
+    truncated: bool,
+}
+
+/// Returns the byte length of an orphaned leading CSI escape tail (e.g.
+/// `;2;101;123;131m`, `[38;2;101;123;131m`, `?2026h`) when scrollback truncation
+/// slices through the middle of an ANSI CSI sequence (`ESC [ <params> <interm> <final>`).
+fn orphaned_csi_tail_len(bytes: &[u8]) -> usize {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let mut i = 0usize;
+    if bytes[i] == b'[' {
+        i += 1;
+    }
+    let param_start = i;
+    while i < bytes.len() && (0x30..=0x3F).contains(&bytes[i]) {
+        i += 1;
+    }
+    if i == param_start {
+        return 0;
+    }
+    while i < bytes.len() && (0x20..=0x2F).contains(&bytes[i]) {
+        i += 1;
+    }
+    if i < bytes.len() && (0x40..=0x7E).contains(&bytes[i]) {
+        i + 1
+    } else {
+        0
+    }
 }
 
 impl ScrollbackBuffer {
@@ -224,6 +253,7 @@ impl ScrollbackBuffer {
         Self {
             buf: VecDeque::with_capacity(capacity.min(16 * 1024)),
             capacity,
+            truncated: false,
         }
     }
 
@@ -232,6 +262,9 @@ impl ScrollbackBuffer {
             return;
         }
         if bytes.len() >= self.capacity {
+            if bytes.len() > self.capacity || !self.buf.is_empty() {
+                self.truncated = true;
+            }
             self.buf.clear();
             let tail = &bytes[bytes.len() - self.capacity..];
             self.buf.extend(tail);
@@ -240,12 +273,16 @@ impl ScrollbackBuffer {
         let excess = (self.buf.len() + bytes.len()).saturating_sub(self.capacity);
         if excess > 0 {
             self.buf.drain(..excess);
+            self.truncated = true;
         }
         self.buf.extend(bytes);
     }
 
     /// Snapshot scrollback bytes, trimming up to 3 leading UTF-8 continuation bytes
-    /// so replay never begins in the middle of a multi-byte character.
+    /// so replay never begins in the middle of a multi-byte character. When the ring
+    /// buffer has dropped leading bytes (`truncated == true`), also advance past any
+    /// truncated leading line or orphaned ANSI CSI/escape fragment so xterm.js never
+    /// renders garbled escape tails like `;2;101;123;131m`.
     fn snapshot(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.buf.len());
         let (a, b) = self.buf.as_slices();
@@ -257,6 +294,29 @@ impl ScrollbackBuffer {
         }
         if skip > 0 {
             out.drain(..skip);
+        }
+        if self.truncated && !out.is_empty() {
+            const MAX_LEADING_SCAN: usize = 512;
+            let scan_end = out.len().min(MAX_LEADING_SCAN);
+            if let Some(nl_pos) = out[..scan_end].iter().position(|&b| b == b'\n') {
+                if nl_pos + 1 < out.len() {
+                    out.drain(..=nl_pos);
+                } else {
+                    let csi_skip = orphaned_csi_tail_len(&out);
+                    if csi_skip > 0 {
+                        out.drain(..csi_skip);
+                    }
+                }
+            } else {
+                let csi_skip = orphaned_csi_tail_len(&out);
+                if csi_skip > 0 {
+                    out.drain(..csi_skip);
+                } else if out[0] != 0x1b {
+                    if let Some(esc_pos) = out[..scan_end].iter().position(|&b| b == 0x1b) {
+                        out.drain(..esc_pos);
+                    }
+                }
+            }
         }
         out
     }
@@ -1735,6 +1795,61 @@ mod tests {
             "snapshot must be valid UTF-8 after boundary trim"
         );
         assert_eq!(std::str::from_utf8(&snap).unwrap(), "世界");
+    }
+
+    #[test]
+    fn scrollback_ring_buffer_strips_orphaned_ansi_tails_on_truncation() {
+        // 1. Truncation slicing mid-CSI (`\x1b[38` dropped, leaving `;2;101;123;131mModel unavailable\nNext line`)
+        //    must advance cleanly to `Next line` with zero garbled CSI fragment.
+        let payload = b"\x1b[38;2;101;123;131mModel unavailable\nNext line";
+        let kept_tail = b";2;101;123;131mModel unavailable\nNext line";
+        let mut sb = ScrollbackBuffer::new(kept_tail.len());
+        sb.push(payload);
+        let snap = String::from_utf8(sb.snapshot()).unwrap();
+        assert!(
+            !snap.starts_with(";2;101;123;131m"),
+            "snapshot must not start with orphaned CSI tail: {snap:?}"
+        );
+        assert_eq!(snap, "Next line");
+
+        // 2. Truncation slicing mid-CSI without a following newline still strips the CSI tail.
+        let single_line = b"xxxx\x1b[38;2;101;123;131mModel unavailable";
+        let tail_no_nl = b";2;101;123;131mModel unavailable";
+        let mut sb_no_nl = ScrollbackBuffer::new(tail_no_nl.len());
+        sb_no_nl.push(single_line);
+        assert_eq!(
+            String::from_utf8(sb_no_nl.snapshot()).unwrap(),
+            "Model unavailable"
+        );
+
+        // 3. Truncation slicing right after ESC (`[38;2;...m`) also strips cleanly.
+        let after_esc = b"xx\x1b[38;2;101;123;131mHello";
+        let tail_bracket = b"[38;2;101;123;131mHello";
+        let mut sb_bracket = ScrollbackBuffer::new(tail_bracket.len());
+        sb_bracket.push(after_esc);
+        assert_eq!(String::from_utf8(sb_bracket.snapshot()).unwrap(), "Hello");
+
+        // 4. Truncation across multiple pushes (ring drain path) also sets `truncated`.
+        let mut sb_multi = ScrollbackBuffer::new(kept_tail.len());
+        sb_multi.push(b"prefix");
+        sb_multi.push(payload);
+        assert_eq!(String::from_utf8(sb_multi.snapshot()).unwrap(), "Next line");
+    }
+
+    #[test]
+    fn scrollback_ring_buffer_preserves_untruncated_digits_and_semicolons() {
+        let mut sb = ScrollbackBuffer::new(1024);
+        sb.push(b"123;456m\nsecond line");
+        assert_eq!(
+            String::from_utf8(sb.snapshot()).unwrap(),
+            "123;456m\nsecond line"
+        );
+
+        // Exact-capacity initial write drops zero bytes, so it must NOT strip leading text.
+        let exact = b"123;456m ok";
+        let mut sb_exact = ScrollbackBuffer::new(exact.len());
+        sb_exact.push(exact);
+        assert_eq!(String::from_utf8(sb_exact.snapshot()).unwrap(), "123;456m ok");
     }
 
     #[test]
