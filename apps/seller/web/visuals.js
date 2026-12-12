@@ -344,7 +344,7 @@
                     <span class="topology-core-caption" aria-hidden="true">停止工作区</span>
                 </a>` : `<img src="${logoAttr}" alt="">`}
             </div>
-            ${workspaceDiagram ? topologyNode("agent", "terminal", "本机 CLI", "打开启动器") + topologyNode("cloud", "cloud", "云端 LLM", "管理云端模型来源") + topologyNode("localModel", "chip", "本地 LLM", "管理本地模型连接") + topologyEgressBadge() + topologyBadge("gateway", "lock", "加密隧道", "前往「远程访问本机模型」设置") + topologyNode("subscriber", "account", "本人跨端") : ["cloud", "chip", "terminal", "shield"].map(
+            ${workspaceDiagram ? topologyNode("agent", "terminal", "本机 CLI", "打开启动器") + topologyNode("cloud", "cloud", "云端 LLM", "管理云端模型来源") + topologyNode("localModel", "chip", "本地 LLM", "管理本地模型连接") + topologyEgressBadge() + topologyBadge("gateway", "lock", "加密隧道", "前往「远程访问本机模型」设置") + topologyNode("subscriber", "account", "我的其他设备") : ["cloud", "chip", "terminal", "shield"].map(
         (symbol) => `<span class="intro-node topology-tile" data-symbol="${symbol}" aria-hidden="true">${icon(symbol)}</span>`
       ).join("")}`;
       let topologyIntersecting = false;
@@ -694,7 +694,7 @@
       }
       for (const direction of ["rx", "tx"]) {
         const incoming = direction === "rx";
-        const legend = tokens ? incoming ? "输入" : "输出" : incoming ? "↓ 远程访问接收" : "↑ 远程访问发送";
+        const legend = tokens ? incoming ? "输入" : "输出" : incoming ? "↓ 隧道接收" : "↑ 隧道发送";
         const legendEl = chart.querySelector('[data-legend="' + direction + '"]');
         if (legendEl) legendEl.textContent = legend;
         const detailLabelEl = chart.querySelector('[data-detail-label="' + direction + '"]');

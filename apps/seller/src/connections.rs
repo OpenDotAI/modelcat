@@ -42,7 +42,7 @@ pub(crate) const ERR_OAUTH_LOCAL_ONLY: &str =
 pub(crate) const ERR_CUSTOM_LOCAL_ONLY: &str =
     "自定义端点与本地模型仅限本机自用，不支持公开市场自动接单";
 pub(crate) const ERR_CAT_PLATFORM_LOCAL_ONLY: &str =
-    "CAT 平台连接仅限本机调用，禁止回流平台市场或私有桥接";
+    "CAT 平台连接仅限本机调用，禁止回流平台市场或映射到 CAT";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MarketEligibilityError {
@@ -5265,13 +5265,13 @@ pub(crate) fn check_private_bridge_origin_with_ctx(
     if let (Some(co), Some(gw)) = (conn_origin.as_deref(), ctx.effective_cat_origin.as_deref()) {
         ensure!(
             !co.eq_ignore_ascii_case(gw),
-            "此连接指向当前 CAT 网关地址，禁止开启私有桥接以防回环"
+            "此来源指向当前 CAT 网关地址，暂不支持映射到 CAT 以防回环"
         );
     }
     if let (Some(co), Some(bgw)) = (conn_origin.as_deref(), ctx.bound_cat_origin.as_deref()) {
         ensure!(
             !co.eq_ignore_ascii_case(bgw),
-            "此连接指向已绑定的 CAT 网关地址，禁止开启私有桥接以防回环"
+            "此来源指向已绑定的 CAT 网关地址，暂不支持映射到 CAT 以防回环"
         );
     }
     if let Ok(parsed) = Url::parse(conn.base.trim()) {
@@ -5280,7 +5280,7 @@ pub(crate) fn check_private_bridge_origin_with_ctx(
                 if let Some(tp) = parsed.port_or_known_default() {
                     ensure!(
                         !ctx.own_loopback_ports.contains(&tp),
-                        "此连接指向 ModelCat 本机端口，禁止开启私有桥接以防回环"
+                        "此来源指向 ModelCat 本机端口，暂不支持映射到 CAT 以防回环"
                     );
                 }
             }
@@ -5529,33 +5529,33 @@ pub(crate) async fn private_route(
 ) -> Result<SaleDispatch> {
     use base64::{engine::general_purpose::STANDARD, Engine};
     let config = app.config.read().await.clone();
-    ensure!(!config.private_bridge_paused, "私有桥接已暂停");
-    ensure!(is_model_id(&payload.model), "私有桥接任务缺少精确模型路由 ID");
+    ensure!(!config.private_bridge_paused, "远程访问已暂停");
+    ensure!(is_model_id(&payload.model), "远程访问任务缺少精确模型路由 ID");
     let (pinned, model) = resolve(&payload.model)?;
     ensure!(
         pinned.id == target.connection_ref,
-        "私有桥接目标连接不匹配"
+        "远程访问目标来源不匹配"
     );
     ensure!(pinned.enabled, "此模型连接已停用");
-    ensure!(pinned.private_bridge_enabled, "此连接未开启私有桥接");
+    ensure!(pinned.private_bridge_enabled, "此来源未映射到 CAT");
     ensure!(
         pinned.protocol != Protocol::CatPlatform,
         ERR_CAT_PLATFORM_LOCAL_ONLY
     );
     ensure!(
         payload.upstream.provider == pinned.offer_provider(),
-        "私有桥接任务与连接提供商不符"
+        "远程访问任务与来源提供商不符"
     );
     if !target.upstream_model.trim().is_empty() {
         ensure!(
             target.upstream_model == payload.model,
-            "私有桥接任务上游模型与签名目标不符"
+            "远程访问任务上游模型与签名目标不符"
         );
     }
     if !target.provider.trim().is_empty() {
         ensure!(
             target.provider == payload.upstream.provider,
-            "私有桥接任务提供商与签名目标不符"
+            "远程访问任务提供商与签名目标不符"
         );
     }
     if !target.model.trim().is_empty() {
@@ -5568,14 +5568,14 @@ pub(crate) async fn private_route(
         let resolved_canonical = model.trim().trim_start_matches("models/");
         ensure!(
             target_canonical == resolved_canonical,
-            "私有桥接任务模型与签名目标不符"
+            "远程访问任务模型与签名目标不符"
         );
     }
     ensure!(
         !target.wire.is_empty() && target.wire == pinned.protocol.wire(),
-        "私有桥接任务与连接协议不符"
+        "远程访问任务与来源协议不符"
     );
-    ensure!(payload.upstream.method == "POST", "私有桥接请求方法无效");
+    ensure!(payload.upstream.method == "POST", "远程访问请求方法无效");
     validate_private_bridge_origin(app, &pinned, &config, None).await?;
 
     let protocol = pinned.protocol;

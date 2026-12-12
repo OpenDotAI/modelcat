@@ -8132,8 +8132,8 @@ fn personal_desktop_webui_excludes_seller_market_and_preserves_personal_capabili
         "模型来源",
         "启动器",
         "请求记录",
-        "私有桥接",
-        "$0 Token",
+        "远程访问",
+        "不扣 CAT 余额",
         "固定出口",
         "账户余额",
         "可用余额",
@@ -12031,9 +12031,12 @@ fn cat_platform_bridge_quick_bind_end_to_end_and_remote_launcher_ui() {
     assert!(vm_html.contains("id=\"host-remote-endpoint-label\""));
     assert!(vm_html.contains("id=\"host-remote-manual-toggle\""));
     assert!(vm_html.contains("前往绑定 CAT 账号"));
-    assert!(vm_html.contains("一键开启远程访问"));
+    assert!(vm_html.contains("开启远程访问"));
+    assert!(!vm_html.contains("一键开启远程访问"));
+    assert!(!vm_html.contains("本机算力"));
     assert!(vm_html.contains("如何在其他设备调用"));
     assert!(vm_html.contains("在 CAT 自用模型页查看 ↗"));
+    assert!(vm_html.contains(">解绑</button>"));
     assert!(vm_html.contains("请勿跨客户端混用模型以免触发风控"));
     assert!(!vm_html.contains("任意支持 OpenAI 接口的客户端"));
     assert!(
@@ -12562,16 +12565,20 @@ fn trial_drawer_embeds_searchable_model_picker_and_removes_middle_dots() {
         "workspace.css must apply sculpted light ceramic and dark obsidian 3-layer elevation exclusively to the workspace center topology-core"
     );
 
-    // 6. Connections diagnostics card avoids internal jargon/middle dots and uses consistent 远程访问 terminology
+    // 6. Connections diagnostics card avoids internal jargon/middle dots and uses consistent 映射到 CAT / 远程访问 terminology
     assert!(
         !connections_js.contains("未命中冷却")
             && !connections_js.contains("· 严格锁")
             && !connections_js.contains("检测异常 · ")
-            && !connections_js.contains("私有桥接（已开）")
-            && connections_js.contains("远程已开")
-            && connections_js.contains("开放远程")
+            && !connections_js.contains("私有桥接")
+            && !connections_js.contains("远程已开")
+            && !connections_js.contains("开放远程")
+            && !connections_js.contains("远程受限")
+            && connections_js.contains("映射到 CAT")
+            && connections_js.contains("已映射")
+            && connections_js.contains("不可映射")
             && connections_js.contains("远程调用 ID"),
-        "connections.js must omit 严格锁/未命中冷却/middle dots in diagnostics and use 远程已开/开放远程/远程调用 ID terminology"
+        "connections.js must omit 严格锁/未命中冷却/middle dots/私有桥接/远程已开/开放远程 and use 映射到 CAT/已映射/不可映射/远程调用 ID terminology"
     );
 }
 
@@ -12608,7 +12615,38 @@ fn model_sources_ia_and_local_client_connect_drawer_contract() {
             !content.contains("上游连接"),
             "{asset_name} must not contain retired label 上游连接"
         );
+        for retired_remote in [
+            "开放远程",
+            "远程已开",
+            "远程受限",
+            "私有桥接",
+            "通道已开启",
+            "本机算力",
+            "本人跨端",
+            "一键开启",
+            "已在线",
+            "本机模型跨端调用",
+        ] {
+            assert!(
+                !content.contains(retired_remote),
+                "{asset_name} must not contain retired remote access label {retired_remote:?}"
+            );
+        }
     }
+    assert!(
+        visuals_js.contains("我的其他设备")
+            && visuals_js.contains("加密隧道")
+            && visuals_js.contains("↓ 隧道接收")
+            && visuals_js.contains("↑ 隧道发送"),
+        "visuals.js must use 我的其他设备, 加密隧道, and ↓ 隧道接收 / ↑ 隧道发送"
+    );
+    assert!(
+        desktop_js.contains("解绑将关闭远程访问")
+            && desktop_js.contains("已连接")
+            && index_html.contains("已映射 ${bridgeConnCount} 个来源")
+            && index_html.contains("尚未映射来源"),
+        "desktop.js and index.html must use 解绑, 已连接, 已映射 N 个来源, and 尚未映射来源"
+    );
     assert!(
         index_html.contains("aria-label=\"模型来源\"")
             && !index_html.contains("aria-label=\"连接配置\"")

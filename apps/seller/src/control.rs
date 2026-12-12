@@ -2187,7 +2187,7 @@ async fn apply_binding_internal(
         if let Err(e) = connections::reset_all_private_bridges(app).await {
             return Err((
                 StatusCode::BAD_REQUEST,
-                format!("重置私有桥接失败，已取消重新绑定：{e}"),
+                format!("重置远程访问映射失败，已取消重新绑定：{e}"),
             ));
         }
     }
@@ -2423,7 +2423,7 @@ async fn cat_platform_bridge_quick_bind(
             ),
             StatusCode::NOT_FOUND => (
                 StatusCode::BAD_GATEWAY,
-                "当前 CAT 网关暂不支持一键开启，请使用下方「高级：手动导入绑定配置」".to_owned(),
+                "当前 CAT 网关暂不支持自动开启，请使用下方「高级：手动导入绑定配置」".to_owned(),
             ),
             _ => (
                 StatusCode::BAD_GATEWAY,
@@ -2546,7 +2546,7 @@ async fn unbind(State(app): State<Arc<App>>) -> Response {
         return Json(json!({ "ok": true, "unbound": true })).into_response();
     }
     if let Err(e) = connections::reset_all_private_bridges(&app).await {
-        return error(format!("重置私有桥接失败，已取消解绑：{e}"));
+        return error(format!("重置远程访问映射失败，已取消解绑：{e}"));
     }
     let cfg = app.config.read().await.clone();
     let old_effective_gw = app.effective_global_cat_gateway(&cfg, prev.as_ref());

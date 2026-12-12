@@ -2139,7 +2139,7 @@ function initLauncher(): void {
 
         if (catSelfFreeItems.length) {
             const group = document.createElement('optgroup');
-            group.label = 'CAT 私有桥接（$0 Token）';
+            group.label = 'CAT 远程访问（不扣 CAT 余额）';
             for (const item of catSelfFreeItems) {
                 allValues.add(item.value);
                 group.append(makeModelOption(item));

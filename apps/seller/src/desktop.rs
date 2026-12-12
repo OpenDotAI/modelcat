@@ -564,7 +564,7 @@ async fn host_private_bridge_pause(
     paused: bool,
 ) -> std::result::Result<serde_json::Value, String> {
     if window.label() != "main" {
-        return Err("请在 ModelCat 主窗口控制私有桥接开关".into());
+        return Err("请在 ModelCat 主窗口控制远程访问开关".into());
     }
     workspace_api_request(
         local_host.inner(),

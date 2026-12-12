@@ -5163,7 +5163,7 @@ input, textarea { caret-color: var(--input-focus); }
 
 .connection-toolbar .icon-action { width: 2.15rem; padding: 0; }
 .connection-toolbar .icon-action-spacer { display: inline-block; width: 2.15rem; flex: none; pointer-events: none; }
-.connection-toolbar .private-bridge-toggle { min-width: 7.45rem; justify-content: center; white-space: nowrap; }
+.connection-toolbar .private-bridge-toggle { min-width: 7.75rem; justify-content: center; white-space: nowrap; }
 .connection-toolbar .connection-test-btn { padding-inline: .65rem; }
 
 .connection-diagnostics {
@@ -9074,7 +9074,8 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     border-color: var(--control-border);
 }
 .connection-toolbar .private-bridge-toggle {
-    padding: 0 8px;
+    flex: none;
+    padding: 0 10px;
     border-radius: 6px;
     border-color: var(--divider);
     background: transparent;

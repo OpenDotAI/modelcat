@@ -487,7 +487,7 @@ interface ChartsRuntime {
                       topologyNode('localModel', 'chip', '本地 LLM', '管理本地模型连接') +
                       topologyEgressBadge() +
                       topologyBadge('gateway', 'lock', '加密隧道', '前往「远程访问本机模型」设置') +
-                      topologyNode('subscriber', 'account', '本人跨端')
+                      topologyNode('subscriber', 'account', '我的其他设备')
                     : ['cloud', 'chip', 'terminal', 'shield']
                           .map(
                               symbol =>
@@ -915,8 +915,8 @@ interface ChartsRuntime {
                     ? '输入'
                     : '输出'
                 : incoming
-                    ? '↓ 远程访问接收'
-                    : '↑ 远程访问发送';
+                    ? '↓ 隧道接收'
+                    : '↑ 隧道发送';
             const legendEl = chart.querySelector<HTMLElement>('[data-legend="' + direction + '"]');
             if (legendEl) legendEl.textContent = legend;
             const detailLabelEl = chart.querySelector<HTMLElement>('[data-detail-label="' + direction + '"]');

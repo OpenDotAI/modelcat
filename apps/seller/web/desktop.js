@@ -3969,7 +3969,7 @@
     const unbindBtn = byId("host-node-binding-unbind");
     if (unbindBtn) {
       unbindBtn.removeAttribute("data-armed");
-      unbindBtn.textContent = "断开";
+      unbindBtn.textContent = "解绑";
     }
     const hint = byId("host-node-binding-unbind-hint");
     if (hint) {
@@ -4216,7 +4216,7 @@
     const nextGw = String(candidate.gateway_url || "").trim();
     const prevGw = String(currentLocal.bound_gateway_url || "").trim();
     if (nextNodeId !== prevNodeId || nextGw !== prevGw) {
-      return `注意：更换节点将关闭当前 ${count} 个连接的远程访问`;
+      return `注意：更换节点将取消当前 ${count} 个模型来源的映射`;
     }
     return "";
   }
@@ -4311,7 +4311,7 @@
         setHostRemoteStatusPill(remoteBadge, "warn", "已暂停", true);
         clearHostRemoteConnectPoll();
       } else if (runtimeConn === "online" || runtimeConn === "connected") {
-        setHostRemoteStatusPill(remoteBadge, "ok", "已在线", true);
+        setHostRemoteStatusPill(remoteBadge, "ok", "已连接", true);
         scheduleHostRemoteConnectPoll(1e4);
       } else {
         setHostRemoteStatusPill(remoteBadge, "warn", "连接中", true);
@@ -4321,14 +4321,25 @@
         deviceNameEl.textContent = hostLocalCatBridgeState?.bound_node_name || hostLocalCatBridgeState?.bound_node_id || "本机设备";
       }
       if (mappedCountEl) {
-        if (modelCount > 0) {
+        if (paused) {
+          if (modelCount > 0) {
+            mappedCountEl.textContent = "已保留 " + modelCount + " 个模型的映射";
+            if (openModelsBtn) openModelsBtn.hidden = true;
+          } else if (enabledCount > 0) {
+            mappedCountEl.textContent = "已保留 " + enabledCount + " 个来源的映射";
+            if (openModelsBtn) openModelsBtn.hidden = true;
+          } else {
+            mappedCountEl.textContent = "尚未映射来源";
+            if (openModelsBtn) openModelsBtn.hidden = false;
+          }
+        } else if (modelCount > 0) {
           mappedCountEl.textContent = "已映射 " + modelCount + " 个本机模型";
           if (openModelsBtn) openModelsBtn.hidden = true;
         } else if (enabledCount > 0) {
-          mappedCountEl.textContent = "已映射 " + enabledCount + " 个本地连接";
+          mappedCountEl.textContent = "已映射 " + enabledCount + " 个来源";
           if (openModelsBtn) openModelsBtn.hidden = true;
         } else {
-          mappedCountEl.textContent = "已映射 0 个本机模型";
+          mappedCountEl.textContent = "尚未映射来源";
           if (openModelsBtn) openModelsBtn.hidden = false;
         }
       }
@@ -4371,7 +4382,7 @@
       if (stateReady) stateReady.hidden = true;
       if (stateActive) stateActive.hidden = true;
       if (usageCard) usageCard.hidden = true;
-      setHostRemoteStatusPill(remoteBadge, "idle", "未绑定 CAT", false);
+      setHostRemoteStatusPill(remoteBadge, "idle", "未开启", false);
     }
     if (manualToggle) {
       manualToggle.setAttribute("aria-expanded", String(hostRemoteManualOpen));
@@ -4449,7 +4460,7 @@
       quickBindBtn.classList.toggle("is-loading", hostRemoteQuickBindBusy);
       const labelEl = quickBindBtn.querySelector(".btn-label");
       if (labelEl) {
-        labelEl.textContent = hostRemoteQuickBindBusy ? "正在开启…" : "一键开启远程访问";
+        labelEl.textContent = hostRemoteQuickBindBusy ? "正在开启…" : "开启远程访问";
       }
     }
     const pauseBtn = byId("host-remote-pause-btn");
@@ -4460,7 +4471,7 @@
     if (unbindBtn) {
       if ((!online || !bound) && hostNodeUnbindArmed) disarmHostNodeUnbind();
       unbindBtn.disabled = !online || anyRemoteBusy || !bound;
-      unbindBtn.title = hostNodeUnbindArmed ? "再次点击确认断开远程访问" : "断开远程访问并清除本机绑定";
+      unbindBtn.title = hostNodeUnbindArmed ? "再次点击确认解绑远程访问" : "解绑远程访问并清除本机绑定";
     }
     const manualToggle = byId("host-remote-manual-toggle");
     if (manualToggle) {
@@ -5099,12 +5110,12 @@
       hostNodeUnbindArmed = true;
       if (unbindBtn) {
         unbindBtn.dataset.armed = "true";
-        unbindBtn.textContent = "再次点击确认断开";
+        unbindBtn.textContent = "再次点击确认解绑";
       }
       const configCount = Array.isArray(hostWorkspaceConfig?.connections) ? hostWorkspaceConfig.connections.filter((c) => c?.private_bridge_enabled).length : 0;
       const bridgeCount = Math.max(Number(hostLocalCatBridgeState?.private_bridge_enabled_count || 0), configCount);
       if (hint) {
-        hint.textContent = bridgeCount > 0 ? "断开后将关闭当前 " + bridgeCount + " 个连接的远程访问" : "再次点击将断开远程访问并清除本机绑定配置";
+        hint.textContent = bridgeCount > 0 ? "解绑将关闭远程访问，并取消 " + bridgeCount + " 个模型来源的映射。" : "解绑将关闭远程访问，并取消已保存的模型来源映射。";
         hint.dataset.tone = "warn";
         hint.hidden = false;
       }
@@ -5121,7 +5132,7 @@
     disarmHostNodeUnbind();
     clearHostRemoteConnectPoll();
     hostBindingBusy = true;
-    setHostCatAccountStatus("正在断开远程访问…");
+    setHostCatAccountStatus("正在解绑远程访问…");
     syncHostCatAccountControlsDisabled();
     try {
       await invoke("host_node_unbind");
@@ -5141,7 +5152,7 @@
         private_bridge_sample_model: null
       };
       renderHostLocalCatBridgeState(hostLocalCatBridgeState);
-      setHostCatAccountStatus("✓ 已断开远程访问", "ok");
+      setHostCatAccountStatus("✓ 已解绑远程访问", "ok");
       clearHostEgressCheckState();
       resetHostEgressPrewarmCache();
       if (guestReady) sendToGuest({ type: "cat-relay-changed", kind: "binding" });
@@ -5150,7 +5161,7 @@
       if (hostCatRelayTargetKey() !== targetKey || opSeq !== hostBindingOpSeq) return;
       const msg = String(error || "");
       setHostCatAccountStatus(
-        msg.includes("drain active requests") ? "请等待当前进行中的请求完成后再断开远程访问。" : "断开失败：" + (msg || "请稍后重试"),
+        msg.includes("drain active requests") ? "请等待当前进行中的请求完成后再解绑远程访问。" : "解绑失败：" + (msg || "请稍后重试"),
         "error"
       );
     } finally {

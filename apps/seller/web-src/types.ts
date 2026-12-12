@@ -232,7 +232,7 @@ export interface ModelcatConnections {
     opts?: { scopedRoutePrefixes?: boolean }
   ): void;
   dismissEditor(): void;
-  sync(items: ConnectionItem[], records: RequestRecord[], opts?: { oauthMarketAllowed?: boolean }): void;
+  sync(items: ConnectionItem[], records: RequestRecord[], opts?: { oauthMarketAllowed?: boolean; remoteAccessActive?: boolean }): void;
   activity(items: RequestRecord[], recent: RequestRecord[]): void;
   selectRequest(id: string): void;
   updateTrialModel(modelId?: string): void;

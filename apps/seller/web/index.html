@@ -66,7 +66,7 @@ window.modelcatApiUrl = (path) => {
     <output id="connection" class="state-badge" data-state="idle" data-icon="idle">通道状态未知</output>
 </header>
 <div class="notice-stack">
-    <p id="internet-status" class="connection-status" role="status" hidden>当前离线。已配置的本地模型可继续使用，云端模型、固定出口 IP 和私有桥接需要联网。</p>
+    <p id="internet-status" class="connection-status" role="status" hidden>当前离线。已配置的本地模型可继续使用，云端模型、固定出口 IP 和远程访问需要联网。</p>
     <div id="notice" role="status"></div>
     <p id="runtime-issue" class="runtime-issue" role="status" data-tab-pane="overview" hidden></p>
     <p id="connection-feedback" role="status" data-tab-pane="models" hidden></p>
@@ -134,7 +134,7 @@ window.modelcatApiUrl = (path) => {
                     <span class="status-strip-dot" aria-hidden="true"></span>
                     <strong class="status-strip-value" id="strip-remote-value">—</strong>
                 </span>
-                <span class="status-strip-sub" id="strip-remote-sub">本机模型跨端调用</span>
+                <span class="status-strip-sub" id="strip-remote-sub">在其他设备调用本机模型</span>
             </button>
 
             <button type="button" class="status-strip-cell" id="strip-card-requests" data-state="idle">
@@ -164,8 +164,8 @@ window.modelcatApiUrl = (path) => {
         <div id="traffic" class="traffic">
             <div>
                 <div class="traffic-rates">
-                    <span><i data-legend="rx">↓ 远程访问接收</i> <b data-rate="rx">—</b></span>
-                    <span><i data-legend="tx">↑ 远程访问发送</i> <b data-rate="tx">—</b></span>
+                    <span><i data-legend="rx">↓ 隧道接收</i> <b data-rate="rx">—</b></span>
+                    <span><i data-legend="tx">↑ 隧道发送</i> <b data-rate="tx">—</b></span>
                 </div>
                 <div class="traffic-plot">
                     <span class="traffic-scale"></span>
@@ -334,7 +334,7 @@ window.modelcatApiUrl = (path) => {
                     <button type="button" data-official-provider="anthropic" aria-pressed="false">Anthropic</button>
                     <button type="button" data-official-provider="gemini" aria-pressed="false">Google Gemini</button>
                 </div>
-                <small id="official-api-provider-hint" class="field-hint">使用官方 API 端点，接入后支持本机自用与本人私有桥接。</small>
+                <small id="official-api-provider-hint" class="field-hint">使用官方 API 端点，接入后支持本机自用与映射到 CAT。</small>
             </div>
             <div class="form-field" id="agy-auth-group" hidden>
                 <span class="field-label">接入方式</span>
@@ -783,13 +783,13 @@ window.modelcatApiUrl = (path) => {
             </div>
             <div class="cat-account-row">
                 <div class="cat-account-row-main">
-                    <span class="settings-row-label">私有桥接（私有直连，$0 Token）</span>
+                    <span class="settings-row-label">远程访问（不扣 CAT 余额）</span>
                     <small id="cat-private-bridge-summary" class="field-hint">正在读取…</small>
                 </div>
                 <div class="cat-account-row-actions">
                     <label class="cat-account-switch-label" for="cat-private-bridge-toggle">
                         <span id="cat-private-bridge-toggle-label">读取中</span>
-                        <input id="cat-private-bridge-toggle" type="checkbox" switch role="switch" aria-label="开启私有桥接" disabled>
+                        <input id="cat-private-bridge-toggle" type="checkbox" switch role="switch" aria-label="开启远程访问" disabled>
                     </label>
                 </div>
             </div>
@@ -802,7 +802,7 @@ window.modelcatApiUrl = (path) => {
                     <input type="file" id="cat-node-binding-file" accept="application/json,.json" hidden>
                     <button type="button" id="cat-node-binding-import" class="quiet-button" data-icon="folder">导入绑定文件</button>
                     <button type="button" id="cat-node-binding-paste-btn" class="quiet-button" data-icon="link">粘贴绑定配置</button>
-                    <button type="button" id="cat-node-binding-unbind" class="quiet-button cat-unbind-button" hidden>解绑节点</button>
+                    <button type="button" id="cat-node-binding-unbind" class="quiet-button cat-unbind-button" hidden>解绑</button>
                 </div>
                 <p id="cat-node-binding-unbind-hint" class="cat-binding-preview-line cat-unbind-hint" role="status" hidden></p>
                 <div id="cat-node-binding-panel" class="cat-binding-inline-panel" hidden>
@@ -920,7 +920,7 @@ window.modelcatApiUrl = (path) => {
                 <div class="net-row">
                     <div>
                         <label for="concurrency">最大并发请求数</label>
-                        <small id="concurrency-hint">控制本机工具与本人私有桥接请求同时转发到上游模型的最大并发数。</small>
+                        <small id="concurrency-hint">控制本机工具与远程访问请求同时转发到上游模型的最大并发数。</small>
                     </div>
                     <div class="resource-stepper" id="concurrency-stepper">
                         <button type="button" data-step="-1" aria-label="减少并发请求数">−</button>
@@ -1671,7 +1671,7 @@ function api(path, body, signal, readResponse) {
 api.put = (path, body, signal) => apiRequest('PUT', path, body, signal);
 api.delete = (path, signal) => apiRequest('DELETE', path, undefined, signal);
 
-const gatewayNames = { unbound: '未绑定', connecting: '连接中', reconnecting: '重连中', online: '已连接', drained: '已停止' };
+const gatewayNames = { unbound: '未开启', connecting: '连接中', reconnecting: '连接中', online: '已连接', drained: '未开启' };
 let runtimeHealth = {};
 let nodeSnapshot = null;
 
@@ -1893,11 +1893,18 @@ function renderOverviewStatusStrip(s, nodeRunning) {
     const bridgePaused = Boolean(s?.config?.private_bridge_paused);
     const bridgeConnCount = Number(s?.private_bridge_enabled_count || 0);
     if (!s) {
-        setOverviewStripCell('#strip-card-remote', '#strip-remote-value', '#strip-remote-sub', 'offline', '暂不可用', '本机模型跨端调用');
+        setOverviewStripCell('#strip-card-remote', '#strip-remote-value', '#strip-remote-sub', 'offline', '暂不可用', '在其他设备调用本机模型');
     } else if (!bound) {
-        setOverviewStripCell('#strip-card-remote', '#strip-remote-value', '#strip-remote-sub', 'idle', '未开启', '本机模型跨端调用');
+        setOverviewStripCell('#strip-card-remote', '#strip-remote-value', '#strip-remote-sub', 'idle', '未开启', '在其他设备调用本机模型');
     } else if (bridgePaused) {
-        setOverviewStripCell('#strip-card-remote', '#strip-remote-value', '#strip-remote-sub', 'paused', '已暂停', '本机模型跨端调用');
+        setOverviewStripCell(
+            '#strip-card-remote',
+            '#strip-remote-value',
+            '#strip-remote-sub',
+            'paused',
+            '已暂停',
+            bridgeConnCount > 0 ? `已保留 ${bridgeConnCount} 个来源的映射` : '在其他设备调用本机模型'
+        );
     } else {
         const gwOnline = s?.runtime?.connection === 'online';
         setOverviewStripCell(
@@ -1905,8 +1912,8 @@ function renderOverviewStatusStrip(s, nodeRunning) {
             '#strip-remote-value',
             '#strip-remote-sub',
             gwOnline ? 'online' : 'pending',
-            gwOnline ? '运行中' : (gatewayNames[s?.runtime?.connection] || '连接中'),
-            bridgeConnCount > 0 ? `${bridgeConnCount} 通道已开启` : '本机模型跨端调用'
+            gwOnline ? '已连接' : (gatewayNames[s?.runtime?.connection] || '连接中'),
+            bridgeConnCount > 0 ? `已映射 ${bridgeConnCount} 个来源` : '尚未映射来源'
         );
     }
 
@@ -1943,7 +1950,7 @@ function renderWorkspaceRuntime() {
             ? '未开启'
             : bridgePaused
                 ? '已暂停'
-                : (s.runtime.connection === 'online' ? '运行中' : (gatewayNames[s.runtime.connection] || '离线'));
+                : (s.runtime.connection === 'online' ? '已连接' : (gatewayNames[s.runtime.connection] || '连接中'));
     const visuals = window.modelcatVisuals;
     const workspaceRunning = runtimeHealth.vm_running ?? (s ? true : null);
     const workspaceState = workspaceRunning == null ? 'idle' : workspaceRunning ? 'online' : 'offline';
@@ -2066,6 +2073,7 @@ async function refresh() {
 
     window.modelcatConnections.sync(s.connections || [], s.records || [], {
         oauthMarketAllowed: false,
+        remoteAccessActive: Boolean(s.binding) && !Boolean(s.config?.private_bridge_paused),
     });
     renderCatLocalBridgeState({
         bound: Boolean(s.binding),
@@ -3968,7 +3976,7 @@ function disarmCatNodeUnbind() {
     const unbindBtn = $('#cat-node-binding-unbind');
     if (unbindBtn) {
         unbindBtn.removeAttribute('data-armed');
-        unbindBtn.textContent = '解绑节点';
+        unbindBtn.textContent = '解绑';
     }
     const hint = $('#cat-node-binding-unbind-hint');
     if (hint) {
@@ -4005,7 +4013,7 @@ function bindingRebindWarning(candidate, currentLocal) {
     const nextGw = String(candidate.gateway_url || '').trim();
     const prevGw = String(currentLocal.bound_gateway_url || '').trim();
     if (nextNodeId !== prevNodeId || nextGw !== prevGw) {
-        return `注意：更换节点将关闭当前 ${count} 个连接的私有桥接开关`;
+        return `注意：更换节点将取消当前 ${count} 个模型来源的映射`;
     }
     return '';
 }
@@ -4029,28 +4037,28 @@ function renderCatLocalBridgeState(local) {
     const enabledCount = catLocalBridgeState.private_bridge_enabled_count;
     if (!bound) {
         if (bridgeToggle) bridgeToggle.checked = false;
-        if (bridgeLabel) bridgeLabel.textContent = '未绑定节点';
-        if (bridgeSummary) bridgeSummary.textContent = '请先在下方导入或粘贴节点绑定证书，再为连接开启私有桥接。';
+        if (bridgeLabel) bridgeLabel.textContent = '未开启';
+        if (bridgeSummary) bridgeSummary.textContent = '请先在下方导入或粘贴节点绑定证书，再为模型来源映射到 CAT。';
     } else if (paused) {
         if (bridgeToggle) bridgeToggle.checked = false;
         if (bridgeLabel) bridgeLabel.textContent = '已暂停';
         if (bridgeSummary) {
             bridgeSummary.textContent = enabledCount > 0
-                ? ('已暂停，待命 ' + enabledCount + ' 个连接的私有桥接')
-                : '私有桥接总开关已暂停。';
+                ? ('已保留 ' + enabledCount + ' 个来源的映射')
+                : '远程访问已暂停。';
         }
     } else if (enabledCount === 0) {
         if (bridgeToggle) bridgeToggle.checked = true;
-        if (bridgeLabel) bridgeLabel.textContent = '就绪（0 个连接）';
-        if (bridgeSummary) bridgeSummary.textContent = '私有桥接总开关已就绪；请在「模型来源」中为需要的来源开启私有桥接。';
+        if (bridgeLabel) bridgeLabel.textContent = '已连接';
+        if (bridgeSummary) bridgeSummary.textContent = '尚未映射来源；请在「模型来源」中点击「映射到 CAT」。';
     } else {
         const bridgedModels = countBridgedModels(nodeSnapshot);
         if (bridgeToggle) bridgeToggle.checked = true;
-        if (bridgeLabel) bridgeLabel.textContent = '运行中（' + enabledCount + ' 个连接）';
+        if (bridgeLabel) bridgeLabel.textContent = '已连接';
         if (bridgeSummary) {
             bridgeSummary.textContent = bridgedModels > 0
-                ? ('已开启 ' + enabledCount + ' 个连接（' + bridgedModels + ' 个模型）的私有桥接，专属端点跨端自用（$0 Token）。')
-                : ('已开启 ' + enabledCount + ' 个连接的私有桥接，专属端点跨端自用（$0 Token）。');
+                ? ('已映射 ' + enabledCount + ' 个来源（' + bridgedModels + ' 个模型）到你的 CAT 账号，不扣 CAT 余额。')
+                : ('已映射 ' + enabledCount + ' 个来源到你的 CAT 账号，不扣 CAT 余额。');
         }
     }
     if (bindStatus) {
@@ -4101,7 +4109,7 @@ function syncCatAccountControlsDisabled() {
         unbindBtn.disabled = !token || catNodeBindingBusy || !bound || active > 0;
         unbindBtn.title = active > 0
             ? '请先等待当前进行中的请求完成后再解绑'
-            : (catNodeUnbindArmed ? '再次点击确认解绑当前节点' : '解除当前节点绑定并断开网关连接');
+            : (catNodeUnbindArmed ? '再次点击确认解绑远程访问' : '解绑远程访问并清除本机绑定');
     }
     const confirmBtn = $('#cat-node-binding-confirm');
     const cancelBtn = $('#cat-node-binding-cancel');
@@ -4154,12 +4162,12 @@ function renderCatAccountSummary(summary) {
         if (optinLink) optinLink.hidden = true;
         if (subhint) {
             subhint.textContent = catLocalBridgeState
-                ? '暂时无法同步 CAT 远程账户余额，本地私有桥接与节点绑定控制仍可正常使用。'
-                : '暂时无法读取 CAT 账户与私有桥接状态，请点击「刷新状态」重试。';
+                ? '暂时无法同步 CAT 远程账户余额，本地远程访问与节点绑定控制仍可正常使用。'
+                : '暂时无法读取 CAT 账户与远程访问状态，请点击「刷新状态」重试。';
         }
         if (portalLink) portalLink.hidden = true;
         if (!catLocalBridgeState) {
-            if (bridgeSummary) bridgeSummary.textContent = '无法读取私有桥接状态';
+            if (bridgeSummary) bridgeSummary.textContent = '无法读取远程访问状态';
             if (bridgeLabel) bridgeLabel.textContent = '未知';
             if (bridgeToggle) bridgeToggle.checked = false;
             if (bindStatus) bindStatus.textContent = '无法读取绑定状态';
@@ -4338,7 +4346,7 @@ $('#cat-private-bridge-toggle')?.addEventListener('change', async event => {
     const nextPaused = !toggle.checked;
     catPrivateBridgeBusy = true;
     syncCatAccountControlsDisabled();
-    setCatAccountStatus(nextPaused ? '正在暂停私有桥接…' : '正在恢复私有桥接…');
+    setCatAccountStatus(nextPaused ? '正在暂停远程访问…' : '正在恢复远程访问…');
     try {
         await api.put('/api/private-bridge/pause', { paused: nextPaused });
         if (catLocalBridgeState) {
@@ -4348,12 +4356,12 @@ $('#cat-private-bridge-toggle')?.addEventListener('change', async event => {
             catAccountSummary = { ...catAccountSummary, private_bridge_paused: nextPaused };
             renderCatAccountSummary(catAccountSummary);
         }
-        setCatAccountStatus(nextPaused ? '✓ 已暂停私有桥接' : '✓ 已开启私有桥接', 'ok');
+        setCatAccountStatus(nextPaused ? '✓ 已暂停远程访问' : '✓ 已恢复远程访问', 'ok');
         if (embedded) parent.postMessage({ type: 'cat-relay-changed', kind: 'bridge' }, '*');
         void refresh().catch(() => {});
         void loadCatAccountSummary();
     } catch (error) {
-        setCatAccountStatus('切换私有桥接失败：' + error.message, 'error');
+        setCatAccountStatus('切换远程访问状态失败：' + error.message, 'error');
         void refresh().catch(() => {});
         void loadCatAccountSummary();
     } finally {
@@ -4505,8 +4513,8 @@ $('#cat-node-binding-unbind')?.addEventListener('click', async () => {
         const bridgeCount = Math.max(Number(catLocalBridgeState?.private_bridge_enabled_count || 0), snapshotCount);
         if (hint) {
             hint.textContent = bridgeCount > 0
-                ? ('解绑将断开网关并关闭 ' + bridgeCount + ' 个连接的私有桥接')
-                : '再次点击将断开网关并清除本机节点绑定证书';
+                ? ('解绑将关闭远程访问，并取消 ' + bridgeCount + ' 个模型来源的映射。')
+                : '解绑将关闭远程访问，并取消已保存的模型来源映射。';
             hint.dataset.tone = 'warn';
             hint.hidden = false;
         }

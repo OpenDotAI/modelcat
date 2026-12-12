@@ -405,6 +405,7 @@ declare const inDesktop: boolean | undefined;
   // State
   let connections: ExtendedConnectionItem[] = [];
   let oauthMarketAllowed = false;
+  let remoteAccessActive: boolean | null = null;
   let source: SourceFilter = 'all';
   let editing = '';
   let drawerCategory: DrawerCategory = 'cat_platform';
@@ -1311,7 +1312,7 @@ declare const inDesktop: boolean | undefined;
         const bridgeEligible = connection.private_bridge_eligible !== false;
         const bridgeOn = Boolean(connection.private_bridge_enabled) && bridgeEligible;
         const bridgeBtn = button(
-          bridgeOn ? '远程已开' : bridgeEligible ? '开放远程' : '远程受限',
+          bridgeOn ? '已映射' : bridgeEligible ? '映射到 CAT' : '不可映射',
           () =>
             void run(bridgeBtn, feedback, async () => {
               if (!api?.put) throw new Error('当前客户端不支持远程访问切换');
@@ -1322,7 +1323,11 @@ declare const inDesktop: boolean | undefined;
               await refreshAsync();
               onCatRelayConfigChangedCb?.({ kind: 'bridge' });
               confirmChange(
-                connection.label + (nextEnabled ? ' 已开启远程访问' : ' 已关闭远程访问')
+                nextEnabled
+                  ? remoteAccessActive === false
+                    ? connection.label + ' 已保存映射，请先开启远程访问'
+                    : connection.label + ' 已映射到你的 CAT 账号'
+                  : connection.label + ' 已取消映射'
               );
             }),
           'link'
@@ -1335,15 +1340,15 @@ declare const inDesktop: boolean | undefined;
           bridgeBtn.disabled = true;
           const tip =
             connection.private_bridge_ineligible_reason ||
-            '此连接指向防回环受限地址，暂不支持开启远程访问';
+            '此来源指向防回环受限地址，暂不支持映射到 CAT';
           bridgeBtn.dataset.tooltip = tip;
-          bridgeBtn.setAttribute('aria-label', '远程受限：' + tip);
+          bridgeBtn.setAttribute('aria-label', '不可映射：' + tip);
         } else {
           const tip = bridgeOn
-            ? '已映射到你的 CAT 账号，可在其他设备通过下方远程调用 ID 使用本连接，不扣余额；点击关闭'
-            : '开启后可在其他设备通过你的 CAT 账号远程调用本连接，不扣余额';
+            ? '已映射到你的 CAT 账号，可在其他设备通过下方远程调用 ID 使用，不扣 CAT 余额；点击取消映射'
+            : '将此来源映射到你的 CAT 账号，在其他设备即可调用（仅限本人账号，本机无需开放公网端口，不扣 CAT 余额）';
           bridgeBtn.dataset.tooltip = tip;
-          bridgeBtn.setAttribute('aria-label', (bridgeOn ? '远程已开：' : '开放远程：') + tip);
+          bridgeBtn.setAttribute('aria-label', (bridgeOn ? '已映射：' : '映射到 CAT：') + tip);
         }
         toolbar.append(bridgeBtn);
       }
@@ -5625,9 +5630,12 @@ declare const inDesktop: boolean | undefined;
     sync(
       items: ConnectionItem[],
       records: RequestRecord[],
-      opts: { oauthMarketAllowed?: boolean } = {}
+      opts: { oauthMarketAllowed?: boolean; remoteAccessActive?: boolean } = {}
     ): void {
       hasSyncedConnections = true;
+      if (typeof opts?.remoteAccessActive === 'boolean') {
+        remoteAccessActive = opts.remoteAccessActive;
+      }
       const nextOauthMarket = Boolean(opts?.oauthMarketAllowed);
       const next = JSON.stringify([nextOauthMarket, items]);
       if (next !== signature) {

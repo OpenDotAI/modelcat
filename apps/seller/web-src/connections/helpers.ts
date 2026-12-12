@@ -79,7 +79,7 @@ export const OFFICIAL_API_PRESETS: Readonly<Record<OfficialApiProvider, Official
     base: 'https://api.openai.com/v1',
     defaultLabel: 'OpenAI 官方 API',
     keyPlaceholder: 'sk-...',
-    hint: 'OpenAI 官方 Responses 端点（https://api.openai.com/v1），接入后支持本机自用与本人私有桥接。',
+    hint: 'OpenAI 官方 Responses 端点（https://api.openai.com/v1），接入后支持本机自用与映射到 CAT。',
   },
   anthropic: {
     provider: 'anthropic',
@@ -88,7 +88,7 @@ export const OFFICIAL_API_PRESETS: Readonly<Record<OfficialApiProvider, Official
     base: 'https://api.anthropic.com/v1',
     defaultLabel: 'Anthropic 官方 API',
     keyPlaceholder: 'sk-ant-...',
-    hint: 'Anthropic 官方 Messages 端点（https://api.anthropic.com/v1），接入后支持本机自用与本人私有桥接。',
+    hint: 'Anthropic 官方 Messages 端点（https://api.anthropic.com/v1），接入后支持本机自用与映射到 CAT。',
   },
   gemini: {
     provider: 'gemini',
@@ -97,7 +97,7 @@ export const OFFICIAL_API_PRESETS: Readonly<Record<OfficialApiProvider, Official
     base: 'https://generativelanguage.googleapis.com',
     defaultLabel: 'Gemini 官方 API',
     keyPlaceholder: 'AIza...',
-    hint: 'Google Gemini 官方端点（https://generativelanguage.googleapis.com），接入后支持本机自用与本人私有桥接。',
+    hint: 'Google Gemini 官方端点（https://generativelanguage.googleapis.com），接入后支持本机自用与映射到 CAT。',
   },
 };
 
@@ -662,7 +662,7 @@ export function connectionScopeInfo(
     return {
       label: '官方 API',
       scope: 'local-only',
-      title: '官方 API Key 连接，支持本机调用与本人私有桥接自用',
+      title: '官方 API Key 连接，支持本机调用与映射到 CAT 自用',
     };
   }
   return {
@@ -670,8 +670,8 @@ export function connectionScopeInfo(
     scope: 'local-only',
     title:
       kind === 'oauth_codex' || kind === 'oauth_antigravity' || kind === 'oauth_claude'
-        ? '个人订阅账号，支持本机调用、CAT 固定出口 IP 与本人私有桥接'
-        : '本地模型或自定义兼容端点，支持本机调用与本人私有桥接',
+        ? '个人订阅账号，支持本机调用、CAT 固定出口 IP 与映射到 CAT'
+        : '本地模型或自定义兼容端点，支持本机调用与映射到 CAT',
   };
 }
 

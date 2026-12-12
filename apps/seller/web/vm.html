@@ -36,7 +36,7 @@
     <div class="entry-visual">
         <div class="brand"><img src="modelcat.svg" width="38" height="38" alt="">ModelCat</div>
         <div class="topology" data-topology="intro" data-logo="modelcat.svg" role="img"
-             aria-label="接入云端与本地模型供个人自用，并支持 CAT 固定出口 IP 与跨端私有桥接。"></div>
+             aria-label="接入云端与本地模型供个人自用，并支持 CAT 固定出口 IP 与远程访问本机模型。"></div>
     </div>
     <div id="platform" class="entry-content" hidden>
         <h1 id="login-title" tabindex="-1">登录 ModelCat</h1>
@@ -199,12 +199,12 @@
         <div class="section-toolbar settings-section-toolbar">
             <div class="settings-title-group">
                 <h2 class="section-title settings-section-title" id="host-cat-bridge-title">远程访问本机模型</h2>
-                <output id="host-remote-access-badge" class="egress-seat-pill remote-status-pill" data-tone="idle">未绑定 CAT</output>
+                <output id="host-remote-access-badge" class="egress-seat-pill remote-status-pill" data-tone="idle">未开启</output>
             </div>
         </div>
 
         <div id="host-remote-state-unbound-cat" class="remote-state-block">
-            <p class="remote-state-desc">绑定 CAT 账号后，可一键将本机模型映射到你的 CAT 账号，在其他设备远程调用（不扣余额）</p>
+            <p class="remote-state-desc">绑定 CAT 账号后，可将本机模型映射到你的 CAT 账号，在其他设备远程调用（不扣 CAT 余额）</p>
             <div class="remote-state-actions">
                 <button type="button" id="host-remote-go-bind-cat" class="primary">前往绑定 CAT 账号</button>
             </div>
@@ -215,7 +215,7 @@
             <div class="remote-state-actions">
                 <button type="button" id="host-remote-quick-bind" class="primary remote-quick-bind-btn" disabled>
                     <span class="remote-btn-spinner" aria-hidden="true"></span>
-                    <span class="btn-label">一键开启远程访问</span>
+                    <span class="btn-label">开启远程访问</span>
                 </button>
             </div>
         </div>
@@ -224,12 +224,12 @@
             <div class="remote-active-row">
                 <div class="remote-active-meta">
                     <span id="host-remote-device-name" class="remote-meta-device">本机设备</span>
-                    <span id="host-remote-mapped-count" class="remote-meta-count">尚未映射本机模型</span>
-                    <button type="button" id="host-remote-open-models" class="egress-inline-link remote-inline-link" hidden>前往模型来源开启 ›</button>
+                    <span id="host-remote-mapped-count" class="remote-meta-count">尚未映射来源</span>
+                    <button type="button" id="host-remote-open-models" class="egress-inline-link remote-inline-link" hidden>前往模型来源映射 ›</button>
                 </div>
                 <div class="remote-active-actions">
                     <button type="button" id="host-remote-pause-btn" class="quiet-button" disabled>暂停</button>
-                    <button type="button" id="host-node-binding-unbind" class="quiet-button cat-unbind-button" disabled>断开</button>
+                    <button type="button" id="host-node-binding-unbind" class="quiet-button cat-unbind-button" disabled>解绑</button>
                 </div>
             </div>
             <p id="host-node-binding-unbind-hint" class="cat-binding-preview-line cat-unbind-hint" role="status" hidden></p>
@@ -264,7 +264,7 @@
             </div>
             <a id="host-remote-cat-private-link" class="cat-portal-link" href="https://token.opendot.pro/market?view=buyer&tab=private" target="_blank" rel="noopener noreferrer">在 CAT 自用模型页查看 ↗</a>
         </div>
-        <p class="remote-usage-guide">在其他设备打开对应模型的原生客户端（如 Gemini 用 Gemini CLI，Claude 用 Claude Code，OpenAI 用 Codex），填入下方接口地址与 CAT API Key，选择 <code>my/</code> 前缀模型即可远程调用本机算力（不扣 CAT 余额，请勿跨客户端混用模型以免触发风控）。</p>
+        <p class="remote-usage-guide">在其他设备打开对应模型的原生客户端（如 Gemini 用 Gemini CLI，Claude 用 Claude Code，OpenAI 用 Codex），填入下方接口地址与 CAT API Key，选择 <code>my/</code> 前缀模型即可调用本机模型（不扣 CAT 余额，仅限你的 CAT 账号调用，本机无需开放公网端口，请保持本机 ModelCat 在线；请勿跨客户端混用模型以免触发风控）。</p>
         <div class="remote-usage-rows">
             <div class="remote-usage-kv">
                 <span class="remote-usage-label">推荐客户端</span>
