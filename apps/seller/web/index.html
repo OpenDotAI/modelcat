@@ -2120,9 +2120,11 @@ async function refresh() {
         renderProxyMode();
     }
 
+    window.modelcatNonChatFilters = s.non_chat_filters ?? null;
     window.modelcatConnections.sync(s.connections || [], s.records || [], {
         oauthMarketAllowed: false,
         remoteAccessActive: Boolean(s.binding) && !Boolean(s.config?.private_bridge_paused),
+        nonChatFilters: s.non_chat_filters ?? null,
     });
     if (!embedded) {
         renderCatLocalBridgeState({

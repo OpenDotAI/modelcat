@@ -649,7 +649,7 @@ async fn status(State(app): State<Arc<App>>) -> Response {
     let saved_connections = connections::saved().unwrap_or_default();
     let connections =
         connections::views_for_app_with_entries(&app, &cfg, &saved_connections, None).await;
-    let pricing = {
+    let (pricing, non_chat_filters) = {
         let catalog = app.pricing.read().await;
         let connection_names = connections
             .iter()
@@ -657,7 +657,7 @@ async fn status(State(app): State<Arc<App>>) -> Response {
             .filter_map(|c| c["models"].as_array()).flatten().filter_map(|m| m["name"].as_str());
         let names = connection_names.chain(accounts.iter().flat_map(|a| a.models.iter().map(String::as_str)))
             .chain(claude["models"].as_array().into_iter().flatten().filter_map(Value::as_str));
-        catalog.view(names)
+        (catalog.view(names), catalog.non_chat_filters.clone())
     };
     let oauth_market_allowed = app.oauth_market_allowed();
     let local_only_oauth_count = connections
@@ -727,7 +727,7 @@ async fn status(State(app): State<Arc<App>>) -> Response {
     let private_bridge_enabled_count =
         connections::private_bridge_enabled_count_from_entries(&app, &cfg, &saved_connections)
             .await;
-    Json(json!({"version":env!("CARGO_PKG_VERSION"),"scoped_route_prefixes":true,"auto_route_prefix":true,"runtime":app.runtime.read().await.clone(),"config":cfg,"accounts":accounts,"account_status":pool,"records":records,"binding":binding.map(|b|json!({"gateway_url":b.gateway_url,"node_id":b.node_id,"node_name":b.node_name,"currency":b.currency})),"available_models":available_models,"local_models":local_models,"local_aliases":local_aliases,"connections":connections,"quote_candidates":candidates,"oauth_market_allowed":oauth_market_allowed,"local_only_oauth_count":local_only_oauth_count,"reference_prices":pricing,"ollama_models":ollama_models,"claude_api":claude,"vm_workspace":workspace,"oauth_preview":workspace&&cfg!(feature="oauth-preview"),"warmup_status":warmup_status,"quota_guard":quota_guard,"private_bridge_enabled_count":private_bridge_enabled_count})).into_response()
+    Json(json!({"version":env!("CARGO_PKG_VERSION"),"scoped_route_prefixes":true,"auto_route_prefix":true,"runtime":app.runtime.read().await.clone(),"config":cfg,"accounts":accounts,"account_status":pool,"records":records,"binding":binding.map(|b|json!({"gateway_url":b.gateway_url,"node_id":b.node_id,"node_name":b.node_name,"currency":b.currency})),"available_models":available_models,"local_models":local_models,"local_aliases":local_aliases,"connections":connections,"quote_candidates":candidates,"oauth_market_allowed":oauth_market_allowed,"local_only_oauth_count":local_only_oauth_count,"reference_prices":pricing,"non_chat_filters":non_chat_filters,"ollama_models":ollama_models,"claude_api":claude,"vm_workspace":workspace,"oauth_preview":workspace&&cfg!(feature="oauth-preview"),"warmup_status":warmup_status,"quota_guard":quota_guard,"private_bridge_enabled_count":private_bridge_enabled_count})).into_response()
 }
 async fn config(State(app): State<Arc<App>>) -> Response {
     Json(json!(app.config.read().await.clone())).into_response()

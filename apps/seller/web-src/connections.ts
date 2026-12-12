@@ -5,6 +5,7 @@ import type {
   DrawerController,
   DrawerHooks,
   ModelChoice,
+  NonChatModelFilters,
   RequestRecord,
 } from './types';
 
@@ -98,6 +99,7 @@ import {
   resolveLocalClientGuide,
   resolveProviderBrand,
   safeHttpOrigin,
+  setActiveNonChatFilters,
   sourceFilterForConnection,
   summarizeConnectionQuota,
   testStatusMeta,
@@ -5126,10 +5128,12 @@ declare const inDesktop: boolean | undefined;
   // =========================================================================
   const TRIAL_LAST_MODEL_KEY = 'modelcat.trial.lastModel';
   const CLIENT_CONNECT_LAST_MODEL_PREFIX = 'modelcat.clientConnect.lastModel.';
+  let rawLocalModels: string[] = [];
   let localModels: string[] = [];
   let localAliases: Record<string, string> = {};
   let scopedRoutePrefixes = true;
   let trialSelectedModel = '';
+  let nonChatFilterSignature = '';
 
   function readStorageItem(key: string): string {
     try {
@@ -6247,18 +6251,21 @@ declare const inDesktop: boolean | undefined;
     if (stopTrialBtn) stopTrialBtn.hidden = !testing;
   }
 
+  function rebuildLocalModels(): void {
+    localModels = rawLocalModels.filter((id) => {
+      if (!id) return false;
+      const choice = choiceForModel(id);
+      return !isNonChatUtilityModel(id) && !isNonChatUtilityModel(choice?.rawName || '');
+    });
+  }
+
   function syncLocalCatalog(
     models: string[],
     aliases: Record<string, string> = {},
     opts: { scopedRoutePrefixes?: boolean } = {}
   ): void {
-    localModels = Array.isArray(models)
-      ? models.filter((id) => {
-          if (!id) return false;
-          const choice = choiceForModel(id);
-          return !isNonChatUtilityModel(id) && !isNonChatUtilityModel(choice?.rawName || '');
-        })
-      : [];
+    rawLocalModels = Array.isArray(models) ? models.filter(Boolean) : [];
+    rebuildLocalModels();
     localAliases = aliases && typeof aliases === 'object' ? aliases : {};
     if (typeof opts?.scopedRoutePrefixes === 'boolean') {
       scopedRoutePrefixes = opts.scopedRoutePrefixes;
@@ -6503,9 +6510,19 @@ declare const inDesktop: boolean | undefined;
     sync(
       items: ConnectionItem[],
       records: RequestRecord[],
-      opts: { oauthMarketAllowed?: boolean; remoteAccessActive?: boolean } = {}
+      opts: {
+        oauthMarketAllowed?: boolean;
+        remoteAccessActive?: boolean;
+        nonChatFilters?: NonChatModelFilters | null;
+      } = {}
     ): void {
       hasSyncedConnections = true;
+      if (opts && Object.prototype.hasOwnProperty.call(opts, 'nonChatFilters')) {
+        setActiveNonChatFilters(opts.nonChatFilters);
+      }
+      const nextFilterSig = JSON.stringify(window.modelcatNonChatFilters ?? null);
+      const nonChatFiltersChanged = nextFilterSig !== nonChatFilterSignature;
+      nonChatFilterSignature = nextFilterSig;
       if (typeof opts?.remoteAccessActive === 'boolean') {
         remoteAccessActive = opts.remoteAccessActive;
       }
@@ -6523,6 +6540,11 @@ declare const inDesktop: boolean | undefined;
           if (clientConnectDrawer.open) renderClientConnectDrawer();
           signature = next;
         }
+      }
+      if (nonChatFiltersChanged && rawLocalModels.length > 0) {
+        rebuildLocalModels();
+        updateTrialModel();
+        if (clientConnectDrawer.open) renderClientConnectDrawer();
       }
       latest = records as ExtendedRequestRecord[];
       updateModelResults();

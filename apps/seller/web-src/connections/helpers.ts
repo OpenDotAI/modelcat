@@ -1,6 +1,6 @@
 // Pure helpers, constants, formatters, predicates, and stream parser for Connections.
 
-import type { ModelChoice } from '../types';
+import type { ModelChoice, NonChatModelFilters } from '../types';
 import type {
   ApiError,
   CatAccountSummary,
@@ -321,53 +321,122 @@ export function stripModelRoutePrefixes(raw: string): string {
   return clean.trim();
 }
 
-export function isNonChatUtilityModel(rawModelId: string): boolean {
+interface NormalizedNonChatModelFilters {
+  readonly exact: readonly string[];
+  readonly prefixes: readonly string[];
+  readonly substrings: readonly string[];
+  readonly suffixes: readonly string[];
+}
+
+// Minimal compact offline fallback used ONLY before CAT SSOT `non_chat_filters`
+// has been synced from `/api/status` (CAT `/market/api/pricing` is the SSOT).
+const OFFLINE_FALLBACK_FILTERS: NormalizedNonChatModelFilters = {
+  exact: ['imagen', 'veo', 'sora'],
+  prefixes: ['tab_', 'imagen-', 'veo-', 'sora-', 'lyria-', 'tts-', 'dall-e'],
+  substrings: ['nano-banana', '-image-', '-tts', 'whisper', 'embedding', 'moderation'],
+  suffixes: ['-image'],
+};
+
+const MAX_NON_CHAT_PATTERNS_PER_KIND = 256;
+const MAX_NON_CHAT_PATTERN_LEN = 128;
+
+function sanitizeNonChatPatternList(values: unknown): string[] {
+  if (!Array.isArray(values)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of values) {
+    if (typeof raw !== 'string') continue;
+    const clean = raw.trim().toLowerCase();
+    if (!clean || clean.length > MAX_NON_CHAT_PATTERN_LEN || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= MAX_NON_CHAT_PATTERNS_PER_KIND) break;
+  }
+  return out;
+}
+
+function normalizeNonChatFilters(
+  filters: NonChatModelFilters | null | undefined
+): NormalizedNonChatModelFilters | null {
+  if (!filters || typeof filters !== 'object') return null;
+  const normalized: NormalizedNonChatModelFilters = {
+    exact: sanitizeNonChatPatternList(filters.exact),
+    prefixes: sanitizeNonChatPatternList(filters.prefixes),
+    substrings: sanitizeNonChatPatternList(filters.substrings),
+    suffixes: sanitizeNonChatPatternList(filters.suffixes),
+  };
+  if (
+    normalized.exact.length === 0 &&
+    normalized.prefixes.length === 0 &&
+    normalized.substrings.length === 0 &&
+    normalized.suffixes.length === 0
+  ) {
+    return null;
+  }
+  return normalized;
+}
+
+let activeNonChatFilters: NormalizedNonChatModelFilters | null = null;
+let cachedWindowRaw: NonChatModelFilters | null | undefined = undefined;
+let cachedWindowNormalized: NormalizedNonChatModelFilters | null = null;
+
+function readSharedWindowNonChatFilters(): NormalizedNonChatModelFilters | null | undefined {
+  if (typeof window === 'undefined') return undefined;
+  const raw = window.modelcatNonChatFilters;
+  if (raw === undefined) return undefined;
+  if (raw !== cachedWindowRaw) {
+    cachedWindowRaw = raw;
+    cachedWindowNormalized = normalizeNonChatFilters(raw);
+  }
+  return cachedWindowNormalized;
+}
+
+export function setActiveNonChatFilters(
+  filters: NonChatModelFilters | null | undefined
+): void {
+  const normalized = normalizeNonChatFilters(filters);
+  activeNonChatFilters = normalized;
+  if (typeof window !== 'undefined') {
+    const sharedValue: NonChatModelFilters | null = normalized
+      ? {
+          exact: [...normalized.exact],
+          prefixes: [...normalized.prefixes],
+          substrings: [...normalized.substrings],
+          suffixes: [...normalized.suffixes],
+        }
+      : null;
+    window.modelcatNonChatFilters = sharedValue;
+    cachedWindowRaw = sharedValue;
+    cachedWindowNormalized = normalized;
+  }
+}
+
+function resolveEffectiveNonChatFilters(
+  explicit?: NonChatModelFilters | null
+): NormalizedNonChatModelFilters {
+  if (explicit !== undefined) {
+    return normalizeNonChatFilters(explicit) ?? OFFLINE_FALLBACK_FILTERS;
+  }
+  const shared = readSharedWindowNonChatFilters();
+  if (shared !== undefined) {
+    return shared ?? OFFLINE_FALLBACK_FILTERS;
+  }
+  return activeNonChatFilters ?? OFFLINE_FALLBACK_FILTERS;
+}
+
+export function isNonChatUtilityModel(
+  rawModelId: string,
+  filters?: NonChatModelFilters | null
+): boolean {
   const lower = stripModelRoutePrefixes(rawModelId).toLowerCase();
   if (!lower) return false;
-  if (lower.startsWith('tab_')) return true;
-  if (lower.includes('nano-banana')) return true;
-  if (
-    lower.endsWith('-image') ||
-    lower.includes('-image-') ||
-    lower.startsWith('imagen-') ||
-    lower === 'imagen' ||
-    lower.startsWith('dall-e') ||
-    lower.startsWith('veo-') ||
-    lower.startsWith('sora-') ||
-    lower.startsWith('lyria-') ||
-    lower.startsWith('gpt-realtime') ||
-    lower.startsWith('gpt-image') ||
-    lower.startsWith('chatgpt-image-') ||
-    lower.startsWith('gpt-audio')
-  ) {
-    return true;
-  }
-  if (
-    lower.includes('-tts') ||
-    lower.startsWith('tts-') ||
-    lower.includes('-audio') ||
-    lower.includes('-realtime') ||
-    lower.includes('whisper') ||
-    lower.includes('embedding') ||
-    lower.includes('moderation') ||
-    lower.includes('-transcribe') ||
-    lower.includes('deep-research') ||
-    lower.includes('-robotics-') ||
-    lower.includes('-omni-') ||
-    lower.includes('-live-') ||
-    lower.includes('-healthcare') ||
-    lower.includes('-law-') ||
-    lower.includes('-search-preview') ||
-    lower.includes('babbage') ||
-    lower.includes('davinci') ||
-    lower.endsWith('-live') ||
-    lower.endsWith('-law') ||
-    lower.endsWith('-transcribe') ||
-    lower.endsWith('-robotics')
-  ) {
-    return true;
-  }
-  return false;
+  const rules = resolveEffectiveNonChatFilters(filters);
+  return (
+    rules.exact.some((pattern) => lower === pattern) ||
+    rules.prefixes.some((pattern) => lower.startsWith(pattern)) ||
+    rules.substrings.some((pattern) => lower.includes(pattern)) ||
+    rules.suffixes.some((pattern) => lower.endsWith(pattern))
+  );
 }
 
 interface ModelRankInfo {

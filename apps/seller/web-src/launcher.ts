@@ -10,6 +10,7 @@ import type {
 import {
     compareModelsByPriority,
     isNonChatUtilityModel,
+    setActiveNonChatFilters,
     stripModelRoutePrefixes,
 } from './connections/helpers';
 
@@ -2850,6 +2851,9 @@ function initLauncher(): void {
         const wasRemote = isRemoteTarget();
         const nextSnapshot = snapshot as LauncherSnapshot;
         latestSnapshot = nextSnapshot;
+        if (nextSnapshot && Object.prototype.hasOwnProperty.call(nextSnapshot, 'non_chat_filters')) {
+            setActiveNonChatFilters(nextSnapshot.non_chat_filters);
+        }
         if (!smartDefaultApplied && !userPickedTool && nextSnapshot) {
             const strictlyHealthyTool = VALID_TOOLS.find(tool => computeToolStats(nextSnapshot, tool).healthy > 0);
             const readyTool = strictlyHealthyTool || VALID_TOOLS.find(tool => {

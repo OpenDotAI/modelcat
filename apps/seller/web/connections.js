@@ -235,18 +235,84 @@
     clean = clean.replace(/^(?:my|pool|models)\//i, "");
     return clean.trim();
   }
-  function isNonChatUtilityModel(rawModelId) {
+  var OFFLINE_FALLBACK_FILTERS = {
+    exact: ["imagen", "veo", "sora"],
+    prefixes: ["tab_", "imagen-", "veo-", "sora-", "lyria-", "tts-", "dall-e"],
+    substrings: ["nano-banana", "-image-", "-tts", "whisper", "embedding", "moderation"],
+    suffixes: ["-image"]
+  };
+  var MAX_NON_CHAT_PATTERNS_PER_KIND = 256;
+  var MAX_NON_CHAT_PATTERN_LEN = 128;
+  function sanitizeNonChatPatternList(values) {
+    if (!Array.isArray(values)) return [];
+    const out = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const raw of values) {
+      if (typeof raw !== "string") continue;
+      const clean = raw.trim().toLowerCase();
+      if (!clean || clean.length > MAX_NON_CHAT_PATTERN_LEN || seen.has(clean)) continue;
+      seen.add(clean);
+      out.push(clean);
+      if (out.length >= MAX_NON_CHAT_PATTERNS_PER_KIND) break;
+    }
+    return out;
+  }
+  function normalizeNonChatFilters(filters) {
+    if (!filters || typeof filters !== "object") return null;
+    const normalized = {
+      exact: sanitizeNonChatPatternList(filters.exact),
+      prefixes: sanitizeNonChatPatternList(filters.prefixes),
+      substrings: sanitizeNonChatPatternList(filters.substrings),
+      suffixes: sanitizeNonChatPatternList(filters.suffixes)
+    };
+    if (normalized.exact.length === 0 && normalized.prefixes.length === 0 && normalized.substrings.length === 0 && normalized.suffixes.length === 0) {
+      return null;
+    }
+    return normalized;
+  }
+  var activeNonChatFilters = null;
+  var cachedWindowRaw = void 0;
+  var cachedWindowNormalized = null;
+  function readSharedWindowNonChatFilters() {
+    if (typeof window === "undefined") return void 0;
+    const raw = window.modelcatNonChatFilters;
+    if (raw === void 0) return void 0;
+    if (raw !== cachedWindowRaw) {
+      cachedWindowRaw = raw;
+      cachedWindowNormalized = normalizeNonChatFilters(raw);
+    }
+    return cachedWindowNormalized;
+  }
+  function setActiveNonChatFilters(filters) {
+    const normalized = normalizeNonChatFilters(filters);
+    activeNonChatFilters = normalized;
+    if (typeof window !== "undefined") {
+      const sharedValue = normalized ? {
+        exact: [...normalized.exact],
+        prefixes: [...normalized.prefixes],
+        substrings: [...normalized.substrings],
+        suffixes: [...normalized.suffixes]
+      } : null;
+      window.modelcatNonChatFilters = sharedValue;
+      cachedWindowRaw = sharedValue;
+      cachedWindowNormalized = normalized;
+    }
+  }
+  function resolveEffectiveNonChatFilters(explicit) {
+    if (explicit !== void 0) {
+      return normalizeNonChatFilters(explicit) ?? OFFLINE_FALLBACK_FILTERS;
+    }
+    const shared = readSharedWindowNonChatFilters();
+    if (shared !== void 0) {
+      return shared ?? OFFLINE_FALLBACK_FILTERS;
+    }
+    return activeNonChatFilters ?? OFFLINE_FALLBACK_FILTERS;
+  }
+  function isNonChatUtilityModel(rawModelId, filters) {
     const lower = stripModelRoutePrefixes(rawModelId).toLowerCase();
     if (!lower) return false;
-    if (lower.startsWith("tab_")) return true;
-    if (lower.includes("nano-banana")) return true;
-    if (lower.endsWith("-image") || lower.includes("-image-") || lower.startsWith("imagen-") || lower === "imagen" || lower.startsWith("dall-e") || lower.startsWith("veo-") || lower.startsWith("sora-") || lower.startsWith("lyria-") || lower.startsWith("gpt-realtime") || lower.startsWith("gpt-image") || lower.startsWith("chatgpt-image-") || lower.startsWith("gpt-audio")) {
-      return true;
-    }
-    if (lower.includes("-tts") || lower.startsWith("tts-") || lower.includes("-audio") || lower.includes("-realtime") || lower.includes("whisper") || lower.includes("embedding") || lower.includes("moderation") || lower.includes("-transcribe") || lower.includes("deep-research") || lower.includes("-robotics-") || lower.includes("-omni-") || lower.includes("-live-") || lower.includes("-healthcare") || lower.includes("-law-") || lower.includes("-search-preview") || lower.includes("babbage") || lower.includes("davinci") || lower.endsWith("-live") || lower.endsWith("-law") || lower.endsWith("-transcribe") || lower.endsWith("-robotics")) {
-      return true;
-    }
-    return false;
+    const rules = resolveEffectiveNonChatFilters(filters);
+    return rules.exact.some((pattern) => lower === pattern) || rules.prefixes.some((pattern) => lower.startsWith(pattern)) || rules.substrings.some((pattern) => lower.includes(pattern)) || rules.suffixes.some((pattern) => lower.endsWith(pattern));
   }
   function parseVersionNumber(majorStr, minorStr) {
     const major = Number.parseInt(majorStr, 10);
@@ -5365,10 +5431,12 @@
     };
     const TRIAL_LAST_MODEL_KEY = "modelcat.trial.lastModel";
     const CLIENT_CONNECT_LAST_MODEL_PREFIX = "modelcat.clientConnect.lastModel.";
+    let rawLocalModels = [];
     let localModels = [];
     let localAliases = {};
     let scopedRoutePrefixes = true;
     let trialSelectedModel = "";
+    let nonChatFilterSignature = "";
     function readStorageItem(key) {
       try {
         return localStorage.getItem(key) || "";
@@ -6356,12 +6424,16 @@
       send.disabled = !available || !promptField.value.trim() || testing;
       if (stopTrialBtn) stopTrialBtn.hidden = !testing;
     }
-    function syncLocalCatalog(models, aliases = {}, opts = {}) {
-      localModels = Array.isArray(models) ? models.filter((id) => {
+    function rebuildLocalModels() {
+      localModels = rawLocalModels.filter((id) => {
         if (!id) return false;
         const choice = choiceForModel(id);
         return !isNonChatUtilityModel(id) && !isNonChatUtilityModel(choice?.rawName || "");
-      }) : [];
+      });
+    }
+    function syncLocalCatalog(models, aliases = {}, opts = {}) {
+      rawLocalModels = Array.isArray(models) ? models.filter(Boolean) : [];
+      rebuildLocalModels();
       localAliases = aliases && typeof aliases === "object" ? aliases : {};
       if (typeof opts?.scopedRoutePrefixes === "boolean") {
         scopedRoutePrefixes = opts.scopedRoutePrefixes;
@@ -6578,6 +6650,12 @@
       },
       sync(items, records, opts = {}) {
         hasSyncedConnections = true;
+        if (opts && Object.prototype.hasOwnProperty.call(opts, "nonChatFilters")) {
+          setActiveNonChatFilters(opts.nonChatFilters);
+        }
+        const nextFilterSig = JSON.stringify(window.modelcatNonChatFilters ?? null);
+        const nonChatFiltersChanged = nextFilterSig !== nonChatFilterSignature;
+        nonChatFilterSignature = nextFilterSig;
         if (typeof opts?.remoteAccessActive === "boolean") {
           remoteAccessActive = opts.remoteAccessActive;
         }
@@ -6595,6 +6673,11 @@
             if (clientConnectDrawer.open) renderClientConnectDrawer();
             signature = next;
           }
+        }
+        if (nonChatFiltersChanged && rawLocalModels.length > 0) {
+          rebuildLocalModels();
+          updateTrialModel();
+          if (clientConnectDrawer.open) renderClientConnectDrawer();
         }
         latest = records;
         updateModelResults();

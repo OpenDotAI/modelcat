@@ -12834,13 +12834,18 @@ fn launcher_searchable_model_picker_filters_utility_models_and_deduplicates_grou
     );
 
     // 2. Non-chat & IDE-internal utility models are filtered in both Launcher and Trial/Client-Connect pickers
+    assert!(
+        index_html.contains("window.modelcatNonChatFilters = s.non_chat_filters ?? null;"),
+        "index.html must propagate CAT SSOT non_chat_filters onto window.modelcatNonChatFilters before syncing pickers"
+    );
     for (name, js) in [("launcher.js", launcher_js), ("connections.js", connections_js)] {
         assert!(
             js.contains("isNonChatUtilityModel")
+                && js.contains("modelcatNonChatFilters")
                 && js.contains("tab_")
                 && js.contains("nano-banana")
                 && js.contains("compareModelsByPriority"),
-            "{name} must filter non-chat utility models and sort newest/flagship models first"
+            "{name} must consume shared window.modelcatNonChatFilters SSOT, keep offline fallback, and sort newest/flagship models first"
         );
     }
 
@@ -12862,4 +12867,87 @@ fn launcher_searchable_model_picker_filters_utility_models_and_deduplicates_grou
             && workspace_css.contains(".launcher-model-badge[data-tone=\"paid\"]"),
         "workspace.css must style #launcher-model-picker with 36px trigger, badges, and upward flip"
     );
+}
+
+#[test]
+fn status_api_exposes_non_chat_filters_from_pricing_catalog() {
+    crate::testenv::with_temp_data_dir("modelcat-nonchat-status", || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            use axum::{
+                body::{to_bytes, Body},
+                http::{Request, StatusCode},
+            };
+            use tower::ServiceExt;
+
+            let app = App::open().await.unwrap();
+            let router = crate::control::router(app.clone());
+
+            let resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/status")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let initial: serde_json::Value = serde_json::from_slice(
+                &to_bytes(resp.into_body(), 1024 * 1024).await.unwrap(),
+            )
+            .unwrap();
+            assert!(initial.get("non_chat_filters").is_some());
+            assert!(initial["non_chat_filters"].is_null());
+
+            let pricing_json = serde_json::to_vec(&json!({
+                "currency": "USD",
+                "non_chat_filters": {
+                    "exact": ["imagen", "veo"],
+                    "prefixes": ["tab_", "lyria-"],
+                    "substrings": ["-transcribe", "deep-research"],
+                    "suffixes": ["-image", "-live"]
+                },
+                "models": [
+                    {
+                        "model": "gemini-4-neon",
+                        "official": {
+                            "provider": "google",
+                            "input_micros_per_m": 3000000,
+                            "output_micros_per_m": 15000000
+                        }
+                    }
+                ]
+            }))
+            .unwrap();
+            let catalog = crate::pricing::Catalog::parse_cat_pricing(&pricing_json).unwrap();
+            *app.pricing.write().await = catalog;
+
+            let resp2 = router
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/status")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp2.status(), StatusCode::OK);
+            let hydrated: serde_json::Value = serde_json::from_slice(
+                &to_bytes(resp2.into_body(), 1024 * 1024).await.unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                hydrated["non_chat_filters"],
+                json!({
+                    "exact": ["imagen", "veo"],
+                    "prefixes": ["tab_", "lyria-"],
+                    "substrings": ["-transcribe", "deep-research"],
+                    "suffixes": ["-image", "-live"]
+                })
+            );
+        });
+    });
 }
