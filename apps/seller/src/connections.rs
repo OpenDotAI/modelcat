@@ -462,6 +462,7 @@ pub(crate) fn cat_platform_quick_bind_client(origin: &str) -> Result<Client> {
 pub(crate) struct CatPlatformRemoteSummary {
     pub(crate) display_name: Option<String>,
     pub(crate) balance_ok: bool,
+    pub(crate) balance_auth_failed: bool,
     pub(crate) balance_usd: Option<f64>,
     pub(crate) remaining_usd: Option<f64>,
     pub(crate) used_usd: Option<f64>,
@@ -611,6 +612,82 @@ pub(crate) fn parse_cat_platform_remote_summary(
     summary
 }
 
+async fn fetch_cat_json_with_retry(
+    http: &Client,
+    url: &str,
+    api_key: &str,
+    max_bytes: usize,
+) -> (Option<Value>, bool) {
+    const MAX_ATTEMPTS: usize = 2;
+    for attempt in 1..=MAX_ATTEMPTS {
+        let resp = match http
+            .get(url)
+            .bearer_auth(api_key)
+            .header(header::USER_AGENT, "ModelCat/0.2")
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                if attempt < MAX_ATTEMPTS {
+                    tracing::warn!(
+                        url = %url,
+                        attempt,
+                        error = %err,
+                        "CAT summary request transport error; retrying"
+                    );
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    continue;
+                }
+                tracing::warn!(
+                    url = %url,
+                    attempt,
+                    error = %err,
+                    "CAT summary request failed after retry"
+                );
+                return (None, false);
+            }
+        };
+
+        let status = resp.status();
+        if status.is_success() {
+            let parsed = read_bounded_json_response(resp, max_bytes).await;
+            if parsed.is_none() {
+                tracing::warn!(
+                    url = %url,
+                    attempt,
+                    "CAT summary response body unreadable or invalid JSON"
+                );
+            }
+            return (parsed, false);
+        }
+
+        let retryable = status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
+        let auth_failed = status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN;
+        if retryable && attempt < MAX_ATTEMPTS {
+            tracing::warn!(
+                url = %url,
+                attempt,
+                status = status.as_u16(),
+                "CAT summary request returned retryable HTTP status; retrying"
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            continue;
+        }
+
+        tracing::warn!(
+            url = %url,
+            attempt,
+            status = status.as_u16(),
+            retryable,
+            "CAT summary request failed"
+        );
+        return (None, auth_failed);
+    }
+    (None, false)
+}
+
 pub(crate) async fn fetch_cat_platform_remote_summary(
     origin: &str,
     api_key: &str,
@@ -621,34 +698,17 @@ pub(crate) async fn fetch_cat_platform_remote_summary(
     let balance_url = format!("{normalized_origin}/market/api/balance");
     let models_url = format!("{normalized_origin}/market/api/buyer/models");
 
-    let balance_fut = async {
-        let resp = http
-            .get(&balance_url)
-            .bearer_auth(api_key)
-            .header(header::USER_AGENT, "ModelCat/0.2")
-            .timeout(Duration::from_secs(8))
-            .send()
-            .await
-            .ok()?;
-        read_bounded_json_response(resp, 256 * 1024).await
-    };
-    let models_fut = async {
-        let resp = http
-            .get(&models_url)
-            .bearer_auth(api_key)
-            .header(header::USER_AGENT, "ModelCat/0.2")
-            .timeout(Duration::from_secs(8))
-            .send()
-            .await
-            .ok()?;
-        read_bounded_json_response(resp, MAX_CATALOG_BYTES).await
-    };
+    let ((balance_json, balance_auth_failed), (models_json, _models_auth_failed)) = tokio::join!(
+        fetch_cat_json_with_retry(&http, &balance_url, api_key, 256 * 1024),
+        fetch_cat_json_with_retry(&http, &models_url, api_key, MAX_CATALOG_BYTES),
+    );
 
-    let (balance_json, models_json) = tokio::join!(balance_fut, models_fut);
-    Ok(parse_cat_platform_remote_summary(
+    let mut summary = parse_cat_platform_remote_summary(
         balance_json.as_ref(),
         models_json.as_ref(),
-    ))
+    );
+    summary.balance_auth_failed = balance_auth_failed;
+    Ok(summary)
 }
 
 pub(crate) async fn sync_global_cat_platform_models(
@@ -10388,5 +10448,129 @@ mod tests {
             claude_view["quota_snapshot"]["secondary_reset_at"],
             now + 259_200
         );
+    }
+
+    #[test]
+    fn fetch_cat_platform_remote_summary_retries_transient_503_and_skips_401() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            // Case 1: transient 503 on /market/api/balance followed by 200 succeeds cleanly.
+            let balance_hits = Arc::new(AtomicUsize::new(0));
+            let models_hits = Arc::new(AtomicUsize::new(0));
+            let router_503 = Router::new()
+                .route(
+                    "/market/api/balance",
+                    get({
+                        let hits = Arc::clone(&balance_hits);
+                        move || {
+                            let hits = Arc::clone(&hits);
+                            async move {
+                                let attempt = hits.fetch_add(1, Ordering::SeqCst);
+                                if attempt == 0 {
+                                    (
+                                        StatusCode::SERVICE_UNAVAILABLE,
+                                        Json(json!({ "error": "temporary overload" })),
+                                    )
+                                } else {
+                                    (
+                                        StatusCode::OK,
+                                        Json(json!({
+                                            "balance_usd": 4.6,
+                                            "remaining_usd": 4.6,
+                                            "used_usd": 1.4,
+                                            "total_recharged_usd": 6.0,
+                                            "currency": "USD",
+                                            "display_name": "creek"
+                                        })),
+                                    )
+                                }
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/market/api/buyer/models",
+                    get({
+                        let hits = Arc::clone(&models_hits);
+                        move || {
+                            let hits = Arc::clone(&hits);
+                            async move {
+                                hits.fetch_add(1, Ordering::SeqCst);
+                                (
+                                    StatusCode::OK,
+                                    Json(json!({
+                                        "currency": "USD",
+                                        "allow_paid_fallback": true,
+                                        "self_free": [{"id": "my/gpt-5.4", "canonical_model": "gpt-5.4", "wires": ["responses"]}],
+                                        "market_paid": [{"id": "claude-sonnet-4-6", "canonical_model": "claude-sonnet-4-6", "wires": ["messages"]}]
+                                    })),
+                                )
+                            }
+                        }
+                    }),
+                );
+            let listener_503 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin_503 = format!("http://{}", listener_503.local_addr().unwrap());
+            let srv_503 = tokio::spawn(async move {
+                axum::serve(listener_503, router_503).await.unwrap();
+            });
+
+            let summary = fetch_cat_platform_remote_summary(&origin_503, "sk-cat-test")
+                .await
+                .expect("summary should succeed after transient 503 retry");
+            assert_eq!(balance_hits.load(Ordering::SeqCst), 2);
+            assert_eq!(models_hits.load(Ordering::SeqCst), 1);
+            assert!(summary.balance_ok);
+            assert!(!summary.balance_auth_failed);
+            assert_eq!(summary.balance_usd, Some(4.6));
+            assert_eq!(summary.display_name.as_deref(), Some("creek"));
+            assert!(summary.preferences_ok);
+            assert_eq!(summary.self_free_count, 1);
+            assert_eq!(summary.market_paid_count, 1);
+            srv_503.abort();
+
+            // Case 2: 401 Unauthorized on /market/api/balance must NOT retry.
+            let unauth_hits = Arc::new(AtomicUsize::new(0));
+            let router_401 = Router::new()
+                .route(
+                    "/market/api/balance",
+                    get({
+                        let hits = Arc::clone(&unauth_hits);
+                        move || {
+                            let hits = Arc::clone(&hits);
+                            async move {
+                                hits.fetch_add(1, Ordering::SeqCst);
+                                (
+                                    StatusCode::UNAUTHORIZED,
+                                    Json(json!({ "error": "invalid api key" })),
+                                )
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/market/api/buyer/models",
+                    get(|| async {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({ "error": "invalid api key" })),
+                        )
+                    }),
+                );
+            let listener_401 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin_401 = format!("http://{}", listener_401.local_addr().unwrap());
+            let srv_401 = tokio::spawn(async move {
+                axum::serve(listener_401, router_401).await.unwrap();
+            });
+
+            let unauth_summary = fetch_cat_platform_remote_summary(&origin_401, "sk-bad-key")
+                .await
+                .expect("summary call returns parsed default on 401");
+            assert_eq!(unauth_hits.load(Ordering::SeqCst), 1);
+            assert!(!unauth_summary.balance_ok);
+            assert!(unauth_summary.balance_auth_failed);
+            assert!(!unauth_summary.preferences_ok);
+            srv_401.abort();
+        });
     }
 }

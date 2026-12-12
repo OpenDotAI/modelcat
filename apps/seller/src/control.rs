@@ -1338,6 +1338,7 @@ async fn cat_platform_account_summary(
         "gateway_url": gateway_url,
         "display_name": remote.display_name,
         "balance_ok": remote.balance_ok,
+        "balance_auth_failed": remote.balance_auth_failed,
         "balance_usd": remote.balance_usd,
         "remaining_usd": remote.remaining_usd,
         "used_usd": remote.used_usd,

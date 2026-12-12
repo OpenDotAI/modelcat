@@ -823,6 +823,7 @@ function applyHostVisibilityChange(): void {
         stopHostEgressPoll();
         clearHostEgressProxyWarmupTimer();
         clearHostRemoteConnectPoll();
+        clearHostCatAccountRetry(false);
         window.vmMonitor?.setVisible(false);
     } else if (!wasVisible) {
         window.vmMonitor?.setVisible(isLegacyVm() && verified && running && !stopping && page === 'tools');
@@ -1004,6 +1005,8 @@ window.addEventListener('message', event => {
         } else {
             hostCatRelayLoaded = false;
             hostCatRelayDirty = false;
+            clearHostCatAccountRetry(true);
+            hostCatAccountSummary = null;
             clearHostEgressCheckState();
             resetHostEgressPrewarmCache();
             if (isHostCatRelayOnline()) {
@@ -2023,6 +2026,7 @@ byId('target-mode-form')?.addEventListener('submit', async event => {
         hostCatRelayConfigFingerprint = '';
         syncHostCatRelayCollapse();
         setHostCatRefreshButtonState('idle');
+        clearHostCatAccountRetry(true);
         hostCatAccountSeq++;
         hostCatAccountSummary = null;
         hostCatAccountState = 'idle';
@@ -3962,6 +3966,7 @@ async function loadHostCatRelaySettings(
             setHostCatRelaySaveStatus(String(error), 'error');
             if (page === 'remote') setHostCatAccountStatus('无法读取远程访问状态：' + String(error), 'error');
         }
+        clearHostCatAccountRetry(false);
         hostCatAccountSeq++;
         hostCatAccountSummary = null;
         hostCatAccountState = 'error';
@@ -4176,6 +4181,8 @@ byId('host-cat-relay-form')?.addEventListener('submit', async event => {
         setHostCatRelayKeyVisible(false);
         renderHostCatRelayConfig(updated);
         hostCatRelayConfigFingerprint = hostEgressCheckFingerprint(updated);
+        clearHostCatAccountRetry(true);
+        hostCatAccountSummary = null;
         if (guestReady) sendToGuest({ type: 'cat-relay-changed', kind: 'config' });
         if (updated?.ready) {
             clearHostEgressCheckState();
@@ -4322,6 +4329,8 @@ byId('host-cat-relay-clear-key')?.addEventListener('click', async () => {
         hostCatRelayConfigFingerprint = hostEgressCheckFingerprint(updated);
         clearHostEgressCheckState();
         resetHostEgressPrewarmCache();
+        clearHostCatAccountRetry(true);
+        hostCatAccountSummary = null;
         if (guestReady) sendToGuest({ type: 'cat-relay-changed', kind: 'config' });
         if (updated?.ready) {
             hostEgressPrewarmTargetKey = reqTargetKey;
@@ -4374,6 +4383,8 @@ let hostLocalCatBridgeState: HostLocalCatBridgeState | null = null;
 let hostCatAccountSeq = 0;
 let hostCatAccountBusy = false;
 let hostCatRefreshFeedbackTimer = 0;
+let hostCatAccountRetryTimer = 0;
+let hostCatAccountRetryCount = 0;
 let hostPrivateBridgeMutationSeq = 0;
 let hostPrivateBridgeBusy = false;
 let hostRemoteQuickBindBusy = false;
@@ -5196,8 +5207,83 @@ function resetHostCatAccountWalletDom(balanceText = '尚未读取', subhintText 
     updateHostCatPortalLinks();
 }
 
+function clearHostCatAccountRetry(resetCount = false): void {
+    if (hostCatAccountRetryTimer) {
+        clearTimeout(hostCatAccountRetryTimer);
+        hostCatAccountRetryTimer = 0;
+    }
+    if (resetCount) {
+        hostCatAccountRetryCount = 0;
+    }
+}
+
+function normalizeCatSummaryGateway(summary: HostCatAccountSummary | null | undefined): string {
+    const raw = typeof summary?.gateway_url === 'string' && summary.gateway_url.trim()
+        ? summary.gateway_url
+        : (typeof summary?.effective_gateway_url === 'string' ? summary.effective_gateway_url : '');
+    return raw.trim().replace(/\/+$/, '').toLowerCase();
+}
+
+function isCatAccountAuthFailure(summary: HostCatAccountSummary | null | undefined): boolean {
+    if (!summary) return false;
+    if (summary.balance_auth_failed === true) return true;
+    const err = typeof summary.error === 'string' ? summary.error : '';
+    return /\b(401|403)\b|unauthoriz|forbidden|invalid.*key|密钥无效|认证失败/i.test(err);
+}
+
+function mergeTransientCatAccountSummary(
+    prev: HostCatAccountSummary | null,
+    next: HostCatAccountSummary | null | undefined,
+): HostCatAccountSummary | null {
+    if (!next) return null;
+    if (
+        prev
+        && prev.configured
+        && prev.balance_ok === true
+        && next.configured
+        && next.preferences_ok === true
+        && next.balance_ok !== true
+        && !isCatAccountAuthFailure(next)
+    ) {
+        const prevGw = normalizeCatSummaryGateway(prev);
+        const nextGw = normalizeCatSummaryGateway(next);
+        if (prevGw && prevGw === nextGw) {
+            return {
+                ...next,
+                balance_ok: prev.balance_ok,
+                balance_usd: prev.balance_usd,
+                remaining_usd: prev.remaining_usd,
+                used_usd: prev.used_usd,
+                total_recharged_usd: prev.total_recharged_usd,
+                unlimited: prev.unlimited,
+                currency: prev.currency || next.currency,
+                display_name: (typeof next.display_name === 'string' && next.display_name.trim())
+                    ? next.display_name
+                    : prev.display_name,
+            };
+        }
+    }
+    return next;
+}
+
+function scheduleHostCatAccountQuietRetry(targetKey: string, loadSeq: number): void {
+    clearHostCatAccountRetry(false);
+    if (hostCatAccountRetryCount >= 1) return;
+    if (!isHostVisible() || !isHostCatRelayOnline()) return;
+    hostCatAccountRetryCount++;
+    hostCatAccountRetryTimer = setTimeout(() => {
+        hostCatAccountRetryTimer = 0;
+        if (!isHostVisible() || !isHostCatRelayOnline()) return;
+        if (hostCatRelayLoadSeq !== loadSeq || hostCatRelayTargetKey() !== targetKey) return;
+        if (hostCatAccountBusy) return;
+        if (hostCatAccountSummary?.balance_ok === true) return;
+        void loadHostCatAccountSummary({ isQuietRetry: true });
+    }, 5000);
+}
+
 function resetHostCatAccountCardOffline(): void {
     clearHostRemoteConnectPoll();
+    clearHostCatAccountRetry(true);
     hostCatAccountSeq++;
     hostCatAccountSummary = null;
     hostCatAccountState = 'idle';
@@ -5247,7 +5333,9 @@ function createCatPillInfoIcon(): SVGSVGElement {
 }
 
 function renderHostCatAccountSummary(summary: HostCatAccountSummary | null | undefined): void {
-    hostCatAccountSummary = summary || null;
+    const effectiveSummary = mergeTransientCatAccountSummary(hostCatAccountSummary, summary);
+    hostCatAccountSummary = effectiveSummary;
+    summary = effectiveSummary;
     const accountNameEl = byId('host-cat-account-name');
     const balanceEl = byId('host-cat-account-balance');
     const rechargedEl = byId('host-cat-wallet-recharged');
@@ -5420,11 +5508,19 @@ function renderHostCatAccountSummary(summary: HostCatAccountSummary | null | und
     renderSidebarCatPill();
 }
 
-async function loadHostCatAccountSummary({ feedback = false }: { feedback?: boolean } = {}): Promise<HostCatAccountSummary | null> {
+async function loadHostCatAccountSummary({
+    feedback = false,
+    isQuietRetry = false,
+}: {
+    feedback?: boolean;
+    isQuietRetry?: boolean;
+} = {}): Promise<HostCatAccountSummary | null> {
     if (!isHostCatRelayOnline()) return null;
+    clearHostCatAccountRetry(feedback);
     const seq = ++hostCatAccountSeq;
     const loadSeq = hostCatRelayLoadSeq;
     const targetKey = hostCatRelayTargetKey();
+    const hadValidBalance = Boolean(hostCatAccountSummary?.configured && hostCatAccountSummary?.balance_ok === true);
     hostCatAccountBusy = true;
     hostCatAccountState = 'loading';
     if (feedback) {
@@ -5441,10 +5537,25 @@ async function loadHostCatAccountSummary({ feedback = false }: { feedback?: bool
         }
         hostCatAccountState = res ? 'ready' : 'error';
         renderHostCatAccountSummary(res);
+        if (res?.configured && res.balance_ok === true) {
+            clearHostCatAccountRetry(true);
+        } else if (
+            res?.configured
+            && res.balance_ok !== true
+            && !hadValidBalance
+            && hostCatAccountSummary?.balance_ok !== true
+            && !isQuietRetry
+            && !isCatAccountAuthFailure(res)
+        ) {
+            scheduleHostCatAccountQuietRetry(targetKey, loadSeq);
+        } else {
+            clearHostCatAccountRetry(false);
+        }
         outcome = (!res || (res.configured && res.balance_ok === false)) ? 'error' : 'done';
-        return res;
+        return hostCatAccountSummary ?? res;
     } catch (error) {
         if (seq !== hostCatAccountSeq) return null;
+        clearHostCatAccountRetry(false);
         hostCatAccountState = 'error';
         renderHostCatAccountSummary(null);
         setHostCatAccountStatus('读取 CAT 账户摘要失败：' + String(error), 'error');
@@ -5465,6 +5576,7 @@ async function loadHostCatAccountSummary({ feedback = false }: { feedback?: bool
 
 byId('host-cat-account-refresh')?.addEventListener('click', () => {
     if (!isHostCatRelayOnline() || hostCatAccountBusy) return;
+    clearHostCatAccountRetry(true);
     setHostCatAccountStatus('');
     void loadHostCatAccountSummary({ feedback: true });
 });
