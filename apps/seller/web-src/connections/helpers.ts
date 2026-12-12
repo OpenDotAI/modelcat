@@ -333,7 +333,12 @@ export function isNonChatUtilityModel(rawModelId: string): boolean {
     lower === 'imagen' ||
     lower.startsWith('dall-e') ||
     lower.startsWith('veo-') ||
-    lower.startsWith('sora-')
+    lower.startsWith('sora-') ||
+    lower.startsWith('lyria-') ||
+    lower.startsWith('gpt-realtime') ||
+    lower.startsWith('gpt-image') ||
+    lower.startsWith('chatgpt-image-') ||
+    lower.startsWith('gpt-audio')
   ) {
     return true;
   }
@@ -344,7 +349,21 @@ export function isNonChatUtilityModel(rawModelId: string): boolean {
     lower.includes('-realtime') ||
     lower.includes('whisper') ||
     lower.includes('embedding') ||
-    lower.includes('moderation')
+    lower.includes('moderation') ||
+    lower.includes('-transcribe') ||
+    lower.includes('deep-research') ||
+    lower.includes('-robotics-') ||
+    lower.includes('-omni-') ||
+    lower.includes('-live-') ||
+    lower.includes('-healthcare') ||
+    lower.includes('-law-') ||
+    lower.includes('-search-preview') ||
+    lower.includes('babbage') ||
+    lower.includes('davinci') ||
+    lower.endsWith('-live') ||
+    lower.endsWith('-law') ||
+    lower.endsWith('-transcribe') ||
+    lower.endsWith('-robotics')
   ) {
     return true;
   }
