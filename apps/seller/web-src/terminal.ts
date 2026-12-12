@@ -118,6 +118,8 @@ interface TabEntry {
     pendingInputOverflow: boolean;
     lastCols: number;
     lastRows: number;
+    outputBytes: number;
+    exitNoticeShown: boolean;
     unread: boolean;
     disposed: boolean;
 }
@@ -391,12 +393,35 @@ function initTerminal(): void {
         }, 70);
     }
 
+    const GATEKEEPER_HINT_ANSI =
+        '\r\n\x1b[33m提示：进程可能被 macOS 安全机制（Gatekeeper）拦截。若系统弹窗提示「无法验证开发者」，请前往「系统设置 → 隐私与安全性」点击「仍要打开」，或在系统终端先运行一次确认放行后再重试。\x1b[0m\r\n';
+
+    function isLikelyGatekeeperKill(tab: TabEntry, exitCode: number | null): boolean {
+        const toolKind = String(tab.session.tool_kind || '').trim().toLowerCase();
+        if (!toolKind || toolKind === 'shell') return false;
+        if (exitCode !== 137 && exitCode !== 9 && exitCode !== -9) return false;
+        return tab.outputBytes <= 2048;
+    }
+
+    function writeExitNotice(tab: TabEntry, exitCode: number | null): void {
+        if (tab.exitNoticeShown || !tab.term) return;
+        tab.exitNoticeShown = true;
+        const codeLabel = exitCode == null ? '未知' : String(exitCode);
+        tab.term.write(`\r\n\x1b[90m[进程已退出 退出码 ${codeLabel}]\x1b[0m\r\n`);
+        if (isLikelyGatekeeperKill(tab, exitCode)) {
+            tab.term.write(GATEKEEPER_HINT_ANSI);
+        }
+    }
+
     function ensureTab(session: TerminalSession): TabEntry {
         const existing = tabs.get(session.id);
         if (existing) {
             existing.session = { ...existing.session, ...session };
             if (session.unread_since && (!isPageVisible || activeSessionId !== session.id)) {
                 existing.unread = true;
+            }
+            if (existing.session.status === 'exited' && !existing.exitNoticeShown) {
+                writeExitNotice(existing, existing.session.exit_code ?? null);
             }
             return existing;
         }
@@ -486,6 +511,8 @@ function initTerminal(): void {
             pendingInputOverflow: false,
             lastCols: 0,
             lastRows: 0,
+            outputBytes: 0,
+            exitNoticeShown: false,
             unread: Boolean(session.unread_since) && (!isPageVisible || activeSessionId !== session.id),
             disposed: false,
         };
@@ -512,7 +539,9 @@ function initTerminal(): void {
         }
 
         tabs.set(session.id, entry);
-        if (shouldStreamTab(entry)) {
+        if (entry.session.status === 'exited') {
+            writeExitNotice(entry, entry.session.exit_code ?? null);
+        } else if (shouldStreamTab(entry)) {
             void connectTabWs(entry);
         }
         return entry;
@@ -633,6 +662,8 @@ function initTerminal(): void {
                 if (tab.hasConnectedOnce && tab.term) {
                     // Clear before server replays 128 KiB scrollback on reconnect.
                     tab.term.reset();
+                    tab.outputBytes = 0;
+                    tab.exitNoticeShown = false;
                 }
                 tab.hasConnectedOnce = true;
                 tab.disconnected = false;
@@ -659,6 +690,7 @@ function initTerminal(): void {
                 if (event.data instanceof ArrayBuffer) {
                     const bytes = new Uint8Array(event.data);
                     if (bytes.length > 0) {
+                        tab.outputBytes += bytes.length;
                         if (isPageVisible && isWindowVisible() && activeSessionId === tab.id) {
                             tab.term?.write(bytes);
                         } else {
@@ -676,6 +708,8 @@ function initTerminal(): void {
                     let msg: TerminalWsIncomingMessage | null = null;
                     try { msg = JSON.parse(event.data) as TerminalWsIncomingMessage; } catch { return; }
                     if (msg?.type === 'reset') {
+                        tab.outputBytes = 0;
+                        tab.exitNoticeShown = false;
                         tab.term?.reset();
                     } else if (msg?.type === 'ready' && msg.session) {
                         tab.session = { ...tab.session, ...msg.session };
@@ -684,8 +718,7 @@ function initTerminal(): void {
                     } else if (msg?.type === 'exit') {
                         tab.session.status = 'exited';
                         tab.session.exit_code = msg.code ?? null;
-                        const codeLabel = msg.code == null ? '未知' : String(msg.code);
-                        tab.term?.write(`\r\n\x1b[90m[进程已退出 退出码 ${codeLabel}]\x1b[0m\r\n`);
+                        writeExitNotice(tab, msg.code ?? null);
                         renderTabBar();
                         if (activeSessionId === tab.id) renderInfoBar();
                     } else if (msg?.type === 'error' && msg.message) {

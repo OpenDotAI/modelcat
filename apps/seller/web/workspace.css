@@ -8029,30 +8029,34 @@ button.quiet-button.cat-unbind-button[data-armed="true"]:hover:not(:disabled),
     display: none;
 }
 
-.launcher-proxy-inline:has(#launcher-embedded-proxy:checked) .launcher-proxy-pill[data-state="ready"] {
-    color: var(--signal);
-    font-weight: 540;
-}
-
-.launcher-proxy-inline:has(#launcher-embedded-proxy:checked) .launcher-proxy-pill[data-state="ready"]::before,
-.launcher-proxy-pill[data-state="warn"]::before,
-.launcher-proxy-pill[data-state="error"]::before {
+.launcher-proxy-pill::before {
     content: "";
     width: 6px;
     height: 6px;
     border-radius: 50%;
     background: currentColor;
     flex: none;
+    transition: background-color 120ms ease, opacity 120ms ease;
+}
+
+.launcher-proxy-pill[data-state="idle"] {
+    color: var(--ink-tertiary);
+}
+
+.launcher-proxy-pill[data-state="idle"]::before {
+    opacity: 0.55;
+}
+
+.launcher-proxy-pill[data-state="ok"] {
+    color: var(--signal);
 }
 
 .launcher-proxy-pill[data-state="warn"] {
     color: var(--pending);
-    font-weight: 540;
 }
 
 .launcher-proxy-pill[data-state="error"] {
     color: var(--danger);
-    font-weight: 540;
 }
 
 /* ============================================================================

@@ -927,6 +927,7 @@
       }
       if (!available) {
         embeddedProxyBadge.hidden = true;
+        embeddedProxyBadge.dataset.state = "idle";
         embeddedProxyBadge.title = embeddedProxyStatus.note || "";
         if (embeddedProxyBox) embeddedProxyBox.title = baseProxyTooltip;
         return;
@@ -940,12 +941,13 @@
         const detailNote = [detail, embeddedProxyStatus.note].filter(Boolean).join(" - ");
         embeddedProxyBox.title = detailNote ? `${baseProxyTooltip}（当前：${detailNote}）` : baseProxyTooltip;
       }
-      if (detail && isProxyOn) {
+      if (detail && !hasPolicyBlock) {
         embeddedProxyBadge.hidden = false;
         embeddedProxyBadge.textContent = detail;
-        embeddedProxyBadge.dataset.state = "ready";
+        embeddedProxyBadge.dataset.state = isProxyOn ? "ok" : "idle";
       } else {
         embeddedProxyBadge.hidden = true;
+        embeddedProxyBadge.dataset.state = "idle";
       }
       embeddedProxyBadge.title = embeddedProxyStatus.note || "";
     }

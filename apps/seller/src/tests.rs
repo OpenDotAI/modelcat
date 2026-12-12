@@ -12160,7 +12160,7 @@ fn connections_empty_state_no_duplicate_primary_cta_and_bounded_desktop_quit() {
         "shutdown_local_host_blocking must bound both async shutdown and thread wait to 3s"
     );
 
-    // Launcher proxy inline control: borderless, Apple HIG order (label -> status text -> switch), updated tooltip
+    // Launcher proxy inline control: borderless, stationary order (status badge -> label -> switch), updated tooltip
     let index_html = include_str!("../web/index.html");
     let workspace_css = include_str!("../web/workspace.css");
     let proxy_box_idx = index_html
@@ -12183,8 +12183,8 @@ fn connections_empty_state_no_duplicate_primary_cta_and_bounded_desktop_quit() {
         .find("id=\"launcher-embedded-proxy\"")
         .expect("switch input");
     assert!(
-        label_pos < badge_pos && badge_pos < switch_pos,
-        "launcher proxy control must follow HIG order: label -> status text -> switch"
+        badge_pos < label_pos && label_pos < switch_pos,
+        "launcher proxy control must place status badge before label -> switch to eliminate horizontal jump"
     );
     let term_field_idx = index_html
         .find("id=\"launcher-terminal-field\"")
@@ -12199,12 +12199,21 @@ fn connections_empty_state_no_duplicate_primary_cta_and_bounded_desktop_quit() {
     let proxy_css_idx = workspace_css
         .find(".launcher-proxy-inline {")
         .expect("workspace.css must define .launcher-proxy-inline");
-    let proxy_css_slice = &workspace_css[proxy_css_idx..(proxy_css_idx + 1900).min(workspace_css.len())];
+    let proxy_css_slice = &workspace_css[proxy_css_idx..(proxy_css_idx + 3200).min(workspace_css.len())];
     assert!(
         proxy_css_slice.contains("border: 0;")
             && proxy_css_slice.contains("background: transparent;")
-            && proxy_css_slice.contains("padding: 0;"),
-        ".launcher-proxy-inline and .launcher-proxy-pill must be borderless with transparent background"
+            && proxy_css_slice.contains("padding: 0;")
+            && proxy_css_slice.contains(".launcher-proxy-pill[data-state=\"idle\"]")
+            && proxy_css_slice.contains(".launcher-proxy-pill[data-state=\"ok\"]"),
+        ".launcher-proxy-inline and .launcher-proxy-pill must be borderless with transparent background and style both idle and ok states"
+    );
+    let terminal_js = include_str!("../web/terminal.js");
+    assert!(
+        terminal_js.contains("Gatekeeper")
+            && terminal_js.contains("系统设置 → 隐私与安全性")
+            && terminal_js.contains("exitCode !== 137"),
+        "terminal.js must emit actionable macOS Gatekeeper guidance when a managed tool exits with SIGKILL"
     );
 }
 

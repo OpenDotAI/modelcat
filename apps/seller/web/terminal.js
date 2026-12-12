@@ -247,12 +247,33 @@
         if (tab) fitTab(tab, true);
       }, 70);
     }
+    const GATEKEEPER_HINT_ANSI = "\r\n\x1B[33m提示：进程可能被 macOS 安全机制（Gatekeeper）拦截。若系统弹窗提示「无法验证开发者」，请前往「系统设置 → 隐私与安全性」点击「仍要打开」，或在系统终端先运行一次确认放行后再重试。\x1B[0m\r\n";
+    function isLikelyGatekeeperKill(tab, exitCode) {
+      const toolKind = String(tab.session.tool_kind || "").trim().toLowerCase();
+      if (!toolKind || toolKind === "shell") return false;
+      if (exitCode !== 137 && exitCode !== 9 && exitCode !== -9) return false;
+      return tab.outputBytes <= 2048;
+    }
+    function writeExitNotice(tab, exitCode) {
+      if (tab.exitNoticeShown || !tab.term) return;
+      tab.exitNoticeShown = true;
+      const codeLabel = exitCode == null ? "未知" : String(exitCode);
+      tab.term.write(`\r
+\x1B[90m[进程已退出 退出码 ${codeLabel}]\x1B[0m\r
+`);
+      if (isLikelyGatekeeperKill(tab, exitCode)) {
+        tab.term.write(GATEKEEPER_HINT_ANSI);
+      }
+    }
     function ensureTab(session) {
       const existing = tabs.get(session.id);
       if (existing) {
         existing.session = { ...existing.session, ...session };
         if (session.unread_since && (!isPageVisible || activeSessionId !== session.id)) {
           existing.unread = true;
+        }
+        if (existing.session.status === "exited" && !existing.exitNoticeShown) {
+          writeExitNotice(existing, existing.session.exit_code ?? null);
         }
         return existing;
       }
@@ -333,6 +354,8 @@
         pendingInputOverflow: false,
         lastCols: 0,
         lastRows: 0,
+        outputBytes: 0,
+        exitNoticeShown: false,
         unread: Boolean(session.unread_since) && (!isPageVisible || activeSessionId !== session.id),
         disposed: false
       };
@@ -356,7 +379,9 @@
         });
       }
       tabs.set(session.id, entry);
-      if (shouldStreamTab(entry)) {
+      if (entry.session.status === "exited") {
+        writeExitNotice(entry, entry.session.exit_code ?? null);
+      } else if (shouldStreamTab(entry)) {
         void connectTabWs(entry);
       }
       return entry;
@@ -465,6 +490,8 @@
           }
           if (tab.hasConnectedOnce && tab.term) {
             tab.term.reset();
+            tab.outputBytes = 0;
+            tab.exitNoticeShown = false;
           }
           tab.hasConnectedOnce = true;
           tab.disconnected = false;
@@ -489,6 +516,7 @@
           if (event.data instanceof ArrayBuffer) {
             const bytes = new Uint8Array(event.data);
             if (bytes.length > 0) {
+              tab.outputBytes += bytes.length;
               if (isPageVisible && isWindowVisible() && activeSessionId === tab.id) {
                 tab.term?.write(bytes);
               } else {
@@ -510,6 +538,8 @@
               return;
             }
             if (msg?.type === "reset") {
+              tab.outputBytes = 0;
+              tab.exitNoticeShown = false;
               tab.term?.reset();
             } else if (msg?.type === "ready" && msg.session) {
               tab.session = { ...tab.session, ...msg.session };
@@ -518,10 +548,7 @@
             } else if (msg?.type === "exit") {
               tab.session.status = "exited";
               tab.session.exit_code = msg.code ?? null;
-              const codeLabel = msg.code == null ? "未知" : String(msg.code);
-              tab.term?.write(`\r
-\x1B[90m[进程已退出 退出码 ${codeLabel}]\x1B[0m\r
-`);
+              writeExitNotice(tab, msg.code ?? null);
               renderTabBar();
               if (activeSessionId === tab.id) renderInfoBar();
             } else if (msg?.type === "error" && msg.message) {
