@@ -30,13 +30,13 @@
 <header class="page-heading" id="host-heading"><h1 id="page-title" tabindex="-1">概览</h1></header>
 <div id="boot-loader" class="boot-loader" hidden>
     <span class="boot-spinner" aria-hidden="true"></span>
-    <span id="boot-loader-text">正在启动本地轻量节点…</span>
+    <span id="boot-loader-text">正在启动本机工作区…</span>
 </div>
 <div id="entry" class="workspace-entry" hidden>
     <div class="entry-visual">
         <div class="brand"><img src="modelcat.svg" width="38" height="38" alt="">ModelCat</div>
         <div class="topology" data-topology="intro" data-logo="modelcat.svg" role="img"
-             aria-label="接入云端与本地模型供个人自用，并支持 CAT 固定出口 IP 与远程访问本机模型。"></div>
+             aria-label="接入云端与本地模型供个人自用，并支持固定出口与远程访问。"></div>
     </div>
     <div id="platform" class="entry-content" hidden>
         <h1 id="login-title" tabindex="-1">登录 ModelCat</h1>
@@ -49,7 +49,7 @@
             <button id="platform-submit" class="primary" type="submit">验证并继续</button>
         </form>
         <p id="platform-status" class="entry-feedback" role="status"></p>
-        <a id="platform-link" class="entry-platform-link" target="_blank" rel="noopener noreferrer">获取 API Key · <span id="platform-host"></span><span aria-hidden="true">↗</span></a>
+        <a id="platform-link" class="entry-platform-link" target="_blank" rel="noopener noreferrer">获取 CAT API Key <span id="platform-host"></span><span aria-hidden="true">↗</span></a>
     </div>
 </div>
 <div id="workspace" hidden>
@@ -62,7 +62,7 @@
     <div id="workspace-feedback"></div>
 </div>
 <div class="notice-stack" id="host-feedback">
-    <p id="internet-status" class="connection-status" role="status" hidden>当前离线。已准备好的工作区可使用本地模型。首次安装依赖、云端调用和 CAT 私有通道需要联网。</p>
+    <p id="internet-status" class="connection-status" role="status" hidden>当前离线。已准备好的工作区可使用本地模型。首次安装依赖、云端调用和远程访问需要联网。</p>
     <div id="status" role="status" class="desktop-status"></div>
 </div>
 <div id="account" hidden>
@@ -105,9 +105,9 @@
     </section>
 </div>
 <div id="egress" hidden>
-    <p class="egress-page-subtitle">多端共用同一 IP，降低地址变动触发验证的风险。</p>
+    <p class="egress-page-subtitle">多台设备共用同一 IP，减少因地址变化触发的验证。</p>
     <div id="host-egress-offline" class="host-cat-offline-bar" hidden>
-        <span class="muted">工作区未启动，启动后可查看与检测固定出口 IP 状态</span>
+        <span class="muted">启动工作区后可查看固定出口状态</span>
         <button type="button" id="host-egress-start-btn" class="primary" data-icon="play">启动工作区</button>
     </div>
 
@@ -115,7 +115,7 @@
         <div class="egress-card-head">
             <div class="egress-head-main">
                 <span id="host-egress-status-dot" class="egress-status-dot" data-tone="idle" aria-hidden="true"></span>
-                <h2 class="egress-primary-title" id="host-egress-title">固定出口 IP</h2>
+                <h2 class="egress-primary-title" id="host-egress-title">固定出口</h2>
                 <output id="host-egress-seat-badge" class="egress-seat-pill" data-tone="idle">未连接</output>
                 <span class="inline-info-tip" id="host-egress-info-tip" tabindex="0" role="button" data-tooltip="默认自动启动；共享出口仅放行 AI 域名，独享支持全局" aria-label="默认自动启动；共享出口仅放行 AI 域名，独享支持全局">
                     <svg class="inline-info-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true" focusable="false">
@@ -131,7 +131,7 @@
         </div>
 
         <div id="host-egress-alert-bar" class="egress-alert-bar" hidden>
-            <span id="host-egress-seat-summary" class="egress-alert-text">配置 CAT API Key 后自动启用固定出口 IP</span>
+            <span id="host-egress-seat-summary" class="egress-alert-text">配置 CAT API Key 后自动启用固定出口</span>
             <button type="button" id="host-egress-goto-cat" class="egress-inline-link" hidden>前往 CAT 账号 →</button>
             <a id="host-egress-action-link" class="egress-inline-link" href="https://token.opendot.pro/market?view=buyer&tab=egress" target="_blank" rel="noopener noreferrer" hidden></a>
         </div>
@@ -198,20 +198,20 @@
     <section class="desktop-panel preference-group settings-section settings-bridge-card" id="host-cat-bridge-card" data-offline="true" data-state="unbound-cat" aria-labelledby="host-cat-bridge-title">
         <div class="section-toolbar settings-section-toolbar">
             <div class="settings-title-group">
-                <h2 class="section-title settings-section-title" id="host-cat-bridge-title">远程访问本机模型</h2>
+                <h2 class="section-title settings-section-title" id="host-cat-bridge-title">远程访问</h2>
                 <output id="host-remote-access-badge" class="egress-seat-pill remote-status-pill" data-tone="idle">未开启</output>
             </div>
         </div>
 
         <div id="host-remote-state-unbound-cat" class="remote-state-block">
-            <p class="remote-state-desc">绑定 CAT 账号后，可将本机模型映射到你的 CAT 账号，在其他设备远程调用（不扣 CAT 余额）</p>
+            <p class="remote-state-desc">绑定 CAT 账号后，可将本机模型映射到其他设备调用，不扣 CAT 余额。</p>
             <div class="remote-state-actions">
                 <button type="button" id="host-remote-go-bind-cat" class="primary">前往绑定 CAT 账号</button>
             </div>
         </div>
 
         <div id="host-remote-state-ready" class="remote-state-block" hidden>
-            <p id="host-remote-ready-desc" class="remote-state-desc">将本机模型映射到你的 CAT 账号，在其他设备远程调用本机模型，不扣 CAT 余额</p>
+            <p id="host-remote-ready-desc" class="remote-state-desc">开启后，可将本机模型映射到其他设备调用，不扣 CAT 余额。</p>
             <div class="remote-state-actions">
                 <button type="button" id="host-remote-quick-bind" class="primary remote-quick-bind-btn" disabled>
                     <span class="remote-btn-spinner" aria-hidden="true"></span>
@@ -225,7 +225,7 @@
                 <div class="remote-active-meta">
                     <span id="host-remote-device-name" class="remote-meta-device">本机设备</span>
                     <span id="host-remote-mapped-count" class="remote-meta-count">尚未映射来源</span>
-                    <button type="button" id="host-remote-open-models" class="egress-inline-link remote-inline-link" hidden>前往模型来源映射 ›</button>
+                    <button type="button" id="host-remote-open-models" class="egress-inline-link remote-inline-link" hidden>选择来源 ›</button>
                 </div>
                 <div class="remote-active-actions">
                     <button type="button" id="host-remote-pause-btn" class="quiet-button" disabled>暂停</button>
@@ -264,7 +264,7 @@
             </div>
             <a id="host-remote-cat-private-link" class="cat-portal-link" href="https://token.opendot.pro/market?view=buyer&tab=private" target="_blank" rel="noopener noreferrer">在 CAT 自用模型页查看 ↗</a>
         </div>
-        <p class="remote-usage-guide">在其他设备打开对应模型的原生客户端（如 Gemini 用 Gemini CLI，Claude 用 Claude Code，OpenAI 用 Codex），填入下方接口地址与 CAT API Key，选择 <code>my/</code> 前缀模型即可调用本机模型（不扣 CAT 余额，仅限你的 CAT 账号调用，本机无需开放公网端口，请保持本机 ModelCat 在线；请勿跨客户端混用模型以免触发风控）。</p>
+        <p class="remote-usage-guide">在其他设备打开推荐客户端，填写接口地址和 CAT API Key，再选择下方远程调用 ID（仅限你的 CAT 账号调用，不扣 CAT 余额；请保持本机 ModelCat 在线，无需开放公网端口）。</p>
         <div class="remote-usage-rows">
             <div class="remote-usage-kv">
                 <span class="remote-usage-label">推荐客户端</span>
@@ -276,14 +276,14 @@
                 <span id="host-remote-endpoint-label" class="remote-usage-label">CAT 接口地址</span>
                 <div class="remote-usage-value-group">
                     <code id="host-remote-endpoint-code" class="remote-usage-code">https://token.opendot.pro/v1</code>
-                    <button type="button" id="host-remote-endpoint-copy" class="quiet-button icon-button egress-copy-btn" data-icon="copy" aria-label="复制 CAT 接口地址" title="复制"></button>
+                    <button type="button" id="host-remote-endpoint-copy" class="quiet-button icon-button egress-copy-btn" data-icon="copy" aria-label="复制 CAT 接口地址" title="复制 CAT 接口地址"></button>
                 </div>
             </div>
             <div class="remote-usage-kv">
-                <span class="remote-usage-label">示例模型</span>
+                <span class="remote-usage-label">远程调用 ID</span>
                 <div class="remote-usage-value-group">
                     <code id="host-remote-sample-model-code" class="remote-usage-code">my/&lt;模型名&gt;</code>
-                    <button type="button" id="host-remote-sample-model-copy" class="quiet-button icon-button egress-copy-btn" data-icon="copy" aria-label="复制示例模型 ID" title="复制"></button>
+                    <button type="button" id="host-remote-sample-model-copy" class="quiet-button icon-button egress-copy-btn" data-icon="copy" aria-label="复制远程调用 ID" title="复制远程调用 ID"></button>
                 </div>
             </div>
         </div>
@@ -297,7 +297,7 @@
     </div>
 
     <div id="host-cat-relay-offline" class="host-cat-offline-bar" hidden>
-        <span class="muted">工作区未启动，启动后可配置 CAT 账号与默认上游代理</span>
+        <span class="muted">启动工作区后可配置 CAT 账号和默认代理</span>
         <button type="button" id="host-cat-relay-start-btn" class="primary" data-icon="play">启动工作区</button>
     </div>
 
@@ -315,8 +315,8 @@
             <div id="host-cat-relay-ready-bar" class="host-cat-ready-bar" hidden>
                 <span id="host-cat-ready-gateway-summary" class="host-cat-gateway-summary">网关：token.opendot.pro（默认）</span>
                 <div class="controls host-cat-ready-actions">
-                    <button type="button" id="host-cat-relay-edit-btn" class="quiet-button host-cat-edit-btn">更换 Key</button>
-                    <button type="button" id="host-cat-relay-clear-key" class="quiet-button" data-confirming="false" hidden>清除 Key</button>
+                    <button type="button" id="host-cat-relay-edit-btn" class="quiet-button host-cat-edit-btn">更换 CAT API Key</button>
+                    <button type="button" id="host-cat-relay-clear-key" class="quiet-button" data-confirming="false" hidden>清除 CAT API Key</button>
                 </div>
             </div>
             <form id="host-cat-relay-form">
@@ -324,7 +324,7 @@
                     <div class="field-label-row">
                         <span class="field-label-group">
                             <label for="host-cat-relay-key-input">CAT API Key</label>
-                            <span class="inline-info-tip" tabindex="0" role="button" data-tooltip="加密保存在本机凭据库，绝不以明文存储或返回" aria-label="加密保存在本机凭据库，绝不以明文存储或返回">
+                            <span class="inline-info-tip" tabindex="0" role="button" data-tooltip="密钥加密保存在本机" aria-label="密钥加密保存在本机">
                                 <svg class="inline-info-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true" focusable="false">
                                     <circle cx="8" cy="8" r="6.5" stroke="currentColor" stroke-width="1.35"></circle>
                                     <circle cx="8" cy="5.1" r=".85" fill="currentColor"></circle>
@@ -332,7 +332,7 @@
                                 </svg>
                             </span>
                         </span>
-                        <a id="host-cat-get-key-link" class="cat-portal-link" href="https://token.opendot.pro/market?view=buyer&tab=keys" target="_blank" rel="noopener noreferrer">获取 API Key ↗</a>
+                        <a id="host-cat-get-key-link" class="cat-portal-link" href="https://token.opendot.pro/market?view=buyer&tab=keys" target="_blank" rel="noopener noreferrer">获取 CAT API Key ↗</a>
                     </div>
                     <div class="secret-input">
                         <input id="host-cat-relay-key-input" type="password" placeholder="粘贴 CAT API Key (sk-...)" autocomplete="off" autocapitalize="none" spellcheck="false">
@@ -346,7 +346,7 @@
                 <div id="host-cat-gateway-advanced" class="form-field host-cat-gateway-advanced" hidden>
                     <label for="host-cat-relay-gateway-input">CAT 网关地址</label>
                     <input id="host-cat-relay-gateway-input" type="url" placeholder="https://token.opendot.pro" autocomplete="off" autocapitalize="none" spellcheck="false">
-                    <small id="host-cat-relay-gateway-hint" class="field-hint">全局 CAT 网关地址，留空默认使用已绑定节点网关或 https://token.opendot.pro。</small>
+                    <small id="host-cat-relay-gateway-hint" class="field-hint">留空时默认使用 https://token.opendot.pro。</small>
                 </div>
                 <div class="host-cat-actions-row">
                     <div class="controls">
@@ -391,8 +391,8 @@
                 <div id="host-cat-model-stats" class="cat-model-stats-grid" aria-label="可用模型概览" hidden>
                     <div class="cat-model-stat-card">
                         <div class="cat-model-stat-meta">
-                            <span class="cat-model-stat-label">自有私有模型</span>
-                            <span class="cat-model-stat-hint">私有通道直连</span>
+                            <span class="cat-model-stat-label">自有模型</span>
+                            <span class="cat-model-stat-hint">远程访问</span>
                         </div>
                         <strong id="host-cat-self-free-count" class="cat-model-stat-value">—</strong>
                     </div>
@@ -417,7 +417,7 @@
             <div class="settings-row">
                 <div class="settings-row-meta">
                     <span class="settings-row-label" id="appearance-title">界面主题</span>
-                    <small class="field-hint">切换应用界面主题，默认跟随系统外观</small>
+                    <small class="field-hint">默认跟随系统外观</small>
                 </div>
                 <fieldset class="segments" id="appearance" aria-labelledby="appearance-title" disabled>
                     <label><input type="radio" name="appearance" value="system" checked><span>随系统</span></label>
@@ -449,14 +449,14 @@
                         <label><input type="radio" name="target-mode" value="remote_vps"><span>远程 Linux VPS</span></label>
                     </fieldset>
                     <div id="target-local-fields" class="target-mode-fields">
-                        <p class="muted">直接在本机运行本地节点服务，无需额外登录，开箱即用。</p>
+                        <p class="muted">在本机直接运行，无需额外登录。</p>
                         <div class="form-field">
                             <label for="target-local-bind">本地监听地址</label>
                             <input id="target-local-bind" type="text" value="127.0.0.1:19701" placeholder="127.0.0.1:19701" autocomplete="off" spellcheck="false">
                         </div>
                     </div>
                     <div id="target-remote-fields" class="target-mode-fields" hidden>
-                        <p class="muted">连接到已部署的远程 ModelCat Linux VPS（仅允许 https:// 或本机回环地址）。管理令牌仅加密保存在本地密钥库，不会写入配置文件。</p>
+                        <p class="muted">连接到远程 ModelCat Linux VPS（仅支持 https:// 或本机地址）。管理令牌仅加密保存在本机。</p>
                         <div class="form-field">
                             <label for="target-remote-url">远程 VPS 地址</label>
                             <input id="target-remote-url" type="url" placeholder="https://modelcat.example.com" autocomplete="off" spellcheck="false">
@@ -485,7 +485,7 @@
                 <div class="settings-row">
                     <div class="settings-row-meta">
                         <label class="settings-row-label" for="host-max-concurrent">最大并发请求数</label>
-                        <small id="host-max-concurrent-hint" class="field-hint">同时转发到上游模型的最大并发连接数（1–32）</small>
+                        <small id="host-max-concurrent-hint" class="field-hint">同时处理的模型请求上限（1–32）</small>
                     </div>
                     <div class="settings-inline-control settings-inline-number">
                         <input id="host-max-concurrent" type="number" min="1" max="32" step="1" value="2" required aria-describedby="host-max-concurrent-hint" disabled>
@@ -496,9 +496,9 @@
             </form>
         </section>
 
-        <!-- Card 3: 默认上游代理 -->
+        <!-- Card 3: 默认代理 -->
         <section class="desktop-panel preference-group settings-section" id="host-upstream-proxy-panel" aria-labelledby="host-upstream-proxy-title">
-            <h2 class="section-title settings-section-title" id="host-upstream-proxy-title">默认上游代理</h2>
+            <h2 class="section-title settings-section-title" id="host-upstream-proxy-title">默认代理</h2>
             <form id="host-upstream-proxy-form" class="settings-inline-form">
                 <div class="settings-row">
                     <div class="settings-row-meta">
@@ -548,7 +548,7 @@
                 <div class="settings-row">
                     <div class="settings-row-meta">
                         <span class="settings-row-label">完整配置 JSON</span>
-                        <small class="field-hint">直接查看或编辑节点底层配置 JSON</small>
+                        <small class="field-hint">查看或编辑工作区配置</small>
                     </div>
                     <button type="button" id="host-open-config-json" aria-haspopup="dialog" aria-controls="host-config-editor" disabled>编辑 JSON…</button>
                 </div>
@@ -567,7 +567,7 @@
                 <div class="settings-row update-status-row">
                     <div class="settings-row-meta">
                         <span class="settings-row-label">版本状态</span>
-                        <p id="update-status" class="update-status-line" role="status">点击检查更新以获取最新官方签名版本</p>
+                        <p id="update-status" class="update-status-line" role="status">检查是否有新版本</p>
                     </div>
                     <button type="button" id="check-update-btn" class="quiet-button update-check-btn" data-icon="refresh">检查更新</button>
                 </div>
@@ -594,7 +594,7 @@
         <header>
             <div>
                 <h2 id="host-config-heading">完整配置 JSON</h2>
-                <small class="field-hint">保存前实时校验 JSON 格式，保存后自动刷新网络与并发配置。</small>
+                <small class="field-hint">保存前自动校验 JSON 格式，保存后立即生效。</small>
             </div>
             <button type="button" id="host-config-close" class="quiet-button host-config-close-btn" data-close-dialog aria-label="关闭" title="关闭">×</button>
         </header>
@@ -603,7 +603,7 @@
             <div class="host-config-footer">
                 <p id="host-config-status" class="cat-save-status" role="status"></p>
                 <div class="controls">
-                    <button type="button" id="host-config-discard" class="quiet-button" hidden>恢复</button>
+                    <button type="button" id="host-config-discard" class="quiet-button" hidden>撤销修改</button>
                     <button type="button" id="host-config-cancel" class="quiet-button" data-close-dialog>取消</button>
                     <button type="button" id="host-config-save" class="primary" disabled>保存 JSON</button>
                 </div>
@@ -641,7 +641,7 @@
                     <input id="limit-disk_gib" name="disk_gib" type="number" min="1" required>
                     <button type="button" data-step="1" aria-label="增加磁盘">+</button></div></div>
                 <button type="submit" disabled>保存</button></fieldset></form>
-            <small>下次启动生效 · 磁盘仅支持扩容</small></div></section>
+            <small>下次启动生效，磁盘仅支持扩容</small></div></section>
         <p id="limits-feedback" role="status" hidden></p>
         <div class="tool-setting"><span class="tool-setting-label"><span data-icon="network"></span><strong>模型出站网络</strong></span>
             <button id="tools-network" class="quiet-button">网络设置</button></div>
@@ -660,7 +660,7 @@
     </fieldset>
     <div class="tool-environment" id="tool-details">
         <div class="tool-environment-head">
-            <div><h2 id="tool-container-name">Codex 容器</h2><p id="tool-status" class="state-badge" role="status"></p><small id="tool-elapsed" hidden></small></div>
+            <div><h2 id="tool-container-name">Codex 工具</h2><p id="tool-status" class="state-badge" role="status"></p><small id="tool-elapsed" hidden></small></div>
             <div class="tool-actions">
                 <button id="tool-start" class="primary" data-icon="play" hidden>启动工具</button>
                 <button id="restart" data-icon="restart" hidden>重启</button>
@@ -668,7 +668,7 @@
             </div>
         </div>
         <p id="tool-error" role="alert" hidden></p>
-        <p class="container-limits">每个工具限 1 核、512 MiB 内存，共享虚拟磁盘。模型请求通过 ModelCat 转发。</p>
+        <p class="container-limits">每个工具限 1 核、512 MiB 内存，共享工作区磁盘。模型请求通过 ModelCat 转发。</p>
         <div class="tool-setting">
             <div class="tool-setting-label"><span data-icon="folder"></span><div><strong>工作目录</strong><small id="tool-folder-state"></small></div></div>
             <button id="authorize" class="primary" hidden>创建工具目录</button>
@@ -685,11 +685,11 @@
             <div class="tool-setting-label"><span data-icon="account"></span><strong>Codex 账号</strong></div>
             <button id="manage-codex-account" class="quiet-button">管理账号 ›</button>
         </div>
-        <div class="tool-setting"><strong data-icon="log">容器日志</strong>
+        <div class="tool-setting"><strong data-icon="log">工具日志</strong>
         <button type="button" data-open-dialog="tool-log-dialog" aria-haspopup="dialog">查看日志</button></div>
     </div>
     <dialog id="tool-log-dialog" class="task-dialog" aria-labelledby="log-title">
-        <header><h2 id="log-title">容器日志</h2><button type="button" data-close-dialog>关闭</button></header>
+        <header><h2 id="log-title">工具日志</h2><button type="button" data-close-dialog>关闭</button></header>
         <div class="tool-log-body"><button id="refresh" class="quiet-button" data-icon="refresh" hidden>刷新日志</button>
         <div id="tool-events" aria-live="polite"></div></div>
     </dialog>
@@ -730,7 +730,7 @@
         if (visible) $('tool-elapsed').textContent = '已用 ' + Math.floor((Date.now() - operation.start) / 1000) + ' 秒';
     }
     function showStatus(status) {
-        $('tool-container-name').textContent = (currentTool() === 'codex' ? 'Codex' : 'Claude Code') + ' 容器';
+        $('tool-container-name').textContent = (currentTool() === 'codex' ? 'Codex' : 'Claude Code') + ' 工具';
         $('codex-account-row').hidden = currentTool() !== 'codex';
         details.inert = false;
         details.removeAttribute('aria-busy');
@@ -752,7 +752,7 @@
         $('tool-network-hint').textContent = running ? '停止工具后可更改' : '关闭后仅可通过 ModelCat 调用模型';
         const failure = failures.get(currentTool());
         $('tool-error').hidden = !failure;
-        $('tool-error').textContent = failure ? failure.reason || '可在容器日志中查看失败详情。' : '';
+        $('tool-error').textContent = failure ? failure.reason || '可在工具日志中查看失败详情。' : '';
         if (operation?.tool === currentTool()) badge('pending', operation.message);
         else if (failure && status && !running) badge('offline', failure.label);
         else if (status) badge(running ? 'online' : status.state === 'restarting' ? 'pending' : 'idle',
@@ -764,7 +764,7 @@
     function showLogs(logs) {
         const tool = currentTool();
         const name = tool === 'claude' ? 'Claude Code' : 'Codex';
-        $('log-title').textContent = name + ' 容器日志';
+        $('log-title').textContent = name + ' 工具日志';
         const list = $('tool-events');
         const expanded = new Set([...list.querySelectorAll('details[open]')].map(item => item.dataset.key));
         list.replaceChildren();
@@ -796,7 +796,7 @@
             list.append(row);
             if (group.times.length) append(row, 'small', local(group.times.at(-1)));
             if (group.version) {
-                append(row, 'strong', '启动时检查版本 · ' + name + ' ' + group.version);
+                append(row, 'strong', '启动时检查版本：' + name + ' ' + group.version);
                 if (group.times.length > 1) {
                     const details = document.createElement('details');
                     details.dataset.key = tool + group.times[0];
@@ -807,7 +807,7 @@
                 }
             } else append(row, 'pre', group.message);
         }
-        if (!groups.length && !failure) append(list, 'p', workspaceRunning ? '暂无容器日志' : '启动工作区后可查看日志');
+        if (!groups.length && !failure) append(list, 'p', workspaceRunning ? '暂无工具日志' : '启动工作区后可查看日志');
     }
     let reading = false;
     async function refresh() {
@@ -846,7 +846,7 @@
             if (['start', 'restart'].includes(action) || failures.get(tool)?.action === action) failures.delete(tool);
         } catch (failure) {
             const detail = String(failure);
-            const reason = detail.match(/(?:虚拟机操作 shell 失败：)([^\n]+?)(?:。详细信息：|\n|$)/)?.[1];
+            const reason = detail.match(/(?:(?:工作区|虚拟机)操作 shell 失败：)([^\n]+?)(?:。详细信息：|\n|$)/)?.[1];
             failures.set(tool, {action, label: actionNames[action] + '失败',
                 reason: reason && /^[\u3400-\u9fff]/.test(reason) ? reason : '', detail});
         } finally {

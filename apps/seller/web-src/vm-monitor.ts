@@ -151,9 +151,9 @@ type VmChartField = 'cpu' | 'mem' | 'rx' | 'tx' | 'rd' | 'wr';
         const monitorMessage = el('monitor-message');
         if (monitorMessage) {
             monitorMessage.textContent = !s
-                ? '等待工作区首次采样…'
+                ? '等待首次采样…'
                 : !liveSample
-                    ? '采样已中断，图中显示最近记录。'
+                    ? '采样已中断，显示最近记录。'
                     : '';
         }
         chart('cpu', ['cpu'], liveSample ? liveSample.cpu.toFixed(1) + '%' : '—', '工作区全部核心', 100);
@@ -162,13 +162,13 @@ type VmChartField = 'cpu' | 'mem' | 'rx' | 'tx' | 'rd' | 'wr';
             'net',
             ['rx', 'tx'],
             liveSample ? '↓ ' + rate(liveSample.rx) + '　↑ ' + rate(liveSample.tx) : '—',
-            '接收（实线） · 发送（虚线）'
+            '实线接收，虚线发送'
         );
         chart(
             'disk',
             ['rd', 'wr'],
             liveSample ? '读 ' + rate(liveSample.rd) + '　写 ' + rate(liveSample.wr) : '—',
-            s ? '可用 ' + size(s.free) + ' / ' + size(s.total) + ' · 写入为虚线' : ''
+            s ? '可用 ' + size(s.free) + ' / ' + size(s.total) + '，虚线表示写入' : ''
         );
     }
 
@@ -192,7 +192,7 @@ type VmChartField = 'cpu' | 'mem' | 'rx' | 'tx' | 'rd' | 'wr';
             const vmFree = el('vm-free');
             if (vmFree) vmFree.textContent = '';
             const monitorMessage = el('monitor-message');
-            if (monitorMessage) monitorMessage.textContent = '暂时无法读取工作区用量，正在重试。';
+            if (monitorMessage) monitorMessage.textContent = '无法读取用量，正在重试…';
         }).finally(() => {
             if (request === revision) timer = setTimeout(refresh, 5000);
         });

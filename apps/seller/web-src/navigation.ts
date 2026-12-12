@@ -180,7 +180,7 @@ interface ChooseProjectDirMessage {
         }
         const title = document.getElementById('page-title');
         if (title) {
-            const heading = page.id === 'egress' ? '固定出口 IP' : page.label;
+            const heading = page.id === 'egress' ? '固定出口' : page.label;
             if (title.textContent !== heading) title.textContent = heading;
             title.querySelector(':scope > .glyph')?.remove();
             delete title.dataset.glyph;

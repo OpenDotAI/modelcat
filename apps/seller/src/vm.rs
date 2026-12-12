@@ -41,7 +41,7 @@ fn saved_resources(root: &Path) -> Result<Option<VmResources>> {
 #[tauri::command]
 pub async fn vm_resources(window: tauri::WebviewWindow, state: tauri::State<'_, Arc<VmState>>,
     limits: Option<VmResources>) -> std::result::Result<serde_json::Value, String> {
-    if window.label() != "main" { return Err("请在工具管理中设置虚拟机资源".into()); }
+    if window.label() != "main" { return Err("请在工具管理中设置工作区资源".into()); }
     let operation = state.lifecycle.clone().lock_owned().await;
     tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value> {
         let _operation = operation;
@@ -92,7 +92,7 @@ async fn usage(directory: Option<&Path>, seconds: u32) -> Result<serde_json::Val
     let mut cmd = tokio::process::Command::from(driver.command());
     cmd.args(["shell", "modelcat", "--", "python3", "-c", include_str!("../vm-monitor.py"), &seconds.to_string()]).kill_on_drop(true);
     let output = tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output()).await??;
-    ensure!(output.status.success(), "虚拟机采样失败");
+    ensure!(output.status.success(), "工作区采样失败");
     Ok(serde_json::from_slice(&output.stdout)?)
 
 }
@@ -190,14 +190,14 @@ impl Driver {
         command
     }
     fn call(&self, args: &[&str]) -> Result<Output> {
-        let output = self.command().args(args).output().context("无法运行内置虚拟机管理程序")?;
+        let output = self.command().args(args).output().context("无法运行工作区服务")?;
         self.check_output(args[0], output)
     }
     fn check_output(&self, action: &str, output: Output) -> Result<Output> {
         if !output.status.success() {
             std::fs::write(self.root.join("vm-error.log"), &output.stderr)?;
             anyhow::bail!(
-                "虚拟机操作 {} 失败：{}。详细信息：{}",
+                "工作区操作 {} 失败：{}。详细信息：{}",
                 action,
                 String::from_utf8_lossy(&output.stderr)
                     .chars()
@@ -243,7 +243,7 @@ impl Driver {
     fn start(&self, was_running: bool, report: impl Fn(&str)) -> Result<tauri::Url> {
         let has_disk = self.root.join("lima/modelcat/disk").is_file();
         report(if has_disk {
-            "正在启动虚拟机…"
+            "正在启动工作区…"
         } else {
             "正在下载首次启动所需的工作区镜像…"
         });
@@ -278,7 +278,7 @@ impl Driver {
                 file.to_str().context("目录名称无法编码")?,
             ])?;
         }
-        report("正在载入模型节点…");
+        report("正在载入工作区…");
         let stage = self.call(&[
             "shell", "modelcat", "--", "mktemp", "-d", "/tmp/modelcat.XXXXXXXXXX",
         ])?;
@@ -288,7 +288,7 @@ impl Driver {
             stage.strip_prefix("/tmp/modelcat.").is_some_and(|suffix| {
                 suffix.len() == 10 && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
             }),
-            "虚拟机返回了异常临时目录"
+            "工作区返回了异常临时目录"
         );
         let binary = if cfg!(debug_assertions) && std::env::var_os("MODELCAT_OAUTH_PREVIEW").is_some() {
             self.runtime.join("oauth-preview/modelcat")
@@ -300,7 +300,7 @@ impl Driver {
             binary.to_str().context("程序路径无法编码")?,
             &format!("modelcat:{stage}/modelcat"),
         ])?;
-        report("正在准备 Docker 和模型节点…");
+        report("正在准备工作区…");
         self.start_node(stage)?;
         self.start_monitor();
         if !was_running {
@@ -326,7 +326,7 @@ impl Driver {
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
-            anyhow::bail!("虚拟机已启动，但管理接口尚未连接。请检查 {port} 端口是否被占用", port = workspace_host_port())
+            anyhow::bail!("工作区已启动，但管理接口尚未连接。请检查 {port} 端口是否被占用", port = workspace_host_port())
         })?;
         Ok(url)
     }
@@ -341,7 +341,7 @@ impl Driver {
                 && guest.port() == Some(19700)
                 && guest.username().is_empty() && guest.password().is_none()
                 && guest.path() == "/" && guest.query().is_none(),
-            "虚拟机返回了异常管理地址"
+            "工作区返回了异常管理地址"
         );
         let mut url = guest;
         let port = workspace_host_port();
@@ -368,7 +368,7 @@ impl Driver {
         let stage = self.tool("stage", tool, &[])?;
         let stage = stage.trim();
         if stage.is_empty() {
-            report("正在启动容器并检查工具版本");
+            report("正在启动工具并检查版本");
             self.tool(action, tool, &[])?;
             return Ok(());
         }
@@ -381,7 +381,7 @@ impl Driver {
         let result = (|| {
             report("正在准备安装文件（首次使用需要下载）");
             let payload = self.tool_assets(tool)?;
-            report("正在将安装文件传入虚拟机");
+            report("正在将安装文件传入工作区");
             let program_kib = payload.join(tool).metadata()?.len().div_ceil(1024);
             let base_file = payload.join("ubuntu-base.tar.gz");
             // Our pinned Ubuntu base is a single gzip member below 4 GiB.
@@ -452,12 +452,12 @@ impl Driver {
         let output = tokio::time::timeout(std::time::Duration::from_secs(seconds), command.output())
             .await
             .map_err(|_| anyhow::anyhow!("{timeout_message}"))?
-            .context("无法运行内置虚拟机管理程序")?;
+            .context("无法运行工作区服务")?;
         self.check_output(args[0], output)
     }
 
     async fn probe(&self, args: &[&str]) -> Result<Output> {
-        self.bounded_call(args, 12, "内置 Lima 状态检查超时，请重试").await
+        self.bounded_call(args, 12, "检查工作区状态超时，请重试").await
     }
 
     async fn instance_status(&self) -> Result<String> {
@@ -482,7 +482,7 @@ impl Driver {
             }
             Ok(true) => health.vm_running = Some(true),
             Err(_) => {
-                health.issue = Some("无法读取 Lima 状态，请检查工作区目录访问权限");
+                health.issue = Some("无法读取工作区状态，请检查工作区目录访问权限");
                 return health;
             }
         }
@@ -498,7 +498,7 @@ sudo -n docker ps --format '{{.Names}}'
             Ok(output) => match String::from_utf8_lossy(&output.stdout).trim() {
                 "docker-unavailable" => {
                     health.docker_ready = Some(false);
-                    health.issue = Some("虚拟机中的 Docker 引擎无响应");
+                    health.issue = Some("工作区服务未就绪");
                 }
                 names => {
                     health.docker_ready = Some(true);
@@ -506,7 +506,7 @@ sudo -n docker ps --format '{{.Names}}'
                     health.agent_running = Some(names.lines().any(|name| matches!(name, "modelcat-tool-claude" | "modelcat-tool-codex")));
                 }
             },
-            Err(_) => health.issue = Some("无法连接虚拟机检查 Docker 和节点"),
+            Err(_) => health.issue = Some("无法连接工作区检查服务状态"),
         }
         health
     }
@@ -540,9 +540,9 @@ fi
         if self.root.join("lima/modelcat/lima.yaml").is_file()
             && self.instance_status().await? != "Stopped"
         {
-            self.bounded_call(&["stop", "--tty=false", "modelcat"], 90, "等待 Lima 停止虚拟机超时").await?;
+            self.bounded_call(&["stop", "--tty=false", "modelcat"], 90, "停止工作区超时").await?;
             let status = self.instance_status().await?;
-            ensure!(status == "Stopped", "Lima 未确认虚拟机已停止，当前状态：{status}");
+            ensure!(status == "Stopped", "无法确认工作区是否已停止，当前状态：{status}");
         }
         Ok(())
     }
@@ -624,7 +624,7 @@ pub fn run_tool_command(directory: Option<&Path>, action: &crate::ToolAction) ->
     let root = workspace_root(directory)?;
     ensure!(root.join(WORKSPACE_MARKER).is_file(), "open the ModelCat workspace first");
     let driver = Driver { root, runtime: runtime()? };
-    ensure!(driver.is_running()?, "the workspace VM is stopped");
+    ensure!(driver.is_running()?, "工作区已停止");
     let (command, tool, extra): (&str, &str, &[&str]) = match action {
         ToolAction::Start { tool } => return driver.launch_tool(tool, "start"),
         ToolAction::Restart { tool } => return driver.launch_tool(tool, "restart"),
@@ -664,7 +664,7 @@ pub fn workspace_connection(directory: Option<&Path>) -> Result<Option<(String, 
         return Ok(None);
     }
     let driver = Driver { root, runtime: runtime()? };
-    ensure!(driver.is_running()?, "the workspace VM is stopped");
+    ensure!(driver.is_running()?, "工作区已停止");
     let url = driver.management_url()?;
     Ok(Some((url.origin().ascii_serialization(), management_token(&url)?.to_owned())))
 }
@@ -1015,7 +1015,7 @@ pub fn stop_workspace_on_system_exit(app: &tauri::AppHandle) {
     // AppKit cannot defer this event. Use a separate thread to avoid nesting Tokio runtimes.
     let state = app.state::<Arc<VmState>>().inner().clone();
     let result = std::thread::spawn(move || state.stop_on_exit(|| {})).join()
-        .map_err(|_| anyhow::anyhow!("工作区关闭线程异常结束"))
+        .map_err(|_| anyhow::anyhow!("停止工作区失败"))
         .and_then(|result| result);
     if let Err(error) = result {
         eprintln!("停止工作区失败：{error:#}");
@@ -1051,7 +1051,7 @@ pub fn stop_workspace(app: &tauri::AppHandle, exit: bool) {
             let show_stopping = || {
                 if let Some(window) = progress_window {
                     let _ = window.emit_to("main", "workspace-stopping", ());
-                    let _ = window.set_title("ModelCat · 正在停止工作区…");
+                    let _ = window.set_title("ModelCat 正在停止工作区…");
                 }
             };
             if exit {
@@ -1118,7 +1118,7 @@ pub async fn vm_start(
     state: tauri::State<'_, Arc<VmState>>,
 ) -> std::result::Result<String, String> {
     if !vm_platform_verified() {
-        return Err("请先验证平台 API Key".into());
+        return Err("请先验证 CAT API Key".into());
     }
     let state = state.inner().clone();
     let operation = state.lifecycle.clone().try_lock_owned()

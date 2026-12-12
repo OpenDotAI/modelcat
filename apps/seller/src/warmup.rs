@@ -198,7 +198,7 @@ async fn execute_warmup_pass(app: &Arc<App>, trigger: &'static str) -> WarmupRun
                 succeeded: 0,
                 failed: 1,
                 skipped: 0,
-                message: format!("无法读取已保存连接：{err}"),
+                message: format!("无法读取已保存的来源：{err}"),
                 accounts: vec![],
             };
         }
@@ -253,7 +253,7 @@ async fn execute_warmup_pass(app: &Arc<App>, trigger: &'static str) -> WarmupRun
 
     let ok = failed == 0;
     let message = if attempted == 0 {
-        format!("跳过 {skipped} 个冷却或未就绪的 Codex 账号")
+        format!("跳过 {skipped} 个暂不可用的 Codex 账号")
     } else if failed == 0 {
         format!("已预热 {succeeded} 个 Codex 账号")
     } else {
@@ -343,7 +343,7 @@ async fn warmup_single_codex(
                 label: conn.label.clone(),
                 ok: false,
                 http_status: None,
-                error: Some(format!("上游地址无效：{err}")),
+                error: Some(format!("服务地址无效：{err}")),
             };
         }
     };
@@ -359,7 +359,7 @@ async fn warmup_single_codex(
                 label: conn.label.clone(),
                 ok: false,
                 http_status: None,
-                error: Some(format!("出口代理策略错误：{err}")),
+                error: Some(format!("网络出口配置无效：{err}")),
             };
         }
     };
@@ -375,7 +375,7 @@ async fn warmup_single_codex(
                 label: conn.label.clone(),
                 ok: false,
                 http_status: None,
-                error: Some(format!("出口代理策略错误：{err}")),
+                error: Some(format!("网络出口配置无效：{err}")),
             };
         }
     };

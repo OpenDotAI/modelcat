@@ -49,10 +49,10 @@ export const CAT_REGION_LABELS: Readonly<Record<string, string>> = {
 };
 
 export const EGRESS_MODE_DESCRIPTIONS: Readonly<Record<string, string>> = {
-  cat_relay: '经 CAT 平台按区域锁定加密出口，不依赖本机代理 / VPN',
-  dedicated_proxy: '为当前账号绑定专属代理地址（如独立住宅 IP 或本地代理端口），绝不读取系统代理',
-  inherit_workspace: '自动跟随「设置」中的全局代理或本机系统代理；未开启代理时自动直连（适合海外合规区或已开本机代理）',
-  direct: '跳过全局工作区代理与系统代理，此账号始终直连上游接口（适合海外节点或无需代理的端点）',
+  cat_relay: '使用所选区域的固定出口，无需本机代理。',
+  dedicated_proxy: '为此来源单独设置代理地址，不使用系统代理。',
+  inherit_workspace: '跟随「设置」中的默认代理；未设置时直接连接。',
+  direct: '不使用任何代理，直接连接模型服务。',
 };
 
 export const TOOLBAR_ACTION_META: Readonly<Record<SourceFilter, ToolbarActionMeta>> = {
@@ -60,7 +60,7 @@ export const TOOLBAR_ACTION_META: Readonly<Record<SourceFilter, ToolbarActionMet
   cat_platform: { label: '添加 CAT 平台', icon: 'plus', category: 'cat_platform' },
   subscription: { label: '添加订阅账号', icon: 'plus', category: 'picker:oauth' },
   api_key: { label: '添加 API Key', icon: 'plus', category: 'picker:api_key' },
-  local: { label: '接入 Ollama', icon: 'plus', category: 'ollama' },
+  local: { label: '添加本地模型', icon: 'plus', category: 'ollama' },
 };
 
 export const SOURCE_FILTER_LABELS: Readonly<Record<SourceFilter, string>> = {
@@ -79,7 +79,7 @@ export const OFFICIAL_API_PRESETS: Readonly<Record<OfficialApiProvider, Official
     base: 'https://api.openai.com/v1',
     defaultLabel: 'OpenAI 官方 API',
     keyPlaceholder: 'sk-...',
-    hint: 'OpenAI 官方 Responses 端点（https://api.openai.com/v1），接入后支持本机自用与映射到 CAT。',
+    hint: 'OpenAI 官方 Responses 端点（https://api.openai.com/v1），可在本机调用或映射到 CAT。',
   },
   anthropic: {
     provider: 'anthropic',
@@ -88,7 +88,7 @@ export const OFFICIAL_API_PRESETS: Readonly<Record<OfficialApiProvider, Official
     base: 'https://api.anthropic.com/v1',
     defaultLabel: 'Anthropic 官方 API',
     keyPlaceholder: 'sk-ant-...',
-    hint: 'Anthropic 官方 Messages 端点（https://api.anthropic.com/v1），接入后支持本机自用与映射到 CAT。',
+    hint: 'Anthropic 官方 Messages 端点（https://api.anthropic.com/v1），可在本机调用或映射到 CAT。',
   },
   gemini: {
     provider: 'gemini',
@@ -97,7 +97,7 @@ export const OFFICIAL_API_PRESETS: Readonly<Record<OfficialApiProvider, Official
     base: 'https://generativelanguage.googleapis.com',
     defaultLabel: 'Gemini 官方 API',
     keyPlaceholder: 'AIza...',
-    hint: 'Google Gemini 官方端点（https://generativelanguage.googleapis.com），接入后支持本机自用与映射到 CAT。',
+    hint: 'Google Gemini 官方端点（https://generativelanguage.googleapis.com），可在本机调用或映射到 CAT。',
   },
 };
 
@@ -606,8 +606,8 @@ export function formatTimestamp(unixSecs: number | null | undefined): string {
 
 export function protocolInfo(connection: ExtendedConnectionItem): ProtocolInfo {
   if (isCatPlatform(connection)) return { badge: 'CAT 平台', tone: 'cat', icon: 'gateway' };
-  if (isAntigravity(connection)) return { badge: 'AGY OAuth', tone: 'antigravity', icon: 'shield' };
-  if (isGeminiKey(connection)) return { badge: 'Gemini Key', tone: 'gemini', icon: 'key' };
+  if (isAntigravity(connection)) return { badge: 'Antigravity OAuth', tone: 'antigravity', icon: 'shield' };
+  if (isGeminiKey(connection)) return { badge: 'Gemini API Key', tone: 'gemini', icon: 'key' };
   if (isClaudeOauth(connection)) return { badge: 'Claude OAuth', tone: 'claude', icon: 'sparkle' };
   if (isCodexOauth(connection)) return { badge: 'Codex OAuth', tone: 'oauth', icon: 'terminal' };
   if (connection.protocol === 'ollama') return { badge: 'Ollama', tone: 'local', icon: 'chip' };
@@ -638,22 +638,22 @@ export function formatCatRegion(region: string | null | undefined): string {
 
 export function proxyChipInfo(policy: NetworkPolicy | null | undefined): ProxyChipInfo {
   if (!policy || policy.mode === 'inherit_workspace') return { text: '跟随系统', strict: false };
-  if (policy.mode === 'direct') return { text: '强制直连', strict: false };
+  if (policy.mode === 'direct') return { text: '直连', strict: false };
   if (policy.mode === 'cat_relay') {
     const regionLabel = formatCatRegion(policy.region);
     const host = formatHost(policy.gateway_url);
     const strict = policy.strict_egress_lock !== false;
     const text = regionLabel
-      ? 'CAT 托管 ' + regionLabel
+      ? '固定出口 ' + regionLabel
       : host
-        ? 'CAT 托管 ' + host
-        : 'CAT 托管（默认区域）';
+        ? '固定出口 ' + host
+        : '固定出口（默认区域）';
     return { text, strict };
   }
   if (policy.mode === 'dedicated_proxy') {
     const addr = policy.proxy_url || '未配置代理';
     const strict = policy.strict_egress_lock !== false;
-    return { text: '自定义代理 ' + addr + (strict ? '（严格锁）' : ''), strict };
+    return { text: '自定义代理 ' + addr + (strict ? '（禁止直连）' : ''), strict };
   }
   return { text: '跟随系统', strict: false };
 }
@@ -673,22 +673,22 @@ export function poolHealthInfo(connection: ExtendedConnectionItem): PoolHealthIn
     const nowSec = Math.floor(Date.now() / 1000);
     const until = ph.cooldown_until || nowSec + Math.max(1, ph.retry_after_secs || 1);
     const rem = Math.max(1, until - nowSec);
-    return { label: '冷却中 ' + rem + 's', state: 'pending', cooldownUntil: until };
+    return { label: '稍后重试：' + rem + 's', state: 'pending', cooldownUntil: until };
   }
-  return { label: '健康', state: 'ok', cooldownUntil: null };
+  return { label: '正常', state: 'ok', cooldownUntil: null };
 }
 
 export function testStatusMeta(status: string | undefined, ok: boolean): TestStatusMeta {
   const map: Readonly<Record<string, TestStatusMeta>> = {
-    healthy: { label: '健康', state: 'ok' },
+    healthy: { label: '正常', state: 'ok' },
     proxy_misconfigured: { label: '代理配置无效', state: 'failed' },
     proxy_unreachable: { label: '代理不可达', state: 'failed' },
     auth_expired: { label: '需重新授权', state: 'failed' },
-    rate_limited: { label: '触发限流', state: 'pending' },
-    upstream_error: { label: '上游错误', state: 'failed' },
+    rate_limited: { label: '请求受限', state: 'pending' },
+    upstream_error: { label: '模型服务异常', state: 'failed' },
   };
   if (status && map[status]) return map[status];
-  return { label: ok ? '健康' : status || '检测失败', state: ok ? 'ok' : 'failed' };
+  return { label: ok ? '正常' : status || '测试失败', state: ok ? 'ok' : 'failed' };
 }
 
 export function formatCooldownRemaining(seconds: number): string {

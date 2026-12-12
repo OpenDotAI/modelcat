@@ -169,7 +169,7 @@
     function toolBadgeText(toolKind) {
       if (toolKind === "codex") return "Codex";
       if (toolKind === "claude") return "Claude";
-      if (toolKind === "agy") return "AGY";
+      if (toolKind === "agy") return "Antigravity";
       return "Shell";
     }
     function pathBasename(dir) {
@@ -780,7 +780,7 @@ ${s.cwd || ""}`;
           infoProxyBadgeEl.dataset.mode = "proxy";
           infoProxyBadgeEl.title = tier === "dedicated" ? "终端代理已开启，独享出口支持全局" : tier === "shared" ? "终端代理已开启，共享出口仅放行 AI 域名" : "终端代理已开启，共享出口仅放行 AI 域名 / 独享支持全局";
         } else {
-          infoProxyBadgeEl.textContent = "本机直连";
+          infoProxyBadgeEl.textContent = "终端直连";
           infoProxyBadgeEl.dataset.mode = "direct";
           infoProxyBadgeEl.title = "仅 AI 模型请求经 ModelCat 走固定出口，其他命令直连本机网络";
         }
@@ -990,7 +990,7 @@ ${s.cwd || ""}`;
       if (newShellBtn) newShellBtn.disabled = remoteMode || creatingShell;
       if (emptyNewShellBtn) emptyNewShellBtn.disabled = remoteMode || creatingShell;
       if (remoteMode) {
-        setBanner("内置终端仅在连接本机节点时可用，远程节点请使用启动器复制托管命令在本机运行。", "error");
+        setBanner("内置终端仅在本机可用；远程工作区请从启动器复制命令在本机运行。", "error");
       }
     }
     window.modelcatTerminal = {

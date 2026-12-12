@@ -35,7 +35,7 @@ fn sync_workspace_tools_menu_label(app: &tauri::AppHandle, is_legacy_vm: bool) {
     let label = if is_legacy_vm {
         "工具管理"
     } else {
-        "打开启动台"
+        "打开启动器"
     };
     let app_handle = app.clone();
     let _ = app.run_on_main_thread(move || {
@@ -353,7 +353,7 @@ async fn host_cat_relay_config_get(
     vm_state: tauri::State<'_, Arc<vm::VmState>>,
 ) -> std::result::Result<serde_json::Value, String> {
     if window.label() != "main" {
-        return Err("请在 ModelCat 主窗口读取 CAT 托管出口配置".into());
+        return Err("请在 ModelCat 主窗口读取固定出口配置".into());
     }
     workspace_api_request(
         local_host.inner(),
@@ -376,7 +376,7 @@ async fn host_cat_relay_config_put(
     clear_api_key: Option<bool>,
 ) -> std::result::Result<serde_json::Value, String> {
     if window.label() != "main" {
-        return Err("请在 ModelCat 主窗口修改 CAT 托管出口配置".into());
+        return Err("请在 ModelCat 主窗口修改固定出口配置".into());
     }
     let mut payload = serde_json::Map::new();
     if let Some(gw) = gateway_url {
@@ -447,7 +447,7 @@ async fn host_cat_relay_profile(
     fresh: Option<bool>,
 ) -> std::result::Result<serde_json::Value, String> {
     if window.label() != "main" {
-        return Err("请在 ModelCat 主窗口查询 CAT 专属出口状态".into());
+        return Err("请在 ModelCat 主窗口查询固定出口状态".into());
     }
     let mut url = reqwest::Url::parse("http://localhost/api/cat-relay/profile")
         .expect("static path");
@@ -495,7 +495,7 @@ async fn host_cat_relay_check(
     gateway_url: Option<String>,
 ) -> std::result::Result<serde_json::Value, String> {
     if window.label() != "main" {
-        return Err("请在 ModelCat 主窗口检测 CAT 托管出口".into());
+        return Err("请在 ModelCat 主窗口检测固定出口".into());
     }
     let mut payload = serde_json::Map::new();
     if let Some(r) = region.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1009,7 +1009,7 @@ pub fn run() -> Result<()> {
             let menu = Menu::default(app)?;
             let settings = MenuItem::with_id(app, "desktop-settings", "设置…", true, Some("CmdOrCtrl+,"))?;
             let stop = MenuItem::with_id(app, "stop-workspace", "停止工作区", true, None::<&str>)?;
-            let tools = MenuItem::with_id(app, "workspace-tools", "打开启动台", true, None::<&str>)?;
+            let tools = MenuItem::with_id(app, "workspace-tools", "打开启动器", true, None::<&str>)?;
             if let Some(MenuItemKind::Submenu(application)) = menu.items()?.first() {
                 #[cfg(target_os = "macos")]
                 {
@@ -1057,7 +1057,7 @@ pub fn run() -> Result<()> {
         })
         .setup(|app| {
             let title = if cfg!(debug_assertions) {
-                "ModelCat · 开发预览"
+                "ModelCat 开发预览"
             } else {
                 "ModelCat"
             };

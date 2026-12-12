@@ -93,7 +93,7 @@ impl TerminalToolKind {
         match self {
             Self::Codex => "Codex",
             Self::Claude => "Claude Code",
-            Self::Agy => "AGY",
+            Self::Agy => "Antigravity",
             Self::Shell => "Shell",
         }
     }
@@ -698,18 +698,18 @@ impl EmbeddedTerminalManager {
                 pixel_width: 0,
                 pixel_height: 0,
             })
-            .map_err(|e| TerminalError::SpawnFailed(format!("创建本地伪终端失败：{e}")))?;
+            .map_err(|e| TerminalError::SpawnFailed(format!("无法创建终端：{e}")))?;
 
         // Acquire reader & writer handles BEFORE spawning the child so partial setup
         // can never leak an unreaped child process.
         let reader = pair
             .master
             .try_clone_reader()
-            .map_err(|e| TerminalError::SpawnFailed(format!("初始化终端输出流失败：{e}")))?;
+            .map_err(|e| TerminalError::SpawnFailed(format!("无法初始化终端：{e}")))?;
         let writer = pair
             .master
             .take_writer()
-            .map_err(|e| TerminalError::SpawnFailed(format!("初始化终端输入流失败：{e}")))?;
+            .map_err(|e| TerminalError::SpawnFailed(format!("无法初始化终端：{e}")))?;
 
         let mut cmd = CommandBuilder::new(&resolved.program);
         for arg in &resolved.args {
@@ -726,7 +726,7 @@ impl EmbeddedTerminalManager {
         let mut child = pair.slave.spawn_command(cmd).map_err(|e| {
             let hint = if spec.tool_kind != TerminalToolKind::Shell {
                 format!(
-                    "启动 {} 失败（请确认已安装 `{}` 且在 PATH 中）：{e}",
+                    "启动 {} 失败（请确认已安装 `{}` 且可在终端运行）：{e}",
                     spec.tool_kind.display_name(),
                     spec.tool_kind.as_str()
                 )
@@ -828,7 +828,7 @@ impl EmbeddedTerminalManager {
         if let Err(err) = waiter_spawn {
             let _ = self.delete_session(&id);
             return Err(TerminalError::SpawnFailed(format!(
-                "启动终端回收线程失败：{err}"
+                "无法启动终端会话：{err}"
             )));
         }
 
@@ -841,7 +841,7 @@ impl EmbeddedTerminalManager {
         if let Err(err) = reader_spawn {
             let _ = self.delete_session(&id);
             return Err(TerminalError::SpawnFailed(format!(
-                "启动终端输出线程失败：{err}"
+                "无法启动终端会话：{err}"
             )));
         }
 
@@ -947,7 +947,7 @@ fn default_session_title(tool: TerminalToolKind, cwd: &Path) -> String {
         .and_then(|n| n.to_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("/");
-    format!("{} · {folder}", tool.display_name())
+    format!("{}（{folder}）", tool.display_name())
 }
 
 /// Validate `cwd` and build the exact PTY command, arguments, and environment variables.
@@ -1108,7 +1108,7 @@ fn split_argv_strict(
         .ok_or_else(|| TerminalError::InvalidInput("启动命令为空".into()))?;
     let resolved = resolve_binary_in_path(&bin, search_path).ok_or_else(|| {
         TerminalError::SpawnFailed(format!(
-            "未在本机 PATH 中找到 `{bin}` 命令，请先安装 {} 后再启动",
+            "本机未找到 `{bin}` 命令，请先安装 {} 后再启动",
             tool.display_name()
         ))
     })?;

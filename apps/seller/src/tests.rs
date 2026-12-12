@@ -1193,7 +1193,7 @@ fn offers_candidates_unblock_codex_and_antigravity_oauth_with_canonical_ids_and_
     assert_eq!(codex.wire, "responses");
     assert!(codex.oauth);
     assert_eq!(codex.pool_count, 2);
-    assert_eq!(codex.label, "Codex 账号池 · 2 个账号");
+    assert_eq!(codex.label, "Codex 账号池（2 个账号）");
 
     let agy = rows.iter().find(|r| r.upstream_id == "connection/agy-conn-1111/h2").unwrap();
     assert_eq!(agy.id, "gemini-2.5-pro");
@@ -1251,7 +1251,7 @@ fn offers_candidates_deduplicates_pooled_oauth_models_and_keeps_api_keys_separat
     for (idx, model) in ["gpt-5.6-luna", "gpt-5.6-terra"].iter().enumerate() {
         assert_eq!(rows[idx].id, *model);
         assert_eq!(rows[idx].pool_count, 2);
-        assert_eq!(rows[idx].label, "Codex 账号池 · 2 个账号");
+        assert_eq!(rows[idx].label, "Codex 账号池（2 个账号）");
         assert!(rows[idx].oauth);
         assert!(rows[idx].enabled);
     }
@@ -1274,7 +1274,7 @@ fn offers_candidates_deduplicates_pooled_oauth_models_and_keeps_api_keys_separat
     let luna = saved_rows.iter().find(|r| r.id == "gpt-5.6-luna").unwrap();
     assert_eq!(luna.upstream_id, "connection/a1c6220c-test1/luna");
     assert_eq!(luna.pool_count, 2);
-    assert_eq!(luna.label, "Codex 账号池 · 2 个账号");
+    assert_eq!(luna.label, "Codex 账号池（2 个账号）");
 
     // 3. When account #1 is cooling/unhealthy and no saved offer exists, prefer healthy enabled account #2.
     let cooling_connections = vec![
@@ -1356,7 +1356,7 @@ fn offers_candidates_deduplicates_pooled_oauth_models_and_keeps_api_keys_separat
     assert_eq!(mixed_rows.len(), 3, "2 AGY OAuth accounts merge to 1, while 2 API-key connections stay 2");
     assert_eq!(mixed_rows[0].id, "gemini-2.5-pro");
     assert_eq!(mixed_rows[0].pool_count, 2);
-    assert_eq!(mixed_rows[0].label, "Gemini OAuth 账号池 · 2 个账号");
+    assert_eq!(mixed_rows[0].label, "Antigravity 账号池（2 个账号）");
 
     assert_eq!(mixed_rows[1].id, "gpt-4o");
     assert_eq!(mixed_rows[1].pool_count, 1);
@@ -7854,7 +7854,7 @@ fn unbind_clears_binding_resets_private_bridges_pauses_and_guards_active_request
                 conflict_body["error"]
                     .as_str()
                     .unwrap_or("")
-                    .contains("drain active requests before unbinding"),
+                    .contains("请等待当前请求完成后再解绑"),
                 "expected active-request drain message, got: {conflict_body}"
             );
             assert!(app.binding.read().await.is_some());
@@ -8406,7 +8406,7 @@ fn ia_egress_top_level_and_client_debug_in_models() {
         .expect("vm.html must contain top-level #remote pane before #settings");
     assert!(
         remote_pane.contains("id=\"host-cat-bridge-card\"")
-            && remote_pane.contains("远程访问本机模型"),
+            && remote_pane.contains("id=\"host-cat-bridge-title\">远程访问</h2>"),
         "vm.html #remote pane must house #host-cat-bridge-card"
     );
     let settings_pane = vm_html
@@ -8508,13 +8508,13 @@ fn ia_egress_top_level_and_client_debug_in_models() {
     // 5. Codex-audited regressions stay fixed & calm empty history state
     assert!(
         request_history_js.contains("history-empty-sub")
-            && request_history_js.contains("在启动器、终端或外部客户端发起请求后会自动记录在这里")
-            && request_history_js.contains("添加连接")
+            && request_history_js.contains("调用模型后，请求记录会显示在这里。")
+            && request_history_js.contains("添加来源")
             && request_history_js.contains("清除筛选")
             && !request_history_js.contains("调试模型")
             && !request_history_js.contains("window.modelcatNavigateTo?.('local')")
             && !request_history_js.contains("window.modelcatNavigateTo?.(\"local\")"),
-        "request-history.js empty state must omit redundant 调试模型 CTA and show calm secondary hint while keeping 添加连接 and 清除筛选"
+        "request-history.js empty state must omit redundant 调试模型 CTA and show calm secondary hint while keeping 添加来源 and 清除筛选"
     );
     assert!(
         workspace_css.contains("#host-egress-offline")
@@ -11298,11 +11298,11 @@ fn ui_polish_invariants_egress_launcher_and_fullbleed_terminal() {
     let terminal_js = include_str!("../web/terminal.js");
     let workspace_css = include_str!("../web/workspace.css");
 
-    // 1. Minimalist single-card 固定出口 IP in vm.html & index.html
-    assert!(vm_html.contains("固定出口 IP"));
-    assert!(vm_html.contains("多端共用同一 IP，降低地址变动触发验证的风险。"));
-    assert!(index_html.contains("固定出口 IP"));
-    assert!(index_html.contains("多端共用同一 IP，降低地址变动触发验证的风险。"));
+    // 1. Minimalist single-card 固定出口 in vm.html & index.html
+    assert!(vm_html.contains("id=\"host-egress-title\">固定出口</h2>"));
+    assert!(vm_html.contains("多台设备共用同一 IP，减少因地址变化触发的验证。"));
+    assert!(index_html.contains("id=\"cat-egress-title\">固定出口</h2>"));
+    assert!(index_html.contains("多台设备共用同一 IP，减少因地址变化触发的验证。"));
     assert!(vm_html.contains("class=\"egress-kv-list\""));
     assert!(vm_html.contains("egress-action-btn"));
     assert!(!vm_html.contains("id=\"host-egress-proxy-note\""));
@@ -12037,7 +12037,7 @@ fn cat_platform_bridge_quick_bind_end_to_end_and_remote_launcher_ui() {
     assert!(vm_html.contains("如何在其他设备调用"));
     assert!(vm_html.contains("在 CAT 自用模型页查看 ↗"));
     assert!(vm_html.contains(">解绑</button>"));
-    assert!(vm_html.contains("请勿跨客户端混用模型以免触发风控"));
+    assert!(vm_html.contains("在其他设备打开推荐客户端，填写接口地址和 CAT API Key，再选择下方远程调用 ID"));
     assert!(!vm_html.contains("任意支持 OpenAI 接口的客户端"));
     assert!(
         vm_html.contains(">运行位置</h2>") && !vm_html.contains("运行与节点"),
@@ -12171,7 +12171,7 @@ fn connections_empty_state_no_duplicate_primary_cta_and_bounded_desktop_quit() {
         .expect("#launcher-embedded-proxy-box must close with </label>");
     let proxy_box_html = &index_html[proxy_box_idx..proxy_box_idx + proxy_box_end];
     assert!(
-        proxy_box_html.contains("开启后为终端注入本地固定出口代理环境变量，终端内 AI 工具流量统一经固定出口转发")
+        proxy_box_html.contains("让终端中的 AI 工具使用固定出口。")
             && !proxy_box_html.contains("独享支持全局"),
         "launcher proxy tooltip must use updated clean copy"
     );
@@ -12346,19 +12346,19 @@ fn overview_topology_is_simplified_and_free_of_middle_dots() {
     let connections_js = include_str!("../web/connections.js");
     assert!(
         connections_js.contains("matchOfficialApiPreset")
-            && connections_js.contains("已锁定官方端点，接入后支持本机自用与远程访问。")
+            && connections_js.contains("已锁定官方端点，可在本机调用或映射到 CAT。")
             && connections_js.contains("strictLockRow.hidden = !dedicated")
             && connections_js.contains("connection-remote-id-row")
             && connections_js.contains("formatCooldownRemaining")
-            && connections_js.contains("触发限流")
+            && connections_js.contains("请求受限")
             && !connections_js.contains("'编辑 · '")
             && !connections_js.contains("\"编辑 · \""),
         "connections.js must lock official endpoints on edit, hide strict-lock row for cat_relay, keep remote ID copy on its own row, and format cooldowns cleanly"
     );
     assert!(
-        index_html.contains("<strong>代理断连不直连</strong>")
+        index_html.contains("<strong>禁止自动直连</strong>")
             && !index_html.contains("<strong>严格出口锁</strong>"),
-        "index.html must use plain Chinese label 代理断连不直连 instead of jargon 严格出口锁"
+        "index.html must use plain Chinese label 禁止自动直连 instead of jargon 严格出口锁"
     );
 
     // 2. Overview HTML & personal hub renderer must not contain decorative middle dots
@@ -12374,7 +12374,7 @@ fn overview_topology_is_simplified_and_free_of_middle_dots() {
         "overview static HTML must not contain decorative · middle dots"
     );
     assert!(
-        overview_html.contains("上游模型调用")
+        overview_html.contains("模型调用")
             && !overview_html.contains("上游模型 · 调用")
             && !overview_html.contains("跨端远程调用 · 不扣余额"),
         "overview HTML must use clean spacing/punctuation instead of middle dots"
@@ -12635,10 +12635,10 @@ fn model_sources_ia_and_local_client_connect_drawer_contract() {
     }
     assert!(
         visuals_js.contains("我的其他设备")
-            && visuals_js.contains("加密隧道")
-            && visuals_js.contains("↓ 隧道接收")
-            && visuals_js.contains("↑ 隧道发送"),
-        "visuals.js must use 我的其他设备, 加密隧道, and ↓ 隧道接收 / ↑ 隧道发送"
+            && visuals_js.contains("远程访问")
+            && visuals_js.contains("↓ 远程接收")
+            && visuals_js.contains("↑ 远程发送"),
+        "visuals.js must use 我的其他设备, 远程访问, and ↓ 远程接收 / ↑ 远程发送"
     );
     assert!(
         desktop_js.contains("解绑将关闭远程访问")
@@ -12686,9 +12686,9 @@ fn model_sources_ia_and_local_client_connect_drawer_contract() {
             && connect_drawer_html.contains("<dt>客户端基础地址</dt>")
             && connect_drawer_html.contains("<dt>模型 ID</dt>")
             && connect_drawer_html.contains("<dt>本地网关密钥</dt>")
-            && connect_drawer_html.contains("aria-label=\"显示或隐藏本地网关密钥\"")
+            && connect_drawer_html.contains("aria-label=\"显示本地网关密钥\"")
             && connect_drawer_html.contains("aria-label=\"复制本地网关密钥\"")
-            && connect_drawer_html.contains("请使用对应模型的原生客户端填入以上配置，避免跨客户端混用模型触发风控。")
+            && connect_drawer_html.contains("请在推荐客户端中填写以上配置。")
             && !connect_drawer_html.contains('·'),
         "#local-client-connect-drawer must include all 5 ordered fields, empty-state reset, note, and zero decorative middle dots"
     );
@@ -12697,8 +12697,8 @@ fn model_sources_ia_and_local_client_connect_drawer_contract() {
     assert!(
         connections_js.contains("测试连接")
             && connections_js.contains("调试模型")
-            && connections_js.contains("接入 Ollama")
-            && connections_js.contains("Ollama 服务地址")
+            && connections_js.contains("添加本地模型")
+            && connections_js.contains("服务地址")
             && connections_js.contains("添加来源")
             && connections_js.contains("resolveLocalClientGuide")
             && connections_js.contains("syncLocalCatalog")
@@ -12716,5 +12716,84 @@ fn model_sources_ia_and_local_client_connect_drawer_contract() {
             && workspace_css.contains("#open-client-connect-btn")
             && !workspace_css.contains(".local-access-card"),
         "workspace.css must style #local-client-connect-drawer and #open-client-connect-btn and drop dead .local-access-card rules"
+    );
+
+    // 4. Wave 2 copy, naming, terminology & middle-dot zeroing contract across all shipped WebUI assets
+    let oauth_callback_html = include_str!("../web/oauth-callback.html");
+    let desktop_account_js = include_str!("../web/desktop-account.js");
+    let drawer_js = include_str!("../web/drawer.js");
+    let request_history_js = include_str!("../web/request-history.js");
+    let terminal_js = include_str!("../web/terminal.js");
+    let vm_monitor_js = include_str!("../web/vm-monitor.js");
+
+    for (asset_name, content) in [
+        ("index.html", index_html),
+        ("vm.html", vm_html),
+        ("oauth-callback.html", oauth_callback_html),
+        ("navigation.js", navigation_js),
+        ("desktop.js", desktop_js),
+        ("desktop-account.js", desktop_account_js),
+        ("drawer.js", drawer_js),
+        ("launcher.js", launcher_js),
+        ("connections.js", connections_js),
+        ("request-history.js", request_history_js),
+        ("terminal.js", terminal_js),
+        ("visuals.js", visuals_js),
+        ("vm-monitor.js", vm_monitor_js),
+    ] {
+        for retired in [
+            "CAT 托管",
+            "托管出口",
+            "私有通道",
+            "席位已过期",
+            "严格锁",
+            "CAT 门户",
+            "返回连接类型",
+            "更换连接类型",
+            "连接名称",
+            "启用此连接",
+            "移除连接",
+            "已配置连接",
+            "模型连接",
+            "全部连接",
+            "模型 / 连接",
+            "运行总览",
+            "打开启动台",
+            "接入 Ollama",
+            "Ollama 服务地址",
+            "AGY 账号",
+            "AGY OAuth",
+            "启动 AGY",
+            "AGY-US-01",
+            "添加 AGY 账号",
+            "AGY 接入方式",
+        ] {
+            assert!(
+                !content.contains(retired),
+                "{asset_name} must not regress retired Wave 2 copy {retired:?}"
+            );
+        }
+        let cleaned_for_dots = if asset_name == "connections.js" {
+            content.replace("/\\s*·\\s*/g", "")
+        } else {
+            content.to_owned()
+        };
+        assert!(
+            !cleaned_for_dots.contains('·'),
+            "{asset_name} must not contain decorative · middle dots"
+        );
+    }
+
+    assert!(
+        index_html.contains("Antigravity <span class=\"tool-badge-sub\">Google</span>")
+            && index_html.contains("<strong>Antigravity 账号</strong>")
+            && index_html.contains("网络出口：固定出口")
+            && index_html.contains("返回来源类型")
+            && index_html.contains("来源名称")
+            && connections_js.contains("Antigravity OAuth")
+            && connections_js.contains("暂不支持 Google OAuth 直接登录")
+            && launcher_js.contains("Antigravity")
+            && terminal_js.contains("Antigravity"),
+        "Shipped WebUI assets must enforce Antigravity, 固定出口, 来源 terminology, and clean Google OAuth hint matcher"
     );
 }

@@ -505,7 +505,7 @@ function initLauncher(): void {
     function toolLabel(tool: ToolId = activeTool): string {
         if (tool === 'codex') return 'Codex';
         if (tool === 'claude') return 'Claude Code';
-        return 'AGY';
+        return 'Antigravity';
     }
 
     function endpointBase(tool: ToolId = activeTool): string {
@@ -1007,7 +1007,7 @@ function initLauncher(): void {
             let readyTitle = '已启用 ' + latestAccountStats.enabled + ' 个 ' + toolLabel() + ' 模型来源，点击管理';
             if (latestAccountStats.oauthCount === 0 && latestAccountStats.apiCount === 0 && latestAccountStats.catCount > 0) {
                 readyText = latestAccountStats.catSelfFreeCount > 0 ? 'CAT 私有可用' : 'CAT 平台可用';
-                readyTitle = '已就绪 CAT 平台 ' + toolLabel() + ' 模型，点击管理连接';
+                readyTitle = '已就绪 CAT 平台 ' + toolLabel() + ' 模型，点击管理来源';
             } else if (latestAccountStats.oauthCount === 0 && latestAccountStats.apiCount > 0 && latestAccountStats.catCount === 0) {
                 if (latestAccountStats.officialApiCount > 0 && latestAccountStats.customApiCount === 0) {
                     readyText = latestAccountStats.officialApiCount > 1
@@ -1234,7 +1234,7 @@ function initLauncher(): void {
             embeddedProxyBadge.hidden = true;
             return;
         }
-        const baseProxyTooltip = '开启后为终端注入本地固定出口代理环境变量，终端内 AI 工具流量统一经固定出口转发';
+        const baseProxyTooltip = '让终端中的 AI 工具使用固定出口。';
         if (!available && hasPolicyBlock) {
             const blockLabel = reason === 'quota_exhausted'
                 ? '流量已用尽'
@@ -1311,12 +1311,12 @@ function initLauncher(): void {
         const accountReady = isAccountReady();
         const modelMissing = isModelSelectionMissing();
         const modelMissingReason = stalePaidFallback
-            ? '原已选模型当前离线，请手动确认目标模型'
+            ? '原模型已离线，请重新选择'
             : '请先手动选择目标模型';
 
         if (remote) {
             launchBtn.disabled = true;
-            launchBtn.title = '当前连接远程节点：请点击「复制命令」并在本机终端运行';
+            launchBtn.title = '请复制命令，在本机终端运行。';
             copyBtn.disabled = !api || !accountReady || modelMissing || copying;
             copyBtn.title = allAuthFailed
                 ? '所有已启用模型来源均需重新授权'
@@ -1779,7 +1779,7 @@ function initLauncher(): void {
 
                 pinnedItems.push({
                     value: cliModel,
-                    label: rawName + '（' + conn.label + ' 固定单号）',
+                    label: rawName + '（' + conn.label + ' 指定账号）',
                     releaseDate,
                     routeMeta: pinRouteMeta,
                 });
@@ -1828,14 +1828,14 @@ function initLauncher(): void {
                     if (info.count > 1) {
                         pooledItems.push({
                             value: 'pool/' + name,
-                            label: name + '（多号池 ' + info.count + ' 个账号）',
+                            label: name + '（自动轮换 ' + info.count + ' 个账号）',
                             count: info.count,
                             hasHealthy: info.hasHealthy,
                             hasNonAuthFailed: info.hasNonAuthFailed,
                             routeMeta: resolveModelOptionRoute('local', 'pool/' + name),
                         });
                     } else if (info.singleModelId) {
-                        const connTag = info.singleLabel || (info.hasOfficialApi ? '官方 API 连接' : '自定义 API');
+                        const connTag = info.singleLabel || (info.hasOfficialApi ? '官方 API 来源' : '自定义 API');
                         pooledItems.push({
                             value: info.singleModelId,
                             label: name + '（' + connTag + '）',
@@ -1849,7 +1849,7 @@ function initLauncher(): void {
                 } else {
                     let label = name;
                     if (info.count > 1) {
-                        label = name + '（多号池 ' + info.count + ' 个账号）';
+                        label = name + '（自动轮换 ' + info.count + ' 个账号）';
                     } else if (info.hasOfficialApi && !info.hasOAuth) {
                         label = name + '（官方 API）';
                     } else if (info.hasCustomApi && !info.hasOAuth) {
@@ -1937,8 +1937,8 @@ function initLauncher(): void {
                     hasHealthy: item.hasHealthy,
                     routeMeta: item.routeMeta,
                     label: dup
-                        ? item.displayName + '（' + item.connLabel + ' CAT 私有 $0）'
-                        : item.displayName + '（CAT 私有 $0）',
+                        ? item.displayName + '（' + item.connLabel + ' 自有模型（免费））'
+                        : item.displayName + '（自有模型（免费））',
                 };
             });
 
@@ -2009,7 +2009,7 @@ function initLauncher(): void {
         const manageLink = document.createElement('button');
         manageLink.type = 'button';
         manageLink.className = 'launcher-pool-link';
-        manageLink.textContent = '管理连接 ›';
+        manageLink.textContent = '管理来源 ›';
         manageLink.addEventListener('click', () => {
             openModelConfig(false);
         });
@@ -2024,13 +2024,13 @@ function initLauncher(): void {
             warnText = '原模型离线';
         } else if (stats.enabled === 0) {
             warnTone = 'warn';
-            warnText = '连接已停用';
+            warnText = '来源已停用';
         } else if (stats.healthy === 0 && stats.authFailed > 0 && stats.cooling === 0) {
             warnTone = 'error';
             warnText = '需重新授权';
         } else if (stats.healthy === 0 && stats.issues > 0) {
             warnTone = 'warn';
-            warnText = '连接离线';
+            warnText = '来源离线';
         } else if (stats.issues > 0) {
             warnTone = 'warn';
             warnText = stats.issues + ' 个异常';
@@ -2128,8 +2128,8 @@ function initLauncher(): void {
         if (pooledItems.length) {
             const group = document.createElement('optgroup');
             group.label = pooledItems.some(i => i.count > 1)
-                ? '本地号池 / 官方 API（推荐，429 自动切换）'
-                : '本地号池 / 官方 API';
+                ? '订阅账号和官方 API（自动切换）'
+                : '订阅账号和官方 API';
             for (const item of pooledItems) {
                 allValues.add(item.value);
                 group.append(makeModelOption(item));
@@ -2139,7 +2139,7 @@ function initLauncher(): void {
 
         if (catSelfFreeItems.length) {
             const group = document.createElement('optgroup');
-            group.label = 'CAT 远程访问（不扣 CAT 余额）';
+            group.label = '远程访问（免费）';
             for (const item of catSelfFreeItems) {
                 allValues.add(item.value);
                 group.append(makeModelOption(item));
@@ -2149,7 +2149,7 @@ function initLauncher(): void {
 
         if (catPaidItems.length) {
             const group = document.createElement('optgroup');
-            group.label = 'CAT 平台市场（按量计费）';
+            group.label = 'CAT 平台（按量计费）';
             for (const item of catPaidItems) {
                 allValues.add(item.value);
                 group.append(makeModelOption(item));
@@ -2159,7 +2159,7 @@ function initLauncher(): void {
 
         if (pinnedItems.length) {
             const group = document.createElement('optgroup');
-            group.label = '固定账号调试（Pinned）';
+            group.label = '指定账号调试';
             for (const item of pinnedItems) {
                 allValues.add(item.value);
                 group.append(makeModelOption(item));
@@ -2200,7 +2200,7 @@ function initLauncher(): void {
             modelSelect.value = pinnedItems[0].value;
         } else if (catPaidItems.length) {
             if (hadPriorSelection) {
-                const placeholder = new Option('原已选模型当前离线，请手动确认目标模型', '');
+                const placeholder = new Option('原模型已离线，请重新选择', '');
                 placeholder.disabled = true;
                 placeholder.dataset.stalePlaceholder = 'true';
                 modelSelect.insertBefore(placeholder, modelSelect.firstChild);
@@ -2220,17 +2220,17 @@ function initLauncher(): void {
         emptyCta.hidden = !showEmpty;
         if (showEmpty) {
             if (hasAnyToolAccount) {
-                emptyText.textContent = '所有 ' + toolLabel() + ' 模型来源已停用或暂停，前往模型来源重新启用后即可启动';
-                emptyBtn.textContent = '去启用连接 →';
+                emptyText.textContent = toolLabel() + ' 的来源已停用或暂停，启用后即可启动';
+                emptyBtn.textContent = '启用来源 →';
             } else if (activeTool === 'claude') {
-                emptyText.textContent = '尚未配置 Claude / CAT 平台模型';
-                emptyBtn.textContent = '去添加连接 →';
+                emptyText.textContent = '暂无可用于 Claude Code 的模型';
+                emptyBtn.textContent = '添加来源 →';
             } else if (activeTool === 'codex') {
-                emptyText.textContent = '尚未配置 Codex / OpenAI API / CAT 平台模型';
-                emptyBtn.textContent = '去添加连接 →';
+                emptyText.textContent = '暂无可用于 Codex 的模型';
+                emptyBtn.textContent = '添加来源 →';
             } else {
-                emptyText.textContent = '尚未配置 AGY / Gemini API / CAT 平台模型';
-                emptyBtn.textContent = '去添加连接 →';
+                emptyText.textContent = '暂无可用于 Antigravity 的模型';
+                emptyBtn.textContent = '添加来源 →';
             }
         }
         syncEmptyCatShortcut(showEmpty);
@@ -2298,7 +2298,7 @@ function initLauncher(): void {
         }
         if (isModelSelectionMissing()) {
             setStatus(
-                stalePaidFallback ? '原已选模型当前离线，请手动确认目标模型' : '请先手动选择目标模型',
+                stalePaidFallback ? '原模型已离线，请重新选择' : '请先手动选择目标模型',
                 'error'
             );
             modelSelect.focus();
@@ -2318,7 +2318,7 @@ function initLauncher(): void {
             let copied = false;
             if (remote) {
                 const { key } = await api<LocalKeyResponse>('/api/local-key');
-                if (!key) throw new Error('无法读取节点密钥');
+                if (!key) throw new Error('无法读取本地网关密钥');
                 const command = buildRemoteShellCommand(key);
                 await navigator.clipboard.writeText(command);
                 copied = true;
@@ -2326,7 +2326,7 @@ function initLauncher(): void {
                 if (navigator.clipboard?.write && typeof ClipboardItem !== 'undefined') {
                     try {
                         const blobPromise = api<PreviewPlanResponse>(endpointBase() + '/preview', payload).then(plan => {
-                            if (!plan?.shell_command) throw new Error('未能生成托管命令');
+                            if (!plan?.shell_command) throw new Error('未能生成启动命令');
                             return new Blob([plan.shell_command], { type: 'text/plain' });
                         });
                         await navigator.clipboard.write([new ClipboardItem({ 'text/plain': blobPromise })]);
@@ -2337,7 +2337,7 @@ function initLauncher(): void {
                 }
                 if (!copied) {
                     const plan = await api<PreviewPlanResponse>(endpointBase() + '/preview', payload);
-                    if (!plan?.shell_command) throw new Error('未能生成托管命令');
+                    if (!plan?.shell_command) throw new Error('未能生成启动命令');
                     await navigator.clipboard.writeText(plan.shell_command);
                 }
             }
@@ -2384,7 +2384,7 @@ function initLauncher(): void {
         }
         if (isModelSelectionMissing()) {
             setStatus(
-                stalePaidFallback ? '原已选模型当前离线，请手动确认目标模型' : '请先手动选择目标模型',
+                stalePaidFallback ? '原模型已离线，请重新选择' : '请先手动选择目标模型',
                 'error'
             );
             modelSelect.focus();

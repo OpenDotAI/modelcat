@@ -127,7 +127,7 @@ impl Credential {
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .context("Anthropic 授权响应缺少 access_token")?;
+            .context("Anthropic 授权响应缺少访问令牌")?;
         HeaderValue::from_str(access).context("Anthropic 授权服务返回了无效访问令牌")?;
 
         let refresh = tokens["refresh_token"]
@@ -139,7 +139,7 @@ impl Credential {
                     .map(|old| old.refresh_token.as_str())
                     .filter(|s| !s.is_empty())
             })
-            .context("Anthropic 授权响应缺少刷新令牌（refresh_token），请重新授权")?;
+            .context("Anthropic 授权响应缺少刷新令牌，请重新授权")?;
 
         let expires_in = tokens["expires_in"]
             .as_i64()
@@ -606,7 +606,7 @@ pub(crate) fn parse_claude_callback_input(
         let mut got_state = collect_unique("state")?;
         if !bare_frag.is_empty() {
             if !got_state.is_empty() && !constant_time_eq(&got_state, &bare_frag) {
-                bail!("回调链接中包含冲突的 state 参数，请重新复制");
+                bail!("回调链接中包含冲突的授权状态，请重新复制");
             }
             if got_state.is_empty() {
                 got_state = bare_frag;
@@ -614,17 +614,17 @@ pub(crate) fn parse_claude_callback_input(
         }
         ensure!(
             !got_state.is_empty(),
-            "回调链接缺少授权状态（state），请粘贴完整的 code#state 授权码或回调链接"
+            "回调链接缺少授权状态，请粘贴完整的授权码或回调链接"
         );
         ensure!(
             constant_time_eq(&got_state, expected_state),
-            "授权状态（state）不匹配，请确认粘贴的是本次授权页返回的内容"
+            "授权状态不匹配，请确认粘贴的是本次授权页返回的内容"
         );
 
         let code = collect_unique("code")?;
         ensure!(
             !code.is_empty(),
-            "回调链接中未找到授权码（code），请确认完整复制"
+            "回调链接中未找到授权码，请确认完整复制"
         );
         ensure!(
             is_valid_claude_code_token(&code),
@@ -640,7 +640,7 @@ pub(crate) fn parse_claude_callback_input(
         ensure!(!code.is_empty(), "授权码为空，请重新复制");
         ensure!(
             !got_state.is_empty() && constant_time_eq(got_state, expected_state),
-            "授权状态（state）不匹配，请确认粘贴的是本次授权页返回的 code#state"
+            "授权状态不匹配，请确认粘贴的是本次授权页返回的授权码"
         );
         ensure!(
             is_valid_claude_code_token(code),
@@ -1039,7 +1039,7 @@ pub(crate) async fn discover_models_with_client(
         let resp = req
             .send()
             .await
-            .context("无法连接 Anthropic 接口校验模型列表，请检查出口代理")?;
+            .context("无法连接 Anthropic 接口校验模型列表，请检查网络出口")?;
         let status = resp.status();
         if status.is_redirection() {
             bail!("Anthropic 模型接口返回异常重定向，已拒绝连接");
@@ -1123,7 +1123,7 @@ pub(crate) async fn discover_models(
     let http = app
         .client_for_policy_with_token(&fresh.network_policy, &cfg, false, cat_token)
         .await
-        .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+        .map_err(|e| anyhow!("网络出口配置无效：{e}"))?;
     let session_id = fresh
         .claude_oauth
         .as_ref()
@@ -1154,7 +1154,7 @@ pub(crate) async fn start(
         let label = input.label.trim();
         ensure!(
             !label.is_empty() && label.chars().count() <= 64,
-            "请输入 1 到 64 个字符的连接名称"
+            "来源名称须为 1–64 个字符"
         );
         let connection_id = input
             .connection_id
@@ -1166,7 +1166,7 @@ pub(crate) async fn start(
             let found = saved()?
                 .into_iter()
                 .find(|c| c.id == *id && c.is_claude_oauth())
-                .context("Claude OAuth 连接已删除或类型不匹配")?;
+                .context("Claude OAuth 账号已移除或类型不匹配")?;
             Some(found)
         } else {
             None
@@ -1182,7 +1182,7 @@ pub(crate) async fn start(
             cat_relay_key.as_deref(),
         )
         .await
-        .map_err(|e| anyhow!("出口代理配置无效：{e}"))?;
+        .map_err(|e| anyhow!("网络出口配置无效：{e}"))?;
 
         let endpoints = app.claude_oauth_endpoints().await;
         let (code_verifier, code_challenge) = generate_pkce();
@@ -1243,7 +1243,7 @@ pub(crate) async fn browser_launch(
         .await
     {
         Ok(p) => p,
-        Err(err) => return failure(StatusCode::BAD_REQUEST, format!("出口代理配置无效：{err}")),
+        Err(err) => return failure(StatusCode::BAD_REQUEST, format!("网络出口配置无效：{err}")),
     };
     let proxy_display: Option<String> = match &session.network_policy.mode {
         EgressMode::CatRelay {
@@ -1258,10 +1258,10 @@ pub(crate) async fn browser_launch(
             };
             Some(match region.as_deref().filter(|s| !s.is_empty()) {
                 Some(r) => format!(
-                    "CAT 托管 · {} ({effective_gw})",
+                    "固定出口：{} ({effective_gw})",
                     crate::cat_relay::region_label(r)
                 ),
-                None => format!("CAT 托管 · {effective_gw}"),
+                None => format!("固定出口：{effective_gw}"),
             })
         }
         EgressMode::Direct => None,
@@ -1356,7 +1356,7 @@ async fn complete_exchange(
             session.cat_relay_key.as_deref(),
         )
         .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("出口代理策略错误：{e}")))?;
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("网络出口配置无效：{e}")))?;
 
     let token_payload = json!({
         "grant_type": "authorization_code",
@@ -1378,7 +1378,7 @@ async fn complete_exchange(
         .map_err(|_| {
             (
                 StatusCode::BAD_GATEWAY,
-                "连接 Anthropic 换取 OAuth 令牌失败，请检查账号出口代理后重试".to_owned(),
+                "连接 Anthropic 换取 OAuth 令牌失败，请检查该账号的网络出口后重试".to_owned(),
             )
         })?;
 
@@ -1532,13 +1532,13 @@ async fn complete_exchange(
         let prev = entries
             .iter_mut()
             .find(|c| c.id == *target_id && c.is_claude_oauth())
-            .ok_or_else(|| (StatusCode::NOT_FOUND, "原 Claude OAuth 连接已删除".to_owned()))?;
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "原 Claude OAuth 账号已移除".to_owned()))?;
         connection.enabled = prev.enabled;
         connection.private_bridge_enabled = prev.private_bridge_enabled;
         *prev = connection.clone();
     } else {
         if entries.len() >= 128 {
-            return Err((StatusCode::BAD_REQUEST, "最多保存 128 个模型连接".to_owned()));
+            return Err((StatusCode::BAD_REQUEST, "最多保存 128 个模型来源".to_owned()));
         }
         entries.push(connection.clone());
     }
@@ -1642,7 +1642,7 @@ pub(crate) async fn ensure_fresh(
     let cred = current
         .claude_oauth
         .as_ref()
-        .context("不是有效的 Claude OAuth 连接")?;
+        .context("不是有效的 Claude OAuth 账号")?;
     if let Some(rejected) = force_rejected_access_token {
         if !current.key.is_empty() && current.key != rejected {
             return Ok(current);
@@ -1664,7 +1664,7 @@ pub(crate) async fn ensure_fresh(
     let http = app
         .client_for_policy(&current.network_policy, &cfg, false)
         .await
-        .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+        .map_err(|e| anyhow!("网络出口配置无效：{e}"))?;
 
     let refresh_payload = json!({
         "grant_type": "refresh_token",
@@ -1680,7 +1680,7 @@ pub(crate) async fn ensure_fresh(
         .json(&refresh_payload)
         .send()
         .await
-        .context("刷新 Claude OAuth 令牌失败，请检查该账号的出口代理")?;
+        .context("刷新 Claude OAuth 令牌失败，请检查该账号的网络出口")?;
     let status = resp.status();
     if status.is_redirection() {
         bail!("Anthropic 令牌刷新返回异常重定向，已拒绝连接");
@@ -1723,7 +1723,7 @@ pub(crate) async fn ensure_fresh(
     let entry = entries
         .iter_mut()
         .find(|c| c.id == conn_id)
-        .context("连接已删除")?;
+        .context("来源已移除")?;
     let stored_matches = entry.key == expected_access_token
         && entry
             .claude_oauth

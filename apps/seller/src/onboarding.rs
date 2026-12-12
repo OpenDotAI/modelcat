@@ -40,7 +40,7 @@ fn read_key(path: Option<&Path>, stored: &Path) -> Result<String> {
     } else if stored.exists() {
         fs::read_to_string(stored)?
     } else {
-        eprint!("请输入网站买家工作台创建的 API Key（输入不会显示）：");
+        eprint!("请输入 CAT API Key（输入不会显示）：");
         io::stderr().flush()?;
         let hidden = Command::new("stty").arg("-echo").status()?.success();
         ensure!(hidden, "Please run in Terminal, or pass --key-file");
@@ -58,7 +58,7 @@ fn validate_key(key: &str) -> Result<&str> {
     let key = key.trim();
     ensure!(
         !key.is_empty() && key.len() <= 512 && key.bytes().all(|b| b.is_ascii_graphic()),
-        "Invalid API key"
+        "CAT API Key 无效"
     );
     Ok(key)
 }
@@ -76,7 +76,7 @@ async fn model_list(base: &str, key: &str, timeout: Duration) -> Result<Value> {
     response.error_for_status_ref()?;
     ensure!(
         response.status().is_success(),
-        "Gateway model listing failed (HTTP {}); verify the gateway URL and API key",
+        "Gateway model listing failed (HTTP {}); verify the gateway URL and CAT API Key",
         response.status()
     );
     let mut bytes = Vec::new();
@@ -97,12 +97,12 @@ pub async fn verify_platform(gateway: &str, key: &str) -> Result<()> {
     let base = gateway_api_base(gateway)
         .map_err(|_| anyhow::anyhow!("平台网关地址无效，请检查 HTTPS 地址。"))?;
     let key = validate_key(key)
-        .map_err(|_| anyhow::anyhow!("API Key 格式无效，请重新粘贴后重试。"))?;
+        .map_err(|_| anyhow::anyhow!("CAT API Key 格式无效，请重新粘贴后重试。"))?;
     if let Err(error) = model_list(&base, key, Duration::from_secs(10)).await {
         if let Some(http) = error.downcast_ref::<reqwest::Error>() {
             match http.status() {
                 Some(reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN) => {
-                    anyhow::bail!("平台拒绝了此 API Key，请检查后重试。");
+                    anyhow::bail!("CAT API Key 验证失败，请检查后重试。");
                 }
                 Some(status) => anyhow::bail!("平台网关返回 HTTP {}，请稍后重试。", status.as_u16()),
                 None if http.is_timeout() => anyhow::bail!("连接平台网关超时。请检查网络后重试。"),

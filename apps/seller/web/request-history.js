@@ -73,16 +73,16 @@
     }
     function origin(r) {
       const kind = strVal(r.use_kind);
-      if (kind === "private_self") return "私有通道调用";
+      if (kind === "private_self") return "远程访问";
       if (kind === "public_market") return "历史公开请求";
-      if (kind === "cat_buyer_self_free") return "CAT 平台 · 自有免费";
-      if (kind === "cat_buyer_market_paid") return "CAT 平台 · 计费";
+      if (kind === "cat_buyer_self_free") return "CAT 自有模型（免费）";
+      if (kind === "cat_buyer_market_paid") return "CAT 平台（按量计费）";
       if (kind === "local") return "本地调用";
       return r.gateway ? "网关请求" : "本地调用";
     }
     function label(r) {
       const sourceId = strVal(r.source_id);
-      return strVal(r.source_label) || r.source || connections.find((c) => c.id === sourceId)?.label || "连接未记录";
+      return strVal(r.source_label) || r.source || connections.find((c) => c.id === sourceId)?.label || "未记录来源";
     }
     function state(r) {
       if (!r.status) return strVal(r.phase) === "receiving" ? "正在返回" : "进行中";
@@ -179,13 +179,13 @@
         link.textContent = "前往充值 ↗";
         actionEl = link;
       } else if (balanceUsd !== null && balanceUsd > 0 && remainingUsd !== null && remainingUsd <= 0) {
-        msg.textContent = "当前 API Key 限额已用尽";
+        msg.textContent = "当前 CAT API Key 限额已用尽";
         const link = document.createElement("a");
         link.className = "egress-inline-link";
         link.href = gatewayBase + "/market?view=buyer&tab=keys";
         link.target = "_blank";
         link.rel = "noopener noreferrer";
-        link.textContent = "调整 Key 限额 ↗";
+        link.textContent = "调整 CAT API Key 限额 ↗";
         actionEl = link;
       } else {
         msg.textContent = "请求因余额或限额被拒";
@@ -252,7 +252,7 @@
             ingressBtn.dataset.openTab = "binding-settings";
             ingressBtn.disabled = false;
             ingressBtn.removeAttribute("aria-disabled");
-            ingressBtn.title = "前往 CAT 私有通道设置";
+            ingressBtn.title = "前往远程访问";
           } else if (isPublicMarket || isUnknownGateway) {
             delete ingressBtn.dataset.openTab;
             ingressBtn.disabled = true;
@@ -358,11 +358,11 @@
       for (const key of perSource.keys()) {
         if (!names.has(key)) {
           const matched = recent.find((r) => strVal(r.source_id) === key);
-          names.set(key, (matched ? strVal(matched.source_label) : "") || key || "未记录连接");
+          names.set(key, (matched ? strVal(matched.source_label) : "") || key || "未记录来源");
         }
       }
       const options = [
-        ["*", "全部连接"],
+        ["*", "全部来源"],
         ...Array.from(names, ([id, name]) => [id, name + "（" + (perSource.get(id) || 0) + "）"])
       ];
       const signature = JSON.stringify(options);
@@ -415,7 +415,7 @@
           card.className = "history-empty-card";
           const msgText = text(
             "p",
-            hasActiveFilter ? "当前筛选下没有调用记录" : !hasConnections ? "添加第一个模型连接后，调用记录会显示在这里" : "还没有调用记录"
+            hasActiveFilter ? "当前筛选下没有调用记录" : !hasConnections ? "添加来源并调用模型后，可在这里查看请求记录。" : "还没有调用记录"
           );
           msgText.className = "history-empty-title";
           if (hasActiveFilter) {
@@ -434,14 +434,14 @@
             const cta = document.createElement("button");
             cta.type = "button";
             cta.className = "primary";
-            cta.textContent = "添加连接";
+            cta.textContent = "添加来源";
             window.modelcatVisuals?.setIcon?.(cta, "plus");
             cta.onclick = () => window.modelcatNavigateTo?.("models", { openAdd: true });
             card.append(msgText, cta);
           } else {
             const subText = text(
               "p",
-              "在启动器、终端或外部客户端发起请求后会自动记录在这里"
+              "调用模型后，请求记录会显示在这里。"
             );
             subText.className = "history-empty-sub";
             card.append(msgText, subText);

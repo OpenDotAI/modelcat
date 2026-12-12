@@ -44,7 +44,7 @@ pub(crate) const CALLBACK_PATH: &str = "/oauth-callback";
 pub(crate) const CALLBACK_URI: &str = "http://localhost:51121/oauth-callback";
 const FLOW_TTL: Duration = Duration::from_secs(900);
 
-const MISSING_SECRET_MESSAGE: &str = "未配置 Antigravity OAuth 客户端密钥。请先设置环境变量 ASALE_OAUTH_CLIENT_SECRET_ANTIGRAVITY 后重试，或改用 Gemini API Key 连接。";
+const MISSING_SECRET_MESSAGE: &str = "当前版本暂不支持 Google OAuth 直接登录，请更新客户端或改用 Gemini API Key。";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Credential {
@@ -69,7 +69,7 @@ impl Credential {
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .context("Google 授权响应缺少 access_token")?;
+            .context("Google 授权响应缺少访问令牌")?;
         HeaderValue::from_str(access).context("Google 授权服务返回了无效访问令牌")?;
 
         let refresh = tokens["refresh_token"]
@@ -81,7 +81,7 @@ impl Credential {
                     .map(|old| old.refresh_token.as_str())
                     .filter(|s| !s.is_empty())
             })
-            .context("缺少 refresh_token，请重新授权 Antigravity 账号")?;
+            .context("缺少刷新令牌，请重新授权 Antigravity 账号")?;
 
         let expires_in = tokens["expires_in"].as_i64().unwrap_or(3600).max(1);
         let expires_at = now().saturating_add(expires_in);
@@ -219,7 +219,7 @@ pub(crate) async fn start(
         let label = input.label.trim();
         ensure!(
             !label.is_empty() && label.chars().count() <= 64,
-            "请输入 1 到 64 个字符的连接名称"
+            "来源名称须为 1–64 个字符"
         );
 
         let provider = crate::oauth::provider("antigravity")
@@ -229,7 +229,7 @@ pub(crate) async fn start(
             let found = saved()?
                 .into_iter()
                 .find(|c| c.id == *id && c.protocol == Protocol::Antigravity)
-                .context("Antigravity 连接已删除")?;
+                .context("Antigravity 账号已移除")?;
             Some(found)
         } else {
             None
@@ -241,7 +241,7 @@ pub(crate) async fn start(
         // Fail fast on misconfigured proxy or missing CAT auth before opening the browser (AB-2).
         app.resolve_effective_proxy_url_with_token(&network_policy, &cfg, cat_relay_key.as_deref())
             .await
-            .map_err(|e| anyhow!("出口代理配置无效：{e}"))?;
+            .map_err(|e| anyhow!("网络出口配置无效：{e}"))?;
 
         let mut slot = app.antigravity_flow.lock().await;
         if let Some(active) = slot.as_ref().filter(|p| p.started.elapsed() < FLOW_TTL) {
@@ -423,7 +423,7 @@ pub(crate) async fn browser_launch(
         .await
     {
         Ok(p) => p,
-        Err(err) => return reply(Err(anyhow!("出口代理配置无效：{err}"))),
+        Err(err) => return reply(Err(anyhow!("网络出口配置无效：{err}"))),
     };
     let proxy_display: Option<String> = match &network_policy.mode {
         EgressMode::CatRelay {
@@ -437,8 +437,8 @@ pub(crate) async fn browser_launch(
                 app.resolve_global_cat_relay(&cfg).await.0
             };
             Some(match region.as_deref().filter(|s| !s.is_empty()) {
-                Some(r) => format!("CAT 托管 · {} ({effective_gw})", crate::cat_relay::region_label(r)),
-                None => format!("CAT 托管 · {effective_gw}"),
+                Some(r) => format!("固定出口：{} ({effective_gw})", crate::cat_relay::region_label(r)),
+                None => format!("固定出口：{effective_gw}"),
             })
         }
         EgressMode::Direct => None,
@@ -590,7 +590,7 @@ async fn complete_exchange(app: &App, params: &FlowParams, code: String) -> Resu
             params.cat_relay_key.as_deref(),
         )
         .await
-        .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+        .map_err(|e| anyhow!("网络出口配置无效：{e}"))?;
 
     let auth_code = crate::oauth::AuthCode {
         code,
@@ -678,11 +678,11 @@ async fn complete_exchange(app: &App, params: &FlowParams, code: String) -> Resu
         let prev = entries
             .iter_mut()
             .find(|c| c.id == *target_id && c.protocol == Protocol::Antigravity)
-            .context("原 Antigravity 连接已删除")?;
+            .context("原 Antigravity 账号已移除")?;
         connection.private_bridge_enabled = prev.private_bridge_enabled;
         *prev = connection.clone();
     } else {
-        ensure!(entries.len() < 128, "最多保存 128 个模型连接");
+        ensure!(entries.len() < 128, "最多保存 128 个模型来源");
         entries.push(connection.clone());
     }
     persist(&entries)?;
@@ -753,7 +753,7 @@ pub(crate) async fn ensure_fresh(
     let cred = current
         .antigravity
         .as_ref()
-        .context("不是有效的 Antigravity 连接")?;
+        .context("不是有效的 Antigravity 账号")?;
     if !force
         && cred.expires_at > now().saturating_add(REFRESH_MARGIN_SECS)
         && !current.key.is_empty()
@@ -775,7 +775,7 @@ pub(crate) async fn ensure_fresh(
     let http = app
         .client_for_policy(&current.network_policy, &cfg, false)
         .await
-        .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+        .map_err(|e| anyhow!("网络出口配置无效：{e}"))?;
 
     let mut form = vec![
         ("grant_type", "refresh_token".to_owned()),
@@ -792,7 +792,7 @@ pub(crate) async fn ensure_fresh(
         .form(&form)
         .send()
         .await
-        .context("刷新 Antigravity 令牌失败，请检查该账号的出口代理")?;
+        .context("刷新 Antigravity 令牌失败，请检查该账号的网络出口")?;
     let status = resp.status();
     let body_bytes = resp
         .bytes()
@@ -819,7 +819,7 @@ pub(crate) async fn ensure_fresh(
     let entry = entries
         .iter_mut()
         .find(|c| c.id == conn_id)
-        .context("连接已删除")?;
+        .context("来源已移除")?;
     entry.key = new_access;
     entry.antigravity = Some(new_cred);
     let updated = entry.clone();
@@ -869,7 +869,7 @@ pub(crate) async fn ensure_project(
     let http = app
         .client_for_policy(&current.network_policy, &cfg, false)
         .await
-        .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+        .map_err(|e| anyhow!("网络出口配置无效：{e}"))?;
 
     let project = asale_client_core::antigravity::resolve_project_at(
         &http,
@@ -884,7 +884,7 @@ pub(crate) async fn ensure_project(
     let entry = entries
         .iter_mut()
         .find(|c| c.id == conn_id)
-        .context("连接已删除")?;
+        .context("来源已移除")?;
     if let Some(cred) = entry.antigravity.as_mut() {
         cred.project = Some(project.clone());
         cred.project_resolved_at = Some(now());
@@ -905,7 +905,7 @@ pub(crate) async fn discover_catalog(
     let http = app
         .client_for_policy(&fresh.network_policy, &cfg, false)
         .await
-        .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+        .map_err(|e| anyhow!("网络出口配置无效：{e}"))?;
     asale_client_core::antigravity::discover_catalog_at(
         &http,
         &endpoints.control_base,
@@ -951,7 +951,7 @@ fn parse_callback_url(raw: &str, expected_state: &str) -> Result<std::result::Re
     };
     ensure!(
         query("state").as_deref() == Some(expected_state),
-        "回调 state 不属于本次授权，请重新检查"
+        "回调地址不属于本次授权，请重新检查"
     );
     if let Some(err) = query("error") {
         let desc = query("error_description").unwrap_or(err);

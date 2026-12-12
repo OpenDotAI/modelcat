@@ -209,9 +209,9 @@ pub async fn fetch_live_regions(gateway_url: &str, token: &str) -> RelayRegionsR
     let status = resp.status();
     if !status.is_success() {
         let msg = match status.as_u16() {
-            401 => "CAT 鉴权失败（HTTP 401），请检查全局 API Key 是否正确".to_owned(),
-            403 => "无权限访问 CAT 托管中继（HTTP 403）".to_owned(),
-            404 => "该网关未开启 CAT 托管区域发现接口（HTTP 404）".to_owned(),
+            401 => "CAT 鉴权失败（HTTP 401），请检查全局 CAT API Key 是否正确".to_owned(),
+            403 => "无权限访问固定出口（HTTP 403）".to_owned(),
+            404 => "该网关未开启固定出口区域查询（HTTP 404）".to_owned(),
             code => format!("CAT 网关返回异常状态（HTTP {code}）"),
         };
         return RelayRegionsResult {
@@ -470,7 +470,7 @@ pub(crate) fn sanitize_egress_user_error(raw: &str) -> String {
         return "CAT 网关返回的出口配置无效，请稍后重试".to_owned();
     }
     if lower.contains("cat egress profile auth failed") {
-        return "CAT 鉴权失败，请检查全局 API Key 是否正确".to_owned();
+        return "CAT 鉴权失败，请检查全局 CAT API Key 是否正确".to_owned();
     }
     if lower.contains("failed to reach cat egress profile endpoint") {
         return "无法连接 CAT 网关，请检查网络或网关地址".to_owned();
@@ -1151,10 +1151,10 @@ impl CatRelayManager {
         let normalized_seat_id = normalize_seat_id(seat_id)?;
         let token_trimmed = token.trim();
         if token_trimmed.is_empty() {
-            return Err("CAT 托管鉴权令牌不能为空".into());
+            return Err("固定出口凭据不能为空".into());
         }
         HeaderValue::from_str(&format!("Bearer {token_trimmed}"))
-            .map_err(|_| "CAT 托管鉴权令牌包含非法字符".to_string())?;
+            .map_err(|_| "固定出口凭据包含非法字符".to_string())?;
         let normalized_slot = account_slot
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1220,19 +1220,19 @@ impl CatRelayManager {
                     Ok(l) => l,
                     Err(_) => TcpListener::bind("127.0.0.1:0")
                         .await
-                        .map_err(|e| format!("无法监听本地 CAT 中继代理端口：{e}"))?,
+                        .map_err(|e| format!("无法监听固定出口本机代理端口：{e}"))?,
                 }
             }
             #[cfg(test)]
             {
                 TcpListener::bind("127.0.0.1:0")
                     .await
-                    .map_err(|e| format!("无法监听本地 CAT 中继代理端口：{e}"))?
+                    .map_err(|e| format!("无法监听固定出口本机代理端口：{e}"))?
             }
         };
         let local_addr: SocketAddr = listener
             .local_addr()
-            .map_err(|e| format!("无法获取本地 CAT 中继代理地址：{e}"))?;
+            .map_err(|e| format!("无法获取固定出口本机代理地址：{e}"))?;
         let proxy_url = format!("http://{local_addr}");
 
         let mut guard = self.bridges.lock().unwrap_or_else(|e| e.into_inner());

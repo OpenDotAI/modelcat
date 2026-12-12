@@ -135,7 +135,7 @@
     function topologyEgressBadge() {
       const coords = workspaceNodes.egress;
       const position = ` style="--node-x:${(coords[0] / diagramWidth * 100).toFixed(4)}%;--node-y:${(coords[1] / diagramHeight * 100).toFixed(4)}%"`;
-      return `<span class="topology-egress-badge"${position} title="固定出口 IP" aria-hidden="true">${icon("shield")}</span>`;
+      return `<span class="topology-egress-badge"${position} title="固定出口" aria-hidden="true">${icon("shield")}</span>`;
     }
     const routes = workspaceDiagram ? {
       agent: "M108 37C170 37 170 86 231 86",
@@ -344,7 +344,7 @@
                     <span class="topology-core-caption" aria-hidden="true">停止工作区</span>
                 </a>` : `<img src="${logoAttr}" alt="">`}
             </div>
-            ${workspaceDiagram ? topologyNode("agent", "terminal", "本机 CLI", "打开启动器") + topologyNode("cloud", "cloud", "云端 LLM", "管理云端模型来源") + topologyNode("localModel", "chip", "本地 LLM", "管理本地模型连接") + topologyEgressBadge() + topologyBadge("gateway", "lock", "加密隧道", "前往「远程访问本机模型」设置") + topologyNode("subscriber", "account", "我的其他设备") : ["cloud", "chip", "terminal", "shield"].map(
+            ${workspaceDiagram ? topologyNode("agent", "terminal", "本机 CLI", "打开启动器") + topologyNode("cloud", "cloud", "云端 LLM", "管理云端模型来源") + topologyNode("localModel", "chip", "本地 LLM", "管理本地模型来源") + topologyEgressBadge() + topologyBadge("gateway", "lock", "远程访问", "前往远程访问") + topologyNode("subscriber", "account", "我的其他设备") : ["cloud", "chip", "terminal", "shield"].map(
         (symbol) => `<span class="intro-node topology-tile" data-symbol="${symbol}" aria-hidden="true">${icon(symbol)}</span>`
       ).join("")}`;
       let topologyIntersecting = false;
@@ -410,7 +410,7 @@
         }
         const egressBadge = topology.querySelector(".topology-egress-badge");
         if (egressBadge) {
-          egressBadge.title = egressReady ? "固定出口 IP 已就绪" : "固定出口 IP 未启用";
+          egressBadge.title = egressReady ? "固定出口已就绪" : "固定出口未启用";
         }
         const gatewayTile = topology.querySelector('[data-node="gateway"]');
         let host = "";
@@ -418,20 +418,20 @@
           if (gatewayUrl) host = new URL(gatewayUrl).host;
         } catch {
         }
-        const label = "加密隧道";
+        const label = "远程访问";
         if (gatewayTile) {
           if (gatewayTile.lastElementChild && gatewayTile.lastElementChild.textContent !== label) {
             gatewayTile.lastElementChild.textContent = label;
           }
-          gatewayTile.title = host ? `${host}，前往「远程访问本机模型」设置` : "前往「远程访问本机模型」设置";
+          gatewayTile.title = host ? `${host}，前往远程访问` : "前往远程访问";
           gatewayTile.setAttribute(
             "aria-label",
-            host ? `${label}（${host}），前往「远程访问本机模型」设置` : `${label}，前往「远程访问本机模型」设置`
+            host ? `${label}（${host}），前往远程访问` : `${label}，前往远程访问`
           );
         }
         topology.setAttribute(
           "aria-label",
-          `${agentLabel} 调用 ModelCat API。ModelCat 接入云端 LLM（${hasCloud ? "已配置" : "未配置"}${egressReady ? "，固定出口 IP 已就绪" : ""}）和本地 LLM（${hasLocal ? "已配置" : "未配置"}），并可通过${label}远程访问本机模型。`
+          `${agentLabel} 调用 ModelCat API。ModelCat 接入云端 LLM（${hasCloud ? "已配置" : "未配置"}${egressReady ? "，固定出口已就绪" : ""}）和本地 LLM（${hasLocal ? "已配置" : "未配置"}），并支持${label}。`
         );
       }
       for (const [node, state] of Object.entries(states)) {
@@ -516,7 +516,7 @@
           };
           mark.append(hit);
         }
-        const label = dateLabel.format(date) + " · " + number.format(count) + " 次请求";
+        const label = dateLabel.format(date) + "，" + number.format(count) + " 次请求";
         if (mark.firstChild instanceof HTMLElement) mark.firstChild.setAttribute("aria-label", label);
         mark.dataset.empty = String(count === 0);
         mark.style.setProperty("--value", count / max * 100 + "%");
@@ -694,7 +694,7 @@
       }
       for (const direction of ["rx", "tx"]) {
         const incoming = direction === "rx";
-        const legend = tokens ? incoming ? "输入" : "输出" : incoming ? "↓ 隧道接收" : "↑ 隧道发送";
+        const legend = tokens ? incoming ? "输入" : "输出" : incoming ? "↓ 远程接收" : "↑ 远程发送";
         const legendEl = chart.querySelector('[data-legend="' + direction + '"]');
         if (legendEl) legendEl.textContent = legend;
         const detailLabelEl = chart.querySelector('[data-detail-label="' + direction + '"]');
@@ -724,7 +724,7 @@
           gapLabel.style.left = (gapStart + gapWidth / 2 - cutoff) / seconds * 100 + "%";
         }
       }
-      const empty = !trafficData ? errorText : tokens && !totals.requests ? "此时段暂无请求" : samples.length ? "" : "等待通道流量采样";
+      const empty = !trafficData ? errorText : tokens && !totals.requests ? "此时段暂无请求" : samples.length ? "" : "等待远程访问流量数据";
       const emptyEl = chart.querySelector(".traffic-empty");
       if (emptyEl) emptyEl.textContent = empty;
       const scaleEl = chart.querySelector(".traffic-scale");
@@ -742,7 +742,7 @@
           minute: "2-digit"
         }) : "";
       }
-      const title = tokens ? "Token 用量" : "通道收发速率";
+      const title = tokens ? "Token 用量" : "远程访问收发速率";
       trafficGraph?.setAttribute("aria-label", title + "趋势，可用左右方向键查看详情");
       chart.querySelector("svg")?.setAttribute("aria-label", "近 " + label + title + "，" + (empty || "最高 " + format(peak)));
       if (safeRange !== trafficView?.range || tokens !== trafficView?.tokens) trafficKeyTime = null;

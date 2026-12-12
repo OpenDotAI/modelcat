@@ -38,7 +38,7 @@ impl App {
     pub(crate) fn require_legacy_accounts(&self) -> Result<()> {
         ensure!(
             !self.vm_workspace,
-            "请在「模型配置」连接 Claude API Key 或登记 Ollama 模型。"
+            "请在「模型来源」中添加 Claude API Key 或 Ollama 模型。"
         );
         Ok(())
     }
@@ -148,7 +148,7 @@ impl App {
 
         if crate::connections::is_model_id(upstream_model) {
             let connections = crate::connections::saved().map_err(|_| {
-                MarketEligibilityError::TemporarilyUnavailable("无法读取模型连接配置")
+                MarketEligibilityError::TemporarilyUnavailable("无法读取模型来源配置")
             })?;
             let suffix = upstream_model.strip_prefix("connection/").ok_or(
                 MarketEligibilityError::PolicyLocalOnly("模型来源无效"),
@@ -160,7 +160,7 @@ impl App {
                 .into_iter()
                 .find(|entry| entry.id == connection_id)
                 .ok_or(MarketEligibilityError::TemporarilyUnavailable(
-                    "模型连接不存在或已移除",
+                    "模型来源不存在或已移除",
                 ))?;
             let kind = conn
                 .market_source_kind()
@@ -173,11 +173,11 @@ impl App {
                 .find(|(index, _)| conn.model_id(*index) == upstream_model)
                 .map(|(_, m)| m.clone())
                 .ok_or(MarketEligibilityError::TemporarilyUnavailable(
-                    "此连接已不提供该模型",
+                    "此来源已不提供该模型",
                 ))?;
             if !conn.enabled {
                 return Err(MarketEligibilityError::TemporarilyUnavailable(
-                    "此模型连接已停用",
+                    "此模型来源已停用",
                 ));
             }
             if conn.offer_provider() != provider {
@@ -188,7 +188,7 @@ impl App {
             if let Some(w) = wire.map(str::trim).filter(|s| !s.is_empty()) {
                 if w != conn.protocol.wire() {
                     return Err(MarketEligibilityError::PolicyLocalOnly(
-                        "模型协议与连接配置不匹配",
+                        "模型协议与来源配置不匹配",
                     ));
                 }
             }

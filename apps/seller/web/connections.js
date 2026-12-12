@@ -25,17 +25,17 @@
     au: "澳大利亚 (AU)"
   };
   var EGRESS_MODE_DESCRIPTIONS = {
-    cat_relay: "经 CAT 平台按区域锁定加密出口，不依赖本机代理 / VPN",
-    dedicated_proxy: "为当前账号绑定专属代理地址（如独立住宅 IP 或本地代理端口），绝不读取系统代理",
-    inherit_workspace: "自动跟随「设置」中的全局代理或本机系统代理；未开启代理时自动直连（适合海外合规区或已开本机代理）",
-    direct: "跳过全局工作区代理与系统代理，此账号始终直连上游接口（适合海外节点或无需代理的端点）"
+    cat_relay: "使用所选区域的固定出口，无需本机代理。",
+    dedicated_proxy: "为此来源单独设置代理地址，不使用系统代理。",
+    inherit_workspace: "跟随「设置」中的默认代理；未设置时直接连接。",
+    direct: "不使用任何代理，直接连接模型服务。"
   };
   var TOOLBAR_ACTION_META = {
     all: { label: "添加来源", icon: "plus", category: "picker" },
     cat_platform: { label: "添加 CAT 平台", icon: "plus", category: "cat_platform" },
     subscription: { label: "添加订阅账号", icon: "plus", category: "picker:oauth" },
     api_key: { label: "添加 API Key", icon: "plus", category: "picker:api_key" },
-    local: { label: "接入 Ollama", icon: "plus", category: "ollama" }
+    local: { label: "添加本地模型", icon: "plus", category: "ollama" }
   };
   var SOURCE_FILTER_LABELS = {
     all: "全部来源",
@@ -52,7 +52,7 @@
       base: "https://api.openai.com/v1",
       defaultLabel: "OpenAI 官方 API",
       keyPlaceholder: "sk-...",
-      hint: "OpenAI 官方 Responses 端点（https://api.openai.com/v1），接入后支持本机自用与映射到 CAT。"
+      hint: "OpenAI 官方 Responses 端点（https://api.openai.com/v1），可在本机调用或映射到 CAT。"
     },
     anthropic: {
       provider: "anthropic",
@@ -61,7 +61,7 @@
       base: "https://api.anthropic.com/v1",
       defaultLabel: "Anthropic 官方 API",
       keyPlaceholder: "sk-ant-...",
-      hint: "Anthropic 官方 Messages 端点（https://api.anthropic.com/v1），接入后支持本机自用与映射到 CAT。"
+      hint: "Anthropic 官方 Messages 端点（https://api.anthropic.com/v1），可在本机调用或映射到 CAT。"
     },
     gemini: {
       provider: "gemini",
@@ -70,7 +70,7 @@
       base: "https://generativelanguage.googleapis.com",
       defaultLabel: "Gemini 官方 API",
       keyPlaceholder: "AIza...",
-      hint: "Google Gemini 官方端点（https://generativelanguage.googleapis.com），接入后支持本机自用与映射到 CAT。"
+      hint: "Google Gemini 官方端点（https://generativelanguage.googleapis.com），可在本机调用或映射到 CAT。"
     }
   };
   var OFFICIAL_API_DEFAULT_LABELS = new Set(
@@ -446,8 +446,8 @@
   }
   function protocolInfo(connection) {
     if (isCatPlatform(connection)) return { badge: "CAT 平台", tone: "cat", icon: "gateway" };
-    if (isAntigravity(connection)) return { badge: "AGY OAuth", tone: "antigravity", icon: "shield" };
-    if (isGeminiKey(connection)) return { badge: "Gemini Key", tone: "gemini", icon: "key" };
+    if (isAntigravity(connection)) return { badge: "Antigravity OAuth", tone: "antigravity", icon: "shield" };
+    if (isGeminiKey(connection)) return { badge: "Gemini API Key", tone: "gemini", icon: "key" };
     if (isClaudeOauth(connection)) return { badge: "Claude OAuth", tone: "claude", icon: "sparkle" };
     if (isCodexOauth(connection)) return { badge: "Codex OAuth", tone: "oauth", icon: "terminal" };
     if (connection.protocol === "ollama") return { badge: "Ollama", tone: "local", icon: "chip" };
@@ -475,18 +475,18 @@
   }
   function proxyChipInfo(policy) {
     if (!policy || policy.mode === "inherit_workspace") return { text: "跟随系统", strict: false };
-    if (policy.mode === "direct") return { text: "强制直连", strict: false };
+    if (policy.mode === "direct") return { text: "直连", strict: false };
     if (policy.mode === "cat_relay") {
       const regionLabel = formatCatRegion(policy.region);
       const host = formatHost(policy.gateway_url);
       const strict = policy.strict_egress_lock !== false;
-      const text = regionLabel ? "CAT 托管 " + regionLabel : host ? "CAT 托管 " + host : "CAT 托管（默认区域）";
+      const text = regionLabel ? "固定出口 " + regionLabel : host ? "固定出口 " + host : "固定出口（默认区域）";
       return { text, strict };
     }
     if (policy.mode === "dedicated_proxy") {
       const addr = policy.proxy_url || "未配置代理";
       const strict = policy.strict_egress_lock !== false;
-      return { text: "自定义代理 " + addr + (strict ? "（严格锁）" : ""), strict };
+      return { text: "自定义代理 " + addr + (strict ? "（禁止直连）" : ""), strict };
     }
     return { text: "跟随系统", strict: false };
   }
@@ -502,21 +502,21 @@
       const nowSec = Math.floor(Date.now() / 1e3);
       const until = ph.cooldown_until || nowSec + Math.max(1, ph.retry_after_secs || 1);
       const rem = Math.max(1, until - nowSec);
-      return { label: "冷却中 " + rem + "s", state: "pending", cooldownUntil: until };
+      return { label: "稍后重试：" + rem + "s", state: "pending", cooldownUntil: until };
     }
-    return { label: "健康", state: "ok", cooldownUntil: null };
+    return { label: "正常", state: "ok", cooldownUntil: null };
   }
   function testStatusMeta(status, ok) {
     const map = {
-      healthy: { label: "健康", state: "ok" },
+      healthy: { label: "正常", state: "ok" },
       proxy_misconfigured: { label: "代理配置无效", state: "failed" },
       proxy_unreachable: { label: "代理不可达", state: "failed" },
       auth_expired: { label: "需重新授权", state: "failed" },
-      rate_limited: { label: "触发限流", state: "pending" },
-      upstream_error: { label: "上游错误", state: "failed" }
+      rate_limited: { label: "请求受限", state: "pending" },
+      upstream_error: { label: "模型服务异常", state: "failed" }
     };
     if (status && map[status]) return map[status];
-    return { label: ok ? "健康" : status || "检测失败", state: ok ? "ok" : "failed" };
+    return { label: ok ? "正常" : status || "测试失败", state: ok ? "ok" : "failed" };
   }
   function formatCooldownRemaining(seconds) {
     const clean = Math.max(1, Math.round(seconds));
@@ -1006,7 +1006,7 @@
     }
     const isEmbeddedDesktop = () => typeof embedded !== "undefined" && Boolean(embedded);
     const isInDesktop = () => typeof inDesktop !== "undefined" && Boolean(inDesktop);
-    const settingsPageName = () => isEmbeddedDesktop() ? "「设置」" : "「网络设置」";
+    const settingsPageName = () => "「设置」";
     let cooldownTimer = 0;
     const pendingBridgeToggleIds = /* @__PURE__ */ new Set();
     const OAUTH_POLL_MAX_MS = 10 * 60 * 1e3;
@@ -1092,7 +1092,7 @@
         if (!Number.isFinite(until)) continue;
         const rem = until - nowSec;
         if (rem > 0) {
-          badge.textContent = "冷却中 " + rem + "s";
+          badge.textContent = "稍后重试：" + rem + "s";
           remainingCount++;
         } else {
           badge.textContent = "可重试";
@@ -1214,7 +1214,7 @@
       if (r.egress_proxy) {
         return r.egress_proxy.replace(/\s*·\s*/g, " ").trim();
       }
-      return r.egress_mode === "direct" ? "强制直连" : r.egress_mode === "dedicated_proxy" ? "自定义代理" : "跟随系统";
+      return r.egress_mode === "direct" ? "直连" : r.egress_mode === "dedicated_proxy" ? "自定义代理" : "跟随系统";
     }
     function renderDiagnosticsBox(connection) {
       const connectionId = connection.id;
@@ -1242,7 +1242,7 @@
         badge2.className = "diagnostics-badge";
         badge2.dataset.state = "failed";
         head.append(badge2, closeBtn);
-        const errText = node("p", entry.error || "检测失败");
+        const errText = node("p", entry.error || "测试失败");
         errText.className = "diagnostics-error";
         box.append(head, errText);
         return box;
@@ -1250,7 +1250,7 @@
       const r = entry.result;
       const meta = testStatusMeta(r.status, r.ok);
       box.dataset.state = meta.state;
-      const badgeText = r.ok ? "测试通过" : meta.label && meta.label !== "上游错误" ? "测试失败（" + meta.label + "）" : "测试失败";
+      const badgeText = r.ok ? "测试通过" : meta.label && meta.label !== "模型服务异常" ? "测试失败（" + meta.label + "）" : "测试失败";
       const badge = node("span", badgeText);
       badge.className = "diagnostics-badge";
       badge.dataset.state = meta.state;
@@ -1279,7 +1279,7 @@
       const nowSec = Math.floor(Date.now() / 1e3);
       const remainingCooldown = typeof r.retry_after_secs === "number" && r.retry_after_secs > 0 ? r.retry_after_secs : typeof r.cooldown_until === "number" && r.cooldown_until > nowSec ? Math.max(1, r.cooldown_until - nowSec) : 0;
       if (remainingCooldown > 0) {
-        items.push(["限流冷却", formatCooldownRemaining(remainingCooldown)]);
+        items.push(["预计恢复时间", formatCooldownRemaining(remainingCooldown)]);
       }
       if (r.model_tested) items.push(["测试模型", r.model_tested]);
       if (r.project) items.push(["托管项目", r.project]);
@@ -1383,7 +1383,7 @@
           const pill = node("span", "余额 " + formatCatBalanceAmount(eff, currency, false));
           pill.className = "cat-summary-pill";
           pill.dataset.kind = "balance";
-          pill.title = balanceUsd !== null && remainingUsd !== null && remainingUsd < balanceUsd - 5e-3 ? "CAT 可用额度：" + formatCatBalanceAmount(eff, currency, true) + "（账户余额 " + formatCatBalanceAmount(balanceUsd, currency, true) + "，当前 Key 限额 " + formatCatBalanceAmount(remainingUsd, currency, true) + "）" : "CAT 账户可用余额：" + formatCatBalanceAmount(eff, currency, true);
+          pill.title = balanceUsd !== null && remainingUsd !== null && remainingUsd < balanceUsd - 5e-3 ? "CAT 可用额度：" + formatCatBalanceAmount(eff, currency, true) + "（账户余额 " + formatCatBalanceAmount(balanceUsd, currency, true) + "，当前 CAT API Key 限额 " + formatCatBalanceAmount(remainingUsd, currency, true) + "）" : "CAT 账户可用余额：" + formatCatBalanceAmount(eff, currency, true);
           container.append(pill);
         } else if (summary.unlimited) {
           const pill = node("span", "不限额");
@@ -1398,7 +1398,7 @@
         const pill = node("span", allowPaid ? "按量计费" : "仅自有模型");
         pill.className = "cat-summary-pill";
         pill.dataset.kind = allowPaid ? "fallback-paid" : "fallback-safe";
-        pill.title = allowPaid ? "当前允许使用 CAT 平台算力并按实际用量从余额扣费（可在 CAT 控制台「个人信息」中关闭）" : "当前仅使用自有私有模型，不会从 CAT 余额扣费（可在 CAT 控制台「个人信息」中开启）";
+        pill.title = allowPaid ? "CAT 平台模型按用量计费（可在 CAT 控制台「个人信息」中关闭）" : "仅使用自有模型，不扣 CAT 余额（可在 CAT 控制台「个人信息」中开启）";
         container.append(pill);
         if (!allowPaid) {
           const optinLink = document.createElement("a");
@@ -1565,12 +1565,12 @@
       bridgeBtn.dataset.tooltipAlign = "end";
       if (!eligible && !bridgeOn) {
         bridgeBtn.disabled = true;
-        const tip = connection.private_bridge_ineligible_reason || "此来源指向防回环受限地址，暂不支持映射到 CAT";
+        const tip = connection.private_bridge_ineligible_reason || "此来源指向当前网关，无法映射到 CAT";
         bridgeBtn.dataset.tooltip = tip;
         bridgeBtn.setAttribute("aria-label", "不可映射：" + tip);
       } else {
         bridgeBtn.disabled = false;
-        const tip = bridgeOn ? "已映射到你的 CAT 账号，可在其他设备通过下方远程调用 ID 使用，不扣 CAT 余额；点击取消映射" : "将此来源映射到你的 CAT 账号，在其他设备即可调用（仅限本人账号，本机无需开放公网端口，不扣 CAT 余额）";
+        const tip = bridgeOn ? "其他设备可使用下方远程调用 ID。点击取消映射。" : "映射后，你可以在其他设备调用此来源（仅限你的 CAT 账号，不扣 CAT 余额）。";
         bridgeBtn.dataset.tooltip = tip;
         bridgeBtn.setAttribute("aria-label", (bridgeOn ? "已映射：" : "映射到 CAT：") + tip);
       }
@@ -1640,18 +1640,18 @@
         card.className = "connection-empty-card";
         const title = node(
           "h3",
-          source === "cat_platform" ? "暂无 CAT 平台连接" : source === "subscription" ? "暂无订阅账号" : source === "api_key" ? "暂无 API Key 连接" : source === "local" ? "暂无本地模型" : "尚未添加模型连接"
+          source === "cat_platform" ? "暂无 CAT 平台来源" : source === "subscription" ? "暂无订阅账号" : source === "api_key" ? "尚未添加 API Key" : source === "local" ? "暂无本地模型" : "尚未添加模型来源"
         );
         const desc = node(
           "p",
-          source === "cat_platform" ? "复用全局 CAT API Key，接入平台在售模型与远程私有模型。" : source === "subscription" ? "支持 Codex / Claude / AGY 官方订阅登录，支持固定出口 IP 与多号轮换。" : source === "api_key" ? "接入 OpenAI / Anthropic / Google 官方端点，或自定义兼容接口。" : source === "local" ? "接入本机或局域网 Ollama / LM Studio / vLLM，自动发现模型供本机自用。" : "连接 CAT 平台、订阅账号、API Key 或本地模型后，即可在「启动器」一键使用。"
+          source === "cat_platform" ? "添加 CAT API Key 即可查看可用模型。" : source === "subscription" ? "登录 Codex、Claude 或 Antigravity 账号。" : source === "api_key" ? "添加官方 API Key 或兼容接口。" : source === "local" ? "从本机或局域网读取模型。" : "添加来源后，即可在启动器中选择模型。"
         );
         if (source === "all") {
           const actions = document.createElement("div");
           actions.className = "controls";
           const catBtn = button("CAT 平台", () => openAdd("cat_platform", catBtn), "gateway");
-          const oauthBtn = button("订阅账号登录", () => openTypePicker(oauthBtn, "oauth"), "shield");
-          const apiKeyBtn = button("API Key 接入", () => openTypePicker(apiKeyBtn, "api_key"), "key");
+          const oauthBtn = button("订阅账号", () => openTypePicker(oauthBtn, "oauth"), "shield");
+          const apiKeyBtn = button("API Key", () => openTypePicker(apiKeyBtn, "api_key"), "key");
           const ollamaBtn = button("本地模型", () => openAdd("ollama", ollamaBtn), "chip");
           actions.append(catBtn, oauthBtn, apiKeyBtn, ollamaBtn);
           card.append(title, desc, actions);
@@ -1710,7 +1710,7 @@
         health.dataset.state = isChecking ? "pending" : ph.state;
         if (ph.cooldownUntil && !isChecking) {
           health.dataset.cooldownUntil = String(ph.cooldownUntil);
-          health.title = "冷却至 " + formatTimestamp(ph.cooldownUntil);
+          health.title = "可重试时间：" + formatTimestamp(ph.cooldownUntil);
         }
         caption.append(node("strong", connection.label));
         if (!isRedundantKind(connection.label, proto.badge)) {
@@ -1723,10 +1723,10 @@
         metaRow.className = "connection-meta-line";
         if (isCatPlatform(connection)) {
           const host = formatHost(connection.base);
-          const keyTooltip = connection.cat_key_mode === "override" ? "独立买家 Key" + (connection.cat_key_masked ? " " + connection.cat_key_masked : "") : "复用全局 Key" + (connection.cat_key_masked ? " " + connection.cat_key_masked : "");
+          const keyTooltip = connection.cat_key_mode === "override" ? "独立 CAT API Key" + (connection.cat_key_masked ? " " + connection.cat_key_masked : "") : "使用全局 CAT API Key" + (connection.cat_key_masked ? " " + connection.cat_key_masked : "");
           if (host) appendMeta(metaRow, host, { mono: true, title: keyTooltip });
           if (connection.cat_key_mode === "override") {
-            appendMeta(metaRow, "独立 Key", { title: keyTooltip });
+            appendMeta(metaRow, "独立 CAT API Key", { title: keyTooltip });
           }
           const summaryPills = document.createElement("span");
           summaryPills.className = "cat-summary-pills";
@@ -1764,7 +1764,7 @@
         }
         const displayModels = visibleConnectionModels(connection);
         const modelCount = isCatPlatform(connection) ? displayModels.length : connection.models?.length || 0;
-        const modelCountLabel = modelCount + " 模型";
+        const modelCountLabel = modelCount + " 个模型";
         let remoteIdRow = null;
         if (!isCatPlatform(connection)) {
           const privateModels = privateBridgeModelNames(connection);
@@ -1973,8 +1973,8 @@
           "trash"
         );
         removeBtn.className = "icon-action remove-action";
-        removeBtn.title = "移除账号";
-        removeBtn.setAttribute("aria-label", "移除账号");
+        removeBtn.title = "移除来源";
+        removeBtn.setAttribute("aria-label", "移除来源");
         if (isClaudeOauth(connection)) {
           const reauthBtn = button(
             "",
@@ -2063,7 +2063,7 @@
           useModel.dataset.model = model.id;
           if (connection.enabled === false) {
             useModel.disabled = true;
-            useModel.title = "请先启用此连接";
+            useModel.title = "请先启用此来源";
           }
           entry.append(info, useModel);
           return entry;
@@ -2075,7 +2075,7 @@
             emptyNote.className = "cat-models-empty-note";
             const emptyText = node(
               "span",
-              "当前暂无可用的平台模型（平台暂无卖家在售，且未绑定远程私有模型）"
+              "暂无可用的 CAT 模型"
             );
             const gateway = safeHttpOrigin(
               connection.base || catRelayConfig?.effective_gateway_url,
@@ -2230,11 +2230,11 @@
       const canCollapse = baseEligible && (hasResolvedRegion || catRelayLoading);
       if (policyCompactSummary) {
         if (hasResolvedRegion) {
-          policyCompactSummary.textContent = "网络出口：CAT 托管" + (regionLabel ? "（" + regionLabel + "）" : "");
+          policyCompactSummary.textContent = "网络出口：固定出口" + (regionLabel ? "（" + regionLabel + "）" : "");
         } else if (catRelayLoading) {
-          policyCompactSummary.textContent = "网络出口：CAT 托管（正在读取区域…）";
+          policyCompactSummary.textContent = "网络出口：固定出口（正在读取区域…）";
         } else {
-          policyCompactSummary.textContent = "网络出口：CAT 托管" + (regionLabel ? "（" + regionLabel + "）" : "");
+          policyCompactSummary.textContent = "网络出口：固定出口" + (regionLabel ? "（" + regionLabel + "）" : "");
         }
       }
       const collapsed = canCollapse && !policyUserExpanded;
@@ -2361,7 +2361,7 @@
       if (!drawerCatQuickKey || !drawerCatQuickKeyToggle) return;
       const effective = Boolean(visible) && drawerCatQuickKey.value.length > 0;
       drawerCatQuickKey.type = effective ? "text" : "password";
-      const label = effective ? "隐藏 CAT 鉴权 Key" : "显示 CAT 鉴权 Key";
+      const label = effective ? "隐藏 CAT API Key" : "显示 CAT API Key";
       drawerCatQuickKeyToggle.title = label;
       drawerCatQuickKeyToggle.setAttribute("aria-label", label);
       drawerCatQuickKeyToggle.setAttribute("aria-pressed", String(effective));
@@ -2391,7 +2391,7 @@
       if (catRelayLoading) {
         drawerCatStatusBar.dataset.state = "loading";
         drawerCatStatusText.textContent = "正在读取 CAT 配置…";
-        drawerCatStatusBar.title = "正在读取全局 CAT 托管配置与在线区域…";
+        drawerCatStatusBar.title = "正在读取固定出口配置与在线区域…";
         if (drawerCatStatusBadge) {
           drawerCatStatusBadge.textContent = "";
           drawerCatStatusBadge.hidden = true;
@@ -2402,7 +2402,7 @@
       } else if (cfg?.ready) {
         const host = formatHost(cfg.effective_gateway_url) || "token.opendot.pro";
         const masked = cfg.api_key_masked ? String(cfg.api_key_masked) : "";
-        const badgeText = cfg.token_source === "bound_node" ? "已绑定节点" : masked || "全局 Key";
+        const badgeText = cfg.token_source === "bound_node" ? "已绑定节点" : masked || "全局 CAT API Key";
         const authFailed = Boolean(res && res.configured && !res.ok);
         drawerCatStatusBar.dataset.state = authFailed ? "warn" : "ready";
         drawerCatStatusText.textContent = authFailed ? host + "（校验失败）" : host;
@@ -2415,7 +2415,7 @@
         drawerCatQuickConfig.hidden = !drawerCatQuickOpen;
         if (authFailed) {
           drawerCatQuickToggle.hidden = false;
-          drawerCatQuickToggle.textContent = drawerCatQuickOpen ? "收起" : "修改 Key";
+          drawerCatQuickToggle.textContent = drawerCatQuickOpen ? "收起" : "更换 CAT API Key";
         } else {
           drawerCatQuickToggle.hidden = !drawerCatQuickOpen;
           drawerCatQuickToggle.textContent = "收起";
@@ -2424,7 +2424,7 @@
         if (!drawerCatQuickGateway.value.trim()) {
           drawerCatQuickGateway.value = cfg.gateway_url || cfg.effective_gateway_url || DEFAULT_CAT_GATEWAY_URL;
         }
-        drawerCatQuickKey.placeholder = masked ? "已配置 " + masked + "（留空保持不变）" : "粘贴平台 API Key (sk-...)";
+        drawerCatQuickKey.placeholder = masked ? "已配置 " + masked + "（留空保持不变）" : "粘贴 CAT API Key (sk-...)";
       } else {
         drawerCatStatusBar.dataset.state = "warn";
         drawerCatStatusText.textContent = "未配置 CAT 凭据";
@@ -2441,7 +2441,7 @@
         if (!drawerCatQuickGateway.value.trim()) {
           drawerCatQuickGateway.value = cfg?.gateway_url || cfg?.effective_gateway_url || DEFAULT_CAT_GATEWAY_URL;
         }
-        drawerCatQuickKey.placeholder = "粘贴平台 API Key (sk-...)";
+        drawerCatQuickKey.placeholder = "粘贴 CAT API Key (sk-...)";
       }
       const liveRegions = res?.ok && res?.enabled && Array.isArray(res.regions) ? res.regions : [];
       const defaultRegion = String(res?.default_region || "").trim().toLowerCase();
@@ -2476,7 +2476,7 @@
         catRegionSelect.value = targetVal;
         catRegionSelect.disabled = policyLocked;
         if (catRegionHint) {
-          catRegionHint.textContent = savedRegion && !liveIds.has(savedRegion) ? "当前账号锁定的区域暂时离线，已保留原锁定区域（也可改选其他在线区域）。" : "严格锁定出口区域；若所选区域不可用将直接中止请求，绝不跨区或直连。";
+          catRegionHint.textContent = savedRegion && !liveIds.has(savedRegion) ? "当前区域暂时离线，已保留原区域（也可改选其他在线区域）。" : "所选区域不可用时，请求将停止，不会切换区域或直连。";
         }
       } else if (savedRegion) {
         const lockedOpt = document.createElement("option");
@@ -2486,7 +2486,7 @@
         catRegionSelect.value = savedRegion;
         catRegionSelect.disabled = policyLocked;
         if (catRegionHint) {
-          catRegionHint.textContent = res?.error ? res.error + "；已保留当前账号原锁定区域。" : "网关暂未返回在线区域，已保留当前账号原锁定区域。";
+          catRegionHint.textContent = res?.error ? res.error + "；已保留原区域。" : "网关暂未返回在线区域，已保留原区域。";
         }
       } else {
         const placeholder = document.createElement("option");
@@ -2503,7 +2503,7 @@
         catRegionSelect.append(placeholder);
         catRegionSelect.disabled = true;
         if (catRegionHint) {
-          catRegionHint.textContent = catRelayLoading ? "正在向 CAT 网关查询当前在线的出口区域…" : !cfg?.ready ? "配置全局 CAT 凭据后，将自动列出网关当前实际在线的出口区域。" : res?.error || "CAT 网关当前没有在线的托管出口节点，请稍后刷新重试。";
+          catRegionHint.textContent = catRelayLoading ? "正在查询可用区域…" : !cfg?.ready ? "配置 CAT 账号后可选择出口区域。" : res?.error || "当前没有在线的固定出口节点，请稍后刷新重试。";
         }
       }
       syncPolicyCompactState();
@@ -2598,7 +2598,7 @@
       const gw = drawerCatQuickGateway.value.trim();
       const key = drawerCatQuickKey.value.trim();
       if (!key && !catRelayConfig?.ready) {
-        setDrawerCatQuickFeedback("请填写平台 API Key", "error");
+        setDrawerCatQuickFeedback("请填写 CAT API Key", "error");
         drawerCatQuickKey.focus();
         return;
       }
@@ -2671,7 +2671,7 @@
               setDrawerCatQuickFeedback("✓ 已保存并验证通过，发现 " + count + " 个在线区域", "ok");
             } else {
               const reason = probeRes?.error || "无法连通 CAT 网关";
-              setDrawerCatQuickFeedback("已保存，但鉴权校验失败：" + reason, "error");
+              setDrawerCatQuickFeedback("已保存，但账号验证失败：" + reason, "error");
             }
           }
         } else {
@@ -2685,7 +2685,7 @@
           catRelayLoadedAt = Date.now();
           if (sessionSeq === formSessionSeq) {
             renderDrawerCatStatusAndRegions();
-            setDrawerCatQuickFeedback("已保存网关地址（尚未配置 CAT 鉴权 Key）", "warn");
+            setDrawerCatQuickFeedback("已保存网关地址（尚未配置 CAT API Key）", "warn");
           }
         }
       } catch (error) {
@@ -2744,7 +2744,7 @@
     });
     proxyUrlInput.addEventListener("invalid", () => {
       if (proxyUrlInput.required && !proxyUrlInput.value.trim()) {
-        const msg = "选择「自定义代理」时请填写代理地址（如 socks5://127.0.0.1:10801），或改选「CAT 托管 / 跟随系统 / 直连」";
+        const msg = "选择「自定义代理」时请填写代理地址（如 socks5://127.0.0.1:10801），或改选「固定出口 / 跟随系统 / 直连」";
         proxyUrlInput.setCustomValidity(msg);
         formError.textContent = msg;
       }
@@ -2753,7 +2753,7 @@
       if (networkPolicyBox.hidden) return true;
       const mode = egressModeSelect.value;
       if (mode === "dedicated_proxy" && !proxyUrlInput.value.trim()) {
-        const msg = "选择「自定义代理」时请填写代理地址（如 socks5://127.0.0.1:10801），或改选「CAT 托管 / 跟随系统 / 直连」";
+        const msg = "选择「自定义代理」时请填写代理地址（如 socks5://127.0.0.1:10801），或改选「固定出口 / 跟随系统 / 直连」";
         formError.textContent = msg;
         proxyUrlInput.focus();
         return false;
@@ -3149,10 +3149,10 @@
       attempt.url = targetUrl;
       const parts = [];
       parts.push(
-        attempt.loopback_listening ? "本地回调监听已就绪（" + (info?.redirect_uri || attempt.redirect_uri || "http://localhost:51121/oauth-callback") + "）" : "本地 51121 端口不可用，请在完成授权后手动粘贴回调地址"
+        attempt.loopback_listening ? "等待浏览器返回（" + (info?.redirect_uri || attempt.redirect_uri || "http://localhost:51121/oauth-callback") + "）" : "本地 51121 端口不可用，请在完成授权后手动粘贴回调地址"
       );
       if (info?.proxy_display || info?.proxy) {
-        parts.push("授权与令牌换取均锁定经由 " + (info.proxy_display || info.proxy));
+        parts.push("授权使用 " + (info.proxy_display || info.proxy));
       }
       agyFlowHint.textContent = parts.join("；");
       if (isEmbeddedDesktop()) {
@@ -3233,7 +3233,7 @@
           claudeCompleteAuth.disabled = false;
         }
         if (claudeFlowHint) {
-          claudeFlowHint.textContent = isEmbeddedDesktop() ? "已尝试在独立浏览器窗口打开 Anthropic 官方授权页；完成授权后，复制页面显示的授权码（code#state）或完整回调链接粘贴到下方。" : "已在新标签页打开 Anthropic 官方授权页；完成授权后，复制页面显示的授权码（code#state）或完整回调链接粘贴到下方。";
+          claudeFlowHint.textContent = isEmbeddedDesktop() ? "授权后，在下方粘贴授权码或完整回调链接。" : "已在新标签页打开 Anthropic 授权页，授权后在下方粘贴授权码或完整回调链接。";
         }
         if (claudePendingBox) claudePendingBox.hidden = false;
         syncOAuthPendingVisibility();
@@ -3269,7 +3269,7 @@
       const prevText = claudeCompleteAuth.textContent;
       claudeCompleteAuth.disabled = true;
       claudeCompleteAuth.textContent = "正在校验并保存…";
-      if (claudeWaitStatus) claudeWaitStatus.textContent = "正在换取 OAuth 令牌并检测可用模型…";
+      if (claudeWaitStatus) claudeWaitStatus.textContent = "正在完成授权并读取模型…";
       try {
         const res = await api(
           "/api/connections/claude/oauth/complete",
@@ -3323,7 +3323,7 @@
       requireById("connection-saved-name").textContent = connection.label;
       requireById("connection-saved-models").textContent = connection.model_check_failed ? "模型清单获取失败，可在账号卡片点击刷新重试。" : "已检测到 " + (connection.models?.length || 0) + " 个模型";
       if (isAntigravity(connection)) {
-        const parts = ["AGY OAuth"];
+        const parts = ["Antigravity OAuth"];
         if (connection.antigravity_meta?.email) parts.push(connection.antigravity_meta.email);
         if (connection.antigravity_meta?.project) parts.push(connection.antigravity_meta.project);
         requireById("connection-saved-plan").textContent = parts.join(" ");
@@ -3440,7 +3440,7 @@
       } catch (error) {
         if (attempt === antigravityAttempt) {
           const msg = getErrorMessage(error);
-          if (msg.includes("ASALE_OAUTH_CLIENT_SECRET_ANTIGRAVITY")) {
+          if (msg.includes("暂不支持 Google OAuth 直接登录") || msg.includes("无法使用 Antigravity 登录") || msg.includes("ASALE_OAUTH_CLIENT_SECRET_ANTIGRAVITY")) {
             agySecretHint.hidden = false;
             formError.textContent = "";
           } else {
@@ -3526,9 +3526,9 @@
         resetCodexCopyButton();
         if (codexPendingHint) {
           if (!browser) {
-            codexPendingHint.textContent = isEmbeddedDesktop() ? "设备码已自动复制，请在弹出的授权页中粘贴确认（隔离窗不含旧密码或扩展，若提示无通行密钥请点「试试其他方式」）。" : "设备码已自动复制，请在新打开的 OpenAI 授权页中粘贴确认，完成后返回此窗口等待自动保存。";
+            codexPendingHint.textContent = isEmbeddedDesktop() ? "设备码已复制，请在授权页粘贴并确认。无法使用通行密钥时，选择「试试其他方式」。" : "设备码已复制，请在授权页粘贴并确认，完成后将自动保存。";
           } else {
-            codexPendingHint.textContent = isEmbeddedDesktop() ? "隔离窗口不含旧浏览器密码或扩展；若提示无通行密钥，点「试试其他方式」即可。" : "已在新标签页打开 OpenAI 授权页，完成登录后返回此窗口等待自动保存。";
+            codexPendingHint.textContent = isEmbeddedDesktop() ? "无法使用通行密钥时，选择「试试其他方式」。" : "已在新标签页打开 OpenAI 授权页，登录后将自动保存。";
           }
         }
         codexPendingBox.hidden = false;
@@ -3680,11 +3680,11 @@
           const masked = catRelayConfig?.api_key_masked ? "（" + catRelayConfig.api_key_masked + "）" : "";
           const settingsLabel = settingsPageName();
           if (catRelayConfig?.has_api_key) {
-            catKeyModeHint.textContent = "将复用" + settingsLabel + "中的全局 CAT Key" + masked + "；仅限已配置的全局 CAT 网关使用。";
+            catKeyModeHint.textContent = "将使用" + settingsLabel + "中的全局 CAT API Key" + masked + "；仅限已配置的全局 CAT 网关使用。";
           } else {
             catKeyModeHint.append(
               document.createTextNode(
-                "尚未在" + settingsLabel + "配置全局 CAT API Key，可先绑定或切换为「单独填写买家 Key」。"
+                "尚未在" + settingsLabel + "配置全局 CAT API Key，可先绑定或切换为「单独填写 CAT API Key」。"
               )
             );
             const actionsRow = document.createElement("span");
@@ -3705,14 +3705,14 @@
             getKeyLink.href = catKeysUrl;
             getKeyLink.target = "_blank";
             getKeyLink.rel = "noopener noreferrer";
-            getKeyLink.textContent = "获取 API Key ↗";
+            getKeyLink.textContent = "获取 CAT API Key ↗";
             actionsRow.append(getKeyLink);
             catKeyModeHint.append(actionsRow);
           }
         } else {
           catKeyModeHint.append(
             document.createTextNode(
-              "加密保存在本机凭据库，仅用于此连接，不会自动改用全局 Key 或节点密钥。 "
+              "密钥加密保存在本机，仅用于此来源，不会自动改用全局 CAT API Key。 "
             )
           );
           const getKeyLink = document.createElement("a");
@@ -3720,7 +3720,7 @@
           getKeyLink.href = catKeysUrl;
           getKeyLink.target = "_blank";
           getKeyLink.rel = "noopener noreferrer";
-          getKeyLink.textContent = "获取 API Key ↗";
+          getKeyLink.textContent = "获取 CAT API Key ↗";
           catKeyModeHint.append(getKeyLink);
         }
       }
@@ -3734,14 +3734,14 @@
       baseInput.required = !hideBase && !geminiKey && !catPlatform;
       const baseLabelEl = byId("connection-base-label");
       if (baseLabelEl) {
-        const nextBaseLabel = local ? "Ollama 服务地址" : "服务地址";
+        const nextBaseLabel = "服务地址";
         if (baseLabelEl.textContent?.trim() !== nextBaseLabel) {
           baseLabelEl.textContent = nextBaseLabel;
           window.modelcatVisuals?.setIcon(baseLabelEl, "link");
         }
       }
       const baseNote = requireById("connection-base-note");
-      if (lockedOfficialBase) baseNote.textContent = "已锁定官方端点，接入后支持本机自用与远程访问。";
+      if (lockedOfficialBase) baseNote.textContent = "已锁定官方端点，可在本机调用或映射到 CAT。";
       else if (catPlatform)
         baseNote.textContent = "留空默认使用全局 CAT 网关地址（" + (catRelayConfig?.effective_gateway_url || DEFAULT_CAT_GATEWAY_URL) + "）";
       else if (geminiKey)
@@ -3749,6 +3749,14 @@
       else if (local)
         baseNote.textContent = "例如 http://127.0.0.1:11434（支持 Ollama / LM Studio / vLLM 等本地服务）";
       else baseNote.textContent = "只填主机地址将自动补齐 /v1";
+      const keyFieldLabel = requireById("connection-key-label").querySelector("label");
+      if (keyFieldLabel) {
+        const nextKeyLabel = catPlatform ? "CAT API Key" : "API Key";
+        if (keyFieldLabel.textContent?.trim() !== nextKeyLabel) {
+          keyFieldLabel.textContent = nextKeyLabel;
+          window.modelcatVisuals?.setIcon(keyFieldLabel, "key");
+        }
+      }
       const hideKey = local || codexOauth || agy || claudeOauth || catPlatform && drawerCatKeyMode === "global";
       requireById("connection-key-label").hidden = hideKey;
       keyInput.disabled = hideKey;
@@ -3768,7 +3776,7 @@
       reauthorize.hidden = !(codexOauth || agy || claudeOauth) || !editing || waitingOAuth;
       reauthorize.disabled = busyOAuth || agyOAuthUnconfigured;
       if (catPlatform) {
-        submitConnection.textContent = editing ? "检测目录并保存" : "检测目录并添加";
+        submitConnection.textContent = editing ? "读取模型并保存" : "读取模型并添加";
       } else if (agy) {
         submitConnection.textContent = editing ? "保存配置" : "发起 Google OAuth 登录";
       } else if (claudeOauth) {
@@ -3790,9 +3798,9 @@
       const canReuseCatKey = catPlatform && drawerCatKeyMode === "override" && Boolean(original?.has_cat_key) && original?.cat_key_mode === "override" && effectiveCatBase === originalCatBase;
       const canReuse = catPlatform ? canReuseCatKey : Boolean(original) && original?.protocol === protocolSelect.value && (sameGeminiBase || original?.base === normalizedBase);
       keyInput.required = !hideKey && !canReuse;
-      keyInput.placeholder = canReuseCatKey ? "已保存（" + (original?.cat_key_masked || "••••") + "），留空保持不变" : canReuse ? "留空以保留现有密钥" : officialApi ? officialPreset.keyPlaceholder : geminiKey ? "AIzaSy..." : "sk-...";
+      keyInput.placeholder = canReuseCatKey ? "已保存（" + (original?.cat_key_masked || "••••") + "），留空保持不变" : canReuse ? "留空以保留现有密钥" : catPlatform ? "粘贴 CAT API Key" : officialApi ? officialPreset.keyPlaceholder : geminiKey ? "AIzaSy..." : "sk-...";
       baseInput.placeholder = officialApi ? officialPreset.base : catPlatform ? catRelayConfig?.effective_gateway_url || DEFAULT_CAT_GATEWAY_URL : local ? "http://127.0.0.1:11434" : geminiKey ? "https://generativelanguage.googleapis.com（可选）" : "https://api.example.com";
-      labelInput.placeholder = officialApi ? officialPreset.defaultLabel : catPlatform ? "CAT 平台" : agy ? "AGY-US-01" : claudeOauth ? "Claude 账号" : geminiKey ? "Gemini-Key-01" : codexOauth ? "Codex-01" : local ? "本地模型" : "自定义接口";
+      labelInput.placeholder = officialApi ? officialPreset.defaultLabel : catPlatform ? "CAT 平台" : agy ? "Antigravity-US-01" : claudeOauth ? "Claude 账号" : geminiKey ? "Gemini-Key-01" : codexOauth ? "Codex-01" : local ? "本地模型" : "自定义接口";
       if (agy && editing) renderAntigravityMeta(original);
       else renderAntigravityMeta(null);
       if (claudeOauth && editing) renderClaudeMeta(original);
@@ -3816,7 +3824,8 @@
       if (!toggle) return;
       const effective = Boolean(visible) && keyInput.value.length > 0;
       keyInput.type = effective ? "text" : "password";
-      toggle.title = effective ? "隐藏 API Key" : "显示 API Key";
+      const keyLabelName = authSelect.value === "cat_platform" ? "CAT API Key" : "API Key";
+      toggle.title = effective ? "隐藏 " + keyLabelName : "显示 " + keyLabelName;
       toggle.setAttribute("aria-label", toggle.title);
       toggle.setAttribute("aria-pressed", String(effective));
       window.modelcatVisuals?.setIcon(toggle, effective ? "eyeOff" : "eye");
@@ -3890,10 +3899,10 @@
       if (pickerOauth) pickerOauth.hidden = view !== "oauth";
       if (pickerApiKey) pickerApiKey.hidden = view !== "api_key";
       if (view === "oauth") {
-        wizardTitle.textContent = "订阅账号登录";
+        wizardTitle.textContent = "订阅账号";
         window.modelcatVisuals?.setIcon(wizardTitle, "shield");
       } else if (view === "api_key") {
-        wizardTitle.textContent = "API Key 接入";
+        wizardTitle.textContent = "API Key";
         window.modelcatVisuals?.setIcon(wizardTitle, "key");
       } else {
         wizardTitle.textContent = "添加来源";
@@ -3948,7 +3957,7 @@
         applyOfficialProvider("openai");
         initialFocus = keyInput;
       } else if (category === "agy") {
-        wizardTitle.textContent = "添加 AGY 账号";
+        wizardTitle.textContent = "添加 Antigravity 账号";
         window.modelcatVisuals?.setIcon(wizardTitle, "shield");
         populateNetworkPolicy(null, defaultEgressModeForOAuthAccount(), true);
         setAgyAuth("antigravity");
@@ -3971,7 +3980,7 @@
         updateProtocol();
         if (!catRelayPrefetched || !catRelayConfig) void prefetchCatRelayReady(true);
       } else if (category === "cat_platform") {
-        wizardTitle.textContent = "添加 CAT 平台连接";
+        wizardTitle.textContent = "添加 CAT 平台来源";
         window.modelcatVisuals?.setIcon(wizardTitle, "gateway");
         authSelect.value = "cat_platform";
         protocolSelect.value = "cat_platform";
@@ -3991,7 +4000,7 @@
           }
         });
       } else if (category === "ollama") {
-        wizardTitle.textContent = "接入 Ollama";
+        wizardTitle.textContent = "添加本地模型";
         window.modelcatVisuals?.setIcon(wizardTitle, "chip");
         authSelect.value = "key";
         protocolSelect.value = "ollama";
@@ -4344,7 +4353,7 @@
         const initialLabel = submit.textContent;
         savingConnection = true;
         updateProtocol();
-        submit.textContent = codexOauth || agy || claudeOauth ? "正在保存…" : catPlatform ? "正在读取目录并保存…" : "正在验证并保存…";
+        submit.textContent = codexOauth || agy || claudeOauth ? "正在保存…" : catPlatform ? "正在读取模型并保存…" : "正在验证并保存…";
         try {
           let value;
           if (catPlatform) {
@@ -4415,7 +4424,7 @@
             clearRenderedCatSummaryPills(value.id);
           }
           const savedVisibleCount = visibleConnectionModels(value).length;
-          const savedCountText = isCatPlatform(value) && savedVisibleCount === 0 ? "0 个可用" : savedVisibleCount + " 个模型";
+          const savedCountText = isCatPlatform(value) && savedVisibleCount === 0 ? "暂无可用模型" : savedVisibleCount + " 个模型";
           if (sessionSeq !== formSessionSeq) {
             await refreshAsync();
             confirmChange(
@@ -4870,8 +4879,8 @@
       clientConnectGatewayKey.setAttribute("aria-label", "本地网关密钥，已隐藏");
       clientConnectToggleKeyBtn.disabled = false;
       clientConnectToggleKeyBtn.setAttribute("aria-pressed", "false");
-      clientConnectToggleKeyBtn.setAttribute("aria-label", "显示或隐藏本地网关密钥");
-      clientConnectToggleKeyBtn.title = "显示或隐藏本地网关密钥";
+      clientConnectToggleKeyBtn.setAttribute("aria-label", "显示本地网关密钥");
+      clientConnectToggleKeyBtn.title = "显示本地网关密钥";
       window.modelcatVisuals?.setIcon(clientConnectToggleKeyBtn, "eye");
     }
     function closeClientConnectPicker(restoreFocus = false) {
@@ -5327,8 +5336,8 @@
         clientConnectGatewayKey.textContent = key;
         clientConnectGatewayKey.removeAttribute("aria-label");
         clientConnectToggleKeyBtn.setAttribute("aria-pressed", "true");
-        clientConnectToggleKeyBtn.setAttribute("aria-label", "显示或隐藏本地网关密钥");
-        clientConnectToggleKeyBtn.title = "显示或隐藏本地网关密钥";
+        clientConnectToggleKeyBtn.setAttribute("aria-label", "隐藏本地网关密钥");
+        clientConnectToggleKeyBtn.title = "隐藏本地网关密钥";
         window.modelcatVisuals?.setIcon(clientConnectToggleKeyBtn, "eyeOff");
       } catch (error) {
         if (!request.signal.aborted) {
@@ -5566,7 +5575,7 @@
       showSource("all", false);
       const connection = rowSummary(sourceId);
       if (!connection) {
-        confirmChange("该历史请求的来源连接已移除或未记录");
+        confirmChange("该历史请求的来源已移除或未记录");
         return;
       }
       if (connection.getAttribute("aria-expanded") !== "true") connection.click();

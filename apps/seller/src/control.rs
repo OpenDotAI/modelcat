@@ -1024,7 +1024,7 @@ async fn save_cat_relay_config(
     let key_supplied = validated_key.is_some();
     if input.clear_api_key {
         if let Err(e) = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF) {
-            return error(format!("无法清除全局 CAT 鉴权 Key：{e}"));
+            return error(format!("无法清除全局 CAT API Key：{e}"));
         }
         let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF);
         changed = true;
@@ -1039,7 +1039,7 @@ async fn save_cat_relay_config(
         // the old key with the new gateway OR the new key with the old gateway (even under
         // legacy missing-origin fallback).
         if let Err(e) = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF) {
-            return error(format!("无法清除旧网关的 CAT 鉴权 Key：{e}"));
+            return error(format!("无法清除旧网关的 CAT API Key：{e}"));
         }
         let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF);
         changed = true;
@@ -1059,7 +1059,7 @@ async fn save_cat_relay_config(
             }
             if let Err(e) = keychain::set(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF, &validated) {
                 let _ = keychain::delete(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF);
-                return error(format!("无法保存全局 CAT 鉴权 Key：{e}"));
+                return error(format!("无法保存全局 CAT API Key：{e}"));
             }
         }
     } else {
@@ -1077,7 +1077,7 @@ async fn save_cat_relay_config(
                 return error(format!("无法保存全局 CAT 网关绑定：{e}"));
             }
             if let Err(e) = keychain::set(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF, &validated) {
-                return error(format!("无法保存全局 CAT 鉴权 Key：{e}"));
+                return error(format!("无法保存全局 CAT API Key：{e}"));
             }
             changed = true;
         }
@@ -1257,13 +1257,13 @@ async fn cat_platform_account_summary(
             Err(_) => {
                 return (
                     StatusCode::NOT_FOUND,
-                    Json(json!({"error": "连接不存在"})),
+                    Json(json!({"error": "未找到该来源"})),
                 )
                     .into_response();
             }
         };
         if conn.protocol != connections::Protocol::CatPlatform {
-            return error("此连接不是 CAT 平台连接");
+            return error("此来源不属于 CAT 平台");
         }
         let origin = match crate::cat_relay::validate_gateway_url(&conn.base) {
             Ok(normalized) => normalized,
@@ -1423,7 +1423,7 @@ async fn cat_relay_profile(
             return no_store_json(json!({
                 "ok": false,
                 "mode": "unconfigured",
-                "error": "未配置 CAT 网关或鉴权 Key",
+                "error": "未配置 CAT 网关或 CAT API Key",
                 "singbox_ready": singbox_ready,
                 "tun_conflict": tun_conflict,
             }));
@@ -1655,7 +1655,7 @@ async fn cat_relay_check(
             return Json(json!({
                 "ok": false,
                 "mode": "unconfigured",
-                "error": "未配置 CAT 网关或鉴权 Key",
+                "error": "未配置 CAT 网关或 CAT API Key",
                 "tun_conflict": tun_conflict,
             }))
             .into_response();
@@ -2129,7 +2129,7 @@ async fn apply_binding_internal(
     if app.runtime.read().await.active > 0 {
         return Err((
             StatusCode::CONFLICT,
-            "pause and drain active requests before rebinding".to_owned(),
+            "请等待当前请求完成后再重新绑定".to_owned(),
         ));
     }
     let prev = app.binding.read().await.clone();
@@ -2411,7 +2411,7 @@ async fn cat_platform_bridge_quick_bind(
             StatusCode::FORBIDDEN => (
                 StatusCode::FORBIDDEN,
                 remote_msg.unwrap_or_else(|| {
-                    "当前 CAT API Key 权限受限（如限制了可用模型），请前往「设置 → CAT 账号」更换完整权限的 Key 后重试".to_owned()
+                    "当前 CAT API Key 权限受限（如限制了可用模型），请前往「设置 → CAT 账号」更换完整权限的 CAT API Key 后重试".to_owned()
                 }),
             ),
             StatusCode::CONFLICT => (
@@ -2540,7 +2540,7 @@ async fn unbind(State(app): State<Arc<App>>) -> Response {
     if app.runtime.read().await.active > 0 {
         return (
             StatusCode::CONFLICT,
-            Json(json!({ "error": "pause and drain active requests before unbinding" })),
+            Json(json!({ "error": "请等待当前请求完成后再解绑" })),
         )
             .into_response();
     }
@@ -2657,14 +2657,14 @@ async fn oauth_code(
     Json(v): Json<Value>,
 ) -> Response {
     let Some(code) = crate::oauth::extract_pasted_code(v["code"].as_str().unwrap_or("")) else {
-        return error("no authorization code found");
+        return error("未找到授权码");
     };
     if let Some(submitter) = app.submitters.read().await.get(&id) {
         if submitter.submit(code) {
             return Json(json!({"ok":true})).into_response();
         }
     }
-    error("unknown or expired OAuth flow")
+    error("授权已失效，请重新登录")
 }
 async fn save_quotes(State(app): State<Arc<App>>, Json(edits): Json<Vec<crate::offers::Edit>>) -> Response {
     match crate::offers::save(&app, edits).await {
@@ -2830,7 +2830,7 @@ async fn market_pricing(State(app): State<Arc<App>>) -> Response {
 }
 async fn earnings(State(app): State<Arc<App>>) -> Response {
     let Some(binding) = app.binding.read().await.clone() else {
-        return error("bind node first");
+        return error("请先绑定节点");
     };
     match gateway::bound_account(&binding).await {
         Ok(mut v) => {
@@ -3355,7 +3355,7 @@ async fn save_launcher_preferences(
         None => None,
     };
     if model.is_some() && canonical_tool.is_none() {
-        anyhow::bail!("保存模型偏好时必须指定 tool");
+        anyhow::bail!("请选择开发工具");
     }
 
     let _guard = app.mutation.lock().await;
@@ -4323,7 +4323,7 @@ async fn terminal_sessions_create(
     if let Some(ref cid) = requested_pinned_canonical {
         if !connections::canonical_cat_route_exists(cid) {
             return terminal_error_response(TerminalError::InvalidInput(
-                "原付费 CAT 连接或模型已移除，无法沿原计费账号重启；请从启动器重新选择模型".into(),
+                "原付费 CAT 来源或模型已移除，无法沿原计费账号重启；请从启动器重新选择模型".into(),
             ));
         }
     }
@@ -4387,7 +4387,7 @@ async fn terminal_sessions_create(
         Ok(Ok(summary)) => (StatusCode::CREATED, Json(summary)).into_response(),
         Ok(Err(err)) => terminal_error_response(err),
         Err(join_err) => terminal_error_response(TerminalError::SpawnFailed(format!(
-            "创建终端会话任务失败：{join_err}"
+            "无法创建终端会话：{join_err}"
         ))),
     }
 }
@@ -4405,7 +4405,7 @@ async fn terminal_sessions_delete(
         Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
         Ok(Err(err)) => terminal_error_response(err),
         Err(join_err) => terminal_error_response(crate::embedded_terminal::TerminalError::Io(
-            format!("关闭终端会话任务失败：{join_err}"),
+            format!("无法关闭终端会话：{join_err}"),
         )),
     }
 }
@@ -4763,22 +4763,22 @@ async fn local_proxy_with_scope_and_trace(
     trace: Option<uuid::Uuid>,
 ) -> Response {
     if app.stopping.load(std::sync::atomic::Ordering::SeqCst) {
-        return claude_error(StatusCode::SERVICE_UNAVAILABLE, "workspace is stopping");
+        return claude_error(StatusCode::SERVICE_UNAVAILABLE, "工作区正在停止");
     }
     let Ok(request) = serde_json::from_slice::<Value>(&body) else {
-        return error("request body must be valid JSON");
+        return error("请求体必须是有效的 JSON");
     };
     let model = request["model"].as_str().unwrap_or_default().trim();
     if let Some(ref route_scope) = scope {
         if model.is_empty() {
-            return claude_error(StatusCode::BAD_REQUEST, "model is required");
+            return claude_error(StatusCode::BAD_REQUEST, "请选择模型");
         }
         if matches!(route_scope, connections::RouteScope::Auto) {
             let Some(bare) = route_scope.extract_scoped_bare_model(model).map(str::to_owned) else {
                 return claude_error(
                     StatusCode::NOT_FOUND,
                     format!(
-                        "model '{model}' is not available in route scope '{}'",
+                        "模型 '{model}' 在当前路由范围内不可用（{}）",
                         route_scope.path_prefix()
                     ),
                 );
@@ -4790,7 +4790,7 @@ async fn local_proxy_with_scope_and_trace(
                 Err(err) => {
                     return claude_error(
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("failed to load connections: {err}"),
+                        format!("无法读取模型来源：{err}"),
                     );
                 }
             };
@@ -4859,7 +4859,7 @@ async fn local_proxy_with_scope_and_trace(
                         return claude_error(
                             StatusCode::SERVICE_UNAVAILABLE,
                             format!(
-                                "owned Claude API Key source for '{bare}' is currently unavailable; refusing silent fallback to paid CAT"
+                                "自有 Claude API Key 来源 '{bare}' 当前不可用，已阻止自动切换至付费 CAT 平台"
                             ),
                         );
                     }
@@ -4897,7 +4897,7 @@ async fn local_proxy_with_scope_and_trace(
             return claude_error(
                 StatusCode::NOT_FOUND,
                 format!(
-                    "model '{model}' is not available in route scope '{}'",
+                    "模型 '{model}' 在当前路由范围内不可用（{}）",
                     route_scope.path_prefix()
                 ),
             );
@@ -4912,7 +4912,7 @@ async fn local_proxy_with_scope_and_trace(
         return claude_error(
             StatusCode::NOT_FOUND,
             format!(
-                "model '{model}' is not available in route scope '{}'",
+                "模型 '{model}' 在当前路由范围内不可用（{}）",
                 route_scope.path_prefix()
             ),
         );
@@ -4972,7 +4972,7 @@ async fn local_proxy_with_scope_and_trace(
         return connections::proxy(app, &id, uri.path(), Some(&headers), request).await;
     }
     if uri.path() == "/v1/chat/completions" {
-        return claude_error(StatusCode::NOT_FOUND, "select a Chat Completions connection");
+        return claude_error(StatusCode::NOT_FOUND, "请选择支持 Chat Completions 的来源");
     }
     #[cfg(feature = "oauth-preview")]
     if app.vm_workspace && model == crate::claude_oauth_preview::MODEL
@@ -5085,7 +5085,7 @@ async fn probe(State(app): State<Arc<App>>, Json(v): Json<Value>) -> Response {
     let model = v["model"].as_str().unwrap_or("");
     let cfg = app.config.read().await.clone();
     let Some(offer) = cfg.offers.iter().find(|o| o.model == model && o.enabled) else {
-        return error("unknown enabled model");
+        return error("未找到已启用的模型");
     };
     if offer.provider == "cat_platform" {
         return error(connections::ERR_CAT_PLATFORM_LOCAL_ONLY);
@@ -5118,7 +5118,7 @@ async fn local_request(
 ) -> Response {
     let model = body["model"].as_str().unwrap_or("").to_string();
     if uri.path() == "/v1/messages/count_tokens" {
-        return claude_error(StatusCode::NOT_FOUND, "token counting is unavailable for this model");
+        return claude_error(StatusCode::NOT_FOUND, "该模型不支持 Token 统计");
     }
     let cfg = app.config.read().await.clone();
     let resolved_pair: Option<(String, String)> = cfg
@@ -5147,7 +5147,7 @@ async fn local_request(
             };
             match legacy_match {
                 Some(pair) => pair,
-                None => return error("model is not configured"),
+                None => return error("模型未配置"),
             }
         }
     };
@@ -5155,11 +5155,11 @@ async fn local_request(
         .local_source_allowed(&offer_provider, &offer_upstream_model)
         .await
     {
-        return claude_error(StatusCode::FORBIDDEN, "请在「模型配置」连接 Claude API Key 或登记 Ollama 模型。");
+        return claude_error(StatusCode::FORBIDDEN, "请在「模型来源」中添加 Claude API Key 或 Ollama 模型。");
     }
     if (uri.path() == "/v1/messages") != (offer_provider == "claude") {
         if offer_provider != "custom" && offer_provider != "kiro" {
-            return error("request protocol does not match model provider");
+            return error("请求协议与模型提供商不匹配");
         }
     }
     let stream = body["stream"].as_bool().unwrap_or(false);
@@ -5169,7 +5169,7 @@ async fn local_request(
         .unwrap_or(4096);
     if !(1..=crate::model_capabilities::local_output_limit(&offer_upstream_model)).contains(&budget)
     {
-        return error("invalid output budget");
+        return error("输出 Token 上限无效");
     }
     body["model"] = json!(offer_upstream_model);
     let path = if uri.path() == "/v1/messages" {
@@ -5299,7 +5299,7 @@ async fn local_request(
                     {
                         bytes.extend(chunk);
                         if bytes.len() > 32 << 20 {
-                            return error("response too large");
+                            return error("回复过大");
                         }
                     }
                 }
@@ -5307,13 +5307,13 @@ async fn local_request(
                     if let Some(response) = buffered_response(&bytes) {
                         return Json(response).into_response();
                     }
-                    return error("no completed response");
+                    return error("未收到完整回复");
                 }
                 "error" => return upstream_error(&event.payload),
                 _ => {}
             }
         }
-        error("upstream disconnected")
+        error("模型服务连接中断")
     }
 }
 
@@ -5371,7 +5371,7 @@ fn upstream_error(payload: &Value) -> Response {
     let code = payload["code"].as_str().unwrap_or("");
     let category = match code {
         "UPSTREAM_4XX" => "请求参数被拒绝",
-        "UPSTREAM_5XX" => "上游服务或网络异常",
+        "UPSTREAM_5XX" => "模型服务或网络异常",
         "UPSTREAM_RATE_LIMIT" => "账号限流或额度不足",
         "TOKEN_EXPIRED" => "登录凭证失效，请重新授权",
         "LANE_UNUSABLE" => "账号或模型不可用",
