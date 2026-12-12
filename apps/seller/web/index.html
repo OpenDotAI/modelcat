@@ -1125,6 +1125,14 @@ window.modelcatApiUrl = (path) => {
                     <button type="button" id="launcher-empty-btn" class="primary">添加 Antigravity 账号 →</button>
                 </div>
             </div>
+            <div id="launcher-cli-missing" class="launcher-empty-callout launcher-cli-missing" role="status" hidden>
+                <span id="launcher-cli-missing-text" class="launcher-cli-missing-text">本机未检测到 agy 命令，请先安装 Antigravity CLI 或改用其他客户端接入</span>
+                <div class="launcher-empty-actions">
+                    <button type="button" id="launcher-cli-install-btn" class="quiet-button" data-icon="copy" hidden>复制安装命令</button>
+                    <button type="button" id="launcher-cli-recheck-btn" class="quiet-button" data-icon="refresh">重新检测</button>
+                    <button type="button" id="launcher-cli-connect-btn" class="primary" hidden>接入客户端 →</button>
+                </div>
+            </div>
         </div>
 
         <div class="launcher-cta-row">

@@ -3402,6 +3402,7 @@ async fn launcher_terminals(State(app): State<Arc<App>>) -> Response {
     };
     let (last_project_dir, recent_projects) = load_launcher_dir_prefs(&app).await;
     let prefs = load_launcher_preferences(&app).await;
+    let cli_tools = crate::embedded_terminal::detect_cli_tools();
     Json(json!({
         "terminals": terminals,
         "preferred": preferred,
@@ -3410,6 +3411,7 @@ async fn launcher_terminals(State(app): State<Arc<App>>) -> Response {
         "last_tool": prefs.last_tool,
         "last_models": prefs.last_models,
         "embedded_proxy": prefs.embedded_proxy,
+        "cli_tools": cli_tools,
     }))
     .into_response()
 }
@@ -7164,6 +7166,18 @@ mod compatibility_tests {
                     )
                     .unwrap();
                     assert_eq!(terms_val["preferred"], "embedded");
+                    for (tool_id, expected_bin) in
+                        [("agy", "agy"), ("codex", "codex"), ("claude", "claude")]
+                    {
+                        assert_eq!(
+                            terms_val["cli_tools"][tool_id]["bin"], expected_bin,
+                            "GET /api/launcher/terminals must report cli_tools.{tool_id}.bin"
+                        );
+                        assert!(
+                            terms_val["cli_tools"][tool_id]["installed"].is_boolean(),
+                            "GET /api/launcher/terminals must report boolean cli_tools.{tool_id}.installed"
+                        );
+                    }
 
                     let pref_resp = r
                         .oneshot(

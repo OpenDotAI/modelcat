@@ -230,6 +230,8 @@ export interface QuotaChipInfo {
   tone: QuotaChipTone;
   tooltip: string;
   resetLabel: string;
+  compactResetLabel: string;
+  resetClockLabel: string;
 }
 
 export type TierBadgeTone = 'ultra' | 'pro' | 'free' | 'neutral';

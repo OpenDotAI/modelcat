@@ -495,6 +495,41 @@
     if (hours >= 24) return days + 1 + " 天";
     return hours > 0 ? days + " 天 " + hours + " 小时" : days + " 天";
   }
+  function formatCompactResetCountdown(resetAtSecs, nowSecs = Math.floor(Date.now() / 1e3)) {
+    if (typeof resetAtSecs !== "number" || !Number.isFinite(resetAtSecs) || resetAtSecs <= nowSecs) {
+      return "";
+    }
+    const diff = resetAtSecs - nowSecs;
+    if (diff < 60) return "即将重置";
+    if (diff < 3600) {
+      const mins = Math.ceil(diff / 60);
+      return mins >= 60 ? "1h 后重置" : mins + "m 后重置";
+    }
+    if (diff < 86400) {
+      const h2 = Math.floor(diff / 3600);
+      const m = Math.floor(diff % 3600 / 60);
+      return m > 0 ? h2 + "h" + m + "m 后重置" : h2 + "h 后重置";
+    }
+    const d = Math.floor(diff / 86400);
+    const h = Math.floor(diff % 86400 / 3600);
+    return h > 0 ? d + "d" + h + "h 后重置" : d + "d 后重置";
+  }
+  function formatResetClock(resetAtSecs, nowSecs = Math.floor(Date.now() / 1e3)) {
+    if (typeof resetAtSecs !== "number" || !Number.isFinite(resetAtSecs) || resetAtSecs <= nowSecs) {
+      return "";
+    }
+    const target = new Date(resetAtSecs * 1e3);
+    const now = new Date(nowSecs * 1e3);
+    const pad = (n) => String(n).padStart(2, "0");
+    const hhmm = pad(target.getHours()) + ":" + pad(target.getMinutes());
+    const sameDay = target.getFullYear() === now.getFullYear() && target.getMonth() === now.getMonth() && target.getDate() === now.getDate();
+    if (sameDay) return hhmm;
+    return pad(target.getMonth() + 1) + "/" + pad(target.getDate()) + " " + hhmm;
+  }
+  function formatTooltipResetSuffix(resetLabel, resetClockLabel) {
+    if (!resetLabel) return "";
+    return "，" + resetLabel + "后重置" + (resetClockLabel ? "（" + resetClockLabel + "）" : "");
+  }
   function quotaTone(remainingPct) {
     if (remainingPct >= 40) return "ok";
     if (remainingPct >= 15) return "warn";
@@ -511,6 +546,8 @@
       if (!primaryExpired && typeof snap.primary_used_percent === "number" && Number.isFinite(snap.primary_used_percent)) {
         const pct = Math.round(Math.max(0, Math.min(100, 100 - snap.primary_used_percent)));
         const resetLabel = formatResetCountdown(primaryReset, nowSecs);
+        const compactResetLabel = formatCompactResetCountdown(primaryReset, nowSecs);
+        const resetClockLabel = formatResetClock(primaryReset, nowSecs);
         chips.push({
           id: "5h",
           label: "5h",
@@ -518,7 +555,9 @@
           valueText: "剩 " + pct + "%",
           tone: quotaTone(pct),
           resetLabel,
-          tooltip: "5 小时额度剩余 " + pct + "%" + (resetLabel ? "，" + resetLabel + "后重置" : "")
+          compactResetLabel,
+          resetClockLabel,
+          tooltip: "5 小时额度剩余 " + pct + "%" + formatTooltipResetSuffix(resetLabel, resetClockLabel)
         });
       }
       const secondaryReset = typeof snap.secondary_reset_at === "number" && Number.isFinite(snap.secondary_reset_at) ? snap.secondary_reset_at : null;
@@ -526,6 +565,8 @@
       if (!secondaryExpired && typeof snap.secondary_used_percent === "number" && Number.isFinite(snap.secondary_used_percent)) {
         const pct = Math.round(Math.max(0, Math.min(100, 100 - snap.secondary_used_percent)));
         const resetLabel = formatResetCountdown(secondaryReset, nowSecs);
+        const compactResetLabel = formatCompactResetCountdown(secondaryReset, nowSecs);
+        const resetClockLabel = formatResetClock(secondaryReset, nowSecs);
         chips.push({
           id: "7d",
           label: "7d",
@@ -533,7 +574,9 @@
           valueText: "剩 " + pct + "%",
           tone: quotaTone(pct),
           resetLabel,
-          tooltip: "7 天额度剩余 " + pct + "%" + (resetLabel ? "，" + resetLabel + "后重置" : "")
+          compactResetLabel,
+          resetClockLabel,
+          tooltip: "7 天额度剩余 " + pct + "%" + formatTooltipResetSuffix(resetLabel, resetClockLabel)
         });
       }
       return chips;
@@ -610,6 +653,8 @@
         if (agg.count === 0) return;
         const pct = Math.round(Math.max(0, Math.min(100, agg.minFrac * 100)));
         const resetLabel = formatResetCountdown(agg.earliestReset, nowSecs);
+        const compactResetLabel = formatCompactResetCountdown(agg.earliestReset, nowSecs);
+        const resetClockLabel = formatResetClock(agg.earliestReset, nowSecs);
         const sortedModels = agg.minModels.slice().sort();
         let modelSummary = "";
         if (sortedModels.length === 1) {
@@ -627,7 +672,9 @@
           valueText: "剩 " + pct + "%",
           tone: quotaTone(pct),
           resetLabel,
-          tooltip: label + " 剩余 " + pct + "%" + modelDetail + (resetLabel ? "，" + resetLabel + "后重置" : "")
+          compactResetLabel,
+          resetClockLabel,
+          tooltip: label + " 剩余 " + pct + "%" + modelDetail + formatTooltipResetSuffix(resetLabel, resetClockLabel)
         });
       };
       pushGroup("claude", "Claude", claude);
@@ -636,7 +683,9 @@
         const flashPct = Math.round(Math.max(0, Math.min(100, geminiFlash.minFrac * 100)));
         const mainReset = formatResetCountdown(geminiMain.earliestReset, nowSecs);
         const flashReset = formatResetCountdown(geminiFlash.earliestReset, nowSecs);
-        if (mainPct === flashPct && mainReset === flashReset) {
+        const mainCompact = formatCompactResetCountdown(geminiMain.earliestReset, nowSecs);
+        const flashCompact = formatCompactResetCountdown(geminiFlash.earliestReset, nowSecs);
+        if (mainPct === flashPct && mainReset === flashReset && mainCompact === flashCompact) {
           pushGroup("gemini", "Gemini", mergeAgg(geminiMain, geminiFlash));
         } else {
           pushGroup("gemini", "Gemini", geminiMain);
@@ -2077,6 +2126,11 @@
             const valEl = node("span", chip.valueText);
             valEl.className = "connection-quota-value";
             item.append(labelEl, track, valEl);
+            if (chip.compactResetLabel) {
+              const resetEl = node("span", chip.compactResetLabel);
+              resetEl.className = "connection-quota-reset";
+              item.append(resetEl);
+            }
             quotaRow.append(item);
           }
         }

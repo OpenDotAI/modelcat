@@ -90,10 +90,26 @@ interface TerminalEntry {
 
 interface EmbeddedProxyStatus {
     available?: boolean;
+    ready?: boolean;
+    running?: boolean;
+    starting?: boolean;
     egress_reason?: string;
     tier?: string;
     region?: string;
     note?: string;
+}
+
+interface CliToolStatus {
+    bin: string;
+    installed: boolean;
+    path?: string | null;
+}
+
+interface CliInstallSpec {
+    bin: string;
+    missingText: string;
+    installCommand: string | null;
+    showClientConnect: boolean;
 }
 
 interface AccountStats {
@@ -211,7 +227,8 @@ interface TerminalsResponse {
     last_project_dir?: string;
     last_models?: Record<string, unknown>;
     last_tool?: string;
-    embedded_proxy?: boolean;
+    embedded_proxy?: boolean | null;
+    cli_tools?: Partial<Record<ToolId, CliToolStatus>>;
 }
 
 interface LauncherPayload {
@@ -265,6 +282,11 @@ function initLauncher(): void {
     const rawEmptyText = byId('launcher-empty-text');
     const rawEmptyBtn = byId<HTMLButtonElement>('launcher-empty-btn');
     const emptyCatBtn = byId<HTMLButtonElement>('launcher-empty-cat-btn');
+    const cliMissingBox = byId('launcher-cli-missing');
+    const cliMissingText = byId('launcher-cli-missing-text');
+    const cliInstallBtn = byId<HTMLButtonElement>('launcher-cli-install-btn');
+    const cliRecheckBtn = byId<HTMLButtonElement>('launcher-cli-recheck-btn');
+    const cliConnectBtn = byId<HTMLButtonElement>('launcher-cli-connect-btn');
     const terminalField = byId('launcher-terminal-field');
     const terminalSelect = byId<HTMLSelectElement>('launcher-terminal-select');
     const rawRefreshTerminalsBtn = byId<HTMLButtonElement>('launcher-refresh-terminals');
@@ -338,6 +360,26 @@ function initLauncher(): void {
         embedded: true,
     };
     const VALID_TOOLS: readonly ToolId[] = ['agy', 'codex', 'claude'];
+    const CLI_TOOL_SPECS: Readonly<Record<ToolId, CliInstallSpec>> = {
+        agy: {
+            bin: 'agy',
+            missingText: '本机未检测到 agy 命令，请先安装 Antigravity CLI 或改用其他客户端接入',
+            installCommand: null,
+            showClientConnect: true,
+        },
+        codex: {
+            bin: 'codex',
+            missingText: '本机未检测到 codex 命令',
+            installCommand: 'npm i -g @openai/codex',
+            showClientConnect: false,
+        },
+        claude: {
+            bin: 'claude',
+            missingText: '本机未检测到 claude 命令',
+            installCommand: 'npm i -g @anthropic-ai/claude-code',
+            showClientConnect: false,
+        },
+    };
 
     function normalizeToolId(raw: unknown): ToolId | '' {
         const clean = String(raw || '').trim().toLowerCase();
@@ -372,6 +414,8 @@ function initLauncher(): void {
     let terminalsLoaded = false;
     let terminalsError = '';
     let loadingTerminals = false;
+    let cliTools: Partial<Record<ToolId, CliToolStatus>> = {};
+    let cliInstallCopyTimer = 0;
     let embeddedProxyStatus: EmbeddedProxyStatus | null = null;
     let modelSignature = '';
     let previewTimer = 0;
@@ -1215,10 +1259,56 @@ function initLauncher(): void {
         window.modelcatVisuals?.setIcon?.(launchBtn, 'play');
     }
 
+    function activeCliSpec(tool: ToolId = activeTool): CliInstallSpec {
+        return CLI_TOOL_SPECS[tool];
+    }
+
+    function activeCliBin(tool: ToolId = activeTool): string {
+        const reported = cliTools[tool]?.bin;
+        return typeof reported === 'string' && reported.trim()
+            ? reported.trim()
+            : activeCliSpec(tool).bin;
+    }
+
+    function isActiveCliMissing(tool: ToolId = activeTool): boolean {
+        return cliTools[tool]?.installed === false;
+    }
+
+    function renderCliMissingCallout(): void {
+        if (!cliMissingBox || !cliMissingText) return;
+        const shouldShow = !isRemoteTarget() && emptyCta.hidden && isActiveCliMissing();
+        cliMissingBox.hidden = !shouldShow;
+        if (!shouldShow) return;
+        const spec = activeCliSpec();
+        cliMissingText.textContent = spec.missingText;
+        if (cliInstallBtn) {
+            const hasInstallCmd = Boolean(spec.installCommand);
+            const nextCmd = spec.installCommand || '';
+            if (cliInstallBtn.dataset.installCmd !== nextCmd) {
+                window.clearTimeout(cliInstallCopyTimer);
+                delete cliInstallBtn.dataset.copied;
+                cliInstallBtn.dataset.installCmd = nextCmd;
+            }
+            cliInstallBtn.hidden = !hasInstallCmd;
+            cliInstallBtn.title = nextCmd;
+            if (cliInstallBtn.dataset.copied !== 'true') {
+                cliInstallBtn.replaceChildren(document.createTextNode('复制安装命令'));
+                window.modelcatVisuals?.setIcon?.(cliInstallBtn, 'copy');
+            }
+        }
+        if (cliRecheckBtn) {
+            cliRecheckBtn.disabled = loadingTerminals;
+        }
+        if (cliConnectBtn) {
+            cliConnectBtn.hidden = !spec.showClientConnect;
+        }
+    }
+
     function renderEmbeddedProxyUi(): void {
-        const available = Boolean(embeddedProxyStatus?.available);
+        const available = Boolean(embeddedProxyStatus?.available || embeddedProxyStatus?.ready);
         const reason = String(embeddedProxyStatus?.egress_reason || '').trim().toLowerCase();
         const hasPolicyBlock = Boolean(reason && reason !== 'unconfigured');
+        const fixedEgressReady = available && !hasPolicyBlock;
         const userWantsProxy = rememberedEmbeddedProxy === true;
         const show = !isRemoteTarget() && isEmbeddedTerminalSelected() && (available || hasPolicyBlock || userWantsProxy);
         if (embeddedProxyBox) embeddedProxyBox.hidden = !show;
@@ -1227,6 +1317,8 @@ function initLauncher(): void {
                 embeddedProxyToggle.checked = false;
             } else if (typeof rememberedEmbeddedProxy === 'boolean') {
                 embeddedProxyToggle.checked = rememberedEmbeddedProxy;
+            } else {
+                embeddedProxyToggle.checked = fixedEgressReady;
             }
         }
         if (!embeddedProxyBadge) return;
@@ -1310,9 +1402,12 @@ function initLauncher(): void {
         const allAuthFailed = isAllAuthFailed();
         const accountReady = isAccountReady();
         const modelMissing = isModelSelectionMissing();
+        const cliMissing = !remote && isActiveCliMissing();
         const modelMissingReason = stalePaidFallback
             ? '原模型已离线，请重新选择'
             : '请先手动选择目标模型';
+
+        renderCliMissingCallout();
 
         if (remote) {
             launchBtn.disabled = true;
@@ -1324,13 +1419,15 @@ function initLauncher(): void {
                     ? ('请先配置可用的 ' + toolLabel() + ' 模型来源')
                     : (modelMissing ? modelMissingReason : '复制命令到本机终端运行'));
         } else {
-            launchBtn.disabled = !api || !accountReady || modelMissing || !hasDir || !lastValidPlan || !terminalReady || launching;
+            launchBtn.disabled = !api || !accountReady || modelMissing || cliMissing || !hasDir || !lastValidPlan || !terminalReady || launching;
             if (allAuthFailed) {
                 launchBtn.title = '所有已启用模型来源均需重新授权';
             } else if (!hasUsableAccount) {
                 launchBtn.title = '请先配置并启用至少一个 ' + toolLabel() + ' 模型来源';
             } else if (modelMissing) {
                 launchBtn.title = modelMissingReason;
+            } else if (cliMissing) {
+                launchBtn.title = '本机未检测到 ' + activeCliBin() + ' 命令，请先安装后点击重新检测';
             } else if (!terminalReady) {
                 launchBtn.title = terminalsError || '尚未检测到可用终端，请点击刷新重试';
             } else if (!hasDir) {
@@ -1400,17 +1497,37 @@ function initLauncher(): void {
         }
     }
 
-    async function loadTerminals(force = false): Promise<void> {
+    async function loadTerminals(
+        force = false,
+        opts: { silent?: boolean; announceCli?: boolean } = {}
+    ): Promise<void> {
         if (!api || loadingTerminals || isRemoteTarget()) return;
         if (terminalsLoaded && !force) return;
         loadingTerminals = true;
         terminalsError = '';
         refreshTerminalsBtn.disabled = true;
+        if (cliRecheckBtn) cliRecheckBtn.disabled = true;
         renderTerminalPills();
         try {
             const data = await api<TerminalsResponse>('/api/launcher/terminals');
             const detected = Array.isArray(data?.terminals) ? data.terminals : [];
             terminals = [EMBEDDED_TERMINAL_ENTRY, ...detected];
+            if (data?.cli_tools && typeof data.cli_tools === 'object') {
+                const nextCliTools: Partial<Record<ToolId, CliToolStatus>> = {};
+                for (const toolId of VALID_TOOLS) {
+                    const entry = data.cli_tools[toolId];
+                    if (entry && typeof entry.installed === 'boolean') {
+                        nextCliTools[toolId] = {
+                            bin: typeof entry.bin === 'string' && entry.bin.trim()
+                                ? entry.bin.trim()
+                                : CLI_TOOL_SPECS[toolId].bin,
+                            installed: entry.installed,
+                            path: typeof entry.path === 'string' ? entry.path : null,
+                        };
+                    }
+                }
+                cliTools = nextCliTools;
+            }
             const pref = data?.preferred;
             if (pref === EMBEDDED_TERMINAL_ID) {
                 selectedTerminal = EMBEDDED_TERMINAL_ID;
@@ -1489,7 +1606,16 @@ function initLauncher(): void {
                     schedulePreview(40);
                 }
             }
-            if (force) setStatus('已刷新本机终端列表', 'ok');
+            if (opts.announceCli) {
+                const bin = activeCliBin();
+                if (isActiveCliMissing()) {
+                    setStatus(`仍未检测到 ${bin} 命令，请确认已安装并在 PATH 中`, 'error');
+                } else {
+                    setStatus(`已检测到 ${bin} 命令`, 'ok');
+                }
+            } else if (force && !opts.silent) {
+                setStatus('已刷新本机终端列表', 'ok');
+            }
         } catch (error: unknown) {
             terminalsError = '检测外部终端失败：' + errorMessage(error);
             if (!terminalsLoaded) {
@@ -1497,10 +1623,12 @@ function initLauncher(): void {
                 selectedTerminal = EMBEDDED_TERMINAL_ID;
             }
             renderTerminalPills();
-            setStatus(terminalsError, 'error');
+            if (!opts.silent) setStatus(terminalsError, 'error');
         } finally {
             loadingTerminals = false;
             refreshTerminalsBtn.disabled = false;
+            if (cliRecheckBtn) cliRecheckBtn.disabled = false;
+            renderCliMissingCallout();
         }
     }
 
@@ -2390,6 +2518,10 @@ function initLauncher(): void {
             modelSelect.focus();
             return;
         }
+        if (isActiveCliMissing()) {
+            setStatus(`本机未检测到 ${activeCliBin()} 命令，请先安装后点击重新检测`, 'error');
+            return;
+        }
         if (!hasDetectedAvailableTerminal()) {
             setStatus(terminalsError || '未检测到可用本机终端，请点击刷新重试', 'error');
             return;
@@ -2575,6 +2707,63 @@ function initLauncher(): void {
         void selectTerminal(terminalSelect.value);
     });
 
+    async function copyCliInstallCommand(): Promise<void> {
+        const cmd = activeCliSpec().installCommand;
+        if (!cmd || !cliInstallBtn) return;
+        let copied = false;
+        if (navigator.clipboard?.writeText) {
+            try {
+                await navigator.clipboard.writeText(cmd);
+                copied = true;
+            } catch {
+                // Fall back to textarea selection copy below.
+            }
+        }
+        if (!copied) {
+            const ta = document.createElement('textarea');
+            ta.value = cmd;
+            ta.setAttribute('readonly', '');
+            ta.style.position = 'fixed';
+            ta.style.top = '-9999px';
+            ta.style.left = '-9999px';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            try {
+                ta.focus();
+                ta.select();
+                copied = Boolean(document.execCommand?.('copy'));
+            } catch {
+                copied = false;
+            } finally {
+                ta.remove();
+            }
+        }
+        if (!copied) {
+            setStatus('复制失败，请手动执行：' + cmd, 'error');
+            return;
+        }
+        setStatus('已复制安装命令：' + cmd, 'ok');
+        window.clearTimeout(cliInstallCopyTimer);
+        cliInstallBtn.dataset.copied = 'true';
+        cliInstallBtn.replaceChildren(document.createTextNode('已复制'));
+        window.modelcatVisuals?.setIcon?.(cliInstallBtn, 'check');
+        cliInstallCopyTimer = window.setTimeout(() => {
+            delete cliInstallBtn.dataset.copied;
+            cliInstallBtn.replaceChildren(document.createTextNode('复制安装命令'));
+            window.modelcatVisuals?.setIcon?.(cliInstallBtn, 'copy');
+        }, 2000);
+    }
+
+    cliInstallBtn?.addEventListener('click', () => void copyCliInstallCommand());
+    cliRecheckBtn?.addEventListener('click', () => void loadTerminals(true, { announceCli: true }));
+    cliConnectBtn?.addEventListener('click', () => {
+        if (window.modelcatConnections?.openClientConnect) {
+            window.modelcatConnections.openClientConnect(cliConnectBtn);
+        } else {
+            callbacks.openPool?.('all', null);
+        }
+    });
+
     refreshTerminalsBtn.addEventListener('click', () => void loadTerminals(true));
     launchBtn.addEventListener('click', () => void launchTerminal());
     copyBtn.addEventListener('click', () => void copyShellCommand());
@@ -2596,6 +2785,10 @@ function initLauncher(): void {
     readinessTerminalBtn?.addEventListener('click', () => {
         if (isRemoteTarget()) {
             copyBtn.focus();
+            return;
+        }
+        if (isActiveCliMissing()) {
+            setStatus(`本机未检测到 ${activeCliBin()} 命令，请先安装后点击重新检测`, 'error');
             return;
         }
         if (!hasDetectedAvailableTerminal()) {
@@ -2639,7 +2832,7 @@ function initLauncher(): void {
         onShow(): void {
             updateActionButtons();
             if (!isRemoteTarget()) {
-                void loadTerminals(false);
+                void loadTerminals(true, { silent: true });
                 void refreshEmbeddedProxyStatus();
             }
             if (isRemoteTarget() || projectDirInput.value.trim()) {

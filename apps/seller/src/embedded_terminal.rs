@@ -1201,6 +1201,36 @@ fn build_augmented_path() -> String {
         .unwrap_or_default()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliToolStatus {
+    pub bin: String,
+    pub installed: bool,
+    pub path: Option<String>,
+}
+
+/// Fast, zero-subprocess pre-flight check for managed CLI binaries (`agy`, `codex`, `claude`)
+/// using the exact same augmented `PATH` and `resolve_binary_in_path` logic as `split_argv_strict`.
+pub(crate) fn detect_cli_tools() -> BTreeMap<&'static str, CliToolStatus> {
+    detect_cli_tools_in_path(&build_augmented_path())
+}
+
+fn detect_cli_tools_in_path(search_path: &str) -> BTreeMap<&'static str, CliToolStatus> {
+    const TOOLS: [(&str, &str); 3] = [("agy", "agy"), ("codex", "codex"), ("claude", "claude")];
+    let mut out = BTreeMap::new();
+    for (tool_id, bin) in TOOLS {
+        let resolved = resolve_binary_in_path(bin, search_path);
+        out.insert(
+            tool_id,
+            CliToolStatus {
+                bin: bin.to_owned(),
+                installed: resolved.is_some(),
+                path: resolved,
+            },
+        );
+    }
+    out
+}
+
 fn resolve_binary_in_path(bin: &str, path_env: &str) -> Option<String> {
     let candidate = Path::new(bin);
     if candidate.is_absolute() {
@@ -1752,6 +1782,50 @@ mod tests {
         assert_eq!(json["cross_pool_auto"], true);
 
         mgr.shutdown_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_cli_tools_reports_installed_executables_and_missing_bins() {
+        let dir = temp_dir("cli_tools");
+        let codex_bin = dir.join("codex");
+        std::fs::write(&codex_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&codex_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&codex_bin, perms).unwrap();
+        }
+        // Non-executable file should NOT count as installed on Unix.
+        let claude_non_exec = dir.join("claude");
+        std::fs::write(&claude_non_exec, "not executable").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&claude_non_exec).unwrap().permissions();
+            perms.set_mode(0o644);
+            std::fs::set_permissions(&claude_non_exec, perms).unwrap();
+        }
+
+        let detected = detect_cli_tools_in_path(&dir.to_string_lossy());
+        assert_eq!(detected.len(), 3);
+        assert_eq!(detected["codex"].bin, "codex");
+        assert!(detected["codex"].installed);
+        assert_eq!(
+            detected["codex"].path.as_deref(),
+            Some(codex_bin.to_string_lossy().as_ref())
+        );
+        assert_eq!(detected["agy"].bin, "agy");
+        assert!(!detected["agy"].installed);
+        assert!(detected["agy"].path.is_none());
+        assert_eq!(detected["claude"].bin, "claude");
+        #[cfg(unix)]
+        {
+            assert!(!detected["claude"].installed);
+            assert!(detected["claude"].path.is_none());
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

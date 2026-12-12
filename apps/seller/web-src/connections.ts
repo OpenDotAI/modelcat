@@ -1451,6 +1451,11 @@ declare const inDesktop: boolean | undefined;
           valEl.className = 'connection-quota-value';
 
           item.append(labelEl, track, valEl);
+          if (chip.compactResetLabel) {
+            const resetEl = node('span', chip.compactResetLabel);
+            resetEl.className = 'connection-quota-reset';
+            item.append(resetEl);
+          }
           quotaRow.append(item);
         }
       }
