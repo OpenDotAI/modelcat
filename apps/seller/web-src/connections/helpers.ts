@@ -16,7 +16,10 @@ import type {
   PickerGroup,
   PoolHealthInfo,
   ProtocolInfo,
+  ProviderBrandInfo,
   ProxyChipInfo,
+  QuotaChipInfo,
+  QuotaChipTone,
   SourceFilter,
   TestStatusMeta,
   TierBadgeInfo,
@@ -629,6 +632,239 @@ export function protocolInfo(connection: ExtendedConnectionItem): ProtocolInfo {
   if (connection.protocol === 'messages') return { badge: 'Anthropic', tone: 'cloud', icon: 'cloud' };
   if (connection.protocol === 'responses') return { badge: 'Responses', tone: 'cloud', icon: 'cloud' };
   return { badge: 'OpenAI API', tone: 'cloud', icon: 'cloud' };
+}
+
+export function resolveProviderBrand(connection: ExtendedConnectionItem): ProviderBrandInfo {
+  if (isCatPlatform(connection)) {
+    return { key: 'cat', glyph: 'providerCat', label: 'CAT 平台' };
+  }
+  if (isLocalOllama(connection)) {
+    return { key: 'local', glyph: 'providerLocal', label: '本地模型' };
+  }
+  if (isAntigravity(connection) || isGeminiKey(connection)) {
+    return { key: 'google', glyph: 'providerGoogle', label: 'Google' };
+  }
+  if (isClaudeOauth(connection)) {
+    return { key: 'anthropic', glyph: 'providerAnthropic', label: 'Anthropic' };
+  }
+  if (isCodexOauth(connection)) {
+    return { key: 'openai', glyph: 'providerOpenai', label: 'OpenAI' };
+  }
+  const official = matchOfficialApiPreset(connection.base, connection.protocol);
+  if (official?.provider === 'openai') {
+    return { key: 'openai', glyph: 'providerOpenai', label: 'OpenAI' };
+  }
+  if (official?.provider === 'anthropic') {
+    return { key: 'anthropic', glyph: 'providerAnthropic', label: 'Anthropic' };
+  }
+  if (official?.provider === 'gemini') {
+    return { key: 'google', glyph: 'providerGoogle', label: 'Google' };
+  }
+  return { key: 'custom', glyph: 'providerCustom', label: '自定义接口' };
+}
+
+export function formatResetCountdown(
+  resetAtSecs: number | null | undefined,
+  nowSecs = Math.floor(Date.now() / 1000)
+): string {
+  if (typeof resetAtSecs !== 'number' || !Number.isFinite(resetAtSecs) || resetAtSecs <= nowSecs) {
+    return '';
+  }
+  const diff = Math.round(resetAtSecs - nowSecs);
+  if (diff < 60) return '1 分钟内';
+  if (diff < 3600) {
+    return Math.max(1, Math.round(diff / 60)) + ' 分钟';
+  }
+  if (diff < 86_400) {
+    const hours = Math.floor(diff / 3600);
+    const mins = Math.round((diff % 3600) / 60);
+    if (mins >= 60) return hours + 1 + ' 小时';
+    return mins > 0 ? hours + ' 小时 ' + mins + ' 分' : hours + ' 小时';
+  }
+  const days = Math.floor(diff / 86_400);
+  const hours = Math.round((diff % 86_400) / 3600);
+  if (hours >= 24) return days + 1 + ' 天';
+  return hours > 0 ? days + ' 天 ' + hours + ' 小时' : days + ' 天';
+}
+
+function quotaTone(remainingPct: number): QuotaChipTone {
+  if (remainingPct >= 40) return 'ok';
+  if (remainingPct >= 15) return 'warn';
+  return 'danger';
+}
+
+export function summarizeConnectionQuota(
+  connection: ExtendedConnectionItem,
+  nowSecs = Math.floor(Date.now() / 1000)
+): QuotaChipInfo[] {
+  const chips: QuotaChipInfo[] = [];
+
+  if (isCodexOauth(connection) || isClaudeOauth(connection)) {
+    const snap = connection.quota_snapshot;
+    if (!snap) return chips;
+    const observedAt =
+      typeof snap.observed_at === 'number' && Number.isFinite(snap.observed_at)
+        ? snap.observed_at
+        : 0;
+
+    const primaryReset =
+      typeof snap.primary_reset_at === 'number' && Number.isFinite(snap.primary_reset_at)
+        ? snap.primary_reset_at
+        : null;
+    const primaryExpired =
+      (primaryReset !== null && primaryReset > 0 && primaryReset <= nowSecs) ||
+      (primaryReset === null && observedAt > 0 && nowSecs - observedAt >= 5 * 3600);
+    if (
+      !primaryExpired &&
+      typeof snap.primary_used_percent === 'number' &&
+      Number.isFinite(snap.primary_used_percent)
+    ) {
+      const pct = Math.round(Math.max(0, Math.min(100, 100 - snap.primary_used_percent)));
+      const resetLabel = formatResetCountdown(primaryReset, nowSecs);
+      chips.push({
+        id: '5h',
+        label: '5h',
+        pct,
+        valueText: pct + '%',
+        tone: quotaTone(pct),
+        resetLabel,
+        tooltip:
+          '5 小时额度剩余 ' + pct + '%' + (resetLabel ? '，' + resetLabel + '后重置' : ''),
+      });
+    }
+
+    const secondaryReset =
+      typeof snap.secondary_reset_at === 'number' && Number.isFinite(snap.secondary_reset_at)
+        ? snap.secondary_reset_at
+        : null;
+    const secondaryExpired =
+      (secondaryReset !== null && secondaryReset > 0 && secondaryReset <= nowSecs) ||
+      (secondaryReset === null && observedAt > 0 && nowSecs - observedAt >= 7 * 86_400);
+    if (
+      !secondaryExpired &&
+      typeof snap.secondary_used_percent === 'number' &&
+      Number.isFinite(snap.secondary_used_percent)
+    ) {
+      const pct = Math.round(Math.max(0, Math.min(100, 100 - snap.secondary_used_percent)));
+      const resetLabel = formatResetCountdown(secondaryReset, nowSecs);
+      chips.push({
+        id: '7d',
+        label: '7d',
+        pct,
+        valueText: pct + '%',
+        tone: quotaTone(pct),
+        resetLabel,
+        tooltip:
+          '7 天额度剩余 ' + pct + '%' + (resetLabel ? '，' + resetLabel + '后重置' : ''),
+      });
+    }
+    return chips;
+  }
+
+  if (isAntigravity(connection)) {
+    const fractions = connection.antigravity_meta?.remaining_fraction;
+    const resets = connection.antigravity_meta?.model_resets;
+    if (!fractions || typeof fractions !== 'object') return chips;
+
+    interface GroupAgg {
+      minFrac: number;
+      earliestReset: number | null;
+      count: number;
+    }
+    const emptyAgg = (): GroupAgg => ({ minFrac: 1, earliestReset: null, count: 0 });
+    const claude = emptyAgg();
+    const geminiPro = emptyAgg();
+    const geminiFlash = emptyAgg();
+    const geminiOther = emptyAgg();
+
+    const record = (agg: GroupAgg, rawFrac: number, resetAt: number | undefined): void => {
+      let frac = Math.max(0, Math.min(1, rawFrac));
+      let effectiveReset: number | null = null;
+      if (typeof resetAt === 'number' && Number.isFinite(resetAt) && resetAt > 0) {
+        if (resetAt <= nowSecs) {
+          frac = 1;
+        } else {
+          effectiveReset = resetAt;
+        }
+      }
+      agg.minFrac = agg.count === 0 ? frac : Math.min(agg.minFrac, frac);
+      agg.count += 1;
+      if (effectiveReset !== null) {
+        agg.earliestReset =
+          agg.earliestReset === null
+            ? effectiveReset
+            : Math.min(agg.earliestReset, effectiveReset);
+      }
+    };
+
+    for (const [modelId, rawVal] of Object.entries(fractions)) {
+      if (typeof rawVal !== 'number' || !Number.isFinite(rawVal)) continue;
+      const lower = modelId.toLowerCase();
+      const resetVal = resets?.[modelId];
+      if (lower.includes('claude')) {
+        record(claude, rawVal, resetVal);
+      } else if (lower.includes('gemini') && lower.includes('pro')) {
+        record(geminiPro, rawVal, resetVal);
+      } else if (lower.includes('gemini') && lower.includes('flash')) {
+        record(geminiFlash, rawVal, resetVal);
+      } else if (lower.includes('gemini')) {
+        record(geminiOther, rawVal, resetVal);
+      }
+    }
+
+    const pushGroup = (id: string, label: string, agg: GroupAgg): void => {
+      if (agg.count === 0) return;
+      const pct = Math.round(Math.max(0, Math.min(100, agg.minFrac * 100)));
+      const resetLabel = formatResetCountdown(agg.earliestReset, nowSecs);
+      chips.push({
+        id,
+        label,
+        pct,
+        valueText: pct + '%',
+        tone: quotaTone(pct),
+        resetLabel,
+        tooltip:
+          label +
+          ' 模型组剩余 ' +
+          pct +
+          '%' +
+          (resetLabel ? '，' + resetLabel + '后重置' : ''),
+      });
+    };
+
+    pushGroup('claude', 'Claude', claude);
+
+    if (geminiPro.count > 0 && geminiFlash.count > 0) {
+      const proPct = Math.round(geminiPro.minFrac * 100);
+      const flashPct = Math.round(geminiFlash.minFrac * 100);
+      const proReset = formatResetCountdown(geminiPro.earliestReset, nowSecs);
+      const flashReset = formatResetCountdown(geminiFlash.earliestReset, nowSecs);
+      if (proPct === flashPct && proReset === flashReset) {
+        const merged: GroupAgg = {
+          minFrac: Math.min(geminiPro.minFrac, geminiFlash.minFrac),
+          earliestReset:
+            geminiPro.earliestReset !== null && geminiFlash.earliestReset !== null
+              ? Math.min(geminiPro.earliestReset, geminiFlash.earliestReset)
+              : geminiPro.earliestReset ?? geminiFlash.earliestReset,
+          count: geminiPro.count + geminiFlash.count,
+        };
+        pushGroup('gemini', 'Gemini', merged);
+      } else {
+        pushGroup('gemini-pro', 'Gemini Pro', geminiPro);
+        pushGroup('gemini-flash', 'Gemini Flash', geminiFlash);
+      }
+    } else if (geminiPro.count > 0) {
+      pushGroup('gemini-pro', 'Gemini Pro', geminiPro);
+    } else if (geminiFlash.count > 0) {
+      pushGroup('gemini-flash', 'Gemini Flash', geminiFlash);
+    } else if (geminiOther.count > 0) {
+      pushGroup('gemini', 'Gemini', geminiOther);
+    }
+
+    return chips.slice(0, 3);
+  }
+
+  return chips;
 }
 
 export function formatPlanLabel(plan: string | null | undefined): string {

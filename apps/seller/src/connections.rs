@@ -1535,12 +1535,39 @@ impl Connection {
             });
 
         let antigravity_meta = self.antigravity.as_ref().map(|c| {
+            let pool_quota = pool
+                .and_then(|p| p.account_state(&self.id))
+                .and_then(|a| a.quota_snapshot);
+            let effective_quota = match (pool_quota.as_ref(), c.quota_snapshot.as_ref()) {
+                (Some(pq), Some(cq)) => {
+                    if pq.updated_at > cq.updated_at
+                        || (pq.updated_at == cq.updated_at
+                            && pq.remaining_fraction.len() > cq.remaining_fraction.len())
+                    {
+                        Some(pq)
+                    } else {
+                        Some(cq)
+                    }
+                }
+                (Some(pq), None) => Some(pq),
+                (None, Some(cq)) => Some(cq),
+                (None, None) => None,
+            };
             json!({
                 "email": c.email,
                 "project": c.project,
                 "expires_at": c.expires_at,
-                "tier": c.quota_snapshot.as_ref().and_then(|q| q.tier.as_deref()),
+                "tier": effective_quota
+                    .and_then(|q| q.tier.as_deref())
+                    .or_else(|| c.quota_snapshot.as_ref().and_then(|q| q.tier.as_deref())),
                 "has_refresh": !c.refresh_token.is_empty(),
+                "quota_updated_at": effective_quota.map(|q| q.updated_at),
+                "remaining_fraction": effective_quota
+                    .filter(|q| !q.remaining_fraction.is_empty())
+                    .map(|q| &q.remaining_fraction),
+                "model_resets": effective_quota
+                    .filter(|q| !q.model_resets.is_empty())
+                    .map(|q| &q.model_resets),
             })
         });
 
@@ -1594,9 +1621,13 @@ impl Connection {
         );
 
         let canary = proxy_clients.and_then(|c| c.last_canary_for_policy(&self.network_policy));
-        let quota_snapshot = pool
-            .and_then(|p| p.codex_quota(&self.id))
-            .map(|q| q.effective_view(now));
+        let quota_snapshot = if self.is_claude_oauth() {
+            pool.and_then(|p| p.claude_quota(&self.id))
+                .map(|q| q.effective_view(now))
+        } else {
+            pool.and_then(|p| p.codex_quota(&self.id))
+                .map(|q| q.effective_view(now))
+        };
         let market_quota_reserved = self.is_codex_oauth()
             && pool
                 .zip(quota_guard)
@@ -2509,19 +2540,37 @@ async fn check_saved(app: &App, id: String) -> Result<Connection> {
             cred.project = Some(catalog.project);
             cred.project_resolved_at = Some(ts);
             cred.models_cached_at = Some(ts);
+            let prev_resets = cred
+                .quota_snapshot
+                .as_ref()
+                .map(|q| {
+                    q.model_resets
+                        .iter()
+                        .filter(|&(_, &reset)| reset > ts)
+                        .map(|(k, &v)| (k.clone(), v))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let prev_fractions = cred
+                .quota_snapshot
+                .as_ref()
+                .map(|q| q.remaining_fraction.clone())
+                .unwrap_or_default();
             let snapshot = antigravity::QuotaSnapshot {
                 updated_at: ts,
-                tier: catalog.tier,
-                model_resets: cred
-                    .quota_snapshot
-                    .as_ref()
-                    .map(|q| q.model_resets.clone())
-                    .unwrap_or_default(),
-                remaining_fraction: cred
-                    .quota_snapshot
-                    .as_ref()
-                    .map(|q| q.remaining_fraction.clone())
-                    .unwrap_or_default(),
+                tier: catalog
+                    .tier
+                    .or_else(|| cred.quota_snapshot.as_ref().and_then(|q| q.tier.clone())),
+                model_resets: if catalog.model_resets.is_empty() {
+                    prev_resets
+                } else {
+                    catalog.model_resets
+                },
+                remaining_fraction: if catalog.remaining_fraction.is_empty() {
+                    prev_fractions
+                } else {
+                    catalog.remaining_fraction
+                },
             };
             cred.quota_snapshot = Some(snapshot.clone());
             app.connection_pool.update_quota_snapshot(&id, snapshot);
@@ -2530,6 +2579,7 @@ async fn check_saved(app: &App, id: String) -> Result<Connection> {
         let updated = entry.clone();
         persist(&entries)?;
         drop(_guard);
+        let _ = app.connection_pool.persist_state(&app.store).await;
         if was_private {
             app.private_offers_changed.notify_one();
         }
@@ -6605,6 +6655,15 @@ pub(crate) async fn proxy_pooled(
             )
         {
             pool_dirty = true;
+        } else if claude_oauth
+            && claude::observe_claude_quota_headers(
+                &app.connection_pool,
+                &connection.id,
+                upstream.headers(),
+                crate::state::now(),
+            )
+        {
+            pool_dirty = true;
         }
 
         if status == StatusCode::TOO_MANY_REQUESTS {
@@ -7626,6 +7685,14 @@ pub(crate) async fn test_connection(
                         let code = resp.status();
                         http_status = Some(code.as_u16());
                         let headers = resp.headers().clone();
+                        if claude::observe_claude_quota_headers(
+                            &app.connection_pool,
+                            &conn.id,
+                            &headers,
+                            crate::state::now(),
+                        ) {
+                            let _ = app.connection_pool.persist_state(&app.store).await;
+                        }
                         if code.is_success() {
                             ok = true;
                             status = "healthy";
@@ -8580,6 +8647,13 @@ async fn forward(
             Ok(upstream) => {
                 if oauth {
                     codex::observe_codex_quota_headers(
+                        &ws_pool,
+                        &ws_conn_id,
+                        upstream.headers(),
+                        crate::state::now(),
+                    );
+                } else if claude_oauth {
+                    claude::observe_claude_quota_headers(
                         &ws_pool,
                         &ws_conn_id,
                         upstream.headers(),
@@ -10126,5 +10200,121 @@ mod tests {
         assert!(parsed_detail.message.starts_with("Gemini API 返回 HTTP 400："));
         assert!(!parsed_detail.message.contains(&conn.key));
         assert!(parsed_detail.message.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn connection_view_exposes_antigravity_quota_info_and_claude_oauth_quota_snapshot() {
+        let now = 1_797_080_000i64;
+        let pool = crate::connection_pool::ConnectionPool::new();
+
+        let mut agy_resets = std::collections::BTreeMap::new();
+        agy_resets.insert("claude-sonnet-4-5".to_owned(), now + 7_200);
+        let mut agy_fractions = std::collections::BTreeMap::new();
+        agy_fractions.insert("claude-sonnet-4-5".to_owned(), 0.8);
+        agy_fractions.insert("gemini-2.5-pro".to_owned(), 1.0);
+
+        let agy_conn = Connection {
+            id: "agy-quota-view".into(),
+            label: "测试".into(),
+            base: asale_client_core::antigravity::INFERENCE.into(),
+            protocol: Protocol::Antigravity,
+            models: vec!["claude-sonnet-4-5".into(), "gemini-2.5-pro".into()],
+            key: "tok".into(),
+            oauth: None,
+            antigravity: Some(antigravity::Credential {
+                refresh_token: "rt".into(),
+                expires_at: now + 3_600,
+                email: Some("tester@example.com".into()),
+                project: Some("managed-proj".into()),
+                project_resolved_at: Some(now - 60),
+                models_cached_at: Some(now - 60),
+                quota_snapshot: Some(antigravity::QuotaSnapshot {
+                    updated_at: now - 60,
+                    tier: Some("g1-ultra-tier".into()),
+                    model_resets: agy_resets,
+                    remaining_fraction: agy_fractions,
+                }),
+            }),
+            claude_oauth: None,
+            network_policy: Default::default(),
+            enabled: true,
+            private_bridge_enabled: false,
+            cat_models: vec![],
+            cat_key_mode: CatKeyMode::Global,
+        };
+
+        let agy_view = agy_conn.view_with_context_origin_and_aliases(
+            Some(&pool),
+            None,
+            None,
+            None,
+            None,
+            None,
+            now,
+        );
+        assert_eq!(agy_view["antigravity_meta"]["tier"], "g1-ultra-tier");
+        assert_eq!(agy_view["antigravity_meta"]["quota_updated_at"], now - 60);
+        assert_eq!(
+            agy_view["antigravity_meta"]["remaining_fraction"]["claude-sonnet-4-5"],
+            0.8
+        );
+        assert_eq!(
+            agy_view["antigravity_meta"]["remaining_fraction"]["gemini-2.5-pro"],
+            1.0
+        );
+        assert_eq!(
+            agy_view["antigravity_meta"]["model_resets"]["claude-sonnet-4-5"],
+            now + 7_200
+        );
+
+        let claude_conn = Connection {
+            id: "claude-quota-view".into(),
+            label: "Claude Max".into(),
+            base: "https://api.anthropic.com/v1/".into(),
+            protocol: Protocol::Messages,
+            models: vec!["claude-opus-4-6".into()],
+            key: "sk-ant-oat01-test".into(),
+            oauth: None,
+            antigravity: None,
+            claude_oauth: Some(claude::Credential {
+                refresh_token: "rt-claude".into(),
+                expires_at: now + 3_600,
+                email: Some("max@example.com".into()),
+                account_id: None,
+                org_id: None,
+                session_id: "sess-1".into(),
+            }),
+            network_policy: Default::default(),
+            enabled: true,
+            private_bridge_enabled: false,
+            cat_models: vec![],
+            cat_key_mode: CatKeyMode::Global,
+        };
+        pool.update_claude_quota(
+            &claude_conn.id,
+            crate::connection_pool::CodexQuotaSnapshot {
+                primary_used_percent: Some(88.0),
+                primary_reset_at: Some(now + 2_700),
+                secondary_used_percent: Some(15.0),
+                secondary_reset_at: Some(now + 259_200),
+                observed_at: now - 15,
+            },
+        );
+        let claude_view = claude_conn.view_with_context_origin_and_aliases(
+            Some(&pool),
+            None,
+            None,
+            None,
+            None,
+            None,
+            now,
+        );
+        assert_eq!(claude_view["quota_snapshot"]["primary_used_percent"], 88.0);
+        assert_eq!(claude_view["quota_snapshot"]["primary_reset_at"], now + 2_700);
+        assert_eq!(claude_view["quota_snapshot"]["secondary_used_percent"], 15.0);
+        assert_eq!(
+            claude_view["quota_snapshot"]["secondary_reset_at"],
+            now + 259_200
+        );
     }
 }

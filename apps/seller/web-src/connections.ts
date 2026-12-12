@@ -95,8 +95,10 @@ import {
   readTrialResponse,
   resolveEffectiveCatBalance,
   resolveLocalClientGuide,
+  resolveProviderBrand,
   safeHttpOrigin,
   sourceFilterForConnection,
+  summarizeConnectionQuota,
   testStatusMeta,
   tokenizeModelQuery,
   visibleConnectionModels,
@@ -1312,16 +1314,24 @@ declare const inDesktop: boolean | undefined;
       const main = document.createElement('div');
       main.className = 'connection-main';
 
-      const summary = node('button', '');
-      summary.type = 'button';
-      summary.className = 'connection-heading';
+      const brand = resolveProviderBrand(connection);
+      const leading = document.createElement('div');
+      leading.className = 'connection-leading';
 
-      const dotWrap = document.createElement('span');
-      dotWrap.className = 'connection-dot-wrap';
+      const providerMark = document.createElement('span');
+      providerMark.className = 'connection-provider-mark';
+      providerMark.dataset.provider = brand.key;
+      providerMark.setAttribute('aria-hidden', 'true');
+      window.modelcatVisuals?.setIcon(providerMark, brand.glyph);
+
       const dot = document.createElement('span');
       dot.className = 'status-dot';
       dot.dataset.state = isChecking ? 'pending' : ph.state;
-      dotWrap.append(dot);
+      providerMark.append(dot);
+
+      const summary = node('button', '');
+      summary.type = 'button';
+      summary.className = 'connection-heading';
 
       const identity = document.createElement('span');
       identity.className = 'connection-identity';
@@ -1462,7 +1472,39 @@ declare const inDesktop: boolean | undefined;
           remoteIdRow.className = 'connection-remote-id-row';
           remoteIdRow.hidden = !bridgeActive;
           remoteIdRow.append(copyPill);
-          metaRow.append(remoteIdRow);
+        }
+      }
+
+      const quotaChips = summarizeConnectionQuota(connection);
+      let quotaRow: HTMLDivElement | null = null;
+      if (quotaChips.length > 0) {
+        quotaRow = document.createElement('div');
+        quotaRow.className = 'connection-quota-row';
+        for (const chip of quotaChips) {
+          const item = document.createElement('span');
+          item.className = 'connection-quota-chip';
+          item.dataset.quotaId = chip.id;
+          item.dataset.tone = chip.tone;
+          item.dataset.tooltip = chip.tooltip;
+          item.tabIndex = 0;
+          item.setAttribute('aria-label', chip.tooltip);
+
+          const labelEl = node('span', chip.label);
+          labelEl.className = 'connection-quota-label';
+
+          const track = document.createElement('span');
+          track.className = 'connection-quota-track';
+          track.setAttribute('aria-hidden', 'true');
+          const fill = document.createElement('span');
+          fill.className = 'connection-quota-fill';
+          fill.style.width = chip.pct + '%';
+          track.append(fill);
+
+          const valEl = node('span', chip.valueText);
+          valEl.className = 'connection-quota-value';
+
+          item.append(labelEl, track, valEl);
+          quotaRow.append(item);
         }
       }
 
@@ -1495,11 +1537,14 @@ declare const inDesktop: boolean | undefined;
       modelBtn.onclick = () => summary.click();
 
       identity.append(caption);
-      summary.append(dotWrap, identity);
+      summary.append(identity);
       const titleRow = document.createElement('div');
       titleRow.className = 'connection-title-row';
       titleRow.append(summary, modelBtn);
       main.append(titleRow, metaRow);
+      if (quotaRow) main.append(quotaRow);
+      if (remoteIdRow) main.append(remoteIdRow);
+      leading.append(providerMark, main);
 
       const toolbar = document.createElement('div');
       toolbar.className = 'connection-toolbar';
@@ -1689,7 +1734,7 @@ declare const inDesktop: boolean | undefined;
         toolbar.append(testBtn, editBtn, checkBtn, removeBtn);
       }
 
-      header.append(main, toolbar);
+      header.append(leading, toolbar);
 
       const diagBox = renderDiagnosticsBox(connection);
 
@@ -2818,6 +2863,19 @@ declare const inDesktop: boolean | undefined;
     if (meta.project) rows.push(['托管项目', meta.project]);
     const formattedTier = formatAntigravityTier(meta.tier);
     if (formattedTier) rows.push(['订阅层级', formattedTier]);
+    if (connection) {
+      const quotaChips = summarizeConnectionQuota(connection);
+      if (quotaChips.length > 0) {
+        const quotaSummary = quotaChips
+          .map((chip) =>
+            chip.resetLabel
+              ? chip.label + ' ' + chip.valueText + '（' + chip.resetLabel + '后重置）'
+              : chip.label + ' ' + chip.valueText
+          )
+          .join('、');
+        rows.push(['剩余额度', quotaSummary]);
+      }
+    }
     if (meta.expires_at) rows.push(['令牌过期', formatTimestamp(meta.expires_at)]);
     agyMetaBox.replaceChildren(
       ...rows.map(([k, v]) => {

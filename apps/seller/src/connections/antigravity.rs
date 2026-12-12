@@ -627,8 +627,8 @@ async fn complete_exchange(app: &App, params: &FlowParams, code: String) -> Resu
     let quota_snapshot = QuotaSnapshot {
         updated_at: ts,
         tier: catalog.tier.clone(),
-        model_resets: Default::default(),
-        remaining_fraction: Default::default(),
+        model_resets: catalog.model_resets,
+        remaining_fraction: catalog.remaining_fraction,
     };
     cred.project = Some(catalog.project);
     cred.project_resolved_at = Some(ts);

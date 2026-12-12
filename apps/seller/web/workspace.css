@@ -8622,8 +8622,101 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
 .connection-head:hover {
     background: color-mix(in srgb, var(--hover) 55%, transparent);
 }
+.connection-leading {
+    flex: 1 1 220px;
+    min-width: 0;
+    display: flex;
+    align-items: flex-start;
+    gap: 11px;
+}
+.connection-provider-mark {
+    position: relative;
+    flex: none;
+    width: 30px;
+    height: 30px;
+    margin-top: 1px;
+    border-radius: 8px;
+    border: 1px solid var(--divider);
+    background: var(--surface-subtle);
+    color: var(--ink);
+    display: inline-grid;
+    place-items: center;
+}
+.connection-provider-mark .glyph {
+    width: 16px;
+    height: 16px;
+}
+.connection-provider-mark[data-provider="openai"] {
+    color: #10a37f;
+    background: color-mix(in srgb, #10a37f 10%, var(--surface));
+    border-color: color-mix(in srgb, #10a37f 24%, var(--divider));
+}
+.connection-provider-mark[data-provider="anthropic"] {
+    color: #c86442;
+    background: color-mix(in srgb, #c86442 10%, var(--surface));
+    border-color: color-mix(in srgb, #c86442 24%, var(--divider));
+}
+.connection-provider-mark[data-provider="google"] {
+    color: #3b78e7;
+    background: color-mix(in srgb, #3b78e7 10%, var(--surface));
+    border-color: color-mix(in srgb, #3b78e7 24%, var(--divider));
+}
+.connection-provider-mark[data-provider="cat"] {
+    color: #c45940;
+    background: color-mix(in srgb, #c45940 10%, var(--surface));
+    border-color: color-mix(in srgb, #c45940 24%, var(--divider));
+}
+.connection-provider-mark[data-provider="local"] {
+    color: var(--muted);
+    background: var(--surface-subtle);
+    border-color: var(--divider);
+}
+.connection-provider-mark[data-provider="custom"] {
+    color: var(--muted);
+    background: var(--surface-subtle);
+    border-color: var(--divider);
+}
+@media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) .connection-provider-mark[data-provider="openai"] {
+        color: #34d399;
+    }
+    :root:not([data-theme="light"]) .connection-provider-mark[data-provider="anthropic"] {
+        color: #e58d6c;
+    }
+    :root:not([data-theme="light"]) .connection-provider-mark[data-provider="google"] {
+        color: #7ab0ff;
+    }
+    :root:not([data-theme="light"]) .connection-provider-mark[data-provider="cat"] {
+        color: #e68267;
+    }
+}
+:root[data-theme="dark"] .connection-provider-mark[data-provider="openai"] {
+    color: #34d399;
+}
+:root[data-theme="dark"] .connection-provider-mark[data-provider="anthropic"] {
+    color: #e58d6c;
+}
+:root[data-theme="dark"] .connection-provider-mark[data-provider="google"] {
+    color: #7ab0ff;
+}
+:root[data-theme="dark"] .connection-provider-mark[data-provider="cat"] {
+    color: #e68267;
+}
+.connection-provider-mark > .status-dot {
+    position: absolute;
+    right: -2px;
+    bottom: -2px;
+    width: 8px;
+    height: 8px;
+    box-sizing: content-box;
+    border: 2px solid var(--surface);
+    box-shadow: none;
+}
+.connection-head:hover .connection-provider-mark > .status-dot {
+    border-color: color-mix(in srgb, var(--hover) 55%, var(--surface));
+}
 .connection-main {
-    flex: 1 1 185px;
+    flex: 1 1 0;
     min-width: 0;
     display: grid;
     grid-template-columns: minmax(0, 1fr);
@@ -8635,23 +8728,12 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     min-height: 0;
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     padding: 0;
     margin: 0;
     background: transparent;
     border: 0;
     text-align: start;
-}
-.connection-dot-wrap {
-    display: inline-grid;
-    place-items: center;
-    width: 14px;
-    height: 18px;
-    flex: none;
-}
-.connection-dot-wrap .status-dot {
-    width: 6px;
-    height: 6px;
 }
 .connection-title-row {
     display: flex;
@@ -8734,7 +8816,7 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     align-items: center;
     gap: 4px 10px;
     min-width: 0;
-    padding-inline-start: 22px;
+    padding-inline-start: 0;
     font-size: 12px;
     line-height: 1.45;
     color: var(--ink-tertiary);
@@ -8803,17 +8885,89 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     border: 0;
     background: transparent;
 }
-.connection-meta-line .connection-remote-id-row {
-    flex: 0 0 100%;
+.connection-quota-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 14px;
+    min-width: 0;
+    margin-top: 1px;
+}
+.connection-quota-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    cursor: default;
+    border-radius: 4px;
+    outline: none;
+}
+.connection-quota-chip[data-tooltip]::after {
+    max-width: min(26rem, 78vw);
+    white-space: nowrap;
+}
+.connection-quota-chip:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
+}
+.connection-quota-label {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--ink-tertiary);
+    line-height: 1.3;
+    white-space: nowrap;
+}
+.connection-quota-track {
+    position: relative;
+    display: inline-block;
+    width: 36px;
+    height: 4px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--ink) 12%, transparent);
+    overflow: hidden;
+    flex: none;
+}
+.connection-quota-fill {
+    display: block;
+    height: 100%;
+    border-radius: 999px;
+    background: var(--signal);
+    transition: width 160ms ease;
+}
+.connection-quota-chip[data-tone="ok"] .connection-quota-fill {
+    background: var(--signal);
+}
+.connection-quota-chip[data-tone="warn"] .connection-quota-fill {
+    background: var(--pending);
+}
+.connection-quota-chip[data-tone="danger"] .connection-quota-fill {
+    background: var(--danger);
+}
+.connection-quota-value {
+    font-family: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace;
+    font-size: 11px;
+    font-weight: 520;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.3;
+    color: var(--muted);
+    white-space: nowrap;
+}
+.connection-quota-chip[data-tone="warn"] .connection-quota-value {
+    color: var(--pending);
+}
+.connection-quota-chip[data-tone="danger"] .connection-quota-value {
+    color: var(--danger);
+}
+.connection-main .connection-remote-id-row {
     display: flex;
     align-items: center;
     min-width: 0;
-    margin-top: 6px;
+    margin-top: 2px;
 }
 .connection-remote-id-row[hidden] {
     display: none;
 }
-.connection-meta-line .meta-chip-private-copy {
+.connection-remote-id-row .meta-chip-private-copy {
     position: relative;
     display: inline-flex;
     align-items: center;
@@ -8833,33 +8987,33 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     cursor: pointer;
     transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
 }
-.connection-meta-line .meta-chip-copy-prefix {
+.connection-remote-id-row .meta-chip-copy-prefix {
     flex: none;
     font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
     font-size: 11px;
     font-weight: 500;
     color: var(--ink-tertiary);
 }
-.connection-meta-line .meta-chip-private-copy .glyph {
+.connection-remote-id-row .meta-chip-private-copy .glyph {
     width: 12px;
     height: 12px;
     color: var(--ink-tertiary);
     flex: none;
 }
-.connection-meta-line .meta-chip-private-copy:hover {
+.connection-remote-id-row .meta-chip-private-copy:hover {
     background: var(--hover);
     border-color: var(--border);
 }
-.connection-meta-line .meta-chip-private-copy:hover .glyph {
+.connection-remote-id-row .meta-chip-private-copy:hover .glyph {
     color: var(--ink);
 }
-.connection-meta-line .meta-chip-private-copy[data-copied="true"] {
+.connection-remote-id-row .meta-chip-private-copy[data-copied="true"] {
     color: var(--signal);
     background: color-mix(in srgb, var(--signal) 10%, var(--surface));
     border-color: color-mix(in srgb, var(--signal) 35%, var(--divider));
 }
-.connection-meta-line .meta-chip-private-copy[data-copied="true"] .meta-chip-copy-prefix,
-.connection-meta-line .meta-chip-private-copy[data-copied="true"] .glyph {
+.connection-remote-id-row .meta-chip-private-copy[data-copied="true"] .meta-chip-copy-prefix,
+.connection-remote-id-row .meta-chip-private-copy[data-copied="true"] .glyph {
     color: var(--signal);
 }
 
@@ -8990,8 +9144,12 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
         align-items: stretch;
         gap: 8px;
     }
-    .connection-row .connection-main {
+    .connection-row .connection-leading {
         flex: 0 0 auto;
+        width: 100%;
+    }
+    .connection-row .connection-main {
+        flex: 1 1 0;
     }
     .connection-row .connection-toolbar {
         width: 100%;

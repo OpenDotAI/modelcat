@@ -302,6 +302,8 @@ pub struct PoolAccountState {
     pub quota_snapshot: Option<PoolQuotaSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_quota: Option<CodexQuotaSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_quota: Option<CodexQuotaSnapshot>,
 }
 
 impl PoolAccountState {
@@ -504,6 +506,7 @@ impl ConnectionPool {
             acct.in_use = 0;
             acct.last_use_seq = 0;
             acct.codex_quota = acct.codex_quota.take().and_then(|q| q.prune_expired(now));
+            acct.claude_quota = acct.claude_quota.take().and_then(|q| q.prune_expired(now));
         }
         let mut inner = self.lock_inner();
         inner.accounts = loaded;
@@ -926,6 +929,42 @@ impl ConnectionPool {
             .and_then(|a| a.codex_quota.clone())
     }
 
+    /// Merge and store the latest observed Claude OAuth rolling-window (5h/7d) quota snapshot.
+    pub fn update_claude_quota(&self, conn_id: &str, snapshot: CodexQuotaSnapshot) {
+        if snapshot.primary_used_percent.is_none()
+            && snapshot.secondary_used_percent.is_none()
+            && snapshot.primary_reset_at.is_none()
+            && snapshot.secondary_reset_at.is_none()
+        {
+            return;
+        }
+        let changed = {
+            let mut inner = self.lock_inner();
+            let acct = inner.accounts.entry(conn_id.to_string()).or_default();
+            let before = acct.claude_quota.clone();
+            match acct.claude_quota.as_mut() {
+                Some(existing) => existing.merge(snapshot),
+                None => {
+                    let mut fresh = CodexQuotaSnapshot::default();
+                    fresh.merge(snapshot);
+                    acct.claude_quota = Some(fresh);
+                }
+            }
+            acct.claude_quota != before
+        };
+        if changed {
+            self.schedule_background_persist();
+        }
+    }
+
+    /// Read the latest observed Claude OAuth rolling-window quota snapshot for `conn_id`.
+    pub fn claude_quota(&self, conn_id: &str) -> Option<CodexQuotaSnapshot> {
+        self.lock_inner()
+            .accounts
+            .get(conn_id)
+            .and_then(|a| a.claude_quota.clone())
+    }
+
     /// Returns `true` when `guard.enabled` and `conn_id`'s observed Codex 5h or 7d usage has
     /// reached or exceeded the seller's market watermark (taking window reset expiry into account).
     ///
@@ -1100,6 +1139,7 @@ impl ConnectionPool {
                     "in_use": acct.map(|a| a.in_use).unwrap_or(0),
                     "quota_snapshot": acct.and_then(|a| a.quota_snapshot.as_ref()),
                     "codex_quota": acct.and_then(|a| a.codex_quota.as_ref()).map(|q| q.effective_view(now)),
+                    "claude_quota": acct.and_then(|a| a.claude_quota.as_ref()).map(|q| q.effective_view(now)),
                     "lanes": Value::Object(lanes_map),
                 })
             })
@@ -2089,5 +2129,62 @@ mod tests {
             !reloaded.is_market_quota_reserved("codex-stale", &guard, now),
             "ignored stale snapshot must not reserve market sales"
         );
+    }
+
+    #[tokio::test]
+    async fn claude_quota_snapshot_persists_across_restarts_and_prunes_expired_resets() {
+        let store = LocalStore::open_memory().await.expect("in-memory sqlite");
+        let pool = ConnectionPool::new();
+        let now = 1_797_100_000i64;
+
+        pool.update_claude_quota(
+            "claude-live",
+            CodexQuotaSnapshot {
+                primary_used_percent: Some(88.0),
+                primary_reset_at: Some(now + 3_600),
+                secondary_used_percent: Some(15.0),
+                secondary_reset_at: Some(now + 86_400),
+                observed_at: now - 10,
+            },
+        );
+        pool.update_claude_quota(
+            "claude-partial",
+            CodexQuotaSnapshot {
+                primary_used_percent: Some(92.0),
+                primary_reset_at: Some(now - 60),
+                secondary_used_percent: Some(40.0),
+                secondary_reset_at: Some(now + 172_800),
+                observed_at: now - 300,
+            },
+        );
+        pool.update_claude_quota(
+            "claude-expired",
+            CodexQuotaSnapshot {
+                primary_used_percent: Some(100.0),
+                primary_reset_at: Some(now - 10),
+                secondary_used_percent: Some(90.0),
+                secondary_reset_at: Some(now - 5),
+                observed_at: now - 600,
+            },
+        );
+
+        pool.persist_state(&store).await.unwrap();
+
+        let reloaded = ConnectionPool::new();
+        reloaded.load_persisted_at(&store, now).await.unwrap();
+
+        let live = reloaded.claude_quota("claude-live").expect("live claude quota must reload");
+        assert_eq!(live.primary_used_percent, Some(88.0));
+        assert_eq!(live.primary_reset_at, Some(now + 3_600));
+        assert_eq!(live.secondary_used_percent, Some(15.0));
+        assert_eq!(live.secondary_reset_at, Some(now + 86_400));
+
+        let partial = reloaded.claude_quota("claude-partial").expect("7d window must survive");
+        assert_eq!(partial.primary_used_percent, None);
+        assert_eq!(partial.primary_reset_at, None);
+        assert_eq!(partial.secondary_used_percent, Some(40.0));
+        assert_eq!(partial.secondary_reset_at, Some(now + 172_800));
+
+        assert!(reloaded.claude_quota("claude-expired").is_none());
     }
 }

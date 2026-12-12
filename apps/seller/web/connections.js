@@ -464,6 +464,178 @@
     if (connection.protocol === "responses") return { badge: "Responses", tone: "cloud", icon: "cloud" };
     return { badge: "OpenAI API", tone: "cloud", icon: "cloud" };
   }
+  function resolveProviderBrand(connection) {
+    if (isCatPlatform(connection)) {
+      return { key: "cat", glyph: "providerCat", label: "CAT 平台" };
+    }
+    if (isLocalOllama(connection)) {
+      return { key: "local", glyph: "providerLocal", label: "本地模型" };
+    }
+    if (isAntigravity(connection) || isGeminiKey(connection)) {
+      return { key: "google", glyph: "providerGoogle", label: "Google" };
+    }
+    if (isClaudeOauth(connection)) {
+      return { key: "anthropic", glyph: "providerAnthropic", label: "Anthropic" };
+    }
+    if (isCodexOauth(connection)) {
+      return { key: "openai", glyph: "providerOpenai", label: "OpenAI" };
+    }
+    const official = matchOfficialApiPreset(connection.base, connection.protocol);
+    if (official?.provider === "openai") {
+      return { key: "openai", glyph: "providerOpenai", label: "OpenAI" };
+    }
+    if (official?.provider === "anthropic") {
+      return { key: "anthropic", glyph: "providerAnthropic", label: "Anthropic" };
+    }
+    if (official?.provider === "gemini") {
+      return { key: "google", glyph: "providerGoogle", label: "Google" };
+    }
+    return { key: "custom", glyph: "providerCustom", label: "自定义接口" };
+  }
+  function formatResetCountdown(resetAtSecs, nowSecs = Math.floor(Date.now() / 1e3)) {
+    if (typeof resetAtSecs !== "number" || !Number.isFinite(resetAtSecs) || resetAtSecs <= nowSecs) {
+      return "";
+    }
+    const diff = Math.round(resetAtSecs - nowSecs);
+    if (diff < 60) return "1 分钟内";
+    if (diff < 3600) {
+      return Math.max(1, Math.round(diff / 60)) + " 分钟";
+    }
+    if (diff < 86400) {
+      const hours2 = Math.floor(diff / 3600);
+      const mins = Math.round(diff % 3600 / 60);
+      if (mins >= 60) return hours2 + 1 + " 小时";
+      return mins > 0 ? hours2 + " 小时 " + mins + " 分" : hours2 + " 小时";
+    }
+    const days = Math.floor(diff / 86400);
+    const hours = Math.round(diff % 86400 / 3600);
+    if (hours >= 24) return days + 1 + " 天";
+    return hours > 0 ? days + " 天 " + hours + " 小时" : days + " 天";
+  }
+  function quotaTone(remainingPct) {
+    if (remainingPct >= 40) return "ok";
+    if (remainingPct >= 15) return "warn";
+    return "danger";
+  }
+  function summarizeConnectionQuota(connection, nowSecs = Math.floor(Date.now() / 1e3)) {
+    const chips = [];
+    if (isCodexOauth(connection) || isClaudeOauth(connection)) {
+      const snap = connection.quota_snapshot;
+      if (!snap) return chips;
+      const observedAt = typeof snap.observed_at === "number" && Number.isFinite(snap.observed_at) ? snap.observed_at : 0;
+      const primaryReset = typeof snap.primary_reset_at === "number" && Number.isFinite(snap.primary_reset_at) ? snap.primary_reset_at : null;
+      const primaryExpired = primaryReset !== null && primaryReset > 0 && primaryReset <= nowSecs || primaryReset === null && observedAt > 0 && nowSecs - observedAt >= 5 * 3600;
+      if (!primaryExpired && typeof snap.primary_used_percent === "number" && Number.isFinite(snap.primary_used_percent)) {
+        const pct = Math.round(Math.max(0, Math.min(100, 100 - snap.primary_used_percent)));
+        const resetLabel = formatResetCountdown(primaryReset, nowSecs);
+        chips.push({
+          id: "5h",
+          label: "5h",
+          pct,
+          valueText: pct + "%",
+          tone: quotaTone(pct),
+          resetLabel,
+          tooltip: "5 小时额度剩余 " + pct + "%" + (resetLabel ? "，" + resetLabel + "后重置" : "")
+        });
+      }
+      const secondaryReset = typeof snap.secondary_reset_at === "number" && Number.isFinite(snap.secondary_reset_at) ? snap.secondary_reset_at : null;
+      const secondaryExpired = secondaryReset !== null && secondaryReset > 0 && secondaryReset <= nowSecs || secondaryReset === null && observedAt > 0 && nowSecs - observedAt >= 7 * 86400;
+      if (!secondaryExpired && typeof snap.secondary_used_percent === "number" && Number.isFinite(snap.secondary_used_percent)) {
+        const pct = Math.round(Math.max(0, Math.min(100, 100 - snap.secondary_used_percent)));
+        const resetLabel = formatResetCountdown(secondaryReset, nowSecs);
+        chips.push({
+          id: "7d",
+          label: "7d",
+          pct,
+          valueText: pct + "%",
+          tone: quotaTone(pct),
+          resetLabel,
+          tooltip: "7 天额度剩余 " + pct + "%" + (resetLabel ? "，" + resetLabel + "后重置" : "")
+        });
+      }
+      return chips;
+    }
+    if (isAntigravity(connection)) {
+      const fractions = connection.antigravity_meta?.remaining_fraction;
+      const resets = connection.antigravity_meta?.model_resets;
+      if (!fractions || typeof fractions !== "object") return chips;
+      const emptyAgg = () => ({ minFrac: 1, earliestReset: null, count: 0 });
+      const claude = emptyAgg();
+      const geminiPro = emptyAgg();
+      const geminiFlash = emptyAgg();
+      const geminiOther = emptyAgg();
+      const record = (agg, rawFrac, resetAt) => {
+        let frac = Math.max(0, Math.min(1, rawFrac));
+        let effectiveReset = null;
+        if (typeof resetAt === "number" && Number.isFinite(resetAt) && resetAt > 0) {
+          if (resetAt <= nowSecs) {
+            frac = 1;
+          } else {
+            effectiveReset = resetAt;
+          }
+        }
+        agg.minFrac = agg.count === 0 ? frac : Math.min(agg.minFrac, frac);
+        agg.count += 1;
+        if (effectiveReset !== null) {
+          agg.earliestReset = agg.earliestReset === null ? effectiveReset : Math.min(agg.earliestReset, effectiveReset);
+        }
+      };
+      for (const [modelId, rawVal] of Object.entries(fractions)) {
+        if (typeof rawVal !== "number" || !Number.isFinite(rawVal)) continue;
+        const lower = modelId.toLowerCase();
+        const resetVal = resets?.[modelId];
+        if (lower.includes("claude")) {
+          record(claude, rawVal, resetVal);
+        } else if (lower.includes("gemini") && lower.includes("pro")) {
+          record(geminiPro, rawVal, resetVal);
+        } else if (lower.includes("gemini") && lower.includes("flash")) {
+          record(geminiFlash, rawVal, resetVal);
+        } else if (lower.includes("gemini")) {
+          record(geminiOther, rawVal, resetVal);
+        }
+      }
+      const pushGroup = (id, label, agg) => {
+        if (agg.count === 0) return;
+        const pct = Math.round(Math.max(0, Math.min(100, agg.minFrac * 100)));
+        const resetLabel = formatResetCountdown(agg.earliestReset, nowSecs);
+        chips.push({
+          id,
+          label,
+          pct,
+          valueText: pct + "%",
+          tone: quotaTone(pct),
+          resetLabel,
+          tooltip: label + " 模型组剩余 " + pct + "%" + (resetLabel ? "，" + resetLabel + "后重置" : "")
+        });
+      };
+      pushGroup("claude", "Claude", claude);
+      if (geminiPro.count > 0 && geminiFlash.count > 0) {
+        const proPct = Math.round(geminiPro.minFrac * 100);
+        const flashPct = Math.round(geminiFlash.minFrac * 100);
+        const proReset = formatResetCountdown(geminiPro.earliestReset, nowSecs);
+        const flashReset = formatResetCountdown(geminiFlash.earliestReset, nowSecs);
+        if (proPct === flashPct && proReset === flashReset) {
+          const merged = {
+            minFrac: Math.min(geminiPro.minFrac, geminiFlash.minFrac),
+            earliestReset: geminiPro.earliestReset !== null && geminiFlash.earliestReset !== null ? Math.min(geminiPro.earliestReset, geminiFlash.earliestReset) : geminiPro.earliestReset ?? geminiFlash.earliestReset,
+            count: geminiPro.count + geminiFlash.count
+          };
+          pushGroup("gemini", "Gemini", merged);
+        } else {
+          pushGroup("gemini-pro", "Gemini Pro", geminiPro);
+          pushGroup("gemini-flash", "Gemini Flash", geminiFlash);
+        }
+      } else if (geminiPro.count > 0) {
+        pushGroup("gemini-pro", "Gemini Pro", geminiPro);
+      } else if (geminiFlash.count > 0) {
+        pushGroup("gemini-flash", "Gemini Flash", geminiFlash);
+      } else if (geminiOther.count > 0) {
+        pushGroup("gemini", "Gemini", geminiOther);
+      }
+      return chips.slice(0, 3);
+    }
+    return chips;
+  }
   function formatPlanLabel(plan) {
     const raw = String(plan || "").trim();
     if (!raw) return "";
@@ -1779,15 +1951,21 @@
         header.className = "connection-head";
         const main = document.createElement("div");
         main.className = "connection-main";
-        const summary = node("button", "");
-        summary.type = "button";
-        summary.className = "connection-heading";
-        const dotWrap = document.createElement("span");
-        dotWrap.className = "connection-dot-wrap";
+        const brand = resolveProviderBrand(connection);
+        const leading = document.createElement("div");
+        leading.className = "connection-leading";
+        const providerMark = document.createElement("span");
+        providerMark.className = "connection-provider-mark";
+        providerMark.dataset.provider = brand.key;
+        providerMark.setAttribute("aria-hidden", "true");
+        window.modelcatVisuals?.setIcon(providerMark, brand.glyph);
         const dot = document.createElement("span");
         dot.className = "status-dot";
         dot.dataset.state = isChecking ? "pending" : ph.state;
-        dotWrap.append(dot);
+        providerMark.append(dot);
+        const summary = node("button", "");
+        summary.type = "button";
+        summary.className = "connection-heading";
         const identity = document.createElement("span");
         identity.className = "connection-identity";
         const caption = document.createElement("span");
@@ -1900,7 +2078,34 @@
             remoteIdRow.className = "connection-remote-id-row";
             remoteIdRow.hidden = !bridgeActive;
             remoteIdRow.append(copyPill);
-            metaRow.append(remoteIdRow);
+          }
+        }
+        const quotaChips = summarizeConnectionQuota(connection);
+        let quotaRow = null;
+        if (quotaChips.length > 0) {
+          quotaRow = document.createElement("div");
+          quotaRow.className = "connection-quota-row";
+          for (const chip of quotaChips) {
+            const item = document.createElement("span");
+            item.className = "connection-quota-chip";
+            item.dataset.quotaId = chip.id;
+            item.dataset.tone = chip.tone;
+            item.dataset.tooltip = chip.tooltip;
+            item.tabIndex = 0;
+            item.setAttribute("aria-label", chip.tooltip);
+            const labelEl = node("span", chip.label);
+            labelEl.className = "connection-quota-label";
+            const track = document.createElement("span");
+            track.className = "connection-quota-track";
+            track.setAttribute("aria-hidden", "true");
+            const fill = document.createElement("span");
+            fill.className = "connection-quota-fill";
+            fill.style.width = chip.pct + "%";
+            track.append(fill);
+            const valEl = node("span", chip.valueText);
+            valEl.className = "connection-quota-value";
+            item.append(labelEl, track, valEl);
+            quotaRow.append(item);
           }
         }
         const panel = document.createElement("div");
@@ -1930,11 +2135,14 @@
         modelBtn.append(countSpan, caretSpan);
         modelBtn.onclick = () => summary.click();
         identity.append(caption);
-        summary.append(dotWrap, identity);
+        summary.append(identity);
         const titleRow = document.createElement("div");
         titleRow.className = "connection-title-row";
         titleRow.append(summary, modelBtn);
         main.append(titleRow, metaRow);
+        if (quotaRow) main.append(quotaRow);
+        if (remoteIdRow) main.append(remoteIdRow);
+        leading.append(providerMark, main);
         const toolbar = document.createElement("div");
         toolbar.className = "connection-toolbar";
         const connectionId = connection.id;
@@ -2104,7 +2312,7 @@
         } else {
           toolbar.append(testBtn, editBtn, checkBtn, removeBtn);
         }
-        header.append(main, toolbar);
+        header.append(leading, toolbar);
         const diagBox = renderDiagnosticsBox(connection);
         const content = document.createElement("div");
         content.className = "connection-expanded";
@@ -3091,6 +3299,15 @@
       if (meta.project) rows.push(["托管项目", meta.project]);
       const formattedTier = formatAntigravityTier(meta.tier);
       if (formattedTier) rows.push(["订阅层级", formattedTier]);
+      if (connection) {
+        const quotaChips = summarizeConnectionQuota(connection);
+        if (quotaChips.length > 0) {
+          const quotaSummary = quotaChips.map(
+            (chip) => chip.resetLabel ? chip.label + " " + chip.valueText + "（" + chip.resetLabel + "后重置）" : chip.label + " " + chip.valueText
+          ).join("、");
+          rows.push(["剩余额度", quotaSummary]);
+        }
+      }
       if (meta.expires_at) rows.push(["令牌过期", formatTimestamp(meta.expires_at)]);
       agyMetaBox.replaceChildren(
         ...rows.map(([k, v]) => {

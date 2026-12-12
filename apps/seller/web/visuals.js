@@ -56,7 +56,13 @@
       shield: '<path d="M12 3 20 6v5c0 5-4 8-8 10-4-2-8-5-8-10V6l8-3Z"/><path d="m8.5 12 2.5 2.5 4.5-5"/>',
       sparkle: '<path d="M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2L12 3Z"/>',
       log: '<rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 8h6m-6 4h6m-6 4h4"/>',
-      copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>'
+      copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
+      providerOpenai: '<g fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 13.4V7.8a3.6 3.6 0 0 0-6.8-1.7"/><path d="M14.5 13.4V7.8a3.6 3.6 0 0 0-6.8-1.7" transform="rotate(60 12 12)"/><path d="M14.5 13.4V7.8a3.6 3.6 0 0 0-6.8-1.7" transform="rotate(120 12 12)"/><path d="M14.5 13.4V7.8a3.6 3.6 0 0 0-6.8-1.7" transform="rotate(180 12 12)"/><path d="M14.5 13.4V7.8a3.6 3.6 0 0 0-6.8-1.7" transform="rotate(240 12 12)"/><path d="M14.5 13.4V7.8a3.6 3.6 0 0 0-6.8-1.7" transform="rotate(300 12 12)"/></g>',
+      providerAnthropic: '<path fill="currentColor" fill-rule="evenodd" stroke="none" d="M7.6 5h2.6l5.1 14h-2.7l-1.15-3.3h-5.1L5.2 19H2.5L7.6 5Zm1.3 3.3-1.8 5.2h3.6L8.9 8.3ZM13.7 5h2.6l5.1 14h-2.6L13.7 5Z"/>',
+      providerGoogle: '<path fill="currentColor" stroke="none" d="M12 2.4C12.45 7.65 16.35 11.55 21.6 12c-5.25.45-9.15 4.35-9.6 9.6-.45-5.25-4.35-9.15-9.6-9.6 5.25-.45 9.15-4.35 9.6-9.6Z"/>',
+      providerCat: '<path d="M5.5 11.2V5.2l4 2.7a7.8 7.8 0 0 1 5 0l4-2.7v6a6.5 6.5 0 1 1-13 0Z"/><circle cx="9.6" cy="12.2" r="0.9" fill="currentColor" stroke="none"/><circle cx="14.4" cy="12.2" r="0.9" fill="currentColor" stroke="none"/><path d="M10.5 15.1c.9.6 2.1.6 3 0"/>',
+      providerLocal: '<rect x="6" y="6" width="12" height="12" rx="2.2"/><rect x="9.5" y="9.5" width="5" height="5" rx="0.9"/><path d="M9.5 3v3m5-3v3m-5 12v3m5-3v3M3 9.5h3m-3 5h3m12-5h3m-3 5h3"/>',
+      providerCustom: '<path d="M7 18a4 4 0 1 1 .5-8 5 5 0 0 1 9.7 1.5A3.3 3.3 0 1 1 18 18Z"/>'
     };
     function icon(name) {
       return '<svg class="glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false">' + (glyphs[name] ?? "") + "</svg>";

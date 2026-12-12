@@ -565,6 +565,13 @@ impl RecordSink for Sink {
                 self.app.connection_pool.update_codex_quota(account_id, snap);
                 let _ = self.app.connection_pool.persist_state(&self.app.store).await;
             }
+        } else if provider == "claude" && !account_id.is_empty() {
+            if let Some(snap) =
+                crate::connections::claude::parse_claude_quota_header_map(headers, now())
+            {
+                self.app.connection_pool.update_claude_quota(account_id, snap);
+                let _ = self.app.connection_pool.persist_state(&self.app.store).await;
+            }
         }
     }
 }

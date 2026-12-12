@@ -2,6 +2,7 @@
 //! Protocol reference: CLIProxyAPI's Antigravity authenticator and executor.
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 pub const CONTROL: &str = "https://cloudcode-pa.googleapis.com/v1internal";
@@ -26,11 +27,15 @@ pub struct Account {
     pub models: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AccountCatalog {
     pub project: String,
     pub tier: Option<String>,
     pub models: Vec<String>,
+    #[serde(default)]
+    pub remaining_fraction: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub model_resets: BTreeMap<String, i64>,
 }
 
 #[derive(Debug)]
@@ -246,25 +251,195 @@ pub async fn discover_catalog_at(
         json!({"project":project}),
     )
     .await?;
+    let (models, remaining_fraction, model_resets) = parse_models_and_quota(&value)?;
     Ok(AccountCatalog {
         project,
         tier,
-        models: models(&value)?,
+        models,
+        remaining_fraction,
+        model_resets,
     })
 }
 
-fn models(value: &Value) -> anyhow::Result<Vec<String>> {
+/// Parse an RFC 3339 timestamp (e.g. `2026-12-12T15:00:00Z`, `2026-12-12T15:00:00.25Z`,
+/// or `2026-12-12T23:00:00+08:00`) into Unix epoch seconds without external date crates.
+pub fn parse_rfc3339_unix_secs(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    if bytes.len() < 20 {
+        return None;
+    }
+    let parse_u32 = |range: std::ops::Range<usize>| -> Option<u32> {
+        let part = s.get(range)?;
+        if !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        part.parse().ok()
+    };
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let year = parse_u32(0..4)? as i64;
+    let month = parse_u32(5..7)?;
+    let day = parse_u32(8..10)?;
+    let hour = parse_u32(11..13)?;
+    let minute = parse_u32(14..16)?;
+    let second = parse_u32(17..19)?;
+
+    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if day < 1 || day > max_day {
+        return None;
+    }
+
+    let mut idx = 19;
+    if idx < bytes.len() && bytes[idx] == b'.' {
+        idx += 1;
+        let frac_start = idx;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        if idx == frac_start {
+            return None;
+        }
+    }
+
+    let tz = s.get(idx..)?;
+    let offset_secs: i64 = if tz == "Z" || tz == "z" {
+        0
+    } else if tz.starts_with('+') || tz.starts_with('-') {
+        let sign: i64 = if tz.starts_with('+') { 1 } else { -1 };
+        let rest = &tz[1..];
+        let (oh, om) = if rest.len() == 5 && rest.as_bytes()[2] == b':' {
+            (
+                rest[0..2].parse::<u32>().ok()?,
+                rest[3..5].parse::<u32>().ok()?,
+            )
+        } else if rest.len() == 4 {
+            (
+                rest[0..2].parse::<u32>().ok()?,
+                rest[2..4].parse::<u32>().ok()?,
+            )
+        } else {
+            return None;
+        };
+        if oh > 23 || om > 59 {
+            return None;
+        }
+        sign * ((oh as i64) * 3600 + (om as i64) * 60)
+    } else {
+        return None;
+    };
+
+    // Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u64;
+    let m = month as u64;
+    let d = day as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+
+    let clamped_sec = second.min(59) as i64;
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add((hour as i64) * 3600 + (minute as i64) * 60 + clamped_sec)?
+        .checked_sub(offset_secs)?;
+    Some(secs)
+}
+
+fn parse_reset_time_value(value: &Value) -> Option<i64> {
+    if let Some(n) = value.as_i64() {
+        return (n > 0).then_some(n);
+    }
+    if let Some(f) = value.as_f64().filter(|v| v.is_finite() && *v > 0.0) {
+        return Some(f as i64);
+    }
+    let s = value.as_str()?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(n) = s.parse::<i64>() {
+        return (n > 0).then_some(n);
+    }
+    parse_rfc3339_unix_secs(s).filter(|&ts| ts > 0)
+}
+
+fn parse_remaining_fraction_value(value: &Value) -> Option<f64> {
+    let raw = value
+        .as_f64()
+        .or_else(|| value.as_str()?.trim().parse::<f64>().ok())?;
+    raw.is_finite().then(|| raw.clamp(0.0, 1.0))
+}
+
+fn parse_models_and_quota(
+    value: &Value,
+) -> anyhow::Result<(Vec<String>, BTreeMap<String, f64>, BTreeMap<String, i64>)> {
     let map = value["models"]
         .as_object()
         .ok_or_else(|| anyhow::anyhow!("Antigravity returned no model catalog"))?;
-    let mut ids: Vec<_> = map
-        .keys()
-        .map(|s| s.trim().trim_start_matches("models/").to_owned())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let mut ids = Vec::with_capacity(map.len());
+    let mut remaining_fraction: BTreeMap<String, f64> = BTreeMap::new();
+    let mut model_resets: BTreeMap<String, i64> = BTreeMap::new();
+
+    for (raw_id, info) in map {
+        let id = raw_id.trim().trim_start_matches("models/");
+        if id.is_empty() {
+            continue;
+        }
+        ids.push(id.to_owned());
+        if let Some(quota) = info.get("quotaInfo").or_else(|| info.get("quota_info")) {
+            if let Some(frac) = quota
+                .get("remainingFraction")
+                .or_else(|| quota.get("remaining_fraction"))
+                .and_then(parse_remaining_fraction_value)
+            {
+                remaining_fraction
+                    .entry(id.to_owned())
+                    .and_modify(|existing| *existing = existing.min(frac))
+                    .or_insert(frac);
+            }
+            if let Some(reset_ts) = quota
+                .get("resetTime")
+                .or_else(|| quota.get("reset_time"))
+                .and_then(parse_reset_time_value)
+            {
+                model_resets
+                    .entry(id.to_owned())
+                    .and_modify(|existing| *existing = (*existing).max(reset_ts))
+                    .or_insert(reset_ts);
+            }
+        }
+    }
+
     ids.sort();
     ids.dedup();
-    Ok(ids)
+    Ok((ids, remaining_fraction, model_resets))
+}
+
+#[cfg(test)]
+fn models(value: &Value) -> anyhow::Result<Vec<String>> {
+    parse_models_and_quota(value).map(|(ids, _, _)| ids)
 }
 
 pub fn url(stream: bool) -> String {
@@ -895,6 +1070,143 @@ mod tests {
         assert_eq!(catalog.project, "managed-pro");
         assert_eq!(catalog.tier.as_deref(), Some("paid-tier"));
         assert_eq!(catalog.models, vec!["claude-sonnet-4-5", "gemini-2.5-pro"]);
+        assert!(catalog.remaining_fraction.is_empty());
+        assert!(catalog.model_resets.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn parse_rfc3339_unix_secs_handles_utc_fractional_offsets_and_leap_years() {
+        assert_eq!(parse_rfc3339_unix_secs("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_rfc3339_unix_secs("2026-12-12T15:00:00Z"),
+            Some(1_797_087_600)
+        );
+        assert_eq!(
+            parse_rfc3339_unix_secs("2026-12-12T15:00:00.987654Z"),
+            Some(1_797_087_600)
+        );
+        assert_eq!(
+            parse_rfc3339_unix_secs("2026-12-12T23:00:00+08:00"),
+            Some(1_797_087_600)
+        );
+        assert_eq!(
+            parse_rfc3339_unix_secs("2026-12-12T10:00:00-05:00"),
+            Some(1_797_087_600)
+        );
+        // Leap day 2024-02-29 is valid; 2025-02-29 is invalid.
+        assert_eq!(
+            parse_rfc3339_unix_secs("2024-02-29T12:00:00Z"),
+            Some(1_709_208_000)
+        );
+        assert_eq!(parse_rfc3339_unix_secs("2025-02-29T12:00:00Z"), None);
+        assert_eq!(parse_rfc3339_unix_secs("not-a-timestamp"), None);
+        assert_eq!(parse_rfc3339_unix_secs("2026-13-01T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_unix_secs("2026-12-12T15:00:00"), None);
+    }
+
+    #[tokio::test]
+    async fn discover_catalog_at_parses_quota_info_and_tolerates_missing() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1internal", listener.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = calls.clone();
+
+        let server = tokio::spawn(async move {
+            let steps = [
+                (
+                    "loadCodeAssist",
+                    json!({
+                        "cloudaicompanionProject": {"id": "managed-ultra"},
+                        "paidTier": {"id": "g1-ultra-tier"}
+                    }),
+                ),
+                (
+                    "fetchAvailableModels",
+                    json!({
+                        "models": {
+                            "models/claude-sonnet-4-5": {
+                                "quotaInfo": {
+                                    "remainingFraction": 0.8,
+                                    "resetTime": "2026-12-12T15:00:00Z"
+                                }
+                            },
+                            "gemini-2.5-pro": {
+                                "quotaInfo": {
+                                    "remainingFraction": 1.25,
+                                    "resetTime": "2026-12-12T18:30:00.500Z"
+                                }
+                            },
+                            "gemini-2.5-flash": {
+                                "quota_info": {
+                                    "remaining_fraction": -0.2,
+                                    "reset_time": 1_797_100_000
+                                }
+                            },
+                            "models/gemini-2.0-exp": {}
+                        }
+                    }),
+                ),
+            ];
+            for (method, body) in steps {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                calls_srv.fetch_add(1, Ordering::SeqCst);
+                let mut input = Vec::new();
+                loop {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap();
+                    assert!(n > 0);
+                    input.extend_from_slice(&buf[..n]);
+                    let raw = String::from_utf8_lossy(&input);
+                    if let Some((headers, data)) = raw.split_once("\r\n\r\n") {
+                        let length = headers
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if data.len() >= length {
+                            break;
+                        }
+                    }
+                }
+                let raw = String::from_utf8(input).unwrap();
+                assert!(raw.starts_with(&format!("POST /v1internal:{method} ")));
+                let data = body.to_string();
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",
+                            data.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let catalog = discover_catalog_at(&http, &base, &base, "tok").await.unwrap();
+        assert_eq!(catalog.project, "managed-ultra");
+        assert_eq!(catalog.tier.as_deref(), Some("g1-ultra-tier"));
+        assert_eq!(catalog.remaining_fraction.get("claude-sonnet-4-5"), Some(&0.8));
+        assert_eq!(catalog.remaining_fraction.get("gemini-2.5-pro"), Some(&1.0));
+        assert_eq!(catalog.remaining_fraction.get("gemini-2.5-flash"), Some(&0.0));
+        assert!(!catalog.remaining_fraction.contains_key("gemini-2.0-exp"));
+        assert_eq!(catalog.model_resets.get("claude-sonnet-4-5"), Some(&1_797_087_600));
+        assert_eq!(catalog.model_resets.get("gemini-2.5-pro"), Some(&1_797_100_200));
+        assert_eq!(catalog.model_resets.get("gemini-2.5-flash"), Some(&1_797_100_000));
+        assert!(!catalog.model_resets.contains_key("gemini-2.0-exp"));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         server.await.unwrap();
     }
