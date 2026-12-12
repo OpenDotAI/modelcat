@@ -1025,19 +1025,132 @@ declare const inDesktop: boolean | undefined;
     if (localEl) localEl.textContent = String(localCount);
   }
 
+  function filterConnectionsForSource(items: ExtendedConnectionItem[]): ExtendedConnectionItem[] {
+    return source === 'all'
+      ? items
+      : source === 'cat_platform'
+        ? items.filter(isCatPlatform)
+        : source === 'subscription'
+          ? items.filter(isSubscription)
+          : source === 'api_key'
+            ? items.filter(isApiKey)
+            : items.filter(isLocalOllama);
+  }
+
+  function setBridgeToggleLabel(bridgeBtn: HTMLButtonElement, label: string): void {
+    let labelEl = bridgeBtn.querySelector<HTMLSpanElement>(':scope > .private-bridge-toggle-label');
+    if (!labelEl) {
+      for (const child of Array.from(bridgeBtn.childNodes)) {
+        if (child.nodeType === Node.TEXT_NODE) child.remove();
+      }
+      labelEl = node('span', label);
+      labelEl.className = 'private-bridge-toggle-label';
+      bridgeBtn.append(labelEl);
+      return;
+    }
+    labelEl.textContent = label;
+  }
+
+  function syncBridgeToggleDom(
+    bridgeBtn: HTMLButtonElement,
+    remoteIdRow: HTMLElement | null,
+    enabled: boolean,
+    eligible: boolean,
+    connection: ExtendedConnectionItem
+  ): void {
+    const bridgeOn = Boolean(enabled) && eligible;
+    const bridgeActive = !isCatPlatform(connection) && connection.enabled !== false && bridgeOn;
+    setBridgeToggleLabel(
+      bridgeBtn,
+      bridgeOn ? '已映射' : eligible ? '映射到 CAT' : '不可映射'
+    );
+    bridgeBtn.setAttribute('aria-pressed', String(bridgeOn));
+    bridgeBtn.removeAttribute('title');
+    bridgeBtn.dataset.tooltipAlign = 'end';
+    if (!eligible && !bridgeOn) {
+      bridgeBtn.disabled = true;
+      const tip =
+        connection.private_bridge_ineligible_reason ||
+        '此来源指向防回环受限地址，暂不支持映射到 CAT';
+      bridgeBtn.dataset.tooltip = tip;
+      bridgeBtn.setAttribute('aria-label', '不可映射：' + tip);
+    } else {
+      bridgeBtn.disabled = false;
+      const tip = bridgeOn
+        ? '已映射到你的 CAT 账号，可在其他设备通过下方远程调用 ID 使用，不扣 CAT 余额；点击取消映射'
+        : '将此来源映射到你的 CAT 账号，在其他设备即可调用（仅限本人账号，本机无需开放公网端口，不扣 CAT 余额）';
+      bridgeBtn.dataset.tooltip = tip;
+      bridgeBtn.setAttribute('aria-label', (bridgeOn ? '已映射：' : '映射到 CAT：') + tip);
+    }
+    if (remoteIdRow) {
+      remoteIdRow.hidden = !bridgeActive;
+    }
+  }
+
+  function stripBridgePatchFields(item: ExtendedConnectionItem): Record<string, unknown> {
+    const clone: Record<string, unknown> = { ...item };
+    delete clone.private_bridge_enabled;
+    delete clone.private_bridge_eligible;
+    delete clone.private_bridge_ineligible_reason;
+    delete clone.updated_at;
+    return clone;
+  }
+
+  function tryPatchBridgeOnly(
+    nextOauthMarket: boolean,
+    nextItems: ExtendedConnectionItem[]
+  ): boolean {
+    if (nextOauthMarket !== oauthMarketAllowed) return false;
+    if (!list.firstElementChild) return false;
+    if (connections.length !== nextItems.length || !nextItems.length) return false;
+    for (let i = 0; i < nextItems.length; i += 1) {
+      if (connections[i].id !== nextItems[i].id) return false;
+      if (
+        JSON.stringify(stripBridgePatchFields(connections[i])) !==
+        JSON.stringify(stripBridgePatchFields(nextItems[i]))
+      ) {
+        return false;
+      }
+    }
+    const visibleNext = filterConnectionsForSource(nextItems);
+    const rowMap = new Map<string, HTMLElement>();
+    for (const rowEl of list.querySelectorAll<HTMLElement>(':scope > .connection-row[data-id]')) {
+      const rowId = rowEl.dataset.id;
+      if (rowId) rowMap.set(rowId, rowEl);
+    }
+    if (visibleNext.length !== rowMap.size) return false;
+    for (const conn of visibleNext) {
+      const rowEl = rowMap.get(conn.id);
+      if (!rowEl) return false;
+      if (!isCatPlatform(conn)) {
+        const bridgeBtn = rowEl.querySelector<HTMLButtonElement>('.private-bridge-toggle');
+        if (!bridgeBtn) return false;
+      }
+    }
+    connections = nextItems;
+    for (const conn of visibleNext) {
+      if (isCatPlatform(conn)) continue;
+      const rowEl = rowMap.get(conn.id);
+      if (!rowEl) continue;
+      const bridgeBtn = rowEl.querySelector<HTMLButtonElement>('.private-bridge-toggle');
+      const remoteIdRow = rowEl.querySelector<HTMLElement>('.connection-remote-id-row');
+      if (bridgeBtn) {
+        syncBridgeToggleDom(
+          bridgeBtn,
+          remoteIdRow,
+          Boolean(conn.private_bridge_enabled),
+          conn.private_bridge_eligible !== false,
+          conn
+        );
+      }
+    }
+    return true;
+  }
+
   function renderConnections(): void {
     updateFilterCounts();
     updateToolbarAction();
-    const visible =
-      source === 'all'
-        ? connections
-        : source === 'cat_platform'
-          ? connections.filter(isCatPlatform)
-          : source === 'subscription'
-            ? connections.filter(isSubscription)
-            : source === 'api_key'
-              ? connections.filter(isApiKey)
-              : connections.filter(isLocalOllama);
+    const visible = filterConnectionsForSource(connections);
 
     if (!visible.length) {
       const card = document.createElement('div');
@@ -1217,7 +1330,8 @@ declare const inDesktop: boolean | undefined;
         : connection.models?.length || 0;
       const modelCountLabel = modelCount + ' 模型';
 
-      if (bridgeActive) {
+      let remoteIdRow: HTMLDivElement | null = null;
+      if (!isCatPlatform(connection)) {
         const privateModels = privateBridgeModelNames(connection);
         if (privateModels.length > 0) {
           const primary = privateModels[0];
@@ -1263,10 +1377,11 @@ declare const inDesktop: boolean | undefined;
               confirmChange('复制失败，请手动复制 ' + primary);
             }
           });
-          const copyRow = document.createElement('div');
-          copyRow.className = 'connection-remote-id-row';
-          copyRow.append(copyPill);
-          metaRow.append(copyRow);
+          remoteIdRow = document.createElement('div');
+          remoteIdRow.className = 'connection-remote-id-row';
+          remoteIdRow.hidden = !bridgeActive;
+          remoteIdRow.append(copyPill);
+          metaRow.append(remoteIdRow);
         }
       }
 
@@ -1308,58 +1423,71 @@ declare const inDesktop: boolean | undefined;
       const toolbar = document.createElement('div');
       toolbar.className = 'connection-toolbar';
 
+      const connectionId = connection.id;
+      const latestConnection = (): ExtendedConnectionItem =>
+        connections.find((item) => item.id === connectionId) ?? connection;
+
       if (!isCatPlatform(connection)) {
         const bridgeEligible = connection.private_bridge_eligible !== false;
-        const bridgeOn = Boolean(connection.private_bridge_enabled) && bridgeEligible;
         const bridgeBtn = button(
-          bridgeOn ? '已映射' : bridgeEligible ? '映射到 CAT' : '不可映射',
-          () =>
-            void run(bridgeBtn, feedback, async () => {
-              if (!api?.put) throw new Error('当前客户端不支持远程访问切换');
-              const nextEnabled = !bridgeOn;
-              await api.put('/api/connections/' + connection.id + '/private-bridge', {
-                enabled: nextEnabled,
-              });
-              await refreshAsync();
-              onCatRelayConfigChangedCb?.({ kind: 'bridge' });
-              confirmChange(
-                nextEnabled
-                  ? remoteAccessActive === false
-                    ? connection.label + ' 已保存映射，请先开启远程访问'
-                    : connection.label + ' 已映射到你的 CAT 账号'
-                  : connection.label + ' 已取消映射'
-              );
-            }),
+          '',
+          () => {
+            if (bridgeBtn.dataset.busy === 'true') return;
+            void (async () => {
+              bridgeBtn.dataset.busy = 'true';
+              bridgeBtn.setAttribute('aria-busy', 'true');
+              feedback.textContent = '';
+              try {
+                if (!api?.put) throw new Error('当前客户端不支持远程访问切换');
+                const current = latestConnection();
+                const currentEligible = current.private_bridge_eligible !== false;
+                const currentOn = Boolean(current.private_bridge_enabled) && currentEligible;
+                const nextEnabled = !currentOn;
+                await api.put('/api/connections/' + current.id + '/private-bridge', {
+                  enabled: nextEnabled,
+                });
+                current.private_bridge_enabled = nextEnabled;
+                syncBridgeToggleDom(bridgeBtn, remoteIdRow, nextEnabled, currentEligible, current);
+                signature = JSON.stringify([oauthMarketAllowed, connections]);
+                if (clientConnectDrawer.open) renderClientConnectDrawer();
+                await refreshAsync();
+                onCatRelayConfigChangedCb?.({ kind: 'bridge' });
+                confirmChange(
+                  nextEnabled
+                    ? remoteAccessActive === false
+                      ? current.label + ' 已保存映射，请先开启远程访问'
+                      : current.label + ' 已映射到你的 CAT 账号'
+                    : current.label + ' 已取消映射'
+                );
+              } catch (error) {
+                feedback.textContent = getErrorMessage(error);
+                feedback.hidden = false;
+              } finally {
+                delete bridgeBtn.dataset.busy;
+                bridgeBtn.removeAttribute('aria-busy');
+              }
+            })();
+          },
           'link'
         );
         bridgeBtn.className = 'private-bridge-toggle';
-        bridgeBtn.setAttribute('aria-pressed', String(bridgeOn));
-        bridgeBtn.removeAttribute('title');
-        bridgeBtn.dataset.tooltipAlign = 'end';
-        if (!bridgeEligible && !bridgeOn) {
-          bridgeBtn.disabled = true;
-          const tip =
-            connection.private_bridge_ineligible_reason ||
-            '此来源指向防回环受限地址，暂不支持映射到 CAT';
-          bridgeBtn.dataset.tooltip = tip;
-          bridgeBtn.setAttribute('aria-label', '不可映射：' + tip);
-        } else {
-          const tip = bridgeOn
-            ? '已映射到你的 CAT 账号，可在其他设备通过下方远程调用 ID 使用，不扣 CAT 余额；点击取消映射'
-            : '将此来源映射到你的 CAT 账号，在其他设备即可调用（仅限本人账号，本机无需开放公网端口，不扣 CAT 余额）';
-          bridgeBtn.dataset.tooltip = tip;
-          bridgeBtn.setAttribute('aria-label', (bridgeOn ? '已映射：' : '映射到 CAT：') + tip);
-        }
+        syncBridgeToggleDom(
+          bridgeBtn,
+          remoteIdRow,
+          Boolean(connection.private_bridge_enabled),
+          bridgeEligible,
+          connection
+        );
         toolbar.append(bridgeBtn);
       }
 
       const testBtn = button(isTesting ? '测试中…' : '测试连接', () => {
-        void runConnectionTest(connection, testBtn);
+        void runConnectionTest(latestConnection(), testBtn);
       });
       testBtn.disabled = isTesting;
       testBtn.className = 'connection-test-btn';
 
-      const editBtn = button('编辑', () => openForm(connection, editBtn));
+      const editBtn = button('编辑', () => openForm(latestConnection(), editBtn));
       editBtn.className = 'connection-edit-btn';
 
       const checkBtn = button(
@@ -1367,20 +1495,21 @@ declare const inDesktop: boolean | undefined;
         () =>
           void run(checkBtn, feedback, async () => {
             if (!api) return;
-            checking.add(connection.id);
+            const current = latestConnection();
+            checking.add(current.id);
             renderConnections();
             try {
-              await api('/api/connections/' + connection.id + '/check', {});
-              if (isCatPlatform(connection)) {
-                catLastRefreshAt.set(connection.id, Date.now());
+              await api('/api/connections/' + current.id + '/check', {});
+              if (isCatPlatform(current)) {
+                catLastRefreshAt.set(current.id, Date.now());
               }
-              if (isCatPlatform(connection) && connection.enabled !== false) {
-                void ensureCatAccountSummary(connection.id, true);
+              if (isCatPlatform(current) && current.enabled !== false) {
+                void ensureCatAccountSummary(current.id, true);
               }
               await refreshAsync();
-              confirmChange(connection.label + ' 模型列表已刷新');
+              confirmChange(current.label + ' 模型列表已刷新');
             } finally {
-              checking.delete(connection.id);
+              checking.delete(current.id);
               renderConnections();
             }
           }),
@@ -1394,23 +1523,24 @@ declare const inDesktop: boolean | undefined;
       const removeBtn = button(
         '',
         () => {
+          const current = latestConnection();
           const dialog = requireById<HTMLDialogElement>('remove-connection');
           requireById('remove-description').textContent =
-            '将移除「' + connection.label + '」及其保存在本机凭据库中的凭据。';
+            '将移除「' + current.label + '」及其保存在本机凭据库中的凭据。';
           dialog.returnValue = '';
           dialog.onclose = () => {
             if (dialog.returnValue !== 'remove') return;
             void run(removeBtn, feedback, async () => {
               if (!api) return;
-              await api('/api/connections/' + connection.id + '/remove', {});
-              testResults.delete(connection.id);
+              await api('/api/connections/' + current.id + '/remove', {});
+              testResults.delete(current.id);
               catSummarySeq++;
-              catAccountSummaries.delete(connection.id);
-              catLastRefreshAt.delete(connection.id);
-              catAutoRefreshing.delete(connection.id);
-              clearRenderedCatSummaryPills(connection.id);
+              catAccountSummaries.delete(current.id);
+              catLastRefreshAt.delete(current.id);
+              catAutoRefreshing.delete(current.id);
+              clearRenderedCatSummaryPills(current.id);
               await refreshAsync();
-              confirmChange('已移除 ' + connection.label);
+              confirmChange('已移除 ' + current.label);
             });
           };
           dialog.showModal();
@@ -1426,7 +1556,7 @@ declare const inDesktop: boolean | undefined;
         const reauthBtn = button(
           '',
           () => {
-            openForm(connection, reauthBtn);
+            openForm(latestConnection(), reauthBtn);
             if (!claudeAttempt) void authorizeClaude(true);
           },
           'key'
@@ -1441,9 +1571,10 @@ declare const inDesktop: boolean | undefined;
           () =>
             void run(renewBtn, feedback, async () => {
               if (!api) return;
-              await api('/api/connections/' + connection.id + '/refresh', {});
+              const current = latestConnection();
+              await api('/api/connections/' + current.id + '/refresh', {});
               await refreshAsync();
-              confirmChange(connection.label + ' 令牌已刷新');
+              confirmChange(current.label + ' 令牌已刷新');
             }),
           'key'
         );
@@ -5639,11 +5770,17 @@ declare const inDesktop: boolean | undefined;
       const nextOauthMarket = Boolean(opts?.oauthMarketAllowed);
       const next = JSON.stringify([nextOauthMarket, items]);
       if (next !== signature) {
-        oauthMarketAllowed = nextOauthMarket;
-        connections = items as ExtendedConnectionItem[];
-        renderConnections();
-        if (clientConnectDrawer.open) renderClientConnectDrawer();
-        signature = next;
+        const nextItems = items as ExtendedConnectionItem[];
+        if (tryPatchBridgeOnly(nextOauthMarket, nextItems)) {
+          if (clientConnectDrawer.open) renderClientConnectDrawer();
+          signature = next;
+        } else {
+          oauthMarketAllowed = nextOauthMarket;
+          connections = nextItems;
+          renderConnections();
+          if (clientConnectDrawer.open) renderClientConnectDrawer();
+          signature = next;
+        }
       }
       latest = records as ExtendedRequestRecord[];
       updateModelResults();

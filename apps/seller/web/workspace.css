@@ -8796,7 +8796,7 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     display: flex;
     flex-direction: row;
     flex-wrap: wrap;
-    align-items: center;
+    align-items: flex-start;
     gap: 8px 12px;
     padding: 12px 16px;
     background: transparent;
@@ -8965,6 +8965,10 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     display: flex;
     align-items: center;
     min-width: 0;
+    margin-top: 4px;
+}
+.connection-remote-id-row[hidden] {
+    display: none;
 }
 .connection-meta-line .meta-chip-private-copy {
     position: relative;
@@ -9044,6 +9048,7 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
 .connection-toolbar {
     flex: none;
     margin-inline-start: auto;
+    margin-top: 4px;
     display: inline-flex;
     align-items: center;
     flex-wrap: nowrap;
@@ -9107,7 +9112,7 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
 @container (max-width: 620px) {
     .connection-head {
         flex-direction: row;
-        align-items: center;
+        align-items: flex-start;
         gap: 10px;
     }
     .connection-toolbar {
@@ -9145,6 +9150,7 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     .connection-row .connection-toolbar {
         width: 100%;
         margin-inline-start: 0;
+        margin-top: 0;
         justify-content: flex-end;
         flex-wrap: wrap;
         padding-top: 8px;
