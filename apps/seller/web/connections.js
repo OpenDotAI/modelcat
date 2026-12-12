@@ -415,6 +415,15 @@
     }
     return model?.name || model?.model || "";
   }
+  function tokenizeModelQuery(raw) {
+    const trimmed = String(raw || "").trim().toLowerCase();
+    return trimmed ? trimmed.split(/\s+/).filter(Boolean) : [];
+  }
+  function matchesModelTokens(tokens, ...fields) {
+    if (!tokens.length) return true;
+    const haystack = fields.filter(Boolean).join(" ").toLowerCase();
+    return tokens.every((token) => haystack.includes(token));
+  }
   function formatCatWireLabel(wire) {
     const map = {
       responses: "Responses",
@@ -1170,14 +1179,25 @@
       }
     });
     let openModelList = "";
+    const expandedModelQueries = /* @__PURE__ */ new Map();
     function setModelList(btn, open) {
       const controlsId = btn.getAttribute("aria-controls");
       if (!controlsId) return;
       const panel = document.getElementById(controlsId);
       if (!panel) return;
+      const row = btn.closest(".connection-row");
       btn.setAttribute("aria-expanded", String(open));
-      const modelBtn = btn.closest(".connection-row")?.querySelector(".connection-models-btn");
+      const modelBtn = row?.querySelector(".connection-models-btn");
       if (modelBtn) modelBtn.setAttribute("aria-expanded", String(open));
+      if (!open) {
+        const rowId = row?.dataset.id;
+        if (rowId) expandedModelQueries.delete(rowId);
+        const searchInput = panel.querySelector(".connection-expanded-search");
+        if (searchInput && searchInput.value !== "") {
+          searchInput.value = "";
+          searchInput.dispatchEvent(new Event("input"));
+        }
+      }
       panel.hidden = !open;
       panel.inert = !open;
     }
@@ -2016,9 +2036,18 @@
         const diagBox = renderDiagnosticsBox(connection);
         const content = document.createElement("div");
         content.className = "connection-expanded";
+        const expandedHead = document.createElement("div");
+        expandedHead.className = "connection-expanded-head";
+        const titleGroup = document.createElement("div");
+        titleGroup.className = "connection-expanded-title-group";
         const titleEl = node("h4", "可用模型");
         titleEl.className = "model-list-title";
-        content.append(titleEl);
+        const matchBadge = node("span", "");
+        matchBadge.className = "connection-expanded-match-count";
+        matchBadge.hidden = true;
+        titleGroup.append(titleEl, matchBadge);
+        expandedHead.append(titleGroup);
+        content.append(expandedHead);
         const createModelEntry = (model) => {
           const entry = document.createElement("li");
           const info = document.createElement("span");
@@ -2068,15 +2097,92 @@
           entry.append(info, useModel);
           return entry;
         };
+        const renderExpandedModelsList = (modelsToRender) => {
+          const modelsList = document.createElement("ul");
+          modelsList.className = "connection-models-list";
+          const rowEntries = [];
+          for (const model of modelsToRender) {
+            const entryEl = createModelEntry(model);
+            rowEntries.push({
+              el: entryEl,
+              displayName: displayModelName(connection, model),
+              rawId: model.id || "",
+              rawName: model.name || "",
+              rawModel: model.model || ""
+            });
+            modelsList.append(entryEl);
+          }
+          if (modelsToRender.length > 10) {
+            const emptyRow = node("li", "未找到匹配的模型");
+            emptyRow.className = "connection-models-empty";
+            emptyRow.hidden = true;
+            modelsList.append(emptyRow);
+            const searchInput = document.createElement("input");
+            searchInput.type = "search";
+            searchInput.className = "connection-expanded-search";
+            searchInput.placeholder = "搜索模型…";
+            searchInput.setAttribute("aria-label", "搜索 " + connection.label + " 可用模型");
+            searchInput.autocomplete = "off";
+            searchInput.autocapitalize = "none";
+            searchInput.setAttribute("autocorrect", "off");
+            searchInput.spellcheck = false;
+            searchInput.value = openModelList === connection.id ? expandedModelQueries.get(connection.id) || "" : "";
+            const applyFilter = () => {
+              const rawQuery = searchInput.value;
+              if (rawQuery) expandedModelQueries.set(connection.id, rawQuery);
+              else expandedModelQueries.delete(connection.id);
+              const tokens = tokenizeModelQuery(rawQuery);
+              let matchedCount = 0;
+              for (const item of rowEntries) {
+                const matched = matchesModelTokens(
+                  tokens,
+                  item.displayName,
+                  item.rawId,
+                  item.rawName,
+                  item.rawModel
+                );
+                item.el.hidden = !matched;
+                if (matched) {
+                  matchedCount++;
+                  if (matchedCount === 1) item.el.dataset.firstVisible = "true";
+                  else delete item.el.dataset.firstVisible;
+                } else {
+                  delete item.el.dataset.firstVisible;
+                }
+              }
+              if (tokens.length) {
+                matchBadge.textContent = "匹配 " + matchedCount + " / " + modelsToRender.length;
+                matchBadge.hidden = false;
+              } else {
+                matchBadge.textContent = "";
+                matchBadge.hidden = true;
+              }
+              emptyRow.hidden = matchedCount > 0;
+            };
+            searchInput.addEventListener("input", applyFilter);
+            searchInput.addEventListener("search", applyFilter);
+            searchInput.addEventListener("keydown", (event) => {
+              if (event.isComposing || event.keyCode === 229) return;
+              if (event.key === "Escape" && searchInput.value !== "") {
+                event.preventDefault();
+                event.stopPropagation();
+                searchInput.value = "";
+                applyFilter();
+              }
+            });
+            expandedHead.append(searchInput);
+            applyFilter();
+          } else if (rowEntries.length > 0) {
+            rowEntries[0].el.dataset.firstVisible = "true";
+          }
+          content.append(modelsList);
+        };
         if (isCatPlatform(connection)) {
           const onlineModels = displayModels;
           if (onlineModels.length === 0) {
             const emptyNote = document.createElement("div");
             emptyNote.className = "cat-models-empty-note";
-            const emptyText = node(
-              "span",
-              "暂无可用的 CAT 模型"
-            );
+            const emptyText = node("span", "暂无可用的 CAT 模型");
             const gateway = safeHttpOrigin(
               connection.base || catRelayConfig?.effective_gateway_url,
               DEFAULT_CAT_GATEWAY_URL
@@ -2089,20 +2195,10 @@
             emptyNote.append(emptyText, consoleLink);
             content.append(emptyNote);
           } else {
-            const modelsList = document.createElement("ul");
-            modelsList.className = "connection-models-list";
-            for (const model of onlineModels) {
-              modelsList.append(createModelEntry(model));
-            }
-            content.append(modelsList);
+            renderExpandedModelsList(onlineModels);
           }
         } else {
-          const modelsList = document.createElement("ul");
-          modelsList.className = "connection-models-list";
-          for (const model of connection.models || []) {
-            modelsList.append(createModelEntry(model));
-          }
-          content.append(modelsList);
+          renderExpandedModelsList(connection.models || []);
         }
         panel.append(content);
         if (diagBox) row.append(header, diagBox, panel);
@@ -3913,6 +4009,118 @@
       const focusEl = focusSelector && activePanel?.querySelector(focusSelector) || activePanel?.querySelector(".connection-type-card");
       focusDrawerField(focusEl ?? null);
     }
+    const detectedModelsBox = requireById("detected-models");
+    const detectedCount = requireById("detected-count");
+    const detectedModelsSearchWrap = requireById("detected-models-search-wrap");
+    const detectedModelsSearch = requireById("detected-models-search");
+    const detectedList = requireById("detected-list");
+    let detectedModelEntries = [];
+    let detectedSearchSuppressNextCancel = false;
+    const detectedCopyTimers = /* @__PURE__ */ new WeakMap();
+    function renderDetectedModels() {
+      const total = detectedModelEntries.length;
+      if (!total) {
+        detectedModelsBox.hidden = true;
+        detectedModelsSearchWrap.hidden = true;
+        detectedCount.textContent = "";
+        detectedList.replaceChildren();
+        return;
+      }
+      const tokens = tokenizeModelQuery(detectedModelsSearch.value);
+      const filtered = tokens.length ? detectedModelEntries.filter(
+        (entry) => matchesModelTokens(tokens, entry.displayName, entry.rawId, entry.rawName, entry.rawModel)
+      ) : detectedModelEntries;
+      detectedCount.textContent = tokens.length ? "(匹配 " + filtered.length + " / " + total + ")" : "(" + total + ")";
+      if (!filtered.length) {
+        const empty = node("li", "未找到匹配的模型");
+        empty.className = "detected-models-empty";
+        detectedList.replaceChildren(empty);
+        return;
+      }
+      const frag = document.createDocumentFragment();
+      for (const entry of filtered) {
+        const row = document.createElement("li");
+        row.className = "detected-model-row";
+        const nameEl = node("span", entry.displayName);
+        nameEl.className = "detected-model-name";
+        nameEl.title = entry.displayName;
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "quiet-button icon-button detected-model-copy";
+        copyBtn.title = "复制模型 ID";
+        copyBtn.setAttribute("aria-label", "复制模型 ID " + entry.displayName);
+        window.modelcatVisuals?.setIcon(copyBtn, "copy");
+        copyBtn.addEventListener("click", (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          void (async () => {
+            const copied = await copyTextWithFallback(entry.displayName);
+            if (!copied) {
+              confirmChange("复制失败，请手动复制 " + entry.displayName);
+              return;
+            }
+            const prevTimer = detectedCopyTimers.get(copyBtn);
+            if (prevTimer) window.clearTimeout(prevTimer);
+            copyBtn.dataset.copied = "true";
+            copyBtn.title = "已复制";
+            window.modelcatVisuals?.setIcon(copyBtn, "check");
+            confirmChange("已复制模型 ID");
+            const timer = window.setTimeout(() => {
+              if (!copyBtn.isConnected) return;
+              delete copyBtn.dataset.copied;
+              copyBtn.title = "复制模型 ID";
+              window.modelcatVisuals?.setIcon(copyBtn, "copy");
+            }, 1600);
+            detectedCopyTimers.set(copyBtn, timer);
+          })();
+        });
+        row.append(nameEl, copyBtn);
+        frag.append(row);
+      }
+      detectedList.replaceChildren(frag);
+    }
+    function resetDetectedModels() {
+      detectedModelEntries = [];
+      detectedSearchSuppressNextCancel = false;
+      detectedModelsSearch.value = "";
+      detectedModelsSearchWrap.hidden = true;
+      detectedModelsBox.hidden = true;
+      detectedCount.textContent = "";
+      detectedList.replaceChildren();
+    }
+    function populateDetectedModels(connection, detectedModels) {
+      resetDetectedModels();
+      if (!detectedModels.length) return;
+      detectedModelEntries = detectedModels.map((m) => ({
+        displayName: displayModelName(connection, m),
+        rawId: m.id || "",
+        rawName: m.name || "",
+        rawModel: m.model || ""
+      }));
+      detectedModelsSearchWrap.hidden = detectedModelEntries.length <= 6;
+      detectedModelsBox.hidden = false;
+      renderDetectedModels();
+    }
+    detectedModelsSearch.addEventListener("input", () => renderDetectedModels());
+    detectedModelsSearch.addEventListener("search", () => renderDetectedModels());
+    detectedModelsSearch.addEventListener("keydown", (event) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === "Enter") {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+      if (event.key === "Escape" && detectedModelsSearch.value !== "") {
+        detectedSearchSuppressNextCancel = true;
+        window.setTimeout(() => {
+          detectedSearchSuppressNextCancel = false;
+        }, 0);
+        event.preventDefault();
+        event.stopPropagation();
+        detectedModelsSearch.value = "";
+        renderDetectedModels();
+      }
+    });
     function openTypePicker(trigger = null, group = "root") {
       cancelActiveOAuth();
       editing = "";
@@ -3923,7 +4131,7 @@
       if (typePicker) typePicker.hidden = false;
       if (backToPickerBtn) backToPickerBtn.hidden = true;
       form.hidden = true;
-      requireById("detected-models").hidden = true;
+      resetDetectedModels();
       showPickerView(group);
     }
     function openAdd(category = "cat_platform", trigger = null, fromPicker = false) {
@@ -3947,7 +4155,7 @@
       form.reset();
       if (typePicker) typePicker.hidden = true;
       if (backToPickerBtn) backToPickerBtn.hidden = !pickerReturnGroup;
-      requireById("detected-models").hidden = true;
+      resetDetectedModels();
       enabledInput.checked = true;
       openWizard(trigger || addConnectionBtn);
       let initialFocus = labelInput;
@@ -4075,13 +4283,7 @@
         Boolean(connection.has_cat_relay_key)
       );
       const detectedModels = visibleConnectionModels(connection);
-      requireById("detected-models").hidden = !detectedModels.length;
-      if (detectedModels.length) {
-        requireById("detected-count").textContent = "(" + detectedModels.length + ")";
-        requireById("detected-list").replaceChildren(
-          ...detectedModels.map((m) => node("li", displayModelName(connection, m)))
-        );
-      }
+      populateDetectedModels(connection, detectedModels);
       wizardTitle.textContent = "编辑 " + connection.label;
       window.modelcatVisuals?.setIcon(wizardTitle, protocolInfo(connection).icon);
       updateProtocol();
@@ -4189,6 +4391,21 @@
         afterClose: finishTrial
       }
     );
+    wizard.addEventListener(
+      "cancel",
+      (event) => {
+        if (detectedSearchSuppressNextCancel || document.activeElement === detectedModelsSearch && detectedModelsSearch.value !== "") {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          detectedSearchSuppressNextCancel = false;
+          if (detectedModelsSearch.value !== "") {
+            detectedModelsSearch.value = "";
+            renderDetectedModels();
+          }
+        }
+      },
+      true
+    );
     const connectionPanel = createDrawer(
       wizard,
       requireById("connection-cancel"),
@@ -4197,6 +4414,7 @@
           formSessionSeq++;
           cancelWaitSave();
           cancelActiveOAuth();
+          resetDetectedModels();
           showKey(false);
           syncKeyToggle();
           showAgyCallback(false);
@@ -4220,6 +4438,7 @@
       drawerCatQuickSave.disabled = false;
       baseInput.readOnly = false;
       form.reset();
+      resetDetectedModels();
       syncKeyToggle();
       syncDrawerCatQuickKeyToggle();
       editing = "";

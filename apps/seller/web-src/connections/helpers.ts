@@ -570,6 +570,20 @@ export function displayModelName(
   return model?.name || model?.model || '';
 }
 
+export function tokenizeModelQuery(raw: string | null | undefined): string[] {
+  const trimmed = String(raw || '').trim().toLowerCase();
+  return trimmed ? trimmed.split(/\s+/).filter(Boolean) : [];
+}
+
+export function matchesModelTokens(
+  tokens: readonly string[],
+  ...fields: Array<string | null | undefined>
+): boolean {
+  if (!tokens.length) return true;
+  const haystack = fields.filter(Boolean).join(' ').toLowerCase();
+  return tokens.every((token) => haystack.includes(token));
+}
+
 export function formatCatWireLabel(wire: string | null | undefined): string {
   const map: Readonly<Record<string, string>> = {
     responses: 'Responses',
