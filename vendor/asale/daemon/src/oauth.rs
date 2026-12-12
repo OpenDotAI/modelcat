@@ -827,10 +827,12 @@ mod tests {
             (url.host_str() == Some(ISSUER)).then(|| proxy_address.clone())
         });
         let browser = reqwest::Client::builder().no_proxy().proxy(browser_proxy)
+            .pool_max_idle_per_host(0)
             .timeout(std::time::Duration::from_secs(3)).build().unwrap();
         let node = reqwest::Client::builder().no_proxy()
             .proxy(reqwest::Proxy::all(format!("http://{address}")).unwrap())
             .redirect(reqwest::redirect::Policy::none())
+            .pool_max_idle_per_host(0)
             .timeout(std::time::Duration::from_secs(3)).build().unwrap();
         let (authorize, pending) = begin(&provider).await.unwrap();
         let redirect = reqwest::Url::parse(&authorize).unwrap().query_pairs()
