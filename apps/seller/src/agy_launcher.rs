@@ -562,10 +562,16 @@ pub(crate) fn build_launch_plan_with_options(
     let mut masked_env = env.clone();
     masked_env.insert("GEMINI_API_KEY".to_string(), "••••".to_string());
 
-    let mut argv = Vec::with_capacity(3 + extra_args.len());
+    let mut argv = Vec::with_capacity(
+        3 + usize::from(effective_model.is_some()) * 2 + extra_args.len(),
+    );
     argv.push("agy".to_string());
     argv.push("--settings".to_string());
     argv.push(settings_json.clone());
+    if let Some(ref m) = effective_model {
+        argv.push("--model".to_string());
+        argv.push(m.clone());
+    }
     argv.extend(extra_args.iter().cloned());
 
     let shell_command = format_plan_shell_command(validated.project_dir, &env, &argv);
@@ -1563,7 +1569,12 @@ fn format_plan_shell_command(
 fn format_exec_argv(argv: &[String]) -> String {
     if argv.len() >= 3 && argv[0] == "agy" && argv[1] == "--settings" {
         let mut out = format!("agy --settings {}", posix_shell_quote(&argv[2]));
-        for arg in &argv[3..] {
+        let mut idx = 3;
+        if argv.len() >= 5 && argv[3] == "--model" {
+            out.push_str(&format!(" --model {}", posix_shell_quote(&argv[4])));
+            idx = 5;
+        }
+        for arg in &argv[idx..] {
             out.push(' ');
             out.push_str(&posix_shell_quote(arg));
         }
@@ -1814,6 +1825,8 @@ mod tests {
                 "agy",
                 "--settings",
                 r#"{"modelProvider":"gemini","model":"gemini-2.5-pro"}"#,
+                "--model",
+                "gemini-2.5-pro",
                 "--prompt",
                 "hello 'world'",
             ]
@@ -1831,9 +1844,9 @@ mod tests {
         assert!(plan
             .shell_command
             .contains("GOOGLE_GEMINI_BASE_URL='http://127.0.0.1:19701'"));
-        assert!(plan
-            .shell_command
-            .contains(r#"agy --settings '{"modelProvider":"gemini","model":"gemini-2.5-pro"}'"#));
+        assert!(plan.shell_command.contains(
+            r#"agy --settings '{"modelProvider":"gemini","model":"gemini-2.5-pro"}' --model 'gemini-2.5-pro'"#
+        ));
         assert!(plan
             .shell_command
             .ends_with(" '--prompt' 'hello '\\''world'\\'''"));
@@ -1858,7 +1871,80 @@ mod tests {
             .unwrap();
             assert_eq!(plan.base_url, "https://gateway.example.com");
             assert_eq!(plan.settings_json, r#"{"modelProvider":"gemini"}"#);
+            assert_eq!(
+                plan.argv,
+                vec!["agy", "--settings", r#"{"modelProvider":"gemini"}"#]
+            );
+            assert!(!plan.argv.iter().any(|a| a == "--model"));
+            assert!(!plan.shell_command.contains("--model"));
+            assert!(!plan.display_command.contains("--model"));
         }
+    }
+
+    #[test]
+    fn build_launch_plan_passes_model_cli_flag_when_selected_and_omits_when_none() {
+        let root = TempDirGuard::new("agy-plan-model-flag");
+
+        let bare = build_launch_plan(
+            root.path(),
+            "http://127.0.0.1:19701",
+            "sk-agy-flag",
+            Some("gemini-4-neon"),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            bare.argv,
+            vec![
+                "agy",
+                "--settings",
+                r#"{"modelProvider":"gemini","model":"gemini-4-neon"}"#,
+                "--model",
+                "gemini-4-neon",
+            ]
+        );
+        assert!(bare.shell_command.ends_with(
+            r#" agy --settings '{"modelProvider":"gemini","model":"gemini-4-neon"}' --model 'gemini-4-neon'"#
+        ));
+        assert!(bare.display_command.ends_with(
+            r#" agy --settings '{"modelProvider":"gemini","model":"gemini-4-neon"}' --model 'gemini-4-neon'"#
+        ));
+
+        let scoped = build_launch_plan(
+            root.path(),
+            "http://127.0.0.1:19701",
+            "sk-agy-flag",
+            Some("my/gemini-4-neon"),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(scoped.base_url, "http://127.0.0.1:19701/r/my");
+        assert_eq!(
+            scoped.argv,
+            vec![
+                "agy",
+                "--settings",
+                r#"{"modelProvider":"gemini","model":"gemini-4-neon"}"#,
+                "--model",
+                "gemini-4-neon",
+            ]
+        );
+        assert!(!scoped.shell_command.contains("--model 'my/"));
+
+        let none_plan = build_launch_plan(
+            root.path(),
+            "http://127.0.0.1:19701",
+            "sk-agy-flag",
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            none_plan.argv,
+            vec!["agy", "--settings", r#"{"modelProvider":"gemini"}"#]
+        );
+        assert!(!none_plan.shell_command.contains("--model"));
+        assert!(!none_plan.display_command.contains("--model"));
     }
 
     #[test]
@@ -1972,7 +2058,7 @@ mod tests {
         assert!(content.contains("(sleep 3 && rm -f -- \"$0\") >/dev/null 2>&1 &\n"));
         assert!(!content.contains("\nrm -f -- \"$0\"\n"));
         assert!(content.contains(
-            "exec agy --settings '{\"modelProvider\":\"gemini\",\"model\":\"gemini-2.5-pro\"}' '--verbose'\n"
+            "exec agy --settings '{\"modelProvider\":\"gemini\",\"model\":\"gemini-2.5-pro\"}' --model 'gemini-2.5-pro' '--verbose'\n"
         ));
 
         // Confirm generated script has valid POSIX /bin/sh syntax.
@@ -2173,11 +2259,13 @@ mod tests {
         assert!(captured.contains(&format!("PWD={}\n", canonical_project.display())));
         assert!(captured.contains(&format!("KEY={secret}\n")));
         assert!(captured.contains("URL=http://127.0.0.1:19701\n"));
-        assert!(captured.contains("ARGC=4\n"));
+        assert!(captured.contains("ARGC=6\n"));
         assert!(captured.contains("ARG=--settings\n"));
         assert!(
             captured.contains("ARG={\"modelProvider\":\"gemini\",\"model\":\"gemini-2.5-pro\"}\n")
         );
+        assert!(captured.contains("ARG=--model\n"));
+        assert!(captured.contains("ARG=gemini-2.5-pro\n"));
         assert!(captured.contains("ARG=--prompt\n"));
         assert!(captured.contains("ARG=hello 'world'\n"));
     }
@@ -2821,6 +2909,10 @@ mod tests {
             Some("http://127.0.0.1:19701/r/auto")
         );
         assert!(agy_auto.settings_json.contains(r#""model":"gemini-2.5-pro""#));
+        assert_eq!(
+            agy_auto.argv.windows(2).find(|w| w[0] == "--model"),
+            Some(&["--model".to_string(), "gemini-2.5-pro".to_string()][..])
+        );
 
         // Legacy `pool/` and `connection/` stay untouched even when `cross_pool_auto == true`.
         assert_eq!(
@@ -2999,6 +3091,21 @@ mod tests {
             assert!(agy
                 .settings_json
                 .contains(&format!(r#""model":"{expected_bare}""#)));
+            assert_eq!(
+                agy.argv
+                    .windows(2)
+                    .find(|w| w[0] == "--model")
+                    .map(|w| w[1].as_str()),
+                Some(expected_bare),
+                "agy --model must be bare model slug for {model}: {:?}",
+                agy.argv
+            );
+            assert!(agy
+                .shell_command
+                .contains(&format!("--model '{expected_bare}'")));
+            assert!(agy
+                .display_command
+                .contains(&format!("--model '{expected_bare}'")));
         }
     }
 

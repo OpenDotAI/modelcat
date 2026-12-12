@@ -1782,6 +1782,8 @@ async fn t9_agy_launcher_command_construction_and_zero_config_mutation() {
             "agy".to_string(),
             "--settings".to_string(),
             plan.settings_json.clone(),
+            "--model".to_string(),
+            "gemini-2.5-pro".to_string(),
             "--verbose".to_string()
         ]
     );
