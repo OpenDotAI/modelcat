@@ -2032,7 +2032,7 @@
         verificationFailed = true;
         const message = String(error);
         feedback.textContent = message;
-        if (/拒绝了此 API Key|API Key 格式无效/.test(message)) key.setAttribute("aria-invalid", "true");
+        if (/拒绝了此 API Key|API Key 格式无效|API Key 验证失败/.test(message)) key.setAttribute("aria-invalid", "true");
       } finally {
         verifying = false;
         key.readOnly = false;

@@ -2033,13 +2033,18 @@ async function refresh() {
     refreshController?.abort();
     const controller = new AbortController();
     refreshController = controller;
-    const timeout = setTimeout(() => controller.abort(), 8000);
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+        timedOut = true;
+        controller.abort(new DOMException('The operation timed out.', 'TimeoutError'));
+    }, 8000);
     let s;
     try {
         s = await api('/api/status', undefined, controller.signal);
     } catch (error) {
         clearTimeout(timeout);
-        if (seq !== refreshSeq || controller.signal.aborted) return;
+        if (refreshController === controller) refreshController = null;
+        if (seq !== refreshSeq || (controller.signal.aborted && !timedOut)) return;
         nodeSnapshot = null;
         activeRequests = null;
         recentRequestCount = 0;
@@ -2051,8 +2056,8 @@ async function refresh() {
         throw error;
     }
     clearTimeout(timeout);
-    if (seq !== refreshSeq || controller.signal.aborted) return;
     if (refreshController === controller) refreshController = null;
+    if (seq !== refreshSeq || controller.signal.aborted) return;
     config = s.config;
     nodeSnapshot = s;
     if (activeRequests == null) {
@@ -4504,10 +4509,11 @@ $('#cat-node-binding-confirm')?.addEventListener('click', async () => {
         await refresh();
         await loadCatRelaySettings(true);
     } catch (error) {
+        const msg = String(error?.message || '');
         setCatNodeBindingPreview(
-            error.message.includes('drain active requests')
+            (msg.includes('drain active requests') || msg.includes('等待当前请求完成'))
                 ? '请等待当前进行中的请求完成后再重新绑定。'
-                : ('绑定失败：' + (error.message || '请核对绑定配置后重试。')),
+                : ('绑定失败：' + (msg || '请核对绑定配置后重试。')),
             'error'
         );
     } finally {

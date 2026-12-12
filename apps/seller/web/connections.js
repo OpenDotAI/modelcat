@@ -3884,6 +3884,7 @@
       cancelWaitSave();
       savingConnection = false;
       formSessionSeq++;
+      drawerCatQuickSave.disabled = false;
       wizardTrigger = trigger;
       requireById("connection-saved").hidden = true;
       agySecretHint.hidden = true;
@@ -4216,6 +4217,7 @@
     function finishForm(restoreFocus) {
       const origin = wizardTrigger?.isConnected ? wizardTrigger : rowSummary(editing) || addConnectionBtn;
       savingConnection = false;
+      drawerCatQuickSave.disabled = false;
       baseInput.readOnly = false;
       form.reset();
       syncKeyToggle();

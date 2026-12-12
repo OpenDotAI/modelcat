@@ -3879,6 +3879,7 @@ declare const inDesktop: boolean | undefined;
     cancelWaitSave();
     savingConnection = false;
     formSessionSeq++;
+    drawerCatQuickSave.disabled = false;
     wizardTrigger = trigger;
     requireById('connection-saved').hidden = true;
     agySecretHint.hidden = true;
@@ -4272,6 +4273,7 @@ declare const inDesktop: boolean | undefined;
       ? wizardTrigger
       : rowSummary(editing) || addConnectionBtn;
     savingConnection = false;
+    drawerCatQuickSave.disabled = false;
     baseInput.readOnly = false;
     form.reset();
     syncKeyToggle();
