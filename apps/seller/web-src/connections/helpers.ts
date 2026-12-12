@@ -644,6 +644,32 @@ export function formatPlanLabel(plan: string | null | undefined): string {
   return map[raw.toLowerCase()] || raw.charAt(0).toUpperCase() + raw.slice(1);
 }
 
+export function formatAntigravityTier(tier: string | null | undefined): string {
+  const raw = String(tier || '').trim();
+  if (!raw) return '';
+  const lower = raw.toLowerCase();
+  if (
+    lower === 'g1-ultra-tier' ||
+    lower === 'ultra' ||
+    (lower.includes('ultra') && lower.endsWith('-tier'))
+  ) {
+    return 'Google AI Ultra';
+  }
+  if (lower === 'g1-pro-tier' || lower === 'pro-tier' || lower === 'pro') {
+    return 'Google AI Pro';
+  }
+  if (lower === 'free-tier' || lower === 'legacy-tier') {
+    return 'Free';
+  }
+  if (lower === 'standard-tier') {
+    return 'Standard';
+  }
+  if (lower === 'enterprise-tier') {
+    return 'Enterprise';
+  }
+  return raw;
+}
+
 export function formatCatRegion(region: string | null | undefined): string {
   const key = String(region || '').trim().toLowerCase();
   if (!key) return '';

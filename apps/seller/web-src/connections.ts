@@ -60,6 +60,7 @@ import {
   copyTextWithFallback,
   displayModelName,
   duration,
+  formatAntigravityTier,
   formatCatBalanceAmount,
   formatCatModelPriceTag,
   formatCatRegion,
@@ -2810,7 +2811,8 @@ declare const inDesktop: boolean | undefined;
     const rows: Array<[string, string]> = [];
     if (meta.email) rows.push(['Google 账号', meta.email]);
     if (meta.project) rows.push(['托管项目', meta.project]);
-    if (meta.tier) rows.push(['订阅层级', meta.tier]);
+    const formattedTier = formatAntigravityTier(meta.tier);
+    if (formattedTier) rows.push(['订阅层级', formattedTier]);
     if (meta.expires_at) rows.push(['令牌过期', formatTimestamp(meta.expires_at)]);
     agyMetaBox.replaceChildren(
       ...rows.map(([k, v]) => {

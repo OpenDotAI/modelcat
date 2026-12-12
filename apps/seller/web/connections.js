@@ -477,6 +477,27 @@
     };
     return map[raw.toLowerCase()] || raw.charAt(0).toUpperCase() + raw.slice(1);
   }
+  function formatAntigravityTier(tier) {
+    const raw = String(tier || "").trim();
+    if (!raw) return "";
+    const lower = raw.toLowerCase();
+    if (lower === "g1-ultra-tier" || lower === "ultra" || lower.includes("ultra") && lower.endsWith("-tier")) {
+      return "Google AI Ultra";
+    }
+    if (lower === "g1-pro-tier" || lower === "pro-tier" || lower === "pro") {
+      return "Google AI Pro";
+    }
+    if (lower === "free-tier" || lower === "legacy-tier") {
+      return "Free";
+    }
+    if (lower === "standard-tier") {
+      return "Standard";
+    }
+    if (lower === "enterprise-tier") {
+      return "Enterprise";
+    }
+    return raw;
+  }
   function formatCatRegion(region) {
     const key = String(region || "").trim().toLowerCase();
     if (!key) return "";
@@ -3017,7 +3038,8 @@
       const rows = [];
       if (meta.email) rows.push(["Google 账号", meta.email]);
       if (meta.project) rows.push(["托管项目", meta.project]);
-      if (meta.tier) rows.push(["订阅层级", meta.tier]);
+      const formattedTier = formatAntigravityTier(meta.tier);
+      if (formattedTier) rows.push(["订阅层级", formattedTier]);
       if (meta.expires_at) rows.push(["令牌过期", formatTimestamp(meta.expires_at)]);
       agyMetaBox.replaceChildren(
         ...rows.map(([k, v]) => {

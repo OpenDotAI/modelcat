@@ -124,24 +124,20 @@ fn default_tier(loaded: &Value) -> &str {
         .unwrap_or("free-tier")
 }
 
+fn non_empty_str(value: &Value) -> Option<&str> {
+    value.as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
 fn resolved_tier(loaded: &Value) -> Option<String> {
-    loaded["currentTier"]["id"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    non_empty_str(&loaded["paidTier"]["id"])
+        .or_else(|| non_empty_str(&loaded["paidTier"]["name"]))
+        .or_else(|| non_empty_str(&loaded["currentTier"]["id"]))
+        .or_else(|| non_empty_str(&loaded["currentTier"]["name"]))
         .or_else(|| {
-            loaded["paidTier"]["id"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            loaded["allowedTiers"]
+            let default = loaded["allowedTiers"]
                 .as_array()
-                .and_then(|tiers| tiers.iter().find(|t| t["isDefault"] == true))
-                .and_then(|t| t["id"].as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .and_then(|tiers| tiers.iter().find(|t| t["isDefault"] == true))?;
+            non_empty_str(&default["id"]).or_else(|| non_empty_str(&default["name"]))
         })
         .map(str::to_owned)
 }
@@ -757,6 +753,69 @@ mod tests {
         );
         assert_eq!(url(false), format!("{INFERENCE}:generateContent"));
         assert_eq!(url(true), format!("{INFERENCE}:streamGenerateContent?alt=sse"));
+    }
+
+    #[test]
+    fn resolved_tier_prioritizes_paid_tier_over_current_tier() {
+        assert_eq!(
+            resolved_tier(&json!({
+                "currentTier": {"id": "free-tier", "name": "Free"},
+                "paidTier": {"id": "g1-ultra-tier", "name": "Google AI Ultra"}
+            }))
+            .as_deref(),
+            Some("g1-ultra-tier")
+        );
+        assert_eq!(
+            resolved_tier(&json!({
+                "currentTier": {"id": "free-tier"},
+                "paidTier": {"name": "Google AI Ultra"}
+            }))
+            .as_deref(),
+            Some("Google AI Ultra")
+        );
+        assert_eq!(
+            resolved_tier(&json!({
+                "currentTier": {"id": "free-tier"}
+            }))
+            .as_deref(),
+            Some("free-tier")
+        );
+        assert_eq!(
+            resolved_tier(&json!({
+                "currentTier": {"id": "free-tier"},
+                "paidTier": {"id": ""}
+            }))
+            .as_deref(),
+            Some("free-tier")
+        );
+        assert_eq!(
+            resolved_tier(&json!({
+                "currentTier": {"id": "  ", "name": "Legacy Free"},
+                "paidTier": {"id": "   ", "name": ""}
+            }))
+            .as_deref(),
+            Some("Legacy Free")
+        );
+        assert_eq!(
+            resolved_tier(&json!({
+                "allowedTiers": [
+                    {"id": "other-tier", "isDefault": false},
+                    {"id": "standard-tier", "isDefault": true}
+                ]
+            }))
+            .as_deref(),
+            Some("standard-tier")
+        );
+        assert_eq!(
+            resolved_tier(&json!({
+                "allowedTiers": [
+                    {"id": "", "name": "Default Plan", "isDefault": true}
+                ]
+            }))
+            .as_deref(),
+            Some("Default Plan")
+        );
+        assert_eq!(resolved_tier(&json!({})), None);
     }
 
     #[tokio::test]
