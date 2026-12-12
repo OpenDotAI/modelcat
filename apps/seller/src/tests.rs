@@ -1193,7 +1193,7 @@ fn offers_candidates_unblock_codex_and_antigravity_oauth_with_canonical_ids_and_
     assert_eq!(codex.wire, "responses");
     assert!(codex.oauth);
     assert_eq!(codex.pool_count, 2);
-    assert_eq!(codex.label, "Codex 账号池 · 2 个账号");
+    assert_eq!(codex.label, "Codex 账号池（2 个账号）");
 
     let agy = rows.iter().find(|r| r.upstream_id == "connection/agy-conn-1111/h2").unwrap();
     assert_eq!(agy.id, "gemini-2.5-pro");
@@ -1251,7 +1251,7 @@ fn offers_candidates_deduplicates_pooled_oauth_models_and_keeps_api_keys_separat
     for (idx, model) in ["gpt-5.6-luna", "gpt-5.6-terra"].iter().enumerate() {
         assert_eq!(rows[idx].id, *model);
         assert_eq!(rows[idx].pool_count, 2);
-        assert_eq!(rows[idx].label, "Codex 账号池 · 2 个账号");
+        assert_eq!(rows[idx].label, "Codex 账号池（2 个账号）");
         assert!(rows[idx].oauth);
         assert!(rows[idx].enabled);
     }
@@ -1274,7 +1274,7 @@ fn offers_candidates_deduplicates_pooled_oauth_models_and_keeps_api_keys_separat
     let luna = saved_rows.iter().find(|r| r.id == "gpt-5.6-luna").unwrap();
     assert_eq!(luna.upstream_id, "connection/a1c6220c-test1/luna");
     assert_eq!(luna.pool_count, 2);
-    assert_eq!(luna.label, "Codex 账号池 · 2 个账号");
+    assert_eq!(luna.label, "Codex 账号池（2 个账号）");
 
     // 3. When account #1 is cooling/unhealthy and no saved offer exists, prefer healthy enabled account #2.
     let cooling_connections = vec![
@@ -1356,7 +1356,7 @@ fn offers_candidates_deduplicates_pooled_oauth_models_and_keeps_api_keys_separat
     assert_eq!(mixed_rows.len(), 3, "2 AGY OAuth accounts merge to 1, while 2 API-key connections stay 2");
     assert_eq!(mixed_rows[0].id, "gemini-2.5-pro");
     assert_eq!(mixed_rows[0].pool_count, 2);
-    assert_eq!(mixed_rows[0].label, "Gemini OAuth 账号池 · 2 个账号");
+    assert_eq!(mixed_rows[0].label, "Antigravity 账号池（2 个账号）");
 
     assert_eq!(mixed_rows[1].id, "gpt-4o");
     assert_eq!(mixed_rows[1].pool_count, 1);
@@ -7854,7 +7854,7 @@ fn unbind_clears_binding_resets_private_bridges_pauses_and_guards_active_request
                 conflict_body["error"]
                     .as_str()
                     .unwrap_or("")
-                    .contains("drain active requests before unbinding"),
+                    .contains("请等待当前请求完成后再解绑"),
                 "expected active-request drain message, got: {conflict_body}"
             );
             assert!(app.binding.read().await.is_some());
@@ -8129,11 +8129,11 @@ fn personal_desktop_webui_excludes_seller_market_and_preserves_personal_capabili
     // Required personal self-use capabilities must remain intact.
     for required in [
         "概览",
-        "上游连接",
+        "模型来源",
         "启动器",
         "请求记录",
-        "私有桥接",
-        "$0 Token",
+        "远程访问",
+        "不扣 CAT 余额",
         "固定出口",
         "账户余额",
         "可用余额",
@@ -8328,14 +8328,14 @@ fn ia_egress_top_level_and_client_debug_in_models() {
     let embedded_terminal_rs = include_str!("embedded_terminal.rs");
     let control_rs = include_str!("control.rs");
 
-    // 1. Sidebar groups & order: 运行 -> 模型与工具 (上游连接 -> 启动器 -> 终端) -> 网络 (固定出口)
+    // 1. Sidebar groups & order: 运行 -> 工作台 (模型来源 -> 启动器 -> 终端) -> 网络 (固定出口)
     let idx_group_run = navigation_js
         .find("['run', '运行']")
         .or_else(|| navigation_js.find("[\"run\", \"运行\"]"))
         .expect("navigation.js missing run group");
     let idx_group_models = navigation_js
-        .find("['models', '模型与工具']")
-        .or_else(|| navigation_js.find("[\"models\", \"模型与工具\"]"))
+        .find("['models', '工作台']")
+        .or_else(|| navigation_js.find("[\"models\", \"工作台\"]"))
         .expect("navigation.js missing models group");
     let idx_group_network = navigation_js
         .find("['network', '网络']")
@@ -8343,7 +8343,7 @@ fn ia_egress_top_level_and_client_debug_in_models() {
         .expect("navigation.js missing network group");
     assert!(
         idx_group_run < idx_group_models && idx_group_models < idx_group_network,
-        "sidebar group definitions must be ordered 运行 -> 模型与工具 -> 网络"
+        "sidebar group definitions must be ordered 运行 -> 工作台 -> 网络"
     );
 
     let idx_models = navigation_js
@@ -8376,7 +8376,7 @@ fn ia_egress_top_level_and_client_debug_in_models() {
         .expect("navigation.js missing top-level remote nav item in network group");
     assert!(
         idx_models < idx_local && idx_local < idx_terminal && idx_terminal < idx_egress && idx_egress < idx_remote,
-        "sidebar order must place 模型与工具 (上游连接 -> 启动器 -> 终端) before 网络 (固定出口 -> 远程访问)"
+        "sidebar order must place 工作台 (模型来源 -> 启动器 -> 终端) before 网络 (固定出口 -> 远程访问)"
     );
 
     // 2. Host desktop shell (vm.html): #host-egress-panel inside #egress, #host-cat-bridge-card inside #remote, and 3-tab #settings
@@ -8406,7 +8406,7 @@ fn ia_egress_top_level_and_client_debug_in_models() {
         .expect("vm.html must contain top-level #remote pane before #settings");
     assert!(
         remote_pane.contains("id=\"host-cat-bridge-card\"")
-            && remote_pane.contains("远程访问本机模型"),
+            && remote_pane.contains("id=\"host-cat-bridge-title\">远程访问</h2>"),
         "vm.html #remote pane must house #host-cat-bridge-card"
     );
     let settings_pane = vm_html
@@ -8457,7 +8457,7 @@ fn ia_egress_top_level_and_client_debug_in_models() {
         "desktop.js must query existing local proxy status via host_terminal_proxy_status"
     );
 
-    // 3. Standalone web mode (index.html): #egress-page exists, and #local-access-title moved inside #models
+    // 3. Standalone web mode (index.html): #egress-page exists, bottom .local-access card removed, replaced by top 接入客户端 + #local-client-connect-drawer
     assert!(
         index_html.contains("id=\"egress-page\"") && index_html.contains("data-tab-pane=\"egress\""),
         "index.html must include standalone egress tab pane"
@@ -8468,8 +8468,12 @@ fn ia_egress_top_level_and_client_debug_in_models() {
         .and_then(|rest| rest.split("id=\"egress-page\"").next())
         .expect("index.html must contain models pane");
     assert!(
-        models_pane.contains("id=\"local-access-title\""),
-        "客户端接入与模型调试 (#local-access-title) must live inside 上游连接 (#models)"
+        !models_pane.contains("id=\"local-access-title\"")
+            && !models_pane.contains("class=\"local-access\"")
+            && models_pane.contains("id=\"open-client-connect-btn\"")
+            && models_pane.contains(">接入客户端</button>")
+            && models_pane.contains(">添加来源</button>"),
+        "模型来源 (#models) must replace permanent bottom local-access card with top 接入客户端 + 添加来源 actions"
     );
     let local_pane = index_html
         .split("<div class=\"launcher-stack\" id=\"agy-launcher\" data-tab-pane=\"local\"")
@@ -8481,12 +8485,12 @@ fn ia_egress_top_level_and_client_debug_in_models() {
         "启动器 (#local) must not contain 客户端接入与模型调试"
     );
     assert!(
-        index_html.contains("window.modelcatOpenTrial = () => {\n    showPage('models', true);"),
-        "window.modelcatOpenTrial must open models tab where #local-test now lives"
+        index_html.contains("window.modelcatOpenTrial = (trigger = null) => {\n    window.modelcatConnections.openTrial(trigger);"),
+        "window.modelcatOpenTrial must open #model-trial-drawer directly without #local-test"
     );
     assert!(
         index_html.contains("if (currentPage === 'models') maskLocalKey();"),
-        "leaving models tab must re-mask #local-api-key"
+        "leaving models tab must re-mask local gateway key"
     );
 
     // 4. Backend error/status copy references 左侧「固定出口」 instead of old Settings path
@@ -8504,13 +8508,13 @@ fn ia_egress_top_level_and_client_debug_in_models() {
     // 5. Codex-audited regressions stay fixed & calm empty history state
     assert!(
         request_history_js.contains("history-empty-sub")
-            && request_history_js.contains("在启动器、终端或外部客户端发起请求后会自动记录在这里")
-            && request_history_js.contains("添加连接")
+            && request_history_js.contains("调用模型后，请求记录会显示在这里。")
+            && request_history_js.contains("添加来源")
             && request_history_js.contains("清除筛选")
             && !request_history_js.contains("调试模型")
             && !request_history_js.contains("window.modelcatNavigateTo?.('local')")
             && !request_history_js.contains("window.modelcatNavigateTo?.(\"local\")"),
-        "request-history.js empty state must omit redundant 调试模型 CTA and show calm secondary hint while keeping 添加连接 and 清除筛选"
+        "request-history.js empty state must omit redundant 调试模型 CTA and show calm secondary hint while keeping 添加来源 and 清除筛选"
     );
     assert!(
         workspace_css.contains("#host-egress-offline")
@@ -9543,15 +9547,15 @@ fn readable_launcher_model_ids_routing_disambiguation_and_legacy_compat() {
 
             let agy_plan = preview("/api/launcher/agy/preview", &legacy_cat_self_gem).await;
             assert_eq!(agy_plan["base_url"], "http://127.0.0.1:19701/r/my");
-            assert!(agy_plan["display_command"]
-                .as_str()
-                .unwrap()
-                .contains("GOOGLE_GEMINI_BASE_URL='http://127.0.0.1:19701/r/my'"));
+            let agy_cmd = agy_plan["display_command"].as_str().unwrap();
+            assert!(agy_cmd.contains("GOOGLE_GEMINI_BASE_URL='http://127.0.0.1:19701/r/my'"));
+            assert!(agy_cmd.contains("--model 'gemini-2.5-pro'"));
+            assert!(!agy_cmd.contains("--model 'my/"));
             assert!(agy_plan["settings_json"]
                 .as_str()
                 .unwrap()
                 .contains(r#""model":"gemini-2.5-pro""#));
-            assert!(!agy_plan["display_command"].as_str().unwrap().contains("connection/"));
+            assert!(!agy_cmd.contains("connection/"));
 
             // 4. Verify end-to-end routing for readable aliases across ALL 4 wires + legacy compat!
             let post_json = |path: &str, body: Value| {
@@ -11294,11 +11298,11 @@ fn ui_polish_invariants_egress_launcher_and_fullbleed_terminal() {
     let terminal_js = include_str!("../web/terminal.js");
     let workspace_css = include_str!("../web/workspace.css");
 
-    // 1. Minimalist single-card 固定出口 IP in vm.html & index.html
-    assert!(vm_html.contains("固定出口 IP"));
-    assert!(vm_html.contains("多端共用同一 IP，降低地址变动触发验证的风险。"));
-    assert!(index_html.contains("固定出口 IP"));
-    assert!(index_html.contains("多端共用同一 IP，降低地址变动触发验证的风险。"));
+    // 1. Minimalist single-card 固定出口 in vm.html & index.html
+    assert!(vm_html.contains("id=\"host-egress-title\">固定出口</h2>"));
+    assert!(vm_html.contains("多台设备共用同一 IP，减少因地址变化触发的验证。"));
+    assert!(index_html.contains("id=\"cat-egress-title\">固定出口</h2>"));
+    assert!(index_html.contains("多台设备共用同一 IP，减少因地址变化触发的验证。"));
     assert!(vm_html.contains("class=\"egress-kv-list\""));
     assert!(vm_html.contains("egress-action-btn"));
     assert!(!vm_html.contains("id=\"host-egress-proxy-note\""));
@@ -11308,7 +11312,7 @@ fn ui_polish_invariants_egress_launcher_and_fullbleed_terminal() {
     // 2. Full-width aligned 启动器 with 2-column model+terminal grid
     assert!(index_html.contains("class=\"launcher-model-terminal-grid\""));
     assert!(index_html.contains("class=\"launcher-cta-primary-group\""));
-    assert!(workspace_css.contains("grid-template-columns: minmax(0, 1fr) 180px;"));
+    assert!(workspace_css.contains("grid-template-columns: minmax(0, 1fr) minmax(256px, 34%);"));
     assert!(workspace_css.contains("grid-template-columns: repeat(3, minmax(0, 1fr));"));
 
     // 3. Full-bleed 终端 + single-layer clean tabs + hidden return-bar on top-level sidebar pages (including terminal)
@@ -12023,16 +12027,24 @@ fn cat_platform_bridge_quick_bind_end_to_end_and_remote_launcher_ui() {
     assert!(vm_html.contains("id=\"host-remote-state-active\""));
     assert!(vm_html.contains("id=\"host-remote-quick-bind\""));
     assert!(vm_html.contains("id=\"host-remote-usage-card\""));
+    assert!(vm_html.contains("id=\"host-remote-client-name\""));
+    assert!(vm_html.contains("id=\"host-remote-endpoint-label\""));
     assert!(vm_html.contains("id=\"host-remote-manual-toggle\""));
     assert!(vm_html.contains("前往绑定 CAT 账号"));
-    assert!(vm_html.contains("一键开启远程访问"));
+    assert!(vm_html.contains("开启远程访问"));
+    assert!(!vm_html.contains("一键开启远程访问"));
+    assert!(!vm_html.contains("本机算力"));
     assert!(vm_html.contains("如何在其他设备调用"));
     assert!(vm_html.contains("在 CAT 自用模型页查看 ↗"));
+    assert!(vm_html.contains(">解绑</button>"));
+    assert!(vm_html.contains("在其他设备打开推荐客户端，填写接口地址和 CAT API Key，再选择下方远程调用 ID"));
+    assert!(!vm_html.contains("任意支持 OpenAI 接口的客户端"));
     assert!(
         vm_html.contains(">运行位置</h2>") && !vm_html.contains("运行与节点"),
         "Settings General must use 运行位置 instead of 运行与节点"
     );
     assert!(desktop_js.contains("host_bridge_quick_bind"));
+    assert!(desktop_js.contains("resolveHostRemoteClientGuide"));
     assert!(!desktop_js.contains("window.confirm("));
     assert!(!launcher_js.contains("join(\" · \")") && !launcher_js.contains("join(' · ')"));
 }
@@ -12148,7 +12160,7 @@ fn connections_empty_state_no_duplicate_primary_cta_and_bounded_desktop_quit() {
         "shutdown_local_host_blocking must bound both async shutdown and thread wait to 3s"
     );
 
-    // Launcher proxy inline control: borderless, Apple HIG order (label -> status text -> switch), updated tooltip
+    // Launcher proxy inline control: borderless, stationary order (status badge -> label -> switch), updated tooltip
     let index_html = include_str!("../web/index.html");
     let workspace_css = include_str!("../web/workspace.css");
     let proxy_box_idx = index_html
@@ -12159,11 +12171,11 @@ fn connections_empty_state_no_duplicate_primary_cta_and_bounded_desktop_quit() {
         .expect("#launcher-embedded-proxy-box must close with </label>");
     let proxy_box_html = &index_html[proxy_box_idx..proxy_box_idx + proxy_box_end];
     assert!(
-        proxy_box_html.contains("开启后为终端注入本地固定出口代理环境变量，终端内 AI 工具流量统一经固定出口转发")
+        proxy_box_html.contains("让终端中的 AI 工具使用固定出口。")
             && !proxy_box_html.contains("独享支持全局"),
         "launcher proxy tooltip must use updated clean copy"
     );
-    let label_pos = proxy_box_html.find("终端代理").expect("label text");
+    let label_pos = proxy_box_html.find("走固定出口").expect("label text");
     let badge_pos = proxy_box_html
         .find("id=\"launcher-embedded-proxy-badge\"")
         .expect("status output");
@@ -12171,18 +12183,37 @@ fn connections_empty_state_no_duplicate_primary_cta_and_bounded_desktop_quit() {
         .find("id=\"launcher-embedded-proxy\"")
         .expect("switch input");
     assert!(
-        label_pos < badge_pos && badge_pos < switch_pos,
-        "launcher proxy control must follow HIG order: label -> status text -> switch"
+        badge_pos < label_pos && label_pos < switch_pos,
+        "launcher proxy control must place status badge before label -> switch to eliminate horizontal jump"
+    );
+    let term_field_idx = index_html
+        .find("id=\"launcher-terminal-field\"")
+        .expect("index.html must contain #launcher-terminal-field");
+    let cta_row_idx = index_html
+        .find("class=\"launcher-cta-row\"")
+        .expect("index.html must contain .launcher-cta-row");
+    assert!(
+        term_field_idx < proxy_box_idx && proxy_box_idx < cta_row_idx,
+        "#launcher-embedded-proxy-box must live in the 终端 field header row above .launcher-cta-row"
     );
     let proxy_css_idx = workspace_css
         .find(".launcher-proxy-inline {")
         .expect("workspace.css must define .launcher-proxy-inline");
-    let proxy_css_slice = &workspace_css[proxy_css_idx..(proxy_css_idx + 1900).min(workspace_css.len())];
+    let proxy_css_slice = &workspace_css[proxy_css_idx..(proxy_css_idx + 3200).min(workspace_css.len())];
     assert!(
         proxy_css_slice.contains("border: 0;")
             && proxy_css_slice.contains("background: transparent;")
-            && proxy_css_slice.contains("padding: 0;"),
-        ".launcher-proxy-inline and .launcher-proxy-pill must be borderless with transparent background"
+            && proxy_css_slice.contains("padding: 0;")
+            && proxy_css_slice.contains(".launcher-proxy-pill[data-state=\"idle\"]")
+            && proxy_css_slice.contains(".launcher-proxy-pill[data-state=\"ok\"]"),
+        ".launcher-proxy-inline and .launcher-proxy-pill must be borderless with transparent background and style both idle and ok states"
+    );
+    let terminal_js = include_str!("../web/terminal.js");
+    assert!(
+        terminal_js.contains("Gatekeeper")
+            && terminal_js.contains("系统设置 → 隐私与安全性")
+            && terminal_js.contains("exitCode !== 137"),
+        "terminal.js must emit actionable macOS Gatekeeper guidance when a managed tool exits with SIGKILL"
     );
 }
 
@@ -12197,14 +12228,14 @@ fn idle_energy_visibility_animations_and_adaptive_polling_guards() {
     let index_html = include_str!("../web/index.html");
     let workspace_css = include_str!("../web/workspace.css");
 
-    // 1. Native desktop window emits desktop-window-visibility on focus, hide, quit, and show
+    // 1. Native desktop window emits desktop-window-visibility on focus, minimize/resize, hide, quit, and show
     assert!(
         desktop_rs.contains("desktop-window-visibility")
             && desktop_rs.contains("WindowEvent::Focused(focused)")
-            && desktop_rs.contains("emit_main_window_visibility(window.app_handle(), *focused);")
-            && desktop_rs.contains("emit_main_window_visibility(window.app_handle(), false);")
-            && desktop_rs.contains("emit_main_window_visibility(app, true);"),
-        "desktop.rs must emit desktop-window-visibility on focus/blur, hide, quit, and show"
+            && desktop_rs.contains("emit_main_window_visibility(window.app_handle(), visible, *focused);")
+            && desktop_rs.contains("emit_main_window_visibility(window.app_handle(), false, false);")
+            && desktop_rs.contains("emit_main_window_visibility(app, true, true);"),
+        "desktop.rs must emit desktop-window-visibility with distinct visible/focused state on focus/blur, hide, quit, and show"
     );
 
     // 2. Host shell listens for desktop-window-visibility and propagates visibility to guest
@@ -12243,11 +12274,10 @@ fn idle_energy_visibility_animations_and_adaptive_polling_guards() {
         "workspace.css must gate circuit-flow stroke-dashoffset repaints to active/warm/pending states only and omit legacy tunnel-sheath/tunnel-dash-flow pipes"
     );
     assert!(
-        workspace_css.contains("will-change: transform;")
-            && workspace_css.contains("will-change: transform, opacity;")
+        workspace_css.contains("will-change: transform, opacity;")
             && workspace_css.contains(":root[data-window-hidden=\"true\"] *")
             && workspace_css.contains("animation: none !important;"),
-        "workspace.css must GPU-hint focused orbit/breath and pause all animations when window is hidden/unfocused"
+        "workspace.css must GPU-hint active core glow and pause all animations when window is hidden/unfocused"
     );
 
     // 5. Connections & terminal timers are gated by visibility and active state
@@ -12280,25 +12310,67 @@ fn overview_topology_is_simplified_and_free_of_middle_dots() {
     let visuals_js = include_str!("../web/visuals.js");
     let workspace_css = include_str!("../web/workspace.css");
 
-    // 1. Simplified single right-side wire + circular lock badge, no legacy double pill pipes
+    // 1. Flagship 3-layer Bézier hardware stage: unified full-bleed Hero canvas + dock plate + wire shadows + symmetric cubic S-curves + uniform-width floating pills & coin badges
     assert!(
-        visuals_js.contains("gateway: \"M225 105H386\"")
-            || visuals_js.contains("gateway: 'M225 105H386'"),
-        "visuals.js must connect ModelCat core directly to 本人跨端 with a single right-side wire"
+        (visuals_js.contains("gateway: \"M309 102H432\"")
+            || visuals_js.contains("gateway: 'M309 102H432'"))
+            && (visuals_js.contains("agent: \"M108 37C170 37 170 86 231 86\"")
+                || visuals_js.contains("agent: 'M108 37C170 37 170 86 231 86'"))
+            && visuals_js.contains("mc-wire-online-left")
+            && visuals_js.contains("mc-wire-shadow-blur")
+            && visuals_js.contains("topology-dock-plate")
+            && visuals_js.contains("route-shadow")
+            && visuals_js.contains("route-port"),
+        "visuals.js must render 3-layer dock plate, wire cast shadows, symmetric cubic Bézier S-curves, gradient wire defs, and terminal ports"
     );
     assert!(
-        visuals_js.contains("topology-badge-dot")
+        visuals_js.contains("topology-pill")
+            && visuals_js.contains("topology-stage-grid")
+            && visuals_js.contains("topology-stage-halo")
+            && visuals_js.contains("topology-badge-dot")
             && visuals_js.contains("topology-badge-label")
             && !visuals_js.contains("tunnel-sheath")
             && !visuals_js.contains("tunnel-chevron")
             && !visuals_js.contains("topology-tunnel-overlays"),
-        "visuals.js must render a single minimalist circular lock badge without legacy tunnel sheaths or chevrons"
+        "visuals.js must render sleek horizontal pills, dot-grid/halo stage, and circular coin badges without legacy tunnel sheaths or chevrons"
     );
     assert!(
         workspace_css.contains(".topology-badge-dot")
+            && workspace_css.contains(".topology-stage-grid")
+            && workspace_css.contains(".topology-dock-plate")
+            && workspace_css.contains(".route-shadow")
+            && workspace_css.contains("--hero-canvas-bg")
+            && workspace_css.contains("--hero-grid-dot")
+            && !workspace_css.contains("--stage-tray-bg")
+            && workspace_css.contains("--core-lip")
+            && workspace_css.contains("--pill-lip")
+            && workspace_css.contains(".topology-pill")
+            && workspace_css.contains("width: 96px;")
             && !workspace_css.contains(".tunnel-sheath")
             && !workspace_css.contains(".tunnel-flow"),
-        "workspace.css must style the circular lock badge and remove dead tunnel-sheath/tunnel-flow rules"
+        "workspace.css must style the unified full-bleed 3-layer Hero stage with fixed-width aligned pills and no inner tray box or legacy tunnel rules"
+    );
+
+    // 1b. Connections edit drawer & diagnostics UX polish
+    let connections_js = include_str!("../web/connections.js");
+    assert!(
+        connections_js.contains("matchOfficialApiPreset")
+            && connections_js.contains("已锁定官方端点，可在本机调用或映射到 CAT。")
+            && connections_js.contains("strictLockRow.hidden = !dedicated")
+            && !connections_js.contains("connection-remote-id-row")
+            && !workspace_css.contains("connection-remote-id-row")
+            && connections_js.contains("官方端点")
+            && connections_js.contains("已映射到你的 CAT 账号，可在「远程访问」页查看跨设备调用方式；点击取消映射")
+            && connections_js.contains("formatCooldownRemaining")
+            && connections_js.contains("请求受限")
+            && !connections_js.contains("'编辑 · '")
+            && !connections_js.contains("\"编辑 · \""),
+        "connections.js must lock official endpoints on edit, hide strict-lock row for cat_relay, omit redundant remote ID row on source cards, declutter official endpoint hosts, and format cooldowns cleanly"
+    );
+    assert!(
+        index_html.contains("<strong>禁止自动直连</strong>")
+            && !index_html.contains("<strong>严格出口锁</strong>"),
+        "index.html must use plain Chinese label 禁止自动直连 instead of jargon 严格出口锁"
     );
 
     // 2. Overview HTML & personal hub renderer must not contain decorative middle dots
@@ -12314,7 +12386,7 @@ fn overview_topology_is_simplified_and_free_of_middle_dots() {
         "overview static HTML must not contain decorative · middle dots"
     );
     assert!(
-        overview_html.contains("上游模型调用")
+        overview_html.contains("模型调用")
             && !overview_html.contains("上游模型 · 调用")
             && !overview_html.contains("跨端远程调用 · 不扣余额"),
         "overview HTML must use clean spacing/punctuation instead of middle dots"
@@ -12378,7 +12450,7 @@ fn overview_plan_a_consolidates_into_two_cards_with_four_column_strip() {
         "overview Card 1 must include the unified single-row 4-column clickable status strip"
     );
 
-    // 4. Col 1 shows N 个连接 (never model count); Col 4 shows integer 0 when idle and — only when null
+    // 4. Col 1 shows N 个来源 / 已启用 M 个 (never model count); Col 4 shows integer 0 when idle and — only when null
     let strip_start = index_html
         .find("function renderOverviewStatusStrip(s, nodeRunning)")
         .expect("renderOverviewStatusStrip must exist");
@@ -12387,10 +12459,407 @@ fn overview_plan_a_consolidates_into_two_cards_with_four_column_strip() {
         .expect("renderWorkspaceRuntime must follow renderOverviewStatusStrip");
     let strip_js = &index_html[strip_start..strip_end];
     assert!(
-        strip_js.contains("`${enabledConns.length} 个连接`")
+        strip_js.contains("`${conns.length} 个来源`")
+            && strip_js.contains("`已启用 ${enabledConns.length} 个`")
             && !strip_js.contains("${modelCount} 模型")
             && strip_js.contains("activeRequests === null")
             && strip_js.contains("String(activeNum)"),
-        "renderOverviewStatusStrip must render connection count without model count and numeric 0 for idle requests"
+        "renderOverviewStatusStrip must render source count (N 个来源 / 已启用 M 个) without model count and numeric 0 for idle requests"
+    );
+}
+
+#[test]
+fn trial_drawer_embeds_searchable_model_picker_and_removes_middle_dots() {
+    let index_html = include_str!("../web/index.html");
+    let connections_js = include_str!("../web/connections.js");
+    let workspace_css = include_str!("../web/workspace.css");
+
+    let drawer_start = index_html
+        .find("<dialog id=\"model-trial-drawer\"")
+        .expect("#model-trial-drawer must exist");
+    let drawer_end = index_html[drawer_start..]
+        .find("</dialog>")
+        .map(|offset| drawer_start + offset + "</dialog>".len())
+        .expect("#model-trial-drawer closing tag must exist");
+    let drawer_html = &index_html[drawer_start..drawer_end];
+
+    // 1. Searchable model picker & popover live INSIDE #model-trial-drawer (top-layer safe)
+    assert!(
+        drawer_html.contains("class=\"trial-model-bar\"")
+            && drawer_html.contains("id=\"trial-model-picker-trigger\"")
+            && drawer_html.contains("id=\"trial-model-picker-panel\"")
+            && drawer_html.contains("id=\"trial-model-picker-search\"")
+            && drawer_html.contains("id=\"trial-model-picker-results\"")
+            && drawer_html.contains("<button type=\"button\" id=\"trial-destination-trigger\""),
+        "#model-trial-drawer must embed the searchable model selector trigger, top-layer-safe popover, and clickable destination trigger"
+    );
+
+    // 2. Zero decorative · middle dots anywhere in #model-trial-drawer (including composer shortcuts)
+    assert!(
+        !drawer_html.contains('·'),
+        "#model-trial-drawer must not contain decorative · middle dots"
+    );
+    assert!(
+        drawer_html.contains("<span>Enter 发送</span><span>Shift+Enter 换行</span>"),
+        "#model-trial-drawer composer footer must render spaced spans instead of a middle dot"
+    );
+
+    // 3. Compiled connections.js wires in-drawer picker selection, filtering, and Escape/cancel isolation
+    assert!(
+        connections_js.contains("trial-model-picker-trigger")
+            && connections_js.contains("trial-model-picker-panel")
+            && connections_js.contains("trial-destination-trigger")
+            && connections_js.contains("selectTrialModel")
+            && connections_js.contains("refreshTrialPicker")
+            && connections_js.contains("closeTrialPicker")
+            && connections_js.contains("stopImmediatePropagation"),
+        "connections.js must wire in-drawer model picker selection, search, and Escape/cancel guard"
+    );
+
+    // 4. workspace.css styles the in-drawer model bar, popover, and clickable destination station
+    assert!(
+        workspace_css.contains("#model-trial-drawer .trial-model-bar")
+            && workspace_css.contains("#model-trial-drawer #trial-model-picker-panel")
+            && workspace_css.contains("button.model-destination")
+            && !workspace_css.contains(".destination-caret"),
+        "workspace.css must style the in-drawer model selector bar, popover, and clickable destination trigger without a duplicate route chevron"
+    );
+
+    // 4b. #trial-details-popover clamps inside #model-trial-drawer/viewport and #trial-destination-trigger omits duplicate chevron
+    assert!(
+        !drawer_html.contains("destination-caret")
+            && drawer_html.contains("<b id=\"destination-model\">选择模型</b>"),
+        "#trial-destination-trigger must omit duplicate chevron while keeping #destination-model"
+    );
+    assert!(
+        connections_js.contains("positionTrialDetailsPopover")
+            && connections_js.contains("isTrialDetailsPopoverOpen")
+            && connections_js.contains("beforetoggle")
+            && connections_js.contains("trialDetailsSuppressNextCancel")
+            && connections_js.contains("cleanDestinationModel"),
+        "connections.js must dynamically clamp #trial-details-popover inside the drawer/viewport and render clean destination model IDs"
+    );
+    assert!(
+        workspace_css.contains("width: min(24rem, calc(100vw - 32px))")
+            && workspace_css.contains("max-height: min(26rem, calc(100vh - 32px))"),
+        "workspace.css must clamp #trial-details-popover width and height within the viewport"
+    );
+
+    // 4c. Launcher sorts models by SSOT release_date newest-first and terminal tabs omit · middle dot
+    let launcher_js = include_str!("../web/launcher.js");
+    let terminal_js = include_str!("../web/terminal.js");
+    assert!(
+        launcher_js.contains("compareByReleaseDateThenName")
+            && launcher_js.contains("release_date"),
+        "launcher.js must sort models newest release_date first ahead of undated slugs"
+    );
+    assert!(
+        terminal_js.contains("term-tab-tool")
+            && terminal_js.contains("term-tab-dir")
+            && !terminal_js.contains("} · ${dirName}"),
+        "terminal.js must render terminal tab titles with separate spans and zero · middle dot"
+    );
+
+    // 5. Overview topology center hub removes redundant ModelCat caption text and uses sculpted macOS ceramic/obsidian elevation
+    let visuals_js = include_str!("../web/visuals.js");
+    assert!(
+        visuals_js.contains(
+            "<span class=\"topology-core-caption\" aria-hidden=\"true\">停止工作区</span>"
+        ) && !visuals_js.contains("<span>ModelCat</span>"),
+        "overview topology-core must omit redundant ModelCat text at rest and keep hover stop caption"
+    );
+    assert!(
+        workspace_css
+            .contains(".topology-panel .topology[data-topology=\"workspace\"] .topology-core")
+            && workspace_css.contains("linear-gradient(170deg, #ffffff 0%, #fdfbf8 58%, #f3ede3 100%)")
+            && workspace_css.contains("linear-gradient(170deg, #3a3d43 0%, #2c2f34 60%, #23252a 100%)")
+            && workspace_css.contains("border-bottom: 3px solid var(--core-lip)"),
+        "workspace.css must apply sculpted light ceramic and dark obsidian 3-layer elevation exclusively to the workspace center topology-core"
+    );
+
+    // 6. Connections diagnostics card avoids internal jargon/middle dots and uses consistent 映射到 CAT / 远程访问 terminology
+    assert!(
+        !connections_js.contains("未命中冷却")
+            && !connections_js.contains("· 严格锁")
+            && !connections_js.contains("检测异常 · ")
+            && !connections_js.contains("私有桥接")
+            && !connections_js.contains("远程已开")
+            && !connections_js.contains("开放远程")
+            && !connections_js.contains("远程受限")
+            && connections_js.contains("映射到 CAT")
+            && connections_js.contains("已映射")
+            && connections_js.contains("不可映射")
+            && !connections_js.contains("远程调用 ID"),
+        "connections.js must omit 严格锁/未命中冷却/middle dots/私有桥接/远程已开/开放远程 and redundant 远程调用 ID card row, using 映射到 CAT/已映射/不可映射 terminology"
+    );
+}
+
+#[test]
+fn model_sources_ia_and_local_client_connect_drawer_contract() {
+    let index_html = include_str!("../web/index.html");
+    let vm_html = include_str!("../web/vm.html");
+    let navigation_js = include_str!("../web/navigation.js");
+    let desktop_js = include_str!("../web/desktop.js");
+    let launcher_js = include_str!("../web/launcher.js");
+    let connections_js = include_str!("../web/connections.js");
+    let visuals_js = include_str!("../web/visuals.js");
+    let workspace_css = include_str!("../web/workspace.css");
+
+    // 1. Sidebar & cross-page naming: 工作台 / 模型来源 / 账号设置; zero 上游连接 across shipped WebUI assets
+    assert!(
+        navigation_js.contains("工作台")
+            && navigation_js.contains("模型来源")
+            && navigation_js.contains("账号设置")
+            && !navigation_js.contains("模型与工具")
+            && !navigation_js.contains("账号与设置"),
+        "navigation.js must use 工作台, 模型来源, and 账号设置"
+    );
+    for (asset_name, content) in [
+        ("vm.html", vm_html),
+        ("index.html", index_html),
+        ("navigation.js", navigation_js),
+        ("desktop.js", desktop_js),
+        ("launcher.js", launcher_js),
+        ("connections.js", connections_js),
+        ("visuals.js", visuals_js),
+    ] {
+        assert!(
+            !content.contains("上游连接"),
+            "{asset_name} must not contain retired label 上游连接"
+        );
+        for retired_remote in [
+            "开放远程",
+            "远程已开",
+            "远程受限",
+            "私有桥接",
+            "通道已开启",
+            "本机算力",
+            "本人跨端",
+            "一键开启",
+            "已在线",
+            "本机模型跨端调用",
+        ] {
+            assert!(
+                !content.contains(retired_remote),
+                "{asset_name} must not contain retired remote access label {retired_remote:?}"
+            );
+        }
+    }
+    assert!(
+        visuals_js.contains("我的其他设备")
+            && visuals_js.contains("远程访问")
+            && visuals_js.contains("↓ 远程接收")
+            && visuals_js.contains("↑ 远程发送"),
+        "visuals.js must use 我的其他设备, 远程访问, and ↓ 远程接收 / ↑ 远程发送"
+    );
+    assert!(
+        desktop_js.contains("解绑将关闭远程访问")
+            && desktop_js.contains("已连接")
+            && index_html.contains("已映射 ${bridgeConnCount} 个来源")
+            && index_html.contains("尚未映射来源"),
+        "desktop.js and index.html must use 解绑, 已连接, 已映射 N 个来源, and 尚未映射来源"
+    );
+    assert!(
+        index_html.contains("aria-label=\"模型来源\"")
+            && !index_html.contains("aria-label=\"连接配置\"")
+            && index_html.contains("`${conns.length} 个来源`")
+            && index_html.contains("`已启用 ${enabledConns.length} 个`")
+            && index_html.contains("已全部停用")
+            && index_html.contains("尚未添加"),
+        "index.html must use 模型来源 aria-label and consistent Overview KPI metric formula"
+    );
+
+    // 2. Plan A: permanent bottom card removed; top 接入客户端 + #local-client-connect-drawer added; API Key tab preserved
+    assert!(
+        !index_html.contains("id=\"local-access-title\"")
+            && !index_html.contains("id=\"local-model\"")
+            && !index_html.contains("id=\"local-test\"")
+            && !index_html.contains("id=\"local-api\"")
+            && index_html.contains("<span>API Key <em class=\"filter-count\"")
+            && index_html.contains("id=\"open-client-connect-btn\"")
+            && index_html.contains(">接入客户端</button>"),
+        "Plan A must remove permanent bottom card/select and expose top 接入客户端 button while keeping API Key filter tab"
+    );
+
+    let drawer_start = index_html
+        .find("<dialog id=\"local-client-connect-drawer\"")
+        .expect("#local-client-connect-drawer must exist");
+    let drawer_end = index_html[drawer_start..]
+        .find("</dialog>")
+        .map(|offset| drawer_start + offset + "</dialog>".len())
+        .expect("#local-client-connect-drawer closing tag must exist");
+    let connect_drawer_html = &index_html[drawer_start..drawer_end];
+    assert!(
+        connect_drawer_html.contains("本机客户端接入")
+            && connect_drawer_html.contains("当前筛选下没有可接入的模型")
+            && connect_drawer_html.contains("查看全部来源")
+            && connect_drawer_html.contains("<label class=\"client-connect-field-label\" for=\"client-connect-model-trigger\">模型</label>")
+            && connect_drawer_html.contains("id=\"client-connect-model-trigger\"")
+            && connect_drawer_html.contains("id=\"client-connect-copy-model\"")
+            && connect_drawer_html.contains("<dt>推荐客户端</dt>")
+            && connect_drawer_html.contains("<dt>客户端基础地址</dt>")
+            && !connect_drawer_html.contains("<dt>模型 ID</dt>")
+            && !connect_drawer_html.contains("id=\"client-connect-model-id\"")
+            && connect_drawer_html.contains("<dt>本地网关密钥</dt>")
+            && connect_drawer_html.contains("aria-label=\"显示本地网关密钥\"")
+            && connect_drawer_html.contains("aria-label=\"复制本地网关密钥\"")
+            && connect_drawer_html.contains("请在推荐客户端中填写以上配置。")
+            && !connect_drawer_html.contains('·'),
+        "#local-client-connect-drawer must include all 4 ordered fields (model trigger + inline copy, recommended client, base URL, local key), empty-state reset, note, and zero decorative middle dots"
+    );
+
+    // 3. Consistent polish verbs and zero decorative middle dots in index.html
+    assert!(
+        connections_js.contains("测试连接")
+            && connections_js.contains("调试模型")
+            && connections_js.contains("添加本地模型")
+            && connections_js.contains("服务地址")
+            && connections_js.contains("添加来源")
+            && connections_js.contains("resolveLocalClientGuide")
+            && connections_js.contains("syncLocalCatalog")
+            && connections_js.contains("openClientConnect")
+            && !connections_js.contains("origin + '/v1beta'")
+            && !connections_js.contains("origin + \"/v1beta\""),
+        "connections.js must use polished verbs and family-first resolveLocalClientGuide without appending /v1beta for Gemini"
+    );
+    assert!(
+        !index_html.contains('·'),
+        "index.html must not contain residual decorative · middle dots"
+    );
+    assert!(
+        workspace_css.contains("#local-client-connect-drawer")
+            && workspace_css.contains("#open-client-connect-btn")
+            && !workspace_css.contains(".local-access-card"),
+        "workspace.css must style #local-client-connect-drawer and #open-client-connect-btn and drop dead .local-access-card rules"
+    );
+
+    // 4. Wave 2 copy, naming, terminology & middle-dot zeroing contract across all shipped WebUI assets
+    let oauth_callback_html = include_str!("../web/oauth-callback.html");
+    let desktop_account_js = include_str!("../web/desktop-account.js");
+    let drawer_js = include_str!("../web/drawer.js");
+    let request_history_js = include_str!("../web/request-history.js");
+    let terminal_js = include_str!("../web/terminal.js");
+    let vm_monitor_js = include_str!("../web/vm-monitor.js");
+
+    for (asset_name, content) in [
+        ("index.html", index_html),
+        ("vm.html", vm_html),
+        ("oauth-callback.html", oauth_callback_html),
+        ("navigation.js", navigation_js),
+        ("desktop.js", desktop_js),
+        ("desktop-account.js", desktop_account_js),
+        ("drawer.js", drawer_js),
+        ("launcher.js", launcher_js),
+        ("connections.js", connections_js),
+        ("request-history.js", request_history_js),
+        ("terminal.js", terminal_js),
+        ("visuals.js", visuals_js),
+        ("vm-monitor.js", vm_monitor_js),
+    ] {
+        for retired in [
+            "CAT 托管",
+            "托管出口",
+            "私有通道",
+            "席位已过期",
+            "严格锁",
+            "CAT 门户",
+            "返回连接类型",
+            "更换连接类型",
+            "连接名称",
+            "启用此连接",
+            "移除连接",
+            "已配置连接",
+            "模型连接",
+            "全部连接",
+            "模型 / 连接",
+            "运行总览",
+            "打开启动台",
+            "接入 Ollama",
+            "Ollama 服务地址",
+            "AGY 账号",
+            "AGY OAuth",
+            "启动 AGY",
+            "AGY-US-01",
+            "添加 AGY 账号",
+            "AGY 接入方式",
+        ] {
+            assert!(
+                !content.contains(retired),
+                "{asset_name} must not regress retired Wave 2 copy {retired:?}"
+            );
+        }
+        let cleaned_for_dots = if asset_name == "connections.js" {
+            content.replace("/\\s*·\\s*/g", "")
+        } else {
+            content.to_owned()
+        };
+        assert!(
+            !cleaned_for_dots.contains('·'),
+            "{asset_name} must not contain decorative · middle dots"
+        );
+    }
+
+    assert!(
+        index_html.contains("Antigravity <span class=\"tool-badge-sub\">Google</span>")
+            && index_html.contains("<strong>Antigravity 账号</strong>")
+            && index_html.contains("网络出口：固定出口")
+            && index_html.contains("返回来源类型")
+            && index_html.contains("来源名称")
+            && connections_js.contains("Antigravity OAuth")
+            && connections_js.contains("暂不支持 Google OAuth 直接登录")
+            && launcher_js.contains("Antigravity")
+            && terminal_js.contains("Antigravity"),
+        "Shipped WebUI assets must enforce Antigravity, 固定出口, 来源 terminology, and clean Google OAuth hint matcher"
+    );
+}
+
+#[test]
+fn launcher_searchable_model_picker_filters_utility_models_and_deduplicates_groups() {
+    let index_html = include_str!("../web/index.html");
+    let launcher_js = include_str!("../web/launcher.js");
+    let connections_js = include_str!("../web/connections.js");
+    let workspace_css = include_str!("../web/workspace.css");
+
+    // 1. Launcher upgrades raw select to searchable combobox while keeping hidden <select id="launcher-model">
+    assert!(
+        index_html.contains("id=\"launcher-model-field\"")
+            && index_html.contains("<select id=\"launcher-model\" aria-label=\"启动模型\" hidden>")
+            && index_html.contains("id=\"launcher-model-picker\"")
+            && index_html.contains("id=\"launcher-model-trigger\"")
+            && index_html.contains("id=\"launcher-model-panel\"")
+            && index_html.contains("id=\"launcher-model-search\"")
+            && index_html.contains("id=\"launcher-model-results\"")
+            && index_html.contains("window.modelcatLauncher?.onHide?.()"),
+        "index.html must mount the searchable #launcher-model-picker alongside hidden #launcher-model and call onHide()"
+    );
+
+    // 2. Non-chat & IDE-internal utility models are filtered in both Launcher and Trial/Client-Connect pickers
+    for (name, js) in [("launcher.js", launcher_js), ("connections.js", connections_js)] {
+        assert!(
+            js.contains("isNonChatUtilityModel")
+                && js.contains("tab_")
+                && js.contains("nano-banana")
+                && js.contains("compareModelsByPriority"),
+            "{name} must filter non-chat utility models and sort newest/flagship models first"
+        );
+    }
+
+    // 3. Deduplication (pin only for >=2 local accounts, omit self-loopback my/<bare>) & WKWebView mousedown guard
+    assert!(
+        launcher_js.contains("localAccountCountByModel")
+            && launcher_js.contains("localBareToValue")
+            && launcher_js.contains("preventModelPickerBlurWhileOpen")
+            && launcher_js.contains("未找到匹配的模型")
+            && launcher_js.contains("onHide()"),
+        "launcher.js must deduplicate single-account pin/loopback groups, guard WKWebView mousedown, and close on hide"
+    );
+
+    // 4. Styling aligns trigger height (36px) with #launcher-terminal-select and supports upward placement
+    assert!(
+        workspace_css.contains("#launcher-model-trigger")
+            && workspace_css.contains("#launcher-model-panel[data-placement=\"top\"]")
+            && workspace_css.contains(".launcher-model-badge[data-tone=\"free\"]")
+            && workspace_css.contains(".launcher-model-badge[data-tone=\"paid\"]"),
+        "workspace.css must style #launcher-model-picker with 36px trigger, badges, and upward flip"
     );
 }

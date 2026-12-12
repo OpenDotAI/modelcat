@@ -171,6 +171,28 @@ impl Default for ClaudeOAuthEndpoints {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct OAuthFlowEntry {
+    pub value: serde_json::Value,
+    pub finished_at: Option<i64>,
+}
+
+impl OAuthFlowEntry {
+    pub fn pending() -> Self {
+        Self {
+            value: serde_json::json!({"status": "pending"}),
+            finished_at: None,
+        }
+    }
+
+    pub fn completed(value: serde_json::Value, at: i64) -> Self {
+        Self {
+            value,
+            finished_at: Some(at),
+        }
+    }
+}
+
 #[derive(Default, Clone, Serialize)]
 pub struct Runtime {
     pub connection: String,
@@ -213,7 +235,7 @@ pub struct App {
     pub(crate) connection_requests: Mutex<std::collections::HashMap<String, crate::connections::ActiveRequest>>,
     pub token: String,
     pub api_token: String,
-    pub flows: RwLock<std::collections::HashMap<String, serde_json::Value>>,
+    pub flows: RwLock<std::collections::HashMap<String, OAuthFlowEntry>>,
     pub submitters: RwLock<std::collections::HashMap<String, crate::oauth::CodeSubmitter>>,
     pub binding: RwLock<Option<Binding>>,
     pub seen: Mutex<std::collections::HashMap<String, i64>>,

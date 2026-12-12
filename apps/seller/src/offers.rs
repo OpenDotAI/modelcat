@@ -126,11 +126,13 @@ struct OauthPoolMember<'a> {
 
 fn oauth_pool_label(provider: &str, protocol: &str, pool_count: usize) -> String {
     if provider == "codex" || protocol == "responses" {
-        format!("Codex 账号池 · {pool_count} 个账号")
-    } else if protocol == "antigravity" || provider == "gemini" {
-        format!("Gemini OAuth 账号池 · {pool_count} 个账号")
+        format!("Codex 账号池（{pool_count} 个账号）")
+    } else if protocol == "antigravity" {
+        format!("Antigravity 账号池（{pool_count} 个账号）")
+    } else if provider == "gemini" {
+        format!("Gemini OAuth 账号池（{pool_count} 个账号）")
     } else {
-        format!("{provider} 账号池 · {pool_count} 个账号")
+        format!("{provider} 账号池（{pool_count} 个账号）")
     }
 }
 
@@ -479,7 +481,7 @@ pub(crate) async fn save(app: &App, edits: Vec<Edit>) -> Result<()> {
                     anyhow::bail!("找不到可报价的模型，请刷新模型列表");
                 }
             };
-            ensure!(matches.next().is_none(), "请指定上游模型 ID");
+            ensure!(matches.next().is_none(), "请指定来源模型 ID");
             let meta = app
                 .market_source_allowed_with_wire(&row.provider, &row.upstream_id, Some(&row.wire))
                 .await

@@ -40,7 +40,7 @@ impl Server {
         let binary = ["/opt/homebrew/bin/codex", "/usr/local/bin/codex"]
             .into_iter()
             .find(|path| Path::new(path).is_file())
-            .context("找不到 Codex CLI，请先安装支持 app-server 的官方 Codex CLI")?;
+            .context("找不到 Codex CLI，请先安装官方 Codex CLI")?;
         let mut command = Command::new(binary);
         command
             .args([
@@ -166,7 +166,7 @@ fn browser_proxy(setting: &str) -> Result<Option<String>> {
         _ => anyhow::bail!("浏览器不支持此代理协议"),
     };
     ensure!(scheme != "socks5" || (proxy.username().is_empty() && proxy.password().is_none()),
-        "Chrome 不支持带账号密码的 SOCKS5 代理，请在网络设置中选择 HTTP 代理或免密 SOCKS5 代理");
+        "Chrome 不支持带账号密码的 SOCKS5 代理，请在设置中的默认代理里选择 HTTP 代理或免密 SOCKS5 代理");
     let host = match proxy.host_str().context("工作区代理缺少主机地址")? {
         "host.lima.internal" | "host.docker.internal" => "127.0.0.1",
         host => host,
@@ -320,10 +320,10 @@ fn authorization_proxy(setting: &str) -> Result<String> {
     let address = match setting {
         "auto" => {
             detected = asale_client_core::http::auto_proxy()
-                .context("未检测到代理，请在 ModelCat 网络设置中填写代理地址后重试")?;
+                .context("未检测到代理，请在 ModelCat 设置中的默认代理里填写代理地址后重试")?;
             detected.as_str()
         }
-        "off" => anyhow::bail!("工作区代理已关闭，请在 ModelCat 网络设置中填写授权要使用的代理地址"),
+        "off" => anyhow::bail!("工作区代理已关闭，请在 ModelCat 设置中的默认代理里填写授权要使用的代理地址"),
         address => address,
     };
     browser_proxy(address)?.context("未找到授权代理")
@@ -463,9 +463,9 @@ pub async fn workspace_authorization(
                     ensure!(
                         has_chrome,
                         if egress_mode == "cat_relay" {
-                            "使用 CAT 托管免 VPN 独立授权窗口需要安装 Google Chrome，或点击「复制链接」在已配代理的浏览器中打开"
+                            "使用固定出口独立授权窗口需要安装 Google Chrome，或点击「复制链接」在已配代理的浏览器中打开"
                         } else {
-                            "使用账号独立代理授权需要安装 Google Chrome，或点击「复制链接」在已配代理的浏览器中打开"
+                            "使用自定义代理授权需要安装 Google Chrome，或点击「复制链接」在已配代理的浏览器中打开"
                         }
                     );
                     browser_proxy(explicit)?
@@ -484,7 +484,7 @@ pub async fn workspace_authorization(
                 }
                 "off" => has_chrome.then(|| "--no-proxy-server".to_owned()),
                 explicit => {
-                    ensure!(has_chrome, "使用账号独立代理或 CAT 托管授权需要安装 Google Chrome，或改用「一次性设备码」登录");
+                    ensure!(has_chrome, "使用自定义代理或固定出口授权需要安装 Google Chrome，或改用「一次性设备码」登录");
                     browser_proxy(explicit)?
                 }
             }
@@ -584,7 +584,7 @@ async fn open_authorization(value: &Value, profile: &Path, proxy_arg: Option<&st
     let url = authorization_url(value)?;
     let mut command = Command::new("/usr/bin/open");
     if let Some(proxy_arg) = proxy_arg {
-        ensure!(Path::new(CHROME).is_dir(), "按工作区网络设置打开授权页需要 Google Chrome");
+        ensure!(Path::new(CHROME).is_dir(), "按工作区代理设置打开授权页需要 Google Chrome");
         let browser_profile = profile.join("browser").join(session);
         command
             .args(["-n", "-a", CHROME, "--args", "--new-window"])

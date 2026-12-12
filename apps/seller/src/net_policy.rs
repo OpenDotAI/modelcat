@@ -102,13 +102,13 @@ pub fn parse_cdn_cgi_trace(body: &str) -> Result<(String, String)> {
             }
         }
     }
-    let ip_raw = ip.ok_or_else(|| anyhow!("cdn-cgi/trace response missing ip field"))?;
+    let ip_raw = ip.ok_or_else(|| anyhow!("出口检测响应缺少 IP 信息"))?;
     let parsed_ip: IpAddr = ip_raw
         .parse()
-        .map_err(|_| anyhow!("cdn-cgi/trace returned invalid ip: {ip_raw:?}"))?;
-    let loc_val = loc.ok_or_else(|| anyhow!("cdn-cgi/trace response missing loc field"))?;
+        .map_err(|_| anyhow!("出口检测返回了无效 IP：{ip_raw:?}"))?;
+    let loc_val = loc.ok_or_else(|| anyhow!("出口检测响应缺少区域信息"))?;
     if loc_val.len() != 2 || !loc_val.bytes().all(|b| b.is_ascii_alphabetic()) {
-        bail!("cdn-cgi/trace returned invalid loc: {loc_val:?}");
+        bail!("出口检测返回了无效区域：{loc_val:?}");
     }
     Ok((parsed_ip.to_string(), loc_val))
 }
@@ -162,14 +162,14 @@ fn validate_canary_region(
 ) -> std::result::Result<(), String> {
     if is_restricted_region(provider, &canary.loc) {
         return Err(format!(
-            "egress region check failed: loc={} is restricted for {provider}",
+            "出口区域验证失败：当前区域 {} 不支持 {provider}",
             canary.loc
         ));
     }
     if let Some(expected) = expected_country {
         if !canary.loc.eq_ignore_ascii_case(expected) {
             return Err(format!(
-                "egress region check failed: loc={} does not match pinned region {}",
+                "出口区域验证失败：当前区域 {} 与锁定区域 {} 不一致",
                 canary.loc,
                 expected.to_ascii_uppercase()
             ));
@@ -263,19 +263,19 @@ impl fmt::Display for EgressError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ProxyRequiredButMissing => {
-                write!(f, "dedicated proxy is required but proxy_url is empty")
+                write!(f, "请填写自定义代理地址")
             }
-            Self::InvalidProxyUrl(reason) => write!(f, "invalid proxy URL: {reason}"),
+            Self::InvalidProxyUrl(reason) => write!(f, "代理地址无效：{reason}"),
             Self::CatRelayAuthMissing => {
                 write!(
                     f,
-                    "尚未配置全局 CAT 鉴权 Key，请前往网络设置配置，或先将节点绑定到同一 CAT 网关"
+                    "尚未配置全局 CAT API Key，请前往设置配置，或先将节点绑定到同一 CAT 网关"
                 )
             }
             Self::CatRelayBridgeFailed(reason) => {
-                write!(f, "CAT 托管中继桥接启动失败：{reason}")
+                write!(f, "固定出口启动失败：{reason}")
             }
-            Self::ClientBuildFailed(reason) => write!(f, "failed to build HTTP client: {reason}"),
+            Self::ClientBuildFailed(reason) => write!(f, "无法建立网络连接：{reason}"),
         }
     }
 }
@@ -496,14 +496,14 @@ impl ProxyClientCache {
             Ok(resp) => resp,
             Err(err) => {
                 clear_stale_on_err();
-                return Err(format!("egress canary probe failed: {err}"));
+                return Err(format!("出口 IP 检测失败：{err}"));
             }
         };
         let status = resp.status();
         if !status.is_success() {
             clear_stale_on_err();
             return Err(format!(
-                "egress canary probe failed: HTTP {}",
+                "出口 IP 检测失败：HTTP {}",
                 status.as_u16()
             ));
         }
@@ -511,14 +511,14 @@ impl ProxyClientCache {
             Ok(body) => body,
             Err(err) => {
                 clear_stale_on_err();
-                return Err(format!("egress canary probe read failed: {err}"));
+                return Err(format!("出口 IP 检测读取失败：{err}"));
             }
         };
         let (ip, loc) = match parse_cdn_cgi_trace(&body) {
             Ok(parsed) => parsed,
             Err(err) => {
                 clear_stale_on_err();
-                return Err(format!("egress canary parse failed: {err}"));
+                return Err(format!("出口 IP 检测解析失败：{err}"));
             }
         };
 
@@ -672,7 +672,7 @@ impl ProxyClientCache {
         let body = resp.text().await?;
         let latency_ms = started.elapsed().as_millis() as u64;
         if !status.is_success() {
-            bail!("egress IP probe returned HTTP {status}");
+            bail!("出口 IP 检测返回 HTTP {status}");
         }
         let ip = parse_probe_ip(&body)?;
         Ok((ip, latency_ms))
@@ -708,7 +708,7 @@ fn resolve_workspace_auto_proxy(
                 Ok(asale_client_core::http::auto_proxy())
             }
             Err(err) if strict_egress_lock => Err(EgressError::InvalidProxyUrl(format!(
-                "failed to read workspace automatic-proxy: {err}"
+                "无法读取工作区自动代理配置：{err}"
             ))),
             Err(_) => Ok(None),
         };
@@ -719,24 +719,24 @@ fn resolve_workspace_auto_proxy(
 fn parse_probe_ip(body: &str) -> Result<String> {
     let trimmed = body.trim();
     if trimmed.is_empty() {
-        return Err(anyhow!("egress IP probe returned empty response"));
+        return Err(anyhow!("出口 IP 检测返回空响应"));
     }
     let candidate = if trimmed.starts_with('{') {
         let parsed: serde_json::Value = serde_json::from_str(trimmed)
-            .map_err(|e| anyhow!("invalid JSON from egress IP probe: {e}"))?;
+            .map_err(|e| anyhow!("出口 IP 检测返回了无效 JSON：{e}"))?;
         parsed
             .get("ip")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| anyhow!("egress IP probe JSON missing string field \"ip\""))?
+            .ok_or_else(|| anyhow!("出口 IP 检测响应缺少 IP 字段"))?
             .to_owned()
     } else {
         trimmed.to_owned()
     };
     let parsed_ip: IpAddr = candidate
         .parse()
-        .map_err(|_| anyhow!("egress IP probe returned invalid IP address: {candidate:?}"))?;
+        .map_err(|_| anyhow!("出口 IP 检测返回了无效 IP 地址：{candidate:?}"))?;
     Ok(parsed_ip.to_string())
 }
 
@@ -1307,7 +1307,7 @@ mod tests {
             )
             .await
             .expect_err("region mismatch must fail closed");
-        assert!(mismatch.contains("loc=KR"));
+        assert!(mismatch.contains("KR"));
 
         // clear_canaries() invalidates cache and forces a fresh probe.
         cache.clear_canaries();
@@ -1349,7 +1349,7 @@ mod tests {
             )
             .await
             .expect_err("CN must be rejected fail-closed");
-        assert!(cn_err.contains("egress region check failed: loc=CN"));
+        assert!(cn_err.contains("出口区域验证失败：当前区域 CN"));
         assert_eq!(cn_hits.load(Ordering::SeqCst), 1);
 
         // 2b. InheritWorkspace resolving to a non-direct proxy MUST run canary and key by resolved proxy.
@@ -1366,7 +1366,7 @@ mod tests {
             )
             .await
             .expect_err("InheritWorkspace with CN proxy must fail closed");
-        assert!(inherit_cn_err.contains("loc=CN"));
+        assert!(inherit_cn_err.contains("CN"));
         assert_eq!(cn_hits.load(Ordering::SeqCst), 2);
 
         // Different resolved proxy under the same policy (e.g. new CAT bridge port) must not hit stale cache.
@@ -1406,7 +1406,7 @@ mod tests {
             )
             .await
             .expect_err("changed resolved bridge URL must not reuse stale KR canary");
-        assert!(cat_cn_err.contains("loc=CN"));
+        assert!(cat_cn_err.contains("CN"));
 
         // 3. Unreachable proxy fails closed.
         let dead_proxy_url = format!("http://{dead_addr}");
@@ -1430,7 +1430,7 @@ mod tests {
             )
             .await
             .expect_err("dead proxy must fail closed");
-        assert!(dead_err.contains("egress canary probe failed"));
+        assert!(dead_err.contains("出口 IP 检测失败"));
 
         // 4. Loopback target cleanly skips canary when no override URL is given.
         let skipped = cache

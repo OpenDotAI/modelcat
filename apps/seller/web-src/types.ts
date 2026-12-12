@@ -129,6 +129,7 @@ export interface ConnectionModel {
   currency?: string;
   enabled?: boolean;
   available?: boolean;
+  release_date?: string;
   context_window?: number;
   reasoning?: boolean;
   [key: string]: unknown;
@@ -160,12 +161,20 @@ export interface ConnectionItem {
 
 export interface ModelChoice {
   name: string;
+  rawName?: string;
   source: string;
   label: string;
   protocol: string;
   wire: string;
   catSource?: string;
+  badgeText?: string;
+  badgeTone?: 'free' | 'paid';
   cliModel: string;
+  connectionId?: string;
+  sourceFilter?: 'cat_platform' | 'subscription' | 'api_key' | 'local';
+  routeScope?: string;
+  bareModel?: string;
+  releaseDate?: string;
 }
 
 export interface NodeSnapshot {
@@ -197,6 +206,7 @@ export interface HistoryCallbacks {
 export interface ModelcatHistory {
   configure(opts?: HistoryCallbacks): void;
   load(more?: boolean, silent?: boolean): Promise<void>;
+  onLogShow(): void;
   dismissDetail(): void;
   openRecord(record: RequestRecord): void;
   update(items: ConnectionItem[], records: RequestRecord[], active: RequestRecord[]): void;
@@ -212,12 +222,19 @@ export interface ModelcatConnections {
   invalidateCatRelay(): void;
   autoRefreshCatPlatformConnections(opts?: { force?: boolean; silent?: boolean }): Promise<boolean>;
   onShow(opts?: { force?: boolean; silent?: boolean }): void;
+  onHide(): void;
   showSource(filter: string, focus?: boolean): void;
-  openAdd(kind?: string): void;
-  closePicker(): void;
-  refreshPicker(): void;
+  openAdd(kind?: string, trigger?: HTMLElement | null): void;
+  openTrial(trigger?: HTMLElement | null, modelId?: string): void;
+  openClientConnect(trigger?: HTMLElement | null): void;
+  maskLocalKey(): void;
+  syncLocalCatalog(
+    models: string[],
+    aliases?: Record<string, string>,
+    opts?: { scopedRoutePrefixes?: boolean }
+  ): void;
   dismissEditor(): void;
-  sync(items: ConnectionItem[], records: RequestRecord[], opts?: { oauthMarketAllowed?: boolean }): void;
+  sync(items: ConnectionItem[], records: RequestRecord[], opts?: { oauthMarketAllowed?: boolean; remoteAccessActive?: boolean }): void;
   activity(items: RequestRecord[], recent: RequestRecord[]): void;
   selectRequest(id: string): void;
   updateTrialModel(modelId?: string): void;
@@ -260,6 +277,7 @@ export interface ModelcatLauncher {
   sync(snapshot: NodeSnapshot): void;
   refresh(): void;
   onShow(): void;
+  onHide?(): void;
 }
 
 export interface TerminalCallbacks {
@@ -274,7 +292,6 @@ export interface ModelcatTerminal {
   configure(call: ApiCallFn, toast?: NotifyFn, opts?: TerminalCallbacks): void;
   setRemoteMode(isRemote: boolean): void;
   attachSession(session: TerminalSessionSummary): void;
-  refreshProxyStatus(): Promise<unknown>;
   applyTheme(theme?: string, mode?: string): void;
   sync(): Promise<void>;
   onShow(): void;
@@ -389,7 +406,7 @@ declare global {
       sectionOrTrigger?: string | HTMLElement | null,
       maybeTrigger?: HTMLElement | null
     ) => void;
-    modelcatOpenTrial?: () => void;
+    modelcatOpenTrial?: (trigger?: HTMLElement | null) => void;
     modelcatTerminal?: ModelcatTerminal;
     modelcatUpdateAccount?: () => void;
     modelcatUpdateTools?: (isRunning: boolean) => void;

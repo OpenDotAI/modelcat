@@ -150,7 +150,7 @@ async fn json_reply(request: reqwest::RequestBuilder) -> Result<Value> {
         .timeout(Duration::from_secs(20))
         .send()
         .await
-        .context("无法连接 OpenAI，请检查账号出口代理")?;
+        .context("无法连接 OpenAI，请检查该账号的网络出口")?;
     ensure!(
         response.status().is_success(),
         "OpenAI 返回 HTTP {}，请检查账号授权或网络",
@@ -164,13 +164,13 @@ pub(crate) async fn start(State(app): State<Arc<App>>, Json(input): Json<Start>)
         let label = input.label.trim();
         ensure!(
             !label.is_empty() && label.chars().count() <= 64,
-            "请输入 1 到 64 个字符的连接名称"
+            "来源名称须为 1–64 个字符"
         );
         let existing = if let Some(id) = &input.id {
             let found = saved()?
                 .into_iter()
                 .find(|c| c.id == *id && c.oauth.is_some())
-                .context("OAuth 连接已删除")?;
+                .context("OAuth 账号已移除")?;
             Some(found)
         } else {
             None
@@ -180,7 +180,7 @@ pub(crate) async fn start(State(app): State<Arc<App>>, Json(input): Json<Start>)
         let config = app.config.read().await.clone();
         app.resolve_effective_proxy_url_with_token(&network_policy, &config, cat_relay_key.as_deref())
             .await
-            .map_err(|e| anyhow!("出口代理配置无效：{e}"))?;
+            .map_err(|e| anyhow!("网络出口配置无效：{e}"))?;
 
         let mut slot = app.codex_device.lock().await;
         if let Some(existing_pending) = slot
@@ -243,7 +243,7 @@ pub(crate) async fn start(State(app): State<Arc<App>>, Json(input): Json<Start>)
         let http = app
             .client_for_policy_with_token(&network_policy, &config, false, cat_relay_key.as_deref())
             .await
-            .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+            .map_err(|e| anyhow!("网络出口配置无效：{e}"))?;
         let data = json_reply(
             http.post(format!("{DEVICE}/usercode"))
                 .json(&json!({"client_id":crate::oauth::codex_client_id()})),
@@ -316,10 +316,10 @@ pub(crate) async fn browser_launch(State(app): State<Arc<App>>, Path(id): Path<S
                 setting => setting.to_owned(),
             },
             EgressMode::DedicatedProxy { .. } | EgressMode::CatRelay { .. } => {
-                return reply(Err(anyhow!("出口代理配置无效：未解析到有效代理地址")));
+                return reply(Err(anyhow!("网络出口配置无效：请检查代理地址")));
             }
         },
-        Err(err) => return reply(Err(anyhow!("出口代理配置无效：{err}"))),
+        Err(err) => return reply(Err(anyhow!("网络出口配置无效：{err}"))),
     };
     let mut response = Json(json!({"url":url, "proxy":proxy})).into_response();
     response
@@ -412,7 +412,7 @@ async fn finish(app: &App, s: &mut Pending) -> Result<Value> {
     let http = app
         .client_for_policy_with_token(&s.network_policy, &config, false, s.cat_relay_key.as_deref())
         .await
-        .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+        .map_err(|e| anyhow!("网络出口配置无效：{e}"))?;
     let (code, verifier, redirect) = if let Some(browser) = &s.browser {
         let Some(code) = browser.take()? else {
             return Ok(json!({"pending":true}));
@@ -491,7 +491,7 @@ async fn finish(app: &App, s: &mut Pending) -> Result<Value> {
     };
     save_authorized(app, connection, s.target.as_deref())
         .await
-        .context("保存 OAuth 连接失败")
+        .context("保存 OAuth 账号失败")
 }
 
 async fn save_authorized(
@@ -505,12 +505,12 @@ async fn save_authorized(
         let previous = entries
             .iter_mut()
             .find(|c| c.id == *id && c.oauth.is_some())
-            .context("原连接已删除")?;
+            .context("原来源已移除")?;
         connection.models.clone_from(&previous.models);
         connection.private_bridge_enabled = previous.private_bridge_enabled;
         *previous = connection.clone();
     } else {
-        ensure!(entries.len() < 128, "最多保存 128 个模型连接");
+        ensure!(entries.len() < 128, "最多保存 128 个模型来源");
         entries.push(connection.clone());
     }
     persist(&entries)?;
@@ -538,7 +538,7 @@ pub(super) async fn discover(app: &App, c: &Connection, config: &Config) -> Resu
     let http = app
         .client_for_policy(&c.network_policy, config, false)
         .await
-        .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+        .map_err(|e| anyhow!("网络出口配置无效：{e}"))?;
     let base = if c.base.trim().is_empty() {
         BASE
     } else {
@@ -593,7 +593,7 @@ async fn refresh_if_needed_at(
 ) -> Result<Connection> {
     if !force {
         let current = super::find_by_id(id)?;
-        let old = current.oauth.as_ref().context("请选择 OAuth 连接")?;
+        let old = current.oauth.as_ref().context("请选择 OAuth 账号")?;
         if old.expires > now() + 120 && !current.key.is_empty() {
             return Ok(current);
         }
@@ -604,7 +604,7 @@ async fn refresh_if_needed_at(
 
     // Double-checked re-read from keychain under per-account lock.
     let current = super::find_by_id(id)?;
-    let old = current.oauth.as_ref().context("请选择 OAuth 连接")?;
+    let old = current.oauth.as_ref().context("请选择 OAuth 账号")?;
     if !force && old.expires > now() + 120 && !current.key.is_empty() {
         return Ok(current);
     }
@@ -613,7 +613,7 @@ async fn refresh_if_needed_at(
     let http = app
         .client_for_policy(&current.network_policy, &config, false)
         .await
-        .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+        .map_err(|e| anyhow!("网络出口配置无效：{e}"))?;
     let token_url = format!("{}/oauth/token", auth_base.trim_end_matches('/'));
     let tokens = json_reply(http.post(token_url).form(&[
         ("client_id", &crate::oauth::codex_client_id()),
@@ -629,7 +629,7 @@ async fn refresh_if_needed_at(
     let c = entries
         .iter_mut()
         .find(|c| c.id == id)
-        .context("连接已删除")?;
+        .context("来源已移除")?;
     c.key = key;
     c.oauth = Some(credential);
     let updated = c.clone();
@@ -2287,7 +2287,7 @@ mod tests {
                     .or_else(|| json_body["error"].as_str())
                     .unwrap_or("");
                 assert!(
-                    err_msg.contains("出口代理配置无效")
+                    err_msg.contains("网络出口配置无效")
                         && err_msg.contains("egress_node_unavailable"),
                     "unexpected error payload: {json_body}"
                 );

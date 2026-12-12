@@ -2,6 +2,11 @@
 set -eu
 
 project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
+if [ -f "$project_dir/.env.local" ]; then
+    set -a
+    . "$project_dir/.env.local"
+    set +a
+fi
 dev_dir=$(dirname -- "$project_dir")
 export CARGO_HOME="$dev_dir/toolchain/cargo"
 export RUSTUP_HOME="$dev_dir/toolchain/rustup"

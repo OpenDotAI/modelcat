@@ -42,7 +42,7 @@ pub(crate) const ERR_OAUTH_LOCAL_ONLY: &str =
 pub(crate) const ERR_CUSTOM_LOCAL_ONLY: &str =
     "自定义端点与本地模型仅限本机自用，不支持公开市场自动接单";
 pub(crate) const ERR_CAT_PLATFORM_LOCAL_ONLY: &str =
-    "CAT 平台连接仅限本机调用，禁止回流平台市场或私有桥接";
+    "CAT 平台来源仅限本机调用，禁止回流平台市场或映射到 CAT";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MarketEligibilityError {
@@ -462,6 +462,7 @@ pub(crate) fn cat_platform_quick_bind_client(origin: &str) -> Result<Client> {
 pub(crate) struct CatPlatformRemoteSummary {
     pub(crate) display_name: Option<String>,
     pub(crate) balance_ok: bool,
+    pub(crate) balance_auth_failed: bool,
     pub(crate) balance_usd: Option<f64>,
     pub(crate) remaining_usd: Option<f64>,
     pub(crate) used_usd: Option<f64>,
@@ -611,6 +612,82 @@ pub(crate) fn parse_cat_platform_remote_summary(
     summary
 }
 
+async fn fetch_cat_json_with_retry(
+    http: &Client,
+    url: &str,
+    api_key: &str,
+    max_bytes: usize,
+) -> (Option<Value>, bool) {
+    const MAX_ATTEMPTS: usize = 2;
+    for attempt in 1..=MAX_ATTEMPTS {
+        let resp = match http
+            .get(url)
+            .bearer_auth(api_key)
+            .header(header::USER_AGENT, "ModelCat/0.2")
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                if attempt < MAX_ATTEMPTS {
+                    tracing::warn!(
+                        url = %url,
+                        attempt,
+                        error = %err,
+                        "CAT summary request transport error; retrying"
+                    );
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    continue;
+                }
+                tracing::warn!(
+                    url = %url,
+                    attempt,
+                    error = %err,
+                    "CAT summary request failed after retry"
+                );
+                return (None, false);
+            }
+        };
+
+        let status = resp.status();
+        if status.is_success() {
+            let parsed = read_bounded_json_response(resp, max_bytes).await;
+            if parsed.is_none() {
+                tracing::warn!(
+                    url = %url,
+                    attempt,
+                    "CAT summary response body unreadable or invalid JSON"
+                );
+            }
+            return (parsed, false);
+        }
+
+        let retryable = status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
+        let auth_failed = status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN;
+        if retryable && attempt < MAX_ATTEMPTS {
+            tracing::warn!(
+                url = %url,
+                attempt,
+                status = status.as_u16(),
+                "CAT summary request returned retryable HTTP status; retrying"
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            continue;
+        }
+
+        tracing::warn!(
+            url = %url,
+            attempt,
+            status = status.as_u16(),
+            retryable,
+            "CAT summary request failed"
+        );
+        return (None, auth_failed);
+    }
+    (None, false)
+}
+
 pub(crate) async fn fetch_cat_platform_remote_summary(
     origin: &str,
     api_key: &str,
@@ -621,34 +698,17 @@ pub(crate) async fn fetch_cat_platform_remote_summary(
     let balance_url = format!("{normalized_origin}/market/api/balance");
     let models_url = format!("{normalized_origin}/market/api/buyer/models");
 
-    let balance_fut = async {
-        let resp = http
-            .get(&balance_url)
-            .bearer_auth(api_key)
-            .header(header::USER_AGENT, "ModelCat/0.2")
-            .timeout(Duration::from_secs(8))
-            .send()
-            .await
-            .ok()?;
-        read_bounded_json_response(resp, 256 * 1024).await
-    };
-    let models_fut = async {
-        let resp = http
-            .get(&models_url)
-            .bearer_auth(api_key)
-            .header(header::USER_AGENT, "ModelCat/0.2")
-            .timeout(Duration::from_secs(8))
-            .send()
-            .await
-            .ok()?;
-        read_bounded_json_response(resp, MAX_CATALOG_BYTES).await
-    };
+    let ((balance_json, balance_auth_failed), (models_json, _models_auth_failed)) = tokio::join!(
+        fetch_cat_json_with_retry(&http, &balance_url, api_key, 256 * 1024),
+        fetch_cat_json_with_retry(&http, &models_url, api_key, MAX_CATALOG_BYTES),
+    );
 
-    let (balance_json, models_json) = tokio::join!(balance_fut, models_fut);
-    Ok(parse_cat_platform_remote_summary(
+    let mut summary = parse_cat_platform_remote_summary(
         balance_json.as_ref(),
         models_json.as_ref(),
-    ))
+    );
+    summary.balance_auth_failed = balance_auth_failed;
+    Ok(summary)
 }
 
 pub(crate) async fn sync_global_cat_platform_models(
@@ -740,12 +800,12 @@ pub(crate) async fn resolve_cat_platform_key(
             let (effective_gateway, _, _) = app.resolve_global_cat_relay(config).await;
             ensure!(
                 origin == effective_gateway,
-                "全局 CAT Key 仅限已配置的 CAT 网关地址使用；若连接其他 CAT 网关请切换为「单独填写买家 Key」"
+                "全局 CAT API Key 仅限已配置的 CAT 网关地址使用；若连接其他 CAT 网关请切换为「单独填写 CAT API Key」"
             );
             let secret = app
                 .global_cat_key_for_origin(&origin, &effective_gateway)?
                 .ok_or_else(|| {
-                    anyhow!("尚未配置全局 CAT API Key，请先在「网络设置」配置全局 CAT Key，或切换为「单独填写买家 Key」")
+                    anyhow!("尚未配置全局 CAT API Key，请先在「设置」配置全局 CAT API Key，或切换为「单独填写 CAT API Key」")
                 })?;
             Ok(secret)
         }
@@ -753,7 +813,7 @@ pub(crate) async fn resolve_cat_platform_key(
             if let Some(raw) = override_input.map(str::trim).filter(|s| !s.is_empty()) {
                 ensure!(
                     raw.len() <= 4096 && raw.bytes().all(|b| b.is_ascii_graphic()),
-                    "CAT 买家 API Key 格式无效"
+                    "CAT API Key 格式无效"
                 );
                 return Ok(raw.to_owned());
             }
@@ -761,7 +821,7 @@ pub(crate) async fn resolve_cat_platform_key(
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
-                    anyhow!("此 CAT 连接未配置买家 API Key，请编辑连接并填写有效 Key")
+                    anyhow!("此 CAT 来源未配置 CAT API Key，请编辑来源并填写有效 CAT API Key")
                 })?;
             Ok(secret)
         }
@@ -851,7 +911,7 @@ fn parse_buyer_models_value(listing: &Value) -> Result<Vec<CatModel>> {
             tagged_rows.push((row, None));
         }
     } else {
-        return Err(anyhow!("CAT 平台模型目录缺少 self_free/market_paid 或 models 字段"));
+        return Err(anyhow!("CAT 返回的模型列表格式异常"));
     }
 
     let mut out = Vec::new();
@@ -979,7 +1039,7 @@ pub(crate) async fn discover_cat_models(origin: &str, api_key: &str) -> Result<(
     let status = response.status();
     if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
         return Err(anyhow!(
-            "CAT 平台拒绝了该 API Key（HTTP {}），请检查买家 Key 是否有效",
+            "CAT API Key 验证失败（HTTP {}），请检查 CAT API Key 是否有效",
             status.as_u16()
         ));
     }
@@ -994,11 +1054,11 @@ pub(crate) async fn discover_cat_models(origin: &str, api_key: &str) -> Result<(
             .timeout(Duration::from_secs(15))
             .send()
             .await
-            .context("无法连接 CAT 平台 /v1/models 接口")?;
+            .context("无法连接 CAT 平台模型列表接口")?;
         let fb_status = fb_resp.status();
         if matches!(fb_status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
             return Err(anyhow!(
-                "CAT 平台拒绝了该 API Key（HTTP {}），请检查买家 Key 是否有效",
+                "CAT API Key 验证失败（HTTP {}），请检查 CAT API Key 是否有效",
                 fb_status.as_u16()
             ));
         }
@@ -1015,7 +1075,7 @@ pub(crate) async fn discover_cat_models(origin: &str, api_key: &str) -> Result<(
             data.extend_from_slice(&chunk);
         }
         let listing: Value = serde_json::from_slice(&data)
-            .map_err(|_| anyhow!("CAT 平台返回的 /v1/models 格式不受支持"))?;
+            .map_err(|_| anyhow!("CAT 返回的模型列表格式异常"))?;
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for row in listing["data"].as_array().into_iter().flatten() {
@@ -1100,7 +1160,7 @@ pub(crate) async fn discover_cat_models(origin: &str, api_key: &str) -> Result<(
 
 pub(crate) fn saved() -> Result<Vec<Connection>> {
     keychain::get(CONNECTIONS)?
-        .map(|raw| serde_json::from_str(&raw).context("无法读取已保存的模型连接"))
+        .map(|raw| serde_json::from_str(&raw).context("无法读取已保存的模型来源"))
         .transpose()
         .map(Option::unwrap_or_default)
 }
@@ -1113,7 +1173,7 @@ pub(crate) fn find_by_id(id: &str) -> Result<Connection> {
     saved()?
         .into_iter()
         .find(|entry| entry.id == id)
-        .context("连接已删除")
+        .context("来源已移除")
 }
 
 pub(crate) fn gemini_connections() -> Result<Vec<Connection>> {
@@ -1193,7 +1253,7 @@ pub(crate) fn validate_cat_relay_key_input(raw: Option<&str>) -> Result<Option<S
     };
     ensure!(
         trimmed.len() <= 4096 && trimmed.bytes().all(|b| b.is_ascii_graphic()),
-        "CAT 鉴权 Key 格式无效"
+        "CAT API Key 格式无效"
     );
     Ok(Some(trimmed.to_owned()))
 }
@@ -1338,8 +1398,13 @@ impl Connection {
         format!("connection/{}/{:x}", self.id, digest)
     }
 
-    pub(crate) fn model_id(&self, index: usize) -> String {
+    pub(crate) fn model_id_for_name(&self, model_name: &str) -> String {
         use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(model_name.as_bytes());
+        format!("connection/{}/{:x}", self.id, digest)
+    }
+
+    pub(crate) fn model_id(&self, index: usize) -> String {
         let seed = if self.protocol == Protocol::CatPlatform {
             self.cat_models
                 .get(index)
@@ -1348,8 +1413,42 @@ impl Connection {
         } else {
             self.models[index].as_str()
         };
-        let digest = Sha256::digest(seed.as_bytes());
-        format!("connection/{}/{:x}", self.id, digest)
+        self.model_id_for_name(seed)
+    }
+
+    /// Identify the official upstream vendor when this connection targets an
+    /// official cloud API endpoint using an API key (never OAuth, Ollama,
+    /// CAT platform, or custom third-party endpoints).
+    pub(crate) fn official_catalog_provider(&self) -> Option<&'static str> {
+        if self.is_codex_oauth() || self.is_claude_oauth() {
+            return None;
+        }
+        match self.protocol {
+            Protocol::GeminiApiKey => {
+                let normalized = gemini::normalize_base(&self.base)
+                    .unwrap_or_else(|_| self.base.trim().to_owned());
+                let host = Url::parse(&normalized)
+                    .ok()
+                    .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+                    .unwrap_or_default();
+                (host == "generativelanguage.googleapis.com").then_some("google")
+            }
+            Protocol::ChatCompletions | Protocol::Responses => {
+                let host = Url::parse(self.base.trim())
+                    .ok()
+                    .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+                    .unwrap_or_default();
+                (host == "api.openai.com").then_some("openai")
+            }
+            Protocol::Messages => {
+                let host = Url::parse(self.base.trim())
+                    .ok()
+                    .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+                    .unwrap_or_default();
+                (host == "api.anthropic.com").then_some("anthropic")
+            }
+            Protocol::Ollama | Protocol::CatPlatform | Protocol::Antigravity => None,
+        }
     }
 
     pub(crate) fn view_with_pool(&self, pool: Option<&ConnectionPool>, now: i64) -> Value {
@@ -1377,6 +1476,7 @@ impl Connection {
             quota_guard,
             origin_ctx,
             Some(&aliases),
+            None,
             now,
         )
     }
@@ -1388,6 +1488,7 @@ impl Connection {
         quota_guard: Option<&crate::config::QuotaGuardConfig>,
         origin_ctx: Option<&PrivateBridgeOriginCtx>,
         readable_aliases: Option<&ReadableModelAliases>,
+        pricing: Option<&crate::pricing::Catalog>,
         now: i64,
     ) -> Value {
         let models: Vec<_> = if self.protocol == Protocol::CatPlatform {
@@ -1404,6 +1505,11 @@ impl Connection {
                     let auto_opt = readable_aliases
                         .and_then(|map| map.auto_model_for_id(&canonical_id))
                         .filter(|auto| Some(*auto) != bare_opt);
+                    let release_date = pricing.and_then(|catalog| {
+                        catalog
+                            .release_date(&m.model)
+                            .or_else(|| catalog.release_date(&m.invoke_model))
+                    });
                     let mut row = json!({
                         "id": canonical_id,
                         "cli_model": cli_model,
@@ -1423,15 +1529,23 @@ impl Connection {
                     if let (Some(auto), Some(obj)) = (auto_opt, row.as_object_mut()) {
                         obj.insert("auto_model".into(), json!(auto));
                     }
+                    if let (Some(rd), Some(obj)) = (release_date, row.as_object_mut()) {
+                        obj.insert("release_date".into(), json!(rd));
+                    }
                     row
                 })
                 .collect()
         } else {
-            self.models
+            let display_models = match (self.official_catalog_provider(), pricing) {
+                (Some(provider), Some(catalog)) => {
+                    catalog.filter_and_sort_official_models(provider, self.models.clone())
+                }
+                _ => self.models.clone(),
+            };
+            display_models
                 .iter()
-                .enumerate()
-                .map(|(index, name)| {
-                    let canonical_id = self.model_id(index);
+                .map(|name| {
+                    let canonical_id = self.model_id_for_name(name);
                     let cli_model = readable_aliases
                         .and_then(|map| map.alias_for_id(&canonical_id))
                         .unwrap_or(canonical_id.as_str());
@@ -1441,6 +1555,7 @@ impl Connection {
                     let auto_opt = readable_aliases
                         .and_then(|map| map.auto_model_for_id(&canonical_id))
                         .filter(|auto| Some(*auto) != bare_opt);
+                    let release_date = pricing.and_then(|catalog| catalog.release_date(name));
                     let mut row = json!({
                         "id": canonical_id,
                         "cli_model": cli_model,
@@ -1450,6 +1565,9 @@ impl Connection {
                     });
                     if let (Some(auto), Some(obj)) = (auto_opt, row.as_object_mut()) {
                         obj.insert("auto_model".into(), json!(auto));
+                    }
+                    if let (Some(rd), Some(obj)) = (release_date, row.as_object_mut()) {
+                        obj.insert("release_date".into(), json!(rd));
                     }
                     row
                 })
@@ -1477,12 +1595,39 @@ impl Connection {
             });
 
         let antigravity_meta = self.antigravity.as_ref().map(|c| {
+            let pool_quota = pool
+                .and_then(|p| p.account_state(&self.id))
+                .and_then(|a| a.quota_snapshot);
+            let effective_quota = match (pool_quota.as_ref(), c.quota_snapshot.as_ref()) {
+                (Some(pq), Some(cq)) => {
+                    if pq.updated_at > cq.updated_at
+                        || (pq.updated_at == cq.updated_at
+                            && pq.remaining_fraction.len() > cq.remaining_fraction.len())
+                    {
+                        Some(pq)
+                    } else {
+                        Some(cq)
+                    }
+                }
+                (Some(pq), None) => Some(pq),
+                (None, Some(cq)) => Some(cq),
+                (None, None) => None,
+            };
             json!({
                 "email": c.email,
                 "project": c.project,
                 "expires_at": c.expires_at,
-                "tier": c.quota_snapshot.as_ref().and_then(|q| q.tier.as_deref()),
+                "tier": effective_quota
+                    .and_then(|q| q.tier.as_deref())
+                    .or_else(|| c.quota_snapshot.as_ref().and_then(|q| q.tier.as_deref())),
                 "has_refresh": !c.refresh_token.is_empty(),
+                "quota_updated_at": effective_quota.map(|q| q.updated_at),
+                "remaining_fraction": effective_quota
+                    .filter(|q| !q.remaining_fraction.is_empty())
+                    .map(|q| &q.remaining_fraction),
+                "model_resets": effective_quota
+                    .filter(|q| !q.model_resets.is_empty())
+                    .map(|q| &q.model_resets),
             })
         });
 
@@ -1536,9 +1681,13 @@ impl Connection {
         );
 
         let canary = proxy_clients.and_then(|c| c.last_canary_for_policy(&self.network_policy));
-        let quota_snapshot = pool
-            .and_then(|p| p.codex_quota(&self.id))
-            .map(|q| q.effective_view(now));
+        let quota_snapshot = if self.is_claude_oauth() {
+            pool.and_then(|p| p.claude_quota(&self.id))
+                .map(|q| q.effective_view(now))
+        } else {
+            pool.and_then(|p| p.codex_quota(&self.id))
+                .map(|q| q.effective_view(now))
+        };
         let market_quota_reserved = self.is_codex_oauth()
             && pool
                 .zip(quota_guard)
@@ -1635,7 +1784,7 @@ impl Connection {
             return app
                 .client_for_policy_with_token(&self.network_policy, config, streaming, cat_token)
                 .await
-                .map_err(|e| anyhow!("出口代理策略错误：{e}"));
+                .map_err(|e| anyhow!("网络出口配置无效：{e}"));
         }
         client(config, &self.base)
     }
@@ -1665,8 +1814,13 @@ impl Connection {
             let http = app
                 .client_for_policy_with_token(&self.network_policy, config, false, cat_token)
                 .await
-                .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
-            return gemini::discover(self, &http).await;
+                .map_err(|e| anyhow!("网络出口配置无效：{e}"))?;
+            let raw = gemini::discover(self, &http).await?;
+            if let Some(provider) = self.official_catalog_provider() {
+                let catalog = crate::pricing::ensure_hydrated(app).await;
+                return Ok(catalog.filter_and_sort_official_models(provider, raw));
+            }
+            return Ok(raw);
         }
         if matches!(self.protocol, Protocol::Ollama) {
             return crate::ollama::discover(&crate::ollama::origin(&self.base)?)
@@ -1739,7 +1893,11 @@ impl Connection {
             .collect();
         models.sort_unstable();
         models.dedup();
-        ensure!(!models.is_empty(), "此连接未返回可用模型");
+        ensure!(!models.is_empty(), "此来源未返回可用模型");
+        if let Some(provider) = self.official_catalog_provider() {
+            let catalog = crate::pricing::ensure_hydrated(app).await;
+            return Ok(catalog.filter_and_sort_official_models(provider, models));
+        }
         Ok(models)
     }
 }
@@ -1761,19 +1919,24 @@ pub(crate) fn views_with_context(
                 quota_guard,
                 None,
                 Some(&aliases),
+                None,
                 now,
             )
         })
         .collect())
 }
 
-pub(crate) async fn views_for_app(app: &App, host_header: Option<&str>) -> Result<Vec<Value>> {
-    let cfg = app.config.read().await.clone();
-    let origin_ctx = build_private_bridge_origin_ctx(app, &cfg, host_header).await;
+pub(crate) async fn views_for_app_with_entries(
+    app: &App,
+    cfg: &Config,
+    entries: &[Connection],
+    host_header: Option<&str>,
+) -> Vec<Value> {
+    let origin_ctx = build_private_bridge_origin_ctx(app, cfg, host_header).await;
+    let pricing = app.pricing.read().await.clone();
     let now_ts = crate::state::now();
-    let entries = saved()?;
-    let aliases = compute_readable_aliases(&entries);
-    Ok(entries
+    let aliases = compute_readable_aliases(entries);
+    entries
         .iter()
         .map(|c| {
             c.view_with_context_origin_and_aliases(
@@ -1782,10 +1945,17 @@ pub(crate) async fn views_for_app(app: &App, host_header: Option<&str>) -> Resul
                 Some(&cfg.quota_guard),
                 Some(&origin_ctx),
                 Some(&aliases),
+                Some(&pricing),
                 now_ts,
             )
         })
-        .collect())
+        .collect()
+}
+
+pub(crate) async fn views_for_app(app: &App, host_header: Option<&str>) -> Result<Vec<Value>> {
+    let cfg = app.config.read().await.clone();
+    let entries = saved()?;
+    Ok(views_for_app_with_entries(app, &cfg, &entries, host_header).await)
 }
 
 pub(crate) async fn list(
@@ -1926,14 +2096,14 @@ async fn tested_connection(
             saved()?
                 .into_iter()
                 .find(|entry| entry.id == *id)
-                .context("连接已删除")
+                .context("来源已移除")
         })
         .transpose()?;
 
     let label = input.label.trim();
     ensure!(
         !label.is_empty() && label.chars().count() <= 64,
-        "连接名称须为 1 到 64 个字符"
+        "来源名称须为 1–64 个字符"
     );
 
     let config = app.config.read().await.clone();
@@ -1945,11 +2115,11 @@ async fn tested_connection(
             original
                 .as_ref()
                 .is_none_or(|c| c.protocol == Protocol::CatPlatform),
-            "无法将已有连接修改为 CAT 平台类型，请直接添加新的 CAT 平台连接"
+            "无法将已有来源修改为 CAT 平台类型，请直接添加新的 CAT 平台来源"
         );
         ensure!(
             !matches!(network_policy.mode, EgressMode::CatRelay { .. }),
-            "CAT 平台连接禁止使用 CAT 托管出口（防止回环）"
+            "CAT 平台来源禁止使用固定出口，避免重复转发"
         );
         let (default_gw, _, _) = app.resolve_global_cat_relay(&config).await;
         let base_raw = input.base.trim();
@@ -1967,7 +2137,7 @@ async fn tested_connection(
             if !trimmed.is_empty() {
                 ensure!(
                     trimmed.len() <= 4096 && trimmed.bytes().all(|b| b.is_ascii_graphic()),
-                    "CAT 买家 API Key 格式无效"
+                    "CAT API Key 格式无效"
                 );
                 Some(trimmed.to_owned())
             } else {
@@ -1975,7 +2145,7 @@ async fn tested_connection(
                     original
                         .as_ref()
                         .is_some_and(|old| old.base == origin && old.cat_key_mode == CatKeyMode::Override),
-                    "新建 CAT 平台连接或更换网关地址时请填写有效的买家 API Key"
+                    "新建 CAT 平台来源或更换网关地址时请填写有效的 CAT API Key"
                 );
                 None
             }
@@ -2018,19 +2188,19 @@ async fn tested_connection(
         original
             .as_ref()
             .is_none_or(|c| c.protocol != Protocol::CatPlatform),
-        "无法更改 CAT 平台连接的协议类型"
+        "无法更改 CAT 平台来源的协议类型"
     );
 
     app.resolve_effective_proxy_url_with_token(&network_policy, &config, cat_relay_key.as_deref())
         .await
-        .map_err(|e| anyhow!("出口代理配置无效：{e}"))?;
+        .map_err(|e| anyhow!("网络出口配置无效：{e}"))?;
 
     // Updating an existing Claude OAuth connection's metadata/proxy/enabled state
     // preserves OAuth tokens & discovered models without triggering re-auth.
     if let Some(orig) = original.as_ref().filter(|c| c.is_claude_oauth()) {
         ensure!(
             input.protocol == Protocol::Messages,
-            "无法更改 Claude OAuth 连接的协议类型"
+            "无法更改 Claude OAuth 来源的协议类型"
         );
         let mut updated = orig.clone();
         updated.label = label.to_owned();
@@ -2046,7 +2216,7 @@ async fn tested_connection(
     if let Some(orig) = original.as_ref().filter(|c| c.is_codex_oauth()) {
         ensure!(
             input.protocol == Protocol::Responses,
-            "无法更改 Codex OAuth 连接的协议类型"
+            "无法更改 Codex OAuth 来源的协议类型"
         );
         let mut updated = orig.clone();
         updated.label = label.to_owned();
@@ -2063,7 +2233,7 @@ async fn tested_connection(
         let orig = original
             .clone()
             .filter(|c| c.protocol == Protocol::Antigravity)
-            .context("请通过 Antigravity OAuth 登录流程添加连接")?;
+            .context("请通过 Antigravity OAuth 登录流程添加来源")?;
         let mut updated = orig.clone();
         updated.label = label.to_owned();
         updated.network_policy = network_policy;
@@ -2076,7 +2246,7 @@ async fn tested_connection(
         original
             .as_ref()
             .is_none_or(|c| c.protocol != Protocol::Antigravity),
-        "无法更改 Antigravity OAuth 连接的协议类型"
+        "无法更改 Antigravity OAuth 来源的协议类型"
     );
 
     let base: String = if input.protocol == Protocol::Ollama {
@@ -2177,10 +2347,10 @@ async fn save_connection(
         let prior = connections
             .iter_mut()
             .find(|entry| entry.id == original.id)
-            .context("连接已删除")?;
+            .context("来源已移除")?;
         ensure!(
             same_settings(prior, &original),
-            "连接已变更，请重新打开编辑页"
+            "来源配置已更改，请重新打开编辑页"
         );
         endpoint_changed = prior.base != connection.base || prior.protocol != connection.protocol;
         became_disabled = prior.enabled && !connection.enabled;
@@ -2191,7 +2361,7 @@ async fn save_connection(
             prior.private_bridge_enabled || connection.private_bridge_enabled;
         *prior = connection.clone();
     } else {
-        ensure!(connections.len() < 128, "最多保存 128 个模型连接");
+        ensure!(connections.len() < 128, "最多保存 128 个模型来源");
         connections.push(connection.clone());
     }
     let prior_secret = if let Some((ref key_ref, ref secret)) = staged_secret {
@@ -2329,11 +2499,11 @@ pub(crate) async fn rename(
 ) -> Response {
     let label = input.label.trim();
     if label.is_empty() || label.chars().count() > 64 {
-        return failure(StatusCode::BAD_REQUEST, "连接名称须为 1 到 64 个字符");
+        return failure(StatusCode::BAD_REQUEST, "来源名称须为 1–64 个字符");
     }
     let _guard = app.connection_setup.lock().await;
     let result = saved().and_then(|mut entries| {
-        let entry = entries.iter_mut().find(|entry| entry.id == id).context("连接已删除")?;
+        let entry = entries.iter_mut().find(|entry| entry.id == id).context("来源已移除")?;
         entry.label = label.to_owned();
         let view = entry.view_with_pool(Some(&app.connection_pool), crate::state::now());
         persist(&entries)?;
@@ -2386,7 +2556,7 @@ async fn check_saved(app: &App, id: String) -> Result<Connection> {
     let mut connection = saved()?
         .into_iter()
         .find(|entry| entry.id == id)
-        .context("连接已删除")?;
+        .context("来源已移除")?;
     let config = app.config.read().await.clone();
     if connection.protocol == Protocol::CatPlatform {
         let api_key = resolve_cat_platform_key(app, &connection, &config, None).await?;
@@ -2396,11 +2566,11 @@ async fn check_saved(app: &App, id: String) -> Result<Connection> {
         let entry = entries
             .iter_mut()
             .find(|entry| entry.id == id)
-            .context("连接已删除")?;
-        ensure!(same_settings(entry, &connection), "连接已变更，请重新检测");
+            .context("来源已移除")?;
+        ensure!(same_settings(entry, &connection), "来源配置已更改，请重新检测");
         let current_config = app.config.read().await.clone();
         let current_key = resolve_cat_platform_key(app, entry, &current_config, None).await?;
-        ensure!(current_key == api_key, "连接已变更，请重新检测");
+        ensure!(current_key == api_key, "来源配置已更改，请重新检测");
         let next_models: Vec<String> = cat_models.iter().map(|m| m.model.clone()).collect();
         let changed = entry.cat_models != cat_models || entry.models != next_models;
         if changed {
@@ -2424,25 +2594,43 @@ async fn check_saved(app: &App, id: String) -> Result<Connection> {
         let entry = entries
             .iter_mut()
             .find(|entry| entry.id == id)
-            .context("连接已删除")?;
+            .context("来源已移除")?;
         entry.models = catalog.models;
         if let Some(cred) = entry.antigravity.as_mut() {
             cred.project = Some(catalog.project);
             cred.project_resolved_at = Some(ts);
             cred.models_cached_at = Some(ts);
+            let prev_resets = cred
+                .quota_snapshot
+                .as_ref()
+                .map(|q| {
+                    q.model_resets
+                        .iter()
+                        .filter(|&(_, &reset)| reset > ts)
+                        .map(|(k, &v)| (k.clone(), v))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let prev_fractions = cred
+                .quota_snapshot
+                .as_ref()
+                .map(|q| q.remaining_fraction.clone())
+                .unwrap_or_default();
             let snapshot = antigravity::QuotaSnapshot {
                 updated_at: ts,
-                tier: catalog.tier,
-                model_resets: cred
-                    .quota_snapshot
-                    .as_ref()
-                    .map(|q| q.model_resets.clone())
-                    .unwrap_or_default(),
-                remaining_fraction: cred
-                    .quota_snapshot
-                    .as_ref()
-                    .map(|q| q.remaining_fraction.clone())
-                    .unwrap_or_default(),
+                tier: catalog
+                    .tier
+                    .or_else(|| cred.quota_snapshot.as_ref().and_then(|q| q.tier.clone())),
+                model_resets: if catalog.model_resets.is_empty() {
+                    prev_resets
+                } else {
+                    catalog.model_resets
+                },
+                remaining_fraction: if catalog.remaining_fraction.is_empty() {
+                    prev_fractions
+                } else {
+                    catalog.remaining_fraction
+                },
             };
             cred.quota_snapshot = Some(snapshot.clone());
             app.connection_pool.update_quota_snapshot(&id, snapshot);
@@ -2451,6 +2639,7 @@ async fn check_saved(app: &App, id: String) -> Result<Connection> {
         let updated = entry.clone();
         persist(&entries)?;
         drop(_guard);
+        let _ = app.connection_pool.persist_state(&app.store).await;
         if was_private {
             app.private_offers_changed.notify_one();
         }
@@ -2467,7 +2656,7 @@ async fn check_saved(app: &App, id: String) -> Result<Connection> {
         let entry = entries
             .iter_mut()
             .find(|entry| entry.id == id)
-            .context("连接已删除")?;
+            .context("来源已移除")?;
         entry.models = models;
         let was_private = entry.private_bridge_enabled;
         let updated = entry.clone();
@@ -2487,8 +2676,8 @@ async fn check_saved(app: &App, id: String) -> Result<Connection> {
     let entry = entries
         .iter_mut()
         .find(|entry| entry.id == id)
-        .context("连接已删除")?;
-    ensure!(same_settings(entry, &connection), "连接已变更，请重新检测");
+        .context("来源已移除")?;
+    ensure!(same_settings(entry, &connection), "来源配置已更改，请重新检测");
     let was_private = entry.private_bridge_enabled;
     connection.models = models;
     *entry = connection.clone();
@@ -2554,10 +2743,10 @@ pub(crate) async fn remove(State(app): State<Arc<App>>, Path(id): Path<String>) 
 /// Zero-surprise-billing invariant: `Protocol::CatPlatform` models are emitted ONLY as explicit
 /// pinned IDs (`connection/<conn_id>/<sha256(route_id)>`) and NEVER registered as bare names or
 /// `pool/<name>` aliases.
-pub(crate) fn local_ids(reserved: &std::collections::HashSet<&str>)
-    -> (Vec<String>, std::collections::BTreeMap<String, String>)
-{
-    let entries = saved().unwrap_or_default();
+pub(crate) fn local_ids_from_entries(
+    entries: &[Connection],
+    reserved: &std::collections::HashSet<&str>,
+) -> (Vec<String>, std::collections::BTreeMap<String, String>) {
     let mut ids = Vec::new();
     let mut aliases = std::collections::BTreeMap::new();
     let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -2585,23 +2774,31 @@ pub(crate) fn local_ids(reserved: &std::collections::HashSet<&str>)
     (ids, aliases)
 }
 
+#[cfg(test)]
+pub(crate) fn local_ids(reserved: &std::collections::HashSet<&str>)
+    -> (Vec<String>, std::collections::BTreeMap<String, String>)
+{
+    let entries = saved().unwrap_or_default();
+    local_ids_from_entries(&entries, reserved)
+}
+
 pub(crate) fn resolve_cat_model(id: &str) -> Result<(Connection, CatModel)> {
     let suffix = id.strip_prefix("connection/").context("模型来源无效")?;
     let (connection_id, _) = suffix.split_once('/').context("模型来源无效")?;
     let connection = saved()?
         .into_iter()
         .find(|entry| entry.id == connection_id)
-        .context("模型连接已删除")?;
+        .context("模型来源已移除")?;
     ensure!(
         connection.protocol == Protocol::CatPlatform,
-        "此模型连接不是 CAT 平台连接"
+        "此来源不属于 CAT 平台"
     );
     let model = connection
         .cat_models
         .iter()
         .find(|m| connection.cat_model_id(&m.route_id) == id)
         .cloned()
-        .context("此 CAT 连接已不提供该模型")?;
+        .context("此 CAT 平台来源已不提供该模型")?;
     Ok((connection, model))
 }
 
@@ -2609,20 +2806,20 @@ pub(crate) fn resolve_connection_model(id: &str) -> Result<(Connection, String)>
     resolve(id)
 }
 
-fn resolve(id: &str) -> Result<(Connection, String)> {
+fn resolve_in_entries<'a>(entries: &'a [Connection], id: &str) -> Result<(&'a Connection, String)> {
     let suffix = id.strip_prefix("connection/").context("模型来源无效")?;
     let (connection_id, _) = suffix.split_once('/').context("模型来源无效")?;
-    let connection = saved()?
-        .into_iter()
+    let connection = entries
+        .iter()
         .find(|entry| entry.id == connection_id)
-        .context("模型连接已删除")?;
+        .context("模型来源已移除")?;
     if connection.protocol == Protocol::CatPlatform {
         let model = connection
             .cat_models
             .iter()
             .find(|m| connection.cat_model_id(&m.route_id) == id)
             .map(|m| m.model.clone())
-            .context("此 CAT 连接已不提供该模型")?;
+            .context("此 CAT 平台来源已不提供该模型")?;
         return Ok((connection, model));
     }
     let model = connection
@@ -2631,8 +2828,14 @@ fn resolve(id: &str) -> Result<(Connection, String)> {
         .enumerate()
         .find(|(index, _)| connection.model_id(*index) == id)
         .map(|(_, model)| model.clone())
-        .context("此连接已不提供该模型")?;
+        .context("此来源已不提供该模型")?;
     Ok((connection, model))
+}
+
+fn resolve(id: &str) -> Result<(Connection, String)> {
+    let entries = saved()?;
+    let (connection, model) = resolve_in_entries(&entries, id)?;
+    Ok((connection.clone(), model))
 }
 
 pub(crate) fn is_model_id(id: &str) -> bool {
@@ -3718,17 +3921,19 @@ pub(crate) fn can_serve(provider: &str, id: &str) -> bool {
     })
 }
 
-pub(crate) fn can_serve_healthy(
+pub(crate) fn can_serve_healthy_in_entries(
+    entries: &[Connection],
     pool: &ConnectionPool,
     provider: &str,
     id: &str,
     quota_guard: Option<&crate::config::QuotaGuardConfig>,
     now: i64,
 ) -> bool {
-    can_serve_healthy_inner(pool, provider, id, quota_guard, false, false, now)
+    can_serve_healthy_with_entries(entries, pool, provider, id, quota_guard, false, false, now)
 }
 
-pub(crate) fn can_serve_market_healthy(
+pub(crate) fn can_serve_market_healthy_in_entries(
+    entries: &[Connection],
     pool: &ConnectionPool,
     provider: &str,
     id: &str,
@@ -3736,7 +3941,8 @@ pub(crate) fn can_serve_market_healthy(
     oauth_market_allowed: bool,
     now: i64,
 ) -> bool {
-    can_serve_healthy_inner(
+    can_serve_healthy_with_entries(
+        entries,
         pool,
         provider,
         id,
@@ -3747,7 +3953,8 @@ pub(crate) fn can_serve_market_healthy(
     )
 }
 
-fn can_serve_healthy_inner(
+fn can_serve_healthy_with_entries(
+    entries: &[Connection],
     pool: &ConnectionPool,
     provider: &str,
     id: &str,
@@ -3756,7 +3963,7 @@ fn can_serve_healthy_inner(
     oauth_market_allowed: bool,
     now: i64,
 ) -> bool {
-    let Ok((connection, model)) = resolve(id) else {
+    let Ok((connection, model)) = resolve_in_entries(entries, id) else {
         return false;
     };
     if !connection.enabled
@@ -4823,7 +5030,7 @@ fn select_pool_connection(
         )));
     }
     Err(anyhow::Error::new(LaneUnusable(format!(
-        "当前无可用健康账号服务模型 {clean_model}"
+        "暂无可用账号支持模型 {clean_model}"
     ))))
 }
 
@@ -4841,7 +5048,7 @@ pub(crate) async fn sale_route(
     }
     let sticky_key = market_sticky_key(affinity_key);
     let (pinned, model) = resolve(&payload.model)?;
-    ensure!(pinned.enabled, "此模型连接已停用");
+    ensure!(pinned.enabled, "此模型来源已停用");
     pinned
         .market_source_kind()
         .check_market_allowed(app.oauth_market_allowed())
@@ -4868,11 +5075,11 @@ pub(crate) async fn sale_route(
         let resolved_proxy = app
             .resolve_effective_proxy_url(&chosen.network_policy, &config)
             .await
-            .map_err(|e| anyhow::Error::new(LaneUnusable(format!("出口代理策略错误：{e}"))))?;
+            .map_err(|e| anyhow::Error::new(LaneUnusable(format!("网络出口配置无效：{e}"))))?;
         let canary_client = app
             .proxy_clients
             .client_for_resolved(resolved_proxy.clone(), false, true)
-            .map_err(|e| anyhow::Error::new(LaneUnusable(format!("出口代理策略错误：{e}"))))?;
+            .map_err(|e| anyhow::Error::new(LaneUnusable(format!("网络出口配置无效：{e}"))))?;
         if let Err(err) = app
             .proxy_clients
             .verify_egress_canary(
@@ -4893,7 +5100,7 @@ pub(crate) async fn sale_route(
         let http = app
             .proxy_clients
             .client_for_resolved(resolved_proxy, is_stream, true)
-            .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+            .map_err(|e| anyhow!("网络出口配置无效：{e}"))?;
         let body_bytes = serde_json::to_vec(&body)?;
         return Ok(SaleDispatch::Antigravity(AntigravitySale {
             app: Arc::clone(app),
@@ -4970,11 +5177,11 @@ pub(crate) async fn sale_route(
         let resolved_proxy = app
             .resolve_effective_proxy_url(&chosen.network_policy, &config)
             .await
-            .map_err(|e| anyhow::Error::new(LaneUnusable(format!("出口代理策略错误：{e}"))))?;
+            .map_err(|e| anyhow::Error::new(LaneUnusable(format!("网络出口配置无效：{e}"))))?;
         let canary_client = app
             .proxy_clients
             .client_for_resolved(resolved_proxy.clone(), false, true)
-            .map_err(|e| anyhow::Error::new(LaneUnusable(format!("出口代理策略错误：{e}"))))?;
+            .map_err(|e| anyhow::Error::new(LaneUnusable(format!("网络出口配置无效：{e}"))))?;
         let codex_endpoint = Url::parse(&chosen.base)
             .and_then(|base| base.join("responses"))
             .unwrap_or_else(|_| {
@@ -5013,7 +5220,7 @@ pub(crate) async fn sale_route(
         let http = app
             .proxy_clients
             .client_for_resolved(resolved_proxy.clone(), true, true)
-            .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+            .map_err(|e| anyhow!("网络出口配置无效：{e}"))?;
         let route = SaleRoute {
             connection: chosen,
             model,
@@ -5195,13 +5402,13 @@ pub(crate) fn check_private_bridge_origin_with_ctx(
     if let (Some(co), Some(gw)) = (conn_origin.as_deref(), ctx.effective_cat_origin.as_deref()) {
         ensure!(
             !co.eq_ignore_ascii_case(gw),
-            "此连接指向当前 CAT 网关地址，禁止开启私有桥接以防回环"
+            "此来源指向当前 CAT 网关地址，暂不支持映射到 CAT，避免重复转发"
         );
     }
     if let (Some(co), Some(bgw)) = (conn_origin.as_deref(), ctx.bound_cat_origin.as_deref()) {
         ensure!(
             !co.eq_ignore_ascii_case(bgw),
-            "此连接指向已绑定的 CAT 网关地址，禁止开启私有桥接以防回环"
+            "此来源指向已绑定的 CAT 网关地址，暂不支持映射到 CAT，避免重复转发"
         );
     }
     if let Ok(parsed) = Url::parse(conn.base.trim()) {
@@ -5210,7 +5417,7 @@ pub(crate) fn check_private_bridge_origin_with_ctx(
                 if let Some(tp) = parsed.port_or_known_default() {
                     ensure!(
                         !ctx.own_loopback_ports.contains(&tp),
-                        "此连接指向 ModelCat 本机端口，禁止开启私有桥接以防回环"
+                        "此来源指向 ModelCat 本机端口，暂不支持映射到 CAT，避免重复转发"
                     );
                 }
             }
@@ -5251,7 +5458,7 @@ pub(crate) async fn set_private_bridge(
         Err(err) => return failure(StatusCode::INTERNAL_SERVER_ERROR, err),
     };
     let Some(idx) = entries.iter().position(|e| e.id == id) else {
-        return failure(StatusCode::NOT_FOUND, "连接不存在");
+        return failure(StatusCode::NOT_FOUND, "未找到该来源");
     };
     if entries[idx].protocol == Protocol::CatPlatform {
         return failure(StatusCode::BAD_REQUEST, ERR_CAT_PLATFORM_LOCAL_ONLY);
@@ -5288,6 +5495,78 @@ pub(crate) async fn set_private_bridge(
     Json(view).into_response()
 }
 
+#[derive(Deserialize)]
+pub(crate) struct ConnectionEnabledToggle {
+    enabled: bool,
+}
+
+pub(crate) async fn set_enabled(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(input): Json<ConnectionEnabledToggle>,
+) -> Response {
+    let host_header = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let _mutation_guard = app.mutation.lock().await;
+    let _guard = app.connection_setup.lock().await;
+    let mut entries = match saved() {
+        Ok(list) => list,
+        Err(err) => return failure(StatusCode::INTERNAL_SERVER_ERROR, err),
+    };
+    let Some(idx) = entries.iter().position(|e| e.id == id) else {
+        return failure(StatusCode::NOT_FOUND, "未找到该来源");
+    };
+    let became_disabled = entries[idx].enabled && !input.enabled;
+    let is_cat_platform = entries[idx].protocol == Protocol::CatPlatform;
+    let bridge_affected = entries[idx].private_bridge_enabled;
+    entries[idx].enabled = input.enabled;
+    if let Err(err) = persist(&entries) {
+        return failure(StatusCode::INTERNAL_SERVER_ERROR, err);
+    }
+    if is_cat_platform {
+        app.cat_catalog_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    let cfg = app.config.read().await.clone();
+    let origin_ctx = build_private_bridge_origin_ctx(&app, &cfg, host_header.as_deref()).await;
+    let aliases = compute_readable_aliases(&entries);
+    let pricing = app.pricing.read().await.clone();
+    let view = entries[idx].view_with_context_origin_and_aliases(
+        Some(&app.connection_pool),
+        Some(&app.proxy_clients),
+        Some(&cfg.quota_guard),
+        Some(&origin_ctx),
+        Some(&aliases),
+        Some(&pricing),
+        crate::state::now(),
+    );
+    drop(_guard);
+    drop(_mutation_guard);
+    if became_disabled {
+        match disable_offers_for_connection(&app, &id).await {
+            Ok(disabled_models) => {
+                app.disable_gateway_quotes(disabled_models, "disable_connection")
+                    .await;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    connection_id = %id,
+                    error = %err,
+                    "failed to disable offers after pausing connection"
+                );
+            }
+        }
+    }
+    if bridge_affected {
+        app.private_offers_changed.notify_one();
+        crate::gateway::sync_private_offers_best_effort(Arc::clone(&app));
+    }
+    Json(view).into_response()
+}
+
 pub(crate) async fn reset_all_private_bridges(app: &App) -> Result<usize> {
     let _guard = app.connection_setup.lock().await;
     let mut entries = saved()?;
@@ -5304,14 +5583,14 @@ pub(crate) async fn reset_all_private_bridges(app: &App) -> Result<usize> {
     Ok(changed)
 }
 
-pub(crate) async fn private_bridge_enabled_count(app: &App, cfg: &Config) -> usize {
-    let entries = match saved() {
-        Ok(list) => list,
-        Err(_) => return 0,
-    };
+pub(crate) async fn private_bridge_enabled_count_from_entries(
+    app: &App,
+    cfg: &Config,
+    entries: &[Connection],
+) -> usize {
     let origin_ctx = build_private_bridge_origin_ctx(app, cfg, None).await;
     entries
-        .into_iter()
+        .iter()
         .filter(|conn| {
             conn.enabled
                 && conn.private_bridge_enabled
@@ -5319,6 +5598,14 @@ pub(crate) async fn private_bridge_enabled_count(app: &App, cfg: &Config) -> usi
                 && check_private_bridge_origin_with_ctx(conn, &origin_ctx).is_ok()
         })
         .count()
+}
+
+pub(crate) async fn private_bridge_enabled_count(app: &App, cfg: &Config) -> usize {
+    let entries = match saved() {
+        Ok(list) => list,
+        Err(_) => return 0,
+    };
+    private_bridge_enabled_count_from_entries(app, cfg, &entries).await
 }
 
 pub(crate) async fn private_bridge_model_summary(app: &App, cfg: &Config) -> (usize, Option<String>) {
@@ -5409,7 +5696,7 @@ async fn resolve_private_route_proxy_and_canary(
     let resolved_proxy = app
         .resolve_effective_proxy_url(&pinned.network_policy, config)
         .await
-        .map_err(|e| anyhow::Error::new(LaneUnusable(format!("出口代理策略错误：{e}"))))?;
+        .map_err(|e| anyhow::Error::new(LaneUnusable(format!("网络出口配置无效：{e}"))))?;
     let is_oauth = pinned.protocol == Protocol::Antigravity
         || pinned.is_codex_oauth()
         || pinned.is_claude_oauth();
@@ -5423,7 +5710,7 @@ async fn resolve_private_route_proxy_and_canary(
         let canary_client = app
             .proxy_clients
             .client_for_resolved(resolved_proxy.clone(), false, true)
-            .map_err(|e| anyhow::Error::new(LaneUnusable(format!("出口代理策略错误：{e}"))))?;
+            .map_err(|e| anyhow::Error::new(LaneUnusable(format!("网络出口配置无效：{e}"))))?;
         if let Err(err) = app
             .proxy_clients
             .verify_egress_canary(
@@ -5459,33 +5746,33 @@ pub(crate) async fn private_route(
 ) -> Result<SaleDispatch> {
     use base64::{engine::general_purpose::STANDARD, Engine};
     let config = app.config.read().await.clone();
-    ensure!(!config.private_bridge_paused, "私有桥接已暂停");
-    ensure!(is_model_id(&payload.model), "私有桥接任务缺少精确模型路由 ID");
+    ensure!(!config.private_bridge_paused, "远程访问已暂停");
+    ensure!(is_model_id(&payload.model), "远程访问任务缺少远程调用 ID");
     let (pinned, model) = resolve(&payload.model)?;
     ensure!(
         pinned.id == target.connection_ref,
-        "私有桥接目标连接不匹配"
+        "远程访问目标来源不匹配"
     );
-    ensure!(pinned.enabled, "此模型连接已停用");
-    ensure!(pinned.private_bridge_enabled, "此连接未开启私有桥接");
+    ensure!(pinned.enabled, "此模型来源已停用");
+    ensure!(pinned.private_bridge_enabled, "此来源未映射到 CAT");
     ensure!(
         pinned.protocol != Protocol::CatPlatform,
         ERR_CAT_PLATFORM_LOCAL_ONLY
     );
     ensure!(
         payload.upstream.provider == pinned.offer_provider(),
-        "私有桥接任务与连接提供商不符"
+        "远程访问任务与来源提供商不符"
     );
     if !target.upstream_model.trim().is_empty() {
         ensure!(
             target.upstream_model == payload.model,
-            "私有桥接任务上游模型与签名目标不符"
+            "远程访问任务模型与签名目标不符"
         );
     }
     if !target.provider.trim().is_empty() {
         ensure!(
             target.provider == payload.upstream.provider,
-            "私有桥接任务提供商与签名目标不符"
+            "远程访问任务提供商与签名目标不符"
         );
     }
     if !target.model.trim().is_empty() {
@@ -5498,21 +5785,21 @@ pub(crate) async fn private_route(
         let resolved_canonical = model.trim().trim_start_matches("models/");
         ensure!(
             target_canonical == resolved_canonical,
-            "私有桥接任务模型与签名目标不符"
+            "远程访问任务模型与签名目标不符"
         );
     }
     ensure!(
         !target.wire.is_empty() && target.wire == pinned.protocol.wire(),
-        "私有桥接任务与连接协议不符"
+        "远程访问任务与来源协议不符"
     );
-    ensure!(payload.upstream.method == "POST", "私有桥接请求方法无效");
+    ensure!(payload.upstream.method == "POST", "远程访问请求方法无效");
     validate_private_bridge_origin(app, &pinned, &config, None).await?;
 
     let protocol = pinned.protocol;
     let path = Url::parse(&payload.upstream.url)?.path().to_owned();
 
     if protocol == Protocol::Antigravity {
-        let method = parse_gemini_sale_path(&path).context("任务协议与连接来源不符")?;
+        let method = parse_gemini_sale_path(&path).context("请求协议与来源不匹配")?;
         let is_stream = method == "streamGenerateContent";
         let mut body: Value = serde_json::from_slice(&STANDARD.decode(&payload.upstream.body_b64)?)?;
         ensure!(body.is_object(), "任务消息格式无效");
@@ -5532,7 +5819,7 @@ pub(crate) async fn private_route(
         let http = app
             .proxy_clients
             .client_for_resolved(resolved_proxy, is_stream, true)
-            .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+            .map_err(|e| anyhow!("网络出口配置无效：{e}"))?;
         let body_bytes = serde_json::to_vec(&body)?;
         return Ok(SaleDispatch::Antigravity(AntigravitySale {
             app: Arc::clone(app),
@@ -5549,7 +5836,7 @@ pub(crate) async fn private_route(
     }
 
     if protocol == Protocol::GeminiApiKey {
-        let method = parse_gemini_sale_path(&path).context("任务协议与连接来源不符")?;
+        let method = parse_gemini_sale_path(&path).context("请求协议与来源不匹配")?;
         let is_stream = method == "streamGenerateContent";
         let mut body: Value = serde_json::from_slice(&STANDARD.decode(&payload.upstream.body_b64)?)?;
         ensure!(body.is_object(), "任务消息格式无效");
@@ -5584,7 +5871,7 @@ pub(crate) async fn private_route(
         let http = app
             .proxy_clients
             .client_for_resolved(resolved_proxy, is_stream, true)
-            .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+            .map_err(|e| anyhow!("网络出口配置无效：{e}"))?;
         return Ok(SaleDispatch::Executor(SaleRoute {
             connection: pinned,
             model: clean_model,
@@ -5600,7 +5887,7 @@ pub(crate) async fn private_route(
     } else {
         path == format!("/v1/{}", protocol.resource())
     };
-    ensure!(path_ok, "任务协议与连接来源不符");
+    ensure!(path_ok, "请求协议与来源不匹配");
     let mut body: Value = serde_json::from_slice(&STANDARD.decode(&payload.upstream.body_b64)?)?;
     ensure!(body.is_object(), "任务消息格式无效");
 
@@ -5646,7 +5933,7 @@ pub(crate) async fn private_route(
         let http = app
             .proxy_clients
             .client_for_resolved(resolved_proxy.clone(), true, true)
-            .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+            .map_err(|e| anyhow!("网络出口配置无效：{e}"))?;
         let route = SaleRoute {
             connection: chosen,
             model,
@@ -5759,7 +6046,7 @@ pub(crate) async fn private_route(
         if matches!(protocol, Protocol::Ollama) {
             app.proxy_clients
                 .client_for_resolved(resolved_proxy, payload.stream, true)
-                .map_err(|e| anyhow!("出口代理策略错误：{e}"))?
+                .map_err(|e| anyhow!("网络出口配置无效：{e}"))?
         } else if matches!(pinned.network_policy.mode, EgressMode::InheritWorkspace)
             && resolved_proxy.is_none()
         {
@@ -5767,7 +6054,7 @@ pub(crate) async fn private_route(
         } else {
             app.proxy_clients
                 .client_for_resolved(resolved_proxy, payload.stream, true)
-                .map_err(|e| anyhow!("出口代理策略错误：{e}"))?
+                .map_err(|e| anyhow!("网络出口配置无效：{e}"))?
         }
     };
     Ok(SaleDispatch::Executor(SaleRoute {
@@ -5814,7 +6101,7 @@ pub(crate) async fn run_trial_with_trace(app: Arc<App>, id: &str, prompt: &str, 
         Ok((connection, model)) => {
             if connection.protocol == Protocol::CatPlatform {
                 let Ok((_, cat_model)) = resolve_cat_model(id) else {
-                    return failure(StatusCode::NOT_FOUND, "此 CAT 连接已不提供该模型");
+                    return failure(StatusCode::NOT_FOUND, "此 CAT 平台来源已不提供该模型");
                 };
                 if cat_model.wire == "gemini" {
                     let body = Protocol::GeminiApiKey.test_body(prompt.to_owned());
@@ -5884,11 +6171,11 @@ pub(crate) async fn proxy(
     match resolve(id) {
         Ok((connection, model)) => {
             if !connection.enabled {
-                return failure(StatusCode::SERVICE_UNAVAILABLE, "该模型连接已停用");
+                return failure(StatusCode::SERVICE_UNAVAILABLE, "该模型来源已停用");
             }
             if connection.protocol == Protocol::CatPlatform {
                 let Ok((_, cat_model)) = resolve_cat_model(id) else {
-                    return failure(StatusCode::NOT_FOUND, "此 CAT 连接已不提供该模型");
+                    return failure(StatusCode::NOT_FOUND, "此 CAT 平台来源已不提供该模型");
                 };
                 return forward_cat_platform(app, connection, cat_model, path, headers, body, None)
                     .await;
@@ -5901,7 +6188,7 @@ pub(crate) async fn proxy(
                     "messages/count_tokens"
                 }
                 Some(path) if path == connection.protocol.resource() => connection.protocol.resource(),
-                _ => return failure(StatusCode::BAD_REQUEST, "请求接口与模型连接协议不匹配"),
+                _ => return failure(StatusCode::BAD_REQUEST, "请求接口与模型来源协议不匹配"),
             };
             forward(app, connection, model, resource, headers, body, None).await
         }
@@ -5959,7 +6246,7 @@ fn is_codex_auth_refresh_error(err: &anyhow::Error) -> bool {
         || msg.contains("HTTP 403")
         || msg.contains("invalid_grant")
         || msg.contains("缺少刷新令牌")
-        || msg.contains("请选择 OAuth 连接")
+        || msg.contains("请选择 OAuth 账号")
 }
 
 fn rate_limited_failure(retry_after_secs: Option<i64>, message: impl std::fmt::Display) -> Response {
@@ -6008,7 +6295,7 @@ pub(crate) async fn proxy_pooled(
         })
         .collect();
     if matching.is_empty() {
-        return failure(StatusCode::NOT_FOUND, "未找到支持该模型与协议的可用连接");
+        return failure(StatusCode::NOT_FOUND, "未找到支持该模型与协议的可用来源");
     }
 
     let mut conn_map: HashMap<String, Connection> = HashMap::with_capacity(matching.len());
@@ -6119,11 +6406,11 @@ pub(crate) async fn proxy_pooled(
             let resolved_proxy = app
                 .resolve_effective_proxy_url(&connection.network_policy, &config)
                 .await
-                .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+                .map_err(|e| anyhow!("网络出口配置无效：{e}"))?;
             let http = app
                 .proxy_clients
                 .client_for_resolved(resolved_proxy.clone(), is_stream, true)
-                .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+                .map_err(|e| anyhow!("网络出口配置无效：{e}"))?;
             Ok((http, base.join(resource)?, resolved_proxy))
         }
         .await;
@@ -6152,7 +6439,7 @@ pub(crate) async fn proxy_pooled(
             {
                 Ok(c) => c,
                 Err(err) => {
-                    let msg = format!("出口代理策略错误：{err}");
+                    let msg = format!("网络出口配置无效：{err}");
                     app.connection_pool.record_error(
                         &mut lease,
                         UpstreamErrorKind::ServerError,
@@ -6231,7 +6518,7 @@ pub(crate) async fn proxy_pooled(
             {
                 Ok(c) => c,
                 Err(err) => {
-                    let msg = format!("出口代理策略错误：{err}");
+                    let msg = format!("网络出口配置无效：{err}");
                     app.connection_pool.record_error(
                         &mut lease,
                         UpstreamErrorKind::ServerError,
@@ -6383,11 +6670,11 @@ pub(crate) async fn proxy_pooled(
                                         &retry_cfg,
                                     )
                                     .await
-                                    .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+                                    .map_err(|e| anyhow!("网络出口配置无效：{e}"))?;
                                 let new_canary = app
                                     .proxy_clients
                                     .client_for_resolved(new_proxy.clone(), false, true)
-                                    .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+                                    .map_err(|e| anyhow!("网络出口配置无效：{e}"))?;
                                 app.proxy_clients
                                     .verify_egress_canary(
                                         &refreshed.network_policy,
@@ -6403,7 +6690,7 @@ pub(crate) async fn proxy_pooled(
                                 let new_http = app
                                     .proxy_clients
                                     .client_for_resolved(new_proxy, is_stream, true)
-                                    .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+                                    .map_err(|e| anyhow!("网络出口配置无效：{e}"))?;
                                 Ok::<_, anyhow::Error>((new_http, new_ep))
                             }
                             .await;
@@ -6500,6 +6787,15 @@ pub(crate) async fn proxy_pooled(
             )
         {
             pool_dirty = true;
+        } else if claude_oauth
+            && claude::observe_claude_quota_headers(
+                &app.connection_pool,
+                &connection.id,
+                upstream.headers(),
+                crate::state::now(),
+            )
+        {
+            pool_dirty = true;
         }
 
         if status == StatusCode::TOO_MANY_REQUESTS {
@@ -6521,7 +6817,7 @@ pub(crate) async fn proxy_pooled(
             let retry_secs = reset_at.map(|t| (t - now_err).max(1));
             last_err_response = Some(rate_limited_failure(
                 retry_secs,
-                "上游账号限流（HTTP 429）",
+                "账号请求受限（HTTP 429）",
             ));
             continue;
         }
@@ -6545,7 +6841,7 @@ pub(crate) async fn proxy_pooled(
                 } else if claude_oauth {
                     "Claude 账号授权已失效，请重新授权"
                 } else {
-                    "上游认证失败，请检查凭据"
+                    "模型服务认证失败，请检查凭据"
                 },
             ));
             continue;
@@ -6684,7 +6980,7 @@ pub(crate) async fn proxy_pooled(
         }
         return resp;
     }
-    rate_limited_failure(earliest_retry, "该模型的可用连接正在冷却中")
+    rate_limited_failure(earliest_retry, "该模型暂时不可用，请稍后重试")
 }
 
 #[derive(Default, Deserialize)]
@@ -6697,6 +6993,27 @@ pub(crate) struct TestConnectionInput {
     pub(crate) skip_inference: Option<bool>,
     #[serde(default)]
     pub(crate) ip_probe_url: Option<String>,
+}
+
+fn pick_probe_model(
+    conn: &Connection,
+    explicit_model: Option<&str>,
+    pricing: Option<&crate::pricing::Catalog>,
+) -> Option<String> {
+    if let Some(explicit) = explicit_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_start_matches("models/").to_owned())
+    {
+        return Some(explicit);
+    }
+    if let (Some(provider), Some(catalog)) = (conn.official_catalog_provider(), pricing) {
+        let filtered = catalog.filter_and_sort_official_models(provider, conn.models.clone());
+        if let Some(first) = filtered.into_iter().next() {
+            return Some(first);
+        }
+    }
+    conn.models.first().cloned()
 }
 
 /// Single-account targeted diagnostic probe (`POST /api/connections/:id/test`).
@@ -6719,7 +7036,7 @@ pub(crate) async fn test_connection(
 
     let mut conn = match find_by_id(&id) {
         Ok(c) => c,
-        Err(_) => return failure(StatusCode::NOT_FOUND, "连接不存在"),
+        Err(_) => return failure(StatusCode::NOT_FOUND, "未找到该来源"),
     };
 
     let started = Instant::now();
@@ -6743,13 +7060,16 @@ pub(crate) async fn test_connection(
     let egress_mode = egress_mode_str(&conn.network_policy.mode);
     let strict_egress_lock = conn.network_policy.strict_egress_lock;
 
-    let mut model_tested = input
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.trim_start_matches("models/").to_owned())
-        .or_else(|| conn.models.first().cloned());
+    let pricing_catalog = if conn.official_catalog_provider().is_some() {
+        Some(crate::pricing::ensure_hydrated(&app).await)
+    } else {
+        None
+    };
+    let mut model_tested = pick_probe_model(
+        &conn,
+        input.model.as_deref(),
+        pricing_catalog.as_ref(),
+    );
 
     let acct_state = app.connection_pool.account_state(&conn.id);
     let mut cooldown_until: Option<i64> = acct_state.as_ref().and_then(|a| {
@@ -6872,7 +7192,7 @@ pub(crate) async fn test_connection(
                 Some(true),
                 None,
                 None,
-                Some(format!("目录发现（{} 个模型 · 只读）", models.len())),
+                Some(format!("已发现 {} 个模型（只读）", models.len())),
                 Some(code),
                 Some(req_start.elapsed().as_millis() as u64),
                 cooldown_until,
@@ -6912,8 +7232,8 @@ pub(crate) async fn test_connection(
                 region,
                 ..
             } => Some(match region.as_deref().filter(|s| !s.is_empty()) {
-                Some(r) => format!("CAT 托管 · {gateway_url} ({r})"),
-                None => format!("CAT 托管 · {gateway_url}"),
+                Some(r) => format!("固定出口：{gateway_url} ({r})"),
+                None => format!("固定出口：{gateway_url}"),
             }),
             EgressMode::DedicatedProxy { proxy_url } => Some(redact_proxy_url(proxy_url)),
             _ => None,
@@ -6977,8 +7297,8 @@ pub(crate) async fn test_connection(
             region,
             ..
         } => Some(match region.as_deref().filter(|s| !s.is_empty()) {
-            Some(r) => format!("CAT 托管 · {gateway_url} ({r})"),
-            None => format!("CAT 托管 · {gateway_url}"),
+            Some(r) => format!("固定出口：{gateway_url} ({r})"),
+            None => format!("固定出口：{gateway_url}"),
         }),
         _ => resolved_proxy.as_deref().map(redact_proxy_url),
     };
@@ -7211,7 +7531,7 @@ pub(crate) async fn test_connection(
                                 cooldown_until = Some(ts);
                                 retry_after_secs = Some((ts - now_after).max(1));
                             }
-                            error_msg = Some("上游限流（HTTP 429）".into());
+                            error_msg = Some("请求受限（HTTP 429）".into());
                         } else {
                             status = "upstream_error";
                             error_msg = Some(format!("Antigravity 返回 HTTP {}", code.as_u16()));
@@ -7220,7 +7540,7 @@ pub(crate) async fn test_connection(
                     Err(err) => {
                         proxy_ok = Some(false);
                         status = "proxy_unreachable";
-                        error_msg = Some(format!("请求失败（代理或上游不可达）：{err}"));
+                        error_msg = Some(format!("请求失败（无法连接代理或模型服务）：{err}"));
                     }
                 }
             }
@@ -7283,9 +7603,10 @@ pub(crate) async fn test_connection(
                             ok = true;
                             status = "healthy";
                         } else if matches!(code, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                            let parsed = gemini::format_gemini_probe_error(code, &body_bytes, &conn.key);
                             token_valid = Some(false);
                             status = "auth_expired";
-                            error_msg = Some(format!("Gemini API 拒绝密钥（HTTP {}）", code.as_u16()));
+                            error_msg = Some(parsed.message);
                         } else if code == StatusCode::TOO_MANY_REQUESTS {
                             status = "rate_limited";
                             let now_after = crate::state::now();
@@ -7299,14 +7620,20 @@ pub(crate) async fn test_connection(
                             }
                             error_msg = Some("Gemini API 限流（HTTP 429）".into());
                         } else {
-                            status = "upstream_error";
-                            error_msg = Some(format!("Gemini API 返回 HTTP {}", code.as_u16()));
+                            let parsed = gemini::format_gemini_probe_error(code, &body_bytes, &conn.key);
+                            if parsed.is_invalid_key {
+                                token_valid = Some(false);
+                                status = "auth_expired";
+                            } else {
+                                status = "upstream_error";
+                            }
+                            error_msg = Some(parsed.message);
                         }
                     }
                     Err(err) => {
                         proxy_ok = Some(false);
                         status = "proxy_unreachable";
-                        error_msg = Some(format!("请求失败（代理或上游不可达）：{err}"));
+                        error_msg = Some(format!("请求失败（无法连接代理或模型服务）：{err}"));
                     }
                 }
             }
@@ -7415,11 +7742,11 @@ pub(crate) async fn test_connection(
                                                 &retry_cfg,
                                             )
                                             .await
-                                            .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+                                            .map_err(|e| anyhow!("网络出口配置无效：{e}"))?;
                                         let new_http = app
                                             .proxy_clients
                                             .client_for_resolved(new_proxy, false, true)
-                                            .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+                                            .map_err(|e| anyhow!("网络出口配置无效：{e}"))?;
                                         Ok::<_, anyhow::Error>((new_http, new_ep))
                                     }
                                     .await;
@@ -7490,6 +7817,14 @@ pub(crate) async fn test_connection(
                         let code = resp.status();
                         http_status = Some(code.as_u16());
                         let headers = resp.headers().clone();
+                        if claude::observe_claude_quota_headers(
+                            &app.connection_pool,
+                            &conn.id,
+                            &headers,
+                            crate::state::now(),
+                        ) {
+                            let _ = app.connection_pool.persist_state(&app.store).await;
+                        }
                         if code.is_success() {
                             ok = true;
                             status = "healthy";
@@ -7509,7 +7844,7 @@ pub(crate) async fn test_connection(
                                 cooldown_until = Some(ts);
                                 retry_after_secs = Some((ts - now_after).max(1));
                             }
-                            error_msg = Some("Claude 上游限流（HTTP 429）".into());
+                            error_msg = Some("Claude 请求受限（HTTP 429）".into());
                         } else {
                             status = "upstream_error";
                             error_msg = Some(format!("Claude 返回 HTTP {}", code.as_u16()));
@@ -7518,7 +7853,7 @@ pub(crate) async fn test_connection(
                     Err(err) => {
                         proxy_ok = Some(false);
                         status = "proxy_unreachable";
-                        error_msg = Some(format!("请求失败（代理或上游不可达）：{err}"));
+                        error_msg = Some(format!("请求失败（无法连接代理或模型服务）：{err}"));
                     }
                 }
             }
@@ -7642,7 +7977,7 @@ pub(crate) async fn test_connection(
                                 cooldown_until = Some(ts);
                                 retry_after_secs = Some((ts - now_after).max(1));
                             }
-                            error_msg = Some("Codex 上游限流（HTTP 429）".into());
+                            error_msg = Some("Codex 请求受限（HTTP 429）".into());
                         } else {
                             status = "upstream_error";
                             error_msg = Some(format!("Codex 返回 HTTP {}", code.as_u16()));
@@ -7651,7 +7986,7 @@ pub(crate) async fn test_connection(
                     Err(err) => {
                         proxy_ok = Some(false);
                         status = "proxy_unreachable";
-                        error_msg = Some(format!("请求失败（代理或上游不可达）：{err}"));
+                        error_msg = Some(format!("请求失败（无法连接代理或模型服务）：{err}"));
                     }
                 }
             }
@@ -7679,7 +8014,7 @@ pub(crate) async fn test_connection(
                         None,
                         cooldown_until,
                         retry_after_secs,
-                        Some("此连接没有可测试的模型".into()),
+                        Some("此来源没有可测试的模型".into()),
                     );
                 };
                 let resource = conn.protocol.resource();
@@ -7739,7 +8074,7 @@ pub(crate) async fn test_connection(
                         } else if matches!(code, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
                             token_valid = Some(false);
                             status = "auth_expired";
-                            error_msg = Some(format!("上游认证失败（HTTP {}）", code.as_u16()));
+                            error_msg = Some(format!("模型服务认证失败（HTTP {}）", code.as_u16()));
                         } else if code == StatusCode::TOO_MANY_REQUESTS {
                             status = "rate_limited";
                             let body_bytes = resp.bytes().await.unwrap_or_default();
@@ -7752,10 +8087,10 @@ pub(crate) async fn test_connection(
                                 cooldown_until = Some(ts);
                                 retry_after_secs = Some((ts - now_after).max(1));
                             }
-                            error_msg = Some("上游限流（HTTP 429）".into());
+                            error_msg = Some("请求受限（HTTP 429）".into());
                         } else {
                             status = "upstream_error";
-                            error_msg = Some(format!("上游返回 HTTP {}", code.as_u16()));
+                            error_msg = Some(format!("模型服务返回 HTTP {}", code.as_u16()));
                         }
                     }
                     Err(err) => {
@@ -7887,10 +8222,10 @@ pub(crate) async fn forward_cat_platform(
         return failure(StatusCode::SERVICE_UNAVAILABLE, "工作区正在停止");
     }
     if !connection.enabled {
-        return failure(StatusCode::SERVICE_UNAVAILABLE, "该模型连接已停用");
+        return failure(StatusCode::SERVICE_UNAVAILABLE, "该模型来源已停用");
     }
     if cat_model.wire == "messages" && path == "/v1/messages/count_tokens" {
-        return failure(StatusCode::NOT_FOUND, "token counting is unavailable for this model");
+        return failure(StatusCode::NOT_FOUND, "该模型不支持 Token 统计");
     }
     let wire_matches = matches!(
         (cat_model.wire.as_str(), path),
@@ -7947,7 +8282,7 @@ pub(crate) async fn forward_cat_platform(
     };
     let mut auth_val = match HeaderValue::from_str(&format!("Bearer {api_key}")) {
         Ok(v) => v,
-        Err(_) => return failure(StatusCode::BAD_REQUEST, "CAT 买家 API Key 格式无效"),
+        Err(_) => return failure(StatusCode::BAD_REQUEST, "CAT API Key 格式无效"),
     };
     auth_val.set_sensitive(true);
     let mut request = http
@@ -8008,7 +8343,7 @@ pub(crate) async fn forward_cat_platform_gemini(
         return failure(StatusCode::SERVICE_UNAVAILABLE, "工作区正在停止");
     }
     if !connection.enabled {
-        return failure(StatusCode::SERVICE_UNAVAILABLE, "该模型连接已停用");
+        return failure(StatusCode::SERVICE_UNAVAILABLE, "该模型来源已停用");
     }
     let config = app.config.read().await.clone();
     let api_key = match resolve_cat_platform_key(&app, &connection, &config, None).await {
@@ -8059,12 +8394,12 @@ pub(crate) async fn forward_cat_platform_gemini(
     };
     let mut auth_val = match HeaderValue::from_str(&format!("Bearer {api_key}")) {
         Ok(v) => v,
-        Err(_) => return failure(StatusCode::BAD_REQUEST, "CAT 买家 API Key 格式无效"),
+        Err(_) => return failure(StatusCode::BAD_REQUEST, "CAT API Key 格式无效"),
     };
     auth_val.set_sensitive(true);
     let mut goog_val = match HeaderValue::from_str(&api_key) {
         Ok(v) => v,
-        Err(_) => return failure(StatusCode::BAD_REQUEST, "CAT 买家 API Key 格式无效"),
+        Err(_) => return failure(StatusCode::BAD_REQUEST, "CAT API Key 格式无效"),
     };
     goog_val.set_sensitive(true);
     let mut request = http
@@ -8153,11 +8488,11 @@ async fn forward(
         let resolved_proxy = app
             .resolve_effective_proxy_url(&connection.network_policy, &config)
             .await
-            .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+            .map_err(|e| anyhow!("网络出口配置无效：{e}"))?;
         let client = app
             .proxy_clients
             .client_for_resolved(resolved_proxy.clone(), is_stream, true)
-            .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+            .map_err(|e| anyhow!("网络出口配置无效：{e}"))?;
         Ok((client, base.join(resource)?, resolved_proxy))
     }
     .await;
@@ -8172,7 +8507,7 @@ async fn forward(
         {
             Ok(c) => c,
             Err(err) => {
-                return failure(StatusCode::BAD_GATEWAY, format!("出口代理策略错误：{err}"));
+                return failure(StatusCode::BAD_GATEWAY, format!("网络出口配置无效：{err}"));
             }
         };
         if let Err(err) = app
@@ -8207,7 +8542,7 @@ async fn forward(
         {
             Ok(c) => c,
             Err(err) => {
-                return failure(StatusCode::BAD_GATEWAY, format!("出口代理策略错误：{err}"));
+                return failure(StatusCode::BAD_GATEWAY, format!("网络出口配置无效：{err}"));
             }
         };
         if let Err(err) = app
@@ -8382,11 +8717,11 @@ async fn forward(
                                         &retry_cfg,
                                     )
                                     .await
-                                    .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+                                    .map_err(|e| anyhow!("网络出口配置无效：{e}"))?;
                                 let new_canary = retry_app
                                     .proxy_clients
                                     .client_for_resolved(new_proxy.clone(), false, true)
-                                    .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+                                    .map_err(|e| anyhow!("网络出口配置无效：{e}"))?;
                                 retry_app
                                     .proxy_clients
                                     .verify_egress_canary(
@@ -8403,7 +8738,7 @@ async fn forward(
                                 let new_client = retry_app
                                     .proxy_clients
                                     .client_for_resolved(new_proxy, is_stream, true)
-                                    .map_err(|e| anyhow!("出口代理策略错误：{e}"))?;
+                                    .map_err(|e| anyhow!("网络出口配置无效：{e}"))?;
                                 Ok::<_, anyhow::Error>((new_client, new_ep))
                             }
                             .await;
@@ -8444,6 +8779,13 @@ async fn forward(
             Ok(upstream) => {
                 if oauth {
                     codex::observe_codex_quota_headers(
+                        &ws_pool,
+                        &ws_conn_id,
+                        upstream.headers(),
+                        crate::state::now(),
+                    );
+                } else if claude_oauth {
+                    claude::observe_claude_quota_headers(
                         &ws_pool,
                         &ws_conn_id,
                         upstream.headers(),
@@ -8562,7 +8904,7 @@ pub(crate) async fn trace_response(
                 Err(_) => {
                     record.status = "stream_error".into();
                     record.failure_at = Some(FailureAt::ModelRoute);
-                    let _ = tx.send(Err(std::io::Error::other("上游响应中断"))).await;
+                    let _ = tx.send(Err(std::io::Error::other("模型回复中断"))).await;
                     break;
                 }
             }
@@ -9650,7 +9992,7 @@ mod tests {
                     .unwrap()
                     .err()
                     .expect("concurrent edit must fail same_settings check");
-                assert!(err.to_string().contains("连接已变更"), "got: {err}");
+                assert!(err.to_string().contains("来源配置已更改"), "got: {err}");
                 assert_eq!(
                     keychain::get(&cat_platform_key_ref(&conn_id)).unwrap().as_deref(),
                     Some("sk-original-cat-key"),
@@ -9735,5 +10077,500 @@ mod tests {
         assert_eq!(view_online["available"], json!(true));
         assert_eq!(view_offline["online"], json!(false));
         assert_eq!(view_offline["available"], json!(false));
+    }
+
+    #[test]
+    fn official_catalog_filtering_applies_only_to_official_cloud_apis_and_emits_release_dates() {
+        let pricing_bytes = serde_json::to_vec(&json!({
+            "currency": "USD",
+            "models": [
+                {
+                    "model": "gemini-4-neon",
+                    "release_date": "2026-11-18",
+                    "official": {
+                        "provider": "google",
+                        "input_micros_per_m": 3000000,
+                        "output_micros_per_m": 15000000,
+                        "release_date": "2026-11-18"
+                    }
+                },
+                {
+                    "model": "gemini-3.1-pro-preview",
+                    "release_date": "2026-02-19",
+                    "official": {
+                        "provider": "google",
+                        "input_micros_per_m": 2000000,
+                        "output_micros_per_m": 12000000,
+                        "release_date": "2026-02-19"
+                    }
+                },
+                {
+                    "model": "gpt-6.2-astra",
+                    "release_date": "2026-11-17",
+                    "official": {
+                        "provider": "openai",
+                        "input_micros_per_m": 2500000,
+                        "output_micros_per_m": 10000000,
+                        "release_date": "2026-11-17"
+                    }
+                }
+            ]
+        }))
+        .unwrap();
+        let catalog = crate::pricing::Catalog::parse_cat_pricing(&pricing_bytes).unwrap();
+
+        let make_conn = |id: &str, base: &str, protocol: Protocol, models: Vec<&str>| Connection {
+            id: id.into(),
+            label: id.into(),
+            base: base.into(),
+            protocol,
+            models: models.into_iter().map(str::to_owned).collect(),
+            key: "sk-test".into(),
+            oauth: None,
+            antigravity: None,
+            claude_oauth: None,
+            network_policy: AccountNetworkPolicy {
+                mode: EgressMode::Direct,
+                strict_egress_lock: false,
+                ip_probe_url: None,
+            },
+            enabled: true,
+            private_bridge_enabled: false,
+            cat_models: vec![],
+            cat_key_mode: CatKeyMode::Global,
+        };
+
+        // 1. Official Gemini API connection filters out non-text noise & sorts newest release_date first
+        let official_gemini = make_conn(
+            "gem-official",
+            "https://generativelanguage.googleapis.com",
+            Protocol::GeminiApiKey,
+            vec![
+                "gemini-3.1-pro-preview",
+                "lyria-3-clip-preview",
+                "gemini-3.1-flash-image",
+                "gemini-4-neon",
+            ],
+        );
+        assert_eq!(official_gemini.official_catalog_provider(), Some("google"));
+        let expected_neon_id = official_gemini.model_id(3);
+        let gem_view = official_gemini.view_with_context_origin_and_aliases(
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&catalog),
+            1_700_000_000,
+        );
+        let gem_models = gem_view["models"].as_array().unwrap();
+        let gem_names: Vec<&str> = gem_models
+            .iter()
+            .filter_map(|m| m["name"].as_str())
+            .collect();
+        assert_eq!(gem_names, vec!["gemini-4-neon", "gemini-3.1-pro-preview"]);
+        assert_eq!(gem_models[0]["id"], json!(expected_neon_id));
+        assert_eq!(gem_models[0]["release_date"], json!("2026-11-18"));
+        assert_eq!(gem_models[1]["release_date"], json!("2026-02-19"));
+
+        // 2. Local Ollama and custom third-party endpoints are NEVER filtered
+        let ollama = make_conn(
+            "ollama-local",
+            "http://127.0.0.1:11434",
+            Protocol::Ollama,
+            vec!["qwen3:32b", "deepseek-r1:14b"],
+        );
+        assert_eq!(ollama.official_catalog_provider(), None);
+        let ollama_view = ollama.view_with_context_origin_and_aliases(
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&catalog),
+            1_700_000_000,
+        );
+        let ollama_names: Vec<&str> = ollama_view["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["name"].as_str())
+            .collect();
+        assert_eq!(ollama_names, vec!["qwen3:32b", "deepseek-r1:14b"]);
+
+        let custom_compat = make_conn(
+            "custom-vllm",
+            "https://llm.internal.example.com/v1",
+            Protocol::ChatCompletions,
+            vec!["internal-finetune-v3", "gpt-6.2-astra"],
+        );
+        assert_eq!(custom_compat.official_catalog_provider(), None);
+        let custom_view = custom_compat.view_with_context_origin_and_aliases(
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&catalog),
+            1_700_000_000,
+        );
+        let custom_names: Vec<&str> = custom_view["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["name"].as_str())
+            .collect();
+        assert_eq!(custom_names, vec!["internal-finetune-v3", "gpt-6.2-astra"]);
+
+        // 3. Official OpenAI & Anthropic API endpoints resolve to openai / anthropic
+        let official_openai = make_conn(
+            "openai-official",
+            "https://api.openai.com/v1",
+            Protocol::Responses,
+            vec!["gpt-6.2-astra", "whisper-1"],
+        );
+        assert_eq!(official_openai.official_catalog_provider(), Some("openai"));
+
+        let official_anthropic = make_conn(
+            "anthropic-official",
+            "https://api.anthropic.com/v1",
+            Protocol::Messages,
+            vec!["claude-fable-5-2"],
+        );
+        assert_eq!(
+            official_anthropic.official_catalog_provider(),
+            Some("anthropic")
+        );
+    }
+
+    #[test]
+    fn gemini_probe_model_uses_curated_ssot_model_and_parses_google_400_safely() {
+        let pricing_bytes = serde_json::to_vec(&json!({
+            "currency": "USD",
+            "models": [
+                {
+                    "model": "gemini-4-neon",
+                    "release_date": "2026-11-18",
+                    "official": {
+                        "provider": "google",
+                        "input_micros_per_m": 3000000,
+                        "output_micros_per_m": 15000000,
+                        "release_date": "2026-11-18"
+                    }
+                },
+                {
+                    "model": "gemini-2.5-flash",
+                    "release_date": "2025-06-17",
+                    "official": {
+                        "provider": "google",
+                        "input_micros_per_m": 300000,
+                        "output_micros_per_m": 1200000,
+                        "release_date": "2025-06-17"
+                    }
+                }
+            ]
+        }))
+        .unwrap();
+        let catalog = crate::pricing::Catalog::parse_cat_pricing(&pricing_bytes).unwrap();
+
+        let conn = Connection {
+            id: "gem-legacy".into(),
+            label: "Gemini 官方 API".into(),
+            base: "https://generativelanguage.googleapis.com".into(),
+            protocol: Protocol::GeminiApiKey,
+            models: vec![
+                "antigravity-preview-05-2026".into(),
+                "lyria-3-clip-preview".into(),
+                "gemini-2.5-flash".into(),
+                "gemini-4-neon".into(),
+            ],
+            key: "AIzaSySecretTestKey123".into(),
+            oauth: None,
+            antigravity: None,
+            claude_oauth: None,
+            network_policy: AccountNetworkPolicy::default(),
+            enabled: true,
+            private_bridge_enabled: false,
+            cat_models: vec![],
+            cat_key_mode: CatKeyMode::Global,
+        };
+
+        // Must skip stale antigravity-preview-05-2026 and pick newest curated chat model
+        assert_eq!(
+            pick_probe_model(&conn, None, Some(&catalog)).as_deref(),
+            Some("gemini-4-neon")
+        );
+        // Explicit override still takes precedence
+        assert_eq!(
+            pick_probe_model(&conn, Some("models/gemini-2.5-flash"), Some(&catalog)).as_deref(),
+            Some("gemini-2.5-flash")
+        );
+
+        // Safe bounded Google HTTP 400 parsing & API key redaction
+        let invalid_key_body = br#"{"error":{"code":400,"message":"API key not valid.","details":[{"reason":"API_KEY_INVALID"}]}}"#;
+        let parsed_invalid =
+            gemini::format_gemini_probe_error(StatusCode::BAD_REQUEST, invalid_key_body, &conn.key);
+        assert!(parsed_invalid.is_invalid_key);
+        assert!(parsed_invalid.message.contains("Gemini API Key 无效"));
+
+        let region_body = br#"{"error":{"code":400,"message":"User location is not supported for the API use."}}"#;
+        let parsed_region =
+            gemini::format_gemini_probe_error(StatusCode::BAD_REQUEST, region_body, &conn.key);
+        assert!(!parsed_region.is_invalid_key);
+        assert!(parsed_region.message.contains("地域限制"));
+
+        let detail_body = format!(
+            r#"{{"error":{{"code":400,"message":"Model antigravity-preview-05-2026 not supported for key {}"}}}}"#,
+            conn.key
+        );
+        let parsed_detail = gemini::format_gemini_probe_error(
+            StatusCode::BAD_REQUEST,
+            detail_body.as_bytes(),
+            &conn.key,
+        );
+        assert!(!parsed_detail.is_invalid_key);
+        assert!(parsed_detail.message.starts_with("Gemini API 返回 HTTP 400："));
+        assert!(!parsed_detail.message.contains(&conn.key));
+        assert!(parsed_detail.message.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn connection_view_exposes_antigravity_quota_info_and_claude_oauth_quota_snapshot() {
+        let now = 1_797_080_000i64;
+        let pool = crate::connection_pool::ConnectionPool::new();
+
+        let mut agy_resets = std::collections::BTreeMap::new();
+        agy_resets.insert("claude-sonnet-4-5".to_owned(), now + 7_200);
+        let mut agy_fractions = std::collections::BTreeMap::new();
+        agy_fractions.insert("claude-sonnet-4-5".to_owned(), 0.8);
+        agy_fractions.insert("gemini-2.5-pro".to_owned(), 1.0);
+
+        let agy_conn = Connection {
+            id: "agy-quota-view".into(),
+            label: "测试".into(),
+            base: asale_client_core::antigravity::INFERENCE.into(),
+            protocol: Protocol::Antigravity,
+            models: vec!["claude-sonnet-4-5".into(), "gemini-2.5-pro".into()],
+            key: "tok".into(),
+            oauth: None,
+            antigravity: Some(antigravity::Credential {
+                refresh_token: "rt".into(),
+                expires_at: now + 3_600,
+                email: Some("tester@example.com".into()),
+                project: Some("managed-proj".into()),
+                project_resolved_at: Some(now - 60),
+                models_cached_at: Some(now - 60),
+                quota_snapshot: Some(antigravity::QuotaSnapshot {
+                    updated_at: now - 60,
+                    tier: Some("g1-ultra-tier".into()),
+                    model_resets: agy_resets,
+                    remaining_fraction: agy_fractions,
+                }),
+            }),
+            claude_oauth: None,
+            network_policy: Default::default(),
+            enabled: true,
+            private_bridge_enabled: false,
+            cat_models: vec![],
+            cat_key_mode: CatKeyMode::Global,
+        };
+
+        let agy_view = agy_conn.view_with_context_origin_and_aliases(
+            Some(&pool),
+            None,
+            None,
+            None,
+            None,
+            None,
+            now,
+        );
+        assert_eq!(agy_view["antigravity_meta"]["tier"], "g1-ultra-tier");
+        assert_eq!(agy_view["antigravity_meta"]["quota_updated_at"], now - 60);
+        assert_eq!(
+            agy_view["antigravity_meta"]["remaining_fraction"]["claude-sonnet-4-5"],
+            0.8
+        );
+        assert_eq!(
+            agy_view["antigravity_meta"]["remaining_fraction"]["gemini-2.5-pro"],
+            1.0
+        );
+        assert_eq!(
+            agy_view["antigravity_meta"]["model_resets"]["claude-sonnet-4-5"],
+            now + 7_200
+        );
+
+        let claude_conn = Connection {
+            id: "claude-quota-view".into(),
+            label: "Claude Max".into(),
+            base: "https://api.anthropic.com/v1/".into(),
+            protocol: Protocol::Messages,
+            models: vec!["claude-opus-4-6".into()],
+            key: "sk-ant-oat01-test".into(),
+            oauth: None,
+            antigravity: None,
+            claude_oauth: Some(claude::Credential {
+                refresh_token: "rt-claude".into(),
+                expires_at: now + 3_600,
+                email: Some("max@example.com".into()),
+                account_id: None,
+                org_id: None,
+                session_id: "sess-1".into(),
+            }),
+            network_policy: Default::default(),
+            enabled: true,
+            private_bridge_enabled: false,
+            cat_models: vec![],
+            cat_key_mode: CatKeyMode::Global,
+        };
+        pool.update_claude_quota(
+            &claude_conn.id,
+            crate::connection_pool::CodexQuotaSnapshot {
+                primary_used_percent: Some(88.0),
+                primary_reset_at: Some(now + 2_700),
+                secondary_used_percent: Some(15.0),
+                secondary_reset_at: Some(now + 259_200),
+                observed_at: now - 15,
+            },
+        );
+        let claude_view = claude_conn.view_with_context_origin_and_aliases(
+            Some(&pool),
+            None,
+            None,
+            None,
+            None,
+            None,
+            now,
+        );
+        assert_eq!(claude_view["quota_snapshot"]["primary_used_percent"], 88.0);
+        assert_eq!(claude_view["quota_snapshot"]["primary_reset_at"], now + 2_700);
+        assert_eq!(claude_view["quota_snapshot"]["secondary_used_percent"], 15.0);
+        assert_eq!(
+            claude_view["quota_snapshot"]["secondary_reset_at"],
+            now + 259_200
+        );
+    }
+
+    #[test]
+    fn fetch_cat_platform_remote_summary_retries_transient_503_and_skips_401() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            // Case 1: transient 503 on /market/api/balance followed by 200 succeeds cleanly.
+            let balance_hits = Arc::new(AtomicUsize::new(0));
+            let models_hits = Arc::new(AtomicUsize::new(0));
+            let router_503 = Router::new()
+                .route(
+                    "/market/api/balance",
+                    get({
+                        let hits = Arc::clone(&balance_hits);
+                        move || {
+                            let hits = Arc::clone(&hits);
+                            async move {
+                                let attempt = hits.fetch_add(1, Ordering::SeqCst);
+                                if attempt == 0 {
+                                    (
+                                        StatusCode::SERVICE_UNAVAILABLE,
+                                        Json(json!({ "error": "temporary overload" })),
+                                    )
+                                } else {
+                                    (
+                                        StatusCode::OK,
+                                        Json(json!({
+                                            "balance_usd": 4.6,
+                                            "remaining_usd": 4.6,
+                                            "used_usd": 1.4,
+                                            "total_recharged_usd": 6.0,
+                                            "currency": "USD",
+                                            "display_name": "creek"
+                                        })),
+                                    )
+                                }
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/market/api/buyer/models",
+                    get({
+                        let hits = Arc::clone(&models_hits);
+                        move || {
+                            let hits = Arc::clone(&hits);
+                            async move {
+                                hits.fetch_add(1, Ordering::SeqCst);
+                                (
+                                    StatusCode::OK,
+                                    Json(json!({
+                                        "currency": "USD",
+                                        "allow_paid_fallback": true,
+                                        "self_free": [{"id": "my/gpt-5.4", "canonical_model": "gpt-5.4", "wires": ["responses"]}],
+                                        "market_paid": [{"id": "claude-sonnet-4-6", "canonical_model": "claude-sonnet-4-6", "wires": ["messages"]}]
+                                    })),
+                                )
+                            }
+                        }
+                    }),
+                );
+            let listener_503 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin_503 = format!("http://{}", listener_503.local_addr().unwrap());
+            let srv_503 = tokio::spawn(async move {
+                axum::serve(listener_503, router_503).await.unwrap();
+            });
+
+            let summary = fetch_cat_platform_remote_summary(&origin_503, "sk-cat-test")
+                .await
+                .expect("summary should succeed after transient 503 retry");
+            assert_eq!(balance_hits.load(Ordering::SeqCst), 2);
+            assert_eq!(models_hits.load(Ordering::SeqCst), 1);
+            assert!(summary.balance_ok);
+            assert!(!summary.balance_auth_failed);
+            assert_eq!(summary.balance_usd, Some(4.6));
+            assert_eq!(summary.display_name.as_deref(), Some("creek"));
+            assert!(summary.preferences_ok);
+            assert_eq!(summary.self_free_count, 1);
+            assert_eq!(summary.market_paid_count, 1);
+            srv_503.abort();
+
+            // Case 2: 401 Unauthorized on /market/api/balance must NOT retry.
+            let unauth_hits = Arc::new(AtomicUsize::new(0));
+            let router_401 = Router::new()
+                .route(
+                    "/market/api/balance",
+                    get({
+                        let hits = Arc::clone(&unauth_hits);
+                        move || {
+                            let hits = Arc::clone(&hits);
+                            async move {
+                                hits.fetch_add(1, Ordering::SeqCst);
+                                (
+                                    StatusCode::UNAUTHORIZED,
+                                    Json(json!({ "error": "invalid api key" })),
+                                )
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/market/api/buyer/models",
+                    get(|| async {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({ "error": "invalid api key" })),
+                        )
+                    }),
+                );
+            let listener_401 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin_401 = format!("http://{}", listener_401.local_addr().unwrap());
+            let srv_401 = tokio::spawn(async move {
+                axum::serve(listener_401, router_401).await.unwrap();
+            });
+
+            let unauth_summary = fetch_cat_platform_remote_summary(&origin_401, "sk-bad-key")
+                .await
+                .expect("summary call returns parsed default on 401");
+            assert_eq!(unauth_hits.load(Ordering::SeqCst), 1);
+            assert!(!unauth_summary.balance_ok);
+            assert!(unauth_summary.balance_auth_failed);
+            assert!(!unauth_summary.preferences_ok);
+            srv_401.abort();
+        });
     }
 }

@@ -139,7 +139,15 @@ interface ChartsRuntime {
         shield: '<path d="M12 3 20 6v5c0 5-4 8-8 10-4-2-8-5-8-10V6l8-3Z"/><path d="m8.5 12 2.5 2.5 4.5-5"/>',
         sparkle: '<path d="M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2L12 3Z"/>',
         log: '<rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 8h6m-6 4h6m-6 4h4"/>',
-        copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>'
+        copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
+        edit: '<path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5Z"/>',
+        more: '<circle cx="5.5" cy="12" r="1.55" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.55" fill="currentColor" stroke="none"/><circle cx="18.5" cy="12" r="1.55" fill="currentColor" stroke="none"/>',
+        providerOpenai: '<g fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 13.4V7.8a3.6 3.6 0 0 0-6.8-1.7"/><path d="M14.5 13.4V7.8a3.6 3.6 0 0 0-6.8-1.7" transform="rotate(60 12 12)"/><path d="M14.5 13.4V7.8a3.6 3.6 0 0 0-6.8-1.7" transform="rotate(120 12 12)"/><path d="M14.5 13.4V7.8a3.6 3.6 0 0 0-6.8-1.7" transform="rotate(180 12 12)"/><path d="M14.5 13.4V7.8a3.6 3.6 0 0 0-6.8-1.7" transform="rotate(240 12 12)"/><path d="M14.5 13.4V7.8a3.6 3.6 0 0 0-6.8-1.7" transform="rotate(300 12 12)"/></g>',
+        providerAnthropic: '<path fill="currentColor" fill-rule="evenodd" stroke="none" d="M7.6 5h2.6l5.1 14h-2.7l-1.15-3.3h-5.1L5.2 19H2.5L7.6 5Zm1.3 3.3-1.8 5.2h3.6L8.9 8.3ZM13.7 5h2.6l5.1 14h-2.6L13.7 5Z"/>',
+        providerGoogle: '<path fill="currentColor" stroke="none" d="M12 2.4C12.45 7.65 16.35 11.55 21.6 12c-5.25.45-9.15 4.35-9.6 9.6-.45-5.25-4.35-9.15-9.6-9.6 5.25-.45 9.15-4.35 9.6-9.6Z"/>',
+        providerCat: '<path d="M5.5 11.2V5.2l4 2.7a7.8 7.8 0 0 1 5 0l4-2.7v6a6.5 6.5 0 1 1-13 0Z"/><circle cx="9.6" cy="12.2" r="0.9" fill="currentColor" stroke="none"/><circle cx="14.4" cy="12.2" r="0.9" fill="currentColor" stroke="none"/><path d="M10.5 15.1c.9.6 2.1.6 3 0"/>',
+        providerLocal: '<rect x="6" y="6" width="12" height="12" rx="2.2"/><rect x="9.5" y="9.5" width="5" height="5" rx="0.9"/><path d="M9.5 3v3m5-3v3m-5 12v3m5-3v3M3 9.5h3m-3 5h3m12-5h3m-3 5h3"/>',
+        providerCustom: '<path d="M7 18a4 4 0 1 1 .5-8 5 5 0 0 1 9.7 1.5A3.3 3.3 0 1 1 18 18Z"/>'
     };
 
     function icon(name: string): string {
@@ -176,42 +184,73 @@ interface ChartsRuntime {
             topology.dataset.visible = 'false';
         }
     }
-    const diagramWidth = 450;
-    const diagramHeight = workspaceDiagram ? 226 : 248;
+    const diagramWidth = workspaceDiagram ? 540 : 450;
+    const diagramHeight = workspaceDiagram ? 204 : 248;
     const workspaceNodes: Record<string, readonly [number, number]> = {
-        agent: [64, 33],
-        cloud: [64, 105],
-        localModel: [64, 177],
-        gateway: [316, 105],
-        subscriber: [386, 105]
+        agent: [108, 37],
+        cloud: [108, 102],
+        localModel: [108, 167],
+        egress: [170, 102],
+        gateway: [370, 102],
+        subscriber: [432, 102]
+    };
+    const workspacePorts: Record<
+        string,
+        readonly [readonly [number, number], readonly [number, number]]
+    > = {
+        agent: [
+            [108, 37],
+            [231, 86]
+        ],
+        cloud: [
+            [108, 102],
+            [231, 102]
+        ],
+        localModel: [
+            [108, 167],
+            [231, 118]
+        ],
+        gateway: [
+            [432, 102],
+            [309, 102]
+        ]
     };
 
     function topologyNode(name: string, symbol: string, label: string, action?: string): string {
         const tag = action ? 'button' : 'div';
         const attributes = action ? ` type="button" title="${action}" aria-label="${label}，${action}"` : '';
         const coords = workspaceNodes[name];
-        const position = workspaceDiagram && coords
-            ? ` style="--node-x:${(coords[0] / diagramWidth) * 100}%;--node-y:${(coords[1] / diagramHeight) * 100}%"`
-            : '';
-        return `<${tag} class="topology-node" data-node="${name}"${position}${attributes}>
+        if (workspaceDiagram && coords) {
+            const side = name === 'subscriber' ? 'right' : 'left';
+            const position = ` style="--node-x:${((coords[0] / diagramWidth) * 100).toFixed(4)}%;--node-y:${((coords[1] / diagramHeight) * 100).toFixed(4)}%"`;
+            return `<${tag} class="topology-node topology-pill" data-node="${name}" data-side="${side}"${position}${attributes}>
+                <span class="topology-pill-icon" aria-hidden="true">${icon(symbol)}</span><span class="topology-pill-label">${label}</span></${tag}>`;
+        }
+        return `<${tag} class="topology-node" data-node="${name}"${attributes}>
             <span class="topology-tile">${icon(symbol)}</span><span>${label}</span></${tag}>`;
     }
 
     function topologyBadge(name: string, symbol: string, label: string, action: string): string {
         const coords = workspaceNodes[name];
         const position = workspaceDiagram && coords
-            ? ` style="--node-x:${(coords[0] / diagramWidth) * 100}%;--node-y:${(coords[1] / diagramHeight) * 100}%"`
+            ? ` style="--node-x:${((coords[0] / diagramWidth) * 100).toFixed(4)}%;--node-y:${((coords[1] / diagramHeight) * 100).toFixed(4)}%"`
             : '';
         return `<button type="button" class="topology-node topology-badge" data-node="${name}"${position} title="${action}" aria-label="${label}，${action}">
             <span class="topology-badge-dot">${icon(symbol)}</span><span class="topology-badge-label">${label}</span></button>`;
     }
 
+    function topologyEgressBadge(): string {
+        const coords = workspaceNodes.egress;
+        const position = ` style="--node-x:${((coords[0] / diagramWidth) * 100).toFixed(4)}%;--node-y:${((coords[1] / diagramHeight) * 100).toFixed(4)}%"`;
+        return `<span class="topology-egress-badge"${position} title="固定出口" aria-hidden="true">${icon('shield')}</span>`;
+    }
+
     const routes: Record<string, string> = workspaceDiagram
         ? {
-              agent: 'M64 33H148Q162 33 162 47V78Q162 92 176 92H225',
-              cloud: 'M64 105H225',
-              localModel: 'M64 177H148Q162 177 162 163V132Q162 118 176 118H225',
-              gateway: 'M225 105H386'
+              agent: 'M108 37C170 37 170 86 231 86',
+              cloud: 'M108 102H231',
+              localModel: 'M108 167C170 167 170 118 231 118',
+              gateway: 'M309 102H432'
           }
         : {
               cloud: 'M70 66H104C140 66 117 104 155 104H225',
@@ -220,75 +259,44 @@ interface ChartsRuntime {
               bridge: 'M225 144H295C333 144 310 182 346 182H380'
           };
 
-    function buildWorkspaceAstroSvg(): string {
-        const outerTicks: string[] = [];
-        for (let deg = 0; deg < 360; deg += 15) {
-            const rad = (deg * Math.PI) / 180;
-            const isCardinal = deg % 90 === 0;
-            const isMajor = deg % 45 === 0;
-            const r1 = 142;
-            const r2 = isCardinal ? 135.5 : isMajor ? 137.5 : 139.2;
-            const x1 = (170 + r1 * Math.cos(rad)).toFixed(2);
-            const y1 = (170 + r1 * Math.sin(rad)).toFixed(2);
-            const x2 = (170 + r2 * Math.cos(rad)).toFixed(2);
-            const y2 = (170 + r2 * Math.sin(rad)).toFixed(2);
-            outerTicks.push(
-                `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" class="${isCardinal ? 'astro-tick-cardinal' : 'astro-tick'}"/>`
-            );
-        }
-        const innerTicks: string[] = [];
-        for (let deg = 0; deg < 360; deg += 30) {
-            const rad = (deg * Math.PI) / 180;
-            const isCardinal = deg % 90 === 0;
-            const r1 = 98;
-            const r2 = isCardinal ? 93 : 95.2;
-            const x1 = (170 + r1 * Math.cos(rad)).toFixed(2);
-            const y1 = (170 + r1 * Math.sin(rad)).toFixed(2);
-            const x2 = (170 + r2 * Math.cos(rad)).toFixed(2);
-            const y2 = (170 + r2 * Math.sin(rad)).toFixed(2);
-            innerTicks.push(
-                `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" class="${isCardinal ? 'astro-tick-cardinal' : 'astro-tick'}"/>`
-            );
-        }
-        const outerStars = (
-            [
-                [42, 74, 1.15],
-                [296, 62, 1.05],
-                [312, 214, 0.95],
-                [258, 294, 1.1],
-                [68, 276, 1.0],
-                [26, 184, 0.85]
-            ] as const
-        )
-            .map(([cx, cy, r]) => `<circle class="astro-star" cx="${cx}" cy="${cy}" r="${r}"/>`)
-            .join('');
-        const innerStars = (
-            [
-                [92, 112, 0.9],
-                [246, 118, 1.0],
-                [234, 236, 0.85],
-                [104, 238, 0.95]
-            ] as const
-        )
-            .map(([cx, cy, r]) => `<circle class="astro-star" cx="${cx}" cy="${cy}" r="${r}"/>`)
-            .join('');
+    function buildWorkspaceStageBackdrop(): string {
         return `
             <div class="topology-backdrop" aria-hidden="true">
-                <svg class="topology-astro" viewBox="0 0 340 340" focusable="false">
-                    <g class="astro-ring-outer">
-                        <circle class="astro-orbit astro-orbit--outer" cx="170" cy="170" r="142"/>
-                        ${outerTicks.join('')}
-                        ${outerStars}
-                        <path class="astro-crosshair" d="M294 62h4m-2-2v4M66 276h4m-2-2v4"/>
-                    </g>
-                    <g class="astro-ring-inner">
-                        <circle class="astro-orbit astro-orbit--mid" cx="170" cy="170" r="98"/>
-                        <circle class="astro-orbit astro-orbit--inner" cx="170" cy="170" r="62"/>
-                        ${innerTicks.join('')}
-                        ${innerStars}
-                    </g>
-                </svg>
+                <div class="topology-stage-grid"></div>
+                <div class="topology-stage-halo"></div>
             </div>`;
+    }
+
+    function buildWorkspaceWireDefs(): string {
+        return `
+            <defs>
+                <filter id="mc-wire-shadow-blur" filterUnits="userSpaceOnUse" x="0" y="0" width="${diagramWidth}" height="${diagramHeight}">
+                    <feGaussianBlur stdDeviation="1.15"/>
+                </filter>
+                <linearGradient id="mc-wire-online-left" x1="108" y1="0" x2="231" y2="0" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="var(--circuit-on)" stop-opacity="0.42"/>
+                    <stop offset="52%" stop-color="var(--circuit-on)" stop-opacity="0.78"/>
+                    <stop offset="100%" stop-color="var(--circuit-on)" stop-opacity="0.98"/>
+                </linearGradient>
+                <linearGradient id="mc-wire-online-right" x1="309" y1="0" x2="432" y2="0" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="var(--circuit-on)" stop-opacity="0.98"/>
+                    <stop offset="48%" stop-color="var(--circuit-on)" stop-opacity="0.78"/>
+                    <stop offset="100%" stop-color="var(--circuit-on)" stop-opacity="0.42"/>
+                </linearGradient>
+                <linearGradient id="mc-wire-pending-left" x1="108" y1="0" x2="231" y2="0" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="var(--circuit-pending)" stop-opacity="0.44"/>
+                    <stop offset="52%" stop-color="var(--circuit-pending)" stop-opacity="0.78"/>
+                    <stop offset="100%" stop-color="var(--circuit-pending)" stop-opacity="0.98"/>
+                </linearGradient>
+                <linearGradient id="mc-wire-pending-right" x1="309" y1="0" x2="432" y2="0" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="var(--circuit-pending)" stop-opacity="0.98"/>
+                    <stop offset="48%" stop-color="var(--circuit-pending)" stop-opacity="0.78"/>
+                    <stop offset="100%" stop-color="var(--circuit-pending)" stop-opacity="0.44"/>
+                </linearGradient>
+            </defs>
+            <g class="topology-dock">
+                <rect class="topology-dock-plate" x="222" y="54" width="96" height="96" rx="26"/>
+            </g>`;
     }
 
     function renderDockingStage(container: HTMLElement | null, opts: Record<string, unknown> = {}): void {
@@ -440,52 +448,54 @@ interface ChartsRuntime {
     if (topology) {
         const logoAttr = topology.dataset.logo ?? '';
         topology.innerHTML = `
-            ${workspaceDiagram ? buildWorkspaceAstroSvg() : ''}
+            ${workspaceDiagram ? buildWorkspaceStageBackdrop() : ''}
             <svg class="topology-wires" viewBox="0 0 ${diagramWidth} ${diagramHeight}" preserveAspectRatio="none" aria-hidden="true">
                 ${
                     workspaceDiagram
-                        ? ''
+                        ? buildWorkspaceWireDefs()
                         : `<ellipse class="orbit" cx="225" cy="124" rx="81" ry="74"/>
                        <ellipse class="orbit orbit-outer" cx="225" cy="124" rx="112" ry="101"/>
                        <path class="topology-guides" d="M103 124H347M225 14V234"/>`
                 }
                 ${Object.entries(routes)
-                    .map(
-                        ([name, coordinates]) => `
+                    .map(([name, coordinates]) => {
+                        const ports = workspaceDiagram ? workspacePorts[name] : undefined;
+                        const shadowPath = workspaceDiagram
+                            ? `<path class="route-shadow" d="${coordinates}" transform="translate(0, 2.5)" filter="url(#mc-wire-shadow-blur)"/>`
+                            : '';
+                        const portDots = ports
+                            ? `<circle class="route-port route-port--end" cx="${ports[0][0]}" cy="${ports[0][1]}" r="2.4"/>
+                        <circle class="route-port route-port--hub" cx="${ports[1][0]}" cy="${ports[1][1]}" r="2.4"/>`
+                            : '';
+                        return `
                     <g data-wire="${name}">
+                        ${shadowPath}
                         <path class="route-track" d="${coordinates}" pathLength="100"/>
                         <path class="route-trail" d="${coordinates}" pathLength="100"/>
                         <path class="route-light" d="${coordinates}" pathLength="100"/>
-                    </g>`
-                    )
+                        ${portDots}
+                    </g>`;
+                    })
                     .join('')}
-                ${
-                    workspaceDiagram
-                        ? `<g class="topology-egress-badge" aria-hidden="true">
-                        <circle class="egress-badge-bg" cx="134" cy="105" r="10"/>
-                        <path class="egress-badge-shield" d="M134 99.4 138.8 101.2v3.1c0 3-2.1 4.9-4.8 6.1-2.7-1.2-4.8-3.1-4.8-6.1v-3.1L134 99.4Z"/>
-                        <path class="egress-badge-check" d="m132 104.8 1.4 1.4 2.7-2.8"/>
-                    </g>`
-                        : ''
-                }
             </svg>
-            <div class="topology-core"${workspaceDiagram ? ' style="--core-y:46.46%"' : ''}>
+            <div class="topology-core"${workspaceDiagram ? ' style="--core-x:50%;--core-y:50%"' : ''}>
                 ${
                     workspaceDiagram
                         ? `<a class="stop-workspace" href="tauri://localhost/vm.html?action=stop" aria-label="停止工作区" title="停止工作区">
                     <img src="${logoAttr}" alt="">${icon('stop')}
-                    <span class="topology-core-caption" aria-hidden="true"><span>ModelCat</span><span>停止工作区</span></span>
+                    <span class="topology-core-caption" aria-hidden="true">停止工作区</span>
                 </a>`
                         : `<img src="${logoAttr}" alt="">`
                 }
             </div>
             ${
                 workspaceDiagram
-                    ? topologyNode('agent', 'terminal', '本机 Agent / CLI', '打开启动器') +
-                      topologyNode('cloud', 'cloud', '云端 LLM', '管理云端上游连接') +
-                      topologyNode('localModel', 'chip', '本地 LLM', '管理本地模型连接') +
-                      topologyBadge('gateway', 'lock', '加密隧道', '前往「远程访问本机模型」设置') +
-                      topologyNode('subscriber', 'account', '本人跨端')
+                    ? topologyNode('agent', 'terminal', '本机 CLI', '打开启动器') +
+                      topologyNode('cloud', 'cloud', '云端 LLM', '管理云端模型来源') +
+                      topologyNode('localModel', 'chip', '本地 LLM', '管理本地模型来源') +
+                      topologyEgressBadge() +
+                      topologyBadge('gateway', 'lock', '远程访问', '前往远程访问') +
+                      topologyNode('subscriber', 'account', '我的其他设备')
                     : ['cloud', 'chip', 'terminal', 'shield']
                           .map(
                               symbol =>
@@ -553,7 +563,7 @@ interface ChartsRuntime {
             : { client: workspace, vm: workspace, models, gateway };
         if (workspaceDiagram) {
             const agentTile = topology.querySelector<HTMLElement>('[data-node="agent"]');
-            const agentLabel = vmWorkspace ? '工作区 Agent' : '本机 Agent / CLI';
+            const agentLabel = vmWorkspace ? '工作区 CLI' : '本机 CLI';
             const agentAction = vmWorkspace ? '打开工具管理' : '打开启动器';
             if (agentTile) {
                 if (agentTile.lastElementChild && agentTile.lastElementChild.textContent !== agentLabel) {
@@ -562,6 +572,10 @@ interface ChartsRuntime {
                 agentTile.title = agentAction;
                 agentTile.setAttribute('aria-label', `${agentLabel}，${agentAction}`);
             }
+            const egressBadge = topology.querySelector<HTMLElement>('.topology-egress-badge');
+            if (egressBadge) {
+                egressBadge.title = egressReady ? '固定出口已就绪' : '固定出口未启用';
+            }
             const gatewayTile = topology.querySelector<HTMLElement>('[data-node="gateway"]');
             let host = '';
             try {
@@ -569,24 +583,24 @@ interface ChartsRuntime {
             } catch {
                 // ignore invalid URL
             }
-            const label = '加密隧道';
+            const label = '远程访问';
             if (gatewayTile) {
                 if (gatewayTile.lastElementChild && gatewayTile.lastElementChild.textContent !== label) {
                     gatewayTile.lastElementChild.textContent = label;
                 }
                 gatewayTile.title = host
-                    ? `${host}，前往「远程访问本机模型」设置`
-                    : '前往「远程访问本机模型」设置';
+                    ? `${host}，前往远程访问`
+                    : '前往远程访问';
                 gatewayTile.setAttribute(
                     'aria-label',
                     host
-                        ? `${label}（${host}），前往「远程访问本机模型」设置`
-                        : `${label}，前往「远程访问本机模型」设置`
+                        ? `${label}（${host}），前往远程访问`
+                        : `${label}，前往远程访问`
                 );
             }
             topology.setAttribute(
                 'aria-label',
-                `${agentLabel} 调用 ModelCat API。ModelCat 接入云端 LLM（${hasCloud ? '已配置' : '未配置'}${egressReady ? '，固定出口 IP 已就绪' : ''}）和本地 LLM（${hasLocal ? '已配置' : '未配置'}），并可通过${label}远程访问本机模型。`
+                `${agentLabel} 调用 ModelCat API。ModelCat 接入云端 LLM（${hasCloud ? '已配置' : '未配置'}${egressReady ? '，固定出口已就绪' : ''}）和本地 LLM（${hasLocal ? '已配置' : '未配置'}），并支持${label}。`
             );
         }
         for (const [node, state] of Object.entries(states)) {
@@ -685,7 +699,7 @@ interface ChartsRuntime {
                 };
                 mark.append(hit);
             }
-            const label = dateLabel.format(date) + ' · ' + number.format(count) + ' 次请求';
+            const label = dateLabel.format(date) + '，' + number.format(count) + ' 次请求';
             if (mark.firstChild instanceof HTMLElement) mark.firstChild.setAttribute('aria-label', label);
             mark.dataset.empty = String(count === 0);
             mark.style.setProperty('--value', (count / max) * 100 + '%');
@@ -909,8 +923,8 @@ interface ChartsRuntime {
                     ? '输入'
                     : '输出'
                 : incoming
-                    ? '↓ 远程访问接收'
-                    : '↑ 远程访问发送';
+                    ? '↓ 远程接收'
+                    : '↑ 远程发送';
             const legendEl = chart.querySelector<HTMLElement>('[data-legend="' + direction + '"]');
             if (legendEl) legendEl.textContent = legend;
             const detailLabelEl = chart.querySelector<HTMLElement>('[data-detail-label="' + direction + '"]');
@@ -946,7 +960,7 @@ interface ChartsRuntime {
                 ? '此时段暂无请求'
                 : samples.length
                     ? ''
-                    : '等待通道流量采样';
+                    : '等待远程访问流量数据';
         const emptyEl = chart.querySelector<HTMLElement>('.traffic-empty');
         if (emptyEl) emptyEl.textContent = empty;
         const scaleEl = chart.querySelector<HTMLElement>('.traffic-scale');
@@ -968,7 +982,7 @@ interface ChartsRuntime {
                   })
                 : '';
         }
-        const title = tokens ? 'Token 用量' : '通道收发速率';
+        const title = tokens ? 'Token 用量' : '远程访问收发速率';
         trafficGraph?.setAttribute('aria-label', title + '趋势，可用左右方向键查看详情');
         chart
             .querySelector('svg')
@@ -1197,6 +1211,49 @@ interface ChartsRuntime {
         }
         const close = target.closest<HTMLElement>('[data-close-dialog]');
         if (close) close.closest('dialog')?.close();
+    });
+
+    function closeAllTooltips(except: HTMLElement | null = null): void {
+        document.querySelectorAll<HTMLElement>('[data-tooltip][data-tip-open="true"]').forEach(el => {
+            if (el !== except) delete el.dataset.tipOpen;
+        });
+    }
+
+    document.addEventListener('click', event => {
+        const target = event.target instanceof Element ? event.target : null;
+        const tipTrigger = target?.closest<HTMLElement>('[data-tooltip]') ?? null;
+        if (!tipTrigger || !tipTrigger.dataset.tooltip) {
+            closeAllTooltips(null);
+            return;
+        }
+        const willOpen = tipTrigger.dataset.tipOpen !== 'true';
+        closeAllTooltips(willOpen ? tipTrigger : null);
+        if (willOpen) {
+            tipTrigger.dataset.tipOpen = 'true';
+        } else {
+            delete tipTrigger.dataset.tipOpen;
+            tipTrigger.blur();
+        }
+    });
+
+    document.addEventListener('keydown', event => {
+        if (event.key === 'Escape') {
+            closeAllTooltips(null);
+            if (document.activeElement instanceof HTMLElement && document.activeElement.closest('[data-tooltip]')) {
+                document.activeElement.blur();
+            }
+            return;
+        }
+        if ((event.key === 'Enter' || event.key === ' ') && event.target instanceof Element) {
+            const tipTrigger = event.target.closest<HTMLElement>('[data-tooltip][role="button"]');
+            if (tipTrigger && tipTrigger.dataset.tooltip) {
+                event.preventDefault();
+                const willOpen = tipTrigger.dataset.tipOpen !== 'true';
+                closeAllTooltips(willOpen ? tipTrigger : null);
+                if (willOpen) tipTrigger.dataset.tipOpen = 'true';
+                else delete tipTrigger.dataset.tipOpen;
+            }
+        }
     });
 
     function setDockingStep(container: HTMLElement | null, stepIndex: number, label?: string): void {

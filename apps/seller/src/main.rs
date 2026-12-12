@@ -26,7 +26,7 @@ use std::{
 #[command(
     name = "modelcat",
     version = option_env!("MODELCAT_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
-    about = "Model service provider node · CLI and WebUI for a private channel gateway"
+    about = "ModelCat local AI gateway CLI and WebUI"
 )]
 struct Cli {
     #[arg(long, default_value = if cfg!(feature = "desktop") { "127.0.0.1:19701" } else { "127.0.0.1:19700" }, global = true)]
@@ -494,7 +494,7 @@ async fn main() -> Result<()> {
             if let Ok(Some((origin, token))) = vm::workspace_connection(cli.data_dir.as_deref()) {
                 let response = rpc_authenticated(&origin, "/api/local-key", None, &token).await?;
                 let key = response["key"].as_str()
-                    .ok_or_else(|| anyhow::anyhow!("workspace did not return a local model API key"))?;
+                    .ok_or_else(|| anyhow::anyhow!("workspace did not return a local gateway key"))?;
                 println!("{key}");
                 return Ok(());
             }
@@ -542,7 +542,7 @@ async fn main() -> Result<()> {
             if let Some(path) = key_file { key = fs::read_to_string(path)?; }
             else { std::io::stdin().take(1024).read_to_string(&mut key)?; }
             vm::login_platform(&key, &vm::profile_root(cli.data_dir.as_deref())?).await?;
-            println!("Platform key verified. Workspace login saved.");
+            println!("CAT API Key verified. Workspace login saved.");
             Ok(())
         }
         Action::Api { endpoint, body } => {
@@ -591,7 +591,7 @@ async fn main() -> Result<()> {
                             .await?;
                     response["key"]
                         .as_str()
-                        .context("node did not return a local model API key")?
+                        .context("node did not return a local gateway key")?
                         .to_owned()
                 }
             };
@@ -620,7 +620,7 @@ async fn main() -> Result<()> {
                 &launchers_dir,
             )?;
             println!(
-                "Launched AGY in {} for {}",
+                "Launched Antigravity in {} for {}",
                 target_terminal.display_name(),
                 plan.project_dir
             );
@@ -1118,7 +1118,7 @@ async fn resolve_egress_cli_credentials(
                 EgressAuth::Bearer(bound.node_secret.trim().to_owned())
             }
         } else {
-            anyhow::bail!("missing CAT API key for {normalized_gateway}: pass --key, set MODELCAT_CAT_KEY, or configure a matching global CAT key");
+            anyhow::bail!("missing CAT API Key for {normalized_gateway}: pass --key or configure a matching global CAT API Key");
         }
     } else if let Some(bound) = binding.filter(|b| {
         cat_relay::validate_gateway_url(&b.gateway_url)
@@ -1137,7 +1137,7 @@ async fn resolve_egress_cli_credentials(
         }
     } else {
         anyhow::bail!(
-            "missing CAT API key: pass --key <sk>, set MODELCAT_CAT_KEY, or configure a global CAT key / node binding"
+            "missing CAT API Key: pass --key <sk> or configure a global CAT API Key / node binding"
         );
     };
 

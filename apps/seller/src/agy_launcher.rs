@@ -127,7 +127,7 @@ impl FromStr for TerminalApp {
             "wezterm" | "wez-term" | "wezterm.app" => Ok(TerminalApp::WezTerm),
             "kitty" | "kitty.app" => Ok(TerminalApp::Kitty),
             "terminal" | "terminal.app" | "apple-terminal" => Ok(TerminalApp::Terminal),
-            _ => bail!("unsupported terminal app: {s}"),
+            _ => bail!("不支持此终端：{s}"),
         }
     }
 }
@@ -273,16 +273,16 @@ fn validate_launch_inputs<'a>(
 ) -> Result<ValidatedLaunchInputs<'a>> {
     let project_dir_str = project_dir
         .to_str()
-        .ok_or_else(|| anyhow!("project_dir must be valid UTF-8"))?;
+        .ok_or_else(|| anyhow!("项目目录路径编码无效"))?;
     validate_no_control_chars("project_dir", project_dir_str)?;
     if project_dir_str.is_empty() {
-        bail!("project_dir must not be empty");
+        bail!("请选择项目目录");
     }
     if !project_dir.exists() {
-        bail!("project_dir does not exist: {project_dir_str}");
+        bail!("项目目录不存在：{project_dir_str}");
     }
     if !project_dir.is_dir() {
-        bail!("project_dir is not a directory: {project_dir_str}");
+        bail!("请选择有效的项目目录：{project_dir_str}");
     }
 
     validate_no_control_chars("base_url", base_url)?;
@@ -290,7 +290,7 @@ fn validate_launch_inputs<'a>(
 
     validate_no_control_chars("api_key", api_key)?;
     if api_key.trim().is_empty() {
-        bail!("api_key must not be empty");
+        bail!("本地网关密钥不能为空");
     }
 
     let normalized_model = match model {
@@ -550,7 +550,7 @@ pub(crate) fn build_launch_plan_with_options(
         model: effective_model.as_deref(),
     };
     let settings_json =
-        serde_json::to_string(&settings).context("failed to serialize ephemeral AGY settings")?;
+        serde_json::to_string(&settings).context("无法生成 Antigravity 启动配置")?;
 
     let mut env = BTreeMap::new();
     env.insert("GEMINI_API_KEY".to_string(), api_key.to_string());
@@ -562,10 +562,16 @@ pub(crate) fn build_launch_plan_with_options(
     let mut masked_env = env.clone();
     masked_env.insert("GEMINI_API_KEY".to_string(), "••••".to_string());
 
-    let mut argv = Vec::with_capacity(3 + extra_args.len());
+    let mut argv = Vec::with_capacity(
+        3 + usize::from(effective_model.is_some()) * 2 + extra_args.len(),
+    );
     argv.push("agy".to_string());
     argv.push("--settings".to_string());
     argv.push(settings_json.clone());
+    if let Some(ref m) = effective_model {
+        argv.push("--model".to_string());
+        argv.push(m.clone());
+    }
     argv.extend(extra_args.iter().cloned());
 
     let shell_command = format_plan_shell_command(validated.project_dir, &env, &argv);
@@ -653,7 +659,7 @@ pub(crate) fn build_codex_launch_plan_with_options(
         model: effective_model.as_deref(),
     };
     let settings_json =
-        serde_json::to_string(&settings).context("failed to serialize ephemeral Codex settings")?;
+        serde_json::to_string(&settings).context("无法生成 Codex 启动配置")?;
 
     let mut env = BTreeMap::new();
     env.insert("MODELCAT_API_KEY".to_string(), api_key.to_string());
@@ -796,7 +802,7 @@ pub(crate) fn build_claude_launch_plan_with_options(
         model: effective_model.as_deref(),
     };
     let settings_json =
-        serde_json::to_string(&settings).context("failed to serialize ephemeral Claude settings")?;
+        serde_json::to_string(&settings).context("无法生成 Claude 启动配置")?;
 
     let mut env = BTreeMap::new();
     env.insert("ANTHROPIC_AUTH_TOKEN".to_string(), api_key.to_string());
@@ -911,7 +917,7 @@ fn sweep_stale_ephemeral_scripts(launchers_dir: &Path, max_age: Duration) {
 pub fn write_ephemeral_script(launchers_dir: &Path, plan: &AgyLaunchPlan) -> Result<PathBuf> {
     validate_no_control_chars("project_dir", &plan.project_dir)?;
     if plan.project_dir.is_empty() {
-        bail!("launch plan project_dir must not be empty");
+        bail!("启动配置缺少项目目录");
     }
 
     if !plan.base_url.is_empty() {
@@ -923,7 +929,7 @@ pub fn write_ephemeral_script(launchers_dir: &Path, plan: &AgyLaunchPlan) -> Res
         validate_env_name(key)?;
         validate_no_control_chars(key, value)?;
         if value.trim().is_empty() {
-            bail!("launch plan env {key} must not be empty");
+            bail!("启动配置中的环境变量 {key} 不能为空");
         }
         if key == "GOOGLE_GEMINI_BASE_URL" || key == "ANTHROPIC_BASE_URL" {
             let _ = normalize_base_url(value)?;
@@ -931,7 +937,7 @@ pub fn write_ephemeral_script(launchers_dir: &Path, plan: &AgyLaunchPlan) -> Res
     }
 
     if plan.argv.is_empty() {
-        bail!("launch plan argv must not be empty");
+        bail!("启动配置缺少执行命令");
     }
     for (idx, arg) in plan.argv.iter().enumerate() {
         validate_no_control_chars(&format!("argv[{idx}]"), arg)?;
@@ -939,13 +945,13 @@ pub fn write_ephemeral_script(launchers_dir: &Path, plan: &AgyLaunchPlan) -> Res
 
     fs::create_dir_all(launchers_dir).with_context(|| {
         format!(
-            "failed to create launchers directory: {}",
+            "无法创建启动器目录：{}",
             launchers_dir.display()
         )
     })?;
     let launchers_dir = fs::canonicalize(launchers_dir).with_context(|| {
         format!(
-            "failed to canonicalize launchers directory: {}",
+            "无法解析启动器目录：{}",
             launchers_dir.display()
         )
     })?;
@@ -997,7 +1003,7 @@ pub fn write_ephemeral_script(launchers_dir: &Path, plan: &AgyLaunchPlan) -> Res
 
     let mut file = opts.open(&script_path).with_context(|| {
         format!(
-            "failed to create ephemeral launcher script: {}",
+            "无法创建启动脚本：{}",
             script_path.display()
         )
     })?;
@@ -1005,12 +1011,12 @@ pub fn write_ephemeral_script(launchers_dir: &Path, plan: &AgyLaunchPlan) -> Res
     if let Err(err) = file.write_all(script_body.as_bytes()) {
         drop(file);
         let _ = fs::remove_file(&script_path);
-        return Err(err).context("failed to write ephemeral launcher script");
+        return Err(err).context("无法写入启动脚本");
     }
     if let Err(err) = file.sync_all() {
         drop(file);
         let _ = fs::remove_file(&script_path);
-        return Err(err).context("failed to flush ephemeral launcher script");
+        return Err(err).context("无法保存启动脚本");
     }
     drop(file);
 
@@ -1018,7 +1024,7 @@ pub fn write_ephemeral_script(launchers_dir: &Path, plan: &AgyLaunchPlan) -> Res
     {
         if let Err(err) = fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700)) {
             let _ = fs::remove_file(&script_path);
-            return Err(err).context("failed to set 0700 permissions on ephemeral launcher script");
+            return Err(err).context("无法设置启动脚本权限");
         }
     }
 
@@ -1195,7 +1201,7 @@ fn cmux_workspace_name(project_dir: &str, script_path: &Path) -> String {
             if lower.starts_with("codex-") || lower == "codex.command" {
                 Some("Codex")
             } else if lower.starts_with("agy-") || lower == "agy.command" {
-                Some("AGY")
+                Some("Antigravity")
             } else if lower.starts_with("claude-") || lower == "claude.command" {
                 Some("Claude")
             } else {
@@ -1203,7 +1209,7 @@ fn cmux_workspace_name(project_dir: &str, script_path: &Path) -> String {
             }
         });
     match tool {
-        Some(prefix) => format!("{prefix} · {folder}"),
+        Some(prefix) => format!("{prefix}（{folder}）"),
         None => folder,
     }
 }
@@ -1372,13 +1378,13 @@ fn execute_launch_spec(spec: &LaunchCommandSpec) -> Result<()> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .with_context(|| format!("failed to spawn {}", spec.program))?;
+            .with_context(|| format!("无法启动 {}", spec.program))?;
         return Ok(());
     }
 
     let output = cmd
         .output()
-        .with_context(|| format!("failed to execute {}", spec.program))?;
+        .with_context(|| format!("无法执行 {}", spec.program))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let detail = stderr.trim();
@@ -1476,7 +1482,7 @@ fn default_bin_dirs() -> Vec<PathBuf> {
 
 fn validate_no_control_chars(field: &str, value: &str) -> Result<()> {
     if value.chars().any(char::is_control) {
-        bail!("{field} must not contain control characters");
+        bail!("{field} 不能包含控制字符");
     }
     Ok(())
 }
@@ -1484,12 +1490,12 @@ fn validate_no_control_chars(field: &str, value: &str) -> Result<()> {
 fn validate_env_name(name: &str) -> Result<()> {
     let mut bytes = name.bytes();
     let Some(first) = bytes.next() else {
-        bail!("launch plan env variable name must not be empty");
+        bail!("启动配置中的环境变量名不能为空");
     };
     if !(first.is_ascii_alphabetic() || first == b'_')
         || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
     {
-        bail!("launch plan contains invalid env variable name: {name}");
+        bail!("启动配置包含无效的环境变量名：{name}");
     }
     Ok(())
 }
@@ -1501,27 +1507,27 @@ fn toml_escape_basic(value: &str) -> String {
 fn normalize_base_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        bail!("base_url must not be empty");
+        bail!("服务地址不能为空");
     }
     let Some((_, after_scheme)) = trimmed.split_once("://") else {
-        bail!("base_url must include scheme and '://': {trimmed}");
+        bail!("服务地址缺少协议头：{trimmed}");
     };
     if after_scheme.is_empty() || after_scheme.starts_with('/') {
-        bail!("base_url must include a host: {trimmed}");
+        bail!("服务地址缺少主机名：{trimmed}");
     }
-    let parsed = Url::parse(trimmed).with_context(|| format!("invalid base_url: {trimmed}"))?;
+    let parsed = Url::parse(trimmed).with_context(|| format!("服务地址无效：{trimmed}"))?;
     match parsed.scheme() {
         "http" | "https" => {}
-        scheme => bail!("base_url must use http or https scheme, got: {scheme}"),
+        scheme => bail!("服务地址仅支持 http 或 https：{scheme}"),
     }
     if parsed.host_str().map(str::is_empty).unwrap_or(true) {
-        bail!("base_url must include a host: {trimmed}");
+        bail!("服务地址缺少主机名：{trimmed}");
     }
     let stripped = trimmed.trim_end_matches('/').to_string();
     let reparsed =
-        Url::parse(&stripped).with_context(|| format!("invalid base_url after normalization: {stripped}"))?;
+        Url::parse(&stripped).with_context(|| format!("服务地址无效：{stripped}"))?;
     if reparsed.host_str().map(str::is_empty).unwrap_or(true) {
-        bail!("base_url must include a host: {stripped}");
+        bail!("服务地址缺少主机名：{stripped}");
     }
     Ok(stripped)
 }
@@ -1563,7 +1569,12 @@ fn format_plan_shell_command(
 fn format_exec_argv(argv: &[String]) -> String {
     if argv.len() >= 3 && argv[0] == "agy" && argv[1] == "--settings" {
         let mut out = format!("agy --settings {}", posix_shell_quote(&argv[2]));
-        for arg in &argv[3..] {
+        let mut idx = 3;
+        if argv.len() >= 5 && argv[3] == "--model" {
+            out.push_str(&format!(" --model {}", posix_shell_quote(&argv[4])));
+            idx = 5;
+        }
+        for arg in &argv[idx..] {
             out.push(' ');
             out.push_str(&posix_shell_quote(arg));
         }
@@ -1610,7 +1621,7 @@ fn applescript_escape(value: &str) -> String {
 
 fn path_to_utf8(path: &Path) -> Result<&str> {
     path.to_str()
-        .ok_or_else(|| anyhow!("path is not valid UTF-8: {}", path.display()))
+        .ok_or_else(|| anyhow!("路径编码无效：{}", path.display()))
 }
 
 #[cfg(test)]
@@ -1814,6 +1825,8 @@ mod tests {
                 "agy",
                 "--settings",
                 r#"{"modelProvider":"gemini","model":"gemini-2.5-pro"}"#,
+                "--model",
+                "gemini-2.5-pro",
                 "--prompt",
                 "hello 'world'",
             ]
@@ -1831,9 +1844,9 @@ mod tests {
         assert!(plan
             .shell_command
             .contains("GOOGLE_GEMINI_BASE_URL='http://127.0.0.1:19701'"));
-        assert!(plan
-            .shell_command
-            .contains(r#"agy --settings '{"modelProvider":"gemini","model":"gemini-2.5-pro"}'"#));
+        assert!(plan.shell_command.contains(
+            r#"agy --settings '{"modelProvider":"gemini","model":"gemini-2.5-pro"}' --model 'gemini-2.5-pro'"#
+        ));
         assert!(plan
             .shell_command
             .ends_with(" '--prompt' 'hello '\\''world'\\'''"));
@@ -1858,7 +1871,80 @@ mod tests {
             .unwrap();
             assert_eq!(plan.base_url, "https://gateway.example.com");
             assert_eq!(plan.settings_json, r#"{"modelProvider":"gemini"}"#);
+            assert_eq!(
+                plan.argv,
+                vec!["agy", "--settings", r#"{"modelProvider":"gemini"}"#]
+            );
+            assert!(!plan.argv.iter().any(|a| a == "--model"));
+            assert!(!plan.shell_command.contains("--model"));
+            assert!(!plan.display_command.contains("--model"));
         }
+    }
+
+    #[test]
+    fn build_launch_plan_passes_model_cli_flag_when_selected_and_omits_when_none() {
+        let root = TempDirGuard::new("agy-plan-model-flag");
+
+        let bare = build_launch_plan(
+            root.path(),
+            "http://127.0.0.1:19701",
+            "sk-agy-flag",
+            Some("gemini-4-neon"),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            bare.argv,
+            vec![
+                "agy",
+                "--settings",
+                r#"{"modelProvider":"gemini","model":"gemini-4-neon"}"#,
+                "--model",
+                "gemini-4-neon",
+            ]
+        );
+        assert!(bare.shell_command.ends_with(
+            r#" agy --settings '{"modelProvider":"gemini","model":"gemini-4-neon"}' --model 'gemini-4-neon'"#
+        ));
+        assert!(bare.display_command.ends_with(
+            r#" agy --settings '{"modelProvider":"gemini","model":"gemini-4-neon"}' --model 'gemini-4-neon'"#
+        ));
+
+        let scoped = build_launch_plan(
+            root.path(),
+            "http://127.0.0.1:19701",
+            "sk-agy-flag",
+            Some("my/gemini-4-neon"),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(scoped.base_url, "http://127.0.0.1:19701/r/my");
+        assert_eq!(
+            scoped.argv,
+            vec![
+                "agy",
+                "--settings",
+                r#"{"modelProvider":"gemini","model":"gemini-4-neon"}"#,
+                "--model",
+                "gemini-4-neon",
+            ]
+        );
+        assert!(!scoped.shell_command.contains("--model 'my/"));
+
+        let none_plan = build_launch_plan(
+            root.path(),
+            "http://127.0.0.1:19701",
+            "sk-agy-flag",
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            none_plan.argv,
+            vec!["agy", "--settings", r#"{"modelProvider":"gemini"}"#]
+        );
+        assert!(!none_plan.shell_command.contains("--model"));
+        assert!(!none_plan.display_command.contains("--model"));
     }
 
     #[test]
@@ -1972,7 +2058,7 @@ mod tests {
         assert!(content.contains("(sleep 3 && rm -f -- \"$0\") >/dev/null 2>&1 &\n"));
         assert!(!content.contains("\nrm -f -- \"$0\"\n"));
         assert!(content.contains(
-            "exec agy --settings '{\"modelProvider\":\"gemini\",\"model\":\"gemini-2.5-pro\"}' '--verbose'\n"
+            "exec agy --settings '{\"modelProvider\":\"gemini\",\"model\":\"gemini-2.5-pro\"}' --model 'gemini-2.5-pro' '--verbose'\n"
         ));
 
         // Confirm generated script has valid POSIX /bin/sh syntax.
@@ -2059,7 +2145,7 @@ mod tests {
             [
                 "new-workspace",
                 "--name",
-                "AGY · my 'dev' proj",
+                "Antigravity（my 'dev' proj）",
                 "--cwd",
                 project,
                 "--focus",
@@ -2173,11 +2259,13 @@ mod tests {
         assert!(captured.contains(&format!("PWD={}\n", canonical_project.display())));
         assert!(captured.contains(&format!("KEY={secret}\n")));
         assert!(captured.contains("URL=http://127.0.0.1:19701\n"));
-        assert!(captured.contains("ARGC=4\n"));
+        assert!(captured.contains("ARGC=6\n"));
         assert!(captured.contains("ARG=--settings\n"));
         assert!(
             captured.contains("ARG={\"modelProvider\":\"gemini\",\"model\":\"gemini-2.5-pro\"}\n")
         );
+        assert!(captured.contains("ARG=--model\n"));
+        assert!(captured.contains("ARG=gemini-2.5-pro\n"));
         assert!(captured.contains("ARG=--prompt\n"));
         assert!(captured.contains("ARG=hello 'world'\n"));
     }
@@ -2428,7 +2516,7 @@ mod tests {
             [
                 "new-workspace",
                 "--name",
-                "AGY · cmux-project",
+                "Antigravity（cmux-project）",
                 "--cwd",
                 project,
                 "--focus",
@@ -2499,7 +2587,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             codex_spec.args[0..3],
-            ["new-workspace", "--name", "Codex · Downloads"]
+            ["new-workspace", "--name", "Codex（Downloads）"]
         );
 
         let agy_spec = build_cmux_cli_spec(
@@ -2510,7 +2598,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             agy_spec.args[0..3],
-            ["new-workspace", "--name", "AGY · repo"]
+            ["new-workspace", "--name", "Antigravity（repo）"]
         );
 
         let claude_spec = build_cmux_cli_spec(
@@ -2521,7 +2609,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             claude_spec.args[0..3],
-            ["new-workspace", "--name", "Claude · repo"]
+            ["new-workspace", "--name", "Claude（repo）"]
         );
 
         let generic_spec = build_cmux_cli_spec(
@@ -2821,6 +2909,10 @@ mod tests {
             Some("http://127.0.0.1:19701/r/auto")
         );
         assert!(agy_auto.settings_json.contains(r#""model":"gemini-2.5-pro""#));
+        assert_eq!(
+            agy_auto.argv.windows(2).find(|w| w[0] == "--model"),
+            Some(&["--model".to_string(), "gemini-2.5-pro".to_string()][..])
+        );
 
         // Legacy `pool/` and `connection/` stay untouched even when `cross_pool_auto == true`.
         assert_eq!(
@@ -2999,6 +3091,21 @@ mod tests {
             assert!(agy
                 .settings_json
                 .contains(&format!(r#""model":"{expected_bare}""#)));
+            assert_eq!(
+                agy.argv
+                    .windows(2)
+                    .find(|w| w[0] == "--model")
+                    .map(|w| w[1].as_str()),
+                Some(expected_bare),
+                "agy --model must be bare model slug for {model}: {:?}",
+                agy.argv
+            );
+            assert!(agy
+                .shell_command
+                .contains(&format!("--model '{expected_bare}'")));
+            assert!(agy
+                .display_command
+                .contains(&format!("--model '{expected_bare}'")));
         }
     }
 

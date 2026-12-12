@@ -93,10 +93,17 @@ function numVal(value: unknown): number | undefined {
     let loaded = false;
     let busy = false;
     let lastFinished = '';
+    let completionRev = 0;
     let dirty = false;
     const firstPages = new Map<string, HistoryPageResponse>();
     let pendingRequest: AbortController | null = null;
     let displayedFilter: HistoryFilter | null = null;
+
+    function isLogPanelVisible(): boolean {
+        const historyPage = el('history-page');
+        const logPanel = el('history-log-panel');
+        return Boolean(historyPage && !historyPage.hidden && (!logPanel || !logPanel.hidden));
+    }
 
     const date = new Intl.DateTimeFormat('zh-CN', {
         month: '2-digit',
@@ -119,10 +126,10 @@ function numVal(value: unknown): number | undefined {
 
     function origin(r: RequestRecord): string {
         const kind = strVal(r.use_kind);
-        if (kind === 'private_self') return '私有通道调用';
+        if (kind === 'private_self') return '远程访问';
         if (kind === 'public_market') return '历史公开请求';
-        if (kind === 'cat_buyer_self_free') return 'CAT 平台 · 自有免费';
-        if (kind === 'cat_buyer_market_paid') return 'CAT 平台 · 计费';
+        if (kind === 'cat_buyer_self_free') return 'CAT 自有模型（免费）';
+        if (kind === 'cat_buyer_market_paid') return 'CAT 平台（按量计费）';
         if (kind === 'local') return '本地调用';
         return r.gateway ? '网关请求' : '本地调用';
     }
@@ -133,7 +140,7 @@ function numVal(value: unknown): number | undefined {
             strVal(r.source_label) ||
             r.source ||
             connections.find(c => c.id === sourceId)?.label ||
-            '连接未记录'
+            '未记录来源'
         );
     }
 
@@ -259,13 +266,13 @@ function numVal(value: unknown): number | undefined {
             link.textContent = '前往充值 ↗';
             actionEl = link;
         } else if (balanceUsd !== null && balanceUsd > 0 && remainingUsd !== null && remainingUsd <= 0) {
-            msg.textContent = '当前 API Key 限额已用尽';
+            msg.textContent = '当前 CAT API Key 限额已用尽';
             const link = document.createElement('a');
             link.className = 'egress-inline-link';
             link.href = gatewayBase + '/market?view=buyer&tab=keys';
             link.target = '_blank';
             link.rel = 'noopener noreferrer';
-            link.textContent = '调整 Key 限额 ↗';
+            link.textContent = '调整 CAT API Key 限额 ↗';
             actionEl = link;
         } else {
             msg.textContent = '请求因余额或限额被拒';
@@ -340,7 +347,7 @@ function numVal(value: unknown): number | undefined {
                     ingressBtn.dataset.openTab = 'binding-settings';
                     ingressBtn.disabled = false;
                     ingressBtn.removeAttribute('aria-disabled');
-                    ingressBtn.title = '前往 CAT 私有通道设置';
+                    ingressBtn.title = '前往远程访问';
                 } else if (isPublicMarket || isUnknownGateway) {
                     delete ingressBtn.dataset.openTab;
                     ingressBtn.disabled = true;
@@ -459,11 +466,11 @@ function numVal(value: unknown): number | undefined {
         for (const key of perSource.keys()) {
             if (!names.has(key)) {
                 const matched = recent.find(r => strVal(r.source_id) === key);
-                names.set(key, (matched ? strVal(matched.source_label) : '') || key || '未记录连接');
+                names.set(key, (matched ? strVal(matched.source_label) : '') || key || '未记录来源');
             }
         }
         const options: Array<[string, string]> = [
-            ['*', '全部连接'],
+            ['*', '全部来源'],
             ...Array.from(names, ([id, name]): [string, string] => [id, name + '（' + (perSource.get(id) || 0) + '）'])
         ];
         const signature = JSON.stringify(options);
@@ -516,29 +523,21 @@ function numVal(value: unknown): number | undefined {
                 const hasActiveFilter =
                     sourceEl.value !== '*' ||
                     statusEl.value !== '' ||
-                    (rangeVal !== '0' && counts.some(c => (Number(c.count) || 0) > 0));
-                if (toolbar) toolbar.hidden = !hasConnections;
+                    rangeVal !== '0';
+                if (toolbar) toolbar.hidden = !hasConnections && !hasActiveFilter;
                 if (columns) columns.hidden = true;
                 const card = document.createElement('div');
                 card.className = 'history-empty-card';
                 const msgText = text(
                     'p',
-                    !hasConnections
-                        ? '添加第一个模型连接后，调用记录会显示在这里'
-                        : hasActiveFilter
-                            ? '没有符合条件的请求'
+                    hasActiveFilter
+                        ? '当前筛选下没有调用记录'
+                        : !hasConnections
+                            ? '添加来源并调用模型后，可在这里查看请求记录。'
                             : '还没有调用记录'
                 );
                 msgText.className = 'history-empty-title';
-                if (!hasConnections) {
-                    const cta = document.createElement('button');
-                    cta.type = 'button';
-                    cta.className = 'primary';
-                    cta.textContent = '添加连接';
-                    window.modelcatVisuals?.setIcon?.(cta, 'plus');
-                    cta.onclick = () => window.modelcatNavigateTo?.('models', { openAdd: true });
-                    card.append(msgText, cta);
-                } else if (hasActiveFilter) {
+                if (hasActiveFilter) {
                     const cta = document.createElement('button');
                     cta.type = 'button';
                     cta.textContent = '清除筛选';
@@ -550,10 +549,18 @@ function numVal(value: unknown): number | undefined {
                         void load();
                     };
                     card.append(msgText, cta);
+                } else if (!hasConnections) {
+                    const cta = document.createElement('button');
+                    cta.type = 'button';
+                    cta.className = 'primary';
+                    cta.textContent = '添加来源';
+                    window.modelcatVisuals?.setIcon?.(cta, 'plus');
+                    cta.onclick = () => window.modelcatNavigateTo?.('models', { openAdd: true });
+                    card.append(msgText, cta);
                 } else {
                     const subText = text(
                         'p',
-                        '在启动器、终端或外部客户端发起请求后会自动记录在这里'
+                        '调用模型后，请求记录会显示在这里。'
                     );
                     subText.className = 'history-empty-sub';
                     card.append(msgText, subText);
@@ -582,19 +589,30 @@ function numVal(value: unknown): number | undefined {
 
     async function load(more = false, background = false): Promise<void> {
         syncShortcuts();
-        pendingRequest?.abort();
-        const request = new AbortController();
-        pendingRequest = request;
-        busy = true;
-        attempted = true;
         const checkedRange = rangeEl.querySelector<HTMLInputElement>(':checked');
         const filter: HistoryFilter = {
             days: checkedRange?.value || '0',
             source: sourceEl.value,
             status: statusEl.value
         };
+        if (filter.status === 'running') {
+            pendingRequest?.abort();
+            pendingRequest = null;
+            busy = false;
+            attempted = true;
+            loaded = true;
+            displayedFilter = filter;
+            renderHistory();
+            return;
+        }
+        pendingRequest?.abort();
+        const request = new AbortController();
+        pendingRequest = request;
+        const startRev = completionRev;
+        busy = true;
+        attempted = true;
         const key = JSON.stringify(filter);
-        if (!more && !background) {
+        if (!more && !background && !dirty) {
             const cached = firstPages.get(key);
             if (cached) displayPage(cached, filter, false);
         }
@@ -622,7 +640,7 @@ function numVal(value: unknown): number | undefined {
                 request.signal
             )) as HistoryPageResponse;
             if (request.signal.aborted) return;
-            if (!more) {
+            if (!more && completionRev === startRev) {
                 firstPages.delete(key);
                 firstPages.set(key, data);
                 if (firstPages.size > 12) {
@@ -630,7 +648,9 @@ function numVal(value: unknown): number | undefined {
                     if (oldestKey !== undefined) firstPages.delete(oldestKey);
                 }
             }
-            dirty = false;
+            if (completionRev === startRev) {
+                dirty = false;
+            }
             displayPage(data, filter, more);
         } catch (error: unknown) {
             if (request.signal.aborted) return;
@@ -687,6 +707,14 @@ function numVal(value: unknown): number | undefined {
             callbacks = (opts || {}) as ExtendedHistoryCallbacks;
         },
         load,
+        onLogShow() {
+            if (!isLogPanelVisible()) return;
+            if (!busy && (!attempted || dirty)) {
+                void load(false, loaded);
+            } else if (!busy) {
+                renderHistory();
+            }
+        },
         dismissDetail: () => {
             detailPanel?.dismiss();
         },
@@ -710,16 +738,19 @@ function numVal(value: unknown): number | undefined {
                 if (fresh && JSON.stringify(detail) !== JSON.stringify(fresh)) showDetail(fresh);
             }
             const latest = records.at(-1)?.id || '';
-            const historyPage = el('history-page');
-            if (historyPage && !historyPage.hidden) {
-                if (lastFinished !== latest) dirty = true;
+            if (lastFinished !== latest) {
+                completionRev++;
+                dirty = true;
+                firstPages.clear();
+            }
+            lastFinished = latest;
+            if (isLogPanelVisible()) {
                 if (!busy && (!attempted || (loaded && dirty && archive.length <= 50))) {
                     void load(false, loaded);
                 } else if (!busy && oldRunning !== JSON.stringify(running)) {
                     renderHistory();
                 }
             }
-            lastFinished = latest;
         }
     };
     window.modelcatHistory = historyApi;

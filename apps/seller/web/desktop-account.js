@@ -42,7 +42,7 @@
     });
     const selectionKey = () => "modelcat.account.selection." + (byId("path-label")?.textContent ?? "");
     const STATE_MESSAGES = {
-      waiting: "请在弹出的 OpenAI 页面完成授权，登录后会返回 ModelCat。",
+      waiting: "在 OpenAI 页面完成授权后，将自动返回。",
       signed_in: "",
       signed_out: ""
     };

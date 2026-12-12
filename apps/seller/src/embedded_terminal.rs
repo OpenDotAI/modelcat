@@ -93,7 +93,7 @@ impl TerminalToolKind {
         match self {
             Self::Codex => "Codex",
             Self::Claude => "Claude Code",
-            Self::Agy => "AGY",
+            Self::Agy => "Antigravity",
             Self::Shell => "Shell",
         }
     }
@@ -217,6 +217,35 @@ pub struct ResolvedPtyCommand {
 struct ScrollbackBuffer {
     buf: VecDeque<u8>,
     capacity: usize,
+    truncated: bool,
+}
+
+/// Returns the byte length of an orphaned leading CSI escape tail (e.g.
+/// `;2;101;123;131m`, `[38;2;101;123;131m`, `?2026h`) when scrollback truncation
+/// slices through the middle of an ANSI CSI sequence (`ESC [ <params> <interm> <final>`).
+fn orphaned_csi_tail_len(bytes: &[u8]) -> usize {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let mut i = 0usize;
+    if bytes[i] == b'[' {
+        i += 1;
+    }
+    let param_start = i;
+    while i < bytes.len() && (0x30..=0x3F).contains(&bytes[i]) {
+        i += 1;
+    }
+    if i == param_start {
+        return 0;
+    }
+    while i < bytes.len() && (0x20..=0x2F).contains(&bytes[i]) {
+        i += 1;
+    }
+    if i < bytes.len() && (0x40..=0x7E).contains(&bytes[i]) {
+        i + 1
+    } else {
+        0
+    }
 }
 
 impl ScrollbackBuffer {
@@ -224,6 +253,7 @@ impl ScrollbackBuffer {
         Self {
             buf: VecDeque::with_capacity(capacity.min(16 * 1024)),
             capacity,
+            truncated: false,
         }
     }
 
@@ -232,6 +262,9 @@ impl ScrollbackBuffer {
             return;
         }
         if bytes.len() >= self.capacity {
+            if bytes.len() > self.capacity || !self.buf.is_empty() {
+                self.truncated = true;
+            }
             self.buf.clear();
             let tail = &bytes[bytes.len() - self.capacity..];
             self.buf.extend(tail);
@@ -240,12 +273,16 @@ impl ScrollbackBuffer {
         let excess = (self.buf.len() + bytes.len()).saturating_sub(self.capacity);
         if excess > 0 {
             self.buf.drain(..excess);
+            self.truncated = true;
         }
         self.buf.extend(bytes);
     }
 
     /// Snapshot scrollback bytes, trimming up to 3 leading UTF-8 continuation bytes
-    /// so replay never begins in the middle of a multi-byte character.
+    /// so replay never begins in the middle of a multi-byte character. When the ring
+    /// buffer has dropped leading bytes (`truncated == true`), also advance past any
+    /// truncated leading line or orphaned ANSI CSI/escape fragment so xterm.js never
+    /// renders garbled escape tails like `;2;101;123;131m`.
     fn snapshot(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.buf.len());
         let (a, b) = self.buf.as_slices();
@@ -257,6 +294,29 @@ impl ScrollbackBuffer {
         }
         if skip > 0 {
             out.drain(..skip);
+        }
+        if self.truncated && !out.is_empty() {
+            const MAX_LEADING_SCAN: usize = 512;
+            let scan_end = out.len().min(MAX_LEADING_SCAN);
+            if let Some(nl_pos) = out[..scan_end].iter().position(|&b| b == b'\n') {
+                if nl_pos + 1 < out.len() {
+                    out.drain(..=nl_pos);
+                } else {
+                    let csi_skip = orphaned_csi_tail_len(&out);
+                    if csi_skip > 0 {
+                        out.drain(..csi_skip);
+                    }
+                }
+            } else {
+                let csi_skip = orphaned_csi_tail_len(&out);
+                if csi_skip > 0 {
+                    out.drain(..csi_skip);
+                } else if out[0] != 0x1b {
+                    if let Some(esc_pos) = out[..scan_end].iter().position(|&b| b == 0x1b) {
+                        out.drain(..esc_pos);
+                    }
+                }
+            }
         }
         out
     }
@@ -338,6 +398,20 @@ impl TerminalSession {
             last_output_at: meta.last_output_at.to_rfc3339(),
             unread_since: meta.unread_since.map(|dt| dt.to_rfc3339()),
         }
+    }
+
+    /// Atomically snapshot current 128 KiB scrollback buffer and subscribe a fresh broadcast
+    /// receiver under the same scrollback lock so lagged clients never replay buffered chunks twice.
+    pub fn resync_scrollback(
+        &self,
+    ) -> (Vec<u8>, broadcast::Receiver<TerminalEvent>, TerminalStatus) {
+        let (scrollback, receiver) = {
+            let sb = self.scrollback.lock().unwrap_or_else(|e| e.into_inner());
+            let rx = self.events.subscribe();
+            (sb.snapshot(), rx)
+        };
+        let status = self.meta.lock().unwrap_or_else(|e| e.into_inner()).status;
+        (scrollback, receiver, status)
     }
 
     /// Snapshot current 128 KiB scrollback buffer (used for resyncing lagged clients).
@@ -684,18 +758,18 @@ impl EmbeddedTerminalManager {
                 pixel_width: 0,
                 pixel_height: 0,
             })
-            .map_err(|e| TerminalError::SpawnFailed(format!("创建本地伪终端失败：{e}")))?;
+            .map_err(|e| TerminalError::SpawnFailed(format!("无法创建终端：{e}")))?;
 
         // Acquire reader & writer handles BEFORE spawning the child so partial setup
         // can never leak an unreaped child process.
         let reader = pair
             .master
             .try_clone_reader()
-            .map_err(|e| TerminalError::SpawnFailed(format!("初始化终端输出流失败：{e}")))?;
+            .map_err(|e| TerminalError::SpawnFailed(format!("无法初始化终端：{e}")))?;
         let writer = pair
             .master
             .take_writer()
-            .map_err(|e| TerminalError::SpawnFailed(format!("初始化终端输入流失败：{e}")))?;
+            .map_err(|e| TerminalError::SpawnFailed(format!("无法初始化终端：{e}")))?;
 
         let mut cmd = CommandBuilder::new(&resolved.program);
         for arg in &resolved.args {
@@ -712,7 +786,7 @@ impl EmbeddedTerminalManager {
         let mut child = pair.slave.spawn_command(cmd).map_err(|e| {
             let hint = if spec.tool_kind != TerminalToolKind::Shell {
                 format!(
-                    "启动 {} 失败（请确认已安装 `{}` 且在 PATH 中）：{e}",
+                    "启动 {} 失败（请确认已安装 `{}` 且可在终端运行）：{e}",
                     spec.tool_kind.display_name(),
                     spec.tool_kind.as_str()
                 )
@@ -814,7 +888,7 @@ impl EmbeddedTerminalManager {
         if let Err(err) = waiter_spawn {
             let _ = self.delete_session(&id);
             return Err(TerminalError::SpawnFailed(format!(
-                "启动终端回收线程失败：{err}"
+                "无法启动终端会话：{err}"
             )));
         }
 
@@ -827,7 +901,7 @@ impl EmbeddedTerminalManager {
         if let Err(err) = reader_spawn {
             let _ = self.delete_session(&id);
             return Err(TerminalError::SpawnFailed(format!(
-                "启动终端输出线程失败：{err}"
+                "无法启动终端会话：{err}"
             )));
         }
 
@@ -933,7 +1007,7 @@ fn default_session_title(tool: TerminalToolKind, cwd: &Path) -> String {
         .and_then(|n| n.to_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("/");
-    format!("{} · {folder}", tool.display_name())
+    format!("{}（{folder}）", tool.display_name())
 }
 
 /// Validate `cwd` and build the exact PTY command, arguments, and environment variables.
@@ -1094,7 +1168,7 @@ fn split_argv_strict(
         .ok_or_else(|| TerminalError::InvalidInput("启动命令为空".into()))?;
     let resolved = resolve_binary_in_path(&bin, search_path).ok_or_else(|| {
         TerminalError::SpawnFailed(format!(
-            "未在本机 PATH 中找到 `{bin}` 命令，请先安装 {} 后再启动",
+            "本机未找到 `{bin}` 命令，请先安装 {} 后再启动",
             tool.display_name()
         ))
     })?;
@@ -1185,6 +1259,36 @@ fn build_augmented_path() -> String {
     std::env::join_paths(dirs)
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliToolStatus {
+    pub bin: String,
+    pub installed: bool,
+    pub path: Option<String>,
+}
+
+/// Fast, zero-subprocess pre-flight check for managed CLI binaries (`agy`, `codex`, `claude`)
+/// using the exact same augmented `PATH` and `resolve_binary_in_path` logic as `split_argv_strict`.
+pub(crate) fn detect_cli_tools() -> BTreeMap<&'static str, CliToolStatus> {
+    detect_cli_tools_in_path(&build_augmented_path())
+}
+
+fn detect_cli_tools_in_path(search_path: &str) -> BTreeMap<&'static str, CliToolStatus> {
+    const TOOLS: [(&str, &str); 3] = [("agy", "agy"), ("codex", "codex"), ("claude", "claude")];
+    let mut out = BTreeMap::new();
+    for (tool_id, bin) in TOOLS {
+        let resolved = resolve_binary_in_path(bin, search_path);
+        out.insert(
+            tool_id,
+            CliToolStatus {
+                bin: bin.to_owned(),
+                installed: resolved.is_some(),
+                path: resolved,
+            },
+        );
+    }
+    out
 }
 
 fn resolve_binary_in_path(bin: &str, path_env: &str) -> Option<String> {
@@ -1694,6 +1798,61 @@ mod tests {
     }
 
     #[test]
+    fn scrollback_ring_buffer_strips_orphaned_ansi_tails_on_truncation() {
+        // 1. Truncation slicing mid-CSI (`\x1b[38` dropped, leaving `;2;101;123;131mModel unavailable\nNext line`)
+        //    must advance cleanly to `Next line` with zero garbled CSI fragment.
+        let payload = b"\x1b[38;2;101;123;131mModel unavailable\nNext line";
+        let kept_tail = b";2;101;123;131mModel unavailable\nNext line";
+        let mut sb = ScrollbackBuffer::new(kept_tail.len());
+        sb.push(payload);
+        let snap = String::from_utf8(sb.snapshot()).unwrap();
+        assert!(
+            !snap.starts_with(";2;101;123;131m"),
+            "snapshot must not start with orphaned CSI tail: {snap:?}"
+        );
+        assert_eq!(snap, "Next line");
+
+        // 2. Truncation slicing mid-CSI without a following newline still strips the CSI tail.
+        let single_line = b"xxxx\x1b[38;2;101;123;131mModel unavailable";
+        let tail_no_nl = b";2;101;123;131mModel unavailable";
+        let mut sb_no_nl = ScrollbackBuffer::new(tail_no_nl.len());
+        sb_no_nl.push(single_line);
+        assert_eq!(
+            String::from_utf8(sb_no_nl.snapshot()).unwrap(),
+            "Model unavailable"
+        );
+
+        // 3. Truncation slicing right after ESC (`[38;2;...m`) also strips cleanly.
+        let after_esc = b"xx\x1b[38;2;101;123;131mHello";
+        let tail_bracket = b"[38;2;101;123;131mHello";
+        let mut sb_bracket = ScrollbackBuffer::new(tail_bracket.len());
+        sb_bracket.push(after_esc);
+        assert_eq!(String::from_utf8(sb_bracket.snapshot()).unwrap(), "Hello");
+
+        // 4. Truncation across multiple pushes (ring drain path) also sets `truncated`.
+        let mut sb_multi = ScrollbackBuffer::new(kept_tail.len());
+        sb_multi.push(b"prefix");
+        sb_multi.push(payload);
+        assert_eq!(String::from_utf8(sb_multi.snapshot()).unwrap(), "Next line");
+    }
+
+    #[test]
+    fn scrollback_ring_buffer_preserves_untruncated_digits_and_semicolons() {
+        let mut sb = ScrollbackBuffer::new(1024);
+        sb.push(b"123;456m\nsecond line");
+        assert_eq!(
+            String::from_utf8(sb.snapshot()).unwrap(),
+            "123;456m\nsecond line"
+        );
+
+        // Exact-capacity initial write drops zero bytes, so it must NOT strip leading text.
+        let exact = b"123;456m ok";
+        let mut sb_exact = ScrollbackBuffer::new(exact.len());
+        sb_exact.push(exact);
+        assert_eq!(String::from_utf8(sb_exact.snapshot()).unwrap(), "123;456m ok");
+    }
+
+    #[test]
     fn ws_ticket_is_single_use_and_bound_to_session() {
         let dir = temp_dir("ticket");
         let mgr = EmbeddedTerminalManager::new();
@@ -1738,6 +1897,50 @@ mod tests {
         assert_eq!(json["cross_pool_auto"], true);
 
         mgr.shutdown_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_cli_tools_reports_installed_executables_and_missing_bins() {
+        let dir = temp_dir("cli_tools");
+        let codex_bin = dir.join("codex");
+        std::fs::write(&codex_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&codex_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&codex_bin, perms).unwrap();
+        }
+        // Non-executable file should NOT count as installed on Unix.
+        let claude_non_exec = dir.join("claude");
+        std::fs::write(&claude_non_exec, "not executable").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&claude_non_exec).unwrap().permissions();
+            perms.set_mode(0o644);
+            std::fs::set_permissions(&claude_non_exec, perms).unwrap();
+        }
+
+        let detected = detect_cli_tools_in_path(&dir.to_string_lossy());
+        assert_eq!(detected.len(), 3);
+        assert_eq!(detected["codex"].bin, "codex");
+        assert!(detected["codex"].installed);
+        assert_eq!(
+            detected["codex"].path.as_deref(),
+            Some(codex_bin.to_string_lossy().as_ref())
+        );
+        assert_eq!(detected["agy"].bin, "agy");
+        assert!(!detected["agy"].installed);
+        assert!(detected["agy"].path.is_none());
+        assert_eq!(detected["claude"].bin, "claude");
+        #[cfg(unix)]
+        {
+            assert!(!detected["claude"].installed);
+            assert!(detected["claude"].path.is_none());
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

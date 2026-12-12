@@ -1171,16 +1171,17 @@ impl SingBoxManager {
         let key = SingBoxKey::from_profile(gateway_url, profile, mode);
 
         // Fast path: reuse live cached instance.
-        {
+        let dead_fast = {
             let mut guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(inst) = guard.get_mut(&key) {
                 if inst.is_alive() {
                     return Ok(inst.proxy_url());
                 }
             }
-            if let Some(mut dead) = guard.remove(&key) {
-                dead.stop();
-            }
+            guard.remove(&key)
+        };
+        if let Some(mut dead) = dead_fast {
+            dead.stop();
         }
 
         // Serialize spawns to avoid duplicate child processes for identical keys.
@@ -1191,16 +1192,17 @@ impl SingBoxManager {
         }
 
         // Re-check cache after acquiring spawn lock.
-        {
+        let dead_recheck = {
             let mut guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(inst) = guard.get_mut(&key) {
                 if inst.is_alive() {
                     return Ok(inst.proxy_url());
                 }
             }
-            if let Some(mut dead) = guard.remove(&key) {
-                dead.stop();
-            }
+            guard.remove(&key)
+        };
+        if let Some(mut dead) = dead_recheck {
+            dead.stop();
         }
 
         if mode == EngineMode::ProcessTun {
@@ -1213,41 +1215,52 @@ impl SingBoxManager {
         let mut instance = spawn_singbox_instance(bin, &runtime_dir, profile, mode).await?;
         let proxy_url = instance.proxy_url();
 
-        let mut guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
-        if self.generation.load(Ordering::Acquire) != start_gen {
-            drop(guard);
-            instance.stop();
-            return Err("内置代理引擎（sing-box）管理器已关闭".into());
-        }
+        let evicted = {
+            let mut guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
+            if self.generation.load(Ordering::Acquire) != start_gen {
+                drop(guard);
+                instance.stop();
+                return Err("内置代理引擎（sing-box）管理器已关闭".into());
+            }
 
-        // Stop & evict any superseded instance for the same (gateway_url, seat_id, mode).
-        if !key.seat_id.is_empty() {
-            let superseded_keys: Vec<SingBoxKey> = guard
-                .keys()
-                .filter(|existing| {
-                    *existing != &key
-                        && existing.gateway_url == key.gateway_url
-                        && existing.seat_id == key.seat_id
-                        && existing.mode == key.mode
-                })
-                .cloned()
-                .collect();
-            for old_key in superseded_keys {
-                if let Some(mut old_inst) = guard.remove(&old_key) {
-                    old_inst.stop();
+            // Evict any superseded instance for the same (gateway_url, seat_id, mode) under the
+            // lock, then terminate children after releasing the registry mutex.
+            let mut to_stop = Vec::new();
+            if !key.seat_id.is_empty() {
+                let superseded_keys: Vec<SingBoxKey> = guard
+                    .keys()
+                    .filter(|existing| {
+                        *existing != &key
+                            && existing.gateway_url == key.gateway_url
+                            && existing.seat_id == key.seat_id
+                            && existing.mode == key.mode
+                    })
+                    .cloned()
+                    .collect();
+                for old_key in superseded_keys {
+                    if let Some(old_inst) = guard.remove(&old_key) {
+                        to_stop.push(old_inst);
+                    }
                 }
             }
-        }
-        if let Some(mut replaced) = guard.insert(key, instance) {
-            replaced.stop();
+            if let Some(replaced) = guard.insert(key, instance) {
+                to_stop.push(replaced);
+            }
+            to_stop
+        };
+        for mut old_inst in evicted {
+            old_inst.stop();
         }
         Ok(proxy_url)
     }
 
     /// Stop and evict a specific managed `sing-box` instance by key.
     pub(crate) fn stop_by_key(&self, key: &SingBoxKey) {
-        let mut guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(mut inst) = guard.remove(key) {
+        let removed = {
+            let mut guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(key)
+        };
+        if let Some(mut inst) = removed {
             inst.stop();
         }
     }
@@ -1255,22 +1268,29 @@ impl SingBoxManager {
     /// Check whether a previously returned proxy URL still corresponds to a live `sing-box` child.
     /// Automatically evicts and cleans up any dead matching instance.
     pub fn is_proxy_url_alive(&self, proxy_url: &str) -> bool {
-        let mut guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
-        let mut dead_keys = Vec::new();
-        let mut alive = false;
-        for (k, inst) in guard.iter_mut() {
-            if inst.proxy_url() == proxy_url {
-                if inst.is_alive() {
-                    alive = true;
-                } else {
-                    dead_keys.push(k.clone());
+        let (alive, dead_instances) = {
+            let mut guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
+            let mut dead_keys = Vec::new();
+            let mut alive = false;
+            for (k, inst) in guard.iter_mut() {
+                if inst.proxy_url() == proxy_url {
+                    if inst.is_alive() {
+                        alive = true;
+                    } else {
+                        dead_keys.push(k.clone());
+                    }
                 }
             }
-        }
-        for k in dead_keys {
-            if let Some(mut dead) = guard.remove(&k) {
-                dead.stop();
+            let mut dead_instances = Vec::with_capacity(dead_keys.len());
+            for k in dead_keys {
+                if let Some(dead) = guard.remove(&k) {
+                    dead_instances.push(dead);
+                }
             }
+            (alive, dead_instances)
+        };
+        for mut dead in dead_instances {
+            dead.stop();
         }
         alive
     }
@@ -1341,8 +1361,11 @@ impl SingBoxManager {
     /// Gracefully terminate all managed `sing-box` child processes and wipe their `0600` configs.
     pub fn shutdown(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
-        let mut guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
-        for (_, mut inst) in guard.drain() {
+        let drained: Vec<SingBoxInstance> = {
+            let mut guard = self.instances.lock().unwrap_or_else(|e| e.into_inner());
+            guard.drain().map(|(_, inst)| inst).collect()
+        };
+        for mut inst in drained {
             inst.stop();
         }
     }

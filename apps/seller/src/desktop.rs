@@ -10,9 +10,24 @@ use tauri::{Emitter, Manager, Theme, WebviewUrl, WebviewWindowBuilder};
 
 static VM_MONITOR_STARTED: AtomicBool = AtomicBool::new(false);
 
+struct MainWindowVisibility {
+    visible_tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl Default for MainWindowVisibility {
+    fn default() -> Self {
+        let (visible_tx, _) = tokio::sync::watch::channel(true);
+        Self { visible_tx }
+    }
+}
+
 fn ensure_vm_monitor_started(app: &tauri::AppHandle) {
     if !VM_MONITOR_STARTED.swap(true, Ordering::SeqCst) {
-        tauri::async_runtime::spawn(vm::monitor_workspace(app.clone()));
+        let visible_rx = app
+            .state::<Arc<MainWindowVisibility>>()
+            .visible_tx
+            .subscribe();
+        tauri::async_runtime::spawn(vm::monitor_workspace(app.clone(), visible_rx));
     }
 }
 
@@ -20,7 +35,7 @@ fn sync_workspace_tools_menu_label(app: &tauri::AppHandle, is_legacy_vm: bool) {
     let label = if is_legacy_vm {
         "工具管理"
     } else {
-        "打开启动台"
+        "打开启动器"
     };
     let app_handle = app.clone();
     let _ = app.run_on_main_thread(move || {
@@ -40,9 +55,21 @@ fn sync_workspace_tools_menu_label(app: &tauri::AppHandle, is_legacy_vm: bool) {
     });
 }
 
-fn emit_main_window_visibility(app: &tauri::AppHandle, visible: bool) {
+fn emit_main_window_visibility(app: &tauri::AppHandle, visible: bool, focused: bool) {
+    let vis = app.state::<Arc<MainWindowVisibility>>();
+    let _ = vis.visible_tx.send_if_modified(|current| {
+        if *current != visible {
+            *current = visible;
+            true
+        } else {
+            false
+        }
+    });
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.emit("desktop-window-visibility", visible);
+        let _ = window.emit(
+            "desktop-window-visibility",
+            serde_json::json!({ "visible": visible, "focused": focused }),
+        );
     }
 }
 
@@ -54,14 +81,14 @@ fn show_main_window(app: &tauri::AppHandle) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
-        emit_main_window_visibility(app, true);
+        emit_main_window_visibility(app, true, true);
     }
 }
 
 fn hide_all_windows_for_quit(app: &tauri::AppHandle) {
     let app_handle = app.clone();
     let _ = app.run_on_main_thread(move || {
-        emit_main_window_visibility(&app_handle, false);
+        emit_main_window_visibility(&app_handle, false, false);
         for (label, window) in app_handle.webview_windows() {
             let _ = window.hide();
             if label != "main" {
@@ -326,7 +353,7 @@ async fn host_cat_relay_config_get(
     vm_state: tauri::State<'_, Arc<vm::VmState>>,
 ) -> std::result::Result<serde_json::Value, String> {
     if window.label() != "main" {
-        return Err("请在 ModelCat 主窗口读取 CAT 托管出口配置".into());
+        return Err("请在 ModelCat 主窗口读取固定出口配置".into());
     }
     workspace_api_request(
         local_host.inner(),
@@ -349,7 +376,7 @@ async fn host_cat_relay_config_put(
     clear_api_key: Option<bool>,
 ) -> std::result::Result<serde_json::Value, String> {
     if window.label() != "main" {
-        return Err("请在 ModelCat 主窗口修改 CAT 托管出口配置".into());
+        return Err("请在 ModelCat 主窗口修改固定出口配置".into());
     }
     let mut payload = serde_json::Map::new();
     if let Some(gw) = gateway_url {
@@ -420,7 +447,7 @@ async fn host_cat_relay_profile(
     fresh: Option<bool>,
 ) -> std::result::Result<serde_json::Value, String> {
     if window.label() != "main" {
-        return Err("请在 ModelCat 主窗口查询 CAT 专属出口状态".into());
+        return Err("请在 ModelCat 主窗口查询固定出口状态".into());
     }
     let mut url = reqwest::Url::parse("http://localhost/api/cat-relay/profile")
         .expect("static path");
@@ -468,7 +495,7 @@ async fn host_cat_relay_check(
     gateway_url: Option<String>,
 ) -> std::result::Result<serde_json::Value, String> {
     if window.label() != "main" {
-        return Err("请在 ModelCat 主窗口检测 CAT 托管出口".into());
+        return Err("请在 ModelCat 主窗口检测固定出口".into());
     }
     let mut payload = serde_json::Map::new();
     if let Some(r) = region.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -564,7 +591,7 @@ async fn host_private_bridge_pause(
     paused: bool,
 ) -> std::result::Result<serde_json::Value, String> {
     if window.label() != "main" {
-        return Err("请在 ModelCat 主窗口控制私有桥接开关".into());
+        return Err("请在 ModelCat 主窗口控制远程访问开关".into());
     }
     workspace_api_request(
         local_host.inner(),
@@ -928,10 +955,12 @@ pub fn run() -> Result<()> {
     let state = Arc::new(vm::VmState::default());
     let local_host = Arc::new(LocalHostState::default());
     let updater = Arc::new(channel_node::updater::UpdaterState::new());
+    let window_visibility = Arc::new(MainWindowVisibility::default());
     let result = tauri::Builder::default()
         .manage(state)
         .manage(local_host)
         .manage(updater)
+        .manage(window_visibility)
         .manage(crate::codex_login::CodexLogin::default())
         .manage(crate::codex_login::AuthorizationWindows::default())
         .invoke_handler(tauri::generate_handler![
@@ -980,7 +1009,7 @@ pub fn run() -> Result<()> {
             let menu = Menu::default(app)?;
             let settings = MenuItem::with_id(app, "desktop-settings", "设置…", true, Some("CmdOrCtrl+,"))?;
             let stop = MenuItem::with_id(app, "stop-workspace", "停止工作区", true, None::<&str>)?;
-            let tools = MenuItem::with_id(app, "workspace-tools", "打开启动台", true, None::<&str>)?;
+            let tools = MenuItem::with_id(app, "workspace-tools", "打开启动器", true, None::<&str>)?;
             if let Some(MenuItemKind::Submenu(application)) = menu.items()?.first() {
                 #[cfg(target_os = "macos")]
                 {
@@ -1023,12 +1052,12 @@ pub fn run() -> Result<()> {
                 let _ = window.unminimize();
                 let _ = window.show();
                 let _ = window.set_focus();
-                emit_main_window_visibility(app, true);
+                emit_main_window_visibility(app, true, true);
             }
         })
         .setup(|app| {
             let title = if cfg!(debug_assertions) {
-                "ModelCat · 开发预览"
+                "ModelCat 开发预览"
             } else {
                 "ModelCat"
             };
@@ -1097,7 +1126,7 @@ pub fn run() -> Result<()> {
                 api.prevent_close();
                 #[cfg(target_os = "macos")]
                 {
-                    emit_main_window_visibility(window.app_handle(), false);
+                    emit_main_window_visibility(window.app_handle(), false, false);
                     let _ = window.hide();
                 }
                 #[cfg(not(target_os = "macos"))]
@@ -1106,7 +1135,15 @@ pub fn run() -> Result<()> {
                 }
             }
             if let tauri::WindowEvent::Focused(focused) = event {
-                emit_main_window_visibility(window.app_handle(), *focused);
+                let visible = window.is_visible().unwrap_or(true)
+                    && !window.is_minimized().unwrap_or(false);
+                emit_main_window_visibility(window.app_handle(), visible, *focused);
+            }
+            if let tauri::WindowEvent::Resized(_) = event {
+                let minimized = window.is_minimized().unwrap_or(false);
+                let visible = window.is_visible().unwrap_or(true) && !minimized;
+                let focused = visible && window.is_focused().unwrap_or(false);
+                emit_main_window_visibility(window.app_handle(), visible, focused);
             }
             if let tauri::WindowEvent::ThemeChanged(theme) = event {
                 let _ = window.set_background_color(Some(canvas_color(*theme)));

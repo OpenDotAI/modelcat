@@ -7,6 +7,11 @@ import type {
     NotifyFn,
     TerminalSessionSummary,
 } from './types';
+import {
+    compareModelsByPriority,
+    isNonChatUtilityModel,
+    stripModelRoutePrefixes,
+} from './connections/helpers';
 
 type ToolId = 'agy' | 'codex' | 'claude';
 type RouteKind = 'local' | 'pin' | 'cat_my' | 'cat_paid';
@@ -59,11 +64,25 @@ interface ClaudeApiSnapshot {
     models?: unknown[];
 }
 
+interface ReferencePriceEntry {
+    vendor?: string;
+    input?: number;
+    output?: number;
+    release_date?: string;
+}
+
+interface ReferencePricesSnapshot {
+    checked?: number;
+    failed?: boolean;
+    prices?: Record<string, ReferencePriceEntry>;
+}
+
 interface LauncherSnapshot extends NodeSnapshot {
     vm_workspace?: boolean;
     scoped_route_prefixes?: boolean;
     auto_route_prefix?: boolean;
     claude_api?: ClaudeApiSnapshot | null;
+    reference_prices?: ReferencePricesSnapshot | null;
     connections?: LauncherConnection[];
 }
 
@@ -76,10 +95,26 @@ interface TerminalEntry {
 
 interface EmbeddedProxyStatus {
     available?: boolean;
+    ready?: boolean;
+    running?: boolean;
+    starting?: boolean;
     egress_reason?: string;
     tier?: string;
     region?: string;
     note?: string;
+}
+
+interface CliToolStatus {
+    bin: string;
+    installed: boolean;
+    path?: string | null;
+}
+
+interface CliInstallSpec {
+    bin: string;
+    missingText: string;
+    installCommand: string | null;
+    showClientConnect: boolean;
 }
 
 interface AccountStats {
@@ -132,6 +167,9 @@ interface PooledModelAcc {
 interface PooledModelOption {
     value: string;
     label: string;
+    displayName: string;
+    sourceBadge: string;
+    searchExtra?: string;
     count: number;
     hasHealthy: boolean;
     hasNonAuthFailed: boolean;
@@ -143,6 +181,7 @@ interface CatModelRaw {
     displayName: string;
     connLabel: string;
     hasHealthy: boolean;
+    releaseDate: string;
     routeMeta: ModelRouteMeta;
 }
 
@@ -151,12 +190,43 @@ interface CatModelOption {
     hasHealthy: boolean;
     routeMeta: ModelRouteMeta;
     label: string;
+    displayName: string;
+    sourceBadge: string;
+    badgeTone: 'free' | 'paid';
+    searchExtra?: string;
+}
+
+interface PinnedModelRaw {
+    rawName: string;
+    value: string;
+    legacyId: string;
+    connLabel: string;
+    releaseDate: string;
+    routeMeta: ModelRouteMeta;
 }
 
 interface PinnedModelOption {
     value: string;
     label: string;
+    displayName: string;
+    sourceBadge: string;
+    releaseDate?: string;
     routeMeta: ModelRouteMeta;
+}
+
+interface LauncherPickerItem {
+    value: string;
+    displayName: string;
+    sourceBadge: string;
+    badgeTone?: 'free' | 'paid';
+    groupLabel: string;
+    searchExtra?: string;
+    isAuto?: boolean;
+}
+
+interface LauncherPickerGroup {
+    label: string;
+    items: LauncherPickerItem[];
 }
 
 interface ModelOptionLike {
@@ -195,7 +265,8 @@ interface TerminalsResponse {
     last_project_dir?: string;
     last_models?: Record<string, unknown>;
     last_tool?: string;
-    embedded_proxy?: boolean;
+    embedded_proxy?: boolean | null;
+    cli_tools?: Partial<Record<ToolId, CliToolStatus>>;
 }
 
 interface LauncherPayload {
@@ -244,11 +315,27 @@ function initLauncher(): void {
     const rawChooseDirBtn = byId<HTMLButtonElement>('launcher-choose-dir');
     const rawRecentDirsBox = byId('launcher-recent-dirs');
     const rawModelSelect = byId<HTMLSelectElement>('launcher-model');
+    const modelField = byId('launcher-model-field');
+    const modelLabel = byId<HTMLLabelElement>('launcher-model-label')
+        || modelField?.querySelector<HTMLLabelElement>('label[for="launcher-model"], label[for="launcher-model-trigger"]')
+        || null;
+    const modelPickerWrap = byId('launcher-model-picker');
+    const modelPickerTrigger = byId<HTMLButtonElement>('launcher-model-trigger');
+    const modelPickerTriggerName = byId('launcher-model-trigger-name');
+    const modelPickerTriggerSource = byId('launcher-model-trigger-source');
+    const modelPickerPanel = byId('launcher-model-panel');
+    const modelPickerSearch = byId<HTMLInputElement>('launcher-model-search');
+    const modelPickerResults = byId('launcher-model-results');
     const rawModelHint = byId('launcher-model-hint');
     const rawEmptyCta = byId('launcher-empty-cta');
     const rawEmptyText = byId('launcher-empty-text');
     const rawEmptyBtn = byId<HTMLButtonElement>('launcher-empty-btn');
     const emptyCatBtn = byId<HTMLButtonElement>('launcher-empty-cat-btn');
+    const cliMissingBox = byId('launcher-cli-missing');
+    const cliMissingText = byId('launcher-cli-missing-text');
+    const cliInstallBtn = byId<HTMLButtonElement>('launcher-cli-install-btn');
+    const cliRecheckBtn = byId<HTMLButtonElement>('launcher-cli-recheck-btn');
+    const cliConnectBtn = byId<HTMLButtonElement>('launcher-cli-connect-btn');
     const terminalField = byId('launcher-terminal-field');
     const terminalSelect = byId<HTMLSelectElement>('launcher-terminal-select');
     const rawRefreshTerminalsBtn = byId<HTMLButtonElement>('launcher-refresh-terminals');
@@ -322,6 +409,26 @@ function initLauncher(): void {
         embedded: true,
     };
     const VALID_TOOLS: readonly ToolId[] = ['agy', 'codex', 'claude'];
+    const CLI_TOOL_SPECS: Readonly<Record<ToolId, CliInstallSpec>> = {
+        agy: {
+            bin: 'agy',
+            missingText: '本机未检测到 agy 命令，请先安装 Antigravity CLI 或改用其他客户端接入',
+            installCommand: null,
+            showClientConnect: true,
+        },
+        codex: {
+            bin: 'codex',
+            missingText: '本机未检测到 codex 命令',
+            installCommand: 'npm i -g @openai/codex',
+            showClientConnect: false,
+        },
+        claude: {
+            bin: 'claude',
+            missingText: '本机未检测到 claude 命令',
+            installCommand: 'npm i -g @anthropic-ai/claude-code',
+            showClientConnect: false,
+        },
+    };
 
     function normalizeToolId(raw: unknown): ToolId | '' {
         const clean = String(raw || '').trim().toLowerCase();
@@ -356,6 +463,8 @@ function initLauncher(): void {
     let terminalsLoaded = false;
     let terminalsError = '';
     let loadingTerminals = false;
+    let cliTools: Partial<Record<ToolId, CliToolStatus>> = {};
+    let cliInstallCopyTimer = 0;
     let embeddedProxyStatus: EmbeddedProxyStatus | null = null;
     let modelSignature = '';
     let previewTimer = 0;
@@ -389,6 +498,10 @@ function initLauncher(): void {
         hasDirect: false,
     };
     let latestPooledItems: PooledModelOption[] = [];
+    let pickerAutoItem: LauncherPickerItem | null = null;
+    let pickerGroups: LauncherPickerGroup[] = [];
+    let pickerItemsByValue = new Map<string, LauncherPickerItem>();
+    let modelPickerActiveIndex = -1;
     let cmdExpanded = false;
     let launching = false;
     let copying = false;
@@ -489,7 +602,7 @@ function initLauncher(): void {
     function toolLabel(tool: ToolId = activeTool): string {
         if (tool === 'codex') return 'Codex';
         if (tool === 'claude') return 'Claude Code';
-        return 'AGY';
+        return 'Antigravity';
     }
 
     function endpointBase(tool: ToolId = activeTool): string {
@@ -984,14 +1097,14 @@ function initLauncher(): void {
                 readinessAccountValue,
                 'error',
                 '需要重新授权',
-                '所有已启用的 ' + toolLabel() + ' 来源均需重新授权，点击管理上游连接'
+                '所有已启用的 ' + toolLabel() + ' 来源均需重新授权，点击管理模型来源'
             );
         } else if (hasUsableAccount) {
             let readyText = latestAccountStats.enabled + ' 个可用';
             let readyTitle = '已启用 ' + latestAccountStats.enabled + ' 个 ' + toolLabel() + ' 模型来源，点击管理';
             if (latestAccountStats.oauthCount === 0 && latestAccountStats.apiCount === 0 && latestAccountStats.catCount > 0) {
                 readyText = latestAccountStats.catSelfFreeCount > 0 ? 'CAT 私有可用' : 'CAT 平台可用';
-                readyTitle = '已就绪 CAT 平台 ' + toolLabel() + ' 模型，点击管理连接';
+                readyTitle = '已就绪 CAT 平台 ' + toolLabel() + ' 模型，点击管理来源';
             } else if (latestAccountStats.oauthCount === 0 && latestAccountStats.apiCount > 0 && latestAccountStats.catCount === 0) {
                 if (latestAccountStats.officialApiCount > 0 && latestAccountStats.customApiCount === 0) {
                     readyText = latestAccountStats.officialApiCount > 1
@@ -1199,10 +1312,56 @@ function initLauncher(): void {
         window.modelcatVisuals?.setIcon?.(launchBtn, 'play');
     }
 
+    function activeCliSpec(tool: ToolId = activeTool): CliInstallSpec {
+        return CLI_TOOL_SPECS[tool];
+    }
+
+    function activeCliBin(tool: ToolId = activeTool): string {
+        const reported = cliTools[tool]?.bin;
+        return typeof reported === 'string' && reported.trim()
+            ? reported.trim()
+            : activeCliSpec(tool).bin;
+    }
+
+    function isActiveCliMissing(tool: ToolId = activeTool): boolean {
+        return cliTools[tool]?.installed === false;
+    }
+
+    function renderCliMissingCallout(): void {
+        if (!cliMissingBox || !cliMissingText) return;
+        const shouldShow = !isRemoteTarget() && emptyCta.hidden && isActiveCliMissing();
+        cliMissingBox.hidden = !shouldShow;
+        if (!shouldShow) return;
+        const spec = activeCliSpec();
+        cliMissingText.textContent = spec.missingText;
+        if (cliInstallBtn) {
+            const hasInstallCmd = Boolean(spec.installCommand);
+            const nextCmd = spec.installCommand || '';
+            if (cliInstallBtn.dataset.installCmd !== nextCmd) {
+                window.clearTimeout(cliInstallCopyTimer);
+                delete cliInstallBtn.dataset.copied;
+                cliInstallBtn.dataset.installCmd = nextCmd;
+            }
+            cliInstallBtn.hidden = !hasInstallCmd;
+            cliInstallBtn.title = nextCmd;
+            if (cliInstallBtn.dataset.copied !== 'true') {
+                cliInstallBtn.replaceChildren(document.createTextNode('复制安装命令'));
+                window.modelcatVisuals?.setIcon?.(cliInstallBtn, 'copy');
+            }
+        }
+        if (cliRecheckBtn) {
+            cliRecheckBtn.disabled = loadingTerminals;
+        }
+        if (cliConnectBtn) {
+            cliConnectBtn.hidden = !spec.showClientConnect;
+        }
+    }
+
     function renderEmbeddedProxyUi(): void {
-        const available = Boolean(embeddedProxyStatus?.available);
+        const available = Boolean(embeddedProxyStatus?.available || embeddedProxyStatus?.ready);
         const reason = String(embeddedProxyStatus?.egress_reason || '').trim().toLowerCase();
         const hasPolicyBlock = Boolean(reason && reason !== 'unconfigured');
+        const fixedEgressReady = available && !hasPolicyBlock;
         const userWantsProxy = rememberedEmbeddedProxy === true;
         const show = !isRemoteTarget() && isEmbeddedTerminalSelected() && (available || hasPolicyBlock || userWantsProxy);
         if (embeddedProxyBox) embeddedProxyBox.hidden = !show;
@@ -1211,6 +1370,8 @@ function initLauncher(): void {
                 embeddedProxyToggle.checked = false;
             } else if (typeof rememberedEmbeddedProxy === 'boolean') {
                 embeddedProxyToggle.checked = rememberedEmbeddedProxy;
+            } else {
+                embeddedProxyToggle.checked = fixedEgressReady;
             }
         }
         if (!embeddedProxyBadge) return;
@@ -1218,6 +1379,7 @@ function initLauncher(): void {
             embeddedProxyBadge.hidden = true;
             return;
         }
+        const baseProxyTooltip = '让终端中的 AI 工具使用固定出口。';
         if (!available && hasPolicyBlock) {
             const blockLabel = reason === 'quota_exhausted'
                 ? '流量已用尽'
@@ -1230,23 +1392,36 @@ function initLauncher(): void {
             embeddedProxyBadge.textContent = blockLabel;
             embeddedProxyBadge.dataset.state = 'warn';
             embeddedProxyBadge.title = embeddedProxyStatus.note || '';
+            if (embeddedProxyBox) {
+                embeddedProxyBox.title = embeddedProxyStatus.note
+                    ? `${baseProxyTooltip}（${blockLabel}：${embeddedProxyStatus.note}）`
+                    : `${baseProxyTooltip}（${blockLabel}）`;
+            }
             return;
         }
         if (!available) {
             embeddedProxyBadge.hidden = true;
+            embeddedProxyBadge.dataset.state = 'idle';
             embeddedProxyBadge.title = embeddedProxyStatus.note || '';
+            if (embeddedProxyBox) embeddedProxyBox.title = baseProxyTooltip;
             return;
         }
         const tier = String(embeddedProxyStatus.tier || '').toLowerCase();
         const tierText = tier === 'dedicated' ? '独享' : (tier === 'shared' ? '共享' : '');
         const regionText = embeddedProxyStatus.region ? String(embeddedProxyStatus.region).toUpperCase() : '';
         const detail = [regionText, tierText].filter(Boolean).join(' ');
-        if (detail) {
+        const isProxyOn = Boolean(embeddedProxyToggle?.checked);
+        if (embeddedProxyBox) {
+            const detailNote = [detail, embeddedProxyStatus.note].filter(Boolean).join(' - ');
+            embeddedProxyBox.title = detailNote ? `${baseProxyTooltip}（当前：${detailNote}）` : baseProxyTooltip;
+        }
+        if (detail && !hasPolicyBlock) {
             embeddedProxyBadge.hidden = false;
             embeddedProxyBadge.textContent = detail;
-            embeddedProxyBadge.dataset.state = 'ready';
+            embeddedProxyBadge.dataset.state = isProxyOn ? 'ok' : 'idle';
         } else {
             embeddedProxyBadge.hidden = true;
+            embeddedProxyBadge.dataset.state = 'idle';
         }
         embeddedProxyBadge.title = embeddedProxyStatus.note || '';
     }
@@ -1282,13 +1457,16 @@ function initLauncher(): void {
         const allAuthFailed = isAllAuthFailed();
         const accountReady = isAccountReady();
         const modelMissing = isModelSelectionMissing();
+        const cliMissing = !remote && isActiveCliMissing();
         const modelMissingReason = stalePaidFallback
-            ? '原已选模型当前离线，请手动确认目标模型'
+            ? '原模型已离线，请重新选择'
             : '请先手动选择目标模型';
+
+        renderCliMissingCallout();
 
         if (remote) {
             launchBtn.disabled = true;
-            launchBtn.title = '当前连接远程节点：请点击「复制命令」并在本机终端运行';
+            launchBtn.title = '请复制命令，在本机终端运行。';
             copyBtn.disabled = !api || !accountReady || modelMissing || copying;
             copyBtn.title = allAuthFailed
                 ? '所有已启用模型来源均需重新授权'
@@ -1296,13 +1474,15 @@ function initLauncher(): void {
                     ? ('请先配置可用的 ' + toolLabel() + ' 模型来源')
                     : (modelMissing ? modelMissingReason : '复制命令到本机终端运行'));
         } else {
-            launchBtn.disabled = !api || !accountReady || modelMissing || !hasDir || !lastValidPlan || !terminalReady || launching;
+            launchBtn.disabled = !api || !accountReady || modelMissing || cliMissing || !hasDir || !lastValidPlan || !terminalReady || launching;
             if (allAuthFailed) {
                 launchBtn.title = '所有已启用模型来源均需重新授权';
             } else if (!hasUsableAccount) {
                 launchBtn.title = '请先配置并启用至少一个 ' + toolLabel() + ' 模型来源';
             } else if (modelMissing) {
                 launchBtn.title = modelMissingReason;
+            } else if (cliMissing) {
+                launchBtn.title = '本机未检测到 ' + activeCliBin() + ' 命令，请先安装后点击重新检测';
             } else if (!terminalReady) {
                 launchBtn.title = terminalsError || '尚未检测到可用终端，请点击刷新重试';
             } else if (!hasDir) {
@@ -1372,17 +1552,37 @@ function initLauncher(): void {
         }
     }
 
-    async function loadTerminals(force = false): Promise<void> {
+    async function loadTerminals(
+        force = false,
+        opts: { silent?: boolean; announceCli?: boolean } = {}
+    ): Promise<void> {
         if (!api || loadingTerminals || isRemoteTarget()) return;
         if (terminalsLoaded && !force) return;
         loadingTerminals = true;
         terminalsError = '';
         refreshTerminalsBtn.disabled = true;
+        if (cliRecheckBtn) cliRecheckBtn.disabled = true;
         renderTerminalPills();
         try {
             const data = await api<TerminalsResponse>('/api/launcher/terminals');
             const detected = Array.isArray(data?.terminals) ? data.terminals : [];
             terminals = [EMBEDDED_TERMINAL_ENTRY, ...detected];
+            if (data?.cli_tools && typeof data.cli_tools === 'object') {
+                const nextCliTools: Partial<Record<ToolId, CliToolStatus>> = {};
+                for (const toolId of VALID_TOOLS) {
+                    const entry = data.cli_tools[toolId];
+                    if (entry && typeof entry.installed === 'boolean') {
+                        nextCliTools[toolId] = {
+                            bin: typeof entry.bin === 'string' && entry.bin.trim()
+                                ? entry.bin.trim()
+                                : CLI_TOOL_SPECS[toolId].bin,
+                            installed: entry.installed,
+                            path: typeof entry.path === 'string' ? entry.path : null,
+                        };
+                    }
+                }
+                cliTools = nextCliTools;
+            }
             const pref = data?.preferred;
             if (pref === EMBEDDED_TERMINAL_ID) {
                 selectedTerminal = EMBEDDED_TERMINAL_ID;
@@ -1461,7 +1661,16 @@ function initLauncher(): void {
                     schedulePreview(40);
                 }
             }
-            if (force) setStatus('已刷新本机终端列表', 'ok');
+            if (opts.announceCli) {
+                const bin = activeCliBin();
+                if (isActiveCliMissing()) {
+                    setStatus(`仍未检测到 ${bin} 命令，请确认已安装并在 PATH 中`, 'error');
+                } else {
+                    setStatus(`已检测到 ${bin} 命令`, 'ok');
+                }
+            } else if (force && !opts.silent) {
+                setStatus('已刷新本机终端列表', 'ok');
+            }
         } catch (error: unknown) {
             terminalsError = '检测外部终端失败：' + errorMessage(error);
             if (!terminalsLoaded) {
@@ -1469,10 +1678,12 @@ function initLauncher(): void {
                 selectedTerminal = EMBEDDED_TERMINAL_ID;
             }
             renderTerminalPills();
-            setStatus(terminalsError, 'error');
+            if (!opts.silent) setStatus(terminalsError, 'error');
         } finally {
             loadingTerminals = false;
             refreshTerminalsBtn.disabled = false;
+            if (cliRecheckBtn) cliRecheckBtn.disabled = false;
+            renderCliMissingCallout();
         }
     }
 
@@ -1578,7 +1789,11 @@ function initLauncher(): void {
         let catPaidCount = 0;
 
         for (const conn of catConns) {
-            const matching = (conn.models || []).filter(model => catModelMatchesTool(model, tool));
+            const matching = (conn.models || []).filter(
+                model =>
+                    catModelMatchesTool(model, tool)
+                    && !isNonChatUtilityModel(String(model.invoke_model || model.name || ''))
+            );
             if (!matching.length) continue;
             catAllForTool.push(conn);
             if (conn.enabled === false) continue;
@@ -1657,12 +1872,39 @@ function initLauncher(): void {
         };
     }
 
+    function lookupReferenceReleaseDate(
+        snapshot: LauncherSnapshot | null,
+        ...candidates: Array<string | undefined | null>
+    ): string {
+        const prices = snapshot?.reference_prices?.prices;
+        if (!prices) return '';
+        for (const raw of candidates) {
+            const trimmed = String(raw || '').trim();
+            if (!trimmed) continue;
+            const bare = trimmed.replace(/^(?:my|models)\//i, '');
+            const direct = prices[trimmed]?.release_date || prices[bare]?.release_date;
+            if (direct) return String(direct).trim();
+        }
+        return '';
+    }
+
+    function compareByReleaseDateThenName(
+        aName: string,
+        aDate: string,
+        bName: string,
+        bDate: string
+    ): number {
+        return compareModelsByPriority(aName, aDate, bName, bDate);
+    }
+
     function buildModelGroups(snapshot: LauncherSnapshot | null, tool: ToolId): ModelGroups {
         const connections = Array.isArray(snapshot?.connections) ? snapshot.connections : [];
         const matchingDirect = connections.filter(conn => conn.enabled !== false && isDirectToolConn(conn, tool));
 
         const pooledMap = new Map<string, PooledModelAcc>();
-        const pinnedItems: PinnedModelOption[] = [];
+        const localAccountCountByModel = new Map<string, number>();
+        const releaseDateByDirectName = new Map<string, string>();
+        const pinnedCandidates: PinnedModelRaw[] = [];
         const legacyIdMap = new Map<string, string>();
 
         for (const conn of matchingDirect) {
@@ -1677,7 +1919,15 @@ function initLauncher(): void {
                     ? String(model.name || '').replace(/^models\//, '')
                     : String(model.name || '')
                 ).trim();
-                if (!rawName) continue;
+                if (!rawName || isNonChatUtilityModel(rawName)) continue;
+                const releaseDate = String(model.release_date || '').trim()
+                    || lookupReferenceReleaseDate(snapshot, rawName, model.name);
+                if (releaseDate) {
+                    const prevDate = releaseDateByDirectName.get(rawName) || '';
+                    if (!prevDate || releaseDate > prevDate) {
+                        releaseDateByDirectName.set(rawName, releaseDate);
+                    }
+                }
                 const legacyId = String(model.id || '').trim();
                 const cliModel = String(model.cli_model || legacyId).trim();
                 if (!cliModel) continue;
@@ -1696,6 +1946,7 @@ function initLauncher(): void {
                     singleRouteMeta: resolveModelOptionRoute('pin', cliModel, model),
                 };
                 entry.count += 1;
+                localAccountCountByModel.set(rawName, (localAccountCountByModel.get(rawName) || 0) + 1);
                 if (oauth) entry.hasOAuth = true;
                 if (officialApi) entry.hasOfficialApi = true;
                 if (customApi) entry.hasCustomApi = true;
@@ -1709,9 +1960,12 @@ function initLauncher(): void {
                 }
                 pooledMap.set(rawName, entry);
 
-                pinnedItems.push({
+                pinnedCandidates.push({
+                    rawName,
                     value: cliModel,
-                    label: rawName + '（' + conn.label + ' 固定单号）',
+                    legacyId,
+                    connLabel: conn.label || '',
+                    releaseDate,
                     routeMeta: pinRouteMeta,
                 });
             }
@@ -1722,13 +1976,23 @@ function initLauncher(): void {
             const claudeApi = getClaudeApiInfo(snapshot);
             if (claudeApi.active) {
                 for (const rawName of claudeApi.models) {
+                    if (isNonChatUtilityModel(rawName)) continue;
                     claudeApiModels.add(rawName);
+                    const rd = lookupReferenceReleaseDate(snapshot, rawName);
+                    if (rd && !(releaseDateByDirectName.get(rawName) || '')) {
+                        releaseDateByDirectName.set(rawName, rd);
+                    }
                 }
             }
         }
 
         const allDirectNames = [...new Set([...pooledMap.keys(), ...claudeApiModels])]
-            .sort((a, b) => a.localeCompare(b));
+            .sort((a, b) => compareByReleaseDateThenName(
+                a,
+                releaseDateByDirectName.get(a) || '',
+                b,
+                releaseDateByDirectName.get(b) || ''
+            ));
         const pooledItems: PooledModelOption[] = [];
         const emittedIds = new Set<string>();
 
@@ -1739,6 +2003,8 @@ function initLauncher(): void {
                 pooledItems.push({
                     value: name,
                     label: name + '（官方 API）',
+                    displayName: name,
+                    sourceBadge: '官方 API',
                     count: 1,
                     hasHealthy: true,
                     hasNonAuthFailed: true,
@@ -1750,17 +2016,22 @@ function initLauncher(): void {
                     if (info.count > 1) {
                         pooledItems.push({
                             value: 'pool/' + name,
-                            label: name + '（多号池 ' + info.count + ' 个账号）',
+                            label: name + '（自动轮换 ' + info.count + ' 个账号）',
+                            displayName: name,
+                            sourceBadge: '多号轮换',
+                            searchExtra: '自动轮换 ' + info.count + ' 个账号',
                             count: info.count,
                             hasHealthy: info.hasHealthy,
                             hasNonAuthFailed: info.hasNonAuthFailed,
                             routeMeta: resolveModelOptionRoute('local', 'pool/' + name),
                         });
                     } else if (info.singleModelId) {
-                        const connTag = info.singleLabel || (info.hasOfficialApi ? '官方 API 连接' : '自定义 API');
+                        const connTag = info.singleLabel || (info.hasOfficialApi ? '官方 API' : '自定义 API');
                         pooledItems.push({
                             value: info.singleModelId,
                             label: name + '（' + connTag + '）',
+                            displayName: name,
+                            sourceBadge: connTag,
                             count: 1,
                             hasHealthy: info.hasHealthy,
                             hasNonAuthFailed: info.hasNonAuthFailed,
@@ -1769,17 +2040,30 @@ function initLauncher(): void {
                         emittedIds.add(info.singleModelId);
                     }
                 } else {
+                    let sourceBadge = '';
+                    let searchExtra = '';
                     let label = name;
                     if (info.count > 1) {
-                        label = name + '（多号池 ' + info.count + ' 个账号）';
+                        sourceBadge = '多号轮换';
+                        searchExtra = '自动轮换 ' + info.count + ' 个账号';
+                        label = name + '（自动轮换 ' + info.count + ' 个账号）';
                     } else if (info.hasOfficialApi && !info.hasOAuth) {
+                        sourceBadge = '官方 API';
+                        searchExtra = info.singleLabel && info.singleLabel !== '官方 API' ? info.singleLabel : '';
                         label = name + '（官方 API）';
+                    } else if (info.singleLabel) {
+                        sourceBadge = info.singleLabel;
+                        label = name + '（' + info.singleLabel + '）';
                     } else if (info.hasCustomApi && !info.hasOAuth) {
-                        label = name + '（' + (info.singleLabel || '自定义 API') + '）';
+                        sourceBadge = '自定义 API';
+                        label = name + '（自定义 API）';
                     }
                     pooledItems.push({
                         value: name,
                         label,
+                        displayName: name,
+                        sourceBadge,
+                        searchExtra: searchExtra || undefined,
                         count: info.count,
                         hasHealthy: info.hasHealthy,
                         hasNonAuthFailed: info.hasNonAuthFailed,
@@ -1789,9 +2073,47 @@ function initLauncher(): void {
             }
         }
 
-        const filteredPinnedItems = emittedIds.size > 0
-            ? pinnedItems.filter(item => !emittedIds.has(item.value))
-            : pinnedItems;
+        // Only emit `pin` (指定账号) options when 2+ local accounts serve the same model.
+        // For unambiguous single-account models, migrate any previously saved pin/legacy ID to the local model.
+        const filteredPinnedItems: PinnedModelOption[] = [];
+        for (const candidate of pinnedCandidates) {
+            if (emittedIds.has(candidate.value)) continue;
+            const localCount = localAccountCountByModel.get(candidate.rawName) || 0;
+            if (localCount < 2) {
+                legacyIdMap.set(candidate.value, candidate.rawName);
+                if (candidate.legacyId) {
+                    legacyIdMap.set(candidate.legacyId, candidate.rawName);
+                }
+                continue;
+            }
+            const sourceBadge = candidate.connLabel || '指定账号';
+            filteredPinnedItems.push({
+                value: candidate.value,
+                label: candidate.rawName + '（' + sourceBadge + ' 指定账号）',
+                displayName: candidate.rawName,
+                sourceBadge,
+                releaseDate: candidate.releaseDate,
+                routeMeta: candidate.routeMeta,
+            });
+        }
+        filteredPinnedItems.sort((a, b) => {
+            const cmp = compareByReleaseDateThenName(
+                a.displayName,
+                a.releaseDate || '',
+                b.displayName,
+                b.releaseDate || ''
+            );
+            return cmp !== 0 ? cmp : a.sourceBadge.localeCompare(b.sourceBadge);
+        });
+
+        // Map active local bare model names so self-loopback `my/<bare>` duplicates can be omitted & migrated.
+        const localBareToValue = new Map<string, string>();
+        for (const item of pooledItems) {
+            const bareKey = stripModelRoutePrefixes(item.displayName).toLowerCase();
+            if (bareKey && !localBareToValue.has(bareKey)) {
+                localBareToValue.set(bareKey, item.value);
+            }
+        }
 
         const catSelfFreeRaw: CatModelRaw[] = [];
         const catPaidRaw: CatModelRaw[] = [];
@@ -1803,25 +2125,45 @@ function initLauncher(): void {
             const catHealthy = (conn.pool_health?.status || 'healthy') === 'healthy';
             for (const model of conn.models || []) {
                 if (!catModelMatchesTool(model, tool) || !isCatModelUsable(model)) continue;
+                if (
+                    isNonChatUtilityModel(String(model.invoke_model || ''))
+                    || isNonChatUtilityModel(String(model.name || ''))
+                ) {
+                    continue;
+                }
                 const legacyId = String(model.id || '').trim();
                 const cliModel = String(model.cli_model || legacyId).trim();
                 if (!cliModel) continue;
                 if (legacyId && legacyId !== cliModel) {
                     legacyIdMap.set(legacyId, cliModel);
                 }
+                const releaseDate = String(model.release_date || '').trim()
+                    || lookupReferenceReleaseDate(snapshot, model.name, model.invoke_model);
                 if (isCatSelfFree(model)) {
                     const displayName = String(model.invoke_model || model.name || '').trim();
                     if (!displayName) continue;
+                    const bareKey = stripModelRoutePrefixes(
+                        displayName || model.bare_model || cliModel
+                    ).toLowerCase();
+                    const localMatch = localBareToValue.get(bareKey);
+                    if (localMatch) {
+                        legacyIdMap.set(cliModel, localMatch);
+                        if (legacyId) legacyIdMap.set(legacyId, localMatch);
+                        continue;
+                    }
                     selfFreeNameCounts.set(displayName, (selfFreeNameCounts.get(displayName) || 0) + 1);
                     catSelfFreeRaw.push({
                         value: cliModel,
                         displayName,
                         connLabel: conn.label || 'CAT 平台',
                         hasHealthy: catHealthy,
+                        releaseDate,
                         routeMeta: resolveModelOptionRoute('cat_my', cliModel, model),
                     });
                 } else {
-                    const displayName = String(model.name || model.invoke_model || '').trim();
+                    const displayName = String(model.name || model.invoke_model || '')
+                        .trim()
+                        .replace(/^models\//, '');
                     if (!displayName) continue;
                     paidNameCounts.set(displayName, (paidNameCounts.get(displayName) || 0) + 1);
                     catPaidRaw.push({
@@ -1829,6 +2171,7 @@ function initLauncher(): void {
                         displayName,
                         connLabel: conn.label || 'CAT 平台',
                         hasHealthy: catHealthy,
+                        releaseDate,
                         routeMeta: resolveModelOptionRoute('cat_paid', cliModel, model),
                     });
                 }
@@ -1836,27 +2179,47 @@ function initLauncher(): void {
         }
 
         const catSelfFreeItems: CatModelOption[] = catSelfFreeRaw
-            .sort((a, b) => a.displayName.localeCompare(b.displayName))
+            .sort((a, b) => compareByReleaseDateThenName(
+                a.displayName,
+                a.releaseDate,
+                b.displayName,
+                b.releaseDate
+            ))
             .map(item => {
                 const dup = (selfFreeNameCounts.get(item.displayName) || 0) > 1;
+                const sourceBadge = dup ? item.connLabel : '远程访问';
                 return {
                     value: item.value,
                     hasHealthy: item.hasHealthy,
                     routeMeta: item.routeMeta,
+                    displayName: item.displayName,
+                    sourceBadge,
+                    badgeTone: 'free',
+                    searchExtra: '远程访问 免费 自有免费 ' + item.connLabel,
                     label: dup
-                        ? item.displayName + '（' + item.connLabel + ' CAT 私有 $0）'
-                        : item.displayName + '（CAT 私有 $0）',
+                        ? item.displayName + '（' + item.connLabel + ' 自有模型（免费））'
+                        : item.displayName + '（自有模型（免费））',
                 };
             });
 
         const catPaidItems: CatModelOption[] = catPaidRaw
-            .sort((a, b) => a.displayName.localeCompare(b.displayName))
+            .sort((a, b) => compareByReleaseDateThenName(
+                a.displayName,
+                a.releaseDate,
+                b.displayName,
+                b.releaseDate
+            ))
             .map(item => {
                 const dup = (paidNameCounts.get(item.displayName) || 0) > 1;
+                const sourceBadge = dup ? item.connLabel : 'CAT 平台';
                 return {
                     value: item.value,
                     hasHealthy: item.hasHealthy,
                     routeMeta: item.routeMeta,
+                    displayName: item.displayName,
+                    sourceBadge,
+                    badgeTone: 'paid',
+                    searchExtra: 'CAT 平台 按量计费 付费 ' + item.connLabel,
                     label: dup
                         ? item.displayName + '（' + item.connLabel + ' CAT 平台）'
                         : item.displayName + '（CAT 平台）',
@@ -1911,7 +2274,7 @@ function initLauncher(): void {
         const manageLink = document.createElement('button');
         manageLink.type = 'button';
         manageLink.className = 'launcher-pool-link';
-        manageLink.textContent = '管理连接 ›';
+        manageLink.textContent = '管理来源 ›';
         manageLink.addEventListener('click', () => {
             openModelConfig(false);
         });
@@ -1926,13 +2289,13 @@ function initLauncher(): void {
             warnText = '原模型离线';
         } else if (stats.enabled === 0) {
             warnTone = 'warn';
-            warnText = '连接已停用';
+            warnText = '来源已停用';
         } else if (stats.healthy === 0 && stats.authFailed > 0 && stats.cooling === 0) {
             warnTone = 'error';
             warnText = '需重新授权';
         } else if (stats.healthy === 0 && stats.issues > 0) {
             warnTone = 'warn';
-            warnText = '连接离线';
+            warnText = '来源离线';
         } else if (stats.issues > 0) {
             warnTone = 'warn';
             warnText = stats.issues + ' 个异常';
@@ -1969,6 +2332,270 @@ function initLauncher(): void {
         emptyCatBtn.hidden = hasAnyToolAccount || catBound || typeof callbacks.openCatKeySettings !== 'function';
     }
 
+    function modelPickerOptions(): HTMLButtonElement[] {
+        if (!modelPickerResults) return [];
+        return [...modelPickerResults.querySelectorAll<HTMLButtonElement>('.launcher-model-option')];
+    }
+
+    function setModelPickerActiveIndex(nextIndex: number, scrollIntoView = true): void {
+        if (!modelPickerSearch) return;
+        const options = modelPickerOptions();
+        if (!options.length) {
+            modelPickerActiveIndex = -1;
+            modelPickerSearch.removeAttribute('aria-activedescendant');
+            return;
+        }
+        const clamped = ((nextIndex % options.length) + options.length) % options.length;
+        modelPickerActiveIndex = clamped;
+        for (let i = 0; i < options.length; i++) {
+            options[i].toggleAttribute('data-active', i === clamped);
+        }
+        const activeOption = options[clamped];
+        modelPickerSearch.setAttribute('aria-activedescendant', activeOption.id);
+        if (scrollIntoView) activeOption.scrollIntoView({ block: 'nearest' });
+    }
+
+    function sizeModelPickerPanel(): void {
+        if (!modelPickerPanel || !modelPickerTrigger || !modelPickerResults || modelPickerPanel.hidden) return;
+        const triggerRect = modelPickerTrigger.getBoundingClientRect();
+        const viewportH = window.innerHeight || document.documentElement.clientHeight || 0;
+        if (!viewportH || (!triggerRect.top && !triggerRect.bottom)) return;
+        const spaceBelow = Math.floor(viewportH - triggerRect.bottom - 16);
+        const spaceAbove = Math.floor(triggerRect.top - 16);
+        const openAbove = spaceBelow < 200 && spaceAbove > spaceBelow;
+        modelPickerPanel.dataset.placement = openAbove ? 'top' : 'bottom';
+        const availableSpace = openAbove ? spaceAbove : spaceBelow;
+        const chromeHeight = 56;
+        const maxHeight = Math.max(96, Math.min(420, availableSpace - chromeHeight));
+        modelPickerResults.style.maxHeight = maxHeight + 'px';
+    }
+
+    function closeModelPicker(restoreFocus = false): void {
+        if (!modelPickerPanel || !modelPickerTrigger || !modelPickerResults || !modelPickerSearch) return;
+        const wasOpen = !modelPickerPanel.hidden;
+        modelPickerPanel.hidden = true;
+        delete modelPickerPanel.dataset.placement;
+        modelPickerResults.style.maxHeight = '';
+        modelPickerTrigger.setAttribute('aria-expanded', 'false');
+        modelPickerSearch.removeAttribute('aria-activedescendant');
+        modelPickerActiveIndex = -1;
+        if (wasOpen && restoreFocus && !modelPickerTrigger.disabled) {
+            modelPickerTrigger.focus({ preventScroll: true });
+        }
+    }
+
+    function syncModelPickerTrigger(): void {
+        if (!modelPickerTrigger || !modelPickerTriggerName || !modelPickerTriggerSource) return;
+        const currentVal = modelSelect.value;
+        if (stalePaidFallback && !currentVal) {
+            modelPickerTriggerName.textContent = '原模型已离线，请重新选择';
+            modelPickerTriggerName.dataset.auto = 'true';
+            modelPickerTriggerSource.textContent = '';
+            modelPickerTriggerSource.hidden = true;
+            delete modelPickerTriggerSource.dataset.tone;
+            modelPickerTrigger.dataset.stale = 'true';
+            modelPickerTrigger.title = '原模型已离线，请重新选择';
+            return;
+        }
+        delete modelPickerTrigger.dataset.stale;
+        const item = pickerItemsByValue.get(currentVal);
+        if (item) {
+            modelPickerTriggerName.textContent = item.displayName;
+            if (item.isAuto) {
+                modelPickerTriggerName.dataset.auto = 'true';
+            } else {
+                delete modelPickerTriggerName.dataset.auto;
+            }
+            if (item.sourceBadge) {
+                modelPickerTriggerSource.textContent = item.sourceBadge;
+                modelPickerTriggerSource.hidden = false;
+                if (item.badgeTone) modelPickerTriggerSource.dataset.tone = item.badgeTone;
+                else delete modelPickerTriggerSource.dataset.tone;
+                modelPickerTrigger.title = item.displayName + ' ' + item.sourceBadge;
+            } else {
+                modelPickerTriggerSource.textContent = '';
+                modelPickerTriggerSource.hidden = true;
+                delete modelPickerTriggerSource.dataset.tone;
+                modelPickerTrigger.title = item.displayName;
+            }
+            return;
+        }
+        const autoLabel = '自动（使用 ' + toolLabel() + ' 默认模型）';
+        modelPickerTriggerName.textContent = currentVal || autoLabel;
+        if (!currentVal) modelPickerTriggerName.dataset.auto = 'true';
+        else delete modelPickerTriggerName.dataset.auto;
+        modelPickerTriggerSource.textContent = '';
+        modelPickerTriggerSource.hidden = true;
+        delete modelPickerTriggerSource.dataset.tone;
+        modelPickerTrigger.title = currentVal || autoLabel;
+    }
+
+    function renderModelPickerOption(
+        item: LauncherPickerItem,
+        optionSeq: number,
+        isSelected: boolean
+    ): HTMLButtonElement {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.tabIndex = -1;
+        btn.className = 'launcher-model-option';
+        btn.id = 'launcher-model-opt-' + optionSeq;
+        btn.setAttribute('role', 'option');
+        btn.dataset.value = item.value;
+        if (item.isAuto) btn.dataset.auto = 'true';
+        btn.setAttribute('aria-selected', String(isSelected));
+
+        const nameEl = document.createElement('span');
+        nameEl.className = 'launcher-model-option-name';
+        if (item.isAuto) nameEl.dataset.auto = 'true';
+        nameEl.textContent = item.displayName;
+
+        const metaEl = document.createElement('span');
+        metaEl.className = 'launcher-model-option-meta';
+        if (item.sourceBadge) {
+            const badgeEl = document.createElement('span');
+            badgeEl.className = 'launcher-model-badge';
+            if (item.badgeTone) badgeEl.dataset.tone = item.badgeTone;
+            badgeEl.textContent = item.sourceBadge;
+            metaEl.append(badgeEl);
+        }
+        const checkEl = document.createElement('span');
+        checkEl.className = 'launcher-model-check';
+        checkEl.setAttribute('aria-hidden', 'true');
+        if (isSelected) checkEl.textContent = '✓';
+        metaEl.append(checkEl);
+
+        btn.append(nameEl, metaEl);
+        return btn;
+    }
+
+    function refreshModelPicker(preferSelected = false): void {
+        if (!modelPickerPanel || !modelPickerSearch || !modelPickerResults || modelPickerPanel.hidden) return;
+        const prevActiveBtn = preferSelected ? null : (modelPickerOptions()[modelPickerActiveIndex] ?? null);
+        const hasPrevActive = Boolean(prevActiveBtn && prevActiveBtn.dataset.value !== undefined);
+        const prevActiveVal = hasPrevActive ? (prevActiveBtn?.dataset.value ?? '') : '';
+        const rawQuery = modelPickerSearch.value.trim().toLowerCase();
+        const tokens = rawQuery ? rawQuery.split(/\s+/).filter(Boolean) : [];
+        const selectedVal = stalePaidFallback && !modelSelect.value ? null : modelSelect.value;
+
+        const matchesTokens = (item: LauncherPickerItem): boolean => {
+            if (!tokens.length) return true;
+            const haystack = [
+                item.displayName,
+                item.value,
+                item.sourceBadge,
+                item.groupLabel,
+                item.searchExtra || '',
+            ]
+                .filter(Boolean)
+                .join(' ')
+                .toLowerCase();
+            return tokens.every(token => haystack.includes(token));
+        };
+
+        const content = document.createDocumentFragment();
+        let optionSeq = 0;
+        let selectedOptionIndex = -1;
+        let preservedActiveIndex = -1;
+
+        if (pickerAutoItem && matchesTokens(pickerAutoItem)) {
+            const isSelected = selectedVal === '';
+            if (isSelected) selectedOptionIndex = optionSeq;
+            if (hasPrevActive && prevActiveVal === '') preservedActiveIndex = optionSeq;
+            const autoWrap = document.createElement('div');
+            autoWrap.className = 'launcher-model-group launcher-model-group-auto';
+            autoWrap.append(renderModelPickerOption(pickerAutoItem, optionSeq, isSelected));
+            optionSeq += 1;
+            content.append(autoWrap);
+        }
+
+        for (const groupSpec of pickerGroups) {
+            const matched = groupSpec.items.filter(matchesTokens);
+            if (!matched.length) continue;
+            const groupEl = document.createElement('div');
+            groupEl.className = 'launcher-model-group';
+            groupEl.setAttribute('role', 'group');
+            groupEl.setAttribute('aria-label', groupSpec.label);
+
+            const head = document.createElement('div');
+            head.className = 'launcher-model-group-head';
+            const title = document.createElement('span');
+            title.textContent = groupSpec.label;
+            const count = document.createElement('span');
+            count.className = 'launcher-model-group-count';
+            count.textContent = String(matched.length);
+            head.append(title, count);
+            groupEl.append(head);
+
+            for (const item of matched) {
+                const isSelected = selectedVal === item.value;
+                if (isSelected) selectedOptionIndex = optionSeq;
+                if (hasPrevActive && prevActiveVal === item.value) preservedActiveIndex = optionSeq;
+                groupEl.append(renderModelPickerOption(item, optionSeq, isSelected));
+                optionSeq += 1;
+            }
+            content.append(groupEl);
+        }
+
+        if (!optionSeq) {
+            const empty = document.createElement('p');
+            empty.className = 'launcher-model-empty';
+            empty.textContent = '未找到匹配的模型';
+            content.append(empty);
+        }
+
+        modelPickerResults.replaceChildren(content);
+        sizeModelPickerPanel();
+        if (!optionSeq) {
+            setModelPickerActiveIndex(-1, false);
+            return;
+        }
+        const targetIdx = preservedActiveIndex >= 0
+            ? preservedActiveIndex
+            : ((preferSelected || !tokens.length) && selectedOptionIndex >= 0
+                ? selectedOptionIndex
+                : 0);
+        setModelPickerActiveIndex(targetIdx, preferSelected);
+    }
+
+    function openModelPicker(): void {
+        if (!modelPickerPanel || !modelPickerTrigger || !modelPickerSearch || modelPickerTrigger.disabled) return;
+        if (!modelPickerPanel.hidden) {
+            closeModelPicker(true);
+            return;
+        }
+        modelPickerSearch.value = '';
+        modelPickerPanel.hidden = false;
+        modelPickerTrigger.setAttribute('aria-expanded', 'true');
+        refreshModelPicker(true);
+        modelPickerSearch.focus({ preventScroll: true });
+    }
+
+    function handleModelSelectionChanged(): void {
+        if (modelSelect.value.trim()) {
+            stalePaidFallback = false;
+            const staleOpt = modelSelect.querySelector('option[data-stale-placeholder="true"]');
+            if (staleOpt) staleOpt.remove();
+        }
+        syncModelPickerTrigger();
+        renderModelHintLine(latestAccountStats, latestPooledItems);
+        userPickedModelTools.add(activeTool);
+        const persistedVal = modelSelect.value || (allowEmptyAutoModel ? AUTO_MODEL_SENTINEL : '');
+        persistLauncherPrefs({
+            tool: activeTool,
+            model: persistedVal,
+            last_tool: activeTool,
+        });
+        invalidatePlan();
+        if (isRemoteTarget() || projectDirInput.value.trim()) void refreshPreview();
+    }
+
+    function selectModelPickerValue(nextVal: string): void {
+        modelSelect.value = nextVal;
+        handleModelSelectionChanged();
+        closeModelPicker(true);
+    }
+
     function syncModelsForTool(force = false): void {
         const {
             stats,
@@ -1993,6 +2620,7 @@ function initLauncher(): void {
         ]);
         if (!force && nextSignature === modelSignature) {
             syncEmptyCatShortcut(Boolean(latestSnapshot) && !hasUsableAccount);
+            syncModelPickerTrigger();
             renderModelHintLine(stats, pooledItems);
             updateActionButtons();
             return;
@@ -2021,54 +2649,122 @@ function initLauncher(): void {
             return opt;
         };
 
+        const nextPickerGroups: LauncherPickerGroup[] = [];
+        const nextItemsByValue = new Map<string, LauncherPickerItem>();
+        const autoLabel = '自动（使用 ' + toolLabel() + ' 默认模型）';
+
         const fragment = document.createDocumentFragment();
         if (includeAuto) {
             allValues.add('');
-            fragment.append(new Option('自动（使用 ' + toolLabel() + ' 默认模型）', ''));
+            fragment.append(new Option(autoLabel, ''));
+            const autoItem: LauncherPickerItem = {
+                value: '',
+                displayName: autoLabel,
+                sourceBadge: '',
+                groupLabel: '',
+                searchExtra: '自动 auto default ' + toolLabel(),
+                isAuto: true,
+            };
+            pickerAutoItem = autoItem;
+            nextItemsByValue.set('', autoItem);
+        } else {
+            pickerAutoItem = null;
         }
 
         if (pooledItems.length) {
             const group = document.createElement('optgroup');
-            group.label = pooledItems.some(i => i.count > 1)
-                ? '本地号池 / 官方 API（推荐，429 自动切换）'
-                : '本地号池 / 官方 API';
+            const groupLabel = pooledItems.some(i => i.count > 1)
+                ? '订阅账号和官方 API（自动切换）'
+                : '订阅账号和官方 API';
+            group.label = groupLabel;
+            const pickerItems: LauncherPickerItem[] = [];
             for (const item of pooledItems) {
                 allValues.add(item.value);
                 group.append(makeModelOption(item));
+                const pickerItem: LauncherPickerItem = {
+                    value: item.value,
+                    displayName: item.displayName,
+                    sourceBadge: item.sourceBadge,
+                    groupLabel,
+                    searchExtra: item.searchExtra,
+                };
+                pickerItems.push(pickerItem);
+                nextItemsByValue.set(item.value, pickerItem);
             }
+            nextPickerGroups.push({ label: groupLabel, items: pickerItems });
             fragment.append(group);
         }
 
         if (catSelfFreeItems.length) {
             const group = document.createElement('optgroup');
-            group.label = 'CAT 私有桥接（$0 Token）';
+            const groupLabel = '远程访问（免费）';
+            group.label = groupLabel;
+            const pickerItems: LauncherPickerItem[] = [];
             for (const item of catSelfFreeItems) {
                 allValues.add(item.value);
                 group.append(makeModelOption(item));
+                const pickerItem: LauncherPickerItem = {
+                    value: item.value,
+                    displayName: item.displayName,
+                    sourceBadge: item.sourceBadge,
+                    badgeTone: item.badgeTone,
+                    groupLabel,
+                    searchExtra: item.searchExtra,
+                };
+                pickerItems.push(pickerItem);
+                nextItemsByValue.set(item.value, pickerItem);
             }
+            nextPickerGroups.push({ label: groupLabel, items: pickerItems });
             fragment.append(group);
         }
 
         if (catPaidItems.length) {
             const group = document.createElement('optgroup');
-            group.label = 'CAT 平台市场（按量计费）';
+            const groupLabel = 'CAT 平台（按量计费）';
+            group.label = groupLabel;
+            const pickerItems: LauncherPickerItem[] = [];
             for (const item of catPaidItems) {
                 allValues.add(item.value);
                 group.append(makeModelOption(item));
+                const pickerItem: LauncherPickerItem = {
+                    value: item.value,
+                    displayName: item.displayName,
+                    sourceBadge: item.sourceBadge,
+                    badgeTone: item.badgeTone,
+                    groupLabel,
+                    searchExtra: item.searchExtra,
+                };
+                pickerItems.push(pickerItem);
+                nextItemsByValue.set(item.value, pickerItem);
             }
+            nextPickerGroups.push({ label: groupLabel, items: pickerItems });
             fragment.append(group);
         }
 
         if (pinnedItems.length) {
             const group = document.createElement('optgroup');
-            group.label = '固定账号调试（Pinned）';
+            const groupLabel = '指定账号';
+            group.label = groupLabel;
+            const pickerItems: LauncherPickerItem[] = [];
             for (const item of pinnedItems) {
                 allValues.add(item.value);
                 group.append(makeModelOption(item));
+                const pickerItem: LauncherPickerItem = {
+                    value: item.value,
+                    displayName: item.displayName,
+                    sourceBadge: item.sourceBadge,
+                    groupLabel,
+                    searchExtra: '指定账号 pin ' + item.sourceBadge,
+                };
+                pickerItems.push(pickerItem);
+                nextItemsByValue.set(item.value, pickerItem);
             }
+            nextPickerGroups.push({ label: groupLabel, items: pickerItems });
             fragment.append(group);
         }
 
+        pickerGroups = nextPickerGroups;
+        pickerItemsByValue = nextItemsByValue;
         modelSelect.replaceChildren(fragment);
 
         const firstHealthyPooled = pooledItems.find(item => item.hasHealthy);
@@ -2102,7 +2798,7 @@ function initLauncher(): void {
             modelSelect.value = pinnedItems[0].value;
         } else if (catPaidItems.length) {
             if (hadPriorSelection) {
-                const placeholder = new Option('原已选模型当前离线，请手动确认目标模型', '');
+                const placeholder = new Option('原模型已离线，请重新选择', '');
                 placeholder.disabled = true;
                 placeholder.dataset.stalePlaceholder = 'true';
                 modelSelect.insertBefore(placeholder, modelSelect.firstChild);
@@ -2122,20 +2818,24 @@ function initLauncher(): void {
         emptyCta.hidden = !showEmpty;
         if (showEmpty) {
             if (hasAnyToolAccount) {
-                emptyText.textContent = '所有 ' + toolLabel() + ' 模型来源已停用或暂停，前往上游连接重新启用后即可启动';
-                emptyBtn.textContent = '去启用连接 →';
+                emptyText.textContent = toolLabel() + ' 的来源已停用或暂停，启用后即可启动';
+                emptyBtn.textContent = '启用来源 →';
             } else if (activeTool === 'claude') {
-                emptyText.textContent = '尚未配置 Claude / CAT 平台模型';
-                emptyBtn.textContent = '去添加连接 →';
+                emptyText.textContent = '暂无可用于 Claude Code 的模型';
+                emptyBtn.textContent = '添加来源 →';
             } else if (activeTool === 'codex') {
-                emptyText.textContent = '尚未配置 Codex / OpenAI API / CAT 平台模型';
-                emptyBtn.textContent = '去添加连接 →';
+                emptyText.textContent = '暂无可用于 Codex 的模型';
+                emptyBtn.textContent = '添加来源 →';
             } else {
-                emptyText.textContent = '尚未配置 AGY / Gemini API / CAT 平台模型';
-                emptyBtn.textContent = '去添加连接 →';
+                emptyText.textContent = '暂无可用于 Antigravity 的模型';
+                emptyBtn.textContent = '添加来源 →';
             }
         }
         syncEmptyCatShortcut(showEmpty);
+        syncModelPickerTrigger();
+        if (modelPickerPanel && !modelPickerPanel.hidden) {
+            refreshModelPicker(false);
+        }
         renderModelHintLine(stats, pooledItems);
         updateActionButtons();
 
@@ -2176,6 +2876,7 @@ function initLauncher(): void {
             persistLauncherPrefs({ last_tool: next });
         }
         if (next === activeTool) return;
+        closeModelPicker(false);
         activeTool = next;
         for (const btn of toolSwitcher.querySelectorAll<HTMLButtonElement>('button[data-tool]')) {
             btn.setAttribute('aria-pressed', String(btn.dataset.tool === activeTool));
@@ -2200,10 +2901,10 @@ function initLauncher(): void {
         }
         if (isModelSelectionMissing()) {
             setStatus(
-                stalePaidFallback ? '原已选模型当前离线，请手动确认目标模型' : '请先手动选择目标模型',
+                stalePaidFallback ? '原模型已离线，请重新选择' : '请先手动选择目标模型',
                 'error'
             );
-            modelSelect.focus();
+            (modelPickerTrigger || modelSelect).focus();
             return;
         }
         const remote = isRemoteTarget();
@@ -2220,7 +2921,7 @@ function initLauncher(): void {
             let copied = false;
             if (remote) {
                 const { key } = await api<LocalKeyResponse>('/api/local-key');
-                if (!key) throw new Error('无法读取节点密钥');
+                if (!key) throw new Error('无法读取本地网关密钥');
                 const command = buildRemoteShellCommand(key);
                 await navigator.clipboard.writeText(command);
                 copied = true;
@@ -2228,7 +2929,7 @@ function initLauncher(): void {
                 if (navigator.clipboard?.write && typeof ClipboardItem !== 'undefined') {
                     try {
                         const blobPromise = api<PreviewPlanResponse>(endpointBase() + '/preview', payload).then(plan => {
-                            if (!plan?.shell_command) throw new Error('未能生成托管命令');
+                            if (!plan?.shell_command) throw new Error('未能生成启动命令');
                             return new Blob([plan.shell_command], { type: 'text/plain' });
                         });
                         await navigator.clipboard.write([new ClipboardItem({ 'text/plain': blobPromise })]);
@@ -2239,7 +2940,7 @@ function initLauncher(): void {
                 }
                 if (!copied) {
                     const plan = await api<PreviewPlanResponse>(endpointBase() + '/preview', payload);
-                    if (!plan?.shell_command) throw new Error('未能生成托管命令');
+                    if (!plan?.shell_command) throw new Error('未能生成启动命令');
                     await navigator.clipboard.writeText(plan.shell_command);
                 }
             }
@@ -2286,10 +2987,14 @@ function initLauncher(): void {
         }
         if (isModelSelectionMissing()) {
             setStatus(
-                stalePaidFallback ? '原已选模型当前离线，请手动确认目标模型' : '请先手动选择目标模型',
+                stalePaidFallback ? '原模型已离线，请重新选择' : '请先手动选择目标模型',
                 'error'
             );
-            modelSelect.focus();
+            (modelPickerTrigger || modelSelect).focus();
+            return;
+        }
+        if (isActiveCliMissing()) {
+            setStatus(`本机未检测到 ${activeCliBin()} 命令，请先安装后点击重新检测`, 'error');
             return;
         }
         if (!hasDetectedAvailableTerminal()) {
@@ -2302,28 +3007,40 @@ function initLauncher(): void {
             projectDirInput.focus();
             return;
         }
+        const launchSnapshot = {
+            tool: activeTool,
+            label: toolLabel(),
+            model: modelSelect.value || '',
+            allowEmptyAuto: allowEmptyAutoModel,
+            terminal: selectedTerminal,
+            embedded: isEmbeddedTerminalSelected(),
+            embeddedProxy: Boolean(embeddedProxyToggle?.checked),
+            crossPoolAuto: isCrossPoolAutoEffective(),
+            endpoint: endpointBase(),
+            payload: buildPayload(),
+        };
         launching = true;
         updateActionButtons();
-        if (isEmbeddedTerminalSelected()) {
-            setStatus('正在内置终端中启动 ' + toolLabel() + '…');
+        if (launchSnapshot.embedded) {
+            setStatus('正在内置终端中启动 ' + launchSnapshot.label + '…');
             try {
                 const session = await api<TerminalSessionSummary>('/api/terminal/sessions', {
-                    tool: activeTool,
+                    tool: launchSnapshot.tool,
                     cwd: dir,
-                    model_id: modelSelect.value || null,
-                    cross_pool_auto: isCrossPoolAutoEffective(),
-                    proxy_enabled: Boolean(embeddedProxyToggle?.checked),
+                    model_id: launchSnapshot.model || null,
+                    cross_pool_auto: launchSnapshot.crossPoolAuto,
+                    proxy_enabled: launchSnapshot.embeddedProxy,
                     cols: 120,
                     rows: 36,
                 });
                 rememberRecentDir(dir);
                 persistLauncherPrefs({
-                    tool: activeTool,
-                    model: modelSelect.value || (allowEmptyAutoModel ? AUTO_MODEL_SENTINEL : ''),
-                    last_tool: activeTool,
-                    embedded_proxy: Boolean(embeddedProxyToggle?.checked),
+                    tool: launchSnapshot.tool,
+                    model: launchSnapshot.model || (launchSnapshot.allowEmptyAuto ? AUTO_MODEL_SENTINEL : ''),
+                    last_tool: launchSnapshot.tool,
+                    embedded_proxy: launchSnapshot.embeddedProxy,
                 });
-                const msg = '已在内置终端中启动 ' + toolLabel();
+                const msg = '已在内置终端中启动 ' + launchSnapshot.label;
                 setStatus(msg, 'ok');
                 callbacks.openEmbeddedTerminal?.(session);
             } catch (error: unknown) {
@@ -2347,17 +3064,17 @@ function initLauncher(): void {
             }
             return;
         }
-        setStatus('正在向 ' + terminalDisplayName() + ' 发送 ' + toolLabel() + ' 启动命令…');
+        setStatus('正在向 ' + terminalDisplayName(launchSnapshot.terminal) + ' 发送 ' + launchSnapshot.label + ' 启动命令…');
         try {
-            const result = await api<LaunchResultResponse>(endpointBase() + '/launch', buildPayload());
+            const result = await api<LaunchResultResponse>(launchSnapshot.endpoint + '/launch', launchSnapshot.payload);
             rememberRecentDir(dir);
             persistLauncherPrefs({
-                tool: activeTool,
-                model: modelSelect.value || (allowEmptyAutoModel ? AUTO_MODEL_SENTINEL : ''),
-                last_tool: activeTool,
+                tool: launchSnapshot.tool,
+                model: launchSnapshot.model || (launchSnapshot.allowEmptyAuto ? AUTO_MODEL_SENTINEL : ''),
+                last_tool: launchSnapshot.tool,
             });
-            const termName = terminalDisplayName(result?.terminal || selectedTerminal) || '终端';
-            const msg = '已向 ' + termName + ' 发送 ' + toolLabel() + ' 启动命令';
+            const termName = terminalDisplayName(result?.terminal || launchSnapshot.terminal) || '终端';
+            const msg = '已向 ' + termName + ' 发送 ' + launchSnapshot.label + ' 启动命令';
             setStatus(msg, 'ok');
             notify(msg);
         } catch (error: unknown) {
@@ -2437,31 +3154,164 @@ function initLauncher(): void {
     });
 
     modelSelect.addEventListener('change', () => {
-        if (modelSelect.value.trim()) {
-            stalePaidFallback = false;
-            const staleOpt = modelSelect.querySelector('option[data-stale-placeholder="true"]');
-            if (staleOpt) staleOpt.remove();
+        handleModelSelectionChanged();
+    });
+
+    const preventModelPickerBlurWhileOpen = (event: MouseEvent): void => {
+        if (modelPickerPanel && !modelPickerPanel.hidden) event.preventDefault();
+    };
+    modelPickerTrigger?.addEventListener('mousedown', preventModelPickerBlurWhileOpen);
+    modelLabel?.addEventListener('mousedown', preventModelPickerBlurWhileOpen);
+    modelPickerTrigger?.addEventListener('click', () => openModelPicker());
+    modelPickerSearch?.addEventListener('input', () => refreshModelPicker(false));
+    modelPickerResults?.addEventListener('click', (event: MouseEvent) => {
+        const target = event.target instanceof Element ? event.target : null;
+        const item = target?.closest<HTMLButtonElement>('.launcher-model-option');
+        if (!item || item.dataset.value === undefined) return;
+        selectModelPickerValue(item.dataset.value);
+    });
+    modelPickerResults?.addEventListener('pointermove', (event: PointerEvent) => {
+        const target = event.target instanceof Element ? event.target : null;
+        const item = target?.closest<HTMLButtonElement>('.launcher-model-option');
+        if (!item) return;
+        const idx = modelPickerOptions().indexOf(item);
+        if (idx >= 0 && idx !== modelPickerActiveIndex) {
+            setModelPickerActiveIndex(idx, false);
         }
-        renderModelHintLine(latestAccountStats, latestPooledItems);
-        userPickedModelTools.add(activeTool);
-        const persistedVal = modelSelect.value || (allowEmptyAutoModel ? AUTO_MODEL_SENTINEL : '');
-        persistLauncherPrefs({
-            tool: activeTool,
-            model: persistedVal,
-            last_tool: activeTool,
-        });
-        invalidatePlan();
-        if (isRemoteTarget() || projectDirInput.value.trim()) void refreshPreview();
+    });
+    modelPickerPanel?.addEventListener('keydown', (event: KeyboardEvent) => {
+        if (modelPickerPanel.hidden || event.isComposing || event.keyCode === 229) return;
+        if (event.key === 'ArrowDown') {
+            event.preventDefault();
+            setModelPickerActiveIndex(modelPickerActiveIndex + 1, true);
+            return;
+        }
+        if (event.key === 'ArrowUp') {
+            event.preventDefault();
+            setModelPickerActiveIndex(
+                modelPickerActiveIndex < 0 ? 0 : modelPickerActiveIndex - 1,
+                true
+            );
+            return;
+        }
+        if (event.key === 'Home' && (event.target !== modelPickerSearch || !modelPickerSearch?.value)) {
+            event.preventDefault();
+            setModelPickerActiveIndex(0, true);
+            return;
+        }
+        if (event.key === 'End' && (event.target !== modelPickerSearch || !modelPickerSearch?.value)) {
+            event.preventDefault();
+            const opts = modelPickerOptions();
+            if (opts.length) setModelPickerActiveIndex(opts.length - 1, true);
+            return;
+        }
+        if (event.key === 'Enter') {
+            event.preventDefault();
+            const opts = modelPickerOptions();
+            const picked = opts[modelPickerActiveIndex] || opts[0];
+            if (picked && picked.dataset.value !== undefined) {
+                selectModelPickerValue(picked.dataset.value);
+            }
+            return;
+        }
+        if (event.key === 'Escape') {
+            event.preventDefault();
+            event.stopPropagation();
+            closeModelPicker(true);
+        }
+    });
+    document.addEventListener('keydown', (event: KeyboardEvent) => {
+        if (event.isComposing || event.keyCode === 229) return;
+        if (event.key === 'Escape' && modelPickerPanel && !modelPickerPanel.hidden) {
+            event.preventDefault();
+            event.stopPropagation();
+            closeModelPicker(true);
+        }
+    });
+    document.addEventListener('pointerdown', (event: PointerEvent) => {
+        if (!modelPickerPanel || modelPickerPanel.hidden) return;
+        const target = event.target instanceof Node ? event.target : null;
+        if (!target) return;
+        if (modelPickerWrap?.contains(target) || modelLabel?.contains(target)) return;
+        closeModelPicker(false);
+    });
+    modelPickerWrap?.addEventListener('focusout', (event: FocusEvent) => {
+        if (!modelPickerPanel || modelPickerPanel.hidden) return;
+        const next = event.relatedTarget instanceof Node ? event.relatedTarget : null;
+        if (next && !modelPickerWrap.contains(next) && !modelLabel?.contains(next)) {
+            closeModelPicker(false);
+        }
+    });
+    window.addEventListener('resize', () => {
+        if (modelPickerPanel && !modelPickerPanel.hidden) sizeModelPickerPanel();
     });
 
     embeddedProxyToggle?.addEventListener('change', () => {
         userToggledEmbeddedProxy = true;
         rememberedEmbeddedProxy = Boolean(embeddedProxyToggle.checked);
+        renderEmbeddedProxyUi();
         persistLauncherPrefs({ embedded_proxy: rememberedEmbeddedProxy });
     });
 
     terminalSelect?.addEventListener('change', () => {
         void selectTerminal(terminalSelect.value);
+    });
+
+    async function copyCliInstallCommand(): Promise<void> {
+        const cmd = activeCliSpec().installCommand;
+        if (!cmd || !cliInstallBtn) return;
+        let copied = false;
+        if (navigator.clipboard?.writeText) {
+            try {
+                await navigator.clipboard.writeText(cmd);
+                copied = true;
+            } catch {
+                // Fall back to textarea selection copy below.
+            }
+        }
+        if (!copied) {
+            const ta = document.createElement('textarea');
+            ta.value = cmd;
+            ta.setAttribute('readonly', '');
+            ta.style.position = 'fixed';
+            ta.style.top = '-9999px';
+            ta.style.left = '-9999px';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            try {
+                ta.focus();
+                ta.select();
+                copied = Boolean(document.execCommand?.('copy'));
+            } catch {
+                copied = false;
+            } finally {
+                ta.remove();
+            }
+        }
+        if (!copied) {
+            setStatus('复制失败，请手动执行：' + cmd, 'error');
+            return;
+        }
+        setStatus('已复制安装命令：' + cmd, 'ok');
+        window.clearTimeout(cliInstallCopyTimer);
+        cliInstallBtn.dataset.copied = 'true';
+        cliInstallBtn.replaceChildren(document.createTextNode('已复制'));
+        window.modelcatVisuals?.setIcon?.(cliInstallBtn, 'check');
+        cliInstallCopyTimer = window.setTimeout(() => {
+            delete cliInstallBtn.dataset.copied;
+            cliInstallBtn.replaceChildren(document.createTextNode('复制安装命令'));
+            window.modelcatVisuals?.setIcon?.(cliInstallBtn, 'copy');
+        }, 2000);
+    }
+
+    cliInstallBtn?.addEventListener('click', () => void copyCliInstallCommand());
+    cliRecheckBtn?.addEventListener('click', () => void loadTerminals(true, { announceCli: true }));
+    cliConnectBtn?.addEventListener('click', () => {
+        if (window.modelcatConnections?.openClientConnect) {
+            window.modelcatConnections.openClientConnect(cliConnectBtn);
+        } else {
+            callbacks.openPool?.('all', null);
+        }
     });
 
     refreshTerminalsBtn.addEventListener('click', () => void loadTerminals(true));
@@ -2487,6 +3337,10 @@ function initLauncher(): void {
             copyBtn.focus();
             return;
         }
+        if (isActiveCliMissing()) {
+            setStatus(`本机未检测到 ${activeCliBin()} 命令，请先安装后点击重新检测`, 'error');
+            return;
+        }
         if (!hasDetectedAvailableTerminal()) {
             void loadTerminals(true);
             return;
@@ -2498,6 +3352,7 @@ function initLauncher(): void {
     if (savedDir) projectDirInput.value = savedDir;
     renderRecentDirs();
     renderTerminalPills();
+    syncModelPickerTrigger();
     updateActionButtons();
 
     window.modelcatLauncher = {
@@ -2528,13 +3383,16 @@ function initLauncher(): void {
         onShow(): void {
             updateActionButtons();
             if (!isRemoteTarget()) {
-                void loadTerminals(false);
+                void loadTerminals(true, { silent: true });
                 void refreshEmbeddedProxyStatus();
             }
             if (isRemoteTarget() || projectDirInput.value.trim()) {
                 void refreshPreview({ preserveValid: true });
             }
             void window.modelcatConnections?.autoRefreshCatPlatformConnections?.();
+        },
+        onHide(): void {
+            closeModelPicker(false);
         },
     };
 }

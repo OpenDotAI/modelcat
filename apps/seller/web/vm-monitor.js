@@ -104,7 +104,7 @@
       if (monitorTime) monitorTime.textContent = s ? "最近采样 " + clock(s.stamp) : "";
       const monitorMessage = el("monitor-message");
       if (monitorMessage) {
-        monitorMessage.textContent = !s ? "等待工作区首次采样…" : !liveSample ? "采样已中断，图中显示最近记录。" : "";
+        monitorMessage.textContent = !s ? "等待首次采样…" : !liveSample ? "采样已中断，显示最近记录。" : "";
       }
       chart("cpu", ["cpu"], liveSample ? liveSample.cpu.toFixed(1) + "%" : "—", "工作区全部核心", 100);
       chart("mem", ["mem"], liveSample ? size(liveSample.mem) : "—", s ? "共 " + size(s.ram) : "", s?.ram || 1);
@@ -112,13 +112,13 @@
         "net",
         ["rx", "tx"],
         liveSample ? "↓ " + rate(liveSample.rx) + "　↑ " + rate(liveSample.tx) : "—",
-        "接收（实线） · 发送（虚线）"
+        "实线接收，虚线发送"
       );
       chart(
         "disk",
         ["rd", "wr"],
         liveSample ? "读 " + rate(liveSample.rd) + "　写 " + rate(liveSample.wr) : "—",
-        s ? "可用 " + size(s.free) + " / " + size(s.total) + " · 写入为虚线" : ""
+        s ? "可用 " + size(s.free) + " / " + size(s.total) + "，虚线表示写入" : ""
       );
     }
     function refresh() {
@@ -141,7 +141,7 @@
         const vmFree = el("vm-free");
         if (vmFree) vmFree.textContent = "";
         const monitorMessage = el("monitor-message");
-        if (monitorMessage) monitorMessage.textContent = "暂时无法读取工作区用量，正在重试。";
+        if (monitorMessage) monitorMessage.textContent = "无法读取用量，正在重试…";
       }).finally(() => {
         if (request === revision) timer = setTimeout(refresh, 5e3);
       });

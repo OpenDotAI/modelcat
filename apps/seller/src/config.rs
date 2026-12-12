@@ -52,7 +52,7 @@ impl Binding {
         let local = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
         ensure!(
             url.scheme() == "https" || (local && url.scheme() == "http"),
-            "remote gateway requires HTTPS"
+            "远程网关必须使用 HTTPS"
         );
         ensure!(
             url.username().is_empty()
@@ -60,17 +60,17 @@ impl Binding {
                 && url.query().is_none()
                 && url.fragment().is_none()
                 && url.path() == "/",
-            "gateway URL must be an origin"
+            "请只填写网关协议和主机地址"
         );
         ensure!(
             !self.node_id.is_empty() && !self.node_secret.is_empty(),
-            "node identity required"
+            "缺少节点身份配置"
         );
         let _ =
             asale_client_core::security::QuotaVerifier::from_pubkey_b64(&self.gateway_public_key)?;
         ensure!(
             matches!(self.currency.as_str(), "USD" | "USDT"),
-            "unsupported currency"
+            "不支持的结算币种"
         );
         Ok(())
     }
@@ -100,21 +100,21 @@ impl Offer {
     pub fn validate(&self) -> Result<()> {
         ensure!(
             !self.model.is_empty() && self.model.len() <= 128 && !self.upstream_model.is_empty(),
-            "model required"
+            "缺少模型名称"
         );
         ensure!(
             matches!(
                 self.provider.as_str(),
                 "claude" | "codex" | "gemini" | "custom" | "kiro"
             ),
-            "unsupported provider"
+            "不支持的模型提供商"
         );
         ensure!(
             matches!(
                 self.wire.as_str(),
                 "" | "responses" | "chat_completions" | "gemini" | "messages"
             ),
-            "unsupported wire protocol"
+            "不支持的协议类型"
         );
         ensure!(
             matches!(
@@ -128,7 +128,7 @@ impl Offer {
                     | "custom_url"
                     | "ollama"
             ),
-            "unsupported source_kind"
+            "不支持的来源类型"
         );
         for price in [&self.input_price_per_m, &self.output_price_per_m] {
             let parts: Vec<_> = price.split('.').collect();
@@ -139,10 +139,10 @@ impl Offer {
                         .iter()
                         .all(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()))
                     && parts.get(1).is_none_or(|s| s.len() <= 6),
-                "price must be a decimal with at most 6 places"
+                "价格须为最多 6 位小数的非负数"
             );
             let value: f64 = price.parse()?;
-            ensure!((0.0..=1000.0).contains(&value), "price exceeds limit");
+            ensure!((0.0..=1000.0).contains(&value), "价格超出允许范围");
         }
         Ok(())
     }
@@ -278,17 +278,17 @@ impl Config {
     pub fn validate(&self) -> Result<()> {
         ensure!(
             (1..=32).contains(&self.concurrency),
-            "concurrency must be 1..32"
+            "并发数须为 1–32"
         );
-        ensure!(self.offers.len() <= 128, "too many offers");
+        ensure!(self.offers.len() <= 128, "报价数量不能超过 128 个");
         let mut seen = std::collections::HashSet::new();
         for o in &self.offers {
             o.validate()?;
-            ensure!(seen.insert(o.model.clone()), "duplicate public model");
+            ensure!(seen.insert(o.model.clone()), "存在重复的公开模型名称");
         }
         ensure!(
             self.proxy_mode != ProxyMode::Global || self.dedicated_proxy().is_some(),
-            "workspace-wide proxy mode requires an explicit proxy address"
+            "全局代理模式需要填写代理地址"
         );
         if !matches!(self.upstream_proxy.as_str(), "auto" | "off") {
             asale_client_core::http::validate(&self.upstream_proxy).map_err(anyhow::Error::msg)?;
@@ -297,27 +297,27 @@ impl Config {
             crate::cat_relay::validate_gateway_url(&self.cat_relay.gateway_url)
                 .map_err(anyhow::Error::msg)?;
         }
-        ensure!(self.warmup.hours.len() <= 24, "too many warmup hours");
+        ensure!(self.warmup.hours.len() <= 24, "预热时段数量不能超过 24 个");
         ensure!(
             self.warmup.hours.iter().all(|&h| h <= 23),
-            "warmup hours must be 0..=23"
+            "预热时段须为 0–23"
         );
         ensure!(
             (10..=100).contains(&self.quota_guard.max_5h_used_percent),
-            "quota_guard.max_5h_used_percent must be 10..=100"
+            "5 小时用量上限须为 10–100%"
         );
         ensure!(
             (10..=100).contains(&self.quota_guard.max_7d_used_percent),
-            "quota_guard.max_7d_used_percent must be 10..=100"
+            "7 天用量上限须为 10–100%"
         );
         ensure!(
             self.quota_guard.monthly_subscription_usd.is_finite()
                 && (0.0..=10000.0).contains(&self.quota_guard.monthly_subscription_usd),
-            "quota_guard.monthly_subscription_usd must be 0..=10000"
+            "月订阅费用须为 0–10000"
         );
         ensure!(
             self.quota_guard.daily_max_tokens <= MAX_DAILY_MARKET_TOKENS,
-            "quota_guard.daily_max_tokens must be 0..=100000000000"
+            "每日 Token 上限超出允许范围"
         );
         Ok(())
     }

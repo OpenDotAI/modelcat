@@ -1208,7 +1208,7 @@ fn sanitize_tar_rel_path(path: &Path) -> Result<PathBuf> {
             Component::Normal(seg) => clean.push(seg),
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                bail!("更新包包含非法路径穿越：{}", path.display());
+                bail!("更新包包含不安全的文件路径：{}", path.display());
             }
         }
     }
@@ -1301,7 +1301,7 @@ fn resolve_within_boundary(boundary_root: &Path, start_rel: &Path) -> Result<Pat
         match fs::symlink_metadata(&candidate) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 hops += 1;
-                ensure!(hops <= MAX_SYMLINK_HOPS, "更新包包含循环或过深的符号链接");
+                ensure!(hops <= MAX_SYMLINK_HOPS, "更新包包含无效的符号链接");
                 let target = fs::read_link(&candidate).context("读取符号链接目标失败")?;
                 ensure!(
                     !target.is_absolute(),
@@ -1488,7 +1488,7 @@ fn safe_extract_targz_from_reader_with_limit<R: Read>(
                 bail!("更新包包含不被允许的硬链接条目");
             }
             other => {
-                bail!("更新包包含不被允许的文件类型：{other:?}");
+                bail!("更新包包含不支持的文件类型：{other:?}");
             }
         }
     }
@@ -1544,20 +1544,20 @@ pub fn validate_macos_app_bundle(staged_app: &Path, verify_codesign: bool) -> Re
         .context("更新包中缺少 ModelCat.app/Contents/Info.plist")?;
     ensure!(
         plist_meta.is_file() && !plist_meta.file_type().is_symlink(),
-        "更新包中的 Info.plist 文件无效"
+        "更新包中的应用配置无效"
     );
-    let plist_text = fs::read_to_string(&plist_path).context("无法读取更新包中的 Info.plist")?;
+    let plist_text = fs::read_to_string(&plist_path).context("无法读取更新包中的应用配置")?;
     let cf_exec = extract_plist_string_value(&plist_text, "CFBundleExecutable")
-        .context("更新包 Info.plist 缺少 CFBundleExecutable")?;
+        .context("更新包中的应用配置缺少可执行程序信息")?;
     ensure!(
         cf_exec == "modelcat",
-        "更新包 Info.plist 的 CFBundleExecutable 不合法：{cf_exec:?}"
+        "更新包中的应用配置无效"
     );
     let cf_id = extract_plist_string_value(&plist_text, "CFBundleIdentifier")
-        .context("更新包 Info.plist 缺少 CFBundleIdentifier")?;
+        .context("更新包中的应用配置缺少应用标识")?;
     ensure!(
         !cf_id.is_empty(),
-        "更新包 Info.plist 的 CFBundleIdentifier 为空"
+        "更新包中的应用配置无效"
     );
 
     let staged_bin = staged_app.join("Contents/MacOS/modelcat");
@@ -1622,7 +1622,7 @@ pub fn atomic_swap_with_rollback(target_path: &Path, staged_path: &Path, is_dir:
         fsync_dir(parent);
         if let Err(restore_err) = restore_res {
             bail!(
-                "替换更新失败（{swap_err}），且恢复备份失败（{restore_err}）；备份仍保留在 {}",
+                "安装更新失败（{swap_err}），且恢复原版本失败（{restore_err}）；备份仍保留在 {}",
                 backup_path.display()
             );
         }

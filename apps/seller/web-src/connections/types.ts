@@ -84,17 +84,33 @@ export interface AntigravityMeta {
   project?: string;
   tier?: string;
   expires_at?: number;
+  quota_updated_at?: number | null;
+  remaining_fraction?: Record<string, number> | null;
+  model_resets?: Record<string, number> | null;
+}
+
+export interface QuotaWindowSnapshot {
+  primary_used_percent?: number | null;
+  primary_reset_at?: number | null;
+  secondary_used_percent?: number | null;
+  secondary_reset_at?: number | null;
+  observed_at?: number | null;
 }
 
 export interface ClaudeMeta {
   email?: string;
   org_id?: string;
+  tier?: string;
+  plan?: string;
   expires_at?: number;
 }
 
 export interface ExtendedConnectionModel extends ConnectionModel {
   online?: boolean;
   invoke_model?: string;
+  route_scope?: string | null;
+  bare_model?: string | null;
+  auto_model?: string | null;
 }
 
 export interface ExtendedConnectionItem extends ConnectionItem {
@@ -111,6 +127,7 @@ export interface ExtendedConnectionItem extends ConnectionItem {
   pool_health?: PoolHealth | null;
   antigravity_meta?: AntigravityMeta | null;
   claude_meta?: ClaudeMeta | null;
+  quota_snapshot?: QuotaWindowSnapshot | null;
   models?: ExtendedConnectionModel[];
 }
 
@@ -193,6 +210,36 @@ export interface ProtocolInfo {
   badge: string;
   tone: string;
   icon: string;
+}
+
+export type ProviderBrandKey = 'openai' | 'anthropic' | 'google' | 'cat' | 'local' | 'custom';
+
+export interface ProviderBrandInfo {
+  key: ProviderBrandKey;
+  glyph: string;
+  label: string;
+}
+
+export type QuotaChipTone = 'ok' | 'warn' | 'danger';
+
+export interface QuotaChipInfo {
+  id: string;
+  label: string;
+  pct: number;
+  valueText: string;
+  tone: QuotaChipTone;
+  tooltip: string;
+  resetLabel: string;
+  compactResetLabel: string;
+  resetClockLabel: string;
+}
+
+export type TierBadgeTone = 'ultra' | 'pro' | 'free' | 'neutral';
+
+export interface TierBadgeInfo {
+  text: string;
+  title: string;
+  tone: TierBadgeTone;
 }
 
 export interface ConnectionScopeInfo {
@@ -348,9 +395,10 @@ export interface DebugTarget extends Partial<ModelChoice> {
   id: string;
 }
 
-export interface LocalEndpointInfo {
-  label: string;
-  url: string;
+export interface LocalClientGuide {
+  clientName: string;
+  baseUrl: string;
+  modelId: string;
 }
 
 export interface CatRelayConfigChangeDetail {

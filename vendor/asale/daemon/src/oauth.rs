@@ -64,10 +64,20 @@ pub fn gemini_client_secret() -> String {
 
 /// Use separate configuration from the retired Gemini CLI OAuth application.
 pub fn antigravity_client_id() -> String {
-    env_or("ASALE_OAUTH_CLIENT_ID_ANTIGRAVITY", option_env!("ASALE_OAUTH_CLIENT_ID_ANTIGRAVITY").unwrap_or("1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"))
+    env_or(
+        "ASALE_OAUTH_CLIENT_ID_ANTIGRAVITY",
+        option_env!("ASALE_OAUTH_CLIENT_ID_ANTIGRAVITY")
+            .filter(|s| !s.is_empty())
+            .unwrap_or("1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"),
+    )
 }
 pub fn antigravity_client_secret() -> String {
-    env_or("ASALE_OAUTH_CLIENT_SECRET_ANTIGRAVITY", option_env!("ASALE_OAUTH_CLIENT_SECRET_ANTIGRAVITY").unwrap_or(""))
+    env_or(
+        "ASALE_OAUTH_CLIENT_SECRET_ANTIGRAVITY",
+        option_env!("ASALE_OAUTH_CLIENT_SECRET_ANTIGRAVITY")
+            .filter(|s| !s.is_empty())
+            .unwrap_or(""),
+    )
 }
 
 /// A provider asale knows, whose client credentials this build was not given.
@@ -275,6 +285,16 @@ pub struct AuthCode {
     pub state: String,
 }
 
+const CALLBACK_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Start a localhost callback listener and return the authorize URL to open.
 /// The returned future resolves once the browser redirects back with a code.
 pub async fn begin(p: &OAuthProvider) -> anyhow::Result<(String, AuthCodeFuture)> {
@@ -327,7 +347,7 @@ pub async fn begin(p: &OAuthProvider) -> anyhow::Result<(String, AuthCodeFuture)
     // until a request actually carries a code — a browser will happily spend
     // the first connection on a favicon or a probe, and taking that one as
     // "the callback" would fail the login with an empty code.
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         loop {
             let accepted = match &listener_v6 {
@@ -339,7 +359,10 @@ pub async fn begin(p: &OAuthProvider) -> anyhow::Result<(String, AuthCodeFuture)
             };
             let Ok((mut sock, _)) = accepted else { break };
             let mut buf = [0u8; 4096];
-            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let n = match tokio::time::timeout(CALLBACK_IO_TIMEOUT, sock.read(&mut buf)).await {
+                Ok(Ok(n)) => n,
+                _ => continue,
+            };
             let req = String::from_utf8_lossy(&buf[..n]);
             let code = extract_query(&req, "code");
             // The provider can redirect back with `?error=access_denied` when the
@@ -353,7 +376,11 @@ pub async fn begin(p: &OAuthProvider) -> anyhow::Result<(String, AuthCodeFuture)
             // one-shot sender the real one is about to need (C7).
             let echoed_state = extract_query(&req, "state");
             if (code.is_empty() && !denied) || echoed_state != expected_state {
-                let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
+                let _ = tokio::time::timeout(
+                    CALLBACK_IO_TIMEOUT,
+                    sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"),
+                )
+                .await;
                 continue;
             }
             let lang = pick_lang(&req);
@@ -362,7 +389,7 @@ pub async fn begin(p: &OAuthProvider) -> anyhow::Result<(String, AuthCodeFuture)
             } else {
                 landing_page(&AUTHORIZE_OK, lang, true)
             };
-            write_page(&mut sock, &body).await;
+            let _ = tokio::time::timeout(CALLBACK_IO_TIMEOUT, write_page(&mut sock, &body)).await;
             if let Some(sender) = tx.lock().unwrap().take() {
                 let _ = sender.send((code, echoed_state));
             }
@@ -372,7 +399,14 @@ pub async fn begin(p: &OAuthProvider) -> anyhow::Result<(String, AuthCodeFuture)
 
     Ok((
         url,
-        AuthCodeFuture { rx, redirect_uri: redirect2, verifier, submitter: CodeSubmitter(tx2, state2.clone()), state: state2 },
+        AuthCodeFuture {
+            rx,
+            redirect_uri: redirect2,
+            verifier,
+            submitter: CodeSubmitter(tx2, state2.clone()),
+            state: state2,
+            _listener_guard: Some(AbortOnDrop(handle.abort_handle())),
+        },
     ))
 }
 
@@ -383,6 +417,7 @@ pub struct AuthCodeFuture {
     verifier: String,
     state: String,
     submitter: CodeSubmitter,
+    _listener_guard: Option<AbortOnDrop>,
 }
 
 impl AuthCodeFuture {
@@ -420,6 +455,7 @@ impl AuthCodeFuture {
 pub struct PlatformCallback {
     pub redirect_uri: String,
     rx: oneshot::Receiver<(String, String)>,
+    _listener_guard: AbortOnDrop,
 }
 
 /// Bind a loopback listener on a random port and return the callback handle.
@@ -430,11 +466,14 @@ pub async fn begin_platform_loopback() -> anyhow::Result<PlatformCallback> {
     let (tx, rx) = oneshot::channel::<(String, String)>();
     let tx = Arc::new(std::sync::Mutex::new(Some(tx)));
 
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         if let Ok((mut sock, _)) = listener.accept().await {
             use tokio::io::AsyncReadExt;
             let mut buf = [0u8; 8192];
-            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let n = match tokio::time::timeout(CALLBACK_IO_TIMEOUT, sock.read(&mut buf)).await {
+                Ok(Ok(n)) => n,
+                _ => return,
+            };
             let req = String::from_utf8_lossy(&buf[..n]);
             let code = extract_query(&req, "code");
             let state = extract_query(&req, "state");
@@ -444,14 +483,18 @@ pub async fn begin_platform_loopback() -> anyhow::Result<PlatformCallback> {
             } else {
                 landing_page(&LOGIN_OK, lang, true)
             };
-            write_page(&mut sock, &body).await;
+            let _ = tokio::time::timeout(CALLBACK_IO_TIMEOUT, write_page(&mut sock, &body)).await;
             if let Some(sender) = tx.lock().unwrap().take() {
                 let _ = sender.send((code, state));
             }
         }
     });
 
-    Ok(PlatformCallback { redirect_uri, rx })
+    Ok(PlatformCallback {
+        redirect_uri,
+        rx,
+        _listener_guard: AbortOnDrop(handle.abort_handle()),
+    })
 }
 
 impl PlatformCallback {
@@ -828,6 +871,50 @@ mod tests {
         assert!(url.contains("code_challenge_method=S256"));
     }
 
+    #[test]
+    fn antigravity_credentials_honor_non_empty_env_and_ignore_empty_env() {
+        struct EnvGuard(&'static str, Option<String>);
+        impl EnvGuard {
+            fn save(key: &'static str) -> Self {
+                Self(key, std::env::var(key).ok())
+            }
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.1 {
+                    Some(v) => std::env::set_var(self.0, v),
+                    None => std::env::remove_var(self.0),
+                }
+            }
+        }
+
+        let _lock = crate::codex_catalog::HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _id_guard = EnvGuard::save("ASALE_OAUTH_CLIENT_ID_ANTIGRAVITY");
+        let _secret_guard = EnvGuard::save("ASALE_OAUTH_CLIENT_SECRET_ANTIGRAVITY");
+
+        let expected_default_id = option_env!("ASALE_OAUTH_CLIENT_ID_ANTIGRAVITY")
+            .filter(|s| !s.is_empty())
+            .unwrap_or("1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com");
+        let expected_default_secret = option_env!("ASALE_OAUTH_CLIENT_SECRET_ANTIGRAVITY")
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
+
+        std::env::remove_var("ASALE_OAUTH_CLIENT_ID_ANTIGRAVITY");
+        std::env::remove_var("ASALE_OAUTH_CLIENT_SECRET_ANTIGRAVITY");
+        assert_eq!(antigravity_client_id(), expected_default_id);
+        assert_eq!(antigravity_client_secret(), expected_default_secret);
+
+        std::env::set_var("ASALE_OAUTH_CLIENT_ID_ANTIGRAVITY", "");
+        std::env::set_var("ASALE_OAUTH_CLIENT_SECRET_ANTIGRAVITY", "");
+        assert_eq!(antigravity_client_id(), expected_default_id);
+        assert_eq!(antigravity_client_secret(), expected_default_secret);
+
+        std::env::set_var("ASALE_OAUTH_CLIENT_ID_ANTIGRAVITY", "test-antigravity-client-id");
+        std::env::set_var("ASALE_OAUTH_CLIENT_SECRET_ANTIGRAVITY", "test-antigravity-client-secret");
+        assert_eq!(antigravity_client_id(), "test-antigravity-client-id");
+        assert_eq!(antigravity_client_secret(), "test-antigravity-client-secret");
+    }
+
     /// The two halves of "why can this flow not start" must not drift: whenever
     /// `provider_unconfigured` claims a name is merely missing credentials,
     /// `provider` has to be the one refusing it, and a name that is not a
@@ -887,6 +974,7 @@ mod tests {
                 state: state.into(),
                 // Unused here: these cases drive the callback half directly.
                 submitter: CodeSubmitter(Arc::new(std::sync::Mutex::new(None)), state.into()),
+                _listener_guard: None,
             };
             (tx, fut)
         };
@@ -1002,6 +1090,37 @@ mod tests {
         assert!(submitter.submit("pasted-code".into()));
         assert!(!submitter.submit("second-try".into()), "a finished flow accepts nothing more");
         assert_eq!(fut.wait().await.unwrap().code, "pasted-code");
+    }
+
+    #[tokio::test]
+    async fn dropping_auth_code_future_releases_pinned_loopback_port() {
+        // Reserve a free ephemeral port, drop the probe listener, then pin an OAuthProvider to it.
+        let probe = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let mut p = provider("claude").unwrap();
+        p.redirect_port = Some(port);
+
+        let (_url, fut) = begin(&p).await.unwrap();
+        assert!(
+            tokio::net::TcpListener::bind(("127.0.0.1", port)).await.is_err(),
+            "pinned port should be busy while flow is active"
+        );
+
+        // Simulate timeout/cancellation by dropping the future.
+        drop(fut);
+
+        // Yield briefly so Tokio cancels the aborted listener task and closes its socket.
+        let mut rebound = false;
+        for _ in 0..20 {
+            if tokio::net::TcpListener::bind(("127.0.0.1", port)).await.is_ok() {
+                rebound = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(rebound, "pinned port must be released immediately after AuthCodeFuture drop");
     }
 }
 

@@ -1,5 +1,6 @@
 // Pure helpers, constants, formatters, predicates, and stream parser for Connections.
 
+import type { ModelChoice } from '../types';
 import type {
   ApiError,
   CatAccountSummary,
@@ -8,15 +9,20 @@ import type {
   EgressMode,
   ExtendedConnectionItem,
   ExtendedConnectionModel,
+  LocalClientGuide,
   NetworkPolicy,
   OfficialApiPreset,
   OfficialApiProvider,
   PickerGroup,
   PoolHealthInfo,
   ProtocolInfo,
+  ProviderBrandInfo,
   ProxyChipInfo,
+  QuotaChipInfo,
+  QuotaChipTone,
   SourceFilter,
   TestStatusMeta,
+  TierBadgeInfo,
   ToolbarActionMeta,
   TrialPayload,
   TrialTiming,
@@ -47,18 +53,26 @@ export const CAT_REGION_LABELS: Readonly<Record<string, string>> = {
 };
 
 export const EGRESS_MODE_DESCRIPTIONS: Readonly<Record<string, string>> = {
-  cat_relay: '经 CAT 平台按区域锁定加密出口，不依赖本机代理 / VPN',
-  dedicated_proxy: '为当前账号绑定专属代理地址（如独立住宅 IP 或本地代理端口），绝不读取系统代理',
-  inherit_workspace: '自动跟随「设置」中的全局代理或本机系统代理；未开启代理时自动直连（适合海外合规区或已开本机代理）',
-  direct: '跳过全局工作区代理与系统代理，此账号始终直连上游接口（适合海外节点或无需代理的端点）',
+  cat_relay: '使用所选区域的固定出口，无需本机代理。',
+  dedicated_proxy: '为此来源单独设置代理地址，不使用系统代理。',
+  inherit_workspace: '跟随「设置」中的默认代理；未设置时直接连接。',
+  direct: '不使用任何代理，直接连接模型服务。',
 };
 
 export const TOOLBAR_ACTION_META: Readonly<Record<SourceFilter, ToolbarActionMeta>> = {
-  all: { label: '添加连接', icon: 'plus', category: 'picker' },
+  all: { label: '添加来源', icon: 'plus', category: 'picker' },
   cat_platform: { label: '添加 CAT 平台', icon: 'plus', category: 'cat_platform' },
   subscription: { label: '添加订阅账号', icon: 'plus', category: 'picker:oauth' },
   api_key: { label: '添加 API Key', icon: 'plus', category: 'picker:api_key' },
   local: { label: '添加本地模型', icon: 'plus', category: 'ollama' },
+};
+
+export const SOURCE_FILTER_LABELS: Readonly<Record<SourceFilter, string>> = {
+  all: '全部来源',
+  cat_platform: 'CAT 平台',
+  subscription: '订阅账号',
+  api_key: 'API Key',
+  local: '本地模型',
 };
 
 export const OFFICIAL_API_PRESETS: Readonly<Record<OfficialApiProvider, OfficialApiPreset>> = {
@@ -69,7 +83,7 @@ export const OFFICIAL_API_PRESETS: Readonly<Record<OfficialApiProvider, Official
     base: 'https://api.openai.com/v1',
     defaultLabel: 'OpenAI 官方 API',
     keyPlaceholder: 'sk-...',
-    hint: 'OpenAI 官方 Responses 端点（https://api.openai.com/v1），接入后支持本机自用与本人私有桥接。',
+    hint: 'OpenAI 官方 Responses 端点（https://api.openai.com/v1），可在本机调用或映射到 CAT。',
   },
   anthropic: {
     provider: 'anthropic',
@@ -78,7 +92,7 @@ export const OFFICIAL_API_PRESETS: Readonly<Record<OfficialApiProvider, Official
     base: 'https://api.anthropic.com/v1',
     defaultLabel: 'Anthropic 官方 API',
     keyPlaceholder: 'sk-ant-...',
-    hint: 'Anthropic 官方 Messages 端点（https://api.anthropic.com/v1），接入后支持本机自用与本人私有桥接。',
+    hint: 'Anthropic 官方 Messages 端点（https://api.anthropic.com/v1），可在本机调用或映射到 CAT。',
   },
   gemini: {
     provider: 'gemini',
@@ -87,7 +101,7 @@ export const OFFICIAL_API_PRESETS: Readonly<Record<OfficialApiProvider, Official
     base: 'https://generativelanguage.googleapis.com',
     defaultLabel: 'Gemini 官方 API',
     keyPlaceholder: 'AIza...',
-    hint: 'Google Gemini 官方端点（https://generativelanguage.googleapis.com），接入后支持本机自用与本人私有桥接。',
+    hint: 'Google Gemini 官方端点（https://generativelanguage.googleapis.com），可在本机调用或映射到 CAT。',
   },
 };
 
@@ -95,12 +109,35 @@ export const OFFICIAL_API_DEFAULT_LABELS: ReadonlySet<string> = new Set(
   Object.values(OFFICIAL_API_PRESETS).map((p) => p.defaultLabel)
 );
 
-export const VALID_EGRESS_MODES: readonly EgressMode[] = [
-  'cat_relay',
-  'dedicated_proxy',
-  'inherit_workspace',
-  'direct',
-];
+export function matchOfficialApiPreset(
+  base: string | null | undefined,
+  protocol?: string | null
+): OfficialApiPreset | null {
+  const normalized = String(base || '').trim().replace(/\/+$/, '').toLowerCase();
+  if (!normalized) {
+    return protocol === 'gemini_api_key' ? OFFICIAL_API_PRESETS.gemini : null;
+  }
+  try {
+    const parsed = new URL(normalized);
+    const host = parsed.hostname.toLowerCase();
+    const path = parsed.pathname.replace(/\/+$/, '').toLowerCase();
+    if (
+      host === 'generativelanguage.googleapis.com' &&
+      (path === '' || path === '/v1' || path === '/v1beta')
+    ) {
+      return OFFICIAL_API_PRESETS.gemini;
+    }
+    if (host === 'api.openai.com' && (path === '' || path === '/v1')) {
+      return OFFICIAL_API_PRESETS.openai;
+    }
+    if (host === 'api.anthropic.com' && (path === '' || path === '/v1')) {
+      return OFFICIAL_API_PRESETS.anthropic;
+    }
+  } catch {
+    // ignore malformed URL
+  }
+  return null;
+}
 
 export function isAntigravity(c: ExtendedConnectionItem | null | undefined): boolean {
   return c?.protocol === 'antigravity';
@@ -132,6 +169,492 @@ export function isSubscription(c: ExtendedConnectionItem | null | undefined): bo
 
 export function isApiKey(c: ExtendedConnectionItem | null | undefined): boolean {
   return !isCatPlatform(c) && !isSubscription(c) && !isLocalOllama(c);
+}
+
+export function sourceFilterForConnection(
+  c: ExtendedConnectionItem | null | undefined
+): Exclude<SourceFilter, 'all'> {
+  if (isCatPlatform(c)) return 'cat_platform';
+  if (isSubscription(c)) return 'subscription';
+  if (isLocalOllama(c)) return 'local';
+  return 'api_key';
+}
+
+function isValidScopeSegment(seg: string): boolean {
+  return (
+    Boolean(seg) &&
+    seg.length <= 64 &&
+    seg !== '.' &&
+    seg !== '..' &&
+    !seg.includes('..') &&
+    /^[A-Za-z0-9._-]+$/.test(seg)
+  );
+}
+
+function isValidCatScopeSlug(seg: string): boolean {
+  return (
+    isValidScopeSegment(seg) &&
+    !['my', 'cat', 'pin', 'pool', 'connection', 'models', 'v1', 'v1beta', 'r'].includes(seg)
+  );
+}
+
+export function isValidRouteScopePrefix(prefix: string): boolean {
+  const clean = String(prefix || '').trim();
+  if (clean === '/r/my' || clean === '/r/cat') return true;
+  if (clean.startsWith('/r/pin/')) {
+    const slug = clean.slice('/r/pin/'.length);
+    return !slug.includes('/') && isValidScopeSegment(slug);
+  }
+  if (clean.startsWith('/r/cat/')) {
+    const rest = clean.slice('/r/cat/'.length);
+    if (rest.endsWith('/my')) {
+      const slug = rest.slice(0, -3);
+      return !slug.includes('/') && isValidCatScopeSlug(slug);
+    }
+    return !rest.includes('/') && isValidCatScopeSlug(rest);
+  }
+  return false;
+}
+
+function isValidBareModel(bare: string): boolean {
+  const clean = String(bare || '').trim();
+  return (
+    Boolean(clean) &&
+    clean !== '.' &&
+    clean !== '..' &&
+    !clean.startsWith('/') &&
+    !clean.split('/').some((seg) => !seg || seg === '.' || seg === '..')
+  );
+}
+
+function hasReservedScopedPrefix(value: string): boolean {
+  return (
+    value.startsWith('pin/') ||
+    value.startsWith('my/') ||
+    value.startsWith('cat/') ||
+    value.startsWith('pool/') ||
+    value.startsWith('connection/')
+  );
+}
+
+function parseScopedRouteFromAlias(
+  cliModel: string,
+  protocol: string,
+  catSource: string,
+  rawName: string
+): { scopePrefix: string; bareModel: string } | null {
+  const value = String(cliModel || '').trim();
+  if (!value) return null;
+  if (value.startsWith('pin/')) {
+    const rest = value.slice(4);
+    const slash = rest.indexOf('/');
+    if (slash > 0) {
+      const slug = rest.slice(0, slash);
+      const bare = rest.slice(slash + 1);
+      if (isValidScopeSegment(slug) && isValidBareModel(bare) && !hasReservedScopedPrefix(bare)) {
+        return { scopePrefix: '/r/pin/' + slug, bareModel: bare };
+      }
+    }
+    return null;
+  }
+  if (protocol === 'cat_platform' && catSource === 'self_free') {
+    if (value.startsWith('my/')) {
+      const bare = value.slice(3);
+      if (isValidBareModel(bare) && !hasReservedScopedPrefix(bare)) {
+        return { scopePrefix: '/r/my', bareModel: bare };
+      }
+    } else if (value.startsWith('cat/')) {
+      const rest = value.slice(4);
+      const marker = rest.indexOf('/my/');
+      if (marker > 0) {
+        const slug = rest.slice(0, marker);
+        const bare = rest.slice(marker + 4);
+        if (isValidCatScopeSlug(slug) && isValidBareModel(bare) && !hasReservedScopedPrefix(bare)) {
+          return { scopePrefix: '/r/cat/' + slug + '/my', bareModel: bare };
+        }
+      }
+    }
+    return null;
+  }
+  if (protocol === 'cat_platform' && value.startsWith('cat/')) {
+    const expectedBare = String(rawName || '').trim().replace(/^models\//, '');
+    if (expectedBare && value === 'cat/' + expectedBare && isValidBareModel(expectedBare)) {
+      return { scopePrefix: '/r/cat', bareModel: expectedBare };
+    }
+    if (expectedBare && value.endsWith('/' + expectedBare)) {
+      const slug = value.slice(4, value.length - expectedBare.length - 1);
+      if (!slug.includes('/') && isValidCatScopeSlug(slug) && isValidBareModel(expectedBare)) {
+        return { scopePrefix: '/r/cat/' + slug, bareModel: expectedBare };
+      }
+    }
+    const rest = value.slice(4);
+    if (isValidBareModel(rest) && !hasReservedScopedPrefix(rest)) {
+      return { scopePrefix: '/r/cat', bareModel: rest };
+    }
+  }
+  return null;
+}
+
+export function stripModelRoutePrefixes(raw: string): string {
+  let clean = String(raw || '').trim();
+  if (clean.startsWith('connection/')) {
+    const rest = clean.slice('connection/'.length);
+    const slash = rest.indexOf('/');
+    if (slash > 0) clean = rest.slice(slash + 1);
+  }
+  if (clean.startsWith('pin/')) {
+    const rest = clean.slice('pin/'.length);
+    const slash = rest.indexOf('/');
+    if (slash > 0) clean = rest.slice(slash + 1);
+  }
+  if (clean.startsWith('cat/')) {
+    const rest = clean.slice('cat/'.length);
+    const myMarker = rest.indexOf('/my/');
+    if (myMarker > 0) {
+      clean = rest.slice(myMarker + 4);
+    } else {
+      const slash = rest.indexOf('/');
+      clean = slash > 0 ? rest.slice(slash + 1) : rest;
+    }
+  }
+  clean = clean.replace(/^(?:my|pool|models)\//i, '');
+  return clean.trim();
+}
+
+export function isNonChatUtilityModel(rawModelId: string): boolean {
+  const lower = stripModelRoutePrefixes(rawModelId).toLowerCase();
+  if (!lower) return false;
+  if (lower.startsWith('tab_')) return true;
+  if (lower.includes('nano-banana')) return true;
+  if (
+    lower.endsWith('-image') ||
+    lower.includes('-image-') ||
+    lower.startsWith('imagen-') ||
+    lower === 'imagen' ||
+    lower.startsWith('dall-e') ||
+    lower.startsWith('veo-') ||
+    lower.startsWith('sora-')
+  ) {
+    return true;
+  }
+  if (
+    lower.includes('-tts') ||
+    lower.startsWith('tts-') ||
+    lower.includes('-audio') ||
+    lower.includes('-realtime') ||
+    lower.includes('whisper') ||
+    lower.includes('embedding') ||
+    lower.includes('moderation')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+interface ModelRankInfo {
+  family: 'gemini' | 'claude' | 'gpt' | 'openai_o' | 'other';
+  version: number;
+  genRank: number;
+  tierRank: number;
+  effortRank: number;
+}
+
+function parseVersionNumber(majorStr: string, minorStr?: string): number {
+  const major = Number.parseInt(majorStr, 10);
+  if (!Number.isFinite(major)) return 0;
+  if (!minorStr) return major;
+  const minor = Number.parseInt(minorStr, 10);
+  if (!Number.isFinite(minor)) return major;
+  return minorStr.length >= 2 ? major + minor / 100 : major + minor / 10;
+}
+
+function computeModelRankInfo(rawName: string): ModelRankInfo {
+  const s = stripModelRoutePrefixes(rawName).toLowerCase();
+  let family: ModelRankInfo['family'] = 'other';
+  let version = 0;
+  let genRank = 0;
+
+  const geminiMatch = s.match(/(?:^|[-/])gemini-(\d+)(?:[.-](\d{1,2})(?![0-9]))?/);
+  const claudeMatch = s.match(
+    /(?:^|[-/])claude-(?:(?:opus|sonnet|haiku)-)?(\d+)(?:[.-](\d{1,2})(?![0-9]))?/
+  );
+  const gptMatch = s.match(/(?:^|[-/])gpt-(\d+)(?:[.-](\d{1,2})(?![0-9]))?/);
+  const oMatch = s.match(/(?:^|[-/])o(\d+)(?:[.-](\d{1,2})(?![0-9]))?(?:-|$)/);
+
+  if (claudeMatch) {
+    family = 'claude';
+    version = parseVersionNumber(claudeMatch[1], claudeMatch[2]);
+    genRank =
+      version >= 5
+        ? 4.5 + (version - 5) * 0.2
+        : version >= 4.5
+          ? 3.8 + (version - 4.5) * 0.4
+          : version >= 4
+            ? 3.2
+            : version >= 3.7
+              ? 2.4
+              : version >= 3.5
+                ? 2.0
+                : 1.2;
+  } else if (geminiMatch) {
+    family = 'gemini';
+    version = parseVersionNumber(geminiMatch[1], geminiMatch[2]);
+    genRank =
+      version >= 4
+        ? 4.5 + (version - 4) * 0.2
+        : version >= 3.5
+          ? 3.8
+          : version >= 3
+            ? 3.2 + (version - 3) * 0.5
+            : version >= 2.5
+              ? 2.2
+              : version >= 2
+                ? 1.5
+                : 0.8;
+  } else if (gptMatch) {
+    family = 'gpt';
+    version = parseVersionNumber(gptMatch[1], gptMatch[2]);
+    genRank =
+      version >= 6
+        ? 4.5 + (version - 6) * 0.2
+        : version >= 5.3
+          ? 3.8 + (version - 5.3) * 0.3
+          : version >= 5
+            ? 3.2 + (version - 5) * 0.4
+            : version >= 4.1
+              ? 2.4
+              : version >= 4
+                ? 1.8
+                : 1.0;
+  } else if (oMatch) {
+    family = 'openai_o';
+    version = parseVersionNumber(oMatch[1], oMatch[2]);
+    genRank = version >= 4 ? 3.5 : version >= 3 ? 2.8 : 1.8;
+  }
+
+  let tierRank = 20;
+  if (/(?:^|[-_])(lite|nano)(?:$|[-_])/.test(s)) {
+    tierRank = 2;
+  } else if (/(?:^|[-_])(mini|haiku)(?:$|[-_])/.test(s)) {
+    tierRank = 8;
+  } else if (/(?:^|[-_])flash(?:$|[-_])/.test(s)) {
+    tierRank = 10;
+  } else if (/(?:^|[-_])(opus|ultra)(?:$|[-_])/.test(s)) {
+    tierRank = 40;
+  } else if (/(?:^|[-_])(neon|pro|sonnet|codex|astra|luna|max)(?:$|[-_])/.test(s)) {
+    tierRank = 30;
+  }
+
+  let effortRank = 0;
+  if (/(?:^|[-_])(xhigh|max)(?:$|[-_])/.test(s)) {
+    effortRank = 5;
+  } else if (/(?:^|[-_])(high|thinking)(?:$|[-_])/.test(s)) {
+    effortRank = 4;
+  } else if (/(?:^|[-_])medium(?:$|[-_])/.test(s)) {
+    effortRank = 3;
+  } else if (/(?:^|[-_])low(?:$|[-_])/.test(s)) {
+    effortRank = 2;
+  } else if (/(?:^|[-_])minimal(?:$|[-_])/.test(s)) {
+    effortRank = 1;
+  }
+
+  return { family, version, genRank, tierRank, effortRank };
+}
+
+export function compareModelsByPriority(
+  aName: string,
+  aReleaseDate: string | undefined,
+  bName: string,
+  bReleaseDate: string | undefined
+): number {
+  const ad = String(aReleaseDate || '').trim();
+  const bd = String(bReleaseDate || '').trim();
+  const ra = computeModelRankInfo(aName);
+  const rb = computeModelRankInfo(bName);
+
+  if (ad && bd && ad !== bd) {
+    return bd.localeCompare(ad);
+  }
+  if (Boolean(ad) !== Boolean(bd)) {
+    const datedRank = ad ? ra : rb;
+    const undatedRank = ad ? rb : ra;
+    const undatedIsNewerFamilyVersion =
+      datedRank.family !== 'other' &&
+      undatedRank.family === datedRank.family &&
+      undatedRank.version > datedRank.version;
+    const undatedIsNewerGen = undatedRank.genRank > datedRank.genRank + 0.4;
+    if (undatedIsNewerFamilyVersion || undatedIsNewerGen) {
+      return ad ? 1 : -1;
+    }
+    return ad ? -1 : 1;
+  }
+
+  if (Math.abs(rb.genRank - ra.genRank) > 1e-6) {
+    return rb.genRank - ra.genRank;
+  }
+  if (rb.tierRank !== ra.tierRank) {
+    return rb.tierRank - ra.tierRank;
+  }
+  if (rb.effortRank !== ra.effortRank) {
+    return rb.effortRank - ra.effortRank;
+  }
+  return aName.localeCompare(bName, undefined, { sensitivity: 'base' });
+}
+
+export function compareModelsByReleaseDate(
+  aReleaseDate: string | undefined,
+  bReleaseDate: string | undefined,
+  aName: string,
+  bName: string
+): number {
+  return compareModelsByPriority(aName, aReleaseDate, bName, bReleaseDate);
+}
+
+export function resolveLocalClientGuide(
+  modelId: string,
+  choice: ModelChoice | undefined,
+  rawOrigin: string,
+  scopedRoutePrefixes: boolean,
+  fallbackClientId = ''
+): LocalClientGuide {
+  const cleanOrigin = String(rawOrigin || '').replace(/\/+$/, '');
+  if (!modelId) {
+    return {
+      clientName: '对应模型的原生客户端',
+      baseUrl: cleanOrigin + '/v1',
+      modelId: '',
+    };
+  }
+
+  const protocol = String(choice?.protocol || '').toLowerCase();
+  const wire = String(choice?.wire || '').toLowerCase();
+  const catSource = String(choice?.catSource || '').toLowerCase();
+
+  let scopedOrigin = cleanOrigin;
+  let clientModelId = String(choice?.cliModel || fallbackClientId || modelId).trim();
+
+  if (scopedRoutePrefixes) {
+    const serverScope = String(choice?.routeScope || '').trim();
+    const serverBare = String(choice?.bareModel || '').trim();
+    if (
+      serverScope &&
+      serverBare &&
+      isValidRouteScopePrefix(serverScope) &&
+      isValidBareModel(serverBare) &&
+      !hasReservedScopedPrefix(serverBare)
+    ) {
+      scopedOrigin = cleanOrigin + serverScope;
+      clientModelId = serverBare;
+    } else {
+      const parsed = parseScopedRouteFromAlias(
+        choice?.cliModel || fallbackClientId || '',
+        protocol,
+        catSource,
+        choice?.rawName || choice?.name || ''
+      );
+      if (parsed) {
+        scopedOrigin = cleanOrigin + parsed.scopePrefix;
+        clientModelId = parsed.bareModel;
+      }
+    }
+  }
+
+  if (protocol === 'ollama') {
+    return {
+      clientName: 'OpenAI 兼容接口',
+      baseUrl: scopedOrigin + '/v1',
+      modelId: clientModelId,
+    };
+  }
+
+  const bareLower = stripModelRoutePrefixes(
+    choice?.bareModel || choice?.rawName || choice?.name || clientModelId || modelId
+  ).toLowerCase();
+  const isCat = protocol === 'cat_platform';
+
+  const isGeminiFamily =
+    bareLower.startsWith('gemini') ||
+    bareLower.includes('gemini') ||
+    bareLower.startsWith('antigravity') ||
+    bareLower.startsWith('agy');
+  const isClaudeFamily = bareLower.startsWith('claude') || bareLower.includes('claude');
+  const isOpenAiFamily =
+    bareLower.startsWith('gpt') ||
+    bareLower.startsWith('o1') ||
+    bareLower.startsWith('o3') ||
+    bareLower.startsWith('o4') ||
+    bareLower.startsWith('codex') ||
+    bareLower.startsWith('chatgpt');
+
+  // 1. Model family FIRST, then cross-check protocol compatibility.
+  if (isGeminiFamily) {
+    if (protocol === 'chat_completions' || protocol === 'responses') {
+      return {
+        clientName: 'OpenAI 兼容接口',
+        baseUrl: scopedOrigin + '/v1',
+        modelId: clientModelId,
+      };
+    }
+    return {
+      clientName: 'Gemini CLI（Gemini 原生客户端）',
+      baseUrl: scopedOrigin,
+      modelId: clientModelId,
+    };
+  }
+
+  if (isClaudeFamily) {
+    if (protocol === 'antigravity' || protocol === 'gemini_api_key') {
+      return {
+        clientName: 'Gemini CLI（Gemini 原生客户端）',
+        baseUrl: scopedOrigin,
+        modelId: clientModelId,
+      };
+    }
+    if (protocol === 'chat_completions' || protocol === 'responses') {
+      return {
+        clientName: 'OpenAI 兼容接口',
+        baseUrl: scopedOrigin + '/v1',
+        modelId: clientModelId,
+      };
+    }
+    return {
+      clientName: 'Claude Code（Anthropic 原生客户端）',
+      baseUrl: scopedOrigin,
+      modelId: clientModelId,
+    };
+  }
+
+  if (isOpenAiFamily) {
+    const supportsResponses =
+      protocol === 'responses' ||
+      (isCat && wire !== 'chat_completions' && wire !== 'messages' && wire !== 'gemini');
+    return {
+      clientName: supportsResponses ? 'Codex（OpenAI 原生客户端）' : 'OpenAI 兼容接口',
+      baseUrl: scopedOrigin + '/v1',
+      modelId: clientModelId,
+    };
+  }
+
+  // 2. Fallback to protocol/wire for non-standard model names.
+  if (protocol === 'antigravity' || protocol === 'gemini_api_key' || wire === 'gemini') {
+    return {
+      clientName: 'Gemini CLI（Gemini 原生客户端）',
+      baseUrl: scopedOrigin,
+      modelId: clientModelId,
+    };
+  }
+  if (protocol === 'messages' || wire === 'messages') {
+    return {
+      clientName: 'Claude Code（Anthropic 原生客户端）',
+      baseUrl: scopedOrigin,
+      modelId: clientModelId,
+    };
+  }
+  return {
+    clientName: 'OpenAI 兼容接口',
+    baseUrl: scopedOrigin + '/v1',
+    modelId: clientModelId,
+  };
 }
 
 export function isCatModelOnline(m: ExtendedConnectionModel | null | undefined): boolean {
@@ -189,33 +712,6 @@ export function formatCatModelPriceTag(
   return { text: 'CAT 付费', kind: 'market-paid' };
 }
 
-export function privateBridgeModelNames(
-  connection: ExtendedConnectionItem | null | undefined
-): string[] {
-  if (!Array.isArray(connection?.models) || !connection.models.length) return [];
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const model of connection.models) {
-    const raw = String(model?.name || model?.model || '').trim();
-    const canonical = raw.replace(/^models\//, '');
-    if (
-      !canonical ||
-      canonical.length > 128 ||
-      canonical.startsWith('my/') ||
-      canonical.includes('/') ||
-      canonical.includes('|') ||
-      /[\s\x00-\x1f\x7f]/.test(canonical)
-    ) {
-      continue;
-    }
-    const invoke = 'my/' + canonical;
-    if (seen.has(invoke)) continue;
-    seen.add(invoke);
-    out.push(invoke);
-  }
-  return out;
-}
-
 export function displayModelName(
   connection: ExtendedConnectionItem | null | undefined,
   model: ExtendedConnectionModel | null | undefined
@@ -224,6 +720,20 @@ export function displayModelName(
     return model.invoke_model || model.model || model.name || '';
   }
   return model?.name || model?.model || '';
+}
+
+export function tokenizeModelQuery(raw: string | null | undefined): string[] {
+  const trimmed = String(raw || '').trim().toLowerCase();
+  return trimmed ? trimmed.split(/\s+/).filter(Boolean) : [];
+}
+
+export function matchesModelTokens(
+  tokens: readonly string[],
+  ...fields: Array<string | null | undefined>
+): boolean {
+  if (!tokens.length) return true;
+  const haystack = fields.filter(Boolean).join(' ').toLowerCase();
+  return tokens.every((token) => haystack.includes(token));
 }
 
 export function formatCatWireLabel(wire: string | null | undefined): string {
@@ -262,8 +772,8 @@ export function formatTimestamp(unixSecs: number | null | undefined): string {
 
 export function protocolInfo(connection: ExtendedConnectionItem): ProtocolInfo {
   if (isCatPlatform(connection)) return { badge: 'CAT 平台', tone: 'cat', icon: 'gateway' };
-  if (isAntigravity(connection)) return { badge: 'AGY OAuth', tone: 'antigravity', icon: 'shield' };
-  if (isGeminiKey(connection)) return { badge: 'Gemini Key', tone: 'gemini', icon: 'key' };
+  if (isAntigravity(connection)) return { badge: 'Antigravity OAuth', tone: 'antigravity', icon: 'shield' };
+  if (isGeminiKey(connection)) return { badge: 'Gemini API Key', tone: 'gemini', icon: 'key' };
   if (isClaudeOauth(connection)) return { badge: 'Claude OAuth', tone: 'claude', icon: 'sparkle' };
   if (isCodexOauth(connection)) return { badge: 'Codex OAuth', tone: 'oauth', icon: 'terminal' };
   if (connection.protocol === 'ollama') return { badge: 'Ollama', tone: 'local', icon: 'chip' };
@@ -272,56 +782,348 @@ export function protocolInfo(connection: ExtendedConnectionItem): ProtocolInfo {
   return { badge: 'OpenAI API', tone: 'cloud', icon: 'cloud' };
 }
 
-export function connectionScopeInfo(
-  connection: ExtendedConnectionItem | null | undefined
-): ConnectionScopeInfo {
+export function resolveProviderBrand(connection: ExtendedConnectionItem): ProviderBrandInfo {
   if (isCatPlatform(connection)) {
-    return {
-      label: 'CAT 云端',
-      scope: 'local-only',
-      title: '通过 CAT 平台调用云端模型，仅用于本机自用',
-    };
+    return { key: 'cat', glyph: 'providerCat', label: 'CAT 平台' };
   }
-  let kind = String(connection?.source_kind || '');
-  if (!kind) {
-    if (isAntigravity(connection)) kind = 'oauth_antigravity';
-    else if (isClaudeOauth(connection)) kind = 'oauth_claude';
-    else if (isCodexOauth(connection)) kind = 'oauth_codex';
-    else if (connection?.protocol === 'ollama') kind = 'ollama';
-    else {
-      const host = formatHost(connection?.base || '').toLowerCase();
-      if (
-        connection?.protocol === 'gemini_api_key' &&
-        (!connection?.base || host === 'generativelanguage.googleapis.com')
-      ) {
-        kind = 'gemini_api';
-      } else if (connection?.protocol === 'messages' && host === 'api.anthropic.com') {
-        kind = 'anthropic_api';
-      } else if (
-        (connection?.protocol === 'responses' || connection?.protocol === 'chat_completions') &&
-        host === 'api.openai.com'
-      ) {
-        kind = 'openai_api';
+  if (isLocalOllama(connection)) {
+    return { key: 'local', glyph: 'providerLocal', label: '本地模型' };
+  }
+  if (isAntigravity(connection) || isGeminiKey(connection)) {
+    return { key: 'google', glyph: 'providerGoogle', label: 'Google' };
+  }
+  if (isClaudeOauth(connection)) {
+    return { key: 'anthropic', glyph: 'providerAnthropic', label: 'Anthropic' };
+  }
+  if (isCodexOauth(connection)) {
+    return { key: 'openai', glyph: 'providerOpenai', label: 'OpenAI' };
+  }
+  const official = matchOfficialApiPreset(connection.base, connection.protocol);
+  if (official?.provider === 'openai') {
+    return { key: 'openai', glyph: 'providerOpenai', label: 'OpenAI' };
+  }
+  if (official?.provider === 'anthropic') {
+    return { key: 'anthropic', glyph: 'providerAnthropic', label: 'Anthropic' };
+  }
+  if (official?.provider === 'gemini') {
+    return { key: 'google', glyph: 'providerGoogle', label: 'Google' };
+  }
+  return { key: 'custom', glyph: 'providerCustom', label: '自定义接口' };
+}
+
+export function formatResetCountdown(
+  resetAtSecs: number | null | undefined,
+  nowSecs = Math.floor(Date.now() / 1000)
+): string {
+  if (typeof resetAtSecs !== 'number' || !Number.isFinite(resetAtSecs) || resetAtSecs <= nowSecs) {
+    return '';
+  }
+  const diff = Math.round(resetAtSecs - nowSecs);
+  if (diff < 60) return '1 分钟内';
+  if (diff < 3600) {
+    return Math.max(1, Math.round(diff / 60)) + ' 分钟';
+  }
+  if (diff < 86_400) {
+    const hours = Math.floor(diff / 3600);
+    const mins = Math.round((diff % 3600) / 60);
+    if (mins >= 60) return hours + 1 + ' 小时';
+    return mins > 0 ? hours + ' 小时 ' + mins + ' 分' : hours + ' 小时';
+  }
+  const days = Math.floor(diff / 86_400);
+  const hours = Math.round((diff % 86_400) / 3600);
+  if (hours >= 24) return days + 1 + ' 天';
+  return hours > 0 ? days + ' 天 ' + hours + ' 小时' : days + ' 天';
+}
+
+export function formatCompactResetCountdown(
+  resetAtSecs: number | null | undefined,
+  nowSecs = Math.floor(Date.now() / 1000)
+): string {
+  if (typeof resetAtSecs !== 'number' || !Number.isFinite(resetAtSecs) || resetAtSecs <= nowSecs) {
+    return '';
+  }
+  const diff = resetAtSecs - nowSecs;
+  if (diff < 60) return '即将重置';
+  if (diff < 3600) {
+    const mins = Math.ceil(diff / 60);
+    return mins >= 60 ? '1h 后重置' : mins + 'm 后重置';
+  }
+  if (diff < 86_400) {
+    const h = Math.floor(diff / 3600);
+    const m = Math.floor((diff % 3600) / 60);
+    return m > 0 ? h + 'h' + m + 'm 后重置' : h + 'h 后重置';
+  }
+  const d = Math.floor(diff / 86_400);
+  const h = Math.floor((diff % 86_400) / 3600);
+  return h > 0 ? d + 'd' + h + 'h 后重置' : d + 'd 后重置';
+}
+
+export function formatResetClock(
+  resetAtSecs: number | null | undefined,
+  nowSecs = Math.floor(Date.now() / 1000)
+): string {
+  if (typeof resetAtSecs !== 'number' || !Number.isFinite(resetAtSecs) || resetAtSecs <= nowSecs) {
+    return '';
+  }
+  const target = new Date(resetAtSecs * 1000);
+  const now = new Date(nowSecs * 1000);
+  const pad = (n: number): string => String(n).padStart(2, '0');
+  const hhmm = pad(target.getHours()) + ':' + pad(target.getMinutes());
+  const sameDay =
+    target.getFullYear() === now.getFullYear() &&
+    target.getMonth() === now.getMonth() &&
+    target.getDate() === now.getDate();
+  if (sameDay) return hhmm;
+  return pad(target.getMonth() + 1) + '/' + pad(target.getDate()) + ' ' + hhmm;
+}
+
+function formatTooltipResetSuffix(resetLabel: string, resetClockLabel: string): string {
+  if (!resetLabel) return '';
+  return '，' + resetLabel + '后重置' + (resetClockLabel ? '（' + resetClockLabel + '）' : '');
+}
+
+function quotaTone(remainingPct: number): QuotaChipTone {
+  if (remainingPct >= 40) return 'ok';
+  if (remainingPct >= 15) return 'warn';
+  return 'danger';
+}
+
+export function summarizeConnectionQuota(
+  connection: ExtendedConnectionItem,
+  nowSecs = Math.floor(Date.now() / 1000)
+): QuotaChipInfo[] {
+  const chips: QuotaChipInfo[] = [];
+
+  if (isCodexOauth(connection) || isClaudeOauth(connection)) {
+    const snap = connection.quota_snapshot;
+    if (!snap) return chips;
+    const observedAt =
+      typeof snap.observed_at === 'number' && Number.isFinite(snap.observed_at)
+        ? snap.observed_at
+        : 0;
+
+    const primaryReset =
+      typeof snap.primary_reset_at === 'number' && Number.isFinite(snap.primary_reset_at)
+        ? snap.primary_reset_at
+        : null;
+    const primaryExpired =
+      (primaryReset !== null && primaryReset > 0 && primaryReset <= nowSecs) ||
+      (primaryReset === null && observedAt > 0 && nowSecs - observedAt >= 5 * 3600);
+    if (
+      !primaryExpired &&
+      typeof snap.primary_used_percent === 'number' &&
+      Number.isFinite(snap.primary_used_percent)
+    ) {
+      const pct = Math.round(Math.max(0, Math.min(100, 100 - snap.primary_used_percent)));
+      const resetLabel = formatResetCountdown(primaryReset, nowSecs);
+      const compactResetLabel = formatCompactResetCountdown(primaryReset, nowSecs);
+      const resetClockLabel = formatResetClock(primaryReset, nowSecs);
+      chips.push({
+        id: '5h',
+        label: '5h',
+        pct,
+        valueText: '剩 ' + pct + '%',
+        tone: quotaTone(pct),
+        resetLabel,
+        compactResetLabel,
+        resetClockLabel,
+        tooltip:
+          '5 小时额度剩余 ' + pct + '%' + formatTooltipResetSuffix(resetLabel, resetClockLabel),
+      });
+    }
+
+    const secondaryReset =
+      typeof snap.secondary_reset_at === 'number' && Number.isFinite(snap.secondary_reset_at)
+        ? snap.secondary_reset_at
+        : null;
+    const secondaryExpired =
+      (secondaryReset !== null && secondaryReset > 0 && secondaryReset <= nowSecs) ||
+      (secondaryReset === null && observedAt > 0 && nowSecs - observedAt >= 7 * 86_400);
+    if (
+      !secondaryExpired &&
+      typeof snap.secondary_used_percent === 'number' &&
+      Number.isFinite(snap.secondary_used_percent)
+    ) {
+      const pct = Math.round(Math.max(0, Math.min(100, 100 - snap.secondary_used_percent)));
+      const resetLabel = formatResetCountdown(secondaryReset, nowSecs);
+      const compactResetLabel = formatCompactResetCountdown(secondaryReset, nowSecs);
+      const resetClockLabel = formatResetClock(secondaryReset, nowSecs);
+      chips.push({
+        id: '7d',
+        label: '7d',
+        pct,
+        valueText: '剩 ' + pct + '%',
+        tone: quotaTone(pct),
+        resetLabel,
+        compactResetLabel,
+        resetClockLabel,
+        tooltip:
+          '7 天额度剩余 ' + pct + '%' + formatTooltipResetSuffix(resetLabel, resetClockLabel),
+      });
+    }
+    return chips;
+  }
+
+  if (isAntigravity(connection)) {
+    const fractions = connection.antigravity_meta?.remaining_fraction;
+    const resets = connection.antigravity_meta?.model_resets;
+    if (!fractions || typeof fractions !== 'object') return chips;
+
+    interface GroupAgg {
+      minFrac: number;
+      minModels: string[];
+      earliestReset: number | null;
+      count: number;
+    }
+    const emptyAgg = (): GroupAgg => ({
+      minFrac: 1,
+      minModels: [],
+      earliestReset: null,
+      count: 0,
+    });
+    const claude = emptyAgg();
+    const geminiMain = emptyAgg();
+    const geminiFlash = emptyAgg();
+
+    const record = (
+      agg: GroupAgg,
+      modelId: string,
+      rawFrac: number,
+      resetAt: number | undefined
+    ): void => {
+      let frac = Math.max(0, Math.min(1, rawFrac));
+      let effectiveReset: number | null = null;
+      if (typeof resetAt === 'number' && Number.isFinite(resetAt) && resetAt > 0) {
+        if (resetAt <= nowSecs) {
+          frac = 1;
+        } else {
+          effectiveReset = resetAt;
+        }
+      }
+      if (agg.count === 0 || frac < agg.minFrac - 1e-9) {
+        agg.minFrac = frac;
+        agg.minModels = [modelId];
+      } else if (Math.abs(frac - agg.minFrac) <= 1e-9) {
+        if (!agg.minModels.includes(modelId)) {
+          agg.minModels.push(modelId);
+        }
+      }
+      agg.count += 1;
+      if (effectiveReset !== null) {
+        agg.earliestReset =
+          agg.earliestReset === null
+            ? effectiveReset
+            : Math.min(agg.earliestReset, effectiveReset);
+      }
+    };
+
+    const mergeAgg = (a: GroupAgg, b: GroupAgg): GroupAgg => {
+      let minFrac: number;
+      let minModels: string[];
+      if (a.minFrac < b.minFrac - 1e-9) {
+        minFrac = a.minFrac;
+        minModels = [...a.minModels];
+      } else if (b.minFrac < a.minFrac - 1e-9) {
+        minFrac = b.minFrac;
+        minModels = [...b.minModels];
       } else {
-        kind = 'custom_url';
+        minFrac = Math.min(a.minFrac, b.minFrac);
+        minModels = Array.from(new Set([...a.minModels, ...b.minModels]));
+      }
+      return {
+        minFrac,
+        minModels,
+        earliestReset:
+          a.earliestReset !== null && b.earliestReset !== null
+            ? Math.min(a.earliestReset, b.earliestReset)
+            : a.earliestReset ?? b.earliestReset,
+        count: a.count + b.count,
+      };
+    };
+
+    for (const [modelId, rawVal] of Object.entries(fractions)) {
+      if (typeof rawVal !== 'number' || !Number.isFinite(rawVal)) continue;
+      const lower = modelId.toLowerCase();
+      const resetVal = resets?.[modelId];
+      if (lower.includes('claude')) {
+        record(claude, modelId, rawVal, resetVal);
+      } else if (lower.includes('gemini') && lower.includes('flash')) {
+        record(geminiFlash, modelId, rawVal, resetVal);
+      } else if (lower.includes('gemini')) {
+        record(geminiMain, modelId, rawVal, resetVal);
       }
     }
-  }
-  if (kind === 'openai_api' || kind === 'anthropic_api' || kind === 'gemini_api') {
-    return {
-      label: '官方 API',
-      scope: 'local-only',
-      title: '官方 API Key 连接，支持本机调用与本人私有桥接自用',
+
+    const pushGroup = (id: string, label: string, agg: GroupAgg): void => {
+      if (agg.count === 0) return;
+      const pct = Math.round(Math.max(0, Math.min(100, agg.minFrac * 100)));
+      const resetLabel = formatResetCountdown(agg.earliestReset, nowSecs);
+      const compactResetLabel = formatCompactResetCountdown(agg.earliestReset, nowSecs);
+      const resetClockLabel = formatResetClock(agg.earliestReset, nowSecs);
+      const sortedModels = agg.minModels.slice().sort();
+      let modelSummary = '';
+      if (sortedModels.length === 1) {
+        modelSummary = sortedModels[0];
+      } else if (sortedModels.length === 2) {
+        modelSummary = sortedModels[0] + '、' + sortedModels[1];
+      } else if (sortedModels.length > 2) {
+        modelSummary =
+          sortedModels[0] +
+          '、' +
+          sortedModels[1] +
+          ' 等 ' +
+          sortedModels.length +
+          ' 个模型';
+      }
+      const modelDetail = modelSummary
+        ? pct < 100
+          ? '（最低：' + modelSummary + '）'
+          : '（' + modelSummary + '）'
+        : '';
+      chips.push({
+        id,
+        label,
+        pct,
+        valueText: '剩 ' + pct + '%',
+        tone: quotaTone(pct),
+        resetLabel,
+        compactResetLabel,
+        resetClockLabel,
+        tooltip:
+          label +
+          ' 剩余 ' +
+          pct +
+          '%' +
+          modelDetail +
+          formatTooltipResetSuffix(resetLabel, resetClockLabel),
+      });
     };
+
+    pushGroup('claude', 'Claude', claude);
+
+    if (geminiMain.count > 0 && geminiFlash.count > 0) {
+      const mainPct = Math.round(Math.max(0, Math.min(100, geminiMain.minFrac * 100)));
+      const flashPct = Math.round(Math.max(0, Math.min(100, geminiFlash.minFrac * 100)));
+      const mainReset = formatResetCountdown(geminiMain.earliestReset, nowSecs);
+      const flashReset = formatResetCountdown(geminiFlash.earliestReset, nowSecs);
+      const mainCompact = formatCompactResetCountdown(geminiMain.earliestReset, nowSecs);
+      const flashCompact = formatCompactResetCountdown(geminiFlash.earliestReset, nowSecs);
+      if (mainPct === flashPct && mainReset === flashReset && mainCompact === flashCompact) {
+        pushGroup('gemini', 'Gemini', mergeAgg(geminiMain, geminiFlash));
+      } else {
+        pushGroup('gemini', 'Gemini', geminiMain);
+        pushGroup('gemini-flash', 'Gemini Flash', geminiFlash);
+      }
+    } else if (geminiMain.count > 0) {
+      pushGroup('gemini', 'Gemini', geminiMain);
+    } else if (geminiFlash.count > 0) {
+      pushGroup('gemini-flash', 'Gemini Flash', geminiFlash);
+    }
+
+    return chips.slice(0, 3);
   }
-  return {
-    label: '本机自用',
-    scope: 'local-only',
-    title:
-      kind === 'oauth_codex' || kind === 'oauth_antigravity' || kind === 'oauth_claude'
-        ? '个人订阅账号，支持本机调用、CAT 固定出口 IP 与本人私有桥接'
-        : '本地模型或自定义兼容端点，支持本机调用与本人私有桥接',
-  };
+
+  return chips;
 }
 
 export function formatPlanLabel(plan: string | null | undefined): string {
@@ -331,11 +1133,85 @@ export function formatPlanLabel(plan: string | null | undefined): string {
     free: 'Free',
     plus: 'Plus',
     pro: 'Pro',
+    max: 'Max',
     team: 'Team',
     enterprise: 'Enterprise',
     edu: 'Edu',
   };
   return map[raw.toLowerCase()] || raw.charAt(0).toUpperCase() + raw.slice(1);
+}
+
+export function formatAntigravityTier(tier: string | null | undefined): string {
+  const raw = String(tier || '').trim();
+  if (!raw) return '';
+  const lower = raw.toLowerCase();
+  if (
+    lower === 'g1-ultra-tier' ||
+    lower === 'ultra' ||
+    (lower.includes('ultra') && lower.endsWith('-tier'))
+  ) {
+    return 'Google AI Ultra';
+  }
+  if (lower === 'g1-pro-tier' || lower === 'pro-tier' || lower === 'pro') {
+    return 'Google AI Pro';
+  }
+  if (lower === 'free-tier' || lower === 'legacy-tier') {
+    return 'Free';
+  }
+  if (lower === 'standard-tier') {
+    return 'Standard';
+  }
+  if (lower === 'enterprise-tier') {
+    return 'Enterprise';
+  }
+  return raw;
+}
+
+export function formatTierBadge(connection: ExtendedConnectionItem): TierBadgeInfo | null {
+  if (isAntigravity(connection)) {
+    const rawTier = connection.antigravity_meta?.tier || connection.plan;
+    const formatted = formatAntigravityTier(rawTier);
+    if (!formatted) return null;
+    const title = '订阅层级：' + formatted;
+    if (formatted === 'Google AI Ultra') return { text: 'Ultra', title, tone: 'ultra' };
+    if (formatted === 'Google AI Pro') return { text: 'Pro', title, tone: 'pro' };
+    if (formatted === 'Free') return { text: 'Free', title, tone: 'free' };
+    if (formatted === 'Standard') return { text: 'Standard', title, tone: 'neutral' };
+    if (formatted === 'Enterprise') return { text: 'Enterprise', title, tone: 'ultra' };
+    return { text: formatted, title, tone: 'neutral' };
+  }
+  if (isCodexOauth(connection)) {
+    const planLabel = formatPlanLabel(connection.plan);
+    if (!planLabel) return null;
+    const title = '订阅层级：' + planLabel;
+    if (planLabel === 'Pro' || planLabel === 'Team' || planLabel === 'Enterprise') {
+      return { text: planLabel, title, tone: 'ultra' };
+    }
+    if (planLabel === 'Plus' || planLabel === 'Edu') {
+      return { text: planLabel, title, tone: 'pro' };
+    }
+    if (planLabel === 'Free') {
+      return { text: 'Free', title, tone: 'free' };
+    }
+    return { text: planLabel, title, tone: 'neutral' };
+  }
+  if (isClaudeOauth(connection)) {
+    const rawPlan = connection.claude_meta?.tier || connection.claude_meta?.plan || connection.plan;
+    const planLabel = formatPlanLabel(rawPlan);
+    if (!planLabel) return null;
+    const title = '订阅层级：' + planLabel;
+    if (planLabel === 'Max' || planLabel === 'Team' || planLabel === 'Enterprise') {
+      return { text: planLabel, title, tone: 'ultra' };
+    }
+    if (planLabel === 'Pro') {
+      return { text: 'Pro', title, tone: 'pro' };
+    }
+    if (planLabel === 'Free') {
+      return { text: 'Free', title, tone: 'free' };
+    }
+    return { text: planLabel, title, tone: 'neutral' };
+  }
+  return null;
 }
 
 export function formatCatRegion(region: string | null | undefined): string {
@@ -346,24 +1222,49 @@ export function formatCatRegion(region: string | null | undefined): string {
 
 export function proxyChipInfo(policy: NetworkPolicy | null | undefined): ProxyChipInfo {
   if (!policy || policy.mode === 'inherit_workspace') return { text: '跟随系统', strict: false };
-  if (policy.mode === 'direct') return { text: '强制直连', strict: false };
+  if (policy.mode === 'direct') return { text: '直连', strict: false };
   if (policy.mode === 'cat_relay') {
     const regionLabel = formatCatRegion(policy.region);
     const host = formatHost(policy.gateway_url);
     const strict = policy.strict_egress_lock !== false;
     const text = regionLabel
-      ? 'CAT 托管 ' + regionLabel
+      ? '固定出口 ' + regionLabel
       : host
-        ? 'CAT 托管 ' + host
-        : 'CAT 托管（默认区域）';
+        ? '固定出口 ' + host
+        : '固定出口（默认区域）';
     return { text, strict };
   }
   if (policy.mode === 'dedicated_proxy') {
     const addr = policy.proxy_url || '未配置代理';
     const strict = policy.strict_egress_lock !== false;
-    return { text: '自定义代理 ' + addr + (strict ? '（严格锁）' : ''), strict };
+    return { text: '自定义代理 ' + addr + (strict ? '（禁止直连）' : ''), strict };
   }
   return { text: '跟随系统', strict: false };
+}
+
+export function formatCompactCooldown(seconds: number): string {
+  const clean = Math.max(1, Math.ceil(seconds));
+  if (clean < 60) return clean + 's';
+  if (clean < 600) {
+    const m = Math.floor(clean / 60);
+    const s = clean % 60;
+    return s > 0 ? m + 'm' + s + 's' : m + 'm';
+  }
+  if (clean < 3600) {
+    const m = Math.ceil(clean / 60);
+    return m >= 60 ? '1h' : m + 'm';
+  }
+  if (clean < 86_400) {
+    const totalMins = Math.ceil(clean / 60);
+    if (totalMins >= 1440) return '1d';
+    const h = Math.floor(totalMins / 60);
+    const m = totalMins % 60;
+    return m > 0 ? h + 'h' + m + 'm' : h + 'h';
+  }
+  const totalHours = Math.ceil(clean / 3600);
+  const d = Math.floor(totalHours / 24);
+  const h = totalHours % 24;
+  return h > 0 ? d + 'd' + h + 'h' : d + 'd';
 }
 
 export function poolHealthInfo(connection: ExtendedConnectionItem): PoolHealthInfo {
@@ -381,22 +1282,31 @@ export function poolHealthInfo(connection: ExtendedConnectionItem): PoolHealthIn
     const nowSec = Math.floor(Date.now() / 1000);
     const until = ph.cooldown_until || nowSec + Math.max(1, ph.retry_after_secs || 1);
     const rem = Math.max(1, until - nowSec);
-    return { label: '冷却中 ' + rem + 's', state: 'pending', cooldownUntil: until };
+    return { label: '稍后重试：' + formatCompactCooldown(rem), state: 'pending', cooldownUntil: until };
   }
-  return { label: '健康', state: 'ok', cooldownUntil: null };
+  return { label: '正常', state: 'ok', cooldownUntil: null };
 }
 
 export function testStatusMeta(status: string | undefined, ok: boolean): TestStatusMeta {
   const map: Readonly<Record<string, TestStatusMeta>> = {
-    healthy: { label: '健康', state: 'ok' },
+    healthy: { label: '正常', state: 'ok' },
     proxy_misconfigured: { label: '代理配置无效', state: 'failed' },
     proxy_unreachable: { label: '代理不可达', state: 'failed' },
     auth_expired: { label: '需重新授权', state: 'failed' },
-    rate_limited: { label: '命中 429 冷却', state: 'pending' },
-    upstream_error: { label: '上游错误', state: 'failed' },
+    rate_limited: { label: '请求受限', state: 'pending' },
+    upstream_error: { label: '模型服务异常', state: 'failed' },
   };
   if (status && map[status]) return map[status];
-  return { label: ok ? '健康' : status || '检测失败', state: ok ? 'ok' : 'failed' };
+  return { label: ok ? '正常' : status || '测试失败', state: ok ? 'ok' : 'failed' };
+}
+
+export function formatCooldownRemaining(seconds: number): string {
+  const clean = Math.max(1, Math.round(seconds));
+  if (clean < 60) return '约 ' + clean + ' 秒后恢复';
+  if (clean < 3600) return '约 ' + Math.max(1, Math.round(clean / 60)) + ' 分钟后恢复';
+  const hours = clean / 3600;
+  const rounded = hours >= 10 ? String(Math.round(hours)) : hours.toFixed(1).replace(/\.0$/, '');
+  return '约 ' + rounded + ' 小时后恢复';
 }
 
 export function catConnectionSignature(conn: ExtendedConnectionItem | null | undefined): string {

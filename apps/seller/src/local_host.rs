@@ -562,7 +562,7 @@ impl LocalHostState {
                         LocalNodeProbe::NotFound => {}
                     }
                 }
-                bail!("工作区未启动，启动后可配置 CAT 托管出口")
+                bail!("工作区未启动，启动后可配置固定出口")
             }
             TargetMode::RemoteVps { base_url, .. } => {
                 let token = get_remote_vps_token()?
@@ -573,7 +573,7 @@ impl LocalHostState {
                     .unwrap_or(false);
                 Ok((base_url, token, loopback))
             }
-            TargetMode::LegacyVm => bail!("旧版虚拟机模式请使用虚拟机管理接口"),
+            TargetMode::LegacyVm => bail!("旧版工作区模式请使用工作区管理接口"),
         }
     }
 
@@ -585,7 +585,7 @@ impl LocalHostState {
     async fn start_local_host_locked(&self) -> Result<TargetModeView> {
         let bind = match self.current_mode() {
             TargetMode::LocalHost { bind } => bind,
-            other => bail!("当前目标模式为 {}，无法启动本地轻量节点", other.mode_name()),
+            other => bail!("当前目标模式为 {}，无法启动本机工作区", other.mode_name()),
         };
         let addr: SocketAddr = bind
             .trim()
@@ -665,7 +665,7 @@ impl LocalHostState {
         if !app.config.read().await.paused {
             app.set_paused(true)
                 .await
-                .context("无法将本地桌面节点设为个人模式（paused=true），已中止启动")?;
+                .context("无法将本地桌面节点设为个人模式，已中止启动")?;
         }
         app.set_local_listen_port(actual_addr.port());
         app.runtime.write().await.connection = "unbound".into();

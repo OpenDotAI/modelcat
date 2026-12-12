@@ -106,6 +106,194 @@ pub async fn supervise(app: Arc<App>) {
         }
     }
 }
+const GATEWAY_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+
+async fn send_ws_message<S>(writer: &mut S, msg: Message) -> Result<()>
+where
+    S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    tokio::time::timeout(GATEWAY_WRITE_TIMEOUT, writer.send(msg))
+        .await
+        .map_err(|_| anyhow::anyhow!("GW write timeout"))??;
+    Ok(())
+}
+
+async fn send_envelope_direct<S>(app: &App, writer: &mut S, event: &Envelope) -> Result<()>
+where
+    S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    let data = serde_json::to_string(event)?;
+    app.runtime.write().await.gw_bytes_out += data.len() as u64;
+    send_ws_message(writer, Message::Text(data)).await
+}
+
+async fn drive_gateway_session<W, R>(
+    app: Arc<App>,
+    binding: &Binding,
+    writer: &mut W,
+    reader: &mut R,
+    discover_ip: bool,
+    out: mpsc::Sender<Envelope>,
+    mut rx: mpsc::Receiver<Envelope>,
+) -> Result<()>
+where
+    W: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+    R: futures_util::Stream<
+            Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>,
+        > + Unpin,
+{
+    let ip_lookup = discover_public_ip();
+    tokio::pin!(ip_lookup);
+    let mut lookup_pending = discover_ip;
+    let mut public_ip = None;
+    let (completed, mut done) = mpsc::channel::<String>(64);
+    let mut active: HashMap<String, Option<oneshot::Sender<()>>> = HashMap::new();
+    let mut last_private_offers: Vec<String> = Vec::new();
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
+    let result: Result<()> = async {
+        loop {
+            tokio::select! {
+                ip = &mut ip_lookup, if lookup_pending => {
+                    public_ip = ip;
+                    lookup_pending = false;
+                }
+                _ = app.network_stop.notified() => {
+                    if app.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                        let _ = tokio::time::timeout(GATEWAY_WRITE_TIMEOUT, writer.close()).await;
+                        break;
+                    }
+                    let current = app.binding.read().await.clone();
+                    if !current.as_ref().is_some_and(|b| same_binding(b, binding)) {
+                        let _ = tokio::time::timeout(GATEWAY_WRITE_TIMEOUT, writer.close()).await;
+                        break;
+                    }
+                }
+                _ = app.private_offers_changed.notified() => {
+                    let current = app.binding.read().await.clone();
+                    if current.as_ref().is_some_and(|b| same_binding(b, binding)) {
+                        let cfg = app.config.read().await.clone();
+                        let private_offers = if cfg.private_bridge_paused {
+                            last_private_offers.clear();
+                            Vec::new()
+                        } else {
+                            match crate::connections::private_bridge_offers(&app, &cfg).await {
+                                Ok(list) => {
+                                    let keys = format_private_offer_keys(&list);
+                                    last_private_offers = keys.clone();
+                                    keys
+                                }
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "failed to load private bridge offers for heartbeat");
+                                    last_private_offers.clone()
+                                }
+                            }
+                        };
+                        let data = json!({"id":"","type":"heartbeat","payload":{"protocol_version":2,"models":app.available_models().await,"paused":cfg.paused,"private_paused":cfg.private_bridge_paused,"private_offers":private_offers,"version":option_env!("MODELCAT_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),"public_ip":public_ip,"output_budget_ceiling":1048576}}).to_string();
+                        app.runtime.write().await.gw_bytes_out += data.len() as u64;
+                        send_ws_message(writer, Message::Text(data)).await?;
+                    } else {
+                        let _ = tokio::time::timeout(GATEWAY_WRITE_TIMEOUT, writer.close()).await;
+                        break;
+                    }
+                }
+                _ = heartbeat.tick() => {
+                    let current = app.binding.read().await.clone();
+                    ensure!(current.as_ref().is_some_and(|b| b.node_id == binding.node_id && b.gateway_url == binding.gateway_url && b.node_secret == binding.node_secret), "binding changed");
+                    let cfg = app.config.read().await.clone();
+                    let private_offers = if cfg.private_bridge_paused {
+                        last_private_offers.clear();
+                        Vec::new()
+                    } else {
+                        match crate::connections::private_bridge_offers(&app, &cfg).await {
+                            Ok(list) => {
+                                let keys = format_private_offer_keys(&list);
+                                last_private_offers = keys.clone();
+                                keys
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %err, "failed to load private bridge offers for heartbeat");
+                                last_private_offers.clone()
+                            }
+                        }
+                    };
+                    let data = json!({"id":"","type":"heartbeat","payload":{"protocol_version":2,"models":app.available_models().await,"paused":cfg.paused,"private_paused":cfg.private_bridge_paused,"private_offers":private_offers,"version":option_env!("MODELCAT_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),"public_ip":public_ip,"output_budget_ceiling":1048576}}).to_string();
+                    app.runtime.write().await.gw_bytes_out += data.len() as u64;
+                    send_ws_message(writer, Message::Text(data)).await?;
+                }
+                Some(id) = done.recv() => { active.remove(&id); }
+                Some(event) = rx.recv() => {
+                    send_envelope_direct(&app, writer, &event).await?;
+                }
+                message = reader.next() => {
+                    let message = message.ok_or_else(|| anyhow::anyhow!("GW disconnected"))??;
+                    match message {
+                        Message::Text(data) => {
+                            ensure!(data.len() <= 16 << 20, "GW frame too large");
+                            app.runtime.write().await.gw_bytes_in += data.len() as u64;
+                            let frame: Value = serde_json::from_str(&data)?;
+                            let id = frame["id"].as_str().unwrap_or("").to_string();
+                            match frame["type"].as_str().unwrap_or("") {
+                                "job" => {
+                                    if active.len() >= app.config.read().await.concurrency || active.contains_key(&id) {
+                                        // Write rejection directly through `writer` so a saturated
+                                        // `out`/`rx` queue can never self-deadlock this loop.
+                                        let reject = Envelope::with_id(&id, "error", json!({"code":"JOB_REJECTED","message":"node busy"}));
+                                        send_envelope_direct(&app, writer, &reject).await?;
+                                        continue;
+                                    }
+                                    let job: SignedJob = serde_json::from_value(frame["payload"].clone())?;
+                                    match runner::verify_job(&app, &id, job).await {
+                                        Ok(verified) => {
+                                            let (cancel, cancel_rx) = oneshot::channel();
+                                            active.insert(id.clone(), Some(cancel));
+                                            let app = app.clone();
+                                            let tx = out.clone();
+                                            let done = completed.clone();
+                                            tokio::spawn(async move {
+                                                runner::execute_verified_job(app, verified, tx, cancel_rx).await;
+                                                let _ = done.send(id).await;
+                                            });
+                                        }
+                                        Err(_) => {
+                                            let reject = Envelope::with_id(&id, "error", json!({"code":"JOB_REJECTED","message":"invalid, replayed or unavailable job"}));
+                                            send_envelope_direct(&app, writer, &reject).await?;
+                                        }
+                                    }
+                                }
+                                "cancel" => {
+                                    if let Some(cancel) = active.get_mut(&id).and_then(Option::take) {
+                                        let _ = cancel.send(());
+                                    }
+                                }
+                                "heartbeat.ack" => {}
+                                _ => {}
+                            }
+                        }
+                        Message::Ping(data) => send_ws_message(writer, Message::Pong(data)).await?,
+                        Message::Close(_) => break,
+                        _ => {}
+                    }
+                }
+            }
+            if app.stopping.load(std::sync::atomic::Ordering::SeqCst)
+                && active.is_empty()
+                && rx.is_empty()
+            {
+                let _ = tokio::time::timeout(GATEWAY_WRITE_TIMEOUT, writer.close()).await;
+                break;
+            }
+        }
+        Ok(())
+    }
+    .await;
+    for (_, cancel) in active {
+        if let Some(cancel) = cancel {
+            let _ = cancel.send(());
+        }
+    }
+    result
+}
+
 async fn connect(app: Arc<App>, binding: &Binding) -> Result<()> {
     binding.validate()?;
     let mut url = reqwest::Url::parse(&binding.gateway_url)?;
@@ -140,10 +328,6 @@ async fn connect(app: Arc<App>, binding: &Binding) -> Result<()> {
     };
     let (mut writer, mut reader) = socket.split();
     let discover_ip = !matches!(url.host_str(), Some("127.0.0.1" | "[::1]"));
-    let ip_lookup = discover_public_ip();
-    tokio::pin!(ip_lookup);
-    let mut lookup_pending = discover_ip;
-    let mut public_ip = None;
     {
         let mut rt = app.runtime.write().await;
         rt.connection = "online".into();
@@ -157,130 +341,8 @@ async fn connect(app: Arc<App>, binding: &Binding) -> Result<()> {
         });
     }
     sync_private_offers_best_effort(app.clone());
-    let (out, mut rx) = mpsc::channel::<Envelope>(64);
-    let (completed, mut done) = mpsc::channel::<String>(64);
-    let mut active: HashMap<String, Option<oneshot::Sender<()>>> = HashMap::new();
-    let mut last_private_offers: Vec<String> = Vec::new();
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
-    let result:Result<()>=async {
-        loop{tokio::select!{
-            ip = &mut ip_lookup, if lookup_pending => {
-                public_ip = ip;
-                lookup_pending = false;
-            }
-            _=app.network_stop.notified()=>{
-                if app.stopping.load(std::sync::atomic::Ordering::SeqCst) {
-                    let _=writer.close().await;
-                    break;
-                }
-                let current=app.binding.read().await.clone();
-                if !current.as_ref().is_some_and(|b| same_binding(b, binding)) {
-                    let _=writer.close().await;
-                    break;
-                }
-            }
-            _=app.private_offers_changed.notified()=>{
-                let current=app.binding.read().await.clone();
-                if current.as_ref().is_some_and(|b| same_binding(b, binding)) {
-                    let cfg=app.config.read().await.clone();
-                    let private_offers=if cfg.private_bridge_paused {
-                        last_private_offers.clear();
-                        Vec::new()
-                    } else {
-                        match crate::connections::private_bridge_offers(&app,&cfg).await {
-                            Ok(list) => {
-                                let keys = format_private_offer_keys(&list);
-                                last_private_offers = keys.clone();
-                                keys
-                            }
-                            Err(err) => {
-                                tracing::warn!(error = %err, "failed to load private bridge offers for heartbeat");
-                                last_private_offers.clone()
-                            }
-                        }
-                    };
-                    let data=json!({"id":"","type":"heartbeat","payload":{"protocol_version":2,"models":app.available_models().await,"paused":cfg.paused,"private_paused":cfg.private_bridge_paused,"private_offers":private_offers,"version":option_env!("MODELCAT_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),"public_ip":public_ip,"output_budget_ceiling":1048576}}).to_string();
-                    app.runtime.write().await.gw_bytes_out+=data.len()as u64;
-                    writer.send(Message::Text(data)).await?;
-                } else {
-                    let _=writer.close().await;
-                    break;
-                }
-            }
-            _=heartbeat.tick()=>{
-                let current=app.binding.read().await.clone();
-                ensure!(current.as_ref().is_some_and(|b|b.node_id==binding.node_id&&b.gateway_url==binding.gateway_url&&b.node_secret==binding.node_secret),"binding changed");
-                let cfg=app.config.read().await.clone();
-                let private_offers=if cfg.private_bridge_paused {
-                    last_private_offers.clear();
-                    Vec::new()
-                } else {
-                    match crate::connections::private_bridge_offers(&app,&cfg).await {
-                        Ok(list) => {
-                            let keys = format_private_offer_keys(&list);
-                            last_private_offers = keys.clone();
-                            keys
-                        }
-                        Err(err) => {
-                            tracing::warn!(error = %err, "failed to load private bridge offers for heartbeat");
-                            last_private_offers.clone()
-                        }
-                    }
-                };
-                let data=json!({"id":"","type":"heartbeat","payload":{"protocol_version":2,"models":app.available_models().await,"paused":cfg.paused,"private_paused":cfg.private_bridge_paused,"private_offers":private_offers,"version":option_env!("MODELCAT_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),"public_ip":public_ip,"output_budget_ceiling":1048576}}).to_string();
-                app.runtime.write().await.gw_bytes_out+=data.len()as u64;
-                writer.send(Message::Text(data)).await?;
-            }
-            Some(id)=done.recv()=>{active.remove(&id);}
-            Some(event)=rx.recv()=>{
-                let data=serde_json::to_string(&event)?;
-                app.runtime.write().await.gw_bytes_out+=data.len()as u64;
-                writer.send(Message::Text(data)).await?;
-            }
-            message=reader.next()=>{
-                let message=message.ok_or_else(||anyhow::anyhow!("GW disconnected"))??;
-                match message {
-                    Message::Text(data)=>{
-                        ensure!(data.len()<=16<<20,"GW frame too large");
-                        app.runtime.write().await.gw_bytes_in+=data.len()as u64;
-                        let frame:Value=serde_json::from_str(&data)?;
-                        let id=frame["id"].as_str().unwrap_or("").to_string();
-                        match frame["type"].as_str().unwrap_or(""){
-                            "job"=>{
-                                if active.len()>=app.config.read().await.concurrency||active.contains_key(&id){
-                                    let _=out.send(Envelope::with_id(&id,"error",json!({"code":"JOB_REJECTED","message":"node busy"}))).await;continue
-                                }
-                                let job:SignedJob=serde_json::from_value(frame["payload"].clone())?;
-                                match runner::verify_job(&app,&id,job).await{
-                                    Ok(verified)=>{
-                                        let (cancel,cancel_rx)=oneshot::channel();active.insert(id.clone(),Some(cancel));
-                                        let app=app.clone();let tx=out.clone();let done=completed.clone();
-                                        tokio::spawn(async move{runner::execute_verified_job(app,verified,tx,cancel_rx).await;let _=done.send(id).await;});
-                                    }
-                                    Err(_)=>{let _=out.send(Envelope::with_id(&id,"error",json!({"code":"JOB_REJECTED","message":"invalid, replayed or unavailable job"}))).await;}
-                                }
-                            }
-                            "cancel"=>{if let Some(cancel)=active.get_mut(&id).and_then(Option::take){let _=cancel.send(());}}
-                            "heartbeat.ack"=>{}
-                            _=>{}
-                        }
-                    }
-                    Message::Ping(data)=>writer.send(Message::Pong(data)).await?,
-                    Message::Close(_)=>break,
-                    _=>{}
-                }
-            }
-        }
-        if app.stopping.load(std::sync::atomic::Ordering::SeqCst)&&active.is_empty()&&rx.is_empty(){writer.close().await?;break}
-        }
-        Ok(())
-    }.await;
-    for (_, cancel) in active {
-        if let Some(cancel) = cancel {
-            let _ = cancel.send(());
-        }
-    }
-    result
+    let (out, rx) = mpsc::channel::<Envelope>(64);
+    drive_gateway_session(app, binding, &mut writer, &mut reader, discover_ip, out, rx).await
 }
 
 pub(crate) fn format_private_offer_keys(
@@ -872,5 +934,110 @@ mod tests {
         assert!(err2.to_string().contains("HTTP 500"), "got: {err2}");
 
         server.abort();
+    }
+
+    #[test]
+    fn job_rejection_does_not_deadlock_when_outbound_channel_is_saturated() {
+        crate::testenv::with_temp_data_dir("gateway-saturated-reject", || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let app = App::open().await.unwrap();
+                let binding = test_binding("http://127.0.0.1:18080".into());
+                *app.binding.write().await = Some(binding.clone());
+                // Force `active.len() >= concurrency` so incoming jobs hit the busy rejection path.
+                app.config.write().await.concurrency = 0;
+
+                // Pre-fill the bounded outbound channel to full capacity (64) to simulate
+                // a saturated queue before `drive_gateway_session` handles a rejected job.
+                let (out, rx) = mpsc::channel::<Envelope>(64);
+                for i in 0..64 {
+                    out.try_send(Envelope::with_id(
+                        &format!("queued-{i}"),
+                        "chunk",
+                        json!({"n": i}),
+                    ))
+                    .expect("queue should accept 64 frames");
+                }
+                assert!(
+                    out.try_send(Envelope::with_id("overflow", "chunk", json!({})))
+                        .is_err(),
+                    "outbound channel must be saturated"
+                );
+
+                struct VecSink(Vec<Message>);
+                impl futures_util::Sink<Message> for VecSink {
+                    type Error = tokio_tungstenite::tungstenite::Error;
+                    fn poll_ready(
+                        self: std::pin::Pin<&mut Self>,
+                        _cx: &mut std::task::Context<'_>,
+                    ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+                        std::task::Poll::Ready(Ok(()))
+                    }
+                    fn start_send(
+                        mut self: std::pin::Pin<&mut Self>,
+                        item: Message,
+                    ) -> std::result::Result<(), Self::Error> {
+                        self.0.push(item);
+                        Ok(())
+                    }
+                    fn poll_flush(
+                        self: std::pin::Pin<&mut Self>,
+                        _cx: &mut std::task::Context<'_>,
+                    ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+                        std::task::Poll::Ready(Ok(()))
+                    }
+                    fn poll_close(
+                        self: std::pin::Pin<&mut Self>,
+                        _cx: &mut std::task::Context<'_>,
+                    ) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+                        std::task::Poll::Ready(Ok(()))
+                    }
+                }
+
+                let mut writer = VecSink(Vec::new());
+                let busy_job = json!({
+                    "id": "job-busy-1",
+                    "type": "job",
+                    "payload": {}
+                })
+                .to_string();
+                let mut reader = futures_util::stream::iter(vec![
+                    Ok(Message::Text(busy_job)),
+                    Ok(Message::Close(None)),
+                ]);
+
+                // Must finish quickly without deadlocking on the full `out` channel.
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    drive_gateway_session(
+                        app.clone(),
+                        &binding,
+                        &mut writer,
+                        &mut reader,
+                        false,
+                        out,
+                        rx,
+                    ),
+                )
+                .await
+                .expect("gateway session must not deadlock on saturated outbound queue")
+                .expect("session should exit cleanly on Close");
+
+                let saw_rejection = writer.0.into_iter().any(|msg| {
+                    if let Message::Text(txt) = msg {
+                        serde_json::from_str::<Value>(&txt).is_ok_and(|v| {
+                            v["id"] == "job-busy-1"
+                                && v["type"] == "error"
+                                && v["payload"]["code"] == "JOB_REJECTED"
+                        })
+                    } else {
+                        false
+                    }
+                });
+                assert!(
+                    saw_rejection,
+                    "direct rejection frame must be emitted even when outbound queue is full"
+                );
+            });
+        });
     }
 }
