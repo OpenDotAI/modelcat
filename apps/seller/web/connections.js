@@ -471,6 +471,7 @@
       free: "Free",
       plus: "Plus",
       pro: "Pro",
+      max: "Max",
       team: "Team",
       enterprise: "Enterprise",
       edu: "Edu"
@@ -497,6 +498,52 @@
       return "Enterprise";
     }
     return raw;
+  }
+  function formatTierBadge(connection) {
+    if (isAntigravity(connection)) {
+      const rawTier = connection.antigravity_meta?.tier || connection.plan;
+      const formatted = formatAntigravityTier(rawTier);
+      if (!formatted) return null;
+      const title = "订阅层级：" + formatted;
+      if (formatted === "Google AI Ultra") return { text: "Ultra", title, tone: "ultra" };
+      if (formatted === "Google AI Pro") return { text: "Pro", title, tone: "pro" };
+      if (formatted === "Free") return { text: "Free", title, tone: "free" };
+      if (formatted === "Standard") return { text: "Standard", title, tone: "neutral" };
+      if (formatted === "Enterprise") return { text: "Enterprise", title, tone: "ultra" };
+      return { text: formatted, title, tone: "neutral" };
+    }
+    if (isCodexOauth(connection)) {
+      const planLabel = formatPlanLabel(connection.plan);
+      if (!planLabel) return null;
+      const title = "订阅层级：" + planLabel;
+      if (planLabel === "Pro" || planLabel === "Team" || planLabel === "Enterprise") {
+        return { text: planLabel, title, tone: "ultra" };
+      }
+      if (planLabel === "Plus" || planLabel === "Edu") {
+        return { text: planLabel, title, tone: "pro" };
+      }
+      if (planLabel === "Free") {
+        return { text: "Free", title, tone: "free" };
+      }
+      return { text: planLabel, title, tone: "neutral" };
+    }
+    if (isClaudeOauth(connection)) {
+      const rawPlan = connection.claude_meta?.tier || connection.claude_meta?.plan || connection.plan;
+      const planLabel = formatPlanLabel(rawPlan);
+      if (!planLabel) return null;
+      const title = "订阅层级：" + planLabel;
+      if (planLabel === "Max" || planLabel === "Team" || planLabel === "Enterprise") {
+        return { text: planLabel, title, tone: "ultra" };
+      }
+      if (planLabel === "Pro") {
+        return { text: "Pro", title, tone: "pro" };
+      }
+      if (planLabel === "Free") {
+        return { text: "Free", title, tone: "free" };
+      }
+      return { text: planLabel, title, tone: "neutral" };
+    }
+    return null;
   }
   function formatCatRegion(region) {
     const key = String(region || "").trim().toLowerCase();
@@ -1759,6 +1806,14 @@
           kindText.className = "connection-kind";
           caption.append(kindText);
         }
+        const tierBadge = formatTierBadge(connection);
+        if (tierBadge) {
+          const tierEl = node("span", tierBadge.text);
+          tierEl.className = "connection-tier-badge";
+          tierEl.dataset.tone = tierBadge.tone;
+          tierEl.title = tierBadge.title;
+          caption.append(tierEl);
+        }
         caption.append(health);
         const metaRow = document.createElement("div");
         metaRow.className = "connection-meta-line";
@@ -1783,17 +1838,13 @@
           if (connection.antigravity_meta?.email) {
             appendMeta(metaRow, connection.antigravity_meta.email);
           }
-          if (connection.antigravity_meta?.project) {
-            appendMeta(metaRow, connection.antigravity_meta.project, { mono: true });
-          }
         } else if (isClaudeOauth(connection)) {
           if (connection.claude_meta?.email) {
             appendMeta(metaRow, connection.claude_meta.email);
           }
         } else if (isCodexOauth(connection)) {
-          const planLabel = formatPlanLabel(connection.plan);
-          if (planLabel) {
-            appendMeta(metaRow, planLabel);
+          if (connection.account_email) {
+            appendMeta(metaRow, connection.account_email);
           }
         } else {
           const host = formatHost(connection.base);

@@ -69,6 +69,7 @@ import {
   formatHost,
   formatMicrosPrice,
   formatPlanLabel,
+  formatTierBadge,
   formatTimestamp,
   getErrorMessage,
   isAbortError,
@@ -1348,9 +1349,17 @@ declare const inDesktop: boolean | undefined;
         kindText.className = 'connection-kind';
         caption.append(kindText);
       }
+      const tierBadge = formatTierBadge(connection);
+      if (tierBadge) {
+        const tierEl = node('span', tierBadge.text);
+        tierEl.className = 'connection-tier-badge';
+        tierEl.dataset.tone = tierBadge.tone;
+        tierEl.title = tierBadge.title;
+        caption.append(tierEl);
+      }
       caption.append(health);
 
-      // Clean muted metadata line separated by middle dots
+      // Clean muted metadata line separated by crisp vertical hairlines
       const metaRow = document.createElement('div');
       metaRow.className = 'connection-meta-line';
 
@@ -1378,17 +1387,13 @@ declare const inDesktop: boolean | undefined;
         if (connection.antigravity_meta?.email) {
           appendMeta(metaRow, connection.antigravity_meta.email);
         }
-        if (connection.antigravity_meta?.project) {
-          appendMeta(metaRow, connection.antigravity_meta.project, { mono: true });
-        }
       } else if (isClaudeOauth(connection)) {
         if (connection.claude_meta?.email) {
           appendMeta(metaRow, connection.claude_meta.email);
         }
       } else if (isCodexOauth(connection)) {
-        const planLabel = formatPlanLabel(connection.plan);
-        if (planLabel) {
-          appendMeta(metaRow, planLabel);
+        if (connection.account_email) {
+          appendMeta(metaRow, connection.account_email);
         }
       } else {
         const host = formatHost(connection.base);

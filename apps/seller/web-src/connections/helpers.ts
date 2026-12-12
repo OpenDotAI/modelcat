@@ -19,6 +19,7 @@ import type {
   ProxyChipInfo,
   SourceFilter,
   TestStatusMeta,
+  TierBadgeInfo,
   ToolbarActionMeta,
   TrialPayload,
   TrialTiming,
@@ -637,6 +638,7 @@ export function formatPlanLabel(plan: string | null | undefined): string {
     free: 'Free',
     plus: 'Plus',
     pro: 'Pro',
+    max: 'Max',
     team: 'Team',
     enterprise: 'Enterprise',
     edu: 'Edu',
@@ -668,6 +670,53 @@ export function formatAntigravityTier(tier: string | null | undefined): string {
     return 'Enterprise';
   }
   return raw;
+}
+
+export function formatTierBadge(connection: ExtendedConnectionItem): TierBadgeInfo | null {
+  if (isAntigravity(connection)) {
+    const rawTier = connection.antigravity_meta?.tier || connection.plan;
+    const formatted = formatAntigravityTier(rawTier);
+    if (!formatted) return null;
+    const title = '订阅层级：' + formatted;
+    if (formatted === 'Google AI Ultra') return { text: 'Ultra', title, tone: 'ultra' };
+    if (formatted === 'Google AI Pro') return { text: 'Pro', title, tone: 'pro' };
+    if (formatted === 'Free') return { text: 'Free', title, tone: 'free' };
+    if (formatted === 'Standard') return { text: 'Standard', title, tone: 'neutral' };
+    if (formatted === 'Enterprise') return { text: 'Enterprise', title, tone: 'ultra' };
+    return { text: formatted, title, tone: 'neutral' };
+  }
+  if (isCodexOauth(connection)) {
+    const planLabel = formatPlanLabel(connection.plan);
+    if (!planLabel) return null;
+    const title = '订阅层级：' + planLabel;
+    if (planLabel === 'Pro' || planLabel === 'Team' || planLabel === 'Enterprise') {
+      return { text: planLabel, title, tone: 'ultra' };
+    }
+    if (planLabel === 'Plus' || planLabel === 'Edu') {
+      return { text: planLabel, title, tone: 'pro' };
+    }
+    if (planLabel === 'Free') {
+      return { text: 'Free', title, tone: 'free' };
+    }
+    return { text: planLabel, title, tone: 'neutral' };
+  }
+  if (isClaudeOauth(connection)) {
+    const rawPlan = connection.claude_meta?.tier || connection.claude_meta?.plan || connection.plan;
+    const planLabel = formatPlanLabel(rawPlan);
+    if (!planLabel) return null;
+    const title = '订阅层级：' + planLabel;
+    if (planLabel === 'Max' || planLabel === 'Team' || planLabel === 'Enterprise') {
+      return { text: planLabel, title, tone: 'ultra' };
+    }
+    if (planLabel === 'Pro') {
+      return { text: 'Pro', title, tone: 'pro' };
+    }
+    if (planLabel === 'Free') {
+      return { text: 'Free', title, tone: 'free' };
+    }
+    return { text: planLabel, title, tone: 'neutral' };
+  }
+  return null;
 }
 
 export function formatCatRegion(region: string | null | undefined): string {

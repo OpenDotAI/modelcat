@@ -89,6 +89,8 @@ export interface AntigravityMeta {
 export interface ClaudeMeta {
   email?: string;
   org_id?: string;
+  tier?: string;
+  plan?: string;
   expires_at?: number;
 }
 
@@ -196,6 +198,14 @@ export interface ProtocolInfo {
   badge: string;
   tone: string;
   icon: string;
+}
+
+export type TierBadgeTone = 'ultra' | 'pro' | 'free' | 'neutral';
+
+export interface TierBadgeInfo {
+  text: string;
+  title: string;
+  tone: TierBadgeTone;
 }
 
 export interface ConnectionScopeInfo {
