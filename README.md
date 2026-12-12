@@ -1,64 +1,36 @@
 # ModelCat
 
-Share token and receive coin.
+面向开发者的本地 AI 模型网关与开发工具启动台（支持 macOS / Linux）。在一个桌面应用里统一管理多厂商模型来源、实时监控账号等级与剩余额度、零污染一键启动主流 AI 编程 CLI，并可选搭配固定出口与远程访问能力。
 
-ModelCat 是模型提供者（MSP）的本地客户端。macOS 隔离工作区支持 Claude API Key 和 Ollama，接入的模型可在本地调用，也可绑定 CAT 网关、提交报价后提供服务。
+[下载最新版](https://github.com/OpenDotAI/modelcat/releases/latest) | [全部版本](https://github.com/OpenDotAI/modelcat/releases) | [命令行指南](CLI.md) | [更新日志](CHANGELOG.md)
 
-[下载最新版](https://github.com/OpenDotAI/modelcat/releases/latest) · [全部版本与更新说明](https://github.com/OpenDotAI/modelcat/releases)
+## 核心特性
 
-[命令行使用指南](CLI.md)
+- **模型来源管理与额度监控**：统一接入 Antigravity (Google)、Codex / OpenAI、Claude / Anthropic、Gemini API、OpenAI 兼容接口及本地 Ollama；清晰展示服务商标识、订阅等级（Ultra / Pro / Plus / Max 等）与剩余额度及重置倒计时，支持单键暂停、在线试调用与「接入客户端」一键复制配置。
+- **三合一启动器与内置终端**：一键在指定项目目录启动 **Antigravity (`agy`)**、**Codex**、**Claude Code**，仅在当前会话注入本地网关环境，不修改全局配置；支持搜索模型、内置多标签 PTY 终端与外部终端启动。
+- **固定出口（可选）**：按需搭配 CAT 账号，为模型来源与开发工具提供稳定一致的网络出口。
+- **远程访问（可选）**：将本机模型来源一键映射到本人专属 CAT 私有入口（`my/<model>`），跨设备免 Token 费调用自己的模型。
+- **请求记录与本地用量**：在「概览」与「请求记录」中实时查看本机调用明细、路由、耗时及网络与 Token 用量统计。
 
-## Apple Silicon 桌面开发预览
+## 安装与首次运行
 
-在仓库根目录运行 `./scripts/dev-desktop.sh`。脚本用相邻
-`toolchain` 中的 Rust 工具链构建 Tauri 和 VM 节点，并直接打开 macOS 窗口。
-首次验证平台 API Key 后，默认工作区位于相邻的 `ModelCatVMData`。修改代码后关闭窗口，再运行同一条命令。
+### macOS（Apple Silicon / Intel）
 
-关闭主窗口或退出 ModelCat 时，默认会停止工作区虚拟机。可在 **ModelCat → 设置…（⌘,）** 关闭「退出时关闭虚拟机」，让工作区继续运行。
-也可以通过 **工作区 → 停止工作区** 手动关闭虚拟机，或在应用退出后运行 `./scripts/dev-desktop.sh --stop`。
+1. 前往 [Releases](https://github.com/OpenDotAI/modelcat/releases/latest) 下载对应架构的安装镜像：
+   - Apple Silicon（M 系列）：`modelcat-aarch64-apple-darwin.dmg`
+   - Intel：`modelcat-x86_64-apple-darwin.dmg`
+2. 打开 DMG，将 **ModelCat.app** 拖入「应用程序」文件夹后打开。
+3. 关闭主窗口会自动隐藏至后台以保持本地网关与网络服务在线；点击 Dock 图标可恢复窗口，按 `⌘Q` 彻底退出。
 
-开发预览打开工作区后，可以运行 `./scripts/dev-desktop.sh status` 查看节点状态，或用
-`./scripts/dev-desktop.sh pause` 暂停接单。相同入口也支持 `bind`、`quotes` 和 `resume`。
+> **首次运行签名说明**
+>
+> 当前安装包在未配置 Apple Developer ID 公证时以 ad-hoc 方式签名。首次打开如遇到 macOS 安全提示，请前往 **系统设置 → 隐私与安全性** 点击「仍要打开」批准首次运行即可。安装包已保留可执行权限，无需关闭 Gatekeeper，也无需手动执行 `chmod`。
 
-如需验收 Claude 模拟账号授权，先安装 Google Chrome，再运行 `./scripts/dev-desktop.sh --oauth-preview`。
-默认工作区就绪后，另开一个终端运行 `./scripts/dev-desktop.sh --oauth-preview-proxy`。该命令通过 SSH 把本机的 `127.0.0.1:18779` 转发到 VM 内的测试代理。
-在「模型服务 → Claude 账号模拟授权」发起授权并在系统浏览器确认。
-授权成功后可在「本地调用」选择 `claude-oauth-preview`。该模型通过测试代理校验模拟令牌并返回固定结果。
-返回客户端可刷新模拟令牌。停止测试代理可以验证授权、刷新和模型调用失败。
-模拟凭据只保留在节点进程内存中。
+已安装版本支持在应用内 **设置 → 关于** 或终端执行 `modelcat update` 进行带数字签名校验的自动更新。
 
-## macOS 隔离实验版
+### Linux（x86_64 / ARM64）
 
-1. 打开 Apple Silicon DMG，把 **ModelCat Experiment.app** 拖到有写入权限的目录，再打开 App。
-2. 输入平台 API Key。验证通过后，App 在专用 Linux VM 中启动 Docker 和 ModelCat 节点，并显示工作区概览。
-3. 在「模型服务」连接 Claude API Key，或填写 Ollama 地址并登记模型。在「本地调用」读取连接参数。
-4. 如需对外提供模型，从 MSP 工作台下载节点绑定文件，在「绑定与设置」导入。选择模型、填写报价并提交审核，获批后恢复接单。
-
-Claude 兼容中转站可在「模型服务 → Claude API Key → 连接选项」填写 HTTPS API 地址和对应密钥。中转模型在「本地调用」中可用，仅向该地址发送服务商密钥。
-
-「工作区 → 工具管理 → Codex」提供本机 Codex 的 ChatGPT 登录。需要预先安装支持 `app-server` 的官方 Codex CLI。代理留空时使用系统默认浏览器。如果填写 Mac 登录代理，ModelCat 用独立的 Chrome 窗口打开授权页，并将同一代理传给 Codex 登录服务。登录保存在当前工作区的 `codex-account` 目录，可在同一面板退出。VM 内的 Codex 工具和「模型服务」各有自己的配置。
-
-包内已设置执行权限，不需要用户手动 chmod。当前未配置 Apple Developer ID 时发布为 ad-hoc 签名，仍需按 macOS 的提示，在“系统设置 → 隐私与安全性”批准首次运行。没有声称已公证，不要求关闭 Gatekeeper 或给整个磁盘授权。导入其他 App 的钥匙串或受保护文件时，系统仍可能要求用户授权。
-
-### 在本机 Claude Code 中调用
-
-在「本地调用」选择已登记的模型。下面用 `ollama/qwen2.5:0.5b` 做一次纯文本试调用。把地址和模型 ID 换成界面显示的值，运行到密钥提示时，粘贴同一页面的工作区密钥并按回车。
-
-```sh
-printf '工作区密钥: '
-IFS= read -rs MODELCAT_LOCAL_KEY
-printf '\n'
-env -u ANTHROPIC_API_KEY \
-  ANTHROPIC_BASE_URL=http://127.0.0.1:19701 \
-  ANTHROPIC_AUTH_TOKEN="$MODELCAT_LOCAL_KEY" \
-  claude --model 'ollama/qwen2.5:0.5b' --tools '' \
-  --system-prompt '请直接回答用户的问题。' -p '请用一句话解释什么是哈希。'
-unset MODELCAT_LOCAL_KEY
-```
-
-## Linux / 命令行
-
-解压对应平台的 tar.gz，运行：
+前往 [Releases](https://github.com/OpenDotAI/modelcat/releases/latest) 下载对应架构的 `.tar.gz` 压缩包（`x86_64-unknown-linux-gnu` 或 `aarch64-unknown-linux-gnu`），解压后运行：
 
 ```sh
 ./modelcat start
@@ -67,31 +39,57 @@ unset MODELCAT_LOCAL_KEY
 ./modelcat stop
 ```
 
-新安装默认 profile 为 `~/.modelcat`；已有 `~/.channel-node` 时继续复用。`MODELCAT_DATA` / `--data-dir` 可指定独立 profile，旧 `CHANNEL_NODE_DATA` 仍兼容，同时设置时旧变量优先以保持已有部署。默认只监听 `127.0.0.1:19700`。
+数据目录默认位于 `~/.modelcat`（如本机已存在历史目录 `~/.channel-node` 将自动复用以保持兼容）；也可以通过 `--data-dir <目录>` 或环境变量 `MODELCAT_DATA` 指定独立目录。
 
-## 买家网关配置
+## 本地接口调用示例
 
-网站买家工作台提供 ZIP 安装脚本。解压后双击 `.command`，首次输入买家 API Key；随后创建 `~/Applications/ModelCat Codex…app`、`ModelCat Claude…app` 或 `ModelCat DSH…app`。安装器在独立目录中保存配置，保留原厂客户端及登录。再次执行会通过网关 `/v1/models` 刷新模型，不会自动请求推理。
+ModelCat 本地服务仅监听本机回环地址：
+
+- macOS 桌面应用默认监听 `http://127.0.0.1:19701`
+- Linux / 命令行版本默认监听 `http://127.0.0.1:19700`
+
+可在界面 **模型来源 → 接入客户端** 查看推荐客户端与本地网关密钥，或在终端读取本地调用密钥（该密钥仅用于 `/v1/*`、`/v1beta/*` 与 `/r/*` 模型接口，无法访问管理接口）：
 
 ```sh
-modelcat setup-client --client codex --gateway https://YOUR-GATEWAY
-modelcat setup-client --client claude --gateway https://YOUR-GATEWAY
-modelcat setup-client --client dsh --gateway https://YOUR-GATEWAY
+# 桌面版端口为 19701，Linux / CLI 版默认端口为 19700
+BASE_URL="http://127.0.0.1:19701"
+LOCAL_KEY="$(/Applications/ModelCat.app/Contents/MacOS/modelcat api-key)"
+
+# 查看当前可用模型
+curl -sS "$BASE_URL/v1/models" \
+  -H "Authorization: Bearer $LOCAL_KEY"
+
+# 发起一次本地对话调用（请替换为实际可用的模型 ID）
+curl -sS "$BASE_URL/v1/chat/completions" \
+  -H "Authorization: Bearer $LOCAL_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "gpt-4.1",
+    "messages": [{"role": "user", "content": "用一句话介绍本地模型网关的作用。"}]
+  }'
 ```
 
-缺少官方客户端时从厂商官方下载并校验 macOS 签名；缺少 Node.js 24.9+ 时为 DSH 下载私有 Node 运行时并校验 SHA-256。下载失败时安装不会被标为成功，可按厂商官网安装后重试。Claude Desktop 使用官方的第三方推理配置；Claude Code 的环境变量不适用于 Desktop。DSH 为独立的 Web UI 入口。
+更多命令行用法（启动器、来源管理、日志与自动更新）请参阅 [CLI.md](CLI.md)。
 
-## 构建与发布
+## 从源码构建
 
-仓库只包含 ModelCat 客户端与必要的开源依赖，不含 CAT 网关、运行数据或用户凭据。维护者在 CAT 工作区运行 `make release-modelcat`，先通过 baseline，再用本机已登录的 gh 同步客户端。每次客户端源码同步后，GitHub Actions 构建 macOS Apple Silicon / Intel 与 Linux x64 / ARM64 客户端，通过测试后创建带版本、校验和与更新说明的 Release。失败的构建不会更新 latest。历史 Release 资产不覆盖。
+前置依赖：Rust 工具链（stable）与 Node.js 20+（仅在修改前端源码时需要）。
 
 ```sh
+# 1. 前端类型检查与资源构建（apps/seller/web-src/*.ts -> apps/seller/web/*.js）
+npm --prefix apps/seller/web-src install
+npm --prefix apps/seller/web-src run check
+
+# 2. 运行单元测试
+cargo test --locked --manifest-path apps/seller/Cargo.toml
+
+# 3. 构建命令行 / 服务端版本
 cargo build --release --locked --manifest-path apps/seller/Cargo.toml
+
+# 4. 构建 macOS 桌面应用版本（需要 macOS）
+cargo build --release --locked --manifest-path apps/seller/Cargo.toml --features desktop
 ```
 
-WebUI 脚本源码位于 `apps/seller/web-src/*.ts`，`apps/seller/web/*.js` 为编译产物（请勿直接手改）。修改前端源码后运行 `npm --prefix apps/seller/web-src run check`（执行 `tsc --noEmit` 与 `node build.mjs`）重新生成。
+## 声明与许可
 
-
-macOS 包可以使用 Developer ID 签名与 Apple 公证：设置 `MODELCAT_SIGN_IDENTITY` 和 `MODELCAT_NOTARY_PROFILE` 后运行 `scripts/package-modelcat.py`。正式签名凭据不进入源码。
-
-ModelCat 不隶属于 OpenAI、Anthropic、DeepSeek 或 Kiro。依赖许可见 THIRD_PARTY_NOTICES.md。
+ModelCat 不隶属于 Google、OpenAI、Anthropic 或其他模型服务商。依赖许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，开源协议见 [LICENSE](LICENSE)。
