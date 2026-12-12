@@ -1125,6 +1125,23 @@ extern "C" {
 const LOCK_EX: std::ffi::c_int = 2;
 #[cfg(unix)]
 const LOCK_NB: std::ffi::c_int = 4;
+#[cfg(unix)]
+const LOCK_UN: std::ffi::c_int = 8;
+
+impl Drop for CrossProcessUpdateLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            // Explicitly unlock before closing so a concurrent fork()/exec() child
+            // momentarily sharing this open file description cannot keep the flock held.
+            // SAFETY: `self._file.as_raw_fd()` is a valid open file descriptor owned by `self`.
+            unsafe {
+                let _ = flock(self._file.as_raw_fd(), LOCK_UN);
+            }
+        }
+    }
+}
 
 pub fn acquire_cross_process_lock(parent_dir: &Path) -> Result<CrossProcessUpdateLock> {
     let lock_path = parent_dir.join(".modelcat-update.lock");
@@ -2939,8 +2956,12 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let _cleanup = CleanupDir(root.clone());
 
+        // Released on drop even if a duplicated fd (e.g. concurrent fork() before exec())
+        // momentarily still references the same open file description.
+        let dup_fd;
         {
-            let _lock1 = acquire_cross_process_lock(&root).expect("first flock should succeed");
+            let lock1 = acquire_cross_process_lock(&root).expect("first flock should succeed");
+            dup_fd = lock1._file.try_clone().expect("try_clone lock file");
             let err = acquire_cross_process_lock(&root)
                 .err()
                 .expect("second concurrent flock must fail");
@@ -2950,8 +2971,10 @@ mod tests {
             );
         }
 
-        // Released on drop
-        let _lock2 = acquire_cross_process_lock(&root).expect("flock should re-acquire after drop");
+        // Released on drop while `dup_fd` is still alive
+        let _lock2 = acquire_cross_process_lock(&root)
+            .expect("flock should re-acquire immediately after drop even with dup_fd alive");
+        drop(dup_fd);
     }
 
     #[test]
