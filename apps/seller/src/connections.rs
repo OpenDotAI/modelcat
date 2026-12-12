@@ -5435,6 +5435,78 @@ pub(crate) async fn set_private_bridge(
     Json(view).into_response()
 }
 
+#[derive(Deserialize)]
+pub(crate) struct ConnectionEnabledToggle {
+    enabled: bool,
+}
+
+pub(crate) async fn set_enabled(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(input): Json<ConnectionEnabledToggle>,
+) -> Response {
+    let host_header = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let _mutation_guard = app.mutation.lock().await;
+    let _guard = app.connection_setup.lock().await;
+    let mut entries = match saved() {
+        Ok(list) => list,
+        Err(err) => return failure(StatusCode::INTERNAL_SERVER_ERROR, err),
+    };
+    let Some(idx) = entries.iter().position(|e| e.id == id) else {
+        return failure(StatusCode::NOT_FOUND, "未找到该来源");
+    };
+    let became_disabled = entries[idx].enabled && !input.enabled;
+    let is_cat_platform = entries[idx].protocol == Protocol::CatPlatform;
+    let bridge_affected = entries[idx].private_bridge_enabled;
+    entries[idx].enabled = input.enabled;
+    if let Err(err) = persist(&entries) {
+        return failure(StatusCode::INTERNAL_SERVER_ERROR, err);
+    }
+    if is_cat_platform {
+        app.cat_catalog_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    let cfg = app.config.read().await.clone();
+    let origin_ctx = build_private_bridge_origin_ctx(&app, &cfg, host_header.as_deref()).await;
+    let aliases = compute_readable_aliases(&entries);
+    let pricing = app.pricing.read().await.clone();
+    let view = entries[idx].view_with_context_origin_and_aliases(
+        Some(&app.connection_pool),
+        Some(&app.proxy_clients),
+        Some(&cfg.quota_guard),
+        Some(&origin_ctx),
+        Some(&aliases),
+        Some(&pricing),
+        crate::state::now(),
+    );
+    drop(_guard);
+    drop(_mutation_guard);
+    if became_disabled {
+        match disable_offers_for_connection(&app, &id).await {
+            Ok(disabled_models) => {
+                app.disable_gateway_quotes(disabled_models, "disable_connection")
+                    .await;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    connection_id = %id,
+                    error = %err,
+                    "failed to disable offers after pausing connection"
+                );
+            }
+        }
+    }
+    if bridge_affected {
+        app.private_offers_changed.notify_one();
+        crate::gateway::sync_private_offers_best_effort(Arc::clone(&app));
+    }
+    Json(view).into_response()
+}
+
 pub(crate) async fn reset_all_private_bridges(app: &App) -> Result<usize> {
     let _guard = app.connection_setup.lock().await;
     let mut entries = saved()?;

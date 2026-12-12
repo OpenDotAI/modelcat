@@ -518,6 +518,19 @@ function initTerminal(): void {
         };
 
         if (term) {
+            paneEl.addEventListener('pointerdown', ev => {
+                if (
+                    ev.target instanceof Element &&
+                    ev.target.closest('button, a, input, select, textarea, [role="button"]')
+                ) {
+                    return;
+                }
+                if (!document.hasFocus()) {
+                    window.focus();
+                }
+                entry.term?.focus();
+            });
+
             term.onData(data => {
                 const chunk = String(data || '');
                 if (!chunk) return;

@@ -65,6 +65,7 @@ import {
   formatCatModelPriceTag,
   formatCatRegion,
   formatCatWireLabel,
+  formatCompactCooldown,
   formatCooldownRemaining,
   formatHost,
   formatMicrosPrice,
@@ -445,6 +446,7 @@ declare const inDesktop: boolean | undefined;
   // On-demand 1s cooldown countdown tick (only active while visible & cooldown badges exist)
   let cooldownTimer = 0;
   const pendingBridgeToggleIds = new Set<string>();
+  const pendingEnabledToggleIds = new Set<string>();
   const OAUTH_POLL_MAX_MS = 10 * 60 * 1000;
   const LOCAL_SAVE_POLL_MAX_MS = 10 * 60 * 1000;
 
@@ -541,7 +543,7 @@ declare const inDesktop: boolean | undefined;
       if (!Number.isFinite(until)) continue;
       const rem = until - nowSec;
       if (rem > 0) {
-        badge.textContent = '稍后重试：' + rem + 's';
+        badge.textContent = '稍后重试：' + formatCompactCooldown(rem);
         remainingCount++;
       } else {
         badge.textContent = '可重试';
@@ -1299,6 +1301,9 @@ declare const inDesktop: boolean | undefined;
       const row = document.createElement('article');
       row.className = 'connection-row';
       row.dataset.id = connection.id;
+      if (connection.enabled === false) {
+        row.dataset.disabled = 'true';
+      }
 
       const header = document.createElement('div');
       header.className = 'connection-head';
@@ -1643,6 +1648,79 @@ declare const inDesktop: boolean | undefined;
       removeBtn.title = '移除来源';
       removeBtn.setAttribute('aria-label', '移除来源');
 
+      const enableWrap = document.createElement('label');
+      enableWrap.className = 'connection-enable-wrap';
+      enableWrap.dataset.tooltipAlign = 'end';
+      const enableSwitch = document.createElement('input');
+      enableSwitch.type = 'checkbox';
+      enableSwitch.setAttribute('switch', '');
+      enableSwitch.setAttribute('role', 'switch');
+      enableSwitch.className = 'connection-enable-switch';
+      const isSourceEnabled = connection.enabled !== false;
+      const syncEnableSwitchMeta = (enabledNow: boolean): void => {
+        const tip = enabledNow
+          ? '点击暂停此来源（暂停后不再参与本机路由和远程调用）'
+          : '点击恢复启用此来源';
+        enableWrap.dataset.tooltip = tip;
+        enableSwitch.setAttribute('aria-label', tip);
+        enableSwitch.setAttribute('aria-checked', String(enabledNow));
+      };
+      enableSwitch.checked = isSourceEnabled;
+      syncEnableSwitchMeta(isSourceEnabled);
+      if (pendingEnabledToggleIds.has(connectionId)) {
+        enableSwitch.disabled = true;
+        enableSwitch.setAttribute('aria-busy', 'true');
+      }
+      enableSwitch.addEventListener('change', () => {
+        if (pendingEnabledToggleIds.has(connectionId)) {
+          enableSwitch.checked = latestConnection().enabled !== false;
+          return;
+        }
+        const nextEnabled = enableSwitch.checked;
+        void (async () => {
+          pendingEnabledToggleIds.add(connectionId);
+          enableSwitch.disabled = true;
+          enableSwitch.setAttribute('aria-busy', 'true');
+          feedback.textContent = '';
+          try {
+            if (!api?.put) throw new Error('当前客户端不支持切换来源状态');
+            const current = latestConnection();
+            await api.put('/api/connections/' + current.id + '/enabled', {
+              enabled: nextEnabled,
+            });
+            current.enabled = nextEnabled;
+            syncEnableSwitchMeta(nextEnabled);
+            if (nextEnabled) {
+              delete row.dataset.disabled;
+            } else {
+              row.dataset.disabled = 'true';
+            }
+            signature = JSON.stringify([oauthMarketAllowed, connections]);
+            if (clientConnectDrawer.open) renderClientConnectDrawer();
+            await refreshAsync();
+            onCatRelayConfigChangedCb?.({ kind: 'bridge' });
+            confirmChange(
+              nextEnabled ? current.label + ' 已恢复启用' : current.label + ' 已暂停使用'
+            );
+          } catch (error) {
+            const reverted = !nextEnabled;
+            enableSwitch.checked = reverted;
+            syncEnableSwitchMeta(reverted);
+            feedback.textContent = getErrorMessage(error);
+            feedback.hidden = false;
+          } finally {
+            pendingEnabledToggleIds.delete(connectionId);
+            const liveSwitch =
+              list.querySelector<HTMLInputElement>(
+                `.connection-row[data-id="${CSS.escape(connectionId)}"] .connection-enable-switch`
+              ) ?? enableSwitch;
+            liveSwitch.disabled = false;
+            liveSwitch.removeAttribute('aria-busy');
+          }
+        })();
+      });
+      enableWrap.append(enableSwitch);
+
       if (isClaudeOauth(connection)) {
         const reauthBtn = button(
           '',
@@ -1655,7 +1733,7 @@ declare const inDesktop: boolean | undefined;
         reauthBtn.className = 'icon-action';
         reauthBtn.title = '重新授权';
         reauthBtn.setAttribute('aria-label', '重新授权');
-        toolbar.append(testBtn, editBtn, checkBtn, reauthBtn, removeBtn);
+        toolbar.append(testBtn, editBtn, checkBtn, reauthBtn, removeBtn, enableWrap);
       } else if (connection.oauth) {
         const renewBtn = button(
           '',
@@ -1672,14 +1750,14 @@ declare const inDesktop: boolean | undefined;
         renewBtn.className = 'icon-action';
         renewBtn.title = '刷新 OAuth 令牌';
         renewBtn.setAttribute('aria-label', '刷新 OAuth 令牌');
-        toolbar.append(testBtn, editBtn, checkBtn, renewBtn, removeBtn);
+        toolbar.append(testBtn, editBtn, checkBtn, renewBtn, removeBtn, enableWrap);
       } else if (hasOauthAction) {
         const spacer = document.createElement('span');
         spacer.className = 'icon-action-spacer';
         spacer.setAttribute('aria-hidden', 'true');
-        toolbar.append(testBtn, editBtn, checkBtn, spacer, removeBtn);
+        toolbar.append(testBtn, editBtn, checkBtn, spacer, removeBtn, enableWrap);
       } else {
-        toolbar.append(testBtn, editBtn, checkBtn, removeBtn);
+        toolbar.append(testBtn, editBtn, checkBtn, removeBtn, enableWrap);
       }
 
       header.append(leading, toolbar);

@@ -53,6 +53,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/connections/:id/rename", post(connections::rename))
         .route("/api/connections/:id/check", post(connections::recheck))
         .route("/api/connections/:id/private-bridge", put(connections::set_private_bridge))
+        .route("/api/connections/:id/enabled", put(connections::set_enabled))
         .route("/api/connections/:id/remove", post(connections::remove))
         .route("/api/private-bridge/pause", put(set_private_bridge_pause))
         .route("/api/pool/status", get(pool_status))
@@ -7426,6 +7427,116 @@ mod terminal_proxy_policy_tests {
 
                     app.shutdown_cat_relays();
                     gw_srv.abort();
+                });
+        });
+    }
+
+    #[test]
+    fn connections_set_enabled_toggles_persists_and_returns_404_for_missing() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        crate::testenv::with_temp_data_dir("connections-set-enabled", || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let app = App::open_for_mode(false).await.unwrap();
+                    let r = router(Arc::clone(&app));
+
+                    let conn_id = "conn-toggle-test".to_string();
+                    let sample: connections::Connection = serde_json::from_value(json!({
+                        "id": conn_id,
+                        "label": "测试来源",
+                        "base": "https://api.example.com/v1",
+                        "protocol": "chat_completions",
+                        "models": ["gpt-5.4"],
+                        "key": "sk-test-toggle",
+                        "enabled": true,
+                        "private_bridge_enabled": true
+                    }))
+                    .unwrap();
+                    connections::persist(&[sample]).unwrap();
+
+                    // 1) Pause connection
+                    let pause_resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("PUT")
+                                .uri(format!("/api/connections/{conn_id}/enabled"))
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .header("content-type", "application/json")
+                                .body(Body::from(json!({ "enabled": false }).to_string()))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(pause_resp.status(), StatusCode::OK);
+                    let pause_val: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(pause_resp.into_body(), 16_384)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(pause_val["id"], conn_id);
+                    assert_eq!(pause_val["enabled"], false);
+                    let saved_after_pause = connections::saved().unwrap();
+                    assert_eq!(saved_after_pause.len(), 1);
+                    assert!(!saved_after_pause[0].enabled);
+
+                    // 2) Resume connection
+                    let resume_resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("PUT")
+                                .uri(format!("/api/connections/{conn_id}/enabled"))
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .header("content-type", "application/json")
+                                .body(Body::from(json!({ "enabled": true }).to_string()))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(resume_resp.status(), StatusCode::OK);
+                    let resume_val: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(resume_resp.into_body(), 16_384)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(resume_val["enabled"], true);
+                    let saved_after_resume = connections::saved().unwrap();
+                    assert!(saved_after_resume[0].enabled);
+
+                    // 3) Unknown ID returns 404
+                    let missing_resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("PUT")
+                                .uri("/api/connections/does-not-exist/enabled")
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .header("content-type", "application/json")
+                                .body(Body::from(json!({ "enabled": false }).to_string()))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+                    let missing_val: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(missing_resp.into_body(), 4096)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(missing_val["error"]["message"], "未找到该来源");
                 });
         });
     }

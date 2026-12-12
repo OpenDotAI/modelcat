@@ -1067,6 +1067,31 @@ export function proxyChipInfo(policy: NetworkPolicy | null | undefined): ProxyCh
   return { text: '跟随系统', strict: false };
 }
 
+export function formatCompactCooldown(seconds: number): string {
+  const clean = Math.max(1, Math.ceil(seconds));
+  if (clean < 60) return clean + 's';
+  if (clean < 600) {
+    const m = Math.floor(clean / 60);
+    const s = clean % 60;
+    return s > 0 ? m + 'm' + s + 's' : m + 'm';
+  }
+  if (clean < 3600) {
+    const m = Math.ceil(clean / 60);
+    return m >= 60 ? '1h' : m + 'm';
+  }
+  if (clean < 86_400) {
+    const totalMins = Math.ceil(clean / 60);
+    if (totalMins >= 1440) return '1d';
+    const h = Math.floor(totalMins / 60);
+    const m = totalMins % 60;
+    return m > 0 ? h + 'h' + m + 'm' : h + 'h';
+  }
+  const totalHours = Math.ceil(clean / 3600);
+  const d = Math.floor(totalHours / 24);
+  const h = totalHours % 24;
+  return h > 0 ? d + 'd' + h + 'h' : d + 'd';
+}
+
 export function poolHealthInfo(connection: ExtendedConnectionItem): PoolHealthInfo {
   const ph = connection.pool_health;
   if (connection.enabled === false || ph?.status === 'disabled') {
@@ -1082,7 +1107,7 @@ export function poolHealthInfo(connection: ExtendedConnectionItem): PoolHealthIn
     const nowSec = Math.floor(Date.now() / 1000);
     const until = ph.cooldown_until || nowSec + Math.max(1, ph.retry_after_secs || 1);
     const rem = Math.max(1, until - nowSec);
-    return { label: '稍后重试：' + rem + 's', state: 'pending', cooldownUntil: until };
+    return { label: '稍后重试：' + formatCompactCooldown(rem), state: 'pending', cooldownUntil: until };
   }
   return { label: '正常', state: 'ok', cooldownUntil: null };
 }

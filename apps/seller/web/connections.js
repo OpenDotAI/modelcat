@@ -803,6 +803,30 @@
     }
     return { text: "跟随系统", strict: false };
   }
+  function formatCompactCooldown(seconds) {
+    const clean = Math.max(1, Math.ceil(seconds));
+    if (clean < 60) return clean + "s";
+    if (clean < 600) {
+      const m = Math.floor(clean / 60);
+      const s = clean % 60;
+      return s > 0 ? m + "m" + s + "s" : m + "m";
+    }
+    if (clean < 3600) {
+      const m = Math.ceil(clean / 60);
+      return m >= 60 ? "1h" : m + "m";
+    }
+    if (clean < 86400) {
+      const totalMins = Math.ceil(clean / 60);
+      if (totalMins >= 1440) return "1d";
+      const h2 = Math.floor(totalMins / 60);
+      const m = totalMins % 60;
+      return m > 0 ? h2 + "h" + m + "m" : h2 + "h";
+    }
+    const totalHours = Math.ceil(clean / 3600);
+    const d = Math.floor(totalHours / 24);
+    const h = totalHours % 24;
+    return h > 0 ? d + "d" + h + "h" : d + "d";
+  }
   function poolHealthInfo(connection) {
     const ph = connection.pool_health;
     if (connection.enabled === false || ph?.status === "disabled") {
@@ -815,7 +839,7 @@
       const nowSec = Math.floor(Date.now() / 1e3);
       const until = ph.cooldown_until || nowSec + Math.max(1, ph.retry_after_secs || 1);
       const rem = Math.max(1, until - nowSec);
-      return { label: "稍后重试：" + rem + "s", state: "pending", cooldownUntil: until };
+      return { label: "稍后重试：" + formatCompactCooldown(rem), state: "pending", cooldownUntil: until };
     }
     return { label: "正常", state: "ok", cooldownUntil: null };
   }
@@ -1322,6 +1346,7 @@
     const settingsPageName = () => "「设置」";
     let cooldownTimer = 0;
     const pendingBridgeToggleIds = /* @__PURE__ */ new Set();
+    const pendingEnabledToggleIds = /* @__PURE__ */ new Set();
     const OAUTH_POLL_MAX_MS = 10 * 60 * 1e3;
     const LOCAL_SAVE_POLL_MAX_MS = 10 * 60 * 1e3;
     function isWindowAwake() {
@@ -1405,7 +1430,7 @@
         if (!Number.isFinite(until)) continue;
         const rem = until - nowSec;
         if (rem > 0) {
-          badge.textContent = "稍后重试：" + rem + "s";
+          badge.textContent = "稍后重试：" + formatCompactCooldown(rem);
           remainingCount++;
         } else {
           badge.textContent = "可重试";
@@ -2005,6 +2030,9 @@
         const row = document.createElement("article");
         row.className = "connection-row";
         row.dataset.id = connection.id;
+        if (connection.enabled === false) {
+          row.dataset.disabled = "true";
+        }
         const header = document.createElement("div");
         header.className = "connection-head";
         const main = document.createElement("div");
@@ -2298,6 +2326,75 @@
         removeBtn.className = "icon-action remove-action";
         removeBtn.title = "移除来源";
         removeBtn.setAttribute("aria-label", "移除来源");
+        const enableWrap = document.createElement("label");
+        enableWrap.className = "connection-enable-wrap";
+        enableWrap.dataset.tooltipAlign = "end";
+        const enableSwitch = document.createElement("input");
+        enableSwitch.type = "checkbox";
+        enableSwitch.setAttribute("switch", "");
+        enableSwitch.setAttribute("role", "switch");
+        enableSwitch.className = "connection-enable-switch";
+        const isSourceEnabled = connection.enabled !== false;
+        const syncEnableSwitchMeta = (enabledNow) => {
+          const tip = enabledNow ? "点击暂停此来源（暂停后不再参与本机路由和远程调用）" : "点击恢复启用此来源";
+          enableWrap.dataset.tooltip = tip;
+          enableSwitch.setAttribute("aria-label", tip);
+          enableSwitch.setAttribute("aria-checked", String(enabledNow));
+        };
+        enableSwitch.checked = isSourceEnabled;
+        syncEnableSwitchMeta(isSourceEnabled);
+        if (pendingEnabledToggleIds.has(connectionId)) {
+          enableSwitch.disabled = true;
+          enableSwitch.setAttribute("aria-busy", "true");
+        }
+        enableSwitch.addEventListener("change", () => {
+          if (pendingEnabledToggleIds.has(connectionId)) {
+            enableSwitch.checked = latestConnection().enabled !== false;
+            return;
+          }
+          const nextEnabled = enableSwitch.checked;
+          void (async () => {
+            pendingEnabledToggleIds.add(connectionId);
+            enableSwitch.disabled = true;
+            enableSwitch.setAttribute("aria-busy", "true");
+            feedback.textContent = "";
+            try {
+              if (!api?.put) throw new Error("当前客户端不支持切换来源状态");
+              const current = latestConnection();
+              await api.put("/api/connections/" + current.id + "/enabled", {
+                enabled: nextEnabled
+              });
+              current.enabled = nextEnabled;
+              syncEnableSwitchMeta(nextEnabled);
+              if (nextEnabled) {
+                delete row.dataset.disabled;
+              } else {
+                row.dataset.disabled = "true";
+              }
+              signature = JSON.stringify([oauthMarketAllowed, connections]);
+              if (clientConnectDrawer.open) renderClientConnectDrawer();
+              await refreshAsync();
+              onCatRelayConfigChangedCb?.({ kind: "bridge" });
+              confirmChange(
+                nextEnabled ? current.label + " 已恢复启用" : current.label + " 已暂停使用"
+              );
+            } catch (error) {
+              const reverted = !nextEnabled;
+              enableSwitch.checked = reverted;
+              syncEnableSwitchMeta(reverted);
+              feedback.textContent = getErrorMessage(error);
+              feedback.hidden = false;
+            } finally {
+              pendingEnabledToggleIds.delete(connectionId);
+              const liveSwitch = list.querySelector(
+                `.connection-row[data-id="${CSS.escape(connectionId)}"] .connection-enable-switch`
+              ) ?? enableSwitch;
+              liveSwitch.disabled = false;
+              liveSwitch.removeAttribute("aria-busy");
+            }
+          })();
+        });
+        enableWrap.append(enableSwitch);
         if (isClaudeOauth(connection)) {
           const reauthBtn = button(
             "",
@@ -2310,7 +2407,7 @@
           reauthBtn.className = "icon-action";
           reauthBtn.title = "重新授权";
           reauthBtn.setAttribute("aria-label", "重新授权");
-          toolbar.append(testBtn, editBtn, checkBtn, reauthBtn, removeBtn);
+          toolbar.append(testBtn, editBtn, checkBtn, reauthBtn, removeBtn, enableWrap);
         } else if (connection.oauth) {
           const renewBtn = button(
             "",
@@ -2326,14 +2423,14 @@
           renewBtn.className = "icon-action";
           renewBtn.title = "刷新 OAuth 令牌";
           renewBtn.setAttribute("aria-label", "刷新 OAuth 令牌");
-          toolbar.append(testBtn, editBtn, checkBtn, renewBtn, removeBtn);
+          toolbar.append(testBtn, editBtn, checkBtn, renewBtn, removeBtn, enableWrap);
         } else if (hasOauthAction) {
           const spacer = document.createElement("span");
           spacer.className = "icon-action-spacer";
           spacer.setAttribute("aria-hidden", "true");
-          toolbar.append(testBtn, editBtn, checkBtn, spacer, removeBtn);
+          toolbar.append(testBtn, editBtn, checkBtn, spacer, removeBtn, enableWrap);
         } else {
-          toolbar.append(testBtn, editBtn, checkBtn, removeBtn);
+          toolbar.append(testBtn, editBtn, checkBtn, removeBtn, enableWrap);
         }
         header.append(leading, toolbar);
         const diagBox = renderDiagnosticsBox(connection);
