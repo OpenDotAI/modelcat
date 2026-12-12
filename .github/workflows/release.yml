@@ -72,8 +72,9 @@ jobs:
         shell: bash
         env:
           # Baked in via option_env! in vendor/asale/daemon/src/oauth.rs.
-          # Do not pass an empty ASALE_OAUTH_CLIENT_ID_ANTIGRAVITY here: option_env!
-          # would return Some("") and shadow the built-in default client ID.
+          # Empty secrets are safely ignored by `.filter(|s| !s.is_empty())` in oauth.rs,
+          # falling back to the built-in default client ID when unset.
+          ASALE_OAUTH_CLIENT_ID_ANTIGRAVITY: ${{ secrets.ASALE_OAUTH_CLIENT_ID_ANTIGRAVITY }}
           ASALE_OAUTH_CLIENT_SECRET_ANTIGRAVITY: ${{ secrets.ASALE_OAUTH_CLIENT_SECRET_ANTIGRAVITY }}
         run: |
           if [ "${{ matrix.desktop }}" = "true" ]; then

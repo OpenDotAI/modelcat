@@ -64,10 +64,20 @@ pub fn gemini_client_secret() -> String {
 
 /// Use separate configuration from the retired Gemini CLI OAuth application.
 pub fn antigravity_client_id() -> String {
-    env_or("ASALE_OAUTH_CLIENT_ID_ANTIGRAVITY", option_env!("ASALE_OAUTH_CLIENT_ID_ANTIGRAVITY").unwrap_or("1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"))
+    env_or(
+        "ASALE_OAUTH_CLIENT_ID_ANTIGRAVITY",
+        option_env!("ASALE_OAUTH_CLIENT_ID_ANTIGRAVITY")
+            .filter(|s| !s.is_empty())
+            .unwrap_or("1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"),
+    )
 }
 pub fn antigravity_client_secret() -> String {
-    env_or("ASALE_OAUTH_CLIENT_SECRET_ANTIGRAVITY", option_env!("ASALE_OAUTH_CLIENT_SECRET_ANTIGRAVITY").unwrap_or(""))
+    env_or(
+        "ASALE_OAUTH_CLIENT_SECRET_ANTIGRAVITY",
+        option_env!("ASALE_OAUTH_CLIENT_SECRET_ANTIGRAVITY")
+            .filter(|s| !s.is_empty())
+            .unwrap_or(""),
+    )
 }
 
 /// A provider asale knows, whose client credentials this build was not given.
@@ -826,6 +836,50 @@ mod tests {
         assert!(url.contains("&access_type=offline"));
         assert!(url.contains("&prompt=consent"));
         assert!(url.contains("code_challenge_method=S256"));
+    }
+
+    #[test]
+    fn antigravity_credentials_honor_non_empty_env_and_ignore_empty_env() {
+        struct EnvGuard(&'static str, Option<String>);
+        impl EnvGuard {
+            fn save(key: &'static str) -> Self {
+                Self(key, std::env::var(key).ok())
+            }
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.1 {
+                    Some(v) => std::env::set_var(self.0, v),
+                    None => std::env::remove_var(self.0),
+                }
+            }
+        }
+
+        let _lock = crate::codex_catalog::HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _id_guard = EnvGuard::save("ASALE_OAUTH_CLIENT_ID_ANTIGRAVITY");
+        let _secret_guard = EnvGuard::save("ASALE_OAUTH_CLIENT_SECRET_ANTIGRAVITY");
+
+        let expected_default_id = option_env!("ASALE_OAUTH_CLIENT_ID_ANTIGRAVITY")
+            .filter(|s| !s.is_empty())
+            .unwrap_or("1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com");
+        let expected_default_secret = option_env!("ASALE_OAUTH_CLIENT_SECRET_ANTIGRAVITY")
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
+
+        std::env::remove_var("ASALE_OAUTH_CLIENT_ID_ANTIGRAVITY");
+        std::env::remove_var("ASALE_OAUTH_CLIENT_SECRET_ANTIGRAVITY");
+        assert_eq!(antigravity_client_id(), expected_default_id);
+        assert_eq!(antigravity_client_secret(), expected_default_secret);
+
+        std::env::set_var("ASALE_OAUTH_CLIENT_ID_ANTIGRAVITY", "");
+        std::env::set_var("ASALE_OAUTH_CLIENT_SECRET_ANTIGRAVITY", "");
+        assert_eq!(antigravity_client_id(), expected_default_id);
+        assert_eq!(antigravity_client_secret(), expected_default_secret);
+
+        std::env::set_var("ASALE_OAUTH_CLIENT_ID_ANTIGRAVITY", "test-antigravity-client-id");
+        std::env::set_var("ASALE_OAUTH_CLIENT_SECRET_ANTIGRAVITY", "test-antigravity-client-secret");
+        assert_eq!(antigravity_client_id(), "test-antigravity-client-id");
+        assert_eq!(antigravity_client_secret(), "test-antigravity-client-secret");
     }
 
     /// The two halves of "why can this flow not start" must not drift: whenever
