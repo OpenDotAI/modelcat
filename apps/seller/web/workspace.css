@@ -9959,6 +9959,17 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     white-space: nowrap;
     max-width: 100%;
 }
+.remote-usage-text {
+    font-size: 13px;
+    font-weight: 540;
+    color: var(--ink);
+    line-height: 1.4;
+    text-align: right;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 100%;
+}
 
 :root[data-window-hidden="true"] *,
 :root[data-window-hidden="true"] *::before,

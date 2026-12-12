@@ -4351,6 +4351,56 @@ function resolveHostRemoteCatPrivateUrl(gatewayUrl?: string | null): string {
     return normalizeCatGatewayUrl(gatewayUrl) + '/market?view=buyer&tab=private';
 }
 
+interface HostRemoteClientGuide {
+    clientName: string;
+    endpointLabel: string;
+    endpointUrl: string;
+}
+
+function resolveHostRemoteClientGuide(sampleModel: string, gatewayOrigin: string): HostRemoteClientGuide {
+    const bare = String(sampleModel || '').trim().replace(/^my\//i, '').trim().toLowerCase();
+    if (!bare || bare.includes('<')) {
+        return {
+            clientName: '对应模型的原生客户端',
+            endpointLabel: 'CAT 接口地址',
+            endpointUrl: gatewayOrigin + '/v1',
+        };
+    }
+    if (bare.startsWith('gemini') || bare.startsWith('antigravity') || bare.startsWith('agy') || bare.includes('gemini')) {
+        return {
+            clientName: 'Gemini CLI（Gemini 原生客户端）',
+            endpointLabel: 'CAT 接口地址（Gemini）',
+            endpointUrl: gatewayOrigin,
+        };
+    }
+    if (bare.startsWith('claude') || bare.includes('claude')) {
+        return {
+            clientName: 'Claude Code（Anthropic 原生客户端）',
+            endpointLabel: 'CAT 接口地址（Anthropic）',
+            endpointUrl: gatewayOrigin,
+        };
+    }
+    if (
+        bare.startsWith('gpt')
+        || bare.startsWith('o1')
+        || bare.startsWith('o3')
+        || bare.startsWith('o4')
+        || bare.startsWith('codex')
+        || bare.startsWith('chatgpt')
+    ) {
+        return {
+            clientName: 'Codex（OpenAI 原生客户端）',
+            endpointLabel: 'CAT 接口地址（OpenAI）',
+            endpointUrl: gatewayOrigin + '/v1',
+        };
+    }
+    return {
+        clientName: '对应模型的原生客户端',
+        endpointLabel: 'CAT 接口地址（OpenAI 兼容）',
+        endpointUrl: gatewayOrigin + '/v1',
+    };
+}
+
 function disarmHostNodeUnbind(): void {
     clearTimeout(hostNodeUnbindTimer);
     hostNodeUnbindTimer = 0;
@@ -4728,6 +4778,8 @@ function renderHostRemoteAccessCard(): void {
     const openModelsBtn = byId<HTMLButtonElement>('host-remote-open-models');
     const pauseBtn = byId<HTMLButtonElement>('host-remote-pause-btn');
     const usageCard = byId('host-remote-usage-card');
+    const clientNameEl = byId('host-remote-client-name');
+    const endpointLabel = byId('host-remote-endpoint-label');
     const endpointCode = byId('host-remote-endpoint-code');
     const sampleModelCode = byId('host-remote-sample-model-code');
     const privatePortalLink = byId<HTMLAnchorElement>('host-remote-cat-private-link');
@@ -4785,11 +4837,19 @@ function renderHostRemoteAccessCard(): void {
         if (pauseBtn) {
             pauseBtn.textContent = paused ? '恢复' : '暂停';
         }
+        const sampleModel = hostLocalCatBridgeState?.private_bridge_sample_model || 'my/<模型名>';
+        const guide = resolveHostRemoteClientGuide(sampleModel, gatewayOrigin);
+        if (clientNameEl) {
+            clientNameEl.textContent = guide.clientName;
+        }
+        if (endpointLabel) {
+            endpointLabel.textContent = guide.endpointLabel;
+        }
         if (endpointCode) {
-            endpointCode.textContent = gatewayOrigin + '/v1';
+            endpointCode.textContent = guide.endpointUrl;
         }
         if (sampleModelCode) {
-            sampleModelCode.textContent = hostLocalCatBridgeState?.private_bridge_sample_model || 'my/<模型名>';
+            sampleModelCode.textContent = sampleModel;
         }
         if (privatePortalLink) {
             privatePortalLink.href = resolveHostRemoteCatPrivateUrl(gatewayOrigin);

@@ -12023,16 +12023,21 @@ fn cat_platform_bridge_quick_bind_end_to_end_and_remote_launcher_ui() {
     assert!(vm_html.contains("id=\"host-remote-state-active\""));
     assert!(vm_html.contains("id=\"host-remote-quick-bind\""));
     assert!(vm_html.contains("id=\"host-remote-usage-card\""));
+    assert!(vm_html.contains("id=\"host-remote-client-name\""));
+    assert!(vm_html.contains("id=\"host-remote-endpoint-label\""));
     assert!(vm_html.contains("id=\"host-remote-manual-toggle\""));
     assert!(vm_html.contains("前往绑定 CAT 账号"));
     assert!(vm_html.contains("一键开启远程访问"));
     assert!(vm_html.contains("如何在其他设备调用"));
     assert!(vm_html.contains("在 CAT 自用模型页查看 ↗"));
+    assert!(vm_html.contains("请勿跨客户端混用模型以免触发风控"));
+    assert!(!vm_html.contains("任意支持 OpenAI 接口的客户端"));
     assert!(
         vm_html.contains(">运行位置</h2>") && !vm_html.contains("运行与节点"),
         "Settings General must use 运行位置 instead of 运行与节点"
     );
     assert!(desktop_js.contains("host_bridge_quick_bind"));
+    assert!(desktop_js.contains("resolveHostRemoteClientGuide"));
     assert!(!desktop_js.contains("window.confirm("));
     assert!(!launcher_js.contains("join(\" · \")") && !launcher_js.contains("join(' · ')"));
 }

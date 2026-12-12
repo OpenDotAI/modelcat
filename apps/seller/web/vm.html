@@ -264,10 +264,16 @@
             </div>
             <a id="host-remote-cat-private-link" class="cat-portal-link" href="https://token.opendot.pro/market?view=buyer&tab=private" target="_blank" rel="noopener noreferrer">在 CAT 自用模型页查看 ↗</a>
         </div>
-        <p class="remote-usage-guide">在其他设备的 Codex、Claude Code 或任意支持 OpenAI 接口的客户端中，填入下方接口地址并使用你的 CAT API Key，选择 <code>my/</code> 前缀模型即可调用本机算力（不扣 CAT 余额）。</p>
+        <p class="remote-usage-guide">在其他设备打开对应模型的原生客户端（如 Gemini 用 Gemini CLI，Claude 用 Claude Code，OpenAI 用 Codex），填入下方接口地址与 CAT API Key，选择 <code>my/</code> 前缀模型即可远程调用本机算力（不扣 CAT 余额，请勿跨客户端混用模型以免触发风控）。</p>
         <div class="remote-usage-rows">
             <div class="remote-usage-kv">
-                <span class="remote-usage-label">CAT 接口地址</span>
+                <span class="remote-usage-label">推荐客户端</span>
+                <div class="remote-usage-value-group">
+                    <span id="host-remote-client-name" class="remote-usage-text">对应模型的原生客户端</span>
+                </div>
+            </div>
+            <div class="remote-usage-kv">
+                <span id="host-remote-endpoint-label" class="remote-usage-label">CAT 接口地址</span>
                 <div class="remote-usage-value-group">
                     <code id="host-remote-endpoint-code" class="remote-usage-code">https://token.opendot.pro/v1</code>
                     <button type="button" id="host-remote-endpoint-copy" class="quiet-button icon-button egress-copy-btn" data-icon="copy" aria-label="复制 CAT 接口地址" title="复制"></button>
