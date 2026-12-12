@@ -8123,7 +8123,8 @@ button.quiet-button.cat-unbind-button[data-armed="true"]:hover:not(:disabled),
 }
 @media (prefers-reduced-motion: reduce) {
     #host-cat-account-refresh.is-spinning > .glyph,
-    .egress-check-icon-btn.is-spinning > .glyph {
+    .egress-check-icon-btn.is-spinning > .glyph,
+    .connection-quota-refresh[data-spinning="true"] svg {
         animation: none;
     }
     .egress-traffic-fill {
@@ -9207,6 +9208,60 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
     flex-shrink: 0;
+}
+.connection-quota-row .connection-quota-refresh {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0;
+    flex: none;
+    width: 22px;
+    height: 22px;
+    min-width: 22px;
+    min-height: 22px;
+    padding: 0;
+    margin: 0;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--ink-tertiary);
+    cursor: pointer;
+    transition: background-color 120ms ease, color 120ms ease;
+}
+.connection-quota-row .connection-quota-refresh:hover:not(:disabled) {
+    background: var(--hover);
+    border-color: transparent;
+    color: var(--ink);
+}
+.connection-quota-row .connection-quota-refresh:active:not(:disabled) {
+    background: var(--selected);
+    border-color: transparent;
+    color: var(--ink);
+}
+.connection-quota-row .connection-quota-refresh:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+}
+.connection-quota-row .connection-quota-refresh:disabled {
+    color: var(--ink-tertiary);
+    opacity: 0.72;
+    cursor: default;
+}
+.connection-quota-row .connection-quota-refresh svg {
+    width: 13px;
+    height: 13px;
+    transform-origin: center;
+}
+.connection-quota-row .connection-quota-refresh[data-spinning="true"] svg {
+    animation: modelcat-spin 0.8s linear infinite;
+}
+.connection-quota-row .connection-quota-refresh[data-tooltip]::after {
+    white-space: nowrap;
+}
+.connection-quota-row .connection-quota-refresh[data-spinning="true"][data-tooltip]::after {
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
 }
 
 .connection-models-btn {

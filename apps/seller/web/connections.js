@@ -2016,6 +2016,32 @@
         return null;
       }
     }
+    async function runConnectionCheck(target, control) {
+      if (!api || checking.has(target.id)) return;
+      await run(control, feedback, async () => {
+        if (!api) return;
+        const current = connections.find((item) => item.id === target.id) ?? target;
+        checking.add(current.id);
+        renderConnections();
+        try {
+          await api("/api/connections/" + current.id + "/check", {});
+          if (isCatPlatform(current)) {
+            catLastRefreshAt.set(current.id, Date.now());
+          }
+          if (isCatPlatform(current) && current.enabled !== false) {
+            void ensureCatAccountSummary(current.id, true);
+          }
+          await refreshAsync();
+          const refreshed = connections.find((item) => item.id === current.id) ?? current;
+          confirmChange(
+            refreshed.label + (isAntigravity(refreshed) ? " 额度与模型已刷新" : " 模型列表已刷新")
+          );
+        } finally {
+          checking.delete(current.id);
+          renderConnections();
+        }
+      });
+    }
     async function runConnectionTest(connection, control) {
       if (!api || testingConnections.has(connection.id)) return;
       testingConnections.add(connection.id);
@@ -2207,6 +2233,8 @@
         const ph = poolHealthInfo(connection);
         const isChecking = checking.has(connection.id);
         const isTesting = testingConnections.has(connection.id);
+        const connectionId = connection.id;
+        const latestConnection = () => connections.find((item) => item.id === connectionId) ?? connection;
         const row = document.createElement("article");
         row.className = "connection-row";
         row.dataset.id = connection.id;
@@ -2341,6 +2369,26 @@
             }
             quotaRow.append(item);
           }
+          if (isAntigravity(connection)) {
+            const refreshBtn = document.createElement("button");
+            refreshBtn.type = "button";
+            refreshBtn.className = "connection-quota-refresh";
+            refreshBtn.dataset.icon = "refresh";
+            refreshBtn.setAttribute("aria-label", "刷新额度与模型");
+            refreshBtn.dataset.tooltip = "刷新额度与模型";
+            if (isChecking) {
+              refreshBtn.disabled = true;
+              refreshBtn.dataset.spinning = "true";
+            }
+            window.modelcatVisuals?.setIcon(refreshBtn, "refresh");
+            refreshBtn.addEventListener("click", (event) => {
+              event.stopPropagation();
+              if (refreshBtn.disabled) return;
+              closeAllMoreMenus(false);
+              void runConnectionCheck(latestConnection(), refreshBtn);
+            });
+            quotaRow.append(refreshBtn);
+          }
         }
         const panel = document.createElement("div");
         panel.className = "connection-reveal";
@@ -2378,8 +2426,6 @@
         leading.append(providerMark, main);
         const toolbar = document.createElement("div");
         toolbar.className = "connection-toolbar";
-        const connectionId = connection.id;
-        const latestConnection = () => connections.find((item) => item.id === connectionId) ?? connection;
         if (!isCatPlatform(connection)) {
           const bridgeEligible = connection.private_bridge_eligible !== false;
           const bridgeBtn = button(
@@ -2491,28 +2537,7 @@
         const checkItem = createMoreItem(
           checkItemLabel,
           "refresh",
-          (itemBtn) => void run(itemBtn, feedback, async () => {
-            if (!api) return;
-            const current = latestConnection();
-            checking.add(current.id);
-            renderConnections();
-            try {
-              await api("/api/connections/" + current.id + "/check", {});
-              if (isCatPlatform(current)) {
-                catLastRefreshAt.set(current.id, Date.now());
-              }
-              if (isCatPlatform(current) && current.enabled !== false) {
-                void ensureCatAccountSummary(current.id, true);
-              }
-              await refreshAsync();
-              confirmChange(
-                current.label + (isSubscription(current) ? " 模型与额度已刷新" : " 模型列表已刷新")
-              );
-            } finally {
-              checking.delete(current.id);
-              renderConnections();
-            }
-          }),
+          (itemBtn) => void runConnectionCheck(latestConnection(), itemBtn),
           { disabled: isChecking }
         );
         moreMenu.append(editItem, checkItem);
