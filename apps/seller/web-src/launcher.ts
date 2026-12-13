@@ -3114,14 +3114,15 @@ function initLauncher(): void {
         if (launchSnapshot.embedded) {
             setStatus('正在内置终端中启动 ' + launchSnapshot.label + '…');
             try {
+                const initialTermSize = window.modelcatTerminal?.estimateSize?.() || { cols: 120, rows: 36 };
                 const session = await api<TerminalSessionSummary>('/api/terminal/sessions', {
                     tool: launchSnapshot.tool,
                     cwd: dir,
                     model_id: launchSnapshot.model || null,
                     cross_pool_auto: launchSnapshot.crossPoolAuto,
                     proxy_enabled: launchSnapshot.embeddedProxy,
-                    cols: 120,
-                    rows: 36,
+                    cols: initialTermSize.cols,
+                    rows: initialTermSize.rows,
                 });
                 rememberRecentDir(dir);
                 persistLauncherPrefs({

@@ -103,6 +103,7 @@ interface TabEntry {
     id: string;
     session: TerminalSession;
     paneEl: HTMLDivElement;
+    paneInnerEl: HTMLDivElement;
     term: XtermTerminal | null;
     fitAddon: XtermFitAddon | null;
     ws: WebSocket | null;
@@ -160,6 +161,14 @@ function initTerminal(): void {
 
     if (!rawStageEl) return;
     const stageEl: HTMLElement = rawStageEl;
+
+    const STORAGE_EMBEDDED_PROXY_KEY = 'modelcat.launcher.embeddedProxy';
+    const TERM_FONT_FAMILY = '"JetBrains Mono", "SF Mono", Menlo, Monaco, "PingFang SC", monospace';
+    const TERM_FONT_SIZE = 13;
+    const TERM_LINE_HEIGHT = 1.28;
+    const TERM_PANE_PAD_X = 32;
+    const TERM_PANE_PAD_Y = 20;
+    const TERM_CHROME_HEIGHT = 64;
 
     let api: SellerTerminalApiClient | null = null;
     let notify: NotifyFn = () => {};
@@ -364,19 +373,138 @@ function initTerminal(): void {
         return false;
     }
 
-    function fitTab(tab: TabEntry | null | undefined, sendResize = true): void {
-        if (!tab || tab.disposed || !tab.fitAddon || !tab.term || !tab.paneEl) return;
+    function readEmbeddedProxyPref(): boolean {
+        try {
+            const raw = (localStorage.getItem(STORAGE_EMBEDDED_PROXY_KEY) || '').trim().toLowerCase();
+            if (raw === 'false' || raw === '0') return false;
+            return true;
+        } catch {
+            return true;
+        }
+    }
+
+    function isProxyUnavailableError(err: unknown): boolean {
+        const info = asApiError(err);
+        return info.code === 'proxy_unavailable' || Boolean(info.egress_reason);
+    }
+
+    function estimateCharCell(): { width: number; height: number } {
+        const fallback = { width: 7.8, height: Math.ceil(TERM_FONT_SIZE * TERM_LINE_HEIGHT) };
+        try {
+            const canvas = document.createElement('canvas');
+            const ctx = canvas.getContext('2d');
+            if (!ctx) return fallback;
+            ctx.font = `${TERM_FONT_SIZE}px ${TERM_FONT_FAMILY}`;
+            const measured = ctx.measureText('MMMMMMMMMM').width / 10;
+            const width = measured > 4 && measured < 20 ? measured : fallback.width;
+            return { width, height: fallback.height };
+        } catch {
+            return fallback;
+        }
+    }
+
+    function estimateSize(): { cols: number; rows: number } {
+        const active = activeSessionId ? tabs.get(activeSessionId) : null;
+        if (
+            active
+            && !active.disposed
+            && active.term
+            && active.paneEl.offsetWidth >= 40
+            && active.paneEl.offsetHeight >= 40
+        ) {
+            const proposed = active.fitAddon?.proposeDimensions();
+            if (
+                proposed
+                && Number.isFinite(proposed.cols)
+                && Number.isFinite(proposed.rows)
+                && proposed.cols >= 20
+                && proposed.rows >= 8
+            ) {
+                return {
+                    cols: Math.max(20, Math.min(300, Math.floor(proposed.cols))),
+                    rows: Math.max(8, Math.min(120, Math.floor(proposed.rows))),
+                };
+            }
+            if (active.term.cols >= 20 && active.term.rows >= 8) {
+                return { cols: active.term.cols, rows: active.term.rows };
+            }
+        }
+
+        let stageW = stageEl.clientWidth;
+        let stageH = stageEl.clientHeight;
+        if (stageW < 40 || stageH < 40) {
+            const mainEl = root?.closest<HTMLElement>('.workspace-main') || null;
+            const mainWidth = mainEl?.clientWidth || window.innerWidth || 1000;
+            stageW = Math.max(320, mainWidth);
+            stageH = Math.max(240, (window.innerHeight || 720) - TERM_CHROME_HEIGHT);
+        }
+
+        const innerW = Math.max(160, stageW - TERM_PANE_PAD_X);
+        const innerH = Math.max(120, stageH - TERM_PANE_PAD_Y);
+        const cell = estimateCharCell();
+        const cols = Math.max(40, Math.min(300, Math.floor(innerW / cell.width)));
+        const rows = Math.max(12, Math.min(120, Math.floor(innerH / cell.height)));
+        return { cols, rows };
+    }
+
+    function fitTab(tab: TabEntry | null | undefined, sendResize = true, forceResize = false): void {
+        if (!tab || tab.disposed || !tab.fitAddon || !tab.term || !tab.paneEl || !tab.paneInnerEl) return;
         if (!isPageVisible || tab.id !== activeSessionId) return;
         if (tab.paneEl.offsetWidth < 40 || tab.paneEl.offsetHeight < 40) return;
         try {
-            tab.fitAddon.fit();
-            const cols = tab.term.cols;
-            const rows = tab.term.rows;
-            if (sendResize && cols > 0 && rows > 0 && (cols !== tab.lastCols || rows !== tab.lastRows)) {
-                tab.lastCols = cols;
-                tab.lastRows = rows;
-                if (!sendWsJson(tab, { type: 'resize', cols, rows }) && api) {
-                    void api(`/api/terminal/sessions/${encodeURIComponent(tab.id)}/resize`, { cols, rows }).catch(() => {});
+            const proposed = tab.fitAddon.proposeDimensions();
+            if (!proposed || !Number.isFinite(proposed.cols) || !Number.isFinite(proposed.rows)) return;
+            let cols = Math.max(2, Math.floor(proposed.cols));
+            const rows = Math.max(1, Math.floor(proposed.rows));
+
+            const innerRect = tab.paneInnerEl.getBoundingClientRect();
+            const screenEl = tab.paneInnerEl.querySelector<HTMLElement>('.xterm-screen');
+            // Reserve 4px inside .term-pane-inner so xterm DOM renderer's subpixel
+            // letter-spacing drift at wide widths never clips the rightmost glyph.
+            const rightSafetyPx = 4;
+            if (screenEl && innerRect.width > rightSafetyPx && tab.term.cols > 0) {
+                const currentScreenWidth = screenEl.getBoundingClientRect().width;
+                if (currentScreenWidth > 0) {
+                    const exactCellWidth = currentScreenWidth / tab.term.cols;
+                    const maxFitCols = Math.max(2, Math.floor((innerRect.width - rightSafetyPx) / exactCellWidth));
+                    if (cols > maxFitCols) cols = maxFitCols;
+                }
+            }
+
+            if (tab.term.cols !== cols || tab.term.rows !== rows) {
+                tab.term.resize(cols, rows);
+            }
+
+            if (screenEl && innerRect.width > rightSafetyPx) {
+                for (let guard = 0; guard < 4 && cols > 2; guard++) {
+                    const screenRect = screenEl.getBoundingClientRect();
+                    if (screenRect.width <= 0 || screenRect.right <= innerRect.right - rightSafetyPx) {
+                        break;
+                    }
+                    cols -= 1;
+                    tab.term.resize(cols, rows);
+                }
+            }
+
+            const finalCols = tab.term.cols;
+            const finalRows = tab.term.rows;
+            const sizeChanged = finalCols !== tab.lastCols || finalRows !== tab.lastRows;
+            if (sendResize && finalCols > 0 && finalRows > 0 && (forceResize || sizeChanged)) {
+                if (sendWsJson(tab, { type: 'resize', cols: finalCols, rows: finalRows })) {
+                    tab.lastCols = finalCols;
+                    tab.lastRows = finalRows;
+                } else if (api) {
+                    tab.lastCols = finalCols;
+                    tab.lastRows = finalRows;
+                    void api(`/api/terminal/sessions/${encodeURIComponent(tab.id)}/resize`, {
+                        cols: finalCols,
+                        rows: finalRows,
+                    }).catch(() => {
+                        if (tab.lastCols === finalCols && tab.lastRows === finalRows) {
+                            tab.lastCols = 0;
+                            tab.lastRows = 0;
+                        }
+                    });
                 }
             }
         } catch {
@@ -440,9 +568,9 @@ function initTerminal(): void {
 
         const term: XtermTerminal | null = TerminalCtor
             ? new TerminalCtor({
-                fontFamily: '"JetBrains Mono", "SF Mono", Menlo, Monaco, "PingFang SC", monospace',
-                fontSize: 13,
-                lineHeight: 1.28,
+                fontFamily: TERM_FONT_FAMILY,
+                fontSize: TERM_FONT_SIZE,
+                lineHeight: TERM_LINE_HEIGHT,
                 cursorBlink: true,
                 scrollback: 5000,
                 macOptionIsMeta: false,
@@ -495,6 +623,7 @@ function initTerminal(): void {
             id: session.id,
             session: { ...session },
             paneEl,
+            paneInnerEl,
             term,
             fitAddon,
             ws: null,
@@ -693,7 +822,7 @@ function initTerminal(): void {
                 }, 4000);
                 flushPendingInput(tab);
                 if (isPageVisible && activeSessionId === tab.id) {
-                    fitTab(tab, true);
+                    fitTab(tab, true, true);
                 }
             });
 
@@ -726,7 +855,13 @@ function initTerminal(): void {
                     } else if (msg?.type === 'ready' && msg.session) {
                         tab.session = { ...tab.session, ...msg.session };
                         renderTabBar();
-                        if (activeSessionId === tab.id) renderInfoBar();
+                        if (activeSessionId === tab.id) {
+                            renderInfoBar();
+                            if (isPageVisible) {
+                                fitTab(tab, true, true);
+                                requestAnimationFrame(() => fitTab(tab, true));
+                            }
+                        }
                     } else if (msg?.type === 'exit') {
                         tab.session.status = 'exited';
                         tab.session.exit_code = msg.code ?? null;
@@ -818,6 +953,7 @@ function initTerminal(): void {
                     scrollActiveTabIntoView();
                     fitTab(active, true);
                     if (focusTerm) active.term?.focus();
+                    requestAnimationFrame(() => fitTab(active, true));
                 });
             }
         } else if (!remoteMode && statusBannerEl?.dataset.tone === 'error') {
@@ -1030,13 +1166,39 @@ function initTerminal(): void {
         try {
             const activeTab = activeSessionId ? tabs.get(activeSessionId) : null;
             const preferredCwd = activeTab?.session?.cwd || null;
-            const session = await api<TerminalSession>('/api/terminal/sessions', {
-                tool: 'shell',
-                cwd: preferredCwd,
-                proxy_enabled: false,
-                cols: 120,
-                rows: 36,
-            });
+            const initialSize = estimateSize();
+            let useProxy = false;
+            if (readEmbeddedProxyPref()) {
+                try {
+                    const proxyStatus = await api<TerminalProxyStatus>('/api/terminal/proxy-status');
+                    useProxy = Boolean(proxyStatus?.available);
+                } catch {
+                    useProxy = false;
+                }
+            }
+            let session: TerminalSession;
+            try {
+                session = await api<TerminalSession>('/api/terminal/sessions', {
+                    tool: 'shell',
+                    cwd: preferredCwd,
+                    proxy_enabled: useProxy,
+                    cols: initialSize.cols,
+                    rows: initialSize.rows,
+                });
+            } catch (err: unknown) {
+                if (useProxy && isProxyUnavailableError(err)) {
+                    session = await api<TerminalSession>('/api/terminal/sessions', {
+                        tool: 'shell',
+                        cwd: preferredCwd,
+                        proxy_enabled: false,
+                        cols: initialSize.cols,
+                        rows: initialSize.rows,
+                    });
+                    notify('固定出口暂不可用，已使用本机直连打开终端');
+                } else {
+                    throw err;
+                }
+            }
             attachSession(session);
         } catch (err: unknown) {
             const errInfo = asApiError(err);
@@ -1102,6 +1264,7 @@ function initTerminal(): void {
         if (restartBtn) restartBtn.disabled = true;
         setBanner('');
         try {
+            const fallbackSize = estimateSize();
             const created = await api<TerminalSession>('/api/terminal/sessions', {
                 tool: s.tool_kind,
                 cwd: s.cwd,
@@ -1109,8 +1272,8 @@ function initTerminal(): void {
                 cross_pool_auto: Boolean(s.cross_pool_auto),
                 pinned_canonical_id: s.pinned_canonical_id || null,
                 proxy_enabled: Boolean(s.proxy_enabled),
-                cols: tab.term?.cols || 120,
-                rows: tab.term?.rows || 36,
+                cols: tab.term?.cols || fallbackSize.cols,
+                rows: tab.term?.rows || fallbackSize.rows,
             });
             // Remove old session after replacement succeeds; keep old tab visible if deletion fails.
             let oldDeleted = true;
@@ -1157,6 +1320,17 @@ function initTerminal(): void {
     window.addEventListener('resize', () => {
         if (isPageVisible) scheduleFitActive();
     });
+    const fitActiveAfterFonts = (): void => {
+        if (!isPageVisible || !activeSessionId) return;
+        const active = tabs.get(activeSessionId);
+        if (active) {
+            requestAnimationFrame(() => fitTab(active, true));
+        }
+    };
+    if (document.fonts) {
+        void document.fonts.ready.then(fitActiveAfterFonts);
+        document.fonts.addEventListener?.('loadingdone', fitActiveAfterFonts);
+    }
 
     newShellBtn?.addEventListener('click', () => void createShellSession());
     emptyNewShellBtn?.addEventListener('click', () => void createShellSession());
@@ -1238,6 +1412,7 @@ function initTerminal(): void {
             syncTabStreams();
         },
         attachSession,
+        estimateSize,
         applyTheme: applyThemeToAll,
         sync: syncSessionsFromServer,
         onShow(): void {
@@ -1251,7 +1426,10 @@ function initTerminal(): void {
                 if (!currentTab.disconnected && statusBannerEl?.dataset.tone === 'error') {
                     setBanner('');
                 }
-                requestAnimationFrame(() => fitTab(currentTab, true));
+                requestAnimationFrame(() => {
+                    fitTab(currentTab, true, true);
+                    requestAnimationFrame(() => fitTab(currentTab, true));
+                });
             }
             void syncSessionsFromServer().then(() => {
                 if (activeSessionId) selectSession(activeSessionId, true);
