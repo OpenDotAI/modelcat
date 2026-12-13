@@ -86,6 +86,7 @@ export interface GuestMessage {
     traceReturn?: boolean;
     section?: string;
     action?: string;
+    handled?: boolean;
     [key: string]: unknown;
 }
 

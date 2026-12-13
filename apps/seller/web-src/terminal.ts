@@ -342,6 +342,7 @@ function initTerminal(): void {
     const MIN_PANE_HEIGHT_PX = 100;
     const MIN_COL_WEIGHT = 0.14;
     const MIN_ROW_WEIGHT = 0.15;
+    const CLOSE_SHORTCUT_DEDUP_MS = 150;
 
     let api: SellerTerminalApiClient | null = null;
     let notify: NotifyFn = () => {};
@@ -350,6 +351,8 @@ function initTerminal(): void {
     let activeSessionId: string | null = null;
     let sessionsOrder: string[] = [];
     const tabs = new Map<string, TabEntry>();
+    const closingSessionIds = new Set<string>();
+    let lastCloseShortcutAt = 0;
     let sessionListSeq = 0;
     let creatingShell = false;
     let remoteMode = false;
@@ -999,6 +1002,18 @@ function initTerminal(): void {
                     }
                 }
                 if (ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey) {
+                    if (key === 'w') {
+                        if (ev.repeat) {
+                            ev.preventDefault();
+                            ev.stopPropagation();
+                            return false;
+                        }
+                        if (closeFocusedSession()) {
+                            ev.preventDefault();
+                            ev.stopPropagation();
+                        }
+                        return false;
+                    }
                     if (key === 'c' && term.hasSelection()) {
                         const sel = term.getSelection();
                         if (sel && navigator.clipboard?.writeText) {
@@ -1541,7 +1556,7 @@ function initTerminal(): void {
         closeBtnSlot.type = 'button';
         closeBtnSlot.className = 'quiet-button term-slot-btn term-slot-btn-close';
         closeBtnSlot.dataset.slotAction = 'close';
-        closeBtnSlot.title = '关闭会话';
+        closeBtnSlot.title = '关闭会话 (⌘W)';
         closeBtnSlot.setAttribute('aria-label', '关闭会话');
         closeBtnSlot.innerHTML = SLOT_ICONS.close;
 
@@ -2582,6 +2597,28 @@ function initTerminal(): void {
         }
         if (
             isPageVisible
+            && !ev.defaultPrevented
+            && ev.metaKey
+            && !ev.ctrlKey
+            && !ev.altKey
+            && !ev.shiftKey
+            && ev.key.toLowerCase() === 'w'
+        ) {
+            if (ev.repeat) {
+                if (sessionsOrder.length > 0) {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                }
+                return;
+            }
+            if (closeFocusedSession()) {
+                ev.preventDefault();
+                ev.stopPropagation();
+            }
+            return;
+        }
+        if (
+            isPageVisible
             && isMultiPane()
             && !ev.defaultPrevented
             && (ev.metaKey || ev.ctrlKey)
@@ -2782,8 +2819,30 @@ function initTerminal(): void {
         attachSessionIntoSlot(session);
     }
 
+    function closeFocusedSession(): boolean {
+        if (!isPageVisible) return false;
+        const now = performance.now();
+        if (now - lastCloseShortcutAt < CLOSE_SHORTCUT_DEDUP_MS) {
+            return true;
+        }
+        if (sessionsOrder.length === 0) {
+            return false;
+        }
+        const targetId = isMultiPane()
+            ? (slotSessionIds[zoomedSlotIndex !== null ? zoomedSlotIndex : focusedSlotIndex] ?? null)
+            : (activeSessionId && tabs.has(activeSessionId) ? activeSessionId : (slotSessionIds[0] ?? null));
+        lastCloseShortcutAt = now;
+        if (targetId && tabs.has(targetId)) {
+            void closeSession(targetId);
+            return true;
+        }
+        // In multi-pane mode, keep the window open when an empty pane is focused while other sessions exist.
+        return true;
+    }
+
     async function closeSession(id: string): Promise<void> {
-        if (!api || !id) return;
+        if (!api || !id || closingSessionIds.has(id)) return;
+        closingSessionIds.add(id);
         sessionListSeq++;
         const idx = sessionsOrder.indexOf(id);
         try {
@@ -2794,9 +2853,11 @@ function initTerminal(): void {
                 const msg = '关闭会话失败：' + errorMessage(err);
                 setBanner(msg, 'error');
                 notify(msg);
+                closingSessionIds.delete(id);
                 return;
             }
         }
+        closingSessionIds.delete(id);
         sessionListSeq++;
         disposeTab(id);
         sessionsOrder = sessionsOrder.filter(sid => sid !== id);
@@ -3004,6 +3065,7 @@ function initTerminal(): void {
             syncTabStreams();
         },
         attachSession,
+        closeFocusedSession,
         estimateSize: () => estimateSize(),
         applyTheme: applyThemeToAll,
         sync: syncSessionsFromServer,

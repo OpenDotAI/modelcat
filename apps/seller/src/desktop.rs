@@ -73,6 +73,65 @@ fn emit_main_window_visibility(app: &tauri::AppHandle, visible: bool, focused: b
     }
 }
 
+fn hide_or_close_main_window(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    {
+        emit_main_window_visibility(app, false, false);
+        let _ = window.hide();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        handle_desktop_quit(app);
+    }
+}
+
+fn handle_desktop_close(app: &tauri::AppHandle) {
+    for (label, window) in app.webview_windows() {
+        if label != "main" && window.is_focused().unwrap_or(false) {
+            let _ = window.close();
+            return;
+        }
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        if !window.is_visible().unwrap_or(false) {
+            return;
+        }
+        if window.url().is_ok_and(|url| url.scheme() == "tauri") {
+            let _ = window.eval("window.modelcatHandleCloseShortcut?.()");
+        } else {
+            hide_or_close_main_window(app, &window);
+        }
+    }
+}
+
+#[tauri::command]
+fn hide_main_window(app: tauri::AppHandle, window: tauri::WebviewWindow) {
+    if window.label() != "main" {
+        let _ = window.close();
+        return;
+    }
+    hide_or_close_main_window(&app, &window);
+}
+
+fn is_predefined_close_window(kind: &MenuItemKind<tauri::Wry>) -> bool {
+    matches!(
+        kind,
+        MenuItemKind::Predefined(item)
+            if item
+                .text()
+                .ok()
+                .is_some_and(|text| text.replace('&', "").to_ascii_lowercase().contains("close"))
+    )
+}
+
+fn is_predefined_separator(kind: &MenuItemKind<tauri::Wry>) -> bool {
+    matches!(
+        kind,
+        MenuItemKind::Predefined(item) if item.text().ok().is_some_and(|text| text.is_empty())
+    )
+}
+
 fn show_main_window(app: &tauri::AppHandle) {
     if app.state::<Arc<LocalHostState>>().is_exiting() {
         return;
@@ -991,6 +1050,7 @@ pub fn run() -> Result<()> {
         .manage(crate::codex_login::AuthorizationWindows::default())
         .invoke_handler(tauri::generate_handler![
             desktop_appearance,
+            hide_main_window,
             host_target_get,
             host_target_set,
             host_start_local,
@@ -1046,15 +1106,62 @@ pub fn run() -> Result<()> {
                 }
                 application.insert(&settings, 2)?;
             }
+            #[cfg(target_os = "macos")]
+            let close_accel = Some("Cmd+W");
+            #[cfg(not(target_os = "macos"))]
+            let close_accel = Some("CmdOrCtrl+W");
+            for item in menu.items()? {
+                let MenuItemKind::Submenu(submenu) = item else {
+                    continue;
+                };
+                let submenu_text = submenu.text().ok();
+                if submenu_text.as_deref() == Some("File") {
+                    let items = submenu.items()?;
+                    for (idx, sub_item) in items.iter().enumerate().rev() {
+                        if is_predefined_close_window(sub_item) {
+                            submenu.remove_at(idx)?;
+                        }
+                    }
+                    let close = MenuItem::with_id(app, "desktop-close", "关闭", true, close_accel)?;
+                    submenu.insert(&close, 0)?;
+                } else if submenu.id() == tauri::menu::WINDOW_SUBMENU_ID
+                    || submenu_text.as_deref() == Some("Window")
+                {
+                    // Remove Tauri's duplicate CloseWindow predefined item (and trailing separator)
+                    // so Cmd+W routes solely through desktop-close.
+                    let items = submenu.items()?;
+                    let mut removed_close = false;
+                    for (idx, sub_item) in items.iter().enumerate().rev() {
+                        if is_predefined_close_window(sub_item) {
+                            submenu.remove_at(idx)?;
+                            removed_close = true;
+                        }
+                    }
+                    if removed_close {
+                        let remaining = submenu.items()?;
+                        if let Some(last) = remaining.last() {
+                            if is_predefined_separator(last) {
+                                submenu.remove_at(remaining.len() - 1)?;
+                            }
+                        }
+                    }
+                }
+            }
             menu.append(&Submenu::with_items(app, "工作区", true, &[&tools, &stop])?)?;
             Ok(menu)
         })
         .on_menu_event(|app, event| {
+            if event.id() == "desktop-close" {
+                handle_desktop_close(app);
+                return;
+            }
             if event.id() == "desktop-quit" {
                 handle_desktop_quit(app);
+                return;
             }
             if event.id() == "stop-workspace" {
                 handle_stop_workspace(app);
+                return;
             }
             let page = match event.id().as_ref() {
                 "desktop-settings" => "settings",

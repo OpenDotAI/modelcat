@@ -918,6 +918,45 @@ window.addEventListener('modelcat-runtime', event => {
     sendRuntimeToGuest();
 });
 
+let closeShortcutSeq = 0;
+let pendingCloseShortcutId = 0;
+let pendingCloseShortcutTimer = 0;
+
+function clearPendingCloseShortcut(): void {
+    if (pendingCloseShortcutTimer) {
+        clearTimeout(pendingCloseShortcutTimer);
+        pendingCloseShortcutTimer = 0;
+    }
+    pendingCloseShortcutId = 0;
+}
+
+function invokeHideMainWindow(): void {
+    clearPendingCloseShortcut();
+    void invoke<void>('hide_main_window').catch(() => {});
+}
+
+window.modelcatHandleCloseShortcut = (): void => {
+    if (
+        page === 'terminal'
+        && usesGuest(page)
+        && guestReady
+        && guest?.contentWindow
+        && guestOrigin
+    ) {
+        clearPendingCloseShortcut();
+        const requestId = ++closeShortcutSeq;
+        pendingCloseShortcutId = requestId;
+        pendingCloseShortcutTimer = window.setTimeout(() => {
+            if (pendingCloseShortcutId === requestId) {
+                invokeHideMainWindow();
+            }
+        }, 250);
+        sendToGuest({ type: 'shortcut-close-terminal', requestId });
+        return;
+    }
+    invokeHideMainWindow();
+};
+
 window.addEventListener('message', event => {
     if (!guest || event.source !== guest.contentWindow || event.origin !== guestOrigin) return;
     const message = event.data as GuestMessage | null | undefined;
@@ -1016,6 +1055,13 @@ window.addEventListener('message', event => {
                     void loadHostCatRelaySettings(true, { silent: true, backgroundPrewarm: true });
                 }
             }
+        }
+    } else if (guestReady && message?.type === 'shortcut-close-terminal-result') {
+        if (message.requestId !== pendingCloseShortcutId) return;
+        const handled = Boolean(message.handled);
+        clearPendingCloseShortcut();
+        if (!handled) {
+            invokeHideMainWindow();
         }
     } else if (guestReady && message?.type === 'terminal-badge') {
         navigation.setTerminalBadge?.({

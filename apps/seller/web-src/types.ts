@@ -308,6 +308,7 @@ export interface ModelcatTerminal {
   configure(call: ApiCallFn, toast?: NotifyFn, opts?: TerminalCallbacks): void;
   setRemoteMode(isRemote: boolean): void;
   attachSession(session: TerminalSessionSummary): void;
+  closeFocusedSession?(): boolean;
   estimateSize?(): { cols: number; rows: number };
   applyTheme(theme?: string, mode?: string): void;
   sync(): Promise<void>;
@@ -414,6 +415,7 @@ declare global {
       hooks?: DrawerHooks
     ) => DrawerController;
     modelcatFormatApiError?: (raw: string) => string;
+    modelcatHandleCloseShortcut?: () => void;
     modelcatHistory?: ModelcatHistory;
     modelcatLauncher?: ModelcatLauncher;
     modelcatNavigateTo?: (tab: string, opts?: Record<string, unknown>) => void;

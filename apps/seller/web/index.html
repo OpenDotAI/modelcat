@@ -1214,7 +1214,7 @@ window.modelcatApiUrl = (path) => {
         <div class="term-info-actions">
             <button type="button" id="term-action-restart" class="quiet-button" data-icon="restart">重启</button>
             <button type="button" id="term-action-clear" class="quiet-button">清屏</button>
-            <button type="button" id="term-action-close" class="quiet-button term-action-close">关闭</button>
+            <button type="button" id="term-action-close" class="quiet-button term-action-close" title="关闭当前会话 (⌘W)">关闭</button>
         </div>
     </div>
     <div id="term-empty" class="term-empty">
@@ -5719,6 +5719,15 @@ if (embedded) {
             window.modelcatConnections?.dismissEditor?.();
             window.modelcatHistory.dismissDetail();
             window.modelcatTerminal?.onHide?.();
+        } else if (message?.type === 'shortcut-close-terminal') {
+            const handled = Boolean(
+                currentPage === 'terminal' && window.modelcatTerminal?.closeFocusedSession?.()
+            );
+            parent.postMessage({
+                type: 'shortcut-close-terminal-result',
+                requestId: message.requestId,
+                handled,
+            }, '*');
         } else if (message?.type === 'theme') {
             window.modelcatApplyTheme?.(message.theme, message.mode);
         } else if (message?.type === 'window-focus') {

@@ -746,6 +746,36 @@
     runtimeHealth = event.detail;
     sendRuntimeToGuest();
   });
+  var closeShortcutSeq = 0;
+  var pendingCloseShortcutId = 0;
+  var pendingCloseShortcutTimer = 0;
+  function clearPendingCloseShortcut() {
+    if (pendingCloseShortcutTimer) {
+      clearTimeout(pendingCloseShortcutTimer);
+      pendingCloseShortcutTimer = 0;
+    }
+    pendingCloseShortcutId = 0;
+  }
+  function invokeHideMainWindow() {
+    clearPendingCloseShortcut();
+    void invoke("hide_main_window").catch(() => {
+    });
+  }
+  window.modelcatHandleCloseShortcut = () => {
+    if (page === "terminal" && usesGuest(page) && guestReady && guest?.contentWindow && guestOrigin) {
+      clearPendingCloseShortcut();
+      const requestId = ++closeShortcutSeq;
+      pendingCloseShortcutId = requestId;
+      pendingCloseShortcutTimer = window.setTimeout(() => {
+        if (pendingCloseShortcutId === requestId) {
+          invokeHideMainWindow();
+        }
+      }, 250);
+      sendToGuest({ type: "shortcut-close-terminal", requestId });
+      return;
+    }
+    invokeHideMainWindow();
+  };
   window.addEventListener("message", (event) => {
     if (!guest || event.source !== guest.contentWindow || event.origin !== guestOrigin) return;
     const message = event.data;
@@ -839,6 +869,13 @@
             void loadHostCatRelaySettings(true, { silent: true, backgroundPrewarm: true });
           }
         }
+      }
+    } else if (guestReady && message?.type === "shortcut-close-terminal-result") {
+      if (message.requestId !== pendingCloseShortcutId) return;
+      const handled = Boolean(message.handled);
+      clearPendingCloseShortcut();
+      if (!handled) {
+        invokeHideMainWindow();
       }
     } else if (guestReady && message?.type === "terminal-badge") {
       navigation.setTerminalBadge?.({

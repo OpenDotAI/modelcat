@@ -13236,3 +13236,57 @@ fn terminal_multiview_grid_layout_splitters_zoom_and_stream_invariants() {
         );
     }
 }
+
+#[test]
+fn desktop_smart_cmd_w_close_shortcut_invariants() {
+    let desktop_rs = include_str!("desktop.rs");
+    let desktop_js = include_str!("../web/desktop.js");
+    let terminal_js = include_str!("../web/terminal.js");
+    let index_html = include_str!("../web/index.html");
+
+    // 1. Native desktop menu replaces default CloseWindow with desktop-close and exposes hide_main_window
+    for expected in [
+        "\"desktop-close\"",
+        "\"Cmd+W\"",
+        "fn hide_main_window",
+        "fn handle_desktop_close",
+        "is_predefined_close_window",
+        "WINDOW_SUBMENU_ID",
+        "window.modelcatHandleCloseShortcut?.()",
+    ] {
+        assert!(
+            desktop_rs.contains(expected),
+            "desktop.rs must include smart Cmd+W handler contract {expected:?}"
+        );
+    }
+
+    // 2. Host bridges Cmd+W to guest terminal on terminal page and falls back to hide_main_window
+    for expected in [
+        "window.modelcatHandleCloseShortcut",
+        "shortcut-close-terminal",
+        "shortcut-close-terminal-result",
+        "hide_main_window",
+    ] {
+        assert!(
+            desktop_js.contains(expected),
+            "desktop.js must include smart Cmd+W host contract {expected:?}"
+        );
+    }
+
+    // 3. Guest index.html forwards shortcut-close-terminal to modelcatTerminal.closeFocusedSession
+    assert!(
+        index_html.contains("shortcut-close-terminal")
+            && index_html.contains("shortcut-close-terminal-result")
+            && index_html.contains("closeFocusedSession"),
+        "index.html must bridge shortcut-close-terminal to modelcatTerminal.closeFocusedSession"
+    );
+
+    // 4. Terminal exposes closeFocusedSession with dedup guard and zero middle dots
+    assert!(
+        terminal_js.contains("closeFocusedSession")
+            && terminal_js.contains("CLOSE_SHORTCUT_DEDUP_MS")
+            && terminal_js.contains("closingSessionIds")
+            && !terminal_js.contains('·'),
+        "terminal.js must expose closeFocusedSession with dedup/in-flight guards and zero middle dots"
+    );
+}

@@ -134,6 +134,7 @@
     const MIN_PANE_HEIGHT_PX = 100;
     const MIN_COL_WEIGHT = 0.14;
     const MIN_ROW_WEIGHT = 0.15;
+    const CLOSE_SHORTCUT_DEDUP_MS = 150;
     let api = null;
     let notify = () => {
     };
@@ -142,6 +143,8 @@
     let activeSessionId = null;
     let sessionsOrder = [];
     const tabs = /* @__PURE__ */ new Map();
+    const closingSessionIds = /* @__PURE__ */ new Set();
+    let lastCloseShortcutAt = 0;
     let sessionListSeq = 0;
     let creatingShell = false;
     let remoteMode = false;
@@ -705,6 +708,18 @@
             }
           }
           if (ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey) {
+            if (key === "w") {
+              if (ev.repeat) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                return false;
+              }
+              if (closeFocusedSession()) {
+                ev.preventDefault();
+                ev.stopPropagation();
+              }
+              return false;
+            }
             if (key === "c" && term.hasSelection()) {
               const sel = term.getSelection();
               if (sel && navigator.clipboard?.writeText) {
@@ -1207,7 +1222,7 @@
       closeBtnSlot.type = "button";
       closeBtnSlot.className = "quiet-button term-slot-btn term-slot-btn-close";
       closeBtnSlot.dataset.slotAction = "close";
-      closeBtnSlot.title = "关闭会话";
+      closeBtnSlot.title = "关闭会话 (⌘W)";
       closeBtnSlot.setAttribute("aria-label", "关闭会话");
       closeBtnSlot.innerHTML = SLOT_ICONS.close;
       actionsEl.append(zoomBtn, restartBtnSlot, clearBtnSlot, closeBtnSlot);
@@ -2116,6 +2131,20 @@ ${s.cwd || ""}`;
         closeLayoutMenu(true);
         return;
       }
+      if (isPageVisible && !ev.defaultPrevented && ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && ev.key.toLowerCase() === "w") {
+        if (ev.repeat) {
+          if (sessionsOrder.length > 0) {
+            ev.preventDefault();
+            ev.stopPropagation();
+          }
+          return;
+        }
+        if (closeFocusedSession()) {
+          ev.preventDefault();
+          ev.stopPropagation();
+        }
+        return;
+      }
       if (isPageVisible && isMultiPane() && !ev.defaultPrevented && (ev.metaKey || ev.ctrlKey) && ev.shiftKey && !ev.altKey && ev.key === "Enter") {
         ev.preventDefault();
         toggleZoomForSlot(focusedSlotIndex);
@@ -2291,8 +2320,26 @@ ${s.cwd || ""}`;
     function attachSession(session) {
       attachSessionIntoSlot(session);
     }
+    function closeFocusedSession() {
+      if (!isPageVisible) return false;
+      const now = performance.now();
+      if (now - lastCloseShortcutAt < CLOSE_SHORTCUT_DEDUP_MS) {
+        return true;
+      }
+      if (sessionsOrder.length === 0) {
+        return false;
+      }
+      const targetId = isMultiPane() ? slotSessionIds[zoomedSlotIndex !== null ? zoomedSlotIndex : focusedSlotIndex] ?? null : activeSessionId && tabs.has(activeSessionId) ? activeSessionId : slotSessionIds[0] ?? null;
+      lastCloseShortcutAt = now;
+      if (targetId && tabs.has(targetId)) {
+        void closeSession(targetId);
+        return true;
+      }
+      return true;
+    }
     async function closeSession(id) {
-      if (!api || !id) return;
+      if (!api || !id || closingSessionIds.has(id)) return;
+      closingSessionIds.add(id);
       sessionListSeq++;
       const idx = sessionsOrder.indexOf(id);
       try {
@@ -2303,9 +2350,11 @@ ${s.cwd || ""}`;
           const msg = "关闭会话失败：" + errorMessage(err);
           setBanner(msg, "error");
           notify(msg);
+          closingSessionIds.delete(id);
           return;
         }
       }
+      closingSessionIds.delete(id);
       sessionListSeq++;
       disposeTab(id);
       sessionsOrder = sessionsOrder.filter((sid) => sid !== id);
@@ -2494,6 +2543,7 @@ ${s.cwd || ""}`;
         syncTabStreams();
       },
       attachSession,
+      closeFocusedSession,
       estimateSize: () => estimateSize(),
       applyTheme: applyThemeToAll,
       sync: syncSessionsFromServer,
