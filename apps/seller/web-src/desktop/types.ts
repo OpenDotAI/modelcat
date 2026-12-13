@@ -114,6 +114,7 @@ export interface HostLocalCatBridgeInput {
     private_bridge_enabled_count?: number;
     private_bridge_model_count?: number;
     private_bridge_sample_model?: string | null;
+    private_bridge_sample_wire?: string | null;
 }
 
 export interface HostLocalCatBridgeState {
@@ -126,6 +127,7 @@ export interface HostLocalCatBridgeState {
     private_bridge_enabled_count: number;
     private_bridge_model_count: number;
     private_bridge_sample_model: string | null;
+    private_bridge_sample_wire: string | null;
 }
 
 export interface HostBridgeQuickBindResponse {

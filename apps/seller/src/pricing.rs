@@ -442,7 +442,6 @@ impl Catalog {
         matched.into_iter().map(|(id, _)| id).collect()
     }
 
-    #[allow(dead_code)]
     pub(crate) fn effective_non_chat_filters(&self) -> NonChatModelFilters {
         self.non_chat_filters
             .clone()

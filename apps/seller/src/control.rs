@@ -932,7 +932,7 @@ async fn cat_relay_config_view(app: &App) -> Value {
     let runtime_connection = app.runtime.read().await.connection.clone();
     let private_bridge_paused = cfg.private_bridge_paused;
     let private_bridge_enabled_count = connections::private_bridge_enabled_count(app, &cfg).await;
-    let (private_bridge_model_count, private_bridge_sample_model) =
+    let (private_bridge_model_count, private_bridge_sample_model, private_bridge_sample_wire) =
         connections::private_bridge_model_summary(app, &cfg).await;
     json!({
         "gateway_url": cfg.cat_relay.gateway_url,
@@ -951,6 +951,7 @@ async fn cat_relay_config_view(app: &App) -> Value {
         "private_bridge_enabled_count": private_bridge_enabled_count,
         "private_bridge_model_count": private_bridge_model_count,
         "private_bridge_sample_model": private_bridge_sample_model,
+        "private_bridge_sample_wire": private_bridge_sample_wire,
         "token_source": token_source,
         "ready": token.is_some(),
     })
@@ -1196,6 +1197,7 @@ struct CatAccountLocalBridgeSnapshot {
     private_bridge_enabled_count: usize,
     private_bridge_model_count: usize,
     private_bridge_sample_model: Option<String>,
+    private_bridge_sample_wire: Option<String>,
 }
 
 async fn snapshot_local_bridge_state(
@@ -1221,7 +1223,7 @@ async fn snapshot_local_bridge_state(
     let runtime_connection = app.runtime.read().await.connection.clone();
     let private_bridge_paused = cfg.private_bridge_paused;
     let private_bridge_enabled_count = connections::private_bridge_enabled_count(app, cfg).await;
-    let (private_bridge_model_count, private_bridge_sample_model) =
+    let (private_bridge_model_count, private_bridge_sample_model, private_bridge_sample_wire) =
         connections::private_bridge_model_summary(app, cfg).await;
     CatAccountLocalBridgeSnapshot {
         bound,
@@ -1233,6 +1235,7 @@ async fn snapshot_local_bridge_state(
         private_bridge_enabled_count,
         private_bridge_model_count,
         private_bridge_sample_model,
+        private_bridge_sample_wire,
     }
 }
 
@@ -1359,6 +1362,7 @@ async fn cat_platform_account_summary(
         "private_bridge_enabled_count": local_bridge.private_bridge_enabled_count,
         "private_bridge_model_count": local_bridge.private_bridge_model_count,
         "private_bridge_sample_model": local_bridge.private_bridge_sample_model,
+        "private_bridge_sample_wire": local_bridge.private_bridge_sample_wire,
     }))
     .into_response()
 }

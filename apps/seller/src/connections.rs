@@ -6115,20 +6115,27 @@ pub(crate) async fn private_bridge_enabled_count(app: &App, cfg: &Config) -> usi
     private_bridge_enabled_count_from_entries(app, cfg, &entries).await
 }
 
-pub(crate) async fn private_bridge_model_summary(app: &App, cfg: &Config) -> (usize, Option<String>) {
+pub(crate) async fn private_bridge_model_summary(
+    app: &App,
+    cfg: &Config,
+) -> (usize, Option<String>, Option<String>) {
     let offers = match private_bridge_offers(app, cfg).await {
         Ok(list) => list,
-        Err(_) => return (0, None),
+        Err(_) => return (0, None, None),
     };
-    let mut unique: Vec<String> = Vec::new();
+    let mut unique: Vec<(String, String)> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for offer in offers {
         if seen.insert(offer.model.clone()) {
-            unique.push(offer.model);
+            unique.push((offer.model, offer.wire));
         }
     }
-    let sample = unique.first().map(|m| format!("my/{m}"));
-    (unique.len(), sample)
+    let sample = unique.first().map(|(m, _)| format!("my/{m}"));
+    let sample_wire = unique
+        .first()
+        .map(|(_, w)| w.trim().to_owned())
+        .filter(|w| !w.is_empty());
+    (unique.len(), sample, sample_wire)
 }
 
 fn is_valid_private_bridge_model_name(canonical: &str) -> bool {
@@ -6148,6 +6155,7 @@ pub(crate) async fn private_bridge_offers(
 ) -> Result<Vec<PrivateBridgeOffer>> {
     let entries = saved()?;
     let origin_ctx = build_private_bridge_origin_ctx(app, cfg, None).await;
+    let non_chat_filters = app.pricing.read().await.effective_non_chat_filters();
     let mut out = Vec::new();
     let mut seen: std::collections::HashSet<(String, String, String)> =
         std::collections::HashSet::new();
@@ -6166,7 +6174,9 @@ pub(crate) async fn private_bridge_offers(
         let source_kind = conn.market_source_kind().as_str().to_owned();
         for (index, raw_model) in conn.models.iter().enumerate() {
             let canonical = raw_model.trim().trim_start_matches("models/");
-            if !is_valid_private_bridge_model_name(canonical) {
+            if !is_valid_private_bridge_model_name(canonical)
+                || non_chat_filters.matches(canonical)
+            {
                 continue;
             }
             if !seen.insert((conn.id.clone(), canonical.to_owned(), wire.clone())) {

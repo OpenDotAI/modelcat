@@ -4414,12 +4414,45 @@ interface HostRemoteClientGuide {
     endpointUrl: string;
 }
 
-function resolveHostRemoteClientGuide(sampleModel: string, gatewayOrigin: string): HostRemoteClientGuide {
+function resolveHostRemoteClientGuide(
+    sampleModel: string,
+    gatewayOrigin: string,
+    sampleWire?: string | null
+): HostRemoteClientGuide {
     const bare = String(sampleModel || '').trim().replace(/^my\//i, '').trim().toLowerCase();
     if (!bare || bare.includes('<')) {
         return {
             clientName: '对应模型的原生客户端',
             endpointLabel: 'CAT 接口地址',
+            endpointUrl: gatewayOrigin + '/v1',
+        };
+    }
+    const wire = String(sampleWire || '').trim().toLowerCase();
+    if (wire === 'gemini') {
+        return {
+            clientName: 'Antigravity / Gemini 原生客户端',
+            endpointLabel: 'CAT 接口地址（Gemini）',
+            endpointUrl: gatewayOrigin,
+        };
+    }
+    if (wire === 'messages') {
+        return {
+            clientName: 'Claude Code（Anthropic 原生客户端）',
+            endpointLabel: 'CAT 接口地址（Anthropic）',
+            endpointUrl: gatewayOrigin,
+        };
+    }
+    if (wire === 'responses') {
+        return {
+            clientName: 'Codex（OpenAI 原生客户端）',
+            endpointLabel: 'CAT 接口地址（OpenAI）',
+            endpointUrl: gatewayOrigin + '/v1',
+        };
+    }
+    if (wire === 'chat_completions') {
+        return {
+            clientName: 'OpenAI 兼容客户端',
+            endpointLabel: 'CAT 接口地址（OpenAI 兼容）',
             endpointUrl: gatewayOrigin + '/v1',
         };
     }
@@ -4789,6 +4822,7 @@ function renderHostLocalCatBridgeState(local: HostLocalCatBridgeInput | null | u
         private_bridge_enabled_count: Number(local.private_bridge_enabled_count || 0),
         private_bridge_model_count: Number(local.private_bridge_model_count || 0),
         private_bridge_sample_model: local.private_bridge_sample_model || null,
+        private_bridge_sample_wire: local.private_bridge_sample_wire || null,
     };
     renderHostRemoteAccessCard();
     syncHostCatAccountControlsDisabled();
@@ -4927,7 +4961,8 @@ function renderHostRemoteAccessCard(): void {
             pauseBtn.textContent = paused ? '恢复' : '暂停';
         }
         const sampleModel = hostLocalCatBridgeState?.private_bridge_sample_model || 'my/<模型名>';
-        const guide = resolveHostRemoteClientGuide(sampleModel, gatewayOrigin);
+        const sampleWire = hostLocalCatBridgeState?.private_bridge_sample_wire || null;
+        const guide = resolveHostRemoteClientGuide(sampleModel, gatewayOrigin, sampleWire);
         if (clientNameEl) {
             clientNameEl.textContent = guide.clientName;
         }
@@ -5616,6 +5651,7 @@ byId('host-remote-quick-bind')?.addEventListener('click', async () => {
             private_bridge_enabled_count: hostLocalCatBridgeState?.private_bridge_enabled_count || 0,
             private_bridge_model_count: hostLocalCatBridgeState?.private_bridge_model_count || 0,
             private_bridge_sample_model: hostLocalCatBridgeState?.private_bridge_sample_model || null,
+            private_bridge_sample_wire: hostLocalCatBridgeState?.private_bridge_sample_wire || null,
         };
         renderHostRemoteAccessCard();
         setHostCatAccountStatus(res?.reused ? '✓ 已重新连接远程访问' : '✓ 已开启远程访问', 'ok');
@@ -5920,6 +5956,7 @@ byId('host-node-binding-unbind')?.addEventListener('click', async () => {
             private_bridge_enabled_count: 0,
             private_bridge_model_count: 0,
             private_bridge_sample_model: null,
+            private_bridge_sample_wire: null,
         };
         renderHostLocalCatBridgeState(hostLocalCatBridgeState);
         setHostCatAccountStatus('✓ 已解绑远程访问', 'ok');

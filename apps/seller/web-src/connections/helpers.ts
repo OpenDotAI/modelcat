@@ -674,9 +674,14 @@ export function resolveLocalClientGuide(
     bareLower.startsWith('codex') ||
     bareLower.startsWith('chatgpt');
 
-  // 1. Model family FIRST, then cross-check protocol compatibility.
+  // 1. Model family FIRST, then cross-check protocol/wire compatibility.
   if (isGeminiFamily) {
-    if (protocol === 'chat_completions' || protocol === 'responses') {
+    if (
+      protocol === 'chat_completions' ||
+      protocol === 'responses' ||
+      wire === 'chat_completions' ||
+      wire === 'responses'
+    ) {
       return {
         clientName: 'OpenAI 兼容接口',
         baseUrl: scopedOrigin + '/v1',
@@ -691,14 +696,19 @@ export function resolveLocalClientGuide(
   }
 
   if (isClaudeFamily) {
-    if (protocol === 'antigravity' || protocol === 'gemini_api_key') {
+    if (protocol === 'antigravity' || protocol === 'gemini_api_key' || wire === 'gemini') {
       return {
-        clientName: 'Gemini CLI（Gemini 原生客户端）',
+        clientName: 'Antigravity / Gemini 原生客户端',
         baseUrl: scopedOrigin,
         modelId: clientModelId,
       };
     }
-    if (protocol === 'chat_completions' || protocol === 'responses') {
+    if (
+      protocol === 'chat_completions' ||
+      protocol === 'responses' ||
+      wire === 'chat_completions' ||
+      wire === 'responses'
+    ) {
       return {
         clientName: 'OpenAI 兼容接口',
         baseUrl: scopedOrigin + '/v1',
@@ -713,6 +723,13 @@ export function resolveLocalClientGuide(
   }
 
   if (isOpenAiFamily) {
+    if (protocol === 'antigravity' || protocol === 'gemini_api_key' || wire === 'gemini') {
+      return {
+        clientName: 'Antigravity / Gemini 原生客户端',
+        baseUrl: scopedOrigin,
+        modelId: clientModelId,
+      };
+    }
     const supportsResponses =
       protocol === 'responses' ||
       (isCat && wire !== 'chat_completions' && wire !== 'messages' && wire !== 'gemini');

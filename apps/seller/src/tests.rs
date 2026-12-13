@@ -12957,3 +12957,157 @@ fn status_api_exposes_non_chat_filters_from_pricing_catalog() {
         });
     });
 }
+
+#[test]
+fn private_bridge_summary_exposes_sample_wire_and_filters_ssot_non_chat_models() {
+    crate::testenv::with_temp_data_dir("modelcat-private-bridge-wire-ssot", || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            use axum::{
+                body::{to_bytes, Body},
+                http::{Request, StatusCode},
+            };
+            use tower::ServiceExt;
+
+            let app = App::open().await.unwrap();
+
+            // Hydrate CAT SSOT non_chat_filters including a custom suffix (-live)
+            // alongside standard utility filters (tab_, nano-banana).
+            let pricing_json = serde_json::to_vec(&json!({
+                "currency": "USD",
+                "non_chat_filters": {
+                    "exact": ["imagen", "veo"],
+                    "prefixes": ["tab_"],
+                    "substrings": ["nano-banana"],
+                    "suffixes": ["-image", "-live"]
+                },
+                "models": [
+                    {
+                        "model": "gemini-3.5-pro",
+                        "official": {
+                            "provider": "google",
+                            "input_micros_per_m": 3000000,
+                            "output_micros_per_m": 15000000
+                        }
+                    }
+                ]
+            }))
+            .unwrap();
+            let catalog = crate::pricing::Catalog::parse_cat_pricing(&pricing_json).unwrap();
+            *app.pricing.write().await = catalog;
+
+            // Save an Antigravity connection whose models start with non-chat utility
+            // models followed by claude-opus-5-5-high (served over Gemini wire).
+            crate::keychain::set(
+                "node.model_connections",
+                &json!([
+                    {
+                        "id": "conn-agy-wire",
+                        "label": "Antigravity OAuth",
+                        "base": "https://daily-cloudcode-pa.googleapis.com",
+                        "protocol": "antigravity",
+                        "models": [
+                            "tab_flash_lite_preview",
+                            "gemini-nano-banana-3",
+                            "custom-utility-live",
+                            "claude-opus-5-5-high",
+                            "gemini-3.5-pro"
+                        ],
+                        "key": "",
+                        "enabled": true,
+                        "private_bridge_enabled": true
+                    }
+                ])
+                .to_string(),
+            )
+            .unwrap();
+
+            let cfg = app.config.read().await.clone();
+            let offers = crate::connections::private_bridge_offers(&app, &cfg)
+                .await
+                .unwrap();
+            let offer_models: Vec<&str> = offers.iter().map(|o| o.model.as_str()).collect();
+            assert_eq!(
+                offer_models,
+                vec!["claude-opus-5-5-high", "gemini-3.5-pro"],
+                "SSOT non-chat utility models must be excluded from private_bridge_offers"
+            );
+            assert!(
+                offers.iter().all(|o| o.wire == "gemini"),
+                "Antigravity offers must carry wire='gemini'"
+            );
+            // Verify upstream_model retains the original index (3) into conn.models
+            let conn = crate::connections::find_by_id("conn-agy-wire").unwrap();
+            assert_eq!(offers[0].upstream_model, conn.model_id(3));
+            assert_eq!(offers[1].upstream_model, conn.model_id(4));
+
+            let (count, sample_model, sample_wire) =
+                crate::connections::private_bridge_model_summary(&app, &cfg).await;
+            assert_eq!(count, 2);
+            assert_eq!(sample_model.as_deref(), Some("my/claude-opus-5-5-high"));
+            assert_eq!(sample_wire.as_deref(), Some("gemini"));
+
+            let router = crate::control::router(app.clone());
+            let auth = format!("Bearer {}", app.token);
+
+            // /api/cat-relay/config must expose private_bridge_sample_wire alongside count & model
+            let cfg_resp = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/cat-relay/config")
+                        .header("authorization", &auth)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(cfg_resp.status(), StatusCode::OK);
+            let cfg_json: serde_json::Value = serde_json::from_slice(
+                &to_bytes(cfg_resp.into_body(), 1024 * 1024).await.unwrap(),
+            )
+            .unwrap();
+            assert_eq!(cfg_json["private_bridge_model_count"], json!(2));
+            assert_eq!(
+                cfg_json["private_bridge_sample_model"],
+                json!("my/claude-opus-5-5-high")
+            );
+            assert_eq!(cfg_json["private_bridge_sample_wire"], json!("gemini"));
+
+            // /api/cat-platform/account-summary must expose identical wire/count/sample fields
+            let sum_resp = router
+                .oneshot(
+                    Request::get("/api/cat-platform/account-summary")
+                        .header("authorization", &auth)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(sum_resp.status(), StatusCode::OK);
+            let sum_json: serde_json::Value = serde_json::from_slice(
+                &to_bytes(sum_resp.into_body(), 1024 * 1024).await.unwrap(),
+            )
+            .unwrap();
+            assert_eq!(sum_json["private_bridge_model_count"], json!(2));
+            assert_eq!(
+                sum_json["private_bridge_sample_model"],
+                json!("my/claude-opus-5-5-high")
+            );
+            assert_eq!(sum_json["private_bridge_sample_wire"], json!("gemini"));
+        });
+    });
+
+    // Static WebUI bundle invariants for wire-first remote client guide & local connect drawer
+    let desktop_js = include_str!("../web/desktop.js");
+    let connections_js = include_str!("../web/connections.js");
+    assert!(
+        desktop_js.contains("private_bridge_sample_wire")
+            && desktop_js.contains("Antigravity / Gemini 原生客户端")
+            && desktop_js.contains("wire === \"gemini\""),
+        "desktop.js must prioritize private_bridge_sample_wire over model-name heuristics"
+    );
+    assert!(
+        connections_js.contains("protocol === \"antigravity\" || protocol === \"gemini_api_key\" || wire === \"gemini\"")
+            && connections_js.contains("Antigravity / Gemini 原生客户端"),
+        "connections.js must route Gemini-wire Claude/OpenAI models to Antigravity / Gemini 原生客户端"
+    );
+}
