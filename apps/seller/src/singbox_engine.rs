@@ -200,7 +200,8 @@ impl EgressProfile {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EngineMode {
-    /// Local loopback HTTP/SOCKS5 mixed proxy (`127.0.0.1:<port>`); all traffic goes through `anytls-out`.
+    /// Local loopback HTTP/SOCKS5 mixed proxy (`127.0.0.1:<port>`); AI/dev allowlist domains
+    /// route fail-closed through `anytls-out` while all other traffic routes directly (`direct-out`).
     LocalProxy,
     /// Loopback mixed proxy PLUS system TUN with AI process/domain split routing and `direct-out` final.
     ProcessTun,
@@ -559,10 +560,87 @@ pub fn find_singbox_binary() -> Option<PathBuf> {
     None
 }
 
+/// Canary domain used by ModelCat to verify the real `anytls-out` exit IP.
+const EGRESS_CANARY_DOMAIN: &str = "challenges.cloudflare.com";
+
+/// Built-in fallback AI/dev allowlist used when CAT's egress profile omits `rules.ai_domains`.
+const DEFAULT_AI_DOMAINS: &[&str] = &[
+    "openai.com",
+    "chatgpt.com",
+    "oaistatic.com",
+    "oaiusercontent.com",
+    "anthropic.com",
+    "claude.ai",
+    "claude.com",
+    "clau.de",
+    "generativelanguage.googleapis.com",
+    "aiplatform.googleapis.com",
+    "gemini.google.com",
+    "aistudio.google.com",
+    "oauth2.googleapis.com",
+    "www.googleapis.com",
+    "openidconnect.googleapis.com",
+    "cloudcode-pa.googleapis.com",
+    "daily-cloudcode-pa.googleapis.com",
+    "daily-cloudcode-pa.sandbox.googleapis.com",
+    "cloudaicompanion.googleapis.com",
+    "accounts.google.com",
+    "antigravity.google",
+    "gstatic.com",
+    "cursor.sh",
+    "cursor.com",
+    "cursorapi.com",
+    EGRESS_CANARY_DOMAIN,
+    "deepseek.com",
+    "openrouter.ai",
+    "x.ai",
+    "api.githubcopilot.com",
+    "copilot-proxy.githubusercontent.com",
+    "github.com",
+    "githubusercontent.com",
+];
+
+/// Compute the normalized, deduplicated AI/dev domain allowlist for `profile`.
+///
+/// - Trims, lowercases, and deduplicates non-empty entries from `profile.rules.ai_domains`
+///   while preserving first-seen order.
+/// - Falls back to [`DEFAULT_AI_DOMAINS`] when `profile.rules.ai_domains` has no valid entries
+///   so `LocalProxy` never falls back to acting as a global proxy.
+/// - Always ensures `challenges.cloudflare.com` is included so ModelCat's own egress canary
+///   check always tests the real `anytls-out` exit IP.
+pub fn effective_ai_domains(profile: &EgressProfile) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut domains = Vec::new();
+
+    for raw in &profile.rules.ai_domains {
+        let normalized = raw.trim().to_ascii_lowercase();
+        if !normalized.is_empty() && seen.insert(normalized.clone()) {
+            domains.push(normalized);
+        }
+    }
+
+    if domains.is_empty() {
+        for &fallback in DEFAULT_AI_DOMAINS {
+            let normalized = fallback.to_owned();
+            if seen.insert(normalized.clone()) {
+                domains.push(normalized);
+            }
+        }
+    }
+
+    if seen.insert(EGRESS_CANARY_DOMAIN.to_owned()) {
+        domains.push(EGRESS_CANARY_DOMAIN.to_owned());
+    }
+
+    domains
+}
+
 /// Generate a valid `sing-box` v1.12–v1.14 JSON configuration for `profile`.
 ///
-/// - `EngineMode::LocalProxy`: binds `mixed-in` on `127.0.0.1:<listen_port>` and routes
-///   100% of traffic (`final: "anytls-out"`) through `anytls-out`.
+/// - `EngineMode::LocalProxy`: binds `mixed-in` on `127.0.0.1:<listen_port>`, routes
+///   [`effective_ai_domains`] fail-closed through `anytls-out`, and routes all other
+///   non-AI traffic directly (`final: "direct-out"`). Applies to both `shared` and
+///   `dedicated` tiers so `LocalProxy` never acts as a global VPN.
 /// - `EngineMode::ProcessTun`: adds `tun-in` (dual-stack `172.19.0.1/30` + `fdfe:dcba:9876::1/126`,
 ///   `auto_route: true`, `strict_route: false`, `stack: "system"`), `dns` routing protected AI
 ///   domains/processes via remote DoH (`1.1.1.1` through `anytls-out`) and local fallback,
@@ -617,17 +695,26 @@ pub fn build_singbox_config(
     ];
 
     match mode {
-        EngineMode::LocalProxy => serde_json::json!({
-            "log": {
-                "level": "warn",
-                "timestamp": true,
-            },
-            "inbounds": inbounds,
-            "outbounds": outbounds,
-            "route": {
-                "final": "anytls-out",
-            },
-        }),
+        EngineMode::LocalProxy => {
+            let ai_domains = effective_ai_domains(profile);
+            serde_json::json!({
+                "log": {
+                    "level": "warn",
+                    "timestamp": true,
+                },
+                "inbounds": inbounds,
+                "outbounds": outbounds,
+                "route": {
+                    "rules": [
+                        {
+                            "domain_suffix": ai_domains,
+                            "outbound": "anytls-out",
+                        }
+                    ],
+                    "final": "direct-out",
+                },
+            })
+        }
         EngineMode::ProcessTun => {
             let ai_processes: Vec<&str> = profile
                 .rules
@@ -1815,9 +1902,98 @@ mod tests {
         assert_eq!(outbounds[1]["type"], "direct");
         assert_eq!(outbounds[1]["tag"], "direct-out");
 
-        // LocalProxy mode routes 100% of traffic through anytls-out.
-        assert_eq!(cfg["route"]["final"], "anytls-out");
-        assert!(cfg["route"].get("rules").is_none());
+        // LocalProxy mode enforces AI-domain split routing (fail-closed AI allowlist via
+        // anytls-out, non-AI traffic direct via direct-out) for BOTH dedicated and shared tiers.
+        assert_eq!(cfg["route"]["final"], "direct-out");
+        let rules = cfg["route"]["rules"]
+            .as_array()
+            .expect("LocalProxy route rules array");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0]["outbound"], "anytls-out");
+        let suffixes: Vec<&str> = rules[0]["domain_suffix"]
+            .as_array()
+            .expect("domain_suffix array")
+            .iter()
+            .map(|v| v.as_str().expect("domain string"))
+            .collect();
+        assert_eq!(
+            suffixes,
+            vec![
+                "anthropic.com",
+                "claude.ai",
+                "clau.de",
+                "openai.com",
+                "googleapis.com",
+                "challenges.cloudflare.com",
+            ]
+        );
+        assert!(!suffixes.contains(&"registry.npmjs.org"));
+        assert!(!suffixes.contains(&"pypi.org"));
+        assert!(!suffixes.contains(&"crates.io"));
+        assert!(!suffixes.contains(&"example.com"));
+
+        // Shared tier uses the exact same split-routing policy.
+        let mut shared_profile = sample_profile();
+        shared_profile.tier = "shared".into();
+        let shared_cfg = build_singbox_config(&shared_profile, 18445, EngineMode::LocalProxy);
+        assert_eq!(shared_cfg["route"]["final"], "direct-out");
+        assert_eq!(shared_cfg["route"]["rules"][0]["outbound"], "anytls-out");
+        assert_eq!(
+            shared_cfg["route"]["rules"][0]["domain_suffix"],
+            cfg["route"]["rules"][0]["domain_suffix"]
+        );
+    }
+
+    #[test]
+    fn build_singbox_config_local_proxy_empty_domains_uses_fallback_allowlist_and_normalizes() {
+        // 1) Empty / whitespace-only ai_domains activates built-in fallback allowlist (never global anytls-out).
+        let mut empty_profile = sample_profile();
+        empty_profile.rules.ai_domains = vec!["   ".into(), "".into()];
+        let cfg = build_singbox_config(&empty_profile, 18446, EngineMode::LocalProxy);
+        assert_eq!(cfg["route"]["final"], "direct-out");
+        let rules = cfg["route"]["rules"].as_array().expect("route rules");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0]["outbound"], "anytls-out");
+        let suffixes: Vec<&str> = rules[0]["domain_suffix"]
+            .as_array()
+            .expect("domain_suffix")
+            .iter()
+            .map(|v| v.as_str().expect("domain string"))
+            .collect();
+        assert_eq!(suffixes.len(), DEFAULT_AI_DOMAINS.len());
+        for required in [
+            "openai.com",
+            "anthropic.com",
+            "claude.ai",
+            "antigravity.google",
+            "challenges.cloudflare.com",
+            "cursor.com",
+            "github.com",
+        ] {
+            assert!(
+                suffixes.contains(&required),
+                "fallback allowlist must contain {required}"
+            );
+        }
+
+        // 2) Normalization trims, lowercases, deduplicates, and always includes challenges.cloudflare.com.
+        let mut messy = sample_profile();
+        messy.rules.ai_domains = vec![
+            " OpenAI.COM ".into(),
+            "openai.com".into(),
+            "".into(),
+            "  Anthropic.Com".into(),
+            "ANTIGRAVITY.GOOGLE".into(),
+        ];
+        assert_eq!(
+            effective_ai_domains(&messy),
+            vec![
+                "openai.com",
+                "anthropic.com",
+                "antigravity.google",
+                "challenges.cloudflare.com",
+            ]
+        );
     }
 
     #[test]
@@ -2750,13 +2926,17 @@ while True:
             uuid::Uuid::new_v4().simple()
         ));
         fs::create_dir_all(&tmp).expect("create temp dir");
-        for (label, mode) in [
-            ("local-proxy", EngineMode::LocalProxy),
-            ("process-tun", EngineMode::ProcessTun),
+        let mut fallback_profile = profile.clone();
+        fallback_profile.rules.ai_domains.clear();
+        for (label, target_profile, mode) in [
+            ("local-proxy", &profile, EngineMode::LocalProxy),
+            ("local-proxy-fallback", &fallback_profile, EngineMode::LocalProxy),
+            ("process-tun", &profile, EngineMode::ProcessTun),
         ] {
             let cfg_path = tmp.join(format!("{label}.json"));
-            let cfg_bytes = serde_json::to_vec_pretty(&build_singbox_config(&profile, 19708, mode))
-                .expect("serialize singbox config");
+            let cfg_bytes =
+                serde_json::to_vec_pretty(&build_singbox_config(target_profile, 19708, mode))
+                    .expect("serialize singbox config");
             fs::write(&cfg_path, cfg_bytes).expect("write config");
             let output = Command::new(&bin)
                 .args(["check", "-c"])
@@ -2764,11 +2944,15 @@ while True:
                 .stdin(Stdio::null())
                 .output()
                 .expect("run sing-box check");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
                 output.status.success(),
-                "sing-box check failed for {label}: stdout={} stderr={}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
+                "sing-box check failed for {label}: stdout={stdout} stderr={stderr}"
+            );
+            assert!(
+                stdout.trim().is_empty() && stderr.trim().is_empty(),
+                "sing-box check emitted warnings/deprecations for {label}: stdout={stdout:?} stderr={stderr:?}"
             );
         }
         let _ = fs::remove_dir_all(&tmp);

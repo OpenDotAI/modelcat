@@ -1400,9 +1400,13 @@ pub fn build_proxy_status(active: Option<crate::cat_relay::ActiveLocalProxy>) ->
                 .map(crate::cat_relay::region_label)
                 .unwrap_or_else(|| "默认区域".to_owned());
             let note = if is_dedicated {
-                format!("本地固定出口代理已就绪（{region_text}，独享支持全局流量）")
+                format!(
+                    "本地固定出口代理已就绪（{region_text}，独享专属固定 IP，仅 AI 与研发白名单域名走出口，其余直连）"
+                )
             } else {
-                format!("本地固定出口代理已就绪（{region_text}，共享出口仅放行 AI 域名）")
+                format!(
+                    "本地固定出口代理已就绪（{region_text}，仅 AI 与研发白名单域名走出口，其余直连）"
+                )
             };
             TerminalProxyStatus {
                 available: true,

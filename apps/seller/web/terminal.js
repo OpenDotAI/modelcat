@@ -788,7 +788,7 @@ ${s.cwd || ""}`;
           const tierLabel = tier === "dedicated" ? "独享" : tier === "shared" ? "共享" : "";
           infoProxyBadgeEl.textContent = `固定出口${region}${tierLabel ? " " + tierLabel : ""}`;
           infoProxyBadgeEl.dataset.mode = "proxy";
-          infoProxyBadgeEl.title = tier === "dedicated" ? "终端代理已开启，独享出口支持全局" : tier === "shared" ? "终端代理已开启，共享出口仅放行 AI 域名" : "终端代理已开启，共享出口仅放行 AI 域名 / 独享支持全局";
+          infoProxyBadgeEl.title = tier === "dedicated" ? "终端代理已开启，AI 与研发白名单域名走独享专属固定出口，其余流量本机直连" : tier === "shared" ? "终端代理已开启，AI 与研发白名单域名走共享固定出口，其余流量本机直连" : "终端代理已开启，AI 与研发白名单域名走固定出口，其余流量本机直连";
         } else {
           infoProxyBadgeEl.textContent = "终端直连";
           infoProxyBadgeEl.dataset.mode = "direct";
