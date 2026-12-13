@@ -438,7 +438,7 @@ pub(crate) fn cat_platform_summary_client(origin: &str) -> Result<Client> {
         .https_only(!loopback)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(5))
+        .connect_timeout(Duration::from_secs(4))
         .timeout(Duration::from_secs(8))
         .build()?)
 }
@@ -453,7 +453,7 @@ pub(crate) fn cat_platform_quick_bind_client(origin: &str) -> Result<Client> {
         .https_only(!loopback)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(5))
+        .connect_timeout(Duration::from_secs(4))
         .timeout(Duration::from_secs(15))
         .build()?)
 }

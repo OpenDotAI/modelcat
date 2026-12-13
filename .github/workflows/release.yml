@@ -88,6 +88,9 @@ jobs:
         run: python3 baseline/scenarios/buyer_onboarding.py
       - name: DSH launcher acceptance (local fixture only)
         run: node baseline/scenarios/dsh_launcher.cjs
+      - name: Prepare bundled sing-box binary
+        shell: bash
+        run: python3 scripts/prepare-singbox.py --target ${{ matrix.target }} --output singbox-stage
       - name: Package client (signature status recorded in metadata)
         shell: bash
         run: |
@@ -95,7 +98,11 @@ jobs:
           if [ "${{ matrix.desktop }}" = "true" ]; then
             DESKTOP_FLAG="--desktop"
           fi
-          python3 scripts/package-modelcat.py $DESKTOP_FLAG --binary apps/seller/target/${{ matrix.target }}/release/modelcat --target ${{ matrix.target }} --version "$MODELCAT_VERSION" --output release
+          SINGBOX_LICENSE_FLAG=""
+          if [ -f singbox-stage/sing-box-LICENSE.txt ]; then
+            SINGBOX_LICENSE_FLAG="--singbox-license singbox-stage/sing-box-LICENSE.txt"
+          fi
+          python3 scripts/package-modelcat.py $DESKTOP_FLAG --binary apps/seller/target/${{ matrix.target }}/release/modelcat --target ${{ matrix.target }} --version "$MODELCAT_VERSION" --output release --singbox singbox-stage/sing-box $SINGBOX_LICENSE_FLAG
       - uses: actions/upload-artifact@v4
         with:
           name: modelcat-${{ matrix.target }}

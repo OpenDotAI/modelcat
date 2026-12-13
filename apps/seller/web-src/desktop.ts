@@ -2033,6 +2033,7 @@ byId('target-mode-form')?.addEventListener('submit', async event => {
         hostCatAccountRefreshSpinning = false;
         hostLocalCatBridgeState = null;
         hostCatAccountBusy = false;
+        hostCatAccountInFlightTargetKey = '';
         hostPrivateBridgeMutationSeq++;
         hostPrivateBridgeBusy = false;
         hostRemoteQuickBindBusy = false;
@@ -3100,6 +3101,29 @@ function setHostEgressAlert(
     }
 }
 
+function syncHostAnyTlsReadinessBanner(profile: HostEgressProfile): void {
+    const dotEl = byId('host-egress-status-dot');
+    const badge = byId('host-egress-seat-badge');
+    if (!badge) return;
+    const isReady = profile.singbox_ready !== false;
+    const fallbackActive = !isReady && Boolean(hostEgressProxyStatus?.proxy_url?.trim());
+    const tierBase = resolveEgressTierBadgeBase(profile.tier);
+    if (dotEl) dotEl.dataset.tone = isReady ? 'ok' : 'warn';
+    badge.dataset.tone = isReady ? 'ok' : 'warn';
+    badge.textContent = isReady
+        ? tierBase
+        : (fallbackActive ? (tierBase + '（备用通道）') : (tierBase + '（未就绪）'));
+    setHostEgressAlert(
+        isReady
+            ? ''
+            : (fallbackActive
+                ? '当前已通过备用通道保持固定出口连接；如需启用内置加速引擎，请更新或重新安装客户端'
+                : '未检测到内置出口引擎，请更新或重新安装客户端后再试'),
+        false,
+        'warn',
+    );
+}
+
 function renderHostEgressProfile(profile: HostEgressProfile | null | undefined): void {
     const panel = byId('host-egress-panel');
     const card = byId('host-egress-seat-card');
@@ -3148,15 +3172,11 @@ function renderHostEgressProfile(profile: HostEgressProfile | null | undefined):
 
     let telemetryParts: string[] = [];
     if (mode === 'anytls') {
-        const isReady = profile.singbox_ready !== false;
         const tierBase = resolveEgressTierBadgeBase(profile.tier);
         const regionLabel = formatEgressRegionLabel(profile.region) || tierBase;
         if (titleEl) titleEl.textContent = regionLabel;
-        if (dotEl) dotEl.dataset.tone = isReady ? 'ok' : 'warn';
-        badge.dataset.tone = isReady ? 'ok' : 'warn';
-        badge.textContent = isReady ? tierBase : (tierBase + '（未就绪）');
         telemetryParts = formatEgressTelemetrySummary(profile);
-        setHostEgressAlert(isReady ? '' : '内置出口组件未就绪，请重启客户端后重试', false, 'warn');
+        syncHostAnyTlsReadinessBanner(profile);
     } else if (mode === 'suspended') {
         const info = classifySuspendedEgress(profile.error_code);
         const regionLabel = formatEgressRegionLabel(profile.region) || '固定出口';
@@ -3507,6 +3527,9 @@ function renderHostEgressProxyStatus(proxyStatus: HostTerminalProxyStatus | null
             urlEl.hidden = true;
         }
         setHostProxyCopyButtonAvailable(copyBtn, false);
+    }
+    if (hostEgressProfile?.mode === 'anytls' && hostEgressProfile.singbox_ready === false) {
+        syncHostAnyTlsReadinessBanner(hostEgressProfile);
     }
 }
 
@@ -4382,6 +4405,7 @@ let hostCatAccountRefreshSpinning = false;
 let hostLocalCatBridgeState: HostLocalCatBridgeState | null = null;
 let hostCatAccountSeq = 0;
 let hostCatAccountBusy = false;
+let hostCatAccountInFlightTargetKey = '';
 let hostCatRefreshFeedbackTimer = 0;
 let hostCatAccountRetryTimer = 0;
 let hostCatAccountRetryCount = 0;
@@ -5325,6 +5349,7 @@ function resetHostCatAccountCardOffline(): void {
     hostCatAccountRefreshSpinning = false;
     hostLocalCatBridgeState = null;
     hostCatAccountBusy = false;
+    hostCatAccountInFlightTargetKey = '';
     setHostCatRefreshButtonState('idle');
     hostPrivateBridgeMutationSeq++;
     hostPrivateBridgeBusy = false;
@@ -5551,12 +5576,16 @@ async function loadHostCatAccountSummary({
     isQuietRetry?: boolean;
 } = {}): Promise<HostCatAccountSummary | null> {
     if (!isHostCatRelayOnline()) return null;
+    const targetKey = hostCatRelayTargetKey();
+    if (!feedback && !isQuietRetry && hostCatAccountBusy && hostCatAccountInFlightTargetKey === targetKey) {
+        return hostCatAccountSummary;
+    }
     clearHostCatAccountRetry(feedback);
     const seq = ++hostCatAccountSeq;
     const loadSeq = hostCatRelayLoadSeq;
-    const targetKey = hostCatRelayTargetKey();
     const hadValidBalance = Boolean(hostCatAccountSummary?.configured && hostCatAccountSummary?.balance_ok === true);
     hostCatAccountBusy = true;
+    hostCatAccountInFlightTargetKey = targetKey;
     hostCatAccountState = 'loading';
     if (feedback) {
         hostCatAccountRefreshSpinning = true;
@@ -5599,6 +5628,7 @@ async function loadHostCatAccountSummary({
     } finally {
         if (seq === hostCatAccountSeq) {
             hostCatAccountBusy = false;
+            hostCatAccountInFlightTargetKey = '';
             syncHostCatAccountControlsDisabled();
             renderSidebarCatPill();
             if (feedback || hostCatAccountRefreshSpinning) {

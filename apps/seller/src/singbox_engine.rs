@@ -14,7 +14,7 @@ use std::net::TcpListener as StdTcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -25,7 +25,10 @@ pub const SINGBOX_PROFILE_USER_AGENT: &str = "ModelCat/0.2";
 /// Preferred stable loopback port for the local anti-ban proxy (`http://127.0.0.1:19708`).
 /// Falls back to an ephemeral port (`:0`) if occupied (and always uses `:0` under `#[cfg(test)]`).
 pub const PREFERRED_LOCAL_PROXY_PORT: u16 = 19708;
+const PROFILE_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const PROFILE_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+const TUN_CONFLICT_CACHE_TTL: Duration = Duration::from_secs(15);
+const TUN_CONFLICT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const SINGBOX_READY_TIMEOUT: Duration = Duration::from_secs(5);
 const SINGBOX_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const SINGBOX_TERM_GRACE: Duration = Duration::from_millis(500);
@@ -381,6 +384,7 @@ pub async fn fetch_egress_profile_with_options(
     // leak to ambient `HTTP_PROXY`/`HTTPS_PROXY` env vars or recursively loop.
     let client = reqwest::Client::builder()
         .no_proxy()
+        .connect_timeout(PROFILE_CONNECT_TIMEOUT)
         .timeout(PROFILE_FETCH_TIMEOUT)
         .user_agent(SINGBOX_PROFILE_USER_AGENT)
         .build()
@@ -732,6 +736,62 @@ pub fn detect_existing_tun_conflict() -> Option<String> {
     {
         None
     }
+}
+
+type TunConflictCacheEntry = (Instant, Option<String>);
+static TUN_CONFLICT_CACHE: OnceLock<Mutex<Option<TunConflictCacheEntry>>> = OnceLock::new();
+
+async fn detect_tun_conflict_with<F>(
+    cache: &Mutex<Option<TunConflictCacheEntry>>,
+    ttl: Duration,
+    timeout: Duration,
+    probe: F,
+) -> Option<String>
+where
+    F: FnOnce() -> Option<String> + Send + 'static,
+{
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((checked_at, cached)) = guard.as_ref() {
+            if checked_at.elapsed() < ttl {
+                return cached.clone();
+            }
+        }
+    }
+
+    match tokio::time::timeout(timeout, tokio::task::spawn_blocking(probe)).await {
+        Ok(Ok(result)) => {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some((Instant::now(), result.clone()));
+            result
+        }
+        Ok(Err(err)) => {
+            tracing::debug!(error = %err, "tun conflict probe blocking task failed");
+            None
+        }
+        Err(_) => {
+            tracing::debug!(
+                timeout_ms = timeout.as_millis() as u64,
+                "tun conflict probe timed out; skipping to avoid stalling async workers"
+            );
+            None
+        }
+    }
+}
+
+/// Non-blocking, TTL-cached, timeout-bounded wrapper around [`detect_existing_tun_conflict`].
+///
+/// Safe to call from Tokio async request handlers even while macOS route tables are
+/// transitioning during Wi-Fi / VPN recovery.
+pub async fn detect_existing_tun_conflict_async() -> Option<String> {
+    let cache = TUN_CONFLICT_CACHE.get_or_init(|| Mutex::new(None));
+    detect_tun_conflict_with(
+        cache,
+        TUN_CONFLICT_CACHE_TTL,
+        TUN_CONFLICT_PROBE_TIMEOUT,
+        detect_existing_tun_conflict,
+    )
+    .await
 }
 
 /// Pure parser for macOS `netstat -rn -f inet` output to detect non-ModelCat `utun` global route owners.
@@ -1206,7 +1266,7 @@ impl SingBoxManager {
         }
 
         if mode == EngineMode::ProcessTun {
-            if let Some(warning) = detect_existing_tun_conflict() {
+            if let Some(warning) = detect_existing_tun_conflict_async().await {
                 return Err(warning);
             }
         }
@@ -2571,5 +2631,206 @@ while True:
         // Under #[cfg(test)], pick_listen_port() binds :0 directly so parallel tests never race on 19708.
         let test_port = pick_listen_port().expect("test ephemeral port");
         assert_ne!(test_port, 0);
+    }
+
+    #[tokio::test]
+    async fn detect_existing_tun_conflict_async_caches_within_ttl_and_times_out_non_blocking() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        let cache: Mutex<Option<TunConflictCacheEntry>> = Mutex::new(None);
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        // 1) First call executes probe and caches result.
+        let calls1 = Arc::clone(&calls);
+        let first = detect_tun_conflict_with(
+            &cache,
+            Duration::from_secs(15),
+            Duration::from_secs(2),
+            move || {
+                calls1.fetch_add(1, Ordering::SeqCst);
+                Some("conflict utun9".to_owned())
+            },
+        )
+        .await;
+        assert_eq!(first.as_deref(), Some("conflict utun9"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 2) Second call within TTL hits cache without spawning probe again.
+        let calls2 = Arc::clone(&calls);
+        let second = detect_tun_conflict_with(
+            &cache,
+            Duration::from_secs(15),
+            Duration::from_secs(2),
+            move || {
+                calls2.fetch_add(1, Ordering::SeqCst);
+                Some("should-not-run".to_owned())
+            },
+        )
+        .await;
+        assert_eq!(second.as_deref(), Some("conflict utun9"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 3) Expired TTL refreshes cache via new probe.
+        let calls3 = Arc::clone(&calls);
+        let refreshed = detect_tun_conflict_with(
+            &cache,
+            Duration::ZERO,
+            Duration::from_secs(2),
+            move || {
+                calls3.fetch_add(1, Ordering::SeqCst);
+                None
+            },
+        )
+        .await;
+        assert_eq!(refreshed, None);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // 4) Hanging probe times out cleanly without stalling concurrent async tasks.
+        let fresh_cache: Mutex<Option<TunConflictCacheEntry>> = Mutex::new(None);
+        let started = Instant::now();
+        let ticker = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            42_u32
+        });
+        let timed_out = detect_tun_conflict_with(
+            &fresh_cache,
+            Duration::from_secs(15),
+            Duration::from_millis(80),
+            || {
+                std::thread::sleep(Duration::from_millis(350));
+                Some("late".to_owned())
+            },
+        )
+        .await;
+        assert_eq!(timed_out, None);
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "timeout should bound slow probe promptly"
+        );
+        assert_eq!(ticker.await.expect("concurrent task completes"), 42);
+    }
+
+    #[test]
+    fn singbox_config_passes_binary_check_when_available() {
+        let Some(bin) = find_singbox_binary() else {
+            return;
+        };
+        let profile = EgressProfile {
+            mode: "anytls".into(),
+            seat_id: "seat-check-1".into(),
+            node_id: "node-check-1".into(),
+            region: "JP".into(),
+            ip_type: "isp".into(),
+            tier: "dedicated".into(),
+            node_status: "online".into(),
+            quota_bytes: None,
+            bonus_quota_bytes: None,
+            used_bytes: None,
+            bandwidth_mbps: None,
+            expires_at: None,
+            seat_status: None,
+            provisioned: Some(true),
+            anytls: AnyTlsSpec {
+                server: "egress.example.com".into(),
+                server_port: 443,
+                sni: "egress.example.com".into(),
+                username: String::new(),
+                password: "check-only-password".into(),
+                insecure: false,
+            },
+            rules: EgressRules {
+                ai_processes: vec!["claude".into(), "codex".into()],
+                ai_domains: vec!["openai.com".into(), "anthropic.com".into()],
+            },
+            fallback_wss_relay: false,
+        };
+        let tmp = std::env::temp_dir().join(format!(
+            "modelcat-singbox-check-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&tmp).expect("create temp dir");
+        for (label, mode) in [
+            ("local-proxy", EngineMode::LocalProxy),
+            ("process-tun", EngineMode::ProcessTun),
+        ] {
+            let cfg_path = tmp.join(format!("{label}.json"));
+            let cfg_bytes = serde_json::to_vec_pretty(&build_singbox_config(&profile, 19708, mode))
+                .expect("serialize singbox config");
+            fs::write(&cfg_path, cfg_bytes).expect("write config");
+            let output = Command::new(&bin)
+                .args(["check", "-c"])
+                .arg(&cfg_path)
+                .stdin(Stdio::null())
+                .output()
+                .expect("run sing-box check");
+            assert!(
+                output.status.success(),
+                "sing-box check failed for {label}: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn package_modelcat_script_bundles_singbox_for_linux() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let project_root = manifest_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("project root");
+        let script = project_root.join("scripts/package-modelcat.py");
+        if !script.is_file() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "modelcat-pkg-singbox-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&tmp).expect("create temp dir");
+        let dummy_bin = tmp.join("modelcat-dummy");
+        let dummy_sb = tmp.join("sing-box");
+        let dummy_lic = tmp.join("sing-box-LICENSE.txt");
+        let out_dir = tmp.join("out");
+        fs::write(&dummy_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(&dummy_sb, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(&dummy_lic, b"GPL-3.0-or-later\n").unwrap();
+
+        let status = Command::new("python3")
+            .arg(&script)
+            .args(["--binary"])
+            .arg(&dummy_bin)
+            .args(["--target", "x86_64-unknown-linux-gnu", "--version", "0.2.0-test.1", "--output"])
+            .arg(&out_dir)
+            .args(["--singbox"])
+            .arg(&dummy_sb)
+            .args(["--singbox-license"])
+            .arg(&dummy_lic)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run package-modelcat.py");
+        assert!(
+            status.status.success(),
+            "package-modelcat.py failed: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        let archive_path = out_dir.join("modelcat-x86_64-unknown-linux-gnu.tar.gz");
+        assert!(archive_path.is_file(), "linux archive must be created");
+        let inspect = Command::new("python3")
+            .args([
+                "-c",
+                "import sys, tarfile; tf=tarfile.open(sys.argv[1],'r:gz'); names={m.name:m.mode for m in tf.getmembers()}; assert 'modelcat' in names and 'sing-box' in names and (names['sing-box'] & 0o111) != 0 and 'licenses/sing-box-LICENSE.txt' in names",
+            ])
+            .arg(&archive_path)
+            .output()
+            .expect("inspect linux archive");
+        assert!(
+            inspect.status.success(),
+            "linux archive missing sing-box or license: {}",
+            String::from_utf8_lossy(&inspect.stderr)
+        );
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

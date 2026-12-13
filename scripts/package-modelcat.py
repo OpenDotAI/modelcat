@@ -18,9 +18,13 @@ def zip_tree(source, output):
                     archive.writestr(info, path.read_bytes())
 
 
-def package(binary, target, version, output, identity=None, notary=None, desktop=False):
+def package(binary, target, version, output, identity=None, notary=None, desktop=False, singbox=None, singbox_license=None):
     if not binary.is_file():
         raise ValueError('Build the modelcat binary first')
+    if singbox is not None and not singbox.is_file():
+        raise ValueError(f'Bundled sing-box binary not found: {singbox}')
+    if singbox_license is not None and not singbox_license.is_file():
+        raise ValueError(f'Bundled sing-box license not found: {singbox_license}')
     output.mkdir(parents=True, exist_ok=True)
     if not version or any(c not in '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-+' for c in version):
         raise ValueError('Invalid release version')
@@ -51,6 +55,13 @@ def package(binary, target, version, output, identity=None, notary=None, desktop
         licenses.mkdir()
         shutil.copyfile(project / 'LICENSE', licenses / 'ModelCat-LICENSE.txt')
         shutil.copyfile(project / 'vendor/asale/LICENSE', licenses / 'Asale-LICENSE.txt')
+        effective_singbox_license = singbox_license
+        if effective_singbox_license is None and singbox is not None:
+            sibling_license = singbox.parent / 'sing-box-LICENSE.txt'
+            if sibling_license.is_file():
+                effective_singbox_license = sibling_license
+        if effective_singbox_license is not None:
+            shutil.copyfile(effective_singbox_license, licenses / 'sing-box-LICENSE.txt')
         shutil.copyfile(project / 'THIRD_PARTY_NOTICES.md', stage / 'THIRD_PARTY_NOTICES.md')
         files = []
         signing = 'not-applicable'
@@ -64,6 +75,14 @@ def package(binary, target, version, output, identity=None, notary=None, desktop
             shutil.copyfile(executable, macos / 'modelcat')
             (macos / 'modelcat').chmod(0o755)
             resources = app / 'Contents/Resources'
+            resources.mkdir(parents=True, exist_ok=True)
+            bundled_singbox = None
+            if singbox is not None:
+                singbox_dir = resources / 'bin'
+                singbox_dir.mkdir(parents=True, exist_ok=True)
+                bundled_singbox = singbox_dir / 'sing-box'
+                shutil.copyfile(singbox, bundled_singbox)
+                bundled_singbox.chmod(0o755)
             if desktop:
                 if (project / 'CLI.md').is_file():
                     shutil.copyfile(project / 'CLI.md', stage / 'CLI.md')
@@ -91,6 +110,11 @@ def package(binary, target, version, output, identity=None, notary=None, desktop
             }
             plist['CFBundleIconFile'] = 'ModelCat.icns'
             (app / 'Contents/Info.plist').write_bytes(plistlib.dumps(plist))
+            if bundled_singbox is not None:
+                singbox_sign_args = ['codesign', '--force', '--sign', identity or '-']
+                if identity:
+                    singbox_sign_args += ['--options', 'runtime', '--timestamp']
+                subprocess.run(singbox_sign_args + [str(bundled_singbox)], check=True)
             sign_args = ['codesign', '--force', '--deep', '--sign', identity or '-']
             entitlements_path = None
             if identity:
@@ -142,14 +166,21 @@ def package(binary, target, version, output, identity=None, notary=None, desktop
                 subprocess.run(['xcrun', 'stapler', 'staple', str(dmg)], check=True)
             files.append(dmg)
         else:
+            bundled_singbox = None
+            if singbox is not None:
+                bundled_singbox = stage / 'sing-box'
+                shutil.copyfile(singbox, bundled_singbox)
+                bundled_singbox.chmod(0o755)
             archive = output / f'modelcat-{target}.tar.gz'
             with tarfile.open(archive, 'w:gz') as tar:
                 tar.add(executable, arcname='modelcat')
+                if bundled_singbox is not None:
+                    tar.add(bundled_singbox, arcname='sing-box')
                 tar.add(stage / 'README.txt', arcname='README.txt')
                 tar.add(licenses, arcname='licenses')
                 tar.add(stage / 'THIRD_PARTY_NOTICES.md', arcname='THIRD_PARTY_NOTICES.md')
             files.append(archive)
-        metadata = {'version': version, 'target': target, 'signing': signing, 'files': [{'name': p.name, 'sha256': hashlib.sha256(p.read_bytes()).hexdigest()} for p in files]}
+        metadata = {'version': version, 'target': target, 'signing': signing, 'singbox_bundled': singbox is not None, 'files': [{'name': p.name, 'sha256': hashlib.sha256(p.read_bytes()).hexdigest()} for p in files]}
         (output / f'modelcat-{target}.json').write_text(json.dumps(metadata, indent=2) + '\n')
         return metadata
 
@@ -163,5 +194,7 @@ if __name__ == '__main__':
     p.add_argument('--output', type=Path, default=Path('release'))
     p.add_argument('--sign-identity', default=os.environ.get('MODELCAT_SIGN_IDENTITY'))
     p.add_argument('--notary-profile', default=os.environ.get('MODELCAT_NOTARY_PROFILE'))
+    p.add_argument('--singbox', type=Path, default=None, help='Optional sing-box executable to bundle alongside modelcat')
+    p.add_argument('--singbox-license', type=Path, default=None, help='Optional sing-box LICENSE text to include in licenses/')
     args = p.parse_args()
-    print(json.dumps(package(args.binary, args.target, args.version.removeprefix('v'), args.output, args.sign_identity, args.notary_profile, args.desktop), indent=2))
+    print(json.dumps(package(args.binary, args.target, args.version.removeprefix('v'), args.output, args.sign_identity, args.notary_profile, args.desktop, args.singbox, args.singbox_license), indent=2))

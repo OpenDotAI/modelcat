@@ -1391,13 +1391,13 @@ async fn cat_relay_profile(
     Query(query): Query<CatRelayProfileQuery>,
 ) -> Response {
     use crate::singbox_engine::{
-        detect_existing_tun_conflict, fetch_egress_profile_with_options, find_singbox_binary,
+        detect_existing_tun_conflict_async, fetch_egress_profile_with_options, find_singbox_binary,
         EgressAuth, EgressProfileError, EgressProfileOutcome,
     };
 
     let fresh = is_truthy_query_flag(query.fresh.as_deref());
     let singbox_ready = find_singbox_binary().is_some();
-    let tun_conflict = detect_existing_tun_conflict();
+    let tun_conflict = detect_existing_tun_conflict_async().await;
     let start_gen = app.cat_relays.current_generation();
     let cfg = app.config.read().await.clone();
     let (default_gateway, _, _) = app.resolve_global_cat_relay(&cfg).await;
@@ -1604,10 +1604,10 @@ async fn cat_relay_check(
     State(app): State<Arc<App>>,
     body: Option<Json<CatRelayCheckInput>>,
 ) -> Response {
-    use crate::singbox_engine::detect_existing_tun_conflict;
+    use crate::singbox_engine::detect_existing_tun_conflict_async;
 
     let input = body.map(|Json(v)| v).unwrap_or_default();
-    let tun_conflict = detect_existing_tun_conflict();
+    let tun_conflict = detect_existing_tun_conflict_async().await;
     let cfg = app.config.read().await.clone();
     let (default_gateway, _, _) = app.resolve_global_cat_relay(&cfg).await;
 
@@ -1838,27 +1838,38 @@ fn sanitize_bridge_device_name(raw: &str) -> Option<String> {
     (!final_name.is_empty()).then(|| final_name.to_owned())
 }
 
-fn default_bridge_device_name(override_name: Option<&str>) -> String {
-    if let Some(name) = override_name.and_then(sanitize_bridge_device_name) {
-        return name;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        for key in ["ComputerName", "LocalHostName"] {
-            if let Ok(out) = std::process::Command::new("/usr/sbin/scutil")
-                .args(["--get", key])
-                .output()
-            {
-                if out.status.success() {
-                    if let Ok(text) = String::from_utf8(out.stdout) {
-                        if let Some(name) = sanitize_bridge_device_name(&text) {
-                            return name;
-                        }
+const BRIDGE_DEVICE_NAME_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+const BRIDGE_DEVICE_NAME_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+static BRIDGE_DEVICE_NAME_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<Option<(std::time::Instant, Option<String>)>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "macos")]
+fn detect_macos_bridge_device_name() -> Option<String> {
+    for key in ["ComputerName", "LocalHostName"] {
+        if let Ok(out) = std::process::Command::new("/usr/sbin/scutil")
+            .args(["--get", key])
+            .stdin(std::process::Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                if let Ok(text) = String::from_utf8(out.stdout) {
+                    if let Some(name) = sanitize_bridge_device_name(&text) {
+                        return Some(name);
                     }
                 }
             }
         }
     }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn detect_macos_bridge_device_name() -> Option<String> {
+    None
+}
+
+fn default_bridge_device_name_fallback() -> String {
     for env_key in ["HOSTNAME", "COMPUTERNAME"] {
         if let Ok(val) = std::env::var(env_key) {
             if let Some(name) = sanitize_bridge_device_name(&val) {
@@ -1867,6 +1878,40 @@ fn default_bridge_device_name(override_name: Option<&str>) -> String {
         }
     }
     "ModelCat Desktop".to_owned()
+}
+
+async fn default_bridge_device_name_async(override_name: Option<&str>) -> String {
+    if let Some(name) = override_name.and_then(sanitize_bridge_device_name) {
+        return name;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let cache = BRIDGE_DEVICE_NAME_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        let cached = {
+            let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .filter(|(ts, _)| ts.elapsed() < BRIDGE_DEVICE_NAME_CACHE_TTL)
+                .map(|(_, val)| val.clone())
+        };
+        if let Some(hit) = cached {
+            if let Some(name) = hit {
+                return name;
+            }
+        } else if let Ok(Ok(detected)) = tokio::time::timeout(
+            BRIDGE_DEVICE_NAME_PROBE_TIMEOUT,
+            tokio::task::spawn_blocking(detect_macos_bridge_device_name),
+        )
+        .await
+        {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some((std::time::Instant::now(), detected.clone()));
+            if let Some(name) = detected {
+                return name;
+            }
+        }
+    }
+    default_bridge_device_name_fallback()
 }
 
 fn is_valid_bridge_device_id(id: &str) -> bool {
@@ -2365,7 +2410,7 @@ async fn cat_platform_bridge_quick_bind(
 
     let gateway_origin = source.origin().to_owned();
     let api_key = source.key();
-    let device_name = default_bridge_device_name(req.name.as_deref());
+    let device_name = default_bridge_device_name_async(req.name.as_deref()).await;
     let client = match connections::cat_platform_quick_bind_client(&gateway_origin) {
         Ok(c) => c,
         Err(err) => {

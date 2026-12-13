@@ -3359,7 +3359,7 @@ function renderCatEgressProfile(profile) {
         badge.dataset.tone = ready ? 'ok' : 'warn';
         badge.textContent = ready ? tierBase : (tierBase + '（未就绪）');
         telemetryParts = formatCatEgressTelemetrySummary(profile);
-        setCatEgressAlert(ready ? '' : '内置出口组件未就绪，请重启客户端后重试', false, 'warn');
+        setCatEgressAlert(ready ? '' : '未检测到内置出口引擎，请更新或重新安装客户端后再试', false, 'warn');
     } else if (mode === 'suspended') {
         const info = classifyCatSuspendedEgress(profile.error_code);
         const regionLabel = formatCatEgressRegionLabel(profile.region) || '固定出口';

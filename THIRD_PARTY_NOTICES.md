@@ -23,3 +23,10 @@ ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
 WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
 ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+## sing-box
+
+ModelCat bundles an unmodified official `sing-box` executable invoked as a separate subprocess for fixed-egress proxy routing.
+Source: https://github.com/SagerNet/sing-box
+License: GPL-3.0-or-later. When bundled in release packages, the upstream license text is distributed in `licenses/sing-box-LICENSE.txt`.
+
