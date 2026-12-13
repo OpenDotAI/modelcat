@@ -11309,11 +11309,17 @@ fn ui_polish_invariants_egress_launcher_and_fullbleed_terminal() {
     assert!(index_html.contains("class=\"egress-kv-list\""));
     assert!(!index_html.contains("id=\"cat-egress-proxy-note\""));
 
-    // 2. Full-width aligned 启动器 with 2-column model+terminal grid
+    // 2. Full-width aligned 启动器 with 2-column model+terminal grid and unified fluid layout
     assert!(index_html.contains("class=\"launcher-model-terminal-grid\""));
     assert!(index_html.contains("class=\"launcher-cta-primary-group\""));
-    assert!(workspace_css.contains("grid-template-columns: minmax(0, 1fr) minmax(256px, 34%);"));
+    assert!(workspace_css.contains("grid-template-columns: minmax(0, 1fr) clamp(260px, 34%, 400px);"));
     assert!(workspace_css.contains("grid-template-columns: repeat(3, minmax(0, 1fr));"));
+    assert!(!workspace_css.contains("max-width: 760px;"));
+    assert!(!workspace_css.contains("max-width: 1280px;"));
+    let launcher_js = include_str!("../web/launcher.js");
+    assert!(launcher_js.contains("本机"));
+    assert!(launcher_js.contains("云端自用"));
+    assert!(launcher_js.contains("云端计费"));
 
     // 3. Full-bleed 终端 + single-layer clean tabs + hidden return-bar on top-level sidebar pages (including terminal)
     assert!(index_html.contains("document.body.dataset.activePage = tab;"));

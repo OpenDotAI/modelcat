@@ -1261,17 +1261,22 @@
       if (!selectedItem || !selectedItem.available) {
         selectedTerminal = EMBEDDED_TERMINAL_ID;
       }
-      terminalSelect.replaceChildren();
-      for (const item of ordered) {
-        const opt = document.createElement("option");
-        opt.value = item.id;
-        if (item.id === EMBEDDED_TERMINAL_ID) {
-          opt.textContent = "内置终端";
-        } else {
-          const name = item.name === "Terminal.app" ? "Terminal" : item.name;
-          opt.textContent = name;
+      const nextOptions = ordered.map((item) => ({
+        value: item.id,
+        label: item.id === EMBEDDED_TERMINAL_ID ? "内置终端" : item.name === "Terminal.app" ? "Terminal" : item.name
+      }));
+      const existingOptions = Array.from(terminalSelect.options);
+      const optionsChanged = existingOptions.length !== nextOptions.length || nextOptions.some(
+        (opt, idx) => existingOptions[idx]?.value !== opt.value || existingOptions[idx]?.textContent !== opt.label
+      );
+      if (optionsChanged) {
+        terminalSelect.replaceChildren();
+        for (const item of nextOptions) {
+          const opt = document.createElement("option");
+          opt.value = item.value;
+          opt.textContent = item.label;
+          terminalSelect.append(opt);
         }
-        terminalSelect.append(opt);
       }
       terminalSelect.value = selectedTerminal;
       updateActionButtons();
@@ -1291,9 +1296,8 @@
           setStatus("保存终端偏好失败：" + errorMessage(error), "error");
         }
       }
-      if (!isRemoteTarget() && projectDirInput.value.trim()) {
-        invalidatePlan();
-        schedulePreview(60);
+      if (!isRemoteTarget() && projectDirInput.value.trim() && !lastValidPlan && !previewLoading) {
+        void refreshPreview({ preserveValid: true });
       }
     }
     async function loadTerminals(force = false, opts = {}) {
@@ -1856,7 +1860,7 @@
         b.releaseDate
       )).map((item) => {
         const dup = (selfFreeNameCounts.get(item.displayName) || 0) > 1;
-        const sourceBadge = dup ? item.connLabel : "远程访问";
+        const sourceBadge = dup ? item.connLabel : "免费";
         return {
           value: item.value,
           hasHealthy: item.hasHealthy,
@@ -1864,8 +1868,8 @@
           displayName: item.displayName,
           sourceBadge,
           badgeTone: "free",
-          searchExtra: "远程访问 免费 自有免费 " + item.connLabel,
-          label: dup ? item.displayName + "（" + item.connLabel + " 自有模型（免费））" : item.displayName + "（自有模型（免费））"
+          searchExtra: "云端自用 免费 my/ 远程访问 自有免费 " + item.connLabel,
+          label: dup ? item.displayName + "（" + item.connLabel + " 云端自用）" : item.displayName + "（云端自用）"
         };
       });
       const catPaidItems = catPaidRaw.sort((a, b) => compareByReleaseDateThenName(
@@ -1875,7 +1879,7 @@
         b.releaseDate
       )).map((item) => {
         const dup = (paidNameCounts.get(item.displayName) || 0) > 1;
-        const sourceBadge = dup ? item.connLabel : "CAT 平台";
+        const sourceBadge = dup ? item.connLabel : "按量";
         return {
           value: item.value,
           hasHealthy: item.hasHealthy,
@@ -1883,8 +1887,8 @@
           displayName: item.displayName,
           sourceBadge,
           badgeTone: "paid",
-          searchExtra: "CAT 平台 按量计费 付费 " + item.connLabel,
-          label: dup ? item.displayName + "（" + item.connLabel + " CAT 平台）" : item.displayName + "（CAT 平台）"
+          searchExtra: "云端计费 按量 cat CAT 平台 按量计费 付费 " + item.connLabel,
+          label: dup ? item.displayName + "（" + item.connLabel + " 云端计费）" : item.displayName + "（云端计费）"
         };
       });
       return {
@@ -2285,7 +2289,7 @@
       }
       if (pooledItems.length) {
         const group = document.createElement("optgroup");
-        const groupLabel = pooledItems.some((i) => i.count > 1) ? "订阅账号和官方 API（自动切换）" : "订阅账号和官方 API";
+        const groupLabel = pooledItems.some((i) => i.count > 1) ? "本机（自动切换）" : "本机";
         group.label = groupLabel;
         const pickerItems = [];
         for (const item of pooledItems) {
@@ -2306,7 +2310,7 @@
       }
       if (catSelfFreeItems.length) {
         const group = document.createElement("optgroup");
-        const groupLabel = "远程访问（免费）";
+        const groupLabel = "云端自用";
         group.label = groupLabel;
         const pickerItems = [];
         for (const item of catSelfFreeItems) {
@@ -2328,7 +2332,7 @@
       }
       if (catPaidItems.length) {
         const group = document.createElement("optgroup");
-        const groupLabel = "CAT 平台（按量计费）";
+        const groupLabel = "云端计费";
         group.label = groupLabel;
         const pickerItems = [];
         for (const item of catPaidItems) {

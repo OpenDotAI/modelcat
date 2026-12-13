@@ -523,7 +523,7 @@ button.destructive { color: var(--danger); }
     .sidebar .sidebar-cat-pill { gap: 6px; padding: 0 6px 0 8px; }
     .sidebar-cat-meta { gap: 5px; }
 }
-.workspace-main { width: 100%; max-width: 1280px; min-width: 0; margin: 0; padding: 22px 24px 24px; }
+.workspace-main { width: 100%; max-width: none; min-width: 0; margin: 0; padding: 22px 24px 32px; }
 .desktop-content { height: 100vh; min-width: 0; display: flex; flex-direction: column; }
 #return-bar { padding: 6px 24px; border-bottom: 1px solid var(--divider); }
 #context-back { margin-inline-start: -8px; color: var(--link); font-size: .88rem; }
@@ -536,7 +536,7 @@ button.destructive { color: var(--danger); }
     background: var(--canvas);
     container-type: inline-size;
 }
-.desktop-stage > .workspace-main { padding: 24px 24px 36px; }
+.desktop-stage > .workspace-main { padding: 22px 24px 32px; }
 .desktop[data-entry="login"] .desktop-stage > .workspace-main { padding-inline: 0; max-width: none; }
 #workspace-frame {
     position: absolute;
@@ -552,9 +552,9 @@ button.destructive { color: var(--danger); }
 html:has(> .workspace.embedded) { overscroll-behavior-y: none; }
 .workspace.embedded, .embedded > .workspace-main, #workspace-frame { background-color: var(--canvas); }
 .workspace.embedded { display: block; }
-.embedded > .workspace-main { min-height: 100vh; padding: 20px 24px 20px; }
+.embedded > .workspace-main { min-height: 100vh; padding: 22px 24px 32px; }
 .embedded .sidebar { display: none; }
-.page-heading { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; padding: 0 0 14px; }
+.page-heading { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; min-height: 42px; padding: 0 0 14px; }
 .page-heading h1 { font-size: 20px; line-height: 26px; font-weight: 600; letter-spacing: 0; color: var(--ink); }
 .page-heading h1 > .glyph { display: none; }
 .workspace-main section { padding: 1.25rem 0; border-top: 1px solid var(--divider); min-width: 0; }
@@ -3907,7 +3907,7 @@ input, textarea { caret-color: var(--input-focus); }
 @media(max-width:480px) { .pref-line { flex-wrap:wrap; } .catalog-tools small { margin:0; } }
 .account-profiles:has(> .form-field[hidden]) { display:none; }
 
-#network-preferences { max-width: 54rem; }
+#network-preferences { width: 100%; max-width: none; }
 .prefs-back { display:inline-flex; margin-bottom:1.2rem; font-size:.92rem; color:var(--muted); text-decoration:none; }
 .prefs-back:hover { color:var(--accent); }
 #app #network-preferences #settings { display:grid; justify-items:stretch; gap:1.15rem; margin:0 0 1.35rem; }
@@ -4161,13 +4161,13 @@ input, textarea { caret-color: var(--input-focus); }
 }
 
 /* ==========================================================================
-   AGY / Codex Unified Launcher (on 本地调用 tab — 760px Inset Grouped card)
+   AGY / Codex Unified Launcher (on 本地调用 tab — full-width fluid workspace card)
    ========================================================================== */
 .launcher-stack {
     display: grid;
     gap: 14px;
     width: 100%;
-    max-width: 760px;
+    max-width: none;
     margin-bottom: 0;
 }
 .launcher-stack :is(button, input, select) { margin: 0; }
@@ -4267,9 +4267,14 @@ input, textarea { caret-color: var(--input-focus); }
     width: 100%;
     min-height: 24px;
 }
+.launcher-model-terminal-grid .field-label-row {
+    height: 24px;
+    min-height: 24px;
+}
 .launcher-terminal-header-actions {
     display: inline-flex;
     align-items: center;
+    height: 24px;
     gap: 6px;
     margin-left: auto;
     min-width: 0;
@@ -4300,7 +4305,7 @@ input, textarea { caret-color: var(--input-focus); }
 }
 .launcher-model-terminal-grid {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(256px, 34%);
+    grid-template-columns: minmax(0, 1fr) clamp(260px, 34%, 400px);
     gap: 12px;
     width: 100%;
     align-items: start;
@@ -6317,7 +6322,7 @@ input, textarea { caret-color: var(--input-focus); }
     display: grid;
     gap: 14px;
     width: 100%;
-    max-width: 760px;
+    max-width: none;
 }
 .desktop #settings[hidden],
 .desktop #egress[hidden],
@@ -7489,7 +7494,7 @@ pre.update-notes-box {
     display: grid;
     gap: 1rem;
     width: 100%;
-    max-width: 760px;
+    max-width: none;
 }
 .workspace-main .egress-standalone-page[hidden],
 .workspace-main #remote-page[hidden] {

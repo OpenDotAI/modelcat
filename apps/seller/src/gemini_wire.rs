@@ -158,8 +158,8 @@ pub async fn get_model(
             );
         };
         if matches!(route_scope, connections::RouteScope::Auto) {
-            match connections::resolve_auto_model_for_gemini(bare) {
-                Ok(Some(connections::AutoGeminiTarget::LocalPooled)) => {
+            match connections::resolve_auto_model_for_gemini(bare, None) {
+                Ok(Some(connections::AutoGeminiTarget::LocalPooled(_))) => {
                     return Json(model_descriptor(bare)).into_response();
                 }
                 Ok(Some(
@@ -182,7 +182,7 @@ pub async fn get_model(
                 }
             }
         } else {
-            match connections::resolve_scoped_model(route_scope, bare, Some("gemini")) {
+            match connections::resolve_scoped_gemini_model(route_scope, bare, None) {
                 Some(id) => (Some(id), Some(bare.to_owned())),
                 None => {
                     return gemini_error(
@@ -196,7 +196,7 @@ pub async fn get_model(
     } else if connections::is_model_id(clean) {
         (Some(clean.to_owned()), None)
     } else {
-        (connections::resolve_readable_alias(clean, Some("gemini")), None)
+        (connections::resolve_readable_alias_gemini(clean, None), None)
     };
     if let Some(pinned_id) = pinned_id {
         if let Ok((conn, cat_model)) = connections::resolve_cat_model(&pinned_id) {
@@ -242,7 +242,15 @@ pub async fn get_model(
         c.models
             .iter()
             .any(|m| m.trim().trim_start_matches("models/") == clean)
-    });
+    }) || connections::select_best_gemini_variant(
+        clean,
+        conns
+            .iter()
+            .filter(|c| c.enabled)
+            .flat_map(|c| c.models.iter().map(String::as_str)),
+        None,
+    )
+    .is_some();
     if !found {
         return gemini_error(
             StatusCode::NOT_FOUND,
@@ -427,8 +435,9 @@ async fn dispatch_model_action_inner(
     let is_stream = method == "streamGenerateContent";
     let want_sse = is_stream || query_has_alt_sse(query);
 
+    let requested_effort = connections::extract_gemini_thinking_effort(&body_json);
     let stripped = raw_model_part.trim().trim_start_matches("models/");
-    let pinned_id = if let Some(ref route_scope) = scope {
+    let (pinned_id, auto_local_model) = if let Some(ref route_scope) = scope {
         let Some(bare) = route_scope.extract_scoped_bare_model(stripped) else {
             return gemini_error(
                 StatusCode::NOT_FOUND,
@@ -440,12 +449,14 @@ async fn dispatch_model_action_inner(
             );
         };
         if matches!(route_scope, connections::RouteScope::Auto) {
-            match connections::resolve_auto_model_for_gemini(bare) {
-                Ok(Some(connections::AutoGeminiTarget::LocalPooled)) => None,
+            match connections::resolve_auto_model_for_gemini(bare, requested_effort) {
+                Ok(Some(connections::AutoGeminiTarget::LocalPooled(resolved_model))) => {
+                    (None, Some(resolved_model))
+                }
                 Ok(Some(
                     connections::AutoGeminiTarget::CatSelfFree(id)
                     | connections::AutoGeminiTarget::CatMarketPaid(id),
-                )) => Some(id),
+                )) => (Some(id), None),
                 Ok(None) => {
                     return gemini_error(
                         StatusCode::NOT_FOUND,
@@ -465,8 +476,8 @@ async fn dispatch_model_action_inner(
                 }
             }
         } else {
-            match connections::resolve_scoped_model(route_scope, bare, Some("gemini")) {
-                Some(id) => Some(id),
+            match connections::resolve_scoped_gemini_model(route_scope, bare, requested_effort) {
+                Some(id) => (Some(id), None),
                 None => {
                     return gemini_error(
                         StatusCode::NOT_FOUND,
@@ -480,11 +491,14 @@ async fn dispatch_model_action_inner(
             }
         }
     } else if connections::is_model_id(stripped) {
-        Some(stripped.to_owned())
+        (Some(stripped.to_owned()), None)
     } else if stripped.starts_with("pool/") {
-        None
+        (None, None)
     } else {
-        connections::resolve_readable_alias(stripped, Some("gemini"))
+        (
+            connections::resolve_readable_alias_gemini(stripped, requested_effort),
+            None,
+        )
     };
     if let Some(ref pinned) = pinned_id {
         if let Ok((conn, cat_model)) = connections::resolve_cat_model(pinned) {
@@ -515,7 +529,7 @@ async fn dispatch_model_action_inner(
             .await;
         }
     }
-    let (pinned_conn_id, target_model) = if let Some(ref pinned) = pinned_id {
+    let (pinned_conn_id, mut target_model) = if let Some(ref pinned) = pinned_id {
         match connections::resolve_connection_model(pinned) {
             Ok((conn, model)) => {
                 if !conn.enabled {
@@ -538,6 +552,8 @@ async fn dispatch_model_action_inner(
                 return gemini_error(StatusCode::NOT_FOUND, "NOT_FOUND", err.to_string());
             }
         }
+    } else if let Some(resolved_local) = auto_local_model {
+        (None, resolved_local)
     } else if let Some(pooled) = stripped.strip_prefix("pool/") {
         (None, pooled.trim_start_matches("models/").to_owned())
     } else {
@@ -576,13 +592,28 @@ async fn dispatch_model_action_inner(
         conn_map.insert(conn.id.clone(), conn);
     }
 
-    let any_serves = candidates.iter().any(|c| {
+    let mut any_serves = candidates.iter().any(|c| {
         c.enabled
             && c.serves_model(&target_model)
             && pinned_conn_id
                 .as_deref()
                 .is_none_or(|pin| c.id == pin)
     });
+    if !any_serves && pinned_conn_id.is_none() {
+        if let Some(resolved_variant) = connections::select_best_gemini_variant(
+            &target_model,
+            candidates
+                .iter()
+                .filter(|c| c.enabled)
+                .flat_map(|c| c.models.iter().map(String::as_str)),
+            requested_effort,
+        ) {
+            target_model = resolved_variant;
+            any_serves = candidates
+                .iter()
+                .any(|c| c.enabled && c.serves_model(&target_model));
+        }
+    }
     if !any_serves {
         return gemini_error(
             StatusCode::NOT_FOUND,
@@ -1428,6 +1459,392 @@ mod tests {
                 assert_eq!(probe_json["project"], "proj-cached");
                 assert!(probe_json["cooldown_until"].as_i64().is_some());
                 assert_eq!(agy_hits.load(Ordering::SeqCst), 2);
+
+                server.abort();
+            });
+        });
+    }
+
+    #[test]
+    fn generic_antigravity_variant_matching_and_thinking_effort_extraction() {
+        use crate::connections::{
+            extract_gemini_thinking_effort, select_best_gemini_variant, ThinkingEffort,
+        };
+
+        assert_eq!(
+            extract_gemini_thinking_effort(&json!({
+                "generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}
+            })),
+            Some(ThinkingEffort::High)
+        );
+        assert_eq!(
+            extract_gemini_thinking_effort(&json!({
+                "generationConfig": {"thinkingConfig": {"thinkingLevel": "xhigh"}}
+            })),
+            Some(ThinkingEffort::XHigh)
+        );
+        assert_eq!(
+            extract_gemini_thinking_effort(&json!({
+                "generationConfig": {"thinkingConfig": {"thinkingBudget": 0}}
+            })),
+            Some(ThinkingEffort::Low)
+        );
+        assert_eq!(
+            extract_gemini_thinking_effort(&json!({
+                "generationConfig": {"thinkingConfig": {"thinkingBudget": 2048}}
+            })),
+            Some(ThinkingEffort::Low)
+        );
+        assert_eq!(
+            extract_gemini_thinking_effort(&json!({
+                "generationConfig": {"thinkingConfig": {"thinkingBudget": 8192}}
+            })),
+            Some(ThinkingEffort::Medium)
+        );
+        assert_eq!(
+            extract_gemini_thinking_effort(&json!({
+                "generationConfig": {"thinkingConfig": {"thinkingBudget": 24576}}
+            })),
+            Some(ThinkingEffort::High)
+        );
+        assert_eq!(extract_gemini_thinking_effort(&json!({})), None);
+
+        let neon_variants = [
+            "gemini-4-neon-low",
+            "gemini-4-neon-medium",
+            "gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+        ];
+        assert_eq!(
+            select_best_gemini_variant("gemini-4-neon", neon_variants, Some(ThinkingEffort::High)),
+            Some("gemini-4-neon-high".to_owned())
+        );
+        assert_eq!(
+            select_best_gemini_variant("gemini-4-neon", neon_variants, Some(ThinkingEffort::Low)),
+            Some("gemini-4-neon-low".to_owned())
+        );
+        assert_eq!(
+            select_best_gemini_variant("gemini-4-neon", neon_variants, None),
+            Some("gemini-4-neon-medium".to_owned())
+        );
+
+        let claude_variants = [
+            "claude-sonnet-5-5-low",
+            "claude-sonnet-5-5-medium",
+            "claude-sonnet-5-5-high",
+            "claude-sonnet-5-5-thinking-high",
+            "claude-sonnet-5-5-high-tiered",
+        ];
+        assert_eq!(
+            select_best_gemini_variant(
+                "claude-sonnet-5-5",
+                claude_variants,
+                Some(ThinkingEffort::High)
+            ),
+            Some("claude-sonnet-5-5-high".to_owned())
+        );
+
+        let future_variants = ["gemini-5-nova-low", "gemini-5-nova-xhigh"];
+        assert_eq!(
+            select_best_gemini_variant(
+                "gemini-5-nova",
+                future_variants,
+                Some(ThinkingEffort::XHigh)
+            ),
+            Some("gemini-5-nova-xhigh".to_owned())
+        );
+
+        // Preview fallback works when no direct effort variant matches.
+        assert_eq!(
+            select_best_gemini_variant(
+                "gemini-4-neon",
+                ["gemini-4-neon-preview-low", "gemini-4-neon-preview-high"],
+                Some(ThinkingEffort::High)
+            ),
+            Some("gemini-4-neon-preview-high".to_owned())
+        );
+
+        // Never strips arbitrary non-effort model family tokens.
+        assert_eq!(
+            select_best_gemini_variant(
+                "gemini-4-neon",
+                [
+                    "gemini-4-neon-sonar",
+                    "gemini-4-neon-flash",
+                    "gemini-4-neon-lite",
+                    "gemini-4-neon-pro",
+                    "gemini-4-neon-image",
+                ],
+                Some(ThinkingEffort::High)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn scoped_auto_and_my_variant_fallback_dispatches_concrete_variant_upstream() {
+        use axum::{body::Body, http::Request, routing::post, Router};
+        use std::sync::Mutex;
+        use tower::ServiceExt;
+
+        crate::testenv::with_temp_data_dir("gemini-wire-variant-e2e", || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let agy_models_seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+                let cat_paths_seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+                let agy_seen_srv = Arc::clone(&agy_models_seen);
+                let cat_seen_srv = Arc::clone(&cat_paths_seen);
+
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let mock_router = Router::new().fallback(post(move |uri: Uri, body: Bytes| {
+                    let agy_seen = Arc::clone(&agy_seen_srv);
+                    let cat_seen = Arc::clone(&cat_seen_srv);
+                    async move {
+                        let path = uri.path().to_owned();
+                        if path == "/v1internal:streamGenerateContent" {
+                            let parsed: Value = serde_json::from_slice(&body).unwrap_or_default();
+                            if let Some(m) = parsed["model"].as_str() {
+                                agy_seen.lock().unwrap().push(m.to_owned());
+                            }
+                            let chunk = json!({
+                                "response": {
+                                    "candidates": [{"content": {"parts": [{"text": "local-variant-ok"}]}}],
+                                    "usageMetadata": {"promptTokenCount": 9, "candidatesTokenCount": 3}
+                                }
+                            });
+                            let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+                            ([(header::CONTENT_TYPE, "text/event-stream")], sse).into_response()
+                        } else if path.starts_with("/v1beta/models/") {
+                            cat_seen.lock().unwrap().push(path);
+                            let chunk = json!({
+                                "candidates": [{"content": {"parts": [{"text": "cat-my-variant-ok"}]}}],
+                                "usageMetadata": {"promptTokenCount": 8, "candidatesTokenCount": 4}
+                            });
+                            let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+                            ([(header::CONTENT_TYPE, "text/event-stream")], sse).into_response()
+                        } else {
+                            (StatusCode::NOT_FOUND, format!("unexpected path {path}"))
+                                .into_response()
+                        }
+                    }
+                }));
+                let server =
+                    tokio::spawn(async move { axum::serve(listener, mock_router).await.unwrap() });
+
+                let app = App::open_for_mode(false).await.unwrap();
+                app.set_antigravity_endpoints(Some(AntigravityEndpoints {
+                    authorize_url: format!("http://{addr}/auth"),
+                    token_url: format!("http://{addr}/token"),
+                    control_base: format!("http://{addr}/v1internal"),
+                    inference_base: format!("http://{addr}/v1internal"),
+                }))
+                .await;
+
+                let agy_conn: Connection = serde_json::from_value(json!({
+                    "id": "acct-agy-var",
+                    "label": "LocalAGY",
+                    "base": format!("http://{addr}/v1internal"),
+                    "protocol": "antigravity",
+                    "models": [
+                        "gemini-4-neon-low",
+                        "gemini-4-neon-medium",
+                        "gemini-4-neon-high",
+                        "gemini-2.5-pro",
+                        "gemini-2.5-pro-high"
+                    ],
+                    "key": "agy-access",
+                    "antigravity": {
+                        "refresh_token": "rt",
+                        "expires_at": now() + 3600,
+                        "email": "var@example.com",
+                        "project": "proj-var",
+                        "project_resolved_at": now(),
+                        "models_cached_at": now()
+                    },
+                    "network_policy": {
+                        "mode": "direct",
+                        "strict_egress_lock": true
+                    },
+                    "enabled": true
+                }))
+                .unwrap();
+                let cat_conn: Connection = serde_json::from_value(json!({
+                    "id": "acct-cat-var",
+                    "label": "CAT",
+                    "base": format!("http://{addr}"),
+                    "protocol": "cat_platform",
+                    "cat_key_mode": "override",
+                    "key": "",
+                    "models": [],
+                    "cat_models": [
+                        {
+                            "route_id": "self-neon-low",
+                            "model": "gemini-4-neon-low",
+                            "invoke_model": "my/gemini-4-neon-low",
+                            "wire": "gemini",
+                            "source": "self_free",
+                            "online": true,
+                            "available": true
+                        },
+                        {
+                            "route_id": "self-neon-high",
+                            "model": "gemini-4-neon-high",
+                            "invoke_model": "my/gemini-4-neon-high",
+                            "wire": "gemini",
+                            "source": "self_free",
+                            "online": true,
+                            "available": true
+                        },
+                        {
+                            "route_id": "paid-neon-bare",
+                            "model": "gemini-4-neon",
+                            "invoke_model": "gemini-4-neon",
+                            "wire": "gemini",
+                            "source": "market_paid",
+                            "online": true,
+                            "available": true
+                        }
+                    ],
+                    "enabled": true
+                }))
+                .unwrap();
+                crate::keychain::set(
+                    &connections::cat_platform_key_ref("acct-cat-var"),
+                    "sk-cat-test",
+                )
+                .unwrap();
+                connections::persist(&[agy_conn, cat_conn]).unwrap();
+
+                // Exact match still wins when present (gemini-2.5-pro exists alongside gemini-2.5-pro-high).
+                assert_eq!(
+                    connections::resolve_auto_model_for_gemini(
+                        "gemini-2.5-pro",
+                        Some(connections::ThinkingEffort::High)
+                    )
+                    .unwrap(),
+                    Some(connections::AutoGeminiTarget::LocalPooled(
+                        "gemini-2.5-pro".to_owned()
+                    ))
+                );
+
+                // In /r/auto, local variant MUST beat exact CAT market_paid (zero-surprise-billing!).
+                assert_eq!(
+                    connections::resolve_auto_model_for_gemini(
+                        "gemini-4-neon",
+                        Some(connections::ThinkingEffort::High)
+                    )
+                    .unwrap(),
+                    Some(connections::AutoGeminiTarget::LocalPooled(
+                        "gemini-4-neon-high".to_owned()
+                    ))
+                );
+
+                let router = crate::control::router(app.clone());
+
+                // 1. /r/auto GET + POST streamGenerateContent with bare gemini-4-neon + thinkingLevel: HIGH
+                let get_auto = router
+                    .clone()
+                    .oneshot(
+                        Request::get("/r/auto/v1beta/models/gemini-4-neon")
+                            .header("x-goog-api-key", &app.api_token)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(get_auto.status(), StatusCode::OK);
+
+                let auto_resp = router
+                    .clone()
+                    .oneshot(
+                        Request::post("/r/auto/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse")
+                            .header("x-goog-api-key", &app.api_token)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({
+                                    "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                                    "generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(auto_resp.status(), StatusCode::OK);
+                let auto_body = axum::body::to_bytes(auto_resp.into_body(), 16384).await.unwrap();
+                assert!(String::from_utf8_lossy(&auto_body).contains("local-variant-ok"));
+                assert_eq!(
+                    agy_models_seen.lock().unwrap().as_slice(),
+                    &["gemini-4-neon-high"]
+                );
+
+                // 2. /r/my GET + POST streamGenerateContent with bare gemini-4-neon + thinkingLevel: HIGH
+                //    resolves to CAT cloud OAuth `my/gemini-4-neon-high` and forwards concrete variant!
+                let get_my = router
+                    .clone()
+                    .oneshot(
+                        Request::get("/r/my/v1beta/models/gemini-4-neon")
+                            .header("x-goog-api-key", &app.api_token)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(get_my.status(), StatusCode::OK);
+
+                let my_resp = router
+                    .clone()
+                    .oneshot(
+                        Request::post("/r/my/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse")
+                            .header("x-goog-api-key", &app.api_token)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({
+                                    "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                                    "generationConfig": {"thinkingConfig": {"thinkingLevel": "HIGH"}}
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(my_resp.status(), StatusCode::OK);
+                let my_body = axum::body::to_bytes(my_resp.into_body(), 16384).await.unwrap();
+                assert!(String::from_utf8_lossy(&my_body).contains("cat-my-variant-ok"));
+                let seen_cat = cat_paths_seen.lock().unwrap().clone();
+                assert_eq!(seen_cat.len(), 1);
+                assert!(
+                    seen_cat[0].contains("gemini-4-neon-high"),
+                    "expected concrete variant in CAT path, got: {}",
+                    seen_cat[0]
+                );
+
+                // 3. /r/pin/localagy with thinkingLevel: LOW forwards gemini-4-neon-low!
+                let pin_resp = router
+                    .clone()
+                    .oneshot(
+                        Request::post("/r/pin/localagy/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse")
+                            .header("x-goog-api-key", &app.api_token)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({
+                                    "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                                    "generationConfig": {"thinkingConfig": {"thinkingLevel": "LOW"}}
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(pin_resp.status(), StatusCode::OK);
+                let _ = axum::body::to_bytes(pin_resp.into_body(), 16384).await.unwrap();
+                assert_eq!(
+                    agy_models_seen.lock().unwrap().as_slice(),
+                    &["gemini-4-neon-high", "gemini-4-neon-low"]
+                );
 
                 server.abort();
             });
