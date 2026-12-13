@@ -96,6 +96,7 @@
     if (!root) return;
     const tabBarEl = byId("term-tabbar");
     const tabListEl = byId("term-tab-list");
+    const quickLaunchBtn = byId("term-quick-launch-btn");
     const newShellBtn = byId("term-new-shell");
     const zoomRestoreBtn = byId("term-zoom-restore");
     const layoutSwitcherEl = byId("term-layout-switcher");
@@ -112,6 +113,32 @@
     const emptyNewShellBtn = byId("term-empty-new-shell");
     const emptyLauncherBtn = byId("term-empty-open-launcher");
     const statusBannerEl = byId("term-status-banner");
+    const qlOverlayEl = byId("term-quick-launch");
+    const qlBackdropEl = qlOverlayEl?.querySelector(".term-ql-backdrop") ?? null;
+    const qlTitleEl = byId("term-ql-title");
+    const qlCloseBtn = byId("term-ql-close");
+    const qlToolsEl = byId("term-ql-tools");
+    const qlDirInput = byId("term-ql-dir");
+    const qlChooseDirBtn = byId("term-ql-choose-dir");
+    const qlRecentDirsEl = byId("term-ql-recent-dirs");
+    const qlModelLabel = byId("term-ql-model-label");
+    const qlModelPickerWrap = byId("term-ql-model-picker");
+    const qlModelTrigger = byId("term-ql-model-trigger");
+    const qlModelNameEl = byId("term-ql-model-name");
+    const qlModelSourceEl = byId("term-ql-model-source");
+    const qlModelPanel = byId("term-ql-model-panel");
+    const qlModelSearch = byId("term-ql-model-search");
+    const qlModelResults = byId("term-ql-model-results");
+    const qlCliMissingEl = byId("term-ql-cli-missing");
+    const qlCliMissingText = byId("term-ql-cli-missing-text");
+    const qlCliInstallBtn = byId("term-ql-cli-install-btn");
+    const qlErrorEl = byId("term-ql-error");
+    const qlProxyBox = byId("term-ql-proxy-box");
+    const qlProxyBadge = byId("term-ql-proxy-badge");
+    const qlProxyToggle = byId("term-ql-proxy");
+    const qlOpenLauncherBtn = byId("term-ql-open-launcher");
+    const qlCancelBtn = byId("term-ql-cancel");
+    const qlSubmitBtn = byId("term-ql-submit");
     if (!rawStageEl) return;
     const stageEl = rawStageEl;
     const parkingEl = document.createElement("div");
@@ -168,6 +195,15 @@
     let draggingSlotIndex = null;
     let layoutResetBtn = null;
     const layoutOptionButtons = /* @__PURE__ */ new Map();
+    let quickLaunchOpen = false;
+    let quickLaunchTargetSlotIndex = null;
+    let quickLaunchTriggerEl = null;
+    let qlUnsubscribe = null;
+    let qlModelActiveIndex = -1;
+    let qlLastRecentSig = "";
+    let qlLastSubmitText = "";
+    let qlCliCopyTimer = 0;
+    let qlLastState = null;
     function currentPresetDef() {
       return LAYOUT_PRESET_MAP[layoutPreset];
     }
@@ -1245,7 +1281,7 @@
       emptyLauncherBtnSlot.type = "button";
       emptyLauncherBtnSlot.className = "quiet-button term-slot-empty-btn";
       emptyLauncherBtnSlot.dataset.slotEmptyAction = "launcher";
-      emptyLauncherBtnSlot.innerHTML = `${SLOT_ICONS.play}<span>启动器</span>`;
+      emptyLauncherBtnSlot.innerHTML = `${SLOT_ICONS.play}<span>启动工具</span>`;
       emptyActions.append(emptyNewBtn, emptyLauncherBtnSlot);
       const emptyAttachWrapEl = document.createElement("div");
       emptyAttachWrapEl.className = "term-slot-attach-list";
@@ -1296,8 +1332,7 @@
       emptyLauncherBtnSlot.addEventListener("click", (ev) => {
         ev.stopPropagation();
         focusSlot(index, false);
-        pendingTargetSlotIndex = index;
-        callbacks.openLauncher?.();
+        openQuickLaunch(index, emptyLauncherBtnSlot);
       });
       headEl.addEventListener("dragstart", (ev) => {
         if (ev.target instanceof Element && ev.target.closest("button, a, input, select")) {
@@ -2111,6 +2146,596 @@ ${s.cwd || ""}`;
         if (restoreFocus) layoutBtn.focus();
       }
     }
+    function isQlModelPickerOpen() {
+      return Boolean(qlModelPanel && !qlModelPanel.hidden);
+    }
+    function qlModelPickerOptions() {
+      if (!qlModelResults) return [];
+      return [...qlModelResults.querySelectorAll(".launcher-model-option")];
+    }
+    function setQlModelActiveIndex(nextIndex, scrollIntoView = true) {
+      if (!qlModelSearch) return;
+      const options = qlModelPickerOptions();
+      if (!options.length) {
+        qlModelActiveIndex = -1;
+        qlModelSearch.removeAttribute("aria-activedescendant");
+        return;
+      }
+      const clamped = (nextIndex % options.length + options.length) % options.length;
+      qlModelActiveIndex = clamped;
+      for (let i = 0; i < options.length; i++) {
+        options[i].toggleAttribute("data-active", i === clamped);
+      }
+      const activeOption = options[clamped];
+      qlModelSearch.setAttribute("aria-activedescendant", activeOption.id);
+      if (scrollIntoView) activeOption.scrollIntoView({ block: "nearest" });
+    }
+    function sizeQlModelPickerPanel() {
+      if (!qlModelPanel || !qlModelTrigger || !qlModelResults || qlModelPanel.hidden) return;
+      const triggerRect = qlModelTrigger.getBoundingClientRect();
+      const rootRect = root?.getBoundingClientRect() ?? null;
+      const topBound = rootRect && rootRect.height > 0 ? rootRect.top : 0;
+      const bottomBound = rootRect && rootRect.height > 0 ? rootRect.bottom : window.innerHeight || document.documentElement.clientHeight || 0;
+      if (!bottomBound || !triggerRect.top && !triggerRect.bottom) return;
+      const spaceBelow = Math.floor(bottomBound - triggerRect.bottom - 12);
+      const spaceAbove = Math.floor(triggerRect.top - topBound - 12);
+      const openAbove = spaceBelow < 220 && spaceAbove > spaceBelow;
+      qlModelPanel.dataset.placement = openAbove ? "top" : "bottom";
+      const availableSpace = openAbove ? spaceAbove : spaceBelow;
+      const chromeHeight = 64;
+      const maxHeight = Math.max(96, Math.min(320, availableSpace - chromeHeight));
+      qlModelResults.style.maxHeight = maxHeight + "px";
+    }
+    function closeQlModelPicker(restoreFocus = false) {
+      if (!qlModelPanel || !qlModelTrigger || !qlModelResults || !qlModelSearch) return;
+      const wasOpen = !qlModelPanel.hidden;
+      qlModelPanel.hidden = true;
+      delete qlModelPanel.dataset.placement;
+      qlModelResults.style.maxHeight = "";
+      qlModelTrigger.setAttribute("aria-expanded", "false");
+      qlModelSearch.removeAttribute("aria-activedescendant");
+      qlModelActiveIndex = -1;
+      if (wasOpen && restoreFocus && !qlModelTrigger.disabled) {
+        qlModelTrigger.focus({ preventScroll: true });
+      }
+    }
+    function renderQlModelOption(item, optionSeq, isSelected) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.tabIndex = -1;
+      btn.className = "launcher-model-option";
+      btn.id = "term-ql-model-opt-" + optionSeq;
+      btn.setAttribute("role", "option");
+      btn.dataset.value = item.value;
+      if (item.isAuto) btn.dataset.auto = "true";
+      btn.setAttribute("aria-selected", String(isSelected));
+      const nameEl = document.createElement("span");
+      nameEl.className = "launcher-model-option-name";
+      if (item.isAuto) nameEl.dataset.auto = "true";
+      nameEl.textContent = item.displayName;
+      const metaEl = document.createElement("span");
+      metaEl.className = "launcher-model-option-meta";
+      if (item.sourceBadge) {
+        const badgeEl = document.createElement("span");
+        badgeEl.className = "launcher-model-badge";
+        if (item.badgeTone) badgeEl.dataset.tone = item.badgeTone;
+        badgeEl.textContent = item.sourceBadge;
+        metaEl.append(badgeEl);
+      }
+      const checkEl = document.createElement("span");
+      checkEl.className = "launcher-model-check";
+      checkEl.setAttribute("aria-hidden", "true");
+      if (isSelected) checkEl.textContent = "✓";
+      metaEl.append(checkEl);
+      btn.append(nameEl, metaEl);
+      return btn;
+    }
+    function refreshQlModelPicker(preferSelected = false) {
+      if (!qlModelPanel || !qlModelSearch || !qlModelResults || qlModelPanel.hidden || !qlLastState) return;
+      const state = qlLastState;
+      const prevActiveBtn = preferSelected ? null : qlModelPickerOptions()[qlModelActiveIndex] ?? null;
+      const hasPrevActive = Boolean(prevActiveBtn && prevActiveBtn.dataset.value !== void 0);
+      const prevActiveVal = hasPrevActive ? prevActiveBtn?.dataset.value ?? "" : "";
+      const rawQuery = qlModelSearch.value.trim().toLowerCase();
+      const tokens = rawQuery ? rawQuery.split(/\s+/).filter(Boolean) : [];
+      const selectedVal = state.selectedModelStale && !state.selectedModel ? null : state.selectedModel;
+      const matchesTokens = (item) => {
+        if (!tokens.length) return true;
+        const haystack = [
+          item.displayName,
+          item.value,
+          item.sourceBadge,
+          item.groupLabel,
+          item.searchExtra || ""
+        ].filter(Boolean).join(" ").toLowerCase();
+        return tokens.every((token) => haystack.includes(token));
+      };
+      const content = document.createDocumentFragment();
+      let optionSeq = 0;
+      let selectedOptionIndex = -1;
+      let preservedActiveIndex = -1;
+      if (state.pickerAutoItem && matchesTokens(state.pickerAutoItem)) {
+        const isSelected = selectedVal === "";
+        if (isSelected) selectedOptionIndex = optionSeq;
+        if (hasPrevActive && prevActiveVal === "") preservedActiveIndex = optionSeq;
+        const autoWrap = document.createElement("div");
+        autoWrap.className = "launcher-model-group launcher-model-group-auto";
+        autoWrap.append(renderQlModelOption(state.pickerAutoItem, optionSeq, isSelected));
+        optionSeq += 1;
+        content.append(autoWrap);
+      }
+      for (const groupSpec of state.pickerGroups) {
+        const matched = groupSpec.items.filter(matchesTokens);
+        if (!matched.length) continue;
+        const groupEl = document.createElement("div");
+        groupEl.className = "launcher-model-group";
+        groupEl.setAttribute("role", "group");
+        groupEl.setAttribute("aria-label", groupSpec.label);
+        const head = document.createElement("div");
+        head.className = "launcher-model-group-head";
+        const title = document.createElement("span");
+        title.textContent = groupSpec.label;
+        const count = document.createElement("span");
+        count.className = "launcher-model-group-count";
+        count.textContent = String(matched.length);
+        head.append(title, count);
+        groupEl.append(head);
+        for (const item of matched) {
+          const isSelected = selectedVal === item.value;
+          if (isSelected) selectedOptionIndex = optionSeq;
+          if (hasPrevActive && prevActiveVal === item.value) preservedActiveIndex = optionSeq;
+          groupEl.append(renderQlModelOption(item, optionSeq, isSelected));
+          optionSeq += 1;
+        }
+        content.append(groupEl);
+      }
+      if (!optionSeq) {
+        const empty = document.createElement("p");
+        empty.className = "launcher-model-empty";
+        empty.textContent = "未找到匹配的模型";
+        content.append(empty);
+      }
+      qlModelResults.replaceChildren(content);
+      sizeQlModelPickerPanel();
+      if (!optionSeq) {
+        setQlModelActiveIndex(-1, false);
+        return;
+      }
+      const targetIdx = preservedActiveIndex >= 0 ? preservedActiveIndex : (preferSelected || !tokens.length) && selectedOptionIndex >= 0 ? selectedOptionIndex : 0;
+      setQlModelActiveIndex(targetIdx, preferSelected);
+    }
+    function openQlModelPicker() {
+      if (!qlModelPanel || !qlModelTrigger || !qlModelSearch || qlModelTrigger.disabled) return;
+      if (!qlModelPanel.hidden) {
+        closeQlModelPicker(true);
+        return;
+      }
+      qlModelSearch.value = "";
+      qlModelPanel.hidden = false;
+      qlModelTrigger.setAttribute("aria-expanded", "true");
+      refreshQlModelPicker(true);
+      qlModelSearch.focus({ preventScroll: true });
+    }
+    function selectQlModelValue(value) {
+      window.modelcatLauncher?.setQuickLaunchModel?.(value);
+      closeQlModelPicker(true);
+      renderQuickLaunch();
+    }
+    function normalizeDirForChipMatch(value) {
+      const clean = String(value || "").trim();
+      if (!clean) return "";
+      return clean === "/" ? "/" : clean.replace(/\/+$/, "");
+    }
+    function renderQlRecentDirs(state) {
+      if (!qlRecentDirsEl) return;
+      const recent = state.recentDirs.slice(0, 5);
+      const current = normalizeDirForChipMatch(state.projectDir);
+      const sig = JSON.stringify([current, recent, state.launching]);
+      if (sig === qlLastRecentSig) return;
+      qlLastRecentSig = sig;
+      qlRecentDirsEl.replaceChildren();
+      if (!recent.length) {
+        qlRecentDirsEl.hidden = true;
+        return;
+      }
+      qlRecentDirsEl.hidden = false;
+      for (const dir of recent) {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "recent-chip";
+        chip.textContent = pathBasename(dir);
+        chip.title = dir;
+        chip.disabled = state.launching;
+        const norm = normalizeDirForChipMatch(dir);
+        chip.setAttribute("aria-pressed", String(Boolean(current) && norm === current));
+        chip.addEventListener("click", () => {
+          window.modelcatLauncher?.setQuickLaunchProjectDir?.(dir, { immediate: true });
+        });
+        qlRecentDirsEl.append(chip);
+      }
+    }
+    function renderQlError(state) {
+      if (!qlErrorEl) return;
+      const message = state.errorText || (!state.hasUsableAccount && !state.isRemote ? state.disabledReason : "");
+      qlErrorEl.replaceChildren();
+      qlErrorEl.hidden = !message;
+      if (!message) return;
+      qlErrorEl.append(document.createTextNode(message));
+      const reason = String(state.errorEgressReason || "").trim().toLowerCase();
+      const isProxyError = state.errorCode === "proxy_unavailable" || Boolean(reason) || message.includes("固定出口");
+      if (isProxyError) {
+        if ((reason === "quota_exhausted" || reason === "seat_expired") && typeof callbacks.getCatEgressUrl === "function") {
+          const link = document.createElement("a");
+          link.className = "egress-inline-link";
+          link.href = callbacks.getCatEgressUrl();
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          link.textContent = "续费 / 加油包 ↗";
+          qlErrorEl.append(" ", link);
+        } else if (typeof callbacks.openEgress === "function") {
+          const link = document.createElement("button");
+          link.type = "button";
+          link.className = "egress-inline-link";
+          link.textContent = "前往固定出口 →";
+          link.addEventListener("click", () => {
+            closeQuickLaunch(false);
+            callbacks.openEgress?.();
+          });
+          qlErrorEl.append(" ", link);
+        }
+      }
+    }
+    function renderQuickLaunch() {
+      if (!quickLaunchOpen || !qlOverlayEl) return;
+      const launcher = window.modelcatLauncher;
+      if (!launcher?.getQuickLaunchState) return;
+      const state = launcher.getQuickLaunchState();
+      qlLastState = state;
+      if (qlTitleEl) {
+        const titleText = quickLaunchTargetSlotIndex !== null && isMultiPane() ? `在窗格 ${quickLaunchTargetSlotIndex + 1} 启动工具` : "启动工具";
+        if (qlTitleEl.textContent !== titleText) qlTitleEl.textContent = titleText;
+      }
+      if (qlToolsEl) {
+        for (const btn of qlToolsEl.querySelectorAll("button[data-ql-tool]")) {
+          const toolId = btn.dataset.qlTool;
+          btn.setAttribute("aria-pressed", String(toolId === state.activeTool));
+          btn.disabled = state.launching;
+        }
+      }
+      if (qlDirInput) {
+        if (qlDirInput.value !== state.projectDir) {
+          qlDirInput.value = state.projectDir;
+        }
+        qlDirInput.disabled = state.launching;
+      }
+      if (qlChooseDirBtn) {
+        qlChooseDirBtn.hidden = !state.canPickDir;
+        qlChooseDirBtn.disabled = state.launching;
+      }
+      renderQlRecentDirs(state);
+      if (qlModelTrigger && qlModelNameEl && qlModelSourceEl) {
+        qlModelTrigger.disabled = state.launching;
+        qlModelNameEl.textContent = state.selectedModelDisplay;
+        if (state.selectedModelIsAuto) qlModelNameEl.dataset.auto = "true";
+        else delete qlModelNameEl.dataset.auto;
+        if (state.selectedModelStale) qlModelTrigger.dataset.stale = "true";
+        else delete qlModelTrigger.dataset.stale;
+        if (state.selectedModelBadge) {
+          qlModelSourceEl.textContent = state.selectedModelBadge;
+          qlModelSourceEl.hidden = false;
+          if (state.selectedModelBadgeTone) qlModelSourceEl.dataset.tone = state.selectedModelBadgeTone;
+          else delete qlModelSourceEl.dataset.tone;
+          qlModelTrigger.title = state.selectedModelDisplay + " " + state.selectedModelBadge;
+        } else {
+          qlModelSourceEl.textContent = "";
+          qlModelSourceEl.hidden = true;
+          delete qlModelSourceEl.dataset.tone;
+          qlModelTrigger.title = state.selectedModelDisplay;
+        }
+      }
+      if (isQlModelPickerOpen()) {
+        refreshQlModelPicker(false);
+      }
+      if (qlCliMissingEl && qlCliMissingText) {
+        qlCliMissingEl.hidden = !state.cliMissing;
+        if (state.cliMissing) {
+          qlCliMissingText.textContent = state.cliMissingText;
+          if (qlCliInstallBtn) {
+            const nextCmd = state.cliInstallCommand || "";
+            if (qlCliInstallBtn.dataset.installCmd !== nextCmd) {
+              window.clearTimeout(qlCliCopyTimer);
+              delete qlCliInstallBtn.dataset.copied;
+              qlCliInstallBtn.dataset.installCmd = nextCmd;
+            }
+            qlCliInstallBtn.hidden = !nextCmd;
+            qlCliInstallBtn.title = nextCmd;
+            if (qlCliInstallBtn.dataset.copied !== "true") {
+              qlCliInstallBtn.replaceChildren(document.createTextNode("复制安装命令"));
+              window.modelcatVisuals?.setIcon?.(qlCliInstallBtn, "copy");
+            }
+          }
+        }
+      }
+      renderQlError(state);
+      if (qlProxyBox) {
+        qlProxyBox.hidden = !state.embeddedProxyVisible;
+        qlProxyBox.title = state.embeddedProxyTitle;
+      }
+      if (qlProxyToggle) {
+        qlProxyToggle.checked = state.embeddedProxyChecked;
+        qlProxyToggle.disabled = state.embeddedProxyDisabled;
+      }
+      if (qlProxyBadge) {
+        qlProxyBadge.hidden = !state.embeddedProxyBadgeText;
+        if (state.embeddedProxyBadgeText) {
+          qlProxyBadge.textContent = state.embeddedProxyBadgeText;
+        }
+        qlProxyBadge.dataset.state = state.embeddedProxyBadgeState;
+      }
+      if (qlCancelBtn) {
+        qlCancelBtn.disabled = state.launching;
+      }
+      if (qlSubmitBtn) {
+        qlSubmitBtn.disabled = !state.canLaunch;
+        qlSubmitBtn.title = state.disabledReason || "";
+        const nextBtnText = state.launching ? `正在启动 ${state.toolLabel}…` : `启动 ${state.toolLabel}`;
+        if (nextBtnText !== qlLastSubmitText || !qlSubmitBtn.querySelector(".glyph")) {
+          qlLastSubmitText = nextBtnText;
+          qlSubmitBtn.replaceChildren(document.createTextNode(nextBtnText));
+          window.modelcatVisuals?.setIcon?.(qlSubmitBtn, "play");
+        }
+      }
+    }
+    function resolveToolbarQuickLaunchSlot() {
+      if (!isMultiPane() || sessionsOrder.length === 0) return null;
+      if (zoomedSlotIndex !== null) {
+        return !slotSessionIds[zoomedSlotIndex] ? zoomedSlotIndex : null;
+      }
+      if (!slotSessionIds[focusedSlotIndex]) {
+        return focusedSlotIndex;
+      }
+      const firstEmpty = slotSessionIds.findIndex((sid) => !sid);
+      return firstEmpty >= 0 ? firstEmpty : null;
+    }
+    function openQuickLaunch(targetSlotIndex = null, triggerEl = null) {
+      if (remoteMode || !qlOverlayEl || !window.modelcatLauncher?.getQuickLaunchState) {
+        if (typeof targetSlotIndex === "number") {
+          pendingTargetSlotIndex = targetSlotIndex;
+        }
+        callbacks.openLauncher?.();
+        return;
+      }
+      closeLayoutMenu(false);
+      const validSlot = typeof targetSlotIndex === "number" && isMultiPane() && targetSlotIndex >= 0 && targetSlotIndex < slotCount() ? targetSlotIndex : null;
+      quickLaunchTargetSlotIndex = validSlot;
+      quickLaunchTriggerEl = triggerEl || (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+      quickLaunchOpen = true;
+      qlLastRecentSig = "";
+      closeQlModelPicker(false);
+      qlUnsubscribe?.();
+      qlUnsubscribe = window.modelcatLauncher.subscribeQuickLaunch(() => {
+        renderQuickLaunch();
+      });
+      window.modelcatLauncher.prepareQuickLaunch();
+      renderQuickLaunch();
+      qlOverlayEl.hidden = false;
+      requestAnimationFrame(() => {
+        if (!quickLaunchOpen) return;
+        if (qlDirInput && !qlDirInput.value.trim()) {
+          qlDirInput.focus({ preventScroll: true });
+        } else if (qlSubmitBtn && !qlSubmitBtn.disabled) {
+          qlSubmitBtn.focus({ preventScroll: true });
+        } else if (qlCloseBtn) {
+          qlCloseBtn.focus({ preventScroll: true });
+        }
+      });
+    }
+    function closeQuickLaunch(restoreFocus = false) {
+      if (!quickLaunchOpen) return;
+      closeQlModelPicker(false);
+      quickLaunchOpen = false;
+      quickLaunchTargetSlotIndex = null;
+      qlUnsubscribe?.();
+      qlUnsubscribe = null;
+      qlLastState = null;
+      if (qlOverlayEl) qlOverlayEl.hidden = true;
+      const returnFocusTo = quickLaunchTriggerEl;
+      quickLaunchTriggerEl = null;
+      if (restoreFocus && isPageVisible) {
+        if (returnFocusTo && returnFocusTo.isConnected && !returnFocusTo.hidden && returnFocusTo.offsetParent !== null) {
+          returnFocusTo.focus({ preventScroll: true });
+        } else if (activeSessionId) {
+          tabs.get(activeSessionId)?.term?.focus();
+        }
+      }
+    }
+    async function submitQuickLaunch() {
+      if (!quickLaunchOpen) return;
+      const launcher = window.modelcatLauncher;
+      if (!launcher?.launchEmbeddedFromQuickLaunch) return;
+      const targetSlot = quickLaunchTargetSlotIndex;
+      const result = await launcher.launchEmbeddedFromQuickLaunch({ targetSlotIndex: targetSlot });
+      if (result.ok) {
+        closeQuickLaunch(false);
+        if (result.session?.id) {
+          const launchedId = result.session.id;
+          requestAnimationFrame(() => {
+            tabs.get(launchedId)?.term?.focus();
+          });
+        }
+      } else {
+        renderQuickLaunch();
+      }
+    }
+    async function copyQlCliInstallCommand() {
+      const cmd = qlLastState?.cliInstallCommand || "";
+      if (!cmd || !qlCliInstallBtn) return;
+      let copied = false;
+      if (navigator.clipboard?.writeText) {
+        try {
+          await navigator.clipboard.writeText(cmd);
+          copied = true;
+        } catch {
+          copied = false;
+        }
+      }
+      if (!copied) {
+        const ta = document.createElement("textarea");
+        ta.value = cmd;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.top = "-9999px";
+        ta.style.left = "-9999px";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        try {
+          ta.focus();
+          ta.select();
+          copied = Boolean(document.execCommand?.("copy"));
+        } catch {
+          copied = false;
+        } finally {
+          ta.remove();
+        }
+      }
+      if (!copied) {
+        notify("复制失败，请手动执行：" + cmd);
+        return;
+      }
+      notify("已复制安装命令：" + cmd);
+      window.clearTimeout(qlCliCopyTimer);
+      qlCliInstallBtn.dataset.copied = "true";
+      qlCliInstallBtn.replaceChildren(document.createTextNode("已复制"));
+      window.modelcatVisuals?.setIcon?.(qlCliInstallBtn, "check");
+      qlCliCopyTimer = window.setTimeout(() => {
+        if (!qlCliInstallBtn) return;
+        delete qlCliInstallBtn.dataset.copied;
+        qlCliInstallBtn.replaceChildren(document.createTextNode("复制安装命令"));
+        window.modelcatVisuals?.setIcon?.(qlCliInstallBtn, "copy");
+      }, 2e3);
+    }
+    qlBackdropEl?.addEventListener("click", () => {
+      closeQuickLaunch(true);
+    });
+    qlCloseBtn?.addEventListener("click", () => {
+      closeQuickLaunch(true);
+    });
+    qlCancelBtn?.addEventListener("click", () => {
+      closeQuickLaunch(true);
+    });
+    qlOpenLauncherBtn?.addEventListener("click", () => {
+      const slot = quickLaunchTargetSlotIndex;
+      closeQuickLaunch(false);
+      if (slot !== null) pendingTargetSlotIndex = slot;
+      callbacks.openLauncher?.();
+    });
+    qlSubmitBtn?.addEventListener("click", () => {
+      void submitQuickLaunch();
+    });
+    if (qlToolsEl) {
+      for (const btn of qlToolsEl.querySelectorAll("button[data-ql-tool]")) {
+        btn.addEventListener("click", () => {
+          const rawTool = btn.dataset.qlTool;
+          if (rawTool === "agy" || rawTool === "codex" || rawTool === "claude") {
+            closeQlModelPicker(false);
+            window.modelcatLauncher?.setQuickLaunchTool?.(rawTool);
+          }
+        });
+      }
+    }
+    qlDirInput?.addEventListener("input", () => {
+      window.modelcatLauncher?.setQuickLaunchProjectDir?.(qlDirInput.value);
+    });
+    qlDirInput?.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !event.isComposing && !isQlModelPickerOpen()) {
+        event.preventDefault();
+        const currentState = window.modelcatLauncher?.getQuickLaunchState?.();
+        if (currentState?.canLaunch) {
+          void submitQuickLaunch();
+        } else {
+          window.modelcatLauncher?.setQuickLaunchProjectDir?.(qlDirInput.value, { immediate: true });
+        }
+      }
+    });
+    qlChooseDirBtn?.addEventListener("click", () => {
+      void window.modelcatLauncher?.pickQuickLaunchDir?.();
+    });
+    qlProxyToggle?.addEventListener("change", () => {
+      window.modelcatLauncher?.setQuickLaunchEmbeddedProxy?.(Boolean(qlProxyToggle.checked));
+    });
+    qlCliInstallBtn?.addEventListener("click", () => {
+      void copyQlCliInstallCommand();
+    });
+    const preventQlModelPickerBlurWhileOpen = (event) => {
+      if (isQlModelPickerOpen()) event.preventDefault();
+    };
+    qlModelTrigger?.addEventListener("mousedown", preventQlModelPickerBlurWhileOpen);
+    qlModelLabel?.addEventListener("mousedown", preventQlModelPickerBlurWhileOpen);
+    qlModelTrigger?.addEventListener("click", () => openQlModelPicker());
+    qlModelSearch?.addEventListener("input", () => refreshQlModelPicker(false));
+    qlModelResults?.addEventListener("click", (event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      const item = target?.closest(".launcher-model-option");
+      if (!item || item.dataset.value === void 0) return;
+      selectQlModelValue(item.dataset.value);
+    });
+    qlModelResults?.addEventListener("pointermove", (event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      const item = target?.closest(".launcher-model-option");
+      if (!item) return;
+      const idx = qlModelPickerOptions().indexOf(item);
+      if (idx >= 0 && idx !== qlModelActiveIndex) {
+        setQlModelActiveIndex(idx, false);
+      }
+    });
+    qlModelPanel?.addEventListener("keydown", (event) => {
+      if (qlModelPanel.hidden || event.isComposing || event.keyCode === 229) return;
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        setQlModelActiveIndex(qlModelActiveIndex + 1, true);
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        setQlModelActiveIndex(qlModelActiveIndex < 0 ? 0 : qlModelActiveIndex - 1, true);
+        return;
+      }
+      if (event.key === "Home" && (event.target !== qlModelSearch || !qlModelSearch?.value)) {
+        event.preventDefault();
+        setQlModelActiveIndex(0, true);
+        return;
+      }
+      if (event.key === "End" && (event.target !== qlModelSearch || !qlModelSearch?.value)) {
+        event.preventDefault();
+        const opts = qlModelPickerOptions();
+        if (opts.length) setQlModelActiveIndex(opts.length - 1, true);
+        return;
+      }
+      if (event.key === "Enter") {
+        event.preventDefault();
+        const opts = qlModelPickerOptions();
+        const picked = opts[qlModelActiveIndex] || opts[0];
+        if (picked && picked.dataset.value !== void 0) {
+          selectQlModelValue(picked.dataset.value);
+        }
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        closeQlModelPicker(true);
+      }
+    });
+    qlModelPickerWrap?.addEventListener("focusout", (event) => {
+      if (!isQlModelPickerOpen()) return;
+      const next = event.relatedTarget instanceof Node ? event.relatedTarget : null;
+      if (next && !qlModelPickerWrap.contains(next) && !qlModelLabel?.contains(next)) {
+        closeQlModelPicker(false);
+      }
+    });
+    window.addEventListener("resize", () => {
+      if (quickLaunchOpen && isQlModelPickerOpen()) sizeQlModelPickerPanel();
+    });
     buildLayoutMenu();
     layoutBtn?.addEventListener("click", (ev) => {
       ev.stopPropagation();
@@ -2121,19 +2746,40 @@ ${s.cwd || ""}`;
       setZoomedSlot(null);
     });
     document.addEventListener("pointerdown", (ev) => {
-      if (!layoutMenuOpen) return;
-      if (ev.target instanceof Node && layoutSwitcherEl?.contains(ev.target)) return;
-      closeLayoutMenu(false);
+      const target = ev.target instanceof Node ? ev.target : null;
+      if (layoutMenuOpen && (!target || !layoutSwitcherEl?.contains(target))) {
+        closeLayoutMenu(false);
+      }
+      if (quickLaunchOpen && isQlModelPickerOpen() && target) {
+        if (!qlModelPickerWrap?.contains(target) && !qlModelLabel?.contains(target)) {
+          closeQlModelPicker(false);
+        }
+      }
     });
     document.addEventListener("keydown", (ev) => {
-      if (ev.key === "Escape" && layoutMenuOpen) {
-        ev.preventDefault();
-        closeLayoutMenu(true);
-        return;
+      if (ev.isComposing || ev.keyCode === 229) return;
+      if (ev.key === "Escape") {
+        if (quickLaunchOpen && isQlModelPickerOpen()) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          closeQlModelPicker(true);
+          return;
+        }
+        if (quickLaunchOpen) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          closeQuickLaunch(true);
+          return;
+        }
+        if (layoutMenuOpen) {
+          ev.preventDefault();
+          closeLayoutMenu(true);
+          return;
+        }
       }
       if (isPageVisible && !ev.defaultPrevented && ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && ev.key.toLowerCase() === "w") {
         if (ev.repeat) {
-          if (sessionsOrder.length > 0) {
+          if (quickLaunchOpen || sessionsOrder.length > 0) {
             ev.preventDefault();
             ev.stopPropagation();
           }
@@ -2145,7 +2791,7 @@ ${s.cwd || ""}`;
         }
         return;
       }
-      if (isPageVisible && isMultiPane() && !ev.defaultPrevented && (ev.metaKey || ev.ctrlKey) && ev.shiftKey && !ev.altKey && ev.key === "Enter") {
+      if (isPageVisible && !quickLaunchOpen && isMultiPane() && !ev.defaultPrevented && (ev.metaKey || ev.ctrlKey) && ev.shiftKey && !ev.altKey && ev.key === "Enter") {
         ev.preventDefault();
         toggleZoomForSlot(focusedSlotIndex);
       }
@@ -2317,13 +2963,18 @@ ${s.cwd || ""}`;
       syncActiveFromFocusedSlot();
       commitLayoutAndRefresh(true, true);
     }
-    function attachSession(session) {
-      attachSessionIntoSlot(session);
+    function attachSession(session, targetSlotIndex) {
+      attachSessionIntoSlot(session, typeof targetSlotIndex === "number" ? targetSlotIndex : void 0);
     }
     function closeFocusedSession() {
       if (!isPageVisible) return false;
       const now = performance.now();
       if (now - lastCloseShortcutAt < CLOSE_SHORTCUT_DEDUP_MS) {
+        return true;
+      }
+      if (quickLaunchOpen) {
+        lastCloseShortcutAt = now;
+        closeQuickLaunch(true);
         return true;
       }
       if (sessionsOrder.length === 0) {
@@ -2465,9 +3116,14 @@ ${s.cwd || ""}`;
       void document.fonts.ready.then(fitVisibleAfterFonts);
       document.fonts.addEventListener?.("loadingdone", fitVisibleAfterFonts);
     }
+    quickLaunchBtn?.addEventListener("click", () => {
+      openQuickLaunch(resolveToolbarQuickLaunchSlot(), quickLaunchBtn);
+    });
     newShellBtn?.addEventListener("click", () => void createShellSession());
     emptyNewShellBtn?.addEventListener("click", () => void createShellSession());
-    emptyLauncherBtn?.addEventListener("click", () => callbacks.openLauncher?.());
+    emptyLauncherBtn?.addEventListener("click", () => {
+      openQuickLaunch(null, emptyLauncherBtn);
+    });
     restartBtn?.addEventListener("click", () => {
       if (activeSessionId) void restartSession(activeSessionId, restartBtn);
     });
@@ -2513,6 +3169,7 @@ ${s.cwd || ""}`;
     document.addEventListener("visibilitychange", handleVisibilityChange);
     window.addEventListener("modelcat-visibility", handleVisibilityChange);
     function syncRemoteUi() {
+      if (quickLaunchBtn) quickLaunchBtn.disabled = remoteMode;
       if (newShellBtn) newShellBtn.disabled = remoteMode || creatingShell;
       if (emptyNewShellBtn) emptyNewShellBtn.disabled = remoteMode || creatingShell;
       for (const node of slotNodes) {
@@ -2520,6 +3177,7 @@ ${s.cwd || ""}`;
         node.emptyLauncherBtn.disabled = remoteMode;
       }
       if (remoteMode) {
+        closeQuickLaunch(false);
         setBanner("内置终端仅在本机可用；远程工作区请从启动器复制命令在本机运行。", "error");
       } else if (statusBannerEl?.textContent?.includes("内置终端仅在本机可用")) {
         setBanner("");
@@ -2544,7 +3202,7 @@ ${s.cwd || ""}`;
       },
       attachSession,
       closeFocusedSession,
-      estimateSize: () => estimateSize(),
+      estimateSize: (targetSlotIndex) => estimateSize(typeof targetSlotIndex === "number" ? targetSlotIndex : void 0),
       applyTheme: applyThemeToAll,
       sync: syncSessionsFromServer,
       onShow() {
@@ -2565,7 +3223,7 @@ ${s.cwd || ""}`;
           });
         }
         void syncSessionsFromServer().then(() => {
-          if (isPageVisible && activeSessionId) {
+          if (isPageVisible && activeSessionId && !quickLaunchOpen) {
             const active = tabs.get(activeSessionId);
             active?.term?.focus();
           }
@@ -2573,6 +3231,7 @@ ${s.cwd || ""}`;
       },
       onHide() {
         isPageVisible = false;
+        closeQuickLaunch(false);
         closeLayoutMenu(false);
         const activeTab = activeSessionId ? tabs.get(activeSessionId) : null;
         const activeEl = document.activeElement;

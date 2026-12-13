@@ -5,6 +5,11 @@ import type {
     LauncherCallbacks,
     NodeSnapshot,
     NotifyFn,
+    QuickLaunchPickerGroup,
+    QuickLaunchPickerItem,
+    QuickLaunchResult,
+    QuickLaunchState,
+    QuickLaunchToolId,
     TerminalSessionSummary,
 } from './types';
 import {
@@ -514,6 +519,27 @@ function initLauncher(): void {
     let copying = false;
     let statusTimer = 0;
     let copyTimer = 0;
+    let quickLaunchError = '';
+    let quickLaunchErrorCode = '';
+    let quickLaunchErrorEgressReason = '';
+    const quickLaunchListeners = new Set<() => void>();
+
+    function emitQuickLaunchChange(): void {
+        if (quickLaunchListeners.size === 0) return;
+        for (const listener of [...quickLaunchListeners]) {
+            try {
+                listener();
+            } catch {
+                // Keep other subscribers resilient
+            }
+        }
+    }
+
+    function clearQuickLaunchError(): void {
+        quickLaunchError = '';
+        quickLaunchErrorCode = '';
+        quickLaunchErrorEgressReason = '';
+    }
 
     const isCatConn = (conn: LauncherConnection | null | undefined): boolean =>
         conn?.protocol === 'cat_platform';
@@ -657,19 +683,20 @@ function initLauncher(): void {
         return stripped || '/';
     }
 
-    function readRecentDirs(): string[] {
+    function readRecentDirs(limit = 4): string[] {
         try {
             const parsed: unknown = JSON.parse(localStorage.getItem(STORAGE_RECENT_KEY) || '[]');
             if (!Array.isArray(parsed)) return [];
             const seen = new Set<string>();
             const out: string[] = [];
+            const maxItems = Math.max(1, limit);
             for (const item of parsed) {
                 if (typeof item !== 'string') continue;
                 const norm = normalizeDirForStorage(item);
                 if (!norm || seen.has(norm)) continue;
                 seen.add(norm);
                 out.push(norm);
-                if (out.length >= 4) break;
+                if (out.length >= maxItems) break;
             }
             return out;
         } catch {
@@ -1214,7 +1241,7 @@ function initLauncher(): void {
     }
 
     function renderRecentDirs(): void {
-        const recent = readRecentDirs();
+        const recent = readRecentDirs(4);
         const current = normalizeDirForMatch(projectDirInput.value);
         const sig = JSON.stringify([current, recent]);
         if (sig === lastRecentDirsSignature) return;
@@ -1222,6 +1249,7 @@ function initLauncher(): void {
         recentDirsBox.replaceChildren();
         if (!recent.length) {
             recentDirsBox.hidden = true;
+            emitQuickLaunchChange();
             return;
         }
         recentDirsBox.hidden = false;
@@ -1247,6 +1275,7 @@ function initLauncher(): void {
             });
             recentDirsBox.append(chip);
         }
+        emitQuickLaunchChange();
     }
 
     function setStatus(message: string, state = '', meta: StatusMeta | null = null): void {
@@ -1373,29 +1402,44 @@ function initLauncher(): void {
         }
     }
 
-    function renderEmbeddedProxyUi(): void {
+    interface ComputedEmbeddedProxyUi {
+        visible: boolean;
+        checked: boolean;
+        disabled: boolean;
+        badgeVisible: boolean;
+        badgeText: string;
+        badgeState: 'idle' | 'ok' | 'warn' | 'error';
+        badgeTitle: string;
+        boxTitle: string;
+    }
+
+    function computeEmbeddedProxyState(forceEmbedded: boolean): ComputedEmbeddedProxyUi {
+        const remote = isRemoteTarget();
         const available = Boolean(embeddedProxyStatus?.available || embeddedProxyStatus?.ready);
         const reason = String(embeddedProxyStatus?.egress_reason || '').trim().toLowerCase();
         const hasPolicyBlock = Boolean(reason && reason !== 'unconfigured');
         const fixedEgressReady = available && !hasPolicyBlock;
         const userWantsProxy = rememberedEmbeddedProxy === true;
-        const show = !isRemoteTarget() && isEmbeddedTerminalSelected() && (available || hasPolicyBlock || userWantsProxy);
-        if (embeddedProxyBox) embeddedProxyBox.hidden = !show;
-        if (embeddedProxyToggle) {
-            if (!show) {
-                embeddedProxyToggle.checked = false;
-            } else if (typeof rememberedEmbeddedProxy === 'boolean') {
-                embeddedProxyToggle.checked = rememberedEmbeddedProxy;
-            } else {
-                embeddedProxyToggle.checked = fixedEgressReady;
-            }
-        }
-        if (!embeddedProxyBadge) return;
-        if (!show || !embeddedProxyStatus) {
-            embeddedProxyBadge.hidden = true;
-            return;
-        }
+        const show = !remote && (forceEmbedded || isEmbeddedTerminalSelected()) && (available || hasPolicyBlock || userWantsProxy);
+        const checked = !show
+            ? false
+            : (typeof rememberedEmbeddedProxy === 'boolean' ? rememberedEmbeddedProxy : fixedEgressReady);
+        const disabled = launching || remote;
         const baseProxyTooltip = '让终端中的 AI 工具使用固定出口。';
+
+        if (!show || !embeddedProxyStatus) {
+            return {
+                visible: show,
+                checked,
+                disabled,
+                badgeVisible: false,
+                badgeText: '',
+                badgeState: 'idle',
+                badgeTitle: '',
+                boxTitle: baseProxyTooltip,
+            };
+        }
+
         if (!available && hasPolicyBlock) {
             const blockLabel = reason === 'quota_exhausted'
                 ? '流量已用尽'
@@ -1404,42 +1448,82 @@ function initLauncher(): void {
                     : reason === 'node_offline'
                         ? '节点不可用'
                         : '不可用';
-            embeddedProxyBadge.hidden = false;
-            embeddedProxyBadge.textContent = blockLabel;
-            embeddedProxyBadge.dataset.state = 'warn';
-            embeddedProxyBadge.title = embeddedProxyStatus.note || '';
-            if (embeddedProxyBox) {
-                embeddedProxyBox.title = embeddedProxyStatus.note
+            return {
+                visible: show,
+                checked,
+                disabled,
+                badgeVisible: true,
+                badgeText: blockLabel,
+                badgeState: 'warn',
+                badgeTitle: embeddedProxyStatus.note || '',
+                boxTitle: embeddedProxyStatus.note
                     ? `${baseProxyTooltip}（${blockLabel}：${embeddedProxyStatus.note}）`
-                    : `${baseProxyTooltip}（${blockLabel}）`;
-            }
-            return;
+                    : `${baseProxyTooltip}（${blockLabel}）`,
+            };
         }
+
         if (!available) {
-            embeddedProxyBadge.hidden = true;
-            embeddedProxyBadge.dataset.state = 'idle';
-            embeddedProxyBadge.title = embeddedProxyStatus.note || '';
-            if (embeddedProxyBox) embeddedProxyBox.title = baseProxyTooltip;
-            return;
+            return {
+                visible: show,
+                checked,
+                disabled,
+                badgeVisible: false,
+                badgeText: '',
+                badgeState: 'idle',
+                badgeTitle: embeddedProxyStatus.note || '',
+                boxTitle: baseProxyTooltip,
+            };
         }
+
         const tier = String(embeddedProxyStatus.tier || '').toLowerCase();
         const tierText = tier === 'dedicated' ? '独享' : (tier === 'shared' ? '共享' : '');
         const regionText = embeddedProxyStatus.region ? String(embeddedProxyStatus.region).toUpperCase() : '';
         const detail = [regionText, tierText].filter(Boolean).join(' ');
-        const isProxyOn = Boolean(embeddedProxyToggle?.checked);
-        if (embeddedProxyBox) {
-            const detailNote = [detail, embeddedProxyStatus.note].filter(Boolean).join(' - ');
-            embeddedProxyBox.title = detailNote ? `${baseProxyTooltip}（当前：${detailNote}）` : baseProxyTooltip;
-        }
+        const detailNote = [detail, embeddedProxyStatus.note].filter(Boolean).join(' - ');
+        const boxTitle = detailNote ? `${baseProxyTooltip}（当前：${detailNote}）` : baseProxyTooltip;
+
         if (detail && !hasPolicyBlock) {
-            embeddedProxyBadge.hidden = false;
-            embeddedProxyBadge.textContent = detail;
-            embeddedProxyBadge.dataset.state = isProxyOn ? 'ok' : 'idle';
-        } else {
-            embeddedProxyBadge.hidden = true;
-            embeddedProxyBadge.dataset.state = 'idle';
+            return {
+                visible: show,
+                checked,
+                disabled,
+                badgeVisible: true,
+                badgeText: detail,
+                badgeState: checked ? 'ok' : 'idle',
+                badgeTitle: embeddedProxyStatus.note || '',
+                boxTitle,
+            };
         }
-        embeddedProxyBadge.title = embeddedProxyStatus.note || '';
+        return {
+            visible: show,
+            checked,
+            disabled,
+            badgeVisible: false,
+            badgeText: '',
+            badgeState: 'idle',
+            badgeTitle: embeddedProxyStatus.note || '',
+            boxTitle,
+        };
+    }
+
+    function renderEmbeddedProxyUi(): void {
+        const ui = computeEmbeddedProxyState(false);
+        if (embeddedProxyBox) {
+            embeddedProxyBox.hidden = !ui.visible;
+            embeddedProxyBox.title = ui.boxTitle;
+        }
+        if (embeddedProxyToggle) {
+            embeddedProxyToggle.checked = ui.checked;
+        }
+        if (embeddedProxyBadge) {
+            embeddedProxyBadge.hidden = !ui.badgeVisible;
+            if (ui.badgeVisible) {
+                embeddedProxyBadge.textContent = ui.badgeText;
+            }
+            embeddedProxyBadge.dataset.state = ui.badgeState;
+            embeddedProxyBadge.title = ui.badgeTitle;
+        }
+        emitQuickLaunchChange();
     }
 
     async function refreshEmbeddedProxyStatus(): Promise<void> {
@@ -1526,6 +1610,7 @@ function initLauncher(): void {
         }
         updatePrimaryButtonLabel();
         renderReadinessAndCommandBar();
+        emitQuickLaunchChange();
     }
 
     function renderTerminalPills(): void {
@@ -3446,6 +3531,336 @@ function initLauncher(): void {
     syncModelPickerTrigger();
     updateActionButtons();
 
+    function getQuickLaunchState(): QuickLaunchState {
+        const remote = isRemoteTarget();
+        const dir = projectDirInput.value;
+        const trimmedDir = dir.trim();
+        const hasDir = Boolean(trimmedDir);
+        const allAuthFailed = isAllAuthFailed();
+        const accountReady = isAccountReady();
+        const modelMissing = isModelSelectionMissing();
+        const cliMissing = !remote && isActiveCliMissing();
+        const spec = activeCliSpec();
+        const proxyUi = computeEmbeddedProxyState(true);
+        const currentModelVal = modelSelect.value;
+        const isStale = Boolean(stalePaidFallback && !currentModelVal);
+        const selectedItem = isStale ? null : (pickerItemsByValue.get(currentModelVal) ?? null);
+        const autoFallbackLabel = '自动（使用 ' + toolLabel() + ' 默认模型）';
+
+        let selectedModelDisplay = autoFallbackLabel;
+        let selectedModelBadge = '';
+        let selectedModelBadgeTone: 'free' | 'paid' | undefined;
+        let selectedModelIsAuto = true;
+        if (isStale) {
+            selectedModelDisplay = '原模型已离线，请重新选择';
+            selectedModelIsAuto = true;
+        } else if (selectedItem) {
+            selectedModelDisplay = selectedItem.displayName;
+            selectedModelBadge = selectedItem.sourceBadge;
+            selectedModelBadgeTone = selectedItem.badgeTone;
+            selectedModelIsAuto = Boolean(selectedItem.isAuto);
+        } else if (currentModelVal) {
+            selectedModelDisplay = currentModelVal;
+            selectedModelIsAuto = false;
+        }
+
+        const modelMissingReason = stalePaidFallback
+            ? '原模型已离线，请重新选择'
+            : '请先手动选择目标模型';
+
+        let disabledReason = '';
+        if (remote) {
+            disabledReason = '内置终端仅在本机可用，请前往完整启动器复制命令';
+        } else if (allAuthFailed) {
+            disabledReason = '所有已启用模型来源均需重新授权';
+        } else if (!hasUsableAccount) {
+            disabledReason = '请先配置并启用至少一个 ' + toolLabel() + ' 模型来源';
+        } else if (modelMissing) {
+            disabledReason = modelMissingReason;
+        } else if (cliMissing) {
+            disabledReason = '本机未检测到 ' + activeCliBin() + ' 命令，请先安装后重试';
+        } else if (!hasDir) {
+            disabledReason = '请先输入或选择项目目录';
+        } else if (!lastValidPlan) {
+            disabledReason = previewError || '请等待启动目录校验通过';
+        }
+
+        const canLaunch = !remote
+            && Boolean(api)
+            && accountReady
+            && !modelMissing
+            && !cliMissing
+            && hasDir
+            && lastValidPlan
+            && !launching;
+
+        const clonedAutoItem: QuickLaunchPickerItem | null = pickerAutoItem ? { ...pickerAutoItem } : null;
+        const clonedGroups: QuickLaunchPickerGroup[] = pickerGroups.map(group => ({
+            label: group.label,
+            items: group.items.map(item => ({ ...item })),
+        }));
+
+        const activeErrorText = quickLaunchError || (!remote && hasDir ? previewError : '');
+
+        return {
+            activeTool,
+            toolLabel: toolLabel(),
+            projectDir: dir,
+            recentDirs: readRecentDirs(5),
+            canPickDir: Boolean(window.modelcatNavigation?.canPickProjectDir?.()),
+            selectedModel: currentModelVal,
+            selectedModelDisplay,
+            selectedModelBadge,
+            selectedModelBadgeTone,
+            selectedModelIsAuto,
+            selectedModelStale: isStale,
+            pickerAutoItem: clonedAutoItem,
+            pickerGroups: clonedGroups,
+            embeddedProxyVisible: proxyUi.visible,
+            embeddedProxyChecked: proxyUi.checked,
+            embeddedProxyDisabled: proxyUi.disabled,
+            embeddedProxyBadgeText: proxyUi.badgeVisible ? proxyUi.badgeText : '',
+            embeddedProxyBadgeState: proxyUi.badgeState,
+            embeddedProxyTitle: proxyUi.boxTitle,
+            cliMissing,
+            cliMissingText: spec.missingText,
+            cliInstallCommand: spec.installCommand || '',
+            hasUsableAccount,
+            hasAnyToolAccount,
+            canLaunch,
+            launching,
+            disabledReason,
+            errorText: activeErrorText,
+            errorCode: quickLaunchError ? (quickLaunchErrorCode || undefined) : undefined,
+            errorEgressReason: quickLaunchError ? (quickLaunchErrorEgressReason || undefined) : undefined,
+            isRemote: remote,
+        };
+    }
+
+    function prepareQuickLaunch(): void {
+        clearQuickLaunchError();
+        updateActionButtons();
+        if (!isRemoteTarget()) {
+            void loadTerminals(terminalsLoaded, { silent: true });
+            void refreshEmbeddedProxyStatus();
+        }
+        if (isRemoteTarget() || projectDirInput.value.trim()) {
+            const payloadKey = currentPreviewKey();
+            const alreadyValidSame = lastValidPlan && lastPreviewPayloadKey === payloadKey;
+            const alreadyInFlightSame = previewLoading && inFlightPreviewPayloadKey === payloadKey;
+            if (!alreadyValidSame && !alreadyInFlightSame) {
+                void refreshPreview({ preserveValid: true });
+            }
+        }
+        void window.modelcatConnections?.autoRefreshCatPlatformConnections?.();
+        emitQuickLaunchChange();
+    }
+
+    function setQuickLaunchTool(tool: QuickLaunchToolId): void {
+        clearQuickLaunchError();
+        userPickedTool = true;
+        userInteractedTool = true;
+        setActiveTool(tool, { persist: true });
+        emitQuickLaunchChange();
+    }
+
+    function setQuickLaunchProjectDir(dir: string, opts: { immediate?: boolean } = {}): void {
+        clearQuickLaunchError();
+        if (previewController) {
+            previewController.abort();
+            previewController = null;
+        }
+        const nextVal = String(dir ?? '');
+        projectDirInput.value = nextVal;
+        const trimmed = nextVal.trim();
+        if (opts.immediate && trimmed) {
+            rememberRecentDir(trimmed, true);
+        } else {
+            persistProjectDirToBackend(trimmed, { recordRecent: false });
+            renderRecentDirs();
+        }
+        invalidatePlan();
+        if (opts.immediate) {
+            void refreshPreview();
+        } else {
+            schedulePreview(200);
+        }
+        emitQuickLaunchChange();
+    }
+
+    async function pickQuickLaunchDir(): Promise<string | null> {
+        const nav = window.modelcatNavigation;
+        if (typeof nav?.chooseProjectDir !== 'function' || !nav?.canPickProjectDir?.()) {
+            quickLaunchError = '仅 ModelCat 桌面应用支持原生目录选择，请直接输入本机绝对路径';
+            quickLaunchErrorCode = '';
+            quickLaunchErrorEgressReason = '';
+            emitQuickLaunchChange();
+            return null;
+        }
+        chooseDirBtn.disabled = true;
+        try {
+            const selected = await nav.chooseProjectDir(projectDirInput.value.trim() || undefined);
+            if (selected) {
+                clearQuickLaunchError();
+                projectDirInput.value = selected;
+                writeStorage(STORAGE_DIR_KEY, selected);
+                rememberRecentDir(selected);
+                setStatus('');
+                invalidatePlan();
+                await refreshPreview();
+                return selected;
+            }
+            return null;
+        } catch (error: unknown) {
+            quickLaunchError = errorMessage(error);
+            quickLaunchErrorCode = '';
+            quickLaunchErrorEgressReason = '';
+            emitQuickLaunchChange();
+            return null;
+        } finally {
+            chooseDirBtn.disabled = false;
+        }
+    }
+
+    function setQuickLaunchModel(value: string): void {
+        clearQuickLaunchError();
+        modelSelect.value = value;
+        handleModelSelectionChanged();
+        emitQuickLaunchChange();
+    }
+
+    function setQuickLaunchEmbeddedProxy(checked: boolean): void {
+        clearQuickLaunchError();
+        userToggledEmbeddedProxy = true;
+        rememberedEmbeddedProxy = Boolean(checked);
+        if (embeddedProxyToggle) {
+            embeddedProxyToggle.checked = rememberedEmbeddedProxy;
+        }
+        renderEmbeddedProxyUi();
+        persistLauncherPrefs({ embedded_proxy: rememberedEmbeddedProxy });
+        emitQuickLaunchChange();
+    }
+
+    async function launchEmbeddedFromQuickLaunch(
+        opts: { targetSlotIndex?: number | null } = {}
+    ): Promise<QuickLaunchResult> {
+        if (!api || launching) {
+            return { ok: false, error: launching ? '正在启动中，请稍候' : '本地服务尚未就绪' };
+        }
+        if (isRemoteTarget()) {
+            const msg = '内置终端仅在本机可用，请前往完整启动器复制命令';
+            quickLaunchError = msg;
+            quickLaunchErrorCode = '';
+            quickLaunchErrorEgressReason = '';
+            emitQuickLaunchChange();
+            return { ok: false, error: msg };
+        }
+        if (!isAccountReady()) {
+            const msg = isAllAuthFailed()
+                ? '所有已启用模型来源均需重新授权'
+                : ('请先配置并启用至少一个 ' + toolLabel() + ' 模型来源');
+            quickLaunchError = msg;
+            quickLaunchErrorCode = '';
+            quickLaunchErrorEgressReason = '';
+            emitQuickLaunchChange();
+            return { ok: false, error: msg };
+        }
+        if (isModelSelectionMissing()) {
+            const msg = stalePaidFallback ? '原模型已离线，请重新选择' : '请先手动选择目标模型';
+            quickLaunchError = msg;
+            quickLaunchErrorCode = '';
+            quickLaunchErrorEgressReason = '';
+            emitQuickLaunchChange();
+            return { ok: false, error: msg };
+        }
+        if (isActiveCliMissing()) {
+            const msg = `本机未检测到 ${activeCliBin()} 命令，请先安装后重试`;
+            quickLaunchError = msg;
+            quickLaunchErrorCode = '';
+            quickLaunchErrorEgressReason = '';
+            emitQuickLaunchChange();
+            return { ok: false, error: msg };
+        }
+        const dir = projectDirInput.value.trim();
+        if (!dir) {
+            const msg = '请先输入项目目录';
+            quickLaunchError = msg;
+            quickLaunchErrorCode = '';
+            quickLaunchErrorEgressReason = '';
+            emitQuickLaunchChange();
+            return { ok: false, error: msg };
+        }
+
+        const targetSlot = typeof opts.targetSlotIndex === 'number' ? opts.targetSlotIndex : undefined;
+        const embeddedProxyEnabled = computeEmbeddedProxyState(true).checked;
+        const launchSnapshot = {
+            tool: activeTool,
+            label: toolLabel(),
+            model: modelSelect.value || '',
+            allowEmptyAuto: allowEmptyAutoModel,
+            embeddedProxy: embeddedProxyEnabled,
+            crossPoolAuto: isCrossPoolAutoEffective(),
+        };
+
+        clearQuickLaunchError();
+        launching = true;
+        updateActionButtons();
+        try {
+            const initialTermSize = window.modelcatTerminal?.estimateSize?.(targetSlot) || { cols: 120, rows: 36 };
+            const session = await api<TerminalSessionSummary>('/api/terminal/sessions', {
+                tool: launchSnapshot.tool,
+                cwd: dir,
+                model_id: launchSnapshot.model || null,
+                cross_pool_auto: launchSnapshot.crossPoolAuto,
+                proxy_enabled: launchSnapshot.embeddedProxy,
+                cols: initialTermSize.cols,
+                rows: initialTermSize.rows,
+            });
+            rememberRecentDir(dir);
+            persistLauncherPrefs({
+                tool: launchSnapshot.tool,
+                model: launchSnapshot.model || (launchSnapshot.allowEmptyAuto ? AUTO_MODEL_SENTINEL : ''),
+                last_tool: launchSnapshot.tool,
+                embedded_proxy: launchSnapshot.embeddedProxy,
+            });
+            window.modelcatTerminal?.attachSession?.(session, targetSlot);
+            return { ok: true, session };
+        } catch (error: unknown) {
+            const err = asApiError(error);
+            const rawErrMsg = errorMessage(error);
+            if (err.code === 'proxy_unavailable' || err.egress_reason) {
+                embeddedProxyStatus = {
+                    available: false,
+                    egress_reason: err.egress_reason || 'unavailable',
+                    note: rawErrMsg,
+                };
+                renderEmbeddedProxyUi();
+                void refreshEmbeddedProxyStatus();
+            }
+            const msg = '启动失败：' + rawErrMsg;
+            quickLaunchError = msg;
+            quickLaunchErrorCode = err.code || '';
+            quickLaunchErrorEgressReason = err.egress_reason || '';
+            emitQuickLaunchChange();
+            return {
+                ok: false,
+                error: msg,
+                code: err.code,
+                egress_reason: err.egress_reason,
+            };
+        } finally {
+            launching = false;
+            updateActionButtons();
+        }
+    }
+
+    function subscribeQuickLaunch(listener: () => void): () => void {
+        quickLaunchListeners.add(listener);
+        return () => {
+            quickLaunchListeners.delete(listener);
+        };
+    }
+
     window.modelcatLauncher = {
         configure(call: ApiCallFn, toast?: NotifyFn, opts: LauncherCallbacks = {}): void {
             api = call;
@@ -3495,6 +3910,15 @@ function initLauncher(): void {
         onHide(): void {
             closeModelPicker(false);
         },
+        getQuickLaunchState,
+        prepareQuickLaunch,
+        setQuickLaunchTool,
+        setQuickLaunchProjectDir,
+        pickQuickLaunchDir,
+        setQuickLaunchModel,
+        setQuickLaunchEmbeddedProxy,
+        launchEmbeddedFromQuickLaunch,
+        subscribeQuickLaunch,
     };
 }
 

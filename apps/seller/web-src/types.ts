@@ -277,6 +277,65 @@ export interface TerminalSessionSummary {
   [key: string]: unknown;
 }
 
+export type QuickLaunchToolId = 'agy' | 'codex' | 'claude';
+
+export interface QuickLaunchPickerItem {
+  value: string;
+  displayName: string;
+  sourceBadge: string;
+  badgeTone?: 'free' | 'paid';
+  groupLabel: string;
+  searchExtra?: string;
+  isAuto?: boolean;
+}
+
+export interface QuickLaunchPickerGroup {
+  label: string;
+  items: QuickLaunchPickerItem[];
+}
+
+export interface QuickLaunchState {
+  activeTool: QuickLaunchToolId;
+  toolLabel: string;
+  projectDir: string;
+  recentDirs: string[];
+  canPickDir: boolean;
+  selectedModel: string;
+  selectedModelDisplay: string;
+  selectedModelBadge: string;
+  selectedModelBadgeTone?: 'free' | 'paid';
+  selectedModelIsAuto: boolean;
+  selectedModelStale: boolean;
+  pickerAutoItem: QuickLaunchPickerItem | null;
+  pickerGroups: QuickLaunchPickerGroup[];
+  embeddedProxyVisible: boolean;
+  embeddedProxyChecked: boolean;
+  embeddedProxyDisabled: boolean;
+  embeddedProxyBadgeText: string;
+  embeddedProxyBadgeState: 'idle' | 'ok' | 'warn' | 'error';
+  embeddedProxyTitle: string;
+  cliMissing: boolean;
+  cliMissingText: string;
+  cliInstallCommand: string;
+  hasUsableAccount: boolean;
+  hasAnyToolAccount: boolean;
+  canLaunch: boolean;
+  launching: boolean;
+  disabledReason: string;
+  errorText: string;
+  errorCode?: string;
+  errorEgressReason?: string;
+  isRemote: boolean;
+}
+
+export interface QuickLaunchResult {
+  ok: boolean;
+  error?: string;
+  code?: string;
+  egress_reason?: string;
+  session?: TerminalSessionSummary;
+}
+
 export interface LauncherCallbacks {
   openPool?: (filter?: string, addKind?: string | null) => void;
   openEmbeddedTerminal?: (session: TerminalSessionSummary) => void;
@@ -294,6 +353,15 @@ export interface ModelcatLauncher {
   refresh(): void;
   onShow(): void;
   onHide?(): void;
+  getQuickLaunchState(): QuickLaunchState;
+  prepareQuickLaunch(): void;
+  setQuickLaunchTool(tool: QuickLaunchToolId): void;
+  setQuickLaunchProjectDir(dir: string, opts?: { immediate?: boolean }): void;
+  pickQuickLaunchDir(): Promise<string | null>;
+  setQuickLaunchModel(value: string): void;
+  setQuickLaunchEmbeddedProxy(checked: boolean): void;
+  launchEmbeddedFromQuickLaunch(opts?: { targetSlotIndex?: number | null }): Promise<QuickLaunchResult>;
+  subscribeQuickLaunch(listener: () => void): () => void;
 }
 
 export interface TerminalCallbacks {
@@ -307,9 +375,9 @@ export interface TerminalCallbacks {
 export interface ModelcatTerminal {
   configure(call: ApiCallFn, toast?: NotifyFn, opts?: TerminalCallbacks): void;
   setRemoteMode(isRemote: boolean): void;
-  attachSession(session: TerminalSessionSummary): void;
+  attachSession(session: TerminalSessionSummary, targetSlotIndex?: number | null): void;
   closeFocusedSession?(): boolean;
-  estimateSize?(): { cols: number; rows: number };
+  estimateSize?(targetSlotIndex?: number | null): { cols: number; rows: number };
   applyTheme(theme?: string, mode?: string): void;
   sync(): Promise<void>;
   onShow(): void;

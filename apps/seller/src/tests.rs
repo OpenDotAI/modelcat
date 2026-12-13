@@ -13290,3 +13290,125 @@ fn desktop_smart_cmd_w_close_shortcut_invariants() {
         "terminal.js must expose closeFocusedSession with dedup/in-flight guards and zero middle dots"
     );
 }
+
+#[test]
+fn terminal_inline_quick_launch_overlay_and_launcher_bridge_invariants() {
+    let index_html = include_str!("../web/index.html");
+    let launcher_js = include_str!("../web/launcher.js");
+    let terminal_js = include_str!("../web/terminal.js");
+    let workspace_css = include_str!("../web/workspace.css");
+
+    // 1. Markup: toolbar quick-launch button, empty CTA, and scoped overlay inside #terminal-workspace
+    for expected in [
+        "id=\"term-quick-launch-btn\"",
+        "id=\"term-quick-launch\"",
+        "id=\"term-ql-title\"",
+        "id=\"term-ql-tools\"",
+        "id=\"term-ql-dir\"",
+        "id=\"term-ql-choose-dir\"",
+        "id=\"term-ql-recent-dirs\"",
+        "id=\"term-ql-model-trigger\"",
+        "id=\"term-ql-model-panel\"",
+        "id=\"term-ql-model-search\"",
+        "id=\"term-ql-model-results\"",
+        "id=\"term-ql-cli-missing\"",
+        "id=\"term-ql-error\"",
+        "id=\"term-ql-proxy\"",
+        "id=\"term-ql-open-launcher\"",
+        "id=\"term-ql-cancel\"",
+        "id=\"term-ql-submit\"",
+        "id=\"term-empty-open-launcher\" class=\"primary\" data-icon=\"play\">启动工具</button>",
+    ] {
+        assert!(
+            index_html.contains(expected),
+            "index.html must include in-terminal quick-launch markup {expected:?}"
+        );
+    }
+
+    let term_ws_start = index_html
+        .find("id=\"terminal-workspace\"")
+        .expect("index.html must contain #terminal-workspace");
+    let term_ql_pos = index_html
+        .find("id=\"term-quick-launch\"")
+        .expect("index.html must contain #term-quick-launch");
+    let term_ws_end = index_html[term_ws_start..]
+        .find("</section>")
+        .map(|offset| term_ws_start + offset)
+        .expect("#terminal-workspace must have closing </section>");
+    assert!(
+        term_ql_pos > term_ws_start && term_ql_pos < term_ws_end,
+        "#term-quick-launch must be scoped directly inside #terminal-workspace"
+    );
+
+    // 2. Launcher exposes headless SSOT quick-launch bridge without clobbering external terminal preference
+    for expected in [
+        "getQuickLaunchState",
+        "prepareQuickLaunch",
+        "setQuickLaunchTool",
+        "setQuickLaunchProjectDir",
+        "pickQuickLaunchDir",
+        "setQuickLaunchModel",
+        "setQuickLaunchEmbeddedProxy",
+        "launchEmbeddedFromQuickLaunch",
+        "subscribeQuickLaunch",
+        "computeEmbeddedProxyState",
+    ] {
+        assert!(
+            launcher_js.contains(expected),
+            "launcher.js must expose quick-launch bridge capability {expected:?}"
+        );
+    }
+
+    // 3. Terminal overlay controller wires entry points, slot targeting, Cmd+W / Esc dismiss, and zero page jump
+    for expected in [
+        "openQuickLaunch",
+        "closeQuickLaunch",
+        "submitQuickLaunch",
+        "resolveToolbarQuickLaunchSlot",
+        "launchEmbeddedFromQuickLaunch",
+        "启动工具",
+        "在窗格 ",
+        "quickLaunchOpen",
+    ] {
+        assert!(
+            terminal_js.contains(expected),
+            "terminal.js must implement in-terminal quick-launch capability {expected:?}"
+        );
+    }
+
+    // 4. Zero forbidden strings (免费, 自有免费, native dialogs, decorative middle dot)
+    assert!(
+        !terminal_js.contains("免费")
+            && !terminal_js.contains("自有免费")
+            && !terminal_js.contains("window.confirm")
+            && !terminal_js.contains("window.alert")
+            && !terminal_js.contains("window.prompt")
+            && !terminal_js.contains('·'),
+        "terminal.js must never contain misleading 免费 labels, native dialogs, or decorative middle dots"
+    );
+    assert!(
+        !launcher_js.contains("自有免费")
+            && !launcher_js.contains("免费")
+            && !launcher_js.contains("window.confirm")
+            && !launcher_js.contains("window.alert")
+            && !launcher_js.contains("window.prompt"),
+        "launcher.js must never contain misleading 免费 labels or native dialogs"
+    );
+
+    // 5. CSS defines scoped overlay, Light/Dark backdrop scrim, compact card, and unclipped model picker panel
+    for css_selector in [
+        ".term-quick-launch",
+        ".term-ql-backdrop",
+        ":root[data-theme=\"dark\"] .term-ql-backdrop",
+        ".term-ql-card",
+        ".term-ql-tools",
+        ".term-ql-model-trigger",
+        ".term-ql-model-panel",
+        ".term-ql-foot",
+    ] {
+        assert!(
+            workspace_css.contains(css_selector),
+            "workspace.css must define quick-launch overlay styling {css_selector:?}"
+        );
+    }
+}

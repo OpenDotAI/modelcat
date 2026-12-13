@@ -41,7 +41,7 @@
     });
 })();
 </script>
-<link rel="stylesheet" href="workspace.css?v=ux43">
+<link rel="stylesheet" href="workspace.css?v=ux44">
 <link rel="stylesheet" href="vendor/xterm/xterm.css?v=1">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <script>
@@ -1202,6 +1202,7 @@ window.modelcatApiUrl = (path) => {
                 <button type="button" id="term-layout-btn" class="quiet-button icon-button term-layout-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="term-layout-menu" title="分屏布局" aria-label="分屏布局"></button>
                 <div id="term-layout-menu" class="term-layout-menu" role="menu" aria-label="分屏布局" hidden></div>
             </div>
+            <button type="button" id="term-quick-launch-btn" class="quiet-button icon-button term-new-btn term-quick-launch-btn" data-icon="play" title="启动 AI 工具" aria-label="启动 AI 工具"></button>
             <button type="button" id="term-new-shell" class="quiet-button icon-button term-new-btn" data-icon="plus" title="新建 Shell 会话" aria-label="新建 Shell 会话"></button>
         </div>
     </header>
@@ -1220,13 +1221,74 @@ window.modelcatApiUrl = (path) => {
     <div id="term-empty" class="term-empty">
         <div class="term-empty-icon" data-icon="terminal" aria-hidden="true"></div>
         <h3>暂无终端会话</h3>
-        <p class="muted">从启动器打开开发工具，或新建终端。</p>
+        <p class="muted">直接启动 AI 开发工具，或新建终端。</p>
         <div class="controls">
-            <button type="button" id="term-empty-open-launcher" class="primary" data-icon="play">前往启动器</button>
+            <button type="button" id="term-empty-open-launcher" class="primary" data-icon="play">启动工具</button>
             <button type="button" id="term-empty-new-shell" class="quiet-button" data-icon="plus">新建终端</button>
         </div>
     </div>
     <div id="term-stage" class="term-stage" hidden></div>
+    <div id="term-quick-launch" class="term-quick-launch" role="dialog" aria-modal="true" aria-labelledby="term-ql-title" hidden>
+        <div class="term-ql-backdrop" data-ql-dismiss="true"></div>
+        <div class="term-ql-card" role="document">
+            <header class="term-ql-head">
+                <h3 id="term-ql-title" class="term-ql-title">启动工具</h3>
+                <button type="button" id="term-ql-close" class="quiet-button icon-button term-ql-close" aria-label="关闭" title="关闭 (Esc)">×</button>
+            </header>
+            <div class="term-ql-body">
+                <div class="term-ql-field">
+                    <div class="segments term-ql-tools" id="term-ql-tools" role="group" aria-label="选择开发工具">
+                        <button type="button" data-ql-tool="agy" aria-pressed="true">Antigravity</button>
+                        <button type="button" data-ql-tool="codex" aria-pressed="false">Codex</button>
+                        <button type="button" data-ql-tool="claude" aria-pressed="false">Claude Code</button>
+                    </div>
+                </div>
+                <div class="term-ql-field">
+                    <label for="term-ql-dir" class="term-ql-label" data-icon="folder">项目目录</label>
+                    <div class="term-ql-dir-row">
+                        <input id="term-ql-dir" type="text" placeholder="/Users/you/workspace/my-project" autocomplete="off" autocapitalize="none" spellcheck="false">
+                        <button type="button" id="term-ql-choose-dir" class="term-ql-dir-btn" data-icon="folder">选择目录</button>
+                    </div>
+                    <div id="term-ql-recent-dirs" class="recent-chips term-ql-recent-dirs" hidden></div>
+                </div>
+                <div class="term-ql-field">
+                    <label for="term-ql-model-trigger" id="term-ql-model-label" class="term-ql-label" data-icon="models">模型</label>
+                    <div class="launcher-model-picker term-ql-model-picker" id="term-ql-model-picker">
+                        <button id="term-ql-model-trigger" class="launcher-model-trigger term-ql-model-trigger" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="term-ql-model-panel">
+                            <span class="launcher-model-trigger-name" id="term-ql-model-name" data-auto="true">自动（使用 Antigravity 默认模型）</span>
+                            <span class="launcher-model-trigger-source" id="term-ql-model-source" hidden></span>
+                            <span class="launcher-model-trigger-chevron" aria-hidden="true"></span>
+                        </button>
+                        <div id="term-ql-model-panel" class="launcher-model-panel term-ql-model-panel" role="dialog" aria-label="选择启动模型" hidden>
+                            <div class="launcher-model-search-wrap">
+                                <input id="term-ql-model-search" type="search" placeholder="搜索模型或来源…" aria-label="搜索模型或来源" aria-controls="term-ql-model-results" autocomplete="off" spellcheck="false">
+                            </div>
+                            <div id="term-ql-model-results" class="launcher-model-results" role="listbox" aria-label="可选模型列表"></div>
+                        </div>
+                    </div>
+                </div>
+                <div id="term-ql-cli-missing" class="launcher-empty-callout term-ql-cli-missing" role="status" hidden>
+                    <span id="term-ql-cli-missing-text" class="launcher-cli-missing-text"></span>
+                    <button type="button" id="term-ql-cli-install-btn" class="quiet-button" data-icon="copy" hidden>复制安装命令</button>
+                </div>
+                <p id="term-ql-error" class="term-ql-error" role="alert" hidden></p>
+            </div>
+            <footer class="term-ql-foot">
+                <div class="term-ql-foot-left">
+                    <label id="term-ql-proxy-box" class="launcher-proxy-inline term-ql-proxy" for="term-ql-proxy" title="让终端中的 AI 工具使用固定出口。" hidden>
+                        <output id="term-ql-proxy-badge" class="launcher-proxy-pill" data-state="idle" hidden></output>
+                        <span class="launcher-proxy-label">走固定出口</span>
+                        <input id="term-ql-proxy" type="checkbox" switch role="switch" aria-label="终端走固定出口代理">
+                    </label>
+                    <button type="button" id="term-ql-open-launcher" class="quiet-button term-ql-full-link" title="前往完整启动器（外部终端 / 复制命令）">完整启动器 ›</button>
+                </div>
+                <div class="term-ql-foot-right">
+                    <button type="button" id="term-ql-cancel" class="quiet-button">取消</button>
+                    <button type="button" id="term-ql-submit" class="primary" data-icon="play" disabled>启动 Antigravity</button>
+                </div>
+            </footer>
+        </div>
+    </div>
 </section>
 
 <!-- Original Handcrafted Interactive Model Trial Drawer (Cat Stride + Animated Route + Metrics + Streaming) -->
@@ -1411,11 +1473,11 @@ window.modelcatApiUrl = (path) => {
 <script src="request-history.js?v=ux9"></script>
 <script src="visuals.js?v=ux9"></script>
 <script src="connections.js?v=ux25"></script>
-<script src="launcher.js?v=ux17"></script>
+<script src="launcher.js?v=ux18"></script>
 <script src="vendor/xterm/xterm.js?v=1"></script>
 <script src="vendor/xterm/addon-fit.js?v=1"></script>
 <script src="vendor/xterm/addon-web-links.js?v=1"></script>
-<script src="terminal.js?v=ux6"></script>
+<script src="terminal.js?v=ux7"></script>
 <script>
 const $ = s => document.querySelector(s);
 let token = sessionStorage.getItem('node-token') || '';
