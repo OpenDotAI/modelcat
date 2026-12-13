@@ -11327,9 +11327,22 @@ fn ui_polish_invariants_egress_launcher_and_fullbleed_terminal() {
     assert!(!workspace_css.contains("max-width: 760px;"));
     assert!(!workspace_css.contains("max-width: 1280px;"));
     let launcher_js = include_str!("../web/launcher.js");
+    let connections_js = include_str!("../web/connections.js");
+    let request_history_js = include_str!("../web/request-history.js");
     assert!(launcher_js.contains("本机"));
     assert!(launcher_js.contains("云端自用"));
     assert!(launcher_js.contains("云端计费"));
+    assert!(launcher_js.contains("\"自用\""));
+    assert!(launcher_js.contains("\"按量\""));
+    assert!(!launcher_js.contains("免费"));
+    assert!(!connections_js.contains("免费"));
+    assert!(!connections_js.contains("自有免费 self_free"));
+    assert!(!connections_js.contains("CAT 付费 market_paid"));
+    assert!(connections_js.contains("云端自用（不扣余额）"));
+    assert!(connections_js.contains("云端计费（按量计费）"));
+    assert!(!request_history_js.contains("免费"));
+    assert!(request_history_js.contains("云端自用（不扣余额）"));
+    assert!(request_history_js.contains("云端计费（按量计费）"));
 
     // 3. Full-bleed 终端 + single-layer clean tabs + hidden return-bar on top-level sidebar pages (including terminal)
     assert!(index_html.contains("document.body.dataset.activePage = tab;"));

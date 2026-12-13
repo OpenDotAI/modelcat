@@ -5191,7 +5191,7 @@ declare const inDesktop: boolean | undefined;
         if (isCatPlatform(connection)) {
           const shownName = displayModelName(connection, model);
           const isFree = model.source === 'self_free';
-          let tag = isFree ? '自有免费' : 'CAT 付费';
+          let tag = isFree ? '自用' : 'CAT 付费';
           if (!isFree) {
             const cur = model.currency || 'USD';
             const inp = formatMicrosPrice(model.ask_input_micros_per_m, cur);
@@ -5321,9 +5321,9 @@ declare const inDesktop: boolean | undefined;
       const labelText = choice?.label || modelId;
       const catHint =
         choice?.catSource === 'self_free'
-          ? '自有免费 self_free'
+          ? '云端自用（不扣余额）'
           : choice?.catSource
-            ? 'CAT 付费 market_paid'
+            ? '云端计费（按量计费）'
             : '';
       if (tokens.length) {
         const haystack = [modelId, clientId, labelText, rawName, src, badgeText, catHint]
@@ -5754,9 +5754,9 @@ declare const inDesktop: boolean | undefined;
       const labelText = choice?.label || modelId;
       const catHint =
         choice?.catSource === 'self_free'
-          ? '自有免费 self_free'
+          ? '云端自用（不扣余额）'
           : choice?.catSource
-            ? 'CAT 付费 market_paid'
+            ? '云端计费（按量计费）'
             : '';
       if (tokens.length) {
         const haystack = [modelId, clientId, labelText, rawName, src, badgeText, catHint]

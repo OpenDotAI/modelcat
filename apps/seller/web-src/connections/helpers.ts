@@ -806,7 +806,7 @@ export function formatCatModelPriceTag(
   model: ExtendedConnectionModel | null | undefined
 ): CatModelPriceTag {
   if (model?.source === 'self_free') {
-    return { text: '自有免费', kind: 'self-free' };
+    return { text: '自用', kind: 'self-free' };
   }
   const cur = model?.currency || 'USD';
   const inp = formatMicrosPrice(model?.ask_input_micros_per_m, cur);

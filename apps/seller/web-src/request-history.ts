@@ -128,8 +128,8 @@ function numVal(value: unknown): number | undefined {
         const kind = strVal(r.use_kind);
         if (kind === 'private_self') return '远程访问';
         if (kind === 'public_market') return '历史公开请求';
-        if (kind === 'cat_buyer_self_free') return 'CAT 自有模型（免费）';
-        if (kind === 'cat_buyer_market_paid') return 'CAT 平台（按量计费）';
+        if (kind === 'cat_buyer_self_free') return '云端自用（不扣余额）';
+        if (kind === 'cat_buyer_market_paid') return '云端计费（按量计费）';
         if (kind === 'local') return '本地调用';
         return r.gateway ? '网关请求' : '本地调用';
     }

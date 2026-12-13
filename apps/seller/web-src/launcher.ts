@@ -2252,7 +2252,7 @@ function initLauncher(): void {
             ))
             .map(item => {
                 const dup = (selfFreeNameCounts.get(item.displayName) || 0) > 1;
-                const sourceBadge = dup ? item.connLabel : '免费';
+                const sourceBadge = dup ? item.connLabel : '自用';
                 return {
                     value: item.value,
                     hasHealthy: item.hasHealthy,
@@ -2260,7 +2260,7 @@ function initLauncher(): void {
                     displayName: item.displayName,
                     sourceBadge,
                     badgeTone: 'free',
-                    searchExtra: '云端自用 免费 my/ 远程访问 自有免费 ' + item.connLabel,
+                    searchExtra: '云端自用 自用 不扣余额 my/ 远程访问 ' + item.connLabel,
                     label: dup
                         ? item.displayName + '（' + item.connLabel + ' 云端自用）'
                         : item.displayName + '（云端自用）',
