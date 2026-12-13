@@ -13430,3 +13430,73 @@ fn terminal_inline_quick_launch_overlay_and_launcher_bridge_invariants() {
         );
     }
 }
+
+#[test]
+fn terminal_file_preview_drawer_and_clipboard_image_ui_contracts() {
+    let index_html = include_str!("../web/index.html");
+    let terminal_js = include_str!("../web/terminal.js");
+    let workspace_css = include_str!("../web/workspace.css");
+
+    for expected_id in [
+        "id=\"term-files-btn\"",
+        "id=\"term-workspace-body\"",
+        "id=\"term-preview-resizer\"",
+        "id=\"term-preview-drawer\"",
+        "id=\"term-preview-browser\"",
+        "id=\"term-preview-detail\"",
+        "id=\"term-preview-filter-all\"",
+        "id=\"term-preview-filter-images\"",
+        "id=\"term-preview-search\"",
+        "id=\"term-preview-insert\"",
+        "id=\"term-preview-copy\"",
+    ] {
+        assert!(
+            index_html.contains(expected_id),
+            "index.html must include file preview drawer element {expected_id:?}"
+        );
+    }
+
+    for expected_cap in [
+        "/api/terminal/files",
+        "/api/terminal/file-content",
+        "/api/terminal/clipboard-image",
+        "createObjectURL",
+        "revokeObjectURL",
+        "registerLinkProvider",
+        "renderSafeMarkdown",
+        "handleClipboardImageFile",
+        "modelcat.terminal.previewWidth",
+        "已保存截图并填入路径",
+    ] {
+        assert!(
+            terminal_js.contains(expected_cap),
+            "terminal.js must implement file preview / clipboard paste capability {expected_cap:?}"
+        );
+    }
+
+    // Security invariants: no decorative middle dot, no native dialogs, no token in img src query
+    assert!(
+        !terminal_js.contains('·')
+            && !terminal_js.contains("window.confirm")
+            && !terminal_js.contains("window.alert")
+            && !terminal_js.contains("window.prompt")
+            && !terminal_js.contains("?token="),
+        "terminal.js must uphold UI and auth security invariants"
+    );
+
+    for css_selector in [
+        ".term-workspace-body",
+        ".term-preview-resizer",
+        ".term-preview-drawer",
+        ".term-preview-image-canvas",
+        ".term-preview-markdown",
+        ".term-preview-code",
+        ".term-preview-binary-card",
+        ".term-stage[data-image-drop=\"true\"]::after",
+    ] {
+        assert!(
+            workspace_css.contains(css_selector),
+            "workspace.css must define file preview drawer selector {css_selector:?}"
+        );
+    }
+}

@@ -88,6 +88,13 @@ pub fn router(app: Arc<App>) -> Router {
             "/api/terminal/sessions/:id/scrollback",
             get(terminal_sessions_scrollback),
         )
+        .route("/api/terminal/files", get(terminal_files_list))
+        .route("/api/terminal/file-content", get(terminal_file_content))
+        .route(
+            "/api/terminal/clipboard-image",
+            post(terminal_clipboard_image)
+                .layer(axum::extract::DefaultBodyLimit::max(24 << 20)),
+        )
         .route("/api/inference/test", post(connections::trial))
         .route("/api/config", get(config).post(save_config))
         .route("/api/warmup/run", post(run_warmup))
@@ -4533,6 +4540,655 @@ async fn terminal_sessions_scrollback(
         .into_response()
 }
 
+const TERMINAL_FILES_DEFAULT_LIMIT: usize = 250;
+const TERMINAL_FILES_MAX_LIMIT: usize = 500;
+const TERMINAL_IMAGE_MAX_BYTES: u64 = 20 * 1024 * 1024;
+const TERMINAL_TEXT_MAX_BYTES: usize = 512 * 1024;
+const TERMINAL_CLIPBOARD_IMAGE_MAX_BYTES: usize = 15 * 1024 * 1024;
+
+#[derive(serde::Deserialize, Default)]
+struct TerminalFilesQuery {
+    #[serde(default)]
+    dir: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    show_hidden: Option<bool>,
+}
+
+#[derive(serde::Deserialize)]
+struct TerminalFileContentQuery {
+    path: String,
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct TerminalClipboardImageInput {
+    data_base64: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    mime: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    filename: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct TerminalFileEntry {
+    name: String,
+    path: String,
+    kind: &'static str,
+    ext: String,
+    size: u64,
+    modified_ms: u64,
+}
+
+fn preview_home_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+fn expand_tilde_path(raw: &str, home: Option<&std::path::Path>) -> std::path::PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        if let Some(h) = home {
+            return h.to_path_buf();
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Some(h) = home {
+            return h.join(rest);
+        }
+    }
+    std::path::PathBuf::from(trimmed)
+}
+
+fn canonicalize_or_parent_join(path: &std::path::Path) -> std::path::PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path.to_path_buf();
+    while let Some(name) = cur.file_name() {
+        missing_tail.push(name.to_os_string());
+        if !cur.pop() {
+            break;
+        }
+        if let Ok(mut base) = std::fs::canonicalize(&cur) {
+            for part in missing_tail.iter().rev() {
+                base.push(part);
+            }
+            return base;
+        }
+    }
+    path.to_path_buf()
+}
+
+fn is_forbidden_preview_path(canonical: &std::path::Path) -> bool {
+    let mut roots: Vec<std::path::PathBuf> = vec![
+        std::path::PathBuf::from("/etc/shadow"),
+        std::path::PathBuf::from("/etc/sudoers"),
+        std::path::PathBuf::from("/private/etc/shadow"),
+        std::path::PathBuf::from("/private/etc/sudoers"),
+    ];
+    if let Some(home) = preview_home_dir() {
+        for rel in [".ssh", ".gnupg", ".aws", "Library/Keychains"] {
+            let raw = home.join(rel);
+            let resolved = canonicalize_or_parent_join(&raw);
+            roots.push(raw);
+            roots.push(resolved);
+        }
+    }
+    roots.iter().any(|root| canonical.starts_with(root))
+}
+
+fn classify_preview_file(path: &std::path::Path, is_dir: bool) -> (&'static str, String) {
+    if is_dir {
+        return ("dir", String::new());
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let kind = match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "ico" => "image",
+        "md" | "mdx" => "markdown",
+        "txt" | "log" | "json" | "jsonl" | "yaml" | "yml" | "toml" | "rs" | "ts" | "tsx"
+        | "js" | "jsx" | "mjs" | "cjs" | "go" | "py" | "sh" | "bash" | "zsh" | "fish" | "css"
+        | "scss" | "less" | "html" | "htm" | "csv" | "tsv" | "diff" | "patch" | "xml" | "sql"
+        | "c" | "h" | "cc" | "cpp" | "hpp" | "java" | "kt" | "swift" | "rb" | "php" | "lua"
+        | "ini" | "cfg" | "conf" | "env" | "lock" | "proto" | "graphql" | "gql" | "vue"
+        | "svelte" | "astro" | "gitignore" | "dockerignore" | "editorconfig" => "text",
+        "" => {
+            let fname = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            match fname.as_str() {
+                "readme" | "license" | "changelog" | "makefile" | "dockerfile" | "justfile"
+                | "gemfile" | "procfile" | ".gitignore" | ".env" | ".env.example"
+                | ".editorconfig" | ".zshrc" | ".bashrc" | ".profile" => "text",
+                _ => "binary",
+            }
+        }
+        _ => "binary",
+    };
+    (kind, ext)
+}
+
+fn image_mime_for_ext(ext: &str) -> &'static str {
+    match ext {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        _ => "application/octet-stream",
+    }
+}
+
+fn percent_encode_header_value(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        let safe = b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/');
+        if safe {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{:02X}", b);
+        }
+    }
+    out
+}
+
+fn truncate_utf8_boundary(buf: &[u8]) -> &[u8] {
+    if buf.is_empty() {
+        return buf;
+    }
+    if std::str::from_utf8(buf).is_ok() {
+        return buf;
+    }
+    // Trim up to 3 trailing bytes if a multi-byte UTF-8 character was split at the cap boundary.
+    let max_trim = buf.len().min(3);
+    for trim in 1..=max_trim {
+        let end = buf.len() - trim;
+        if std::str::from_utf8(&buf[..end]).is_ok() {
+            return &buf[..end];
+        }
+    }
+    // Fallback: if invalid bytes exist earlier in the file, still trim an incomplete trailing sequence.
+    let mut end = buf.len();
+    let mut back = 0usize;
+    while end > 0 && back < 4 && (buf[end - 1] & 0b1100_0000) == 0b1000_0000 {
+        end -= 1;
+        back += 1;
+    }
+    if end > 0 && back > 0 {
+        let lead = buf[end - 1];
+        let expected_len = if (lead & 0b1110_0000) == 0b1100_0000 {
+            2
+        } else if (lead & 0b1111_0000) == 0b1110_0000 {
+            3
+        } else if (lead & 0b1111_1000) == 0b1111_0000 {
+            4
+        } else {
+            1
+        };
+        if 1 + back < expected_len {
+            return &buf[..end - 1];
+        }
+    }
+    buf
+}
+
+fn detect_clipboard_image_magic(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some(("png", "image/png"));
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some(("jpg", "image/jpeg"));
+    }
+    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        return Some(("gif", "image/gif"));
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(("webp", "image/webp"));
+    }
+    None
+}
+
+async fn terminal_files_list(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Query(query): Query<TerminalFilesQuery>,
+) -> Response {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers) {
+        return resp;
+    }
+    let limit = query
+        .limit
+        .unwrap_or(TERMINAL_FILES_DEFAULT_LIMIT)
+        .clamp(1, TERMINAL_FILES_MAX_LIMIT);
+    let show_hidden = query.show_hidden.unwrap_or(false);
+    let raw_dir = query.dir.unwrap_or_default();
+
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
+        let home = preview_home_dir();
+        let target = if raw_dir.trim().is_empty() {
+            home.clone()
+                .or_else(|| std::env::current_dir().ok())
+                .ok_or_else(|| (StatusCode::BAD_REQUEST, "无法解析默认主目录".to_owned()))?
+        } else {
+            expand_tilde_path(&raw_dir, home.as_deref())
+        };
+        let canonical = std::fs::canonicalize(&target).map_err(|err| match err.kind() {
+            std::io::ErrorKind::NotFound => (StatusCode::NOT_FOUND, "目录不存在".to_owned()),
+            std::io::ErrorKind::PermissionDenied => {
+                (StatusCode::FORBIDDEN, "无权访问该目录".to_owned())
+            }
+            _ => (StatusCode::BAD_REQUEST, format!("无法打开目录：{err}")),
+        })?;
+        if is_forbidden_preview_path(&canonical) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "安全策略禁止浏览此敏感目录".to_owned(),
+            ));
+        }
+        let meta = std::fs::metadata(&canonical).map_err(|err| match err.kind() {
+            std::io::ErrorKind::NotFound => (StatusCode::NOT_FOUND, "目录不存在".to_owned()),
+            std::io::ErrorKind::PermissionDenied => {
+                (StatusCode::FORBIDDEN, "无权访问该目录".to_owned())
+            }
+            _ => (StatusCode::BAD_REQUEST, format!("无法读取目录信息：{err}")),
+        })?;
+        if !meta.is_dir() {
+            return Err((StatusCode::BAD_REQUEST, "目标路径不是目录".to_owned()));
+        }
+
+        let read_dir = std::fs::read_dir(&canonical).map_err(|err| match err.kind() {
+            std::io::ErrorKind::PermissionDenied => {
+                (StatusCode::FORBIDDEN, "无权读取该目录内容".to_owned())
+            }
+            _ => (StatusCode::BAD_REQUEST, format!("无法读取目录内容：{err}")),
+        })?;
+
+        let mut entries: Vec<TerminalFileEntry> = Vec::new();
+        for item in read_dir {
+            let Ok(entry) = item else { continue };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !show_hidden && name.starts_with('.') {
+                continue;
+            }
+            let entry_path = entry.path();
+            let Ok(entry_meta) = std::fs::metadata(&entry_path) else {
+                continue;
+            };
+            let Ok(entry_canon) = std::fs::canonicalize(&entry_path) else {
+                continue;
+            };
+            if is_forbidden_preview_path(&entry_canon) {
+                continue;
+            }
+            let is_dir = entry_meta.is_dir();
+            let (kind, ext) = classify_preview_file(&entry_path, is_dir);
+            let size = if is_dir { 0 } else { entry_meta.len() };
+            let modified_ms = entry_meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+                .unwrap_or(0);
+            entries.push(TerminalFileEntry {
+                name,
+                path: entry_path.to_string_lossy().into_owned(),
+                kind,
+                ext,
+                size,
+                modified_ms,
+            });
+        }
+
+        entries.sort_by(|a, b| {
+            let a_dir = a.kind == "dir";
+            let b_dir = b.kind == "dir";
+            b_dir
+                .cmp(&a_dir)
+                .then_with(|| b.modified_ms.cmp(&a.modified_ms))
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        });
+        entries.truncate(limit);
+
+        let parent = canonical
+            .parent()
+            .filter(|p| !is_forbidden_preview_path(p))
+            .map(|p| p.to_string_lossy().into_owned());
+
+        Ok(json!({
+            "dir": canonical.to_string_lossy().into_owned(),
+            "parent": parent,
+            "entries": entries,
+        }))
+    })
+    .await;
+
+    match res {
+        Ok(Ok(payload)) => ([("cache-control", "no-store")], Json(payload)).into_response(),
+        Ok(Err((status, msg))) => (status, Json(json!({ "error": msg }))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("读取目录任务失败：{err}") })),
+        )
+            .into_response(),
+    }
+}
+
+enum PreviewFilePayload {
+    Image {
+        bytes: Vec<u8>,
+        mime: &'static str,
+        is_svg: bool,
+        canonical_path: String,
+        size: u64,
+    },
+    Json(Value),
+}
+
+async fn terminal_file_content(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Query(query): Query<TerminalFileContentQuery>,
+) -> Response {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers) {
+        return resp;
+    }
+    let raw_path = query.path.trim().to_owned();
+    if raw_path.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "缺少文件路径参数" })),
+        )
+            .into_response();
+    }
+    let raw_cwd = query.cwd.unwrap_or_default();
+
+    let res =
+        tokio::task::spawn_blocking(move || -> Result<PreviewFilePayload, (StatusCode, String)> {
+            let home = preview_home_dir();
+            let expanded = expand_tilde_path(&raw_path, home.as_deref());
+            let candidate = if expanded.is_relative() && !raw_cwd.trim().is_empty() {
+                expand_tilde_path(&raw_cwd, home.as_deref()).join(expanded)
+            } else {
+                expanded
+            };
+            let canonical = std::fs::canonicalize(&candidate).map_err(|err| match err.kind() {
+                std::io::ErrorKind::NotFound => (StatusCode::NOT_FOUND, "文件不存在".to_owned()),
+                std::io::ErrorKind::PermissionDenied => {
+                    (StatusCode::FORBIDDEN, "无权访问该文件".to_owned())
+                }
+                _ => (StatusCode::BAD_REQUEST, format!("无法解析文件路径：{err}")),
+            })?;
+            if is_forbidden_preview_path(&canonical) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "安全策略禁止预览此敏感文件".to_owned(),
+                ));
+            }
+            let meta = std::fs::metadata(&canonical).map_err(|err| match err.kind() {
+                std::io::ErrorKind::NotFound => (StatusCode::NOT_FOUND, "文件不存在".to_owned()),
+                std::io::ErrorKind::PermissionDenied => {
+                    (StatusCode::FORBIDDEN, "无权读取该文件".to_owned())
+                }
+                _ => (StatusCode::BAD_REQUEST, format!("无法读取文件信息：{err}")),
+            })?;
+            if !meta.is_file() {
+                return Err((StatusCode::BAD_REQUEST, "目标路径不是普通文件".to_owned()));
+            }
+            let size = meta.len();
+            let canonical_path = canonical.to_string_lossy().into_owned();
+            let name = canonical
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| canonical_path.clone());
+            let (kind, ext) = classify_preview_file(&canonical, false);
+
+            if kind == "image" {
+                if size > TERMINAL_IMAGE_MAX_BYTES {
+                    return Err((
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "图片大小超过 20 MiB 预览限制".to_owned(),
+                    ));
+                }
+                let bytes = std::fs::read(&canonical).map_err(|err| match err.kind() {
+                    std::io::ErrorKind::PermissionDenied => {
+                        (StatusCode::FORBIDDEN, "无权读取图片文件".to_owned())
+                    }
+                    _ => (StatusCode::BAD_REQUEST, format!("读取图片失败：{err}")),
+                })?;
+                return Ok(PreviewFilePayload::Image {
+                    bytes,
+                    mime: image_mime_for_ext(&ext),
+                    is_svg: ext == "svg",
+                    canonical_path,
+                    size,
+                });
+            }
+
+            if kind == "markdown" || kind == "text" {
+                use std::io::Read;
+                let file = std::fs::File::open(&canonical).map_err(|err| match err.kind() {
+                    std::io::ErrorKind::PermissionDenied => {
+                        (StatusCode::FORBIDDEN, "无权读取文件内容".to_owned())
+                    }
+                    _ => (StatusCode::BAD_REQUEST, format!("打开文件失败：{err}")),
+                })?;
+                let mut buf = Vec::with_capacity(size.min(TERMINAL_TEXT_MAX_BYTES as u64) as usize);
+                file.take((TERMINAL_TEXT_MAX_BYTES as u64) + 1)
+                    .read_to_end(&mut buf)
+                    .map_err(|err| (StatusCode::BAD_REQUEST, format!("读取文件失败：{err}")))?;
+                let truncated = buf.len() > TERMINAL_TEXT_MAX_BYTES || size > TERMINAL_TEXT_MAX_BYTES as u64;
+                if buf.len() > TERMINAL_TEXT_MAX_BYTES {
+                    buf.truncate(TERMINAL_TEXT_MAX_BYTES);
+                }
+                let valid_slice = if truncated {
+                    truncate_utf8_boundary(&buf)
+                } else {
+                    &buf[..]
+                };
+                let content = String::from_utf8_lossy(valid_slice).into_owned();
+                return Ok(PreviewFilePayload::Json(json!({
+                    "path": canonical_path,
+                    "name": name,
+                    "kind": kind,
+                    "size": size,
+                    "truncated": truncated,
+                    "content": content,
+                })));
+            }
+
+            Ok(PreviewFilePayload::Json(json!({
+                "path": canonical_path,
+                "name": name,
+                "kind": "binary",
+                "size": size,
+                "truncated": false,
+                "content": Value::Null,
+            })))
+        })
+        .await;
+
+    match res {
+        Ok(Ok(PreviewFilePayload::Image {
+            bytes,
+            mime,
+            is_svg,
+            canonical_path,
+            size,
+        })) => {
+            let mut builder = Response::builder()
+                .status(StatusCode::OK)
+                .header(axum::http::header::CONTENT_TYPE, mime)
+                .header(axum::http::header::CACHE_CONTROL, "no-store")
+                .header("x-content-type-options", "nosniff")
+                .header(
+                    "x-modelcat-file-path",
+                    percent_encode_header_value(&canonical_path),
+                )
+                .header("x-modelcat-file-size", size.to_string());
+            if is_svg {
+                builder = builder.header(
+                    "content-security-policy",
+                    "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+                );
+            }
+            builder
+                .body(Body::from(bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Ok(Ok(PreviewFilePayload::Json(payload))) => {
+            ([("cache-control", "no-store")], Json(payload)).into_response()
+        }
+        Ok(Err((status, msg))) => (status, Json(json!({ "error": msg }))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("读取文件任务失败：{err}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn terminal_clipboard_image(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(input): Json<TerminalClipboardImageInput>,
+) -> Response {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers) {
+        return resp;
+    }
+    let raw_b64 = input.data_base64.trim();
+    let payload_b64 = if let Some((_, rest)) = raw_b64.split_once(";base64,") {
+        rest.trim()
+    } else {
+        raw_b64
+    };
+    if payload_b64.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "剪贴板图片内容为空" })),
+        )
+            .into_response();
+    }
+    // 15 MiB decoded is 20,971,520 base64 chars; allow a little whitespace slack before decode.
+    if payload_b64.len() > 22 * 1024 * 1024 {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({ "error": "剪贴板图片超过 15 MiB 大小限制" })),
+        )
+            .into_response();
+    }
+    let compact: String = payload_b64
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    let decoded = match B64.decode(compact.as_bytes()) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "无效的 Base64 图片数据" })),
+            )
+                .into_response();
+        }
+    };
+    if decoded.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "剪贴板图片内容为空" })),
+        )
+            .into_response();
+    }
+    if decoded.len() > TERMINAL_CLIPBOARD_IMAGE_MAX_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({ "error": "剪贴板图片超过 15 MiB 大小限制" })),
+        )
+            .into_response();
+    }
+    let Some((ext, mime)) = detect_clipboard_image_magic(&decoded) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "仅支持有效的 PNG、JPEG、GIF 或 WEBP 图片" })),
+        )
+            .into_response();
+    };
+
+    let dir = app.data_dir_path().join("clipboard-images");
+    let size = decoded.len();
+    let save_res =
+        tokio::task::spawn_blocking(move || -> Result<(String, String), std::io::Error> {
+            use rand::RngCore;
+            use std::io::Write;
+            std::fs::create_dir_all(&dir)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            }
+            let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
+            let mut rnd = [0u8; 3];
+            rand::rngs::OsRng.fill_bytes(&mut rnd);
+            let hex = format!("{:02x}{:02x}{:02x}", rnd[0], rnd[1], rnd[2]);
+            let name = format!("paste-{ts}-{hex}.{ext}");
+            let tmp_path = dir.join(format!(".tmp-{name}"));
+            let final_path = dir.join(&name);
+
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+            }
+            file.write_all(&decoded)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp_path, &final_path)?;
+            Ok((final_path.to_string_lossy().into_owned(), name))
+        })
+        .await;
+
+    match save_res {
+        Ok(Ok((path, name))) => (
+            StatusCode::CREATED,
+            [("cache-control", "no-store")],
+            Json(json!({
+                "path": path,
+                "name": name,
+                "size": size,
+                "mime": mime,
+            })),
+        )
+            .into_response(),
+        Ok(Err(err)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("保存剪贴板图片失败：{err}") })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("保存剪贴板图片任务失败：{err}") })),
+        )
+            .into_response(),
+    }
+}
+
 #[derive(serde::Deserialize, Default)]
 struct TerminalWsQuery {
     ticket: Option<String>,
@@ -7884,6 +8540,471 @@ mod terminal_proxy_policy_tests {
                     )
                     .unwrap();
                     assert_eq!(missing_val["error"]["message"], "未找到该来源");
+                });
+        });
+    }
+
+    #[test]
+    fn terminal_file_preview_and_clipboard_image_endpoints_enforce_auth_and_security() {
+        use axum::http::Request;
+        use tower::ServiceExt;
+        crate::testenv::with_temp_data_dir("terminal-file-preview-security", || {
+            tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(async {
+                    let app = App::open_for_mode(false).await.unwrap();
+                    let r = router(Arc::clone(&app));
+                    let workdir = app.data_dir_path().join("preview-fixture");
+                    std::fs::create_dir_all(workdir.join("subdir")).unwrap();
+                    std::fs::write(workdir.join(".hidden.txt"), "secret dotfile").unwrap();
+                    std::fs::write(
+                        workdir.join("notes.md"),
+                        "# Title\n\nHello **ModelCat**!\n",
+                    )
+                    .unwrap();
+                    std::fs::write(workdir.join("blob.bin"), [0u8, 1, 2, 3, 255]).unwrap();
+
+                    // Minimal valid 1x1 PNG bytes
+                    let png_bytes: Vec<u8> = vec![
+                        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+                        b'I', b'H', b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+                        0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00,
+                        0x0C, b'I', b'D', b'A', b'T', 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+                        0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00,
+                        0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+                    ];
+                    std::fs::write(workdir.join("shot.png"), &png_bytes).unwrap();
+                    std::fs::write(
+                        workdir.join("vector.svg"),
+                        r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>"#,
+                    )
+                    .unwrap();
+
+                    // Large UTF-8 text file (> 512 KiB) with multi-byte Chinese characters across boundary
+                    let big_text = "中".repeat(200_000); // 600,000 bytes > 512 KiB
+                    std::fs::write(workdir.join("big.log"), &big_text).unwrap();
+
+                    // Symlink escaping into forbidden path (/etc/sudoers or ~/.ssh)
+                    #[cfg(unix)]
+                    let escape_target = {
+                        let ssh = preview_home_dir().map(|h| h.join(".ssh"));
+                        if let Some(ref s) = ssh {
+                            if s.exists() {
+                                Some(s.clone())
+                            } else if std::path::Path::new("/etc/sudoers").exists() {
+                                Some(std::path::PathBuf::from("/etc/sudoers"))
+                            } else {
+                                None
+                            }
+                        } else if std::path::Path::new("/etc/sudoers").exists() {
+                            Some(std::path::PathBuf::from("/etc/sudoers"))
+                        } else {
+                            None
+                        }
+                    };
+                    #[cfg(unix)]
+                    if let Some(ref target) = escape_target {
+                        let _ = std::os::unix::fs::symlink(target, workdir.join("escape-link"));
+                    }
+
+                    let enc_dir = percent_encode_header_value(&workdir.to_string_lossy());
+
+                    // 1) Unauthenticated requests return 401
+                    let unauth_files = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri(format!("/api/terminal/files?dir={enc_dir}"))
+                                .header("host", "127.0.0.1:19701")
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(unauth_files.status(), StatusCode::UNAUTHORIZED);
+
+                    let unauth_content = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri(format!(
+                                    "/api/terminal/file-content?path=shot.png&cwd={enc_dir}"
+                                ))
+                                .header("host", "127.0.0.1:19701")
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(unauth_content.status(), StatusCode::UNAUTHORIZED);
+
+                    let unauth_paste = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/api/terminal/clipboard-image")
+                                .header("host", "127.0.0.1:19701")
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    json!({ "data_base64": B64.encode(&png_bytes) }).to_string(),
+                                ))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(unauth_paste.status(), StatusCode::UNAUTHORIZED);
+
+                    // 2) Authenticated GET /api/terminal/files lists directory cleanly
+                    let list_resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri(format!("/api/terminal/files?dir={enc_dir}"))
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(list_resp.status(), StatusCode::OK);
+                    let list_val: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(list_resp.into_body(), 65_536)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    let entries = list_val["entries"].as_array().unwrap();
+                    // Directories sorted first
+                    assert_eq!(entries[0]["name"], "subdir");
+                    assert_eq!(entries[0]["kind"], "dir");
+                    // Hidden dotfiles excluded by default & forbidden symlink omitted
+                    let names: Vec<&str> = entries
+                        .iter()
+                        .filter_map(|e| e["name"].as_str())
+                        .collect();
+                    assert!(!names.contains(&".hidden.txt"));
+                    assert!(!names.contains(&"escape-link"));
+                    assert!(names.contains(&"shot.png"));
+                    assert!(names.contains(&"notes.md"));
+                    assert!(names.contains(&"blob.bin"));
+
+                    let shot_entry = entries.iter().find(|e| e["name"] == "shot.png").unwrap();
+                    assert_eq!(shot_entry["kind"], "image");
+                    assert_eq!(shot_entry["ext"], "png");
+
+                    // 3) Forbidden sensitive path guard (unit + HTTP)
+                    if let Some(home) = preview_home_dir() {
+                        assert!(is_forbidden_preview_path(&home.join(".ssh")));
+                        assert!(is_forbidden_preview_path(&home.join(".ssh/id_ed25519")));
+                        assert!(is_forbidden_preview_path(&home.join(".gnupg/secring.gpg")));
+                        assert!(is_forbidden_preview_path(&home.join(".aws/credentials")));
+                        assert!(is_forbidden_preview_path(
+                            &home.join("Library/Keychains/login.keychain-db")
+                        ));
+                    }
+                    assert!(is_forbidden_preview_path(std::path::Path::new(
+                        "/etc/sudoers"
+                    )));
+                    assert!(is_forbidden_preview_path(std::path::Path::new(
+                        "/private/etc/sudoers"
+                    )));
+
+                    #[cfg(unix)]
+                    if escape_target.is_some() {
+                        let esc_path = percent_encode_header_value(
+                            &workdir.join("escape-link").to_string_lossy(),
+                        );
+                        let esc_files = r
+                            .clone()
+                            .oneshot(
+                                Request::builder()
+                                    .uri(format!("/api/terminal/files?dir={esc_path}"))
+                                    .header("host", "127.0.0.1:19701")
+                                    .header("authorization", format!("Bearer {}", app.token))
+                                    .body(Body::empty())
+                                    .unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(esc_files.status(), StatusCode::FORBIDDEN);
+
+                        let esc_content = r
+                            .clone()
+                            .oneshot(
+                                Request::builder()
+                                    .uri(format!("/api/terminal/file-content?path={esc_path}"))
+                                    .header("host", "127.0.0.1:19701")
+                                    .header("authorization", format!("Bearer {}", app.token))
+                                    .body(Body::empty())
+                                    .unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(esc_content.status(), StatusCode::FORBIDDEN);
+                    }
+
+                    // 4) GET /api/terminal/file-content for PNG image
+                    let png_resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri(format!(
+                                    "/api/terminal/file-content?path=shot.png&cwd={enc_dir}"
+                                ))
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(png_resp.status(), StatusCode::OK);
+                    assert_eq!(
+                        png_resp.headers().get("content-type").unwrap(),
+                        "image/png"
+                    );
+                    assert_eq!(
+                        png_resp.headers().get("x-content-type-options").unwrap(),
+                        "nosniff"
+                    );
+                    assert_eq!(
+                        png_resp.headers().get("cache-control").unwrap(),
+                        "no-store"
+                    );
+                    assert!(png_resp.headers().get("x-modelcat-file-path").is_some());
+                    assert_eq!(
+                        png_resp.headers().get("x-modelcat-file-size").unwrap(),
+                        &png_bytes.len().to_string()
+                    );
+                    let got_png = axum::body::to_bytes(png_resp.into_body(), 16_384)
+                        .await
+                        .unwrap();
+                    assert_eq!(got_png.as_ref(), png_bytes.as_slice());
+
+                    // 5) GET /api/terminal/file-content for SVG adds strict sandbox CSP
+                    let svg_resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri(format!(
+                                    "/api/terminal/file-content?path=vector.svg&cwd={enc_dir}"
+                                ))
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(svg_resp.status(), StatusCode::OK);
+                    assert_eq!(
+                        svg_resp.headers().get("content-type").unwrap(),
+                        "image/svg+xml"
+                    );
+                    assert_eq!(
+                        svg_resp.headers().get("content-security-policy").unwrap(),
+                        "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+                    );
+
+                    // 6) GET /api/terminal/file-content for Markdown, truncated >512KiB UTF-8 log, and binary
+                    let md_resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri(format!(
+                                    "/api/terminal/file-content?path=notes.md&cwd={enc_dir}"
+                                ))
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(md_resp.status(), StatusCode::OK);
+                    let md_val: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(md_resp.into_body(), 16_384)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(md_val["kind"], "markdown");
+                    assert_eq!(md_val["truncated"], false);
+                    assert!(md_val["content"].as_str().unwrap().contains("ModelCat"));
+
+                    let big_resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri(format!(
+                                    "/api/terminal/file-content?path=big.log&cwd={enc_dir}"
+                                ))
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(big_resp.status(), StatusCode::OK);
+                    let big_val: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(big_resp.into_body(), 1024 * 1024)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(big_val["kind"], "text");
+                    assert_eq!(big_val["truncated"], true);
+                    let content_str = big_val["content"].as_str().unwrap();
+                    assert!(content_str.len() <= TERMINAL_TEXT_MAX_BYTES);
+                    assert!(content_str.chars().all(|c| c == '中'));
+
+                    let bin_resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri(format!(
+                                    "/api/terminal/file-content?path=blob.bin&cwd={enc_dir}"
+                                ))
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(bin_resp.status(), StatusCode::OK);
+                    let bin_val: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(bin_resp.into_body(), 16_384)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(bin_val["kind"], "binary");
+                    assert!(bin_val["content"].is_null());
+
+                    // 7) POST /api/terminal/clipboard-image rejects spoofed payload & invalid base64
+                    let fake_png = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/api/terminal/clipboard-image")
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    json!({
+                                        "data_base64": B64.encode(b"<html>not a png</html>"),
+                                        "mime": "image/png"
+                                    })
+                                    .to_string(),
+                                ))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(fake_png.status(), StatusCode::BAD_REQUEST);
+
+                    let bad_b64 = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/api/terminal/clipboard-image")
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    json!({ "data_base64": "%%%not-base64%%%" }).to_string(),
+                                ))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(bad_b64.status(), StatusCode::BAD_REQUEST);
+
+                    // 8) POST /api/terminal/clipboard-image accepts valid PNG and saves atomically
+                    let ok_paste = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/api/terminal/clipboard-image")
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    json!({
+                                        "data_base64": B64.encode(&png_bytes),
+                                        "mime": "image/png",
+                                        "filename": "screenshot.png"
+                                    })
+                                    .to_string(),
+                                ))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(ok_paste.status(), StatusCode::CREATED);
+                    let paste_val: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(ok_paste.into_body(), 16_384)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    let saved_path = paste_val["path"].as_str().unwrap();
+                    let saved_name = paste_val["name"].as_str().unwrap();
+                    assert!(saved_name.starts_with("paste-"));
+                    assert!(saved_name.ends_with(".png"));
+                    assert_eq!(paste_val["mime"], "image/png");
+                    assert_eq!(paste_val["size"], png_bytes.len());
+                    assert!(saved_path.contains("clipboard-images"));
+                    assert_eq!(std::fs::read(saved_path).unwrap(), png_bytes);
+
+                    // 9) Verify route-level 24 MiB body limit override accepts > 8 MiB valid PNG
+                    let mut large_png = png_bytes.clone();
+                    large_png.resize(9 * 1024 * 1024, 0x00);
+                    let big_paste = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/api/terminal/clipboard-image")
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    json!({ "data_base64": B64.encode(&large_png) }).to_string(),
+                                ))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(big_paste.status(), StatusCode::CREATED);
+
+                    // 10) Oversized > 15 MiB decoded payload returns 413 Payload Too Large
+                    let mut oversized_png = png_bytes.clone();
+                    oversized_png.resize(15 * 1024 * 1024 + 64, 0x00);
+                    let too_big_paste = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/api/terminal/clipboard-image")
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    json!({ "data_base64": B64.encode(&oversized_png) }).to_string(),
+                                ))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(too_big_paste.status(), StatusCode::PAYLOAD_TOO_LARGE);
                 });
         });
     }

@@ -9,11 +9,13 @@ import type {
     XtermFitAddon,
     XtermTerminal,
 } from './types';
+import {
+    createTerminalFileLinkProvider,
+    createTerminalPreviewController,
+    type TerminalPreviewController,
+} from './terminal-preview';
 
-interface SellerTerminalApiClient {
-    <T = unknown>(path: string, body?: unknown, signal?: AbortSignal): Promise<T>;
-    delete: <T = unknown>(path: string, signal?: AbortSignal) => Promise<T>;
-}
+type SellerTerminalApiClient = ApiCallFn;
 
 interface ApiErrorLike {
     message?: string;
@@ -309,12 +311,14 @@ function initTerminal(): void {
     const layoutSwitcherEl = byId('term-layout-switcher');
     const layoutBtn = byId<HTMLButtonElement>('term-layout-btn');
     const layoutMenuEl = byId('term-layout-menu');
+    const filesBtn = byId<HTMLButtonElement>('term-files-btn');
     const infoBarEl = byId('term-infobar');
     const infoCwdEl = byId('term-info-cwd');
     const infoProxyBadgeEl = byId('term-info-proxy-badge');
     const restartBtn = byId<HTMLButtonElement>('term-action-restart');
     const clearBtn = byId<HTMLButtonElement>('term-action-clear');
     const closeBtn = byId<HTMLButtonElement>('term-action-close');
+    const workspaceBodyEl = byId('term-workspace-body');
     const rawStageEl = byId('term-stage');
     const emptyEl = byId('term-empty');
     const emptyNewShellBtn = byId<HTMLButtonElement>('term-empty-new-shell');
@@ -409,6 +413,7 @@ function initTerminal(): void {
     let draggingSlotIndex: number | null = null;
     let layoutResetBtn: HTMLButtonElement | null = null;
     const layoutOptionButtons = new Map<LayoutPresetId, HTMLButtonElement>();
+    let previewController: TerminalPreviewController | null = null;
 
     // In-terminal quick-launch overlay state
     let quickLaunchOpen = false;
@@ -1119,6 +1124,12 @@ function initTerminal(): void {
                 }
                 entry.term?.focus();
             });
+
+            term.registerLinkProvider?.(
+                createTerminalFileLinkProvider(term, rawPath => {
+                    void previewController?.openFilePath(rawPath, entry.session.cwd ?? null);
+                })
+            );
 
             term.onData(data => {
                 const chunk = String(data || '');
@@ -2111,6 +2122,8 @@ function initTerminal(): void {
         }
         const focusedSid = slotSessionIds[focusedSlotIndex] ?? null;
         activeSessionId = focusedSid && tabs.has(focusedSid) ? focusedSid : null;
+        const activeCwd = activeSessionId ? (tabs.get(activeSessionId)?.session.cwd ?? null) : null;
+        previewController?.onFocusedSessionChanged(activeCwd);
     }
 
     function focusSlot(slotIdx: number, focusTerm = true): void {
@@ -2132,6 +2145,8 @@ function initTerminal(): void {
         renderInfoBar();
         scrollActiveTabIntoView();
         emitBadgeUpdate();
+        const focusedCwd = activeSessionId ? (tabs.get(activeSessionId)?.session.cwd ?? null) : null;
+        previewController?.onFocusedSessionChanged(focusedCwd);
 
         if (focusTerm && activeSessionId && isPageVisible) {
             const tab = tabs.get(activeSessionId);
@@ -2363,10 +2378,12 @@ function initTerminal(): void {
         if (tabBarEl) tabBarEl.hidden = !hasSessions;
         if (emptyEl) emptyEl.hidden = hasSessions;
         if (infoBarEl) infoBarEl.hidden = !hasSessions || isMultiPane();
+        if (workspaceBodyEl) workspaceBodyEl.hidden = !hasSessions;
         stageEl.hidden = !hasSessions;
         if (!hasSessions) {
             closeLayoutMenu(false);
         }
+        previewController?.syncHasSessions(hasSessions);
         syncPolling();
     }
 
@@ -3822,14 +3839,78 @@ function initTerminal(): void {
     document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('modelcat-visibility', handleVisibilityChange);
 
+    if (workspaceBodyEl) {
+        previewController = createTerminalPreviewController({
+            root,
+            workspaceBodyEl,
+            stageEl,
+            toggleBtn: filesBtn,
+            getApi: () => api,
+            notify: (message: string, kind?: string) => notify(message, kind),
+            isPageVisible: () => isPageVisible,
+            isRemoteMode: () => remoteMode,
+            isQuickLaunchOpen: () => quickLaunchOpen,
+            isSlotDragging: () => draggingSlotIndex !== null,
+            hasSessions: () => sessionsOrder.length > 0,
+            getFocusedSessionCwd: () => (activeSessionId ? (tabs.get(activeSessionId)?.session.cwd ?? null) : null),
+            focusSlotElement: (target: EventTarget | null) => {
+                if (!(target instanceof Element)) return;
+                const slotEl = target.closest<HTMLElement>('.term-slot');
+                if (!slotEl) return;
+                const idx = Number(slotEl.dataset.slotIndex);
+                if (Number.isInteger(idx) && idx >= 0 && idx < slotCount()) {
+                    focusSlot(idx, false);
+                }
+            },
+            insertInputToFocused: (data: string): boolean => {
+                if (!data) return false;
+                const targetId = isMultiPane()
+                    ? (slotSessionIds[zoomedSlotIndex !== null ? zoomedSlotIndex : focusedSlotIndex] ?? activeSessionId)
+                    : (activeSessionId ?? slotSessionIds[0] ?? null);
+                const tab = targetId ? tabs.get(targetId) : null;
+                if (!tab || tab.disposed || tab.session.status !== 'running') return false;
+                if (flushPendingInput(tab) && sendWsJson(tab, { type: 'input', data })) {
+                    return true;
+                }
+                if (tab.pendingInputOverflow) return false;
+                const byteLen = utf8ByteLength(data);
+                if (tab.pendingInput.length < 64 && tab.pendingInputBytes + byteLen <= 16384) {
+                    tab.pendingInput.push(data);
+                    tab.pendingInputBytes += byteLen;
+                    return true;
+                }
+                return false;
+            },
+            focusActiveTerminal: () => {
+                const tab = activeSessionId ? tabs.get(activeSessionId) : null;
+                if (tab && !tab.disposed) {
+                    tab.term?.focus();
+                }
+            },
+            onDrawerGeometryChange: (forceResize: boolean) => {
+                if (!isPageVisible) return;
+                requestAnimationFrame(() => {
+                    fitVisibleTabs(forceResize, true);
+                    requestAnimationFrame(() => fitVisibleTabs(false, true));
+                });
+            },
+            onDrawerGeometryDrag: () => {
+                if (!isPageVisible) return;
+                scheduleDragFit();
+            },
+        });
+    }
+
     function syncRemoteUi(): void {
         if (quickLaunchBtn) quickLaunchBtn.disabled = remoteMode;
         if (newShellBtn) newShellBtn.disabled = remoteMode || creatingShell;
         if (emptyNewShellBtn) emptyNewShellBtn.disabled = remoteMode || creatingShell;
+        if (filesBtn) filesBtn.disabled = remoteMode;
         for (const node of slotNodes) {
             node.emptyNewBtn.disabled = remoteMode || creatingShell;
             node.emptyLauncherBtn.disabled = remoteMode;
         }
+        previewController?.syncRemoteMode(remoteMode);
         if (remoteMode) {
             closeQuickLaunch(false);
             setBanner('内置终端仅在本机可用；远程工作区请从启动器复制命令在本机运行。', 'error');
@@ -3890,6 +3971,7 @@ function initTerminal(): void {
             isPageVisible = false;
             closeQuickLaunch(false);
             closeLayoutMenu(false);
+            previewController?.onWorkspaceHide();
             const activeTab = activeSessionId ? tabs.get(activeSessionId) : null;
             const activeEl = document.activeElement;
             if (activeEl instanceof HTMLElement && root.contains(activeEl)) {

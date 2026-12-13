@@ -1202,6 +1202,7 @@ window.modelcatApiUrl = (path) => {
                 <button type="button" id="term-layout-btn" class="quiet-button icon-button term-layout-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="term-layout-menu" title="分屏布局" aria-label="分屏布局"></button>
                 <div id="term-layout-menu" class="term-layout-menu" role="menu" aria-label="分屏布局" hidden></div>
             </div>
+            <button type="button" id="term-files-btn" class="quiet-button icon-button term-files-btn" data-icon="folder" title="文件与图片预览" aria-label="文件与图片预览" aria-pressed="false" aria-controls="term-preview-drawer"></button>
             <button type="button" id="term-quick-launch-btn" class="quiet-button icon-button term-new-btn term-quick-launch-btn" data-icon="play" title="启动 AI 工具" aria-label="启动 AI 工具"></button>
             <button type="button" id="term-new-shell" class="quiet-button icon-button term-new-btn" data-icon="plus" title="新建 Shell 会话" aria-label="新建 Shell 会话"></button>
         </div>
@@ -1227,7 +1228,47 @@ window.modelcatApiUrl = (path) => {
             <button type="button" id="term-empty-new-shell" class="quiet-button" data-icon="plus">新建终端</button>
         </div>
     </div>
-    <div id="term-stage" class="term-stage" hidden></div>
+    <div id="term-workspace-body" class="term-workspace-body" hidden>
+        <div id="term-stage" class="term-stage" hidden></div>
+        <div id="term-preview-resizer" class="term-preview-resizer" role="separator" aria-orientation="vertical" aria-label="调整预览侧栏宽度" tabindex="0" hidden></div>
+        <aside id="term-preview-drawer" class="term-preview-drawer" aria-label="文件与图片预览" hidden>
+            <div id="term-preview-browser" class="term-preview-view">
+                <header class="term-preview-head">
+                    <div class="term-preview-head-nav">
+                        <button type="button" id="term-preview-up" class="quiet-button icon-button term-preview-icon-btn" data-icon="up" title="上级目录" aria-label="上级目录"></button>
+                        <button type="button" id="term-preview-home" class="quiet-button icon-button term-preview-icon-btn" data-icon="folder" title="回到会话目录" aria-label="回到会话目录"></button>
+                        <button type="button" id="term-preview-refresh" class="quiet-button icon-button term-preview-icon-btn" data-icon="refresh" title="刷新目录" aria-label="刷新目录"></button>
+                    </div>
+                    <code id="term-preview-dir" class="term-preview-dir" title="">—</code>
+                    <button type="button" id="term-preview-close" class="quiet-button icon-button term-preview-close-btn" title="关闭预览面板" aria-label="关闭预览面板">×</button>
+                </header>
+                <div class="term-preview-filterbar">
+                    <div class="term-preview-filter-pills" role="group" aria-label="文件类型筛选">
+                        <button type="button" id="term-preview-filter-all" class="term-preview-pill" data-filter="all" aria-pressed="true">全部</button>
+                        <button type="button" id="term-preview-filter-images" class="term-preview-pill" data-filter="images" aria-pressed="false">仅图片</button>
+                    </div>
+                    <input type="search" id="term-preview-search" class="term-preview-search" placeholder="筛选文件名…" aria-label="筛选文件名" autocomplete="off" spellcheck="false">
+                </div>
+                <div id="term-preview-list" class="term-preview-list" role="list" aria-label="目录文件列表"></div>
+            </div>
+            <div id="term-preview-detail" class="term-preview-view" hidden>
+                <header class="term-preview-head term-preview-detail-head">
+                    <button type="button" id="term-preview-back" class="quiet-button term-preview-back-btn" title="返回文件列表">← 列表</button>
+                    <span id="term-preview-filename" class="term-preview-filename" title=""></span>
+                    <div class="term-preview-detail-actions">
+                        <button type="button" id="term-preview-insert" class="quiet-button term-preview-action-btn" title="将路径插入当前终端">插入路径</button>
+                        <button type="button" id="term-preview-copy" class="quiet-button term-preview-action-btn" title="复制完整路径">复制路径</button>
+                        <button type="button" id="term-preview-detail-close" class="quiet-button icon-button term-preview-close-btn" title="关闭预览面板" aria-label="关闭预览面板">×</button>
+                    </div>
+                </header>
+                <div id="term-preview-subbar" class="term-preview-subbar" hidden>
+                    <span id="term-preview-meta" class="term-preview-meta"></span>
+                    <div id="term-preview-mode-actions" class="term-preview-mode-actions"></div>
+                </div>
+                <div id="term-preview-content" class="term-preview-content"></div>
+            </div>
+        </aside>
+    </div>
     <div id="term-quick-launch" class="term-quick-launch" role="dialog" aria-modal="true" aria-labelledby="term-ql-title" hidden>
         <div class="term-ql-backdrop" data-ql-dismiss="true"></div>
         <div class="term-ql-card" role="document">

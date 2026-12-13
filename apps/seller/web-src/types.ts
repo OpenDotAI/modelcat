@@ -424,10 +424,55 @@ export interface XtermDisposable {
   dispose(): void;
 }
 
+export interface XtermBufferCell {
+  getChars(): string;
+  getWidth(): number;
+}
+
+export interface XtermBufferLine {
+  readonly isWrapped: boolean;
+  readonly length: number;
+  translateToString(trimRight?: boolean, startColumn?: number, endColumn?: number): string;
+  getCell(x: number, cell?: XtermBufferCell): XtermBufferCell | undefined;
+}
+
+export interface XtermBuffer {
+  readonly active: {
+    getLine(y: number): XtermBufferLine | undefined;
+    getNullCell(): XtermBufferCell;
+  };
+}
+
+export interface XtermBufferPoint {
+  x: number;
+  y: number;
+}
+
+export interface XtermBufferRange {
+  start: XtermBufferPoint;
+  end: XtermBufferPoint;
+}
+
+export interface XtermLink {
+  range: XtermBufferRange;
+  text: string;
+  activate(event: MouseEvent, text: string): void;
+  hover?(event: MouseEvent, text: string): void;
+  leave?(event: MouseEvent, text: string): void;
+}
+
+export interface XtermLinkProvider {
+  provideLinks(
+    bufferLineNumber: number,
+    callback: (links: XtermLink[] | undefined) => void
+  ): void;
+}
+
 export interface XtermTerminal {
   cols: number;
   rows: number;
   options: Record<string, unknown>;
+  buffer?: XtermBuffer;
   open(parent: HTMLElement): void;
   loadAddon(addon: unknown): void;
   write(data: string | Uint8Array, callback?: () => void): void;
@@ -445,6 +490,7 @@ export interface XtermTerminal {
   onResize(listener: (size: { cols: number; rows: number }) => void): XtermDisposable;
   onTitleChange?(listener: (title: string) => void): XtermDisposable;
   attachCustomKeyEventHandler?(handler: (event: KeyboardEvent) => boolean): void;
+  registerLinkProvider?(linkProvider: XtermLinkProvider): XtermDisposable;
 }
 
 export interface XtermFitAddon {
