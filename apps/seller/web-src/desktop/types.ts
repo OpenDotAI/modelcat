@@ -314,3 +314,61 @@ export interface HostUpdateApplyResponse {
     version?: string | null;
     [key: string]: unknown;
 }
+
+export interface SshHostView {
+    id: string;
+    name: string;
+    ssh_target: string;
+    ssh_port?: number | null;
+    remote_port?: number | null;
+    has_saved_token: boolean;
+    last_connected_at?: string | null;
+    connected: boolean;
+    local_port?: number | null;
+    active_origin?: string | null;
+}
+
+export interface SshHostsListResponse {
+    hosts: SshHostView[];
+    active_host_id: string | null;
+    active_origin: string | null;
+    connected: boolean;
+    error?: string | null;
+    ssh_aliases: string[];
+}
+
+export interface SshHostSaveInput {
+    id?: string | null;
+    name: string;
+    ssh_target: string;
+    ssh_port?: number | null;
+    remote_port?: number | null;
+    remote_token?: string | null;
+    clear_token?: boolean;
+}
+
+export interface SshHostSaveResponse extends SshHostsListResponse {
+    id: string;
+}
+
+export interface SshConnectResult {
+    host_id: string;
+    name: string;
+    ssh_target: string;
+    origin: string;
+    token: string;
+    remote_port: number;
+    local_port: number;
+}
+
+export interface ActiveSshHostState {
+    host_id: string;
+    name: string;
+    ssh_target: string;
+    origin: string;
+    token: string;
+    remote_port: number;
+    local_port: number;
+    disconnected: boolean;
+    error: string;
+}

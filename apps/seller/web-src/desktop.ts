@@ -1,4 +1,5 @@
 import type {
+    ActiveSshHostState,
     AppearanceMode,
     BindingPanelMode,
     ConcurrencyValidationResult,
@@ -33,6 +34,11 @@ import type {
     RefreshButtonState,
     RuntimeHealth,
     SettingsTab,
+    SshConnectResult,
+    SshHostSaveInput,
+    SshHostSaveResponse,
+    SshHostsListResponse,
+    SshHostView,
     SuspendedEgressClassification,
     TargetModeKind,
     VmLimitKey,
@@ -211,6 +217,17 @@ let targetMode: TargetModeKind = 'local_host';
 let targetInfo: HostTargetView | null = null;
 let switchingTarget = false;
 let bootFailed = false;
+let sshHosts: SshHostView[] = [];
+let sshAliases: string[] = [];
+let activeSshHost: ActiveSshHostState | null = null;
+let sshBusy = false;
+let sshMenuOpen = false;
+let sshDeleteArmedId: string | null = null;
+let sshDeleteArmTimer = 0;
+let sshHealthPollTimer = 0;
+let sshHealthCheckInFlight = false;
+let sshDialogEditingId: string | null = null;
+let sshDialogAutoFilledName = '';
 const isLegacyVm = (): boolean => targetMode === 'legacy_vm';
 const isLocalHost = (): boolean => targetMode === 'local_host';
 
@@ -235,6 +252,7 @@ function renderNavigation(): void {
     if (returnBar) returnBar.hidden = !canReturn || (!origin && !fallbackToSettings);
     navigation.select(page, false, origin?.page || 'settings');
     renderSidebarCatPill();
+    renderSshHostUi();
 }
 
 const contextBackBtn = byId<HTMLButtonElement>('context-back');
@@ -270,6 +288,13 @@ function buildTargetGuestUrl(view: HostTargetView | null | undefined): string {
     const url = new URL(view.active_url);
     if (!url.pathname.endsWith('/')) url.pathname += '/';
     if (view.token) url.hash = 'token=' + encodeURIComponent(view.token);
+    return url.href;
+}
+
+function buildSshGuestUrl(host: ActiveSshHostState): string {
+    const url = new URL(host.origin);
+    if (!url.pathname.endsWith('/')) url.pathname += '/';
+    if (host.token) url.hash = 'token=' + encodeURIComponent(host.token);
     return url.href;
 }
 
@@ -493,16 +518,17 @@ function usesGuest(destination: string): boolean {
 }
 
 function render(): void {
-    const legacy = isLegacyVm();
-    const local = isLocalHost();
+    const sshActive = activeSshHost !== null;
+    const legacy = !sshActive && isLegacyVm();
+    const local = !sshActive && isLocalHost();
     const signIn = legacy && ready && !verified && page !== 'settings';
-    const showWorkspace = ready && page === 'overview' && (
+    const showWorkspace = !sshActive && ready && page === 'overview' && (
         (legacy && verified)
         || (local && (!running || stopping || starting || handingOff))
     );
     const showGuest = guestReady && usesGuest(page);
-    const waitingForDirectGuest = !legacy && !showWorkspace && (!ready || (usesGuest(page) && !guestReady && !bootFailed));
-    const showDirectOffline = !legacy && ready && !showGuest && !waitingForDirectGuest && !showWorkspace && page !== 'settings' && page !== 'egress' && page !== 'remote';
+    const waitingForDirectGuest = !legacy && !showWorkspace && (!ready || (usesGuest(page) && !guestReady && !bootFailed && !(activeSshHost?.disconnected)));
+    const showDirectOffline = !legacy && !sshActive && ready && !showGuest && !waitingForDirectGuest && !showWorkspace && page !== 'settings' && page !== 'egress' && page !== 'remote';
 
     document.body.toggleAttribute('data-guest-visible', showGuest);
     if (guest) guest.inert = !showGuest;
@@ -516,9 +542,11 @@ function render(): void {
     if (bootLoader) {
         bootLoader.hidden = !waitingForDirectGuest || dockingState !== 'idle';
         if (bootText) {
-            bootText.textContent = targetMode === 'remote_vps'
-                ? '正在连接远程 ModelCat VPS…'
-                : '正在启动本机工作区…';
+            bootText.textContent = activeSshHost
+                ? '正在连接 SSH 主机 ' + activeSshHost.name + '…'
+                : targetMode === 'remote_vps'
+                    ? '正在连接远程 ModelCat VPS…'
+                    : '正在启动本机工作区…';
         }
     }
     const hostHeading = byId('host-heading');
@@ -697,7 +725,7 @@ function clearGuestLoadTimer(): void {
     guestLoadTimer = 0;
 }
 
-function loadGuest(url: string, destination: string, fromLaunch = false): void {
+function loadGuest(url: string, destination: string, fromLaunch = false, sshMode = false): void {
     if (!url || !guest) return;
     clearGuestLoadTimer();
     const target = new URL(url);
@@ -705,14 +733,26 @@ function loadGuest(url: string, destination: string, fromLaunch = false): void {
     guestOrigin = target.origin;
     target.searchParams.set('desktop', '1');
     target.searchParams.set('embedded', '1');
+    if (sshMode) target.searchParams.set('ssh', '1');
     target.searchParams.set('page', destination);
     target.searchParams.set('theme', resolveAppearanceTheme(savedAppearance));
     if (fromLaunch) target.searchParams.set('launch', '1');
     guest.src = target.href;
-    if (!isLegacyVm()) {
+    if (!isLegacyVm() || sshMode) {
         const expectedOrigin = guestOrigin;
         guestLoadTimer = setTimeout(() => {
-            if (!guestReady && guestOrigin === expectedOrigin && !isLegacyVm()) {
+            if (!guestReady && guestOrigin === expectedOrigin && (!isLegacyVm() || sshMode)) {
+                if (activeSshHost && sshMode) {
+                    activeSshHost = {
+                        ...activeSshHost,
+                        disconnected: true,
+                        error: 'SSH 远端页面响应超时，请重新连接或切回本机。',
+                    };
+                    cancelDocking();
+                    renderSshHostUi();
+                    render();
+                    return;
+                }
                 bootFailed = true;
                 handingOff = false;
                 running = false;
@@ -770,6 +810,18 @@ function sendEgressProfileToGuest(): void {
 
 function sendRuntimeToGuest(): void {
     if (!guestReady) return;
+    if (activeSshHost) {
+        sendToGuest({
+            type: 'runtime',
+            health: {
+                ...(runtimeHealth || {}),
+                target_mode: 'ssh_host',
+                ssh_host_name: activeSshHost.name,
+                ssh_target: activeSshHost.ssh_target,
+            },
+        });
+        return;
+    }
     sendToGuest({
         type: 'runtime',
         health: { ...(runtimeHealth || {}), target_mode: targetMode },
@@ -821,6 +873,7 @@ function applyHostVisibilityChange(): void {
     if (!effectiveVisible) {
         skipWorkspaceArrival();
         stopHostEgressPoll();
+        stopSshHealthPoll();
         clearHostEgressProxyWarmupTimer();
         clearHostRemoteConnectPoll();
         clearHostCatAccountRetry(false);
@@ -828,6 +881,10 @@ function applyHostVisibilityChange(): void {
     } else if (!wasVisible) {
         window.vmMonitor?.setVisible(isLegacyVm() && verified && running && !stopping && page === 'tools');
         syncHostEgressPoll();
+        if (activeSshHost && !activeSshHost.disconnected) {
+            void pollSshTunnelHealthOnce();
+            startSshHealthPoll();
+        }
         if (shouldPollHostEgress()) void pollHostEgressProfileOnce();
         if (
             page === 'remote'
@@ -1107,8 +1164,14 @@ window.addEventListener('message', event => {
             void openPage('settings', true, undefined, { section });
         }
     } else if (guestReady && usesGuest(page) && message?.type === 'host') {
+        if (message.action === 'ssh-disconnect') {
+            void switchToLocalHost();
+            return;
+        }
         if (message.action === 'stop') {
-            if (isLegacyVm() || isLocalHost()) void stopWorkspace();
+            if (activeSshHost) {
+                void switchToLocalHost();
+            } else if (isLegacyVm() || isLocalHost()) void stopWorkspace();
             else {
                 const feedback = byId('target-mode-status');
                 if (feedback) feedback.textContent = '远程 VPS 请在服务器端停止，或在此切换回本机模式。';
@@ -1382,6 +1445,12 @@ async function openPage(
     render();
     if (usesGuest(page)) {
         if (opening || guestOrigin) return;
+        if (activeSshHost) {
+            if (!activeSshHost.disconnected) {
+                loadGuest(buildSshGuestUrl(activeSshHost), usesGuest(page) ? page : destination, false, true);
+            }
+            return;
+        }
         opening = true;
         try {
             let url: string | null = '';
@@ -2049,56 +2118,12 @@ byId('target-mode-form')?.addEventListener('submit', async event => {
         guestReady = false;
         guestOrigin = '';
         guest?.removeAttribute('src');
+        activeSshHost = null;
+        stopSshHealthPoll();
         targetMode = view.mode;
         targetInfo = view;
         bootFailed = false;
-        hostCatRelayLoadSeq++;
-        hostCatRelayLoading = false;
-        hostCatRelayProbeSeq++;
-        hostCatRelayProfileSeq++;
-        hostCatRelayCheckSeq++;
-        hostCatRelayChecking = false;
-        setHostEgressCheckButtonState('idle');
-        hostEgressProxySeq++;
-        hostEgressProxyInFlight = false;
-        hostEgressProfile = null;
-        hostEgressRegions = null;
-        hostEgressProxyStatus = null;
-        stopHostEgressPoll();
-        resetHostEgressProxyOffline();
-        resetHostEgressPrewarmCache();
-        clearHostEgressCheckState();
-        hostCatRelayLoaded = false;
-        hostCatRelayDirty = false;
-        hostCatRelayEditing = false;
-        hostCatRelayState = null;
-        hostCatRelayConfigFingerprint = '';
-        syncHostCatRelayCollapse();
-        setHostCatRefreshButtonState('idle');
-        clearHostCatAccountRetry(true);
-        hostCatAccountSeq++;
-        hostCatAccountSummary = null;
-        hostCatAccountState = 'idle';
-        hostCatAccountRefreshSpinning = false;
-        hostLocalCatBridgeState = null;
-        hostCatAccountBusy = false;
-        hostCatAccountInFlightTargetKey = '';
-        hostPrivateBridgeMutationSeq++;
-        hostPrivateBridgeBusy = false;
-        hostRemoteQuickBindBusy = false;
-        clearHostRemoteConnectPoll();
-        hostBindingOpSeq++;
-        hostBindingBusy = false;
-        hostRemoteManualOpen = false;
-        closeHostBindingPanel();
-        resetHostCatAccountWalletDom('尚未读取', '正在同步目标节点的 CAT 余额与路由偏好…');
-        setHostCatAccountStatus('');
-        hostWorkspaceConfigLoadSeq++;
-        hostWorkspaceConfigLoaded = false;
-        hostWorkspaceConfig = null;
-        hostProxyDirty = false;
-        setHostProxySaveButtonDone(false);
-        hostConcurrencyDirty = false;
+        resetHostNodeCaches();
         setTargetModeEditorOpen(false);
         syncTargetUi(view);
         if (view.mode === 'local_host') {
@@ -2464,6 +2489,9 @@ function disarmHostCatClearKey(): void {
 }
 
 function hostCatRelayTargetKey(): string {
+    if (activeSshHost) {
+        return 'ssh_host|' + activeSshHost.host_id + '|' + activeSshHost.origin;
+    }
     return String(targetMode || '') + '|' + String(targetInfo?.active_url || '');
 }
 
@@ -2507,6 +2535,7 @@ function resolveEffectiveCatBalance(summary: HostCatAccountSummary | null | unde
 }
 
 function isHostCatRelayOnline(): boolean {
+    if (activeSshHost) return !activeSshHost.disconnected;
     if (!running || stopping || bootFailed) return false;
     if (targetMode === 'remote_vps' && targetInfo?.healthy === false) return false;
     return true;
@@ -7018,9 +7047,725 @@ byId('apply-update-btn')?.addEventListener('click', async () => {
     }
 });
 
+function resetHostNodeCaches(): void {
+    hostCatRelayLoadSeq++;
+    hostCatRelayLoading = false;
+    hostCatRelayProbeSeq++;
+    hostCatRelayProfileSeq++;
+    hostCatRelayCheckSeq++;
+    hostCatRelayChecking = false;
+    setHostEgressCheckButtonState('idle');
+    hostEgressProxySeq++;
+    hostEgressProxyInFlight = false;
+    hostEgressProfile = null;
+    hostEgressRegions = null;
+    hostEgressProxyStatus = null;
+    stopHostEgressPoll();
+    resetHostEgressProxyOffline();
+    resetHostEgressPrewarmCache();
+    clearHostEgressCheckState();
+    hostCatRelayLoaded = false;
+    hostCatRelayDirty = false;
+    hostCatRelayEditing = false;
+    hostCatRelayState = null;
+    hostCatRelayConfigFingerprint = '';
+    syncHostCatRelayCollapse();
+    setHostCatRefreshButtonState('idle');
+    clearHostCatAccountRetry(true);
+    hostCatAccountSeq++;
+    hostCatAccountSummary = null;
+    hostCatAccountState = 'idle';
+    hostCatAccountRefreshSpinning = false;
+    hostLocalCatBridgeState = null;
+    hostCatAccountBusy = false;
+    hostCatAccountInFlightTargetKey = '';
+    hostPrivateBridgeMutationSeq++;
+    hostPrivateBridgeBusy = false;
+    hostRemoteQuickBindBusy = false;
+    clearHostRemoteConnectPoll();
+    hostBindingOpSeq++;
+    hostBindingBusy = false;
+    hostRemoteManualOpen = false;
+    closeHostBindingPanel();
+    resetHostCatAccountWalletDom('尚未读取', '正在同步目标节点的 CAT 余额与路由偏好…');
+    setHostCatAccountStatus('');
+    hostWorkspaceConfigLoadSeq++;
+    hostWorkspaceConfigLoaded = false;
+    hostWorkspaceConfig = null;
+    hostProxyDirty = false;
+    setHostProxySaveButtonDone(false);
+    hostConcurrencyDirty = false;
+}
+
+const SSH_HEALTH_POLL_MS = 5000;
+const SSH_GUEST_PAGES = new Set(['overview', 'requests', 'models', 'local', 'terminal']);
+
+function clearSshDeleteArm(): void {
+    clearTimeout(sshDeleteArmTimer);
+    sshDeleteArmTimer = 0;
+    sshDeleteArmedId = null;
+}
+
+function stopSshHealthPoll(): void {
+    clearInterval(sshHealthPollTimer);
+    sshHealthPollTimer = 0;
+}
+
+function startSshHealthPoll(): void {
+    stopSshHealthPoll();
+    if (!activeSshHost || activeSshHost.disconnected || !isHostVisible()) return;
+    sshHealthPollTimer = window.setInterval(() => {
+        void pollSshTunnelHealthOnce();
+    }, SSH_HEALTH_POLL_MS);
+}
+
+function applySshHostsList(res: SshHostsListResponse | null | undefined): void {
+    if (!res) return;
+    sshHosts = Array.isArray(res.hosts) ? res.hosts : [];
+    sshAliases = Array.isArray(res.ssh_aliases) ? res.ssh_aliases : [];
+    if (activeSshHost && !sshBusy) {
+        const stillMatches = res.active_host_id === activeSshHost.host_id;
+        if (!stillMatches || !res.connected) {
+            activeSshHost = {
+                ...activeSshHost,
+                disconnected: true,
+                error: (res.error && res.error.trim()) ? res.error.trim() : 'SSH 隧道已断开',
+            };
+            stopSshHealthPoll();
+        }
+    }
+    renderSshHostUi();
+    if (sshMenuOpen) renderSshHostMenu();
+    const dialog = byId<HTMLDialogElement>('ssh-host-dialog');
+    if (dialog?.open) renderSshAliasChips();
+}
+
+async function refreshSshHosts(): Promise<SshHostsListResponse | null> {
+    if (!window.__TAURI__?.core?.invoke) return null;
+    try {
+        const res = await invoke<SshHostsListResponse>('ssh_hosts_list');
+        applySshHostsList(res);
+        return res;
+    } catch {
+        return null;
+    }
+}
+
+async function pollSshTunnelHealthOnce(): Promise<void> {
+    if (sshHealthCheckInFlight || sshBusy || !activeSshHost || activeSshHost.disconnected || !isHostVisible()) {
+        return;
+    }
+    sshHealthCheckInFlight = true;
+    try {
+        const res = await invoke<SshHostsListResponse>('ssh_hosts_list');
+        applySshHostsList(res);
+    } catch {
+        // Ignore transient IPC error while polling.
+    } finally {
+        sshHealthCheckInFlight = false;
+    }
+}
+
+function renderSshHostUi(): void {
+    const switcherBtn = byId<HTMLButtonElement>('sidebar-host-switcher');
+    const labelEl = byId('sidebar-host-label');
+    const badgeEl = byId('sidebar-host-badge');
+    if (switcherBtn && labelEl && badgeEl) {
+        const isSsh = activeSshHost !== null;
+        const localName = targetMode === 'remote_vps' && targetInfo?.remote_label?.trim()
+            ? targetInfo.remote_label.trim()
+            : '本机';
+        const displayName = isSsh ? activeSshHost!.name : localName;
+        const state = sshBusy
+            ? 'connecting'
+            : isSsh
+                ? (activeSshHost!.disconnected ? 'error' : 'online')
+                : (running && !bootFailed ? 'online' : 'idle');
+
+        switcherBtn.dataset.mode = isSsh ? 'ssh' : 'local';
+        switcherBtn.dataset.state = state;
+        switcherBtn.disabled = sshBusy;
+        switcherBtn.setAttribute('aria-expanded', String(sshMenuOpen));
+        if (labelEl.textContent !== displayName) labelEl.textContent = displayName;
+        badgeEl.hidden = !isSsh;
+
+        const tooltip = isSsh
+            ? (activeSshHost!.disconnected
+                ? `SSH 连接已断开：${activeSshHost!.name}（${activeSshHost!.ssh_target}）`
+                : `当前 SSH 主机：${activeSshHost!.name}（${activeSshHost!.ssh_target}），点击切换`)
+            : `当前主机：${displayName}，点击切换本机或 SSH 远端主机`;
+        switcherBtn.title = tooltip;
+        switcherBtn.setAttribute('aria-label', tooltip);
+    }
+
+    const reconnectBar = byId('ssh-reconnect-bar');
+    const reconnectText = byId('ssh-reconnect-text');
+    const reconnectRetry = byId<HTMLButtonElement>('ssh-reconnect-retry');
+    const reconnectLocal = byId<HTMLButtonElement>('ssh-reconnect-local');
+    if (reconnectBar) {
+        const showReconnect = Boolean(activeSshHost && activeSshHost.disconnected);
+        reconnectBar.hidden = !showReconnect;
+        if (showReconnect && activeSshHost) {
+            if (reconnectText) {
+                reconnectText.textContent = activeSshHost.error
+                    ? `${activeSshHost.name}：${activeSshHost.error}`
+                    : `SSH 隧道已断开（${activeSshHost.name}）`;
+            }
+            if (reconnectRetry) {
+                reconnectRetry.disabled = sshBusy;
+                reconnectRetry.textContent = sshBusy ? '正在重连…' : '重新连接';
+            }
+            if (reconnectLocal) {
+                reconnectLocal.disabled = sshBusy;
+            }
+        }
+    }
+}
+
+function closeSshHostMenu(restoreFocus = false): void {
+    if (!sshMenuOpen) return;
+    sshMenuOpen = false;
+    clearSshDeleteArm();
+    const menu = byId('sidebar-host-menu');
+    const trigger = byId<HTMLButtonElement>('sidebar-host-switcher');
+    if (menu) menu.hidden = true;
+    if (trigger) {
+        trigger.setAttribute('aria-expanded', 'false');
+        if (restoreFocus) trigger.focus({ preventScroll: true });
+    }
+}
+
+function renderSshHostMenu(): void {
+    const menu = byId('sidebar-host-menu');
+    if (!menu) return;
+    menu.replaceChildren();
+
+    const localActive = activeSshHost === null;
+    const localItem = document.createElement('button');
+    localItem.type = 'button';
+    localItem.className = 'ssh-host-menu-item';
+    localItem.setAttribute('role', 'menuitemradio');
+    localItem.setAttribute('aria-checked', String(localActive));
+    localItem.dataset.hostChoice = 'local';
+    if (localActive) localItem.dataset.active = 'true';
+
+    const localDot = document.createElement('span');
+    localDot.className = 'ssh-host-menu-dot';
+    localDot.dataset.tone = running && !bootFailed ? 'online' : 'idle';
+    localDot.setAttribute('aria-hidden', 'true');
+
+    const localMeta = document.createElement('span');
+    localMeta.className = 'ssh-host-menu-meta';
+    const localTitle = document.createElement('span');
+    localTitle.className = 'ssh-host-menu-name';
+    localTitle.textContent = '本机';
+    const localSub = document.createElement('span');
+    localSub.className = 'ssh-host-menu-sub';
+    localSub.textContent = targetMode === 'remote_vps' && targetInfo?.remote_label?.trim()
+        ? targetInfo.remote_label.trim()
+        : '此设备';
+    localMeta.append(localTitle, localSub);
+
+    const localCheck = document.createElement('span');
+    localCheck.className = 'ssh-host-menu-check';
+    localCheck.setAttribute('aria-hidden', 'true');
+    localCheck.textContent = localActive ? '✓' : '';
+
+    localItem.append(localDot, localMeta, localCheck);
+    localItem.addEventListener('click', () => {
+        closeSshHostMenu();
+        if (activeSshHost) {
+            void switchToLocalHost();
+        }
+    });
+    menu.append(localItem);
+
+    for (const host of sshHosts) {
+        const isCurrent = activeSshHost?.host_id === host.id;
+        const isConnected = isCurrent && !activeSshHost?.disconnected;
+        const isArmed = sshDeleteArmedId === host.id;
+
+        const row = document.createElement('div');
+        row.className = 'ssh-host-menu-row';
+        if (isCurrent) row.dataset.active = 'true';
+
+        const itemBtn = document.createElement('button');
+        itemBtn.type = 'button';
+        itemBtn.className = 'ssh-host-menu-item';
+        itemBtn.setAttribute('role', 'menuitemradio');
+        itemBtn.setAttribute('aria-checked', String(isCurrent));
+        itemBtn.dataset.sshHostId = host.id;
+        itemBtn.disabled = sshBusy;
+        if (isCurrent) itemBtn.dataset.active = 'true';
+
+        const dot = document.createElement('span');
+        dot.className = 'ssh-host-menu-dot';
+        dot.dataset.tone = isConnected ? 'online' : (isCurrent && activeSshHost?.disconnected ? 'error' : 'idle');
+        dot.setAttribute('aria-hidden', 'true');
+
+        const meta = document.createElement('span');
+        meta.className = 'ssh-host-menu-meta';
+        const nameEl = document.createElement('span');
+        nameEl.className = 'ssh-host-menu-name';
+        nameEl.textContent = host.name;
+        const subEl = document.createElement('span');
+        subEl.className = 'ssh-host-menu-sub';
+        subEl.textContent = host.ssh_target;
+        meta.append(nameEl, subEl);
+
+        const check = document.createElement('span');
+        check.className = 'ssh-host-menu-check';
+        check.setAttribute('aria-hidden', 'true');
+        check.textContent = isCurrent ? '✓' : '';
+
+        itemBtn.append(dot, meta, check);
+        itemBtn.addEventListener('click', () => {
+            closeSshHostMenu();
+            if (!isConnected) {
+                void connectSshHost(host.id);
+            }
+        });
+
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = isArmed ? 'ssh-host-menu-del armed' : 'ssh-host-menu-del';
+        delBtn.dataset.deleteSshHost = host.id;
+        delBtn.dataset.armed = String(isArmed);
+        delBtn.disabled = sshBusy;
+        delBtn.textContent = isArmed ? '确认删除' : '×';
+        delBtn.title = isArmed ? '再次点击确认删除此 SSH 主机' : '删除 SSH 主机';
+        delBtn.setAttribute('aria-label', isArmed ? `确认删除 ${host.name}` : `删除 ${host.name}`);
+        delBtn.addEventListener('click', event => {
+            event.stopPropagation();
+            if (sshDeleteArmedId !== host.id) {
+                clearSshDeleteArm();
+                sshDeleteArmedId = host.id;
+                sshDeleteArmTimer = window.setTimeout(() => {
+                    sshDeleteArmedId = null;
+                    if (sshMenuOpen) renderSshHostMenu();
+                }, 4000);
+                renderSshHostMenu();
+                return;
+            }
+            clearSshDeleteArm();
+            void deleteSshHost(host.id);
+        });
+
+        row.append(itemBtn, delBtn);
+        menu.append(row);
+    }
+
+    const divider = document.createElement('div');
+    divider.className = 'ssh-host-menu-divider';
+    divider.setAttribute('role', 'separator');
+    menu.append(divider);
+
+    const addBtn = document.createElement('button');
+    addBtn.type = 'button';
+    addBtn.id = 'ssh-host-add-btn';
+    addBtn.className = 'ssh-host-menu-add';
+    addBtn.setAttribute('role', 'menuitem');
+    addBtn.textContent = '+ 添加 SSH 主机…';
+    addBtn.addEventListener('click', () => {
+        closeSshHostMenu();
+        openSshHostDialog();
+    });
+    menu.append(addBtn);
+}
+
+function openSshHostMenu(): void {
+    const menu = byId('sidebar-host-menu');
+    const trigger = byId<HTMLButtonElement>('sidebar-host-switcher');
+    if (!menu || !trigger || sshBusy) return;
+    sshMenuOpen = true;
+    clearSshDeleteArm();
+    renderSshHostMenu();
+    menu.hidden = false;
+    trigger.setAttribute('aria-expanded', 'true');
+    void refreshSshHosts();
+}
+
+function setSshDialogError(message: string): void {
+    const errEl = byId('ssh-host-error');
+    if (!errEl) return;
+    const clean = message.trim();
+    errEl.textContent = clean;
+    errEl.hidden = !clean;
+}
+
+function renderSshAliasChips(): void {
+    const block = byId('ssh-host-aliases-block');
+    const container = byId('ssh-host-alias-chips');
+    const targetInput = byId<HTMLInputElement>('ssh-host-target');
+    const nameInput = byId<HTMLInputElement>('ssh-host-name');
+    if (!block || !container) return;
+    if (!sshAliases.length) {
+        block.hidden = true;
+        container.replaceChildren();
+        return;
+    }
+    block.hidden = false;
+    const currentTarget = (targetInput?.value || '').trim();
+    container.replaceChildren();
+    for (const alias of sshAliases) {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'ssh-alias-chip';
+        chip.dataset.sshAlias = alias;
+        chip.textContent = alias;
+        chip.setAttribute('aria-pressed', String(currentTarget === alias));
+        chip.disabled = sshBusy;
+        chip.addEventListener('click', () => {
+            if (targetInput) targetInput.value = alias;
+            if (nameInput) {
+                const curName = nameInput.value.trim();
+                if (!curName || curName === sshDialogAutoFilledName) {
+                    nameInput.value = alias;
+                    sshDialogAutoFilledName = alias;
+                }
+            }
+            setSshDialogError('');
+            renderSshAliasChips();
+            targetInput?.focus({ preventScroll: true });
+        });
+        container.append(chip);
+    }
+}
+
+function setSshDialogBusy(busyState: boolean): void {
+    const form = byId<HTMLFormElement>('ssh-host-form');
+    const submitBtn = byId<HTMLButtonElement>('ssh-host-submit');
+    const cancelBtn = byId<HTMLButtonElement>('ssh-host-cancel');
+    const closeBtn = byId<HTMLButtonElement>('ssh-host-close');
+    if (form) {
+        for (const el of form.querySelectorAll<HTMLInputElement | HTMLButtonElement>('input, button')) {
+            if (el === cancelBtn || el === closeBtn) continue;
+            el.disabled = busyState;
+        }
+    }
+    if (cancelBtn) cancelBtn.disabled = busyState;
+    if (closeBtn) closeBtn.disabled = busyState;
+    if (submitBtn) {
+        submitBtn.disabled = busyState;
+        submitBtn.textContent = busyState ? '正在建立 SSH 隧道…' : '连接并保存';
+    }
+}
+
+function openSshHostDialog(): void {
+    const dialog = byId<HTMLDialogElement>('ssh-host-dialog');
+    if (!dialog) return;
+    sshDialogEditingId = null;
+    sshDialogAutoFilledName = '';
+    const form = byId<HTMLFormElement>('ssh-host-form');
+    form?.reset();
+    const adv = byId<HTMLDetailsElement>('ssh-host-advanced');
+    if (adv) adv.open = false;
+    setSshDialogError('');
+    setSshDialogBusy(false);
+    renderSshAliasChips();
+    if (!dialog.open) dialog.showModal();
+    void refreshSshHosts().then(() => {
+        if (dialog.open) renderSshAliasChips();
+    });
+    const targetInput = byId<HTMLInputElement>('ssh-host-target');
+    requestAnimationFrame(() => {
+        targetInput?.focus({ preventScroll: true });
+    });
+}
+
+async function connectSshHost(
+    id: string,
+    opts: { fromDialog?: boolean } = {}
+): Promise<boolean> {
+    if (sshBusy) return false;
+    sshBusy = true;
+    closeSshHostMenu();
+    renderSshHostUi();
+    try {
+        const res = await invoke<SshConnectResult>('ssh_host_connect', { id });
+        activeSshHost = {
+            host_id: res.host_id,
+            name: res.name,
+            ssh_target: res.ssh_target,
+            origin: res.origin,
+            token: res.token,
+            remote_port: res.remote_port,
+            local_port: res.local_port,
+            disconnected: false,
+            error: '',
+        };
+        clearGuestLoadTimer();
+        guestReady = false;
+        guestOrigin = '';
+        guest?.removeAttribute('src');
+        resetHostNodeCaches();
+        navigation.setTerminalBadge?.({ count: 0, unread: false });
+
+        const targetPage = SSH_GUEST_PAGES.has(page) ? page : 'terminal';
+        page = targetPage;
+        verified = true;
+        ready = true;
+        running = true;
+        busy = false;
+        stopping = false;
+        starting = false;
+        startFailed = false;
+        bootFailed = false;
+        runtimeHealth = {
+            vm_running: true,
+            node_running: true,
+            target_mode: 'ssh_host',
+            ssh_host_name: res.name,
+            ssh_target: res.ssh_target,
+        };
+        if (status) status.textContent = '';
+        savePage();
+        beginDocking('stage', '连接 ' + res.name);
+        render();
+        loadGuest(buildSshGuestUrl(activeSshHost), page, false, true);
+        startSshHealthPoll();
+        void refreshSshHosts();
+        return true;
+    } catch (error) {
+        const msg = String(error || '无法建立 SSH 隧道');
+        if (opts.fromDialog) {
+            throw new Error(msg);
+        }
+        if (activeSshHost && activeSshHost.host_id === id) {
+            activeSshHost = {
+                ...activeSshHost,
+                disconnected: true,
+                error: msg,
+            };
+        } else if (status) {
+            status.textContent = 'SSH 连接失败：' + msg;
+        }
+        renderSshHostUi();
+        return false;
+    } finally {
+        sshBusy = false;
+        renderSshHostUi();
+    }
+}
+
+async function switchToLocalHost(): Promise<void> {
+    if (sshBusy) return;
+    closeSshHostMenu();
+    stopSshHealthPoll();
+    if (!activeSshHost) return;
+
+    sshBusy = true;
+    renderSshHostUi();
+    try {
+        try {
+            const list = await invoke<SshHostsListResponse>('ssh_host_disconnect');
+            sshHosts = Array.isArray(list?.hosts) ? list.hosts : sshHosts;
+            sshAliases = Array.isArray(list?.ssh_aliases) ? list.ssh_aliases : sshAliases;
+        } catch {
+            // Best-effort disconnect.
+        }
+        activeSshHost = null;
+        clearGuestLoadTimer();
+        guestReady = false;
+        guestOrigin = '';
+        guest?.removeAttribute('src');
+        resetHostNodeCaches();
+        navigation.setTerminalBadge?.({ count: 0, unread: false });
+
+        if (targetMode === 'local_host') {
+            try {
+                const started = await invoke<HostTargetView>('host_start_local');
+                targetInfo = started;
+                syncTargetUi(started);
+                verified = true;
+                ready = true;
+                running = true;
+                bootFailed = false;
+                runtimeHealth = { vm_running: true, node_running: true };
+                render();
+                if (usesGuest(page)) {
+                    beginDocking('stage', '切回本机');
+                    loadGuest(buildTargetGuestUrl(started), page, false, false);
+                } else {
+                    syncHostCatRelayPanel(true);
+                    syncHostWorkspaceConfigPanel(true);
+                }
+            } catch (error) {
+                running = false;
+                bootFailed = true;
+                if (status) status.textContent = String(error);
+                render();
+            }
+        } else if (targetMode === 'remote_vps') {
+            const view = await invoke<HostTargetView>('host_target_get').catch(() => targetInfo);
+            if (view) {
+                targetInfo = view;
+                syncTargetUi(view);
+            }
+            running = Boolean(targetInfo?.active_url) && targetInfo?.healthy !== false;
+            bootFailed = !running;
+            render();
+            if (usesGuest(page) && targetInfo?.active_url) {
+                beginDocking('stage', '连接远程节点');
+                loadGuest(buildTargetGuestUrl(targetInfo), page, false, false);
+            } else {
+                syncHostCatRelayPanel(true);
+                syncHostWorkspaceConfigPanel(true);
+            }
+        } else {
+            render();
+            if (usesGuest(page)) {
+                void openPage(page);
+            }
+        }
+    } finally {
+        sshBusy = false;
+        renderSshHostUi();
+    }
+}
+
+async function deleteSshHost(id: string): Promise<void> {
+    if (sshBusy) return;
+    const wasActive = activeSshHost?.host_id === id;
+    try {
+        const list = await invoke<SshHostsListResponse>('ssh_host_delete', { id });
+        sshHosts = Array.isArray(list?.hosts) ? list.hosts : [];
+        sshAliases = Array.isArray(list?.ssh_aliases) ? list.ssh_aliases : sshAliases;
+        if (wasActive) {
+            closeSshHostMenu();
+            await switchToLocalHost();
+        } else {
+            renderSshHostUi();
+            if (sshMenuOpen) renderSshHostMenu();
+        }
+    } catch (error) {
+        if (status) status.textContent = '删除 SSH 主机失败：' + String(error);
+    }
+}
+
+byId('sidebar-host-switcher')?.addEventListener('click', event => {
+    event.stopPropagation();
+    if (sshMenuOpen) closeSshHostMenu();
+    else openSshHostMenu();
+});
+
+document.addEventListener('click', event => {
+    if (!sshMenuOpen) return;
+    const wrap = byId('sidebar-host-switcher-wrap');
+    const target = event.target;
+    if (wrap && target instanceof Node && wrap.contains(target)) return;
+    closeSshHostMenu();
+});
+
+document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && sshMenuOpen) {
+        event.preventDefault();
+        closeSshHostMenu(true);
+    }
+});
+
+byId('ssh-reconnect-retry')?.addEventListener('click', () => {
+    if (activeSshHost) {
+        void connectSshHost(activeSshHost.host_id);
+    }
+});
+
+byId('ssh-reconnect-local')?.addEventListener('click', () => {
+    void switchToLocalHost();
+});
+
+byId<HTMLDialogElement>('ssh-host-dialog')?.addEventListener('cancel', event => {
+    if (sshBusy) event.preventDefault();
+});
+
+byId<HTMLDialogElement>('ssh-host-dialog')?.addEventListener('close', () => {
+    sshDialogEditingId = null;
+    sshDialogAutoFilledName = '';
+    setSshDialogError('');
+    setSshDialogBusy(false);
+});
+
+byId<HTMLInputElement>('ssh-host-target')?.addEventListener('input', () => {
+    setSshDialogError('');
+    renderSshAliasChips();
+});
+
+byId<HTMLFormElement>('ssh-host-form')?.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (sshBusy) return;
+
+    const nameInput = byId<HTMLInputElement>('ssh-host-name');
+    const targetInput = byId<HTMLInputElement>('ssh-host-target');
+    const portInput = byId<HTMLInputElement>('ssh-host-port');
+    const remotePortInput = byId<HTMLInputElement>('ssh-host-remote-port');
+    const tokenInput = byId<HTMLInputElement>('ssh-host-token');
+
+    const sshTarget = (targetInput?.value || '').trim();
+    if (!sshTarget) {
+        setSshDialogError('请输入 SSH 主机（例如 macmini 或 user@192.168.1.10）');
+        targetInput?.focus();
+        return;
+    }
+    if (sshTarget.startsWith('-') || /\s/.test(sshTarget)) {
+        setSshDialogError('SSH 主机不能以 - 开头或包含空格');
+        targetInput?.focus();
+        return;
+    }
+
+    const parseOptionalPort = (el: HTMLInputElement | null, label: string): number | null => {
+        const raw = (el?.value || '').trim();
+        if (!raw) return null;
+        const parsed = Number.parseInt(raw, 10);
+        if (!Number.isInteger(parsed) || String(parsed) !== raw || parsed < 1 || parsed > 65535) {
+            throw new Error(`${label}必须为 1 到 65535 之间的整数`);
+        }
+        return parsed;
+    };
+
+    let sshPort: number | null = null;
+    let remotePort: number | null = null;
+    try {
+        sshPort = parseOptionalPort(portInput, 'SSH 端口');
+        remotePort = parseOptionalPort(remotePortInput, '远端 ModelCat 端口');
+    } catch (validationError) {
+        setSshDialogError(validationError instanceof Error ? validationError.message : String(validationError));
+        return;
+    }
+
+    const name = (nameInput?.value || '').trim() || sshTarget;
+    const remoteToken = (tokenInput?.value || '').trim() || null;
+
+    setSshDialogError('');
+    setSshDialogBusy(true);
+    try {
+        const payload: SshHostSaveInput = {
+            id: sshDialogEditingId,
+            name,
+            ssh_target: sshTarget,
+            ssh_port: sshPort,
+            remote_port: remotePort,
+            remote_token: remoteToken,
+            clear_token: false,
+        };
+        const saved = await invoke<SshHostSaveResponse>('ssh_host_save', { host: payload });
+        sshDialogEditingId = saved.id;
+        applySshHostsList(saved);
+        await connectSshHost(saved.id, { fromDialog: true });
+        const dialog = byId<HTMLDialogElement>('ssh-host-dialog');
+        sshDialogEditingId = null;
+        if (dialog?.open) dialog.close();
+    } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        setSshDialogError(msg);
+    } finally {
+        setSshDialogBusy(false);
+    }
+});
+
 const tauriApi = window.__TAURI__;
 if (tauriApi?.core?.invoke) {
     void updateAppearance();
+    void refreshSshHosts();
     const tauriEvent = tauriApi.event;
     const listeners = tauriEvent
         ? Promise.all([

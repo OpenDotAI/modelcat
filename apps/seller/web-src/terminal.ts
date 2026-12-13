@@ -389,6 +389,7 @@ function initTerminal(): void {
     let lastCloseShortcutAt = 0;
     let sessionListSeq = 0;
     let creatingShell = false;
+    const isSshHost = new URLSearchParams(location.search).get('ssh') === '1';
     let remoteMode = false;
     let resizeDebounceTimer = 0;
     let dragFitRaf = 0;
@@ -3940,7 +3941,7 @@ function initTerminal(): void {
             }
         },
         setRemoteMode(isRemote: boolean): void {
-            const next = Boolean(isRemote);
+            const next = isSshHost ? false : Boolean(isRemote);
             if (next === remoteMode) return;
             remoteMode = next;
             syncRemoteUi();

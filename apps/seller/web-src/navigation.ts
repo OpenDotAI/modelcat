@@ -27,7 +27,9 @@ interface ChooseProjectDirMessage {
     const sidebar = document.querySelector<HTMLElement>('.sidebar');
     if (!sidebar) return;
     const host = sidebar.dataset.shell === 'host';
-    const desktop = host || new URLSearchParams(location.search).get('desktop') === '1';
+    const searchParams = new URLSearchParams(location.search);
+    const desktop = host || searchParams.get('desktop') === '1';
+    const isSshHost = searchParams.get('ssh') === '1';
 
     const pages: InternalNavPage[] = [
         { id: 'overview', group: 'run', label: '概览', icon: 'overview', host: desktop },
@@ -50,6 +52,66 @@ interface ChooseProjectDirMessage {
     const brand = document.createElement('div');
     brand.className = 'brand';
     brand.append(logo, 'ModelCat');
+
+    let hostSwitcherWrap: HTMLDivElement | null = null;
+    if (host) {
+        hostSwitcherWrap = document.createElement('div');
+        hostSwitcherWrap.id = 'sidebar-host-switcher-wrap';
+        hostSwitcherWrap.className = 'sidebar-host-switcher-wrap';
+
+        const switcherBtn = document.createElement('button');
+        switcherBtn.type = 'button';
+        switcherBtn.id = 'sidebar-host-switcher';
+        switcherBtn.className = 'sidebar-host-switcher';
+        switcherBtn.dataset.mode = 'local';
+        switcherBtn.dataset.state = 'idle';
+        switcherBtn.setAttribute('aria-haspopup', 'menu');
+        switcherBtn.setAttribute('aria-expanded', 'false');
+        switcherBtn.setAttribute('aria-controls', 'sidebar-host-menu');
+        switcherBtn.title = '切换本机或 SSH 远端主机';
+
+        const hostDot = document.createElement('span');
+        hostDot.id = 'sidebar-host-dot';
+        hostDot.className = 'sidebar-host-dot';
+        hostDot.setAttribute('aria-hidden', 'true');
+
+        const hostLabel = document.createElement('span');
+        hostLabel.id = 'sidebar-host-label';
+        hostLabel.className = 'sidebar-host-label';
+        hostLabel.textContent = '本机';
+
+        const hostBadge = document.createElement('span');
+        hostBadge.id = 'sidebar-host-badge';
+        hostBadge.className = 'sidebar-host-badge';
+        hostBadge.textContent = 'SSH';
+        hostBadge.hidden = true;
+
+        const hostChevron = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        hostChevron.setAttribute('class', 'sidebar-host-chevron');
+        hostChevron.setAttribute('viewBox', '0 0 12 12');
+        hostChevron.setAttribute('width', '12');
+        hostChevron.setAttribute('height', '12');
+        hostChevron.setAttribute('fill', 'none');
+        hostChevron.setAttribute('aria-hidden', 'true');
+        const chevronPath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+        chevronPath.setAttribute('d', 'M3 4.5L6 7.5L9 4.5');
+        chevronPath.setAttribute('stroke', 'currentColor');
+        chevronPath.setAttribute('stroke-width', '1.4');
+        chevronPath.setAttribute('stroke-linecap', 'round');
+        chevronPath.setAttribute('stroke-linejoin', 'round');
+        hostChevron.append(chevronPath);
+
+        switcherBtn.append(hostDot, hostLabel, hostBadge, hostChevron);
+
+        const hostMenu = document.createElement('div');
+        hostMenu.id = 'sidebar-host-menu';
+        hostMenu.className = 'sidebar-host-menu';
+        hostMenu.setAttribute('role', 'menu');
+        hostMenu.setAttribute('aria-label', '选择主机');
+        hostMenu.hidden = true;
+
+        hostSwitcherWrap.append(switcherBtn, hostMenu);
+    }
 
     const primary = document.createElement('nav');
     primary.className = 'sidebar-primary';
@@ -153,7 +215,11 @@ interface ChooseProjectDirMessage {
         parent.append(control);
         controls.set(page.id, control);
     }
-    sidebar.replaceChildren(brand, primary, footer);
+    if (hostSwitcherWrap) {
+        sidebar.replaceChildren(brand, hostSwitcherWrap, primary, footer);
+    } else {
+        sidebar.replaceChildren(brand, primary, footer);
+    }
 
     const RETIRED_PAGES = new Set(['seller', 'billing', 'earnings']);
 
@@ -195,6 +261,7 @@ interface ChooseProjectDirMessage {
     }
 
     function canPickProjectDir(): boolean {
+        if (isSshHost) return false;
         return Boolean(window.__TAURI__?.core?.invoke || (desktop && window.parent !== window));
     }
 

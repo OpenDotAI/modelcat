@@ -16,13 +16,23 @@
     document.documentElement.dataset.theme = resolved;
 })();
 </script>
-<link rel="stylesheet" href="workspace.css?v=ux45">
+<link rel="stylesheet" href="workspace.css?v=ux46">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <body class="workspace desktop" data-entry="loading">
 <aside class="sidebar" data-shell="host"></aside>
-<script src="navigation.js?v=ux8"></script>
+<script src="navigation.js?v=ux9"></script>
 <div class="desktop-content">
 <nav id="return-bar" aria-label="返回来源页" hidden><button id="context-back" class="quiet-button" type="button" data-icon="back"><span></span></button></nav>
+<div id="ssh-reconnect-bar" class="ssh-reconnect-bar" role="alert" hidden>
+    <div class="ssh-reconnect-main">
+        <span class="ssh-reconnect-dot" aria-hidden="true"></span>
+        <span id="ssh-reconnect-text">SSH 隧道已断开</span>
+    </div>
+    <div class="ssh-reconnect-actions">
+        <button type="button" id="ssh-reconnect-retry" class="primary">重新连接</button>
+        <button type="button" id="ssh-reconnect-local" class="quiet-button">切回本机</button>
+    </div>
+</div>
 <div class="desktop-stage">
 <div id="docking-overlay" class="docking-overlay" data-docking="active" data-docking-scope="window" aria-label="正在启动工作区"></div>
 <main class="workspace-main">
@@ -705,10 +715,57 @@
     sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox"
     referrerpolicy="no-referrer" inert></iframe>
 </div></div>
+<dialog id="ssh-host-dialog" class="task-dialog ssh-host-dialog" aria-labelledby="ssh-host-dialog-title">
+    <header>
+        <div>
+            <h2 id="ssh-host-dialog-title">添加 SSH 主机</h2>
+            <small class="field-hint">通过本机 OpenSSH 隧道直连远端 ModelCat。</small>
+        </div>
+        <button type="button" id="ssh-host-close" class="quiet-button host-config-close-btn" data-close-dialog aria-label="关闭" title="关闭">×</button>
+    </header>
+    <form id="ssh-host-form" class="ssh-host-form">
+        <div id="ssh-host-aliases-block" class="ssh-host-aliases-block" hidden>
+            <span class="ssh-host-aliases-label">从 ~/.ssh/config 快速填入</span>
+            <div id="ssh-host-alias-chips" class="ssh-host-alias-chips" role="group" aria-label="SSH 快捷主机"></div>
+        </div>
+        <div class="form-field">
+            <label for="ssh-host-name">名称</label>
+            <input id="ssh-host-name" type="text" maxlength="64" placeholder="Mac Mini" autocomplete="off">
+        </div>
+        <div class="form-field">
+            <label for="ssh-host-target">SSH 主机</label>
+            <input id="ssh-host-target" class="ssh-mono-input" type="text" maxlength="255" placeholder="macmini 或 user@192.168.1.10" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+        </div>
+        <details id="ssh-host-advanced" class="subtle-details ssh-host-advanced">
+            <summary>高级选项（端口与密钥）</summary>
+            <div class="subtle-details-body ssh-host-advanced-body">
+                <div class="ssh-host-port-grid">
+                    <div class="form-field">
+                        <label for="ssh-host-port">SSH 端口（可选）</label>
+                        <input id="ssh-host-port" type="number" min="1" max="65535" step="1" placeholder="默认跟随配置" autocomplete="off">
+                    </div>
+                    <div class="form-field">
+                        <label for="ssh-host-remote-port">远端 ModelCat 端口（留空自动探测）</label>
+                        <input id="ssh-host-remote-port" type="number" min="1" max="65535" step="1" placeholder="19701" autocomplete="off">
+                    </div>
+                </div>
+                <div class="form-field">
+                    <label for="ssh-host-token">远端管理密钥（留空自动读取）</label>
+                    <input id="ssh-host-token" class="ssh-mono-input" type="password" placeholder="留空自动读取远端 control.token" autocomplete="off" autocapitalize="none" spellcheck="false">
+                </div>
+            </div>
+        </details>
+        <p id="ssh-host-error" class="ssh-host-error" role="alert" hidden></p>
+        <div class="ssh-host-footer">
+            <button type="button" id="ssh-host-cancel" class="quiet-button" data-close-dialog>取消</button>
+            <button type="submit" id="ssh-host-submit" class="primary">连接并保存</button>
+        </div>
+    </form>
+</dialog>
 <script src="visuals.js?v=ux10"></script>
 <script src="desktop-account.js"></script>
 <script src="vm-monitor.js?v=axes2"></script>
-<script src="desktop.js?v=ux29"></script>
+<script src="desktop.js?v=ux30"></script>
 <script>
 {
     const $ = id => document.getElementById(id);

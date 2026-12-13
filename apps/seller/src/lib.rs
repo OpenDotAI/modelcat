@@ -23,6 +23,7 @@ pub mod ollama;
 pub mod pricing;
 pub mod runner;
 pub mod singbox_engine;
+pub mod ssh_tunnel;
 pub mod state;
 pub mod term_cli;
 pub mod traffic;

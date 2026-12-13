@@ -624,7 +624,14 @@ function initLauncher(): void {
         return !allowEmptyAutoModel || !latestAccountStats.hasDirect || stalePaidFallback;
     }
 
+    const isSshHostParam = new URLSearchParams(location.search).get('ssh') === '1';
+
+    function isSshHost(): boolean {
+        return isSshHostParam || hostTargetMode === 'ssh_host';
+    }
+
     function isRemoteTarget(): boolean {
+        if (isSshHost()) return false;
         if (hostTargetMode === 'remote_vps' || hostTargetMode === 'legacy_vm') return true;
         if (latestSnapshot?.vm_workspace === true) return true;
         const host = location.hostname;
@@ -1321,7 +1328,7 @@ function initLauncher(): void {
     }
 
     function isEmbeddedTerminalSelected(): boolean {
-        return selectedTerminal === EMBEDDED_TERMINAL_ID;
+        return isSshHost() || selectedTerminal === EMBEDDED_TERMINAL_ID;
     }
 
     function hasDetectedAvailableTerminal(): boolean {
@@ -1547,15 +1554,18 @@ function initLauncher(): void {
 
     function updateRemoteModeUi(): void {
         const remote = isRemoteTarget();
+        const ssh = isSshHost();
         if (remoteNotice) remoteNotice.hidden = !remote;
         if (terminalField) terminalField.hidden = remote;
         copyBtn.hidden = false;
         renderEmbeddedProxyUi();
-        const canPickDir = Boolean(window.modelcatNavigation?.canPickProjectDir?.());
+        const canPickDir = !ssh && Boolean(window.modelcatNavigation?.canPickProjectDir?.());
         chooseDirBtn.hidden = !canPickDir;
         projectDirInput.placeholder = remote
             ? '可选：输入本机项目目录（用于本机终端 cd，不会发送到远程节点）'
-            : '/Users/you/workspace/my-project';
+            : ssh
+                ? '/Users/you/workspace/my-project（远端主机目录）'
+                : '/Users/you/workspace/my-project';
     }
 
     function updateActionButtons(): void {
@@ -1615,7 +1625,9 @@ function initLauncher(): void {
 
     function renderTerminalPills(): void {
         if (!terminalSelect) return;
-        const externalAvailable = terminals.filter(item => item.id !== EMBEDDED_TERMINAL_ID && item.available);
+        const externalAvailable = isSshHost()
+            ? []
+            : terminals.filter(item => item.id !== EMBEDDED_TERMINAL_ID && item.available);
         const ordered = [EMBEDDED_TERMINAL_ENTRY, ...externalAvailable];
 
         const selectedItem = ordered.find(item => item.id === selectedTerminal);
@@ -1649,6 +1661,7 @@ function initLauncher(): void {
     }
 
     async function selectTerminal(id: string): Promise<void> {
+        if (isSshHost() && id !== EMBEDDED_TERMINAL_ID) return;
         const entry = id === EMBEDDED_TERMINAL_ID
             ? EMBEDDED_TERMINAL_ENTRY
             : terminals.find(item => item.id === id);
@@ -1705,7 +1718,7 @@ function initLauncher(): void {
                 cliTools = nextCliTools;
             }
             const pref = data?.preferred;
-            if (pref === EMBEDDED_TERMINAL_ID) {
+            if (isSshHost() || pref === EMBEDDED_TERMINAL_ID) {
                 selectedTerminal = EMBEDDED_TERMINAL_ID;
             } else {
                 const preferredEntry = detected.find(item => item.id === pref && item.available);
@@ -3607,7 +3620,7 @@ function initLauncher(): void {
             toolLabel: toolLabel(),
             projectDir: dir,
             recentDirs: readRecentDirs(5),
-            canPickDir: Boolean(window.modelcatNavigation?.canPickProjectDir?.()),
+            canPickDir: !isSshHost() && Boolean(window.modelcatNavigation?.canPickProjectDir?.()),
             selectedModel: currentModelVal,
             selectedModelDisplay,
             selectedModelBadge,
@@ -3873,7 +3886,11 @@ function initLauncher(): void {
             const next = String(mode || '');
             if (next === hostTargetMode) return;
             hostTargetMode = next;
+            if (isSshHost()) {
+                selectedTerminal = EMBEDDED_TERMINAL_ID;
+            }
             invalidatePlan();
+            renderTerminalPills();
             updateActionButtons();
             if (isRemoteTarget() || projectDirInput.value.trim()) {
                 void refreshPreview();

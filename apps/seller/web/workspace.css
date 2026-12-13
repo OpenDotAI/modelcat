@@ -251,6 +251,7 @@ button.destructive { color: var(--danger); }
     color: var(--ink);
     position: sticky;
     inset-block-start: 0;
+    z-index: 30;
     display: flex;
     flex-direction: column;
     height: 100vh;
@@ -12144,6 +12145,416 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     text-overflow: ellipsis;
     white-space: nowrap;
     max-width: 100%;
+}
+
+/* ==========================================================================
+   Sidebar SSH Host Switcher, Reconnect Bar & Add SSH Host Dialog
+   ========================================================================== */
+.sidebar-host-switcher-wrap {
+    position: relative;
+    flex: none;
+    margin: 10px 0 2px;
+}
+.sidebar-host-switcher {
+    width: 100%;
+    min-height: 32px;
+    padding: 4px 8px 4px 9px;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    border-radius: 7px;
+    border: 1px solid var(--divider);
+    background: color-mix(in srgb, var(--surface) 78%, transparent);
+    color: var(--ink);
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 540;
+    cursor: pointer;
+    text-align: start;
+    transition: background-color 120ms ease, border-color 120ms ease;
+}
+.sidebar-host-switcher:hover:not(:disabled) {
+    background: var(--surface);
+    border-color: var(--border);
+}
+.sidebar-host-switcher[aria-expanded="true"] {
+    background: var(--surface);
+    border-color: var(--control-border);
+}
+.sidebar-host-switcher:focus {
+    outline: none;
+}
+.sidebar-host-switcher:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 1px;
+}
+.sidebar-host-switcher:disabled {
+    opacity: .72;
+    cursor: progress;
+}
+.sidebar-host-dot {
+    flex: none;
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    background: var(--ink-tertiary);
+}
+.sidebar-host-switcher[data-state="online"] .sidebar-host-dot {
+    background: var(--signal);
+}
+.sidebar-host-switcher[data-state="connecting"] .sidebar-host-dot {
+    background: var(--pending);
+}
+.sidebar-host-switcher[data-state="error"] .sidebar-host-dot {
+    background: var(--danger);
+}
+.sidebar-host-label {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.sidebar-host-badge {
+    flex: none;
+    font-family: var(--mono);
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: .03em;
+    line-height: 1;
+    padding: 2px 5px;
+    border-radius: 4px;
+    color: var(--brand);
+    background: color-mix(in srgb, var(--brand) 12%, transparent);
+    border: 1px solid color-mix(in srgb, var(--brand) 26%, transparent);
+}
+.sidebar-host-badge[hidden] {
+    display: none;
+}
+.sidebar-host-chevron {
+    flex: none;
+    width: 12px;
+    height: 12px;
+    display: block;
+    color: var(--ink-tertiary);
+    transition: transform 140ms ease;
+}
+.sidebar-host-switcher[aria-expanded="true"] .sidebar-host-chevron {
+    transform: rotate(180deg);
+}
+
+.sidebar-host-menu {
+    position: absolute;
+    top: calc(100% + 6px);
+    left: 0;
+    z-index: 60;
+    min-width: 232px;
+    max-width: 280px;
+    padding: 5px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    box-shadow: var(--popover-shadow);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+.sidebar-host-menu[hidden] {
+    display: none;
+}
+.ssh-host-menu-row {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    min-width: 0;
+}
+.ssh-host-menu-item {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 8px;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--ink);
+    font: inherit;
+    text-align: start;
+    cursor: pointer;
+    transition: background-color 110ms ease;
+}
+.ssh-host-menu-item:hover:not(:disabled) {
+    background: var(--hover);
+}
+.ssh-host-menu-item[data-active="true"] {
+    background: color-mix(in srgb, var(--selected) 72%, transparent);
+}
+.ssh-host-menu-item:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -1px;
+}
+.ssh-host-menu-dot {
+    flex: none;
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    background: var(--ink-tertiary);
+}
+.ssh-host-menu-dot[data-tone="online"] {
+    background: var(--signal);
+}
+.ssh-host-menu-dot[data-tone="error"] {
+    background: var(--danger);
+}
+.ssh-host-menu-meta {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+}
+.ssh-host-menu-name {
+    font-size: 13px;
+    font-weight: 540;
+    line-height: 1.25;
+    color: var(--ink);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.ssh-host-menu-sub {
+    font-family: var(--mono);
+    font-size: 11px;
+    line-height: 1.2;
+    color: var(--ink-tertiary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.ssh-host-menu-check {
+    flex: none;
+    width: 14px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--signal);
+    text-align: center;
+}
+.ssh-host-menu-del {
+    flex: none;
+    min-width: 24px;
+    height: 24px;
+    padding: 0 5px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--ink-tertiary);
+    font: inherit;
+    font-size: 13px;
+    line-height: 1;
+    cursor: pointer;
+    transition: background-color 110ms ease, color 110ms ease;
+}
+.ssh-host-menu-del:hover:not(:disabled) {
+    background: var(--hover);
+    color: var(--danger);
+}
+.ssh-host-menu-del.armed {
+    height: 24px;
+    padding: 0 7px;
+    font-size: 11.5px;
+    font-weight: 560;
+    color: var(--danger);
+    background: color-mix(in srgb, var(--danger) 13%, transparent);
+    border: 1px solid color-mix(in srgb, var(--danger) 32%, transparent);
+}
+.ssh-host-menu-del.armed:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--danger) 20%, transparent);
+    color: var(--danger);
+}
+.ssh-host-menu-divider {
+    height: 1px;
+    margin: 4px 4px;
+    background: var(--divider);
+}
+.ssh-host-menu-add {
+    width: 100%;
+    padding: 6px 8px;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--link);
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 540;
+    text-align: start;
+    cursor: pointer;
+    transition: background-color 110ms ease;
+}
+.ssh-host-menu-add:hover {
+    background: var(--hover);
+}
+.ssh-host-menu-add:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -1px;
+}
+
+.ssh-reconnect-bar {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 18px;
+    border-bottom: 1px solid color-mix(in srgb, var(--danger) 26%, var(--divider));
+    background: color-mix(in srgb, var(--danger) 9%, var(--surface));
+    color: var(--ink);
+    font-size: 13px;
+}
+.ssh-reconnect-bar[hidden] {
+    display: none;
+}
+.ssh-reconnect-main {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+.ssh-reconnect-dot {
+    flex: none;
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    background: var(--danger);
+}
+#ssh-reconnect-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 520;
+}
+.ssh-reconnect-actions {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+.ssh-reconnect-actions button {
+    min-height: 28px;
+    padding: 4px 11px;
+    font-size: 12.5px;
+}
+
+.ssh-host-dialog {
+    width: min(29rem, calc(100vw - 2rem));
+    padding: 18px 20px 20px;
+}
+.ssh-host-dialog > header {
+    align-items: flex-start;
+    padding-bottom: 12px;
+    margin-bottom: 14px;
+    border-bottom: 1px solid var(--divider);
+}
+.ssh-host-dialog > header .field-hint {
+    display: block;
+    margin-top: 3px;
+}
+.ssh-host-form {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+.ssh-host-form .form-field {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    margin: 0;
+}
+.ssh-host-form .form-field label {
+    font-size: 12.5px;
+    font-weight: 540;
+    color: var(--ink);
+}
+.ssh-host-form .form-field input {
+    width: 100%;
+    margin: 0;
+}
+.ssh-mono-input {
+    font-family: var(--mono);
+    font-size: 13px;
+}
+.ssh-host-aliases-block {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+.ssh-host-aliases-block[hidden] {
+    display: none;
+}
+.ssh-host-aliases-label {
+    font-size: 12px;
+    color: var(--muted);
+}
+.ssh-host-alias-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+.ssh-alias-chip {
+    min-height: 26px;
+    padding: 2px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface-subtle);
+    color: var(--ink);
+    font-family: var(--mono);
+    font-size: 12px;
+    cursor: pointer;
+    transition: background-color 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+.ssh-alias-chip:hover:not(:disabled) {
+    background: var(--hover);
+    border-color: var(--control-border);
+}
+.ssh-alias-chip[aria-pressed="true"] {
+    color: var(--brand);
+    border-color: color-mix(in srgb, var(--brand) 48%, var(--border));
+    background: color-mix(in srgb, var(--brand) 12%, var(--surface));
+}
+.ssh-host-advanced {
+    margin-top: 2px;
+}
+.ssh-host-advanced-body {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding-top: 8px;
+}
+.ssh-host-port-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+}
+.ssh-host-error {
+    margin: 0;
+    padding: 8px 10px;
+    border-radius: 7px;
+    border: 1px solid color-mix(in srgb, var(--danger) 30%, var(--border));
+    background: color-mix(in srgb, var(--danger) 9%, var(--surface));
+    color: var(--danger);
+    font-size: 12.5px;
+    line-height: 1.45;
+}
+.ssh-host-error[hidden] {
+    display: none;
+}
+.ssh-host-footer {
+    display: flex;
+    justify-content: flex-end;
+    align-items: center;
+    gap: 8px;
+    padding-top: 6px;
 }
 
 :root[data-window-blurred="true"] .topology .topology-core::after,

@@ -41,7 +41,7 @@
     });
 })();
 </script>
-<link rel="stylesheet" href="workspace.css?v=ux45">
+<link rel="stylesheet" href="workspace.css?v=ux46">
 <link rel="stylesheet" href="vendor/xterm/xterm.css?v=1">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <script>
@@ -59,7 +59,7 @@ window.modelcatApiUrl = (path) => {
 <body class="workspace">
 <div id="standalone-docking" class="docking-overlay" data-docking="idle" data-docking-scope="window" aria-label="正在启动工作区" hidden></div>
 <aside class="sidebar" data-shell="guest"></aside>
-<script src="navigation.js?v=ux8"></script>
+<script src="navigation.js?v=ux9"></script>
 <main class="workspace-main">
 <header class="page-heading">
     <h1 id="page-title" tabindex="-1">概览</h1>
@@ -1514,11 +1514,11 @@ window.modelcatApiUrl = (path) => {
 <script src="request-history.js?v=ux9"></script>
 <script src="visuals.js?v=ux10"></script>
 <script src="connections.js?v=ux25"></script>
-<script src="launcher.js?v=ux18"></script>
+<script src="launcher.js?v=ux19"></script>
 <script src="vendor/xterm/xterm.js?v=1"></script>
 <script src="vendor/xterm/addon-fit.js?v=1"></script>
 <script src="vendor/xterm/addon-web-links.js?v=1"></script>
-<script src="terminal.js?v=ux7"></script>
+<script src="terminal.js?v=ux8"></script>
 <script>
 const $ = s => document.querySelector(s);
 let token = sessionStorage.getItem('node-token') || '';
@@ -1534,6 +1534,7 @@ updateInternetStatus();
 const pageParams = new URLSearchParams(location.search);
 const inDesktop = pageParams.get('desktop') === '1';
 const embedded = inDesktop && pageParams.get('embedded') === '1' && parent !== window;
+const isSshHost = pageParams.get('ssh') === '1';
 let reportedReady = false;
 let workspaceRouteHidden = false;
 let hostWindowHidden = false;
@@ -1609,8 +1610,9 @@ function clearStopCoreArm() {
 }
 function updateStopCoreLink() {
     if (!stopCoreLink || !embedded) return;
+    const isSsh = isSshTarget();
     const isRemote = runtimeHealth?.target_mode === 'remote_vps';
-    const label = isRemote ? '切换连接目标' : stopCoreArmed ? '再次点击确认停止' : '停止工作区';
+    const label = isSsh ? '断开 SSH 连接' : isRemote ? '切换连接目标' : stopCoreArmed ? '再次点击确认停止' : '停止工作区';
     stopCoreLink.title = label;
     stopCoreLink.setAttribute('aria-label', label);
     stopCoreLink.dataset.armed = stopCoreArmed ? 'true' : 'false';
@@ -1628,6 +1630,11 @@ if (stopCoreLink) {
     const handleCoreStop = async event => {
         event.preventDefault();
         if (embedded) {
+            if (isSshTarget()) {
+                clearStopCoreArm();
+                parent.postMessage({ type: 'host', action: 'ssh-disconnect' }, '*');
+                return;
+            }
             if (runtimeHealth?.target_mode === 'remote_vps') {
                 clearStopCoreArm();
                 parent.postMessage({ type: 'host', action: 'settings', section: 'runtime' }, '*');
@@ -1674,7 +1681,12 @@ if (stopCoreLink) {
     });
 }
 
+function isSshTarget() {
+    return isSshHost || runtimeHealth?.target_mode === 'ssh_host';
+}
+
 function isRemoteTarget() {
+    if (isSshTarget()) return false;
     if (runtimeHealth?.target_mode === 'remote_vps' || runtimeHealth?.target_mode === 'legacy_vm') return true;
     if (nodeSnapshot?.vm_workspace === true) return true;
     const host = location.hostname;
@@ -1684,20 +1696,26 @@ function isRemoteTarget() {
 
 function syncRemoteTargetCopy() {
     const remote = isRemoteTarget();
+    const ssh = isSshTarget();
     const tokenInput = $('#token');
     if (tokenInput) {
-        tokenInput.placeholder = remote ? '节点管理密钥' : '本地管理密钥';
+        tokenInput.placeholder = (remote || ssh) ? '节点管理密钥' : '本地管理密钥';
     }
     const topologyTitle = $('#topology-title');
     if (topologyTitle) {
-        topologyTitle.textContent = remote ? '远程工作区' : '本机工作区';
+        const sshName = typeof runtimeHealth?.ssh_host_name === 'string' ? runtimeHealth.ssh_host_name.trim() : '';
+        topologyTitle.textContent = ssh
+            ? (sshName ? `${sshName}（SSH）` : 'SSH 远端工作区')
+            : remote
+                ? '远程工作区'
+                : '本机工作区';
     }
     const toggle = $('#token-toggle');
     if (toggle && tokenInput) {
         const visible = tokenInput.type === 'text' && tokenInput.value.length > 0;
         const label = visible
-            ? (remote ? '隐藏节点管理密钥' : '隐藏本地管理密钥')
-            : (remote ? '显示节点管理密钥' : '显示本地管理密钥');
+            ? ((remote || ssh) ? '隐藏节点管理密钥' : '隐藏本地管理密钥')
+            : ((remote || ssh) ? '显示节点管理密钥' : '显示本地管理密钥');
         toggle.title = label;
         toggle.setAttribute('aria-label', label);
     }
@@ -1928,7 +1946,7 @@ let lastOverviewCatSyncAt = 0;
 
 window.addEventListener('modelcat-runtime', event => {
     runtimeHealth = event.detail;
-    window.modelcatLauncher?.setHostMode?.(runtimeHealth?.target_mode || '');
+    window.modelcatLauncher?.setHostMode?.(runtimeHealth?.target_mode || (isSshHost ? 'ssh_host' : ''));
     window.modelcatTerminal?.setRemoteMode?.(isRemoteTarget());
     syncRemoteTargetCopy();
     updateStopCoreLink();
@@ -5832,7 +5850,7 @@ setInterval(triggerCatAutoRefreshIfActive, 60_000);
 
 if (embedded) {
     window.addEventListener('message', event => {
-        if (event.source !== parent || !['tauri://localhost', 'null'].includes(event.origin)) return;
+        if (event.source !== parent || !['tauri://localhost', 'http://tauri.localhost', 'https://tauri.localhost', 'null'].includes(event.origin)) return;
         const message = event.data;
         if (message?.type === 'visibility') {
             hostWindowHidden = Boolean(message.hidden);
