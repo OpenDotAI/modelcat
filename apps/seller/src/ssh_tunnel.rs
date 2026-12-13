@@ -18,6 +18,33 @@ const MAX_STDERR_BYTES: usize = 8192;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(12);
 const TUNNEL_READY_TIMEOUT: Duration = Duration::from_secs(6);
 const TUNNEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const SSH_TUNNEL_PORT_MIN: u16 = 29100;
+const SSH_TUNNEL_PORT_COUNT: u64 = 900; // 29100..=29999
+
+pub fn deterministic_local_port(profile_id: &str) -> u16 {
+    // FNV-1a 64-bit hash so a given SSH host profile consistently reuses the same
+    // loopback origin across reconnects and app restarts (preserving WebView localStorage).
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in profile_id.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    SSH_TUNNEL_PORT_MIN + (hash % SSH_TUNNEL_PORT_COUNT) as u16
+}
+
+fn allocate_local_tunnel_port(profile_id: &str) -> Result<u16> {
+    let preferred = deterministic_local_port(profile_id);
+    if let Ok(listener) = TcpListener::bind(("127.0.0.1", preferred)) {
+        let port = listener.local_addr()?.port();
+        drop(listener);
+        return Ok(port);
+    }
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .context("无法在本地分配 SSH 隧道转发端口")?;
+    let port = listener.local_addr()?.port();
+    drop(listener);
+    Ok(port)
+}
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SshHostProfile {
@@ -1038,10 +1065,7 @@ impl SshTunnelManager {
         )
         .await?;
 
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .context("无法在本地分配 SSH 隧道转发端口")?;
-        let local_port = listener.local_addr()?.port();
-        drop(listener);
+        let local_port = allocate_local_tunnel_port(&profile.id)?;
 
         let args = build_ssh_forward_args(
             &profile.ssh_target,
@@ -1382,5 +1406,48 @@ Host -badflag "gpu-box" # inline comment
             stdout.contains("MODELCAT_TOKEN=probe-secret-token-xyz"),
             "expected token in stdout: {stdout}"
         );
+    }
+
+    #[test]
+    fn deterministic_local_port_is_stable_and_in_range() {
+        let samples = [
+            "mac-mini-studio",
+            "00000000-0000-0000-0000-000000000001",
+            "a9c4b218-6d3e-4f10-81c9-2b9f3a11e704",
+            "gpu-box",
+            "",
+        ];
+        for id in samples {
+            let p1 = deterministic_local_port(id);
+            let p2 = deterministic_local_port(id);
+            assert_eq!(p1, p2, "port must be deterministic for profile {id:?}");
+            assert!(
+                (29100..=29999).contains(&p1),
+                "port {p1} out of expected 29100..=29999 range for {id:?}"
+            );
+        }
+        assert_ne!(
+            deterministic_local_port("host-alpha"),
+            deterministic_local_port("host-beta")
+        );
+    }
+
+    #[test]
+    fn allocate_local_tunnel_port_prefers_deterministic_and_falls_back_when_occupied() {
+        let profile_id = "test-profile-stable-port-check";
+        let preferred = deterministic_local_port(profile_id);
+        // Occupy the preferred port to test fallback cleanly even if something else is on it.
+        if let Ok(blocker) = TcpListener::bind(("127.0.0.1", preferred)) {
+            let fallback = allocate_local_tunnel_port(profile_id).unwrap();
+            assert_ne!(fallback, preferred);
+            assert!(fallback > 0);
+            drop(blocker);
+
+            let reclaimed = allocate_local_tunnel_port(profile_id).unwrap();
+            assert_eq!(reclaimed, preferred);
+        } else {
+            let fallback = allocate_local_tunnel_port(profile_id).unwrap();
+            assert!(fallback > 0);
+        }
     }
 }

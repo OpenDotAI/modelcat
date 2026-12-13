@@ -3820,6 +3820,7 @@ ${s.cwd || ""}`;
         if (qlDirInput.value !== state.projectDir) {
           qlDirInput.value = state.projectDir;
         }
+        qlDirInput.placeholder = isSshHost ? "/Users/you/workspace/my-project（远端主机目录）" : "/Users/you/workspace/my-project";
         qlDirInput.disabled = state.launching;
       }
       if (qlChooseDirBtn) {
@@ -4173,6 +4174,9 @@ ${s.cwd || ""}`;
     document.addEventListener("keydown", (ev) => {
       if (ev.isComposing || ev.keyCode === 229) return;
       if (ev.key === "Escape") {
+        if (document.querySelector("dialog[open]")) {
+          return;
+        }
         if (quickLaunchOpen && isQlModelPickerOpen()) {
           ev.preventDefault();
           ev.stopPropagation();

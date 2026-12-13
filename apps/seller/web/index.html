@@ -41,7 +41,7 @@
     });
 })();
 </script>
-<link rel="stylesheet" href="workspace.css?v=ux46">
+<link rel="stylesheet" href="workspace.css?v=ux47">
 <link rel="stylesheet" href="vendor/xterm/xterm.css?v=1">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <script>
@@ -1510,15 +1510,47 @@ window.modelcatApiUrl = (path) => {
     <p id="detail-feedback" role="status"></p>
 </dialog>
 
+<dialog id="remote-dir-picker" class="task-dialog remote-dir-picker" aria-labelledby="remote-dir-picker-title">
+    <header>
+        <div>
+            <h2 id="remote-dir-picker-title">选择远端目录</h2>
+            <small class="field-hint">浏览远端主机文件夹，点击进入下级目录。</small>
+        </div>
+        <button type="button" id="remote-dir-close" class="quiet-button host-config-close-btn" aria-label="关闭" title="关闭">×</button>
+    </header>
+    <div class="remote-dir-body">
+        <div class="remote-dir-nav">
+            <button type="button" id="remote-dir-up" class="quiet-button remote-dir-up-btn" disabled>上级</button>
+            <code id="remote-dir-current" class="remote-dir-path" title="">—</code>
+        </div>
+        <div class="remote-dir-controls">
+            <div id="remote-dir-shortcuts" class="remote-dir-shortcuts" role="group" aria-label="快捷位置">
+                <button type="button" id="remote-dir-home-chip" class="remote-dir-chip" data-dir="">主目录</button>
+                <button type="button" id="remote-dir-volumes-chip" class="remote-dir-chip" data-dir="/Volumes" hidden>/Volumes</button>
+            </div>
+            <input id="remote-dir-filter" class="remote-dir-filter" type="search" placeholder="筛选当前目录…" aria-label="筛选当前目录" autocomplete="off" spellcheck="false">
+        </div>
+        <p id="remote-dir-error" class="remote-dir-error" role="alert" hidden></p>
+        <div id="remote-dir-list" class="remote-dir-list" role="listbox" aria-label="远端目录列表"></div>
+    </div>
+    <footer class="remote-dir-footer">
+        <span id="remote-dir-count" class="remote-dir-count"></span>
+        <div class="remote-dir-footer-actions">
+            <button type="button" id="remote-dir-cancel" class="quiet-button">取消</button>
+            <button type="button" id="remote-dir-confirm" class="primary" disabled>选择此目录</button>
+        </div>
+    </footer>
+</dialog>
+
 <script src="drawer.js?v=ux3"></script>
 <script src="request-history.js?v=ux9"></script>
 <script src="visuals.js?v=ux10"></script>
 <script src="connections.js?v=ux25"></script>
-<script src="launcher.js?v=ux19"></script>
+<script src="launcher.js?v=ux20"></script>
 <script src="vendor/xterm/xterm.js?v=1"></script>
 <script src="vendor/xterm/addon-fit.js?v=1"></script>
 <script src="vendor/xterm/addon-web-links.js?v=1"></script>
-<script src="terminal.js?v=ux8"></script>
+<script src="terminal.js?v=ux9"></script>
 <script>
 const $ = s => document.querySelector(s);
 let token = sessionStorage.getItem('node-token') || '';

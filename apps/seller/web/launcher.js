@@ -312,6 +312,18 @@
     const launchBtn = rawLaunchBtn;
     const copyBtn = rawCopyBtn;
     const statusEl = rawStatusEl;
+    const remoteDirDialog = byId("remote-dir-picker");
+    const remoteDirCloseBtn = byId("remote-dir-close");
+    const remoteDirUpBtn = byId("remote-dir-up");
+    const remoteDirCurrentEl = byId("remote-dir-current");
+    const remoteDirHomeChip = byId("remote-dir-home-chip");
+    const remoteDirVolumesChip = byId("remote-dir-volumes-chip");
+    const remoteDirFilterInput = byId("remote-dir-filter");
+    const remoteDirErrorEl = byId("remote-dir-error");
+    const remoteDirListEl = byId("remote-dir-list");
+    const remoteDirCountEl = byId("remote-dir-count");
+    const remoteDirCancelBtn = byId("remote-dir-cancel");
+    const remoteDirConfirmBtn = byId("remote-dir-confirm");
     const STORAGE_TOOL_KEY = "modelcat.launcher.tool";
     const STORAGE_DIR_KEY = "modelcat.launcher.projectDir";
     const STORAGE_RECENT_KEY = "modelcat.launcher.recentDirs";
@@ -506,6 +518,277 @@
     function isSshHost() {
       return isSshHostParam || hostTargetMode === "ssh_host";
     }
+    function canPickProjectDir() {
+      if (isSshHost()) return true;
+      return !isRemoteTarget() && Boolean(window.modelcatNavigation?.canPickProjectDir?.());
+    }
+    let remotePickerResolve = null;
+    let remotePickerAbort = null;
+    let remotePickerCurrentDir = "";
+    let remotePickerParentDir = null;
+    let remotePickerEntries = [];
+    let remotePickerLoading = false;
+    let remoteHomeDir = "";
+    let remoteVolumesProbed = false;
+    let remoteVolumesAvailable = false;
+    let sshHomePrefillAttempted = false;
+    function createRemoteFolderIcon() {
+      const ns = "http://www.w3.org/2000/svg";
+      const svg = document.createElementNS(ns, "svg");
+      svg.setAttribute("viewBox", "0 0 16 16");
+      svg.setAttribute("fill", "none");
+      svg.setAttribute("aria-hidden", "true");
+      svg.setAttribute("class", "remote-dir-item-icon");
+      const path = document.createElementNS(ns, "path");
+      path.setAttribute("d", "M2.25 4.25A1.25 1.25 0 0 1 3.5 3h2.85c.35 0 .68.15.92.41l.76.84c.24.26.57.41.92.41h3.55a1.25 1.25 0 0 1 1.25 1.25v5.84A1.25 1.25 0 0 1 12.5 13h-9a1.25 1.25 0 0 1-1.25-1.25V4.25Z");
+      path.setAttribute("stroke", "currentColor");
+      path.setAttribute("stroke-width", "1.3");
+      path.setAttribute("stroke-linejoin", "round");
+      svg.append(path);
+      return svg;
+    }
+    function setRemoteDirError(message) {
+      if (!remoteDirErrorEl) return;
+      const clean = message.trim();
+      remoteDirErrorEl.textContent = clean;
+      remoteDirErrorEl.hidden = !clean;
+    }
+    function updateRemoteDirChrome() {
+      if (remoteDirCurrentEl) {
+        const label = remotePickerCurrentDir || "—";
+        remoteDirCurrentEl.textContent = label;
+        remoteDirCurrentEl.title = remotePickerCurrentDir || "";
+      }
+      if (remoteDirUpBtn) {
+        remoteDirUpBtn.disabled = remotePickerLoading || !remotePickerParentDir;
+      }
+      if (remoteDirConfirmBtn) {
+        remoteDirConfirmBtn.disabled = remotePickerLoading || !remotePickerCurrentDir;
+      }
+      if (remoteDirHomeChip) {
+        const atHome = Boolean(remoteHomeDir) && remotePickerCurrentDir === remoteHomeDir;
+        remoteDirHomeChip.setAttribute("aria-pressed", String(atHome));
+        remoteDirHomeChip.disabled = remotePickerLoading;
+      }
+      if (remoteDirVolumesChip) {
+        remoteDirVolumesChip.hidden = !remoteVolumesAvailable;
+        const atVolumes = remotePickerCurrentDir === "/Volumes";
+        remoteDirVolumesChip.setAttribute("aria-pressed", String(atVolumes));
+        remoteDirVolumesChip.disabled = remotePickerLoading;
+      }
+    }
+    function renderRemoteDirList() {
+      updateRemoteDirChrome();
+      if (!remoteDirListEl) return;
+      remoteDirListEl.replaceChildren();
+      if (remotePickerLoading) {
+        const empty = document.createElement("div");
+        empty.className = "remote-dir-empty";
+        empty.textContent = "正在读取远端目录…";
+        remoteDirListEl.append(empty);
+        if (remoteDirCountEl) remoteDirCountEl.textContent = "";
+        return;
+      }
+      const query = (remoteDirFilterInput?.value || "").trim().toLowerCase();
+      const filtered = query ? remotePickerEntries.filter((entry) => entry.name.toLowerCase().includes(query)) : remotePickerEntries;
+      if (remoteDirCountEl) {
+        if (!remotePickerEntries.length) {
+          remoteDirCountEl.textContent = "0 个子目录";
+        } else if (query) {
+          remoteDirCountEl.textContent = `匹配 ${filtered.length} / ${remotePickerEntries.length} 个子目录`;
+        } else {
+          remoteDirCountEl.textContent = `${remotePickerEntries.length} 个子目录`;
+        }
+      }
+      if (!filtered.length) {
+        const empty = document.createElement("div");
+        empty.className = "remote-dir-empty";
+        empty.textContent = query ? "没有匹配的文件夹" : "当前目录下没有子文件夹";
+        remoteDirListEl.append(empty);
+        return;
+      }
+      const frag = document.createDocumentFragment();
+      for (const entry of filtered) {
+        const item = document.createElement("button");
+        item.type = "button";
+        item.className = "remote-dir-item";
+        item.setAttribute("role", "option");
+        item.dataset.path = entry.path;
+        item.title = entry.path;
+        const main = document.createElement("span");
+        main.className = "remote-dir-item-main";
+        const nameEl = document.createElement("span");
+        nameEl.className = "remote-dir-item-name";
+        nameEl.textContent = entry.name;
+        main.append(createRemoteFolderIcon(), nameEl);
+        const chevron = document.createElement("span");
+        chevron.className = "remote-dir-item-chevron";
+        chevron.setAttribute("aria-hidden", "true");
+        chevron.textContent = "›";
+        item.append(main, chevron);
+        item.addEventListener("click", () => {
+          void loadRemoteDir(entry.path, { fallbackHome: false });
+        });
+        frag.append(item);
+      }
+      remoteDirListEl.append(frag);
+    }
+    async function probeRemoteVolumesOnce() {
+      if (!api || remoteVolumesProbed) return;
+      remoteVolumesProbed = true;
+      try {
+        const qs = new URLSearchParams({ dir: "/Volumes", limit: "1" });
+        const res = await api(`/api/terminal/files?${qs.toString()}`);
+        if (res && typeof res.dir === "string" && res.dir.trim()) {
+          remoteVolumesAvailable = true;
+          updateRemoteDirChrome();
+        }
+      } catch {
+        remoteVolumesAvailable = false;
+      }
+    }
+    async function maybePrefillSshHomeDir() {
+      if (!isSshHost() || sshHomePrefillAttempted || !api || projectDirInput.value.trim()) return;
+      sshHomePrefillAttempted = true;
+      try {
+        const res = await api("/api/terminal/files?limit=1");
+        const home = typeof res?.dir === "string" ? normalizeDirForStorage(res.dir) : "";
+        if (!home) return;
+        remoteHomeDir = home;
+        if (!projectDirInput.value.trim()) {
+          projectDirInput.value = home;
+          writeStorage(STORAGE_DIR_KEY, home);
+          renderRecentDirs();
+          emitQuickLaunchChange();
+          void refreshPreview();
+        }
+      } catch {
+      }
+    }
+    async function loadRemoteDir(dirPath, opts = {}) {
+      if (!api) return;
+      if (remotePickerAbort) {
+        remotePickerAbort.abort();
+        remotePickerAbort = null;
+      }
+      const controller = new AbortController();
+      remotePickerAbort = controller;
+      remotePickerLoading = true;
+      setRemoteDirError("");
+      renderRemoteDirList();
+      try {
+        const qs = new URLSearchParams({ limit: "500" });
+        const trimmed = dirPath.trim();
+        if (trimmed) qs.set("dir", trimmed);
+        const data = await api(
+          `/api/terminal/files?${qs.toString()}`,
+          void 0,
+          controller.signal
+        );
+        if (controller.signal.aborted || remotePickerAbort !== controller) return;
+        const resolvedDir = typeof data?.dir === "string" ? normalizeDirForStorage(data.dir) : normalizeDirForStorage(trimmed);
+        remotePickerCurrentDir = resolvedDir;
+        if (!trimmed && resolvedDir) {
+          remoteHomeDir = resolvedDir;
+        }
+        remotePickerParentDir = typeof data?.parent === "string" && data.parent.trim() ? normalizeDirForStorage(data.parent) : null;
+        const rawEntries = Array.isArray(data?.entries) ? data.entries : [];
+        remotePickerEntries = rawEntries.filter(
+          (e) => e != null && e.kind === "dir" && typeof e.name === "string" && e.name.trim().length > 0 && typeof e.path === "string" && e.path.trim().length > 0
+        ).map((e) => ({ name: e.name, path: normalizeDirForStorage(e.path) })).sort((a, b) => a.name.localeCompare(b.name, void 0, { numeric: true, sensitivity: "base" }));
+        if (remoteDirFilterInput) remoteDirFilterInput.value = "";
+        remotePickerLoading = false;
+        renderRemoteDirList();
+      } catch (error) {
+        if (controller.signal.aborted || remotePickerAbort !== controller) return;
+        if (opts.fallbackHome && dirPath.trim()) {
+          remotePickerAbort = null;
+          remotePickerLoading = false;
+          await loadRemoteDir("", { fallbackHome: false });
+          return;
+        }
+        remotePickerLoading = false;
+        setRemoteDirError("无法读取远端目录：" + errorMessage(error));
+        renderRemoteDirList();
+      } finally {
+        if (remotePickerAbort === controller) {
+          remotePickerAbort = null;
+        }
+      }
+    }
+    function finishRemoteDirPicker(result) {
+      if (remotePickerAbort) {
+        remotePickerAbort.abort();
+        remotePickerAbort = null;
+      }
+      remotePickerLoading = false;
+      const resolve = remotePickerResolve;
+      remotePickerResolve = null;
+      if (remoteDirDialog?.open) {
+        remoteDirDialog.close();
+      }
+      resolve?.(result);
+    }
+    function openRemoteDirPicker(initialDir) {
+      if (!remoteDirDialog || !api) {
+        return Promise.resolve(null);
+      }
+      if (remotePickerResolve) {
+        finishRemoteDirPicker(null);
+      }
+      remotePickerCurrentDir = "";
+      remotePickerParentDir = null;
+      remotePickerEntries = [];
+      if (remoteDirFilterInput) remoteDirFilterInput.value = "";
+      setRemoteDirError("");
+      if (!remoteDirDialog.open) {
+        if (typeof remoteDirDialog.showModal === "function") {
+          remoteDirDialog.showModal();
+        } else {
+          remoteDirDialog.setAttribute("open", "");
+        }
+      }
+      void probeRemoteVolumesOnce();
+      void loadRemoteDir(initialDir || "", { fallbackHome: true });
+      return new Promise((resolve) => {
+        remotePickerResolve = resolve;
+      });
+    }
+    remoteDirCloseBtn?.addEventListener("click", () => finishRemoteDirPicker(null));
+    remoteDirCancelBtn?.addEventListener("click", () => finishRemoteDirPicker(null));
+    remoteDirConfirmBtn?.addEventListener("click", () => {
+      if (!remotePickerCurrentDir || remotePickerLoading) return;
+      finishRemoteDirPicker(remotePickerCurrentDir);
+    });
+    remoteDirUpBtn?.addEventListener("click", () => {
+      if (!remotePickerParentDir || remotePickerLoading) return;
+      void loadRemoteDir(remotePickerParentDir, { fallbackHome: false });
+    });
+    remoteDirHomeChip?.addEventListener("click", () => {
+      if (remotePickerLoading) return;
+      void loadRemoteDir("", { fallbackHome: false });
+    });
+    remoteDirVolumesChip?.addEventListener("click", () => {
+      if (remotePickerLoading) return;
+      void loadRemoteDir("/Volumes", { fallbackHome: false });
+    });
+    remoteDirFilterInput?.addEventListener("input", () => {
+      renderRemoteDirList();
+    });
+    remoteDirDialog?.addEventListener("click", (event) => {
+      if (event.target === remoteDirDialog) {
+        finishRemoteDirPicker(null);
+      }
+    });
+    remoteDirDialog?.addEventListener("cancel", (event) => {
+      event.preventDefault();
+      finishRemoteDirPicker(null);
+    });
+    remoteDirDialog?.addEventListener("close", () => {
+      if (remotePickerResolve) {
+        finishRemoteDirPicker(null);
+      }
+    });
     function isRemoteTarget() {
       if (isSshHost()) return false;
       if (hostTargetMode === "remote_vps" || hostTargetMode === "legacy_vm") return true;
@@ -1294,7 +1577,7 @@
       if (terminalField) terminalField.hidden = remote;
       copyBtn.hidden = false;
       renderEmbeddedProxyUi();
-      const canPickDir = !ssh && Boolean(window.modelcatNavigation?.canPickProjectDir?.());
+      const canPickDir = canPickProjectDir();
       chooseDirBtn.hidden = !canPickDir;
       projectDirInput.placeholder = remote ? "可选：输入本机项目目录（用于本机终端 cd，不会发送到远程节点）" : ssh ? "/Users/you/workspace/my-project（远端主机目录）" : "/Users/you/workspace/my-project";
     }
@@ -1444,6 +1727,9 @@
           projectDirInput.value = backendDir;
           writeStorage(STORAGE_DIR_KEY, backendDir);
           needsPreviewRefresh = true;
+        }
+        if (isSshHost() && !projectDirInput.value.trim()) {
+          void maybePrefillSshHomeDir();
         }
         renderRecentDirs();
         let hydratedToolOrModel = false;
@@ -2837,6 +3123,30 @@
       callbacks.openCatKeySettings?.();
     });
     chooseDirBtn.addEventListener("click", async () => {
+      if (isSshHost()) {
+        if (!api) {
+          setStatus("远端连接尚未就绪，请稍候重试", "error");
+          return;
+        }
+        chooseDirBtn.disabled = true;
+        try {
+          const selected = await openRemoteDirPicker(projectDirInput.value.trim() || void 0);
+          if (selected) {
+            projectDirInput.value = selected;
+            writeStorage(STORAGE_DIR_KEY, selected);
+            rememberRecentDir(selected);
+            setStatus("");
+            invalidatePlan();
+            emitQuickLaunchChange();
+            await refreshPreview();
+          }
+        } catch (error) {
+          setStatus(errorMessage(error), "error");
+        } finally {
+          chooseDirBtn.disabled = false;
+        }
+        return;
+      }
       const nav = window.modelcatNavigation;
       if (typeof nav?.chooseProjectDir !== "function" || !nav?.canPickProjectDir?.()) {
         setStatus("仅 ModelCat 桌面应用支持原生目录选择，请直接输入本机绝对路径", "error");
@@ -2852,6 +3162,7 @@
           rememberRecentDir(selected);
           setStatus("");
           invalidatePlan();
+          emitQuickLaunchChange();
           await refreshPreview();
         }
       } catch (error) {
@@ -3043,7 +3354,7 @@
       openModelConfig(!hasAnyToolAccount);
     });
     readinessDirBtn?.addEventListener("click", () => {
-      const canPick = Boolean(window.modelcatNavigation?.canPickProjectDir?.()) && !chooseDirBtn.hidden;
+      const canPick = canPickProjectDir() && !chooseDirBtn.hidden;
       if (canPick) {
         chooseDirBtn.click();
       } else {
@@ -3132,7 +3443,7 @@
         toolLabel: toolLabel(),
         projectDir: dir,
         recentDirs: readRecentDirs(5),
-        canPickDir: !isSshHost() && Boolean(window.modelcatNavigation?.canPickProjectDir?.()),
+        canPickDir: canPickProjectDir(),
         selectedModel: currentModelVal,
         selectedModelDisplay,
         selectedModelBadge,
@@ -3176,6 +3487,9 @@
           void refreshPreview({ preserveValid: true });
         }
       }
+      if (isSshHost() && !projectDirInput.value.trim()) {
+        void maybePrefillSshHomeDir();
+      }
       void window.modelcatConnections?.autoRefreshCatPlatformConnections?.();
       emitQuickLaunchChange();
     }
@@ -3210,6 +3524,39 @@
       emitQuickLaunchChange();
     }
     async function pickQuickLaunchDir() {
+      if (isSshHost()) {
+        if (!api) {
+          quickLaunchError = "远端连接尚未就绪，请稍候重试";
+          quickLaunchErrorCode = "";
+          quickLaunchErrorEgressReason = "";
+          emitQuickLaunchChange();
+          return null;
+        }
+        chooseDirBtn.disabled = true;
+        try {
+          const selected = await openRemoteDirPicker(projectDirInput.value.trim() || void 0);
+          if (selected) {
+            clearQuickLaunchError();
+            projectDirInput.value = selected;
+            writeStorage(STORAGE_DIR_KEY, selected);
+            rememberRecentDir(selected);
+            setStatus("");
+            invalidatePlan();
+            emitQuickLaunchChange();
+            await refreshPreview();
+            return selected;
+          }
+          return null;
+        } catch (error) {
+          quickLaunchError = errorMessage(error);
+          quickLaunchErrorCode = "";
+          quickLaunchErrorEgressReason = "";
+          emitQuickLaunchChange();
+          return null;
+        } finally {
+          chooseDirBtn.disabled = false;
+        }
+      }
       const nav = window.modelcatNavigation;
       if (typeof nav?.chooseProjectDir !== "function" || !nav?.canPickProjectDir?.()) {
         quickLaunchError = "仅 ModelCat 桌面应用支持原生目录选择，请直接输入本机绝对路径";
@@ -3228,6 +3575,7 @@
           rememberRecentDir(selected);
           setStatus("");
           invalidatePlan();
+          emitQuickLaunchChange();
           await refreshPreview();
           return selected;
         }

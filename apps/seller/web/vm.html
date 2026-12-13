@@ -16,7 +16,7 @@
     document.documentElement.dataset.theme = resolved;
 })();
 </script>
-<link rel="stylesheet" href="workspace.css?v=ux46">
+<link rel="stylesheet" href="workspace.css?v=ux47">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <body class="workspace desktop" data-entry="loading">
 <aside class="sidebar" data-shell="host"></aside>
@@ -741,17 +741,17 @@
             <div class="subtle-details-body ssh-host-advanced-body">
                 <div class="ssh-host-port-grid">
                     <div class="form-field">
-                        <label for="ssh-host-port">SSH 端口（可选）</label>
+                        <label for="ssh-host-port">SSH 端口</label>
                         <input id="ssh-host-port" type="number" min="1" max="65535" step="1" placeholder="默认跟随配置" autocomplete="off">
                     </div>
                     <div class="form-field">
-                        <label for="ssh-host-remote-port">远端 ModelCat 端口（留空自动探测）</label>
-                        <input id="ssh-host-remote-port" type="number" min="1" max="65535" step="1" placeholder="19701" autocomplete="off">
+                        <label for="ssh-host-remote-port">远端服务端口</label>
+                        <input id="ssh-host-remote-port" type="number" min="1" max="65535" step="1" placeholder="留空自动探测" autocomplete="off">
                     </div>
                 </div>
                 <div class="form-field">
-                    <label for="ssh-host-token">远端管理密钥（留空自动读取）</label>
-                    <input id="ssh-host-token" class="ssh-mono-input" type="password" placeholder="留空自动读取远端 control.token" autocomplete="off" autocapitalize="none" spellcheck="false">
+                    <label for="ssh-host-token">远端管理密钥</label>
+                    <input id="ssh-host-token" class="ssh-mono-input" type="password" placeholder="留空自动读取" autocomplete="off" autocapitalize="none" spellcheck="false">
                 </div>
             </div>
         </details>
