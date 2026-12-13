@@ -1507,7 +1507,7 @@
     const trialDrawer = requireById("model-trial-drawer");
     let trialTrigger;
     let debugTarget;
-    const checking = /* @__PURE__ */ new Set();
+    const checking = /* @__PURE__ */ new Map();
     const testingConnections = /* @__PURE__ */ new Set();
     const testResults = /* @__PURE__ */ new Map();
     function refreshAsync() {
@@ -2089,12 +2089,12 @@
         return null;
       }
     }
-    async function runConnectionCheck(target, control) {
-      if (!api || checking.has(target.id)) return;
+    async function runConnectionCheck(target, control, checkSource = "check") {
+      if (!api || checking.has(target.id) || testingConnections.has(target.id)) return;
       await run(control, feedback, async () => {
         if (!api) return;
         const current = connections.find((item) => item.id === target.id) ?? target;
-        checking.add(current.id);
+        checking.set(current.id, checkSource);
         renderConnections();
         try {
           await api("/api/connections/" + current.id + "/check", {});
@@ -2116,7 +2116,7 @@
       });
     }
     async function runConnectionTest(connection, control) {
-      if (!api || testingConnections.has(connection.id)) return;
+      if (!api || testingConnections.has(connection.id) || checking.has(connection.id)) return;
       testingConnections.add(connection.id);
       renderConnections();
       try {
@@ -2304,8 +2304,12 @@
       for (const connection of visible) {
         const proto = protocolInfo(connection);
         const ph = poolHealthInfo(connection);
-        const isChecking = checking.has(connection.id);
+        const checkSource = checking.get(connection.id);
+        const isChecking = checkSource !== void 0;
+        const isQuotaRefreshing = checkSource === "quota";
+        const isFullChecking = checkSource === "check";
         const isTesting = testingConnections.has(connection.id);
+        const showCheckingBadge = isFullChecking || isTesting;
         const connectionId = connection.id;
         const latestConnection = () => connections.find((item) => item.id === connectionId) ?? connection;
         const row = document.createElement("article");
@@ -2328,7 +2332,7 @@
         window.modelcatVisuals?.setIcon(providerMark, brand.glyph);
         const dot = document.createElement("span");
         dot.className = "status-dot";
-        dot.dataset.state = isChecking ? "pending" : ph.state;
+        dot.dataset.state = showCheckingBadge ? "pending" : ph.state;
         providerMark.append(dot);
         const summary = node("button", "");
         summary.type = "button";
@@ -2337,10 +2341,10 @@
         identity.className = "connection-identity";
         const caption = document.createElement("span");
         caption.className = "connection-caption";
-        const health = node("span", isChecking ? "检测中…" : ph.label);
+        const health = node("span", showCheckingBadge ? "检测中…" : ph.label);
         health.className = "connection-health";
-        health.dataset.state = isChecking ? "pending" : ph.state;
-        if (ph.cooldownUntil && !isChecking) {
+        health.dataset.state = showCheckingBadge ? "pending" : ph.state;
+        if (ph.cooldownUntil && !showCheckingBadge) {
           health.dataset.cooldownUntil = String(ph.cooldownUntil);
           health.title = "可重试时间：" + formatTimestamp(ph.cooldownUntil);
         }
@@ -2449,16 +2453,18 @@
             refreshBtn.dataset.icon = "refresh";
             refreshBtn.setAttribute("aria-label", "刷新额度与模型");
             refreshBtn.dataset.tooltip = "刷新额度与模型";
-            if (isChecking) {
+            if (isQuotaRefreshing) {
               refreshBtn.disabled = true;
               refreshBtn.dataset.spinning = "true";
             }
             window.modelcatVisuals?.setIcon(refreshBtn, "refresh");
             refreshBtn.addEventListener("click", (event) => {
               event.stopPropagation();
-              if (refreshBtn.disabled) return;
+              if (refreshBtn.disabled || checking.has(connectionId) || testingConnections.has(connectionId)) {
+                return;
+              }
               closeAllMoreMenus(false);
-              void runConnectionCheck(latestConnection(), refreshBtn);
+              void runConnectionCheck(latestConnection(), refreshBtn, "quota");
             });
             quotaRow.append(refreshBtn);
           }
@@ -2561,6 +2567,7 @@
           toolbar.append(bridgeBtn);
         }
         const testBtn = button(isTesting ? "测试中…" : "测试连接", () => {
+          if (checking.has(connectionId) || testingConnections.has(connectionId)) return;
           void runConnectionTest(latestConnection(), testBtn);
         });
         testBtn.disabled = isTesting;
@@ -2610,8 +2617,8 @@
         const checkItem = createMoreItem(
           checkItemLabel,
           "refresh",
-          (itemBtn) => void runConnectionCheck(latestConnection(), itemBtn),
-          { disabled: isChecking }
+          (itemBtn) => void runConnectionCheck(latestConnection(), itemBtn, "check"),
+          { disabled: isChecking || isTesting }
         );
         moreMenu.append(editItem, checkItem);
         if (isClaudeOauth(connection)) {

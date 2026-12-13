@@ -8982,6 +8982,7 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     margin: 0;
     background: transparent;
     border: 0;
+    overflow: visible;
     text-align: start;
 }
 .connection-title-row {
@@ -9048,11 +9049,15 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     background: var(--surface-subtle);
 }
 .connection-health {
+    display: inline-block;
+    flex-shrink: 0;
     font-size: 12px;
     font-weight: 500;
     color: var(--ink-tertiary);
     margin-inline-start: 8px;
+    padding-inline-end: 2px;
     white-space: nowrap;
+    overflow: visible;
     font-variant-numeric: tabular-nums;
 }
 .connection-health[data-state="ok"] { color: var(--signal); }
