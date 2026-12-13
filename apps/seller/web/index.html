@@ -41,7 +41,7 @@
     });
 })();
 </script>
-<link rel="stylesheet" href="workspace.css?v=ux42">
+<link rel="stylesheet" href="workspace.css?v=ux43">
 <link rel="stylesheet" href="vendor/xterm/xterm.css?v=1">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <script>
@@ -1197,6 +1197,11 @@ window.modelcatApiUrl = (path) => {
     <header id="term-tabbar" class="term-tabbar" hidden>
         <div id="term-tab-list" class="term-tab-list" role="tablist" aria-label="终端会话标签"></div>
         <div class="term-tabbar-actions">
+            <button type="button" id="term-zoom-restore" class="quiet-button term-zoom-restore-btn" hidden title="还原分屏布局 (⌘⇧↩)">还原分屏</button>
+            <div class="term-layout-switcher" id="term-layout-switcher">
+                <button type="button" id="term-layout-btn" class="quiet-button icon-button term-layout-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="term-layout-menu" title="分屏布局" aria-label="分屏布局"></button>
+                <div id="term-layout-menu" class="term-layout-menu" role="menu" aria-label="分屏布局" hidden></div>
+            </div>
             <button type="button" id="term-new-shell" class="quiet-button icon-button term-new-btn" data-icon="plus" title="新建 Shell 会话" aria-label="新建 Shell 会话"></button>
         </div>
     </header>
@@ -1410,7 +1415,7 @@ window.modelcatApiUrl = (path) => {
 <script src="vendor/xterm/xterm.js?v=1"></script>
 <script src="vendor/xterm/addon-fit.js?v=1"></script>
 <script src="vendor/xterm/addon-web-links.js?v=1"></script>
-<script src="terminal.js?v=ux5"></script>
+<script src="terminal.js?v=ux6"></script>
 <script>
 const $ = s => document.querySelector(s);
 let token = sessionStorage.getItem('node-token') || '';

@@ -13170,3 +13170,69 @@ fn private_bridge_summary_exposes_sample_wire_and_filters_ssot_non_chat_models()
         "connections.js must route Gemini-wire Claude/OpenAI models to Antigravity / Gemini 原生客户端"
     );
 }
+
+#[test]
+fn terminal_multiview_grid_layout_splitters_zoom_and_stream_invariants() {
+    let index_html = include_str!("../web/index.html");
+    let terminal_js = include_str!("../web/terminal.js");
+    let workspace_css = include_str!("../web/workspace.css");
+
+    // 1. Toolbar switcher, popover menu, and zoom restore button live in #term-tabbar
+    assert!(
+        index_html.contains("id=\"term-layout-btn\"")
+            && index_html.contains("id=\"term-layout-menu\"")
+            && index_html.contains("id=\"term-zoom-restore\""),
+        "index.html must expose #term-layout-btn, #term-layout-menu, and #term-zoom-restore"
+    );
+
+    // 2. All 6 layout presets, persistence key, multi-stream grid check, zoom/swap, and DOM parking
+    for expected in [
+        "modelcat.terminal.layout.v1",
+        "单屏",
+        "左右双屏",
+        "上下双屏",
+        "四宫格",
+        "六宫格",
+        "九宫格",
+        "重置比例",
+        "term-pane-parking",
+        "isSessionInGrid",
+        "swapSlots",
+        "toggleZoomForSlot",
+        "resetWeightsToEqual",
+        "term-splitter-col",
+        "term-splitter-row",
+        "term-splitter-corner",
+    ] {
+        assert!(
+            terminal_js.contains(expected),
+            "terminal.js must include multi-pane grid capability {expected:?}"
+        );
+    }
+
+    // 3. Zero native alert/confirm/prompt dialogs and zero decorative middle dots
+    assert!(
+        !terminal_js.contains("window.confirm")
+            && !terminal_js.contains("window.alert")
+            && !terminal_js.contains("window.prompt")
+            && !terminal_js.contains('·'),
+        "terminal.js must never use native browser dialogs or decorative middle dots"
+    );
+
+    // 4. CSS defines grid stage, hairline splitters, responsive slot proxy badge, and drag-swap cue
+    for css_selector in [
+        ".term-layout-menu",
+        ".term-stage[data-multipane=\"true\"]",
+        ".term-splitter-col",
+        ".term-splitter-row",
+        ".term-splitter-corner",
+        ".term-slot-head",
+        ".term-slot[data-drag-over=\"true\"]::after",
+        "@container (max-width: 240px)",
+    ] {
+        assert!(
+            workspace_css.contains(css_selector),
+            "workspace.css must define multi-pane terminal styling {css_selector:?}"
+        );
+    }
+}
