@@ -204,6 +204,19 @@ fn handle_system_exit(app: &tauri::AppHandle) {
 }
 
 fn handle_stop_workspace(app: &tauri::AppHandle) {
+    let ssh_tunnel = app.state::<Arc<SshTunnelManager>>().inner().clone();
+    if ssh_tunnel.status().active_host_id.is_some() {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            ssh_tunnel.disconnect().await;
+            if let Some(window) = app.get_webview_window("main") {
+                let url = tauri::Url::parse("tauri://localhost/vm.html").unwrap();
+                let _ = window.navigate(url);
+                show_main_window(&app);
+            }
+        });
+        return;
+    }
     let local_host = app.state::<Arc<LocalHostState>>().inner().clone();
     if local_host.is_legacy_vm() {
         vm::stop_workspace(app, false);
@@ -212,6 +225,7 @@ fn handle_stop_workspace(app: &tauri::AppHandle) {
     let is_local_host = matches!(local_host.current_mode(), TargetMode::LocalHost { .. });
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
+        ssh_tunnel.disconnect().await;
         local_host.shutdown_local_host().await;
         if let Some(window) = app.get_webview_window("main") {
             let target = if is_local_host {
@@ -293,11 +307,13 @@ async fn host_start_local(
 #[tauri::command]
 async fn host_stop_local(
     window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
     state: tauri::State<'_, Arc<LocalHostState>>,
 ) -> std::result::Result<TargetModeView, String> {
     if window.label() != "main" {
         return Err("请在 ModelCat 主窗口停止本地服务".into());
     }
+    app.state::<Arc<SshTunnelManager>>().disconnect().await;
     state.shutdown_local_host().await;
     let mut view = state.current_view().await;
     if view.mode == "local_host" {
@@ -379,6 +395,9 @@ async fn resolve_workspace_endpoint(
 ) -> std::result::Result<(String, String, bool), String> {
     if let Some(ssh_endpoint) = ssh_tunnel.active_endpoint() {
         return Ok(ssh_endpoint);
+    }
+    if ssh_tunnel.status().active_host_id.is_some() {
+        return Err("SSH 隧道已断开，请重新连接或切回本机".to_string());
     }
     if local_host.is_legacy_vm() {
         let (origin, token) = vm_state

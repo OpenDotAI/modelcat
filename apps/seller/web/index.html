@@ -5931,10 +5931,21 @@ if (embedded) {
             window.modelcatTerminal?.closeTransientOverlay?.();
             window.modelcatTerminal?.onHide?.();
         } else if (message?.type === 'shortcut-close-terminal') {
-            const handled = Boolean(
-                window.modelcatTerminal?.closeTransientOverlay?.()
-                || (currentPage === 'terminal' && window.modelcatTerminal?.closeFocusedSession?.())
-            );
+            let handled = false;
+            const openDialogs = Array.from(document.querySelectorAll('dialog[open]'));
+            const topDialog = openDialogs.at(-1);
+            if (topDialog) {
+                const cancelEv = new Event('cancel', { cancelable: true });
+                if (topDialog.dispatchEvent(cancelEv) && topDialog.open) {
+                    topDialog.close();
+                }
+                handled = true;
+            } else {
+                handled = Boolean(
+                    window.modelcatTerminal?.closeTransientOverlay?.()
+                    || (currentPage === 'terminal' && window.modelcatTerminal?.closeFocusedSession?.())
+                );
+            }
             parent.postMessage({
                 type: 'shortcut-close-terminal-result',
                 requestId: message.requestId,

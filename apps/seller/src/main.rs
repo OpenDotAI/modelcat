@@ -921,7 +921,10 @@ async fn serve(bind: &str) -> Result<()> {
         std::process::id().to_string(),
     )?;
     let draining = app.clone();
-    let result = axum::serve(listener, control::router(app))
+    let result = axum::serve(
+        listener,
+        control::router(app).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
         .with_graceful_shutdown(async move {
             #[cfg(unix)]
             {

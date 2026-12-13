@@ -4051,8 +4051,19 @@ fn terminal_error_response(err: crate::embedded_terminal::TerminalError) -> Resp
     (status, Json(json!({ "error": err.to_string() }))).into_response()
 }
 
-fn require_local_terminal_boundary(app: &App, headers: &HeaderMap) -> Option<Response> {
-    if app.vm_workspace || !crate::embedded_terminal::is_loopback_request_headers(headers) {
+type MaybeConnectInfo =
+    Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>;
+
+fn require_local_terminal_boundary(
+    app: &App,
+    headers: &HeaderMap,
+    connect_info: MaybeConnectInfo,
+) -> Option<Response> {
+    let remote_non_loopback = connect_info.is_some_and(|ext| !ext.0 .0.ip().is_loopback());
+    if app.vm_workspace
+        || remote_non_loopback
+        || !crate::embedded_terminal::is_loopback_request_headers(headers)
+    {
         return Some(
             (
                 StatusCode::FORBIDDEN,
@@ -4258,8 +4269,12 @@ async fn ensure_active_terminal_proxy(
     })
 }
 
-async fn terminal_proxy_status(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
-    if let Some(resp) = require_local_terminal_boundary(&app, &headers) {
+async fn terminal_proxy_status(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    connect_info: MaybeConnectInfo,
+) -> Response {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers, connect_info) {
         return resp;
     }
     let active = resolve_active_terminal_proxy(&app).await;
@@ -4291,8 +4306,12 @@ async fn terminal_proxy_status(State(app): State<Arc<App>>, headers: HeaderMap) 
     Json(status).into_response()
 }
 
-async fn terminal_sessions_list(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
-    if let Some(resp) = require_local_terminal_boundary(&app, &headers) {
+async fn terminal_sessions_list(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    connect_info: MaybeConnectInfo,
+) -> Response {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers, connect_info) {
         return resp;
     }
     let sessions = app.embedded_terminals.list_sessions();
@@ -4325,13 +4344,14 @@ struct CreateTerminalInput {
 async fn terminal_sessions_create(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
+    connect_info: MaybeConnectInfo,
     Json(input): Json<CreateTerminalInput>,
 ) -> Response {
     use crate::embedded_terminal::{
         CreateTerminalSpec, TerminalError, TerminalToolKind, DEFAULT_COLS, DEFAULT_ROWS,
     };
 
-    if let Some(resp) = require_local_terminal_boundary(&app, &headers) {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers, connect_info) {
         return resp;
     }
 
@@ -4467,9 +4487,10 @@ async fn terminal_sessions_create(
 async fn terminal_sessions_delete(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
+    connect_info: MaybeConnectInfo,
     Path(id): Path<String>,
 ) -> Response {
-    if let Some(resp) = require_local_terminal_boundary(&app, &headers) {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers, connect_info) {
         return resp;
     }
     let manager = Arc::clone(&app.embedded_terminals);
@@ -4491,10 +4512,11 @@ struct ResizeTerminalInput {
 async fn terminal_sessions_resize(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
+    connect_info: MaybeConnectInfo,
     Path(id): Path<String>,
     Json(input): Json<ResizeTerminalInput>,
 ) -> Response {
-    if let Some(resp) = require_local_terminal_boundary(&app, &headers) {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers, connect_info) {
         return resp;
     }
     match app.embedded_terminals.resize_session(&id, input.cols, input.rows) {
@@ -4506,9 +4528,10 @@ async fn terminal_sessions_resize(
 async fn terminal_sessions_ticket(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
+    connect_info: MaybeConnectInfo,
     Path(id): Path<String>,
 ) -> Response {
-    if let Some(resp) = require_local_terminal_boundary(&app, &headers) {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers, connect_info) {
         return resp;
     }
     match app.embedded_terminals.issue_ws_ticket(&id) {
@@ -4524,9 +4547,10 @@ async fn terminal_sessions_ticket(
 async fn terminal_sessions_scrollback(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
+    connect_info: MaybeConnectInfo,
     Path(id): Path<String>,
 ) -> Response {
-    if let Some(resp) = require_local_terminal_boundary(&app, &headers) {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers, connect_info) {
         return resp;
     }
     let Some(session) = app.embedded_terminals.get_session(&id) else {
@@ -4561,12 +4585,13 @@ struct DirectTerminalInputRequest {
 async fn terminal_sessions_input(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
+    connect_info: MaybeConnectInfo,
     Path(id): Path<String>,
     Json(input): Json<DirectTerminalInputRequest>,
 ) -> Response {
     use crate::embedded_terminal::TerminalError;
 
-    if let Some(resp) = require_local_terminal_boundary(&app, &headers) {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers, connect_info) {
         return resp;
     }
     if input.data.len() > TERMINAL_DIRECT_INPUT_MAX_BYTES {
@@ -4605,9 +4630,10 @@ async fn terminal_sessions_input(
 async fn terminal_sessions_ack(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
+    connect_info: MaybeConnectInfo,
     Path(id): Path<String>,
 ) -> Response {
-    if let Some(resp) = require_local_terminal_boundary(&app, &headers) {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers, connect_info) {
         return resp;
     }
     let Some(session) = app.embedded_terminals.get_session(&id) else {
@@ -4711,7 +4737,53 @@ fn canonicalize_or_parent_join(path: &std::path::Path) -> std::path::PathBuf {
     path.to_path_buf()
 }
 
-fn is_forbidden_preview_path(canonical: &std::path::Path) -> bool {
+fn is_forbidden_preview_path(canonical: &std::path::Path, data_dir: &std::path::Path) -> bool {
+    // Dotfiles matching `.env` or `.env.*` are strictly blocked except explicit template examples.
+    if let Some(fname) = canonical.file_name().and_then(|n| n.to_str()) {
+        let lower = fname.to_ascii_lowercase();
+        if (lower == ".env" || lower.starts_with(".env."))
+            && !matches!(
+                lower.as_str(),
+                ".env.example" | ".env.sample" | ".env.template"
+            )
+        {
+            return true;
+        }
+    }
+
+    // Explicit carve-out for ModelCat's own `clipboard-images/` directory so pasted screenshots
+    // remain previewable while all other ModelCat secret/data files stay strictly blocked.
+    let clipboard_raw = data_dir.join("clipboard-images");
+    let clipboard_canon = canonicalize_or_parent_join(&clipboard_raw);
+    let in_clipboard_images =
+        canonical.starts_with(&clipboard_raw) || canonical.starts_with(&clipboard_canon);
+
+    if !in_clipboard_images {
+        let mut modelcat_roots: Vec<std::path::PathBuf> = vec![
+            data_dir.to_path_buf(),
+            canonicalize_or_parent_join(data_dir),
+        ];
+        if let Some(home) = preview_home_dir() {
+            for rel in [
+                "Library/Application Support/ai.opendot.modelcat.experiment",
+                "Library/Application Support/ModelCat",
+                "Library/Application Support/com.modelcat.desktop",
+                ".config/ai.opendot.modelcat.experiment",
+                ".local/share/modelcat",
+                ".channel-node",
+                ".modelcat",
+            ] {
+                let raw = home.join(rel);
+                let resolved = canonicalize_or_parent_join(&raw);
+                modelcat_roots.push(raw);
+                modelcat_roots.push(resolved);
+            }
+        }
+        if modelcat_roots.iter().any(|root| canonical.starts_with(root)) {
+            return true;
+        }
+    }
+
     let mut roots: Vec<std::path::PathBuf> = vec![
         std::path::PathBuf::from("/etc/shadow"),
         std::path::PathBuf::from("/etc/sudoers"),
@@ -4719,7 +4791,29 @@ fn is_forbidden_preview_path(canonical: &std::path::Path) -> bool {
         std::path::PathBuf::from("/private/etc/sudoers"),
     ];
     if let Some(home) = preview_home_dir() {
-        for rel in [".ssh", ".gnupg", ".aws", "Library/Keychains"] {
+        for rel in [
+            ".ssh",
+            ".gnupg",
+            ".aws",
+            "Library/Keychains",
+            ".netrc",
+            ".git-credentials",
+            ".kube",
+            ".docker/config.json",
+            ".config/gh",
+            ".config/gcloud",
+            ".azure",
+            ".npmrc",
+            ".pypirc",
+            ".cargo/credentials",
+            ".cargo/credentials.toml",
+            ".codex/auth.json",
+            ".claude/.credentials.json",
+            ".claude.json",
+            "Library/Cookies",
+            "Library/Safari",
+            "Library/Application Support/Google/Chrome",
+        ] {
             let raw = home.join(rel);
             let resolved = canonicalize_or_parent_join(&raw);
             roots.push(raw);
@@ -4727,6 +4821,125 @@ fn is_forbidden_preview_path(canonical: &std::path::Path) -> bool {
         }
     }
     roots.iter().any(|root| canonical.starts_with(root))
+}
+
+fn open_regular_preview_file_nofollow(
+    path: &std::path::Path,
+) -> Result<(std::fs::File, std::fs::Metadata), (StatusCode, String)> {
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = open_opts.open(path).map_err(|err| {
+        #[cfg(unix)]
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return (
+                StatusCode::FORBIDDEN,
+                "安全策略禁止读取符号链接目标".to_owned(),
+            );
+        }
+        match err.kind() {
+            std::io::ErrorKind::NotFound => (StatusCode::NOT_FOUND, "文件不存在".to_owned()),
+            std::io::ErrorKind::PermissionDenied => {
+                (StatusCode::FORBIDDEN, "无权读取该文件".to_owned())
+            }
+            _ => (StatusCode::BAD_REQUEST, format!("打开文件失败：{err}")),
+        }
+    })?;
+    let meta = file.metadata().map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound => (StatusCode::NOT_FOUND, "文件不存在".to_owned()),
+        std::io::ErrorKind::PermissionDenied => {
+            (StatusCode::FORBIDDEN, "无权读取该文件".to_owned())
+        }
+        _ => (StatusCode::BAD_REQUEST, format!("无法读取文件信息：{err}")),
+    })?;
+    if !meta.is_file() {
+        return Err((StatusCode::BAD_REQUEST, "目标路径不是普通文件".to_owned()));
+    }
+    Ok((file, meta))
+}
+
+const CLIPBOARD_IMAGE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+const CLIPBOARD_IMAGE_MAX_FILES: usize = 64;
+const CLIPBOARD_IMAGE_MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+
+fn prune_clipboard_images_dir(dir: &std::path::Path, keep_name: Option<&str>) {
+    prune_clipboard_images_dir_with_limits(
+        dir,
+        keep_name,
+        std::time::SystemTime::now(),
+        CLIPBOARD_IMAGE_MAX_AGE,
+        CLIPBOARD_IMAGE_MAX_FILES,
+        CLIPBOARD_IMAGE_MAX_TOTAL_BYTES,
+    );
+}
+
+fn prune_clipboard_images_dir_with_limits(
+    dir: &std::path::Path,
+    keep_name: Option<&str>,
+    now: std::time::SystemTime,
+    max_age: std::time::Duration,
+    max_files: usize,
+    max_total_bytes: u64,
+) {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut kept_files: Vec<(std::time::SystemTime, String, std::path::PathBuf, u64)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    for entry in read_dir.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_paste = name.starts_with("paste-");
+        let is_tmp = name.starts_with(".tmp-");
+        if !is_paste && !is_tmp {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        let is_keep = keep_name == Some(name.as_str());
+        let expired = !is_keep
+            && now
+                .duration_since(modified)
+                .is_ok_and(|age| age > max_age);
+        if expired {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        if is_paste {
+            let size = meta.len();
+            total_bytes = total_bytes.saturating_add(size);
+            kept_files.push((modified, name, path, size));
+        }
+    }
+
+    if kept_files.len() <= max_files && total_bytes <= max_total_bytes {
+        return;
+    }
+    // Sort oldest first; tie-break by filename for deterministic pruning.
+    kept_files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut remaining_count = kept_files.len();
+    for (_modified, name, path, size) in kept_files {
+        if remaining_count <= max_files && total_bytes <= max_total_bytes {
+            break;
+        }
+        if keep_name == Some(name.as_str()) {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            remaining_count = remaining_count.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(size);
+        }
+    }
 }
 
 fn classify_preview_file(path: &std::path::Path, is_dir: bool) -> (&'static str, String) {
@@ -4852,9 +5065,10 @@ fn detect_clipboard_image_magic(bytes: &[u8]) -> Option<(&'static str, &'static 
 async fn terminal_files_list(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
+    connect_info: MaybeConnectInfo,
     Query(query): Query<TerminalFilesQuery>,
 ) -> Response {
-    if let Some(resp) = require_local_terminal_boundary(&app, &headers) {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers, connect_info) {
         return resp;
     }
     let limit = query
@@ -4863,6 +5077,7 @@ async fn terminal_files_list(
         .clamp(1, TERMINAL_FILES_MAX_LIMIT);
     let show_hidden = query.show_hidden.unwrap_or(false);
     let raw_dir = query.dir.unwrap_or_default();
+    let data_dir = app.data_dir_path();
 
     let res = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
         let home = preview_home_dir();
@@ -4880,7 +5095,7 @@ async fn terminal_files_list(
             }
             _ => (StatusCode::BAD_REQUEST, format!("无法打开目录：{err}")),
         })?;
-        if is_forbidden_preview_path(&canonical) {
+        if is_forbidden_preview_path(&canonical, &data_dir) {
             return Err((
                 StatusCode::FORBIDDEN,
                 "安全策略禁止浏览此敏感目录".to_owned(),
@@ -4912,13 +5127,16 @@ async fn terminal_files_list(
                 continue;
             }
             let entry_path = entry.path();
+            if is_forbidden_preview_path(&entry_path, &data_dir) {
+                continue;
+            }
             let Ok(entry_meta) = std::fs::metadata(&entry_path) else {
                 continue;
             };
             let Ok(entry_canon) = std::fs::canonicalize(&entry_path) else {
                 continue;
             };
-            if is_forbidden_preview_path(&entry_canon) {
+            if is_forbidden_preview_path(&entry_canon, &data_dir) {
                 continue;
             }
             let is_dir = entry_meta.is_dir();
@@ -4952,7 +5170,7 @@ async fn terminal_files_list(
 
         let parent = canonical
             .parent()
-            .filter(|p| !is_forbidden_preview_path(p))
+            .filter(|p| !is_forbidden_preview_path(p, &data_dir))
             .map(|p| p.to_string_lossy().into_owned());
 
         Ok(json!({
@@ -4988,9 +5206,10 @@ enum PreviewFilePayload {
 async fn terminal_file_content(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
+    connect_info: MaybeConnectInfo,
     Query(query): Query<TerminalFileContentQuery>,
 ) -> Response {
-    if let Some(resp) = require_local_terminal_boundary(&app, &headers) {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers, connect_info) {
         return resp;
     }
     let raw_path = query.path.trim().to_owned();
@@ -5002,6 +5221,7 @@ async fn terminal_file_content(
             .into_response();
     }
     let raw_cwd = query.cwd.unwrap_or_default();
+    let data_dir = app.data_dir_path();
 
     let res =
         tokio::task::spawn_blocking(move || -> Result<PreviewFilePayload, (StatusCode, String)> {
@@ -5019,22 +5239,13 @@ async fn terminal_file_content(
                 }
                 _ => (StatusCode::BAD_REQUEST, format!("无法解析文件路径：{err}")),
             })?;
-            if is_forbidden_preview_path(&canonical) {
+            if is_forbidden_preview_path(&canonical, &data_dir) {
                 return Err((
                     StatusCode::FORBIDDEN,
                     "安全策略禁止预览此敏感文件".to_owned(),
                 ));
             }
-            let meta = std::fs::metadata(&canonical).map_err(|err| match err.kind() {
-                std::io::ErrorKind::NotFound => (StatusCode::NOT_FOUND, "文件不存在".to_owned()),
-                std::io::ErrorKind::PermissionDenied => {
-                    (StatusCode::FORBIDDEN, "无权读取该文件".to_owned())
-                }
-                _ => (StatusCode::BAD_REQUEST, format!("无法读取文件信息：{err}")),
-            })?;
-            if !meta.is_file() {
-                return Err((StatusCode::BAD_REQUEST, "目标路径不是普通文件".to_owned()));
-            }
+            let (file, meta) = open_regular_preview_file_nofollow(&canonical)?;
             let size = meta.len();
             let canonical_path = canonical.to_string_lossy().into_owned();
             let name = canonical
@@ -5044,40 +5255,46 @@ async fn terminal_file_content(
             let (kind, ext) = classify_preview_file(&canonical, false);
 
             if kind == "image" {
+                use std::io::Read;
                 if size > TERMINAL_IMAGE_MAX_BYTES {
                     return Err((
                         StatusCode::PAYLOAD_TOO_LARGE,
                         "图片大小超过 20 MiB 预览限制".to_owned(),
                     ));
                 }
-                let bytes = std::fs::read(&canonical).map_err(|err| match err.kind() {
-                    std::io::ErrorKind::PermissionDenied => {
-                        (StatusCode::FORBIDDEN, "无权读取图片文件".to_owned())
-                    }
-                    _ => (StatusCode::BAD_REQUEST, format!("读取图片失败：{err}")),
-                })?;
+                let mut bytes = Vec::with_capacity(size.min(TERMINAL_IMAGE_MAX_BYTES) as usize);
+                file.take(TERMINAL_IMAGE_MAX_BYTES + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|err| match err.kind() {
+                        std::io::ErrorKind::PermissionDenied => {
+                            (StatusCode::FORBIDDEN, "无权读取图片文件".to_owned())
+                        }
+                        _ => (StatusCode::BAD_REQUEST, format!("读取图片失败：{err}")),
+                    })?;
+                if bytes.len() as u64 > TERMINAL_IMAGE_MAX_BYTES {
+                    return Err((
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "图片大小超过 20 MiB 预览限制".to_owned(),
+                    ));
+                }
+                let actual_size = bytes.len() as u64;
                 return Ok(PreviewFilePayload::Image {
                     bytes,
                     mime: image_mime_for_ext(&ext),
                     is_svg: ext == "svg",
                     canonical_path,
-                    size,
+                    size: actual_size,
                 });
             }
 
             if kind == "markdown" || kind == "text" {
                 use std::io::Read;
-                let file = std::fs::File::open(&canonical).map_err(|err| match err.kind() {
-                    std::io::ErrorKind::PermissionDenied => {
-                        (StatusCode::FORBIDDEN, "无权读取文件内容".to_owned())
-                    }
-                    _ => (StatusCode::BAD_REQUEST, format!("打开文件失败：{err}")),
-                })?;
                 let mut buf = Vec::with_capacity(size.min(TERMINAL_TEXT_MAX_BYTES as u64) as usize);
                 file.take((TERMINAL_TEXT_MAX_BYTES as u64) + 1)
                     .read_to_end(&mut buf)
                     .map_err(|err| (StatusCode::BAD_REQUEST, format!("读取文件失败：{err}")))?;
-                let truncated = buf.len() > TERMINAL_TEXT_MAX_BYTES || size > TERMINAL_TEXT_MAX_BYTES as u64;
+                let truncated =
+                    buf.len() > TERMINAL_TEXT_MAX_BYTES || size > TERMINAL_TEXT_MAX_BYTES as u64;
                 if buf.len() > TERMINAL_TEXT_MAX_BYTES {
                     buf.truncate(TERMINAL_TEXT_MAX_BYTES);
                 }
@@ -5151,9 +5368,10 @@ async fn terminal_file_content(
 async fn terminal_clipboard_image(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
+    connect_info: MaybeConnectInfo,
     body: axum::body::Bytes,
 ) -> Response {
-    if let Some(resp) = require_local_terminal_boundary(&app, &headers) {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers, connect_info) {
         return resp;
     }
 
@@ -5270,6 +5488,8 @@ async fn terminal_clipboard_image(
                 ));
             }
 
+            prune_clipboard_images_dir(&dir, Some(&name));
+
             Ok((
                 final_path.to_string_lossy().into_owned(),
                 name,
@@ -5329,10 +5549,11 @@ async fn terminal_sessions_ws(
     Path(id): Path<String>,
     Query(query): Query<TerminalWsQuery>,
     headers: HeaderMap,
+    connect_info: MaybeConnectInfo,
     ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> Response {
     // 0. Strict local loopback boundary (never expose interactive shell over remote/forwarded listeners).
-    if let Some(resp) = require_local_terminal_boundary(&app, &headers) {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers, connect_info) {
         return resp;
     }
 
@@ -7801,6 +8022,7 @@ mod compatibility_tests {
                             Request::builder()
                                 .method("POST")
                                 .uri("/api/terminal/sessions")
+                                .header("host", "127.0.0.1:19701")
                                 .header("authorization", format!("Bearer {}", app.token))
                                 .header("content-type", "application/json")
                                 .body(Body::from(
@@ -7835,6 +8057,7 @@ mod compatibility_tests {
                             Request::builder()
                                 .method("POST")
                                 .uri("/api/terminal/sessions")
+                                .header("host", "127.0.0.1:19701")
                                 .header("authorization", format!("Bearer {}", app.token))
                                 .header("content-type", "application/json")
                                 .body(Body::from(
@@ -7898,6 +8121,7 @@ mod compatibility_tests {
                             Request::builder()
                                 .method("POST")
                                 .uri(format!("/api/terminal/sessions/{sid}/ticket"))
+                                .header("host", "127.0.0.1:19701")
                                 .header("authorization", format!("Bearer {}", app.token))
                                 .body(Body::empty())
                                 .unwrap(),
@@ -7915,7 +8139,11 @@ mod compatibility_tests {
                     let addr = listener.local_addr().unwrap();
                     let srv_router = r.clone();
                     let srv = tokio::spawn(async move {
-                        let _ = axum::serve(listener, srv_router).await;
+                        let _ = axum::serve(
+                            listener,
+                            srv_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                        )
+                        .await;
                     });
 
                     let ws_url = format!("ws://{addr}/api/terminal/sessions/{sid}/ws?ticket={ticket}");
@@ -7989,6 +8217,7 @@ mod compatibility_tests {
                             Request::builder()
                                 .method("DELETE")
                                 .uri(format!("/api/terminal/sessions/{sid}"))
+                                .header("host", "127.0.0.1:19701")
                                 .header("authorization", format!("Bearer {}", app.token))
                                 .body(Body::empty())
                                 .unwrap(),
@@ -8075,6 +8304,7 @@ mod compatibility_tests {
                             Request::builder()
                                 .method("POST")
                                 .uri("/api/terminal/sessions")
+                                .header("host", "127.0.0.1:19701")
                                 .header("authorization", format!("Bearer {}", app.token))
                                 .header("content-type", "application/json")
                                 .body(Body::from(
@@ -8131,7 +8361,11 @@ mod compatibility_tests {
                     let addr = listener.local_addr().unwrap();
                     let srv_router = r.clone();
                     let srv = tokio::spawn(async move {
-                        let _ = axum::serve(listener, srv_router).await;
+                        let _ = axum::serve(
+                            listener,
+                            srv_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                        )
+                        .await;
                     });
 
                     let issue_ticket = |router: Router, token: String, session_id: String| async move {
@@ -8140,6 +8374,7 @@ mod compatibility_tests {
                                 Request::builder()
                                     .method("POST")
                                     .uri(format!("/api/terminal/sessions/{session_id}/ticket"))
+                                    .header("host", "127.0.0.1:19701")
                                     .header("authorization", format!("Bearer {token}"))
                                     .body(Body::empty())
                                     .unwrap(),
@@ -8235,6 +8470,7 @@ mod compatibility_tests {
                         .oneshot(
                             Request::builder()
                                 .uri(format!("/api/terminal/sessions/{sid}/scrollback"))
+                                .header("host", "127.0.0.1:19701")
                                 .header("authorization", format!("Bearer {}", app.token))
                                 .body(Body::empty())
                                 .unwrap(),
@@ -8263,6 +8499,7 @@ mod compatibility_tests {
                         .oneshot(
                             Request::builder()
                                 .uri("/api/terminal/sessions")
+                                .header("host", "127.0.0.1:19701")
                                 .header("authorization", format!("Bearer {}", app.token))
                                 .body(Body::empty())
                                 .unwrap(),
@@ -8300,6 +8537,7 @@ mod compatibility_tests {
                             Request::builder()
                                 .method("DELETE")
                                 .uri(format!("/api/terminal/sessions/{sid}"))
+                                .header("host", "127.0.0.1:19701")
                                 .header("authorization", format!("Bearer {}", app.token))
                                 .body(Body::empty())
                                 .unwrap(),
@@ -8338,6 +8576,7 @@ mod compatibility_tests {
                             Request::builder()
                                 .method("POST")
                                 .uri("/api/terminal/sessions")
+                                .header("host", "127.0.0.1:19701")
                                 .header("authorization", format!("Bearer {}", app.token))
                                 .header("content-type", "application/json")
                                 .body(Body::from(
@@ -8412,6 +8651,7 @@ mod compatibility_tests {
                             Request::builder()
                                 .method("POST")
                                 .uri(format!("/api/terminal/sessions/{sid}/input"))
+                                .header("host", "127.0.0.1:19701")
                                 .header("authorization", format!("Bearer {}", app.token))
                                 .header("content-type", "application/json")
                                 .body(Body::from(
@@ -8436,6 +8676,7 @@ mod compatibility_tests {
                             .oneshot(
                                 Request::builder()
                                     .uri("/api/terminal/sessions")
+                                    .header("host", "127.0.0.1:19701")
                                     .header("authorization", format!("Bearer {}", app.token))
                                     .body(Body::empty())
                                     .unwrap(),
@@ -8478,6 +8719,7 @@ mod compatibility_tests {
                             Request::builder()
                                 .method("POST")
                                 .uri(format!("/api/terminal/sessions/{sid}/input"))
+                                .header("host", "127.0.0.1:19701")
                                 .header("authorization", format!("Bearer {}", app.token))
                                 .header("content-type", "application/json")
                                 .body(Body::from(
@@ -8502,6 +8744,7 @@ mod compatibility_tests {
                             .oneshot(
                                 Request::builder()
                                     .uri("/api/terminal/sessions")
+                                    .header("host", "127.0.0.1:19701")
                                     .header("authorization", format!("Bearer {}", app.token))
                                     .body(Body::empty())
                                     .unwrap(),
@@ -8535,6 +8778,7 @@ mod compatibility_tests {
                         .oneshot(
                             Request::builder()
                                 .uri(format!("/api/terminal/sessions/{sid}/scrollback"))
+                                .header("host", "127.0.0.1:19701")
                                 .header("authorization", format!("Bearer {}", app.token))
                                 .body(Body::empty())
                                 .unwrap(),
@@ -8557,6 +8801,7 @@ mod compatibility_tests {
                             Request::builder()
                                 .method("POST")
                                 .uri(format!("/api/terminal/sessions/{sid}/ack"))
+                                .header("host", "127.0.0.1:19701")
                                 .header("authorization", format!("Bearer {}", app.token))
                                 .body(Body::empty())
                                 .unwrap(),
@@ -8578,6 +8823,7 @@ mod compatibility_tests {
                             Request::builder()
                                 .method("DELETE")
                                 .uri(format!("/api/terminal/sessions/{sid}"))
+                                .header("host", "127.0.0.1:19701")
                                 .header("authorization", format!("Bearer {}", app.token))
                                 .body(Body::empty())
                                 .unwrap(),
@@ -8941,7 +9187,10 @@ mod terminal_proxy_policy_tests {
                 .block_on(async {
                     let app = App::open_for_mode(false).await.unwrap();
                     let r = router(Arc::clone(&app));
-                    let workdir = app.data_dir_path().join("preview-fixture");
+                    let workdir = std::env::temp_dir().join(format!(
+                        "modelcat-preview-fixture-{}",
+                        uuid::Uuid::new_v4()
+                    ));
                     std::fs::create_dir_all(workdir.join("subdir")).unwrap();
                     std::fs::write(workdir.join(".hidden.txt"), "secret dotfile").unwrap();
                     std::fs::write(
@@ -9082,21 +9331,168 @@ mod terminal_proxy_policy_tests {
                     assert_eq!(shot_entry["ext"], "png");
 
                     // 3) Forbidden sensitive path guard (unit + HTTP)
+                    let data_dir = app.data_dir_path();
+                    assert!(is_forbidden_preview_path(&data_dir, &data_dir));
+                    assert!(is_forbidden_preview_path(
+                        &data_dir.join("control.token"),
+                        &data_dir
+                    ));
+                    assert!(is_forbidden_preview_path(
+                        &data_dir.join("connections.json"),
+                        &data_dir
+                    ));
+                    // Carve-out: pasted screenshots in clipboard-images/ MUST remain previewable!
+                    assert!(!is_forbidden_preview_path(
+                        &data_dir.join("clipboard-images"),
+                        &data_dir
+                    ));
+                    assert!(!is_forbidden_preview_path(
+                        &data_dir.join("clipboard-images/paste-20261213-120000-abcdef.png"),
+                        &data_dir
+                    ));
+                    // `.env` and `.env.*` blocked except explicit example templates.
+                    assert!(is_forbidden_preview_path(&workdir.join(".env"), &data_dir));
+                    assert!(is_forbidden_preview_path(
+                        &workdir.join(".env.local"),
+                        &data_dir
+                    ));
+                    assert!(is_forbidden_preview_path(
+                        &workdir.join(".env.production"),
+                        &data_dir
+                    ));
+                    assert!(!is_forbidden_preview_path(
+                        &workdir.join(".env.example"),
+                        &data_dir
+                    ));
+                    assert!(!is_forbidden_preview_path(
+                        &workdir.join(".env.sample"),
+                        &data_dir
+                    ));
+                    assert!(!is_forbidden_preview_path(
+                        &workdir.join(".env.template"),
+                        &data_dir
+                    ));
                     if let Some(home) = preview_home_dir() {
-                        assert!(is_forbidden_preview_path(&home.join(".ssh")));
-                        assert!(is_forbidden_preview_path(&home.join(".ssh/id_ed25519")));
-                        assert!(is_forbidden_preview_path(&home.join(".gnupg/secring.gpg")));
-                        assert!(is_forbidden_preview_path(&home.join(".aws/credentials")));
+                        assert!(is_forbidden_preview_path(&home.join(".ssh"), &data_dir));
                         assert!(is_forbidden_preview_path(
-                            &home.join("Library/Keychains/login.keychain-db")
+                            &home.join(".ssh/id_ed25519"),
+                            &data_dir
+                        ));
+                        assert!(is_forbidden_preview_path(
+                            &home.join(".gnupg/secring.gpg"),
+                            &data_dir
+                        ));
+                        assert!(is_forbidden_preview_path(
+                            &home.join(".aws/credentials"),
+                            &data_dir
+                        ));
+                        assert!(is_forbidden_preview_path(
+                            &home.join("Library/Keychains/login.keychain-db"),
+                            &data_dir
+                        ));
+                        assert!(is_forbidden_preview_path(&home.join(".kube/config"), &data_dir));
+                        assert!(is_forbidden_preview_path(
+                            &home.join(".codex/auth.json"),
+                            &data_dir
+                        ));
+                        assert!(is_forbidden_preview_path(
+                            &home.join(".claude/.credentials.json"),
+                            &data_dir
+                        ));
+                        assert!(is_forbidden_preview_path(&home.join(".claude.json"), &data_dir));
+                        assert!(is_forbidden_preview_path(&home.join(".netrc"), &data_dir));
+                        assert!(is_forbidden_preview_path(
+                            &home.join(".git-credentials"),
+                            &data_dir
+                        ));
+                        assert!(is_forbidden_preview_path(
+                            &home.join(".docker/config.json"),
+                            &data_dir
+                        ));
+                        assert!(is_forbidden_preview_path(&home.join(".config/gh/hosts.yml"), &data_dir));
+                        assert!(is_forbidden_preview_path(&home.join(".npmrc"), &data_dir));
+                        assert!(is_forbidden_preview_path(
+                            &home.join(".cargo/credentials.toml"),
+                            &data_dir
+                        ));
+                        assert!(is_forbidden_preview_path(
+                            &home.join("Library/Application Support/Google/Chrome/Default/Cookies"),
+                            &data_dir
+                        ));
+                        assert!(is_forbidden_preview_path(
+                            &home.join("Library/Application Support/ai.opendot.modelcat.experiment/control.token"),
+                            &data_dir
                         ));
                     }
-                    assert!(is_forbidden_preview_path(std::path::Path::new(
-                        "/etc/sudoers"
-                    )));
-                    assert!(is_forbidden_preview_path(std::path::Path::new(
-                        "/private/etc/sudoers"
-                    )));
+                    assert!(is_forbidden_preview_path(
+                        std::path::Path::new("/etc/sudoers"),
+                        &data_dir
+                    ));
+                    assert!(is_forbidden_preview_path(
+                        std::path::Path::new("/private/etc/sudoers"),
+                        &data_dir
+                    ));
+
+                    // Verify O_NOFOLLOW helper rejects symlinks directly to prevent TOCTOU swaps.
+                    #[cfg(unix)]
+                    {
+                        let sym_path = workdir.join("nofollow-check-link.md");
+                        let _ = std::fs::remove_file(&sym_path);
+                        std::os::unix::fs::symlink(workdir.join("notes.md"), &sym_path).unwrap();
+                        let err = open_regular_preview_file_nofollow(&sym_path)
+                            .expect_err("O_NOFOLLOW must reject symlink");
+                        assert_eq!(err.0, StatusCode::FORBIDDEN);
+                        let _ = std::fs::remove_file(&sym_path);
+                    }
+
+                    // Verify missing Host and non-loopback ConnectInfo are rejected with 403.
+                    let missing_host_resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri("/api/terminal/sessions")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(missing_host_resp.status(), StatusCode::FORBIDDEN);
+
+                    let non_loopback_peer: std::net::SocketAddr =
+                        "192.168.1.50:54321".parse().unwrap();
+                    for (method, uri, body_bytes) in [
+                        ("GET", "/api/terminal/sessions", Vec::new()),
+                        (
+                            "POST",
+                            "/api/terminal/sessions/nonexistent/input",
+                            br#"{"data":"hi"}"#.to_vec(),
+                        ),
+                        ("POST", "/api/terminal/sessions/nonexistent/ack", Vec::new()),
+                        ("GET", "/api/terminal/sessions/nonexistent/ws", Vec::new()),
+                        (
+                            "GET",
+                            "/api/terminal/file-content?path=notes.md",
+                            Vec::new(),
+                        ),
+                    ] {
+                        let mut req = Request::builder()
+                            .method(method)
+                            .uri(uri)
+                            .header("host", "127.0.0.1:19701")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .header("content-type", "application/json")
+                            .body(Body::from(body_bytes))
+                            .unwrap();
+                        req.extensions_mut()
+                            .insert(axum::extract::ConnectInfo(non_loopback_peer));
+                        let resp = r.clone().oneshot(req).await.unwrap();
+                        assert_eq!(
+                            resp.status(),
+                            StatusCode::FORBIDDEN,
+                            "non-loopback ConnectInfo must be rejected on {method} {uri}"
+                        );
+                    }
 
                     #[cfg(unix)]
                     if escape_target.is_some() {
@@ -9502,7 +9898,133 @@ mod terminal_proxy_policy_tests {
                         .await
                         .unwrap();
                     assert_eq!(raw_too_big_paste.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+                    // 12) Verify pasted clipboard-image IS previewable via /api/terminal/file-content,
+                    //     while ModelCat's own data_dir secrets and project .env files return 403.
+                    let pasted_enc = percent_encode_header_value(raw_saved_path);
+                    let pasted_preview = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri(format!("/api/terminal/file-content?path={pasted_enc}"))
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(pasted_preview.status(), StatusCode::OK);
+
+                    let token_path = app.data_dir_path().join("control.token");
+                    std::fs::write(&token_path, "secret-control-token").unwrap();
+                    let token_enc =
+                        percent_encode_header_value(&token_path.to_string_lossy());
+                    let token_preview = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri(format!("/api/terminal/file-content?path={token_enc}"))
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(token_preview.status(), StatusCode::FORBIDDEN);
+
+                    std::fs::write(workdir.join(".env"), "API_SECRET=topsecret\n").unwrap();
+                    std::fs::write(workdir.join(".env.example"), "API_SECRET=changeme\n").unwrap();
+                    let env_preview = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri(format!(
+                                    "/api/terminal/file-content?path=.env&cwd={enc_dir}"
+                                ))
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(env_preview.status(), StatusCode::FORBIDDEN);
+
+                    let env_example_preview = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri(format!(
+                                    "/api/terminal/file-content?path=.env.example&cwd={enc_dir}"
+                                ))
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(env_example_preview.status(), StatusCode::OK);
+                    let _ = std::fs::remove_dir_all(&workdir);
                 });
         });
+    }
+
+    #[test]
+    fn prune_clipboard_images_enforces_age_count_and_size_caps() {
+        let dir = std::env::temp_dir().join(format!(
+            "modelcat-clipboard-prune-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let now = std::time::SystemTime::now();
+        // Create 5 paste files and 1 stale tmp file + 1 unrelated file.
+        for (name, size) in [
+            ("paste-20261201-000001-aa0001.png", 100usize),
+            ("paste-20261201-000002-aa0002.png", 100),
+            ("paste-20261201-000003-aa0003.png", 100),
+            ("paste-20261201-000004-aa0004.png", 100),
+            ("paste-20261201-000005-aa0005.png", 100),
+            (".tmp-paste-stale.png", 50),
+            ("unrelated.txt", 30),
+        ] {
+            std::fs::write(dir.join(name), vec![b'x'; size]).unwrap();
+        }
+
+        // Enforce max 3 files & max 250 bytes -> keeps 2 newest paste files (total 200 <= 250) + unrelated.txt.
+        // Using max_age = 0s with future `now` expires stale `.tmp-paste-stale.png` when keep_name is not it.
+        prune_clipboard_images_dir_with_limits(
+            &dir,
+            Some("paste-20261201-000005-aa0005.png"),
+            now + std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(3600),
+            3,
+            250,
+        );
+        assert!(dir.join("paste-20261201-000005-aa0005.png").exists());
+        assert!(dir.join("paste-20261201-000004-aa0004.png").exists());
+        assert!(!dir.join("paste-20261201-000001-aa0001.png").exists());
+        assert!(!dir.join("paste-20261201-000002-aa0002.png").exists());
+        assert!(!dir.join("paste-20261201-000003-aa0003.png").exists());
+        assert!(dir.join("unrelated.txt").exists());
+
+        // Age expiry prunes old paste-* and .tmp-* older than max_age, while preserving keep_name.
+        prune_clipboard_images_dir_with_limits(
+            &dir,
+            Some("paste-20261201-000005-aa0005.png"),
+            now + std::time::Duration::from_secs(8 * 24 * 3600),
+            CLIPBOARD_IMAGE_MAX_AGE,
+            64,
+            256 * 1024 * 1024,
+        );
+        assert!(dir.join("paste-20261201-000005-aa0005.png").exists());
+        assert!(!dir.join("paste-20261201-000004-aa0004.png").exists());
+        assert!(!dir.join(".tmp-paste-stale.png").exists());
+        assert!(dir.join("unrelated.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

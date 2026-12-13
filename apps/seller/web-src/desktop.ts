@@ -220,6 +220,7 @@ let bootFailed = false;
 let sshHosts: SshHostView[] = [];
 let sshAliases: string[] = [];
 let activeSshHost: ActiveSshHostState | null = null;
+let sshSwitchError: { hostId: string; hostName: string; message: string } | null = null;
 let sshBusy = false;
 let sshMenuOpen = false;
 let sshDeleteArmedId: string | null = null;
@@ -992,7 +993,21 @@ function invokeHideMainWindow(): void {
     void invoke<void>('hide_main_window').catch(() => {});
 }
 
+function closeTopOpenHostDialog(): boolean {
+    const openDialogs = Array.from(document.querySelectorAll<HTMLDialogElement>('dialog[open]'));
+    const top = openDialogs.at(-1);
+    if (!top) return false;
+    const cancelEvent = new Event('cancel', { cancelable: true });
+    if (top.dispatchEvent(cancelEvent) && top.open) {
+        top.close();
+    }
+    return true;
+}
+
 window.modelcatHandleCloseShortcut = (): void => {
+    if (closeTopOpenHostDialog()) {
+        return;
+    }
     if (
         usesGuest(page)
         && guestReady
@@ -2038,6 +2053,9 @@ async function restoreLegacyVm(): Promise<void> {
 
 async function restore(): Promise<void> {
     try {
+        if (activeSshHost === null) {
+            await invoke<SshHostsListResponse>('ssh_host_disconnect').catch(() => {});
+        }
         const target = await invoke<HostTargetView>('host_target_get');
         targetMode = target?.mode || 'local_host';
         targetInfo = target;
@@ -7209,9 +7227,11 @@ function renderSshHostUi(): void {
     const reconnectRetry = byId<HTMLButtonElement>('ssh-reconnect-retry');
     const reconnectLocal = byId<HTMLButtonElement>('ssh-reconnect-local');
     if (reconnectBar) {
-        const showReconnect = Boolean(activeSshHost && activeSshHost.disconnected);
-        reconnectBar.hidden = !showReconnect;
-        if (showReconnect && activeSshHost) {
+        const showDisconnected = Boolean(activeSshHost && activeSshHost.disconnected);
+        const showSwitchError = !showDisconnected && Boolean(sshSwitchError);
+        const showBar = showDisconnected || showSwitchError;
+        reconnectBar.hidden = !showBar;
+        if (showDisconnected && activeSshHost) {
             if (reconnectText) {
                 reconnectText.textContent = activeSshHost.error
                     ? `${activeSshHost.name}：${activeSshHost.error}`
@@ -7223,6 +7243,20 @@ function renderSshHostUi(): void {
             }
             if (reconnectLocal) {
                 reconnectLocal.disabled = sshBusy;
+                reconnectLocal.textContent = '切回本机';
+            }
+        } else if (showSwitchError && sshSwitchError) {
+            const currentLabel = activeSshHost ? activeSshHost.name : '本机';
+            if (reconnectText) {
+                reconnectText.textContent = `连接 ${sshSwitchError.hostName} 失败（已保持 ${currentLabel} 连接）：${sshSwitchError.message}`;
+            }
+            if (reconnectRetry) {
+                reconnectRetry.disabled = sshBusy;
+                reconnectRetry.textContent = sshBusy ? '正在连接…' : '重试连接';
+            }
+            if (reconnectLocal) {
+                reconnectLocal.disabled = false;
+                reconnectLocal.textContent = '关闭提示';
             }
         }
     }
@@ -7485,10 +7519,12 @@ async function connectSshHost(
 ): Promise<boolean> {
     if (sshBusy) return false;
     sshBusy = true;
+    sshSwitchError = null;
     closeSshHostMenu();
     renderSshHostUi();
     try {
         const res = await invoke<SshConnectResult>('ssh_host_connect', { id });
+        sshSwitchError = null;
         activeSshHost = {
             host_id: res.host_id,
             name: res.name,
@@ -7543,8 +7579,13 @@ async function connectSshHost(
                 disconnected: true,
                 error: msg,
             };
-        } else if (status) {
-            status.textContent = 'SSH 连接失败：' + msg;
+        } else {
+            const targetHost = sshHosts.find(h => h.id === id);
+            sshSwitchError = {
+                hostId: id,
+                hostName: targetHost?.name || targetHost?.ssh_target || '目标主机',
+                message: msg,
+            };
         }
         renderSshHostUi();
         return false;
@@ -7556,9 +7597,13 @@ async function connectSshHost(
 
 async function switchToLocalHost(): Promise<void> {
     if (sshBusy) return;
+    sshSwitchError = null;
     closeSshHostMenu();
     stopSshHealthPoll();
-    if (!activeSshHost) return;
+    if (!activeSshHost) {
+        renderSshHostUi();
+        return;
+    }
 
     sshBusy = true;
     renderSshHostUi();
@@ -7633,19 +7678,35 @@ async function switchToLocalHost(): Promise<void> {
 async function deleteSshHost(id: string): Promise<void> {
     if (sshBusy) return;
     const wasActive = activeSshHost?.host_id === id;
+    if (sshSwitchError?.hostId === id) {
+        sshSwitchError = null;
+    }
+    sshBusy = true;
+    renderSshHostUi();
+    if (sshMenuOpen) renderSshHostMenu();
+    let shouldSwitchLocal = false;
     try {
         const list = await invoke<SshHostsListResponse>('ssh_host_delete', { id });
         sshHosts = Array.isArray(list?.hosts) ? list.hosts : [];
         sshAliases = Array.isArray(list?.ssh_aliases) ? list.ssh_aliases : sshAliases;
         if (wasActive) {
             closeSshHostMenu();
-            await switchToLocalHost();
-        } else {
-            renderSshHostUi();
-            if (sshMenuOpen) renderSshHostMenu();
+            shouldSwitchLocal = true;
         }
     } catch (error) {
-        if (status) status.textContent = '删除 SSH 主机失败：' + String(error);
+        const targetHost = sshHosts.find(h => h.id === id);
+        sshSwitchError = {
+            hostId: id,
+            hostName: targetHost?.name || targetHost?.ssh_target || '目标主机',
+            message: '删除失败：' + String(error),
+        };
+    } finally {
+        sshBusy = false;
+        renderSshHostUi();
+        if (sshMenuOpen) renderSshHostMenu();
+    }
+    if (shouldSwitchLocal) {
+        await switchToLocalHost();
     }
 }
 
@@ -7698,13 +7759,20 @@ window.addEventListener('blur', () => {
 });
 
 byId('ssh-reconnect-retry')?.addEventListener('click', () => {
-    if (activeSshHost) {
+    if (activeSshHost && activeSshHost.disconnected) {
         void connectSshHost(activeSshHost.host_id);
+    } else if (sshSwitchError) {
+        void connectSshHost(sshSwitchError.hostId);
     }
 });
 
 byId('ssh-reconnect-local')?.addEventListener('click', () => {
-    void switchToLocalHost();
+    if (activeSshHost && activeSshHost.disconnected) {
+        void switchToLocalHost();
+    } else if (sshSwitchError) {
+        sshSwitchError = null;
+        renderSshHostUi();
+    }
 });
 
 byId<HTMLDialogElement>('ssh-host-dialog')?.addEventListener('cancel', event => {

@@ -780,6 +780,18 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         }
     }
 
+    function resetDetailState(): void {
+        detailAbort?.abort();
+        detailSeq += 1;
+        revokeActiveImageUrl();
+        imageZoomActual = false;
+        setDetailHeader('', '');
+        if (contentEl) contentEl.replaceChildren();
+        if (modeActionsEl) modeActionsEl.replaceChildren();
+        setMetaItems([]);
+        setViewMode('browser');
+    }
+
     function syncToggleButton(): void {
         if (!host.toggleBtn) return;
         const visible = drawerOpen && host.hasSessions() && !host.isRemoteMode();
@@ -1338,8 +1350,7 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         if (!drawerOpen) return;
         drawerOpen = false;
         browserAbort?.abort();
-        detailAbort?.abort();
-        revokeActiveImageUrl();
+        resetDetailState();
         syncDrawerVisibility(true);
         if (restoreFocus) {
             host.focusActiveTerminal();
@@ -1636,18 +1647,22 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
             if (isRemote && drawerOpen) {
                 drawerOpen = false;
                 browserAbort?.abort();
-                detailAbort?.abort();
-                revokeActiveImageUrl();
+                resetDetailState();
             }
             syncDrawerVisibility(false);
         },
         syncHasSessions(hasSessions: boolean): void {
-            if (!hasSessions && drawerOpen) {
+            if (!hasSessions) {
                 browserAbort?.abort();
-                detailAbort?.abort();
-                revokeActiveImageUrl();
+                resetDetailState();
             }
             syncDrawerVisibility(false);
+            if (hasSessions && drawerOpen && !host.isRemoteMode() && viewMode === 'browser' && !dirEntries.length) {
+                const target = followSessionCwd
+                    ? (host.getFocusedSessionCwd() || currentDir)
+                    : (currentDir || host.getFocusedSessionCwd() || '');
+                void loadDirectory(target);
+            }
         },
         onWorkspaceHide(): void {
             clearStageDropHighlight();

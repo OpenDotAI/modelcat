@@ -688,7 +688,10 @@ impl LocalHostState {
             crate::control::spawn_egress_proxy_warmup(app.clone(), "desktop_startup");
         let router = crate::control::router(app.clone());
         let handle = tokio::spawn(async move {
-            let result = axum::serve(listener, router)
+            let result = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
                 .with_graceful_shutdown(async move {
                     draining.shutdown_requested.notified().await;
                     let _ = tokio::time::timeout(Duration::from_millis(1500), draining.drain()).await;

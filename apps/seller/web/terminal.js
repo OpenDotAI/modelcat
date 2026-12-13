@@ -633,6 +633,17 @@
         activeImageObjectUrl = null;
       }
     }
+    function resetDetailState() {
+      detailAbort?.abort();
+      detailSeq += 1;
+      revokeActiveImageUrl();
+      imageZoomActual = false;
+      setDetailHeader("", "");
+      if (contentEl) contentEl.replaceChildren();
+      if (modeActionsEl) modeActionsEl.replaceChildren();
+      setMetaItems([]);
+      setViewMode("browser");
+    }
     function syncToggleButton() {
       if (!host.toggleBtn) return;
       const visible = drawerOpen && host.hasSessions() && !host.isRemoteMode();
@@ -1122,8 +1133,7 @@
       if (!drawerOpen) return;
       drawerOpen = false;
       browserAbort?.abort();
-      detailAbort?.abort();
-      revokeActiveImageUrl();
+      resetDetailState();
       syncDrawerVisibility(true);
       if (restoreFocus) {
         host.focusActiveTerminal();
@@ -1378,18 +1388,20 @@
         if (isRemote && drawerOpen) {
           drawerOpen = false;
           browserAbort?.abort();
-          detailAbort?.abort();
-          revokeActiveImageUrl();
+          resetDetailState();
         }
         syncDrawerVisibility(false);
       },
       syncHasSessions(hasSessions) {
-        if (!hasSessions && drawerOpen) {
+        if (!hasSessions) {
           browserAbort?.abort();
-          detailAbort?.abort();
-          revokeActiveImageUrl();
+          resetDetailState();
         }
         syncDrawerVisibility(false);
+        if (hasSessions && drawerOpen && !host.isRemoteMode() && viewMode === "browser" && !dirEntries.length) {
+          const target = followSessionCwd ? host.getFocusedSessionCwd() || currentDir : currentDir || host.getFocusedSessionCwd() || "";
+          void loadDirectory(target);
+        }
       },
       onWorkspaceHide() {
         clearStageDropHighlight();
@@ -1569,7 +1581,9 @@
     const MIN_PANE_HEIGHT_PX = 100;
     const MIN_COL_WEIGHT = 0.14;
     const MIN_ROW_WEIGHT = 0.15;
+    const TERM_SLOT_DRAG_MIME = "application/x-modelcat-term-slot";
     const CLOSE_SHORTCUT_DEDUP_MS = 150;
+    let qlDirPicking = false;
     let api = null;
     let notify = () => {
     };
@@ -2424,13 +2438,7 @@
                 ev.stopPropagation();
                 return false;
               }
-              if (jumpPaletteOpen) {
-                ev.preventDefault();
-                ev.stopPropagation();
-                closeJumpPalette(true);
-                return false;
-              }
-              if (closeFocusedSession()) {
+              if (closeTopOpenGuestDialog() || closeTransientOverlay() || closeFocusedSession()) {
                 ev.preventDefault();
                 ev.stopPropagation();
               }
@@ -3063,7 +3071,7 @@
         if (ev.dataTransfer) {
           ev.dataTransfer.effectAllowed = "move";
           try {
-            ev.dataTransfer.setData("text/plain", String(index));
+            ev.dataTransfer.setData(TERM_SLOT_DRAG_MIME, String(index));
           } catch {
           }
         }
@@ -3076,7 +3084,9 @@
         }
       });
       slotEl.addEventListener("dragover", (ev) => {
-        if (draggingSlotIndex === null || draggingSlotIndex === index) return;
+        const types = Array.from(ev.dataTransfer?.types || []);
+        const isSlotDrag = draggingSlotIndex !== null || types.includes(TERM_SLOT_DRAG_MIME);
+        if (!isSlotDrag || draggingSlotIndex === index) return;
         ev.preventDefault();
         if (ev.dataTransfer) ev.dataTransfer.dropEffect = "move";
         slotEl.dataset.dragOver = "true";
@@ -3087,12 +3097,19 @@
         }
       });
       slotEl.addEventListener("drop", (ev) => {
+        const dt = ev.dataTransfer;
+        const types = Array.from(dt?.types || []);
+        const hasSlotMime = types.includes(TERM_SLOT_DRAG_MIME);
+        if (draggingSlotIndex === null && !hasSlotMime) {
+          return;
+        }
         ev.preventDefault();
         let sourceIdx = draggingSlotIndex;
-        if (sourceIdx === null && ev.dataTransfer) {
-          const raw = ev.dataTransfer.getData("text/plain");
-          const parsed = Number.parseInt(raw, 10);
-          if (Number.isFinite(parsed)) sourceIdx = parsed;
+        if (sourceIdx === null && dt) {
+          const raw = dt.getData(TERM_SLOT_DRAG_MIME).trim();
+          if (/^\d+$/.test(raw)) {
+            sourceIdx = Number.parseInt(raw, 10);
+          }
         }
         draggingSlotIndex = null;
         for (const node of slotNodes) {
@@ -4199,7 +4216,7 @@
       }
       if (qlChooseDirBtn) {
         qlChooseDirBtn.hidden = !state.canPickDir;
-        qlChooseDirBtn.disabled = state.launching;
+        qlChooseDirBtn.disabled = state.launching || qlDirPicking;
       }
       renderQlRecentDirs(state);
       if (qlModelTrigger && qlModelNameEl && qlModelSourceEl) {
@@ -4450,7 +4467,15 @@
       }
     });
     qlChooseDirBtn?.addEventListener("click", () => {
-      void window.modelcatLauncher?.pickQuickLaunchDir?.();
+      if (qlDirPicking || !qlChooseDirBtn) return;
+      qlDirPicking = true;
+      qlChooseDirBtn.disabled = true;
+      void Promise.resolve(window.modelcatLauncher?.pickQuickLaunchDir?.()).catch(() => null).finally(() => {
+        qlDirPicking = false;
+        if (qlChooseDirBtn) {
+          qlChooseDirBtn.disabled = Boolean(qlLastState?.launching);
+        }
+      });
     });
     qlProxyToggle?.addEventListener("change", () => {
       window.modelcatLauncher?.setQuickLaunchEmbeddedProxy?.(Boolean(qlProxyToggle.checked));
@@ -4982,24 +5007,15 @@
           return;
         }
       }
-      if (jumpPaletteOpen && !ev.defaultPrevented && ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && lowerKey === "w") {
-        ev.preventDefault();
-        ev.stopPropagation();
-        if (!ev.repeat) {
-          lastCloseShortcutAt = performance.now();
-          closeJumpPalette(true);
-        }
-        return;
-      }
-      if (isPageVisible && !ev.defaultPrevented && ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && lowerKey === "w") {
+      if (!ev.defaultPrevented && ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && lowerKey === "w") {
         if (ev.repeat) {
-          if (quickLaunchOpen || sessionsOrder.length > 0) {
+          if (document.querySelector("dialog[open]") || jumpPaletteOpen || quickLaunchOpen || isPageVisible && sessionsOrder.length > 0) {
             ev.preventDefault();
             ev.stopPropagation();
           }
           return;
         }
-        if (closeFocusedSession()) {
+        if (closeTopOpenGuestDialog() || closeTransientOverlay() || closeFocusedSession()) {
           ev.preventDefault();
           ev.stopPropagation();
         }
@@ -5233,28 +5249,44 @@
     function attachSession(session, targetSlotIndex) {
       attachSessionIntoSlot(session, typeof targetSlotIndex === "number" ? targetSlotIndex : void 0);
     }
+    function closeTopOpenGuestDialog() {
+      const openDialogs = Array.from(document.querySelectorAll("dialog[open]"));
+      const top = openDialogs.at(-1);
+      if (!top) return false;
+      const cancelEv = new Event("cancel", { cancelable: true });
+      if (top.dispatchEvent(cancelEv) && top.open) {
+        top.close();
+      }
+      lastCloseShortcutAt = performance.now();
+      return true;
+    }
     function closeTransientOverlay() {
+      const now = performance.now();
       if (jumpPaletteOpen) {
-        lastCloseShortcutAt = performance.now();
+        if (now - lastCloseShortcutAt < CLOSE_SHORTCUT_DEDUP_MS) return true;
+        lastCloseShortcutAt = now;
         closeJumpPalette(true);
+        return true;
+      }
+      if (quickLaunchOpen) {
+        if (now - lastCloseShortcutAt < CLOSE_SHORTCUT_DEDUP_MS) return true;
+        lastCloseShortcutAt = now;
+        if (isQlModelPickerOpen()) {
+          closeQlModelPicker(true);
+        } else {
+          closeQuickLaunch(true);
+        }
         return true;
       }
       return false;
     }
     function closeFocusedSession() {
-      if (jumpPaletteOpen) {
-        lastCloseShortcutAt = performance.now();
-        closeJumpPalette(true);
+      if (closeTransientOverlay()) {
         return true;
       }
       if (!isPageVisible) return false;
       const now = performance.now();
       if (now - lastCloseShortcutAt < CLOSE_SHORTCUT_DEDUP_MS) {
-        return true;
-      }
-      if (quickLaunchOpen) {
-        lastCloseShortcutAt = now;
-        closeQuickLaunch(true);
         return true;
       }
       if (sessionsOrder.length === 0) {

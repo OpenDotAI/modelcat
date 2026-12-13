@@ -157,6 +157,7 @@
   var sshHosts = [];
   var sshAliases = [];
   var activeSshHost = null;
+  var sshSwitchError = null;
   var sshBusy = false;
   var sshMenuOpen = false;
   var sshDeleteArmedId = null;
@@ -809,7 +810,20 @@
     void invoke("hide_main_window").catch(() => {
     });
   }
+  function closeTopOpenHostDialog() {
+    const openDialogs = Array.from(document.querySelectorAll("dialog[open]"));
+    const top = openDialogs.at(-1);
+    if (!top) return false;
+    const cancelEvent = new Event("cancel", { cancelable: true });
+    if (top.dispatchEvent(cancelEvent) && top.open) {
+      top.close();
+    }
+    return true;
+  }
   window.modelcatHandleCloseShortcut = () => {
+    if (closeTopOpenHostDialog()) {
+      return;
+    }
     if (usesGuest(page) && guestReady && guest?.contentWindow && guestOrigin) {
       clearPendingCloseShortcut();
       const requestId = ++closeShortcutSeq;
@@ -1789,6 +1803,10 @@
   }
   async function restore() {
     try {
+      if (activeSshHost === null) {
+        await invoke("ssh_host_disconnect").catch(() => {
+        });
+      }
       const target = await invoke("host_target_get");
       targetMode = target?.mode || "local_host";
       targetInfo = target;
@@ -6479,9 +6497,11 @@
     const reconnectRetry = byId("ssh-reconnect-retry");
     const reconnectLocal = byId("ssh-reconnect-local");
     if (reconnectBar) {
-      const showReconnect = Boolean(activeSshHost && activeSshHost.disconnected);
-      reconnectBar.hidden = !showReconnect;
-      if (showReconnect && activeSshHost) {
+      const showDisconnected = Boolean(activeSshHost && activeSshHost.disconnected);
+      const showSwitchError = !showDisconnected && Boolean(sshSwitchError);
+      const showBar = showDisconnected || showSwitchError;
+      reconnectBar.hidden = !showBar;
+      if (showDisconnected && activeSshHost) {
         if (reconnectText) {
           reconnectText.textContent = activeSshHost.error ? `${activeSshHost.name}：${activeSshHost.error}` : `SSH 隧道已断开（${activeSshHost.name}）`;
         }
@@ -6491,6 +6511,20 @@
         }
         if (reconnectLocal) {
           reconnectLocal.disabled = sshBusy;
+          reconnectLocal.textContent = "切回本机";
+        }
+      } else if (showSwitchError && sshSwitchError) {
+        const currentLabel = activeSshHost ? activeSshHost.name : "本机";
+        if (reconnectText) {
+          reconnectText.textContent = `连接 ${sshSwitchError.hostName} 失败（已保持 ${currentLabel} 连接）：${sshSwitchError.message}`;
+        }
+        if (reconnectRetry) {
+          reconnectRetry.disabled = sshBusy;
+          reconnectRetry.textContent = sshBusy ? "正在连接…" : "重试连接";
+        }
+        if (reconnectLocal) {
+          reconnectLocal.disabled = false;
+          reconnectLocal.textContent = "关闭提示";
         }
       }
     }
@@ -6724,10 +6758,12 @@
   async function connectSshHost(id, opts = {}) {
     if (sshBusy) return false;
     sshBusy = true;
+    sshSwitchError = null;
     closeSshHostMenu();
     renderSshHostUi();
     try {
       const res = await invoke("ssh_host_connect", { id });
+      sshSwitchError = null;
       activeSshHost = {
         host_id: res.host_id,
         name: res.name,
@@ -6781,8 +6817,13 @@
           disconnected: true,
           error: msg
         };
-      } else if (status) {
-        status.textContent = "SSH 连接失败：" + msg;
+      } else {
+        const targetHost = sshHosts.find((h) => h.id === id);
+        sshSwitchError = {
+          hostId: id,
+          hostName: targetHost?.name || targetHost?.ssh_target || "目标主机",
+          message: msg
+        };
       }
       renderSshHostUi();
       return false;
@@ -6793,9 +6834,13 @@
   }
   async function switchToLocalHost() {
     if (sshBusy) return;
+    sshSwitchError = null;
     closeSshHostMenu();
     stopSshHealthPoll();
-    if (!activeSshHost) return;
+    if (!activeSshHost) {
+      renderSshHostUi();
+      return;
+    }
     sshBusy = true;
     renderSshHostUi();
     try {
@@ -6866,19 +6911,35 @@
   async function deleteSshHost(id) {
     if (sshBusy) return;
     const wasActive = activeSshHost?.host_id === id;
+    if (sshSwitchError?.hostId === id) {
+      sshSwitchError = null;
+    }
+    sshBusy = true;
+    renderSshHostUi();
+    if (sshMenuOpen) renderSshHostMenu();
+    let shouldSwitchLocal = false;
     try {
       const list = await invoke("ssh_host_delete", { id });
       sshHosts = Array.isArray(list?.hosts) ? list.hosts : [];
       sshAliases = Array.isArray(list?.ssh_aliases) ? list.ssh_aliases : sshAliases;
       if (wasActive) {
         closeSshHostMenu();
-        await switchToLocalHost();
-      } else {
-        renderSshHostUi();
-        if (sshMenuOpen) renderSshHostMenu();
+        shouldSwitchLocal = true;
       }
     } catch (error) {
-      if (status) status.textContent = "删除 SSH 主机失败：" + String(error);
+      const targetHost = sshHosts.find((h) => h.id === id);
+      sshSwitchError = {
+        hostId: id,
+        hostName: targetHost?.name || targetHost?.ssh_target || "目标主机",
+        message: "删除失败：" + String(error)
+      };
+    } finally {
+      sshBusy = false;
+      renderSshHostUi();
+      if (sshMenuOpen) renderSshHostMenu();
+    }
+    if (shouldSwitchLocal) {
+      await switchToLocalHost();
     }
   }
   byId("sidebar-host-switcher")?.addEventListener("click", (event) => {
@@ -6921,12 +6982,19 @@
     if (sshMenuOpen) closeSshHostMenu(false);
   });
   byId("ssh-reconnect-retry")?.addEventListener("click", () => {
-    if (activeSshHost) {
+    if (activeSshHost && activeSshHost.disconnected) {
       void connectSshHost(activeSshHost.host_id);
+    } else if (sshSwitchError) {
+      void connectSshHost(sshSwitchError.hostId);
     }
   });
   byId("ssh-reconnect-local")?.addEventListener("click", () => {
-    void switchToLocalHost();
+    if (activeSshHost && activeSshHost.disconnected) {
+      void switchToLocalHost();
+    } else if (sshSwitchError) {
+      sshSwitchError = null;
+      renderSshHostUi();
+    }
   });
   byId("ssh-host-dialog")?.addEventListener("cancel", (event) => {
     if (sshBusy) event.preventDefault();

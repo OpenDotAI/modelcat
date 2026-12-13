@@ -2127,22 +2127,30 @@ pub fn is_loopback_request_headers(headers: &axum::http::HeaderMap) -> bool {
     if headers.contains_key("x-forwarded-for") || headers.contains_key("forwarded") {
         return false;
     }
-    if let Some(host_val) = headers.get("host") {
-        let Ok(raw_host) = host_val.to_str() else {
-            return false;
-        };
-        let trimmed = raw_host.trim();
-        if trimmed.is_empty() {
-            return false;
-        }
-        let Ok(url) = reqwest::Url::parse(&format!("http://{trimmed}/")) else {
-            return false;
-        };
-        if !matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")) {
-            return false;
-        }
+    let mut host_vals = headers.get_all("host").iter();
+    let Some(host_val) = host_vals.next() else {
+        return false;
+    };
+    if host_vals.next().is_some() {
+        return false;
     }
-    true
+    let Ok(raw_host) = host_val.to_str() else {
+        return false;
+    };
+    let trimmed = raw_host.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(&format!("http://{trimmed}/")) else {
+        return false;
+    };
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    if !matches!(url.path(), "" | "/") || url.query().is_some() || url.fragment().is_some() {
+        return false;
+    }
+    matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
 }
 
 /// Strictly validate `Origin` header for terminal WebSocket upgrades to prevent
@@ -2548,10 +2556,26 @@ mod tests {
             Some("127.0.0.1:19701")
         ));
 
-        // Loopback Host header enforcement.
+        // Loopback Host header enforcement (required, single, strictly loopback).
+        let h_missing = axum::http::HeaderMap::new();
+        assert!(!is_loopback_request_headers(&h_missing));
+
         let mut h_ok = axum::http::HeaderMap::new();
         h_ok.insert("host", "127.0.0.1:19701".parse().unwrap());
         assert!(is_loopback_request_headers(&h_ok));
+
+        let mut h_ipv6 = axum::http::HeaderMap::new();
+        h_ipv6.insert("host", "[::1]:19701".parse().unwrap());
+        assert!(is_loopback_request_headers(&h_ipv6));
+
+        let mut h_localhost = axum::http::HeaderMap::new();
+        h_localhost.insert("host", "localhost".parse().unwrap());
+        assert!(is_loopback_request_headers(&h_localhost));
+
+        let mut h_dup = axum::http::HeaderMap::new();
+        h_dup.append("host", "127.0.0.1:19701".parse().unwrap());
+        h_dup.append("host", "evil.example.com".parse().unwrap());
+        assert!(!is_loopback_request_headers(&h_dup));
 
         let mut h_remote = axum::http::HeaderMap::new();
         h_remote.insert("host", "vps.example.com:19701".parse().unwrap());

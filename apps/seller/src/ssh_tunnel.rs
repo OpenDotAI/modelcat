@@ -443,15 +443,63 @@ done
 if [ -z "$FOUND_PORT" ] && [ -n "$HINT" ] && ! command -v curl >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
   FOUND_PORT="$HINT"
 fi
+dir_matches_port() {{
+  _d="$1"
+  _target="$2"
+  if [ -r "$_d/control.port" ]; then
+    _p=$(tr -cd "0-9" < "$_d/control.port" 2>/dev/null)
+    [ "$_p" = "$_target" ] && return 0
+  fi
+  if [ -r "$_d/target-mode.json" ]; then
+    _p=$(sed -n "s/.*\"bind\"[[:space:]]*:[[:space:]]*\"[^:\"]*:\([0-9][0-9]*\)\".*/\1/p" "$_d/target-mode.json" 2>/dev/null | head -n 1)
+    [ "$_p" = "$_target" ] && return 0
+  fi
+  return 1
+}}
+verify_token() {{
+  _port="$1"
+  _tok="$2"
+  [ -n "$_port" ] && [ -n "$_tok" ] || return 1
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS --noproxy "*" --max-time 2 -H "Authorization: Bearer $_tok" "http://127.0.0.1:$_port/api/status" >/dev/null 2>&1
+    return $?
+  elif command -v python3 >/dev/null 2>&1; then
+    _MC_PORT="$_port" _MC_TOK="$_tok" python3 -c "import os, urllib.request; req = urllib.request.Request(\"http://127.0.0.1:%s/api/status\" % os.environ[\"_MC_PORT\"], headers={{\"Authorization\": \"Bearer \" + os.environ[\"_MC_TOK\"]}}); urllib.request.urlopen(req, timeout=2).read()" >/dev/null 2>&1
+    return $?
+  fi
+  return 2
+}}
 FOUND_TOKEN=""
-if [ "$NEED_TOKEN" = "1" ]; then
-  for d in "$CHANNEL_NODE_DATA" "$MODELCAT_DATA" "$HOME/.channel-node" "$HOME/.modelcat" "$HOME/Library/Application Support/ai.opendot.modelcat.experiment" "$HOME/Library/Application Support/ModelCat" "$HOME/Library/Application Support/com.modelcat.desktop" "$HOME/.local/share/modelcat"; do
+if [ "$NEED_TOKEN" = "1" ] && [ -n "$FOUND_PORT" ]; then
+  for d in "$CHANNEL_NODE_DATA" "$MODELCAT_DATA" "$HOME/.channel-node" "$HOME/.modelcat" "$HOME/Library/Application Support/ai.opendot.modelcat.experiment" "$HOME/Library/Application Support/ModelCat" "$HOME/Library/Application Support/com.modelcat.desktop" "$HOME/.config/ai.opendot.modelcat.experiment" "$HOME/.local/share/modelcat"; do
     [ -n "$d" ] || continue
+    dir_matches_port "$d" "$FOUND_PORT" || continue
     if [ -r "$d/control.token" ]; then
       t=$(tr -d "\r\n" < "$d/control.token" 2>/dev/null)
-      if [ -n "$t" ]; then FOUND_TOKEN="$t"; break; fi
+      [ -n "$t" ] || continue
+      verify_token "$FOUND_PORT" "$t"
+      rc=$?
+      if [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ]; then
+        FOUND_TOKEN="$t"
+        break
+      fi
     fi
   done
+  if [ -z "$FOUND_TOKEN" ]; then
+    for d in "$CHANNEL_NODE_DATA" "$MODELCAT_DATA" "$HOME/.channel-node" "$HOME/.modelcat" "$HOME/Library/Application Support/ai.opendot.modelcat.experiment" "$HOME/Library/Application Support/ModelCat" "$HOME/Library/Application Support/com.modelcat.desktop" "$HOME/.config/ai.opendot.modelcat.experiment" "$HOME/.local/share/modelcat"; do
+      [ -n "$d" ] || continue
+      if [ -r "$d/control.token" ]; then
+        t=$(tr -d "\r\n" < "$d/control.token" 2>/dev/null)
+        [ -n "$t" ] || continue
+        verify_token "$FOUND_PORT" "$t"
+        rc=$?
+        if [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ]; then
+          FOUND_TOKEN="$t"
+          break
+        fi
+      fi
+    done
+  fi
 fi
 printf "MODELCAT_PORT=%s\nMODELCAT_TOKEN=%s\n" "$FOUND_PORT" "$FOUND_TOKEN"
 '"#
@@ -577,7 +625,7 @@ pub async fn probe_remote_modelcat(
         Some(tok) if !tok.is_empty() => tok,
         _ => {
             bail!(
-                "SSH 已连通 {target}（端口 {port}），但未在远端读取到 control.token。请在高级选项中手动填写远端管理密钥"
+                "SSH 已连通 {target}（端口 {port}），但未在远端读取到有效的管理密钥。请在高级选项中手动填写远端管理密钥"
             );
         }
     };
@@ -740,6 +788,33 @@ impl SshHostStore {
 
     pub fn get(&self, id: &str) -> Option<SshHostProfile> {
         self.load().into_iter().find(|h| h.id == id)
+    }
+}
+
+struct ChildKillGuard {
+    child: Option<Child>,
+}
+
+impl ChildKillGuard {
+    fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn as_mut(&mut self) -> Option<&mut Child> {
+        self.child.as_mut()
+    }
+
+    fn take(&mut self) -> Option<Child> {
+        self.child.take()
+    }
+}
+
+impl Drop for ChildKillGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -1054,8 +1129,19 @@ impl SshTunnelManager {
     }
 
     async fn connect_profile_locked(&self, profile: &SshHostProfile) -> Result<SshConnectResult> {
-        // Always terminate any previously active tunnel cleanly first.
-        self.disconnect_sync();
+        // Only clear an already-dead tunnel for the same host before probing so its deterministic
+        // local port can be reclaimed; never disconnect a live Host A before Host B is healthy.
+        {
+            let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.as_mut() {
+                if existing.host_id == profile.id && !existing.poll_liveness() {
+                    if let Some(mut dead) = guard.take() {
+                        dead.kill_and_reap();
+                    }
+                    self.set_allowed_origin(None);
+                }
+            }
+        }
 
         let probe = probe_remote_modelcat(
             &profile.ssh_target,
@@ -1073,7 +1159,7 @@ impl SshTunnelManager {
             local_port,
             probe.port,
         )?;
-        let mut child = Command::new(ssh_binary())
+        let child = Command::new(ssh_binary())
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1081,14 +1167,17 @@ impl SshTunnelManager {
             .spawn()
             .with_context(|| format!("无法启动 SSH 隧道进程（{}）", ssh_binary()))?;
 
-        let stderr_buf = spawn_stderr_drain(child.stderr.take());
+        // RAII guard ensures early `?` returns, auth failures, or cancelled futures can never
+        // leak an orphan `ssh -N -T -L` child process.
+        let mut child_guard = ChildKillGuard::new(child);
+        let stderr_buf = spawn_stderr_drain(child_guard.as_mut().and_then(|c| c.stderr.take()));
         let origin = format!("http://127.0.0.1:{local_port}");
         let http = loopback_http_client(Duration::from_secs(1))?;
         let deadline = Instant::now() + TUNNEL_READY_TIMEOUT;
         let mut healthy = false;
 
         while Instant::now() < deadline {
-            if let Ok(Some(exit_status)) = child.try_wait() {
+            if let Some(Ok(Some(exit_status))) = child_guard.as_mut().map(Child::try_wait) {
                 // Give stderr reader a brief moment to finish draining the closed pipe.
                 tokio::time::sleep(Duration::from_millis(30)).await;
                 let stderr_text = stderr_buf
@@ -1114,8 +1203,6 @@ impl SshTunnelManager {
         }
 
         if !healthy {
-            let _ = child.kill();
-            let _ = child.wait();
             let stderr_text = stderr_buf
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1144,28 +1231,25 @@ impl SshTunnelManager {
                 if resp.status() == reqwest::StatusCode::UNAUTHORIZED
                     || resp.status() == reqwest::StatusCode::FORBIDDEN =>
             {
-                let _ = child.kill();
-                let _ = child.wait();
                 bail!(
                     "远端管理密钥无效，请检查高级选项中的远端管理密钥或留空自动读取"
                 );
             }
             Ok(resp) if !resp.status().is_success() => {
                 let status_code = resp.status().as_u16();
-                let _ = child.kill();
-                let _ = child.wait();
                 bail!("远端 ModelCat 返回异常状态（HTTP {status_code}）");
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
                 bail!("无法通过 SSH 隧道验证远端 ModelCat 状态，请重试");
             }
             Ok(_) => {}
         }
 
-        self.set_allowed_origin(Some(origin.clone()));
-        *self.active.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveTunnel {
+        // Host B is healthy and authenticated — atomically swap in Host B and reap any previous tunnel.
+        let child = child_guard
+            .take()
+            .ok_or_else(|| anyhow!("SSH 隧道进程状态异常"))?;
+        let new_tunnel = ActiveTunnel {
             host_id: profile.id.clone(),
             ssh_target: profile.ssh_target.clone(),
             local_port,
@@ -1175,7 +1259,16 @@ impl SshTunnelManager {
             stderr_buf,
             disconnected: false,
             last_error: None,
-        });
+        };
+        let old_tunnel = self
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(new_tunnel);
+        self.set_allowed_origin(Some(origin.clone()));
+        if let Some(mut previous) = old_tunnel {
+            previous.kill_and_reap();
+        }
 
         Ok(SshConnectResult {
             host_id: profile.id.clone(),
@@ -1362,35 +1455,70 @@ Host -badflag "gpu-box" # inline comment
         use std::io::Write;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        let expected_token = "probe-secret-token-xyz";
         let server = std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut req = [0u8; 512];
-                let _ = stream.read(&mut req);
-                let body = r#"{"ok":true,"name":"channel-node"}"#;
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut req = [0u8; 2048];
+                let n = stream.read(&mut req).unwrap_or(0);
+                let text = String::from_utf8_lossy(&req[..n]);
+                let first_line = text.lines().next().unwrap_or("");
+                let (status, body) = if first_line.contains("GET /healthz ") {
+                    ("200 OK", r#"{"ok":true,"name":"channel-node"}"#)
+                } else if first_line.contains("GET /api/status ") {
+                    let authed = text
+                        .lines()
+                        .any(|line| line.eq_ignore_ascii_case(&format!("authorization: Bearer {expected_token}")));
+                    if authed {
+                        ("200 OK", r#"{"ok":true}"#)
+                    } else {
+                        ("401 Unauthorized", r#"{"error":"unauthorized"}"#)
+                    }
+                } else {
+                    ("404 Not Found", r#"{"error":"not_found"}"#)
+                };
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
                     body
                 );
                 let _ = stream.write_all(resp.as_bytes());
                 let _ = stream.flush();
+                if first_line.contains("GET /api/status ")
+                    && text
+                        .lines()
+                        .any(|line| line.eq_ignore_ascii_case(&format!("authorization: Bearer {expected_token}")))
+                {
+                    break;
+                }
             }
         });
 
-        let dir = std::env::temp_dir().join(format!("modelcat-probe-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("control.port"), format!("{port}\n")).unwrap();
-        std::fs::write(dir.join("control.token"), "probe-secret-token-xyz\n").unwrap();
+        let base = std::env::temp_dir().join(format!("modelcat-probe-{}", uuid::Uuid::new_v4()));
+        let stale_dir = base.join("stale");
+        let active_dir = base.join("active");
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        std::fs::create_dir_all(&active_dir).unwrap();
+        // Put a stale token in CHANNEL_NODE_DATA (checked first) and the valid token in MODELCAT_DATA
+        // whose control.port matches the live port.
+        std::fs::write(stale_dir.join("control.port"), "19999\n").unwrap();
+        std::fs::write(stale_dir.join("control.token"), "stale-old-token-401\n").unwrap();
+        std::fs::write(active_dir.join("control.port"), format!("{port}\n")).unwrap();
+        std::fs::write(active_dir.join("control.token"), format!("{expected_token}\n")).unwrap();
 
         let cmd_str = build_remote_probe_command(Some(port), true);
         let output = Command::new("/bin/sh")
             .arg("-c")
             .arg(&cmd_str)
-            .env("CHANNEL_NODE_DATA", &dir)
+            .env("HOME", &base)
+            .env("CHANNEL_NODE_DATA", &stale_dir)
+            .env("MODELCAT_DATA", &active_dir)
             .output()
             .unwrap();
         let _ = server.join();
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&base);
 
         assert!(
             output.status.success(),
@@ -1403,9 +1531,53 @@ Host -badflag "gpu-box" # inline comment
             "expected port {port} in stdout: {stdout}"
         );
         assert!(
-            stdout.contains("MODELCAT_TOKEN=probe-secret-token-xyz"),
-            "expected token in stdout: {stdout}"
+            stdout.contains(&format!("MODELCAT_TOKEN={expected_token}")),
+            "expected verified active token (skipping stale token) in stdout: {stdout}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_kill_guard_kills_and_reaps_on_drop_and_disarms_on_take() {
+        let child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id() as libc::pid_t;
+        {
+            let _guard = ChildKillGuard::new(child);
+            assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "child should be alive before drop");
+        }
+        // After Drop, child must be killed and reaped (ESRCH).
+        assert_ne!(
+            unsafe { libc::kill(pid, 0) },
+            0,
+            "ChildKillGuard must kill and reap child on drop"
+        );
+
+        // Disarming via take() must NOT kill the child when the guard drops.
+        let child2 = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep 2");
+        let pid2 = child2.id() as libc::pid_t;
+        let mut taken = {
+            let mut guard = ChildKillGuard::new(child2);
+            guard.take().expect("taken child")
+        };
+        assert_eq!(
+            unsafe { libc::kill(pid2, 0) },
+            0,
+            "disarmed guard must leave taken child alive"
+        );
+        let _ = taken.kill();
+        let _ = taken.wait();
     }
 
     #[test]

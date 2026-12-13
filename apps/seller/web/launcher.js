@@ -3423,7 +3423,17 @@
       }
       emitQuickLaunchChange();
     }
+    let quickLaunchDirPickInFlight = false;
     async function pickQuickLaunchDir() {
+      if (quickLaunchDirPickInFlight) return null;
+      quickLaunchDirPickInFlight = true;
+      try {
+        return await pickQuickLaunchDirInner();
+      } finally {
+        quickLaunchDirPickInFlight = false;
+      }
+    }
+    async function pickQuickLaunchDirInner() {
       if (isSshHost()) {
         if (!api) {
           quickLaunchError = "远端连接尚未就绪，请稍候重试";

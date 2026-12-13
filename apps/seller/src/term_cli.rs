@@ -1282,9 +1282,15 @@ impl StdinReaderHandle {
         }
         let wake_read_fd = fds[0];
         let wake_write_fd = fds[1];
+        for fd in [wake_read_fd, wake_write_fd] {
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            if flags >= 0 {
+                let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+            }
+        }
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
 
-        let join = std::thread::Builder::new()
+        let join = match std::thread::Builder::new()
             .name("modelcat-term-stdin".into())
             .spawn(move || {
                 let mut chunker = StdinChunker::default();
@@ -1359,7 +1365,16 @@ impl StdinReaderHandle {
                 unsafe {
                     let _ = libc::close(wake_read_fd);
                 }
-            })?;
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                unsafe {
+                    let _ = libc::close(wake_read_fd);
+                    let _ = libc::close(wake_write_fd);
+                }
+                return Err(err);
+            }
+        };
 
         Ok((
             Self {
@@ -1496,14 +1511,33 @@ async fn attach_live(
     #[cfg(unix)]
     let mut winch = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())
         .context("无法监听终端窗口尺寸变化")?;
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("无法监听 SIGTERM 信号")?;
+    #[cfg(unix)]
+    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        .context("无法监听 SIGHUP 信号")?;
 
     let outcome = loop {
         #[cfg(unix)]
         let winch_fut = winch.recv();
         #[cfg(not(unix))]
         let winch_fut = std::future::pending::<Option<()>>();
+        #[cfg(unix)]
+        let term_fut = async {
+            tokio::select! {
+                _ = sigterm.recv() => {},
+                _ = sighup.recv() => {},
+            }
+        };
+        #[cfg(not(unix))]
+        let term_fut = std::future::pending::<()>();
 
         tokio::select! {
+            _ = term_fut => {
+                let _ = ws_write.send(WsMessage::Close(None)).await;
+                break AttachOutcome::Detached;
+            }
             _ = winch_fut => {
                 if let Some((cols, rows)) = current_tty_size() {
                     let _ = ws_write
