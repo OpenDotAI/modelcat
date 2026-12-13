@@ -24,6 +24,7 @@ pub mod pricing;
 pub mod runner;
 pub mod singbox_engine;
 pub mod state;
+pub mod term_cli;
 pub mod traffic;
 mod token_usage;
 pub mod updater;

@@ -131,6 +131,12 @@ enum Action {
     },
     /// Manage model provider connections in the running workspace.
     Connections { #[command(subcommand)] action: ConnectionAction },
+    /// Manage and attach to live ModelCat terminal sessions (synced with Desktop).
+    #[command(alias = "t")]
+    Term {
+        #[command(subcommand)]
+        action: channel_node::term_cli::TermAction,
+    },
     /// Launch Antigravity CLI (agy) in a project directory pointed at local ModelCat (zero global settings mutation).
     LaunchAgy {
         #[arg(long)]
@@ -574,6 +580,12 @@ async fn main() -> Result<()> {
         Action::Connections { action } => {
             let (path, body) = action.request()?;
             print_response(&base,cli.data_dir.as_deref(), &path,body).await
+        }
+        Action::Term { action } => {
+            let (origin, token) = management_target(&base, cli.data_dir.as_deref()).with_context(
+                || "未找到本机控制令牌，请先启动 ModelCat 桌面应用或执行 modelcat start",
+            )?;
+            channel_node::term_cli::run(&origin, &token, action).await
         }
         Action::LaunchAgy {
             dir,

@@ -84,6 +84,10 @@ pub fn router(app: Arc<App>) -> Router {
             "/api/terminal/sessions/:id/ticket",
             post(terminal_sessions_ticket),
         )
+        .route(
+            "/api/terminal/sessions/:id/scrollback",
+            get(terminal_sessions_scrollback),
+        )
         .route("/api/inference/test", post(connections::trial))
         .route("/api/config", get(config).post(save_config))
         .route("/api/warmup/run", post(run_warmup))
@@ -4502,6 +4506,33 @@ async fn terminal_sessions_ticket(
     }
 }
 
+async fn terminal_sessions_scrollback(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers) {
+        return resp;
+    }
+    let Some(session) = app.embedded_terminals.get_session(&id) else {
+        return terminal_error_response(crate::embedded_terminal::TerminalError::NotFound(
+            "未找到指定的终端会话".into(),
+        ));
+    };
+    let raw = session.snapshot_scrollback();
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    (
+        [("cache-control", "no-store")],
+        Json(json!({
+            "id": session.id,
+            "session": session.summary(),
+            "bytes": raw.len(),
+            "text": text,
+        })),
+    )
+        .into_response()
+}
+
 #[derive(serde::Deserialize, Default)]
 struct TerminalWsQuery {
     ticket: Option<String>,
@@ -7243,6 +7274,272 @@ mod compatibility_tests {
                         .await
                         .unwrap();
                     assert_eq!(pref_resp.status(), StatusCode::OK);
+
+                    srv.abort();
+                });
+        });
+    }
+
+    #[test]
+    fn terminal_ws_multi_subscriber_live_sync_detach_and_scrollback() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as TWsMsg};
+        use tower::ServiceExt;
+
+        crate::testenv::with_temp_data_dir("modelcat-term-multi-sync", || {
+            let project_dir = std::path::PathBuf::from(crate::state::data_dir()).join("proj");
+            std::fs::create_dir_all(&project_dir).unwrap();
+
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let app = Arc::new(App::open().await.unwrap());
+                    let r = router(Arc::clone(&app));
+
+                    // 1) Spawn a real PTY shell session via REST API.
+                    let create_resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/api/terminal/sessions")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    json!({
+                                        "tool": "shell",
+                                        "cwd": project_dir.display().to_string(),
+                                        "proxy_enabled": false,
+                                        "cols": 100,
+                                        "rows": 30
+                                    })
+                                    .to_string(),
+                                ))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(create_resp.status(), StatusCode::CREATED);
+                    let created: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(create_resp.into_body(), 8192).await.unwrap(),
+                    )
+                    .unwrap();
+                    let sid = created["id"].as_str().unwrap().to_owned();
+
+                    // 2) Scrollback endpoint enforces Bearer auth (401) and local boundary (403).
+                    let unauth_sb = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri(format!("/api/terminal/sessions/{sid}/scrollback"))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(unauth_sb.status(), StatusCode::UNAUTHORIZED);
+
+                    let remote_sb = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri(format!("/api/terminal/sessions/{sid}/scrollback"))
+                                .header("host", "remote.example.com:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(remote_sb.status(), StatusCode::FORBIDDEN);
+
+                    // 3) Start local TCP listener and attach TWO concurrent WS clients
+                    //    (Client A = Desktop UI, Client B = `modelcat term attach`).
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    let srv_router = r.clone();
+                    let srv = tokio::spawn(async move {
+                        let _ = axum::serve(listener, srv_router).await;
+                    });
+
+                    let issue_ticket = |router: Router, token: String, session_id: String| async move {
+                        let resp = router
+                            .oneshot(
+                                Request::builder()
+                                    .method("POST")
+                                    .uri(format!("/api/terminal/sessions/{session_id}/ticket"))
+                                    .header("authorization", format!("Bearer {token}"))
+                                    .body(Body::empty())
+                                    .unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(resp.status(), StatusCode::OK);
+                        let v: Value = serde_json::from_slice(
+                            &axum::body::to_bytes(resp.into_body(), 4096).await.unwrap(),
+                        )
+                        .unwrap();
+                        v["ticket"].as_str().unwrap().to_owned()
+                    };
+
+                    let ticket_a = issue_ticket(r.clone(), app.token.clone(), sid.clone()).await;
+                    let ticket_b = issue_ticket(r.clone(), app.token.clone(), sid.clone()).await;
+
+                    let connect_ws = |session_id: String, ticket: String| async move {
+                        let ws_url = format!(
+                            "ws://{addr}/api/terminal/sessions/{session_id}/ws?ticket={ticket}"
+                        );
+                        let mut req = ws_url.into_client_request().unwrap();
+                        req.headers_mut()
+                            .insert("origin", format!("http://{addr}").parse().unwrap());
+                        let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+                        let first = tokio::time::timeout(
+                            std::time::Duration::from_secs(3),
+                            ws.next(),
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap();
+                        let TWsMsg::Text(ready_text) = first else {
+                            panic!("expected ready text frame, got {first:?}");
+                        };
+                        let ready_val: Value = serde_json::from_str(&ready_text).unwrap();
+                        assert_eq!(ready_val["type"], "ready");
+                        ws
+                    };
+
+                    let mut client_a = connect_ws(sid.clone(), ticket_a).await;
+                    let mut client_b = connect_ws(sid.clone(), ticket_b).await;
+
+                    // 4) Send `echo SYNC_OK` from Client B and verify BOTH A and B receive it!
+                    client_b
+                        .send(TWsMsg::Text(
+                            json!({ "type": "input", "data": "echo SYNC_OK\n" }).to_string(),
+                        ))
+                        .await
+                        .unwrap();
+
+                    async fn wait_for_marker(
+                        ws: &mut tokio_tungstenite::WebSocketStream<
+                            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+                        >,
+                        marker: &str,
+                    ) -> String {
+                        let mut buf = Vec::new();
+                        let deadline =
+                            tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                        while tokio::time::Instant::now() < deadline {
+                            match tokio::time::timeout(
+                                std::time::Duration::from_millis(200),
+                                ws.next(),
+                            )
+                            .await
+                            {
+                                Ok(Some(Ok(TWsMsg::Binary(b)))) => {
+                                    buf.extend_from_slice(&b);
+                                    let s = String::from_utf8_lossy(&buf);
+                                    if s.contains(marker) {
+                                        return s.into_owned();
+                                    }
+                                }
+                                Ok(Some(Ok(_))) => {}
+                                _ => {}
+                            }
+                        }
+                        String::from_utf8_lossy(&buf).into_owned()
+                    }
+
+                    let (out_a, out_b) = tokio::join!(
+                        wait_for_marker(&mut client_a, "SYNC_OK"),
+                        wait_for_marker(&mut client_b, "SYNC_OK")
+                    );
+                    assert!(out_a.contains("SYNC_OK"), "client A missed SYNC_OK: {out_a:?}");
+                    assert!(out_b.contains("SYNC_OK"), "client B missed SYNC_OK: {out_b:?}");
+
+                    // 5) Authenticated GET /scrollback returns buffered output containing SYNC_OK.
+                    let sb_resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri(format!("/api/terminal/sessions/{sid}/scrollback"))
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(sb_resp.status(), StatusCode::OK);
+                    let sb_val: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(sb_resp.into_body(), 256 * 1024)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(sb_val["id"], sid);
+                    assert!(
+                        sb_val["text"].as_str().unwrap_or("").contains("SYNC_OK"),
+                        "scrollback missing SYNC_OK: {sb_val}"
+                    );
+
+                    // 6) Disconnect Client B (detach) -> session stays running & Client A stays alive!
+                    let _ = client_b.close(None).await;
+                    drop(client_b);
+
+                    let list_resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri("/api/terminal/sessions")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(list_resp.status(), StatusCode::OK);
+                    let list_val: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(list_resp.into_body(), 16 * 1024)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    let sessions = list_val["sessions"].as_array().unwrap();
+                    let found = sessions.iter().find(|s| s["id"] == sid).unwrap();
+                    assert_eq!(found["status"], "running");
+
+                    client_a
+                        .send(TWsMsg::Text(
+                            json!({ "type": "input", "data": "echo STILL_ALIVE\n" }).to_string(),
+                        ))
+                        .await
+                        .unwrap();
+                    let out_after_detach = wait_for_marker(&mut client_a, "STILL_ALIVE").await;
+                    assert!(
+                        out_after_detach.contains("STILL_ALIVE"),
+                        "client A not responsive after B detached: {out_after_detach:?}"
+                    );
+                    let _ = client_a.close(None).await;
+
+                    // 7) Cleanup session.
+                    let del_resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("DELETE")
+                                .uri(format!("/api/terminal/sessions/{sid}"))
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(del_resp.status(), StatusCode::OK);
+                    assert_eq!(app.embedded_terminals.active_count(), 0);
 
                     srv.abort();
                 });

@@ -179,6 +179,7 @@
     let dragFitRaf = 0;
     let lastDragFitAt = 0;
     let pollTimer = 0;
+    let pollIntervalMs = 0;
     let bannerTimer = 0;
     let layoutPreset = "1x1";
     let colWeights = [1];
@@ -2796,13 +2797,41 @@ ${s.cwd || ""}`;
         toggleZoomForSlot(focusedSlotIndex);
       }
     });
-    async function syncSessionsFromServer() {
+    function sessionPollSignature(s) {
+      return [
+        s.id,
+        s.status ?? "",
+        s.exit_code ?? "",
+        s.title ?? "",
+        s.unread_since ?? "",
+        s.proxy_enabled ? "1" : "0",
+        s.proxy_region ?? "",
+        s.proxy_tier ?? ""
+      ].join("");
+    }
+    async function syncSessionsFromServer(fromPoll = false) {
       if (!api || remoteMode) return;
       const seq = ++sessionListSeq;
       try {
         const data = await api("/api/terminal/sessions");
         if (seq !== sessionListSeq) return;
         const list = Array.isArray(data?.sessions) ? data.sessions : [];
+        const prevOrder = sessionsOrder;
+        let changed = list.length !== prevOrder.length;
+        if (!changed) {
+          for (let i = 0; i < list.length; i++) {
+            const s = list[i];
+            const prevId = prevOrder[i];
+            const existing = prevId ? tabs.get(prevId) : void 0;
+            if (!s?.id || s.id !== prevId || !existing || sessionPollSignature(existing.session) !== sessionPollSignature(s)) {
+              changed = true;
+              break;
+            }
+          }
+        }
+        if (fromPoll && !changed) {
+          return;
+        }
         const seen = /* @__PURE__ */ new Set();
         const nextOrder = [];
         for (const s of list) {
@@ -3143,24 +3172,41 @@ ${s.cwd || ""}`;
         window.clearInterval(pollTimer);
         pollTimer = 0;
       }
+      pollIntervalMs = 0;
     }
     function shouldPollBackgroundSessions() {
-      return Boolean(api) && sessionsOrder.length > 0 && !isPageVisible && isWindowVisible();
+      return Boolean(api) && !remoteMode && sessionsOrder.length > 0 && !isPageVisible && isWindowVisible();
+    }
+    function shouldPollVisibleSessions() {
+      return Boolean(api) && !remoteMode && isPageVisible && isWindowVisible();
+    }
+    function desiredPollIntervalMs() {
+      if (shouldPollVisibleSessions()) {
+        return 3e3;
+      }
+      if (shouldPollBackgroundSessions()) {
+        return 12e3;
+      }
+      return 0;
     }
     function syncPolling() {
-      if (!shouldPollBackgroundSessions()) {
+      const nextInterval = desiredPollIntervalMs();
+      if (!nextInterval) {
         stopPolling();
         return;
       }
-      if (!pollTimer) {
-        pollTimer = window.setInterval(() => {
-          if (!shouldPollBackgroundSessions()) {
-            stopPolling();
-            return;
-          }
-          void syncSessionsFromServer();
-        }, 12e3);
+      if (pollTimer && pollIntervalMs === nextInterval) {
+        return;
       }
+      stopPolling();
+      pollIntervalMs = nextInterval;
+      pollTimer = window.setInterval(() => {
+        if (!desiredPollIntervalMs()) {
+          stopPolling();
+          return;
+        }
+        void syncSessionsFromServer(true);
+      }, nextInterval);
     }
     function handleVisibilityChange() {
       syncPolling();
@@ -3198,6 +3244,7 @@ ${s.cwd || ""}`;
         if (next === remoteMode) return;
         remoteMode = next;
         syncRemoteUi();
+        syncPolling();
         syncTabStreams();
       },
       attachSession,

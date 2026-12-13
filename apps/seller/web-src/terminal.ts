@@ -390,6 +390,7 @@ function initTerminal(): void {
     let dragFitRaf = 0;
     let lastDragFitAt = 0;
     let pollTimer = 0;
+    let pollIntervalMs = 0;
     let bannerTimer = 0;
 
     // Multi-pane layout state
@@ -3361,13 +3362,42 @@ function initTerminal(): void {
         }
     });
 
-    async function syncSessionsFromServer(): Promise<void> {
+    function sessionPollSignature(s: TerminalSession): string {
+        return [
+            s.id,
+            s.status ?? '',
+            s.exit_code ?? '',
+            s.title ?? '',
+            s.unread_since ?? '',
+            s.proxy_enabled ? '1' : '0',
+            s.proxy_region ?? '',
+            s.proxy_tier ?? '',
+        ].join('\u001f');
+    }
+
+    async function syncSessionsFromServer(fromPoll = false): Promise<void> {
         if (!api || remoteMode) return;
         const seq = ++sessionListSeq;
         try {
             const data = await api<TerminalSessionsListResponse>('/api/terminal/sessions');
             if (seq !== sessionListSeq) return;
             const list = Array.isArray(data?.sessions) ? data.sessions : [];
+            const prevOrder = sessionsOrder;
+            let changed = list.length !== prevOrder.length;
+            if (!changed) {
+                for (let i = 0; i < list.length; i++) {
+                    const s = list[i];
+                    const prevId = prevOrder[i];
+                    const existing = prevId ? tabs.get(prevId) : undefined;
+                    if (!s?.id || s.id !== prevId || !existing || sessionPollSignature(existing.session) !== sessionPollSignature(s)) {
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            if (fromPoll && !changed) {
+                return;
+            }
             const seen = new Set<string>();
             const nextOrder: string[] = [];
             for (const s of list) {
@@ -3743,26 +3773,45 @@ function initTerminal(): void {
             window.clearInterval(pollTimer);
             pollTimer = 0;
         }
+        pollIntervalMs = 0;
     }
 
     function shouldPollBackgroundSessions(): boolean {
-        return Boolean(api) && sessionsOrder.length > 0 && !isPageVisible && isWindowVisible();
+        return Boolean(api) && !remoteMode && sessionsOrder.length > 0 && !isPageVisible && isWindowVisible();
+    }
+
+    function shouldPollVisibleSessions(): boolean {
+        return Boolean(api) && !remoteMode && isPageVisible && isWindowVisible();
+    }
+
+    function desiredPollIntervalMs(): number {
+        if (shouldPollVisibleSessions()) {
+            return 3000;
+        }
+        if (shouldPollBackgroundSessions()) {
+            return 12000;
+        }
+        return 0;
     }
 
     function syncPolling(): void {
-        if (!shouldPollBackgroundSessions()) {
+        const nextInterval = desiredPollIntervalMs();
+        if (!nextInterval) {
             stopPolling();
             return;
         }
-        if (!pollTimer) {
-            pollTimer = window.setInterval(() => {
-                if (!shouldPollBackgroundSessions()) {
-                    stopPolling();
-                    return;
-                }
-                void syncSessionsFromServer();
-            }, 12000);
+        if (pollTimer && pollIntervalMs === nextInterval) {
+            return;
         }
+        stopPolling();
+        pollIntervalMs = nextInterval;
+        pollTimer = window.setInterval(() => {
+            if (!desiredPollIntervalMs()) {
+                stopPolling();
+                return;
+            }
+            void syncSessionsFromServer(true);
+        }, nextInterval);
     }
 
     function handleVisibilityChange(): void {
@@ -3804,6 +3853,7 @@ function initTerminal(): void {
             if (next === remoteMode) return;
             remoteMode = next;
             syncRemoteUi();
+            syncPolling();
             syncTabStreams();
         },
         attachSession,

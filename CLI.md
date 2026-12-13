@@ -112,6 +112,38 @@ modelcat requests --source <SOURCE_ID> --since 1735689600 --before 1735776000
 modelcat requests <REQUEST_ID>
 ```
 
+## 托管终端与实时接入（`term`）
+
+`modelcat term`（简写 `modelcat t`）直接连接本机运行中的 ModelCat 终端会话，并与桌面端实时双向同步：在 CLI 启动的会话会自动出现在桌面端标签栏，按 `Ctrl+]` 可随时脱离而不中断后台进程。
+
+```sh
+# 列出当前托管终端会话（别名 list / ps，支持 --json）
+modelcat term ls
+modelcat term ls --json
+
+# 启动新会话并立即交互接入（默认 shell，可选 agy / antigravity / codex / claude）
+modelcat term run
+modelcat term run agy --dir /path/to/project --model <MODEL_ID>
+modelcat term run codex --proxy
+modelcat term run shell --no-proxy --detach   # 仅后台创建，桌面端立即可见
+
+# 接入已有会话（别名 a；省略参数时自动接入唯一或最近活跃的运行中会话）
+modelcat term attach
+modelcat term attach <ID_PREFIX_OR_KEYWORD>
+
+# 查看会话缓存输出（支持 --lines / -n 指定尾部行数）
+modelcat term logs <ID_PREFIX_OR_KEYWORD>
+modelcat term logs <ID_PREFIX_OR_KEYWORD> --lines 100
+
+# 终止并移除终端会话（别名 rm）
+modelcat term kill <ID_PREFIX_OR_KEYWORD>
+```
+
+说明：
+
+- 接入后默认进入原始终端模式，完整保留真彩色与快捷键，终端窗口尺寸变更会自动同步至远端 PTY；按 `Ctrl+]` 可安全脱离并返回当前 Shell。
+- 未指定 `--proxy` 或 `--no-proxy` 时，自动检测本机固定出口状态：`shell` 会话在出口不可用时自动回退直连；`agy`、`codex`、`claude` 在出口就绪时自动启用固定出口。
+
 ## 网络与固定出口诊断
 
 ```sh
