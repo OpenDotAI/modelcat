@@ -1017,6 +1017,10 @@ window.modelcatHandleCloseShortcut = (): void => {
 window.addEventListener('message', event => {
     if (!guest || event.source !== guest.contentWindow || event.origin !== guestOrigin) return;
     const message = event.data as GuestMessage | null | undefined;
+    if (message?.type === 'guest-pointerdown' || message?.type === 'guest-escape') {
+        if (sshMenuOpen) closeSshHostMenu(message.type === 'guest-escape');
+        return;
+    }
     if (message?.type === 'modelcat:choose-project-dir') {
         const initial = typeof message.initial === 'string' && message.initial.trim() ? message.initial.trim() : null;
         const port = event.ports[0];
@@ -7662,6 +7666,10 @@ document.addEventListener('keydown', event => {
         event.preventDefault();
         closeSshHostMenu(true);
     }
+});
+
+window.addEventListener('blur', () => {
+    if (sshMenuOpen) closeSshHostMenu(false);
 });
 
 byId('ssh-reconnect-retry')?.addEventListener('click', () => {

@@ -1566,6 +1566,16 @@ updateInternetStatus();
 const pageParams = new URLSearchParams(location.search);
 const inDesktop = pageParams.get('desktop') === '1';
 const embedded = inDesktop && pageParams.get('embedded') === '1' && parent !== window;
+if (embedded) {
+    document.addEventListener('pointerdown', () => {
+        try { parent.postMessage({ type: 'guest-pointerdown' }, '*'); } catch {}
+    }, true);
+    document.addEventListener('keydown', event => {
+        if (event.key === 'Escape') {
+            try { parent.postMessage({ type: 'guest-escape' }, '*'); } catch {}
+        }
+    }, true);
+}
 const isSshHost = pageParams.get('ssh') === '1';
 let reportedReady = false;
 let workspaceRouteHidden = false;
