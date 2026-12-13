@@ -2950,18 +2950,26 @@ mod tests {
     }
 
     #[test]
-    fn python_sign_release_roundtrip_verifies_in_rust() {
+    fn ts_sign_release_roundtrip_verifies_in_rust() {
         let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../scripts/sign-release.py");
+            .join("../../scripts/sign-release.ts");
         if !script.is_file() {
-            panic!("missing scripts/sign-release.py at {}", script.display());
+            panic!("missing scripts/sign-release.ts at {}", script.display());
         }
+        let node_bin = std::env::var_os("PATH")
+            .and_then(|paths| {
+                std::env::split_paths(&paths)
+                    .map(|dir| dir.join("node"))
+                    .find(|candidate| candidate.is_file())
+            })
+            .unwrap_or_else(|| PathBuf::from("node"));
+
         let seed = [99u8; 32];
         let sk = SigningKey::from_bytes(&seed);
         let seed_b64 = B64.encode(seed);
         let pk_b64 = B64.encode(sk.verifying_key().to_bytes());
 
-        let root = std::env::temp_dir().join(format!("modelcat-py-sign-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("modelcat-ts-sign-{}", uuid::Uuid::new_v4()));
         let rel = root.join("release");
         fs::create_dir_all(&rel).unwrap();
         let _cleanup = CleanupDir(root.clone());
@@ -2971,7 +2979,7 @@ mod tests {
         let notes_file = root.join("notes.md");
         fs::write(&notes_file, "# ModelCat 0.2.0-build.9\n\n- 新增统一自动更新功能\n").unwrap();
 
-        let output = std::process::Command::new("python3")
+        let output = std::process::Command::new(&node_bin)
             .arg(&script)
             .args([
                 "--release-dir",
@@ -2985,10 +2993,10 @@ mod tests {
             ])
             .env("MODELCAT_UPDATE_SIGNING_KEY", &seed_b64)
             .output()
-            .expect("failed to execute sign-release.py");
+            .expect("failed to execute sign-release.ts");
         assert!(
             output.status.success(),
-            "sign-release.py failed: stdout={} stderr={}",
+            "sign-release.ts failed: stdout={} stderr={}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
@@ -3013,7 +3021,7 @@ mod tests {
         }
 
         // Verify --require-targets fails closed when a required platform archive is missing
-        let missing_req = std::process::Command::new("python3")
+        let missing_req = std::process::Command::new(&node_bin)
             .arg(&script)
             .args([
                 "--release-dir",
@@ -3027,14 +3035,14 @@ mod tests {
             ])
             .env("MODELCAT_UPDATE_SIGNING_KEY", &seed_b64)
             .output()
-            .expect("failed to execute sign-release.py");
+            .expect("failed to execute sign-release.ts");
         assert!(
             !missing_req.status.success(),
-            "sign-release.py must fail when --require-targets has missing archive"
+            "sign-release.ts must fail when --require-targets has missing archive"
         );
 
-        // Verify macOS OpenSSL discovery works even when /usr/bin precedes Homebrew in PATH
-        let path_order_test = std::process::Command::new("python3")
+        // Verify signing works via built-in node:crypto with /usr/bin-only PATH (no external OpenSSL CLI needed)
+        let path_order_test = std::process::Command::new(&node_bin)
             .arg(&script)
             .args([
                 "--release-dir",
@@ -3049,10 +3057,10 @@ mod tests {
             .env("MODELCAT_UPDATE_SIGNING_KEY", &seed_b64)
             .env("PATH", "/usr/bin:/bin")
             .output()
-            .expect("failed to execute sign-release.py with /usr/bin-first PATH");
+            .expect("failed to execute sign-release.ts with /usr/bin-only PATH");
         assert!(
             path_order_test.status.success(),
-            "sign-release.py should discover OpenSSL 3 even with /usr/bin-first PATH: stderr={}",
+            "sign-release.ts should sign natively with /usr/bin-only PATH: stderr={}",
             String::from_utf8_lossy(&path_order_test.stderr)
         );
     }

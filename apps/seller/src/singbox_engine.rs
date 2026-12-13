@@ -2781,9 +2781,9 @@ while True:
             .parent()
             .and_then(|p| p.parent())
             .expect("project root");
-        let script = project_root.join("scripts/package-modelcat.py");
+        let script = project_root.join("scripts/package-modelcat.ts");
         if !script.is_file() {
-            return;
+            panic!("missing scripts/package-modelcat.ts at {}", script.display());
         }
         let tmp = std::env::temp_dir().join(format!(
             "modelcat-pkg-singbox-{}",
@@ -2798,11 +2798,17 @@ while True:
         fs::write(&dummy_sb, b"#!/bin/sh\nexit 0\n").unwrap();
         fs::write(&dummy_lic, b"GPL-3.0-or-later\n").unwrap();
 
-        let status = Command::new("python3")
+        let status = Command::new("node")
             .arg(&script)
             .args(["--binary"])
             .arg(&dummy_bin)
-            .args(["--target", "x86_64-unknown-linux-gnu", "--version", "0.2.0-test.1", "--output"])
+            .args([
+                "--target",
+                "x86_64-unknown-linux-gnu",
+                "--version",
+                "0.2.0-test.1",
+                "--output",
+            ])
             .arg(&out_dir)
             .args(["--singbox"])
             .arg(&dummy_sb)
@@ -2810,26 +2816,38 @@ while True:
             .arg(&dummy_lic)
             .stdin(Stdio::null())
             .output()
-            .expect("run package-modelcat.py");
+            .expect("run package-modelcat.ts");
         assert!(
             status.status.success(),
-            "package-modelcat.py failed: {}",
+            "package-modelcat.ts failed: {}",
             String::from_utf8_lossy(&status.stderr)
         );
         let archive_path = out_dir.join("modelcat-x86_64-unknown-linux-gnu.tar.gz");
         assert!(archive_path.is_file(), "linux archive must be created");
-        let inspect = Command::new("python3")
-            .args([
-                "-c",
-                "import sys, tarfile; tf=tarfile.open(sys.argv[1],'r:gz'); names={m.name:m.mode for m in tf.getmembers()}; assert 'modelcat' in names and 'sing-box' in names and (names['sing-box'] & 0o111) != 0 and 'licenses/sing-box-LICENSE.txt' in names",
-            ])
-            .arg(&archive_path)
-            .output()
-            .expect("inspect linux archive");
+
+        let file = fs::File::open(&archive_path).expect("open linux archive");
+        let decoder = flate2::read::GzDecoder::new(file);
+        let mut archive = tar::Archive::new(decoder);
+        let mut modes = std::collections::BTreeMap::new();
+        for entry in archive.entries().expect("read tar entries") {
+            let entry = entry.expect("tar entry");
+            let path = entry.path().expect("tar entry path").to_string_lossy().into_owned();
+            let mode = entry.header().mode().expect("tar entry mode");
+            modes.insert(path, mode);
+        }
+        assert!(modes.contains_key("modelcat"), "missing modelcat: {modes:?}");
         assert!(
-            inspect.status.success(),
-            "linux archive missing sing-box or license: {}",
-            String::from_utf8_lossy(&inspect.stderr)
+            (modes.get("modelcat").copied().unwrap_or(0) & 0o111) != 0,
+            "modelcat must be executable"
+        );
+        assert!(modes.contains_key("sing-box"), "missing sing-box: {modes:?}");
+        assert!(
+            (modes.get("sing-box").copied().unwrap_or(0) & 0o111) != 0,
+            "sing-box must be executable"
+        );
+        assert!(
+            modes.contains_key("licenses/sing-box-LICENSE.txt"),
+            "missing sing-box license: {modes:?}"
         );
         let _ = fs::remove_dir_all(&tmp);
     }

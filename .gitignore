@@ -10,4 +10,5 @@ release/
 apps/seller/gen/
 .vm-tools/
 apps/seller/web-src/node_modules/
+scripts/node_modules/
 

@@ -20,18 +20,15 @@ jobs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - name: Verify scripts toolchain and tests
+        run: npm --prefix scripts ci && npm --prefix scripts run check && npm --prefix scripts test
       - id: version
         env:
           REQUESTED: ${{ inputs.version }}
-        run: |
-          python3 - <<'PY'
-          import os,re
-          from pathlib import Path
-          base=re.search(r'^version = "([^"]+)"',Path('apps/seller/Cargo.toml').read_text(),re.M)[1]
-          version=os.environ.get('REQUESTED') or (base if os.environ['GITHUB_RUN_NUMBER']=='1' else base+'-build.'+os.environ['GITHUB_RUN_NUMBER'])
-          if not re.fullmatch(r'\d+\.\d+\.\d+(?:-[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?',version):raise SystemExit('Invalid version')
-          with open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write('version='+version+'\n')
-          PY
+        run: node scripts/release-meta.ts version
   build:
     needs: version
     strategy:
@@ -62,7 +59,7 @@ jobs:
           python-version: '3.13'
       - uses: actions/setup-node@v4
         with:
-          node-version: '24'
+          node-version: '26'
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -90,7 +87,7 @@ jobs:
         run: node baseline/scenarios/dsh_launcher.cjs
       - name: Prepare bundled sing-box binary
         shell: bash
-        run: python3 scripts/prepare-singbox.py --target ${{ matrix.target }} --output singbox-stage
+        run: node scripts/prepare-singbox.ts --target ${{ matrix.target }} --output singbox-stage
       - name: Package client (signature status recorded in metadata)
         shell: bash
         run: |
@@ -102,7 +99,7 @@ jobs:
           if [ -f singbox-stage/sing-box-LICENSE.txt ]; then
             SINGBOX_LICENSE_FLAG="--singbox-license singbox-stage/sing-box-LICENSE.txt"
           fi
-          python3 scripts/package-modelcat.py $DESKTOP_FLAG --binary apps/seller/target/${{ matrix.target }}/release/modelcat --target ${{ matrix.target }} --version "$MODELCAT_VERSION" --output release --singbox singbox-stage/sing-box $SINGBOX_LICENSE_FLAG
+          node scripts/package-modelcat.ts $DESKTOP_FLAG --binary apps/seller/target/${{ matrix.target }}/release/modelcat --target ${{ matrix.target }} --version "$MODELCAT_VERSION" --output release --singbox singbox-stage/sing-box $SINGBOX_LICENSE_FLAG
       - uses: actions/upload-artifact@v4
         with:
           name: modelcat-${{ matrix.target }}
@@ -114,6 +111,9 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
       - uses: actions/download-artifact@v4
         with:
           pattern: modelcat-*
@@ -125,19 +125,7 @@ jobs:
           MODELCAT_UPDATE_SIGNING_KEY: ${{ secrets.MODELCAT_UPDATE_SIGNING_KEY }}
           VERSION: ${{ needs.version.outputs.version }}
         run: |
-          python3 - <<'PY'
-          import json,os
-          from pathlib import Path
-          files=sorted(p for p in Path('release').iterdir() if p.is_file())
-          metadata=[json.loads(p.read_text()) for p in files if p.suffix=='.json' and p.name!='latest.json']
-          status='\n'.join('- '+m['target']+': '+m['signing'] for m in metadata)
-          Path('release-notes.md').write_text('# ModelCat '+os.environ['VERSION']+'\n\n'+Path('CHANGELOG.md').read_text()+'\n\n## Build\n\nClient source commit: `'+os.environ['GITHUB_SHA']+'`\n\n## Signing status\n\n'+status+'\n\nDownloads preserve executable permissions. Unsigned/ad-hoc macOS builds still require Gatekeeper approval. Verify downloads against SHA256SUMS.\n')
-          PY
-          python3 scripts/sign-release.py --release-dir release --version "$VERSION" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md --verify-pubkey "AvJGjfwhEtnpv86L5FntKZjDpzv4Tn/dh3YtMvFQtQk=" --require-targets "aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu"
-          python3 - <<'PY'
-          import hashlib
-          from pathlib import Path
-          files=sorted(p for p in Path('release').iterdir() if p.is_file() and p.name!='SHA256SUMS')
-          Path('release/SHA256SUMS').write_text(''.join(hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.name+'\n' for p in files))
-          PY
+          node scripts/release-meta.ts release-notes --release-dir release --version "$VERSION" --sha "$GITHUB_SHA" --changelog CHANGELOG.md --output release-notes.md
+          node scripts/sign-release.ts --release-dir release --version "$VERSION" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md --verify-pubkey "AvJGjfwhEtnpv86L5FntKZjDpzv4Tn/dh3YtMvFQtQk=" --require-targets "aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu"
+          node scripts/release-meta.ts sha256sums --release-dir release
           gh release create "v$VERSION" release/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "ModelCat $VERSION" --notes-file release-notes.md --latest
