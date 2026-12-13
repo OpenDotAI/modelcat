@@ -3882,10 +3882,20 @@ function initTerminal(): void {
                 return false;
             },
             focusActiveTerminal: () => {
-                const tab = activeSessionId ? tabs.get(activeSessionId) : null;
-                if (tab && !tab.disposed) {
-                    tab.term?.focus();
+                const targetId = isMultiPane()
+                    ? (slotSessionIds[zoomedSlotIndex !== null ? zoomedSlotIndex : focusedSlotIndex] ?? activeSessionId)
+                    : (activeSessionId ?? slotSessionIds[0] ?? null);
+                const tab = targetId ? tabs.get(targetId) : null;
+                if (!tab || tab.disposed) return;
+                const activeEl = document.activeElement;
+                if (
+                    activeEl instanceof HTMLTextAreaElement
+                    && activeEl.classList.contains('xterm-helper-textarea')
+                    && tab.paneEl.contains(activeEl)
+                ) {
+                    return;
                 }
+                tab.term?.focus();
             },
             onDrawerGeometryChange: (forceResize: boolean) => {
                 if (!isPageVisible) return;

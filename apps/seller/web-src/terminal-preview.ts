@@ -554,29 +554,94 @@ export function renderSafeMarkdown(
     return frag;
 }
 
-function readFileAsBase64(file: File): Promise<string> {
-    return new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onerror = () => reject(new Error('读取剪贴板图片失败'));
-        reader.onload = () => {
-            const result = typeof reader.result === 'string' ? reader.result : '';
-            const idx = result.indexOf(';base64,');
-            if (idx >= 0) {
-                resolve(result.slice(idx + ';base64,'.length));
-            } else {
-                resolve(result);
-            }
-        };
-        reader.readAsDataURL(file);
-    });
+function hasImageExtension(nameOrPath: string): boolean {
+    const trimmed = nameOrPath.trim().replace(/^['"]|['"]$/g, '');
+    if (!trimmed || trimmed.includes('\n') || trimmed.includes('\r')) return false;
+    const withoutQuery = trimmed.split(/[?#]/, 1)[0] || '';
+    const ext = extensionOf(withoutQuery);
+    return Boolean(ext && IMAGE_EXTENSIONS.has(ext));
+}
+
+function isNonImageFileEntry(file: File): boolean {
+    const type = (file.type || '').trim().toLowerCase();
+    if (type && !type.startsWith('image/')) {
+        return true;
+    }
+    const name = (file.name || '').trim();
+    if (name) {
+        const ext = extensionOf(name);
+        if (ext && !IMAGE_EXTENSIONS.has(ext)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 function isImageFileCandidate(file: File): boolean {
+    if (isNonImageFileEntry(file)) {
+        return false;
+    }
     if (file.type && file.type.toLowerCase().startsWith('image/')) {
         return true;
     }
     const ext = extensionOf(file.name || '');
     return Boolean(ext && IMAGE_EXTENSIONS.has(ext));
+}
+
+function extractClipboardImageFile(clipboardData: DataTransfer | null): File | null {
+    if (!clipboardData) return null;
+
+    const files = clipboardData.files;
+    if (files && files.length > 0) {
+        for (let i = 0; i < files.length; i++) {
+            const candidate = files[i];
+            if (candidate && isNonImageFileEntry(candidate)) {
+                return null;
+            }
+        }
+    }
+
+    let imageFile: File | null = null;
+    const items = clipboardData.items;
+    if (items && items.length > 0) {
+        for (let i = 0; i < items.length; i++) {
+            const item = items[i];
+            if (!item || item.kind !== 'file') continue;
+            const itemType = (item.type || '').trim().toLowerCase();
+            const candidate = item.getAsFile();
+            if (!candidate) continue;
+            if (isNonImageFileEntry(candidate)) {
+                return null;
+            }
+            if (!imageFile && (itemType.startsWith('image/') || isImageFileCandidate(candidate))) {
+                imageFile = candidate;
+            }
+        }
+    }
+    if (!imageFile && files && files.length > 0) {
+        for (let i = 0; i < files.length; i++) {
+            const candidate = files[i];
+            if (candidate && isImageFileCandidate(candidate)) {
+                imageFile = candidate;
+                break;
+            }
+        }
+    }
+    if (!imageFile) return null;
+
+    const plainText = (clipboardData.getData('text/plain') || '').trim();
+    if (plainText) {
+        // Guard against macOS Finder non-image file copies (e.g. notes.pdf, archive.zip, README.md)
+        // and rich-text copies where the OS synthesizes a file-icon PNG alongside text/plain.
+        if (!hasImageExtension(plainText)) {
+            return null;
+        }
+        if (imageFile.name && !hasImageExtension(imageFile.name)) {
+            return null;
+        }
+    }
+
+    return imageFile;
 }
 
 function copyTextFallback(text: string): Promise<void> {
@@ -1290,37 +1355,82 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         }
     }
 
+    function isFocusInsidePreviewInteractive(): boolean {
+        const active = document.activeElement;
+        if (!(active instanceof HTMLElement) || !drawerEl || !drawerEl.contains(active)) {
+            return false;
+        }
+        return (
+            active.tagName === 'INPUT'
+            || active.tagName === 'TEXTAREA'
+            || active.tagName === 'SELECT'
+            || active.isContentEditable
+        );
+    }
+
+    function refocusTerminalIfAppropriate(): void {
+        if (!host.isPageVisible() || host.isQuickLaunchOpen()) return;
+        if (isFocusInsidePreviewInteractive()) return;
+        host.focusActiveTerminal();
+    }
+
+    function showLocalImagePreview(saved: TerminalClipboardImageResponse, blob: Blob): void {
+        detailAbort?.abort();
+        detailSeq += 1;
+        if (!drawerOpen) {
+            drawerOpen = true;
+            syncDrawerVisibility(true);
+        }
+        setViewMode('detail');
+        renderImagePreview(
+            saved.path,
+            saved.name || basenameOf(saved.path),
+            Number.isFinite(saved.size) && saved.size > 0 ? saved.size : blob.size,
+            blob
+        );
+    }
+
     async function handleClipboardImageFile(file: File): Promise<void> {
         const api = host.getApi();
         if (!api || host.isRemoteMode() || !host.hasSessions()) return;
         if (uploadingImage) return;
+        if (file.size <= 0) {
+            host.notify('剪贴板图片内容为空', 'error');
+            refocusTerminalIfAppropriate();
+            return;
+        }
         if (file.size > MAX_CLIPBOARD_IMAGE_BYTES) {
             host.notify('图片超过 15 MiB 限制，无法粘贴保存', 'error');
+            refocusTerminalIfAppropriate();
             return;
         }
         uploadingImage = true;
+        refocusTerminalIfAppropriate();
         try {
-            const base64 = await readFileAsBase64(file);
-            if (!base64) {
-                host.notify('读取剪贴板图片失败', 'error');
-                return;
-            }
-            const saved = await api<TerminalClipboardImageResponse>('/api/terminal/clipboard-image', {
-                data_base64: base64,
-                mime: file.type || undefined,
-                filename: file.name || undefined,
-            });
+            const rawMime = (file.type || '').trim().toLowerCase();
+            const uploadBody: Blob = (rawMime.startsWith('image/') || rawMime === 'application/octet-stream')
+                ? file
+                : file.slice(0, file.size, 'application/octet-stream');
+            const saved = await api<TerminalClipboardImageResponse>('/api/terminal/clipboard-image', uploadBody);
             if (saved.path) {
                 const escaped = shellEscapePath(saved.path);
                 host.insertInputToFocused(`${escaped} `);
-                host.focusActiveTerminal();
+                refocusTerminalIfAppropriate();
                 host.notify('已保存截图并填入路径');
-                await loadFilePreview(saved.path);
+                showLocalImagePreview(saved, file);
+                refocusTerminalIfAppropriate();
+                requestAnimationFrame(() => {
+                    refocusTerminalIfAppropriate();
+                    requestAnimationFrame(() => {
+                        refocusTerminalIfAppropriate();
+                    });
+                });
             }
         } catch (err: unknown) {
             host.notify(`保存截图失败：${errorMessageOf(err)}`, 'error');
         } finally {
             uploadingImage = false;
+            refocusTerminalIfAppropriate();
         }
     }
 
@@ -1443,32 +1553,7 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
                 return;
             }
         }
-        const items = ev.clipboardData?.items;
-        if (!items || items.length === 0) return;
-
-        let imageFile: File | null = null;
-        for (let i = 0; i < items.length; i++) {
-            const item = items[i];
-            if (item && item.kind === 'file' && item.type && item.type.toLowerCase().startsWith('image/')) {
-                const candidate = item.getAsFile();
-                if (candidate) {
-                    imageFile = candidate;
-                    break;
-                }
-            }
-        }
-        if (!imageFile) {
-            const files = ev.clipboardData?.files;
-            if (files && files.length > 0) {
-                for (let i = 0; i < files.length; i++) {
-                    const candidate = files[i];
-                    if (candidate && isImageFileCandidate(candidate)) {
-                        imageFile = candidate;
-                        break;
-                    }
-                }
-            }
-        }
+        const imageFile = extractClipboardImageFile(ev.clipboardData);
         if (!imageFile) return;
 
         ev.preventDefault();

@@ -1758,11 +1758,19 @@ window.modelcatFormatApiError = formatFriendlyApiError;
 
 async function apiRequest(method, path, body, signal, readResponse) {
     const hasBody = body !== undefined && body !== null && method !== 'GET' && method !== 'HEAD';
+    const isBinaryBody = hasBody && (
+        body instanceof Blob
+        || body instanceof ArrayBuffer
+        || ArrayBuffer.isView(body)
+    );
+    const contentType = isBinaryBody
+        ? ((body instanceof Blob && body.type) ? body.type : 'application/octet-stream')
+        : 'application/json';
     const r = await fetch(window.modelcatApiUrl(path), {
         signal,
         method,
-        headers: { Authorization: 'Bearer ' + token, ...(hasBody ? { 'Content-Type': 'application/json' } : {}) },
-        body: hasBody ? JSON.stringify(body) : undefined,
+        headers: { Authorization: 'Bearer ' + token, ...(hasBody ? { 'Content-Type': contentType } : {}) },
+        body: hasBody ? (isBinaryBody ? body : JSON.stringify(body)) : undefined,
     });
     if (r.status === 401 && path === '/api/status') {
         maskLocalKey();

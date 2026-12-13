@@ -5065,75 +5065,87 @@ async fn terminal_file_content(
 async fn terminal_clipboard_image(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
-    Json(input): Json<TerminalClipboardImageInput>,
+    body: axum::body::Bytes,
 ) -> Response {
     if let Some(resp) = require_local_terminal_boundary(&app, &headers) {
         return resp;
     }
-    let raw_b64 = input.data_base64.trim();
-    let payload_b64 = if let Some((_, rest)) = raw_b64.split_once(";base64,") {
-        rest.trim()
-    } else {
-        raw_b64
-    };
-    if payload_b64.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "剪贴板图片内容为空" })),
-        )
-            .into_response();
-    }
-    // 15 MiB decoded is 20,971,520 base64 chars; allow a little whitespace slack before decode.
-    if payload_b64.len() > 22 * 1024 * 1024 {
-        return (
-            StatusCode::PAYLOAD_TOO_LARGE,
-            Json(json!({ "error": "剪贴板图片超过 15 MiB 大小限制" })),
-        )
-            .into_response();
-    }
-    let compact: String = payload_b64
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace())
-        .collect();
-    let decoded = match B64.decode(compact.as_bytes()) {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "无效的 Base64 图片数据" })),
-            )
-                .into_response();
-        }
-    };
-    if decoded.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "剪贴板图片内容为空" })),
-        )
-            .into_response();
-    }
-    if decoded.len() > TERMINAL_CLIPBOARD_IMAGE_MAX_BYTES {
-        return (
-            StatusCode::PAYLOAD_TOO_LARGE,
-            Json(json!({ "error": "剪贴板图片超过 15 MiB 大小限制" })),
-        )
-            .into_response();
-    }
-    let Some((ext, mime)) = detect_clipboard_image_magic(&decoded) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "仅支持有效的 PNG、JPEG、GIF 或 WEBP 图片" })),
-        )
-            .into_response();
-    };
+
+    let content_type = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_raw_binary =
+        content_type.starts_with("image/") || content_type == "application/octet-stream";
 
     let dir = app.data_dir_path().join("clipboard-images");
-    let size = decoded.len();
-    let save_res =
-        tokio::task::spawn_blocking(move || -> Result<(String, String), std::io::Error> {
+    let save_res = tokio::task::spawn_blocking(
+        move || -> Result<(String, String, usize, &'static str), (StatusCode, String)> {
+            let image_bytes: axum::body::Bytes = if is_raw_binary {
+                if body.is_empty() {
+                    return Err((StatusCode::BAD_REQUEST, "剪贴板图片内容为空".to_owned()));
+                }
+                if body.len() > TERMINAL_CLIPBOARD_IMAGE_MAX_BYTES {
+                    return Err((
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "剪贴板图片超过 15 MiB 大小限制".to_owned(),
+                    ));
+                }
+                body
+            } else {
+                let input: TerminalClipboardImageInput = serde_json::from_slice(&body)
+                    .map_err(|_| (StatusCode::BAD_REQUEST, "无效的剪贴板图片请求".to_owned()))?;
+                let raw_b64 = input.data_base64.trim();
+                let payload_b64 = if let Some((_, rest)) = raw_b64.split_once(";base64,") {
+                    rest.trim()
+                } else {
+                    raw_b64
+                };
+                if payload_b64.is_empty() {
+                    return Err((StatusCode::BAD_REQUEST, "剪贴板图片内容为空".to_owned()));
+                }
+                // 15 MiB decoded is 20,971,520 base64 chars; allow a little whitespace slack before decode.
+                if payload_b64.len() > 22 * 1024 * 1024 {
+                    return Err((
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "剪贴板图片超过 15 MiB 大小限制".to_owned(),
+                    ));
+                }
+                let compact: String = payload_b64
+                    .chars()
+                    .filter(|c| !c.is_ascii_whitespace())
+                    .collect();
+                let decoded = B64.decode(compact.as_bytes()).map_err(|_| {
+                    (StatusCode::BAD_REQUEST, "无效的 Base64 图片数据".to_owned())
+                })?;
+                if decoded.is_empty() {
+                    return Err((StatusCode::BAD_REQUEST, "剪贴板图片内容为空".to_owned()));
+                }
+                if decoded.len() > TERMINAL_CLIPBOARD_IMAGE_MAX_BYTES {
+                    return Err((
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "剪贴板图片超过 15 MiB 大小限制".to_owned(),
+                    ));
+                }
+                axum::body::Bytes::from(decoded)
+            };
+
+            let Some((ext, mime)) = detect_clipboard_image_magic(&image_bytes) else {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "仅支持有效的 PNG、JPEG、GIF 或 WEBP 图片".to_owned(),
+                ));
+            };
+
             use rand::RngCore;
             use std::io::Write;
-            std::fs::create_dir_all(&dir)?;
+            std::fs::create_dir_all(&dir).map_err(|err| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("保存剪贴板图片失败：{err}"),
+                )
+            })?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -5147,25 +5159,43 @@ async fn terminal_clipboard_image(
             let tmp_path = dir.join(format!(".tmp-{name}"));
             let final_path = dir.join(&name);
 
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+            let write_res = (|| -> Result<(), std::io::Error> {
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp_path)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+                }
+                file.write_all(&image_bytes)?;
+                file.flush()?;
+                drop(file);
+                std::fs::rename(&tmp_path, &final_path)?;
+                Ok(())
+            })();
+
+            if let Err(err) = write_res {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("保存剪贴板图片失败：{err}"),
+                ));
             }
-            file.write_all(&decoded)?;
-            file.sync_all()?;
-            drop(file);
-            std::fs::rename(&tmp_path, &final_path)?;
-            Ok((final_path.to_string_lossy().into_owned(), name))
-        })
-        .await;
+
+            Ok((
+                final_path.to_string_lossy().into_owned(),
+                name,
+                image_bytes.len(),
+                mime,
+            ))
+        },
+    )
+    .await;
 
     match save_res {
-        Ok(Ok((path, name))) => (
+        Ok(Ok((path, name, size, mime))) => (
             StatusCode::CREATED,
             [("cache-control", "no-store")],
             Json(json!({
@@ -5176,11 +5206,7 @@ async fn terminal_clipboard_image(
             })),
         )
             .into_response(),
-        Ok(Err(err)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("保存剪贴板图片失败：{err}") })),
-        )
-            .into_response(),
+        Ok(Err((status, msg))) => (status, Json(json!({ "error": msg }))).into_response(),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": format!("保存剪贴板图片任务失败：{err}") })),
@@ -9005,6 +9031,116 @@ mod terminal_proxy_policy_tests {
                         .await
                         .unwrap();
                     assert_eq!(too_big_paste.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+                    // 11) Raw binary POST /api/terminal/clipboard-image enforces auth, magic bytes, and size limit
+                    let unauth_raw_paste = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/api/terminal/clipboard-image")
+                                .header("host", "127.0.0.1:19701")
+                                .header("content-type", "image/png")
+                                .body(Body::from(png_bytes.clone()))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(unauth_raw_paste.status(), StatusCode::UNAUTHORIZED);
+
+                    let spoofed_raw_paste = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/api/terminal/clipboard-image")
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .header("content-type", "image/png")
+                                .body(Body::from(b"<html>spoofed binary</html>".to_vec()))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(spoofed_raw_paste.status(), StatusCode::BAD_REQUEST);
+
+                    let empty_raw_paste = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/api/terminal/clipboard-image")
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .header("content-type", "image/png")
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(empty_raw_paste.status(), StatusCode::BAD_REQUEST);
+
+                    let ok_raw_paste = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/api/terminal/clipboard-image")
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .header("content-type", "image/png")
+                                .body(Body::from(png_bytes.clone()))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(ok_raw_paste.status(), StatusCode::CREATED);
+                    let raw_paste_val: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(ok_raw_paste.into_body(), 16_384)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    let raw_saved_path = raw_paste_val["path"].as_str().unwrap();
+                    let raw_saved_name = raw_paste_val["name"].as_str().unwrap();
+                    assert!(raw_saved_name.starts_with("paste-"));
+                    assert!(raw_saved_name.ends_with(".png"));
+                    assert_eq!(raw_paste_val["mime"], "image/png");
+                    assert_eq!(raw_paste_val["size"], png_bytes.len());
+                    assert!(raw_saved_path.contains("clipboard-images"));
+                    assert_eq!(std::fs::read(raw_saved_path).unwrap(), png_bytes);
+
+                    let ok_octet_paste = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/api/terminal/clipboard-image")
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .header("content-type", "application/octet-stream")
+                                .body(Body::from(png_bytes.clone()))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(ok_octet_paste.status(), StatusCode::CREATED);
+
+                    let raw_too_big_paste = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/api/terminal/clipboard-image")
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .header("content-type", "image/png")
+                                .body(Body::from(oversized_png))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(raw_too_big_paste.status(), StatusCode::PAYLOAD_TOO_LARGE);
                 });
         });
     }
