@@ -252,14 +252,34 @@
     function setTerminalBadge(countOrOpts = {}, unreadArg = false) {
       const count = typeof countOrOpts === "number" ? countOrOpts : countOrOpts?.count ?? 0;
       const unread = typeof countOrOpts === "number" ? unreadArg : Boolean(countOrOpts?.unread);
+      const blockedCount = typeof countOrOpts === "number" ? 0 : Math.max(0, Number(countOrOpts?.blockedCount) || 0);
+      const doneCount = typeof countOrOpts === "number" ? 0 : Math.max(0, Number(countOrOpts?.doneCount) || 0);
+      const workingCount = typeof countOrOpts === "number" ? 0 : Math.max(0, Number(countOrOpts?.workingCount) || 0);
       const control = controls.get("terminal");
       if (!control) return;
       let wrap = control.querySelector(".sidebar-term-meta");
       const safeCount = Math.max(0, Number(count) || 0);
-      const showUnread = Boolean(unread);
+      const attention = blockedCount > 0 ? "blocked" : doneCount > 0 ? "done" : "";
+      const showUnread = Boolean(unread) || attention !== "";
       if (safeCount === 0 && !showUnread) {
         wrap?.remove();
+        delete control.dataset.attention;
+        control.removeAttribute("title");
         return;
+      }
+      if (attention === "blocked") {
+        control.dataset.attention = "blocked";
+        control.title = `${safeCount} 个终端会话，${blockedCount} 个待确认`;
+      } else if (attention === "done") {
+        control.dataset.attention = "done";
+        control.title = `${safeCount} 个终端会话，${doneCount} 个已完成`;
+      } else {
+        delete control.dataset.attention;
+        if (safeCount > 0) {
+          control.title = workingCount > 0 ? `${safeCount} 个终端会话，${workingCount} 个运行中` : `${safeCount} 个终端会话`;
+        } else {
+          control.removeAttribute("title");
+        }
       }
       if (!wrap) {
         wrap = document.createElement("span");
@@ -267,7 +287,7 @@
         control.append(wrap);
       }
       wrap.replaceChildren();
-      if (showUnread) {
+      if (showUnread && (safeCount === 0 || attention === "")) {
         const dot = document.createElement("span");
         dot.className = "sidebar-term-unread-dot";
         dot.setAttribute("aria-label", "有新输出");
@@ -276,6 +296,9 @@
       if (safeCount > 0) {
         const pill = document.createElement("span");
         pill.className = "sidebar-term-count";
+        if (attention) {
+          pill.dataset.attention = attention;
+        }
         pill.textContent = String(safeCount);
         wrap.append(pill);
       }

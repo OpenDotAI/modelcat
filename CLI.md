@@ -117,8 +117,10 @@ modelcat requests <REQUEST_ID>
 `modelcat term`（简写 `modelcat t`）直接连接本机运行中的 ModelCat 终端会话，并与桌面端实时双向同步：在 CLI 启动的会话会自动出现在桌面端标签栏，按 `Ctrl+]` 可随时脱离而不中断后台进程。
 
 ```sh
-# 列出当前托管终端会话（别名 list / ps，支持 --json）
+# 列出当前托管终端会话（别名 list / ps，支持按语义状态筛选、--wide 预览与 --json）
 modelcat term ls
+modelcat term ls --state blocked
+modelcat term ls --wide
 modelcat term ls --json
 
 # 启动新会话并立即交互接入（默认 shell，可选 agy / antigravity / codex / claude）
@@ -131,6 +133,16 @@ modelcat term run shell --no-proxy --detach   # 仅后台创建，桌面端立�
 modelcat term attach
 modelcat term attach <ID_PREFIX_OR_KEYWORD>
 
+# 向指定会话直接发送文本或确认指令（默认附加回车立即执行，--no-enter 发送原始字符）
+modelcat term send <ID_PREFIX_OR_KEYWORD> "cargo test"
+modelcat term send <ID_PREFIX_OR_KEYWORD> y
+modelcat term send <ID_PREFIX_OR_KEYWORD> "partial input" --no-enter
+
+# 等待会话到达目标语义状态或出现指定输出内容（默认 --until settled，支持 --json）
+modelcat term wait <ID_PREFIX_OR_KEYWORD>
+modelcat term wait <ID_PREFIX_OR_KEYWORD> --until blocked --timeout 60
+modelcat term wait <ID_PREFIX_OR_KEYWORD> --until done --pattern "test result: ok" --json
+
 # 查看会话缓存输出（支持 --lines / -n 指定尾部行数）
 modelcat term logs <ID_PREFIX_OR_KEYWORD>
 modelcat term logs <ID_PREFIX_OR_KEYWORD> --lines 100
@@ -141,6 +153,8 @@ modelcat term kill <ID_PREFIX_OR_KEYWORD>
 
 说明：
 
+- 会话列表自动识别五种语义状态：`待确认!`（`blocked`，等待交互确认或密码输入）、`运行中`（`working`，持续输出中）、`已完成*`（`done`，输出已结束且尚未查看确认）、`空闲`（`idle`，就绪等待输入）与 `已退出(code)`（`exited`）。
+- `term wait` 默认 `--until settled` 会在会话进入 `done`、`blocked` 或 `exited` 任一稳定状态时立即返回（退出码 `0`），适合脚本或编排智能体在后台驱动多个 CLI 会话；超时（默认 `300` 秒）返回非零退出码。
 - 接入后默认进入原始终端模式，完整保留真彩色与快捷键，终端窗口尺寸变更会自动同步至远端 PTY；按 `Ctrl+]` 可安全脱离并返回当前 Shell。
 - 未指定 `--proxy` 或 `--no-proxy` 时，自动检测本机固定出口状态：`shell` 会话在出口不可用时自动回退直连；`agy`、`codex`、`claude` 在出口就绪时自动启用固定出口。
 

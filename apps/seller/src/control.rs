@@ -88,6 +88,14 @@ pub fn router(app: Arc<App>) -> Router {
             "/api/terminal/sessions/:id/scrollback",
             get(terminal_sessions_scrollback),
         )
+        .route(
+            "/api/terminal/sessions/:id/input",
+            post(terminal_sessions_input),
+        )
+        .route(
+            "/api/terminal/sessions/:id/ack",
+            post(terminal_sessions_ack),
+        )
         .route("/api/terminal/files", get(terminal_files_list))
         .route("/api/terminal/file-content", get(terminal_file_content))
         .route(
@@ -4540,6 +4548,84 @@ async fn terminal_sessions_scrollback(
         .into_response()
 }
 
+const TERMINAL_DIRECT_INPUT_MAX_BYTES: usize = 64 * 1024;
+
+#[derive(serde::Deserialize)]
+struct DirectTerminalInputRequest {
+    #[serde(default)]
+    data: String,
+    #[serde(default)]
+    press_enter: bool,
+}
+
+async fn terminal_sessions_input(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<DirectTerminalInputRequest>,
+) -> Response {
+    use crate::embedded_terminal::TerminalError;
+
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers) {
+        return resp;
+    }
+    if input.data.len() > TERMINAL_DIRECT_INPUT_MAX_BYTES {
+        return terminal_error_response(TerminalError::InvalidInput(format!(
+            "单次发送输入长度不能超过 {} 字节",
+            TERMINAL_DIRECT_INPUT_MAX_BYTES
+        )));
+    }
+    let Some(session) = app.embedded_terminals.get_session(&id) else {
+        return terminal_error_response(TerminalError::NotFound(
+            "未找到指定的终端会话".into(),
+        ));
+    };
+    let mut payload = input.data;
+    if input.press_enter {
+        payload.push('\r');
+    }
+    let session_for_write = Arc::clone(&session);
+    match tokio::task::spawn_blocking(move || session_for_write.write_input(payload.as_bytes())).await
+    {
+        Ok(Ok(())) => (
+            [("cache-control", "no-store")],
+            Json(json!({
+                "ok": true,
+                "session": session.summary(),
+            })),
+        )
+            .into_response(),
+        Ok(Err(err)) => terminal_error_response(err),
+        Err(join_err) => terminal_error_response(TerminalError::Io(format!(
+            "写入终端输入失败：{join_err}"
+        ))),
+    }
+}
+
+async fn terminal_sessions_ack(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers) {
+        return resp;
+    }
+    let Some(session) = app.embedded_terminals.get_session(&id) else {
+        return terminal_error_response(crate::embedded_terminal::TerminalError::NotFound(
+            "未找到指定的终端会话".into(),
+        ));
+    };
+    session.acknowledge();
+    (
+        [("cache-control", "no-store")],
+        Json(json!({
+            "ok": true,
+            "session": session.summary(),
+        })),
+    )
+        .into_response()
+}
+
 const TERMINAL_FILES_DEFAULT_LIMIT: usize = 250;
 const TERMINAL_FILES_MAX_LIMIT: usize = 500;
 const TERMINAL_IMAGE_MAX_BYTES: u64 = 20 * 1024 * 1024;
@@ -8224,6 +8310,281 @@ mod compatibility_tests {
                     assert_eq!(app.embedded_terminals.active_count(), 0);
 
                     srv.abort();
+                });
+        });
+    }
+
+    #[test]
+    fn terminal_direct_input_and_ack_drive_real_pty_blocked_done_idle_lifecycle() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        crate::testenv::with_temp_data_dir("modelcat-term-agent-lifecycle", || {
+            let project_dir = std::path::PathBuf::from(crate::state::data_dir()).join("proj");
+            std::fs::create_dir_all(&project_dir).unwrap();
+
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let app = Arc::new(App::open().await.unwrap());
+                    let r = router(Arc::clone(&app));
+
+                    let create_resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/api/terminal/sessions")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    json!({
+                                        "tool": "shell",
+                                        "cwd": project_dir.display().to_string(),
+                                        "proxy_enabled": false,
+                                        "cols": 100,
+                                        "rows": 30
+                                    })
+                                    .to_string(),
+                                ))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(create_resp.status(), StatusCode::CREATED);
+                    let created: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(create_resp.into_body(), 8192).await.unwrap(),
+                    )
+                    .unwrap();
+                    let sid = created["id"].as_str().unwrap().to_owned();
+                    assert_eq!(created["agent_state"], "idle");
+
+                    // Security boundary checks for /input and /ack (401 unauthenticated, 403 forwarded).
+                    let unauth_input = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri(format!("/api/terminal/sessions/{sid}/input"))
+                                .header("content-type", "application/json")
+                                .body(Body::from(json!({"data": "ls", "press_enter": true}).to_string()))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(unauth_input.status(), StatusCode::UNAUTHORIZED);
+
+                    let fwd_ack = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri(format!("/api/terminal/sessions/{sid}/ack"))
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .header("x-forwarded-for", "203.0.113.9")
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(fwd_ack.status(), StatusCode::FORBIDDEN);
+
+                    // Wait briefly for login shell prompt initialization before sending interactive command.
+                    let init_deadline =
+                        tokio::time::Instant::now() + std::time::Duration::from_millis(1200);
+                    while tokio::time::Instant::now() < init_deadline {
+                        if let Some(sess) = app.embedded_terminals.get_session(&sid) {
+                            if !sess.snapshot_scrollback().is_empty() {
+                                break;
+                            }
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+                    // 1) Send interactive confirmation prompt -> settles into `blocked` with clean `last_line`.
+                    let send_prompt = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri(format!("/api/terminal/sessions/{sid}/input"))
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    json!({
+                                        "data": "printf 'Allow action? [y/N] '; read ans && echo DONE_WORK",
+                                        "press_enter": true
+                                    })
+                                    .to_string(),
+                                ))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(send_prompt.status(), StatusCode::OK);
+
+                    let mut blocked_summary = Value::Null;
+                    let blocked_deadline =
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while tokio::time::Instant::now() < blocked_deadline {
+                        let list_resp = r
+                            .clone()
+                            .oneshot(
+                                Request::builder()
+                                    .uri("/api/terminal/sessions")
+                                    .header("authorization", format!("Bearer {}", app.token))
+                                    .body(Body::empty())
+                                    .unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        let list_json: Value = serde_json::from_slice(
+                            &axum::body::to_bytes(list_resp.into_body(), 16384).await.unwrap(),
+                        )
+                        .unwrap();
+                        let cur = list_json["sessions"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .find(|s| s["id"] == sid)
+                            .unwrap()
+                            .clone();
+                        if cur["agent_state"] == "blocked" {
+                            blocked_summary = cur;
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                    }
+                    assert_eq!(
+                        blocked_summary["agent_state"], "blocked",
+                        "expected session to settle into blocked state, got: {blocked_summary}"
+                    );
+                    assert!(
+                        blocked_summary["last_line"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains("Allow action? [y/N]"),
+                        "expected last_line to contain prompt, got: {blocked_summary}"
+                    );
+
+                    // 2) Send "y" -> command outputs DONE_WORK -> settles into `done`.
+                    let send_yes = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri(format!("/api/terminal/sessions/{sid}/input"))
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    json!({
+                                        "data": "y",
+                                        "press_enter": true
+                                    })
+                                    .to_string(),
+                                ))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(send_yes.status(), StatusCode::OK);
+
+                    let mut done_summary = Value::Null;
+                    let done_deadline =
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(6);
+                    while tokio::time::Instant::now() < done_deadline {
+                        let list_resp = r
+                            .clone()
+                            .oneshot(
+                                Request::builder()
+                                    .uri("/api/terminal/sessions")
+                                    .header("authorization", format!("Bearer {}", app.token))
+                                    .body(Body::empty())
+                                    .unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        let list_json: Value = serde_json::from_slice(
+                            &axum::body::to_bytes(list_resp.into_body(), 16384).await.unwrap(),
+                        )
+                        .unwrap();
+                        let cur = list_json["sessions"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .find(|s| s["id"] == sid)
+                            .unwrap()
+                            .clone();
+                        if cur["agent_state"] == "done" {
+                            done_summary = cur;
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    }
+                    assert_eq!(
+                        done_summary["agent_state"], "done",
+                        "expected session to settle into done state after answering prompt, got: {done_summary}"
+                    );
+
+                    let sb_resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri(format!("/api/terminal/sessions/{sid}/scrollback"))
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    let sb_json: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(sb_resp.into_body(), 32768).await.unwrap(),
+                    )
+                    .unwrap();
+                    assert!(
+                        sb_json["text"].as_str().unwrap_or("").contains("DONE_WORK"),
+                        "expected DONE_WORK in scrollback, got: {sb_json}"
+                    );
+
+                    // 3) POST /api/terminal/sessions/:id/ack -> transitions cleanly to `idle`!
+                    let ack_resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri(format!("/api/terminal/sessions/{sid}/ack"))
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(ack_resp.status(), StatusCode::OK);
+                    let ack_json: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(ack_resp.into_body(), 8192).await.unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(ack_json["ok"], true);
+                    assert_eq!(ack_json["session"]["agent_state"], "idle");
+
+                    // Cleanup
+                    let del_resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("DELETE")
+                                .uri(format!("/api/terminal/sessions/{sid}"))
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(del_resp.status(), StatusCode::OK);
                 });
         });
     }

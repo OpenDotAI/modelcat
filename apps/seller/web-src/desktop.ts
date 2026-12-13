@@ -994,8 +994,7 @@ function invokeHideMainWindow(): void {
 
 window.modelcatHandleCloseShortcut = (): void => {
     if (
-        page === 'terminal'
-        && usesGuest(page)
+        usesGuest(page)
         && guestReady
         && guest?.contentWindow
         && guestOrigin
@@ -1128,6 +1127,9 @@ window.addEventListener('message', event => {
         navigation.setTerminalBadge?.({
             count: Number(message.count || 0),
             unread: Boolean(message.unread),
+            blockedCount: Number(message.blockedCount || 0),
+            doneCount: Number(message.doneCount || 0),
+            workingCount: Number(message.workingCount || 0),
         });
     } else if (guestReady && message?.type === 'arrival-visible') {
         workspaceArrival?.cleanup();
@@ -7662,9 +7664,32 @@ document.addEventListener('click', event => {
 });
 
 document.addEventListener('keydown', event => {
+    if (event.isComposing || event.keyCode === 229) return;
     if (event.key === 'Escape' && sshMenuOpen) {
         event.preventDefault();
         closeSshHostMenu(true);
+        return;
+    }
+    if (
+        (event.metaKey || event.ctrlKey)
+        && !event.altKey
+        && !event.shiftKey
+        && event.key.toLowerCase() === 'p'
+    ) {
+        if (!guestReady || !running || stopping) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (!usesGuest(page)) {
+            void openPage('terminal', false).then(() => {
+                focusGuestFrame(() => {
+                    sendToGuest({ type: 'shortcut-jump-palette' });
+                });
+            });
+        } else {
+            focusGuestFrame(() => {
+                sendToGuest({ type: 'shortcut-jump-palette' });
+            });
+        }
     }
 });
 

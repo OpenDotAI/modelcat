@@ -30,7 +30,13 @@ pub enum TermAction {
     /// List active and exited ModelCat terminal sessions.
     #[command(aliases = ["list", "ps"])]
     Ls {
-        /// Output raw JSON response from /api/terminal/sessions.
+        /// Filter by semantic agent state: blocked, working, done, idle, or exited.
+        #[arg(long)]
+        state: Option<String>,
+        /// Include latest visible terminal line preview column.
+        #[arg(short = 'w', long)]
+        wide: bool,
+        /// Output JSON response from /api/terminal/sessions.
         #[arg(long)]
         json: bool,
     },
@@ -68,6 +74,34 @@ pub enum TermAction {
         /// Show only the last N lines of buffered output (defaults to full scrollback).
         #[arg(short = 'n', long)]
         lines: Option<usize>,
+    },
+    /// Send text or keystrokes directly to a terminal session's PTY input.
+    Send {
+        /// Session ID, unique ID prefix, or unique title/tool substring.
+        target: String,
+        /// Text to write to the terminal (multiple arguments are joined by a single space).
+        #[arg(required = true, num_args = 1..)]
+        text: Vec<String>,
+        /// Do not append Enter (\r) after the text.
+        #[arg(long)]
+        no_enter: bool,
+    },
+    /// Wait until a terminal session reaches a semantic state or output pattern.
+    Wait {
+        /// Session ID, unique ID prefix, or unique title/tool substring.
+        target: String,
+        /// Target state: settled (default: done, blocked, or exited), done, blocked, idle, or exited.
+        #[arg(long, default_value = "settled")]
+        until: String,
+        /// Optional substring to match against terminal output (last_line or scrollback).
+        #[arg(long)]
+        pattern: Option<String>,
+        /// Maximum seconds to wait before returning a timeout error.
+        #[arg(long, default_value_t = 300)]
+        timeout: u64,
+        /// Output structured JSON result.
+        #[arg(long)]
+        json: bool,
     },
     /// Terminate and remove a terminal session.
     #[command(alias = "rm")]
@@ -261,6 +295,21 @@ impl TermApiClient {
         serde_json::from_value(raw).context("解析终端输出缓存失败")
     }
 
+    async fn send_input(&self, id: &str, data: &str, press_enter: bool) -> Result<TerminalSessionSummary> {
+        let payload = json!({
+            "data": data,
+            "press_enter": press_enter,
+        });
+        let raw = self
+            .post_json(
+                &format!("/api/terminal/sessions/{id}/input"),
+                Some(&payload),
+                Duration::from_secs(15),
+            )
+            .await?;
+        serde_json::from_value(raw["session"].clone()).context("解析终端输入响应失败")
+    }
+
     async fn delete_session(&self, id: &str) -> Result<()> {
         let _ = self
             .delete_json(&format!("/api/terminal/sessions/{id}"))
@@ -285,7 +334,9 @@ impl TermApiClient {
 pub async fn run(origin: &str, token: &str, action: &TermAction) -> Result<()> {
     let client = TermApiClient::new(origin, token)?;
     match action {
-        TermAction::Ls { json } => cmd_ls(&client, *json).await,
+        TermAction::Ls { state, wide, json } => {
+            cmd_ls(&client, state.as_deref(), *wide, *json).await
+        }
         TermAction::Run {
             tool,
             dir,
@@ -307,22 +358,71 @@ pub async fn run(origin: &str, token: &str, action: &TermAction) -> Result<()> {
         }
         TermAction::Attach { target } => cmd_attach(&client, target.as_deref()).await,
         TermAction::Logs { target, lines } => cmd_logs(&client, target, *lines).await,
+        TermAction::Send {
+            target,
+            text,
+            no_enter,
+        } => cmd_send(&client, target, text, *no_enter).await,
+        TermAction::Wait {
+            target,
+            until,
+            pattern,
+            timeout,
+            json,
+        } => {
+            cmd_wait(
+                &client,
+                target,
+                until,
+                pattern.as_deref(),
+                *timeout,
+                *json,
+            )
+            .await
+        }
         TermAction::Kill { target } => cmd_kill(&client, target).await,
     }
 }
 
-async fn cmd_ls(client: &TermApiClient, raw_json: bool) -> Result<()> {
+async fn cmd_ls(
+    client: &TermApiClient,
+    state_filter: Option<&str>,
+    wide: bool,
+    raw_json: bool,
+) -> Result<()> {
+    let normalized_filter = state_filter.map(parse_state_filter_arg).transpose()?;
     let (raw, sessions) = client.list_sessions_raw().await?;
+    let filtered: Vec<TerminalSessionSummary> = match normalized_filter {
+        Some(want) => sessions
+            .into_iter()
+            .filter(|s| effective_agent_state(s) == want)
+            .collect(),
+        None => sessions,
+    };
     if raw_json {
-        println!("{}", serde_json::to_string_pretty(&raw)?);
+        if normalized_filter.is_some() {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({ "sessions": filtered }))?
+            );
+        } else {
+            println!("{}", serde_json::to_string_pretty(&raw)?);
+        }
         return Ok(());
     }
-    if sessions.is_empty() {
-        println!("{EMPTY_SESSIONS_HINT}");
+    if filtered.is_empty() {
+        if let Some(want) = normalized_filter {
+            println!("当前没有状态为 {want} 的终端会话。");
+        } else {
+            println!("{EMPTY_SESSIONS_HINT}");
+        }
         return Ok(());
     }
     let home = crate::state::home_dir();
-    println!("{}", format_sessions_table(&sessions, home.as_deref(), Utc::now()));
+    println!(
+        "{}",
+        format_sessions_table_with_options(&filtered, home.as_deref(), Utc::now(), wide)
+    );
     Ok(())
 }
 
@@ -414,6 +514,177 @@ async fn cmd_logs(client: &TermApiClient, target: &str, lines: Option<usize>) ->
     Ok(())
 }
 
+async fn cmd_send(
+    client: &TermApiClient,
+    target: &str,
+    text_parts: &[String],
+    no_enter: bool,
+) -> Result<()> {
+    let payload_text = text_parts.join(" ");
+    let (_, sessions) = client.list_sessions_raw().await?;
+    let session = resolve_session_target(&sessions, Some(target))?.clone();
+    let sid = unique_short_id(&sessions, &session.id);
+    let updated = client
+        .send_input(&session.id, &payload_text, !no_enter)
+        .await?;
+    let home = crate::state::home_dir();
+    let dir_label = shorten_home_dir(&updated.cwd, home.as_deref());
+    let mode_note = if no_enter { "（原始文本，未发送回车）" } else { "" };
+    println!(
+        "已向终端会话 {sid} ({} {dir_label}) 发送输入{mode_note}",
+        tool_label(updated.tool_kind)
+    );
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitUntilState {
+    Settled,
+    Done,
+    Blocked,
+    Idle,
+    Exited,
+}
+
+impl WaitUntilState {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "settled" => Ok(Self::Settled),
+            "done" => Ok(Self::Done),
+            "blocked" => Ok(Self::Blocked),
+            "idle" => Ok(Self::Idle),
+            "exited" => Ok(Self::Exited),
+            other => bail!(
+                "不支持的等待状态 `{other}`，可选：settled, done, blocked, idle, exited"
+            ),
+        }
+    }
+
+    pub fn matches(self, agent_state: &str) -> bool {
+        match self {
+            Self::Settled => matches!(agent_state, "done" | "blocked" | "exited"),
+            Self::Done => agent_state == "done",
+            Self::Blocked => agent_state == "blocked",
+            Self::Idle => agent_state == "idle",
+            Self::Exited => agent_state == "exited",
+        }
+    }
+}
+
+async fn session_matches_pattern(
+    client: &TermApiClient,
+    session: &TerminalSessionSummary,
+    pattern: &str,
+) -> Result<bool> {
+    if pattern.is_empty() {
+        return Ok(true);
+    }
+    if session
+        .last_line
+        .as_deref()
+        .is_some_and(|line| line.contains(pattern))
+    {
+        return Ok(true);
+    }
+    let sb = client.get_scrollback(&session.id).await?;
+    if sb.text.contains(pattern) {
+        return Ok(true);
+    }
+    let (stripped, _) = crate::embedded_terminal::strip_ansi_to_plain_text(sb.text.as_bytes());
+    Ok(stripped.contains(pattern))
+}
+
+async fn cmd_wait(
+    client: &TermApiClient,
+    target: &str,
+    until_raw: &str,
+    pattern: Option<&str>,
+    timeout_secs: u64,
+    output_json: bool,
+) -> Result<()> {
+    let wait_until = WaitUntilState::parse(until_raw)?;
+    let pattern_filter = pattern.filter(|p| !p.is_empty());
+    let (_, initial_sessions) = client.list_sessions_raw().await?;
+    let initial = resolve_session_target(&initial_sessions, Some(target))?.clone();
+    let session_id = initial.id.clone();
+    let sid = unique_short_id(&initial_sessions, &session_id);
+
+    let timeout_dur = Duration::from_secs(timeout_secs);
+    let started = tokio::time::Instant::now();
+    let deadline = started + timeout_dur;
+
+    // Brief 300ms settle before first poll when waiting on a live running process so a command
+    // sent right before `modelcat term wait` has time to start producing PTY output.
+    if effective_agent_state(&initial) != "exited" && timeout_dur > Duration::ZERO {
+        let settle = Duration::from_millis(300).min(timeout_dur);
+        tokio::time::sleep(settle).await;
+    }
+
+    loop {
+        let (_, sessions) = client.list_sessions_raw().await?;
+        let Some(current) = sessions.iter().find(|s| s.id == session_id) else {
+            bail!("等待期间终端会话 {sid} 已关闭或被移除");
+        };
+        let state = effective_agent_state(current);
+        let state_ok = wait_until.matches(state);
+        let matched_pattern = match pattern_filter {
+            Some(pat) if state_ok || state == "exited" => {
+                session_matches_pattern(client, current, pat).await?
+            }
+            _ => false,
+        };
+        let pattern_ok = match pattern_filter {
+            Some(_) => matched_pattern,
+            None => true,
+        };
+
+        if state_ok && pattern_ok {
+            if output_json {
+                let out = json!({
+                    "id": current.id,
+                    "agent_state": state,
+                    "status": current.status,
+                    "exit_code": current.exit_code,
+                    "last_line": current.last_line,
+                    "matched_pattern": matched_pattern,
+                });
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                let preview = current
+                    .last_line
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|line| format!(" — {line}"))
+                    .unwrap_or_default();
+                println!("终端会话 {sid} 已到达状态：{state} ({}){preview}", format_status(current));
+            }
+            return Ok(());
+        }
+
+        if state == "exited" {
+            if !state_ok {
+                bail!(
+                    "终端会话 {sid} 已退出（{}），未进入目标状态 `{until_raw}`",
+                    format_status(current)
+                );
+            }
+            if let Some(pat) = pattern_filter {
+                bail!("终端会话 {sid} 已退出，输出中未匹配到 `{pat}`");
+            }
+        }
+
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            bail!(
+                "等待终端会话 {sid} 超时（{timeout_secs}s，当前状态：{}）",
+                format_status(current)
+            );
+        }
+        let next_sleep = Duration::from_millis(250).min(deadline.saturating_duration_since(now));
+        tokio::time::sleep(next_sleep).await;
+    }
+}
+
 async fn cmd_kill(client: &TermApiClient, target: &str) -> Result<()> {
     let (_, sessions) = client.list_sessions_raw().await?;
     let session = resolve_session_target(&sessions, Some(target))?.clone();
@@ -488,18 +759,51 @@ pub fn unique_short_id(sessions: &[TerminalSessionSummary], target_id: &str) -> 
     target_id.to_owned()
 }
 
+pub fn parse_state_filter_arg(raw: &str) -> Result<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "blocked" => Ok("blocked"),
+        "working" => Ok("working"),
+        "done" => Ok("done"),
+        "idle" => Ok("idle"),
+        "exited" => Ok("exited"),
+        other => bail!(
+            "不支持的状态筛选 `{other}`，可选：blocked, working, done, idle, exited"
+        ),
+    }
+}
+
+pub fn effective_agent_state(session: &TerminalSessionSummary) -> &'static str {
+    if session.status.eq_ignore_ascii_case("exited")
+        || session.agent_state.eq_ignore_ascii_case("exited")
+    {
+        return "exited";
+    }
+    match session.agent_state.trim().to_ascii_lowercase().as_str() {
+        "blocked" => "blocked",
+        "working" => "working",
+        "done" => "done",
+        "idle" => "idle",
+        _ => {
+            if session.unread_since.is_some() {
+                "done"
+            } else {
+                "idle"
+            }
+        }
+    }
+}
+
 pub fn format_status(session: &TerminalSessionSummary) -> String {
-    let base = if session.status.eq_ignore_ascii_case("running") {
-        "running".to_owned()
-    } else if let Some(code) = session.exit_code {
-        format!("exited({code})")
-    } else {
-        session.status.clone()
-    };
-    if session.unread_since.is_some() {
-        format!("{base}*")
-    } else {
-        base
+    match effective_agent_state(session) {
+        "blocked" => "待确认!".to_owned(),
+        "working" => "运行中".to_owned(),
+        "done" => "已完成*".to_owned(),
+        "idle" => "空闲".to_owned(),
+        "exited" => match session.exit_code {
+            Some(code) => format!("已退出({code})"),
+            None => "已退出".to_owned(),
+        },
+        other => other.to_owned(),
     }
 }
 
@@ -609,26 +913,51 @@ pub fn format_sessions_table(
     home: Option<&std::path::Path>,
     now: DateTime<Utc>,
 ) -> String {
-    let headers = ["ID", "TOOL", "STATUS", "EGRESS", "DIR", "LAST OUTPUT"];
-    let mut rows: Vec<[String; 6]> = Vec::with_capacity(sessions.len());
+    format_sessions_table_with_options(sessions, home, now, false)
+}
+
+pub fn format_sessions_table_with_options(
+    sessions: &[TerminalSessionSummary],
+    home: Option<&std::path::Path>,
+    now: DateTime<Utc>,
+    wide: bool,
+) -> String {
+    let headers: &[&str] = if wide {
+        &["ID", "TOOL", "STATUS", "EGRESS", "DIR", "LAST OUTPUT", "LAST LINE"]
+    } else {
+        &["ID", "TOOL", "STATUS", "EGRESS", "DIR", "LAST OUTPUT"]
+    };
+    let col_count = headers.len();
+    let mut rows: Vec<Vec<String>> = Vec::with_capacity(sessions.len());
     for session in sessions {
-        rows.push([
+        let mut row = vec![
             unique_short_id(sessions, &session.id),
             tool_label(session.tool_kind).to_owned(),
             format_status(session),
             format_egress(session),
             shorten_home_dir(&session.cwd, home),
             format_relative_age(&session.last_output_at, now),
-        ]);
+        ];
+        if wide {
+            let preview = session
+                .last_line
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("-")
+                .to_owned();
+            row.push(preview);
+        }
+        rows.push(row);
     }
 
-    let mut widths = [0usize; 6];
-    for i in 0..6 {
-        widths[i] = display_width(headers[i]);
+    let mut widths = vec![0usize; col_count];
+    for (i, h) in headers.iter().enumerate() {
+        widths[i] = display_width(h);
     }
     for row in &rows {
-        for i in 0..6 {
-            widths[i] = widths[i].max(display_width(&row[i]));
+        for (i, cell) in row.iter().enumerate() {
+            widths[i] = widths[i].max(display_width(cell));
         }
     }
 
@@ -637,7 +966,7 @@ pub fn format_sessions_table(
         if i > 0 {
             out.push_str("  ");
         }
-        if i + 1 < headers.len() {
+        if i + 1 < col_count {
             out.push_str(&pad_display_right(h, widths[i]));
         } else {
             out.push_str(h);
@@ -649,7 +978,7 @@ pub fn format_sessions_table(
             if i > 0 {
                 out.push_str("  ");
             }
-            if i + 1 < row.len() {
+            if i + 1 < col_count {
                 out.push_str(&pad_display_right(cell, widths[i]));
             } else {
                 out.push_str(cell);
@@ -1295,18 +1624,21 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
 
+    #[allow(clippy::too_many_arguments)]
     fn sample_session(
         id: &str,
         tool_kind: TerminalToolKind,
         title: &str,
         cwd: &str,
         status: &str,
+        agent_state: &str,
         exit_code: Option<i32>,
         proxy_enabled: bool,
         proxy_region: Option<&str>,
         proxy_tier: Option<&str>,
         last_output_at: &str,
         unread_since: Option<&str>,
+        last_line: Option<&str>,
     ) -> TerminalSessionSummary {
         TerminalSessionSummary {
             id: id.to_owned(),
@@ -1318,6 +1650,7 @@ mod tests {
             pinned_canonical_id: None,
             created_at: "2026-12-13T10:00:00Z".to_owned(),
             status: status.to_owned(),
+            agent_state: agent_state.to_owned(),
             exit_code,
             proxy_enabled,
             proxy_url: proxy_enabled.then(|| "http://127.0.0.1:19888".to_owned()),
@@ -1325,6 +1658,7 @@ mod tests {
             proxy_region: proxy_region.map(str::to_owned),
             last_output_at: last_output_at.to_owned(),
             unread_since: unread_since.map(str::to_owned),
+            last_line: last_line.map(str::to_owned),
         }
     }
 
@@ -1336,12 +1670,14 @@ mod tests {
             "Antigravity proj-a",
             "/Users/alice/proj-a",
             "running",
+            "working",
             None,
             true,
             Some("kr"),
             Some("shared"),
             "2026-12-13T12:00:10Z",
             None,
+            Some("Running cargo test..."),
         );
         let s2 = sample_session(
             "3f9a9999-2222-4000-8000-000000000002",
@@ -1349,12 +1685,14 @@ mod tests {
             "Codex proj-b",
             "/Users/alice/proj-b",
             "running",
+            "blocked",
             None,
             true,
             Some("us"),
             Some("dedicated"),
             "2026-12-13T12:05:00Z",
             Some("2026-12-13T12:04:00Z"),
+            Some("Allow action? [y/N]"),
         );
         let s3 = sample_session(
             "99887766-3333-4000-8000-000000000003",
@@ -1362,11 +1700,13 @@ mod tests {
             "Shell home",
             "/Users/alice",
             "exited",
+            "exited",
             Some(0),
             false,
             None,
             None,
             "2026-12-13T12:10:00Z",
+            None,
             None,
         );
         let all = vec![s1.clone(), s2.clone(), s3.clone()];
@@ -1461,12 +1801,29 @@ mod tests {
                 "Antigravity",
                 "/Users/alice/Downloads",
                 "running",
+                "done",
                 None,
                 true,
                 Some("kr"),
                 Some("shared"),
                 "2026-12-13T12:04:58Z",
                 Some("2026-12-13T12:04:58Z"),
+                Some("Build succeeded in 4.2s"),
+            ),
+            sample_session(
+                "b2c3d4e5-4444-4000-8000-000000000004",
+                TerminalToolKind::Codex,
+                "Codex",
+                "/Users/alice/app",
+                "running",
+                "blocked",
+                None,
+                true,
+                Some("jp"),
+                Some("shared"),
+                "2026-12-13T12:04:50Z",
+                None,
+                Some("Allow running bash command? [y/N]"),
             ),
             sample_session(
                 "a1b2c3d4-2222-4000-8000-000000000002",
@@ -1474,11 +1831,13 @@ mod tests {
                 "Claude",
                 "/Users/alice",
                 "exited",
+                "exited",
                 Some(0),
                 true,
                 Some("us"),
                 Some("dedicated"),
                 "2026-12-13T12:02:00Z",
+                None,
                 None,
             ),
             sample_session(
@@ -1487,33 +1846,76 @@ mod tests {
                 "Shell",
                 "/tmp/work",
                 "running",
+                "idle",
                 None,
                 false,
                 None,
                 None,
                 "2026-12-13T10:05:00Z",
                 None,
+                Some("alice@mac %"),
+            ),
+            sample_session(
+                "c4d5e6f7-5555-4000-8000-000000000005",
+                TerminalToolKind::Agy,
+                "Antigravity",
+                "/tmp/build",
+                "running",
+                "working",
+                None,
+                false,
+                None,
+                None,
+                "2026-12-13T12:04:59Z",
+                None,
+                Some("Compiling crate..."),
             ),
         ];
         let now = Utc.with_ymd_and_hms(2026, 12, 13, 12, 5, 0).unwrap();
-        let table = format_sessions_table(&sessions, Some(std::path::Path::new("/Users/alice")), now);
-        assert!(!table.contains('·'), "table must not contain decorative middle dot: {table}");
+        let table =
+            format_sessions_table(&sessions, Some(std::path::Path::new("/Users/alice")), now);
+        assert!(
+            !table.contains('·'),
+            "table must not contain decorative middle dot: {table}"
+        );
         assert!(table.contains("3f9a1b2c"));
         assert!(table.contains("Antigravity"));
-        assert!(table.contains("running*"));
+        assert!(table.contains("已完成*"));
+        assert!(table.contains("待确认!"));
+        assert!(table.contains("运行中"));
+        assert!(table.contains("空闲"));
         assert!(table.contains("KR 共享"));
         assert!(table.contains("~/Downloads"));
         assert!(table.contains("刚刚"));
         assert!(table.contains("Claude"));
-        assert!(table.contains("exited(0)"));
+        assert!(table.contains("已退出(0)"));
         assert!(table.contains("US 独享"));
         assert!(table.contains("3m前"));
         assert!(table.contains("直连"));
         assert!(table.contains("2h前"));
+
+        let wide_table = format_sessions_table_with_options(
+            &sessions,
+            Some(std::path::Path::new("/Users/alice")),
+            now,
+            true,
+        );
+        assert!(wide_table.contains("LAST LINE"));
+        assert!(wide_table.contains("Allow running bash command? [y/N]"));
+        assert!(wide_table.contains("Build succeeded in 4.2s"));
+        assert!(!wide_table.contains('·'));
     }
 
     #[test]
-    fn parse_tool_arg_and_tail_lines_work() {
+    fn parse_tool_arg_state_filters_wait_until_and_clap_send_wait_args_work() {
+        use clap::Parser;
+
+        #[derive(Parser, Debug)]
+        struct TestCli {
+            #[command(subcommand)]
+            action: TermAction,
+        }
+
         assert_eq!(parse_tool_arg("shell").unwrap(), TerminalToolKind::Shell);
         assert_eq!(parse_tool_arg("agy").unwrap(), TerminalToolKind::Agy);
         assert_eq!(parse_tool_arg("Antigravity").unwrap(), TerminalToolKind::Agy);
@@ -1521,8 +1923,250 @@ mod tests {
         assert_eq!(parse_tool_arg("claude").unwrap(), TerminalToolKind::Claude);
         assert!(parse_tool_arg("vim").is_err());
 
+        assert_eq!(parse_state_filter_arg("BLOCKED").unwrap(), "blocked");
+        assert_eq!(parse_state_filter_arg("working").unwrap(), "working");
+        assert_eq!(parse_state_filter_arg("done").unwrap(), "done");
+        assert_eq!(parse_state_filter_arg("idle").unwrap(), "idle");
+        assert_eq!(parse_state_filter_arg("exited").unwrap(), "exited");
+        assert!(parse_state_filter_arg("unknown").is_err());
+
+        let settled = WaitUntilState::parse("settled").unwrap();
+        assert!(settled.matches("done"));
+        assert!(settled.matches("blocked"));
+        assert!(settled.matches("exited"));
+        assert!(!settled.matches("working"));
+        assert!(!settled.matches("idle"));
+        assert_eq!(WaitUntilState::parse("DONE").unwrap(), WaitUntilState::Done);
+        assert_eq!(
+            WaitUntilState::parse("blocked").unwrap(),
+            WaitUntilState::Blocked
+        );
+        assert_eq!(WaitUntilState::parse("idle").unwrap(), WaitUntilState::Idle);
+        assert_eq!(
+            WaitUntilState::parse("exited").unwrap(),
+            WaitUntilState::Exited
+        );
+        assert!(WaitUntilState::parse("bogus").is_err());
+
+        // Clap parsing for `send` (default Enter vs --no-enter, multi-word text)
+        let parsed_send = TestCli::try_parse_from(["term", "send", "codex", "cargo", "test"])
+            .unwrap();
+        match parsed_send.action {
+            TermAction::Send {
+                target,
+                text,
+                no_enter,
+            } => {
+                assert_eq!(target, "codex");
+                assert_eq!(text, vec!["cargo", "test"]);
+                assert!(!no_enter);
+            }
+            other => panic!("expected Send, got {other:?}"),
+        }
+
+        let parsed_send_raw =
+            TestCli::try_parse_from(["term", "send", "3f9a", "y", "--no-enter"]).unwrap();
+        match parsed_send_raw.action {
+            TermAction::Send {
+                target,
+                text,
+                no_enter,
+            } => {
+                assert_eq!(target, "3f9a");
+                assert_eq!(text, vec!["y"]);
+                assert!(no_enter);
+            }
+            other => panic!("expected Send, got {other:?}"),
+        }
+
+        // Clap parsing for `wait` (defaults & explicit flags)
+        let parsed_wait_default = TestCli::try_parse_from(["term", "wait", "agy"]).unwrap();
+        match parsed_wait_default.action {
+            TermAction::Wait {
+                target,
+                until,
+                pattern,
+                timeout,
+                json,
+            } => {
+                assert_eq!(target, "agy");
+                assert_eq!(until, "settled");
+                assert!(pattern.is_none());
+                assert_eq!(timeout, 300);
+                assert!(!json);
+            }
+            other => panic!("expected Wait, got {other:?}"),
+        }
+
+        let parsed_wait_custom = TestCli::try_parse_from([
+            "term",
+            "wait",
+            "codex",
+            "--until",
+            "blocked",
+            "--pattern",
+            "[y/N]",
+            "--timeout",
+            "45",
+            "--json",
+        ])
+        .unwrap();
+        match parsed_wait_custom.action {
+            TermAction::Wait {
+                target,
+                until,
+                pattern,
+                timeout,
+                json,
+            } => {
+                assert_eq!(target, "codex");
+                assert_eq!(until, "blocked");
+                assert_eq!(pattern.as_deref(), Some("[y/N]"));
+                assert_eq!(timeout, 45);
+                assert!(json);
+            }
+            other => panic!("expected Wait, got {other:?}"),
+        }
+
         assert_eq!(tail_lines("a\nb\nc\nd\n", Some(2)), "c\nd");
         assert_eq!(tail_lines("a\nb\n", None), "a\nb\n");
         assert_eq!(tail_lines("a\nb\n", Some(0)), "");
+    }
+
+    #[test]
+    fn term_cli_send_and_wait_drive_loopback_http_server_and_timeout_cleanly() {
+        crate::testenv::with_temp_data_dir("modelcat-term-cli-send-wait", || {
+            let project_dir = std::path::PathBuf::from(crate::state::data_dir()).join("cli-proj");
+            std::fs::create_dir_all(&project_dir).unwrap();
+
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let app = std::sync::Arc::new(crate::state::App::open().await.unwrap());
+                    let router = crate::control::router(std::sync::Arc::clone(&app));
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    let srv = tokio::spawn(async move {
+                        let _ = axum::serve(listener, router).await;
+                    });
+                    let origin = format!("http://{addr}");
+                    let token = app.token.clone();
+
+                    let client = TermApiClient::new(&origin, &token).unwrap();
+                    let created = client
+                        .create_session(&json!({
+                            "tool": "shell",
+                            "cwd": project_dir.display().to_string(),
+                            "proxy_enabled": false,
+                            "cols": 100,
+                            "rows": 30,
+                        }))
+                        .await
+                        .unwrap();
+                    let short = short_id(&created.id).to_owned();
+
+                    // Wait for login shell initialization
+                    let init_deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
+                    while tokio::time::Instant::now() < init_deadline {
+                        if let Some(sess) = app.embedded_terminals.get_session(&created.id) {
+                            if !sess.snapshot_scrollback().is_empty() {
+                                break;
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+
+                    // 1) `term send` an interactive prompt, then `term wait --until blocked --pattern "[y/N]"`
+                    run(
+                        &origin,
+                        &token,
+                        &TermAction::Send {
+                            target: short.clone(),
+                            text: vec![
+                                "printf 'Allow CLI action? [y/N] '; read ans && echo CLI_WAIT_DONE"
+                                    .to_owned(),
+                            ],
+                            no_enter: false,
+                        },
+                    )
+                    .await
+                    .unwrap();
+
+                    run(
+                        &origin,
+                        &token,
+                        &TermAction::Wait {
+                            target: short.clone(),
+                            until: "blocked".to_owned(),
+                            pattern: Some("[y/N]".to_owned()),
+                            timeout: 6,
+                            json: true,
+                        },
+                    )
+                    .await
+                    .unwrap();
+
+                    // 2) Timeout returns non-zero Err when waiting for `done` while still `blocked`
+                    let timeout_err = run(
+                        &origin,
+                        &token,
+                        &TermAction::Wait {
+                            target: short.clone(),
+                            until: "done".to_owned(),
+                            pattern: None,
+                            timeout: 1,
+                            json: false,
+                        },
+                    )
+                    .await
+                    .unwrap_err();
+                    assert!(
+                        timeout_err.to_string().contains("超时"),
+                        "expected timeout error, got: {timeout_err}"
+                    );
+
+                    // 3) Answer `y` via `term send` -> `term wait` (default `settled`) wakes on `done`!
+                    run(
+                        &origin,
+                        &token,
+                        &TermAction::Send {
+                            target: short.clone(),
+                            text: vec!["y".to_owned()],
+                            no_enter: false,
+                        },
+                    )
+                    .await
+                    .unwrap();
+
+                    run(
+                        &origin,
+                        &token,
+                        &TermAction::Wait {
+                            target: short.clone(),
+                            until: "settled".to_owned(),
+                            pattern: Some("CLI_WAIT_DONE".to_owned()),
+                            timeout: 8,
+                            json: false,
+                        },
+                    )
+                    .await
+                    .unwrap();
+
+                    run(
+                        &origin,
+                        &token,
+                        &TermAction::Kill {
+                            target: short,
+                        },
+                    )
+                    .await
+                    .unwrap();
+
+                    srv.abort();
+                });
+        });
     }
 }

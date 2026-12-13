@@ -15,7 +15,13 @@ export interface DesktopNavigationApi {
     resolvePageId?(id: string, fallback?: string): string;
     select(id: string, focus?: boolean, networkOrigin?: string): void;
     onNavigate(handler: (destination: string) => void): void;
-    setTerminalBadge?(opts?: { count?: number; unread?: boolean }): void;
+    setTerminalBadge?(opts?: {
+        count?: number;
+        unread?: boolean;
+        blockedCount?: number;
+        doneCount?: number;
+        workingCount?: number;
+    }): void;
 }
 
 export interface NavigationOrigin {
@@ -80,6 +86,9 @@ export interface GuestMessage {
     kind?: string;
     count?: number;
     unread?: boolean;
+    blockedCount?: number;
+    doneCount?: number;
+    workingCount?: number;
     focus?: boolean;
     restore?: NavigationOrigin;
     origin?: NavigationOrigin;

@@ -13503,3 +13503,80 @@ fn terminal_file_preview_drawer_and_clipboard_image_ui_contracts() {
         );
     }
 }
+
+#[test]
+fn terminal_agent_semantic_states_rollup_toast_and_jump_palette_invariants() {
+    let index_html = include_str!("../web/index.html");
+    let terminal_js = include_str!("../web/terminal.js");
+    let navigation_js = include_str!("../web/navigation.js");
+    let desktop_js = include_str!("../web/desktop.js");
+    let workspace_css = include_str!("../web/workspace.css");
+
+    for html_marker in [
+        "id=\"term-jump-btn\"",
+        "id=\"term-jump-palette\"",
+        "id=\"term-jp-input\"",
+        "id=\"term-jp-filters\"",
+        "id=\"term-jp-list\"",
+        "id=\"term-attention-toast\"",
+        "id=\"term-info-state-pill\"",
+    ] {
+        assert!(
+            index_html.contains(html_marker),
+            "index.html must include agent-aware workspace element {html_marker:?}"
+        );
+    }
+
+    for term_cap in [
+        "/ack",
+        "acknowledgeSession",
+        "effectiveAgentState",
+        "openJumpPalette",
+        "toggleJumpPalette",
+        "closeTransientOverlay",
+        "showAttentionToast",
+        "blockedCount",
+        "doneCount",
+        "workingCount",
+        "待确认",
+        "已完成",
+        "运行中",
+        "新建 Shell 终端",
+        "启动 AI 工具…",
+    ] {
+        assert!(
+            terminal_js.contains(term_cap),
+            "terminal.js must implement agent semantic capability {term_cap:?}"
+        );
+    }
+
+    assert!(
+        navigation_js.contains("blockedCount")
+            && navigation_js.contains("doneCount")
+            && navigation_js.contains("个待确认")
+            && navigation_js.contains("个已完成"),
+        "navigation.js must render attention rollup badge and tooltip"
+    );
+
+    assert!(
+        desktop_js.contains("blockedCount")
+            && desktop_js.contains("doneCount")
+            && desktop_js.contains("shortcut-jump-palette"),
+        "desktop.js must bridge attention counts and Cmd+P shortcut to guest"
+    );
+
+    for css_sel in [
+        ".term-state-pill[data-agent-state=\"blocked\"]",
+        ".term-state-pill[data-agent-state=\"done\"]",
+        ".term-slot[data-agent-state=\"blocked\"] .term-slot-head",
+        ".sidebar-term-count[data-attention=\"blocked\"]",
+        ".sidebar-term-count[data-attention=\"done\"]",
+        ".term-jump-palette",
+        ".term-attention-toast",
+    ] {
+        assert!(
+            workspace_css.contains(css_sel),
+            "workspace.css must style agent state / jump palette / toast selector {css_sel:?}"
+        );
+    }
+}

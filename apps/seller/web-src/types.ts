@@ -34,9 +34,14 @@ export interface NavPage {
   alias?: string;
 }
 
+export type TerminalAgentState = 'working' | 'blocked' | 'done' | 'idle' | 'exited';
+
 export interface TerminalBadgePayload {
   count?: number;
   unread?: boolean;
+  blockedCount?: number;
+  doneCount?: number;
+  workingCount?: number;
 }
 
 export interface ModelcatNavigation {
@@ -261,19 +266,25 @@ export interface TerminalSessionSummary {
   id: string;
   title?: string;
   tool?: string;
+  tool_kind?: string;
   cwd?: string;
   model?: string;
+  model_id?: string | null;
   cross_pool_auto?: boolean;
   pinned_canonical_id?: string | null;
   status?: string;
+  agent_state?: TerminalAgentState | string;
+  last_line?: string | null;
   state?: string;
   exit_code?: number | null;
   exited?: boolean;
   proxy_enabled?: boolean;
   proxy_mode?: string;
   egress_region?: string;
-  created_at?: number;
-  updated_at?: number;
+  created_at?: number | string;
+  updated_at?: number | string;
+  last_output_at?: string;
+  unread_since?: string | number | null;
   [key: string]: unknown;
 }
 
@@ -366,6 +377,7 @@ export interface ModelcatLauncher {
 
 export interface TerminalCallbacks {
   openLauncher?: () => void;
+  openTerminalPage?: () => void;
   openEgress?: () => void;
   getCatEgressUrl?: () => string;
   onBadgeChange?: (badge: TerminalBadgePayload) => void;
@@ -377,6 +389,9 @@ export interface ModelcatTerminal {
   setRemoteMode(isRemote: boolean): void;
   attachSession(session: TerminalSessionSummary, targetSlotIndex?: number | null): void;
   closeFocusedSession?(): boolean;
+  closeTransientOverlay?(): boolean;
+  openJumpPalette?(): void;
+  toggleJumpPalette?(): void;
   estimateSize?(targetSlotIndex?: number | null): { cols: number; rows: number };
   applyTheme(theme?: string, mode?: string): void;
   sync(): Promise<void>;
