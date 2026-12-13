@@ -46,6 +46,7 @@ pub const MODELCAT_USER_AGENT: &str = "ModelCat/0.2.0";
 const MAX_HEAD_BYTES: usize = 16 * 1024;
 const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const CAT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const CAT_REGIONS_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const CAT_REGIONS_TIMEOUT: Duration = Duration::from_secs(8);
 const HALF_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const PROFILE_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -162,6 +163,7 @@ pub async fn fetch_live_regions(gateway_url: &str, token: &str) -> RelayRegionsR
 
     let client = match reqwest::Client::builder()
         .no_proxy()
+        .connect_timeout(CAT_REGIONS_CONNECT_TIMEOUT)
         .timeout(CAT_REGIONS_TIMEOUT)
         .user_agent(MODELCAT_USER_AGENT)
         .build()

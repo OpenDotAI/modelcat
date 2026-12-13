@@ -14,7 +14,7 @@ use std::net::TcpListener as StdTcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -25,7 +25,10 @@ pub const SINGBOX_PROFILE_USER_AGENT: &str = "ModelCat/0.2";
 /// Preferred stable loopback port for the local anti-ban proxy (`http://127.0.0.1:19708`).
 /// Falls back to an ephemeral port (`:0`) if occupied (and always uses `:0` under `#[cfg(test)]`).
 pub const PREFERRED_LOCAL_PROXY_PORT: u16 = 19708;
+const PROFILE_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const PROFILE_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+const TUN_CONFLICT_CACHE_TTL: Duration = Duration::from_secs(15);
+const TUN_CONFLICT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const SINGBOX_READY_TIMEOUT: Duration = Duration::from_secs(5);
 const SINGBOX_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const SINGBOX_TERM_GRACE: Duration = Duration::from_millis(500);
@@ -197,7 +200,8 @@ impl EgressProfile {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EngineMode {
-    /// Local loopback HTTP/SOCKS5 mixed proxy (`127.0.0.1:<port>`); all traffic goes through `anytls-out`.
+    /// Local loopback HTTP/SOCKS5 mixed proxy (`127.0.0.1:<port>`); AI/dev allowlist domains
+    /// route fail-closed through `anytls-out` while all other traffic routes directly (`direct-out`).
     LocalProxy,
     /// Loopback mixed proxy PLUS system TUN with AI process/domain split routing and `direct-out` final.
     ProcessTun,
@@ -381,6 +385,7 @@ pub async fn fetch_egress_profile_with_options(
     // leak to ambient `HTTP_PROXY`/`HTTPS_PROXY` env vars or recursively loop.
     let client = reqwest::Client::builder()
         .no_proxy()
+        .connect_timeout(PROFILE_CONNECT_TIMEOUT)
         .timeout(PROFILE_FETCH_TIMEOUT)
         .user_agent(SINGBOX_PROFILE_USER_AGENT)
         .build()
@@ -555,10 +560,87 @@ pub fn find_singbox_binary() -> Option<PathBuf> {
     None
 }
 
+/// Canary domain used by ModelCat to verify the real `anytls-out` exit IP.
+const EGRESS_CANARY_DOMAIN: &str = "challenges.cloudflare.com";
+
+/// Built-in fallback AI/dev allowlist used when CAT's egress profile omits `rules.ai_domains`.
+const DEFAULT_AI_DOMAINS: &[&str] = &[
+    "openai.com",
+    "chatgpt.com",
+    "oaistatic.com",
+    "oaiusercontent.com",
+    "anthropic.com",
+    "claude.ai",
+    "claude.com",
+    "clau.de",
+    "generativelanguage.googleapis.com",
+    "aiplatform.googleapis.com",
+    "gemini.google.com",
+    "aistudio.google.com",
+    "oauth2.googleapis.com",
+    "www.googleapis.com",
+    "openidconnect.googleapis.com",
+    "cloudcode-pa.googleapis.com",
+    "daily-cloudcode-pa.googleapis.com",
+    "daily-cloudcode-pa.sandbox.googleapis.com",
+    "cloudaicompanion.googleapis.com",
+    "accounts.google.com",
+    "antigravity.google",
+    "gstatic.com",
+    "cursor.sh",
+    "cursor.com",
+    "cursorapi.com",
+    EGRESS_CANARY_DOMAIN,
+    "deepseek.com",
+    "openrouter.ai",
+    "x.ai",
+    "api.githubcopilot.com",
+    "copilot-proxy.githubusercontent.com",
+    "github.com",
+    "githubusercontent.com",
+];
+
+/// Compute the normalized, deduplicated AI/dev domain allowlist for `profile`.
+///
+/// - Trims, lowercases, and deduplicates non-empty entries from `profile.rules.ai_domains`
+///   while preserving first-seen order.
+/// - Falls back to [`DEFAULT_AI_DOMAINS`] when `profile.rules.ai_domains` has no valid entries
+///   so `LocalProxy` never falls back to acting as a global proxy.
+/// - Always ensures `challenges.cloudflare.com` is included so ModelCat's own egress canary
+///   check always tests the real `anytls-out` exit IP.
+pub fn effective_ai_domains(profile: &EgressProfile) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut domains = Vec::new();
+
+    for raw in &profile.rules.ai_domains {
+        let normalized = raw.trim().to_ascii_lowercase();
+        if !normalized.is_empty() && seen.insert(normalized.clone()) {
+            domains.push(normalized);
+        }
+    }
+
+    if domains.is_empty() {
+        for &fallback in DEFAULT_AI_DOMAINS {
+            let normalized = fallback.to_owned();
+            if seen.insert(normalized.clone()) {
+                domains.push(normalized);
+            }
+        }
+    }
+
+    if seen.insert(EGRESS_CANARY_DOMAIN.to_owned()) {
+        domains.push(EGRESS_CANARY_DOMAIN.to_owned());
+    }
+
+    domains
+}
+
 /// Generate a valid `sing-box` v1.12–v1.14 JSON configuration for `profile`.
 ///
-/// - `EngineMode::LocalProxy`: binds `mixed-in` on `127.0.0.1:<listen_port>` and routes
-///   100% of traffic (`final: "anytls-out"`) through `anytls-out`.
+/// - `EngineMode::LocalProxy`: binds `mixed-in` on `127.0.0.1:<listen_port>`, routes
+///   [`effective_ai_domains`] fail-closed through `anytls-out`, and routes all other
+///   non-AI traffic directly (`final: "direct-out"`). Applies to both `shared` and
+///   `dedicated` tiers so `LocalProxy` never acts as a global VPN.
 /// - `EngineMode::ProcessTun`: adds `tun-in` (dual-stack `172.19.0.1/30` + `fdfe:dcba:9876::1/126`,
 ///   `auto_route: true`, `strict_route: false`, `stack: "system"`), `dns` routing protected AI
 ///   domains/processes via remote DoH (`1.1.1.1` through `anytls-out`) and local fallback,
@@ -613,17 +695,26 @@ pub fn build_singbox_config(
     ];
 
     match mode {
-        EngineMode::LocalProxy => serde_json::json!({
-            "log": {
-                "level": "warn",
-                "timestamp": true,
-            },
-            "inbounds": inbounds,
-            "outbounds": outbounds,
-            "route": {
-                "final": "anytls-out",
-            },
-        }),
+        EngineMode::LocalProxy => {
+            let ai_domains = effective_ai_domains(profile);
+            serde_json::json!({
+                "log": {
+                    "level": "warn",
+                    "timestamp": true,
+                },
+                "inbounds": inbounds,
+                "outbounds": outbounds,
+                "route": {
+                    "rules": [
+                        {
+                            "domain_suffix": ai_domains,
+                            "outbound": "anytls-out",
+                        }
+                    ],
+                    "final": "direct-out",
+                },
+            })
+        }
         EngineMode::ProcessTun => {
             let ai_processes: Vec<&str> = profile
                 .rules
@@ -732,6 +823,62 @@ pub fn detect_existing_tun_conflict() -> Option<String> {
     {
         None
     }
+}
+
+type TunConflictCacheEntry = (Instant, Option<String>);
+static TUN_CONFLICT_CACHE: OnceLock<Mutex<Option<TunConflictCacheEntry>>> = OnceLock::new();
+
+async fn detect_tun_conflict_with<F>(
+    cache: &Mutex<Option<TunConflictCacheEntry>>,
+    ttl: Duration,
+    timeout: Duration,
+    probe: F,
+) -> Option<String>
+where
+    F: FnOnce() -> Option<String> + Send + 'static,
+{
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((checked_at, cached)) = guard.as_ref() {
+            if checked_at.elapsed() < ttl {
+                return cached.clone();
+            }
+        }
+    }
+
+    match tokio::time::timeout(timeout, tokio::task::spawn_blocking(probe)).await {
+        Ok(Ok(result)) => {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some((Instant::now(), result.clone()));
+            result
+        }
+        Ok(Err(err)) => {
+            tracing::debug!(error = %err, "tun conflict probe blocking task failed");
+            None
+        }
+        Err(_) => {
+            tracing::debug!(
+                timeout_ms = timeout.as_millis() as u64,
+                "tun conflict probe timed out; skipping to avoid stalling async workers"
+            );
+            None
+        }
+    }
+}
+
+/// Non-blocking, TTL-cached, timeout-bounded wrapper around [`detect_existing_tun_conflict`].
+///
+/// Safe to call from Tokio async request handlers even while macOS route tables are
+/// transitioning during Wi-Fi / VPN recovery.
+pub async fn detect_existing_tun_conflict_async() -> Option<String> {
+    let cache = TUN_CONFLICT_CACHE.get_or_init(|| Mutex::new(None));
+    detect_tun_conflict_with(
+        cache,
+        TUN_CONFLICT_CACHE_TTL,
+        TUN_CONFLICT_PROBE_TIMEOUT,
+        detect_existing_tun_conflict,
+    )
+    .await
 }
 
 /// Pure parser for macOS `netstat -rn -f inet` output to detect non-ModelCat `utun` global route owners.
@@ -1206,7 +1353,7 @@ impl SingBoxManager {
         }
 
         if mode == EngineMode::ProcessTun {
-            if let Some(warning) = detect_existing_tun_conflict() {
+            if let Some(warning) = detect_existing_tun_conflict_async().await {
                 return Err(warning);
             }
         }
@@ -1755,9 +1902,98 @@ mod tests {
         assert_eq!(outbounds[1]["type"], "direct");
         assert_eq!(outbounds[1]["tag"], "direct-out");
 
-        // LocalProxy mode routes 100% of traffic through anytls-out.
-        assert_eq!(cfg["route"]["final"], "anytls-out");
-        assert!(cfg["route"].get("rules").is_none());
+        // LocalProxy mode enforces AI-domain split routing (fail-closed AI allowlist via
+        // anytls-out, non-AI traffic direct via direct-out) for BOTH dedicated and shared tiers.
+        assert_eq!(cfg["route"]["final"], "direct-out");
+        let rules = cfg["route"]["rules"]
+            .as_array()
+            .expect("LocalProxy route rules array");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0]["outbound"], "anytls-out");
+        let suffixes: Vec<&str> = rules[0]["domain_suffix"]
+            .as_array()
+            .expect("domain_suffix array")
+            .iter()
+            .map(|v| v.as_str().expect("domain string"))
+            .collect();
+        assert_eq!(
+            suffixes,
+            vec![
+                "anthropic.com",
+                "claude.ai",
+                "clau.de",
+                "openai.com",
+                "googleapis.com",
+                "challenges.cloudflare.com",
+            ]
+        );
+        assert!(!suffixes.contains(&"registry.npmjs.org"));
+        assert!(!suffixes.contains(&"pypi.org"));
+        assert!(!suffixes.contains(&"crates.io"));
+        assert!(!suffixes.contains(&"example.com"));
+
+        // Shared tier uses the exact same split-routing policy.
+        let mut shared_profile = sample_profile();
+        shared_profile.tier = "shared".into();
+        let shared_cfg = build_singbox_config(&shared_profile, 18445, EngineMode::LocalProxy);
+        assert_eq!(shared_cfg["route"]["final"], "direct-out");
+        assert_eq!(shared_cfg["route"]["rules"][0]["outbound"], "anytls-out");
+        assert_eq!(
+            shared_cfg["route"]["rules"][0]["domain_suffix"],
+            cfg["route"]["rules"][0]["domain_suffix"]
+        );
+    }
+
+    #[test]
+    fn build_singbox_config_local_proxy_empty_domains_uses_fallback_allowlist_and_normalizes() {
+        // 1) Empty / whitespace-only ai_domains activates built-in fallback allowlist (never global anytls-out).
+        let mut empty_profile = sample_profile();
+        empty_profile.rules.ai_domains = vec!["   ".into(), "".into()];
+        let cfg = build_singbox_config(&empty_profile, 18446, EngineMode::LocalProxy);
+        assert_eq!(cfg["route"]["final"], "direct-out");
+        let rules = cfg["route"]["rules"].as_array().expect("route rules");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0]["outbound"], "anytls-out");
+        let suffixes: Vec<&str> = rules[0]["domain_suffix"]
+            .as_array()
+            .expect("domain_suffix")
+            .iter()
+            .map(|v| v.as_str().expect("domain string"))
+            .collect();
+        assert_eq!(suffixes.len(), DEFAULT_AI_DOMAINS.len());
+        for required in [
+            "openai.com",
+            "anthropic.com",
+            "claude.ai",
+            "antigravity.google",
+            "challenges.cloudflare.com",
+            "cursor.com",
+            "github.com",
+        ] {
+            assert!(
+                suffixes.contains(&required),
+                "fallback allowlist must contain {required}"
+            );
+        }
+
+        // 2) Normalization trims, lowercases, deduplicates, and always includes challenges.cloudflare.com.
+        let mut messy = sample_profile();
+        messy.rules.ai_domains = vec![
+            " OpenAI.COM ".into(),
+            "openai.com".into(),
+            "".into(),
+            "  Anthropic.Com".into(),
+            "ANTIGRAVITY.GOOGLE".into(),
+        ];
+        assert_eq!(
+            effective_ai_domains(&messy),
+            vec![
+                "openai.com",
+                "anthropic.com",
+                "antigravity.google",
+                "challenges.cloudflare.com",
+            ]
+        );
     }
 
     #[test]
@@ -2571,5 +2807,232 @@ while True:
         // Under #[cfg(test)], pick_listen_port() binds :0 directly so parallel tests never race on 19708.
         let test_port = pick_listen_port().expect("test ephemeral port");
         assert_ne!(test_port, 0);
+    }
+
+    #[tokio::test]
+    async fn detect_existing_tun_conflict_async_caches_within_ttl_and_times_out_non_blocking() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        let cache: Mutex<Option<TunConflictCacheEntry>> = Mutex::new(None);
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        // 1) First call executes probe and caches result.
+        let calls1 = Arc::clone(&calls);
+        let first = detect_tun_conflict_with(
+            &cache,
+            Duration::from_secs(15),
+            Duration::from_secs(2),
+            move || {
+                calls1.fetch_add(1, Ordering::SeqCst);
+                Some("conflict utun9".to_owned())
+            },
+        )
+        .await;
+        assert_eq!(first.as_deref(), Some("conflict utun9"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 2) Second call within TTL hits cache without spawning probe again.
+        let calls2 = Arc::clone(&calls);
+        let second = detect_tun_conflict_with(
+            &cache,
+            Duration::from_secs(15),
+            Duration::from_secs(2),
+            move || {
+                calls2.fetch_add(1, Ordering::SeqCst);
+                Some("should-not-run".to_owned())
+            },
+        )
+        .await;
+        assert_eq!(second.as_deref(), Some("conflict utun9"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 3) Expired TTL refreshes cache via new probe.
+        let calls3 = Arc::clone(&calls);
+        let refreshed = detect_tun_conflict_with(
+            &cache,
+            Duration::ZERO,
+            Duration::from_secs(2),
+            move || {
+                calls3.fetch_add(1, Ordering::SeqCst);
+                None
+            },
+        )
+        .await;
+        assert_eq!(refreshed, None);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // 4) Hanging probe times out cleanly without stalling concurrent async tasks.
+        let fresh_cache: Mutex<Option<TunConflictCacheEntry>> = Mutex::new(None);
+        let started = Instant::now();
+        let ticker = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            42_u32
+        });
+        let timed_out = detect_tun_conflict_with(
+            &fresh_cache,
+            Duration::from_secs(15),
+            Duration::from_millis(80),
+            || {
+                std::thread::sleep(Duration::from_millis(350));
+                Some("late".to_owned())
+            },
+        )
+        .await;
+        assert_eq!(timed_out, None);
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "timeout should bound slow probe promptly"
+        );
+        assert_eq!(ticker.await.expect("concurrent task completes"), 42);
+    }
+
+    #[test]
+    fn singbox_config_passes_binary_check_when_available() {
+        let Some(bin) = find_singbox_binary() else {
+            return;
+        };
+        let profile = EgressProfile {
+            mode: "anytls".into(),
+            seat_id: "seat-check-1".into(),
+            node_id: "node-check-1".into(),
+            region: "JP".into(),
+            ip_type: "isp".into(),
+            tier: "dedicated".into(),
+            node_status: "online".into(),
+            quota_bytes: None,
+            bonus_quota_bytes: None,
+            used_bytes: None,
+            bandwidth_mbps: None,
+            expires_at: None,
+            seat_status: None,
+            provisioned: Some(true),
+            anytls: AnyTlsSpec {
+                server: "egress.example.com".into(),
+                server_port: 443,
+                sni: "egress.example.com".into(),
+                username: String::new(),
+                password: "check-only-password".into(),
+                insecure: false,
+            },
+            rules: EgressRules {
+                ai_processes: vec!["claude".into(), "codex".into()],
+                ai_domains: vec!["openai.com".into(), "anthropic.com".into()],
+            },
+            fallback_wss_relay: false,
+        };
+        let tmp = std::env::temp_dir().join(format!(
+            "modelcat-singbox-check-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&tmp).expect("create temp dir");
+        let mut fallback_profile = profile.clone();
+        fallback_profile.rules.ai_domains.clear();
+        for (label, target_profile, mode) in [
+            ("local-proxy", &profile, EngineMode::LocalProxy),
+            ("local-proxy-fallback", &fallback_profile, EngineMode::LocalProxy),
+            ("process-tun", &profile, EngineMode::ProcessTun),
+        ] {
+            let cfg_path = tmp.join(format!("{label}.json"));
+            let cfg_bytes =
+                serde_json::to_vec_pretty(&build_singbox_config(target_profile, 19708, mode))
+                    .expect("serialize singbox config");
+            fs::write(&cfg_path, cfg_bytes).expect("write config");
+            let output = Command::new(&bin)
+                .args(["check", "-c"])
+                .arg(&cfg_path)
+                .stdin(Stdio::null())
+                .output()
+                .expect("run sing-box check");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "sing-box check failed for {label}: stdout={stdout} stderr={stderr}"
+            );
+            assert!(
+                stdout.trim().is_empty() && stderr.trim().is_empty(),
+                "sing-box check emitted warnings/deprecations for {label}: stdout={stdout:?} stderr={stderr:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn package_modelcat_script_bundles_singbox_for_linux() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let project_root = manifest_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("project root");
+        let script = project_root.join("scripts/package-modelcat.ts");
+        if !script.is_file() {
+            panic!("missing scripts/package-modelcat.ts at {}", script.display());
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "modelcat-pkg-singbox-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&tmp).expect("create temp dir");
+        let dummy_bin = tmp.join("modelcat-dummy");
+        let dummy_sb = tmp.join("sing-box");
+        let dummy_lic = tmp.join("sing-box-LICENSE.txt");
+        let out_dir = tmp.join("out");
+        fs::write(&dummy_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(&dummy_sb, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(&dummy_lic, b"GPL-3.0-or-later\n").unwrap();
+
+        let status = Command::new("node")
+            .arg(&script)
+            .args(["--binary"])
+            .arg(&dummy_bin)
+            .args([
+                "--target",
+                "x86_64-unknown-linux-gnu",
+                "--version",
+                "0.2.0-test.1",
+                "--output",
+            ])
+            .arg(&out_dir)
+            .args(["--singbox"])
+            .arg(&dummy_sb)
+            .args(["--singbox-license"])
+            .arg(&dummy_lic)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run package-modelcat.ts");
+        assert!(
+            status.status.success(),
+            "package-modelcat.ts failed: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        let archive_path = out_dir.join("modelcat-x86_64-unknown-linux-gnu.tar.gz");
+        assert!(archive_path.is_file(), "linux archive must be created");
+
+        let file = fs::File::open(&archive_path).expect("open linux archive");
+        let decoder = flate2::read::GzDecoder::new(file);
+        let mut archive = tar::Archive::new(decoder);
+        let mut modes = std::collections::BTreeMap::new();
+        for entry in archive.entries().expect("read tar entries") {
+            let entry = entry.expect("tar entry");
+            let path = entry.path().expect("tar entry path").to_string_lossy().into_owned();
+            let mode = entry.header().mode().expect("tar entry mode");
+            modes.insert(path, mode);
+        }
+        assert!(modes.contains_key("modelcat"), "missing modelcat: {modes:?}");
+        assert!(
+            (modes.get("modelcat").copied().unwrap_or(0) & 0o111) != 0,
+            "modelcat must be executable"
+        );
+        assert!(modes.contains_key("sing-box"), "missing sing-box: {modes:?}");
+        assert!(
+            (modes.get("sing-box").copied().unwrap_or(0) & 0o111) != 0,
+            "sing-box must be executable"
+        );
+        assert!(
+            modes.contains_key("licenses/sing-box-LICENSE.txt"),
+            "missing sing-box license: {modes:?}"
+        );
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

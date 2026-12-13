@@ -523,7 +523,7 @@ button.destructive { color: var(--danger); }
     .sidebar .sidebar-cat-pill { gap: 6px; padding: 0 6px 0 8px; }
     .sidebar-cat-meta { gap: 5px; }
 }
-.workspace-main { width: 100%; max-width: 1280px; min-width: 0; margin: 0; padding: 22px 24px 24px; }
+.workspace-main { width: 100%; max-width: none; min-width: 0; margin: 0; padding: 22px 24px 32px; }
 .desktop-content { height: 100vh; min-width: 0; display: flex; flex-direction: column; }
 #return-bar { padding: 6px 24px; border-bottom: 1px solid var(--divider); }
 #context-back { margin-inline-start: -8px; color: var(--link); font-size: .88rem; }
@@ -536,7 +536,7 @@ button.destructive { color: var(--danger); }
     background: var(--canvas);
     container-type: inline-size;
 }
-.desktop-stage > .workspace-main { padding: 24px 24px 36px; }
+.desktop-stage > .workspace-main { padding: 22px 24px 32px; }
 .desktop[data-entry="login"] .desktop-stage > .workspace-main { padding-inline: 0; max-width: none; }
 #workspace-frame {
     position: absolute;
@@ -545,16 +545,16 @@ button.destructive { color: var(--danger); }
     height: 100%;
     border: 0;
     visibility: hidden;
+    background-color: var(--canvas);
 }
 .desktop[data-guest-visible] .desktop-stage { overflow: hidden; }
 .desktop[data-guest-visible] #workspace-frame { visibility: visible; }
-.desktop-stage > iframe { isolation: isolate; }
 html:has(> .workspace.embedded) { overscroll-behavior-y: none; }
-.workspace.embedded, .embedded > .workspace-main, #workspace-frame { background-color: var(--canvas); }
+html:has(> .workspace.embedded), .workspace.embedded, .embedded > .workspace-main, #workspace-frame { background-color: var(--canvas); }
 .workspace.embedded { display: block; }
-.embedded > .workspace-main { min-height: 100vh; padding: 20px 24px 20px; }
+.embedded > .workspace-main { min-height: 100vh; padding: 22px 24px 32px; }
 .embedded .sidebar { display: none; }
-.page-heading { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; padding: 0 0 14px; }
+.page-heading { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; min-height: 42px; padding: 0 0 14px; }
 .page-heading h1 { font-size: 20px; line-height: 26px; font-weight: 600; letter-spacing: 0; color: var(--ink); }
 .page-heading h1 > .glyph { display: none; }
 .workspace-main section { padding: 1.25rem 0; border-top: 1px solid var(--divider); min-width: 0; }
@@ -3907,7 +3907,7 @@ input, textarea { caret-color: var(--input-focus); }
 @media(max-width:480px) { .pref-line { flex-wrap:wrap; } .catalog-tools small { margin:0; } }
 .account-profiles:has(> .form-field[hidden]) { display:none; }
 
-#network-preferences { max-width: 54rem; }
+#network-preferences { width: 100%; max-width: none; }
 .prefs-back { display:inline-flex; margin-bottom:1.2rem; font-size:.92rem; color:var(--muted); text-decoration:none; }
 .prefs-back:hover { color:var(--accent); }
 #app #network-preferences #settings { display:grid; justify-items:stretch; gap:1.15rem; margin:0 0 1.35rem; }
@@ -4161,13 +4161,13 @@ input, textarea { caret-color: var(--input-focus); }
 }
 
 /* ==========================================================================
-   AGY / Codex Unified Launcher (on 本地调用 tab — 760px Inset Grouped card)
+   AGY / Codex Unified Launcher (on 本地调用 tab — full-width fluid workspace card)
    ========================================================================== */
 .launcher-stack {
     display: grid;
     gap: 14px;
     width: 100%;
-    max-width: 760px;
+    max-width: none;
     margin-bottom: 0;
 }
 .launcher-stack :is(button, input, select) { margin: 0; }
@@ -4267,9 +4267,14 @@ input, textarea { caret-color: var(--input-focus); }
     width: 100%;
     min-height: 24px;
 }
+.launcher-model-terminal-grid .field-label-row {
+    height: 24px;
+    min-height: 24px;
+}
 .launcher-terminal-header-actions {
     display: inline-flex;
     align-items: center;
+    height: 24px;
     gap: 6px;
     margin-left: auto;
     min-width: 0;
@@ -4300,7 +4305,7 @@ input, textarea { caret-color: var(--input-focus); }
 }
 .launcher-model-terminal-grid {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(256px, 34%);
+    grid-template-columns: minmax(0, 1fr) clamp(260px, 34%, 400px);
     gap: 12px;
     width: 100%;
     align-items: start;
@@ -4700,6 +4705,9 @@ input, textarea { caret-color: var(--input-focus); }
     display: grid;
     gap: .4rem;
     min-inline-size: 0;
+}
+.launcher-footer:not(:has(> :not([hidden]))) {
+    display: none;
 }
 
 .launcher-readiness {
@@ -6317,7 +6325,7 @@ input, textarea { caret-color: var(--input-focus); }
     display: grid;
     gap: 14px;
     width: 100%;
-    max-width: 760px;
+    max-width: none;
 }
 .desktop #settings[hidden],
 .desktop #egress[hidden],
@@ -7489,7 +7497,7 @@ pre.update-notes-box {
     display: grid;
     gap: 1rem;
     width: 100%;
-    max-width: 760px;
+    max-width: none;
 }
 .workspace-main .egress-standalone-page[hidden],
 .workspace-main #remote-page[hidden] {
@@ -8123,7 +8131,8 @@ button.quiet-button.cat-unbind-button[data-armed="true"]:hover:not(:disabled),
 }
 @media (prefers-reduced-motion: reduce) {
     #host-cat-account-refresh.is-spinning > .glyph,
-    .egress-check-icon-btn.is-spinning > .glyph {
+    .egress-check-icon-btn.is-spinning > .glyph,
+    .connection-quota-refresh[data-spinning="true"] svg {
         animation: none;
     }
     .egress-traffic-fill {
@@ -8664,7 +8673,7 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
 .term-pane {
     position: absolute;
     inset: 0;
-    padding: 8px 12px;
+    padding: 10px 16px;
     box-sizing: border-box;
     overflow: hidden;
 }
@@ -8674,6 +8683,7 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
 }
 
 .term-pane-inner {
+    position: relative;
     width: 100%;
     height: 100%;
     overflow: hidden;
@@ -8682,6 +8692,10 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
 .term-pane .xterm {
     height: 100%;
     width: 100%;
+}
+
+.term-pane .xterm-rows > div {
+    overflow: visible !important;
 }
 
 .term-empty {
@@ -8973,6 +8987,7 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     margin: 0;
     background: transparent;
     border: 0;
+    overflow: visible;
     text-align: start;
 }
 .connection-title-row {
@@ -9039,11 +9054,15 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     background: var(--surface-subtle);
 }
 .connection-health {
+    display: inline-block;
+    flex-shrink: 0;
     font-size: 12px;
     font-weight: 500;
     color: var(--ink-tertiary);
     margin-inline-start: 8px;
+    padding-inline-end: 2px;
     white-space: nowrap;
+    overflow: visible;
     font-variant-numeric: tabular-nums;
 }
 .connection-health[data-state="ok"] { color: var(--signal); }
@@ -9207,6 +9226,60 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
     flex-shrink: 0;
+}
+.connection-quota-row .connection-quota-refresh {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0;
+    flex: none;
+    width: 22px;
+    height: 22px;
+    min-width: 22px;
+    min-height: 22px;
+    padding: 0;
+    margin: 0;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--ink-tertiary);
+    cursor: pointer;
+    transition: background-color 120ms ease, color 120ms ease;
+}
+.connection-quota-row .connection-quota-refresh:hover:not(:disabled) {
+    background: var(--hover);
+    border-color: transparent;
+    color: var(--ink);
+}
+.connection-quota-row .connection-quota-refresh:active:not(:disabled) {
+    background: var(--selected);
+    border-color: transparent;
+    color: var(--ink);
+}
+.connection-quota-row .connection-quota-refresh:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+}
+.connection-quota-row .connection-quota-refresh:disabled {
+    color: var(--ink-tertiary);
+    opacity: 0.72;
+    cursor: default;
+}
+.connection-quota-row .connection-quota-refresh svg {
+    width: 13px;
+    height: 13px;
+    transform-origin: center;
+}
+.connection-quota-row .connection-quota-refresh[data-spinning="true"] svg {
+    animation: modelcat-spin 0.8s linear infinite;
+}
+.connection-quota-row .connection-quota-refresh[data-tooltip]::after {
+    white-space: nowrap;
+}
+.connection-quota-row .connection-quota-refresh[data-spinning="true"][data-tooltip]::after {
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
 }
 
 .connection-models-btn {

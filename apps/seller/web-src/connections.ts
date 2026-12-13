@@ -5,6 +5,7 @@ import type {
   DrawerController,
   DrawerHooks,
   ModelChoice,
+  NonChatModelFilters,
   RequestRecord,
 } from './types';
 
@@ -98,6 +99,7 @@ import {
   resolveLocalClientGuide,
   resolveProviderBrand,
   safeHttpOrigin,
+  setActiveNonChatFilters,
   sourceFilterForConnection,
   summarizeConnectionQuota,
   testStatusMeta,
@@ -432,7 +434,8 @@ declare const inDesktop: boolean | undefined;
   const trialDrawer = requireById<HTMLDialogElement>('model-trial-drawer');
   let trialTrigger: HTMLElement | null | undefined;
   let debugTarget: DebugTarget | undefined;
-  const checking = new Set<string>();
+  type CheckSource = 'quota' | 'check';
+  const checking = new Map<string, CheckSource>();
   const testingConnections = new Set<string>();
   const testResults = new Map<string, TestResultEntry>();
 
@@ -1153,11 +1156,43 @@ declare const inDesktop: boolean | undefined;
     }
   }
 
+  async function runConnectionCheck(
+    target: ExtendedConnectionItem,
+    control: HTMLButtonElement,
+    checkSource: CheckSource = 'check'
+  ): Promise<void> {
+    if (!api || checking.has(target.id) || testingConnections.has(target.id)) return;
+    await run(control, feedback, async () => {
+      if (!api) return;
+      const current = connections.find((item) => item.id === target.id) ?? target;
+      checking.set(current.id, checkSource);
+      renderConnections();
+      try {
+        await api('/api/connections/' + current.id + '/check', {});
+        if (isCatPlatform(current)) {
+          catLastRefreshAt.set(current.id, Date.now());
+        }
+        if (isCatPlatform(current) && current.enabled !== false) {
+          void ensureCatAccountSummary(current.id, true);
+        }
+        await refreshAsync();
+        const refreshed = connections.find((item) => item.id === current.id) ?? current;
+        confirmChange(
+          refreshed.label +
+            (isAntigravity(refreshed) ? ' 额度与模型已刷新' : ' 模型列表已刷新')
+        );
+      } finally {
+        checking.delete(current.id);
+        renderConnections();
+      }
+    });
+  }
+
   async function runConnectionTest(
     connection: ExtendedConnectionItem,
     control: HTMLButtonElement
   ): Promise<void> {
-    if (!api || testingConnections.has(connection.id)) return;
+    if (!api || testingConnections.has(connection.id) || checking.has(connection.id)) return;
     testingConnections.add(connection.id);
     renderConnections();
     try {
@@ -1400,8 +1435,15 @@ declare const inDesktop: boolean | undefined;
     for (const connection of visible) {
       const proto = protocolInfo(connection);
       const ph = poolHealthInfo(connection);
-      const isChecking = checking.has(connection.id);
+      const checkSource = checking.get(connection.id);
+      const isChecking = checkSource !== undefined;
+      const isQuotaRefreshing = checkSource === 'quota';
+      const isFullChecking = checkSource === 'check';
       const isTesting = testingConnections.has(connection.id);
+      const showCheckingBadge = isFullChecking || isTesting;
+      const connectionId = connection.id;
+      const latestConnection = (): ExtendedConnectionItem =>
+        connections.find((item) => item.id === connectionId) ?? connection;
 
       const row = document.createElement('article');
       row.className = 'connection-row';
@@ -1428,7 +1470,7 @@ declare const inDesktop: boolean | undefined;
 
       const dot = document.createElement('span');
       dot.className = 'status-dot';
-      dot.dataset.state = isChecking ? 'pending' : ph.state;
+      dot.dataset.state = showCheckingBadge ? 'pending' : ph.state;
       providerMark.append(dot);
 
       const summary = node('button', '');
@@ -1441,10 +1483,10 @@ declare const inDesktop: boolean | undefined;
       const caption = document.createElement('span');
       caption.className = 'connection-caption';
 
-      const health = node('span', isChecking ? '检测中…' : ph.label);
+      const health = node('span', showCheckingBadge ? '检测中…' : ph.label);
       health.className = 'connection-health';
-      health.dataset.state = isChecking ? 'pending' : ph.state;
-      if (ph.cooldownUntil && !isChecking) {
+      health.dataset.state = showCheckingBadge ? 'pending' : ph.state;
+      if (ph.cooldownUntil && !showCheckingBadge) {
         health.dataset.cooldownUntil = String(ph.cooldownUntil);
         health.title = '可重试时间：' + formatTimestamp(ph.cooldownUntil);
       }
@@ -1568,6 +1610,32 @@ declare const inDesktop: boolean | undefined;
           }
           quotaRow.append(item);
         }
+        if (isAntigravity(connection)) {
+          const refreshBtn = document.createElement('button');
+          refreshBtn.type = 'button';
+          refreshBtn.className = 'connection-quota-refresh';
+          refreshBtn.dataset.icon = 'refresh';
+          refreshBtn.setAttribute('aria-label', '刷新额度与模型');
+          refreshBtn.dataset.tooltip = '刷新额度与模型';
+          if (isQuotaRefreshing) {
+            refreshBtn.disabled = true;
+            refreshBtn.dataset.spinning = 'true';
+          }
+          window.modelcatVisuals?.setIcon(refreshBtn, 'refresh');
+          refreshBtn.addEventListener('click', (event: MouseEvent) => {
+            event.stopPropagation();
+            if (
+              refreshBtn.disabled ||
+              checking.has(connectionId) ||
+              testingConnections.has(connectionId)
+            ) {
+              return;
+            }
+            closeAllMoreMenus(false);
+            void runConnectionCheck(latestConnection(), refreshBtn, 'quota');
+          });
+          quotaRow.append(refreshBtn);
+        }
       }
 
       const panel = document.createElement('div');
@@ -1609,10 +1677,6 @@ declare const inDesktop: boolean | undefined;
 
       const toolbar = document.createElement('div');
       toolbar.className = 'connection-toolbar';
-
-      const connectionId = connection.id;
-      const latestConnection = (): ExtendedConnectionItem =>
-        connections.find((item) => item.id === connectionId) ?? connection;
 
       if (!isCatPlatform(connection)) {
         const bridgeEligible = connection.private_bridge_eligible !== false;
@@ -1683,6 +1747,7 @@ declare const inDesktop: boolean | undefined;
       }
 
       const testBtn = button(isTesting ? '测试中…' : '测试连接', () => {
+        if (checking.has(connectionId) || testingConnections.has(connectionId)) return;
         void runConnectionTest(latestConnection(), testBtn);
       });
       testBtn.disabled = isTesting;
@@ -1747,30 +1812,8 @@ declare const inDesktop: boolean | undefined;
       const checkItem = createMoreItem(
         checkItemLabel,
         'refresh',
-        (itemBtn) =>
-          void run(itemBtn, feedback, async () => {
-            if (!api) return;
-            const current = latestConnection();
-            checking.add(current.id);
-            renderConnections();
-            try {
-              await api('/api/connections/' + current.id + '/check', {});
-              if (isCatPlatform(current)) {
-                catLastRefreshAt.set(current.id, Date.now());
-              }
-              if (isCatPlatform(current) && current.enabled !== false) {
-                void ensureCatAccountSummary(current.id, true);
-              }
-              await refreshAsync();
-              confirmChange(
-                current.label + (isSubscription(current) ? ' 模型与额度已刷新' : ' 模型列表已刷新')
-              );
-            } finally {
-              checking.delete(current.id);
-              renderConnections();
-            }
-          }),
-        { disabled: isChecking }
+        (itemBtn) => void runConnectionCheck(latestConnection(), itemBtn, 'check'),
+        { disabled: isChecking || isTesting }
       );
 
       moreMenu.append(editItem, checkItem);
@@ -5098,10 +5141,12 @@ declare const inDesktop: boolean | undefined;
   // =========================================================================
   const TRIAL_LAST_MODEL_KEY = 'modelcat.trial.lastModel';
   const CLIENT_CONNECT_LAST_MODEL_PREFIX = 'modelcat.clientConnect.lastModel.';
+  let rawLocalModels: string[] = [];
   let localModels: string[] = [];
   let localAliases: Record<string, string> = {};
   let scopedRoutePrefixes = true;
   let trialSelectedModel = '';
+  let nonChatFilterSignature = '';
 
   function readStorageItem(key: string): string {
     try {
@@ -5146,7 +5191,7 @@ declare const inDesktop: boolean | undefined;
         if (isCatPlatform(connection)) {
           const shownName = displayModelName(connection, model);
           const isFree = model.source === 'self_free';
-          let tag = isFree ? '自有免费' : 'CAT 付费';
+          let tag = isFree ? '自用' : 'CAT 付费';
           if (!isFree) {
             const cur = model.currency || 'USD';
             const inp = formatMicrosPrice(model.ask_input_micros_per_m, cur);
@@ -5276,9 +5321,9 @@ declare const inDesktop: boolean | undefined;
       const labelText = choice?.label || modelId;
       const catHint =
         choice?.catSource === 'self_free'
-          ? '自有免费 self_free'
+          ? '云端自用（不扣余额）'
           : choice?.catSource
-            ? 'CAT 付费 market_paid'
+            ? '云端计费（按量计费）'
             : '';
       if (tokens.length) {
         const haystack = [modelId, clientId, labelText, rawName, src, badgeText, catHint]
@@ -5709,9 +5754,9 @@ declare const inDesktop: boolean | undefined;
       const labelText = choice?.label || modelId;
       const catHint =
         choice?.catSource === 'self_free'
-          ? '自有免费 self_free'
+          ? '云端自用（不扣余额）'
           : choice?.catSource
-            ? 'CAT 付费 market_paid'
+            ? '云端计费（按量计费）'
             : '';
       if (tokens.length) {
         const haystack = [modelId, clientId, labelText, rawName, src, badgeText, catHint]
@@ -6219,18 +6264,21 @@ declare const inDesktop: boolean | undefined;
     if (stopTrialBtn) stopTrialBtn.hidden = !testing;
   }
 
+  function rebuildLocalModels(): void {
+    localModels = rawLocalModels.filter((id) => {
+      if (!id) return false;
+      const choice = choiceForModel(id);
+      return !isNonChatUtilityModel(id) && !isNonChatUtilityModel(choice?.rawName || '');
+    });
+  }
+
   function syncLocalCatalog(
     models: string[],
     aliases: Record<string, string> = {},
     opts: { scopedRoutePrefixes?: boolean } = {}
   ): void {
-    localModels = Array.isArray(models)
-      ? models.filter((id) => {
-          if (!id) return false;
-          const choice = choiceForModel(id);
-          return !isNonChatUtilityModel(id) && !isNonChatUtilityModel(choice?.rawName || '');
-        })
-      : [];
+    rawLocalModels = Array.isArray(models) ? models.filter(Boolean) : [];
+    rebuildLocalModels();
     localAliases = aliases && typeof aliases === 'object' ? aliases : {};
     if (typeof opts?.scopedRoutePrefixes === 'boolean') {
       scopedRoutePrefixes = opts.scopedRoutePrefixes;
@@ -6468,16 +6516,32 @@ declare const inDesktop: boolean | undefined;
       closeClientConnectPicker(false);
       maskClientConnectKey();
       collapseComposer();
-      if (wizard.open) void connectionPanel.close(false);
-      if (trialDrawer.open) void trialPanel.close(false);
-      if (clientConnectDrawer.open) void clientConnectPanel.close(false);
+      const removeDialog = byId<HTMLDialogElement>('remove-connection');
+      if (removeDialog?.open) {
+        removeDialog.returnValue = '';
+        removeDialog.close('');
+      }
+      if (editor.open) editor.close();
+      if (wizard.open) connectionPanel.dismiss();
+      if (trialDrawer.open) trialPanel.dismiss();
+      if (clientConnectDrawer.open) clientConnectPanel.dismiss();
     },
     sync(
       items: ConnectionItem[],
       records: RequestRecord[],
-      opts: { oauthMarketAllowed?: boolean; remoteAccessActive?: boolean } = {}
+      opts: {
+        oauthMarketAllowed?: boolean;
+        remoteAccessActive?: boolean;
+        nonChatFilters?: NonChatModelFilters | null;
+      } = {}
     ): void {
       hasSyncedConnections = true;
+      if (opts && Object.prototype.hasOwnProperty.call(opts, 'nonChatFilters')) {
+        setActiveNonChatFilters(opts.nonChatFilters);
+      }
+      const nextFilterSig = JSON.stringify(window.modelcatNonChatFilters ?? null);
+      const nonChatFiltersChanged = nextFilterSig !== nonChatFilterSignature;
+      nonChatFilterSignature = nextFilterSig;
       if (typeof opts?.remoteAccessActive === 'boolean') {
         remoteAccessActive = opts.remoteAccessActive;
       }
@@ -6495,6 +6559,11 @@ declare const inDesktop: boolean | undefined;
           if (clientConnectDrawer.open) renderClientConnectDrawer();
           signature = next;
         }
+      }
+      if (nonChatFiltersChanged && rawLocalModels.length > 0) {
+        rebuildLocalModels();
+        updateTrialModel();
+        if (clientConnectDrawer.open) renderClientConnectDrawer();
       }
       latest = records as ExtendedRequestRecord[];
       updateModelResults();

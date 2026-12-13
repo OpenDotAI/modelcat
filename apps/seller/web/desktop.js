@@ -1122,6 +1122,9 @@
     }
     savePage();
     if (usesGuest(page) && guestReady) {
+      if (guest && document.body.hasAttribute("data-guest-visible")) {
+        guest.inert = false;
+      }
       renderNavigation();
       const serializableRestore = restoreOrigin ? {
         page: restoreOrigin.page,
@@ -1796,6 +1799,7 @@
       hostCatAccountRefreshSpinning = false;
       hostLocalCatBridgeState = null;
       hostCatAccountBusy = false;
+      hostCatAccountInFlightTargetKey = "";
       hostPrivateBridgeMutationSeq++;
       hostPrivateBridgeBusy = false;
       hostRemoteQuickBindBusy = false;
@@ -2780,6 +2784,22 @@
       bar.hidden = !clean && !showGotoCat && !(cleanAction && actionHref);
     }
   }
+  function syncHostAnyTlsReadinessBanner(profile) {
+    const dotEl = byId("host-egress-status-dot");
+    const badge = byId("host-egress-seat-badge");
+    if (!badge) return;
+    const isReady = profile.singbox_ready !== false;
+    const fallbackActive = !isReady && Boolean(hostEgressProxyStatus?.proxy_url?.trim());
+    const tierBase = resolveEgressTierBadgeBase(profile.tier);
+    if (dotEl) dotEl.dataset.tone = isReady ? "ok" : "warn";
+    badge.dataset.tone = isReady ? "ok" : "warn";
+    badge.textContent = isReady ? tierBase : fallbackActive ? tierBase + "（备用通道）" : tierBase + "（未就绪）";
+    setHostEgressAlert(
+      isReady ? "" : fallbackActive ? "当前已通过备用通道保持固定出口连接；如需启用内置加速引擎，请更新或重新安装客户端" : "未检测到内置出口引擎，请更新或重新安装客户端后再试",
+      false,
+      "warn"
+    );
+  }
   function renderHostEgressProfile(profile) {
     const panel = byId("host-egress-panel");
     const card = byId("host-egress-seat-card");
@@ -2825,15 +2845,11 @@
     }
     let telemetryParts = [];
     if (mode === "anytls") {
-      const isReady = profile.singbox_ready !== false;
       const tierBase = resolveEgressTierBadgeBase(profile.tier);
       const regionLabel = formatEgressRegionLabel(profile.region) || tierBase;
       if (titleEl) titleEl.textContent = regionLabel;
-      if (dotEl) dotEl.dataset.tone = isReady ? "ok" : "warn";
-      badge.dataset.tone = isReady ? "ok" : "warn";
-      badge.textContent = isReady ? tierBase : tierBase + "（未就绪）";
       telemetryParts = formatEgressTelemetrySummary(profile);
-      setHostEgressAlert(isReady ? "" : "内置出口组件未就绪，请重启客户端后重试", false, "warn");
+      syncHostAnyTlsReadinessBanner(profile);
     } else if (mode === "suspended") {
       const info = classifySuspendedEgress(profile.error_code);
       const regionLabel = formatEgressRegionLabel(profile.region) || "固定出口";
@@ -3150,6 +3166,9 @@
         urlEl.hidden = true;
       }
       setHostProxyCopyButtonAvailable(copyBtn, false);
+    }
+    if (hostEgressProfile?.mode === "anytls" && hostEgressProfile.singbox_ready === false) {
+      syncHostAnyTlsReadinessBanner(hostEgressProfile);
     }
   }
   async function probeHostTerminalProxyStatus() {
@@ -3954,6 +3973,7 @@
   var hostLocalCatBridgeState = null;
   var hostCatAccountSeq = 0;
   var hostCatAccountBusy = false;
+  var hostCatAccountInFlightTargetKey = "";
   var hostCatRefreshFeedbackTimer = 0;
   var hostCatAccountRetryTimer = 0;
   var hostCatAccountRetryCount = 0;
@@ -3977,12 +3997,41 @@
   function resolveHostRemoteCatPrivateUrl(gatewayUrl) {
     return normalizeCatGatewayUrl(gatewayUrl) + "/market?view=buyer&tab=private";
   }
-  function resolveHostRemoteClientGuide(sampleModel, gatewayOrigin) {
+  function resolveHostRemoteClientGuide(sampleModel, gatewayOrigin, sampleWire) {
     const bare = String(sampleModel || "").trim().replace(/^my\//i, "").trim().toLowerCase();
     if (!bare || bare.includes("<")) {
       return {
         clientName: "对应模型的原生客户端",
         endpointLabel: "CAT 接口地址",
+        endpointUrl: gatewayOrigin + "/v1"
+      };
+    }
+    const wire = String(sampleWire || "").trim().toLowerCase();
+    if (wire === "gemini") {
+      return {
+        clientName: "Antigravity / Gemini 原生客户端",
+        endpointLabel: "CAT 接口地址（Gemini）",
+        endpointUrl: gatewayOrigin
+      };
+    }
+    if (wire === "messages") {
+      return {
+        clientName: "Claude Code（Anthropic 原生客户端）",
+        endpointLabel: "CAT 接口地址（Anthropic）",
+        endpointUrl: gatewayOrigin
+      };
+    }
+    if (wire === "responses") {
+      return {
+        clientName: "Codex（OpenAI 原生客户端）",
+        endpointLabel: "CAT 接口地址（OpenAI）",
+        endpointUrl: gatewayOrigin + "/v1"
+      };
+    }
+    if (wire === "chat_completions") {
+      return {
+        clientName: "OpenAI 兼容客户端",
+        endpointLabel: "CAT 接口地址（OpenAI 兼容）",
         endpointUrl: gatewayOrigin + "/v1"
       };
     }
@@ -4300,7 +4349,8 @@
       private_bridge_paused: Boolean(local.private_bridge_paused),
       private_bridge_enabled_count: Number(local.private_bridge_enabled_count || 0),
       private_bridge_model_count: Number(local.private_bridge_model_count || 0),
-      private_bridge_sample_model: local.private_bridge_sample_model || null
+      private_bridge_sample_model: local.private_bridge_sample_model || null,
+      private_bridge_sample_wire: local.private_bridge_sample_wire || null
     };
     renderHostRemoteAccessCard();
     syncHostCatAccountControlsDisabled();
@@ -4417,7 +4467,8 @@
         pauseBtn.textContent = paused ? "恢复" : "暂停";
       }
       const sampleModel = hostLocalCatBridgeState?.private_bridge_sample_model || "my/<模型名>";
-      const guide = resolveHostRemoteClientGuide(sampleModel, gatewayOrigin);
+      const sampleWire = hostLocalCatBridgeState?.private_bridge_sample_wire || null;
+      const guide = resolveHostRemoteClientGuide(sampleModel, gatewayOrigin, sampleWire);
       if (clientNameEl) {
         clientNameEl.textContent = guide.clientName;
       }
@@ -4738,6 +4789,7 @@
     hostCatAccountRefreshSpinning = false;
     hostLocalCatBridgeState = null;
     hostCatAccountBusy = false;
+    hostCatAccountInFlightTargetKey = "";
     setHostCatRefreshButtonState("idle");
     hostPrivateBridgeMutationSeq++;
     hostPrivateBridgeBusy = false;
@@ -4934,12 +4986,16 @@
     isQuietRetry = false
   } = {}) {
     if (!isHostCatRelayOnline()) return null;
+    const targetKey = hostCatRelayTargetKey();
+    if (!feedback && !isQuietRetry && hostCatAccountBusy && hostCatAccountInFlightTargetKey === targetKey) {
+      return hostCatAccountSummary;
+    }
     clearHostCatAccountRetry(feedback);
     const seq = ++hostCatAccountSeq;
     const loadSeq = hostCatRelayLoadSeq;
-    const targetKey = hostCatRelayTargetKey();
     const hadValidBalance = Boolean(hostCatAccountSummary?.configured && hostCatAccountSummary?.balance_ok === true);
     hostCatAccountBusy = true;
+    hostCatAccountInFlightTargetKey = targetKey;
     hostCatAccountState = "loading";
     if (feedback) {
       hostCatAccountRefreshSpinning = true;
@@ -4975,6 +5031,7 @@
     } finally {
       if (seq === hostCatAccountSeq) {
         hostCatAccountBusy = false;
+        hostCatAccountInFlightTargetKey = "";
         syncHostCatAccountControlsDisabled();
         renderSidebarCatPill();
         if (feedback || hostCatAccountRefreshSpinning) {
@@ -5022,7 +5079,8 @@
         private_bridge_paused: false,
         private_bridge_enabled_count: hostLocalCatBridgeState?.private_bridge_enabled_count || 0,
         private_bridge_model_count: hostLocalCatBridgeState?.private_bridge_model_count || 0,
-        private_bridge_sample_model: hostLocalCatBridgeState?.private_bridge_sample_model || null
+        private_bridge_sample_model: hostLocalCatBridgeState?.private_bridge_sample_model || null,
+        private_bridge_sample_wire: hostLocalCatBridgeState?.private_bridge_sample_wire || null
       };
       renderHostRemoteAccessCard();
       setHostCatAccountStatus(res?.reused ? "✓ 已重新连接远程访问" : "✓ 已开启远程访问", "ok");
@@ -5304,7 +5362,8 @@
         private_bridge_paused: Boolean(hostLocalCatBridgeState?.private_bridge_paused),
         private_bridge_enabled_count: 0,
         private_bridge_model_count: 0,
-        private_bridge_sample_model: null
+        private_bridge_sample_model: null,
+        private_bridge_sample_wire: null
       };
       renderHostLocalCatBridgeState(hostLocalCatBridgeState);
       setHostCatAccountStatus("✓ 已解绑远程访问", "ok");

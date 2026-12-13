@@ -256,6 +256,37 @@ async fn resolve_workspace_endpoint(
         .map_err(|error| format!("{error:#}"))
 }
 
+static WORKSPACE_LOOPBACK_CLIENT: std::sync::OnceLock<reqwest::Client> =
+    std::sync::OnceLock::new();
+static WORKSPACE_REMOTE_CLIENT: std::sync::OnceLock<reqwest::Client> =
+    std::sync::OnceLock::new();
+
+fn workspace_http_client(is_loopback: bool) -> std::result::Result<reqwest::Client, String> {
+    let cell = if is_loopback {
+        &WORKSPACE_LOOPBACK_CLIENT
+    } else {
+        &WORKSPACE_REMOTE_CLIENT
+    };
+    if let Some(client) = cell.get() {
+        return Ok(client.clone());
+    }
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(if is_loopback {
+            2
+        } else {
+            4
+        }));
+    if is_loopback {
+        builder = builder.no_proxy();
+    }
+    let built = builder
+        .build()
+        .map_err(|e| format!("无法初始化工作区请求客户端：{e}"))?;
+    let _ = cell.set(built.clone());
+    Ok(cell.get().cloned().unwrap_or(built))
+}
+
 async fn workspace_api_request(
     local_host: &LocalHostState,
     vm_state: &vm::VmState,
@@ -265,17 +296,12 @@ async fn workspace_api_request(
     timeout: std::time::Duration,
 ) -> std::result::Result<serde_json::Value, String> {
     let (base_url, token, is_loopback) = resolve_workspace_endpoint(local_host, vm_state).await?;
-    let mut builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(timeout);
-    if is_loopback {
-        builder = builder.no_proxy();
-    }
-    let client = builder
-        .build()
-        .map_err(|e| format!("无法初始化工作区请求客户端：{e}"))?;
+    let client = workspace_http_client(is_loopback)?;
     let url = format!("{}{}", base_url.trim_end_matches('/'), path_and_query);
-    let mut req = client.request(method, &url).bearer_auth(&token);
+    let mut req = client
+        .request(method, &url)
+        .timeout(timeout)
+        .bearer_auth(&token);
     if let Some(json_body) = body {
         req = req.json(&json_body);
     }
@@ -906,9 +932,9 @@ fn desktop_appearance(window: tauri::WebviewWindow, mode: Option<Appearance>) ->
 
 fn canvas_color(theme: Theme) -> Color {
     if theme == Theme::Dark {
-        Color(25, 35, 46, 255)
+        Color(25, 26, 27, 255)
     } else {
-        Color(245, 246, 247, 255)
+        Color(250, 248, 245, 255)
     }
 }
 

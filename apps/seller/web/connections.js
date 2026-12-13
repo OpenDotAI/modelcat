@@ -235,18 +235,84 @@
     clean = clean.replace(/^(?:my|pool|models)\//i, "");
     return clean.trim();
   }
-  function isNonChatUtilityModel(rawModelId) {
+  var OFFLINE_FALLBACK_FILTERS = {
+    exact: ["imagen", "veo", "sora"],
+    prefixes: ["tab_", "imagen-", "veo-", "sora-", "lyria-", "tts-", "dall-e"],
+    substrings: ["nano-banana", "-image-", "-tts", "whisper", "embedding", "moderation"],
+    suffixes: ["-image"]
+  };
+  var MAX_NON_CHAT_PATTERNS_PER_KIND = 256;
+  var MAX_NON_CHAT_PATTERN_LEN = 128;
+  function sanitizeNonChatPatternList(values) {
+    if (!Array.isArray(values)) return [];
+    const out = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const raw of values) {
+      if (typeof raw !== "string") continue;
+      const clean = raw.trim().toLowerCase();
+      if (!clean || clean.length > MAX_NON_CHAT_PATTERN_LEN || seen.has(clean)) continue;
+      seen.add(clean);
+      out.push(clean);
+      if (out.length >= MAX_NON_CHAT_PATTERNS_PER_KIND) break;
+    }
+    return out;
+  }
+  function normalizeNonChatFilters(filters) {
+    if (!filters || typeof filters !== "object") return null;
+    const normalized = {
+      exact: sanitizeNonChatPatternList(filters.exact),
+      prefixes: sanitizeNonChatPatternList(filters.prefixes),
+      substrings: sanitizeNonChatPatternList(filters.substrings),
+      suffixes: sanitizeNonChatPatternList(filters.suffixes)
+    };
+    if (normalized.exact.length === 0 && normalized.prefixes.length === 0 && normalized.substrings.length === 0 && normalized.suffixes.length === 0) {
+      return null;
+    }
+    return normalized;
+  }
+  var activeNonChatFilters = null;
+  var cachedWindowRaw = void 0;
+  var cachedWindowNormalized = null;
+  function readSharedWindowNonChatFilters() {
+    if (typeof window === "undefined") return void 0;
+    const raw = window.modelcatNonChatFilters;
+    if (raw === void 0) return void 0;
+    if (raw !== cachedWindowRaw) {
+      cachedWindowRaw = raw;
+      cachedWindowNormalized = normalizeNonChatFilters(raw);
+    }
+    return cachedWindowNormalized;
+  }
+  function setActiveNonChatFilters(filters) {
+    const normalized = normalizeNonChatFilters(filters);
+    activeNonChatFilters = normalized;
+    if (typeof window !== "undefined") {
+      const sharedValue = normalized ? {
+        exact: [...normalized.exact],
+        prefixes: [...normalized.prefixes],
+        substrings: [...normalized.substrings],
+        suffixes: [...normalized.suffixes]
+      } : null;
+      window.modelcatNonChatFilters = sharedValue;
+      cachedWindowRaw = sharedValue;
+      cachedWindowNormalized = normalized;
+    }
+  }
+  function resolveEffectiveNonChatFilters(explicit) {
+    if (explicit !== void 0) {
+      return normalizeNonChatFilters(explicit) ?? OFFLINE_FALLBACK_FILTERS;
+    }
+    const shared = readSharedWindowNonChatFilters();
+    if (shared !== void 0) {
+      return shared ?? OFFLINE_FALLBACK_FILTERS;
+    }
+    return activeNonChatFilters ?? OFFLINE_FALLBACK_FILTERS;
+  }
+  function isNonChatUtilityModel(rawModelId, filters) {
     const lower = stripModelRoutePrefixes(rawModelId).toLowerCase();
     if (!lower) return false;
-    if (lower.startsWith("tab_")) return true;
-    if (lower.includes("nano-banana")) return true;
-    if (lower.endsWith("-image") || lower.includes("-image-") || lower.startsWith("imagen-") || lower === "imagen" || lower.startsWith("dall-e") || lower.startsWith("veo-") || lower.startsWith("sora-")) {
-      return true;
-    }
-    if (lower.includes("-tts") || lower.startsWith("tts-") || lower.includes("-audio") || lower.includes("-realtime") || lower.includes("whisper") || lower.includes("embedding") || lower.includes("moderation")) {
-      return true;
-    }
-    return false;
+    const rules = resolveEffectiveNonChatFilters(filters);
+    return rules.exact.some((pattern) => lower === pattern) || rules.prefixes.some((pattern) => lower.startsWith(pattern)) || rules.substrings.some((pattern) => lower.includes(pattern)) || rules.suffixes.some((pattern) => lower.endsWith(pattern));
   }
   function parseVersionNumber(majorStr, minorStr) {
     const major = Number.parseInt(majorStr, 10);
@@ -390,7 +456,7 @@
     const isClaudeFamily = bareLower.startsWith("claude") || bareLower.includes("claude");
     const isOpenAiFamily = bareLower.startsWith("gpt") || bareLower.startsWith("o1") || bareLower.startsWith("o3") || bareLower.startsWith("o4") || bareLower.startsWith("codex") || bareLower.startsWith("chatgpt");
     if (isGeminiFamily) {
-      if (protocol === "chat_completions" || protocol === "responses") {
+      if (protocol === "chat_completions" || protocol === "responses" || wire === "chat_completions" || wire === "responses") {
         return {
           clientName: "OpenAI 兼容接口",
           baseUrl: scopedOrigin + "/v1",
@@ -404,14 +470,14 @@
       };
     }
     if (isClaudeFamily) {
-      if (protocol === "antigravity" || protocol === "gemini_api_key") {
+      if (protocol === "antigravity" || protocol === "gemini_api_key" || wire === "gemini") {
         return {
-          clientName: "Gemini CLI（Gemini 原生客户端）",
+          clientName: "Antigravity / Gemini 原生客户端",
           baseUrl: scopedOrigin,
           modelId: clientModelId
         };
       }
-      if (protocol === "chat_completions" || protocol === "responses") {
+      if (protocol === "chat_completions" || protocol === "responses" || wire === "chat_completions" || wire === "responses") {
         return {
           clientName: "OpenAI 兼容接口",
           baseUrl: scopedOrigin + "/v1",
@@ -425,6 +491,13 @@
       };
     }
     if (isOpenAiFamily) {
+      if (protocol === "antigravity" || protocol === "gemini_api_key" || wire === "gemini") {
+        return {
+          clientName: "Antigravity / Gemini 原生客户端",
+          baseUrl: scopedOrigin,
+          modelId: clientModelId
+        };
+      }
       const supportsResponses = protocol === "responses" || isCat && wire !== "chat_completions" && wire !== "messages" && wire !== "gemini";
       return {
         clientName: supportsResponses ? "Codex（OpenAI 原生客户端）" : "OpenAI 兼容接口",
@@ -481,7 +554,7 @@
   }
   function formatCatModelPriceTag(model) {
     if (model?.source === "self_free") {
-      return { text: "自有免费", kind: "self-free" };
+      return { text: "自用", kind: "self-free" };
     }
     const cur = model?.currency || "USD";
     const inp = formatMicrosPrice(model?.ask_input_micros_per_m, cur);
@@ -1434,7 +1507,7 @@
     const trialDrawer = requireById("model-trial-drawer");
     let trialTrigger;
     let debugTarget;
-    const checking = /* @__PURE__ */ new Set();
+    const checking = /* @__PURE__ */ new Map();
     const testingConnections = /* @__PURE__ */ new Set();
     const testResults = /* @__PURE__ */ new Map();
     function refreshAsync() {
@@ -2016,8 +2089,34 @@
         return null;
       }
     }
+    async function runConnectionCheck(target, control, checkSource = "check") {
+      if (!api || checking.has(target.id) || testingConnections.has(target.id)) return;
+      await run(control, feedback, async () => {
+        if (!api) return;
+        const current = connections.find((item) => item.id === target.id) ?? target;
+        checking.set(current.id, checkSource);
+        renderConnections();
+        try {
+          await api("/api/connections/" + current.id + "/check", {});
+          if (isCatPlatform(current)) {
+            catLastRefreshAt.set(current.id, Date.now());
+          }
+          if (isCatPlatform(current) && current.enabled !== false) {
+            void ensureCatAccountSummary(current.id, true);
+          }
+          await refreshAsync();
+          const refreshed = connections.find((item) => item.id === current.id) ?? current;
+          confirmChange(
+            refreshed.label + (isAntigravity(refreshed) ? " 额度与模型已刷新" : " 模型列表已刷新")
+          );
+        } finally {
+          checking.delete(current.id);
+          renderConnections();
+        }
+      });
+    }
     async function runConnectionTest(connection, control) {
-      if (!api || testingConnections.has(connection.id)) return;
+      if (!api || testingConnections.has(connection.id) || checking.has(connection.id)) return;
       testingConnections.add(connection.id);
       renderConnections();
       try {
@@ -2205,8 +2304,14 @@
       for (const connection of visible) {
         const proto = protocolInfo(connection);
         const ph = poolHealthInfo(connection);
-        const isChecking = checking.has(connection.id);
+        const checkSource = checking.get(connection.id);
+        const isChecking = checkSource !== void 0;
+        const isQuotaRefreshing = checkSource === "quota";
+        const isFullChecking = checkSource === "check";
         const isTesting = testingConnections.has(connection.id);
+        const showCheckingBadge = isFullChecking || isTesting;
+        const connectionId = connection.id;
+        const latestConnection = () => connections.find((item) => item.id === connectionId) ?? connection;
         const row = document.createElement("article");
         row.className = "connection-row";
         row.dataset.id = connection.id;
@@ -2227,7 +2332,7 @@
         window.modelcatVisuals?.setIcon(providerMark, brand.glyph);
         const dot = document.createElement("span");
         dot.className = "status-dot";
-        dot.dataset.state = isChecking ? "pending" : ph.state;
+        dot.dataset.state = showCheckingBadge ? "pending" : ph.state;
         providerMark.append(dot);
         const summary = node("button", "");
         summary.type = "button";
@@ -2236,10 +2341,10 @@
         identity.className = "connection-identity";
         const caption = document.createElement("span");
         caption.className = "connection-caption";
-        const health = node("span", isChecking ? "检测中…" : ph.label);
+        const health = node("span", showCheckingBadge ? "检测中…" : ph.label);
         health.className = "connection-health";
-        health.dataset.state = isChecking ? "pending" : ph.state;
-        if (ph.cooldownUntil && !isChecking) {
+        health.dataset.state = showCheckingBadge ? "pending" : ph.state;
+        if (ph.cooldownUntil && !showCheckingBadge) {
           health.dataset.cooldownUntil = String(ph.cooldownUntil);
           health.title = "可重试时间：" + formatTimestamp(ph.cooldownUntil);
         }
@@ -2341,6 +2446,28 @@
             }
             quotaRow.append(item);
           }
+          if (isAntigravity(connection)) {
+            const refreshBtn = document.createElement("button");
+            refreshBtn.type = "button";
+            refreshBtn.className = "connection-quota-refresh";
+            refreshBtn.dataset.icon = "refresh";
+            refreshBtn.setAttribute("aria-label", "刷新额度与模型");
+            refreshBtn.dataset.tooltip = "刷新额度与模型";
+            if (isQuotaRefreshing) {
+              refreshBtn.disabled = true;
+              refreshBtn.dataset.spinning = "true";
+            }
+            window.modelcatVisuals?.setIcon(refreshBtn, "refresh");
+            refreshBtn.addEventListener("click", (event) => {
+              event.stopPropagation();
+              if (refreshBtn.disabled || checking.has(connectionId) || testingConnections.has(connectionId)) {
+                return;
+              }
+              closeAllMoreMenus(false);
+              void runConnectionCheck(latestConnection(), refreshBtn, "quota");
+            });
+            quotaRow.append(refreshBtn);
+          }
         }
         const panel = document.createElement("div");
         panel.className = "connection-reveal";
@@ -2378,8 +2505,6 @@
         leading.append(providerMark, main);
         const toolbar = document.createElement("div");
         toolbar.className = "connection-toolbar";
-        const connectionId = connection.id;
-        const latestConnection = () => connections.find((item) => item.id === connectionId) ?? connection;
         if (!isCatPlatform(connection)) {
           const bridgeEligible = connection.private_bridge_eligible !== false;
           const bridgeBtn = button(
@@ -2442,6 +2567,7 @@
           toolbar.append(bridgeBtn);
         }
         const testBtn = button(isTesting ? "测试中…" : "测试连接", () => {
+          if (checking.has(connectionId) || testingConnections.has(connectionId)) return;
           void runConnectionTest(latestConnection(), testBtn);
         });
         testBtn.disabled = isTesting;
@@ -2491,29 +2617,8 @@
         const checkItem = createMoreItem(
           checkItemLabel,
           "refresh",
-          (itemBtn) => void run(itemBtn, feedback, async () => {
-            if (!api) return;
-            const current = latestConnection();
-            checking.add(current.id);
-            renderConnections();
-            try {
-              await api("/api/connections/" + current.id + "/check", {});
-              if (isCatPlatform(current)) {
-                catLastRefreshAt.set(current.id, Date.now());
-              }
-              if (isCatPlatform(current) && current.enabled !== false) {
-                void ensureCatAccountSummary(current.id, true);
-              }
-              await refreshAsync();
-              confirmChange(
-                current.label + (isSubscription(current) ? " 模型与额度已刷新" : " 模型列表已刷新")
-              );
-            } finally {
-              checking.delete(current.id);
-              renderConnections();
-            }
-          }),
-          { disabled: isChecking }
+          (itemBtn) => void runConnectionCheck(latestConnection(), itemBtn, "check"),
+          { disabled: isChecking || isTesting }
         );
         moreMenu.append(editItem, checkItem);
         if (isClaudeOauth(connection)) {
@@ -5340,10 +5445,12 @@
     };
     const TRIAL_LAST_MODEL_KEY = "modelcat.trial.lastModel";
     const CLIENT_CONNECT_LAST_MODEL_PREFIX = "modelcat.clientConnect.lastModel.";
+    let rawLocalModels = [];
     let localModels = [];
     let localAliases = {};
     let scopedRoutePrefixes = true;
     let trialSelectedModel = "";
+    let nonChatFilterSignature = "";
     function readStorageItem(key) {
       try {
         return localStorage.getItem(key) || "";
@@ -5378,7 +5485,7 @@
           if (isCatPlatform(connection)) {
             const shownName = displayModelName(connection, model);
             const isFree = model.source === "self_free";
-            let tag = isFree ? "自有免费" : "CAT 付费";
+            let tag = isFree ? "自用" : "CAT 付费";
             if (!isFree) {
               const cur = model.currency || "USD";
               const inp = formatMicrosPrice(model.ask_input_micros_per_m, cur);
@@ -5489,7 +5596,7 @@
         const badgeText = choice?.badgeText || "";
         const clientId = fallbackClientIdForModel(modelId, choice);
         const labelText = choice?.label || modelId;
-        const catHint = choice?.catSource === "self_free" ? "自有免费 self_free" : choice?.catSource ? "CAT 付费 market_paid" : "";
+        const catHint = choice?.catSource === "self_free" ? "云端自用（不扣余额）" : choice?.catSource ? "云端计费（按量计费）" : "";
         if (tokens.length) {
           const haystack = [modelId, clientId, labelText, rawName, src, badgeText, catHint].join(" ").toLowerCase();
           if (!tokens.every((token) => haystack.includes(token))) continue;
@@ -5876,7 +5983,7 @@
         const badgeText = choice?.badgeText || "";
         const clientId = fallbackClientIdForModel(modelId, choice);
         const labelText = choice?.label || modelId;
-        const catHint = choice?.catSource === "self_free" ? "自有免费 self_free" : choice?.catSource ? "CAT 付费 market_paid" : "";
+        const catHint = choice?.catSource === "self_free" ? "云端自用（不扣余额）" : choice?.catSource ? "云端计费（按量计费）" : "";
         if (tokens.length) {
           const haystack = [modelId, clientId, labelText, rawName, src, badgeText, catHint].join(" ").toLowerCase();
           if (!tokens.every((token) => haystack.includes(token))) continue;
@@ -6331,12 +6438,16 @@
       send.disabled = !available || !promptField.value.trim() || testing;
       if (stopTrialBtn) stopTrialBtn.hidden = !testing;
     }
-    function syncLocalCatalog(models, aliases = {}, opts = {}) {
-      localModels = Array.isArray(models) ? models.filter((id) => {
+    function rebuildLocalModels() {
+      localModels = rawLocalModels.filter((id) => {
         if (!id) return false;
         const choice = choiceForModel(id);
         return !isNonChatUtilityModel(id) && !isNonChatUtilityModel(choice?.rawName || "");
-      }) : [];
+      });
+    }
+    function syncLocalCatalog(models, aliases = {}, opts = {}) {
+      rawLocalModels = Array.isArray(models) ? models.filter(Boolean) : [];
+      rebuildLocalModels();
       localAliases = aliases && typeof aliases === "object" ? aliases : {};
       if (typeof opts?.scopedRoutePrefixes === "boolean") {
         scopedRoutePrefixes = opts.scopedRoutePrefixes;
@@ -6547,12 +6658,24 @@
         closeClientConnectPicker(false);
         maskClientConnectKey();
         collapseComposer();
-        if (wizard.open) void connectionPanel.close(false);
-        if (trialDrawer.open) void trialPanel.close(false);
-        if (clientConnectDrawer.open) void clientConnectPanel.close(false);
+        const removeDialog = byId("remove-connection");
+        if (removeDialog?.open) {
+          removeDialog.returnValue = "";
+          removeDialog.close("");
+        }
+        if (editor.open) editor.close();
+        if (wizard.open) connectionPanel.dismiss();
+        if (trialDrawer.open) trialPanel.dismiss();
+        if (clientConnectDrawer.open) clientConnectPanel.dismiss();
       },
       sync(items, records, opts = {}) {
         hasSyncedConnections = true;
+        if (opts && Object.prototype.hasOwnProperty.call(opts, "nonChatFilters")) {
+          setActiveNonChatFilters(opts.nonChatFilters);
+        }
+        const nextFilterSig = JSON.stringify(window.modelcatNonChatFilters ?? null);
+        const nonChatFiltersChanged = nextFilterSig !== nonChatFilterSignature;
+        nonChatFilterSignature = nextFilterSig;
         if (typeof opts?.remoteAccessActive === "boolean") {
           remoteAccessActive = opts.remoteAccessActive;
         }
@@ -6570,6 +6693,11 @@
             if (clientConnectDrawer.open) renderClientConnectDrawer();
             signature = next;
           }
+        }
+        if (nonChatFiltersChanged && rawLocalModels.length > 0) {
+          rebuildLocalModels();
+          updateTrialModel();
+          if (clientConnectDrawer.open) renderClientConnectDrawer();
         }
         latest = records;
         updateModelResults();

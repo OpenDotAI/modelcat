@@ -177,6 +177,13 @@ export interface ModelChoice {
   releaseDate?: string;
 }
 
+export interface NonChatModelFilters {
+  exact?: string[];
+  prefixes?: string[];
+  substrings?: string[];
+  suffixes?: string[];
+}
+
 export interface NodeSnapshot {
   connections?: ConnectionItem[];
   recent_requests?: RequestRecord[];
@@ -192,6 +199,7 @@ export interface NodeSnapshot {
   local_api?: string;
   local_api_key?: string;
   oauth_market_allowed?: boolean;
+  non_chat_filters?: NonChatModelFilters | null;
   [key: string]: unknown;
 }
 
@@ -234,7 +242,15 @@ export interface ModelcatConnections {
     opts?: { scopedRoutePrefixes?: boolean }
   ): void;
   dismissEditor(): void;
-  sync(items: ConnectionItem[], records: RequestRecord[], opts?: { oauthMarketAllowed?: boolean; remoteAccessActive?: boolean }): void;
+  sync(
+    items: ConnectionItem[],
+    records: RequestRecord[],
+    opts?: {
+      oauthMarketAllowed?: boolean;
+      remoteAccessActive?: boolean;
+      nonChatFilters?: NonChatModelFilters | null;
+    }
+  ): void;
   activity(items: RequestRecord[], recent: RequestRecord[]): void;
   selectRequest(id: string): void;
   updateTrialModel(modelId?: string): void;
@@ -292,6 +308,7 @@ export interface ModelcatTerminal {
   configure(call: ApiCallFn, toast?: NotifyFn, opts?: TerminalCallbacks): void;
   setRemoteMode(isRemote: boolean): void;
   attachSession(session: TerminalSessionSummary): void;
+  estimateSize?(): { cols: number; rows: number };
   applyTheme(theme?: string, mode?: string): void;
   sync(): Promise<void>;
   onShow(): void;
@@ -401,6 +418,7 @@ declare global {
     modelcatLauncher?: ModelcatLauncher;
     modelcatNavigateTo?: (tab: string, opts?: Record<string, unknown>) => void;
     modelcatNavigation?: ModelcatNavigation;
+    modelcatNonChatFilters?: NonChatModelFilters | null;
     modelcatOpenPage?: (
       destination: string,
       sectionOrTrigger?: string | HTMLElement | null,

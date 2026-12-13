@@ -1,68 +1,152 @@
-# 用终端管理 ModelCat
+# ModelCat 命令行指南
 
-Apple Silicon 版的 CLI 随 App 一起分发。在 Finder 中将 App 复制到一个可写目录后，把下面命令中的路径替换为实际位置。在同一个终端会话里运行以下命令即可，无需先打开窗口。
+ModelCat 桌面应用与 Linux 发行版均内置同一套 `modelcat` 命令行工具，可用于启停本地服务、管理模型来源、发起本地试调用、启动编程 CLI 以及检查和安装签名更新。
+
+## 快速上手
+
+### macOS
+
+CLI 随 `ModelCat.app` 一起分发，可在当前终端会话中定义一个快捷函数：
 
 ```sh
 modelcat() { "/Applications/ModelCat.app/Contents/MacOS/modelcat" "$@"; }
-modelcat login --key-file /path/to/platform-key
-modelcat workspace start
-modelcat workspace status
-modelcat connections list
-```
-
-登录读取平台发放的 API Key，验证成功后保存与桌面共用的登录标记。也支持通过标准输入传入密钥。第一次启动会准备 Linux 虚拟机并下载镜像。默认选择桌面使用的工作区；使用独立目录时，在每条命令上指定相同的 `--data-dir /absolute/path/ModelCatVMData`。
-
-## 工作区与工具
-
-```sh
-modelcat workspace resources
-modelcat workspace resources --cpus 2 --memory-gib 2 --disk-gib 12
-modelcat workspace monitor --seconds 300
-modelcat workspace directory
-modelcat workspace stop-on-exit false
-modelcat tool network claude online
-modelcat tool start claude
-modelcat tool logs claude
-modelcat tool run claude -- --version
-```
-
-监控支持最近一次采样、5 分钟、1 小时和 24 小时，对应 0、300、3600、86400 秒。先停止工具再更改外网权限。资源上限下次启动工作区时生效。用 `workspace stop` 停止虚拟机；已关闭窗口的情况下可用 `workspace directory /absolute/path/ModelCatVMData` 修改默认目录。用 `workspace logout` 停止工作区并退出平台。
-
-## 连接与试调用
-
-```sh
-modelcat connections save connection.json --check-only
-modelcat connections save connection.json
+modelcat --version
 modelcat status
-modelcat trial MODEL_ID "你好" --stream
-modelcat requests
-modelcat requests REQUEST_ID
 ```
 
-连接文件包含 `label`、`base`、`protocol` 和可选的 `key`。协议可选 `messages`、`chat_completions`、`responses`、`ollama`。也可以把 JSON 通过标准输入交给 `connections save -`。用 `connections authorize 名称` 添加 Codex 授权连接，按终端提示在浏览器输入设备码；重新授权可加 `--id ID`。使用 `status` 返回的本地模型 ID 试调用。用 `connections --help` 查看改名、重新检测、刷新授权、更新和移除连接的命令。
+### Linux
 
-桌面「账号」页的 Codex 资料可通过 `account profiles` 列出，或用 `account profiles --create 名称` 创建。用 `account --profile ID login` 发起授权，在浏览器确认后终端会显示结果。支持 `status`、`logout` 与登录代理 `login --proxy URL`。
-
-## 卖家、网络与运行记录
+解压对应平台的 `.tar.gz` 后直接运行 `./modelcat`（或将其放入 `PATH` 目录）：
 
 ```sh
-modelcat bind --file binding.json
-modelcat api /api/config > config.json
-# 编辑 config.json 中的 offers、concurrency、upstream_proxy 等配置
-modelcat config --file config.json
-modelcat offer-list
-modelcat offer-save MODEL_ID --input 0.15 --output 0.60
-modelcat quotes --model MODEL_ID
-modelcat earnings
-modelcat api /api/activity
-modelcat api /api/traffic/5m
-modelcat api /api/token-usage/24h
+./modelcat start
+./modelcat status
+./modelcat open
+```
+
+## 全局参数、端口与数据目录
+
+所有子命令均支持以下全局参数：
+
+- `--bind <ADDR:PORT>`：指定本地监听地址（仅允许回环地址，如 `127.0.0.1`）。
+  - macOS 桌面构建默认值为 `127.0.0.1:19701`
+  - Linux / 命令行构建默认值为 `127.0.0.1:19700`
+- `--data-dir <PATH>`：指定独立的数据目录。
+
+数据目录与凭据约定：
+
+- 默认目录为 `~/.modelcat`（若本机已存在历史目录 `~/.channel-node`，将自动复用以兼容既有配置）。
+- 也可通过环境变量 `MODELCAT_DATA` 指定目录（兼容旧变量 `CHANNEL_NODE_DATA`）。
+- `local-api.token`：本地模型网关调用密钥，仅能调用 `/v1/*`、`/v1beta/*` 和 `/r/*` 推理接口。
+- `control.token`：本地管理密钥，用于 WebUI 和 `/api/*` 管理接口。
+
+## 服务管理与 WebUI
+
+```sh
+modelcat launch                    # macOS 启动桌面应用；Linux 按需启动服务并打开 WebUI
+modelcat start                     # 后台启动本地服务
+modelcat stop                      # 优雅停止本地服务
+modelcat restart                   # 重启本地服务
+modelcat serve                     # 前台运行本地服务
+modelcat status                    # 查看当前运行状态（JSON）
+modelcat logs --lines 200          # 查看最近 N 行节点日志（默认 100）
+modelcat open                      # 在系统默认浏览器中打开本地 WebUI
+modelcat url                       # 打印带管理令牌的本地 WebUI 链接
+modelcat api-key                   # 打印本地模型调用密钥（local-api.token）
+modelcat pause                     # 暂停外部转发并等待进行中请求完成
+modelcat resume                    # 恢复服务状态
+modelcat autostart enable          # 开启开机自启（macOS LaunchAgent / Linux systemd user）
+modelcat autostart disable         # 关闭开机自启
+```
+
+## 模型来源与本地 Ollama
+
+### 管理模型来源（`connections`）
+
+```sh
+modelcat connections list
+modelcat connections save source.json --check-only
+modelcat connections save source.json
+modelcat connections save source.json --id <SOURCE_ID>
+modelcat connections authorize "我的 Codex"
+modelcat connections authorize "我的 Codex" --id <SOURCE_ID>
+modelcat connections check <SOURCE_ID>
+modelcat connections test <SOURCE_ID>
+modelcat connections test <SOURCE_ID> --model <MODEL_ID> --skip-inference
+modelcat connections rename <SOURCE_ID> "新名称"
+modelcat connections refresh <SOURCE_ID>
+modelcat connections remove <SOURCE_ID>
+```
+
+说明：
+
+- `connections save <FILE|->` 读取 JSON 配置（传 `-` 可从标准输入读取），包含 `label`、`base`、`protocol` 与可选 `key`。`protocol` 支持 `messages`、`chat_completions`、`responses`、`ollama`；添加 `--check-only` 仅执行连通性与模型发现，不写入配置。
+- `connections authorize <LABEL>` 通过设备码流程完成 Codex 订阅账号授权（按终端提示在浏览器输入设备码），加 `--id <ID>` 可为已有来源续期。
+- `connections test <ID>` 直连指定来源执行连通性与延迟诊断，支持 `--model`、`--no-ip` 与 `--skip-inference`。
+
+### 发现与登记本地 Ollama 模型（`upstream`）
+
+```sh
+modelcat upstream discover http://127.0.0.1:11434
+modelcat upstream register http://127.0.0.1:11434 qwen2.5:7b
+```
+
+## 本地试调用、启动器与请求记录
+
+```sh
+# 使用本地已配置模型发起试调用
+modelcat trial <MODEL_ID> "用一句话解释什么是哈希" --stream
+
+# 单次轻量探测调用
+modelcat probe <MODEL_ID>
+
+# 在指定项目目录启动 Antigravity CLI（agy），仅当前会话生效，不修改全局配置
+modelcat launch-agy --dir /path/to/project
+modelcat launch-agy --dir /path/to/project --model <MODEL_ID> --terminal iterm2
+modelcat launch-agy --dir /path/to/project --print-only
+
+# 查看请求记录列表或单条请求详情
+modelcat requests
+modelcat requests --status failed
+modelcat requests --source <SOURCE_ID> --since 1735689600 --before 1735776000
+modelcat requests <REQUEST_ID>
+```
+
+## 网络与固定出口诊断
+
+```sh
+# 检测 Claude API 或 Claude OAuth 连通性（不发送凭据）
 modelcat network check claude
 modelcat network check claude-oauth
+
+# 检查 CAT 固定出口配置、连通性与本机虚拟网卡路由冲突
+modelcat egress profile
+modelcat egress check
+modelcat egress check --region us
+modelcat egress tun-check
 ```
 
-`quotes` 不带参数时提交所有已启用报价，也可以重复传 `--model`。同一模型已有待审报价时，节点返回 `pending_models`；重复报价由节点检查。单个报价使用配置中的 `offers[].enabled`，整个节点使用 `pause` 和 `resume`。
+`egress profile` 与 `egress check` 默认自动读取本机已保存的 CAT 凭据，也支持通过 `--gateway`、`--key`（或环境变量 `MODELCAT_CAT_GATEWAY`、`MODELCAT_CAT_KEY`）、`--region`、`--seat-id` 按需覆盖；`egress check` 还支持 `--canary-url` 指定探测地址。
 
-`modelcat api /api/路径` 使用本地管理身份发送 GET；`--body 文件` 或 `--body -` 发送 POST JSON。输出直接写入标准输出，支持流式响应。例如 `api '/api/request-history?status=failed'` 查询失败请求。节点的管理路由见 [control.rs](apps/seller/src/control.rs)。
+## 本地管理接口调用
 
-报价编辑器的未提交草稿保存在当前桌面浏览器。两端共用节点生成的候选模型、参考价和已保存报价。用 `offer-save MODEL_ID` 采用参考价，也可单独指定输入或输出价；缺少参考价时必须填写相应单价。保存后再用 `quotes --model MODEL_ID` 送审。
+`modelcat api` 使用本机 `control.token` 调用 `/api/*` 管理接口：不带 `--body` 时发送 `GET`，带 `--body <FILE>` 或 `--body -` 时发送 `POST` JSON，并直接输出响应内容。
+
+```sh
+modelcat api /api/status
+modelcat api '/api/request-history?status=failed'
+modelcat api /api/traffic/5m
+modelcat api /api/token-usage/24h
+```
+
+## 检查与安装更新
+
+ModelCat 发布包均附带 Ed25519 数字签名与 SHA-256 校验和，支持在命令行直接检查和原地升级：
+
+```sh
+modelcat update --check   # 仅检查是否有新版本
+modelcat update           # 交互式确认并下载、校验、安装更新
+modelcat update --yes     # 非交互环境下直接安装更新
+```
+
+查看完整参数与最新子命令说明，可随时运行 `modelcat --help` 或 `modelcat <子命令> --help`。

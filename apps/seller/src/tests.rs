@@ -11001,6 +11001,16 @@ fn smart_cross_pool_auto_routing_zero_surprise_billing_and_launcher() {
                 assert!(!launcher_js.contains("CAT 私有 · $0"));
                 assert!(launcher_js.contains("preserveValid"));
                 assert!(launcher_js.contains("hideReadiness"));
+                assert!(launcher_js.contains("maybePrewarmLauncher"));
+                assert!(launcher_js.contains("launcherPrewarmed"));
+                assert!(launcher_js.contains("backgroundRefresh"));
+                assert!(launcher_js.contains("initialTerminalsPending"));
+                let index_html = include_str!("../web/index.html");
+                assert!(index_html.contains(
+                    r#"id="launcher-readiness" class="launcher-readiness" aria-label="启动就绪检查" hidden"#
+                ));
+                let workspace_css = include_str!("../web/workspace.css");
+                assert!(workspace_css.contains(".launcher-footer:not(:has(> :not([hidden])))"));
 
                 cat_srv.1.abort();
                 local_srv.1.abort();
@@ -11309,11 +11319,30 @@ fn ui_polish_invariants_egress_launcher_and_fullbleed_terminal() {
     assert!(index_html.contains("class=\"egress-kv-list\""));
     assert!(!index_html.contains("id=\"cat-egress-proxy-note\""));
 
-    // 2. Full-width aligned 启动器 with 2-column model+terminal grid
+    // 2. Full-width aligned 启动器 with 2-column model+terminal grid and unified fluid layout
     assert!(index_html.contains("class=\"launcher-model-terminal-grid\""));
     assert!(index_html.contains("class=\"launcher-cta-primary-group\""));
-    assert!(workspace_css.contains("grid-template-columns: minmax(0, 1fr) minmax(256px, 34%);"));
+    assert!(workspace_css.contains("grid-template-columns: minmax(0, 1fr) clamp(260px, 34%, 400px);"));
     assert!(workspace_css.contains("grid-template-columns: repeat(3, minmax(0, 1fr));"));
+    assert!(!workspace_css.contains("max-width: 760px;"));
+    assert!(!workspace_css.contains("max-width: 1280px;"));
+    let launcher_js = include_str!("../web/launcher.js");
+    let connections_js = include_str!("../web/connections.js");
+    let request_history_js = include_str!("../web/request-history.js");
+    assert!(launcher_js.contains("本机"));
+    assert!(launcher_js.contains("云端自用"));
+    assert!(launcher_js.contains("云端计费"));
+    assert!(launcher_js.contains("\"自用\""));
+    assert!(launcher_js.contains("\"按量\""));
+    assert!(!launcher_js.contains("免费"));
+    assert!(!connections_js.contains("免费"));
+    assert!(!connections_js.contains("自有免费 self_free"));
+    assert!(!connections_js.contains("CAT 付费 market_paid"));
+    assert!(connections_js.contains("云端自用（不扣余额）"));
+    assert!(connections_js.contains("云端计费（按量计费）"));
+    assert!(!request_history_js.contains("免费"));
+    assert!(request_history_js.contains("云端自用（不扣余额）"));
+    assert!(request_history_js.contains("云端计费（按量计费）"));
 
     // 3. Full-bleed 终端 + single-layer clean tabs + hidden return-bar on top-level sidebar pages (including terminal)
     assert!(index_html.contains("document.body.dataset.activePage = tab;"));
@@ -12086,8 +12115,17 @@ fn return_bar_subview_isolation_and_guest_iframe_focus_invariants() {
         "openPage must guard host #page-title/#key focus behind !usesGuest(page)"
     );
 
-    // .desktop-stage > iframe must not carry user-select: none, and text inputs must explicitly allow selection
-    assert!(workspace_css.contains(".desktop-stage > iframe { isolation: isolate; }"));
+    // .desktop-stage > iframe must not carry user-select: none or isolation: isolate (triggers macOS WKWebView grey-wash compositing bug)
+    assert!(
+        !workspace_css.contains(".desktop-stage > iframe { isolation: isolate; }"),
+        ".desktop-stage > iframe must not set isolation: isolate"
+    );
+    assert!(
+        workspace_css.contains(
+            "html:has(> .workspace.embedded), .workspace.embedded, .embedded > .workspace-main, #workspace-frame { background-color: var(--canvas); }"
+        ),
+        "embedded html/workspace/iframe must share opaque --canvas background"
+    );
     assert!(
         !workspace_css.contains(".desktop-stage > iframe { -webkit-user-select:none"),
         ".desktop-stage > iframe must not set user-select: none"
@@ -12095,6 +12133,33 @@ fn return_bar_subview_isolation_and_guest_iframe_focus_invariants() {
     assert!(workspace_css.contains("input:not([type=\"checkbox\"], [type=\"radio\"]), textarea {"));
     assert!(workspace_css.contains("-webkit-user-select: text;"));
     assert!(workspace_css.contains("user-select: text;"));
+
+    // Synchronous dialog cleanup on tab switch and aligned native window canvas color
+    let dismiss_idx = connections_js
+        .find("dismissEditor() {")
+        .expect("connections.js must define dismissEditor()");
+    let dismiss_slice = &connections_js[dismiss_idx..(dismiss_idx + 600).min(connections_js.len())];
+    assert!(
+        dismiss_slice.contains("connectionPanel.dismiss()")
+            && dismiss_slice.contains("trialPanel.dismiss()")
+            && dismiss_slice.contains("clientConnectPanel.dismiss()")
+            && dismiss_slice.contains("remove-connection")
+            && !dismiss_slice.contains("connectionPanel.close(")
+            && !dismiss_slice.contains("trialPanel.close(")
+            && !dismiss_slice.contains("clientConnectPanel.close("),
+        "dismissEditor() must synchronously dismiss drawers and confirm dialogs: {dismiss_slice}"
+    );
+    let terminal_js = include_str!("../web/terminal.js");
+    assert!(
+        terminal_js.contains("activeTab?.term?.blur?.()"),
+        "terminal.js onHide() must blur active xterm terminal"
+    );
+    let desktop_rs = include_str!("desktop.rs");
+    assert!(
+        desktop_rs.contains("Color(250, 248, 245, 255)")
+            && desktop_rs.contains("Color(25, 26, 27, 255)"),
+        "desktop.rs canvas_color must match CSS --canvas light (#faf8f5) and dark (#191a1b)"
+    );
 
     // Drawer inputs must use focusDrawerField with RAF settlement and reclaim frame focus on pointerdown
     assert!(connections_js.contains("function focusDrawerField("));
@@ -12834,13 +12899,18 @@ fn launcher_searchable_model_picker_filters_utility_models_and_deduplicates_grou
     );
 
     // 2. Non-chat & IDE-internal utility models are filtered in both Launcher and Trial/Client-Connect pickers
+    assert!(
+        index_html.contains("window.modelcatNonChatFilters = s.non_chat_filters ?? null;"),
+        "index.html must propagate CAT SSOT non_chat_filters onto window.modelcatNonChatFilters before syncing pickers"
+    );
     for (name, js) in [("launcher.js", launcher_js), ("connections.js", connections_js)] {
         assert!(
             js.contains("isNonChatUtilityModel")
+                && js.contains("modelcatNonChatFilters")
                 && js.contains("tab_")
                 && js.contains("nano-banana")
                 && js.contains("compareModelsByPriority"),
-            "{name} must filter non-chat utility models and sort newest/flagship models first"
+            "{name} must consume shared window.modelcatNonChatFilters SSOT, keep offline fallback, and sort newest/flagship models first"
         );
     }
 
@@ -12861,5 +12931,242 @@ fn launcher_searchable_model_picker_filters_utility_models_and_deduplicates_grou
             && workspace_css.contains(".launcher-model-badge[data-tone=\"free\"]")
             && workspace_css.contains(".launcher-model-badge[data-tone=\"paid\"]"),
         "workspace.css must style #launcher-model-picker with 36px trigger, badges, and upward flip"
+    );
+}
+
+#[test]
+fn status_api_exposes_non_chat_filters_from_pricing_catalog() {
+    crate::testenv::with_temp_data_dir("modelcat-nonchat-status", || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            use axum::{
+                body::{to_bytes, Body},
+                http::{Request, StatusCode},
+            };
+            use tower::ServiceExt;
+
+            let app = App::open().await.unwrap();
+            let router = crate::control::router(app.clone());
+
+            let resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/status")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let initial: serde_json::Value = serde_json::from_slice(
+                &to_bytes(resp.into_body(), 1024 * 1024).await.unwrap(),
+            )
+            .unwrap();
+            assert!(initial.get("non_chat_filters").is_some());
+            assert!(initial["non_chat_filters"].is_null());
+
+            let pricing_json = serde_json::to_vec(&json!({
+                "currency": "USD",
+                "non_chat_filters": {
+                    "exact": ["imagen", "veo"],
+                    "prefixes": ["tab_", "lyria-"],
+                    "substrings": ["-transcribe", "deep-research"],
+                    "suffixes": ["-image", "-live"]
+                },
+                "models": [
+                    {
+                        "model": "gemini-4-neon",
+                        "official": {
+                            "provider": "google",
+                            "input_micros_per_m": 3000000,
+                            "output_micros_per_m": 15000000
+                        }
+                    }
+                ]
+            }))
+            .unwrap();
+            let catalog = crate::pricing::Catalog::parse_cat_pricing(&pricing_json).unwrap();
+            *app.pricing.write().await = catalog;
+
+            let resp2 = router
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/status")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp2.status(), StatusCode::OK);
+            let hydrated: serde_json::Value = serde_json::from_slice(
+                &to_bytes(resp2.into_body(), 1024 * 1024).await.unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                hydrated["non_chat_filters"],
+                json!({
+                    "exact": ["imagen", "veo"],
+                    "prefixes": ["tab_", "lyria-"],
+                    "substrings": ["-transcribe", "deep-research"],
+                    "suffixes": ["-image", "-live"]
+                })
+            );
+        });
+    });
+}
+
+#[test]
+fn private_bridge_summary_exposes_sample_wire_and_filters_ssot_non_chat_models() {
+    crate::testenv::with_temp_data_dir("modelcat-private-bridge-wire-ssot", || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            use axum::{
+                body::{to_bytes, Body},
+                http::{Request, StatusCode},
+            };
+            use tower::ServiceExt;
+
+            let app = App::open().await.unwrap();
+
+            // Hydrate CAT SSOT non_chat_filters including a custom suffix (-live)
+            // alongside standard utility filters (tab_, nano-banana).
+            let pricing_json = serde_json::to_vec(&json!({
+                "currency": "USD",
+                "non_chat_filters": {
+                    "exact": ["imagen", "veo"],
+                    "prefixes": ["tab_"],
+                    "substrings": ["nano-banana"],
+                    "suffixes": ["-image", "-live"]
+                },
+                "models": [
+                    {
+                        "model": "gemini-3.5-pro",
+                        "official": {
+                            "provider": "google",
+                            "input_micros_per_m": 3000000,
+                            "output_micros_per_m": 15000000
+                        }
+                    }
+                ]
+            }))
+            .unwrap();
+            let catalog = crate::pricing::Catalog::parse_cat_pricing(&pricing_json).unwrap();
+            *app.pricing.write().await = catalog;
+
+            // Save an Antigravity connection whose models start with non-chat utility
+            // models followed by claude-opus-5-5-high (served over Gemini wire).
+            crate::keychain::set(
+                "node.model_connections",
+                &json!([
+                    {
+                        "id": "conn-agy-wire",
+                        "label": "Antigravity OAuth",
+                        "base": "https://daily-cloudcode-pa.googleapis.com",
+                        "protocol": "antigravity",
+                        "models": [
+                            "tab_flash_lite_preview",
+                            "gemini-nano-banana-3",
+                            "custom-utility-live",
+                            "claude-opus-5-5-high",
+                            "gemini-3.5-pro"
+                        ],
+                        "key": "",
+                        "enabled": true,
+                        "private_bridge_enabled": true
+                    }
+                ])
+                .to_string(),
+            )
+            .unwrap();
+
+            let cfg = app.config.read().await.clone();
+            let offers = crate::connections::private_bridge_offers(&app, &cfg)
+                .await
+                .unwrap();
+            let offer_models: Vec<&str> = offers.iter().map(|o| o.model.as_str()).collect();
+            assert_eq!(
+                offer_models,
+                vec!["claude-opus-5-5-high", "gemini-3.5-pro"],
+                "SSOT non-chat utility models must be excluded from private_bridge_offers"
+            );
+            assert!(
+                offers.iter().all(|o| o.wire == "gemini"),
+                "Antigravity offers must carry wire='gemini'"
+            );
+            // Verify upstream_model retains the original index (3) into conn.models
+            let conn = crate::connections::find_by_id("conn-agy-wire").unwrap();
+            assert_eq!(offers[0].upstream_model, conn.model_id(3));
+            assert_eq!(offers[1].upstream_model, conn.model_id(4));
+
+            let (count, sample_model, sample_wire) =
+                crate::connections::private_bridge_model_summary(&app, &cfg).await;
+            assert_eq!(count, 2);
+            assert_eq!(sample_model.as_deref(), Some("my/claude-opus-5-5-high"));
+            assert_eq!(sample_wire.as_deref(), Some("gemini"));
+
+            let router = crate::control::router(app.clone());
+            let auth = format!("Bearer {}", app.token);
+
+            // /api/cat-relay/config must expose private_bridge_sample_wire alongside count & model
+            let cfg_resp = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/cat-relay/config")
+                        .header("authorization", &auth)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(cfg_resp.status(), StatusCode::OK);
+            let cfg_json: serde_json::Value = serde_json::from_slice(
+                &to_bytes(cfg_resp.into_body(), 1024 * 1024).await.unwrap(),
+            )
+            .unwrap();
+            assert_eq!(cfg_json["private_bridge_model_count"], json!(2));
+            assert_eq!(
+                cfg_json["private_bridge_sample_model"],
+                json!("my/claude-opus-5-5-high")
+            );
+            assert_eq!(cfg_json["private_bridge_sample_wire"], json!("gemini"));
+
+            // /api/cat-platform/account-summary must expose identical wire/count/sample fields
+            let sum_resp = router
+                .oneshot(
+                    Request::get("/api/cat-platform/account-summary")
+                        .header("authorization", &auth)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(sum_resp.status(), StatusCode::OK);
+            let sum_json: serde_json::Value = serde_json::from_slice(
+                &to_bytes(sum_resp.into_body(), 1024 * 1024).await.unwrap(),
+            )
+            .unwrap();
+            assert_eq!(sum_json["private_bridge_model_count"], json!(2));
+            assert_eq!(
+                sum_json["private_bridge_sample_model"],
+                json!("my/claude-opus-5-5-high")
+            );
+            assert_eq!(sum_json["private_bridge_sample_wire"], json!("gemini"));
+        });
+    });
+
+    // Static WebUI bundle invariants for wire-first remote client guide & local connect drawer
+    let desktop_js = include_str!("../web/desktop.js");
+    let connections_js = include_str!("../web/connections.js");
+    assert!(
+        desktop_js.contains("private_bridge_sample_wire")
+            && desktop_js.contains("Antigravity / Gemini 原生客户端")
+            && desktop_js.contains("wire === \"gemini\""),
+        "desktop.js must prioritize private_bridge_sample_wire over model-name heuristics"
+    );
+    assert!(
+        connections_js.contains("protocol === \"antigravity\" || protocol === \"gemini_api_key\" || wire === \"gemini\"")
+            && connections_js.contains("Antigravity / Gemini 原生客户端"),
+        "connections.js must route Gemini-wire Claude/OpenAI models to Antigravity / Gemini 原生客户端"
     );
 }

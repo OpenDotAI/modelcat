@@ -27,12 +27,13 @@ case "${1:-}:$#" in
         workspace="$MODELCAT_VM_DEV_DATA"
         export HOME="$workspace/host-home" LIMA_HOME="$workspace/lima"
         export TMPDIR="$workspace/tmp" XDG_CACHE_HOME="$workspace/cache"
+        node "$project_dir/scripts/oauth-preview-proxy.ts" &
+        proxy_pid=$!
+        trap 'kill "$proxy_pid" 2>/dev/null || true' EXIT INT TERM
         cd /
-        fixture=$(base64 < "$project_dir/scripts/oauth-preview-proxy.py" | tr -d '\n')
-        exec ssh -tt -F "$LIMA_HOME/modelcat/ssh.config" \
+        ssh -tt -N -F "$LIMA_HOME/modelcat/ssh.config" \
             -o ControlPath=none -o ExitOnForwardFailure=yes \
-            -L 127.0.0.1:18779:127.0.0.1:18779 lima-modelcat \
-            "exec python3 -u -c 'import base64; exec(base64.b64decode(\"$fixture\"))'"
+            -R 127.0.0.1:18779:127.0.0.1:18779 lima-modelcat
         ;;
     --stop:1)
         exec "$CARGO_TARGET_DIR/debug/modelcat" workspace-stop
@@ -48,7 +49,7 @@ esac
 
 cd "$project_dir"
 "$CARGO_HOME/bin/cargo" build --locked --features desktop --manifest-path apps/seller/Cargo.toml
-python3 scripts/prepare-vm-runtime.py
+node scripts/prepare-vm-runtime.ts
 "$project_dir/scripts/build-vm-backend.sh" "$@"
 
 app="$CARGO_TARGET_DIR/debug/ModelCat Dev.app"

@@ -438,7 +438,7 @@ pub(crate) fn cat_platform_summary_client(origin: &str) -> Result<Client> {
         .https_only(!loopback)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(5))
+        .connect_timeout(Duration::from_secs(4))
         .timeout(Duration::from_secs(8))
         .build()?)
 }
@@ -453,7 +453,7 @@ pub(crate) fn cat_platform_quick_bind_client(origin: &str) -> Result<Client> {
         .https_only(!loopback)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(5))
+        .connect_timeout(Duration::from_secs(4))
         .timeout(Duration::from_secs(15))
         .build()?)
 }
@@ -3786,10 +3786,486 @@ pub(crate) fn resolve_auto_v1_route(bare_model: &str, path: &str) -> Result<Opti
     Ok(None)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ThinkingEffort {
+    Minimal,
+    Low,
+    Medium,
+    High,
+    XHigh,
+    Max,
+}
+
+/// Extract requested thinking effort from a Gemini `/v1beta` request body's
+/// `generationConfig.thinkingConfig` (`thinkingLevel` or `thinkingBudget`).
+pub(crate) fn extract_gemini_thinking_effort(body: &Value) -> Option<ThinkingEffort> {
+    let gen_cfg = body
+        .get("generationConfig")
+        .or_else(|| body.get("generation_config"))?;
+    let thinking_cfg = gen_cfg
+        .get("thinkingConfig")
+        .or_else(|| gen_cfg.get("thinking_config"))?;
+
+    if let Some(level) = thinking_cfg
+        .get("thinkingLevel")
+        .or_else(|| thinking_cfg.get("thinking_level"))
+        .and_then(Value::as_str)
+    {
+        match level.trim().to_ascii_lowercase().as_str() {
+            "minimal" => return Some(ThinkingEffort::Minimal),
+            "low" => return Some(ThinkingEffort::Low),
+            "medium" => return Some(ThinkingEffort::Medium),
+            "high" => return Some(ThinkingEffort::High),
+            "xhigh" | "extra_high" | "extra-high" | "very_high" => {
+                return Some(ThinkingEffort::XHigh);
+            }
+            "max" => return Some(ThinkingEffort::Max),
+            _ => {}
+        }
+    }
+
+    if let Some(budget) = thinking_cfg
+        .get("thinkingBudget")
+        .or_else(|| thinking_cfg.get("thinking_budget"))
+        .and_then(Value::as_i64)
+    {
+        return Some(match budget {
+            ..=4096 => ThinkingEffort::Low,
+            4097..=16384 => ThinkingEffort::Medium,
+            _ => ThinkingEffort::High,
+        });
+    }
+
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AntigravityVariantMatch {
+    is_preview_fallback: bool,
+    effort: Option<ThinkingEffort>,
+    thinking: bool,
+    tiered: bool,
+}
+
+fn strip_effort_suffix(s: &str) -> Option<(&str, ThinkingEffort)> {
+    const SUFFIXES: [(&str, ThinkingEffort); 6] = [
+        ("-minimal", ThinkingEffort::Minimal),
+        ("-low", ThinkingEffort::Low),
+        ("-medium", ThinkingEffort::Medium),
+        ("-high", ThinkingEffort::High),
+        ("-xhigh", ThinkingEffort::XHigh),
+        ("-max", ThinkingEffort::Max),
+    ];
+    for (suffix, effort) in SUFFIXES {
+        if let Some(prefix) = s.strip_suffix(suffix) {
+            if !prefix.is_empty() {
+                return Some((prefix, effort));
+            }
+        }
+    }
+    None
+}
+
+/// Generically match a candidate model ID against a bare requested model by stripping only
+/// known Antigravity variant qualifiers (`-minimal`, `-low`, `-medium`, `-high`, `-xhigh`,
+/// `-max`, `-thinking`, `-tiered`, and `-preview` fallback). Never strips arbitrary model
+/// family tokens such as `-sonar`, `-flash`, `-lite`, `-pro`, or `-image`.
+fn match_antigravity_variant(
+    requested_bare: &str,
+    candidate: &str,
+) -> Option<AntigravityVariantMatch> {
+    let req = requested_bare
+        .trim()
+        .trim_start_matches("models/")
+        .to_ascii_lowercase();
+    let cand = candidate
+        .trim()
+        .trim_start_matches("models/")
+        .to_ascii_lowercase();
+    if req.is_empty() || cand.is_empty() || cand == req {
+        return None;
+    }
+
+    let mut cur = cand.as_str();
+    let mut effort: Option<ThinkingEffort> = None;
+    let mut thinking = false;
+    let mut tiered = false;
+    let mut preview = false;
+
+    loop {
+        if !tiered {
+            if let Some(rest) = cur.strip_suffix("-tiered") {
+                if !rest.is_empty() {
+                    cur = rest;
+                    tiered = true;
+                    if cur == req {
+                        return Some(AntigravityVariantMatch {
+                            is_preview_fallback: preview,
+                            effort,
+                            thinking,
+                            tiered,
+                        });
+                    }
+                    continue;
+                }
+            }
+        }
+        if effort.is_none() {
+            if let Some((rest, matched_effort)) = strip_effort_suffix(cur) {
+                cur = rest;
+                effort = Some(matched_effort);
+                if cur == req {
+                    return Some(AntigravityVariantMatch {
+                        is_preview_fallback: preview,
+                        effort,
+                        thinking,
+                        tiered,
+                    });
+                }
+                continue;
+            }
+        }
+        if !thinking {
+            if let Some(rest) = cur.strip_suffix("-thinking") {
+                if !rest.is_empty() {
+                    cur = rest;
+                    thinking = true;
+                    if cur == req {
+                        return Some(AntigravityVariantMatch {
+                            is_preview_fallback: preview,
+                            effort,
+                            thinking,
+                            tiered,
+                        });
+                    }
+                    continue;
+                }
+            }
+        }
+        if !preview {
+            if let Some(rest) = cur.strip_suffix("-preview") {
+                if !rest.is_empty() {
+                    cur = rest;
+                    preview = true;
+                    if cur == req {
+                        return Some(AntigravityVariantMatch {
+                            is_preview_fallback: preview,
+                            effort,
+                            thinking,
+                            tiered,
+                        });
+                    }
+                    continue;
+                }
+            }
+        }
+        return None;
+    }
+}
+
+fn effort_preference_rank(
+    candidate: Option<ThinkingEffort>,
+    requested: Option<ThinkingEffort>,
+) -> u8 {
+    use ThinkingEffort::*;
+    let order: [Option<ThinkingEffort>; 7] = match requested {
+        Some(Minimal) => [
+            Some(Minimal),
+            Some(Low),
+            None,
+            Some(Medium),
+            Some(High),
+            Some(XHigh),
+            Some(Max),
+        ],
+        Some(Low) => [
+            Some(Low),
+            Some(Minimal),
+            None,
+            Some(Medium),
+            Some(High),
+            Some(XHigh),
+            Some(Max),
+        ],
+        Some(Medium) => [
+            Some(Medium),
+            None,
+            Some(High),
+            Some(Low),
+            Some(XHigh),
+            Some(Max),
+            Some(Minimal),
+        ],
+        Some(High) => [
+            Some(High),
+            Some(XHigh),
+            Some(Max),
+            Some(Medium),
+            None,
+            Some(Low),
+            Some(Minimal),
+        ],
+        Some(XHigh) => [
+            Some(XHigh),
+            Some(Max),
+            Some(High),
+            Some(Medium),
+            None,
+            Some(Low),
+            Some(Minimal),
+        ],
+        Some(Max) => [
+            Some(Max),
+            Some(XHigh),
+            Some(High),
+            Some(Medium),
+            None,
+            Some(Low),
+            Some(Minimal),
+        ],
+        None => [
+            None,
+            Some(Medium),
+            Some(High),
+            Some(Low),
+            Some(XHigh),
+            Some(Minimal),
+            Some(Max),
+        ],
+    };
+    order
+        .iter()
+        .position(|&entry| entry == candidate)
+        .unwrap_or(order.len()) as u8
+}
+
+fn variant_sort_key(
+    matched: AntigravityVariantMatch,
+    requested_effort: Option<ThinkingEffort>,
+) -> (bool, u8, bool, bool) {
+    (
+        matched.is_preview_fallback,
+        effort_preference_rank(matched.effort, requested_effort),
+        matched.tiered,
+        matched.thinking,
+    )
+}
+
+/// Pick the best concrete Gemini/Antigravity model variant for `requested_bare` from `candidates`.
+/// Callers should always check exact matches first; this only matches qualified variants.
+pub(crate) fn select_best_gemini_variant<'a, I>(
+    requested_bare: &str,
+    candidates: I,
+    requested_effort: Option<ThinkingEffort>,
+) -> Option<String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut best: Option<((bool, u8, bool, bool), String)> = None;
+    for raw in candidates {
+        let clean = raw.trim().trim_start_matches("models/");
+        let Some(matched) = match_antigravity_variant(requested_bare, clean) else {
+            continue;
+        };
+        let key = variant_sort_key(matched, requested_effort);
+        let replace = match &best {
+            None => true,
+            Some((best_key, best_name)) => (key, clean) < (*best_key, best_name.as_str()),
+        };
+        if replace {
+            best = Some((key, clean.to_owned()));
+        }
+    }
+    best.map(|(_, name)| name)
+}
+
+fn find_enabled_cat_lane_gemini_variant(
+    entries: &[Connection],
+    bare_model: &str,
+    lane: CatModelSource,
+    requested_effort: Option<ThinkingEffort>,
+) -> Option<String> {
+    let bare = bare_model.trim().trim_start_matches("models/");
+    if bare.is_empty() {
+        return None;
+    }
+    let mut best: Option<((bool, bool, u8, bool, bool), String, String)> = None;
+    for conn in entries
+        .iter()
+        .filter(|c| c.enabled && c.protocol == Protocol::CatPlatform)
+    {
+        for cat_model in &conn.cat_models {
+            if cat_model.source != lane || cat_model.wire != "gemini" {
+                continue;
+            }
+            let slug = cat_model_bare_slug(cat_model);
+            let raw_model = cat_model.model.trim().trim_start_matches("models/");
+            let matched = match_antigravity_variant(bare, slug)
+                .or_else(|| match_antigravity_variant(bare, raw_model));
+            let Some(matched) = matched else {
+                continue;
+            };
+            let online = cat_model.online && cat_model.available;
+            let (preview, rank, tiered, thinking) = variant_sort_key(matched, requested_effort);
+            let key = (!online, preview, rank, tiered, thinking);
+            let canonical_id = conn.cat_model_id(&cat_model.route_id);
+            let replace = match &best {
+                None => true,
+                Some((best_key, best_slug, best_id)) => {
+                    (key, slug, canonical_id.as_str())
+                        < (*best_key, best_slug.as_str(), best_id.as_str())
+                }
+            };
+            if replace {
+                best = Some((key, slug.to_owned(), canonical_id));
+            }
+        }
+    }
+    best.map(|(_, _, canonical_id)| canonical_id)
+}
+
+/// Resolve a bare Gemini model slug inside a validated `RouteScope`, falling back to generic
+/// Antigravity effort/variant matching when an exact match does not exist.
+pub(crate) fn resolve_scoped_gemini_model(
+    scope: &RouteScope,
+    bare_model: &str,
+    requested_effort: Option<ThinkingEffort>,
+) -> Option<String> {
+    if let Some(exact) = resolve_scoped_model(scope, bare_model, Some("gemini")) {
+        return Some(exact);
+    }
+    let bare = bare_model.trim().trim_start_matches("models/");
+    if bare.is_empty() {
+        return None;
+    }
+    let entries = saved().ok()?;
+    let aliases = compute_readable_aliases(&entries);
+
+    let mut cat_online: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    for conn in entries
+        .iter()
+        .filter(|c| c.protocol == Protocol::CatPlatform)
+    {
+        for cat_model in &conn.cat_models {
+            cat_online.insert(
+                conn.cat_model_id(&cat_model.route_id),
+                cat_model.online && cat_model.available,
+            );
+        }
+    }
+
+    let mut best: Option<((bool, bool, bool, u8, bool, bool), String, String)> = None;
+    for target in aliases.by_alias.values().flatten() {
+        if !target.matches_scope(scope) || target.wire != "gemini" {
+            continue;
+        }
+        let Some(matched) = match_antigravity_variant(bare, &target.bare_model) else {
+            continue;
+        };
+        let online = cat_online.get(&target.canonical_id).copied().unwrap_or(true);
+        let (preview, rank, tiered, thinking) = variant_sort_key(matched, requested_effort);
+        let key = (!target.enabled, !online, preview, rank, tiered, thinking);
+        let replace = match &best {
+            None => true,
+            Some((best_key, best_bare, best_id)) => {
+                (key, target.bare_model.as_str(), target.canonical_id.as_str())
+                    < (*best_key, best_bare.as_str(), best_id.as_str())
+            }
+        };
+        if replace {
+            best = Some((key, target.bare_model.clone(), target.canonical_id.clone()));
+        }
+    }
+    if let Some((_, _, canonical_id)) = best {
+        return Some(canonical_id);
+    }
+
+    // For `/r/pin/<conn_id>/...`, also support raw direct connection IDs.
+    if let RouteScope::Pin(target) = scope {
+        if let Some(conn) = entries
+            .iter()
+            .find(|c| c.protocol.is_gemini_family() && c.id == *target)
+        {
+            let mut best_pin: Option<((bool, u8, bool, bool), String, usize)> = None;
+            for (idx, raw) in conn.models.iter().enumerate() {
+                let candidate = raw.trim().trim_start_matches("models/");
+                let Some(matched) = match_antigravity_variant(bare, candidate) else {
+                    continue;
+                };
+                let key = variant_sort_key(matched, requested_effort);
+                let replace = match &best_pin {
+                    None => true,
+                    Some((best_key, best_cand, _)) => (key, candidate) < (*best_key, best_cand.as_str()),
+                };
+                if replace {
+                    best_pin = Some((key, candidate.to_owned(), idx));
+                }
+            }
+            if let Some((_, _, idx)) = best_pin {
+                return Some(conn.model_id(idx));
+            }
+        }
+    }
+
+    None
+}
+
+/// Resolve an unscoped Gemini readable alias (`my/*`, `cat/*`, `pin/*`), falling back to
+/// generic Antigravity variant resolution within the alias's implied scope.
+pub(crate) fn resolve_readable_alias_gemini(
+    alias: &str,
+    requested_effort: Option<ThinkingEffort>,
+) -> Option<String> {
+    if let Some(exact) = resolve_readable_alias(alias, Some("gemini")) {
+        return Some(exact);
+    }
+    let trimmed = alias.trim().trim_start_matches("models/");
+    if !is_readable_alias_prefix(trimmed) {
+        return None;
+    }
+    if let Some(bare) = trimmed.strip_prefix("my/") {
+        return resolve_scoped_gemini_model(&RouteScope::My, bare, requested_effort);
+    }
+    if let Some(rest) = trimmed.strip_prefix("pin/") {
+        let (target, bare) = rest.split_once('/')?;
+        if !is_valid_scope_segment(target) {
+            return None;
+        }
+        return resolve_scoped_gemini_model(
+            &RouteScope::Pin(target.to_owned()),
+            bare,
+            requested_effort,
+        );
+    }
+    if let Some(rest) = trimmed.strip_prefix("cat/") {
+        if let Some((first, after_first)) = rest.split_once('/') {
+            if is_valid_cat_scope_slug(first) {
+                if let Some(bare) = after_first.strip_prefix("my/") {
+                    return resolve_scoped_gemini_model(
+                        &RouteScope::CatSlugMy(first.to_owned()),
+                        bare,
+                        requested_effort,
+                    );
+                }
+                if let Some(id) = resolve_scoped_gemini_model(
+                    &RouteScope::CatSlug(first.to_owned()),
+                    after_first,
+                    requested_effort,
+                ) {
+                    return Some(id);
+                }
+            }
+        }
+        return resolve_scoped_gemini_model(&RouteScope::Cat, rest, requested_effort);
+    }
+    None
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AutoGeminiTarget {
     /// Declared by at least one enabled local Antigravity / GeminiApiKey connection.
-    LocalPooled,
+    /// Contains the concrete model slug to dispatch (exact match or resolved variant).
+    LocalPooled(String),
     /// Declared by enabled CAT Platform `self_free` (`$0`).
     CatSelfFree(String),
     /// Declared only by enabled CAT Platform `market_paid`.
@@ -3797,30 +4273,61 @@ pub(crate) enum AutoGeminiTarget {
 }
 
 /// Atomic single-read zero-surprise-billing resolution for `/r/auto/v1beta/models/...` (Gemini wire).
-pub(crate) fn resolve_auto_model_for_gemini(bare_model: &str) -> Result<Option<AutoGeminiTarget>> {
+/// Preserves strict tier precedence: local (exact -> variant) > CAT `self_free` (exact -> variant)
+/// > CAT `market_paid` (exact -> variant), so owned/free variants are never bypassed for paid models.
+pub(crate) fn resolve_auto_model_for_gemini(
+    bare_model: &str,
+    requested_effort: Option<ThinkingEffort>,
+) -> Result<Option<AutoGeminiTarget>> {
     let bare = bare_model.trim().trim_start_matches("models/");
     if bare.is_empty() {
         return Ok(None);
     }
     let entries = saved()?;
-    let has_local = entries.iter().any(|c| {
+    let has_local_exact = entries.iter().any(|c| {
         c.enabled
             && c.protocol.is_gemini_family()
             && c.models
                 .iter()
                 .any(|m| m.trim().trim_start_matches("models/") == bare)
     });
-    if has_local {
-        return Ok(Some(AutoGeminiTarget::LocalPooled));
+    if has_local_exact {
+        return Ok(Some(AutoGeminiTarget::LocalPooled(bare.to_owned())));
+    }
+    if let Some(variant) = select_best_gemini_variant(
+        bare,
+        entries
+            .iter()
+            .filter(|c| c.enabled && c.protocol.is_gemini_family())
+            .flat_map(|c| c.models.iter().map(String::as_str)),
+        requested_effort,
+    ) {
+        return Ok(Some(AutoGeminiTarget::LocalPooled(variant)));
     }
     if let Some(id) =
         find_enabled_cat_lane_model(&entries, bare, "gemini", CatModelSource::SelfFree)
     {
         return Ok(Some(AutoGeminiTarget::CatSelfFree(id)));
     }
+    if let Some(id) = find_enabled_cat_lane_gemini_variant(
+        &entries,
+        bare,
+        CatModelSource::SelfFree,
+        requested_effort,
+    ) {
+        return Ok(Some(AutoGeminiTarget::CatSelfFree(id)));
+    }
     if let Some(id) =
         find_enabled_cat_lane_model(&entries, bare, "gemini", CatModelSource::MarketPaid)
     {
+        return Ok(Some(AutoGeminiTarget::CatMarketPaid(id)));
+    }
+    if let Some(id) = find_enabled_cat_lane_gemini_variant(
+        &entries,
+        bare,
+        CatModelSource::MarketPaid,
+        requested_effort,
+    ) {
         return Ok(Some(AutoGeminiTarget::CatMarketPaid(id)));
     }
     Ok(None)
@@ -5608,20 +6115,27 @@ pub(crate) async fn private_bridge_enabled_count(app: &App, cfg: &Config) -> usi
     private_bridge_enabled_count_from_entries(app, cfg, &entries).await
 }
 
-pub(crate) async fn private_bridge_model_summary(app: &App, cfg: &Config) -> (usize, Option<String>) {
+pub(crate) async fn private_bridge_model_summary(
+    app: &App,
+    cfg: &Config,
+) -> (usize, Option<String>, Option<String>) {
     let offers = match private_bridge_offers(app, cfg).await {
         Ok(list) => list,
-        Err(_) => return (0, None),
+        Err(_) => return (0, None, None),
     };
-    let mut unique: Vec<String> = Vec::new();
+    let mut unique: Vec<(String, String)> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for offer in offers {
         if seen.insert(offer.model.clone()) {
-            unique.push(offer.model);
+            unique.push((offer.model, offer.wire));
         }
     }
-    let sample = unique.first().map(|m| format!("my/{m}"));
-    (unique.len(), sample)
+    let sample = unique.first().map(|(m, _)| format!("my/{m}"));
+    let sample_wire = unique
+        .first()
+        .map(|(_, w)| w.trim().to_owned())
+        .filter(|w| !w.is_empty());
+    (unique.len(), sample, sample_wire)
 }
 
 fn is_valid_private_bridge_model_name(canonical: &str) -> bool {
@@ -5641,6 +6155,7 @@ pub(crate) async fn private_bridge_offers(
 ) -> Result<Vec<PrivateBridgeOffer>> {
     let entries = saved()?;
     let origin_ctx = build_private_bridge_origin_ctx(app, cfg, None).await;
+    let non_chat_filters = app.pricing.read().await.effective_non_chat_filters();
     let mut out = Vec::new();
     let mut seen: std::collections::HashSet<(String, String, String)> =
         std::collections::HashSet::new();
@@ -5659,7 +6174,9 @@ pub(crate) async fn private_bridge_offers(
         let source_kind = conn.market_source_kind().as_str().to_owned();
         for (index, raw_model) in conn.models.iter().enumerate() {
             let canonical = raw_model.trim().trim_start_matches("models/");
-            if !is_valid_private_bridge_model_name(canonical) {
+            if !is_valid_private_bridge_model_name(canonical)
+                || non_chat_filters.matches(canonical)
+            {
                 continue;
             }
             if !seen.insert((conn.id.clone(), canonical.to_owned(), wire.clone())) {

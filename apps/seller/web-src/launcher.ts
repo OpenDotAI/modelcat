@@ -10,6 +10,7 @@ import type {
 import {
     compareModelsByPriority,
     isNonChatUtilityModel,
+    setActiveNonChatFilters,
     stripModelRoutePrefixes,
 } from './connections/helpers';
 
@@ -463,9 +464,13 @@ function initLauncher(): void {
     let terminalsLoaded = false;
     let terminalsError = '';
     let loadingTerminals = false;
+    let launcherPrewarmed = false;
     let cliTools: Partial<Record<ToolId, CliToolStatus>> = {};
     let cliInstallCopyTimer = 0;
     let embeddedProxyStatus: EmbeddedProxyStatus | null = null;
+    let embeddedProxyInFlight: Promise<void> | null = null;
+    let lastRecentDirsSignature = '';
+    let lastLaunchBtnText = '';
     let modelSignature = '';
     let previewTimer = 0;
     let previewController: AbortController | null = null;
@@ -473,6 +478,8 @@ function initLauncher(): void {
     let previewError = '';
     let previewErrorIsDir = false;
     let lastValidPlan = false;
+    let lastPreviewPayloadKey = '';
+    let inFlightPreviewPayloadKey = '';
     let hasUsableAccount = false;
     let hasAnyToolAccount = false;
     let allowEmptyAutoModel = true;
@@ -1052,6 +1059,7 @@ function initLauncher(): void {
 
     function invalidatePlan(): void {
         lastValidPlan = false;
+        lastPreviewPayloadKey = '';
         previewError = '';
         previewErrorIsDir = false;
         updateActionButtons();
@@ -1178,12 +1186,15 @@ function initLauncher(): void {
 
         const accountReady = isAccountReady();
         const modelMissing = isModelSelectionMissing();
+        const previewPending = previewLoading || previewTimer !== 0;
+        const initialTerminalsPending = !terminalsLoaded && loadingTerminals;
         const readyForTerminalBar = remote
             ? (accountReady && !modelMissing && hasCommand)
             : (accountReady && !modelMissing && hasDir && lastValidPlan && terminalReady && hasCommand);
         const hideReadiness = readyForTerminalBar
             || (!remote && !latestSnapshot && !previewError)
-            || (!remote && previewLoading && accountReady && !modelMissing && hasDir && terminalReady && !previewError);
+            || (!remote && initialTerminalsPending && !hasDir && accountReady && !modelMissing && !previewError)
+            || (!remote && previewPending && accountReady && !modelMissing && hasDir && terminalReady && !previewError);
 
         if (readinessStrip) readinessStrip.hidden = hideReadiness;
         if (cmdStrip) cmdStrip.hidden = !(remote && readyForTerminalBar);
@@ -1205,6 +1216,9 @@ function initLauncher(): void {
     function renderRecentDirs(): void {
         const recent = readRecentDirs();
         const current = normalizeDirForMatch(projectDirInput.value);
+        const sig = JSON.stringify([current, recent]);
+        if (sig === lastRecentDirsSignature) return;
+        lastRecentDirsSignature = sig;
         recentDirsBox.replaceChildren();
         if (!recent.length) {
             recentDirsBox.hidden = true;
@@ -1308,6 +1322,8 @@ function initLauncher(): void {
         } else {
             text = '启动 ' + tool;
         }
+        if (text === lastLaunchBtnText && launchBtn.querySelector('.glyph')) return;
+        lastLaunchBtnText = text;
         launchBtn.replaceChildren(document.createTextNode(text));
         window.modelcatVisuals?.setIcon?.(launchBtn, 'play');
     }
@@ -1428,12 +1444,21 @@ function initLauncher(): void {
 
     async function refreshEmbeddedProxyStatus(): Promise<void> {
         if (!api || isRemoteTarget()) return;
+        if (embeddedProxyInFlight) return embeddedProxyInFlight;
+        const req = (async () => {
+            try {
+                embeddedProxyStatus = await api<EmbeddedProxyStatus>('/api/terminal/proxy-status');
+            } catch {
+                if (!embeddedProxyStatus) embeddedProxyStatus = null;
+            }
+            renderEmbeddedProxyUi();
+        })();
+        embeddedProxyInFlight = req;
         try {
-            embeddedProxyStatus = await api<EmbeddedProxyStatus>('/api/terminal/proxy-status');
-        } catch {
-            embeddedProxyStatus = null;
+            await req;
+        } finally {
+            if (embeddedProxyInFlight === req) embeddedProxyInFlight = null;
         }
-        renderEmbeddedProxyUi();
     }
 
     function updateRemoteModeUi(): void {
@@ -1513,17 +1538,26 @@ function initLauncher(): void {
             selectedTerminal = EMBEDDED_TERMINAL_ID;
         }
 
-        terminalSelect.replaceChildren();
-        for (const item of ordered) {
-            const opt = document.createElement('option');
-            opt.value = item.id;
-            if (item.id === EMBEDDED_TERMINAL_ID) {
-                opt.textContent = '内置终端';
-            } else {
-                const name = item.name === 'Terminal.app' ? 'Terminal' : item.name;
-                opt.textContent = name;
+        const nextOptions = ordered.map(item => ({
+            value: item.id,
+            label: item.id === EMBEDDED_TERMINAL_ID
+                ? '内置终端'
+                : (item.name === 'Terminal.app' ? 'Terminal' : item.name),
+        }));
+        const existingOptions = Array.from(terminalSelect.options);
+        const optionsChanged = existingOptions.length !== nextOptions.length
+            || nextOptions.some((opt, idx) =>
+                existingOptions[idx]?.value !== opt.value
+                || existingOptions[idx]?.textContent !== opt.label
+            );
+        if (optionsChanged) {
+            terminalSelect.replaceChildren();
+            for (const item of nextOptions) {
+                const opt = document.createElement('option');
+                opt.value = item.value;
+                opt.textContent = item.label;
+                terminalSelect.append(opt);
             }
-            terminalSelect.append(opt);
         }
         terminalSelect.value = selectedTerminal;
         updateActionButtons();
@@ -1546,9 +1580,8 @@ function initLauncher(): void {
                 setStatus('保存终端偏好失败：' + errorMessage(error), 'error');
             }
         }
-        if (!isRemoteTarget() && projectDirInput.value.trim()) {
-            invalidatePlan();
-            schedulePreview(60);
+        if (!isRemoteTarget() && projectDirInput.value.trim() && !lastValidPlan && !previewLoading) {
+            void refreshPreview({ preserveValid: true });
         }
     }
 
@@ -1558,11 +1591,14 @@ function initLauncher(): void {
     ): Promise<void> {
         if (!api || loadingTerminals || isRemoteTarget()) return;
         if (terminalsLoaded && !force) return;
+        const backgroundRefresh = Boolean(terminalsLoaded && opts.silent && !opts.announceCli);
         loadingTerminals = true;
-        terminalsError = '';
-        refreshTerminalsBtn.disabled = true;
-        if (cliRecheckBtn) cliRecheckBtn.disabled = true;
-        renderTerminalPills();
+        if (!backgroundRefresh) {
+            terminalsError = '';
+            refreshTerminalsBtn.disabled = true;
+            if (cliRecheckBtn) cliRecheckBtn.disabled = true;
+            renderTerminalPills();
+        }
         try {
             const data = await api<TerminalsResponse>('/api/launcher/terminals');
             const detected = Array.isArray(data?.terminals) ? data.terminals : [];
@@ -1611,15 +1647,13 @@ function initLauncher(): void {
                 writeStorage(STORAGE_RECENT_KEY, JSON.stringify(merged));
             }
             const backendDir = typeof data?.last_project_dir === 'string' ? normalizeDirForStorage(data.last_project_dir) : '';
+            let needsPreviewRefresh = false;
             if (!projectDirInput.value.trim() && backendDir) {
                 projectDirInput.value = backendDir;
                 writeStorage(STORAGE_DIR_KEY, backendDir);
-                renderRecentDirs();
-                invalidatePlan();
-                schedulePreview(40);
-            } else {
-                renderRecentDirs();
+                needsPreviewRefresh = true;
             }
+            renderRecentDirs();
             // Hydrate durable per-tool model selection, last active tool & embedded proxy preference.
             let hydratedToolOrModel = false;
             if (data?.last_models && typeof data.last_models === 'object') {
@@ -1655,11 +1689,13 @@ function initLauncher(): void {
             }
             renderTerminalPills();
             if (hydratedToolOrModel && latestSnapshot) {
-                invalidatePlan();
                 syncModelsForTool(true);
                 if (projectDirInput.value.trim()) {
-                    schedulePreview(40);
+                    needsPreviewRefresh = true;
                 }
+            }
+            if (needsPreviewRefresh && projectDirInput.value.trim()) {
+                void refreshPreview({ preserveValid: true });
             }
             if (opts.announceCli) {
                 const bin = activeCliBin();
@@ -1672,18 +1708,22 @@ function initLauncher(): void {
                 setStatus('已刷新本机终端列表', 'ok');
             }
         } catch (error: unknown) {
-            terminalsError = '检测外部终端失败：' + errorMessage(error);
-            if (!terminalsLoaded) {
-                terminals = [EMBEDDED_TERMINAL_ENTRY];
-                selectedTerminal = EMBEDDED_TERMINAL_ID;
+            if (!backgroundRefresh) {
+                terminalsError = '检测外部终端失败：' + errorMessage(error);
+                if (!terminalsLoaded) {
+                    terminals = [EMBEDDED_TERMINAL_ENTRY];
+                    selectedTerminal = EMBEDDED_TERMINAL_ID;
+                }
+                renderTerminalPills();
+                if (!opts.silent) setStatus(terminalsError, 'error');
             }
-            renderTerminalPills();
-            if (!opts.silent) setStatus(terminalsError, 'error');
         } finally {
             loadingTerminals = false;
-            refreshTerminalsBtn.disabled = false;
-            if (cliRecheckBtn) cliRecheckBtn.disabled = false;
-            renderCliMissingCallout();
+            if (!backgroundRefresh) {
+                refreshTerminalsBtn.disabled = false;
+                if (cliRecheckBtn) cliRecheckBtn.disabled = false;
+                renderCliMissingCallout();
+            }
         }
     }
 
@@ -1697,31 +1737,47 @@ function initLauncher(): void {
         };
     }
 
-    function schedulePreview(delay = 200): void {
+    function currentPreviewKey(): string {
+        return JSON.stringify([isRemoteTarget(), activeTool, buildPayload()]);
+    }
+
+    function schedulePreview(delay = 200, opts: { preserveValid?: boolean } = {}): void {
         window.clearTimeout(previewTimer);
-        previewTimer = window.setTimeout(() => { void refreshPreview(); }, delay);
+        previewTimer = window.setTimeout(() => {
+            previewTimer = 0;
+            void refreshPreview(opts);
+        }, delay);
     }
 
     async function refreshPreview(
-        { rememberOnSuccess = false, preserveValid = false }: { rememberOnSuccess?: boolean; preserveValid?: boolean } = {}
+        { rememberOnSuccess = false, preserveValid = false, force = false }: { rememberOnSuccess?: boolean; preserveValid?: boolean; force?: boolean } = {}
     ): Promise<void> {
+        const payloadKey = currentPreviewKey();
+        if (!force && !rememberOnSuccess && previewLoading && inFlightPreviewPayloadKey === payloadKey) {
+            return;
+        }
         window.clearTimeout(previewTimer);
+        previewTimer = 0;
         previewController?.abort();
         previewController = null;
         previewLoading = false;
+        inFlightPreviewPayloadKey = '';
         previewError = '';
         previewErrorIsDir = false;
 
         if (isModelSelectionMissing()) {
             lastValidPlan = false;
-            previewCode.textContent = '';
+            lastPreviewPayloadKey = '';
+            if (previewCode.textContent) previewCode.textContent = '';
             updateActionButtons();
             return;
         }
 
         if (isRemoteTarget()) {
             lastValidPlan = isAccountReady();
-            previewCode.textContent = buildRemoteShellCommand('••••');
+            lastPreviewPayloadKey = lastValidPlan ? payloadKey : '';
+            const nextCmd = buildRemoteShellCommand('••••');
+            if (previewCode.textContent !== nextCmd) previewCode.textContent = nextCmd;
             updateActionButtons();
             return;
         }
@@ -1729,7 +1785,8 @@ function initLauncher(): void {
         const dir = projectDirInput.value.trim();
         if (!dir) {
             lastValidPlan = false;
-            previewCode.textContent = '';
+            lastPreviewPayloadKey = '';
+            if (previewCode.textContent) previewCode.textContent = '';
             updateActionButtons();
             return;
         }
@@ -1739,18 +1796,23 @@ function initLauncher(): void {
         const controller = new AbortController();
         previewController = controller;
         previewLoading = true;
+        inFlightPreviewPayloadKey = payloadKey;
         if (!keepValid) {
             lastValidPlan = false;
+            lastPreviewPayloadKey = '';
         }
         updateActionButtons();
         try {
             const plan = await api<PreviewPlanResponse>(endpointBase() + '/preview', buildPayload(), controller.signal);
             if (previewController !== controller) return;
             previewLoading = false;
+            inFlightPreviewPayloadKey = '';
             previewError = '';
             previewErrorIsDir = false;
             lastValidPlan = true;
-            previewCode.textContent = plan.display_command || '';
+            lastPreviewPayloadKey = payloadKey;
+            const nextCmd = plan.display_command || '';
+            if (previewCode.textContent !== nextCmd) previewCode.textContent = nextCmd;
             if (rememberOnSuccess && normalizeDirForStorage(projectDirInput.value) === normalizeDirForStorage(dir)) {
                 rememberRecentDir(dir);
             }
@@ -1758,8 +1820,10 @@ function initLauncher(): void {
             if (controller.signal.aborted || previewController !== controller) return;
             const err = asApiError(error);
             previewLoading = false;
+            inFlightPreviewPayloadKey = '';
             lastValidPlan = false;
-            previewCode.textContent = '';
+            lastPreviewPayloadKey = '';
+            if (previewCode.textContent) previewCode.textContent = '';
             previewErrorIsDir = isDirectoryPreviewError(error);
             previewError = err.status === 404
                 ? '当前节点尚未启用 ' + toolLabel() + ' 启动接口，请升级/重启节点后重试'
@@ -1768,6 +1832,7 @@ function initLauncher(): void {
             if (previewController === controller) {
                 previewController = null;
                 previewLoading = false;
+                inFlightPreviewPayloadKey = '';
                 updateActionButtons();
             }
         }
@@ -2187,7 +2252,7 @@ function initLauncher(): void {
             ))
             .map(item => {
                 const dup = (selfFreeNameCounts.get(item.displayName) || 0) > 1;
-                const sourceBadge = dup ? item.connLabel : '远程访问';
+                const sourceBadge = dup ? item.connLabel : '自用';
                 return {
                     value: item.value,
                     hasHealthy: item.hasHealthy,
@@ -2195,10 +2260,10 @@ function initLauncher(): void {
                     displayName: item.displayName,
                     sourceBadge,
                     badgeTone: 'free',
-                    searchExtra: '远程访问 免费 自有免费 ' + item.connLabel,
+                    searchExtra: '云端自用 自用 不扣余额 my/ 远程访问 ' + item.connLabel,
                     label: dup
-                        ? item.displayName + '（' + item.connLabel + ' 自有模型（免费））'
-                        : item.displayName + '（自有模型（免费））',
+                        ? item.displayName + '（' + item.connLabel + ' 云端自用）'
+                        : item.displayName + '（云端自用）',
                 };
             });
 
@@ -2211,7 +2276,7 @@ function initLauncher(): void {
             ))
             .map(item => {
                 const dup = (paidNameCounts.get(item.displayName) || 0) > 1;
-                const sourceBadge = dup ? item.connLabel : 'CAT 平台';
+                const sourceBadge = dup ? item.connLabel : '按量';
                 return {
                     value: item.value,
                     hasHealthy: item.hasHealthy,
@@ -2219,10 +2284,10 @@ function initLauncher(): void {
                     displayName: item.displayName,
                     sourceBadge,
                     badgeTone: 'paid',
-                    searchExtra: 'CAT 平台 按量计费 付费 ' + item.connLabel,
+                    searchExtra: '云端计费 按量 cat CAT 平台 按量计费 付费 ' + item.connLabel,
                     label: dup
-                        ? item.displayName + '（' + item.connLabel + ' CAT 平台）'
-                        : item.displayName + '（CAT 平台）',
+                        ? item.displayName + '（' + item.connLabel + ' 云端计费）'
+                        : item.displayName + '（云端计费）',
                 };
             });
 
@@ -2674,8 +2739,8 @@ function initLauncher(): void {
         if (pooledItems.length) {
             const group = document.createElement('optgroup');
             const groupLabel = pooledItems.some(i => i.count > 1)
-                ? '订阅账号和官方 API（自动切换）'
-                : '订阅账号和官方 API';
+                ? '本机（自动切换）'
+                : '本机';
             group.label = groupLabel;
             const pickerItems: LauncherPickerItem[] = [];
             for (const item of pooledItems) {
@@ -2697,7 +2762,7 @@ function initLauncher(): void {
 
         if (catSelfFreeItems.length) {
             const group = document.createElement('optgroup');
-            const groupLabel = '远程访问（免费）';
+            const groupLabel = '云端自用';
             group.label = groupLabel;
             const pickerItems: LauncherPickerItem[] = [];
             for (const item of catSelfFreeItems) {
@@ -2720,7 +2785,7 @@ function initLauncher(): void {
 
         if (catPaidItems.length) {
             const group = document.createElement('optgroup');
-            const groupLabel = 'CAT 平台（按量计费）';
+            const groupLabel = '云端计费';
             group.label = groupLabel;
             const pickerItems: LauncherPickerItem[] = [];
             for (const item of catPaidItems) {
@@ -2840,9 +2905,29 @@ function initLauncher(): void {
         updateActionButtons();
 
         if (isRemoteTarget()) {
-            void refreshPreview();
+            void refreshPreview({ preserveValid: true });
         } else if (projectDirInput.value.trim()) {
-            schedulePreview(60);
+            if (!lastValidPlan && !previewLoading) {
+                void refreshPreview({ preserveValid: true });
+            } else if (lastPreviewPayloadKey !== currentPreviewKey()) {
+                schedulePreview(60, { preserveValid: true });
+            }
+        }
+    }
+
+    function maybePrewarmLauncher(): void {
+        if (launcherPrewarmed || !api || !latestSnapshot) return;
+        launcherPrewarmed = true;
+        if (!isRemoteTarget()) {
+            if (!terminalsLoaded && !loadingTerminals) {
+                void loadTerminals(false, { silent: true });
+            }
+            void refreshEmbeddedProxyStatus();
+        }
+        if (isRemoteTarget() || projectDirInput.value.trim()) {
+            if (!lastValidPlan && !previewLoading) {
+                void refreshPreview({ preserveValid: true });
+            }
         }
     }
 
@@ -2850,6 +2935,9 @@ function initLauncher(): void {
         const wasRemote = isRemoteTarget();
         const nextSnapshot = snapshot as LauncherSnapshot;
         latestSnapshot = nextSnapshot;
+        if (nextSnapshot && Object.prototype.hasOwnProperty.call(nextSnapshot, 'non_chat_filters')) {
+            setActiveNonChatFilters(nextSnapshot.non_chat_filters);
+        }
         if (!smartDefaultApplied && !userPickedTool && nextSnapshot) {
             const strictlyHealthyTool = VALID_TOOLS.find(tool => computeToolStats(nextSnapshot, tool).healthy > 0);
             const readyTool = strictlyHealthyTool || VALID_TOOLS.find(tool => {
@@ -2860,14 +2948,16 @@ function initLauncher(): void {
                 smartDefaultApplied = true;
                 if (readyTool !== activeTool) {
                     setActiveTool(readyTool, { persist: false });
+                    maybePrewarmLauncher();
                     return;
                 }
             }
         }
         syncModelsForTool(false);
         if (wasRemote !== isRemoteTarget()) {
-            void refreshPreview();
+            void refreshPreview({ preserveValid: true });
         }
+        maybePrewarmLauncher();
     }
 
     function setActiveTool(tool: string | undefined, opts: { persist?: boolean } = {}): void {
@@ -3024,14 +3114,15 @@ function initLauncher(): void {
         if (launchSnapshot.embedded) {
             setStatus('正在内置终端中启动 ' + launchSnapshot.label + '…');
             try {
+                const initialTermSize = window.modelcatTerminal?.estimateSize?.() || { cols: 120, rows: 36 };
                 const session = await api<TerminalSessionSummary>('/api/terminal/sessions', {
                     tool: launchSnapshot.tool,
                     cwd: dir,
                     model_id: launchSnapshot.model || null,
                     cross_pool_auto: launchSnapshot.crossPoolAuto,
                     proxy_enabled: launchSnapshot.embeddedProxy,
-                    cols: 120,
-                    rows: 36,
+                    cols: initialTermSize.cols,
+                    rows: initialTermSize.rows,
                 });
                 rememberRecentDir(dir);
                 persistLauncherPrefs({
@@ -3361,6 +3452,7 @@ function initLauncher(): void {
             if (typeof toast === 'function') notify = toast;
             callbacks = opts || {};
             updateActionButtons();
+            maybePrewarmLauncher();
         },
         setHostMode(mode: string): void {
             const next = String(mode || '');
@@ -3377,17 +3469,26 @@ function initLauncher(): void {
             if (latestSnapshot) sync(latestSnapshot);
             updateActionButtons();
             if (isRemoteTarget() || projectDirInput.value.trim()) {
-                void refreshPreview({ preserveValid: true });
+                const payloadKey = currentPreviewKey();
+                const alreadyValidSame = lastValidPlan && lastPreviewPayloadKey === payloadKey;
+                const alreadyInFlightSame = previewLoading && inFlightPreviewPayloadKey === payloadKey;
+                if (!alreadyValidSame && !alreadyInFlightSame) {
+                    void refreshPreview({ preserveValid: true });
+                }
             }
         },
         onShow(): void {
             updateActionButtons();
             if (!isRemoteTarget()) {
-                void loadTerminals(true, { silent: true });
+                void loadTerminals(terminalsLoaded, { silent: true });
                 void refreshEmbeddedProxyStatus();
             }
             if (isRemoteTarget() || projectDirInput.value.trim()) {
-                void refreshPreview({ preserveValid: true });
+                const payloadKey = currentPreviewKey();
+                const alreadyInFlightSame = previewLoading && inFlightPreviewPayloadKey === payloadKey;
+                if (!alreadyInFlightSame) {
+                    void refreshPreview({ preserveValid: true });
+                }
             }
             void window.modelcatConnections?.autoRefreshCatPlatformConnections?.();
         },

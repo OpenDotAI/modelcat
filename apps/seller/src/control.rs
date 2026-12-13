@@ -649,7 +649,7 @@ async fn status(State(app): State<Arc<App>>) -> Response {
     let saved_connections = connections::saved().unwrap_or_default();
     let connections =
         connections::views_for_app_with_entries(&app, &cfg, &saved_connections, None).await;
-    let pricing = {
+    let (pricing, non_chat_filters) = {
         let catalog = app.pricing.read().await;
         let connection_names = connections
             .iter()
@@ -657,7 +657,7 @@ async fn status(State(app): State<Arc<App>>) -> Response {
             .filter_map(|c| c["models"].as_array()).flatten().filter_map(|m| m["name"].as_str());
         let names = connection_names.chain(accounts.iter().flat_map(|a| a.models.iter().map(String::as_str)))
             .chain(claude["models"].as_array().into_iter().flatten().filter_map(Value::as_str));
-        catalog.view(names)
+        (catalog.view(names), catalog.non_chat_filters.clone())
     };
     let oauth_market_allowed = app.oauth_market_allowed();
     let local_only_oauth_count = connections
@@ -727,7 +727,7 @@ async fn status(State(app): State<Arc<App>>) -> Response {
     let private_bridge_enabled_count =
         connections::private_bridge_enabled_count_from_entries(&app, &cfg, &saved_connections)
             .await;
-    Json(json!({"version":env!("CARGO_PKG_VERSION"),"scoped_route_prefixes":true,"auto_route_prefix":true,"runtime":app.runtime.read().await.clone(),"config":cfg,"accounts":accounts,"account_status":pool,"records":records,"binding":binding.map(|b|json!({"gateway_url":b.gateway_url,"node_id":b.node_id,"node_name":b.node_name,"currency":b.currency})),"available_models":available_models,"local_models":local_models,"local_aliases":local_aliases,"connections":connections,"quote_candidates":candidates,"oauth_market_allowed":oauth_market_allowed,"local_only_oauth_count":local_only_oauth_count,"reference_prices":pricing,"ollama_models":ollama_models,"claude_api":claude,"vm_workspace":workspace,"oauth_preview":workspace&&cfg!(feature="oauth-preview"),"warmup_status":warmup_status,"quota_guard":quota_guard,"private_bridge_enabled_count":private_bridge_enabled_count})).into_response()
+    Json(json!({"version":env!("CARGO_PKG_VERSION"),"scoped_route_prefixes":true,"auto_route_prefix":true,"runtime":app.runtime.read().await.clone(),"config":cfg,"accounts":accounts,"account_status":pool,"records":records,"binding":binding.map(|b|json!({"gateway_url":b.gateway_url,"node_id":b.node_id,"node_name":b.node_name,"currency":b.currency})),"available_models":available_models,"local_models":local_models,"local_aliases":local_aliases,"connections":connections,"quote_candidates":candidates,"oauth_market_allowed":oauth_market_allowed,"local_only_oauth_count":local_only_oauth_count,"reference_prices":pricing,"non_chat_filters":non_chat_filters,"ollama_models":ollama_models,"claude_api":claude,"vm_workspace":workspace,"oauth_preview":workspace&&cfg!(feature="oauth-preview"),"warmup_status":warmup_status,"quota_guard":quota_guard,"private_bridge_enabled_count":private_bridge_enabled_count})).into_response()
 }
 async fn config(State(app): State<Arc<App>>) -> Response {
     Json(json!(app.config.read().await.clone())).into_response()
@@ -932,7 +932,7 @@ async fn cat_relay_config_view(app: &App) -> Value {
     let runtime_connection = app.runtime.read().await.connection.clone();
     let private_bridge_paused = cfg.private_bridge_paused;
     let private_bridge_enabled_count = connections::private_bridge_enabled_count(app, &cfg).await;
-    let (private_bridge_model_count, private_bridge_sample_model) =
+    let (private_bridge_model_count, private_bridge_sample_model, private_bridge_sample_wire) =
         connections::private_bridge_model_summary(app, &cfg).await;
     json!({
         "gateway_url": cfg.cat_relay.gateway_url,
@@ -951,6 +951,7 @@ async fn cat_relay_config_view(app: &App) -> Value {
         "private_bridge_enabled_count": private_bridge_enabled_count,
         "private_bridge_model_count": private_bridge_model_count,
         "private_bridge_sample_model": private_bridge_sample_model,
+        "private_bridge_sample_wire": private_bridge_sample_wire,
         "token_source": token_source,
         "ready": token.is_some(),
     })
@@ -1196,6 +1197,7 @@ struct CatAccountLocalBridgeSnapshot {
     private_bridge_enabled_count: usize,
     private_bridge_model_count: usize,
     private_bridge_sample_model: Option<String>,
+    private_bridge_sample_wire: Option<String>,
 }
 
 async fn snapshot_local_bridge_state(
@@ -1221,7 +1223,7 @@ async fn snapshot_local_bridge_state(
     let runtime_connection = app.runtime.read().await.connection.clone();
     let private_bridge_paused = cfg.private_bridge_paused;
     let private_bridge_enabled_count = connections::private_bridge_enabled_count(app, cfg).await;
-    let (private_bridge_model_count, private_bridge_sample_model) =
+    let (private_bridge_model_count, private_bridge_sample_model, private_bridge_sample_wire) =
         connections::private_bridge_model_summary(app, cfg).await;
     CatAccountLocalBridgeSnapshot {
         bound,
@@ -1233,6 +1235,7 @@ async fn snapshot_local_bridge_state(
         private_bridge_enabled_count,
         private_bridge_model_count,
         private_bridge_sample_model,
+        private_bridge_sample_wire,
     }
 }
 
@@ -1359,6 +1362,7 @@ async fn cat_platform_account_summary(
         "private_bridge_enabled_count": local_bridge.private_bridge_enabled_count,
         "private_bridge_model_count": local_bridge.private_bridge_model_count,
         "private_bridge_sample_model": local_bridge.private_bridge_sample_model,
+        "private_bridge_sample_wire": local_bridge.private_bridge_sample_wire,
     }))
     .into_response()
 }
@@ -1387,13 +1391,13 @@ async fn cat_relay_profile(
     Query(query): Query<CatRelayProfileQuery>,
 ) -> Response {
     use crate::singbox_engine::{
-        detect_existing_tun_conflict, fetch_egress_profile_with_options, find_singbox_binary,
+        detect_existing_tun_conflict_async, fetch_egress_profile_with_options, find_singbox_binary,
         EgressAuth, EgressProfileError, EgressProfileOutcome,
     };
 
     let fresh = is_truthy_query_flag(query.fresh.as_deref());
     let singbox_ready = find_singbox_binary().is_some();
-    let tun_conflict = detect_existing_tun_conflict();
+    let tun_conflict = detect_existing_tun_conflict_async().await;
     let start_gen = app.cat_relays.current_generation();
     let cfg = app.config.read().await.clone();
     let (default_gateway, _, _) = app.resolve_global_cat_relay(&cfg).await;
@@ -1600,10 +1604,10 @@ async fn cat_relay_check(
     State(app): State<Arc<App>>,
     body: Option<Json<CatRelayCheckInput>>,
 ) -> Response {
-    use crate::singbox_engine::detect_existing_tun_conflict;
+    use crate::singbox_engine::detect_existing_tun_conflict_async;
 
     let input = body.map(|Json(v)| v).unwrap_or_default();
-    let tun_conflict = detect_existing_tun_conflict();
+    let tun_conflict = detect_existing_tun_conflict_async().await;
     let cfg = app.config.read().await.clone();
     let (default_gateway, _, _) = app.resolve_global_cat_relay(&cfg).await;
 
@@ -1834,27 +1838,38 @@ fn sanitize_bridge_device_name(raw: &str) -> Option<String> {
     (!final_name.is_empty()).then(|| final_name.to_owned())
 }
 
-fn default_bridge_device_name(override_name: Option<&str>) -> String {
-    if let Some(name) = override_name.and_then(sanitize_bridge_device_name) {
-        return name;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        for key in ["ComputerName", "LocalHostName"] {
-            if let Ok(out) = std::process::Command::new("/usr/sbin/scutil")
-                .args(["--get", key])
-                .output()
-            {
-                if out.status.success() {
-                    if let Ok(text) = String::from_utf8(out.stdout) {
-                        if let Some(name) = sanitize_bridge_device_name(&text) {
-                            return name;
-                        }
+const BRIDGE_DEVICE_NAME_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+const BRIDGE_DEVICE_NAME_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+static BRIDGE_DEVICE_NAME_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<Option<(std::time::Instant, Option<String>)>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "macos")]
+fn detect_macos_bridge_device_name() -> Option<String> {
+    for key in ["ComputerName", "LocalHostName"] {
+        if let Ok(out) = std::process::Command::new("/usr/sbin/scutil")
+            .args(["--get", key])
+            .stdin(std::process::Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                if let Ok(text) = String::from_utf8(out.stdout) {
+                    if let Some(name) = sanitize_bridge_device_name(&text) {
+                        return Some(name);
                     }
                 }
             }
         }
     }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn detect_macos_bridge_device_name() -> Option<String> {
+    None
+}
+
+fn default_bridge_device_name_fallback() -> String {
     for env_key in ["HOSTNAME", "COMPUTERNAME"] {
         if let Ok(val) = std::env::var(env_key) {
             if let Some(name) = sanitize_bridge_device_name(&val) {
@@ -1863,6 +1878,40 @@ fn default_bridge_device_name(override_name: Option<&str>) -> String {
         }
     }
     "ModelCat Desktop".to_owned()
+}
+
+async fn default_bridge_device_name_async(override_name: Option<&str>) -> String {
+    if let Some(name) = override_name.and_then(sanitize_bridge_device_name) {
+        return name;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let cache = BRIDGE_DEVICE_NAME_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        let cached = {
+            let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .filter(|(ts, _)| ts.elapsed() < BRIDGE_DEVICE_NAME_CACHE_TTL)
+                .map(|(_, val)| val.clone())
+        };
+        if let Some(hit) = cached {
+            if let Some(name) = hit {
+                return name;
+            }
+        } else if let Ok(Ok(detected)) = tokio::time::timeout(
+            BRIDGE_DEVICE_NAME_PROBE_TIMEOUT,
+            tokio::task::spawn_blocking(detect_macos_bridge_device_name),
+        )
+        .await
+        {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some((std::time::Instant::now(), detected.clone()));
+            if let Some(name) = detected {
+                return name;
+            }
+        }
+    }
+    default_bridge_device_name_fallback()
 }
 
 fn is_valid_bridge_device_id(id: &str) -> bool {
@@ -2361,7 +2410,7 @@ async fn cat_platform_bridge_quick_bind(
 
     let gateway_origin = source.origin().to_owned();
     let api_key = source.key();
-    let device_name = default_bridge_device_name(req.name.as_deref());
+    let device_name = default_bridge_device_name_async(req.name.as_deref()).await;
     let client = match connections::cat_platform_quick_bind_client(&gateway_origin) {
         Ok(c) => c,
         Err(err) => {

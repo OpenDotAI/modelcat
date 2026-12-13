@@ -18,6 +18,8 @@ use std::{
 
 const MODELS_DEV_URL: &str = "https://models.dev/api.json";
 const DAY: i64 = 86400;
+const MAX_NON_CHAT_PATTERNS_PER_KIND: usize = 256;
+const MAX_NON_CHAT_PATTERN_LEN: usize = 128;
 const VENDORS: &[&str] = &[
     "openai",
     "anthropic",
@@ -40,6 +42,147 @@ struct Price {
     release_date: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NonChatModelFilters {
+    #[serde(default)]
+    pub exact: Vec<String>,
+    #[serde(default)]
+    pub prefixes: Vec<String>,
+    #[serde(default)]
+    pub substrings: Vec<String>,
+    #[serde(default)]
+    pub suffixes: Vec<String>,
+}
+
+fn sanitize_filter_patterns(patterns: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in patterns {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_NON_CHAT_PATTERN_LEN
+            || !trimmed.is_ascii()
+            || trimmed.bytes().any(|b| b.is_ascii_control())
+        {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if seen.insert(lower.clone()) {
+            out.push(lower);
+            if out.len() >= MAX_NON_CHAT_PATTERNS_PER_KIND {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn normalize_model_id_for_filter(raw: &str) -> String {
+    let mut clean = raw.trim().to_ascii_lowercase();
+    if let Some(rest) = clean.strip_prefix("connection/") {
+        if let Some((_, after)) = rest.split_once('/') {
+            clean = after.to_owned();
+        }
+    }
+    if let Some(rest) = clean.strip_prefix("pin/") {
+        if let Some((_, after)) = rest.split_once('/') {
+            clean = after.to_owned();
+        }
+    }
+    if let Some(rest) = clean.strip_prefix("cat/") {
+        if let Some((_, after)) = rest.split_once("/my/") {
+            clean = after.to_owned();
+        } else if let Some((_, after)) = rest.split_once('/') {
+            clean = after.to_owned();
+        } else {
+            clean = rest.to_owned();
+        }
+    }
+    loop {
+        if let Some(rest) = clean.strip_prefix("my/") {
+            clean = rest.to_owned();
+        } else if let Some(rest) = clean.strip_prefix("pool/") {
+            clean = rest.to_owned();
+        } else if let Some(rest) = clean.strip_prefix("models/") {
+            clean = rest.to_owned();
+        } else {
+            break;
+        }
+    }
+    clean.trim().to_owned()
+}
+
+impl NonChatModelFilters {
+    pub fn sanitized(self) -> Self {
+        Self {
+            exact: sanitize_filter_patterns(self.exact),
+            prefixes: sanitize_filter_patterns(self.prefixes),
+            substrings: sanitize_filter_patterns(self.substrings),
+            suffixes: sanitize_filter_patterns(self.suffixes),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.exact.is_empty()
+            && self.prefixes.is_empty()
+            && self.substrings.is_empty()
+            && self.suffixes.is_empty()
+    }
+
+    /// Minimal compact offline fallback used ONLY when CAT has not yet returned
+    /// `non_chat_filters` via `GET /market/api/pricing`.
+    pub fn minimal_offline_fallback() -> Self {
+        Self {
+            exact: vec!["imagen".into(), "veo".into(), "sora".into()],
+            prefixes: vec![
+                "tab_".into(),
+                "imagen-".into(),
+                "veo-".into(),
+                "sora-".into(),
+                "lyria-".into(),
+                "tts-".into(),
+                "dall-e".into(),
+            ],
+            substrings: vec![
+                "nano-banana".into(),
+                "-image-".into(),
+                "-tts".into(),
+                "whisper".into(),
+                "embedding".into(),
+                "moderation".into(),
+            ],
+            suffixes: vec!["-image".into()],
+        }
+    }
+
+    pub fn matches(&self, raw_model: &str) -> bool {
+        let lower = normalize_model_id_for_filter(raw_model);
+        if lower.is_empty() {
+            return false;
+        }
+        fn norm_pattern(p: &str) -> std::borrow::Cow<'_, str> {
+            if p.bytes().any(|b| b.is_ascii_uppercase()) {
+                std::borrow::Cow::Owned(p.to_ascii_lowercase())
+            } else {
+                std::borrow::Cow::Borrowed(p)
+            }
+        }
+        self.exact.iter().any(|p| {
+            let pat = norm_pattern(p);
+            !pat.is_empty() && lower == pat.as_ref()
+        }) || self.prefixes.iter().any(|p| {
+            let pat = norm_pattern(p);
+            !pat.is_empty() && lower.starts_with(pat.as_ref())
+        }) || self.substrings.iter().any(|p| {
+            let pat = norm_pattern(p);
+            !pat.is_empty() && lower.contains(pat.as_ref())
+        }) || self.suffixes.iter().any(|p| {
+            let pat = norm_pattern(p);
+            !pat.is_empty() && lower.ends_with(pat.as_ref())
+        })
+    }
+}
+
 #[derive(Default, Clone, Deserialize, Serialize)]
 pub(crate) struct Catalog {
     checked: i64,
@@ -48,6 +191,8 @@ pub(crate) struct Catalog {
     source_url: Option<String>,
     #[serde(default)]
     curated_official: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_chat_filters: Option<NonChatModelFilters>,
     models: BTreeMap<String, Vec<Price>>,
     #[serde(skip)]
     failed: bool,
@@ -61,8 +206,14 @@ impl Catalog {
             .get("models")
             .and_then(Value::as_array)
             .ok_or_else(|| anyhow!("missing models array in CAT pricing response"))?;
+        let non_chat_filters = source
+            .get("non_chat_filters")
+            .and_then(|v| serde_json::from_value::<NonChatModelFilters>(v.clone()).ok())
+            .map(NonChatModelFilters::sanitized)
+            .filter(|f| !f.is_empty());
         let mut catalog = Self {
             curated_official: true,
+            non_chat_filters,
             ..Self::default()
         };
         for item in rows {
@@ -291,6 +442,21 @@ impl Catalog {
         matched.into_iter().map(|(id, _)| id).collect()
     }
 
+    pub(crate) fn effective_non_chat_filters(&self) -> NonChatModelFilters {
+        self.non_chat_filters
+            .clone()
+            .filter(|f| !f.is_empty())
+            .unwrap_or_else(NonChatModelFilters::minimal_offline_fallback)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_non_chat_model(&self, raw_model: &str) -> bool {
+        match self.non_chat_filters.as_ref().filter(|f| !f.is_empty()) {
+            Some(filters) => filters.matches(raw_model),
+            None => NonChatModelFilters::minimal_offline_fallback().matches(raw_model),
+        }
+    }
+
     pub(crate) fn view<'a>(&self, names: impl Iterator<Item = &'a str>) -> Value {
         let prices: BTreeMap<_, _> = names
             .filter_map(|id| self.lookup(id).map(|p| (id, p)))
@@ -327,7 +493,7 @@ async fn cat_pricing_url(app: &App) -> String {
 async fn fetch_cat_pricing(url: &str, previous: &Catalog, timeout: Duration) -> Result<Catalog> {
     let http = reqwest::Client::builder().no_proxy().build()?;
     let mut request = http.get(url).timeout(timeout);
-    if previous.source_url.as_deref() == Some(url) {
+    if previous.source_url.as_deref() == Some(url) && previous.non_chat_filters.is_some() {
         if let Some(tag) = &previous.etag {
             request = request.header("If-None-Match", tag);
         }
@@ -397,6 +563,7 @@ async fn fetch_models_dev_fallback(app: &App, previous: &Catalog) -> Result<Cata
     };
     next.source_url = Some(MODELS_DEV_URL.to_owned());
     next.curated_official = false;
+    next.non_chat_filters = previous.non_chat_filters.clone();
     next.checked = now();
     next.failed = false;
     Ok(next)
@@ -478,6 +645,7 @@ pub async fn maintain(app: Arc<App>) {
     if (0..DAY).contains(&age)
         && !catalog.models.is_empty()
         && catalog.curated_official
+        && catalog.non_chat_filters.is_some()
         && catalog.source_url.as_deref() == Some(target_url.as_str())
     {
         tokio::time::sleep(Duration::from_secs((DAY - age) as u64)).await;
@@ -633,5 +801,92 @@ mod tests {
             catalog.filter_and_sort_official_models("unknown_vendor", unknown_provider.clone()),
             unknown_provider
         );
+    }
+
+    #[test]
+    fn parse_cat_pricing_extracts_sanitizes_and_persists_non_chat_filters() {
+        let payload = serde_json::to_vec(&json!({
+            "currency": "USD",
+            "non_chat_filters": {
+                "exact": [" Imagen ", "veo", "VEO", "", "非ascii", "x".repeat(200)],
+                "prefixes": [" TAB_ ", "Lyria-", "lyria-", "bad\nctrl"],
+                "substrings": ["-Transcribe", "deep-research", "-robotics-", "-omni-"],
+                "suffixes": ["-IMAGE", "-live", "-transcribe", "-robotics"]
+            },
+            "models": [
+                {
+                    "model": "gemini-4-neon",
+                    "official": {
+                        "provider": "google",
+                        "input_micros_per_m": 3000000,
+                        "output_micros_per_m": 15000000
+                    }
+                }
+            ]
+        }))
+        .unwrap();
+
+        let catalog = Catalog::parse_cat_pricing(&payload).unwrap();
+        let filters = catalog
+            .non_chat_filters
+            .as_ref()
+            .expect("CAT pricing should parse non_chat_filters");
+        assert_eq!(filters.exact, vec!["imagen", "veo"]);
+        assert_eq!(filters.prefixes, vec!["tab_", "lyria-"]);
+        assert_eq!(
+            filters.substrings,
+            vec!["-transcribe", "deep-research", "-robotics-", "-omni-"]
+        );
+        assert_eq!(
+            filters.suffixes,
+            vec!["-image", "-live", "-transcribe", "-robotics"]
+        );
+
+        // Persist and reload as disk cache (`reference-prices-v1.json`) across offline restarts.
+        let cached_bytes = serde_json::to_vec(&catalog).unwrap();
+        let reloaded: Catalog = serde_json::from_slice(&cached_bytes).unwrap();
+        assert_eq!(reloaded.non_chat_filters, catalog.non_chat_filters);
+
+        // Legacy cached catalogs without `non_chat_filters` still deserialize cleanly and use minimal fallback.
+        let legacy = Catalog::parse_cat_pricing(&sample_cat_pricing_json()).unwrap();
+        assert_eq!(legacy.non_chat_filters, None);
+        assert!(legacy.is_non_chat_model("models/tab_flash_lite_preview"));
+        assert!(!legacy.is_non_chat_model("gemini-4-neon-medium"));
+    }
+
+    #[test]
+    fn non_chat_model_filters_matches_all_rule_kinds_and_passes_chat_models() {
+        let filters = NonChatModelFilters {
+            exact: vec!["imagen".into(), "veo".into(), "sora".into()],
+            prefixes: vec!["tab_".into(), "lyria-".into()],
+            substrings: vec![
+                "-transcribe".into(),
+                "deep-research".into(),
+                "-robotics-".into(),
+                "-omni-".into(),
+            ],
+            suffixes: vec![
+                "-image".into(),
+                "-live".into(),
+                "-transcribe".into(),
+                "-robotics".into(),
+            ],
+        };
+
+        assert!(filters.matches("my/lyria-3.5"));
+        assert!(filters.matches("models/tab_flash_lite_preview"));
+        assert!(filters.matches("pin/test/gemini-transcribe-1"));
+        assert!(filters.matches("cat/slug/my/imagen"));
+        assert!(filters.matches("cat/veo"));
+        assert!(filters.matches("connection/acc1/gemini-3-robotics"));
+        assert!(filters.matches("my/gemini-deep-research-pro"));
+        assert!(filters.matches("models/gemini-3.5-flash-image"));
+        assert!(filters.matches("my/gemini-live"));
+
+        assert!(!filters.matches("gemini-4-neon-medium"));
+        assert!(!filters.matches("claude-opus-5-5-high"));
+        assert!(!filters.matches("my/gpt-6.2-astra"));
+        assert!(!filters.matches("pin/test/claude-sonnet-4-6"));
+        assert!(!filters.matches(""));
     }
 }

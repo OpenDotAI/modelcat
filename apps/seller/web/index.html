@@ -41,7 +41,7 @@
     });
 })();
 </script>
-<link rel="stylesheet" href="workspace.css?v=ux41">
+<link rel="stylesheet" href="workspace.css?v=ux42">
 <link rel="stylesheet" href="vendor/xterm/xterm.css?v=1">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <script>
@@ -703,7 +703,7 @@ window.modelcatApiUrl = (path) => {
                 <span id="cat-egress-status-dot" class="egress-status-dot" data-tone="idle" aria-hidden="true"></span>
                 <h2 class="egress-primary-title" id="cat-egress-title">固定出口</h2>
                 <output id="cat-egress-seat-badge" class="egress-seat-pill" data-tone="idle">未连接</output>
-                <span class="inline-info-tip" id="cat-egress-info-tip" tabindex="0" role="button" data-tooltip="默认自动启动；共享出口仅放行 AI 域名，独享支持全局" aria-label="默认自动启动；共享出口仅放行 AI 域名，独享支持全局">
+                <span class="inline-info-tip" id="cat-egress-info-tip" tabindex="0" role="button" data-tooltip="默认自动启动；仅对 AI 与研发白名单域名走固定出口，其余流量本机直连；独享提供专属固定 IP 与独立带宽" aria-label="默认自动启动；仅对 AI 与研发白名单域名走固定出口，其余流量本机直连；独享提供专属固定 IP 与独立带宽">
                     <svg class="inline-info-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true" focusable="false">
                         <circle cx="8" cy="8" r="6.5" stroke="currentColor" stroke-width="1.35"></circle>
                         <circle cx="8" cy="5.1" r=".85" fill="currentColor"></circle>
@@ -1155,7 +1155,7 @@ window.modelcatApiUrl = (path) => {
         </div>
 
         <div class="launcher-footer">
-            <div id="launcher-readiness" class="launcher-readiness" aria-label="启动就绪检查">
+            <div id="launcher-readiness" class="launcher-readiness" aria-label="启动就绪检查" hidden>
                 <button type="button" class="readiness-node" id="readiness-account" data-state="todo">
                     <span class="readiness-dot" aria-hidden="true"></span>
                     <span class="readiness-label">模型来源</span>
@@ -1204,7 +1204,6 @@ window.modelcatApiUrl = (path) => {
     <div id="term-infobar" class="term-infobar" hidden>
         <div class="term-info-meta">
             <code id="term-info-cwd" class="term-info-cwd">—</code>
-            <span id="term-info-model" class="term-info-pill" hidden></span>
             <span id="term-info-proxy-badge" class="term-info-pill term-info-proxy" data-mode="direct" title="仅 AI 走 ModelCat 网关">终端直连</span>
         </div>
         <div class="term-info-actions">
@@ -1407,7 +1406,7 @@ window.modelcatApiUrl = (path) => {
 <script src="request-history.js?v=ux9"></script>
 <script src="visuals.js?v=ux9"></script>
 <script src="connections.js?v=ux25"></script>
-<script src="launcher.js?v=ux16"></script>
+<script src="launcher.js?v=ux17"></script>
 <script src="vendor/xterm/xterm.js?v=1"></script>
 <script src="vendor/xterm/addon-fit.js?v=1"></script>
 <script src="vendor/xterm/addon-web-links.js?v=1"></script>
@@ -2120,9 +2119,11 @@ async function refresh() {
         renderProxyMode();
     }
 
+    window.modelcatNonChatFilters = s.non_chat_filters ?? null;
     window.modelcatConnections.sync(s.connections || [], s.records || [], {
         oauthMarketAllowed: false,
         remoteAccessActive: Boolean(s.binding) && !Boolean(s.config?.private_bridge_paused),
+        nonChatFilters: s.non_chat_filters ?? null,
     });
     if (!embedded) {
         renderCatLocalBridgeState({
@@ -3357,7 +3358,7 @@ function renderCatEgressProfile(profile) {
         badge.dataset.tone = ready ? 'ok' : 'warn';
         badge.textContent = ready ? tierBase : (tierBase + '（未就绪）');
         telemetryParts = formatCatEgressTelemetrySummary(profile);
-        setCatEgressAlert(ready ? '' : '内置出口组件未就绪，请重启客户端后重试', false, 'warn');
+        setCatEgressAlert(ready ? '' : '未检测到内置出口引擎，请更新或重新安装客户端后再试', false, 'warn');
     } else if (mode === 'suspended') {
         const info = classifyCatSuspendedEgress(profile.error_code);
         const regionLabel = formatCatEgressRegionLabel(profile.region) || '固定出口';
@@ -4907,6 +4908,8 @@ function guestOrigin() {
     return { page: currentPage, scroll: window.scrollY, triggerId: trigger?.id, node: trigger?.dataset.node };
 }
 
+let terminalLeaveRepaintSeq = 0;
+
 function showPage(tab, focus = false, fromHost = false, traceReturn = false) {
     tab = navigation.resolvePageId ? navigation.resolvePageId(tab, 'overview') : (navigation.pageFor(tab)?.id || 'overview');
     document.body.dataset.activePage = tab;
@@ -4915,10 +4918,18 @@ function showPage(tab, focus = false, fromHost = false, traceReturn = false) {
         return;
     }
     const origin = guestOrigin();
+    const prevPage = currentPage;
     if (currentPage === 'models') maskLocalKey();
     if (currentPage === 'models') window.modelcatConnections?.onHide?.();
     if (currentPage === 'local') window.modelcatLauncher?.onHide?.();
-    if (currentPage === 'terminal') window.modelcatTerminal?.onHide?.();
+    if (currentPage === 'terminal') {
+        window.modelcatTerminal?.onHide?.();
+        const terminalRoot = $('#terminal-workspace');
+        const activeEl = document.activeElement;
+        if (terminalRoot && activeEl instanceof HTMLElement && terminalRoot.contains(activeEl)) {
+            activeEl.blur();
+        }
+    }
     if (currentPage === 'egress' && tab !== 'egress') {
         clearCatEgressProxyWarmupTimer();
         stopCatEgressPoll();
@@ -4954,6 +4965,26 @@ function showPage(tab, focus = false, fromHost = false, traceReturn = false) {
     }
     if (reportedReady && !fromHost) parent.postMessage({ type: 'page', page: tab, origin: traceReturn ? null : origin, traceReturn }, '*');
     window.scrollTo(0, 0);
+    const repaintSeq = ++terminalLeaveRepaintSeq;
+    const workspaceMain = document.querySelector('.workspace-main');
+    if (workspaceMain instanceof HTMLElement && workspaceMain.style.transform) {
+        workspaceMain.style.removeProperty('transform');
+    }
+    if (prevPage === 'terminal' && tab !== 'terminal') {
+        requestAnimationFrame(() => {
+            if (repaintSeq !== terminalLeaveRepaintSeq || currentPage !== tab) return;
+            const mainEl = document.querySelector('.workspace-main');
+            if (!(mainEl instanceof HTMLElement)) return;
+            void mainEl.offsetHeight;
+            window.scrollTo(0, 0);
+            mainEl.style.transform = 'translateZ(0)';
+            void mainEl.offsetHeight;
+            requestAnimationFrame(() => {
+                if (repaintSeq !== terminalLeaveRepaintSeq) return;
+                mainEl.style.removeProperty('transform');
+            });
+        });
+    }
     if (tab === 'overview') {
         void refreshTraffic();
         if (token) void refreshOverviewCatStatus(false);

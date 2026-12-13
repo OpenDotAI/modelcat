@@ -332,6 +332,16 @@ impl ProxyClientCache {
         guard.clear();
     }
 
+    /// Evict any cached `reqwest::Client` instances bound to `normalized_proxy` so stale
+    /// HTTP/2 or keep-alive pools from a restarted local proxy or network switch are dropped.
+    pub fn evict_clients_for_proxy(&self, normalized_proxy: Option<&str>) {
+        let target = normalized_proxy
+            .map(normalize_proxy_url)
+            .filter(|s| !s.is_empty());
+        let mut guard = self.clients.write().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|key, _| key.proxy_url != target);
+    }
+
     /// Pre-flight fail-closed egress canary (`/cdn-cgi/trace`), cached for [`CANARY_TTL`] (30s).
     ///
     /// - Runs for explicit proxy policies (`DedicatedProxy` / `CatRelay`), for
@@ -494,9 +504,64 @@ impl ProxyClientCache {
 
         let resp = match client.get(&probe_url).timeout(CANARY_TIMEOUT).send().await {
             Ok(resp) => resp,
-            Err(err) => {
-                clear_stale_on_err();
-                return Err(format!("出口 IP 检测失败：{err}"));
+            Err(first_err) => {
+                tracing::warn!(
+                    error = ?first_err,
+                    "egress canary probe failed on first attempt; evicting stale client and retrying once"
+                );
+                self.evict_clients_for_proxy(normalized_resolved.as_deref());
+                tokio::time::sleep(Duration::from_millis(150)).await;
+
+                let retry_res = if let Some(proxy) = normalized_resolved.as_deref() {
+                    match asale_client_core::http::build_strict(
+                        Some(proxy),
+                        CONNECT_TIMEOUT,
+                        Some(NON_STREAMING_REQUEST_TIMEOUT),
+                        !is_loopback_target(&probe_url),
+                    ) {
+                        Ok(fresh_client) => {
+                            fresh_client
+                                .get(&probe_url)
+                                .timeout(CANARY_TIMEOUT)
+                                .send()
+                                .await
+                        }
+                        Err(build_err) => {
+                            tracing::warn!(
+                                first_error = ?first_err,
+                                build_error = %build_err,
+                                "egress canary failed to build fresh strict retry client"
+                            );
+                            clear_stale_on_err();
+                            return Err(format!(
+                                "出口 IP 检测失败：{}",
+                                format_canary_transport_error(&first_err)
+                            ));
+                        }
+                    }
+                } else {
+                    client
+                        .get(&probe_url)
+                        .header(reqwest::header::CONNECTION, "close")
+                        .timeout(CANARY_TIMEOUT)
+                        .send()
+                        .await
+                };
+
+                match retry_res {
+                    Ok(resp) => resp,
+                    Err(retry_err) => {
+                        tracing::warn!(
+                            error = ?retry_err,
+                            "egress canary probe failed after retry"
+                        );
+                        clear_stale_on_err();
+                        return Err(format!(
+                            "出口 IP 检测失败：{}",
+                            format_canary_transport_error(&retry_err)
+                        ));
+                    }
+                }
             }
         };
         let status = resp.status();
@@ -510,8 +575,12 @@ impl ProxyClientCache {
         let body = match resp.text().await {
             Ok(body) => body,
             Err(err) => {
+                tracing::warn!(error = ?err, "egress canary body read failed");
                 clear_stale_on_err();
-                return Err(format!("出口 IP 检测读取失败：{err}"));
+                return Err(format!(
+                    "出口 IP 检测失败：{}",
+                    format_canary_transport_error(&err)
+                ));
             }
         };
         let (ip, loc) = match parse_cdn_cgi_trace(&body) {
@@ -677,6 +746,53 @@ impl ProxyClientCache {
         let ip = parse_probe_ip(&body)?;
         Ok((ip, latency_ms))
     }
+}
+
+/// Map a `reqwest::Error` from an egress canary probe into a concise, human-readable
+/// Chinese diagnostic without leaking proxy credentials, raw URLs, or opaque transport text.
+pub fn format_canary_transport_error(err: &reqwest::Error) -> String {
+    let mut source_chain = String::new();
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
+    while let Some(src) = cur {
+        if !source_chain.is_empty() {
+            source_chain.push(' ');
+        }
+        source_chain.push_str(&src.to_string().to_ascii_lowercase());
+        cur = src.source();
+    }
+    let haystack = if source_chain.is_empty() {
+        err.to_string().to_ascii_lowercase()
+    } else {
+        source_chain
+    };
+
+    if err.is_timeout() || haystack.contains("timed out") || haystack.contains("deadline has elapsed")
+    {
+        return "出口探测超时，请检查网络连接后重试".to_owned();
+    }
+    if haystack.contains("tls")
+        || haystack.contains("certificate")
+        || haystack.contains("handshake")
+        || haystack.contains("ssl")
+    {
+        return "出口安全握手失败，请稍后重试".to_owned();
+    }
+    if haystack.contains("connection refused") {
+        return "无法连接本机代理端口，请稍后重试".to_owned();
+    }
+    if haystack.contains("dns") || haystack.contains("lookup") || haystack.contains("resolve") {
+        return "出口域名解析失败，请检查网络".to_owned();
+    }
+    if haystack.contains("reset")
+        || haystack.contains("closed")
+        || haystack.contains("eof")
+        || haystack.contains("broken pipe")
+        || haystack.contains("incomplete message")
+        || haystack.contains("hyper")
+    {
+        return "出口连接中途断开，请稍后重试".to_owned();
+    }
+    "出口网络请求失败，请检查网络后重试".to_owned()
 }
 
 fn validate_inherited_proxy(
@@ -1449,5 +1565,196 @@ mod tests {
 
         kr_handle.abort();
         cn_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn verify_egress_canary_retries_once_on_transient_drop_and_evicts_stale_client() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let trace_body = "fl=10f1\nip=198.51.100.77\nloc=KR\n";
+        let server_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                tokio::spawn(async move {
+                    if n == 1 {
+                        // Drop the first connection immediately without writing a response
+                        // to simulate a stale pooled connection / restarted proxy EOF.
+                        drop(socket);
+                        return;
+                    }
+                    let mut buf = [0u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{trace_body}",
+                        trace_body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let cache = ProxyClientCache::new();
+        let workspace = Config::default();
+        let proxy_url = format!("http://{addr}");
+        let policy = AccountNetworkPolicy {
+            mode: EgressMode::DedicatedProxy {
+                proxy_url: proxy_url.clone(),
+            },
+            strict_egress_lock: true,
+            ip_probe_url: None,
+        };
+        let other_policy = AccountNetworkPolicy {
+            mode: EgressMode::DedicatedProxy {
+                proxy_url: "http://127.0.0.1:19999".into(),
+            },
+            strict_egress_lock: true,
+            ip_probe_url: None,
+        };
+
+        let client = cache.client_for(&policy, &workspace, false).unwrap();
+        let _other = cache.client_for(&other_policy, &workspace, false).unwrap();
+        assert_eq!(cache.clients.read().unwrap().len(), 2);
+
+        let canary = cache
+            .verify_egress_canary_fresh(
+                &policy,
+                &client,
+                "cat-relay-check",
+                "https://www.cloudflare.com/cdn-cgi/trace",
+                Some(proxy_url.as_str()),
+                Some("KR"),
+                Some("http://canary.fixture.invalid/cdn-cgi/trace"),
+            )
+            .await
+            .expect("single retry with fresh strict client should recover from transient drop")
+            .expect("canary should return Some");
+
+        assert_eq!(canary.ip, "198.51.100.77");
+        assert_eq!(canary.loc, "KR");
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "should fail once and succeed on the single retry"
+        );
+        let remaining_keys: Vec<Option<String>> = cache
+            .clients
+            .read()
+            .unwrap()
+            .keys()
+            .map(|k| k.proxy_url.clone())
+            .collect();
+        assert_eq!(
+            remaining_keys,
+            vec![Some("http://127.0.0.1:19999".to_owned())],
+            "stale client for failed proxy must be evicted while unrelated clients stay cached"
+        );
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn format_canary_transport_error_maps_timeout_and_reset_to_chinese() {
+        // 1. Timeout -> concise Chinese timeout diagnostic.
+        let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        let slow_handle = tokio::spawn(async move {
+            if let Ok((_socket, _)) = slow_listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+        let timeout_client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(80))
+            .build()
+            .unwrap();
+        let timeout_err = timeout_client
+            .get(format!("http://{slow_addr}/cdn-cgi/trace"))
+            .send()
+            .await
+            .expect_err("slow server must time out");
+        let timeout_msg = format_canary_transport_error(&timeout_err);
+        assert_eq!(timeout_msg, "出口探测超时，请检查网络连接后重试");
+        assert!(!timeout_msg.contains("error sending request for url"));
+        slow_handle.abort();
+
+        // 2. Immediate connection drop (EOF/reset) -> concise Chinese disconnect diagnostic.
+        let drop_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let drop_addr = drop_listener.local_addr().unwrap();
+        let drop_attempts = Arc::new(AtomicUsize::new(0));
+        let drop_counter = drop_attempts.clone();
+        let drop_handle = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = drop_listener.accept().await else {
+                    break;
+                };
+                drop_counter.fetch_add(1, Ordering::SeqCst);
+                drop(socket);
+            }
+        });
+
+        let cache = ProxyClientCache::new();
+        let workspace = Config::default();
+        let drop_proxy_url = format!("http://{drop_addr}");
+        let drop_policy = AccountNetworkPolicy {
+            mode: EgressMode::DedicatedProxy {
+                proxy_url: drop_proxy_url.clone(),
+            },
+            strict_egress_lock: true,
+            ip_probe_url: None,
+        };
+        let drop_client = cache.client_for(&drop_policy, &workspace, false).unwrap();
+        let drop_err = cache
+            .verify_egress_canary_fresh(
+                &drop_policy,
+                &drop_client,
+                "cat-relay-check",
+                "https://www.cloudflare.com/cdn-cgi/trace",
+                Some(drop_proxy_url.as_str()),
+                None,
+                Some("http://canary.fixture.invalid/cdn-cgi/trace"),
+            )
+            .await
+            .expect_err("persistent drop must fail closed after single retry");
+        assert_eq!(drop_attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(drop_err, "出口 IP 检测失败：出口连接中途断开，请稍后重试");
+        assert!(!drop_err.contains("error sending request for url"));
+        drop_handle.abort();
+
+        // 3. Connection refused on dead local proxy port -> concise Chinese proxy port diagnostic.
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+        let dead_proxy_url = format!("http://{dead_addr}");
+        let dead_policy = AccountNetworkPolicy {
+            mode: EgressMode::DedicatedProxy {
+                proxy_url: dead_proxy_url.clone(),
+            },
+            strict_egress_lock: true,
+            ip_probe_url: None,
+        };
+        let dead_client = cache.client_for(&dead_policy, &workspace, false).unwrap();
+        let refused_err = cache
+            .verify_egress_canary_fresh(
+                &dead_policy,
+                &dead_client,
+                "cat-relay-check",
+                "https://www.cloudflare.com/cdn-cgi/trace",
+                Some(dead_proxy_url.as_str()),
+                None,
+                Some("http://canary.fixture.invalid/cdn-cgi/trace"),
+            )
+            .await
+            .expect_err("dead local proxy must fail closed");
+        assert_eq!(refused_err, "出口 IP 检测失败：无法连接本机代理端口，请稍后重试");
+        assert!(!refused_err.contains("error sending request for url"));
+        assert!(!refused_err.contains(&dead_addr.to_string()));
     }
 }

@@ -103,6 +103,7 @@ interface TabEntry {
     id: string;
     session: TerminalSession;
     paneEl: HTMLDivElement;
+    paneInnerEl: HTMLDivElement;
     term: XtermTerminal | null;
     fitAddon: XtermFitAddon | null;
     ws: WebSocket | null;
@@ -148,7 +149,6 @@ function initTerminal(): void {
     const newShellBtn = byId<HTMLButtonElement>('term-new-shell');
     const infoBarEl = byId('term-infobar');
     const infoCwdEl = byId('term-info-cwd');
-    const infoModelEl = byId('term-info-model');
     const infoProxyBadgeEl = byId('term-info-proxy-badge');
     const restartBtn = byId<HTMLButtonElement>('term-action-restart');
     const clearBtn = byId<HTMLButtonElement>('term-action-clear');
@@ -161,6 +161,14 @@ function initTerminal(): void {
 
     if (!rawStageEl) return;
     const stageEl: HTMLElement = rawStageEl;
+
+    const STORAGE_EMBEDDED_PROXY_KEY = 'modelcat.launcher.embeddedProxy';
+    const TERM_FONT_FAMILY = '"JetBrains Mono", "SF Mono", Menlo, Monaco, "PingFang SC", monospace';
+    const TERM_FONT_SIZE = 13;
+    const TERM_LINE_HEIGHT = 1.28;
+    const TERM_PANE_PAD_X = 32;
+    const TERM_PANE_PAD_Y = 20;
+    const TERM_CHROME_HEIGHT = 64;
 
     let api: SellerTerminalApiClient | null = null;
     let notify: NotifyFn = () => {};
@@ -365,19 +373,138 @@ function initTerminal(): void {
         return false;
     }
 
-    function fitTab(tab: TabEntry | null | undefined, sendResize = true): void {
-        if (!tab || tab.disposed || !tab.fitAddon || !tab.term || !tab.paneEl) return;
+    function readEmbeddedProxyPref(): boolean {
+        try {
+            const raw = (localStorage.getItem(STORAGE_EMBEDDED_PROXY_KEY) || '').trim().toLowerCase();
+            if (raw === 'false' || raw === '0') return false;
+            return true;
+        } catch {
+            return true;
+        }
+    }
+
+    function isProxyUnavailableError(err: unknown): boolean {
+        const info = asApiError(err);
+        return info.code === 'proxy_unavailable' || Boolean(info.egress_reason);
+    }
+
+    function estimateCharCell(): { width: number; height: number } {
+        const fallback = { width: 7.8, height: Math.ceil(TERM_FONT_SIZE * TERM_LINE_HEIGHT) };
+        try {
+            const canvas = document.createElement('canvas');
+            const ctx = canvas.getContext('2d');
+            if (!ctx) return fallback;
+            ctx.font = `${TERM_FONT_SIZE}px ${TERM_FONT_FAMILY}`;
+            const measured = ctx.measureText('MMMMMMMMMM').width / 10;
+            const width = measured > 4 && measured < 20 ? measured : fallback.width;
+            return { width, height: fallback.height };
+        } catch {
+            return fallback;
+        }
+    }
+
+    function estimateSize(): { cols: number; rows: number } {
+        const active = activeSessionId ? tabs.get(activeSessionId) : null;
+        if (
+            active
+            && !active.disposed
+            && active.term
+            && active.paneEl.offsetWidth >= 40
+            && active.paneEl.offsetHeight >= 40
+        ) {
+            const proposed = active.fitAddon?.proposeDimensions();
+            if (
+                proposed
+                && Number.isFinite(proposed.cols)
+                && Number.isFinite(proposed.rows)
+                && proposed.cols >= 20
+                && proposed.rows >= 8
+            ) {
+                return {
+                    cols: Math.max(20, Math.min(300, Math.floor(proposed.cols))),
+                    rows: Math.max(8, Math.min(120, Math.floor(proposed.rows))),
+                };
+            }
+            if (active.term.cols >= 20 && active.term.rows >= 8) {
+                return { cols: active.term.cols, rows: active.term.rows };
+            }
+        }
+
+        let stageW = stageEl.clientWidth;
+        let stageH = stageEl.clientHeight;
+        if (stageW < 40 || stageH < 40) {
+            const mainEl = root?.closest<HTMLElement>('.workspace-main') || null;
+            const mainWidth = mainEl?.clientWidth || window.innerWidth || 1000;
+            stageW = Math.max(320, mainWidth);
+            stageH = Math.max(240, (window.innerHeight || 720) - TERM_CHROME_HEIGHT);
+        }
+
+        const innerW = Math.max(160, stageW - TERM_PANE_PAD_X);
+        const innerH = Math.max(120, stageH - TERM_PANE_PAD_Y);
+        const cell = estimateCharCell();
+        const cols = Math.max(40, Math.min(300, Math.floor(innerW / cell.width)));
+        const rows = Math.max(12, Math.min(120, Math.floor(innerH / cell.height)));
+        return { cols, rows };
+    }
+
+    function fitTab(tab: TabEntry | null | undefined, sendResize = true, forceResize = false): void {
+        if (!tab || tab.disposed || !tab.fitAddon || !tab.term || !tab.paneEl || !tab.paneInnerEl) return;
         if (!isPageVisible || tab.id !== activeSessionId) return;
         if (tab.paneEl.offsetWidth < 40 || tab.paneEl.offsetHeight < 40) return;
         try {
-            tab.fitAddon.fit();
-            const cols = tab.term.cols;
-            const rows = tab.term.rows;
-            if (sendResize && cols > 0 && rows > 0 && (cols !== tab.lastCols || rows !== tab.lastRows)) {
-                tab.lastCols = cols;
-                tab.lastRows = rows;
-                if (!sendWsJson(tab, { type: 'resize', cols, rows }) && api) {
-                    void api(`/api/terminal/sessions/${encodeURIComponent(tab.id)}/resize`, { cols, rows }).catch(() => {});
+            const proposed = tab.fitAddon.proposeDimensions();
+            if (!proposed || !Number.isFinite(proposed.cols) || !Number.isFinite(proposed.rows)) return;
+            let cols = Math.max(2, Math.floor(proposed.cols));
+            const rows = Math.max(1, Math.floor(proposed.rows));
+
+            const innerRect = tab.paneInnerEl.getBoundingClientRect();
+            const screenEl = tab.paneInnerEl.querySelector<HTMLElement>('.xterm-screen');
+            // Reserve 4px inside .term-pane-inner so xterm DOM renderer's subpixel
+            // letter-spacing drift at wide widths never clips the rightmost glyph.
+            const rightSafetyPx = 4;
+            if (screenEl && innerRect.width > rightSafetyPx && tab.term.cols > 0) {
+                const currentScreenWidth = screenEl.getBoundingClientRect().width;
+                if (currentScreenWidth > 0) {
+                    const exactCellWidth = currentScreenWidth / tab.term.cols;
+                    const maxFitCols = Math.max(2, Math.floor((innerRect.width - rightSafetyPx) / exactCellWidth));
+                    if (cols > maxFitCols) cols = maxFitCols;
+                }
+            }
+
+            if (tab.term.cols !== cols || tab.term.rows !== rows) {
+                tab.term.resize(cols, rows);
+            }
+
+            if (screenEl && innerRect.width > rightSafetyPx) {
+                for (let guard = 0; guard < 4 && cols > 2; guard++) {
+                    const screenRect = screenEl.getBoundingClientRect();
+                    if (screenRect.width <= 0 || screenRect.right <= innerRect.right - rightSafetyPx) {
+                        break;
+                    }
+                    cols -= 1;
+                    tab.term.resize(cols, rows);
+                }
+            }
+
+            const finalCols = tab.term.cols;
+            const finalRows = tab.term.rows;
+            const sizeChanged = finalCols !== tab.lastCols || finalRows !== tab.lastRows;
+            if (sendResize && finalCols > 0 && finalRows > 0 && (forceResize || sizeChanged)) {
+                if (sendWsJson(tab, { type: 'resize', cols: finalCols, rows: finalRows })) {
+                    tab.lastCols = finalCols;
+                    tab.lastRows = finalRows;
+                } else if (api) {
+                    tab.lastCols = finalCols;
+                    tab.lastRows = finalRows;
+                    void api(`/api/terminal/sessions/${encodeURIComponent(tab.id)}/resize`, {
+                        cols: finalCols,
+                        rows: finalRows,
+                    }).catch(() => {
+                        if (tab.lastCols === finalCols && tab.lastRows === finalRows) {
+                            tab.lastCols = 0;
+                            tab.lastRows = 0;
+                        }
+                    });
                 }
             }
         } catch {
@@ -441,9 +568,9 @@ function initTerminal(): void {
 
         const term: XtermTerminal | null = TerminalCtor
             ? new TerminalCtor({
-                fontFamily: '"JetBrains Mono", "SF Mono", Menlo, Monaco, "PingFang SC", monospace',
-                fontSize: 13,
-                lineHeight: 1.28,
+                fontFamily: TERM_FONT_FAMILY,
+                fontSize: TERM_FONT_SIZE,
+                lineHeight: TERM_LINE_HEIGHT,
                 cursorBlink: true,
                 scrollback: 5000,
                 macOptionIsMeta: false,
@@ -496,6 +623,7 @@ function initTerminal(): void {
             id: session.id,
             session: { ...session },
             paneEl,
+            paneInnerEl,
             term,
             fitAddon,
             ws: null,
@@ -681,7 +809,7 @@ function initTerminal(): void {
                 tab.hasConnectedOnce = true;
                 tab.disconnected = false;
                 tab.pendingInputOverflow = false;
-                if (statusBannerEl?.dataset.tone === 'error' && statusBannerEl.textContent?.includes('终端连接已中断')) {
+                if (!remoteMode && activeSessionId === tab.id && statusBannerEl?.dataset.tone === 'error') {
                     setBanner('');
                 }
                 // Only reset reconnectAttempts after the connection stays healthy for 4s.
@@ -694,7 +822,7 @@ function initTerminal(): void {
                 }, 4000);
                 flushPendingInput(tab);
                 if (isPageVisible && activeSessionId === tab.id) {
-                    fitTab(tab, true);
+                    fitTab(tab, true, true);
                 }
             });
 
@@ -727,7 +855,13 @@ function initTerminal(): void {
                     } else if (msg?.type === 'ready' && msg.session) {
                         tab.session = { ...tab.session, ...msg.session };
                         renderTabBar();
-                        if (activeSessionId === tab.id) renderInfoBar();
+                        if (activeSessionId === tab.id) {
+                            renderInfoBar();
+                            if (isPageVisible) {
+                                fitTab(tab, true, true);
+                                requestAnimationFrame(() => fitTab(tab, true));
+                            }
+                        }
                     } else if (msg?.type === 'exit') {
                         tab.session.status = 'exited';
                         tab.session.exit_code = msg.code ?? null;
@@ -735,7 +869,11 @@ function initTerminal(): void {
                         renderTabBar();
                         if (activeSessionId === tab.id) renderInfoBar();
                     } else if (msg?.type === 'error' && msg.message) {
-                        setBanner(String(msg.message), 'error');
+                        if (tab.disposed || activeSessionId !== tab.id) return;
+                        const text = String(msg.message).trim();
+                        if (!text) return;
+                        if (tab.session.status === 'exited' && text === '终端会话已关闭') return;
+                        setBanner(text, 'error');
                     }
                 }
             });
@@ -750,7 +888,9 @@ function initTerminal(): void {
         } catch (err: unknown) {
             const errInfo = asApiError(err);
             if (!tab.disposed && !tab.suspended && errInfo.status !== 404 && errInfo.status !== 403) {
-                setBanner('终端连接失败，正在重试：' + errorMessage(err), 'error');
+                if (!remoteMode && activeSessionId === tab.id) {
+                    setBanner('终端连接失败，正在重试：' + errorMessage(err), 'error');
+                }
                 scheduleReconnect(tab);
             }
         } finally {
@@ -802,17 +942,22 @@ function initTerminal(): void {
 
         const active = activeSessionId ? tabs.get(activeSessionId) : null;
         syncTabStreams();
-        if (active && isPageVisible) {
-            if (active.disconnected) {
+        if (active) {
+            if (active.disconnected && isPageVisible) {
                 showReconnectBanner(active);
-            } else if (statusBannerEl?.dataset.tone === 'error' && statusBannerEl.textContent?.includes('终端连接已中断')) {
+            } else if (!active.disconnected && !remoteMode && statusBannerEl?.dataset.tone === 'error') {
                 setBanner('');
             }
-            requestAnimationFrame(() => {
-                scrollActiveTabIntoView();
-                fitTab(active, true);
-                if (focusTerm) active.term?.focus();
-            });
+            if (isPageVisible) {
+                requestAnimationFrame(() => {
+                    scrollActiveTabIntoView();
+                    fitTab(active, true);
+                    if (focusTerm) active.term?.focus();
+                    requestAnimationFrame(() => fitTab(active, true));
+                });
+            }
+        } else if (!remoteMode && statusBannerEl?.dataset.tone === 'error') {
+            setBanner('');
         }
     }
 
@@ -953,31 +1098,6 @@ function initTerminal(): void {
         }
     }
 
-    function formatTerminalModelLabel(modelId: string | null | undefined): string {
-        const raw = String(modelId || '').trim();
-        if (!raw) return '';
-        if (raw.startsWith('my/')) return raw.slice(3) || raw;
-        if (raw.startsWith('pool/')) return raw.slice(5) || raw;
-        if (raw.startsWith('pin/')) {
-            const rest = raw.slice(4);
-            const slash = rest.indexOf('/');
-            return (slash > 0 && rest.slice(slash + 1)) ? rest.slice(slash + 1) : raw;
-        }
-        if (raw.startsWith('cat/')) {
-            const rest = raw.slice(4);
-            const slash = rest.indexOf('/');
-            if (slash > 0) {
-                const afterSlug = rest.slice(slash + 1);
-                if (afterSlug.startsWith('my/') && afterSlug.length > 3) {
-                    return afterSlug.slice(3);
-                }
-                return afterSlug || raw;
-            }
-            return rest || raw;
-        }
-        return raw;
-    }
-
     function renderInfoBar(): void {
         const tab = activeSessionId ? tabs.get(activeSessionId) : null;
         if (!tab) return;
@@ -987,17 +1107,6 @@ function initTerminal(): void {
             infoCwdEl.textContent = s.cwd || '—';
             infoCwdEl.title = s.cwd || '';
         }
-        if (infoModelEl) {
-            if (s.model_id) {
-                infoModelEl.textContent = formatTerminalModelLabel(s.model_id);
-                infoModelEl.title = s.model_id;
-                infoModelEl.hidden = false;
-            } else {
-                infoModelEl.textContent = '';
-                infoModelEl.title = '';
-                infoModelEl.hidden = true;
-            }
-        }
         if (infoProxyBadgeEl) {
             if (s.proxy_enabled) {
                 const tier = String(s.proxy_tier || '').toLowerCase();
@@ -1006,10 +1115,10 @@ function initTerminal(): void {
                 infoProxyBadgeEl.textContent = `固定出口${region}${tierLabel ? ' ' + tierLabel : ''}`;
                 infoProxyBadgeEl.dataset.mode = 'proxy';
                 infoProxyBadgeEl.title = tier === 'dedicated'
-                    ? '终端代理已开启，独享出口支持全局'
+                    ? '终端代理已开启，AI 与研发白名单域名走独享专属固定出口，其余流量本机直连'
                     : (tier === 'shared'
-                        ? '终端代理已开启，共享出口仅放行 AI 域名'
-                        : '终端代理已开启，共享出口仅放行 AI 域名 / 独享支持全局');
+                        ? '终端代理已开启，AI 与研发白名单域名走共享固定出口，其余流量本机直连'
+                        : '终端代理已开启，AI 与研发白名单域名走固定出口，其余流量本机直连');
             } else {
                 infoProxyBadgeEl.textContent = '终端直连';
                 infoProxyBadgeEl.dataset.mode = 'direct';
@@ -1057,13 +1166,39 @@ function initTerminal(): void {
         try {
             const activeTab = activeSessionId ? tabs.get(activeSessionId) : null;
             const preferredCwd = activeTab?.session?.cwd || null;
-            const session = await api<TerminalSession>('/api/terminal/sessions', {
-                tool: 'shell',
-                cwd: preferredCwd,
-                proxy_enabled: false,
-                cols: 120,
-                rows: 36,
-            });
+            const initialSize = estimateSize();
+            let useProxy = false;
+            if (readEmbeddedProxyPref()) {
+                try {
+                    const proxyStatus = await api<TerminalProxyStatus>('/api/terminal/proxy-status');
+                    useProxy = Boolean(proxyStatus?.available);
+                } catch {
+                    useProxy = false;
+                }
+            }
+            let session: TerminalSession;
+            try {
+                session = await api<TerminalSession>('/api/terminal/sessions', {
+                    tool: 'shell',
+                    cwd: preferredCwd,
+                    proxy_enabled: useProxy,
+                    cols: initialSize.cols,
+                    rows: initialSize.rows,
+                });
+            } catch (err: unknown) {
+                if (useProxy && isProxyUnavailableError(err)) {
+                    session = await api<TerminalSession>('/api/terminal/sessions', {
+                        tool: 'shell',
+                        cwd: preferredCwd,
+                        proxy_enabled: false,
+                        cols: initialSize.cols,
+                        rows: initialSize.rows,
+                    });
+                    notify('固定出口暂不可用，已使用本机直连打开终端');
+                } else {
+                    throw err;
+                }
+            }
             attachSession(session);
         } catch (err: unknown) {
             const errInfo = asApiError(err);
@@ -1088,6 +1223,9 @@ function initTerminal(): void {
         tab.unread = false;
         tab.disconnected = false;
         tab.reconnectAttempts = 0;
+        if (!remoteMode && statusBannerEl?.dataset.tone === 'error') {
+            setBanner('');
+        }
         selectSession(termSession.id, true);
     }
 
@@ -1126,6 +1264,7 @@ function initTerminal(): void {
         if (restartBtn) restartBtn.disabled = true;
         setBanner('');
         try {
+            const fallbackSize = estimateSize();
             const created = await api<TerminalSession>('/api/terminal/sessions', {
                 tool: s.tool_kind,
                 cwd: s.cwd,
@@ -1133,8 +1272,8 @@ function initTerminal(): void {
                 cross_pool_auto: Boolean(s.cross_pool_auto),
                 pinned_canonical_id: s.pinned_canonical_id || null,
                 proxy_enabled: Boolean(s.proxy_enabled),
-                cols: tab.term?.cols || 120,
-                rows: tab.term?.rows || 36,
+                cols: tab.term?.cols || fallbackSize.cols,
+                rows: tab.term?.rows || fallbackSize.rows,
             });
             // Remove old session after replacement succeeds; keep old tab visible if deletion fails.
             let oldDeleted = true;
@@ -1181,6 +1320,17 @@ function initTerminal(): void {
     window.addEventListener('resize', () => {
         if (isPageVisible) scheduleFitActive();
     });
+    const fitActiveAfterFonts = (): void => {
+        if (!isPageVisible || !activeSessionId) return;
+        const active = tabs.get(activeSessionId);
+        if (active) {
+            requestAnimationFrame(() => fitTab(active, true));
+        }
+    };
+    if (document.fonts) {
+        void document.fonts.ready.then(fitActiveAfterFonts);
+        document.fonts.addEventListener?.('loadingdone', fitActiveAfterFonts);
+    }
 
     newShellBtn?.addEventListener('click', () => void createShellSession());
     emptyNewShellBtn?.addEventListener('click', () => void createShellSession());
@@ -1239,6 +1389,8 @@ function initTerminal(): void {
         if (emptyNewShellBtn) emptyNewShellBtn.disabled = remoteMode || creatingShell;
         if (remoteMode) {
             setBanner('内置终端仅在本机可用；远程工作区请从启动器复制命令在本机运行。', 'error');
+        } else if (statusBannerEl?.textContent?.includes('内置终端仅在本机可用')) {
+            setBanner('');
         }
     }
 
@@ -1260,6 +1412,7 @@ function initTerminal(): void {
             syncTabStreams();
         },
         attachSession,
+        estimateSize,
         applyTheme: applyThemeToAll,
         sync: syncSessionsFromServer,
         onShow(): void {
@@ -1270,7 +1423,13 @@ function initTerminal(): void {
             syncTabStreams();
             const currentTab = activeSessionId ? tabs.get(activeSessionId) : null;
             if (currentTab) {
-                requestAnimationFrame(() => fitTab(currentTab, true));
+                if (!currentTab.disconnected && statusBannerEl?.dataset.tone === 'error') {
+                    setBanner('');
+                }
+                requestAnimationFrame(() => {
+                    fitTab(currentTab, true, true);
+                    requestAnimationFrame(() => fitTab(currentTab, true));
+                });
             }
             void syncSessionsFromServer().then(() => {
                 if (activeSessionId) selectSession(activeSessionId, true);
@@ -1278,6 +1437,16 @@ function initTerminal(): void {
         },
         onHide(): void {
             isPageVisible = false;
+            const activeTab = activeSessionId ? tabs.get(activeSessionId) : null;
+            const activeEl = document.activeElement;
+            if (activeEl instanceof HTMLElement && root.contains(activeEl)) {
+                activeTab?.term?.blur?.();
+                if (document.activeElement instanceof HTMLElement && root.contains(document.activeElement)) {
+                    document.activeElement.blur();
+                }
+            } else {
+                activeTab?.term?.blur?.();
+            }
             syncPolling();
             syncTabStreams();
         },

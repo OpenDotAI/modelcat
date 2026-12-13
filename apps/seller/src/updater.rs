@@ -749,10 +749,17 @@ pub fn parse_scutil_proxy_output(output: &str) -> Option<String> {
     None
 }
 
+const MACOS_SYSTEM_PROXY_CACHE_TTL: Duration = Duration::from_secs(15);
+const MACOS_SYSTEM_PROXY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+static MACOS_SYSTEM_PROXY_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<Option<(std::time::Instant, Option<String>)>>,
+> = std::sync::OnceLock::new();
+
 #[cfg(target_os = "macos")]
-fn detect_macos_system_proxy() -> Option<String> {
+fn detect_macos_system_proxy_uncached() -> Option<String> {
     let output = std::process::Command::new("/usr/sbin/scutil")
         .arg("--proxy")
+        .stdin(std::process::Stdio::null())
         .output()
         .ok()?;
     if !output.status.success() {
@@ -763,8 +770,56 @@ fn detect_macos_system_proxy() -> Option<String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn detect_macos_system_proxy() -> Option<String> {
+fn detect_macos_system_proxy_uncached() -> Option<String> {
     None
+}
+
+fn detect_macos_system_proxy() -> Option<String> {
+    let cache = MACOS_SYSTEM_PROXY_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((checked_at, cached)) = guard.as_ref() {
+            if checked_at.elapsed() < MACOS_SYSTEM_PROXY_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+    let detected = detect_macos_system_proxy_uncached();
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some((std::time::Instant::now(), detected.clone()));
+    detected
+}
+
+async fn detect_macos_system_proxy_async() -> Option<String> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let cache = MACOS_SYSTEM_PROXY_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        {
+            let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((checked_at, cached)) = guard.as_ref() {
+                if checked_at.elapsed() < MACOS_SYSTEM_PROXY_CACHE_TTL {
+                    return cached.clone();
+                }
+            }
+        }
+        match tokio::time::timeout(
+            MACOS_SYSTEM_PROXY_PROBE_TIMEOUT,
+            tokio::task::spawn_blocking(detect_macos_system_proxy_uncached),
+        )
+        .await
+        {
+            Ok(Ok(detected)) => {
+                let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = Some((std::time::Instant::now(), detected.clone()));
+                detected
+            }
+            Ok(Err(_)) | Err(_) => None,
+        }
+    }
 }
 
 fn has_proxy_env_var() -> bool {
@@ -857,10 +912,35 @@ pub fn resolve_update_proxy(configured_proxy: Option<&str>) -> UpdateProxyDecisi
     )
 }
 
-fn build_http_client(
+async fn resolve_update_proxy_async(configured_proxy: Option<&str>) -> UpdateProxyDecision {
+    if has_proxy_env_var() {
+        return UpdateProxyDecision::EnvDefault;
+    }
+    let raw = configured_proxy.unwrap_or("");
+    let configured = raw.trim();
+    if configured.eq_ignore_ascii_case("off") {
+        return UpdateProxyDecision::Direct;
+    }
+    if !configured.is_empty() && !configured.eq_ignore_ascii_case("auto") {
+        if let Some(valid) = validate_explicit_proxy_url(raw) {
+            return UpdateProxyDecision::Explicit(valid);
+        }
+        tracing::warn!("ignoring invalid upstream_proxy value for updater");
+        return UpdateProxyDecision::Direct;
+    }
+    match detect_macos_system_proxy_async()
+        .await
+        .and_then(|s| validate_explicit_proxy_url(&s))
+    {
+        Some(url) => UpdateProxyDecision::Explicit(url),
+        None => UpdateProxyDecision::Direct,
+    }
+}
+
+fn build_http_client_with_decision(
     timeout: Duration,
     no_proxy: bool,
-    upstream_proxy: Option<&str>,
+    decision: UpdateProxyDecision,
 ) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -870,7 +950,7 @@ fn build_http_client(
     if no_proxy {
         builder = builder.no_proxy();
     } else {
-        match resolve_update_proxy(upstream_proxy) {
+        match decision {
             UpdateProxyDecision::EnvDefault => {}
             UpdateProxyDecision::Direct => {
                 builder = builder.no_proxy();
@@ -893,6 +973,33 @@ fn build_http_client(
     builder.build().context("无法初始化更新下载客户端")
 }
 
+#[cfg(test)]
+fn build_http_client(
+    timeout: Duration,
+    no_proxy: bool,
+    upstream_proxy: Option<&str>,
+) -> Result<reqwest::Client> {
+    let decision = if no_proxy {
+        UpdateProxyDecision::Direct
+    } else {
+        resolve_update_proxy(upstream_proxy)
+    };
+    build_http_client_with_decision(timeout, no_proxy, decision)
+}
+
+async fn build_http_client_async(
+    timeout: Duration,
+    no_proxy: bool,
+    upstream_proxy: Option<&str>,
+) -> Result<reqwest::Client> {
+    let decision = if no_proxy {
+        UpdateProxyDecision::Direct
+    } else {
+        resolve_update_proxy_async(upstream_proxy).await
+    };
+    build_http_client_with_decision(timeout, no_proxy, decision)
+}
+
 async fn get_following_allowed_redirects(
     initial_url: &str,
     allow_loopback: bool,
@@ -902,7 +1009,7 @@ async fn get_following_allowed_redirects(
 ) -> Result<reqwest::Response> {
     let mut current = validate_update_url(initial_url, allow_loopback)?;
     let use_no_proxy = allow_loopback && current.host_str().is_some_and(is_loopback_host);
-    let client = build_http_client(timeout, use_no_proxy, upstream_proxy)?;
+    let client = build_http_client_async(timeout, use_no_proxy, upstream_proxy).await?;
 
     for hop in 0..=MAX_REDIRECTS {
         let resp = client
@@ -2843,18 +2950,26 @@ mod tests {
     }
 
     #[test]
-    fn python_sign_release_roundtrip_verifies_in_rust() {
+    fn ts_sign_release_roundtrip_verifies_in_rust() {
         let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../scripts/sign-release.py");
+            .join("../../scripts/sign-release.ts");
         if !script.is_file() {
-            panic!("missing scripts/sign-release.py at {}", script.display());
+            panic!("missing scripts/sign-release.ts at {}", script.display());
         }
+        let node_bin = std::env::var_os("PATH")
+            .and_then(|paths| {
+                std::env::split_paths(&paths)
+                    .map(|dir| dir.join("node"))
+                    .find(|candidate| candidate.is_file())
+            })
+            .unwrap_or_else(|| PathBuf::from("node"));
+
         let seed = [99u8; 32];
         let sk = SigningKey::from_bytes(&seed);
         let seed_b64 = B64.encode(seed);
         let pk_b64 = B64.encode(sk.verifying_key().to_bytes());
 
-        let root = std::env::temp_dir().join(format!("modelcat-py-sign-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("modelcat-ts-sign-{}", uuid::Uuid::new_v4()));
         let rel = root.join("release");
         fs::create_dir_all(&rel).unwrap();
         let _cleanup = CleanupDir(root.clone());
@@ -2864,7 +2979,7 @@ mod tests {
         let notes_file = root.join("notes.md");
         fs::write(&notes_file, "# ModelCat 0.2.0-build.9\n\n- 新增统一自动更新功能\n").unwrap();
 
-        let output = std::process::Command::new("python3")
+        let output = std::process::Command::new(&node_bin)
             .arg(&script)
             .args([
                 "--release-dir",
@@ -2878,10 +2993,10 @@ mod tests {
             ])
             .env("MODELCAT_UPDATE_SIGNING_KEY", &seed_b64)
             .output()
-            .expect("failed to execute sign-release.py");
+            .expect("failed to execute sign-release.ts");
         assert!(
             output.status.success(),
-            "sign-release.py failed: stdout={} stderr={}",
+            "sign-release.ts failed: stdout={} stderr={}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
@@ -2906,7 +3021,7 @@ mod tests {
         }
 
         // Verify --require-targets fails closed when a required platform archive is missing
-        let missing_req = std::process::Command::new("python3")
+        let missing_req = std::process::Command::new(&node_bin)
             .arg(&script)
             .args([
                 "--release-dir",
@@ -2920,14 +3035,14 @@ mod tests {
             ])
             .env("MODELCAT_UPDATE_SIGNING_KEY", &seed_b64)
             .output()
-            .expect("failed to execute sign-release.py");
+            .expect("failed to execute sign-release.ts");
         assert!(
             !missing_req.status.success(),
-            "sign-release.py must fail when --require-targets has missing archive"
+            "sign-release.ts must fail when --require-targets has missing archive"
         );
 
-        // Verify macOS OpenSSL discovery works even when /usr/bin precedes Homebrew in PATH
-        let path_order_test = std::process::Command::new("python3")
+        // Verify signing works via built-in node:crypto with /usr/bin-only PATH (no external OpenSSL CLI needed)
+        let path_order_test = std::process::Command::new(&node_bin)
             .arg(&script)
             .args([
                 "--release-dir",
@@ -2942,10 +3057,10 @@ mod tests {
             .env("MODELCAT_UPDATE_SIGNING_KEY", &seed_b64)
             .env("PATH", "/usr/bin:/bin")
             .output()
-            .expect("failed to execute sign-release.py with /usr/bin-first PATH");
+            .expect("failed to execute sign-release.ts with /usr/bin-only PATH");
         assert!(
             path_order_test.status.success(),
-            "sign-release.py should discover OpenSSL 3 even with /usr/bin-first PATH: stderr={}",
+            "sign-release.ts should sign natively with /usr/bin-only PATH: stderr={}",
             String::from_utf8_lossy(&path_order_test.stderr)
         );
     }
