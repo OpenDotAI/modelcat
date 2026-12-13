@@ -545,12 +545,12 @@ button.destructive { color: var(--danger); }
     height: 100%;
     border: 0;
     visibility: hidden;
+    background-color: var(--canvas);
 }
 .desktop[data-guest-visible] .desktop-stage { overflow: hidden; }
 .desktop[data-guest-visible] #workspace-frame { visibility: visible; }
-.desktop-stage > iframe { isolation: isolate; }
 html:has(> .workspace.embedded) { overscroll-behavior-y: none; }
-.workspace.embedded, .embedded > .workspace-main, #workspace-frame { background-color: var(--canvas); }
+html:has(> .workspace.embedded), .workspace.embedded, .embedded > .workspace-main, #workspace-frame { background-color: var(--canvas); }
 .workspace.embedded { display: block; }
 .embedded > .workspace-main { min-height: 100vh; padding: 22px 24px 32px; }
 .embedded .sidebar { display: none; }

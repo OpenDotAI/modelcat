@@ -932,9 +932,9 @@ fn desktop_appearance(window: tauri::WebviewWindow, mode: Option<Appearance>) ->
 
 fn canvas_color(theme: Theme) -> Color {
     if theme == Theme::Dark {
-        Color(25, 35, 46, 255)
+        Color(25, 26, 27, 255)
     } else {
-        Color(245, 246, 247, 255)
+        Color(250, 248, 245, 255)
     }
 }
 

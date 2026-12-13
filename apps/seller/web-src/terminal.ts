@@ -1437,6 +1437,16 @@ function initTerminal(): void {
         },
         onHide(): void {
             isPageVisible = false;
+            const activeTab = activeSessionId ? tabs.get(activeSessionId) : null;
+            const activeEl = document.activeElement;
+            if (activeEl instanceof HTMLElement && root.contains(activeEl)) {
+                activeTab?.term?.blur?.();
+                if (document.activeElement instanceof HTMLElement && root.contains(document.activeElement)) {
+                    document.activeElement.blur();
+                }
+            } else {
+                activeTab?.term?.blur?.();
+            }
             syncPolling();
             syncTabStreams();
         },

@@ -4908,6 +4908,8 @@ function guestOrigin() {
     return { page: currentPage, scroll: window.scrollY, triggerId: trigger?.id, node: trigger?.dataset.node };
 }
 
+let terminalLeaveRepaintSeq = 0;
+
 function showPage(tab, focus = false, fromHost = false, traceReturn = false) {
     tab = navigation.resolvePageId ? navigation.resolvePageId(tab, 'overview') : (navigation.pageFor(tab)?.id || 'overview');
     document.body.dataset.activePage = tab;
@@ -4916,10 +4918,18 @@ function showPage(tab, focus = false, fromHost = false, traceReturn = false) {
         return;
     }
     const origin = guestOrigin();
+    const prevPage = currentPage;
     if (currentPage === 'models') maskLocalKey();
     if (currentPage === 'models') window.modelcatConnections?.onHide?.();
     if (currentPage === 'local') window.modelcatLauncher?.onHide?.();
-    if (currentPage === 'terminal') window.modelcatTerminal?.onHide?.();
+    if (currentPage === 'terminal') {
+        window.modelcatTerminal?.onHide?.();
+        const terminalRoot = $('#terminal-workspace');
+        const activeEl = document.activeElement;
+        if (terminalRoot && activeEl instanceof HTMLElement && terminalRoot.contains(activeEl)) {
+            activeEl.blur();
+        }
+    }
     if (currentPage === 'egress' && tab !== 'egress') {
         clearCatEgressProxyWarmupTimer();
         stopCatEgressPoll();
@@ -4955,6 +4965,26 @@ function showPage(tab, focus = false, fromHost = false, traceReturn = false) {
     }
     if (reportedReady && !fromHost) parent.postMessage({ type: 'page', page: tab, origin: traceReturn ? null : origin, traceReturn }, '*');
     window.scrollTo(0, 0);
+    const repaintSeq = ++terminalLeaveRepaintSeq;
+    const workspaceMain = document.querySelector('.workspace-main');
+    if (workspaceMain instanceof HTMLElement && workspaceMain.style.transform) {
+        workspaceMain.style.removeProperty('transform');
+    }
+    if (prevPage === 'terminal' && tab !== 'terminal') {
+        requestAnimationFrame(() => {
+            if (repaintSeq !== terminalLeaveRepaintSeq || currentPage !== tab) return;
+            const mainEl = document.querySelector('.workspace-main');
+            if (!(mainEl instanceof HTMLElement)) return;
+            void mainEl.offsetHeight;
+            window.scrollTo(0, 0);
+            mainEl.style.transform = 'translateZ(0)';
+            void mainEl.offsetHeight;
+            requestAnimationFrame(() => {
+                if (repaintSeq !== terminalLeaveRepaintSeq) return;
+                mainEl.style.removeProperty('transform');
+            });
+        });
+    }
     if (tab === 'overview') {
         void refreshTraffic();
         if (token) void refreshOverviewCatStatus(false);

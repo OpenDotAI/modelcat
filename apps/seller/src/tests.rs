@@ -12102,8 +12102,17 @@ fn return_bar_subview_isolation_and_guest_iframe_focus_invariants() {
         "openPage must guard host #page-title/#key focus behind !usesGuest(page)"
     );
 
-    // .desktop-stage > iframe must not carry user-select: none, and text inputs must explicitly allow selection
-    assert!(workspace_css.contains(".desktop-stage > iframe { isolation: isolate; }"));
+    // .desktop-stage > iframe must not carry user-select: none or isolation: isolate (triggers macOS WKWebView grey-wash compositing bug)
+    assert!(
+        !workspace_css.contains(".desktop-stage > iframe { isolation: isolate; }"),
+        ".desktop-stage > iframe must not set isolation: isolate"
+    );
+    assert!(
+        workspace_css.contains(
+            "html:has(> .workspace.embedded), .workspace.embedded, .embedded > .workspace-main, #workspace-frame { background-color: var(--canvas); }"
+        ),
+        "embedded html/workspace/iframe must share opaque --canvas background"
+    );
     assert!(
         !workspace_css.contains(".desktop-stage > iframe { -webkit-user-select:none"),
         ".desktop-stage > iframe must not set user-select: none"
@@ -12111,6 +12120,33 @@ fn return_bar_subview_isolation_and_guest_iframe_focus_invariants() {
     assert!(workspace_css.contains("input:not([type=\"checkbox\"], [type=\"radio\"]), textarea {"));
     assert!(workspace_css.contains("-webkit-user-select: text;"));
     assert!(workspace_css.contains("user-select: text;"));
+
+    // Synchronous dialog cleanup on tab switch and aligned native window canvas color
+    let dismiss_idx = connections_js
+        .find("dismissEditor() {")
+        .expect("connections.js must define dismissEditor()");
+    let dismiss_slice = &connections_js[dismiss_idx..(dismiss_idx + 600).min(connections_js.len())];
+    assert!(
+        dismiss_slice.contains("connectionPanel.dismiss()")
+            && dismiss_slice.contains("trialPanel.dismiss()")
+            && dismiss_slice.contains("clientConnectPanel.dismiss()")
+            && dismiss_slice.contains("remove-connection")
+            && !dismiss_slice.contains("connectionPanel.close(")
+            && !dismiss_slice.contains("trialPanel.close(")
+            && !dismiss_slice.contains("clientConnectPanel.close("),
+        "dismissEditor() must synchronously dismiss drawers and confirm dialogs: {dismiss_slice}"
+    );
+    let terminal_js = include_str!("../web/terminal.js");
+    assert!(
+        terminal_js.contains("activeTab?.term?.blur?.()"),
+        "terminal.js onHide() must blur active xterm terminal"
+    );
+    let desktop_rs = include_str!("desktop.rs");
+    assert!(
+        desktop_rs.contains("Color(250, 248, 245, 255)")
+            && desktop_rs.contains("Color(25, 26, 27, 255)"),
+        "desktop.rs canvas_color must match CSS --canvas light (#faf8f5) and dark (#191a1b)"
+    );
 
     // Drawer inputs must use focusDrawerField with RAF settlement and reclaim frame focus on pointerdown
     assert!(connections_js.contains("function focusDrawerField("));

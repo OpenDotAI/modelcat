@@ -1318,6 +1318,9 @@ async function openPage(
     }
     savePage();
     if (usesGuest(page) && guestReady) {
+        if (guest && document.body.hasAttribute('data-guest-visible')) {
+            guest.inert = false;
+        }
         renderNavigation();
         const serializableRestore = restoreOrigin
             ? {

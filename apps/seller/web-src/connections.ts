@@ -6516,9 +6516,15 @@ declare const inDesktop: boolean | undefined;
       closeClientConnectPicker(false);
       maskClientConnectKey();
       collapseComposer();
-      if (wizard.open) void connectionPanel.close(false);
-      if (trialDrawer.open) void trialPanel.close(false);
-      if (clientConnectDrawer.open) void clientConnectPanel.close(false);
+      const removeDialog = byId<HTMLDialogElement>('remove-connection');
+      if (removeDialog?.open) {
+        removeDialog.returnValue = '';
+        removeDialog.close('');
+      }
+      if (editor.open) editor.close();
+      if (wizard.open) connectionPanel.dismiss();
+      if (trialDrawer.open) trialPanel.dismiss();
+      if (clientConnectDrawer.open) clientConnectPanel.dismiss();
     },
     sync(
       items: ConnectionItem[],
