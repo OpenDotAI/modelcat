@@ -4534,6 +4534,16 @@ input, textarea { caret-color: var(--input-focus); }
     color: var(--signal);
     border-color: color-mix(in srgb, var(--signal) 45%, var(--border));
 }
+.launcher-action-hint {
+    margin-inline-start: 4px;
+    font-size: .82rem;
+    line-height: 1.35;
+    color: var(--muted);
+    overflow-wrap: anywhere;
+}
+.launcher-cta-primary-group:has(.launcher-status:not(:empty)) .launcher-action-hint {
+    display: none;
+}
 .launcher-status { font-size: .86rem; color: var(--muted); overflow-wrap: anywhere; }
 .launcher-status[data-state="ok"] { color: var(--signal); }
 .launcher-status[data-state="error"] { color: var(--danger); }
@@ -4548,116 +4558,6 @@ input, textarea { caret-color: var(--input-focus); }
     display: none;
 }
 
-.launcher-readiness {
-    display: flex;
-    align-items: center;
-    gap: .35rem;
-    padding: .42rem .58rem;
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    background: var(--canvas);
-    min-inline-size: 0;
-}
-.readiness-node {
-    display: inline-flex;
-    align-items: center;
-    gap: .4rem;
-    min-height: 1.95rem;
-    max-inline-size: 100%;
-    min-inline-size: 0;
-    padding: .22rem .62rem;
-    border-radius: 999px;
-    border: 1px solid var(--border);
-    background: var(--surface);
-    color: var(--ink);
-    font-size: .8rem;
-    line-height: 1.2;
-    cursor: pointer;
-    transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
-}
-.readiness-node:hover {
-    background: var(--hover);
-    border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
-}
-.readiness-node[data-state="ready"] {
-    border-color: color-mix(in srgb, var(--signal) 34%, var(--border));
-    background: color-mix(in srgb, var(--signal) 7%, var(--surface));
-}
-.readiness-node[data-state="warn"] {
-    border-color: color-mix(in srgb, var(--pending) 44%, var(--border));
-    background: color-mix(in srgb, var(--pending) 7%, var(--surface));
-}
-.readiness-node[data-state="error"] {
-    border-color: color-mix(in srgb, var(--danger) 48%, var(--border));
-    background: color-mix(in srgb, var(--danger) 8%, var(--surface));
-}
-.readiness-dot {
-    position: relative;
-    flex: none;
-    display: inline-grid;
-    place-items: center;
-    width: 14px;
-    height: 14px;
-    border-radius: 50%;
-}
-.readiness-node[data-state="todo"] .readiness-dot {
-    width: 8px;
-    height: 8px;
-    margin-inline: 2px;
-    border: 1.5px solid color-mix(in srgb, var(--muted) 72%, transparent);
-    background: transparent;
-}
-.readiness-node[data-state="warn"] .readiness-dot {
-    width: 8px;
-    height: 8px;
-    margin-inline: 2px;
-    background: var(--pending);
-}
-.readiness-node[data-state="error"] .readiness-dot {
-    width: 8px;
-    height: 8px;
-    margin-inline: 2px;
-    background: var(--danger);
-}
-.readiness-node[data-state="ready"] .readiness-dot {
-    background: color-mix(in srgb, var(--signal) 18%, transparent);
-}
-.readiness-node[data-state="ready"] .readiness-dot::after {
-    content: "";
-    width: 6px;
-    height: 3.5px;
-    border-left: 1.7px solid var(--signal);
-    border-bottom: 1.7px solid var(--signal);
-    transform: translateY(-0.6px) rotate(-45deg);
-}
-.readiness-label {
-    flex: none;
-    color: var(--muted);
-    font-weight: 500;
-}
-.readiness-value {
-    min-inline-size: 0;
-    max-inline-size: 11rem;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    font-weight: 600;
-    color: var(--ink);
-}
-.readiness-node[data-state="ready"] .readiness-value { color: var(--signal); }
-.readiness-node[data-state="warn"] .readiness-value { color: var(--pending); }
-.readiness-node[data-state="error"] .readiness-value { color: var(--danger); }
-.readiness-node[data-state="todo"] .readiness-value { color: var(--muted); font-weight: 540; }
-
-.readiness-connector {
-    flex: 1 1 1rem;
-    min-inline-size: .75rem;
-    height: 1px;
-    background: var(--border);
-}
-.readiness-connector[data-done="true"] {
-    background: color-mix(in srgb, var(--signal) 42%, var(--border));
-}
 .launcher-readiness-error {
     margin: 0;
     padding-inline: .2rem;
@@ -4665,10 +4565,6 @@ input, textarea { caret-color: var(--input-focus); }
     line-height: 1.45;
     color: var(--danger);
     overflow-wrap: anywhere;
-}
-@media (max-width: 680px) {
-    .launcher-readiness { flex-wrap: wrap; gap: .4rem; }
-    .readiness-connector { display: none; }
 }
 
 .launcher-cmd-strip {

@@ -1150,30 +1150,12 @@ window.modelcatApiUrl = (path) => {
             <div class="launcher-cta-primary-group">
                 <button type="button" class="primary launcher-launch-btn" id="launcher-launch-btn" data-icon="play" disabled>启动 Antigravity</button>
                 <button type="button" class="quiet-button launcher-copy-btn" id="launcher-copy-btn" data-icon="copy" disabled>复制命令</button>
+                <span id="launcher-action-hint" class="launcher-action-hint" hidden></span>
                 <span id="launcher-status" class="launcher-status" role="status"></span>
             </div>
         </div>
 
         <div class="launcher-footer">
-            <div id="launcher-readiness" class="launcher-readiness" aria-label="启动就绪检查" hidden>
-                <button type="button" class="readiness-node" id="readiness-account" data-state="todo">
-                    <span class="readiness-dot" aria-hidden="true"></span>
-                    <span class="readiness-label">模型来源</span>
-                    <span class="readiness-value" id="readiness-account-value">检查中</span>
-                </button>
-                <span class="readiness-connector" id="readiness-conn-1" aria-hidden="true"></span>
-                <button type="button" class="readiness-node" id="readiness-dir" data-state="todo">
-                    <span class="readiness-dot" aria-hidden="true"></span>
-                    <span class="readiness-label">项目目录</span>
-                    <span class="readiness-value" id="readiness-dir-value">选择目录</span>
-                </button>
-                <span class="readiness-connector" id="readiness-conn-2" aria-hidden="true"></span>
-                <button type="button" class="readiness-node" id="readiness-terminal" data-state="todo">
-                    <span class="readiness-dot" aria-hidden="true"></span>
-                    <span class="readiness-label">终端</span>
-                    <span class="readiness-value" id="readiness-terminal-value">检测中</span>
-                </button>
-            </div>
             <p id="launcher-readiness-error" class="launcher-readiness-error" role="alert" hidden></p>
 
             <div id="launcher-cmd-strip" class="launcher-cmd-strip" hidden>

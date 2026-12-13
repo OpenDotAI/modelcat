@@ -21,7 +21,6 @@ import {
 
 type ToolId = 'agy' | 'codex' | 'claude';
 type RouteKind = 'local' | 'pin' | 'cat_my' | 'cat_paid';
-type ReadinessState = 'ready' | 'todo' | 'warn' | 'error';
 
 interface SellerApiClient {
     <T = unknown>(path: string, body?: unknown, signal?: AbortSignal): Promise<T>;
@@ -361,16 +360,8 @@ function initLauncher(): void {
     const embeddedProxyBox = byId<HTMLLabelElement>('launcher-embedded-proxy-box');
     const embeddedProxyToggle = byId<HTMLInputElement>('launcher-embedded-proxy');
     const embeddedProxyBadge = byId('launcher-embedded-proxy-badge');
-    const readinessStrip = byId('launcher-readiness');
+    const actionHintEl = byId('launcher-action-hint');
     const readinessErrorEl = byId('launcher-readiness-error');
-    const readinessAccountBtn = byId<HTMLButtonElement>('readiness-account');
-    const readinessAccountValue = byId('readiness-account-value');
-    const readinessDirBtn = byId<HTMLButtonElement>('readiness-dir');
-    const readinessDirValue = byId('readiness-dir-value');
-    const readinessTerminalBtn = byId<HTMLButtonElement>('readiness-terminal');
-    const readinessTerminalValue = byId('readiness-terminal-value');
-    const readinessConn1 = byId('readiness-conn-1');
-    const readinessConn2 = byId('readiness-conn-2');
     const cmdStrip = byId('launcher-cmd-strip');
     const cmdBar = byId('launcher-cmd-bar');
     const rawPreviewCode = byId('launcher-preview-code');
@@ -507,7 +498,6 @@ function initLauncher(): void {
     let previewController: AbortController | null = null;
     let previewLoading = false;
     let previewError = '';
-    let previewErrorIsDir = false;
     let lastValidPlan = false;
     let lastPreviewPayloadKey = '';
     let inFlightPreviewPayloadKey = '';
@@ -1405,23 +1395,10 @@ function initLauncher(): void {
         return parts.join(' ');
     }
 
-    function isDirectoryPreviewError(error: unknown): boolean {
-        const err = asApiError(error);
-        if (!error || err.status === 404) return false;
-        const msg = String(err.message || error || '').toLowerCase();
-        return msg.includes('project_dir')
-            || msg.includes('not a directory')
-            || msg.includes('does not exist')
-            || msg.includes('no such file')
-            || msg.includes('目录')
-            || msg.includes('路径');
-    }
-
     function invalidatePlan(): void {
         lastValidPlan = false;
         lastPreviewPayloadKey = '';
         previewError = '';
-        previewErrorIsDir = false;
         updateActionButtons();
     }
 
@@ -1434,129 +1411,53 @@ function initLauncher(): void {
         }
     }
 
-    function setReadinessNode(
-        btn: HTMLButtonElement | null,
-        valueEl: HTMLElement | null,
-        state: ReadinessState,
-        valueText: string,
-        titleText: string
-    ): void {
-        if (!btn) return;
-        btn.dataset.state = state;
-        if (valueEl) valueEl.textContent = valueText;
-        btn.title = titleText || '';
-    }
-
-    function renderReadinessAndCommandBar(): void {
+    function renderActionHintAndCommandBar(): void {
         const remote = isRemoteTarget();
         const dir = projectDirInput.value.trim();
         const hasDir = Boolean(dir);
         const terminalReady = hasDetectedAvailableTerminal();
         const hasCommand = Boolean(previewCode.textContent?.trim());
-
         const allAuthFailed = isAllAuthFailed();
-
-        // Node 1: 模型来源
-        if (!latestSnapshot) {
-            setReadinessNode(readinessAccountBtn, readinessAccountValue, 'todo', '检查中', '正在读取模型来源');
-        } else if (allAuthFailed) {
-            setReadinessNode(
-                readinessAccountBtn,
-                readinessAccountValue,
-                'error',
-                '需要重新授权',
-                '所有已启用的 ' + toolLabel() + ' 来源均需重新授权，点击管理模型来源'
-            );
-        } else if (hasUsableAccount) {
-            let readyText = latestAccountStats.enabled + ' 个可用';
-            let readyTitle = '已启用 ' + latestAccountStats.enabled + ' 个 ' + toolLabel() + ' 模型来源，点击管理';
-            if (latestAccountStats.oauthCount === 0 && latestAccountStats.apiCount === 0 && latestAccountStats.catCount > 0) {
-                readyText = latestAccountStats.catSelfFreeCount > 0 ? 'CAT 私有可用' : 'CAT 平台可用';
-                readyTitle = '已就绪 CAT 平台 ' + toolLabel() + ' 模型，点击管理来源';
-            } else if (latestAccountStats.oauthCount === 0 && latestAccountStats.apiCount > 0 && latestAccountStats.catCount === 0) {
-                if (latestAccountStats.officialApiCount > 0 && latestAccountStats.customApiCount === 0) {
-                    readyText = latestAccountStats.officialApiCount > 1
-                        ? (latestAccountStats.officialApiCount + ' 个官方 API 可用')
-                        : '官方 API 已就绪';
-                } else if (latestAccountStats.customApiCount > 0 && latestAccountStats.officialApiCount === 0) {
-                    readyText = latestAccountStats.customApiCount > 1
-                        ? (latestAccountStats.customApiCount + ' 个自定义 API 可用')
-                        : '自定义 API 已就绪';
-                } else {
-                    readyText = latestAccountStats.apiCount + ' 个 API 可用';
-                }
-                readyTitle = '已启用 ' + latestAccountStats.apiCount + ' 个 ' + toolLabel() + ' API 来源，点击管理';
-            }
-            setReadinessNode(readinessAccountBtn, readinessAccountValue, 'ready', readyText, readyTitle);
-        } else if (hasAnyToolAccount) {
-            setReadinessNode(
-                readinessAccountBtn,
-                readinessAccountValue,
-                'warn',
-                '已停用',
-                '所有 ' + toolLabel() + ' 模型来源已停用或暂停，点击前往启用'
-            );
-        } else {
-            setReadinessNode(
-                readinessAccountBtn,
-                readinessAccountValue,
-                'warn',
-                '未配置',
-                '尚未配置 ' + toolLabel() + ' 模型来源，点击前往添加'
-            );
-        }
-
-        // Node 2: 项目目录
-        if (remote) {
-            setReadinessNode(
-                readinessDirBtn,
-                readinessDirValue,
-                'ready',
-                hasDir ? pathBasename(dir) : '可选目录',
-                hasDir ? dir : '远程模式目录可选，点击输入本机项目路径'
-            );
-        } else if (hasDir && lastValidPlan) {
-            setReadinessNode(readinessDirBtn, readinessDirValue, 'ready', pathBasename(dir), dir);
-        } else if (hasDir && previewLoading) {
-            setReadinessNode(readinessDirBtn, readinessDirValue, 'todo', '校验中…', dir);
-        } else if (hasDir && previewError) {
-            if (previewErrorIsDir) {
-                setReadinessNode(readinessDirBtn, readinessDirValue, 'error', '目录无效', previewError);
-            } else {
-                setReadinessNode(readinessDirBtn, readinessDirValue, 'warn', pathBasename(dir), previewError);
-            }
-        } else {
-            setReadinessNode(readinessDirBtn, readinessDirValue, 'todo', '选择目录', '点击选择或输入项目目录');
-        }
-
-        // Node 3: 终端
-        if (remote) {
-            setReadinessNode(readinessTerminalBtn, readinessTerminalValue, 'ready', '本机执行', '远程节点模式：复制命令后在本机终端运行');
-        } else if (terminalReady) {
-            const termName = terminalDisplayName();
-            setReadinessNode(readinessTerminalBtn, readinessTerminalValue, 'ready', termName, '当前终端：' + termName);
-        } else if (loadingTerminals && !terminalsLoaded) {
-            setReadinessNode(readinessTerminalBtn, readinessTerminalValue, 'todo', '检测中…', '正在检测本机终端');
-        } else {
-            setReadinessNode(readinessTerminalBtn, readinessTerminalValue, 'warn', '未检测到', terminalsError || '未检测到可用本机终端，点击刷新重试');
-        }
-
-        if (readinessConn1) readinessConn1.dataset.done = String(readinessAccountBtn?.dataset.state === 'ready');
-        if (readinessConn2) readinessConn2.dataset.done = String(readinessDirBtn?.dataset.state === 'ready');
-
         const accountReady = isAccountReady();
         const modelMissing = isModelSelectionMissing();
+        const cliMissing = !remote && isActiveCliMissing();
         const previewPending = previewLoading || previewTimer !== 0;
         const initialTerminalsPending = !terminalsLoaded && loadingTerminals;
         const readyForTerminalBar = remote
             ? (accountReady && !modelMissing && hasCommand)
             : (accountReady && !modelMissing && hasDir && lastValidPlan && terminalReady && hasCommand);
-        const hideReadiness = readyForTerminalBar
-            || (!remote && !latestSnapshot && !previewError)
-            || (!remote && initialTerminalsPending && !hasDir && accountReady && !modelMissing && !previewError)
-            || (!remote && previewPending && accountReady && !modelMissing && hasDir && terminalReady && !previewError);
 
-        if (readinessStrip) readinessStrip.hidden = hideReadiness;
+        let actionHint = '';
+        if (!remote && launchBtn.disabled && !launching && latestSnapshot) {
+            if (allAuthFailed) {
+                actionHint = '所有已启用模型来源均需重新授权';
+            } else if (!hasUsableAccount) {
+                if (emptyCta.hidden) {
+                    actionHint = '请先配置可用的 ' + toolLabel() + ' 模型来源';
+                }
+            } else if (modelMissing) {
+                actionHint = stalePaidFallback ? '原模型已离线，请重新选择' : '请先选择目标模型';
+            } else if (cliMissing) {
+                if (!cliMissingBox || cliMissingBox.hidden) {
+                    actionHint = '请先安装本机命令';
+                }
+            } else if (!terminalReady) {
+                if (!initialTerminalsPending) {
+                    actionHint = terminalsError || '未检测到可用终端';
+                }
+            } else if (!hasDir) {
+                if (!initialTerminalsPending) {
+                    actionHint = '请先选择项目目录';
+                }
+            } else if (!lastValidPlan && !previewPending && !previewError) {
+                actionHint = '请等待启动命令校验通过';
+            }
+        }
+
+        if (actionHintEl) {
+            actionHintEl.textContent = actionHint;
+            actionHintEl.hidden = !actionHint;
+        }
         if (cmdStrip) cmdStrip.hidden = !(remote && readyForTerminalBar);
         if (!readyForTerminalBar && cmdExpanded) setCmdExpanded(false);
         if (readinessErrorEl) {
@@ -1945,7 +1846,7 @@ function initLauncher(): void {
                     : (modelMissing ? modelMissingReason : ''));
         }
         updatePrimaryButtonLabel();
-        renderReadinessAndCommandBar();
+        renderActionHintAndCommandBar();
         emitQuickLaunchChange();
     }
 
@@ -2190,7 +2091,6 @@ function initLauncher(): void {
         previewLoading = false;
         inFlightPreviewPayloadKey = '';
         previewError = '';
-        previewErrorIsDir = false;
 
         if (isModelSelectionMissing()) {
             lastValidPlan = false;
@@ -2235,7 +2135,6 @@ function initLauncher(): void {
             previewLoading = false;
             inFlightPreviewPayloadKey = '';
             previewError = '';
-            previewErrorIsDir = false;
             lastValidPlan = true;
             lastPreviewPayloadKey = payloadKey;
             const nextCmd = plan.display_command || '';
@@ -2251,7 +2150,6 @@ function initLauncher(): void {
             lastValidPlan = false;
             lastPreviewPayloadKey = '';
             if (previewCode.textContent) previewCode.textContent = '';
-            previewErrorIsDir = isDirectoryPreviewError(error);
             previewError = err.status === 404
                 ? '当前节点尚未启用 ' + toolLabel() + ' 启动接口，请升级/重启节点后重试'
                 : '无法生成启动命令：' + errorMessage(error);
@@ -3862,34 +3760,6 @@ function initLauncher(): void {
     copyBtn.addEventListener('click', () => void copyShellCommand());
     inlineCopyBtn?.addEventListener('click', () => void copyShellCommand());
     expandBtn?.addEventListener('click', () => setCmdExpanded(!cmdExpanded));
-
-    readinessAccountBtn?.addEventListener('click', () => {
-        openModelConfig(!hasAnyToolAccount);
-    });
-    readinessDirBtn?.addEventListener('click', () => {
-        const canPick = canPickProjectDir() && !chooseDirBtn.hidden;
-        if (canPick) {
-            chooseDirBtn.click();
-        } else {
-            projectDirInput.focus();
-            projectDirInput.select();
-        }
-    });
-    readinessTerminalBtn?.addEventListener('click', () => {
-        if (isRemoteTarget()) {
-            copyBtn.focus();
-            return;
-        }
-        if (isActiveCliMissing()) {
-            setStatus(`本机未检测到 ${activeCliBin()} 命令，请先安装后点击重新检测`, 'error');
-            return;
-        }
-        if (!hasDetectedAvailableTerminal()) {
-            void loadTerminals(true);
-            return;
-        }
-        terminalSelect?.focus();
-    });
 
     const savedDir = readStorage(STORAGE_DIR_KEY);
     if (savedDir) projectDirInput.value = savedDir;

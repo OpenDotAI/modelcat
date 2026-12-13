@@ -10991,7 +10991,7 @@ fn smart_cross_pool_auto_routing_zero_surprise_billing_and_launcher() {
                 // Connection slug `"auto"` remains valid (backward compat for `/r/cat/auto/...`).
                 assert!(crate::connections::is_valid_cat_scope_slug("auto"));
 
-                // 10. Frontend launcher.js invariants (always-on /r/auto free switch, decluttered model header, anti-flash readiness guard).
+                // 10. Frontend launcher.js invariants (always-on /r/auto free switch, decluttered model header, no redundant readiness stepper).
                 let launcher_js = include_str!("../web/launcher.js");
                 assert!(launcher_js.contains("cross_pool_auto: isCrossPoolAutoEffective()"));
                 assert!(!launcher_js.contains("launcher-cross-pool-toggle"));
@@ -10999,17 +10999,20 @@ fn smart_cross_pool_auto_routing_zero_surprise_billing_and_launcher() {
                 assert!(!launcher_js.contains("会话内 /model 自由切"));
                 assert!(!launcher_js.contains("CAT 私有 $0 就绪"));
                 assert!(!launcher_js.contains("CAT 私有 · $0"));
+                assert!(!launcher_js.contains("CAT 私有可用"));
                 assert!(launcher_js.contains("preserveValid"));
-                assert!(launcher_js.contains("hideReadiness"));
+                assert!(launcher_js.contains("launcher-action-hint"));
                 assert!(launcher_js.contains("maybePrewarmLauncher"));
                 assert!(launcher_js.contains("launcherPrewarmed"));
                 assert!(launcher_js.contains("backgroundRefresh"));
                 assert!(launcher_js.contains("initialTerminalsPending"));
                 let index_html = include_str!("../web/index.html");
-                assert!(index_html.contains(
-                    r#"id="launcher-readiness" class="launcher-readiness" aria-label="启动就绪检查" hidden"#
-                ));
+                assert!(!index_html.contains(r#"id="launcher-readiness""#));
+                assert!(index_html.contains(r#"id="launcher-action-hint""#));
                 let workspace_css = include_str!("../web/workspace.css");
+                assert!(!workspace_css.contains(".launcher-readiness {"));
+                assert!(!workspace_css.contains(".readiness-node"));
+                assert!(workspace_css.contains(".launcher-action-hint"));
                 assert!(workspace_css.contains(".launcher-footer:not(:has(> :not([hidden])))"));
 
                 cat_srv.1.abort();
