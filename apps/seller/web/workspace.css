@@ -4706,6 +4706,9 @@ input, textarea { caret-color: var(--input-focus); }
     gap: .4rem;
     min-inline-size: 0;
 }
+.launcher-footer:not(:has(> :not([hidden]))) {
+    display: none;
+}
 
 .launcher-readiness {
     display: flex;

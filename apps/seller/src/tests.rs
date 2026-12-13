@@ -11001,6 +11001,16 @@ fn smart_cross_pool_auto_routing_zero_surprise_billing_and_launcher() {
                 assert!(!launcher_js.contains("CAT 私有 · $0"));
                 assert!(launcher_js.contains("preserveValid"));
                 assert!(launcher_js.contains("hideReadiness"));
+                assert!(launcher_js.contains("maybePrewarmLauncher"));
+                assert!(launcher_js.contains("launcherPrewarmed"));
+                assert!(launcher_js.contains("backgroundRefresh"));
+                assert!(launcher_js.contains("initialTerminalsPending"));
+                let index_html = include_str!("../web/index.html");
+                assert!(index_html.contains(
+                    r#"id="launcher-readiness" class="launcher-readiness" aria-label="启动就绪检查" hidden"#
+                ));
+                let workspace_css = include_str!("../web/workspace.css");
+                assert!(workspace_css.contains(".launcher-footer:not(:has(> :not([hidden])))"));
 
                 cat_srv.1.abort();
                 local_srv.1.abort();
