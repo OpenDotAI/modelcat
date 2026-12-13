@@ -505,7 +505,7 @@
           tab.hasConnectedOnce = true;
           tab.disconnected = false;
           tab.pendingInputOverflow = false;
-          if (statusBannerEl?.dataset.tone === "error" && statusBannerEl.textContent?.includes("终端连接已中断")) {
+          if (!remoteMode && activeSessionId === tab.id && statusBannerEl?.dataset.tone === "error") {
             setBanner("");
           }
           window.clearTimeout(tab.stableOpenTimer);
@@ -561,7 +561,11 @@
               renderTabBar();
               if (activeSessionId === tab.id) renderInfoBar();
             } else if (msg?.type === "error" && msg.message) {
-              setBanner(String(msg.message), "error");
+              if (tab.disposed || activeSessionId !== tab.id) return;
+              const text = String(msg.message).trim();
+              if (!text) return;
+              if (tab.session.status === "exited" && text === "终端会话已关闭") return;
+              setBanner(text, "error");
             }
           }
         });
@@ -575,7 +579,9 @@
       } catch (err) {
         const errInfo = asApiError(err);
         if (!tab.disposed && !tab.suspended && errInfo.status !== 404 && errInfo.status !== 403) {
-          setBanner("终端连接失败，正在重试：" + errorMessage(err), "error");
+          if (!remoteMode && activeSessionId === tab.id) {
+            setBanner("终端连接失败，正在重试：" + errorMessage(err), "error");
+          }
           scheduleReconnect(tab);
         }
       } finally {
@@ -627,17 +633,21 @@
       emitBadgeUpdate();
       const active = activeSessionId ? tabs.get(activeSessionId) : null;
       syncTabStreams();
-      if (active && isPageVisible) {
-        if (active.disconnected) {
+      if (active) {
+        if (active.disconnected && isPageVisible) {
           showReconnectBanner(active);
-        } else if (statusBannerEl?.dataset.tone === "error" && statusBannerEl.textContent?.includes("终端连接已中断")) {
+        } else if (!active.disconnected && !remoteMode && statusBannerEl?.dataset.tone === "error") {
           setBanner("");
         }
-        requestAnimationFrame(() => {
-          scrollActiveTabIntoView();
-          fitTab(active, true);
-          if (focusTerm) active.term?.focus();
-        });
+        if (isPageVisible) {
+          requestAnimationFrame(() => {
+            scrollActiveTabIntoView();
+            fitTab(active, true);
+            if (focusTerm) active.term?.focus();
+          });
+        }
+      } else if (!remoteMode && statusBannerEl?.dataset.tone === "error") {
+        setBanner("");
       }
     }
     function renderEmptyState() {
@@ -889,6 +899,9 @@ ${s.cwd || ""}`;
       tab.unread = false;
       tab.disconnected = false;
       tab.reconnectAttempts = 0;
+      if (!remoteMode && statusBannerEl?.dataset.tone === "error") {
+        setBanner("");
+      }
       selectSession(termSession.id, true);
     }
     async function closeSession(id) {
@@ -1027,6 +1040,8 @@ ${s.cwd || ""}`;
       if (emptyNewShellBtn) emptyNewShellBtn.disabled = remoteMode || creatingShell;
       if (remoteMode) {
         setBanner("内置终端仅在本机可用；远程工作区请从启动器复制命令在本机运行。", "error");
+      } else if (statusBannerEl?.textContent?.includes("内置终端仅在本机可用")) {
+        setBanner("");
       }
     }
     window.modelcatTerminal = {
@@ -1057,6 +1072,9 @@ ${s.cwd || ""}`;
         syncTabStreams();
         const currentTab = activeSessionId ? tabs.get(activeSessionId) : null;
         if (currentTab) {
+          if (!currentTab.disconnected && statusBannerEl?.dataset.tone === "error") {
+            setBanner("");
+          }
           requestAnimationFrame(() => fitTab(currentTab, true));
         }
         void syncSessionsFromServer().then(() => {
