@@ -12375,45 +12375,63 @@ fn overview_topology_is_simplified_and_free_of_middle_dots() {
     let visuals_js = include_str!("../web/visuals.js");
     let workspace_css = include_str!("../web/workspace.css");
 
-    // 1. Flagship 3-layer Bézier hardware stage: unified full-bleed Hero canvas + dock plate + wire shadows + symmetric cubic S-curves + uniform-width floating pills & coin badges
+    // 1. Symmetric 2 -> 1 -> 2 true data-flow topology (Left Ingress -> ModelCat Hub -> Right Egress) with matching inline wire badges
     assert!(
-        (visuals_js.contains("gateway: \"M309 102H432\"")
-            || visuals_js.contains("gateway: 'M309 102H432'"))
-            && (visuals_js.contains("agent: \"M108 37C170 37 170 86 231 86\"")
-                || visuals_js.contains("agent: 'M108 37C170 37 170 86 231 86'"))
-            && visuals_js.contains("mc-wire-online-left")
-            && visuals_js.contains("mc-wire-shadow-blur")
-            && visuals_js.contains("topology-dock-plate")
-            && visuals_js.contains("route-shadow")
-            && visuals_js.contains("route-port"),
-        "visuals.js must render 3-layer dock plate, wire cast shadows, symmetric cubic Bézier S-curves, gradient wire defs, and terminal ports"
+        (visuals_js.contains("agent: \"M134 48C199.5 48 199.5 84 265 84\"")
+            || visuals_js.contains("agent: 'M134 48C199.5 48 199.5 84 265 84'"))
+            && (visuals_js.contains("gateway: \"M134 148C199.5 148 199.5 112 265 112\"")
+                || visuals_js.contains("gateway: 'M134 148C199.5 148 199.5 112 265 112'"))
+            && (visuals_js.contains("cloud: \"M335 84C400.5 84 400.5 48 466 48\"")
+                || visuals_js.contains("cloud: 'M335 84C400.5 84 400.5 48 466 48'"))
+            && (visuals_js.contains("localModel: \"M335 112C400.5 112 400.5 148 466 148\"")
+                || visuals_js.contains("localModel: 'M335 112C400.5 112 400.5 148 466 148'"))
+            && visuals_js.contains("mc-wire-online-in")
+            && visuals_js.contains("mc-wire-online-out")
+            && visuals_js.contains("route-port")
+            && !visuals_js.contains("topology-dock-plate")
+            && !visuals_js.contains("mc-wire-shadow-blur"),
+        "visuals.js must render symmetric 2->1->2 left-to-right S-curves, directional wire gradients, and anchor ports without skeuomorphic dock plates or wire shadows"
     );
     assert!(
         visuals_js.contains("topology-pill")
-            && visuals_js.contains("topology-stage-grid")
-            && visuals_js.contains("topology-stage-halo")
-            && visuals_js.contains("topology-badge-dot")
-            && visuals_js.contains("topology-badge-label")
+            && visuals_js.contains("topology-wire-badge")
+            && visuals_js.contains("topology-wire-badge-icon")
+            && visuals_js.contains("topology-wire-badge-label")
+            && visuals_js.contains("remoteBadge: gateway")
+            && visuals_js.contains("云端模型")
+            && visuals_js.contains("本地模型")
+            && visuals_js.contains("我的其他设备")
+            && !visuals_js.contains("topology-stage-grid")
+            && !visuals_js.contains("topology-stage-halo")
+            && !visuals_js.contains("topology-badge-dot")
+            && !visuals_js.contains("topology-egress-badge")
             && !visuals_js.contains("tunnel-sheath")
             && !visuals_js.contains("tunnel-chevron")
             && !visuals_js.contains("topology-tunnel-overlays"),
-        "visuals.js must render sleek horizontal pills, dot-grid/halo stage, and circular coin badges without legacy tunnel sheaths or chevrons"
+        "visuals.js must render uniform 2->1->2 endpoint pills and matching inline wire badges with synced gateway state and no legacy coin/dock/tunnel chrome"
     );
     assert!(
-        workspace_css.contains(".topology-badge-dot")
-            && workspace_css.contains(".topology-stage-grid")
-            && workspace_css.contains(".topology-dock-plate")
-            && workspace_css.contains(".route-shadow")
-            && workspace_css.contains("--hero-canvas-bg")
-            && workspace_css.contains("--hero-grid-dot")
-            && !workspace_css.contains("--stage-tray-bg")
-            && workspace_css.contains("--core-lip")
-            && workspace_css.contains("--pill-lip")
+        workspace_css.contains(".topology-wire-badge")
             && workspace_css.contains(".topology-pill")
-            && workspace_css.contains("width: 96px;")
+            && workspace_css.contains("width: 116px;")
+            && !workspace_css.contains(".topology-badge-dot")
+            && !workspace_css.contains(".topology-stage-grid")
+            && !workspace_css.contains(".topology-dock-plate")
+            && !workspace_css.contains(".route-shadow")
+            && !workspace_css.contains("--hero-canvas-bg")
+            && !workspace_css.contains("--hero-grid-dot")
+            && !workspace_css.contains("--stage-tray-bg")
+            && !workspace_css.contains("--core-lip")
+            && !workspace_css.contains("--pill-lip")
             && !workspace_css.contains(".tunnel-sheath")
             && !workspace_css.contains(".tunnel-flow"),
-        "workspace.css must style the unified full-bleed 3-layer Hero stage with fixed-width aligned pills and no inner tray box or legacy tunnel rules"
+        "workspace.css must style the clean macOS 2->1->2 topology with consistent inline wire badges and uniform pills without heavy skeuomorphic dock/lip/grid chrome"
+    );
+    assert!(
+        index_html.contains("node.dataset.node === 'gateway' || node.dataset.node === 'remoteBadge'")
+            && index_html.contains("node.dataset.node === 'egress'")
+            && index_html.contains("openEgressPage();"),
+        "index.html must route clicks on gateway pill, remoteBadge, and egress wire badge to remote access and fixed egress pages"
     );
 
     // 1b. Connections edit drawer & diagnostics UX polish
@@ -12625,7 +12643,7 @@ fn trial_drawer_embeds_searchable_model_picker_and_removes_middle_dots() {
         "terminal.js must render terminal tab titles with separate spans and zero · middle dot"
     );
 
-    // 5. Overview topology center hub removes redundant ModelCat caption text and uses sculpted macOS ceramic/obsidian elevation
+    // 5. Overview topology center hub removes redundant ModelCat caption text and uses clean macOS squircle elevation
     let visuals_js = include_str!("../web/visuals.js");
     assert!(
         visuals_js.contains(
@@ -12636,10 +12654,10 @@ fn trial_drawer_embeds_searchable_model_picker_and_removes_middle_dots() {
     assert!(
         workspace_css
             .contains(".topology-panel .topology[data-topology=\"workspace\"] .topology-core")
-            && workspace_css.contains("linear-gradient(170deg, #ffffff 0%, #fdfbf8 58%, #f3ede3 100%)")
-            && workspace_css.contains("linear-gradient(170deg, #3a3d43 0%, #2c2f34 60%, #23252a 100%)")
-            && workspace_css.contains("border-bottom: 3px solid var(--core-lip)"),
-        "workspace.css must apply sculpted light ceramic and dark obsidian 3-layer elevation exclusively to the workspace center topology-core"
+            && workspace_css.contains("border-radius: 16px;")
+            && workspace_css.contains("border: 1px solid var(--core-edge);")
+            && !workspace_css.contains("border-bottom: 3px solid var(--core-lip)"),
+        "workspace.css must apply clean 16px squircle elevation without thick 3px skeuomorphic rim to the workspace center topology-core"
     );
 
     // 6. Connections diagnostics card avoids internal jargon/middle dots and uses consistent 映射到 CAT / 远程访问 terminology

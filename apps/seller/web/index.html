@@ -41,7 +41,7 @@
     });
 })();
 </script>
-<link rel="stylesheet" href="workspace.css?v=ux44">
+<link rel="stylesheet" href="workspace.css?v=ux45">
 <link rel="stylesheet" href="vendor/xterm/xterm.css?v=1">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <script>
@@ -1471,7 +1471,7 @@ window.modelcatApiUrl = (path) => {
 
 <script src="drawer.js?v=ux3"></script>
 <script src="request-history.js?v=ux9"></script>
-<script src="visuals.js?v=ux9"></script>
+<script src="visuals.js?v=ux10"></script>
 <script src="connections.js?v=ux25"></script>
 <script src="launcher.js?v=ux18"></script>
 <script src="vendor/xterm/xterm.js?v=1"></script>
@@ -2056,6 +2056,29 @@ function renderWorkspaceRuntime() {
         }
     }
 
+    const relayConnCount = (s?.connections || []).filter(c => c?.enabled !== false && c?.network_policy?.mode === 'cat_relay').length;
+    let egressState = 'idle';
+    let egressRegion = '';
+    if (catRelaySettingsState?.ready) {
+        const ep = catEgressProfile;
+        if (!ep) {
+            egressState = 'pending';
+        } else if (ep.mode === 'anytls') {
+            egressState = ep.singbox_ready === false ? 'pending' : 'online';
+            egressRegion = String(ep.region || '').trim().toUpperCase();
+        } else if (ep.mode === 'wss_relay' || ep.mode === 'standard') {
+            egressState = 'online';
+            egressRegion = String(ep.region || '').trim().toUpperCase();
+        } else if (ep.mode === 'suspended') {
+            const info = classifyCatSuspendedEgress(ep.error_code);
+            egressState = info.kind === 'no_seat' ? 'idle' : 'pending';
+        } else {
+            egressState = 'pending';
+        }
+    } else if (relayConnCount > 0) {
+        egressState = 'pending';
+    }
+
     visuals.topologyState({
         workspace: workspaceState,
         active,
@@ -2066,7 +2089,9 @@ function renderWorkspaceRuntime() {
         gatewayUrl: s?.binding?.gateway_url,
         hasCloud: s?.local_models?.some(id => !localIds.has(id)),
         hasLocal: s?.local_models?.some(id => localIds.has(id)),
-        egressReady: Boolean(catRelaySettingsState?.ready && (!catEgressProfile || catEgressProfile.mode === 'anytls' || catEgressProfile.mode === 'wss_relay' || catEgressProfile.mode === 'standard')),
+        egressReady: egressState === 'online',
+        egressState,
+        egressRegion,
         vmWorkspace: Boolean(s?.vm_workspace)
     });
     visuals.stateBadge($('#topology-status'), workspaceState, healthText(workspaceRunning, '运行中', '已停止'));
@@ -5371,8 +5396,12 @@ $('.topology-panel .topology').addEventListener('click', event => {
         }
         return;
     }
-    if (node.dataset.node === 'gateway') {
+    if (node.dataset.node === 'gateway' || node.dataset.node === 'remoteBadge') {
         openBindingSettings();
+        return;
+    }
+    if (node.dataset.node === 'egress') {
+        openEgressPage();
         return;
     }
     showPage('models', true);

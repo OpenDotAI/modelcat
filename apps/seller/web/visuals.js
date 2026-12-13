@@ -93,32 +93,32 @@
         topology.dataset.visible = "false";
       }
     }
-    const diagramWidth = workspaceDiagram ? 540 : 450;
-    const diagramHeight = workspaceDiagram ? 204 : 248;
+    const diagramWidth = workspaceDiagram ? 600 : 450;
+    const diagramHeight = workspaceDiagram ? 196 : 248;
     const workspaceNodes = {
-      agent: [108, 37],
-      cloud: [108, 102],
-      localModel: [108, 167],
-      egress: [170, 102],
-      gateway: [370, 102],
-      subscriber: [432, 102]
+      agent: [134, 48],
+      gateway: [134, 148],
+      remoteBadge: [199.5, 130],
+      egress: [400.5, 66],
+      cloud: [466, 48],
+      localModel: [466, 148]
     };
     const workspacePorts = {
       agent: [
-        [108, 37],
-        [231, 86]
-      ],
-      cloud: [
-        [108, 102],
-        [231, 102]
-      ],
-      localModel: [
-        [108, 167],
-        [231, 118]
+        [134, 48],
+        [265, 84]
       ],
       gateway: [
-        [432, 102],
-        [309, 102]
+        [134, 148],
+        [265, 112]
+      ],
+      cloud: [
+        [466, 48],
+        [335, 84]
+      ],
+      localModel: [
+        [466, 148],
+        [335, 112]
       ]
     };
     function topologyNode(name, symbol, label, action) {
@@ -126,7 +126,7 @@
       const attributes = action ? ` type="button" title="${action}" aria-label="${label}，${action}"` : "";
       const coords = workspaceNodes[name];
       if (workspaceDiagram && coords) {
-        const side = name === "subscriber" ? "right" : "left";
+        const side = name === "cloud" || name === "localModel" ? "right" : "left";
         const position = ` style="--node-x:${(coords[0] / diagramWidth * 100).toFixed(4)}%;--node-y:${(coords[1] / diagramHeight * 100).toFixed(4)}%"`;
         return `<${tag} class="topology-node topology-pill" data-node="${name}" data-side="${side}"${position}${attributes}>
                 <span class="topology-pill-icon" aria-hidden="true">${icon(symbol)}</span><span class="topology-pill-label">${label}</span></${tag}>`;
@@ -134,65 +134,47 @@
       return `<${tag} class="topology-node" data-node="${name}"${attributes}>
             <span class="topology-tile">${icon(symbol)}</span><span>${label}</span></${tag}>`;
     }
-    function topologyBadge(name, symbol, label, action) {
+    function topologyWireBadge(name, badgeKind, symbol, label, action) {
       const coords = workspaceNodes[name];
       const position = workspaceDiagram && coords ? ` style="--node-x:${(coords[0] / diagramWidth * 100).toFixed(4)}%;--node-y:${(coords[1] / diagramHeight * 100).toFixed(4)}%"` : "";
-      return `<button type="button" class="topology-node topology-badge" data-node="${name}"${position} title="${action}" aria-label="${label}，${action}">
-            <span class="topology-badge-dot">${icon(symbol)}</span><span class="topology-badge-label">${label}</span></button>`;
-    }
-    function topologyEgressBadge() {
-      const coords = workspaceNodes.egress;
-      const position = ` style="--node-x:${(coords[0] / diagramWidth * 100).toFixed(4)}%;--node-y:${(coords[1] / diagramHeight * 100).toFixed(4)}%"`;
-      return `<span class="topology-egress-badge"${position} title="固定出口" aria-hidden="true">${icon("shield")}</span>`;
+      return `<button type="button" class="topology-node topology-wire-badge" data-node="${name}" data-badge="${badgeKind}"${position} title="${action}" aria-label="${label}，${action}">
+            <span class="topology-wire-badge-icon" aria-hidden="true">${icon(symbol)}</span><span class="topology-wire-badge-label">${label}</span></button>`;
     }
     const routes = workspaceDiagram ? {
-      agent: "M108 37C170 37 170 86 231 86",
-      cloud: "M108 102H231",
-      localModel: "M108 167C170 167 170 118 231 118",
-      gateway: "M309 102H432"
+      agent: "M134 48C199.5 48 199.5 84 265 84",
+      gateway: "M134 148C199.5 148 199.5 112 265 112",
+      cloud: "M335 84C400.5 84 400.5 48 466 48",
+      localModel: "M335 112C400.5 112 400.5 148 466 148"
     } : {
       cloud: "M70 66H104C140 66 117 104 155 104H225",
       localModel: "M70 182H104C140 182 117 144 155 144H225",
       agent: "M225 104H295C333 104 310 66 346 66H380",
       bridge: "M225 144H295C333 144 310 182 346 182H380"
     };
-    function buildWorkspaceStageBackdrop() {
-      return `
-            <div class="topology-backdrop" aria-hidden="true">
-                <div class="topology-stage-grid"></div>
-                <div class="topology-stage-halo"></div>
-            </div>`;
-    }
     function buildWorkspaceWireDefs() {
       return `
             <defs>
-                <filter id="mc-wire-shadow-blur" filterUnits="userSpaceOnUse" x="0" y="0" width="${diagramWidth}" height="${diagramHeight}">
-                    <feGaussianBlur stdDeviation="1.15"/>
-                </filter>
-                <linearGradient id="mc-wire-online-left" x1="108" y1="0" x2="231" y2="0" gradientUnits="userSpaceOnUse">
-                    <stop offset="0%" stop-color="var(--circuit-on)" stop-opacity="0.42"/>
-                    <stop offset="52%" stop-color="var(--circuit-on)" stop-opacity="0.78"/>
-                    <stop offset="100%" stop-color="var(--circuit-on)" stop-opacity="0.98"/>
+                <linearGradient id="mc-wire-online-in" x1="134" y1="0" x2="265" y2="0" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="var(--circuit-on)" stop-opacity="0.56"/>
+                    <stop offset="56%" stop-color="var(--circuit-on)" stop-opacity="0.82"/>
+                    <stop offset="100%" stop-color="var(--circuit-on)" stop-opacity="0.96"/>
                 </linearGradient>
-                <linearGradient id="mc-wire-online-right" x1="309" y1="0" x2="432" y2="0" gradientUnits="userSpaceOnUse">
-                    <stop offset="0%" stop-color="var(--circuit-on)" stop-opacity="0.98"/>
-                    <stop offset="48%" stop-color="var(--circuit-on)" stop-opacity="0.78"/>
-                    <stop offset="100%" stop-color="var(--circuit-on)" stop-opacity="0.42"/>
+                <linearGradient id="mc-wire-online-out" x1="335" y1="0" x2="466" y2="0" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="var(--circuit-on)" stop-opacity="0.96"/>
+                    <stop offset="44%" stop-color="var(--circuit-on)" stop-opacity="0.82"/>
+                    <stop offset="100%" stop-color="var(--circuit-on)" stop-opacity="0.56"/>
                 </linearGradient>
-                <linearGradient id="mc-wire-pending-left" x1="108" y1="0" x2="231" y2="0" gradientUnits="userSpaceOnUse">
-                    <stop offset="0%" stop-color="var(--circuit-pending)" stop-opacity="0.44"/>
-                    <stop offset="52%" stop-color="var(--circuit-pending)" stop-opacity="0.78"/>
-                    <stop offset="100%" stop-color="var(--circuit-pending)" stop-opacity="0.98"/>
+                <linearGradient id="mc-wire-pending-in" x1="134" y1="0" x2="265" y2="0" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="var(--circuit-pending)" stop-opacity="0.56"/>
+                    <stop offset="56%" stop-color="var(--circuit-pending)" stop-opacity="0.82"/>
+                    <stop offset="100%" stop-color="var(--circuit-pending)" stop-opacity="0.96"/>
                 </linearGradient>
-                <linearGradient id="mc-wire-pending-right" x1="309" y1="0" x2="432" y2="0" gradientUnits="userSpaceOnUse">
-                    <stop offset="0%" stop-color="var(--circuit-pending)" stop-opacity="0.98"/>
-                    <stop offset="48%" stop-color="var(--circuit-pending)" stop-opacity="0.78"/>
-                    <stop offset="100%" stop-color="var(--circuit-pending)" stop-opacity="0.44"/>
+                <linearGradient id="mc-wire-pending-out" x1="335" y1="0" x2="466" y2="0" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="var(--circuit-pending)" stop-opacity="0.96"/>
+                    <stop offset="44%" stop-color="var(--circuit-pending)" stop-opacity="0.82"/>
+                    <stop offset="100%" stop-color="var(--circuit-pending)" stop-opacity="0.56"/>
                 </linearGradient>
-            </defs>
-            <g class="topology-dock">
-                <rect class="topology-dock-plate" x="222" y="54" width="96" height="96" rx="26"/>
-            </g>`;
+            </defs>`;
     }
     function renderDockingStage(container, opts = {}) {
       if (!container || container.dataset.dockingBuilt === "1") return;
@@ -326,19 +308,16 @@
     if (topology) {
       const logoAttr = topology.dataset.logo ?? "";
       topology.innerHTML = `
-            ${workspaceDiagram ? buildWorkspaceStageBackdrop() : ""}
             <svg class="topology-wires" viewBox="0 0 ${diagramWidth} ${diagramHeight}" preserveAspectRatio="none" aria-hidden="true">
                 ${workspaceDiagram ? buildWorkspaceWireDefs() : `<ellipse class="orbit" cx="225" cy="124" rx="81" ry="74"/>
                        <ellipse class="orbit orbit-outer" cx="225" cy="124" rx="112" ry="101"/>
                        <path class="topology-guides" d="M103 124H347M225 14V234"/>`}
                 ${Object.entries(routes).map(([name, coordinates]) => {
         const ports = workspaceDiagram ? workspacePorts[name] : void 0;
-        const shadowPath = workspaceDiagram ? `<path class="route-shadow" d="${coordinates}" transform="translate(0, 2.5)" filter="url(#mc-wire-shadow-blur)"/>` : "";
-        const portDots = ports ? `<circle class="route-port route-port--end" cx="${ports[0][0]}" cy="${ports[0][1]}" r="2.4"/>
-                        <circle class="route-port route-port--hub" cx="${ports[1][0]}" cy="${ports[1][1]}" r="2.4"/>` : "";
+        const portDots = ports ? `<circle class="route-port route-port--end" cx="${ports[0][0]}" cy="${ports[0][1]}" r="2.2"/>
+                        <circle class="route-port route-port--hub" cx="${ports[1][0]}" cy="${ports[1][1]}" r="2.2"/>` : "";
         return `
                     <g data-wire="${name}">
-                        ${shadowPath}
                         <path class="route-track" d="${coordinates}" pathLength="100"/>
                         <path class="route-trail" d="${coordinates}" pathLength="100"/>
                         <path class="route-light" d="${coordinates}" pathLength="100"/>
@@ -352,7 +331,7 @@
                     <span class="topology-core-caption" aria-hidden="true">停止工作区</span>
                 </a>` : `<img src="${logoAttr}" alt="">`}
             </div>
-            ${workspaceDiagram ? topologyNode("agent", "terminal", "本机 CLI", "打开启动器") + topologyNode("cloud", "cloud", "云端 LLM", "管理云端模型来源") + topologyNode("localModel", "chip", "本地 LLM", "管理本地模型来源") + topologyEgressBadge() + topologyBadge("gateway", "lock", "远程访问", "前往远程访问") + topologyNode("subscriber", "account", "我的其他设备") : ["cloud", "chip", "terminal", "shield"].map(
+            ${workspaceDiagram ? topologyNode("agent", "terminal", "本机 CLI", "打开启动器") + topologyNode("gateway", "mac", "我的其他设备", "管理远程访问") + topologyWireBadge("remoteBadge", "remote", "lock", "远程访问", "前往远程访问") + topologyWireBadge("egress", "egress", "shield", "固定出口", "管理固定出口") + topologyNode("cloud", "cloud", "云端模型", "管理云端模型来源") + topologyNode("localModel", "chip", "本地模型", "管理本地模型来源") : ["cloud", "chip", "terminal", "shield"].map(
         (symbol) => `<span class="intro-node topology-tile" data-symbol="${symbol}" aria-hidden="true">${icon(symbol)}</span>`
       ).join("")}`;
       let topologyIntersecting = false;
@@ -386,6 +365,10 @@
       const hasCloud = Boolean(raw.hasCloud);
       const hasLocal = Boolean(raw.hasLocal);
       const egressReady = Boolean(raw.egressReady);
+      const rawEgressState = typeof raw.egressState === "string" ? raw.egressState : "";
+      const egressState = rawEgressState || (egressReady ? "online" : "idle");
+      const rawRegion = typeof raw.egressRegion === "string" ? raw.egressRegion.trim().toUpperCase() : "";
+      const egressRegion = /^[A-Z]{2,4}$/.test(rawRegion) ? rawRegion : "";
       const vmWorkspace = Boolean(raw.vmWorkspace);
       topology.dataset.workspace = workspace;
       const isOnline = workspace === "online";
@@ -396,50 +379,68 @@
       topology.dataset.active = String(isActive);
       topology.dataset.activity = activityLevel;
       topology.dataset.gateway = gateway === "online" ? isActive ? "active" : "ok" : gateway;
-      topology.dataset.egress = egressReady ? "ok" : "idle";
+      topology.dataset.remoteActive = String(subscriberActive);
+      topology.dataset.egress = egressState === "online" ? "ok" : egressState;
       topology.style.setProperty("--flow-speed", flowSpeed);
       const states = workspaceDiagram ? {
         agent: agentRunning ? "online" : "idle",
         gateway,
-        subscriber: subscriberActive ? "online" : "idle",
+        remoteBadge: gateway,
         cloud: hasCloud ? "online" : "idle",
-        localModel: hasLocal ? "online" : "idle"
+        localModel: hasLocal ? "online" : "idle",
+        egress: egressState
       } : { client: workspace, vm: workspace, models, gateway };
       if (workspaceDiagram) {
         const agentTile = topology.querySelector('[data-node="agent"]');
         const agentLabel = vmWorkspace ? "工作区 CLI" : "本机 CLI";
         const agentAction = vmWorkspace ? "打开工具管理" : "打开启动器";
         if (agentTile) {
-          if (agentTile.lastElementChild && agentTile.lastElementChild.textContent !== agentLabel) {
-            agentTile.lastElementChild.textContent = agentLabel;
+          const labelEl = agentTile.querySelector(".topology-pill-label");
+          if (labelEl && labelEl.textContent !== agentLabel) {
+            labelEl.textContent = agentLabel;
           }
           agentTile.title = agentAction;
           agentTile.setAttribute("aria-label", `${agentLabel}，${agentAction}`);
         }
-        const egressBadge = topology.querySelector(".topology-egress-badge");
-        if (egressBadge) {
-          egressBadge.title = egressReady ? "固定出口已就绪" : "固定出口未启用";
-        }
-        const gatewayTile = topology.querySelector('[data-node="gateway"]');
         let host = "";
         try {
           if (gatewayUrl) host = new URL(gatewayUrl).host;
         } catch {
         }
-        const label = "远程访问";
-        if (gatewayTile) {
-          if (gatewayTile.lastElementChild && gatewayTile.lastElementChild.textContent !== label) {
-            gatewayTile.lastElementChild.textContent = label;
+        const gatewayPill = topology.querySelector('[data-node="gateway"]');
+        if (gatewayPill) {
+          const gatewayTitle = host ? `前往远程访问（${host}）` : "管理远程访问";
+          gatewayPill.title = gatewayTitle;
+          gatewayPill.setAttribute("aria-label", `我的其他设备，${gatewayTitle}`);
+        }
+        const remoteBadge = topology.querySelector('[data-node="remoteBadge"]');
+        if (remoteBadge) {
+          const remoteLabel = "远程访问";
+          const labelEl = remoteBadge.querySelector(".topology-wire-badge-label");
+          if (labelEl && labelEl.textContent !== remoteLabel) {
+            labelEl.textContent = remoteLabel;
           }
-          gatewayTile.title = host ? `${host}，前往远程访问` : "前往远程访问";
-          gatewayTile.setAttribute(
+          const remoteTitle = host ? `前往远程访问（${host}）` : "前往远程访问";
+          remoteBadge.title = remoteTitle;
+          remoteBadge.setAttribute(
             "aria-label",
-            host ? `${label}（${host}），前往远程访问` : `${label}，前往远程访问`
+            host ? `${remoteLabel}（${host}），前往远程访问` : `${remoteLabel}，前往远程访问`
           );
+        }
+        const egressBadge = topology.querySelector('[data-node="egress"]');
+        const egressLabel = egressState === "online" && egressRegion ? `${egressRegion} 出口` : "固定出口";
+        if (egressBadge) {
+          const labelEl = egressBadge.querySelector(".topology-wire-badge-label");
+          if (labelEl && labelEl.textContent !== egressLabel) {
+            labelEl.textContent = egressLabel;
+          }
+          const egressTitle = egressState === "online" ? egressRegion ? `固定出口（${egressRegion}），管理固定出口` : "固定出口已就绪，管理固定出口" : egressState === "pending" ? "固定出口连接中，查看固定出口" : "固定出口未启用，前往开启";
+          egressBadge.title = egressTitle;
+          egressBadge.setAttribute("aria-label", `${egressLabel}，${egressTitle}`);
         }
         topology.setAttribute(
           "aria-label",
-          `${agentLabel} 调用 ModelCat API。ModelCat 接入云端 LLM（${hasCloud ? "已配置" : "未配置"}${egressReady ? "，固定出口已就绪" : ""}）和本地 LLM（${hasLocal ? "已配置" : "未配置"}），并支持${label}。`
+          `${agentLabel}与我的其他设备通过 ModelCat 调用云端模型（${hasCloud ? "已配置" : "未配置"}${egressState === "online" ? `，${egressLabel}已就绪` : ""}）和本地模型（${hasLocal ? "已配置" : "未配置"}）。`
         );
       }
       for (const [node, state] of Object.entries(states)) {
