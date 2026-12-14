@@ -13,6 +13,7 @@ import type {
 import {
     createTerminalFileLinkProvider,
     createTerminalPreviewController,
+    stripAnsiForPathScan,
     type TerminalPreviewController,
 } from './terminal-preview';
 import {
@@ -154,6 +155,9 @@ interface TabEntry {
     lastCols: number;
     lastRows: number;
     outputBytes: number;
+    outputDecoder: TextDecoder;
+    outputLineBuf: string;
+    outputLineFlushTimer: number;
     exitNoticeShown: boolean;
     unread: boolean;
     disposed: boolean;
@@ -1297,6 +1301,12 @@ function initTerminal(): void {
         return { cols, rows };
     }
 
+    function isTerminalAtBottom(term: XtermTerminal | null | undefined, toleranceLines = 2): boolean {
+        const buf = term?.buffer?.active;
+        if (!buf) return true;
+        return (buf.baseY - buf.viewportY) <= toleranceLines;
+    }
+
     function fitTab(tab: TabEntry | null | undefined, sendResize = true, forceResize = false): void {
         if (!tab || tab.disposed || !tab.fitAddon || !tab.term || !tab.paneEl || !tab.paneInnerEl) return;
         if (!isPageVisible || !isTabDisplayed(tab.id)) return;
@@ -1332,8 +1342,12 @@ function initTerminal(): void {
                 if (cols > maxFitCols) cols = maxFitCols;
             }
 
+            const wasAtBottom = isTerminalAtBottom(tab.term, 2);
+            let didResize = false;
+
             if (tab.term.cols !== cols || tab.term.rows !== rows) {
                 tab.term.resize(cols, rows);
+                didResize = true;
             }
 
             if (screenEl && innerRect.width > rightSafetyPx) {
@@ -1344,7 +1358,17 @@ function initTerminal(): void {
                     }
                     cols -= 1;
                     tab.term.resize(cols, rows);
+                    didResize = true;
                 }
+            }
+
+            if (didResize && wasAtBottom) {
+                tab.term.scrollToBottom();
+                requestAnimationFrame(() => {
+                    if (!tab.disposed && tab.term) {
+                        tab.term.scrollToBottom();
+                    }
+                });
             }
 
             const finalCols = tab.term.cols;
@@ -1550,6 +1574,9 @@ function initTerminal(): void {
             lastCols: 0,
             lastRows: 0,
             outputBytes: 0,
+            outputDecoder: new TextDecoder('utf-8', { fatal: false }),
+            outputLineBuf: '',
+            outputLineFlushTimer: 0,
             exitNoticeShown: false,
             unread: Boolean(session.unread_since) && (!isPageVisible || !isTabDisplayed(session.id)),
             disposed: false,
@@ -1585,7 +1612,11 @@ function initTerminal(): void {
 
             term.registerLinkProvider?.(
                 createTerminalFileLinkProvider(term, rawPath => {
-                    void previewController?.openFilePath(rawPath, entry.session.cwd ?? null);
+                    void previewController?.openFilePath(rawPath, entry.session.cwd ?? null, {
+                        sessionId: entry.id,
+                        returnTab: 'artifacts',
+                        recordArtifact: true,
+                    });
                 })
             );
 
@@ -1721,6 +1752,44 @@ function initTerminal(): void {
         }, delay);
     }
 
+    function feedTabOutputForArtifacts(tab: TabEntry, chunkText: string): void {
+        if (!chunkText || tab.disposed) return;
+        tab.outputLineBuf += chunkText;
+        if (tab.outputLineBuf.length > 16384) {
+            tab.outputLineBuf = tab.outputLineBuf.slice(-8192);
+        }
+        const parts = tab.outputLineBuf.split(/\r?\n|\r/);
+        if (parts.length > 1) {
+            const cwd = tab.session.cwd ?? null;
+            for (let i = 0; i < parts.length - 1; i++) {
+                const stripped = stripAnsiForPathScan(parts[i]).trim();
+                if (stripped) {
+                    previewController?.recordTerminalOutputLine(tab.id, stripped, cwd);
+                }
+            }
+            tab.outputLineBuf = parts[parts.length - 1] ?? '';
+        }
+        window.clearTimeout(tab.outputLineFlushTimer);
+        if (tab.outputLineBuf) {
+            tab.outputLineFlushTimer = window.setTimeout(() => {
+                tab.outputLineFlushTimer = 0;
+                if (tab.disposed || !tab.outputLineBuf) return;
+                const stripped = stripAnsiForPathScan(tab.outputLineBuf).trim();
+                tab.outputLineBuf = '';
+                if (stripped) {
+                    previewController?.recordTerminalOutputLine(tab.id, stripped, tab.session.cwd ?? null);
+                }
+            }, 240);
+        }
+    }
+
+    function resetTabOutputScanner(tab: TabEntry): void {
+        window.clearTimeout(tab.outputLineFlushTimer);
+        tab.outputLineFlushTimer = 0;
+        tab.outputLineBuf = '';
+        tab.outputDecoder = new TextDecoder('utf-8', { fatal: false });
+    }
+
     async function connectTabWs(tab: TabEntry): Promise<void> {
         if (!api || tab.disposed || tab.connecting || !shouldStreamTab(tab)) return;
         if (tab.ws && (tab.ws.readyState === WebSocket.OPEN || tab.ws.readyState === WebSocket.CONNECTING)) {
@@ -1754,6 +1823,7 @@ function initTerminal(): void {
                     // Clear before server replays 128 KiB scrollback on reconnect.
                     tab.term.reset();
                     tab.outputBytes = 0;
+                    resetTabOutputScanner(tab);
                     tab.exitNoticeShown = false;
                 }
                 tab.hasConnectedOnce = true;
@@ -1783,6 +1853,10 @@ function initTerminal(): void {
                     if (bytes.length > 0) {
                         tab.outputBytes += bytes.length;
                         scheduleOutputSettleSync();
+                        const decoded = tab.outputDecoder.decode(bytes, { stream: true });
+                        if (decoded) {
+                            feedTabOutputForArtifacts(tab, decoded);
+                        }
                         if (isPageVisible && isWindowVisible() && isSessionInGrid(tab.id)) {
                             tab.term?.write(bytes);
                             if (!isTabDisplayed(tab.id) && !tab.unread) {
@@ -1808,6 +1882,7 @@ function initTerminal(): void {
                     try { msg = JSON.parse(event.data) as TerminalWsIncomingMessage; } catch { return; }
                     if (msg?.type === 'reset') {
                         tab.outputBytes = 0;
+                        resetTabOutputScanner(tab);
                         tab.exitNoticeShown = false;
                         tab.term?.reset();
                     } else if (msg?.type === 'ready' && msg.session) {
@@ -1868,6 +1943,9 @@ function initTerminal(): void {
         tab.disposed = true;
         window.clearTimeout(tab.reconnectTimer);
         window.clearTimeout(tab.stableOpenTimer);
+        window.clearTimeout(tab.outputLineFlushTimer);
+        tab.outputLineFlushTimer = 0;
+        tab.outputLineBuf = '';
         if (tab.ws) {
             try { tab.ws.close(); } catch { /* ignore */ }
             tab.ws = null;
@@ -1879,6 +1957,7 @@ function initTerminal(): void {
         if (attentionToastSessionId === id) {
             hideAttentionToast();
         }
+        previewController?.onSessionClosed(id);
     }
 
     function parkAllPanes(): void {
@@ -2660,7 +2739,7 @@ function initTerminal(): void {
         const focusedSid = slotSessionIds[focusedSlotIndex] ?? null;
         activeSessionId = focusedSid && tabs.has(focusedSid) ? focusedSid : null;
         const activeCwd = activeSessionId ? (tabs.get(activeSessionId)?.session.cwd ?? null) : null;
-        previewController?.onFocusedSessionChanged(activeCwd);
+        previewController?.onFocusedSessionChanged(activeSessionId, activeCwd);
     }
 
     function focusSlot(slotIdx: number, focusTerm = true): void {
@@ -2683,7 +2762,7 @@ function initTerminal(): void {
         scrollActiveTabIntoView();
         emitBadgeUpdate();
         const focusedCwd = activeSessionId ? (tabs.get(activeSessionId)?.session.cwd ?? null) : null;
-        previewController?.onFocusedSessionChanged(focusedCwd);
+        previewController?.onFocusedSessionChanged(activeSessionId, focusedCwd);
 
         if (focusTerm && activeSessionId && isPageVisible) {
             const tab = tabs.get(activeSessionId);
@@ -5144,6 +5223,20 @@ function initTerminal(): void {
     document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('modelcat-visibility', handleVisibilityChange);
 
+    function getFocusedSessionIdForPreview(): string | null {
+        const targetId = isMultiPane()
+            ? (slotSessionIds[zoomedSlotIndex !== null ? zoomedSlotIndex : focusedSlotIndex] ?? activeSessionId)
+            : (activeSessionId ?? slotSessionIds[0] ?? null);
+        return targetId && tabs.has(targetId) ? targetId : null;
+    }
+
+    function scrollFocusedToBottomForPreview(): void {
+        const targetId = getFocusedSessionIdForPreview();
+        const tab = targetId ? tabs.get(targetId) : null;
+        if (!tab || tab.disposed) return;
+        tab.term?.scrollToBottom();
+    }
+
     if (workspaceBodyEl) {
         previewController = createTerminalPreviewController({
             root,
@@ -5157,7 +5250,11 @@ function initTerminal(): void {
             isQuickLaunchOpen: () => quickLaunchOpen || jumpPaletteOpen,
             isSlotDragging: () => draggingSlotIndex !== null,
             hasSessions: () => sessionsOrder.length > 0,
-            getFocusedSessionCwd: () => (activeSessionId ? (tabs.get(activeSessionId)?.session.cwd ?? null) : null),
+            getFocusedSessionId: getFocusedSessionIdForPreview,
+            getFocusedSessionCwd: () => {
+                const targetId = getFocusedSessionIdForPreview();
+                return targetId ? (tabs.get(targetId)?.session.cwd ?? null) : null;
+            },
             focusSlotElement: (target: EventTarget | null) => {
                 if (!(target instanceof Element)) return;
                 const slotEl = target.closest<HTMLElement>('.term-slot');
@@ -5169,9 +5266,7 @@ function initTerminal(): void {
             },
             insertInputToFocused: (data: string): boolean => {
                 if (!data) return false;
-                const targetId = isMultiPane()
-                    ? (slotSessionIds[zoomedSlotIndex !== null ? zoomedSlotIndex : focusedSlotIndex] ?? activeSessionId)
-                    : (activeSessionId ?? slotSessionIds[0] ?? null);
+                const targetId = getFocusedSessionIdForPreview();
                 const tab = targetId ? tabs.get(targetId) : null;
                 if (!tab || tab.disposed || tab.session.status !== 'running') return false;
                 if (flushPendingInput(tab) && sendWsJson(tab, { type: 'input', data })) {
@@ -5187,9 +5282,7 @@ function initTerminal(): void {
                 return false;
             },
             focusActiveTerminal: () => {
-                const targetId = isMultiPane()
-                    ? (slotSessionIds[zoomedSlotIndex !== null ? zoomedSlotIndex : focusedSlotIndex] ?? activeSessionId)
-                    : (activeSessionId ?? slotSessionIds[0] ?? null);
+                const targetId = getFocusedSessionIdForPreview();
                 const tab = targetId ? tabs.get(targetId) : null;
                 if (!tab || tab.disposed) return;
                 const activeEl = document.activeElement;
@@ -5202,11 +5295,16 @@ function initTerminal(): void {
                 }
                 tab.term?.focus();
             },
-            onDrawerGeometryChange: (forceResize: boolean) => {
+            scrollFocusedToBottom: scrollFocusedToBottomForPreview,
+            onDrawerGeometryChange: (forceResize: boolean, pinBottom = false) => {
                 if (!isPageVisible) return;
                 requestAnimationFrame(() => {
                     fitVisibleTabs(forceResize, true);
-                    requestAnimationFrame(() => fitVisibleTabs(false, true));
+                    if (pinBottom) scrollFocusedToBottomForPreview();
+                    requestAnimationFrame(() => {
+                        fitVisibleTabs(false, true);
+                        if (pinBottom) scrollFocusedToBottomForPreview();
+                    });
                 });
             },
             onDrawerGeometryDrag: () => {

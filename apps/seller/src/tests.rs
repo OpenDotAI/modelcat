@@ -13458,6 +13458,10 @@ fn terminal_file_preview_drawer_and_clipboard_image_ui_contracts() {
         "id=\"term-preview-resizer\"",
         "id=\"term-preview-drawer\"",
         "id=\"term-preview-browser\"",
+        "id=\"term-preview-tab-artifacts\"",
+        "id=\"term-preview-tab-workspace\"",
+        "id=\"term-preview-artifacts-count\"",
+        "id=\"term-preview-workspace-bar\"",
         "id=\"term-preview-detail\"",
         "id=\"term-preview-filter-all\"",
         "id=\"term-preview-filter-images\"",
@@ -13482,6 +13486,10 @@ fn terminal_file_preview_drawer_and_clipboard_image_ui_contracts() {
         "handleClipboardImageFile",
         "modelcat.terminal.previewWidth",
         "已保存截图并填入路径",
+        "粘贴截图",
+        "终端输出",
+        "适应窗口",
+        "scrollToBottom",
     ] {
         assert!(
             terminal_js.contains(expected_cap),

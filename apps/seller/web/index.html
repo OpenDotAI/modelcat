@@ -41,7 +41,7 @@
     });
 })();
 </script>
-<link rel="stylesheet" href="workspace.css?v=ux50">
+<link rel="stylesheet" href="workspace.css?v=ux51">
 <link rel="stylesheet" href="vendor/xterm/xterm.css?v=1">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <script>
@@ -1220,26 +1220,34 @@ window.modelcatApiUrl = (path) => {
     </div>
     <div id="term-workspace-body" class="term-workspace-body" hidden>
         <div id="term-stage" class="term-stage" hidden></div>
-        <div id="term-preview-resizer" class="term-preview-resizer" role="separator" aria-orientation="vertical" aria-label="调整预览侧栏宽度" tabindex="0" hidden></div>
-        <aside id="term-preview-drawer" class="term-preview-drawer" aria-label="文件与图片预览" hidden>
-            <div id="term-preview-browser" class="term-preview-view">
-                <header class="term-preview-head">
-                    <div class="term-preview-head-nav">
-                        <button type="button" id="term-preview-up" class="quiet-button icon-button term-preview-icon-btn" data-icon="up" title="上级目录" aria-label="上级目录"></button>
-                        <button type="button" id="term-preview-home" class="quiet-button icon-button term-preview-icon-btn" data-icon="folder" title="回到会话目录" aria-label="回到会话目录"></button>
-                        <button type="button" id="term-preview-refresh" class="quiet-button icon-button term-preview-icon-btn" data-icon="refresh" title="刷新目录" aria-label="刷新目录"></button>
+        <div id="term-preview-resizer" class="term-preview-resizer" role="separator" aria-orientation="vertical" aria-label="调整预览侧栏宽度" tabindex="-1" data-open="false" aria-hidden="true"></div>
+        <aside id="term-preview-drawer" class="term-preview-drawer" aria-label="文件与图片预览" data-open="false" aria-hidden="true" inert>
+            <div id="term-preview-browser" class="term-preview-view" data-browser-tab="artifacts">
+                <header class="term-preview-head term-preview-mode-head">
+                    <div class="term-preview-mode-switch" role="group" aria-label="预览视图切换">
+                        <button type="button" id="term-preview-tab-artifacts" class="term-preview-mode-tab" data-tab="artifacts" aria-pressed="true"><span>会话产物</span><span id="term-preview-artifacts-count" class="term-preview-tab-count" hidden></span></button>
+                        <button type="button" id="term-preview-tab-workspace" class="term-preview-mode-tab" data-tab="workspace" aria-pressed="false"><span>工作目录</span></button>
                     </div>
-                    <code id="term-preview-dir" class="term-preview-dir" title="">—</code>
                     <button type="button" id="term-preview-close" class="quiet-button icon-button term-preview-close-btn" title="关闭预览面板" aria-label="关闭预览面板">×</button>
                 </header>
-                <div class="term-preview-filterbar">
-                    <div class="term-preview-filter-pills" role="group" aria-label="文件类型筛选">
-                        <button type="button" id="term-preview-filter-all" class="term-preview-pill" data-filter="all" aria-pressed="true">全部</button>
-                        <button type="button" id="term-preview-filter-images" class="term-preview-pill" data-filter="images" aria-pressed="false">仅图片</button>
+                <div id="term-preview-workspace-bar" class="term-preview-workspace-bar" hidden>
+                    <div class="term-preview-path-row">
+                        <div class="term-preview-head-nav">
+                            <button type="button" id="term-preview-up" class="quiet-button icon-button term-preview-icon-btn" data-icon="up" title="上级目录" aria-label="上级目录"></button>
+                            <button type="button" id="term-preview-home" class="quiet-button icon-button term-preview-icon-btn" data-icon="folder" title="回到会话目录" aria-label="回到会话目录"></button>
+                            <button type="button" id="term-preview-refresh" class="quiet-button icon-button term-preview-icon-btn" data-icon="refresh" title="刷新目录" aria-label="刷新目录"></button>
+                        </div>
+                        <code id="term-preview-dir" class="term-preview-dir" title="">—</code>
                     </div>
-                    <input type="search" id="term-preview-search" class="term-preview-search" placeholder="筛选文件名…" aria-label="筛选文件名" autocomplete="off" spellcheck="false">
+                    <div class="term-preview-filterbar">
+                        <div class="term-preview-filter-pills" role="group" aria-label="文件类型筛选">
+                            <button type="button" id="term-preview-filter-all" class="term-preview-pill" data-filter="all" aria-pressed="true">全部</button>
+                            <button type="button" id="term-preview-filter-images" class="term-preview-pill" data-filter="images" aria-pressed="false">仅图片</button>
+                        </div>
+                        <input type="search" id="term-preview-search" class="term-preview-search" placeholder="筛选文件名…" aria-label="筛选文件名" autocomplete="off" spellcheck="false">
+                    </div>
                 </div>
-                <div id="term-preview-list" class="term-preview-list" role="list" aria-label="目录文件列表"></div>
+                <div id="term-preview-list" class="term-preview-list" role="list" aria-label="会话产物列表"></div>
             </div>
             <div id="term-preview-detail" class="term-preview-view" hidden>
                 <header class="term-preview-head term-preview-detail-head">
@@ -1566,7 +1574,7 @@ window.modelcatApiUrl = (path) => {
 <script src="vendor/xterm/xterm.js?v=1"></script>
 <script src="vendor/xterm/addon-fit.js?v=1"></script>
 <script src="vendor/xterm/addon-web-links.js?v=1"></script>
-<script src="terminal.js?v=ux11"></script>
+<script src="terminal.js?v=ux12"></script>
 <script>
 const $ = s => document.querySelector(s);
 let token = sessionStorage.getItem('node-token') || '';

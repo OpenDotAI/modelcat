@@ -460,6 +460,8 @@ export interface XtermBufferLine {
 
 export interface XtermBuffer {
   readonly active: {
+    readonly baseY: number;
+    readonly viewportY: number;
     getLine(y: number): XtermBufferLine | undefined;
     getNullCell(): XtermBufferCell;
   };
