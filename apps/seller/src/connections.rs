@@ -421,7 +421,7 @@ pub(crate) fn cat_platform_client(origin: &str, streaming: bool) -> Result<Clien
         .https_only(!loopback)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10));
+        .connect_timeout(Duration::from_secs(6));
     if !streaming {
         builder = builder.timeout(Duration::from_secs(120));
     }
@@ -432,6 +432,60 @@ fn is_ipv6_literal_host(parsed: &Url) -> bool {
     parsed
         .host_str()
         .is_some_and(|h| h.starts_with('[') && h.ends_with(']'))
+}
+
+pub(crate) fn cat_platform_client_ipv4(origin: &str, streaming: bool) -> Result<Option<Client>> {
+    let parsed = Url::parse(origin.trim()).map_err(|_| anyhow!("CAT 网关地址无效"))?;
+    if is_ipv6_literal_host(&parsed) {
+        return Ok(None);
+    }
+    let loopback = matches!(
+        parsed.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]")
+    );
+    let mut builder = Client::builder()
+        .https_only(!loopback)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .local_address(Some(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)))
+        .connect_timeout(Duration::from_secs(6));
+    if !streaming {
+        builder = builder.timeout(Duration::from_secs(120));
+    }
+    Ok(Some(builder.build()?))
+}
+
+async fn send_cat_platform_request_with_ipv4_fallback(
+    primary: &Client,
+    ipv4_fallback: Option<&Client>,
+    streaming: bool,
+    build: impl Fn(&Client) -> reqwest::RequestBuilder,
+) -> std::result::Result<reqwest::Response, reqwest::Error> {
+    let started = std::time::Instant::now();
+    match build(primary).send().await {
+        Ok(resp) => Ok(resp),
+        Err(err) => {
+            // Only retry pre-response connect/connect-timeout failures over IPv4 so we
+            // recover cleanly from IPv6 blackholes without double-submitting slow non-streaming
+            // completions that already reached upstream.
+            let can_retry_ipv4 = ipv4_fallback.is_some()
+                && (err.is_connect()
+                    || (err.is_timeout()
+                        && (streaming || started.elapsed() < Duration::from_secs(15))));
+            if can_retry_ipv4 {
+                if let Some(v4_client) = ipv4_fallback {
+                    tracing::warn!(
+                        error = %err,
+                        is_connect = err.is_connect(),
+                        is_timeout = err.is_timeout(),
+                        "CAT platform request failed before response; retrying via IPv4"
+                    );
+                    return build(v4_client).send().await;
+                }
+            }
+            Err(err)
+        }
+    }
 }
 
 pub(crate) fn cat_platform_summary_client(origin: &str) -> Result<Client> {
@@ -1140,15 +1194,24 @@ pub(crate) async fn discover_cat_models(origin: &str, api_key: &str) -> Result<(
     let normalized_origin = crate::cat_relay::validate_gateway_url(origin)
         .map_err(anyhow::Error::msg)?;
     let http = cat_platform_client(&normalized_origin, false)?;
+    let ipv4_http = cat_platform_client_ipv4(&normalized_origin, false)
+        .ok()
+        .flatten();
     let buyer_url = format!("{normalized_origin}/market/api/buyer/models");
-    let response = http
-        .get(&buyer_url)
-        .bearer_auth(api_key)
-        .header(header::USER_AGENT, "ModelCat/0.2")
-        .timeout(Duration::from_secs(15))
-        .send()
-        .await
-        .context("无法连接 CAT 平台网关，请检查地址与网络")?;
+    let response = send_cat_platform_request_with_ipv4_fallback(
+        &http,
+        ipv4_http.as_ref(),
+        false,
+        |client| {
+            client
+                .get(&buyer_url)
+                .bearer_auth(api_key)
+                .header(header::USER_AGENT, "ModelCat/0.2")
+                .timeout(Duration::from_secs(15))
+        },
+    )
+    .await
+    .context("无法连接 CAT 平台网关，请检查地址与网络")?;
 
     let status = response.status();
     if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
@@ -1161,14 +1224,20 @@ pub(crate) async fn discover_cat_models(origin: &str, api_key: &str) -> Result<(
     if status == StatusCode::NOT_FOUND {
         // Graceful fallback for older CAT gateways without `/market/api/buyer/models`.
         let fallback_url = format!("{normalized_origin}/v1/models");
-        let fb_resp = http
-            .get(&fallback_url)
-            .bearer_auth(api_key)
-            .header(header::USER_AGENT, "ModelCat/0.2")
-            .timeout(Duration::from_secs(15))
-            .send()
-            .await
-            .context("无法连接 CAT 平台模型列表接口")?;
+        let fb_resp = send_cat_platform_request_with_ipv4_fallback(
+            &http,
+            ipv4_http.as_ref(),
+            false,
+            |client| {
+                client
+                    .get(&fallback_url)
+                    .bearer_auth(api_key)
+                    .header(header::USER_AGENT, "ModelCat/0.2")
+                    .timeout(Duration::from_secs(15))
+            },
+        )
+        .await
+        .context("无法连接 CAT 平台模型列表接口")?;
         let fb_status = fb_resp.status();
         if matches!(fb_status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
             return Err(anyhow!(
@@ -3956,9 +4025,19 @@ pub(crate) fn extract_gemini_thinking_effort(body: &Value) -> Option<ThinkingEff
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AntigravityVariantMatch {
     is_preview_fallback: bool,
+    requested_effort: Option<ThinkingEffort>,
+    effort: Option<ThinkingEffort>,
+    thinking_mismatch: bool,
+    tiered_mismatch: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DecomposedAntigravityVariant<'a> {
+    base: &'a str,
     effort: Option<ThinkingEffort>,
     thinking: bool,
     tiered: bool,
+    preview: bool,
 }
 
 fn strip_effort_suffix(s: &str) -> Option<(&str, ThinkingEffort)> {
@@ -3980,10 +4059,64 @@ fn strip_effort_suffix(s: &str) -> Option<(&str, ThinkingEffort)> {
     None
 }
 
-/// Generically match a candidate model ID against a bare requested model by stripping only
-/// known Antigravity variant qualifiers (`-minimal`, `-low`, `-medium`, `-high`, `-xhigh`,
-/// `-max`, `-thinking`, `-tiered`, and `-preview` fallback). Never strips arbitrary model
-/// family tokens such as `-sonar`, `-flash`, `-lite`, `-pro`, or `-image`.
+fn decompose_antigravity_variant(s: &str) -> DecomposedAntigravityVariant<'_> {
+    let mut cur = s;
+    let mut effort: Option<ThinkingEffort> = None;
+    let mut thinking = false;
+    let mut tiered = false;
+    let mut preview = false;
+
+    loop {
+        if !tiered {
+            if let Some(rest) = cur.strip_suffix("-tiered") {
+                if !rest.is_empty() {
+                    cur = rest;
+                    tiered = true;
+                    continue;
+                }
+            }
+        }
+        if effort.is_none() {
+            if let Some((rest, matched_effort)) = strip_effort_suffix(cur) {
+                cur = rest;
+                effort = Some(matched_effort);
+                continue;
+            }
+        }
+        if !thinking {
+            if let Some(rest) = cur.strip_suffix("-thinking") {
+                if !rest.is_empty() {
+                    cur = rest;
+                    thinking = true;
+                    continue;
+                }
+            }
+        }
+        if !preview {
+            if let Some(rest) = cur.strip_suffix("-preview") {
+                if !rest.is_empty() {
+                    cur = rest;
+                    preview = true;
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+
+    DecomposedAntigravityVariant {
+        base: cur,
+        effort,
+        thinking,
+        tiered,
+        preview,
+    }
+}
+
+/// Generically match a candidate model ID against a bare requested model in both directions
+/// by stripping only known Antigravity variant qualifiers (`-minimal`, `-low`, `-medium`,
+/// `-high`, `-xhigh`, `-max`, `-thinking`, `-tiered`, and `-preview` fallback). Never strips
+/// arbitrary model family tokens such as `-sonar`, `-flash`, `-lite`, `-pro`, or `-image`.
 fn match_antigravity_variant(
     requested_bare: &str,
     candidate: &str,
@@ -4000,81 +4133,19 @@ fn match_antigravity_variant(
         return None;
     }
 
-    let mut cur = cand.as_str();
-    let mut effort: Option<ThinkingEffort> = None;
-    let mut thinking = false;
-    let mut tiered = false;
-    let mut preview = false;
-
-    loop {
-        if !tiered {
-            if let Some(rest) = cur.strip_suffix("-tiered") {
-                if !rest.is_empty() {
-                    cur = rest;
-                    tiered = true;
-                    if cur == req {
-                        return Some(AntigravityVariantMatch {
-                            is_preview_fallback: preview,
-                            effort,
-                            thinking,
-                            tiered,
-                        });
-                    }
-                    continue;
-                }
-            }
-        }
-        if effort.is_none() {
-            if let Some((rest, matched_effort)) = strip_effort_suffix(cur) {
-                cur = rest;
-                effort = Some(matched_effort);
-                if cur == req {
-                    return Some(AntigravityVariantMatch {
-                        is_preview_fallback: preview,
-                        effort,
-                        thinking,
-                        tiered,
-                    });
-                }
-                continue;
-            }
-        }
-        if !thinking {
-            if let Some(rest) = cur.strip_suffix("-thinking") {
-                if !rest.is_empty() {
-                    cur = rest;
-                    thinking = true;
-                    if cur == req {
-                        return Some(AntigravityVariantMatch {
-                            is_preview_fallback: preview,
-                            effort,
-                            thinking,
-                            tiered,
-                        });
-                    }
-                    continue;
-                }
-            }
-        }
-        if !preview {
-            if let Some(rest) = cur.strip_suffix("-preview") {
-                if !rest.is_empty() {
-                    cur = rest;
-                    preview = true;
-                    if cur == req {
-                        return Some(AntigravityVariantMatch {
-                            is_preview_fallback: preview,
-                            effort,
-                            thinking,
-                            tiered,
-                        });
-                    }
-                    continue;
-                }
-            }
-        }
+    let req_d = decompose_antigravity_variant(&req);
+    let cand_d = decompose_antigravity_variant(&cand);
+    if req_d.base != cand_d.base {
         return None;
     }
+
+    Some(AntigravityVariantMatch {
+        is_preview_fallback: req_d.preview != cand_d.preview,
+        requested_effort: req_d.effort,
+        effort: cand_d.effort,
+        thinking_mismatch: req_d.thinking != cand_d.thinking,
+        tiered_mismatch: req_d.tiered != cand_d.tiered,
+    })
 }
 
 fn effort_preference_rank(
@@ -4085,8 +4156,8 @@ fn effort_preference_rank(
     let order: [Option<ThinkingEffort>; 7] = match requested {
         Some(Minimal) => [
             Some(Minimal),
-            Some(Low),
             None,
+            Some(Low),
             Some(Medium),
             Some(High),
             Some(XHigh),
@@ -4094,8 +4165,8 @@ fn effort_preference_rank(
         ],
         Some(Low) => [
             Some(Low),
-            Some(Minimal),
             None,
+            Some(Minimal),
             Some(Medium),
             Some(High),
             Some(XHigh),
@@ -4112,28 +4183,28 @@ fn effort_preference_rank(
         ],
         Some(High) => [
             Some(High),
+            None,
             Some(XHigh),
             Some(Max),
             Some(Medium),
-            None,
             Some(Low),
             Some(Minimal),
         ],
         Some(XHigh) => [
             Some(XHigh),
+            None,
             Some(Max),
             Some(High),
             Some(Medium),
-            None,
             Some(Low),
             Some(Minimal),
         ],
         Some(Max) => [
             Some(Max),
+            None,
             Some(XHigh),
             Some(High),
             Some(Medium),
-            None,
             Some(Low),
             Some(Minimal),
         ],
@@ -4157,11 +4228,12 @@ fn variant_sort_key(
     matched: AntigravityVariantMatch,
     requested_effort: Option<ThinkingEffort>,
 ) -> (bool, u8, bool, bool) {
+    let effective_effort = requested_effort.or(matched.requested_effort);
     (
         matched.is_preview_fallback,
-        effort_preference_rank(matched.effort, requested_effort),
-        matched.tiered,
-        matched.thinking,
+        effort_preference_rank(matched.effort, effective_effort),
+        matched.tiered_mismatch,
+        matched.thinking_mismatch,
     )
 }
 
@@ -8881,6 +8953,7 @@ pub(crate) async fn forward_cat_platform(
         Ok(c) => c,
         Err(err) => return failure(StatusCode::BAD_GATEWAY, err),
     };
+    let ipv4_http = cat_platform_client_ipv4(&origin, is_stream).ok().flatten();
     let endpoint_str = format!("{origin}{path}");
     let endpoint = match Url::parse(&endpoint_str) {
         Ok(u) => u,
@@ -8900,7 +8973,7 @@ pub(crate) async fn forward_cat_platform(
         cat_model.invoke_model.clone()
     };
     body["model"] = json!(upstream_model);
-    let bytes = body.to_string().into_bytes();
+    let bytes = Bytes::from(body.to_string().into_bytes());
     let record = LocalRecord {
         model: cat_model.model.clone(),
         source_id: Some(connection.id.clone()),
@@ -8916,24 +8989,43 @@ pub(crate) async fn forward_cat_platform(
         Err(_) => return failure(StatusCode::BAD_REQUEST, "CAT API Key 格式无效"),
     };
     auth_val.set_sensitive(true);
-    let mut request = http
-        .post(endpoint)
-        .header(header::AUTHORIZATION, auth_val)
-        .header(header::USER_AGENT, "ModelCat/0.2")
-        .header(header::CONTENT_TYPE, "application/json");
-    if matches!(path, "/v1/messages" | "/v1/messages/count_tokens") {
-        if let Ok(mut key_hdr) = HeaderValue::from_str(&api_key) {
-            key_hdr.set_sensitive(true);
-            request = request.header("x-api-key", key_hdr);
-        }
-        request = apply_anthropic_headers(request, headers);
-    }
-    let mut request = request.body(bytes);
-    if !is_stream {
-        request = request.timeout(Duration::from_secs(120));
-    }
+    let is_messages = matches!(path, "/v1/messages" | "/v1/messages/count_tokens");
+    let key_hdr = if is_messages {
+        HeaderValue::from_str(&api_key).ok().map(|mut v| {
+            v.set_sensitive(true);
+            v
+        })
+    } else {
+        None
+    };
+    let incoming_headers = if is_messages { headers.cloned() } else { None };
     trace_response(app, record, trace, async move {
-        match request.send().await {
+        let build_req = |client: &Client| {
+            let mut request = client
+                .post(endpoint.clone())
+                .header(header::AUTHORIZATION, auth_val.clone())
+                .header(header::USER_AGENT, "ModelCat/0.2")
+                .header(header::CONTENT_TYPE, "application/json");
+            if is_messages {
+                if let Some(ref key_hdr) = key_hdr {
+                    request = request.header("x-api-key", key_hdr.clone());
+                }
+                request = apply_anthropic_headers(request, incoming_headers.as_ref());
+            }
+            let mut request = request.body(bytes.clone());
+            if !is_stream {
+                request = request.timeout(Duration::from_secs(120));
+            }
+            request
+        };
+        match send_cat_platform_request_with_ipv4_fallback(
+            &http,
+            ipv4_http.as_ref(),
+            is_stream,
+            build_req,
+        )
+        .await
+        {
             Ok(upstream) => {
                 if upstream.status().is_redirection() {
                     return Ok(failure(StatusCode::BAD_GATEWAY, "CAT 平台返回了重定向"));
@@ -8986,10 +9078,12 @@ pub(crate) async fn forward_cat_platform_gemini(
         Err(err) => return failure(StatusCode::BAD_GATEWAY, err),
     };
     let is_stream = method == "streamGenerateContent";
-    let http = match cat_platform_client(&origin, is_stream || want_sse) {
+    let streaming = is_stream || want_sse;
+    let http = match cat_platform_client(&origin, streaming) {
         Ok(c) => c,
         Err(err) => return failure(StatusCode::BAD_GATEWAY, err),
     };
+    let ipv4_http = cat_platform_client_ipv4(&origin, streaming).ok().flatten();
     let upstream_invoke = if cat_model.source == CatModelSource::SelfFree
         && !cat_model.invoke_model.trim().starts_with("my/")
     {
@@ -9004,7 +9098,7 @@ pub(crate) async fn forward_cat_platform_gemini(
         cat_model.invoke_model.clone()
     };
     let encoded_model = encode_cat_gemini_model_path(&upstream_invoke);
-    let url_str = if is_stream || want_sse {
+    let url_str = if streaming {
         format!("{origin}/v1beta/models/{encoded_model}:{method}?alt=sse")
     } else {
         format!("{origin}/v1beta/models/{encoded_model}:{method}")
@@ -9033,18 +9127,28 @@ pub(crate) async fn forward_cat_platform_gemini(
         Err(_) => return failure(StatusCode::BAD_REQUEST, "CAT API Key 格式无效"),
     };
     goog_val.set_sensitive(true);
-    let mut request = http
-        .post(endpoint)
-        .header(header::AUTHORIZATION, auth_val)
-        .header("x-goog-api-key", goog_val)
-        .header(header::USER_AGENT, "ModelCat/0.2")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(body);
-    if !is_stream && !want_sse {
-        request = request.timeout(Duration::from_secs(120));
-    }
     trace_response(app, record, trace, async move {
-        match request.send().await {
+        let build_req = |client: &Client| {
+            let mut request = client
+                .post(endpoint.clone())
+                .header(header::AUTHORIZATION, auth_val.clone())
+                .header("x-goog-api-key", goog_val.clone())
+                .header(header::USER_AGENT, "ModelCat/0.2")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body.clone());
+            if !streaming {
+                request = request.timeout(Duration::from_secs(120));
+            }
+            request
+        };
+        match send_cat_platform_request_with_ipv4_fallback(
+            &http,
+            ipv4_http.as_ref(),
+            streaming,
+            build_req,
+        )
+        .await
+        {
             Ok(upstream) => {
                 if upstream.status().is_redirection() {
                     return Ok(failure(StatusCode::BAD_GATEWAY, "CAT 平台返回了重定向"));
@@ -11354,6 +11458,253 @@ mod tests {
                     .and_then(Value::as_f64),
                 Some(4.598)
             );
+            srv_live.abort();
+        });
+    }
+
+    #[test]
+    fn bidirectional_antigravity_variant_matching_and_ranking() {
+        // Reverse direction: effort-suffixed request matches canonical base model.
+        assert!(match_antigravity_variant("gemini-4-neon-medium", "gemini-4-neon").is_some());
+        assert!(match_antigravity_variant("gemini-4-neon-high", "gemini-4-neon").is_some());
+        assert!(match_antigravity_variant("gemini-4-neon-low", "gemini-4-neon").is_some());
+        assert!(match_antigravity_variant("claude-sonnet-5-5-high", "claude-sonnet-5-5").is_some());
+        assert!(
+            match_antigravity_variant("claude-sonnet-5-5-thinking-high", "claude-sonnet-5-5")
+                .is_some()
+        );
+
+        // Base model match beats mismatched sibling effort variants when exact is absent.
+        assert_eq!(
+            select_best_gemini_variant(
+                "gemini-4-neon-medium",
+                ["gemini-4-neon", "gemini-4-neon-high", "gemini-4-neon-low"],
+                None,
+            ),
+            Some("gemini-4-neon".to_owned())
+        );
+        assert_eq!(
+            select_best_gemini_variant(
+                "gemini-4-neon-high",
+                [
+                    "gemini-4-neon",
+                    "gemini-4-neon-medium",
+                    "gemini-4-neon-xhigh",
+                ],
+                None,
+            ),
+            Some("gemini-4-neon".to_owned())
+        );
+        assert_eq!(
+            select_best_gemini_variant(
+                "gemini-4-neon-low",
+                ["gemini-4-neon", "gemini-4-neon-minimal", "gemini-4-neon-high"],
+                None,
+            ),
+            Some("gemini-4-neon".to_owned())
+        );
+
+        // Sibling fallback when neither exact nor base exists derives effort from requested suffix.
+        assert_eq!(
+            select_best_gemini_variant(
+                "gemini-4-neon-medium",
+                ["gemini-4-neon-minimal", "gemini-4-neon-high"],
+                None,
+            ),
+            Some("gemini-4-neon-high".to_owned())
+        );
+        assert_eq!(
+            select_best_gemini_variant(
+                "gemini-4-neon-low",
+                ["gemini-4-neon-minimal", "gemini-4-neon-high"],
+                None,
+            ),
+            Some("gemini-4-neon-minimal".to_owned())
+        );
+
+        // Strict negative safety: never match across different model families or non-variant tokens.
+        assert_eq!(
+            match_antigravity_variant("gemini-3.1-flash-lite", "gemini-3.1-flash"),
+            None
+        );
+        assert_eq!(
+            match_antigravity_variant("gemini-3.1-flash", "gemini-3.1-flash-lite"),
+            None
+        );
+        assert_eq!(
+            match_antigravity_variant("gemini-4-carbon-high", "gemini-4-neon"),
+            None
+        );
+        assert_eq!(
+            match_antigravity_variant("gemini-4-neon-medium", "gemini-4-neon-pro"),
+            None
+        );
+
+        // Exact match still beats base match in scoped and auto resolution when both exist.
+        crate::testenv::with_temp_data_dir("variant-exact-vs-base", || {
+            let cat_conn: Connection = serde_json::from_value(json!({
+                "id": "acct-cat-exact-vs-base",
+                "label": "CAT",
+                "base": "http://127.0.0.1:9999",
+                "protocol": "cat_platform",
+                "cat_key_mode": "override",
+                "key": "",
+                "models": [],
+                "cat_models": [
+                    {
+                        "route_id": "self-neon-base",
+                        "model": "gemini-4-neon",
+                        "invoke_model": "my/gemini-4-neon",
+                        "wire": "gemini",
+                        "source": "self_free",
+                        "online": true,
+                        "available": true
+                    },
+                    {
+                        "route_id": "self-neon-high",
+                        "model": "gemini-4-neon-high",
+                        "invoke_model": "my/gemini-4-neon-high",
+                        "wire": "gemini",
+                        "source": "self_free",
+                        "online": true,
+                        "available": true
+                    },
+                    {
+                        "route_id": "self-claude-base",
+                        "model": "claude-sonnet-5-5",
+                        "invoke_model": "my/claude-sonnet-5-5",
+                        "wire": "gemini",
+                        "source": "self_free",
+                        "online": true,
+                        "available": true
+                    }
+                ],
+                "enabled": true
+            }))
+            .unwrap();
+            let exact_high_id = cat_conn.cat_model_id("self-neon-high");
+            let base_neon_id = cat_conn.cat_model_id("self-neon-base");
+            let base_claude_id = cat_conn.cat_model_id("self-claude-base");
+            persist(&[cat_conn]).unwrap();
+
+            // Exact `gemini-4-neon-high` beats base `gemini-4-neon`.
+            assert_eq!(
+                resolve_scoped_gemini_model(&RouteScope::My, "gemini-4-neon-high", None),
+                Some(exact_high_id.clone())
+            );
+            assert_eq!(
+                resolve_auto_model_for_gemini("gemini-4-neon-high", None).unwrap(),
+                Some(AutoGeminiTarget::CatSelfFree(exact_high_id))
+            );
+
+            // Missing `gemini-4-neon-medium` prefers base `gemini-4-neon` over sibling `gemini-4-neon-high`.
+            assert_eq!(
+                resolve_scoped_gemini_model(&RouteScope::My, "gemini-4-neon-medium", None),
+                Some(base_neon_id.clone())
+            );
+            assert_eq!(
+                resolve_auto_model_for_gemini("gemini-4-neon-medium", None).unwrap(),
+                Some(AutoGeminiTarget::CatSelfFree(base_neon_id))
+            );
+
+            // `claude-sonnet-5-5-high` resolves to base `my/claude-sonnet-5-5`.
+            assert_eq!(
+                resolve_scoped_gemini_model(&RouteScope::My, "claude-sonnet-5-5-high", None),
+                Some(base_claude_id)
+            );
+
+            // Unrelated family does not match.
+            assert_eq!(
+                resolve_scoped_gemini_model(&RouteScope::My, "gemini-4-carbon-high", None),
+                None
+            );
+        });
+    }
+
+    #[test]
+    fn cat_platform_inference_client_ipv4_fallback() {
+        use axum::{routing::post, Router};
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // IPv4 fallback client is built for IPv4/domain origins and skipped for IPv6 literals.
+        assert!(cat_platform_client_ipv4("https://token.opendot.pro", true)
+            .unwrap()
+            .is_some());
+        assert!(cat_platform_client_ipv4("http://127.0.0.1:8080", false)
+            .unwrap()
+            .is_some());
+        assert!(cat_platform_client_ipv4("http://[::1]:8080", true)
+            .unwrap()
+            .is_none());
+
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let closed_addr = closed_listener.local_addr().unwrap();
+            drop(closed_listener);
+
+            let live_hits = Arc::new(AtomicUsize::new(0));
+            let router_live = Router::new().route(
+                "/v1beta/models/my/gemini-4-neon:streamGenerateContent",
+                post({
+                    let hits = Arc::clone(&live_hits);
+                    move || {
+                        let hits = Arc::clone(&hits);
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            (
+                                [(header::CONTENT_TYPE, "text/event-stream")],
+                                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ipv4-fallback-ok\"}]}}]}\n\n",
+                            )
+                        }
+                    }
+                }),
+            );
+            let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let live_addr = live_listener.local_addr().unwrap();
+            let srv_live = tokio::spawn(async move {
+                axum::serve(live_listener, router_live).await.unwrap();
+            });
+
+            let bad_primary = Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .resolve("cat-infer-ipv4.test", closed_addr)
+                .connect_timeout(Duration::from_secs(2))
+                .build()
+                .unwrap();
+            let ipv4_fallback = Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .local_address(Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)))
+                .resolve("cat-infer-ipv4.test", live_addr)
+                .connect_timeout(Duration::from_secs(2))
+                .build()
+                .unwrap();
+
+            let endpoint = Url::parse(
+                "http://cat-infer-ipv4.test/v1beta/models/my/gemini-4-neon:streamGenerateContent?alt=sse",
+            )
+            .unwrap();
+            let payload = Bytes::from_static(br#"{"contents":[]}"#);
+
+            let resp = send_cat_platform_request_with_ipv4_fallback(
+                &bad_primary,
+                Some(&ipv4_fallback),
+                true,
+                |client| {
+                    client
+                        .post(endpoint.clone())
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(payload.clone())
+                },
+            )
+            .await
+            .expect("connect failure on primary client must succeed via IPv4 fallback");
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(live_hits.load(Ordering::SeqCst), 1);
+            let body_text = resp.text().await.unwrap();
+            assert!(body_text.contains("ipv4-fallback-ok"), "got: {body_text}");
             srv_live.abort();
         });
     }
