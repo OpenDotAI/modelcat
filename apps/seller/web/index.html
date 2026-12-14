@@ -4534,9 +4534,18 @@ function renderCatAccountSummary(summary) {
         }
     }
 
+    if (summary.configured && (summary.balance_ok || summary.preferences_ok)) {
+        const saveStatusEl = $('#cat-relay-save-status');
+        if (saveStatusEl && (saveStatusEl.dataset.tone === 'error' || saveStatusEl.classList.contains('is-error'))) {
+            setCatRelaySaveStatus('');
+        }
+    }
+
     if (subhint) {
         if (!summary.configured) {
             subhint.textContent = '配置全局 CAT API Key 后同步可用余额、已充值与已消费记录。';
+        } else if (!summary.balance_ok && typeof summary.error === 'string' && summary.error.trim()) {
+            subhint.textContent = summary.error.trim();
         } else {
             const parts = [];
             const balanceUsd = typeof summary.balance_usd === 'number' && Number.isFinite(summary.balance_usd)

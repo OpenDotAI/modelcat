@@ -428,6 +428,12 @@ pub(crate) fn cat_platform_client(origin: &str, streaming: bool) -> Result<Clien
     Ok(builder.build()?)
 }
 
+fn is_ipv6_literal_host(parsed: &Url) -> bool {
+    parsed
+        .host_str()
+        .is_some_and(|h| h.starts_with('[') && h.ends_with(']'))
+}
+
 pub(crate) fn cat_platform_summary_client(origin: &str) -> Result<Client> {
     let parsed = Url::parse(origin.trim()).map_err(|_| anyhow!("CAT 网关地址无效"))?;
     let loopback = matches!(
@@ -438,9 +444,29 @@ pub(crate) fn cat_platform_summary_client(origin: &str) -> Result<Client> {
         .https_only(!loopback)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(4))
+        .connect_timeout(Duration::from_secs(6))
         .timeout(Duration::from_secs(8))
         .build()?)
+}
+
+pub(crate) fn cat_platform_summary_client_ipv4(origin: &str) -> Result<Option<Client>> {
+    let parsed = Url::parse(origin.trim()).map_err(|_| anyhow!("CAT 网关地址无效"))?;
+    if is_ipv6_literal_host(&parsed) {
+        return Ok(None);
+    }
+    let loopback = matches!(
+        parsed.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]")
+    );
+    let client = Client::builder()
+        .https_only(!loopback)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .local_address(Some(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)))
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(8))
+        .build()?;
+    Ok(Some(client))
 }
 
 pub(crate) fn cat_platform_quick_bind_client(origin: &str) -> Result<Client> {
@@ -474,6 +500,7 @@ pub(crate) struct CatPlatformRemoteSummary {
     pub(crate) self_free_count: usize,
     pub(crate) market_paid_count: usize,
     pub(crate) models: Option<Vec<CatModel>>,
+    pub(crate) error: Option<String>,
 }
 
 async fn read_bounded_json_response(response: reqwest::Response, max_bytes: usize) -> Option<Value> {
@@ -612,15 +639,64 @@ pub(crate) fn parse_cat_platform_remote_summary(
     summary
 }
 
+fn is_tls_transport_error(err: &reqwest::Error) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        let lower = e.to_string().to_ascii_lowercase();
+        if lower.contains("tls")
+            || lower.contains("ssl")
+            || lower.contains("certificate")
+            || lower.contains("x509")
+            || lower.contains("webpki")
+            || lower.contains("handshake")
+            || lower.contains("unknown issuer")
+        {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
+fn classify_cat_transport_error(err: &reqwest::Error) -> String {
+    if is_tls_transport_error(err) {
+        "连接 CAT 网关 TLS 校验失败，请检查系统时间或网络代理".to_owned()
+    } else if err.is_timeout() || err.is_connect() {
+        "连接 CAT 网关超时，请检查网络或代理设置后重试".to_owned()
+    } else {
+        "连接 CAT 网关失败，请检查网络或代理设置后重试".to_owned()
+    }
+}
+
+fn classify_cat_http_status_error(status: StatusCode) -> String {
+    match status {
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+            "CAT API Key 无效或已停用，请检查密钥".to_owned()
+        }
+        StatusCode::TOO_MANY_REQUESTS => "CAT 网关请求过于频繁，请稍后重试".to_owned(),
+        s if s.is_server_error() => {
+            format!("CAT 网关暂时不可用（HTTP {}），请稍后重试", s.as_u16())
+        }
+        s => format!("CAT 网关返回异常状态（HTTP {}），请稍后重试", s.as_u16()),
+    }
+}
+
 async fn fetch_cat_json_with_retry(
     http: &Client,
+    ipv4_fallback_http: Option<&Client>,
     url: &str,
     api_key: &str,
     max_bytes: usize,
-) -> (Option<Value>, bool) {
+) -> (Option<Value>, bool, Option<String>) {
     const MAX_ATTEMPTS: usize = 2;
+    let mut use_ipv4_fallback = false;
     for attempt in 1..=MAX_ATTEMPTS {
-        let resp = match http
+        let client = if use_ipv4_fallback {
+            ipv4_fallback_http.unwrap_or(http)
+        } else {
+            http
+        };
+        let resp = match client
             .get(url)
             .bearer_auth(api_key)
             .header(header::USER_AGENT, "ModelCat/0.2")
@@ -631,9 +707,15 @@ async fn fetch_cat_json_with_retry(
             Ok(resp) => resp,
             Err(err) => {
                 if attempt < MAX_ATTEMPTS {
+                    let switch_to_ipv4 =
+                        (err.is_timeout() || err.is_connect()) && ipv4_fallback_http.is_some();
+                    if switch_to_ipv4 {
+                        use_ipv4_fallback = true;
+                    }
                     tracing::warn!(
                         url = %url,
                         attempt,
+                        ipv4_fallback = switch_to_ipv4,
                         error = %err,
                         "CAT summary request transport error; retrying"
                     );
@@ -643,10 +725,11 @@ async fn fetch_cat_json_with_retry(
                 tracing::warn!(
                     url = %url,
                     attempt,
+                    ipv4_fallback = use_ipv4_fallback,
                     error = %err,
                     "CAT summary request failed after retry"
                 );
-                return (None, false);
+                return (None, false, Some(classify_cat_transport_error(&err)));
             }
         };
 
@@ -659,8 +742,13 @@ async fn fetch_cat_json_with_retry(
                     attempt,
                     "CAT summary response body unreadable or invalid JSON"
                 );
+                return (
+                    None,
+                    false,
+                    Some("CAT 网关返回内容异常，请稍后重试".to_owned()),
+                );
             }
-            return (parsed, false);
+            return (parsed, false, None);
         }
 
         let retryable = status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
@@ -683,9 +771,13 @@ async fn fetch_cat_json_with_retry(
             retryable,
             "CAT summary request failed"
         );
-        return (None, auth_failed);
+        return (None, auth_failed, Some(classify_cat_http_status_error(status)));
     }
-    (None, false)
+    (
+        None,
+        false,
+        Some("连接 CAT 网关超时，请检查网络或代理设置后重试".to_owned()),
+    )
 }
 
 pub(crate) async fn fetch_cat_platform_remote_summary(
@@ -695,12 +787,24 @@ pub(crate) async fn fetch_cat_platform_remote_summary(
     let normalized_origin = crate::cat_relay::validate_gateway_url(origin)
         .map_err(anyhow::Error::msg)?;
     let http = cat_platform_summary_client(&normalized_origin)?;
+    let ipv4_http = cat_platform_summary_client_ipv4(&normalized_origin)
+        .ok()
+        .flatten();
     let balance_url = format!("{normalized_origin}/market/api/balance");
     let models_url = format!("{normalized_origin}/market/api/buyer/models");
 
-    let ((balance_json, balance_auth_failed), (models_json, _models_auth_failed)) = tokio::join!(
-        fetch_cat_json_with_retry(&http, &balance_url, api_key, 256 * 1024),
-        fetch_cat_json_with_retry(&http, &models_url, api_key, MAX_CATALOG_BYTES),
+    let (
+        (balance_json, balance_auth_failed, balance_err),
+        (models_json, models_auth_failed, models_err),
+    ) = tokio::join!(
+        fetch_cat_json_with_retry(&http, ipv4_http.as_ref(), &balance_url, api_key, 256 * 1024),
+        fetch_cat_json_with_retry(
+            &http,
+            ipv4_http.as_ref(),
+            &models_url,
+            api_key,
+            MAX_CATALOG_BYTES
+        ),
     );
 
     let mut summary = parse_cat_platform_remote_summary(
@@ -708,6 +812,16 @@ pub(crate) async fn fetch_cat_platform_remote_summary(
         models_json.as_ref(),
     );
     summary.balance_auth_failed = balance_auth_failed;
+    if !summary.balance_ok && !summary.preferences_ok {
+        summary.error = if balance_auth_failed {
+            balance_err.or(models_err)
+        } else if models_auth_failed {
+            models_err.or(balance_err)
+        } else {
+            balance_err.or(models_err)
+        }
+        .or_else(|| Some("CAT 网关返回内容异常，请稍后重试".to_owned()));
+    }
     Ok(summary)
 }
 
@@ -11039,6 +11153,7 @@ mod tests {
             assert_eq!(models_hits.load(Ordering::SeqCst), 1);
             assert!(summary.balance_ok);
             assert!(!summary.balance_auth_failed);
+            assert_eq!(summary.error, None);
             assert_eq!(summary.balance_usd, Some(4.6));
             assert_eq!(summary.display_name.as_deref(), Some("creek"));
             assert!(summary.preferences_ok);
@@ -11087,7 +11202,159 @@ mod tests {
             assert!(!unauth_summary.balance_ok);
             assert!(unauth_summary.balance_auth_failed);
             assert!(!unauth_summary.preferences_ok);
+            assert_eq!(
+                unauth_summary.error.as_deref(),
+                Some("CAT API Key 无效或已停用，请检查密钥")
+            );
             srv_401.abort();
+        });
+    }
+
+    #[test]
+    fn fetch_cat_platform_remote_summary_propagates_503_transport_and_ipv4_fallback() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            // Verify IPv4 helper skips IPv6 literals and builds for hostnames / IPv4.
+            assert!(cat_platform_summary_client_ipv4("https://token.opendot.pro")
+                .unwrap()
+                .is_some());
+            assert!(cat_platform_summary_client_ipv4("http://[::1]:8080")
+                .unwrap()
+                .is_none());
+
+            // Case 1: Persistent HTTP 503 retries twice and reports server-unavailable error (never blames API Key).
+            let hits_503 = Arc::new(AtomicUsize::new(0));
+            let router_503 = Router::new()
+                .route(
+                    "/market/api/balance",
+                    get({
+                        let hits = Arc::clone(&hits_503);
+                        move || {
+                            let hits = Arc::clone(&hits);
+                            async move {
+                                hits.fetch_add(1, Ordering::SeqCst);
+                                (
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    Json(json!({ "error": "upstream overloaded" })),
+                                )
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/market/api/buyer/models",
+                    get(|| async {
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({ "error": "upstream overloaded" })),
+                        )
+                    }),
+                );
+            let listener_503 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin_503 = format!("http://{}", listener_503.local_addr().unwrap());
+            let srv_503 = tokio::spawn(async move {
+                axum::serve(listener_503, router_503).await.unwrap();
+            });
+
+            let summary_503 = fetch_cat_platform_remote_summary(&origin_503, "sk-valid-key")
+                .await
+                .expect("persistent 503 returns structured summary with error");
+            assert_eq!(hits_503.load(Ordering::SeqCst), 2);
+            assert!(!summary_503.balance_ok);
+            assert!(!summary_503.balance_auth_failed);
+            let err_503 = summary_503
+                .error
+                .as_deref()
+                .expect("503 summary must populate error");
+            assert!(err_503.contains("HTTP 503"), "got {err_503}");
+            assert!(!err_503.contains("密钥"), "503 must not blame API key: {err_503}");
+            srv_503.abort();
+
+            // Case 2: Transport connect failure returns network-timeout error (never blames API Key).
+            let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let closed_addr = closed_listener.local_addr().unwrap();
+            drop(closed_listener);
+            let closed_origin = format!("http://{closed_addr}");
+
+            let transport_summary =
+                fetch_cat_platform_remote_summary(&closed_origin, "sk-valid-key")
+                    .await
+                    .expect("transport failure returns structured summary with error");
+            assert!(!transport_summary.balance_ok);
+            assert!(!transport_summary.balance_auth_failed);
+            let err_net = transport_summary
+                .error
+                .as_deref()
+                .expect("transport error must populate error");
+            assert_eq!(err_net, "连接 CAT 网关超时，请检查网络或代理设置后重试");
+            assert!(!err_net.contains("密钥"));
+
+            // Case 3: Attempt 1 connect failure switches to IPv4 fallback client on attempt 2 and succeeds.
+            let live_hits = Arc::new(AtomicUsize::new(0));
+            let router_live = Router::new().route(
+                "/market/api/balance",
+                get({
+                    let hits = Arc::clone(&live_hits);
+                    move || {
+                        let hits = Arc::clone(&hits);
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "balance_usd": 4.598,
+                                    "remaining_usd": 4.598,
+                                    "currency": "USD"
+                                })),
+                            )
+                        }
+                    }
+                }),
+            );
+            let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let live_addr = live_listener.local_addr().unwrap();
+            let srv_live = tokio::spawn(async move {
+                axum::serve(live_listener, router_live).await.unwrap();
+            });
+
+            let bad_primary_client = Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .resolve("cat-ipv4-fallback.test", closed_addr)
+                .connect_timeout(Duration::from_secs(2))
+                .timeout(Duration::from_secs(4))
+                .build()
+                .unwrap();
+            let ipv4_fallback_client = Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .local_address(Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)))
+                .resolve("cat-ipv4-fallback.test", live_addr)
+                .connect_timeout(Duration::from_secs(2))
+                .timeout(Duration::from_secs(4))
+                .build()
+                .unwrap();
+
+            let (json_opt, auth_failed, err_opt) = fetch_cat_json_with_retry(
+                &bad_primary_client,
+                Some(&ipv4_fallback_client),
+                "http://cat-ipv4-fallback.test/market/api/balance",
+                "sk-valid-key",
+                256 * 1024,
+            )
+            .await;
+            assert_eq!(live_hits.load(Ordering::SeqCst), 1);
+            assert!(!auth_failed);
+            assert_eq!(err_opt, None);
+            assert_eq!(
+                json_opt
+                    .as_ref()
+                    .and_then(|v| v.get("balance_usd"))
+                    .and_then(Value::as_f64),
+                Some(4.598)
+            );
+            srv_live.abort();
         });
     }
 }

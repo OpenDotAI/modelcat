@@ -1323,9 +1323,23 @@ async fn cat_platform_account_summary(
             .load(std::sync::atomic::Ordering::SeqCst);
         let fetched = connections::fetch_cat_platform_remote_summary(&gateway_url, &api_key)
             .await
-            .unwrap_or_else(|_| connections::CatPlatformRemoteSummary {
-                currency: "USD".to_owned(),
-                ..Default::default()
+            .unwrap_or_else(|e| {
+                tracing::warn!(
+                    gateway_url = %gateway_url,
+                    error = %e,
+                    "CAT platform remote summary request setup failed"
+                );
+                let msg = e.to_string();
+                let user_msg = if msg.contains("网关地址") {
+                    msg
+                } else {
+                    "无法连接 CAT 网关，请检查网络或代理设置后重试".to_owned()
+                };
+                connections::CatPlatformRemoteSummary {
+                    currency: "USD".to_owned(),
+                    error: Some(user_msg),
+                    ..Default::default()
+                }
             });
         let synced = if used_global_key {
             if let Some(cat_models) = fetched.models.as_deref() {
@@ -1361,6 +1375,7 @@ async fn cat_platform_account_summary(
         "display_name": remote.display_name,
         "balance_ok": remote.balance_ok,
         "balance_auth_failed": remote.balance_auth_failed,
+        "error": remote.error,
         "balance_usd": remote.balance_usd,
         "remaining_usd": remote.remaining_usd,
         "used_usd": remote.used_usd,

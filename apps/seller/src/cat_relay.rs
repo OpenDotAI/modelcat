@@ -46,7 +46,7 @@ pub const MODELCAT_USER_AGENT: &str = "ModelCat/0.2.0";
 const MAX_HEAD_BYTES: usize = 16 * 1024;
 const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const CAT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const CAT_REGIONS_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+const CAT_REGIONS_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 const CAT_REGIONS_TIMEOUT: Duration = Duration::from_secs(8);
 const HALF_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const PROFILE_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -183,28 +183,59 @@ pub async fn fetch_live_regions(gateway_url: &str, token: &str) -> RelayRegionsR
     };
 
     let url = format!("{normalized_gateway}/market/relay/regions");
-    let resp = match client
-        .get(&url)
-        .bearer_auth(token_trimmed)
-        .send()
-        .await
-    {
+    let resp = match client.get(&url).bearer_auth(token_trimmed).send().await {
         Ok(r) => r,
-        Err(e) => {
-            let msg = if e.is_timeout() {
-                "连接 CAT 网关超时，请稍后重试".to_owned()
+        Err(first_err) => {
+            let is_ipv6_literal = reqwest::Url::parse(&normalized_gateway)
+                .ok()
+                .and_then(|u| u.host_str().map(|h| h.starts_with('[') && h.ends_with(']')))
+                .unwrap_or(false);
+            let retry_res = if (first_err.is_timeout() || first_err.is_connect()) && !is_ipv6_literal
+            {
+                match reqwest::Client::builder()
+                    .no_proxy()
+                    .local_address(Some(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)))
+                    .connect_timeout(CAT_REGIONS_CONNECT_TIMEOUT)
+                    .timeout(CAT_REGIONS_TIMEOUT)
+                    .user_agent(MODELCAT_USER_AGENT)
+                    .build()
+                {
+                    Ok(ipv4_client) => {
+                        tracing::warn!(
+                            url = %url,
+                            error = %first_err,
+                            "CAT relay regions request failed; retrying over IPv4"
+                        );
+                        ipv4_client
+                            .get(&url)
+                            .bearer_auth(token_trimmed)
+                            .send()
+                            .await
+                    }
+                    Err(_) => Err(first_err),
+                }
             } else {
-                "无法连接 CAT 网关，请检查网络或网关地址".to_owned()
+                Err(first_err)
             };
-            return RelayRegionsResult {
-                ok: false,
-                configured: true,
-                gateway_url: normalized_gateway,
-                enabled: false,
-                default_region: String::new(),
-                regions: Vec::new(),
-                error: Some(msg),
-            };
+            match retry_res {
+                Ok(r) => r,
+                Err(e) => {
+                    let msg = if e.is_timeout() {
+                        "连接 CAT 网关超时，请稍后重试".to_owned()
+                    } else {
+                        "无法连接 CAT 网关，请检查网络或网关地址".to_owned()
+                    };
+                    return RelayRegionsResult {
+                        ok: false,
+                        configured: true,
+                        gateway_url: normalized_gateway,
+                        enabled: false,
+                        default_region: String::new(),
+                        regions: Vec::new(),
+                        error: Some(msg),
+                    };
+                }
+            }
         }
     };
 

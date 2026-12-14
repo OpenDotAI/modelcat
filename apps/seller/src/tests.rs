@@ -13580,3 +13580,191 @@ fn terminal_agent_semantic_states_rollup_toast_and_jump_palette_invariants() {
         );
     }
 }
+
+#[test]
+fn cat_platform_account_summary_propagates_error_field_on_failure_and_null_on_success() {
+    crate::testenv::with_temp_data_dir("cat-summary-error-propagation", || {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            use crate::state::App;
+            use axum::{
+                body::Body,
+                http::{Request, StatusCode},
+                response::IntoResponse,
+                routing::get,
+                Json, Router,
+            };
+            use serde_json::{json, Value};
+            use std::sync::{
+                atomic::{AtomicUsize, Ordering},
+                Arc,
+            };
+            use tower::ServiceExt;
+
+            // phase 0 = 503, phase 1 = 401, phase 2 = 200 ok
+            let phase = Arc::new(AtomicUsize::new(0));
+            let gw_router = Router::new()
+                .route(
+                    "/market/api/balance",
+                    get({
+                        let phase = Arc::clone(&phase);
+                        move || {
+                            let phase = Arc::clone(&phase);
+                            async move {
+                                match phase.load(Ordering::SeqCst) {
+                                    0 => (
+                                        StatusCode::SERVICE_UNAVAILABLE,
+                                        Json(json!({"error": "overloaded"})),
+                                    )
+                                        .into_response(),
+                                    1 => (
+                                        StatusCode::UNAUTHORIZED,
+                                        Json(json!({"error": "invalid key"})),
+                                    )
+                                        .into_response(),
+                                    _ => (
+                                        StatusCode::OK,
+                                        Json(json!({
+                                            "balance_usd": 4.598,
+                                            "remaining_usd": 4.598,
+                                            "currency": "USD"
+                                        })),
+                                    )
+                                        .into_response(),
+                                }
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/market/api/buyer/models",
+                    get({
+                        let phase = Arc::clone(&phase);
+                        move || {
+                            let phase = Arc::clone(&phase);
+                            async move {
+                                match phase.load(Ordering::SeqCst) {
+                                    0 => (
+                                        StatusCode::SERVICE_UNAVAILABLE,
+                                        Json(json!({"error": "overloaded"})),
+                                    )
+                                        .into_response(),
+                                    1 => (
+                                        StatusCode::UNAUTHORIZED,
+                                        Json(json!({"error": "invalid key"})),
+                                    )
+                                        .into_response(),
+                                    _ => (
+                                        StatusCode::OK,
+                                        Json(json!({
+                                            "currency": "USD",
+                                            "allow_paid_fallback": true,
+                                            "self_free": [],
+                                            "market_paid": []
+                                        })),
+                                    )
+                                        .into_response(),
+                                }
+                            }
+                        }
+                    }),
+                );
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, gw_router).await;
+            });
+
+            let app = App::open().await.unwrap();
+            {
+                let mut cfg = app.config.write().await;
+                cfg.cat_relay.gateway_url = origin.clone();
+            }
+            crate::keychain::set(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF, "sk-test-err-prop")
+                .unwrap();
+            crate::keychain::set(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF, &origin)
+                .unwrap();
+
+            let router = crate::control::router(Arc::clone(&app));
+
+            // 1. 503 failure populates "error" with HTTP 503 message, NOT blaming API key.
+            let resp_503 = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/cat-platform/account-summary")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp_503.status(), StatusCode::OK);
+            let body_503: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp_503.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body_503["configured"], json!(true));
+            assert_eq!(body_503["balance_ok"], json!(false));
+            assert_eq!(body_503["balance_auth_failed"], json!(false));
+            assert_eq!(
+                body_503["error"],
+                json!("CAT 网关暂时不可用（HTTP 503），请稍后重试")
+            );
+
+            // 2. 401 failure populates "error" with auth failure message.
+            phase.store(1, Ordering::SeqCst);
+            let resp_401 = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/cat-platform/account-summary")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp_401.status(), StatusCode::OK);
+            let body_401: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp_401.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body_401["balance_ok"], json!(false));
+            assert_eq!(body_401["balance_auth_failed"], json!(true));
+            assert_eq!(
+                body_401["error"],
+                json!("CAT API Key 无效或已停用，请检查密钥")
+            );
+
+            // 3. 200 success sets "error": null.
+            phase.store(2, Ordering::SeqCst);
+            let resp_ok = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/cat-platform/account-summary")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp_ok.status(), StatusCode::OK);
+            let body_ok: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp_ok.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body_ok["balance_ok"], json!(true));
+            assert_eq!(body_ok["balance_auth_failed"], json!(false));
+            assert_eq!(body_ok["error"], Value::Null);
+            assert_eq!(body_ok["balance_usd"], json!(4.598));
+
+            server.abort();
+        });
+    });
+}

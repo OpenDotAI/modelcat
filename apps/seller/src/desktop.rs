@@ -620,7 +620,7 @@ async fn host_cat_relay_regions(
         reqwest::Method::GET,
         &path,
         None,
-        std::time::Duration::from_secs(12),
+        std::time::Duration::from_secs(20),
     )
     .await
 }
@@ -771,7 +771,7 @@ async fn host_cat_account_summary(
         reqwest::Method::GET,
         &path,
         None,
-        std::time::Duration::from_secs(12),
+        std::time::Duration::from_secs(20),
     )
     .await
 }

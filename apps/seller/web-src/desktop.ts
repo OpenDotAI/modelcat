@@ -5389,7 +5389,7 @@ function isCatAccountAuthFailure(summary: HostCatAccountSummary | null | undefin
     if (!summary) return false;
     if (summary.balance_auth_failed === true) return true;
     const err = typeof summary.error === 'string' ? summary.error : '';
-    return /\b(401|403)\b|unauthoriz|forbidden|invalid.*key|密钥无效|认证失败/i.test(err);
+    return /\b(401|403)\b|unauthoriz|forbidden|invalid.*key|api\s*key\s*无效|密钥无效|已停用|认证失败/i.test(err);
 }
 
 function mergeTransientCatAccountSummary(
@@ -5563,6 +5563,13 @@ function renderHostCatAccountSummary(summary: HostCatAccountSummary | null | und
 
     setHostCatWalletCollapsed(false);
 
+    if (summary.balance_ok || summary.preferences_ok) {
+        const saveStatusEl = byId('host-cat-relay-save-status');
+        if (saveStatusEl && (saveStatusEl.dataset.tone === 'error' || saveStatusEl.classList.contains('is-error'))) {
+            setHostCatRelaySaveStatus('');
+        }
+    }
+
     if (accountNameEl) {
         const cleanDisplayName = typeof summary.display_name === 'string' ? summary.display_name.trim() : '';
         accountNameEl.textContent = cleanDisplayName;
@@ -5657,7 +5664,11 @@ function renderHostCatAccountSummary(summary: HostCatAccountSummary | null | und
         const remainingUsd = typeof summary.remaining_usd === 'number' && Number.isFinite(summary.remaining_usd)
             ? summary.remaining_usd
             : null;
-        if (balanceUsd !== null && remainingUsd !== null && remainingUsd < balanceUsd - 0.005) {
+        const summaryErr = typeof summary.error === 'string' ? summary.error.trim() : '';
+        if (!summary.balance_ok && summaryErr) {
+            subhint.textContent = summaryErr;
+            subhint.hidden = false;
+        } else if (balanceUsd !== null && remainingUsd !== null && remainingUsd < balanceUsd - 0.005) {
             subhint.textContent = '账户余额 ' + formatHostCatBalanceAmount(balanceUsd, currency) + '，当前 CAT API Key 限额 ' + formatHostCatBalanceAmount(remainingUsd, currency);
             subhint.hidden = false;
         } else {
