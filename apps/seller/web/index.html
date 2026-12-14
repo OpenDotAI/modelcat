@@ -41,7 +41,7 @@
     });
 })();
 </script>
-<link rel="stylesheet" href="workspace.css?v=ux49">
+<link rel="stylesheet" href="workspace.css?v=ux50">
 <link rel="stylesheet" href="vendor/xterm/xterm.css?v=1">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <script>
@@ -5974,6 +5974,14 @@ if (embedded) {
             }, '*');
         } else if (message?.type === 'shortcut-jump-palette') {
             window.modelcatTerminal?.openJumpPalette?.();
+        } else if (message?.type === 'host-pointer-release') {
+            window.modelcatTerminal?.releasePointerSelection?.();
+        } else if (message?.type === 'shortcuts-config' && message.config) {
+            window.modelcatTerminal?.setShortcutsConfig?.(message.config);
+        } else if (message?.type === 'shortcut-action' && typeof message.action === 'string') {
+            window.modelcatTerminal?.handleShortcutAction?.(message.action, {
+                tabIndex: typeof message.tabIndex === 'number' ? message.tabIndex : undefined,
+            });
         } else if (message?.type === 'theme') {
             window.modelcatApplyTheme?.(message.theme, message.mode);
         } else if (message?.type === 'window-focus') {

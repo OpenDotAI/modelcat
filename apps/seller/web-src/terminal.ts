@@ -15,6 +15,16 @@ import {
     createTerminalPreviewController,
     type TerminalPreviewController,
 } from './terminal-preview';
+import {
+    formatShortcutBinding,
+    isMacPlatform,
+    loadShortcutsConfig,
+    matchShortcutAction,
+    matchTabNumberShortcut,
+    sanitizeShortcutsConfig,
+    type ShortcutActionId,
+    type ShortcutsConfig,
+} from './shortcuts';
 
 type SellerTerminalApiClient = ApiCallFn;
 
@@ -363,6 +373,94 @@ function initTerminal(): void {
     const qlCloseBtn = byId<HTMLButtonElement>('term-ql-close');
     const qlToolsEl = byId('term-ql-tools');
     const qlDirInput = byId<HTMLInputElement>('term-ql-dir');
+
+    const isMac = isMacPlatform();
+    let shortcutsConfig: ShortcutsConfig = loadShortcutsConfig(isMac);
+
+    function syncShortcutTooltips(): void {
+        const jumpLabel = formatShortcutBinding(shortcutsConfig.bindings.jump_palette, isMac);
+        const qlLabel = formatShortcutBinding(shortcutsConfig.bindings.quick_launch, isMac);
+        const newTabLabel = formatShortcutBinding(shortcutsConfig.bindings.new_terminal_tab, isMac);
+        const zoomLabel = formatShortcutBinding(shortcutsConfig.bindings.toggle_zoom, isMac);
+        const clearLabel = formatShortcutBinding(shortcutsConfig.bindings.clear_terminal, isMac);
+
+        if (jumpBtn) {
+            const text = `快速跳转窗格 (${jumpLabel})`;
+            jumpBtn.title = text;
+            jumpBtn.setAttribute('aria-label', text);
+        }
+        if (quickLaunchBtn) {
+            const text = `启动 AI 工具 (${qlLabel})`;
+            quickLaunchBtn.title = text;
+            quickLaunchBtn.setAttribute('aria-label', text);
+        }
+        if (newShellBtn) {
+            const text = shortcutsConfig.newTabAction === 'shell'
+                ? `新建 Shell 会话 (${newTabLabel})`
+                : '新建 Shell 会话';
+            newShellBtn.title = text;
+            newShellBtn.setAttribute('aria-label', text);
+        }
+        if (zoomRestoreBtn) {
+            zoomRestoreBtn.title = `还原分屏布局 (${zoomLabel})`;
+        }
+        if (clearBtn) {
+            clearBtn.title = `清屏 (${clearLabel})`;
+        }
+        for (const node of slotNodes) {
+            const isZoomed = zoomedSlotIndex === node.index;
+            node.zoomBtn.title = isZoomed ? `还原分屏 (${zoomLabel})` : `全屏此终端 (${zoomLabel})`;
+            node.clearBtn.title = `清屏 (${clearLabel})`;
+        }
+    }
+
+    // Guard against xterm.js sticky drag-selection when mouseup is lost outside the guest iframe or in WKWebView.
+    let mouseDownInTerminal = false;
+    let dispatchingSyntheticMouseUp = false;
+
+    function finishStuckTerminalSelection(): void {
+        if (!mouseDownInTerminal) return;
+        mouseDownInTerminal = false;
+        if (dispatchingSyntheticMouseUp) return;
+        dispatchingSyntheticMouseUp = true;
+        try {
+            document.dispatchEvent(new MouseEvent('mouseup', {
+                bubbles: false,
+                cancelable: true,
+                button: 0,
+                buttons: 0,
+            }));
+        } finally {
+            dispatchingSyntheticMouseUp = false;
+        }
+    }
+
+    document.addEventListener('mousedown', ev => {
+        if (ev.button !== 0) return;
+        if (ev.target instanceof Element && ev.target.closest('.term-pane')) {
+            mouseDownInTerminal = true;
+        }
+    }, true);
+
+    document.addEventListener('mousemove', ev => {
+        if (mouseDownInTerminal && (ev.buttons & 1) === 0) {
+            finishStuckTerminalSelection();
+        }
+    }, true);
+
+    document.addEventListener('mouseup', () => {
+        if (!dispatchingSyntheticMouseUp) {
+            mouseDownInTerminal = false;
+        }
+    }, true);
+
+    window.addEventListener('blur', () => {
+        finishStuckTerminalSelection();
+    });
+
+    window.addEventListener('pointercancel', () => {
+        finishStuckTerminalSelection();
+    });
     const qlChooseDirBtn = byId<HTMLButtonElement>('term-ql-choose-dir');
     const qlRecentDirsEl = byId('term-ql-recent-dirs');
     const qlModelLabel = byId<HTMLLabelElement>('term-ql-model-label');
@@ -1172,6 +1270,7 @@ function initTerminal(): void {
         }
 
         const cell = estimateCharCell();
+        const rightSafetyPx = Math.max(10, Math.ceil(cell.width) + 2);
         if (multi && zoomedSlotIndex === null) {
             const colIdx = resolvedSlot % def.cols;
             const rowIdx = Math.floor(resolvedSlot / def.cols);
@@ -1181,7 +1280,7 @@ function initTerminal(): void {
             const availH = Math.max(120, stageH - Math.max(0, def.rows - 1));
             const slotW = Math.max(MIN_PANE_WIDTH_PX, availW * colFrac);
             const slotH = Math.max(MIN_PANE_HEIGHT_PX, availH * rowFrac);
-            const innerW = Math.max(80, slotW - TERM_MULTIPANE_PAD_X);
+            const innerW = Math.max(80, slotW - TERM_MULTIPANE_PAD_X - rightSafetyPx);
             const innerH = Math.max(60, slotH - TERM_SLOT_HEAD_HEIGHT - TERM_MULTIPANE_PAD_Y);
             return {
                 cols: Math.max(20, Math.min(300, Math.floor(innerW / cell.width))),
@@ -1191,7 +1290,7 @@ function initTerminal(): void {
 
         const padX = multi ? TERM_MULTIPANE_PAD_X : TERM_PANE_PAD_X;
         const padY = multi ? (TERM_SLOT_HEAD_HEIGHT + TERM_MULTIPANE_PAD_Y) : TERM_PANE_PAD_Y;
-        const innerW = Math.max(160, stageW - padX);
+        const innerW = Math.max(160, stageW - padX - rightSafetyPx);
         const innerH = Math.max(120, stageH - padY);
         const cols = Math.max(40, Math.min(300, Math.floor(innerW / cell.width)));
         const rows = Math.max(12, Math.min(120, Math.floor(innerH / cell.height)));
@@ -1210,16 +1309,27 @@ function initTerminal(): void {
 
             const innerRect = tab.paneInnerEl.getBoundingClientRect();
             const screenEl = tab.paneInnerEl.querySelector<HTMLElement>('.xterm-screen');
-            // Reserve 4px inside .term-pane-inner so xterm DOM renderer's subpixel
-            // letter-spacing drift at wide widths never clips the rightmost glyph.
-            const rightSafetyPx = 4;
-            if (screenEl && innerRect.width > rightSafetyPx && tab.term.cols > 0) {
+            const viewportEl = tab.paneInnerEl.querySelector<HTMLElement>('.xterm-viewport');
+            const scrollbarWidth = viewportEl
+                ? Math.max(0, viewportEl.offsetWidth - viewportEl.clientWidth)
+                : 0;
+            // Reserve horizontal breathing room inside .term-pane-inner for any scrollbar plus
+            // at least one full cell + 2px so xterm DOM renderer's subpixel glyph advance drift
+            // never clips the rightmost character in single-pane or multi-pane layouts.
+            let exactCellWidth = 0;
+            if (screenEl && tab.term.cols > 0) {
                 const currentScreenWidth = screenEl.getBoundingClientRect().width;
                 if (currentScreenWidth > 0) {
-                    const exactCellWidth = currentScreenWidth / tab.term.cols;
-                    const maxFitCols = Math.max(2, Math.floor((innerRect.width - rightSafetyPx) / exactCellWidth));
-                    if (cols > maxFitCols) cols = maxFitCols;
+                    exactCellWidth = currentScreenWidth / tab.term.cols;
                 }
+            }
+            if (exactCellWidth <= 0) {
+                exactCellWidth = estimateCharCell().width;
+            }
+            const rightSafetyPx = Math.max(10, Math.ceil(exactCellWidth) + 2) + scrollbarWidth;
+            if (innerRect.width > rightSafetyPx && exactCellWidth > 0) {
+                const maxFitCols = Math.max(2, Math.floor((innerRect.width - rightSafetyPx) / exactCellWidth));
+                if (cols > maxFitCols) cols = maxFitCols;
             }
 
             if (tab.term.cols !== cols || tab.term.rows !== rows) {
@@ -1227,7 +1337,7 @@ function initTerminal(): void {
             }
 
             if (screenEl && innerRect.width > rightSafetyPx) {
-                for (let guard = 0; guard < 4 && cols > 2; guard++) {
+                for (let guard = 0; guard < 6 && cols > 2; guard++) {
                     const screenRect = screenEl.getBoundingClientRect();
                     if (screenRect.width <= 0 || screenRect.right <= innerRect.right - rightSafetyPx) {
                         break;
@@ -1363,30 +1473,12 @@ function initTerminal(): void {
             }
             term.open(paneInnerEl);
 
-            // Smooth macOS Cmd+C / Cmd+V / Cmd+K / Cmd+P and multi-pane zoom shortcut handling while preserving Chinese IME.
+            // Smooth macOS Cmd+C / Cmd+V / Cmd+W / Cmd+1..9 and customizable terminal shortcuts while preserving IME & Ctrl+key control codes.
             term.attachCustomKeyEventHandler?.(ev => {
                 if (ev.type !== 'keydown') return true;
+                if (ev.isComposing || ev.keyCode === 229) return true;
                 const key = ev.key.toLowerCase();
-                if (
-                    (ev.metaKey || (!navigator.platform.includes('Mac') && ev.ctrlKey))
-                    && !ev.altKey
-                    && !ev.shiftKey
-                    && key === 'p'
-                ) {
-                    ev.preventDefault();
-                    ev.stopPropagation();
-                    toggleJumpPalette();
-                    return false;
-                }
-                if ((ev.metaKey || ev.ctrlKey) && ev.shiftKey && !ev.altKey && ev.key === 'Enter') {
-                    if (isMultiPane()) {
-                        ev.preventDefault();
-                        ev.stopPropagation();
-                        const slotIdx = slotSessionIds.indexOf(session.id);
-                        toggleZoomForSlot(slotIdx >= 0 ? slotIdx : focusedSlotIndex);
-                        return false;
-                    }
-                }
+
                 if (ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey) {
                     if (key === 'w') {
                         if (ev.repeat) {
@@ -1411,11 +1503,28 @@ function initTerminal(): void {
                         // Let browser perform native paste into xterm textarea (no double-paste).
                         return false;
                     }
-                    if (key === 'k') {
-                        term.clear();
-                        return false;
-                    }
                 }
+
+                const tabNum = matchTabNumberShortcut(ev, isMac);
+                if (tabNum !== null) {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    if (!ev.repeat) {
+                        switchToTabByNumber(tabNum);
+                    }
+                    return false;
+                }
+
+                const matchedAction = matchShortcutAction(ev, shortcutsConfig, isMac);
+                if (matchedAction) {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    if (!ev.repeat) {
+                        executeShortcutAction(matchedAction, { sourceSessionId: session.id });
+                    }
+                    return false;
+                }
+
                 return true;
             });
         }
@@ -1454,11 +1563,20 @@ function initTerminal(): void {
                 ) {
                     return;
                 }
+                const targetInXterm = ev.target instanceof Element && Boolean(ev.target.closest('.xterm'));
                 const slotIdx = slotSessionIds.indexOf(entry.id);
-                if (slotIdx >= 0) {
+                if (slotIdx >= 0 && (slotIdx !== focusedSlotIndex || activeSessionId !== entry.id)) {
                     focusSlot(slotIdx, false);
                 }
                 acknowledgeSession(entry.id);
+                if (targetInXterm) {
+                    // xterm.js handles focus on mousedown naturally; avoid synchronous focus churn
+                    // during pointerdown in macOS WKWebView that can disrupt click/mouseup delivery.
+                    if (!document.hasFocus()) {
+                        window.focus();
+                    }
+                    return;
+                }
                 if (!document.hasFocus()) {
                     window.focus();
                 }
@@ -2028,8 +2146,11 @@ function initTerminal(): void {
         slotEl.addEventListener('pointerdown', ev => {
             const target = ev.target instanceof Element ? ev.target : null;
             const isInteractive = Boolean(target?.closest('button, a, input, select, textarea, [role="button"]'));
-            focusSlot(index, !isInteractive);
-            const sid = slotSessionIds[index];
+            const targetInXterm = Boolean(target?.closest('.xterm'));
+            const sid = slotSessionIds[index] ?? null;
+            if (!targetInXterm || index !== focusedSlotIndex || activeSessionId !== sid) {
+                focusSlot(index, !isInteractive && !targetInXterm);
+            }
             if (!isInteractive && sid) {
                 acknowledgeSession(sid);
             }
@@ -2274,7 +2395,8 @@ function initTerminal(): void {
             node.slotEl.dataset.zoomedSlot = String(isZoomed);
 
             node.zoomBtn.setAttribute('aria-pressed', String(isZoomed));
-            node.zoomBtn.title = isZoomed ? '还原分屏 (⌘⇧↩)' : '全屏此终端 (⌘⇧↩)';
+            const zoomShortcutText = formatShortcutBinding(shortcutsConfig.bindings.toggle_zoom, isMac);
+            node.zoomBtn.title = isZoomed ? `还原分屏 (${zoomShortcutText})` : `全屏此终端 (${zoomShortcutText})`;
             node.zoomBtn.setAttribute('aria-label', isZoomed ? '还原分屏' : '全屏此终端');
             const desiredZoomIcon = isZoomed ? SLOT_ICONS.restore : SLOT_ICONS.expand;
             if (node.zoomBtn.dataset.iconState !== (isZoomed ? 'restore' : 'expand')) {
@@ -4218,33 +4340,136 @@ function initTerminal(): void {
         }
     });
 
-    function isEditableOrXtermElement(el: Element | null): boolean {
+    function isNonXtermEditableElement(el: Element | null): boolean {
         if (!el) return false;
-        if (el.closest('.xterm')) return true;
+        if (el.closest('.xterm')) return false;
         if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) {
             return true;
         }
         return Boolean(el instanceof HTMLElement && el.isContentEditable);
     }
 
+    function switchToTabByNumber(tabIndex: number): void {
+        if (remoteMode || !Number.isInteger(tabIndex) || tabIndex < 1 || tabIndex > 9) return;
+        const targetId = sessionsOrder[tabIndex - 1];
+        if (!targetId || !tabs.has(targetId)) return;
+        if (jumpPaletteOpen) closeJumpPalette(false);
+        if (quickLaunchOpen) closeQuickLaunch(false);
+        if (!isPageVisible) {
+            callbacks.openTerminalPage?.();
+        }
+        selectSession(targetId, true);
+        acknowledgeSession(targetId);
+    }
+
+    function cycleTerminalTab(delta: -1 | 1): void {
+        if (remoteMode) return;
+        if (jumpPaletteOpen) closeJumpPalette(false);
+        if (quickLaunchOpen) closeQuickLaunch(false);
+        if (!isPageVisible) {
+            callbacks.openTerminalPage?.();
+        }
+        if (sessionsOrder.length === 0) return;
+        if (sessionsOrder.length === 1) {
+            selectSession(sessionsOrder[0], true);
+            acknowledgeSession(sessionsOrder[0]);
+            return;
+        }
+        const curId = activeSessionId && sessionsOrder.includes(activeSessionId)
+            ? activeSessionId
+            : (slotSessionIds[focusedSlotIndex] ?? sessionsOrder[0]);
+        const curIdx = Math.max(0, sessionsOrder.indexOf(curId));
+        const nextIdx = (curIdx + delta + sessionsOrder.length) % sessionsOrder.length;
+        const nextId = sessionsOrder[nextIdx];
+        if (!nextId) return;
+        selectSession(nextId, true);
+        acknowledgeSession(nextId);
+    }
+
+    function executeShortcutAction(
+        action: ShortcutActionId | 'switch_tab_n',
+        opts: { sourceSessionId?: string; tabIndex?: number } = {}
+    ): void {
+        if (remoteMode) return;
+        if (action === 'switch_tab_n') {
+            if (typeof opts.tabIndex === 'number') {
+                switchToTabByNumber(opts.tabIndex);
+            }
+            return;
+        }
+        switch (action) {
+            case 'jump_palette':
+                toggleJumpPalette();
+                return;
+            case 'new_terminal_tab':
+                if (jumpPaletteOpen) closeJumpPalette(false);
+                if (!isPageVisible) callbacks.openTerminalPage?.();
+                if (shortcutsConfig.newTabAction === 'quick_launch') {
+                    if (!quickLaunchOpen) {
+                        openQuickLaunch(resolveToolbarQuickLaunchSlot(), quickLaunchBtn || newShellBtn);
+                    }
+                } else {
+                    if (quickLaunchOpen) closeQuickLaunch(false);
+                    void createShellSession();
+                }
+                return;
+            case 'quick_launch':
+                if (jumpPaletteOpen) closeJumpPalette(false);
+                if (!isPageVisible) callbacks.openTerminalPage?.();
+                if (!quickLaunchOpen) {
+                    openQuickLaunch(resolveToolbarQuickLaunchSlot(), quickLaunchBtn || newShellBtn);
+                }
+                return;
+            case 'clear_terminal': {
+                if (!isPageVisible) return;
+                const targetId = opts.sourceSessionId
+                    || (isMultiPane()
+                        ? (slotSessionIds[zoomedSlotIndex !== null ? zoomedSlotIndex : focusedSlotIndex] ?? activeSessionId)
+                        : (activeSessionId ?? slotSessionIds[0] ?? null));
+                const tab = targetId ? tabs.get(targetId) : null;
+                tab?.term?.clear();
+                return;
+            }
+            case 'toggle_zoom': {
+                if (!isPageVisible || !isMultiPane()) return;
+                const slotIdx = opts.sourceSessionId
+                    ? slotSessionIds.indexOf(opts.sourceSessionId)
+                    : focusedSlotIndex;
+                toggleZoomForSlot(slotIdx >= 0 ? slotIdx : focusedSlotIndex);
+                return;
+            }
+            case 'prev_tab':
+                cycleTerminalTab(-1);
+                return;
+            case 'next_tab':
+                cycleTerminalTab(1);
+                return;
+        }
+    }
+
+    function setShortcutsConfig(rawConfig: unknown): void {
+        shortcutsConfig = sanitizeShortcutsConfig(rawConfig, isMac);
+        syncShortcutTooltips();
+    }
+
+    function handleShortcutAction(action: string, opts?: { tabIndex?: number }): void {
+        if (
+            action === 'new_terminal_tab'
+            || action === 'quick_launch'
+            || action === 'jump_palette'
+            || action === 'clear_terminal'
+            || action === 'toggle_zoom'
+            || action === 'prev_tab'
+            || action === 'next_tab'
+            || action === 'switch_tab_n'
+        ) {
+            executeShortcutAction(action, opts);
+        }
+    }
+
     document.addEventListener('keydown', ev => {
         if (ev.isComposing || ev.keyCode === 229) return;
         const lowerKey = ev.key.toLowerCase();
-
-        // Global Cmd+P / Ctrl+P from ANY tab inside index.html opens/toggles Quick-Jump Palette
-        if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && !ev.shiftKey && lowerKey === 'p') {
-            if (document.querySelector('dialog[open]') || remoteMode) return;
-            if (jumpPaletteOpen && ev.ctrlKey && !ev.metaKey) {
-                ev.preventDefault();
-                ev.stopPropagation();
-                setJumpActiveIndex(jumpActiveIndex - 1, true);
-                return;
-            }
-            ev.preventDefault();
-            ev.stopPropagation();
-            toggleJumpPalette();
-            return;
-        }
 
         if (jumpPaletteOpen && !ev.defaultPrevented && !ev.metaKey && !ev.altKey) {
             if (ev.key === 'ArrowDown' || (ev.ctrlKey && lowerKey === 'n')) {
@@ -4267,17 +4492,6 @@ function initTerminal(): void {
                 ev.stopPropagation();
                 const picked = jumpRenderedEntries[jumpActiveIndex] ?? jumpRenderedEntries[0];
                 activateJumpEntry(picked);
-                return;
-            }
-        }
-
-        // Cmd+K / Ctrl+K opens Quick-Jump Palette ONLY when NOT focused inside an xterm or text input
-        if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && !ev.shiftKey && lowerKey === 'k') {
-            if (document.querySelector('dialog[open]') || quickLaunchOpen) return;
-            if (!isEditableOrXtermElement(document.activeElement) || jumpPaletteOpen) {
-                ev.preventDefault();
-                ev.stopPropagation();
-                toggleJumpPalette();
                 return;
             }
         }
@@ -4336,19 +4550,39 @@ function initTerminal(): void {
             }
             return;
         }
-        if (
-            isPageVisible
-            && !quickLaunchOpen
-            && !jumpPaletteOpen
-            && isMultiPane()
-            && !ev.defaultPrevented
-            && (ev.metaKey || ev.ctrlKey)
-            && ev.shiftKey
-            && !ev.altKey
-            && ev.key === 'Enter'
-        ) {
+
+        if (ev.defaultPrevented || remoteMode || document.querySelector('dialog[open]')) {
+            return;
+        }
+
+        const matchedAction = matchShortcutAction(ev, shortcutsConfig, isMac);
+        if (matchedAction) {
+            if (matchedAction === 'jump_palette') {
+                ev.preventDefault();
+                ev.stopPropagation();
+                if (!ev.repeat) executeShortcutAction('jump_palette');
+                return;
+            }
+            if (isNonXtermEditableElement(document.activeElement)) {
+                return;
+            }
+            if (matchedAction === 'clear_terminal' && !isPageVisible) {
+                return;
+            }
+            if (matchedAction === 'toggle_zoom' && (!isPageVisible || !isMultiPane() || quickLaunchOpen || jumpPaletteOpen)) {
+                return;
+            }
             ev.preventDefault();
-            toggleZoomForSlot(focusedSlotIndex);
+            ev.stopPropagation();
+            if (!ev.repeat) executeShortcutAction(matchedAction);
+            return;
+        }
+
+        const tabNum = matchTabNumberShortcut(ev, isMac);
+        if (tabNum !== null && !isNonXtermEditableElement(document.activeElement)) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (!ev.repeat) switchToTabByNumber(tabNum);
         }
     });
 
@@ -4900,6 +5134,9 @@ function initTerminal(): void {
     }
 
     function handleVisibilityChange(): void {
+        if (document.hidden || !isWindowVisible()) {
+            finishStuckTerminalSelection();
+        }
         syncPolling();
         syncTabStreams();
     }
@@ -5000,6 +5237,8 @@ function initTerminal(): void {
         }
     }
 
+    syncShortcutTooltips();
+
     window.modelcatTerminal = {
         configure(call: ApiCallFn, toast?: NotifyFn, opts: TerminalCallbacks = {}): void {
             api = call;
@@ -5023,6 +5262,9 @@ function initTerminal(): void {
         closeTransientOverlay,
         openJumpPalette: () => openJumpPalette(),
         toggleJumpPalette: () => toggleJumpPalette(),
+        releasePointerSelection: finishStuckTerminalSelection,
+        setShortcutsConfig,
+        handleShortcutAction,
         estimateSize: (targetSlotIndex?: number | null) =>
             estimateSize(typeof targetSlotIndex === 'number' ? targetSlotIndex : undefined),
         applyTheme: applyThemeToAll,
@@ -5052,6 +5294,7 @@ function initTerminal(): void {
             });
         },
         onHide(): void {
+            finishStuckTerminalSelection();
             isPageVisible = false;
             closeQuickLaunch(false);
             closeJumpPalette(false);

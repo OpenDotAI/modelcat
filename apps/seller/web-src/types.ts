@@ -396,6 +396,9 @@ export interface ModelcatTerminal {
   closeTransientOverlay?(): boolean;
   openJumpPalette?(): void;
   toggleJumpPalette?(): void;
+  releasePointerSelection?(): void;
+  setShortcutsConfig?(rawConfig: unknown): void;
+  handleShortcutAction?(action: string, opts?: { tabIndex?: number }): void;
   estimateSize?(targetSlotIndex?: number | null): { cols: number; rows: number };
   applyTheme(theme?: string, mode?: string): void;
   sync(): Promise<void>;

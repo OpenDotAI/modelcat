@@ -1412,6 +1412,408 @@
     };
   }
 
+  // shortcuts.ts
+  var SHORTCUTS_STORAGE_KEY = "modelcat.shortcuts.v1";
+  var SHORTCUT_ACTION_IDS = [
+    "new_terminal_tab",
+    "quick_launch",
+    "jump_palette",
+    "clear_terminal",
+    "toggle_zoom",
+    "prev_tab",
+    "next_tab"
+  ];
+  function isMacPlatform() {
+    if (typeof navigator === "undefined") return true;
+    const platform = navigator.platform || navigator.userAgent || "";
+    return /mac/i.test(platform);
+  }
+  function getDefaultBinding(actionId, isMac = isMacPlatform()) {
+    if (isMac) {
+      switch (actionId) {
+        case "new_terminal_tab":
+          return { mod: true, ctrl: false, alt: false, shift: false, key: "t" };
+        case "quick_launch":
+          return { mod: true, ctrl: false, alt: false, shift: true, key: "n" };
+        case "jump_palette":
+          return { mod: true, ctrl: false, alt: false, shift: false, key: "p" };
+        case "clear_terminal":
+          return { mod: true, ctrl: false, alt: false, shift: false, key: "k" };
+        case "toggle_zoom":
+          return { mod: true, ctrl: false, alt: false, shift: true, key: "Enter" };
+        case "prev_tab":
+          return { mod: true, ctrl: false, alt: false, shift: true, key: "[" };
+        case "next_tab":
+          return { mod: true, ctrl: false, alt: false, shift: true, key: "]" };
+      }
+    }
+    switch (actionId) {
+      case "new_terminal_tab":
+        return { mod: true, ctrl: false, alt: false, shift: true, key: "t" };
+      case "quick_launch":
+        return { mod: true, ctrl: false, alt: false, shift: true, key: "n" };
+      case "jump_palette":
+        return { mod: true, ctrl: false, alt: false, shift: true, key: "p" };
+      case "clear_terminal":
+        return { mod: true, ctrl: false, alt: false, shift: true, key: "k" };
+      case "toggle_zoom":
+        return { mod: true, ctrl: false, alt: false, shift: true, key: "Enter" };
+      case "prev_tab":
+        return { mod: true, ctrl: false, alt: false, shift: true, key: "[" };
+      case "next_tab":
+        return { mod: true, ctrl: false, alt: false, shift: true, key: "]" };
+    }
+  }
+  function getDefaultShortcutsConfig(isMac = isMacPlatform()) {
+    return {
+      version: 1,
+      newTabAction: "shell",
+      bindings: {
+        new_terminal_tab: getDefaultBinding("new_terminal_tab", isMac),
+        quick_launch: getDefaultBinding("quick_launch", isMac),
+        jump_palette: getDefaultBinding("jump_palette", isMac),
+        clear_terminal: getDefaultBinding("clear_terminal", isMac),
+        toggle_zoom: getDefaultBinding("toggle_zoom", isMac),
+        prev_tab: getDefaultBinding("prev_tab", isMac),
+        next_tab: getDefaultBinding("next_tab", isMac)
+      }
+    };
+  }
+  var IGNORED_KEYS = /* @__PURE__ */ new Set([
+    "Meta",
+    "Control",
+    "Alt",
+    "Shift",
+    "CapsLock",
+    "NumLock",
+    "ScrollLock",
+    "OS",
+    "Fn",
+    "FnLock",
+    "Dead",
+    "Process",
+    "Unidentified",
+    "Compose"
+  ]);
+  var CODE_TO_KEY = {
+    BracketLeft: "[",
+    BracketRight: "]",
+    Backslash: "\\",
+    Slash: "/",
+    Comma: ",",
+    Period: ".",
+    Semicolon: ";",
+    Quote: "'",
+    Minus: "-",
+    Equal: "=",
+    Backquote: "`",
+    Enter: "Enter",
+    NumpadEnter: "Enter",
+    Space: "Space",
+    Tab: "Tab",
+    Backspace: "Backspace",
+    Delete: "Delete",
+    Escape: "Escape",
+    ArrowUp: "ArrowUp",
+    ArrowDown: "ArrowDown",
+    ArrowLeft: "ArrowLeft",
+    ArrowRight: "ArrowRight",
+    Home: "Home",
+    End: "End",
+    PageUp: "PageUp",
+    PageDown: "PageDown"
+  };
+  var SHIFTED_SYMBOL_TO_BASE = {
+    "{": "[",
+    "}": "]",
+    "|": "\\",
+    "?": "/",
+    "<": ",",
+    ">": ".",
+    ":": ";",
+    '"': "'",
+    "_": "-",
+    "+": "=",
+    "~": "`",
+    "!": "1",
+    "@": "2",
+    "#": "3",
+    "$": "4",
+    "%": "5",
+    "^": "6",
+    "&": "7",
+    "*": "8",
+    "(": "9",
+    ")": "0"
+  };
+  var NAMED_KEYS = /* @__PURE__ */ new Set([
+    "Enter",
+    "Space",
+    "Tab",
+    "Backspace",
+    "Delete",
+    "Escape",
+    "ArrowUp",
+    "ArrowDown",
+    "ArrowLeft",
+    "ArrowRight",
+    "Home",
+    "End",
+    "PageUp",
+    "PageDown"
+  ]);
+  function normalizeStoredKey(raw) {
+    if (typeof raw !== "string") return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (trimmed === " ") return "Space";
+    if (NAMED_KEYS.has(trimmed)) return trimmed;
+    if (/^F(?:[1-9]|1[0-2])$/i.test(trimmed)) {
+      return trimmed.toUpperCase();
+    }
+    if (trimmed.length === 1) {
+      const mapped = SHIFTED_SYMBOL_TO_BASE[trimmed] ?? trimmed;
+      const lower = mapped.toLowerCase();
+      if (/^[a-z0-9[\]\\/,.;'\-=`]$/.test(lower)) {
+        return lower;
+      }
+    }
+    return null;
+  }
+  function normalizeEventKey(ev) {
+    if (IGNORED_KEYS.has(ev.key)) return null;
+    const code = typeof ev.code === "string" ? ev.code : "";
+    if (code) {
+      if (/^Key[A-Z]$/.test(code)) {
+        return code.slice(3).toLowerCase();
+      }
+      if (/^Digit[0-9]$/.test(code)) {
+        return code.slice(5);
+      }
+      if (/^F(?:[1-9]|1[0-2])$/.test(code)) {
+        return code;
+      }
+      const fromCode = CODE_TO_KEY[code];
+      if (fromCode) return fromCode;
+    }
+    const key = typeof ev.key === "string" ? ev.key : "";
+    if (!key || IGNORED_KEYS.has(key)) return null;
+    if (key === " ") return "Space";
+    if (NAMED_KEYS.has(key)) return key;
+    if (/^F(?:[1-9]|1[0-2])$/i.test(key)) return key.toUpperCase();
+    if (key.length === 1) {
+      const unshifted = ev.shiftKey && SHIFTED_SYMBOL_TO_BASE[key] ? SHIFTED_SYMBOL_TO_BASE[key] : key;
+      const lower = unshifted.toLowerCase();
+      if (/^[a-z0-9[\]\\/,.;'\-=`]$/.test(lower)) {
+        return lower;
+      }
+    }
+    return null;
+  }
+  var RESERVED_SINGLE_MOD_KEYS = {
+    q: "退出应用",
+    w: "内置关闭窗格快捷键",
+    c: "系统复制",
+    v: "系统粘贴",
+    x: "系统剪切",
+    a: "系统全选",
+    z: "系统撤销",
+    h: "隐藏应用",
+    m: "最小化窗口",
+    ",": "打开设置",
+    Tab: "系统切换窗口",
+    Escape: "系统取消操作"
+  };
+  function validateShortcutBinding(binding, isMac = isMacPlatform()) {
+    const key = normalizeStoredKey(binding.key);
+    if (!key) {
+      return { ok: false, reason: "暂不支持该按键作为快捷键" };
+    }
+    if (key === "Escape" && !binding.mod && !binding.ctrl && !binding.alt && !binding.shift) {
+      return { ok: false, reason: "不能使用单独的 Escape 键" };
+    }
+    if (isMac) {
+      if (!binding.mod) {
+        if (binding.ctrl) {
+          return { ok: false, reason: "为避免拦截终端控制键（如 Ctrl+C / Ctrl+R），快捷键需包含 ⌘" };
+        }
+        if (binding.alt) {
+          return { ok: false, reason: "为避免影响终端字符与光标操作，快捷键需包含 ⌘" };
+        }
+        return { ok: false, reason: "自定义快捷键需包含 ⌘ 修饰键" };
+      }
+      if (binding.mod && !binding.ctrl && !binding.alt && !binding.shift) {
+        const reservedLabel = RESERVED_SINGLE_MOD_KEYS[key];
+        if (reservedLabel) {
+          return {
+            ok: false,
+            reason: `${formatShortcutBinding(binding, true)} 为${reservedLabel}保留快捷键，无法绑定`
+          };
+        }
+        if (/^[1-9]$/.test(key)) {
+          return {
+            ok: false,
+            reason: "⌘1–⌘9 已保留用于直接切换第 1–9 个终端标签页"
+          };
+        }
+      }
+      if (binding.mod && binding.shift && !binding.ctrl && !binding.alt && key === "z") {
+        return { ok: false, reason: "⌘⇧Z 为系统重做快捷键，无法绑定" };
+      }
+      return { ok: true };
+    }
+    const hasCtrl = binding.mod || binding.ctrl;
+    if (!hasCtrl && !binding.alt) {
+      return { ok: false, reason: "自定义快捷键需包含 Ctrl+Shift 或 Alt 修饰键" };
+    }
+    if (hasCtrl && !binding.shift && !binding.alt) {
+      return { ok: false, reason: "为避免拦截终端控制键（如 Ctrl+C / Ctrl+R），请同时配合 Shift 或 Alt" };
+    }
+    if (hasCtrl && !binding.alt && !binding.shift && /^[1-9]$/.test(key)) {
+      return { ok: false, reason: "Ctrl+1–9 已保留用于切换终端标签页" };
+    }
+    return { ok: true };
+  }
+  function sanitizeShortcutsConfig(raw, isMac = isMacPlatform()) {
+    const defaults = getDefaultShortcutsConfig(isMac);
+    if (!raw || typeof raw !== "object") {
+      return defaults;
+    }
+    const obj = raw;
+    const newTabAction = obj.newTabAction === "quick_launch" ? "quick_launch" : "shell";
+    const rawBindings = obj.bindings && typeof obj.bindings === "object" ? obj.bindings : {};
+    const bindings = { ...defaults.bindings };
+    const seen = /* @__PURE__ */ new Set();
+    const keySig = (b) => `${b.mod ? 1 : 0}:${b.ctrl ? 1 : 0}:${b.alt ? 1 : 0}:${b.shift ? 1 : 0}:${b.key}`;
+    const customAccepted = /* @__PURE__ */ new Set();
+    for (const id of SHORTCUT_ACTION_IDS) {
+      const entry = rawBindings[id];
+      if (!entry || typeof entry !== "object") continue;
+      const rec = entry;
+      const key = normalizeStoredKey(rec.key);
+      if (!key) continue;
+      const candidate = {
+        mod: Boolean(rec.mod),
+        ctrl: isMac ? Boolean(rec.ctrl) : false,
+        alt: Boolean(rec.alt),
+        shift: Boolean(rec.shift),
+        key
+      };
+      if (!validateShortcutBinding(candidate, isMac).ok) continue;
+      const sig = keySig(candidate);
+      if (seen.has(sig)) continue;
+      seen.add(sig);
+      bindings[id] = candidate;
+      customAccepted.add(id);
+    }
+    for (const id of SHORTCUT_ACTION_IDS) {
+      if (customAccepted.has(id)) continue;
+      const def = defaults.bindings[id];
+      const sig = keySig(def);
+      if (!seen.has(sig)) {
+        seen.add(sig);
+        bindings[id] = def;
+      } else {
+        return {
+          version: 1,
+          newTabAction,
+          bindings: defaults.bindings
+        };
+      }
+    }
+    return {
+      version: 1,
+      newTabAction,
+      bindings
+    };
+  }
+  function loadShortcutsConfig(isMac = isMacPlatform()) {
+    try {
+      const raw = localStorage.getItem(SHORTCUTS_STORAGE_KEY);
+      if (!raw) return getDefaultShortcutsConfig(isMac);
+      return sanitizeShortcutsConfig(JSON.parse(raw), isMac);
+    } catch {
+      return getDefaultShortcutsConfig(isMac);
+    }
+  }
+  function isPlainTerminalControlEvent(ev) {
+    return Boolean(ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey);
+  }
+  function matchesShortcutBinding(ev, binding, isMac = isMacPlatform()) {
+    if (isPlainTerminalControlEvent(ev)) return false;
+    if (!ev.metaKey && !ev.ctrlKey && !ev.altKey) return false;
+    const eventKey = normalizeEventKey(ev);
+    if (!eventKey || eventKey !== binding.key) return false;
+    if (isMac) {
+      return Boolean(ev.metaKey) === binding.mod && Boolean(ev.ctrlKey) === binding.ctrl && Boolean(ev.altKey) === binding.alt && Boolean(ev.shiftKey) === binding.shift;
+    }
+    const expectsCtrl = binding.mod || binding.ctrl;
+    return !ev.metaKey && Boolean(ev.ctrlKey) === expectsCtrl && Boolean(ev.altKey) === binding.alt && Boolean(ev.shiftKey) === binding.shift;
+  }
+  function matchShortcutAction(ev, config, isMac = isMacPlatform()) {
+    if (isPlainTerminalControlEvent(ev)) return null;
+    if (!ev.metaKey && !ev.ctrlKey && !ev.altKey) return null;
+    for (const id of SHORTCUT_ACTION_IDS) {
+      if (matchesShortcutBinding(ev, config.bindings[id], isMac)) {
+        return id;
+      }
+    }
+    return null;
+  }
+  function matchTabNumberShortcut(ev, isMac = isMacPlatform()) {
+    if (isMac) {
+      if (!ev.metaKey || ev.ctrlKey || ev.altKey || ev.shiftKey) return null;
+    } else {
+      if (!ev.ctrlKey || ev.metaKey || ev.altKey || ev.shiftKey) return null;
+    }
+    const key = normalizeEventKey(ev);
+    if (!key || !/^[1-9]$/.test(key)) return null;
+    return Number(key);
+  }
+  function formatKeyCap(key, isMac) {
+    switch (key) {
+      case "Enter":
+        return isMac ? "↩" : "Enter";
+      case "Backspace":
+        return isMac ? "⌫" : "Backspace";
+      case "Delete":
+        return isMac ? "⌦" : "Del";
+      case "Tab":
+        return isMac ? "⇥" : "Tab";
+      case "Space":
+        return "Space";
+      case "ArrowUp":
+        return "↑";
+      case "ArrowDown":
+        return "↓";
+      case "ArrowLeft":
+        return "←";
+      case "ArrowRight":
+        return "→";
+      default:
+        return key.length === 1 ? key.toUpperCase() : key;
+    }
+  }
+  function formatShortcutTokens(binding, isMac = isMacPlatform()) {
+    const tokens = [];
+    if (isMac) {
+      if (binding.mod) tokens.push("⌘");
+      if (binding.ctrl) tokens.push("⌃");
+      if (binding.alt) tokens.push("⌥");
+      if (binding.shift) tokens.push("⇧");
+    } else {
+      if (binding.mod || binding.ctrl) tokens.push("Ctrl");
+      if (binding.alt) tokens.push("Alt");
+      if (binding.shift) tokens.push("Shift");
+    }
+    tokens.push(formatKeyCap(binding.key, isMac));
+    return tokens;
+  }
+  function formatShortcutBinding(binding, isMac = isMacPlatform()) {
+    const tokens = formatShortcutTokens(binding, isMac);
+    return isMac ? tokens.join("") : tokens.join("+");
+  }
+
   // terminal.ts
   var LAYOUT_PRESETS = [
     { id: "1x1", label: "单屏", cols: 1, rows: 1, dimText: "1×1" },
@@ -1539,6 +1941,81 @@
     const qlCloseBtn = byId("term-ql-close");
     const qlToolsEl = byId("term-ql-tools");
     const qlDirInput = byId("term-ql-dir");
+    const isMac = isMacPlatform();
+    let shortcutsConfig = loadShortcutsConfig(isMac);
+    function syncShortcutTooltips() {
+      const jumpLabel = formatShortcutBinding(shortcutsConfig.bindings.jump_palette, isMac);
+      const qlLabel = formatShortcutBinding(shortcutsConfig.bindings.quick_launch, isMac);
+      const newTabLabel = formatShortcutBinding(shortcutsConfig.bindings.new_terminal_tab, isMac);
+      const zoomLabel = formatShortcutBinding(shortcutsConfig.bindings.toggle_zoom, isMac);
+      const clearLabel = formatShortcutBinding(shortcutsConfig.bindings.clear_terminal, isMac);
+      if (jumpBtn) {
+        const text = `快速跳转窗格 (${jumpLabel})`;
+        jumpBtn.title = text;
+        jumpBtn.setAttribute("aria-label", text);
+      }
+      if (quickLaunchBtn) {
+        const text = `启动 AI 工具 (${qlLabel})`;
+        quickLaunchBtn.title = text;
+        quickLaunchBtn.setAttribute("aria-label", text);
+      }
+      if (newShellBtn) {
+        const text = shortcutsConfig.newTabAction === "shell" ? `新建 Shell 会话 (${newTabLabel})` : "新建 Shell 会话";
+        newShellBtn.title = text;
+        newShellBtn.setAttribute("aria-label", text);
+      }
+      if (zoomRestoreBtn) {
+        zoomRestoreBtn.title = `还原分屏布局 (${zoomLabel})`;
+      }
+      if (clearBtn) {
+        clearBtn.title = `清屏 (${clearLabel})`;
+      }
+      for (const node of slotNodes) {
+        const isZoomed = zoomedSlotIndex === node.index;
+        node.zoomBtn.title = isZoomed ? `还原分屏 (${zoomLabel})` : `全屏此终端 (${zoomLabel})`;
+        node.clearBtn.title = `清屏 (${clearLabel})`;
+      }
+    }
+    let mouseDownInTerminal = false;
+    let dispatchingSyntheticMouseUp = false;
+    function finishStuckTerminalSelection() {
+      if (!mouseDownInTerminal) return;
+      mouseDownInTerminal = false;
+      if (dispatchingSyntheticMouseUp) return;
+      dispatchingSyntheticMouseUp = true;
+      try {
+        document.dispatchEvent(new MouseEvent("mouseup", {
+          bubbles: false,
+          cancelable: true,
+          button: 0,
+          buttons: 0
+        }));
+      } finally {
+        dispatchingSyntheticMouseUp = false;
+      }
+    }
+    document.addEventListener("mousedown", (ev) => {
+      if (ev.button !== 0) return;
+      if (ev.target instanceof Element && ev.target.closest(".term-pane")) {
+        mouseDownInTerminal = true;
+      }
+    }, true);
+    document.addEventListener("mousemove", (ev) => {
+      if (mouseDownInTerminal && (ev.buttons & 1) === 0) {
+        finishStuckTerminalSelection();
+      }
+    }, true);
+    document.addEventListener("mouseup", () => {
+      if (!dispatchingSyntheticMouseUp) {
+        mouseDownInTerminal = false;
+      }
+    }, true);
+    window.addEventListener("blur", () => {
+      finishStuckTerminalSelection();
+    });
+    window.addEventListener("pointercancel", () => {
+      finishStuckTerminalSelection();
+    });
     const qlChooseDirBtn = byId("term-ql-choose-dir");
     const qlRecentDirsEl = byId("term-ql-recent-dirs");
     const qlModelLabel = byId("term-ql-model-label");
@@ -2246,6 +2723,7 @@
         stageH = Math.max(240, (window.innerHeight || 720) - TERM_CHROME_HEIGHT);
       }
       const cell = estimateCharCell();
+      const rightSafetyPx = Math.max(10, Math.ceil(cell.width) + 2);
       if (multi && zoomedSlotIndex === null) {
         const colIdx = resolvedSlot % def.cols;
         const rowIdx = Math.floor(resolvedSlot / def.cols);
@@ -2255,7 +2733,7 @@
         const availH = Math.max(120, stageH - Math.max(0, def.rows - 1));
         const slotW = Math.max(MIN_PANE_WIDTH_PX, availW * colFrac);
         const slotH = Math.max(MIN_PANE_HEIGHT_PX, availH * rowFrac);
-        const innerW2 = Math.max(80, slotW - TERM_MULTIPANE_PAD_X);
+        const innerW2 = Math.max(80, slotW - TERM_MULTIPANE_PAD_X - rightSafetyPx);
         const innerH2 = Math.max(60, slotH - TERM_SLOT_HEAD_HEIGHT - TERM_MULTIPANE_PAD_Y);
         return {
           cols: Math.max(20, Math.min(300, Math.floor(innerW2 / cell.width))),
@@ -2264,7 +2742,7 @@
       }
       const padX = multi ? TERM_MULTIPANE_PAD_X : TERM_PANE_PAD_X;
       const padY = multi ? TERM_SLOT_HEAD_HEIGHT + TERM_MULTIPANE_PAD_Y : TERM_PANE_PAD_Y;
-      const innerW = Math.max(160, stageW - padX);
+      const innerW = Math.max(160, stageW - padX - rightSafetyPx);
       const innerH = Math.max(120, stageH - padY);
       const cols = Math.max(40, Math.min(300, Math.floor(innerW / cell.width)));
       const rows = Math.max(12, Math.min(120, Math.floor(innerH / cell.height)));
@@ -2281,20 +2759,28 @@
         const rows = Math.max(1, Math.floor(proposed.rows));
         const innerRect = tab.paneInnerEl.getBoundingClientRect();
         const screenEl = tab.paneInnerEl.querySelector(".xterm-screen");
-        const rightSafetyPx = 4;
-        if (screenEl && innerRect.width > rightSafetyPx && tab.term.cols > 0) {
+        const viewportEl = tab.paneInnerEl.querySelector(".xterm-viewport");
+        const scrollbarWidth = viewportEl ? Math.max(0, viewportEl.offsetWidth - viewportEl.clientWidth) : 0;
+        let exactCellWidth = 0;
+        if (screenEl && tab.term.cols > 0) {
           const currentScreenWidth = screenEl.getBoundingClientRect().width;
           if (currentScreenWidth > 0) {
-            const exactCellWidth = currentScreenWidth / tab.term.cols;
-            const maxFitCols = Math.max(2, Math.floor((innerRect.width - rightSafetyPx) / exactCellWidth));
-            if (cols > maxFitCols) cols = maxFitCols;
+            exactCellWidth = currentScreenWidth / tab.term.cols;
           }
+        }
+        if (exactCellWidth <= 0) {
+          exactCellWidth = estimateCharCell().width;
+        }
+        const rightSafetyPx = Math.max(10, Math.ceil(exactCellWidth) + 2) + scrollbarWidth;
+        if (innerRect.width > rightSafetyPx && exactCellWidth > 0) {
+          const maxFitCols = Math.max(2, Math.floor((innerRect.width - rightSafetyPx) / exactCellWidth));
+          if (cols > maxFitCols) cols = maxFitCols;
         }
         if (tab.term.cols !== cols || tab.term.rows !== rows) {
           tab.term.resize(cols, rows);
         }
         if (screenEl && innerRect.width > rightSafetyPx) {
-          for (let guard = 0; guard < 4 && cols > 2; guard++) {
+          for (let guard = 0; guard < 6 && cols > 2; guard++) {
             const screenRect = screenEl.getBoundingClientRect();
             if (screenRect.width <= 0 || screenRect.right <= innerRect.right - rightSafetyPx) {
               break;
@@ -2417,22 +2903,8 @@
         term.open(paneInnerEl);
         term.attachCustomKeyEventHandler?.((ev) => {
           if (ev.type !== "keydown") return true;
+          if (ev.isComposing || ev.keyCode === 229) return true;
           const key = ev.key.toLowerCase();
-          if ((ev.metaKey || !navigator.platform.includes("Mac") && ev.ctrlKey) && !ev.altKey && !ev.shiftKey && key === "p") {
-            ev.preventDefault();
-            ev.stopPropagation();
-            toggleJumpPalette();
-            return false;
-          }
-          if ((ev.metaKey || ev.ctrlKey) && ev.shiftKey && !ev.altKey && ev.key === "Enter") {
-            if (isMultiPane()) {
-              ev.preventDefault();
-              ev.stopPropagation();
-              const slotIdx = slotSessionIds.indexOf(session.id);
-              toggleZoomForSlot(slotIdx >= 0 ? slotIdx : focusedSlotIndex);
-              return false;
-            }
-          }
           if (ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey) {
             if (key === "w") {
               if (ev.repeat) {
@@ -2457,10 +2929,24 @@
             if (key === "v") {
               return false;
             }
-            if (key === "k") {
-              term.clear();
-              return false;
+          }
+          const tabNum = matchTabNumberShortcut(ev, isMac);
+          if (tabNum !== null) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (!ev.repeat) {
+              switchToTabByNumber(tabNum);
             }
+            return false;
+          }
+          const matchedAction = matchShortcutAction(ev, shortcutsConfig, isMac);
+          if (matchedAction) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (!ev.repeat) {
+              executeShortcutAction(matchedAction, { sourceSessionId: session.id });
+            }
+            return false;
           }
           return true;
         });
@@ -2495,11 +2981,18 @@
           if (ev.target instanceof Element && ev.target.closest('button, a, input, select, textarea, [role="button"]')) {
             return;
           }
+          const targetInXterm = ev.target instanceof Element && Boolean(ev.target.closest(".xterm"));
           const slotIdx = slotSessionIds.indexOf(entry.id);
-          if (slotIdx >= 0) {
+          if (slotIdx >= 0 && (slotIdx !== focusedSlotIndex || activeSessionId !== entry.id)) {
             focusSlot(slotIdx, false);
           }
           acknowledgeSession(entry.id);
+          if (targetInXterm) {
+            if (!document.hasFocus()) {
+              window.focus();
+            }
+            return;
+          }
           if (!document.hasFocus()) {
             window.focus();
           }
@@ -3017,8 +3510,11 @@
       slotEl.addEventListener("pointerdown", (ev) => {
         const target = ev.target instanceof Element ? ev.target : null;
         const isInteractive = Boolean(target?.closest('button, a, input, select, textarea, [role="button"]'));
-        focusSlot(index, !isInteractive);
-        const sid = slotSessionIds[index];
+        const targetInXterm = Boolean(target?.closest(".xterm"));
+        const sid = slotSessionIds[index] ?? null;
+        if (!targetInXterm || index !== focusedSlotIndex || activeSessionId !== sid) {
+          focusSlot(index, !isInteractive && !targetInXterm);
+        }
         if (!isInteractive && sid) {
           acknowledgeSession(sid);
         }
@@ -3232,7 +3728,8 @@
         node.slotEl.dataset.empty = String(!tab);
         node.slotEl.dataset.zoomedSlot = String(isZoomed);
         node.zoomBtn.setAttribute("aria-pressed", String(isZoomed));
-        node.zoomBtn.title = isZoomed ? "还原分屏 (⌘⇧↩)" : "全屏此终端 (⌘⇧↩)";
+        const zoomShortcutText = formatShortcutBinding(shortcutsConfig.bindings.toggle_zoom, isMac);
+        node.zoomBtn.title = isZoomed ? `还原分屏 (${zoomShortcutText})` : `全屏此终端 (${zoomShortcutText})`;
         node.zoomBtn.setAttribute("aria-label", isZoomed ? "还原分屏" : "全屏此终端");
         const desiredZoomIcon = isZoomed ? SLOT_ICONS.restore : SLOT_ICONS.expand;
         if (node.zoomBtn.dataset.iconState !== (isZoomed ? "restore" : "expand")) {
@@ -4935,30 +5432,111 @@
         }
       }
     });
-    function isEditableOrXtermElement(el) {
+    function isNonXtermEditableElement(el) {
       if (!el) return false;
-      if (el.closest(".xterm")) return true;
+      if (el.closest(".xterm")) return false;
       if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) {
         return true;
       }
       return Boolean(el instanceof HTMLElement && el.isContentEditable);
     }
+    function switchToTabByNumber(tabIndex) {
+      if (remoteMode || !Number.isInteger(tabIndex) || tabIndex < 1 || tabIndex > 9) return;
+      const targetId = sessionsOrder[tabIndex - 1];
+      if (!targetId || !tabs.has(targetId)) return;
+      if (jumpPaletteOpen) closeJumpPalette(false);
+      if (quickLaunchOpen) closeQuickLaunch(false);
+      if (!isPageVisible) {
+        callbacks.openTerminalPage?.();
+      }
+      selectSession(targetId, true);
+      acknowledgeSession(targetId);
+    }
+    function cycleTerminalTab(delta) {
+      if (remoteMode) return;
+      if (jumpPaletteOpen) closeJumpPalette(false);
+      if (quickLaunchOpen) closeQuickLaunch(false);
+      if (!isPageVisible) {
+        callbacks.openTerminalPage?.();
+      }
+      if (sessionsOrder.length === 0) return;
+      if (sessionsOrder.length === 1) {
+        selectSession(sessionsOrder[0], true);
+        acknowledgeSession(sessionsOrder[0]);
+        return;
+      }
+      const curId = activeSessionId && sessionsOrder.includes(activeSessionId) ? activeSessionId : slotSessionIds[focusedSlotIndex] ?? sessionsOrder[0];
+      const curIdx = Math.max(0, sessionsOrder.indexOf(curId));
+      const nextIdx = (curIdx + delta + sessionsOrder.length) % sessionsOrder.length;
+      const nextId = sessionsOrder[nextIdx];
+      if (!nextId) return;
+      selectSession(nextId, true);
+      acknowledgeSession(nextId);
+    }
+    function executeShortcutAction(action, opts = {}) {
+      if (remoteMode) return;
+      if (action === "switch_tab_n") {
+        if (typeof opts.tabIndex === "number") {
+          switchToTabByNumber(opts.tabIndex);
+        }
+        return;
+      }
+      switch (action) {
+        case "jump_palette":
+          toggleJumpPalette();
+          return;
+        case "new_terminal_tab":
+          if (jumpPaletteOpen) closeJumpPalette(false);
+          if (!isPageVisible) callbacks.openTerminalPage?.();
+          if (shortcutsConfig.newTabAction === "quick_launch") {
+            if (!quickLaunchOpen) {
+              openQuickLaunch(resolveToolbarQuickLaunchSlot(), quickLaunchBtn || newShellBtn);
+            }
+          } else {
+            if (quickLaunchOpen) closeQuickLaunch(false);
+            void createShellSession();
+          }
+          return;
+        case "quick_launch":
+          if (jumpPaletteOpen) closeJumpPalette(false);
+          if (!isPageVisible) callbacks.openTerminalPage?.();
+          if (!quickLaunchOpen) {
+            openQuickLaunch(resolveToolbarQuickLaunchSlot(), quickLaunchBtn || newShellBtn);
+          }
+          return;
+        case "clear_terminal": {
+          if (!isPageVisible) return;
+          const targetId = opts.sourceSessionId || (isMultiPane() ? slotSessionIds[zoomedSlotIndex !== null ? zoomedSlotIndex : focusedSlotIndex] ?? activeSessionId : activeSessionId ?? slotSessionIds[0] ?? null);
+          const tab = targetId ? tabs.get(targetId) : null;
+          tab?.term?.clear();
+          return;
+        }
+        case "toggle_zoom": {
+          if (!isPageVisible || !isMultiPane()) return;
+          const slotIdx = opts.sourceSessionId ? slotSessionIds.indexOf(opts.sourceSessionId) : focusedSlotIndex;
+          toggleZoomForSlot(slotIdx >= 0 ? slotIdx : focusedSlotIndex);
+          return;
+        }
+        case "prev_tab":
+          cycleTerminalTab(-1);
+          return;
+        case "next_tab":
+          cycleTerminalTab(1);
+          return;
+      }
+    }
+    function setShortcutsConfig(rawConfig) {
+      shortcutsConfig = sanitizeShortcutsConfig(rawConfig, isMac);
+      syncShortcutTooltips();
+    }
+    function handleShortcutAction(action, opts) {
+      if (action === "new_terminal_tab" || action === "quick_launch" || action === "jump_palette" || action === "clear_terminal" || action === "toggle_zoom" || action === "prev_tab" || action === "next_tab" || action === "switch_tab_n") {
+        executeShortcutAction(action, opts);
+      }
+    }
     document.addEventListener("keydown", (ev) => {
       if (ev.isComposing || ev.keyCode === 229) return;
       const lowerKey = ev.key.toLowerCase();
-      if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && !ev.shiftKey && lowerKey === "p") {
-        if (document.querySelector("dialog[open]") || remoteMode) return;
-        if (jumpPaletteOpen && ev.ctrlKey && !ev.metaKey) {
-          ev.preventDefault();
-          ev.stopPropagation();
-          setJumpActiveIndex(jumpActiveIndex - 1, true);
-          return;
-        }
-        ev.preventDefault();
-        ev.stopPropagation();
-        toggleJumpPalette();
-        return;
-      }
       if (jumpPaletteOpen && !ev.defaultPrevented && !ev.metaKey && !ev.altKey) {
         if (ev.key === "ArrowDown" || ev.ctrlKey && lowerKey === "n") {
           ev.preventDefault();
@@ -4980,15 +5558,6 @@
           ev.stopPropagation();
           const picked = jumpRenderedEntries[jumpActiveIndex] ?? jumpRenderedEntries[0];
           activateJumpEntry(picked);
-          return;
-        }
-      }
-      if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && !ev.shiftKey && lowerKey === "k") {
-        if (document.querySelector("dialog[open]") || quickLaunchOpen) return;
-        if (!isEditableOrXtermElement(document.activeElement) || jumpPaletteOpen) {
-          ev.preventDefault();
-          ev.stopPropagation();
-          toggleJumpPalette();
           return;
         }
       }
@@ -5034,9 +5603,36 @@
         }
         return;
       }
-      if (isPageVisible && !quickLaunchOpen && !jumpPaletteOpen && isMultiPane() && !ev.defaultPrevented && (ev.metaKey || ev.ctrlKey) && ev.shiftKey && !ev.altKey && ev.key === "Enter") {
+      if (ev.defaultPrevented || remoteMode || document.querySelector("dialog[open]")) {
+        return;
+      }
+      const matchedAction = matchShortcutAction(ev, shortcutsConfig, isMac);
+      if (matchedAction) {
+        if (matchedAction === "jump_palette") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (!ev.repeat) executeShortcutAction("jump_palette");
+          return;
+        }
+        if (isNonXtermEditableElement(document.activeElement)) {
+          return;
+        }
+        if (matchedAction === "clear_terminal" && !isPageVisible) {
+          return;
+        }
+        if (matchedAction === "toggle_zoom" && (!isPageVisible || !isMultiPane() || quickLaunchOpen || jumpPaletteOpen)) {
+          return;
+        }
         ev.preventDefault();
-        toggleZoomForSlot(focusedSlotIndex);
+        ev.stopPropagation();
+        if (!ev.repeat) executeShortcutAction(matchedAction);
+        return;
+      }
+      const tabNum = matchTabNumberShortcut(ev, isMac);
+      if (tabNum !== null && !isNonXtermEditableElement(document.activeElement)) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (!ev.repeat) switchToTabByNumber(tabNum);
       }
     });
     function sessionPollSignature(s) {
@@ -5522,6 +6118,9 @@
       }, nextInterval);
     }
     function handleVisibilityChange() {
+      if (document.hidden || !isWindowVisible()) {
+        finishStuckTerminalSelection();
+      }
       syncPolling();
       syncTabStreams();
     }
@@ -5610,6 +6209,7 @@
         setBanner("");
       }
     }
+    syncShortcutTooltips();
     window.modelcatTerminal = {
       configure(call, toast, opts = {}) {
         api = call;
@@ -5633,6 +6233,9 @@
       closeTransientOverlay,
       openJumpPalette: () => openJumpPalette(),
       toggleJumpPalette: () => toggleJumpPalette(),
+      releasePointerSelection: finishStuckTerminalSelection,
+      setShortcutsConfig,
+      handleShortcutAction,
       estimateSize: (targetSlotIndex) => estimateSize(typeof targetSlotIndex === "number" ? targetSlotIndex : void 0),
       applyTheme: applyThemeToAll,
       sync: syncSessionsFromServer,
@@ -5661,6 +6264,7 @@
         });
       },
       onHide() {
+        finishStuckTerminalSelection();
         isPageVisible = false;
         closeQuickLaunch(false);
         closeJumpPalette(false);

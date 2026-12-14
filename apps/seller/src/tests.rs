@@ -13573,8 +13573,10 @@ fn terminal_agent_semantic_states_rollup_toast_and_jump_palette_invariants() {
     assert!(
         desktop_js.contains("blockedCount")
             && desktop_js.contains("doneCount")
-            && desktop_js.contains("shortcut-jump-palette"),
-        "desktop.js must bridge attention counts and Cmd+P shortcut to guest"
+            && desktop_js.contains("shortcut-action")
+            && desktop_js.contains("shortcuts-config")
+            && desktop_js.contains("host-pointer-release"),
+        "desktop.js must bridge attention counts, custom shortcuts, and pointer-release guard to guest"
     );
 
     for css_sel in [
@@ -13779,4 +13781,73 @@ fn cat_platform_account_summary_propagates_error_field_on_failure_and_null_on_su
             server.abort();
         });
     });
+}
+
+#[test]
+fn terminal_sticky_selection_right_edge_fit_and_custom_shortcuts_invariants() {
+    let vm_html = include_str!("../web/vm.html");
+    let index_html = include_str!("../web/index.html");
+    let desktop_js = include_str!("../web/desktop.js");
+    let terminal_js = include_str!("../web/terminal.js");
+    let workspace_css = include_str!("../web/workspace.css");
+
+    // 1. Settings -> Shortcuts panel structure & zero decorative middle dots in panel
+    for marker in [
+        "id=\"settings-tab-shortcuts\"",
+        "id=\"settings-panel-shortcuts\"",
+        "id=\"host-new-tab-action\"",
+        "id=\"host-shortcuts-reset-all\"",
+        "id=\"host-shortcuts-conflict\"",
+        "id=\"host-shortcuts-list\"",
+        "id=\"host-shortcuts-builtin-list\"",
+    ] {
+        assert!(
+            vm_html.contains(marker),
+            "vm.html must contain shortcuts settings marker {marker:?}"
+        );
+    }
+
+    // 2. Host <-> Guest bridge for pointer release, shortcuts config sync, and action dispatch
+    for marker in [
+        "host-pointer-release",
+        "shortcuts-config",
+        "shortcut-action",
+    ] {
+        assert!(
+            index_html.contains(marker),
+            "index.html must handle host message {marker:?}"
+        );
+        assert!(
+            desktop_js.contains(marker),
+            "desktop.js must emit host message {marker:?}"
+        );
+    }
+
+    // 3. Terminal sticky-selection guard & custom shortcuts implementation
+    for marker in [
+        "finishStuckTerminalSelection",
+        "mouseDownInTerminal",
+        "releasePointerSelection",
+        "setShortcutsConfig",
+        "handleShortcutAction",
+        "switchToTabByNumber",
+        "cycleTerminalTab",
+        "modelcat.shortcuts.v1",
+    ] {
+        assert!(
+            terminal_js.contains(marker),
+            "terminal.js must implement {marker:?}"
+        );
+    }
+
+    // 4. Right-edge unclipped container + shortcuts panel CSS
+    assert!(
+        workspace_css.contains(".term-pane-inner {\n    position: relative;\n    width: 100%;\n    height: 100%;\n    overflow: visible;\n}"),
+        "workspace.css must keep .term-pane-inner overflow: visible so rightmost glyphs never clip"
+    );
+    assert!(
+        workspace_css.contains(".shortcut-keycap-btn")
+            && workspace_css.contains(".shortcut-conflict-banner"),
+        "workspace.css must style custom shortcut recorder and conflict banner"
+    );
 }
