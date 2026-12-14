@@ -463,10 +463,13 @@ async fn workspace_api_request(
     if let Some(json_body) = body {
         req = req.json(&json_body);
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|_| "无法连接工作区服务，请确认工作区已启动".to_string())?;
+    let resp = req.send().await.map_err(|err| {
+        if err.is_timeout() {
+            "工作区响应超时，请稍后重试".to_string()
+        } else {
+            "无法连接工作区服务，请确认工作区已启动".to_string()
+        }
+    })?;
     let status = resp.status();
     let payload = resp.json::<serde_json::Value>().await.ok();
     if !status.is_success() {
@@ -670,7 +673,7 @@ async fn host_cat_relay_profile(
         reqwest::Method::GET,
         &path,
         None,
-        std::time::Duration::from_secs(12),
+        std::time::Duration::from_secs(25),
     )
     .await
 }
@@ -711,7 +714,7 @@ async fn host_cat_relay_check(
         reqwest::Method::POST,
         "/api/cat-relay/check",
         Some(serde_json::Value::Object(payload)),
-        std::time::Duration::from_secs(20),
+        std::time::Duration::from_secs(30),
     )
     .await
 }

@@ -369,13 +369,14 @@ pub async fn fetch_egress_profile(
     fetch_egress_profile_with_options(gateway_url, auth, region_opt, seat_id_opt, false).await
 }
 
-fn is_ipv6_literal_host(url: &reqwest::Url) -> bool {
-    url.host_str()
-        .is_some_and(|h| h.starts_with('[') && h.ends_with(']'))
+fn is_ip_literal_host(url: &reqwest::Url) -> bool {
+    url.host_str().is_some_and(|h| {
+        (h.starts_with('[') && h.ends_with(']')) || h.parse::<std::net::Ipv4Addr>().is_ok()
+    })
 }
 
 fn build_egress_profile_ipv4_client(url: &reqwest::Url) -> Option<reqwest::Client> {
-    if is_ipv6_literal_host(url) {
+    if is_ip_literal_host(url) {
         return None;
     }
     reqwest::Client::builder()
@@ -451,7 +452,7 @@ async fn send_egress_profile_request(
         Ok(resp) => Ok(resp),
         Err(first_err) => {
             let can_retry_ipv4 = (first_err.is_connect() || first_err.is_timeout())
-                && !is_ipv6_literal_host(url);
+                && !is_ip_literal_host(url);
             if can_retry_ipv4 {
                 if let Some(v4_client) = ipv4_fallback {
                     tracing::warn!(
@@ -2532,7 +2533,7 @@ default            10.8.0.1           UGScg               utun4
 
         assert_eq!(PROFILE_CONNECT_TIMEOUT, Duration::from_secs(6));
 
-        // Helper builds IPv4 client for domain & IPv4 hosts, and skips IPv6 literals.
+        // Helper builds IPv4 fallback client for domain hosts only, skipping IPv4 & IPv6 literals.
         let domain_url = reqwest::Url::parse("https://token.opendot.pro/market/api/egress/profile")
             .unwrap();
         let ipv4_url =
@@ -2540,7 +2541,7 @@ default            10.8.0.1           UGScg               utun4
         let ipv6_url =
             reqwest::Url::parse("http://[::1]:8080/market/api/egress/profile").unwrap();
         assert!(build_egress_profile_ipv4_client(&domain_url).is_some());
-        assert!(build_egress_profile_ipv4_client(&ipv4_url).is_some());
+        assert!(build_egress_profile_ipv4_client(&ipv4_url).is_none());
         assert!(build_egress_profile_ipv4_client(&ipv6_url).is_none());
 
         // Bind a closed port (simulating unreachable/blackholed primary path) and a live mock server.

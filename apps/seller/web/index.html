@@ -41,7 +41,7 @@
     });
 })();
 </script>
-<link rel="stylesheet" href="workspace.css?v=ux51">
+<link rel="stylesheet" href="workspace.css?v=ux52">
 <link rel="stylesheet" href="vendor/xterm/xterm.css?v=1">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <script>
@@ -775,6 +775,28 @@ window.modelcatApiUrl = (path) => {
             </div>
         </div>
     </div>
+
+    <div class="egress-card egress-standalone-card egress-scope-card" id="cat-egress-scope-panel" aria-labelledby="cat-egress-scope-title">
+        <div class="egress-scope-head">
+            <h2 class="egress-primary-title" id="cat-egress-scope-title">使用范围</h2>
+        </div>
+        <div class="egress-scope-list">
+            <div class="egress-scope-row">
+                <div class="egress-scope-meta">
+                    <span class="settings-row-label">本机模型账号</span>
+                    <small class="field-hint">本机登录的订阅账号与 API Key 调海外模型时使用，防止地区限制与频繁验证（云端自用不受影响，在「模型来源」中按来源单独设置）</small>
+                </div>
+                <button type="button" id="cat-egress-goto-models" class="egress-inline-link egress-scope-link">前往模型来源 ›</button>
+            </div>
+            <div class="egress-scope-row">
+                <div class="egress-scope-meta">
+                    <label class="settings-row-label" for="cat-egress-terminal-default">内置终端默认开启代理分流</label>
+                    <small id="cat-egress-terminal-default-hint" class="field-hint">仅对新开的终端生效，不影响已在运行的会话；仅 AI 与研发白名单域名走固定出口，国内与公司内网自动直连</small>
+                </div>
+                <input id="cat-egress-terminal-default" type="checkbox" switch role="switch" aria-describedby="cat-egress-terminal-default-hint">
+            </div>
+        </div>
+    </div>
 </section>
 
 <!-- ======================================================================
@@ -1113,11 +1135,6 @@ window.modelcatApiUrl = (path) => {
                     <div class="field-label-row">
                         <label for="launcher-terminal-select" class="field-label" data-icon="terminal">终端</label>
                         <div class="launcher-terminal-header-actions">
-                            <label id="launcher-embedded-proxy-box" class="launcher-proxy-inline" for="launcher-embedded-proxy" title="让终端中的 AI 工具使用固定出口。" hidden>
-                                <output id="launcher-embedded-proxy-badge" class="launcher-proxy-pill" data-state="idle" hidden></output>
-                                <span class="launcher-proxy-label">走固定出口</span>
-                                <input id="launcher-embedded-proxy" type="checkbox" switch role="switch" aria-label="终端走固定出口代理">
-                            </label>
                             <button type="button" class="quiet-button launcher-refresh-icon" id="launcher-refresh-terminals" data-icon="refresh" title="刷新已安装外部终端" aria-label="刷新外部终端" hidden></button>
                         </div>
                     </div>
@@ -1201,7 +1218,7 @@ window.modelcatApiUrl = (path) => {
         <div class="term-info-meta">
             <span id="term-info-state-pill" class="term-state-pill" hidden></span>
             <code id="term-info-cwd" class="term-info-cwd">—</code>
-            <span id="term-info-proxy-badge" class="term-info-pill term-info-proxy" data-mode="direct" title="仅 AI 走 ModelCat 网关">终端直连</span>
+            <button type="button" id="term-info-proxy-badge" class="term-info-pill term-info-proxy" data-mode="direct" aria-haspopup="dialog" aria-expanded="false" aria-controls="term-proxy-popover" title="点击切换当前会话代理模式">本机直连</button>
         </div>
         <div class="term-info-actions">
             <button type="button" id="term-action-restart" class="quiet-button" data-icon="restart">重启</button>
@@ -1307,11 +1324,6 @@ window.modelcatApiUrl = (path) => {
                     </div>
                 </div>
                 <div class="term-ql-options" role="group" aria-label="启动选项">
-                    <label id="term-ql-proxy-box" class="launcher-proxy-inline term-ql-proxy" for="term-ql-proxy" title="让终端中的 AI 工具使用固定出口。" hidden>
-                        <output id="term-ql-proxy-badge" class="launcher-proxy-pill" data-state="idle" hidden></output>
-                        <span class="launcher-proxy-label">走固定出口</span>
-                        <input id="term-ql-proxy" type="checkbox" switch role="switch" aria-label="终端走固定出口代理">
-                    </label>
                     <label id="term-ql-skip-permissions-box" class="launcher-proxy-inline launcher-yolo-toggle term-ql-yolo" for="term-ql-skip-permissions" title="跳过工具权限确认，直接执行命令与文件修改（默认关闭）" data-active="false">
                         <span class="launcher-proxy-label launcher-yolo-label">免确认</span>
                         <input id="term-ql-skip-permissions" type="checkbox" switch role="switch" aria-label="跳过工具权限确认，直接执行命令与文件修改（默认关闭）">
@@ -1334,6 +1346,7 @@ window.modelcatApiUrl = (path) => {
             </footer>
         </div>
     </div>
+    <div id="term-proxy-popover" class="term-proxy-popover" role="dialog" aria-label="切换当前终端代理模式" hidden></div>
 </section>
 
 <div id="term-jump-palette" class="term-jump-palette" role="dialog" aria-modal="true" aria-label="快速跳转终端窗格" hidden>
@@ -1570,11 +1583,11 @@ window.modelcatApiUrl = (path) => {
 <script src="request-history.js?v=ux9"></script>
 <script src="visuals.js?v=ux10"></script>
 <script src="connections.js?v=ux25"></script>
-<script src="launcher.js?v=ux21"></script>
+<script src="launcher.js?v=ux22"></script>
 <script src="vendor/xterm/xterm.js?v=1"></script>
 <script src="vendor/xterm/addon-fit.js?v=1"></script>
 <script src="vendor/xterm/addon-web-links.js?v=1"></script>
-<script src="terminal.js?v=ux12"></script>
+<script src="terminal.js?v=ux13"></script>
 <script>
 const $ = s => document.querySelector(s);
 let token = sessionStorage.getItem('node-token') || '';
@@ -3910,6 +3923,34 @@ $('#cat-egress-seat-check-btn')?.addEventListener('click', () => {
     void runCatEgressCheck({ silent: false });
 });
 
+function readStandaloneTerminalDefaultProxy() {
+    try {
+        const raw = localStorage.getItem('modelcat.terminal.defaultProxy');
+        if (raw === '1' || raw === 'true') return true;
+        if (raw === '0' || raw === 'false') return false;
+        const legacyUse = localStorage.getItem('modelcat.launcher.useFixedEgress');
+        if (legacyUse === '1' || legacyUse === 'true') return true;
+        if (legacyUse === '0' || legacyUse === 'false') return false;
+        const legacyEmbedded = localStorage.getItem('modelcat.launcher.embeddedProxy');
+        if (legacyEmbedded === '1' || legacyEmbedded === 'true') return true;
+    } catch {}
+    return false;
+}
+
+const standaloneTermDefaultToggle = $('#cat-egress-terminal-default');
+if (standaloneTermDefaultToggle) {
+    standaloneTermDefaultToggle.checked = readStandaloneTerminalDefaultProxy();
+    standaloneTermDefaultToggle.addEventListener('change', () => {
+        const enabled = Boolean(standaloneTermDefaultToggle.checked);
+        try { localStorage.setItem('modelcat.terminal.defaultProxy', enabled ? '1' : '0'); } catch {}
+        window.modelcatLauncher?.setTerminalDefaultProxy?.(enabled);
+        window.modelcatTerminal?.setTerminalDefaultProxy?.(enabled);
+    });
+}
+$('#cat-egress-goto-models')?.addEventListener('click', () => {
+    navigation.select('models');
+});
+
 async function loadCatRelaySettings(probeRegions = true, { silent = false, backgroundPrewarm = false } = {}) {
     if (!token) return;
     const seq = ++catRelayLoadSeq;
@@ -5986,6 +6027,13 @@ if (embedded) {
             window.modelcatTerminal?.releasePointerSelection?.();
         } else if (message?.type === 'shortcuts-config' && message.config) {
             window.modelcatTerminal?.setShortcutsConfig?.(message.config);
+        } else if (message?.type === 'terminal-egress-default') {
+            const enabled = Boolean(message.enabled);
+            try { localStorage.setItem('modelcat.terminal.defaultProxy', enabled ? '1' : '0'); } catch {}
+            const toggle = $('#cat-egress-terminal-default');
+            if (toggle) toggle.checked = enabled;
+            window.modelcatLauncher?.setTerminalDefaultProxy?.(enabled);
+            window.modelcatTerminal?.setTerminalDefaultProxy?.(enabled);
         } else if (message?.type === 'shortcut-action' && typeof message.action === 'string') {
             window.modelcatTerminal?.handleShortcutAction?.(message.action, {
                 tabIndex: typeof message.tabIndex === 'number' ? message.tabIndex : undefined,

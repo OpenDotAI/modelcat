@@ -446,9 +446,6 @@ export function validateShortcutBinding(
     if (hasCtrl && !binding.shift && !binding.alt) {
         return { ok: false, reason: '为避免拦截终端控制键（如 Ctrl+C / Ctrl+R），请同时配合 Shift 或 Alt' };
     }
-    if (hasCtrl && !binding.alt && !binding.shift && /^[1-9]$/.test(key)) {
-        return { ok: false, reason: 'Ctrl+1–9 已保留用于切换终端标签页' };
-    }
     return { ok: true };
 }
 

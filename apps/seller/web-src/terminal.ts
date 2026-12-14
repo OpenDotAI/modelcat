@@ -82,6 +82,7 @@ type JumpPaletteEntry =
 
 interface TerminalProxyStatus {
     available?: boolean;
+    ready?: boolean;
     egress_reason?: string;
     tier?: string;
     region?: string;
@@ -189,7 +190,7 @@ interface SlotNode {
     dotEl: HTMLSpanElement;
     titleEl: HTMLSpanElement;
     statePillEl: HTMLSpanElement;
-    proxyEl: HTMLSpanElement;
+    proxyEl: HTMLButtonElement;
     zoomBtn: HTMLButtonElement;
     restartBtn: HTMLButtonElement;
     clearBtn: HTMLButtonElement;
@@ -355,7 +356,8 @@ function initTerminal(): void {
     const infoBarEl = byId('term-infobar');
     const infoStatePillEl = byId<HTMLSpanElement>('term-info-state-pill');
     const infoCwdEl = byId('term-info-cwd');
-    const infoProxyBadgeEl = byId('term-info-proxy-badge');
+    const infoProxyBadgeEl = byId<HTMLButtonElement>('term-info-proxy-badge');
+    const proxyPopoverEl = byId<HTMLDivElement>('term-proxy-popover');
     const restartBtn = byId<HTMLButtonElement>('term-action-restart');
     const clearBtn = byId<HTMLButtonElement>('term-action-clear');
     const closeBtn = byId<HTMLButtonElement>('term-action-close');
@@ -479,9 +481,6 @@ function initTerminal(): void {
     const qlCliMissingText = byId('term-ql-cli-missing-text');
     const qlCliInstallBtn = byId<HTMLButtonElement>('term-ql-cli-install-btn');
     const qlErrorEl = byId('term-ql-error');
-    const qlProxyBox = byId<HTMLLabelElement>('term-ql-proxy-box');
-    const qlProxyBadge = byId('term-ql-proxy-badge');
-    const qlProxyToggle = byId<HTMLInputElement>('term-ql-proxy');
     const qlSkipPermissionsBox = byId<HTMLLabelElement>('term-ql-skip-permissions-box');
     const qlSkipPermissionsToggle = byId<HTMLInputElement>('term-ql-skip-permissions');
     const qlOpenLauncherBtn = byId<HTMLButtonElement>('term-ql-open-launcher');
@@ -498,7 +497,9 @@ function initTerminal(): void {
     parkingEl.setAttribute('aria-hidden', 'true');
     root.append(parkingEl);
 
-    const STORAGE_EMBEDDED_PROXY_KEY = 'modelcat.launcher.embeddedProxy';
+    const STORAGE_TERMINAL_DEFAULT_PROXY_KEY = 'modelcat.terminal.defaultProxy';
+    const LEGACY_STORAGE_USE_FIXED_EGRESS_KEY = 'modelcat.launcher.useFixedEgress';
+    const LEGACY_STORAGE_EMBEDDED_PROXY_KEY = 'modelcat.launcher.embeddedProxy';
     const STORAGE_LAYOUT_KEY = 'modelcat.terminal.layout.v1';
     const TERM_FONT_FAMILY = '"JetBrains Mono", "SF Mono", Menlo, Monaco, "PingFang SC", monospace';
     const TERM_FONT_SIZE = 13;
@@ -854,25 +855,17 @@ function initTerminal(): void {
         }
     }
 
-    function formatProxyBadge(s: TerminalSession, compact = false): { text: string; mode: 'proxy' | 'direct'; title: string } {
+    function formatProxyBadge(s: TerminalSession, _compact = false): { text: string; mode: 'proxy' | 'direct'; title: string } {
         if (s.proxy_enabled) {
-            const tier = String(s.proxy_tier || '').toLowerCase();
-            const region = s.proxy_region ? ` ${String(s.proxy_region).toUpperCase()}` : '';
-            const tierLabel = tier === 'dedicated' ? '独享' : (tier === 'shared' ? '共享' : '');
-            const text = compact
-                ? `固定出口${region}`
-                : `固定出口${region}${tierLabel ? ' ' + tierLabel : ''}`;
-            const title = tier === 'dedicated'
-                ? '终端代理已开启，AI 与研发白名单域名走独享专属固定出口，其余流量本机直连'
-                : (tier === 'shared'
-                    ? '终端代理已开启，AI 与研发白名单域名走共享固定出口，其余流量本机直连'
-                    : '终端代理已开启，AI 与研发白名单域名走固定出口，其余流量本机直连');
+            const region = s.proxy_region ? String(s.proxy_region).trim().toUpperCase() : '';
+            const text = region ? `${region} 分流` : '固定出口';
+            const title = '当前会话已开启代理分流（AI 与研发白名单域名走固定出口），点击可切换为本机直连并重启';
             return { text, mode: 'proxy', title };
         }
         return {
-            text: compact ? '直连' : '终端直连',
+            text: '本机直连',
             mode: 'direct',
-            title: '仅 AI 模型请求经 ModelCat 走固定出口，其他命令直连本机网络',
+            title: '当前会话为本机直连，点击可切换为代理分流并重启',
         };
     }
 
@@ -1135,19 +1128,227 @@ function initTerminal(): void {
         return false;
     }
 
-    function readEmbeddedProxyPref(): boolean {
+    function readTerminalDefaultProxyPref(): boolean {
         try {
-            const raw = (localStorage.getItem(STORAGE_EMBEDDED_PROXY_KEY) || '').trim().toLowerCase();
-            if (raw === 'false' || raw === '0') return false;
-            return true;
+            const raw = (localStorage.getItem(STORAGE_TERMINAL_DEFAULT_PROXY_KEY) || '').trim().toLowerCase();
+            if (raw === '1' || raw === 'true') return true;
+            if (raw === '0' || raw === 'false') return false;
+            const legacyUse = (localStorage.getItem(LEGACY_STORAGE_USE_FIXED_EGRESS_KEY) || '').trim().toLowerCase();
+            if (legacyUse === '1' || legacyUse === 'true') return true;
+            if (legacyUse === '0' || legacyUse === 'false') return false;
+            const legacyEmb = (localStorage.getItem(LEGACY_STORAGE_EMBEDDED_PROXY_KEY) || '').trim().toLowerCase();
+            return legacyEmb === '1' || legacyEmb === 'true';
         } catch {
-            return true;
+            return false;
         }
+    }
+
+    let terminalDefaultProxy = readTerminalDefaultProxyPref();
+
+    function setTerminalDefaultProxy(enabled: boolean): void {
+        terminalDefaultProxy = Boolean(enabled);
+        try {
+            localStorage.setItem(STORAGE_TERMINAL_DEFAULT_PROXY_KEY, terminalDefaultProxy ? '1' : '0');
+        } catch {
+            // Ignore storage write failures
+        }
+    }
+
+    function isProxyStatusAvailable(status: TerminalProxyStatus | null): boolean {
+        if (!status) return false;
+        const available = Boolean(status.available || status.ready);
+        const reason = String(status.egress_reason || '').trim().toLowerCase();
+        const hasPolicyBlock = Boolean(reason && reason !== 'unconfigured');
+        return available && !hasPolicyBlock;
     }
 
     function isProxyUnavailableError(err: unknown): boolean {
         const info = asApiError(err);
         return info.code === 'proxy_unavailable' || Boolean(info.egress_reason);
+    }
+
+    let proxyPopoverOpen = false;
+    let proxyPopoverSessionId: string | null = null;
+    let proxyPopoverAnchor: HTMLButtonElement | null = null;
+    let proxyPopoverSeq = 0;
+    let proxyPopoverLoading = false;
+    let cachedProxyStatus: TerminalProxyStatus | null = null;
+
+    function closeProxyPopover(restoreFocus = false): void {
+        if (!proxyPopoverOpen) return;
+        proxyPopoverOpen = false;
+        proxyPopoverSeq += 1;
+        proxyPopoverLoading = false;
+        const anchor = proxyPopoverAnchor;
+        proxyPopoverSessionId = null;
+        proxyPopoverAnchor = null;
+        if (anchor) {
+            anchor.setAttribute('aria-expanded', 'false');
+        }
+        if (proxyPopoverEl) {
+            proxyPopoverEl.hidden = true;
+            proxyPopoverEl.replaceChildren();
+        }
+        if (restoreFocus && anchor && document.contains(anchor)) {
+            anchor.focus({ preventScroll: true });
+        }
+    }
+
+    function positionProxyPopover(): void {
+        if (!proxyPopoverOpen || !proxyPopoverEl || !proxyPopoverAnchor) return;
+        const rect = proxyPopoverAnchor.getBoundingClientRect();
+        const margin = 8;
+        const popRect = proxyPopoverEl.getBoundingClientRect();
+        const width = popRect.width || 248;
+        const height = popRect.height || 120;
+        let left = rect.left;
+        if (left + width > window.innerWidth - margin) {
+            left = Math.max(margin, rect.right - width);
+        }
+        left = Math.max(margin, Math.min(left, window.innerWidth - width - margin));
+        let top = rect.bottom + 6;
+        if (top + height > window.innerHeight - margin && rect.top - height - 6 >= margin) {
+            top = rect.top - height - 6;
+        }
+        proxyPopoverEl.style.left = `${Math.round(left)}px`;
+        proxyPopoverEl.style.top = `${Math.round(top)}px`;
+    }
+
+    function proxyUnavailableHint(status: TerminalProxyStatus | null): string {
+        const reason = String(status?.egress_reason || '').trim().toLowerCase();
+        if (reason === 'quota_exhausted') {
+            return '固定出口流量已用尽，请先在「固定出口」处理';
+        }
+        if (reason === 'seat_expired') {
+            return '固定出口已到期，请先在「固定出口」续费';
+        }
+        if (reason === 'node_offline') {
+            return '固定出口节点暂不可用，请先在「固定出口」检查';
+        }
+        return '固定出口未就绪，请先在「固定出口」启用';
+    }
+
+    function renderProxyPopover(): void {
+        if (!proxyPopoverOpen || !proxyPopoverEl || !proxyPopoverSessionId) return;
+        const sid = proxyPopoverSessionId;
+        const tab = tabs.get(sid);
+        if (!tab) {
+            closeProxyPopover(false);
+            return;
+        }
+        const s = tab.session;
+        proxyPopoverEl.replaceChildren();
+
+        const titleEl = document.createElement('div');
+        titleEl.className = 'term-proxy-popover-title';
+        if (s.proxy_enabled) {
+            const region = s.proxy_region ? String(s.proxy_region).trim().toUpperCase() : '';
+            titleEl.textContent = region
+                ? `当前会话：${region} 代理分流`
+                : '当前会话：固定出口代理分流';
+        } else {
+            titleEl.textContent = '当前会话：本机直连';
+        }
+
+        const noteEl = document.createElement('p');
+        noteEl.className = 'term-proxy-popover-note';
+        noteEl.textContent = '仅重启当前终端会话，不影响其他终端';
+
+        const actionsEl = document.createElement('div');
+        actionsEl.className = 'term-proxy-popover-actions';
+
+        if (s.proxy_enabled) {
+            const switchBtn = document.createElement('button');
+            switchBtn.type = 'button';
+            switchBtn.className = 'primary term-proxy-popover-btn';
+            switchBtn.dataset.proxySwitchAction = 'direct';
+            switchBtn.textContent = '切换为本机直连并重启';
+            switchBtn.addEventListener('click', ev => {
+                ev.stopPropagation();
+                closeProxyPopover(false);
+                void restartSession(sid, null, { proxyEnabled: false });
+            });
+            actionsEl.append(switchBtn);
+        } else if (proxyPopoverLoading && !cachedProxyStatus) {
+            const hintEl = document.createElement('p');
+            hintEl.className = 'term-proxy-popover-hint';
+            hintEl.textContent = '正在检查固定出口状态…';
+            const switchBtn = document.createElement('button');
+            switchBtn.type = 'button';
+            switchBtn.className = 'primary term-proxy-popover-btn';
+            switchBtn.textContent = '切换为代理分流并重启';
+            switchBtn.disabled = true;
+            actionsEl.append(hintEl, switchBtn);
+        } else if (isProxyStatusAvailable(cachedProxyStatus)) {
+            const switchBtn = document.createElement('button');
+            switchBtn.type = 'button';
+            switchBtn.className = 'primary term-proxy-popover-btn';
+            switchBtn.dataset.proxySwitchAction = 'proxy';
+            switchBtn.textContent = '切换为代理分流并重启';
+            switchBtn.addEventListener('click', ev => {
+                ev.stopPropagation();
+                closeProxyPopover(false);
+                void restartSession(sid, null, { proxyEnabled: true });
+            });
+            actionsEl.append(switchBtn);
+        } else {
+            const hintEl = document.createElement('p');
+            hintEl.className = 'term-proxy-popover-hint';
+            hintEl.textContent = proxyUnavailableHint(cachedProxyStatus);
+            const settingsLink = document.createElement('button');
+            settingsLink.type = 'button';
+            settingsLink.className = 'egress-inline-link term-proxy-popover-link';
+            settingsLink.textContent = '前往设置 ›';
+            settingsLink.addEventListener('click', ev => {
+                ev.stopPropagation();
+                closeProxyPopover(false);
+                callbacks.openEgress?.();
+            });
+            actionsEl.append(hintEl, settingsLink);
+        }
+
+        proxyPopoverEl.append(titleEl, noteEl, actionsEl);
+        positionProxyPopover();
+    }
+
+    function openProxyPopover(sessionId: string, anchor: HTMLButtonElement): void {
+        if (remoteMode || !proxyPopoverEl) return;
+        if (!tabs.has(sessionId)) return;
+        if (proxyPopoverOpen && proxyPopoverSessionId === sessionId && proxyPopoverAnchor === anchor) {
+            closeProxyPopover(true);
+            return;
+        }
+        closeLayoutMenu(false);
+        if (proxyPopoverOpen && proxyPopoverAnchor && proxyPopoverAnchor !== anchor) {
+            proxyPopoverAnchor.setAttribute('aria-expanded', 'false');
+        }
+        proxyPopoverOpen = true;
+        proxyPopoverSessionId = sessionId;
+        proxyPopoverAnchor = anchor;
+        const seq = ++proxyPopoverSeq;
+        anchor.setAttribute('aria-expanded', 'true');
+        proxyPopoverEl.hidden = false;
+
+        const tab = tabs.get(sessionId);
+        const needsStatusProbe = Boolean(tab && !tab.session.proxy_enabled && api);
+        proxyPopoverLoading = needsStatusProbe;
+        renderProxyPopover();
+
+        if (needsStatusProbe && api) {
+            void api<TerminalProxyStatus>('/api/terminal/proxy-status')
+                .then(status => {
+                    if (seq !== proxyPopoverSeq || !proxyPopoverOpen) return;
+                    cachedProxyStatus = status || null;
+                    proxyPopoverLoading = false;
+                    renderProxyPopover();
+                })
+                .catch(() => {
+                    if (seq !== proxyPopoverSeq || !proxyPopoverOpen) return;
+                    cachedProxyStatus = null;
+                    proxyPopoverLoading = false;
+                    renderProxyPopover();
+                });
+        }
     }
 
     function isSessionInGrid(id: string | null | undefined): boolean {
@@ -1541,6 +1742,12 @@ function initTerminal(): void {
 
                 const matchedAction = matchShortcutAction(ev, shortcutsConfig, isMac);
                 if (matchedAction) {
+                    if (matchedAction === 'toggle_zoom' && !isMultiPane()) {
+                        return true;
+                    }
+                    if (matchedAction === 'clear_terminal' && (quickLaunchOpen || jumpPaletteOpen)) {
+                        return true;
+                    }
                     ev.preventDefault();
                     ev.stopPropagation();
                     if (!ev.repeat) {
@@ -2140,8 +2347,12 @@ function initTerminal(): void {
         statePillEl.className = 'term-state-pill term-slot-state';
         statePillEl.hidden = true;
 
-        const proxyEl = document.createElement('span');
+        const proxyEl = document.createElement('button');
+        proxyEl.type = 'button';
         proxyEl.className = 'term-slot-proxy';
+        proxyEl.setAttribute('aria-haspopup', 'dialog');
+        proxyEl.setAttribute('aria-expanded', 'false');
+        proxyEl.setAttribute('aria-controls', 'term-proxy-popover');
         proxyEl.hidden = true;
 
         metaEl.append(dotEl, titleEl, statePillEl, proxyEl);
@@ -2245,6 +2456,12 @@ function initTerminal(): void {
         });
 
         // Slot header actions
+        proxyEl.addEventListener('click', ev => {
+            ev.stopPropagation();
+            const sid = slotSessionIds[index];
+            if (sid) openProxyPopover(sid, proxyEl);
+        });
+
         zoomBtn.addEventListener('click', ev => {
             ev.stopPropagation();
             toggleZoomForSlot(index);
@@ -2537,6 +2754,7 @@ function initTerminal(): void {
                 if (node.proxyEl.textContent !== badge.text) node.proxyEl.textContent = badge.text;
                 node.proxyEl.dataset.mode = badge.mode;
                 if (node.proxyEl.title !== badge.title) node.proxyEl.title = badge.title;
+                node.proxyEl.disabled = remoteMode;
 
                 node.restartBtn.hidden = false;
                 node.clearBtn.hidden = false;
@@ -2837,6 +3055,7 @@ function initTerminal(): void {
     }
 
     function switchLayoutPreset(nextPreset: LayoutPresetId): void {
+        closeProxyPopover(false);
         if (nextPreset === layoutPreset) {
             closeLayoutMenu(false);
             return;
@@ -3199,6 +3418,7 @@ function initTerminal(): void {
             infoProxyBadgeEl.textContent = badge.text;
             infoProxyBadgeEl.dataset.mode = badge.mode;
             infoProxyBadgeEl.title = badge.title;
+            infoProxyBadgeEl.disabled = remoteMode;
         }
     }
 
@@ -3655,21 +3875,6 @@ function initTerminal(): void {
 
         renderQlError(state);
 
-        if (qlProxyBox) {
-            qlProxyBox.hidden = !state.embeddedProxyVisible;
-            qlProxyBox.title = state.embeddedProxyTitle;
-        }
-        if (qlProxyToggle) {
-            qlProxyToggle.checked = state.embeddedProxyChecked;
-            qlProxyToggle.disabled = state.embeddedProxyDisabled;
-        }
-        if (qlProxyBadge) {
-            qlProxyBadge.hidden = !state.embeddedProxyBadgeText;
-            if (state.embeddedProxyBadgeText) {
-                qlProxyBadge.textContent = state.embeddedProxyBadgeText;
-            }
-            qlProxyBadge.dataset.state = state.embeddedProxyBadgeState;
-        }
         if (qlSkipPermissionsBox) {
             qlSkipPermissionsBox.dataset.active = state.skipPermissions ? 'true' : 'false';
             qlSkipPermissionsBox.title = state.skipPermissionsTitle;
@@ -3901,9 +4106,6 @@ function initTerminal(): void {
                     qlChooseDirBtn.disabled = Boolean(qlLastState?.launching);
                 }
             });
-    });
-    qlProxyToggle?.addEventListener('change', () => {
-        window.modelcatLauncher?.setQuickLaunchEmbeddedProxy?.(Boolean(qlProxyToggle.checked));
     });
     qlSkipPermissionsToggle?.addEventListener('change', () => {
         window.modelcatLauncher?.setQuickLaunchSkipPermissions?.(Boolean(qlSkipPermissionsToggle.checked));
@@ -4443,12 +4645,13 @@ function initTerminal(): void {
 
     function cycleTerminalTab(delta: -1 | 1): void {
         if (remoteMode) return;
+        if (sessionsOrder.length === 0) return;
         if (jumpPaletteOpen) closeJumpPalette(false);
         if (quickLaunchOpen) closeQuickLaunch(false);
+        if (proxyPopoverOpen) closeProxyPopover(false);
         if (!isPageVisible) {
             callbacks.openTerminalPage?.();
         }
-        if (sessionsOrder.length === 0) return;
         if (sessionsOrder.length === 1) {
             selectSession(sessionsOrder[0], true);
             acknowledgeSession(sessionsOrder[0]);
@@ -4500,7 +4703,7 @@ function initTerminal(): void {
                 }
                 return;
             case 'clear_terminal': {
-                if (!isPageVisible) return;
+                if (!isPageVisible || quickLaunchOpen || jumpPaletteOpen) return;
                 const targetId = opts.sourceSessionId
                     || (isMultiPane()
                         ? (slotSessionIds[zoomedSlotIndex !== null ? zoomedSlotIndex : focusedSlotIndex] ?? activeSessionId)
@@ -4532,6 +4735,7 @@ function initTerminal(): void {
     }
 
     function handleShortcutAction(action: string, opts?: { tabIndex?: number }): void {
+        if (document.querySelector('dialog[open]')) return;
         if (
             action === 'new_terminal_tab'
             || action === 'quick_launch'
@@ -4597,6 +4801,12 @@ function initTerminal(): void {
                 closeQuickLaunch(true);
                 return;
             }
+            if (proxyPopoverOpen) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                closeProxyPopover(true);
+                return;
+            }
             if (layoutMenuOpen) {
                 ev.preventDefault();
                 closeLayoutMenu(true);
@@ -4645,7 +4855,7 @@ function initTerminal(): void {
             if (isNonXtermEditableElement(document.activeElement)) {
                 return;
             }
-            if (matchedAction === 'clear_terminal' && !isPageVisible) {
+            if (matchedAction === 'clear_terminal' && (!isPageVisible || quickLaunchOpen || jumpPaletteOpen)) {
                 return;
             }
             if (matchedAction === 'toggle_zoom' && (!isPageVisible || !isMultiPane() || quickLaunchOpen || jumpPaletteOpen)) {
@@ -4837,10 +5047,11 @@ function initTerminal(): void {
             const preferredCwd = fallbackTab?.session?.cwd || null;
             const initialSize = estimateSize(targetSlotIndex);
             let useProxy = false;
-            if (readEmbeddedProxyPref()) {
+            if (terminalDefaultProxy) {
                 try {
                     const proxyStatus = await api<TerminalProxyStatus>('/api/terminal/proxy-status');
-                    useProxy = Boolean(proxyStatus?.available);
+                    cachedProxyStatus = proxyStatus || null;
+                    useProxy = isProxyStatusAvailable(proxyStatus);
                 } catch {
                     useProxy = false;
                 }
@@ -4935,6 +5146,12 @@ function initTerminal(): void {
 
     function closeTransientOverlay(): boolean {
         const now = performance.now();
+        if (proxyPopoverOpen) {
+            if (now - lastCloseShortcutAt < CLOSE_SHORTCUT_DEDUP_MS) return true;
+            lastCloseShortcutAt = now;
+            closeProxyPopover(true);
+            return true;
+        }
         if (jumpPaletteOpen) {
             if (now - lastCloseShortcutAt < CLOSE_SHORTCUT_DEDUP_MS) return true;
             lastCloseShortcutAt = now;
@@ -4980,6 +5197,9 @@ function initTerminal(): void {
 
     async function closeSession(id: string): Promise<void> {
         if (!api || !id || closingSessionIds.has(id)) return;
+        if (proxyPopoverSessionId === id) {
+            closeProxyPopover(false);
+        }
         closingSessionIds.add(id);
         sessionListSeq++;
         const idx = sessionsOrder.indexOf(id);
@@ -5030,14 +5250,26 @@ function initTerminal(): void {
         commitLayoutAndRefresh(isPageVisible, true);
     }
 
-    async function restartSession(sessionId: string, triggerBtn?: HTMLButtonElement | null): Promise<void> {
+    async function restartSession(
+        sessionId: string,
+        triggerBtn?: HTMLButtonElement | null,
+        opts?: { proxyEnabled?: boolean }
+    ): Promise<void> {
         if (!api || !sessionId) return;
         const tab = tabs.get(sessionId);
         if (!tab) return;
+        if (proxyPopoverSessionId === sessionId) {
+            closeProxyPopover(false);
+        }
         sessionListSeq++;
         const s = tab.session;
         const oldId = tab.id;
         const slotIdx = slotSessionIds.indexOf(oldId);
+        const nextProxyEnabled = typeof opts?.proxyEnabled === 'boolean'
+            ? opts.proxyEnabled
+            : Boolean(s.proxy_enabled);
+        const proxyModeChanged = typeof opts?.proxyEnabled === 'boolean'
+            && nextProxyEnabled !== Boolean(s.proxy_enabled);
         if (triggerBtn) triggerBtn.disabled = true;
         if (restartBtn) restartBtn.disabled = true;
         setBanner('');
@@ -5049,7 +5281,7 @@ function initTerminal(): void {
                 model_id: s.model_id || null,
                 cross_pool_auto: Boolean(s.cross_pool_auto),
                 pinned_canonical_id: s.pinned_canonical_id || null,
-                proxy_enabled: Boolean(s.proxy_enabled),
+                proxy_enabled: nextProxyEnabled,
                 skip_permissions: Boolean(s.skip_permissions),
                 cols: tab.term?.cols || fallbackSize.cols,
                 rows: tab.term?.rows || fallbackSize.rows,
@@ -5088,6 +5320,9 @@ function initTerminal(): void {
             } else {
                 selectSession(created.id, true);
             }
+            if (proxyModeChanged) {
+                notify(nextProxyEnabled ? '已切换为代理分流并重启当前终端' : '已切换为本机直连并重启当前终端');
+            }
         } catch (err: unknown) {
             const errInfo = asApiError(err);
             const msg = '重启失败：' + errorMessage(err);
@@ -5107,7 +5342,22 @@ function initTerminal(): void {
         ro.observe(stageEl);
     }
     window.addEventListener('resize', () => {
+        if (proxyPopoverOpen) closeProxyPopover(false);
         if (isPageVisible) scheduleFitVisible();
+    });
+    document.addEventListener('click', ev => {
+        if (!proxyPopoverOpen) return;
+        const target = ev.target instanceof Node ? ev.target : null;
+        if (target && (proxyPopoverEl?.contains(target) || proxyPopoverAnchor?.contains(target))) {
+            return;
+        }
+        closeProxyPopover(false);
+    });
+    infoProxyBadgeEl?.addEventListener('click', ev => {
+        ev.stopPropagation();
+        if (activeSessionId) {
+            openProxyPopover(activeSessionId, infoProxyBadgeEl);
+        }
     });
     const fitVisibleAfterFonts = (): void => {
         if (!isPageVisible) return;
@@ -5328,6 +5578,7 @@ function initTerminal(): void {
         if (remoteMode) {
             closeQuickLaunch(false);
             closeJumpPalette(false);
+            closeProxyPopover(false);
             hideAttentionToast();
             setBanner('内置终端仅在本机可用；远程工作区请从启动器复制命令在本机运行。', 'error');
         } else if (statusBannerEl?.textContent?.includes('内置终端仅在本机可用')) {
@@ -5362,6 +5613,7 @@ function initTerminal(): void {
         toggleJumpPalette: () => toggleJumpPalette(),
         releasePointerSelection: finishStuckTerminalSelection,
         setShortcutsConfig,
+        setTerminalDefaultProxy,
         handleShortcutAction,
         estimateSize: (targetSlotIndex?: number | null) =>
             estimateSize(typeof targetSlotIndex === 'number' ? targetSlotIndex : undefined),
@@ -5396,6 +5648,7 @@ function initTerminal(): void {
             isPageVisible = false;
             closeQuickLaunch(false);
             closeJumpPalette(false);
+            closeProxyPopover(false);
             closeLayoutMenu(false);
             previewController?.onWorkspaceHide();
             const activeTab = activeSessionId ? tabs.get(activeSessionId) : null;

@@ -845,6 +845,51 @@ let pendingShortcutConflict: {
 let shortcutFeedbackMessage = '';
 let shortcutFeedbackTone: 'info' | 'error' = 'info';
 
+const TERMINAL_DEFAULT_PROXY_STORAGE_KEY = 'modelcat.terminal.defaultProxy';
+const LEGACY_LAUNCHER_USE_FIXED_EGRESS_KEY = 'modelcat.launcher.useFixedEgress';
+const LEGACY_LAUNCHER_EMBEDDED_PROXY_KEY = 'modelcat.launcher.embeddedProxy';
+
+function readHostTerminalDefaultProxy(): boolean {
+    try {
+        const raw = localStorage.getItem(TERMINAL_DEFAULT_PROXY_STORAGE_KEY);
+        if (raw === '1' || raw === 'true') return true;
+        if (raw === '0' || raw === 'false') return false;
+        const legacyUse = localStorage.getItem(LEGACY_LAUNCHER_USE_FIXED_EGRESS_KEY);
+        if (legacyUse === '1' || legacyUse === 'true') return true;
+        if (legacyUse === '0' || legacyUse === 'false') return false;
+        const legacyEmbedded = localStorage.getItem(LEGACY_LAUNCHER_EMBEDDED_PROXY_KEY);
+        if (legacyEmbedded === '1' || legacyEmbedded === 'true') return true;
+    } catch {
+        // Ignore storage read failures
+    }
+    return false;
+}
+
+function writeHostTerminalDefaultProxy(enabled: boolean): void {
+    try {
+        localStorage.setItem(TERMINAL_DEFAULT_PROXY_STORAGE_KEY, enabled ? '1' : '0');
+    } catch {
+        // Ignore storage write failures
+    }
+}
+
+let hostTerminalDefaultProxy = readHostTerminalDefaultProxy();
+
+function sendTerminalEgressDefaultToGuest(): void {
+    if (!guestReady) return;
+    sendToGuest({
+        type: 'terminal-egress-default',
+        enabled: hostTerminalDefaultProxy,
+    });
+}
+
+function syncHostTerminalDefaultProxyUi(): void {
+    const toggle = byId<HTMLInputElement>('host-egress-terminal-default');
+    if (toggle) {
+        toggle.checked = hostTerminalDefaultProxy;
+    }
+}
+
 function sendShortcutsToGuest(): void {
     if (!guestReady) return;
     sendToGuest({
@@ -1352,6 +1397,10 @@ function closeTopOpenHostDialog(): boolean {
 }
 
 window.modelcatHandleCloseShortcut = (): void => {
+    if (recordingShortcutAction) {
+        setShortcutFeedback('⌘W 为内置关闭窗格快捷键，无法绑定', 'error');
+        return;
+    }
     if (closeTopOpenHostDialog()) {
         return;
     }
@@ -1419,6 +1468,7 @@ window.addEventListener('message', event => {
         sendRuntimeToGuest();
         sendEgressProfileToGuest();
         sendShortcutsToGuest();
+        sendTerminalEgressDefaultToGuest();
         sendToGuest({
             type: 'visibility',
             hidden: !isHostVisible(),
@@ -4856,6 +4906,18 @@ byId('host-egress-goto-cat')?.addEventListener('click', event => {
     void openPage('settings', true, undefined, { section: 'cat-relay' });
 });
 
+byId('host-egress-goto-models')?.addEventListener('click', () => {
+    void openPage('models', true);
+});
+
+syncHostTerminalDefaultProxyUi();
+byId<HTMLInputElement>('host-egress-terminal-default')?.addEventListener('change', event => {
+    const input = event.currentTarget as HTMLInputElement;
+    hostTerminalDefaultProxy = Boolean(input.checked);
+    writeHostTerminalDefaultProxy(hostTerminalDefaultProxy);
+    sendTerminalEgressDefaultToGuest();
+});
+
 // =========================================================================
 // UNIFIED SETTINGS: CAT ACCOUNT SUMMARY, PRIVATE BRIDGE & NODE BINDING
 // =========================================================================
@@ -8103,6 +8165,7 @@ function isHostEditableElement(el: Element | null): boolean {
 
 function dispatchHostTerminalShortcut(action: string, tabIndex?: number): void {
     if (!guestReady || !running || stopping) return;
+    if (targetMode === 'remote_vps' && !activeSshHost) return;
     const payload: Record<string, unknown> = { type: 'shortcut-action', action };
     if (typeof tabIndex === 'number') payload.tabIndex = tabIndex;
 
@@ -8131,6 +8194,7 @@ document.addEventListener('keydown', event => {
     if (document.querySelector('dialog[open]')) return;
     if (isHostEditableElement(document.activeElement)) return;
     if (!guestReady || !running || stopping) return;
+    if (targetMode === 'remote_vps' && !activeSshHost) return;
 
     const tabNum = matchTabNumberShortcut(event, isMacHost);
     if (tabNum !== null) {
@@ -8142,7 +8206,7 @@ document.addEventListener('keydown', event => {
 
     const matchedAction = matchShortcutAction(event, hostShortcutsConfig, isMacHost);
     if (matchedAction) {
-        if (matchedAction === 'clear_terminal' && page !== 'terminal') {
+        if ((matchedAction === 'clear_terminal' || matchedAction === 'toggle_zoom') && page !== 'terminal') {
             return;
         }
         event.preventDefault();

@@ -16,7 +16,7 @@
     document.documentElement.dataset.theme = resolved;
 })();
 </script>
-<link rel="stylesheet" href="workspace.css?v=ux50">
+<link rel="stylesheet" href="workspace.css?v=ux52">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <body class="workspace desktop" data-entry="loading">
 <aside class="sidebar" data-shell="host"></aside>
@@ -195,6 +195,28 @@
                     <code id="host-egress-proxy-url" class="egress-proxy-url" hidden></code>
                     <button type="button" id="host-egress-proxy-copy" class="quiet-button icon-button egress-copy-btn" data-icon="copy" aria-label="复制代理地址" title="复制" data-unavailable="true" aria-hidden="true" tabindex="-1" disabled></button>
                 </div>
+            </div>
+        </div>
+    </section>
+
+    <section class="desktop-panel preference-group settings-section egress-scope-card" id="host-egress-scope-panel" aria-labelledby="host-egress-scope-title">
+        <div class="egress-scope-head">
+            <h2 class="egress-primary-title" id="host-egress-scope-title">使用范围</h2>
+        </div>
+        <div class="egress-scope-list">
+            <div class="egress-scope-row">
+                <div class="egress-scope-meta">
+                    <span class="settings-row-label">本机模型账号</span>
+                    <small class="field-hint">本机登录的订阅账号与 API Key 调海外模型时使用，防止地区限制与频繁验证（云端自用不受影响，在「模型来源」中按来源单独设置）</small>
+                </div>
+                <button type="button" id="host-egress-goto-models" class="egress-inline-link egress-scope-link">前往模型来源 ›</button>
+            </div>
+            <div class="egress-scope-row">
+                <div class="egress-scope-meta">
+                    <label class="settings-row-label" for="host-egress-terminal-default">内置终端默认开启代理分流</label>
+                    <small id="host-egress-terminal-default-hint" class="field-hint">仅对新开的终端生效，不影响已在运行的会话；仅 AI 与研发白名单域名走固定出口，国内与公司内网自动直连</small>
+                </div>
+                <input id="host-egress-terminal-default" type="checkbox" switch role="switch" aria-describedby="host-egress-terminal-default-hint">
             </div>
         </div>
     </section>
@@ -812,7 +834,7 @@
 <script src="visuals.js?v=ux10"></script>
 <script src="desktop-account.js"></script>
 <script src="vm-monitor.js?v=axes2"></script>
-<script src="desktop.js?v=ux32"></script>
+<script src="desktop.js?v=ux33"></script>
 <script>
 {
     const $ = id => document.getElementById(id);

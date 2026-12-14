@@ -8395,9 +8395,20 @@ fn ia_egress_top_level_and_client_debug_in_models() {
         "vm.html #egress pane must merge local proxy into #host-egress-panel without a redundant second card"
     );
     assert!(
+        egress_pane.contains("id=\"host-egress-scope-panel\"")
+            && egress_pane.contains("id=\"host-egress-terminal-default\"")
+            && egress_pane.contains("id=\"host-egress-goto-models\""),
+        "vm.html #egress pane must include 使用范围 card with global terminal default switch and 模型来源 link"
+    );
+    assert!(
         !index_html.contains("id=\"cat-egress-proxy-panel\"")
-            && index_html.contains("id=\"cat-egress-proxy-row\""),
-        "index.html #egress-page must merge local proxy into #cat-egress-panel without a redundant second card"
+            && index_html.contains("id=\"cat-egress-proxy-row\"")
+            && index_html.contains("id=\"cat-egress-scope-panel\"")
+            && index_html.contains("id=\"cat-egress-terminal-default\"")
+            && !index_html.contains("id=\"launcher-embedded-proxy-box\"")
+            && !index_html.contains("id=\"term-ql-proxy-box\"")
+            && index_html.contains("id=\"term-proxy-popover\""),
+        "index.html must consolidate fixed-egress toggle onto egress page and expose clickable terminal proxy popover"
     );
     let remote_pane = vm_html
         .split("<div id=\"remote\" hidden>")
@@ -12240,41 +12251,25 @@ fn connections_empty_state_no_duplicate_primary_cta_and_bounded_desktop_quit() {
         "shutdown_local_host_blocking must bound both async shutdown and thread wait to 3s"
     );
 
-    // Launcher proxy inline control: borderless, stationary order (status badge -> label -> switch), updated tooltip
+    // Option C fixed-egress consolidation: launcher & quick-launch omit per-launch 走固定出口 switch;
+    // global terminal default switch lives on 固定出口 page and terminal badge exposes single-session popover.
     let index_html = include_str!("../web/index.html");
+    let vm_html = include_str!("../web/vm.html");
     let workspace_css = include_str!("../web/workspace.css");
-    let proxy_box_idx = index_html
-        .find("id=\"launcher-embedded-proxy-box\"")
-        .expect("index.html must contain #launcher-embedded-proxy-box");
-    let proxy_box_end = index_html[proxy_box_idx..]
-        .find("</label>")
-        .expect("#launcher-embedded-proxy-box must close with </label>");
-    let proxy_box_html = &index_html[proxy_box_idx..proxy_box_idx + proxy_box_end];
     assert!(
-        proxy_box_html.contains("让终端中的 AI 工具使用固定出口。")
-            && !proxy_box_html.contains("独享支持全局"),
-        "launcher proxy tooltip must use updated clean copy"
+        !index_html.contains("id=\"launcher-embedded-proxy-box\"")
+            && !index_html.contains("id=\"launcher-embedded-proxy\"")
+            && !index_html.contains("id=\"term-ql-proxy-box\"")
+            && !index_html.contains("id=\"term-ql-proxy\""),
+        "launcher & quick-launch must omit per-launch 走固定出口 toggle after Option C consolidation"
     );
-    let label_pos = proxy_box_html.find("走固定出口").expect("label text");
-    let badge_pos = proxy_box_html
-        .find("id=\"launcher-embedded-proxy-badge\"")
-        .expect("status output");
-    let switch_pos = proxy_box_html
-        .find("id=\"launcher-embedded-proxy\"")
-        .expect("switch input");
     assert!(
-        badge_pos < label_pos && label_pos < switch_pos,
-        "launcher proxy control must place status badge before label -> switch to eliminate horizontal jump"
-    );
-    let term_field_idx = index_html
-        .find("id=\"launcher-terminal-field\"")
-        .expect("index.html must contain #launcher-terminal-field");
-    let cta_row_idx = index_html
-        .find("class=\"launcher-cta-row\"")
-        .expect("index.html must contain .launcher-cta-row");
-    assert!(
-        term_field_idx < proxy_box_idx && proxy_box_idx < cta_row_idx,
-        "#launcher-embedded-proxy-box must live in the 终端 field header row above .launcher-cta-row"
+        vm_html.contains("id=\"host-egress-scope-panel\"")
+            && vm_html.contains("id=\"host-egress-terminal-default\"")
+            && index_html.contains("id=\"cat-egress-scope-panel\"")
+            && index_html.contains("id=\"cat-egress-terminal-default\"")
+            && index_html.contains("id=\"term-proxy-popover\""),
+        "固定出口 page must host 使用范围 card + global terminal default switch, and terminal must include #term-proxy-popover"
     );
     let proxy_css_idx = workspace_css
         .find(".launcher-proxy-inline {")
@@ -12284,9 +12279,9 @@ fn connections_empty_state_no_duplicate_primary_cta_and_bounded_desktop_quit() {
         proxy_css_slice.contains("border: 0;")
             && proxy_css_slice.contains("background: transparent;")
             && proxy_css_slice.contains("padding: 0;")
-            && proxy_css_slice.contains(".launcher-proxy-pill[data-state=\"idle\"]")
-            && proxy_css_slice.contains(".launcher-proxy-pill[data-state=\"ok\"]"),
-        ".launcher-proxy-inline and .launcher-proxy-pill must be borderless with transparent background and style both idle and ok states"
+            && workspace_css.contains(".egress-scope-card")
+            && workspace_css.contains(".term-proxy-popover"),
+        "workspace.css must keep borderless inline toggle styling and style .egress-scope-card and .term-proxy-popover"
     );
     let terminal_js = include_str!("../web/terminal.js");
     assert!(
@@ -13346,7 +13341,7 @@ fn terminal_inline_quick_launch_overlay_and_launcher_bridge_invariants() {
         "id=\"term-ql-model-results\"",
         "id=\"term-ql-cli-missing\"",
         "id=\"term-ql-error\"",
-        "id=\"term-ql-proxy\"",
+        "id=\"term-ql-skip-permissions\"",
         "id=\"term-ql-open-launcher\"",
         "id=\"term-ql-cancel\"",
         "id=\"term-ql-submit\"",
@@ -13381,10 +13376,11 @@ fn terminal_inline_quick_launch_overlay_and_launcher_bridge_invariants() {
         "setQuickLaunchProjectDir",
         "pickQuickLaunchDir",
         "setQuickLaunchModel",
-        "setQuickLaunchEmbeddedProxy",
+        "setQuickLaunchSkipPermissions",
+        "setTerminalDefaultProxy",
         "launchEmbeddedFromQuickLaunch",
         "subscribeQuickLaunch",
-        "computeEmbeddedProxyState",
+        "resolveLaunchProxyEnabled",
     ] {
         assert!(
             launcher_js.contains(expected),

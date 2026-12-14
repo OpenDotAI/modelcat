@@ -320,12 +320,6 @@ export interface QuickLaunchState {
   selectedModelStale: boolean;
   pickerAutoItem: QuickLaunchPickerItem | null;
   pickerGroups: QuickLaunchPickerGroup[];
-  embeddedProxyVisible: boolean;
-  embeddedProxyChecked: boolean;
-  embeddedProxyDisabled: boolean;
-  embeddedProxyBadgeText: string;
-  embeddedProxyBadgeState: 'idle' | 'ok' | 'warn' | 'error';
-  embeddedProxyTitle: string;
   skipPermissions: boolean;
   skipPermissionsTitle: string;
   cliMissing: boolean;
@@ -373,8 +367,8 @@ export interface ModelcatLauncher {
   setQuickLaunchProjectDir(dir: string, opts?: { immediate?: boolean }): void;
   pickQuickLaunchDir(): Promise<string | null>;
   setQuickLaunchModel(value: string): void;
-  setQuickLaunchEmbeddedProxy(checked: boolean): void;
   setQuickLaunchSkipPermissions(checked: boolean): void;
+  setTerminalDefaultProxy?(enabled: boolean): void;
   launchEmbeddedFromQuickLaunch(opts?: { targetSlotIndex?: number | null }): Promise<QuickLaunchResult>;
   subscribeQuickLaunch(listener: () => void): () => void;
 }
@@ -398,6 +392,7 @@ export interface ModelcatTerminal {
   toggleJumpPalette?(): void;
   releasePointerSelection?(): void;
   setShortcutsConfig?(rawConfig: unknown): void;
+  setTerminalDefaultProxy?(enabled: boolean): void;
   handleShortcutAction?(action: string, opts?: { tabIndex?: number }): void;
   estimateSize?(targetSlotIndex?: number | null): { cols: number; rows: number };
   applyTheme(theme?: string, mode?: string): void;

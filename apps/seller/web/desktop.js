@@ -362,9 +362,6 @@
     if (hasCtrl && !binding.shift && !binding.alt) {
       return { ok: false, reason: "为避免拦截终端控制键（如 Ctrl+C / Ctrl+R），请同时配合 Shift 或 Alt" };
     }
-    if (hasCtrl && !binding.alt && !binding.shift && /^[1-9]$/.test(key)) {
-      return { ok: false, reason: "Ctrl+1–9 已保留用于切换终端标签页" };
-    }
     return { ok: true };
   }
   function findShortcutConflict(config, targetActionId, candidate) {
@@ -1174,6 +1171,43 @@
   var pendingShortcutConflict = null;
   var shortcutFeedbackMessage = "";
   var shortcutFeedbackTone = "info";
+  var TERMINAL_DEFAULT_PROXY_STORAGE_KEY = "modelcat.terminal.defaultProxy";
+  var LEGACY_LAUNCHER_USE_FIXED_EGRESS_KEY = "modelcat.launcher.useFixedEgress";
+  var LEGACY_LAUNCHER_EMBEDDED_PROXY_KEY = "modelcat.launcher.embeddedProxy";
+  function readHostTerminalDefaultProxy() {
+    try {
+      const raw = localStorage.getItem(TERMINAL_DEFAULT_PROXY_STORAGE_KEY);
+      if (raw === "1" || raw === "true") return true;
+      if (raw === "0" || raw === "false") return false;
+      const legacyUse = localStorage.getItem(LEGACY_LAUNCHER_USE_FIXED_EGRESS_KEY);
+      if (legacyUse === "1" || legacyUse === "true") return true;
+      if (legacyUse === "0" || legacyUse === "false") return false;
+      const legacyEmbedded = localStorage.getItem(LEGACY_LAUNCHER_EMBEDDED_PROXY_KEY);
+      if (legacyEmbedded === "1" || legacyEmbedded === "true") return true;
+    } catch {
+    }
+    return false;
+  }
+  function writeHostTerminalDefaultProxy(enabled) {
+    try {
+      localStorage.setItem(TERMINAL_DEFAULT_PROXY_STORAGE_KEY, enabled ? "1" : "0");
+    } catch {
+    }
+  }
+  var hostTerminalDefaultProxy = readHostTerminalDefaultProxy();
+  function sendTerminalEgressDefaultToGuest() {
+    if (!guestReady) return;
+    sendToGuest({
+      type: "terminal-egress-default",
+      enabled: hostTerminalDefaultProxy
+    });
+  }
+  function syncHostTerminalDefaultProxyUi() {
+    const toggle2 = byId("host-egress-terminal-default");
+    if (toggle2) {
+      toggle2.checked = hostTerminalDefaultProxy;
+    }
+  }
   function sendShortcutsToGuest() {
     if (!guestReady) return;
     sendToGuest({
@@ -1626,6 +1660,10 @@
     return true;
   }
   window.modelcatHandleCloseShortcut = () => {
+    if (recordingShortcutAction) {
+      setShortcutFeedback("⌘W 为内置关闭窗格快捷键，无法绑定", "error");
+      return;
+    }
     if (closeTopOpenHostDialog()) {
       return;
     }
@@ -1684,6 +1722,7 @@
       sendRuntimeToGuest();
       sendEgressProfileToGuest();
       sendShortcutsToGuest();
+      sendTerminalEgressDefaultToGuest();
       sendToGuest({
         type: "visibility",
         hidden: !isHostVisible(),
@@ -4865,6 +4904,16 @@
     rememberOrigin(hostOrigin(event.currentTarget));
     void openPage("settings", true, void 0, { section: "cat-relay" });
   });
+  byId("host-egress-goto-models")?.addEventListener("click", () => {
+    void openPage("models", true);
+  });
+  syncHostTerminalDefaultProxyUi();
+  byId("host-egress-terminal-default")?.addEventListener("change", (event) => {
+    const input = event.currentTarget;
+    hostTerminalDefaultProxy = Boolean(input.checked);
+    writeHostTerminalDefaultProxy(hostTerminalDefaultProxy);
+    sendTerminalEgressDefaultToGuest();
+  });
   var hostCatAccountSummary = null;
   var hostCatAccountState = "idle";
   var hostCatAccountRefreshSpinning = false;
@@ -7789,6 +7838,7 @@
   }
   function dispatchHostTerminalShortcut(action, tabIndex) {
     if (!guestReady || !running || stopping) return;
+    if (targetMode === "remote_vps" && !activeSshHost) return;
     const payload = { type: "shortcut-action", action };
     if (typeof tabIndex === "number") payload.tabIndex = tabIndex;
     const needsTerminalPage = action !== "jump_palette" || !usesGuest(page);
@@ -7815,6 +7865,7 @@
     if (document.querySelector("dialog[open]")) return;
     if (isHostEditableElement(document.activeElement)) return;
     if (!guestReady || !running || stopping) return;
+    if (targetMode === "remote_vps" && !activeSshHost) return;
     const tabNum = matchTabNumberShortcut(event, isMacHost);
     if (tabNum !== null) {
       event.preventDefault();
@@ -7824,7 +7875,7 @@
     }
     const matchedAction = matchShortcutAction(event, hostShortcutsConfig, isMacHost);
     if (matchedAction) {
-      if (matchedAction === "clear_terminal" && page !== "terminal") {
+      if ((matchedAction === "clear_terminal" || matchedAction === "toggle_zoom") && page !== "terminal") {
         return;
       }
       event.preventDefault();

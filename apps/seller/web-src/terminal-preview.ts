@@ -2331,6 +2331,7 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
             }
         },
         onSessionClosed(sessionId: string): void {
+            const viewingClosedSession = currentDetailSessionId === sessionId && viewMode === 'detail';
             revokeSessionObjectUrls(sessionId);
             const list = sessionArtifacts.get(sessionId);
             if (list) {
@@ -2338,6 +2339,9 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
                     item.previewBlob = undefined;
                 }
                 sessionArtifacts.delete(sessionId);
+            }
+            if (viewingClosedSession) {
+                resetDetailState();
             }
             syncArtifactsCountBadge();
             if (drawerOpen && viewMode === 'browser' && browserTab === 'artifacts') {
