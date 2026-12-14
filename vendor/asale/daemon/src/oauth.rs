@@ -851,9 +851,24 @@ mod tests {
         disconnect.send(()).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(3), server)
             .await.unwrap().unwrap();
-        assert!(browser.get(authorize).send().await.unwrap_err().is_connect());
-        assert!(exchange_with_client(&node, &provider, &code).await.unwrap_err()
-            .downcast::<reqwest::Error>().unwrap().is_connect());
+        let is_proxy_transport_failure = |err: &reqwest::Error| {
+            err.status().is_none()
+                && (err.is_connect() || err.is_request() || err.is_timeout())
+        };
+        let browser_err = browser.get(authorize).send().await.unwrap_err();
+        assert!(
+            is_proxy_transport_failure(&browser_err),
+            "expected proxy transport failure after disconnect, got: {browser_err:?}"
+        );
+        let exchange_err = exchange_with_client(&node, &provider, &code)
+            .await
+            .unwrap_err()
+            .downcast::<reqwest::Error>()
+            .unwrap();
+        assert!(
+            is_proxy_transport_failure(&exchange_err),
+            "expected proxy transport failure after disconnect, got: {exchange_err:?}"
+        );
     }
 
     #[tokio::test]

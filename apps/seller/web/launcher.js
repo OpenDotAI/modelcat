@@ -1033,16 +1033,19 @@
       }
       return { routeKind: "local", scopePrefix: "", bareModel: value, pinned: false };
     }
+    function isExplicitScopedModelValue(raw) {
+      return raw.startsWith("my/") || raw.startsWith("cat/") || raw.startsWith("pin/") || raw.startsWith("connection/") || raw.startsWith("pool/");
+    }
     function isCrossPoolAutoEffective() {
       if (!hasUsableAccount) {
         return false;
       }
       const raw = String(modelSelect.value || "").trim();
-      if (raw.startsWith("connection/") || raw.startsWith("pool/")) {
+      if (isExplicitScopedModelValue(raw)) {
         return false;
       }
       const meta = selectedModelRouteMeta();
-      if (meta && meta.routeKind === "pin") {
+      if (meta && (meta.routeKind === "cat_my" || meta.routeKind === "cat_paid" || meta.routeKind === "pin" || meta.pinned)) {
         return false;
       }
       if (meta && meta.routeKind === "local" && isPinnedClaudeModel(meta.bareModel || raw)) {
@@ -1058,27 +1061,20 @@
         return { baseUrl: cleanOrigin, model: trimmed, pinned: fallbackPinned };
       }
       const hasReservedScopedPrefix = (v) => isPinnedClaudeModel(v) || v.startsWith("pool/") || v.startsWith("connection/");
-      if (isCrossPoolAutoEffective() && latestSnapshot?.auto_route_prefix === true) {
+      const explicitScopeSelected = isExplicitScopedModelValue(trimmed) || Boolean(
+        routeMeta && typeof routeMeta === "object" && (routeMeta.routeKind === "cat_my" || routeMeta.routeKind === "cat_paid" || routeMeta.routeKind === "pin" || routeMeta.pinned)
+      );
+      if (!explicitScopeSelected && isCrossPoolAutoEffective() && latestSnapshot?.auto_route_prefix === true) {
         if (!trimmed) {
           return { baseUrl: cleanOrigin + "/r/auto", model: "", pinned: false };
-        }
-        if (trimmed.startsWith("connection/") || trimmed.startsWith("pool/")) {
-          return { baseUrl: cleanOrigin, model: trimmed, pinned: fallbackPinned };
         }
         if (routeMeta && typeof routeMeta === "object") {
           const bare = String(routeMeta.autoModel || routeMeta.bareModel || trimmed).trim();
           if (hasReservedScopedPrefix(bare)) {
             return { baseUrl: cleanOrigin, model: trimmed, pinned: fallbackPinned };
           }
-          if (routeMeta.routeKind === "cat_paid" && routeMeta.scopePrefix.startsWith("/r/cat/")) {
-            const lockedBare = String(routeMeta.bareModel || trimmed).trim();
-            if (isValidRouteScopePrefix(routeMeta.scopePrefix) && isValidBareModel(lockedBare) && !hasReservedScopedPrefix(lockedBare)) {
-              return { baseUrl: cleanOrigin + routeMeta.scopePrefix, model: lockedBare, pinned: false };
-            }
-          }
-          const pinHelpers = routeMeta.routeKind !== "cat_paid";
           if (isValidBareModel(bare)) {
-            return { baseUrl: cleanOrigin + "/r/auto", model: bare, pinned: pinHelpers };
+            return { baseUrl: cleanOrigin + "/r/auto", model: bare, pinned: true };
           }
         } else if (isValidBareModel(trimmed) && !hasReservedScopedPrefix(trimmed)) {
           return { baseUrl: cleanOrigin + "/r/auto", model: trimmed, pinned: true };

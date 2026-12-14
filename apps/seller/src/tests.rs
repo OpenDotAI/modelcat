@@ -10957,21 +10957,33 @@ fn smart_cross_pool_auto_routing_zero_surprise_billing_and_launcher() {
                         serde_json::from_slice::<crate::agy_launcher::AgyLaunchPlan>(&bytes).unwrap()
                     }
                 };
-                let codex_auto = preview("/api/launcher/codex/preview", "my/free-m1", true).await;
-                assert_eq!(codex_auto.base_url, "http://127.0.0.1:19701/r/auto");
-                assert!(codex_auto.shell_command.contains(r#"base_url="http://127.0.0.1:19701/r/auto/v1""#));
-                assert!(codex_auto.shell_command.contains("-m 'free-m1'"));
+                // Explicit `my/*` NEVER downgrades to `/r/auto` even if `cross_pool_auto: true`.
+                let codex_explicit_my_even_with_auto =
+                    preview("/api/launcher/codex/preview", "my/free-m1", true).await;
+                assert_eq!(codex_explicit_my_even_with_auto.base_url, "http://127.0.0.1:19701/r/my");
+                assert!(codex_explicit_my_even_with_auto.shell_command.contains(r#"base_url="http://127.0.0.1:19701/r/my/v1""#));
+                assert!(codex_explicit_my_even_with_auto.shell_command.contains("-m 'free-m1'"));
+
+                // Auto (empty model) and bare unscoped models emit `/r/auto` when `cross_pool_auto: true`.
+                let codex_auto_empty = preview("/api/launcher/codex/preview", "", true).await;
+                assert_eq!(codex_auto_empty.base_url, "http://127.0.0.1:19701/r/auto");
+                assert!(codex_auto_empty.shell_command.contains(r#"base_url="http://127.0.0.1:19701/r/auto/v1""#));
+
+                let codex_auto_bare = preview("/api/launcher/codex/preview", "free-m1", true).await;
+                assert_eq!(codex_auto_bare.base_url, "http://127.0.0.1:19701/r/auto");
+                assert!(codex_auto_bare.shell_command.contains(r#"base_url="http://127.0.0.1:19701/r/auto/v1""#));
+                assert!(codex_auto_bare.shell_command.contains("-m 'free-m1'"));
 
                 let codex_locked = preview("/api/launcher/codex/preview", "my/free-m1", false).await;
                 assert_eq!(codex_locked.base_url, "http://127.0.0.1:19701/r/my");
                 assert!(codex_locked.shell_command.contains(r#"base_url="http://127.0.0.1:19701/r/my/v1""#));
                 assert!(codex_locked.shell_command.contains("-m 'free-m1'"));
 
-                let claude_auto = preview("/api/launcher/claude/preview", "my/claude-free", true).await;
-                assert_eq!(claude_auto.base_url, "http://127.0.0.1:19701/r/auto");
-                assert_eq!(claude_auto.env.get("ANTHROPIC_BASE_URL").map(String::as_str), Some("http://127.0.0.1:19701/r/auto"));
-                assert_eq!(claude_auto.env.get("ANTHROPIC_MODEL").map(String::as_str), Some("claude-free"));
-                assert_eq!(claude_auto.env.get("ANTHROPIC_DEFAULT_HAIKU_MODEL").map(String::as_str), Some("claude-free"));
+                let claude_explicit_my = preview("/api/launcher/claude/preview", "my/claude-free", true).await;
+                assert_eq!(claude_explicit_my.base_url, "http://127.0.0.1:19701/r/my");
+                assert_eq!(claude_explicit_my.env.get("ANTHROPIC_BASE_URL").map(String::as_str), Some("http://127.0.0.1:19701/r/my"));
+                assert_eq!(claude_explicit_my.env.get("ANTHROPIC_MODEL").map(String::as_str), Some("claude-free"));
+                assert_eq!(claude_explicit_my.env.get("ANTHROPIC_DEFAULT_HAIKU_MODEL").map(String::as_str), Some("claude-free"));
 
                 // Bare owned Claude model with cross_pool_auto=true also pins Haiku helpers so
                 // hidden background calls never spill to paid CAT Haiku.

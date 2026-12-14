@@ -2889,9 +2889,14 @@ mod tests {
         let dir = temp_dir("agent_states");
         let mgr = EmbeddedTerminalManager::new();
         let spec = base_spec(&dir, TerminalToolKind::Shell);
+        // Use `stty -echo` + `sleep` so the live PTY never echoes stdin back asynchronously
+        // between `write_input(...)` and `summary_at(...)` on loaded CI runners.
         let resolved = ResolvedPtyCommand {
-            program: "/bin/cat".into(),
-            args: vec![],
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "stty -echo 2>/dev/null; printf '__READY__'; exec sleep 60".into(),
+            ],
             cwd: dir.clone(),
             env_set: BTreeMap::new(),
             env_remove: vec![],
@@ -2900,6 +2905,15 @@ mod tests {
         assert_eq!(created.agent_state, "idle");
 
         let session = mgr.get_session(&created.id).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !String::from_utf8_lossy(&session.snapshot_scrollback()).contains("__READY__") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for PTY stty -echo readiness marker"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        session.acknowledge();
         let t0 = Utc::now();
 
         // 1) Initial shell prompt output before any submitted command stays `idle`.

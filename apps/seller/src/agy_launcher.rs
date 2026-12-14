@@ -443,10 +443,11 @@ pub fn apply_auto_route_scope_url(base_url: &str) -> String {
 }
 
 /// Rewrite a launcher `(base_url, model)` pair to `/r/auto` + bare official model slug when
-/// `cross_pool_auto` is enabled.
+/// `cross_pool_auto` is enabled for Auto (`None`) or bare unscoped models.
 ///
-/// Legacy `connection/...` and `pool/...` IDs, invalid scope prefixes, and URLs with query,
-/// fragment, or conflicting `/r/...` prefixes are left untouched.
+/// Explicit route scopes (`my/*`, `cat/*`, `pin/*`) are preserved via `split_launcher_route_scope`
+/// and NEVER downgraded to `/r/auto`. Legacy `connection/...` and `pool/...` IDs, invalid scope
+/// prefixes, and URLs with query, fragment, or conflicting `/r/...` prefixes are left untouched.
 pub fn apply_cross_pool_auto_scope(
     base_url: &str,
     model: Option<&str>,
@@ -458,6 +459,10 @@ pub fn apply_cross_pool_auto_scope(
     if raw_model.starts_with("connection/") || raw_model.starts_with("pool/") {
         return (trimmed_base.to_owned(), Some(raw_model.to_owned()));
     }
+    if crate::connections::is_readable_alias_prefix(raw_model) {
+        let (split_base, bare) = split_launcher_route_scope(trimmed_base, raw_model);
+        return (split_base, Some(bare));
+    }
     let auto_base = apply_auto_route_scope_url(trimmed_base);
     if auto_base == trimmed_base {
         // Conflicting `/r/...` prefix, query/fragment, or unparseable URL (unless already `/r/auto`).
@@ -468,13 +473,6 @@ pub fn apply_cross_pool_auto_scope(
         if !already_auto {
             return (trimmed_base.to_owned(), Some(raw_model.to_owned()));
         }
-    }
-    if crate::connections::is_readable_alias_prefix(raw_model) {
-        let (split_base, bare) = split_launcher_route_scope(trimmed_base, raw_model);
-        if split_base == trimmed_base && bare == raw_model {
-            return (trimmed_base.to_owned(), Some(raw_model.to_owned()));
-        }
-        return (auto_base, Some(bare));
     }
     (auto_base, Some(raw_model.to_owned()))
 }
@@ -743,15 +741,7 @@ pub fn build_claude_launch_plan_with_auto(
 ) -> Result<AgyLaunchPlan> {
     if cross_pool_auto {
         let trimmed = model.map(str::trim).unwrap_or("");
-        let is_paid_cat = trimmed.starts_with("cat/")
-            && !trimmed
-                .strip_prefix("cat/")
-                .and_then(|rest| rest.split_once('/'))
-                .is_some_and(|(_, tail)| tail.starts_with("my/"));
-        let pin_free_helpers = !trimmed.is_empty()
-            && !trimmed.starts_with("connection/")
-            && !trimmed.starts_with("pool/")
-            && !is_paid_cat;
+        let pin_helpers = !trimmed.is_empty() && !trimmed.starts_with("pool/");
         let (auto_base, bare_model) = apply_cross_pool_auto_scope(base_url, model);
         return build_claude_launch_plan_with_options(
             project_dir,
@@ -760,7 +750,7 @@ pub fn build_claude_launch_plan_with_auto(
             bare_model.as_deref(),
             extra_args,
             false,
-            pin_free_helpers,
+            pin_helpers,
         );
     }
     build_claude_launch_plan_with_options(
@@ -2830,11 +2820,32 @@ mod tests {
     fn cross_pool_auto_launch_plans_emit_r_auto_and_bare_slug_vs_locked_scope() {
         let root = TempDirGuard::new("cross-pool-auto-plans");
 
-        let codex_auto = build_codex_launch_plan_with_auto(
+        // Explicit `my/*` stays locked to `/r/my` EVEN when `cross_pool_auto == true`!
+        let codex_explicit_my = build_codex_launch_plan_with_auto(
             root.path(),
             "http://127.0.0.1:19701",
             "tok_secret",
             Some("my/gpt-6-luna"),
+            &[],
+            true,
+        )
+        .unwrap();
+        assert_eq!(codex_explicit_my.base_url, "http://127.0.0.1:19701/r/my");
+        assert!(codex_explicit_my
+            .argv
+            .iter()
+            .any(|a| a.contains(r#"base_url="http://127.0.0.1:19701/r/my/v1""#)));
+        assert_eq!(
+            codex_explicit_my.argv.windows(2).find(|w| w[0] == "-m"),
+            Some(&["-m".to_string(), "gpt-6-luna".to_string()][..])
+        );
+
+        // Bare unscoped model with `cross_pool_auto == true` emits `/r/auto`.
+        let codex_auto = build_codex_launch_plan_with_auto(
+            root.path(),
+            "http://127.0.0.1:19701",
+            "tok_secret",
+            Some("gpt-6-luna"),
             &[],
             true,
         )
@@ -2868,7 +2879,8 @@ mod tests {
             Some(&["-m".to_string(), "gpt-6-luna".to_string()][..])
         );
 
-        let claude_auto_free = build_claude_launch_plan_with_auto(
+        // Explicit `my/*` Claude stays locked to `/r/my` and pins Haiku helpers even when `cross_pool_auto == true`.
+        let claude_explicit_my = build_claude_launch_plan_with_auto(
             root.path(),
             "http://127.0.0.1:19701",
             "tok_secret",
@@ -2877,24 +2889,48 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!(claude_auto_free.base_url, "http://127.0.0.1:19701/r/auto");
+        assert_eq!(claude_explicit_my.base_url, "http://127.0.0.1:19701/r/my");
         assert_eq!(
-            claude_auto_free.env.get("ANTHROPIC_BASE_URL").map(String::as_str),
-            Some("http://127.0.0.1:19701/r/auto")
+            claude_explicit_my.env.get("ANTHROPIC_BASE_URL").map(String::as_str),
+            Some("http://127.0.0.1:19701/r/my")
         );
         assert_eq!(
-            claude_auto_free.env.get("ANTHROPIC_MODEL").map(String::as_str),
+            claude_explicit_my.env.get("ANTHROPIC_MODEL").map(String::as_str),
             Some("claude-fable-5-2")
         );
         assert_eq!(
-            claude_auto_free
+            claude_explicit_my
                 .env
                 .get("ANTHROPIC_DEFAULT_HAIKU_MODEL")
                 .map(String::as_str),
             Some("claude-fable-5-2")
         );
 
-        let agy_auto = build_launch_plan_with_auto(
+        // Bare unscoped Claude model with `cross_pool_auto == true` emits `/r/auto` and pins helpers.
+        let claude_auto_bare = build_claude_launch_plan_with_auto(
+            root.path(),
+            "http://127.0.0.1:19701",
+            "tok_secret",
+            Some("claude-fable-5-2"),
+            &[],
+            true,
+        )
+        .unwrap();
+        assert_eq!(claude_auto_bare.base_url, "http://127.0.0.1:19701/r/auto");
+        assert_eq!(
+            claude_auto_bare.env.get("ANTHROPIC_BASE_URL").map(String::as_str),
+            Some("http://127.0.0.1:19701/r/auto")
+        );
+        assert_eq!(
+            claude_auto_bare
+                .env
+                .get("ANTHROPIC_DEFAULT_HAIKU_MODEL")
+                .map(String::as_str),
+            Some("claude-fable-5-2")
+        );
+
+        // Explicit `cat/*` AGY stays locked to `/r/cat` even when `cross_pool_auto == true`.
+        let agy_explicit_cat = build_launch_plan_with_auto(
             root.path(),
             "http://127.0.0.1:19701",
             "tok_secret",
@@ -2903,16 +2939,38 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!(agy_auto.base_url, "http://127.0.0.1:19701/r/auto");
+        assert_eq!(agy_explicit_cat.base_url, "http://127.0.0.1:19701/r/cat");
         assert_eq!(
-            agy_auto.env.get("GOOGLE_GEMINI_BASE_URL").map(String::as_str),
-            Some("http://127.0.0.1:19701/r/auto")
+            agy_explicit_cat.env.get("GOOGLE_GEMINI_BASE_URL").map(String::as_str),
+            Some("http://127.0.0.1:19701/r/cat")
         );
-        assert!(agy_auto.settings_json.contains(r#""model":"gemini-2.5-pro""#));
+        assert!(agy_explicit_cat.settings_json.contains(r#""model":"gemini-2.5-pro""#));
         assert_eq!(
-            agy_auto.argv.windows(2).find(|w| w[0] == "--model"),
+            agy_explicit_cat.argv.windows(2).find(|w| w[0] == "--model"),
             Some(&["--model".to_string(), "gemini-2.5-pro".to_string()][..])
         );
+
+        // Auto (`None`) and bare unscoped AGY model with `cross_pool_auto == true` emit `/r/auto`.
+        let agy_auto_none = build_launch_plan_with_auto(
+            root.path(),
+            "http://127.0.0.1:19701",
+            "tok_secret",
+            None,
+            &[],
+            true,
+        )
+        .unwrap();
+        assert_eq!(agy_auto_none.base_url, "http://127.0.0.1:19701/r/auto");
+        let agy_auto_bare = build_launch_plan_with_auto(
+            root.path(),
+            "http://127.0.0.1:19701",
+            "tok_secret",
+            Some("gemini-2.5-pro"),
+            &[],
+            true,
+        )
+        .unwrap();
+        assert_eq!(agy_auto_bare.base_url, "http://127.0.0.1:19701/r/auto");
 
         // Legacy `pool/` and `connection/` stay untouched even when `cross_pool_auto == true`.
         assert_eq!(
@@ -2923,9 +2981,27 @@ mod tests {
             apply_cross_pool_auto_scope("http://127.0.0.1:19701", Some("connection/abc/def")),
             ("http://127.0.0.1:19701".to_string(), Some("connection/abc/def".to_string()))
         );
+        // Explicit `my/`, `cat/`, `pin/` scopes preserve their locked scope path (never `/r/auto`).
         assert_eq!(
             apply_cross_pool_auto_scope("http://127.0.0.1:19701/v1", Some("my/gpt-6-luna")),
+            ("http://127.0.0.1:19701/r/my/v1".to_string(), Some("gpt-6-luna".to_string()))
+        );
+        assert_eq!(
+            apply_cross_pool_auto_scope("http://127.0.0.1:19701/v1", Some("cat/alpha/my/gpt-6-luna")),
+            ("http://127.0.0.1:19701/r/cat/alpha/my/v1".to_string(), Some("gpt-6-luna".to_string()))
+        );
+        assert_eq!(
+            apply_cross_pool_auto_scope("http://127.0.0.1:19701", Some("pin/nova/gemini-4-neon")),
+            ("http://127.0.0.1:19701/r/pin/nova".to_string(), Some("gemini-4-neon".to_string()))
+        );
+        // Bare model and `None` emit `/r/auto`.
+        assert_eq!(
+            apply_cross_pool_auto_scope("http://127.0.0.1:19701/v1", Some("gpt-6-luna")),
             ("http://127.0.0.1:19701/r/auto/v1".to_string(), Some("gpt-6-luna".to_string()))
+        );
+        assert_eq!(
+            apply_cross_pool_auto_scope("http://127.0.0.1:19701/v1", None),
+            ("http://127.0.0.1:19701/r/auto/v1".to_string(), None)
         );
     }
 
