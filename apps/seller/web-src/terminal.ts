@@ -42,6 +42,7 @@ interface TerminalSession extends TerminalSessionSummary {
     model_id?: string | null;
     cross_pool_auto?: boolean;
     pinned_canonical_id?: string | null;
+    skip_permissions?: boolean;
     proxy_tier?: string;
     proxy_region?: string;
     agent_state?: TerminalAgentState | string;
@@ -379,6 +380,8 @@ function initTerminal(): void {
     const qlProxyBox = byId<HTMLLabelElement>('term-ql-proxy-box');
     const qlProxyBadge = byId('term-ql-proxy-badge');
     const qlProxyToggle = byId<HTMLInputElement>('term-ql-proxy');
+    const qlSkipPermissionsBox = byId<HTMLLabelElement>('term-ql-skip-permissions-box');
+    const qlSkipPermissionsToggle = byId<HTMLInputElement>('term-ql-skip-permissions');
     const qlOpenLauncherBtn = byId<HTMLButtonElement>('term-ql-open-launcher');
     const qlCancelBtn = byId<HTMLButtonElement>('term-ql-cancel');
     const qlSubmitBtn = byId<HTMLButtonElement>('term-ql-submit');
@@ -3466,6 +3469,14 @@ function initTerminal(): void {
             }
             qlProxyBadge.dataset.state = state.embeddedProxyBadgeState;
         }
+        if (qlSkipPermissionsBox) {
+            qlSkipPermissionsBox.dataset.active = state.skipPermissions ? 'true' : 'false';
+            qlSkipPermissionsBox.title = state.skipPermissionsTitle;
+        }
+        if (qlSkipPermissionsToggle) {
+            qlSkipPermissionsToggle.checked = state.skipPermissions;
+            qlSkipPermissionsToggle.disabled = state.launching;
+        }
 
         if (qlCancelBtn) {
             qlCancelBtn.disabled = state.launching;
@@ -3692,6 +3703,9 @@ function initTerminal(): void {
     });
     qlProxyToggle?.addEventListener('change', () => {
         window.modelcatLauncher?.setQuickLaunchEmbeddedProxy?.(Boolean(qlProxyToggle.checked));
+    });
+    qlSkipPermissionsToggle?.addEventListener('change', () => {
+        window.modelcatLauncher?.setQuickLaunchSkipPermissions?.(Boolean(qlSkipPermissionsToggle.checked));
     });
     qlCliInstallBtn?.addEventListener('click', () => {
         void copyQlCliInstallCommand();
@@ -4723,6 +4737,7 @@ function initTerminal(): void {
                 cross_pool_auto: Boolean(s.cross_pool_auto),
                 pinned_canonical_id: s.pinned_canonical_id || null,
                 proxy_enabled: Boolean(s.proxy_enabled),
+                skip_permissions: Boolean(s.skip_permissions),
                 cols: tab.term?.cols || fallbackSize.cols,
                 rows: tab.term?.rows || fallbackSize.rows,
             });

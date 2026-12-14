@@ -1556,6 +1556,8 @@
     const qlProxyBox = byId("term-ql-proxy-box");
     const qlProxyBadge = byId("term-ql-proxy-badge");
     const qlProxyToggle = byId("term-ql-proxy");
+    const qlSkipPermissionsBox = byId("term-ql-skip-permissions-box");
+    const qlSkipPermissionsToggle = byId("term-ql-skip-permissions");
     const qlOpenLauncherBtn = byId("term-ql-open-launcher");
     const qlCancelBtn = byId("term-ql-cancel");
     const qlSubmitBtn = byId("term-ql-submit");
@@ -4278,6 +4280,14 @@
         }
         qlProxyBadge.dataset.state = state.embeddedProxyBadgeState;
       }
+      if (qlSkipPermissionsBox) {
+        qlSkipPermissionsBox.dataset.active = state.skipPermissions ? "true" : "false";
+        qlSkipPermissionsBox.title = state.skipPermissionsTitle;
+      }
+      if (qlSkipPermissionsToggle) {
+        qlSkipPermissionsToggle.checked = state.skipPermissions;
+        qlSkipPermissionsToggle.disabled = state.launching;
+      }
       if (qlCancelBtn) {
         qlCancelBtn.disabled = state.launching;
       }
@@ -4479,6 +4489,9 @@
     });
     qlProxyToggle?.addEventListener("change", () => {
       window.modelcatLauncher?.setQuickLaunchEmbeddedProxy?.(Boolean(qlProxyToggle.checked));
+    });
+    qlSkipPermissionsToggle?.addEventListener("change", () => {
+      window.modelcatLauncher?.setQuickLaunchSkipPermissions?.(Boolean(qlSkipPermissionsToggle.checked));
     });
     qlCliInstallBtn?.addEventListener("click", () => {
       void copyQlCliInstallCommand();
@@ -5367,6 +5380,7 @@
           cross_pool_auto: Boolean(s.cross_pool_auto),
           pinned_canonical_id: s.pinned_canonical_id || null,
           proxy_enabled: Boolean(s.proxy_enabled),
+          skip_permissions: Boolean(s.skip_permissions),
           cols: tab.term?.cols || fallbackSize.cols,
           rows: tab.term?.rows || fallbackSize.rows
         });

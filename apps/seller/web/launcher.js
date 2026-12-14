@@ -277,6 +277,8 @@
     const embeddedProxyBox = byId("launcher-embedded-proxy-box");
     const embeddedProxyToggle = byId("launcher-embedded-proxy");
     const embeddedProxyBadge = byId("launcher-embedded-proxy-badge");
+    const skipPermissionsBox = byId("launcher-skip-permissions-box");
+    const skipPermissionsToggle = byId("launcher-skip-permissions");
     const actionHintEl = byId("launcher-action-hint");
     const readinessErrorEl = byId("launcher-readiness-error");
     const cmdStrip = byId("launcher-cmd-strip");
@@ -321,6 +323,8 @@
     const STORAGE_RECENT_KEY = "modelcat.launcher.recentDirs";
     const STORAGE_MODEL_PREFIX = "modelcat.launcher.model.";
     const STORAGE_EMBEDDED_PROXY_KEY = "modelcat.launcher.embeddedProxy";
+    const STORAGE_SKIP_PERMISSIONS_KEY = "modelcat.launcher.skipPermissions";
+    const SKIP_PERMISSIONS_TITLE = "跳过工具权限确认，直接执行命令与文件修改（默认关闭）";
     const AUTO_MODEL_SENTINEL = "__auto__";
     const EMBEDDED_TERMINAL_ID = "embedded";
     const EMBEDDED_TERMINAL_ENTRY = {
@@ -374,6 +378,7 @@
     }
     const storedEmbeddedProxyRaw = readStorage(STORAGE_EMBEDDED_PROXY_KEY);
     let rememberedEmbeddedProxy = storedEmbeddedProxyRaw === "true" ? true : storedEmbeddedProxyRaw === "false" ? false : null;
+    let skipPermissions = readStorage(STORAGE_SKIP_PERMISSIONS_KEY) === "1";
     let smartDefaultApplied = false;
     let terminals = [EMBEDDED_TERMINAL_ENTRY];
     let selectedTerminal = EMBEDDED_TERMINAL_ID;
@@ -1129,6 +1134,7 @@
           shellQuote(providerTable)
         ];
         if (model) cmd.push("-m", shellQuote(model));
+        if (skipPermissions) cmd.push("--dangerously-bypass-approvals-and-sandbox");
         parts.push(cmd.join(" "));
       } else if (activeTool === "claude") {
         const cmd = [
@@ -1150,6 +1156,7 @@
         cmd.push("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=" + shellQuote("1"));
         cmd.push("claude");
         if (model) cmd.push("--model", shellQuote(model));
+        if (skipPermissions) cmd.push("--dangerously-skip-permissions");
         parts.push(cmd.join(" "));
       } else {
         const settings = { model_provider: "gemini" };
@@ -1161,6 +1168,7 @@
           "--settings",
           shellQuote(JSON.stringify(settings))
         ];
+        if (skipPermissions) cmd.push("--dangerously-skip-permissions");
         parts.push(cmd.join(" "));
       }
       return parts.join(" ");
@@ -1518,6 +1526,7 @@
       const cliMissing = !remote && isActiveCliMissing();
       const modelMissingReason = stalePaidFallback ? "原模型已离线，请重新选择" : "请先手动选择目标模型";
       renderCliMissingCallout();
+      syncSkipPermissionsUi();
       if (remote) {
         launchBtn.disabled = true;
         launchBtn.title = "请复制命令，在本机终端运行。";
@@ -1726,6 +1735,31 @@
           refreshTerminalsBtn.disabled = false;
           if (cliRecheckBtn) cliRecheckBtn.disabled = false;
           renderCliMissingCallout();
+          syncSkipPermissionsUi();
+        }
+      }
+    }
+    function syncSkipPermissionsUi() {
+      if (skipPermissionsToggle) {
+        skipPermissionsToggle.checked = skipPermissions;
+        skipPermissionsToggle.disabled = launching;
+      }
+      if (skipPermissionsBox) {
+        skipPermissionsBox.dataset.active = skipPermissions ? "true" : "false";
+        skipPermissionsBox.title = SKIP_PERMISSIONS_TITLE;
+      }
+    }
+    function setSkipPermissions(enabled, opts = {}) {
+      skipPermissions = Boolean(enabled);
+      writeStorage(STORAGE_SKIP_PERMISSIONS_KEY, skipPermissions ? "1" : "0");
+      syncSkipPermissionsUi();
+      emitQuickLaunchChange();
+      if (opts.refresh !== false) {
+        if (isRemoteTarget()) {
+          void refreshPreview({ preserveValid: true });
+        } else if (projectDirInput.value.trim()) {
+          invalidatePlan();
+          void refreshPreview({ preserveValid: true });
         }
       }
     }
@@ -1735,7 +1769,8 @@
         model: modelSelect.value || null,
         terminal: selectedTerminal && selectedTerminal !== EMBEDDED_TERMINAL_ID ? selectedTerminal : null,
         extra_args: [],
-        cross_pool_auto: isCrossPoolAutoEffective()
+        cross_pool_auto: isCrossPoolAutoEffective(),
+        skip_permissions: skipPermissions
       };
     }
     function currentPreviewKey() {
@@ -2960,6 +2995,7 @@
         embedded: isEmbeddedTerminalSelected(),
         embeddedProxy: Boolean(embeddedProxyToggle?.checked),
         crossPoolAuto: isCrossPoolAutoEffective(),
+        skipPermissions,
         endpoint: endpointBase(),
         payload: buildPayload()
       };
@@ -2975,6 +3011,7 @@
             model_id: launchSnapshot.model || null,
             cross_pool_auto: launchSnapshot.crossPoolAuto,
             proxy_enabled: launchSnapshot.embeddedProxy,
+            skip_permissions: launchSnapshot.skipPermissions,
             cols: initialTermSize.cols,
             rows: initialTermSize.rows
           });
@@ -3211,6 +3248,9 @@
       renderEmbeddedProxyUi();
       persistLauncherPrefs({ embedded_proxy: rememberedEmbeddedProxy });
     });
+    skipPermissionsToggle?.addEventListener("change", () => {
+      setSkipPermissions(Boolean(skipPermissionsToggle.checked));
+    });
     terminalSelect?.addEventListener("change", () => {
       void selectTerminal(terminalSelect.value);
     });
@@ -3354,6 +3394,8 @@
         embeddedProxyBadgeText: proxyUi.badgeVisible ? proxyUi.badgeText : "",
         embeddedProxyBadgeState: proxyUi.badgeState,
         embeddedProxyTitle: proxyUi.boxTitle,
+        skipPermissions,
+        skipPermissionsTitle: SKIP_PERMISSIONS_TITLE,
         cliMissing,
         cliMissingText: spec.missingText,
         cliInstallCommand: spec.installCommand || "",
@@ -3513,6 +3555,10 @@
       persistLauncherPrefs({ embedded_proxy: rememberedEmbeddedProxy });
       emitQuickLaunchChange();
     }
+    function setQuickLaunchSkipPermissions(checked) {
+      clearQuickLaunchError();
+      setSkipPermissions(Boolean(checked));
+    }
     async function launchEmbeddedFromQuickLaunch(opts = {}) {
       if (!api || launching) {
         return { ok: false, error: launching ? "正在启动中，请稍候" : "本地服务尚未就绪" };
@@ -3566,7 +3612,8 @@
         model: modelSelect.value || "",
         allowEmptyAuto: allowEmptyAutoModel,
         embeddedProxy: embeddedProxyEnabled,
-        crossPoolAuto: isCrossPoolAutoEffective()
+        crossPoolAuto: isCrossPoolAutoEffective(),
+        skipPermissions
       };
       clearQuickLaunchError();
       launching = true;
@@ -3579,6 +3626,7 @@
           model_id: launchSnapshot.model || null,
           cross_pool_auto: launchSnapshot.crossPoolAuto,
           proxy_enabled: launchSnapshot.embeddedProxy,
+          skip_permissions: launchSnapshot.skipPermissions,
           cols: initialTermSize.cols,
           rows: initialTermSize.rows
         });
@@ -3685,6 +3733,7 @@
       pickQuickLaunchDir,
       setQuickLaunchModel,
       setQuickLaunchEmbeddedProxy,
+      setQuickLaunchSkipPermissions,
       launchEmbeddedFromQuickLaunch,
       subscribeQuickLaunch
     };

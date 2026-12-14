@@ -4527,6 +4527,14 @@ input, textarea { caret-color: var(--input-focus); }
     align-items: center;
     flex-wrap: wrap;
     gap: 8px;
+    flex: 1 1 auto;
+    min-width: 0;
+}
+.launcher-cta-options {
+    display: inline-flex;
+    align-items: center;
+    flex: none;
+    margin-left: auto;
 }
 .launcher-launch-btn { height: 34px; min-height: 34px; padding: 0 16px; font-weight: 580; }
 .launcher-copy-btn { height: 34px; min-height: 34px; padding: 0 12px; }
@@ -8069,6 +8077,39 @@ button.quiet-button.cat-unbind-button[data-armed="true"]:hover:not(:disabled),
     color: var(--danger);
 }
 
+.launcher-proxy-inline.launcher-yolo-toggle {
+    padding: 0 7px;
+    border-radius: 999px;
+    border: 1px solid transparent;
+    transition: color 120ms ease, background-color 140ms ease, border-color 140ms ease;
+}
+
+.launcher-proxy-inline.launcher-yolo-toggle[data-active="true"],
+.launcher-proxy-inline.launcher-yolo-toggle:has(input[type="checkbox"]:checked) {
+    background: color-mix(in srgb, var(--horizon-amber) 11%, transparent);
+    border-color: color-mix(in srgb, var(--horizon-amber) 30%, transparent);
+}
+
+.launcher-proxy-inline.launcher-yolo-toggle[data-active="true"] .launcher-yolo-label,
+.launcher-proxy-inline.launcher-yolo-toggle:has(input[type="checkbox"]:checked) .launcher-yolo-label {
+    color: var(--pending);
+    font-weight: 560;
+}
+
+.launcher-proxy-inline.launcher-yolo-toggle input[type="checkbox"]:checked {
+    background: var(--horizon-amber);
+    border-color: var(--horizon-amber);
+}
+
+.launcher-proxy-inline.launcher-yolo-toggle input[type="checkbox"]:checked::before {
+    background: var(--on-accent);
+}
+
+.launcher-proxy-inline.launcher-yolo-toggle input[type="checkbox"]:disabled {
+    opacity: .55;
+    cursor: default;
+}
+
 /* ============================================================================
    Full-Bleed Built-in Multi-Tab Terminal (100% × 100%, IDE-style flat tabs)
    ============================================================================ */
@@ -9393,6 +9434,23 @@ body[data-active-page="terminal"] > .workspace-main > #app:not(.hidden) {
     padding: 8px 10px;
     font-size: 12.5px;
     gap: 8px;
+}
+
+.term-ql-options {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 14px;
+    padding-top: 2px;
+    min-width: 0;
+}
+
+.term-ql-options .term-ql-yolo {
+    margin-left: auto;
+}
+
+.term-ql-options:has(#term-ql-proxy-box[hidden]) .term-ql-yolo {
+    margin-left: 0;
 }
 
 .workspace-main .terminal-workspace .term-ql-cli-missing button {

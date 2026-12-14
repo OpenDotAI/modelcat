@@ -272,6 +272,7 @@ export interface TerminalSessionSummary {
   model_id?: string | null;
   cross_pool_auto?: boolean;
   pinned_canonical_id?: string | null;
+  skip_permissions?: boolean;
   status?: string;
   agent_state?: TerminalAgentState | string;
   last_line?: string | null;
@@ -325,6 +326,8 @@ export interface QuickLaunchState {
   embeddedProxyBadgeText: string;
   embeddedProxyBadgeState: 'idle' | 'ok' | 'warn' | 'error';
   embeddedProxyTitle: string;
+  skipPermissions: boolean;
+  skipPermissionsTitle: string;
   cliMissing: boolean;
   cliMissingText: string;
   cliInstallCommand: string;
@@ -371,6 +374,7 @@ export interface ModelcatLauncher {
   pickQuickLaunchDir(): Promise<string | null>;
   setQuickLaunchModel(value: string): void;
   setQuickLaunchEmbeddedProxy(checked: boolean): void;
+  setQuickLaunchSkipPermissions(checked: boolean): void;
   launchEmbeddedFromQuickLaunch(opts?: { targetSlotIndex?: number | null }): Promise<QuickLaunchResult>;
   subscribeQuickLaunch(listener: () => void): () => void;
 }

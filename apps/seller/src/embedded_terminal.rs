@@ -141,6 +141,8 @@ pub struct TerminalSessionSummary {
     pub cross_pool_auto: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_canonical_id: Option<String>,
+    #[serde(default)]
+    pub skip_permissions: bool,
     pub created_at: String,
     pub status: String,
     #[serde(default = "default_agent_state")]
@@ -173,6 +175,7 @@ pub struct CreateTerminalSpec {
     pub cross_pool_auto: bool,
     pub pinned_canonical_id: Option<String>,
     pub launch_override: Option<LaunchTargetOverride>,
+    pub skip_permissions: bool,
     pub extra_args: Vec<String>,
     pub cols: u16,
     pub rows: u16,
@@ -1065,6 +1068,7 @@ pub struct TerminalSession {
     pub model_id: Option<String>,
     pub cross_pool_auto: bool,
     pub pinned_canonical_id: Option<String>,
+    pub skip_permissions: bool,
     pub created_at: DateTime<Utc>,
     pub proxy_enabled: bool,
     pub proxy_url: Option<String>,
@@ -1121,6 +1125,7 @@ impl TerminalSession {
             model_id: self.model_id.clone(),
             cross_pool_auto: self.cross_pool_auto,
             pinned_canonical_id: self.pinned_canonical_id.clone(),
+            skip_permissions: self.skip_permissions,
             created_at: self.created_at.to_rfc3339(),
             status,
             agent_state,
@@ -1631,6 +1636,7 @@ impl EmbeddedTerminalManager {
                 .map(str::to_owned),
             cross_pool_auto: spec.cross_pool_auto,
             pinned_canonical_id: spec.pinned_canonical_id.clone(),
+            skip_permissions: spec.tool_kind != TerminalToolKind::Shell && spec.skip_permissions,
             created_at: now,
             proxy_enabled: spec.proxy_enabled,
             proxy_url: if spec.proxy_enabled {
@@ -1918,6 +1924,7 @@ pub(crate) fn resolve_pty_command_with_path(
                 effective_model,
                 &spec.extra_args,
                 auto_split_scope,
+                spec.skip_permissions,
             )
             .map_err(|e| TerminalError::InvalidInput(e.to_string()))?;
             for (k, v) in plan.env {
@@ -1934,6 +1941,7 @@ pub(crate) fn resolve_pty_command_with_path(
                 &spec.extra_args,
                 auto_split_scope,
                 force_pin_claude_helpers,
+                spec.skip_permissions,
             )
             .map_err(|e| TerminalError::InvalidInput(e.to_string()))?;
             env_remove.push("ANTHROPIC_API_KEY".to_owned());
@@ -1950,6 +1958,7 @@ pub(crate) fn resolve_pty_command_with_path(
                 effective_model,
                 &spec.extra_args,
                 auto_split_scope,
+                spec.skip_permissions,
             )
             .map_err(|e| TerminalError::InvalidInput(e.to_string()))?;
             for (k, v) in plan.env {
@@ -2293,6 +2302,7 @@ mod tests {
             cross_pool_auto: false,
             pinned_canonical_id: None,
             launch_override: None,
+            skip_permissions: false,
             extra_args: vec![],
             cols: 80,
             rows: 24,
@@ -3012,6 +3022,107 @@ mod tests {
             ai_session.summary_at(t4 + chrono::Duration::milliseconds(2600)).agent_state,
             "exited"
         );
+
+        mgr.shutdown_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_pty_command_and_session_summary_preserve_skip_permissions() {
+        let dir = temp_dir("skip-perms-pty");
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let _ = make_fake_bin(&bin_dir, "agy");
+        let _ = make_fake_bin(&bin_dir, "codex");
+        let _ = make_fake_bin(&bin_dir, "claude");
+        let search_path = bin_dir.to_string_lossy().into_owned();
+
+        // Default OFF emits no skip-permissions flag for any tool.
+        for (tool, flag) in [
+            (TerminalToolKind::Agy, crate::agy_launcher::AGY_SKIP_PERMISSIONS_ARG),
+            (TerminalToolKind::Codex, crate::agy_launcher::CODEX_SKIP_PERMISSIONS_ARG),
+            (TerminalToolKind::Claude, crate::agy_launcher::CLAUDE_SKIP_PERMISSIONS_ARG),
+        ] {
+            let off_spec = base_spec(&dir, tool);
+            let off_cmd = resolve_pty_command_with_path(&off_spec, &search_path).unwrap();
+            assert!(
+                !off_cmd.args.iter().any(|a| a == flag),
+                "tool {:?} should omit {} when skip_permissions=false",
+                tool,
+                flag
+            );
+
+            let mut on_spec = base_spec(&dir, tool);
+            on_spec.skip_permissions = true;
+            let on_cmd = resolve_pty_command_with_path(&on_spec, &search_path).unwrap();
+            assert_eq!(
+                on_cmd.args.iter().filter(|a| a.as_str() == flag).count(),
+                1,
+                "tool {:?} should emit {} once when skip_permissions=true",
+                tool,
+                flag
+            );
+        }
+
+        // Session summary preserves `skip_permissions` for restart flows (and keeps Shell=false).
+        let mgr = EmbeddedTerminalManager::new();
+        let mut codex_spec = base_spec(&dir, TerminalToolKind::Codex);
+        codex_spec.skip_permissions = true;
+        let summary = mgr
+            .create_session_with_command(
+                codex_spec,
+                ResolvedPtyCommand {
+                    program: "/bin/cat".into(),
+                    args: vec![],
+                    cwd: dir.clone(),
+                    env_set: BTreeMap::new(),
+                    env_remove: vec![],
+                },
+            )
+            .unwrap();
+        assert!(summary.skip_permissions);
+        let listed = mgr.list_sessions();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].skip_permissions);
+
+        // Simulated restart carries `skip_permissions` from summary into new spec & summary.
+        let mut restarted_spec = base_spec(&dir, listed[0].tool_kind);
+        restarted_spec.skip_permissions = listed[0].skip_permissions;
+        let restarted_cmd = resolve_pty_command_with_path(&restarted_spec, &search_path).unwrap();
+        assert!(restarted_cmd
+            .args
+            .iter()
+            .any(|a| a == crate::agy_launcher::CODEX_SKIP_PERMISSIONS_ARG));
+        let restarted_summary = mgr
+            .create_session_with_command(
+                restarted_spec,
+                ResolvedPtyCommand {
+                    program: "/bin/cat".into(),
+                    args: vec![],
+                    cwd: dir.clone(),
+                    env_set: BTreeMap::new(),
+                    env_remove: vec![],
+                },
+            )
+            .unwrap();
+        assert!(restarted_summary.skip_permissions);
+
+        // Shell sessions always normalize skip_permissions to false.
+        let mut shell_spec = base_spec(&dir, TerminalToolKind::Shell);
+        shell_spec.skip_permissions = true;
+        let shell_summary = mgr
+            .create_session_with_command(
+                shell_spec,
+                ResolvedPtyCommand {
+                    program: "/bin/cat".into(),
+                    args: vec![],
+                    cwd: dir.clone(),
+                    env_set: BTreeMap::new(),
+                    env_remove: vec![],
+                },
+            )
+            .unwrap();
+        assert!(!shell_summary.skip_permissions);
 
         mgr.shutdown_all();
         let _ = std::fs::remove_dir_all(&dir);

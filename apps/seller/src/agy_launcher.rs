@@ -154,6 +154,31 @@ pub struct AgyLaunchRequest {
     pub extra_args: Vec<String>,
     #[serde(default)]
     pub cross_pool_auto: Option<bool>,
+    #[serde(default)]
+    pub skip_permissions: bool,
+}
+
+/// Exact per-tool CLI flags emitted when optional `skip_permissions` (YOLO) mode is enabled.
+pub const AGY_SKIP_PERMISSIONS_ARG: &str = "--dangerously-skip-permissions";
+pub const CODEX_SKIP_PERMISSIONS_ARG: &str = "--dangerously-bypass-approvals-and-sandbox";
+pub const CLAUDE_SKIP_PERMISSIONS_ARG: &str = "--dangerously-skip-permissions";
+
+fn maybe_push_skip_permissions_arg(
+    argv: &mut Vec<String>,
+    extra_args: &[String],
+    skip_permissions: bool,
+    flag: &str,
+) {
+    if !skip_permissions {
+        return;
+    }
+    let already_present = extra_args
+        .iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| arg == flag);
+    if !already_present {
+        argv.push(flag.to_string());
+    }
 }
 
 /// Fully constructed, zero-config-mutation ephemeral CLI launch specification
@@ -500,7 +525,15 @@ pub fn build_launch_plan(
     model: Option<&str>,
     extra_args: &[String],
 ) -> Result<AgyLaunchPlan> {
-    build_launch_plan_with_options(project_dir, base_url, api_key, model, extra_args, true)
+    build_launch_plan_with_options(
+        project_dir,
+        base_url,
+        api_key,
+        model,
+        extra_args,
+        true,
+        false,
+    )
 }
 
 pub fn build_launch_plan_with_auto(
@@ -520,9 +553,18 @@ pub fn build_launch_plan_with_auto(
             bare_model.as_deref(),
             extra_args,
             false,
+            false,
         );
     }
-    build_launch_plan_with_options(project_dir, base_url, api_key, model, extra_args, true)
+    build_launch_plan_with_options(
+        project_dir,
+        base_url,
+        api_key,
+        model,
+        extra_args,
+        true,
+        false,
+    )
 }
 
 pub(crate) fn build_launch_plan_with_options(
@@ -532,6 +574,7 @@ pub(crate) fn build_launch_plan_with_options(
     model: Option<&str>,
     extra_args: &[String],
     auto_split_scope: bool,
+    skip_permissions: bool,
 ) -> Result<AgyLaunchPlan> {
     let validated = validate_launch_inputs(project_dir, base_url, api_key, model, extra_args)?;
     let (scoped_base_url, effective_model) = if auto_split_scope {
@@ -561,7 +604,9 @@ pub(crate) fn build_launch_plan_with_options(
     masked_env.insert("GEMINI_API_KEY".to_string(), "••••".to_string());
 
     let mut argv = Vec::with_capacity(
-        3 + usize::from(effective_model.is_some()) * 2 + extra_args.len(),
+        3 + usize::from(effective_model.is_some()) * 2
+            + usize::from(skip_permissions)
+            + extra_args.len(),
     );
     argv.push("agy".to_string());
     argv.push("--settings".to_string());
@@ -570,6 +615,12 @@ pub(crate) fn build_launch_plan_with_options(
         argv.push("--model".to_string());
         argv.push(m.clone());
     }
+    maybe_push_skip_permissions_arg(
+        &mut argv,
+        extra_args,
+        skip_permissions,
+        AGY_SKIP_PERMISSIONS_ARG,
+    );
     argv.extend(extra_args.iter().cloned());
 
     let shell_command = format_plan_shell_command(validated.project_dir, &env, &argv);
@@ -596,7 +647,15 @@ pub fn build_codex_launch_plan(
     model: Option<&str>,
     extra_args: &[String],
 ) -> Result<AgyLaunchPlan> {
-    build_codex_launch_plan_with_options(project_dir, base_url, api_key, model, extra_args, true)
+    build_codex_launch_plan_with_options(
+        project_dir,
+        base_url,
+        api_key,
+        model,
+        extra_args,
+        true,
+        false,
+    )
 }
 
 pub fn build_codex_launch_plan_with_auto(
@@ -616,9 +675,18 @@ pub fn build_codex_launch_plan_with_auto(
             bare_model.as_deref(),
             extra_args,
             false,
+            false,
         );
     }
-    build_codex_launch_plan_with_options(project_dir, base_url, api_key, model, extra_args, true)
+    build_codex_launch_plan_with_options(
+        project_dir,
+        base_url,
+        api_key,
+        model,
+        extra_args,
+        true,
+        false,
+    )
 }
 
 pub(crate) fn build_codex_launch_plan_with_options(
@@ -628,6 +696,7 @@ pub(crate) fn build_codex_launch_plan_with_options(
     model: Option<&str>,
     extra_args: &[String],
     auto_split_scope: bool,
+    skip_permissions: bool,
 ) -> Result<AgyLaunchPlan> {
     let validated = validate_launch_inputs(project_dir, base_url, api_key, model, extra_args)?;
     // Determine whether the caller's base_url already ends with `/v1` in its URL path BEFORE
@@ -671,7 +740,9 @@ pub(crate) fn build_codex_launch_plan_with_options(
     );
 
     let mut argv = Vec::with_capacity(
-        5 + usize::from(effective_model.is_some()) * 2 + extra_args.len(),
+        5 + usize::from(effective_model.is_some()) * 2
+            + usize::from(skip_permissions)
+            + extra_args.len(),
     );
     argv.push("codex".to_string());
     argv.push("-c".to_string());
@@ -682,6 +753,12 @@ pub(crate) fn build_codex_launch_plan_with_options(
         argv.push("-m".to_string());
         argv.push(m.clone());
     }
+    maybe_push_skip_permissions_arg(
+        &mut argv,
+        extra_args,
+        skip_permissions,
+        CODEX_SKIP_PERMISSIONS_ARG,
+    );
     argv.extend(extra_args.iter().cloned());
 
     let shell_command = format_plan_shell_command(validated.project_dir, &env, &argv);
@@ -728,6 +805,7 @@ pub fn build_claude_launch_plan(
         extra_args,
         true,
         false,
+        false,
     )
 }
 
@@ -751,6 +829,7 @@ pub fn build_claude_launch_plan_with_auto(
             extra_args,
             false,
             pin_helpers,
+            false,
         );
     }
     build_claude_launch_plan_with_options(
@@ -760,6 +839,7 @@ pub fn build_claude_launch_plan_with_auto(
         model,
         extra_args,
         true,
+        false,
         false,
     )
 }
@@ -772,6 +852,7 @@ pub(crate) fn build_claude_launch_plan_with_options(
     extra_args: &[String],
     auto_split_scope: bool,
     force_pin_helpers: bool,
+    skip_permissions: bool,
 ) -> Result<AgyLaunchPlan> {
     let validated = validate_launch_inputs(project_dir, base_url, api_key, model, extra_args)?;
     let pin_helper_models = force_pin_helpers
@@ -813,13 +894,21 @@ pub(crate) fn build_claude_launch_plan_with_options(
     masked_env.insert("ANTHROPIC_AUTH_TOKEN".to_string(), "••••".to_string());
 
     let mut argv = Vec::with_capacity(
-        1 + usize::from(effective_model.is_some()) * 2 + extra_args.len(),
+        1 + usize::from(effective_model.is_some()) * 2
+            + usize::from(skip_permissions)
+            + extra_args.len(),
     );
     argv.push("claude".to_string());
     if let Some(ref m) = effective_model {
         argv.push("--model".to_string());
         argv.push(m.clone());
     }
+    maybe_push_skip_permissions_arg(
+        &mut argv,
+        extra_args,
+        skip_permissions,
+        CLAUDE_SKIP_PERMISSIONS_ARG,
+    );
     argv.extend(extra_args.iter().cloned());
 
     let shell_command = format_plan_shell_command(validated.project_dir, &env, &argv);
@@ -1564,6 +1653,11 @@ fn format_exec_argv(argv: &[String]) -> String {
             out.push_str(&format!(" --model {}", posix_shell_quote(&argv[4])));
             idx = 5;
         }
+        if argv.get(idx).map(String::as_str) == Some(AGY_SKIP_PERMISSIONS_ARG) {
+            out.push(' ');
+            out.push_str(AGY_SKIP_PERMISSIONS_ARG);
+            idx += 1;
+        }
         for arg in &argv[idx..] {
             out.push(' ');
             out.push_str(&posix_shell_quote(arg));
@@ -1580,6 +1674,11 @@ fn format_exec_argv(argv: &[String]) -> String {
             out.push_str(&format!(" -m {}", posix_shell_quote(&argv[6])));
             idx = 7;
         }
+        if argv.get(idx).map(String::as_str) == Some(CODEX_SKIP_PERMISSIONS_ARG) {
+            out.push(' ');
+            out.push_str(CODEX_SKIP_PERMISSIONS_ARG);
+            idx += 1;
+        }
         for arg in &argv[idx..] {
             out.push(' ');
             out.push_str(&posix_shell_quote(arg));
@@ -1591,6 +1690,11 @@ fn format_exec_argv(argv: &[String]) -> String {
         if argv.len() >= 3 && argv[1] == "--model" {
             out.push_str(&format!(" --model {}", posix_shell_quote(&argv[2])));
             idx = 3;
+        }
+        if argv.get(idx).map(String::as_str) == Some(CLAUDE_SKIP_PERMISSIONS_ARG) {
+            out.push(' ');
+            out.push_str(CLAUDE_SKIP_PERMISSIONS_ARG);
+            idx += 1;
         }
         for arg in &argv[idx..] {
             out.push(' ');
@@ -3518,5 +3622,162 @@ mod tests {
         );
         assert!(res_both_fail.is_err());
         assert!(res_both_fail.unwrap_err().to_string().contains("open failed"));
+    }
+
+    #[test]
+    fn skip_permissions_defaults_off_and_emits_exact_per_tool_flag_without_duplication() {
+        let dir = TempDirGuard::new("skip-perms");
+
+        // Deserialization defaults `skip_permissions` to false.
+        let req: AgyLaunchRequest = serde_json::from_str(&format!(
+            r#"{{"project_dir":"{}"}}"#,
+            dir.path().display()
+        ))
+        .unwrap();
+        assert!(!req.skip_permissions);
+
+        // 1) Antigravity: default OFF omits flag; ON adds `--dangerously-skip-permissions`; no duplicate.
+        let agy_off = build_launch_plan_with_options(
+            dir.path(),
+            "http://127.0.0.1:19701",
+            "sk-secret",
+            Some("gemini-2.5-pro"),
+            &[],
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(!agy_off.argv.iter().any(|a| a == AGY_SKIP_PERMISSIONS_ARG));
+        assert!(!agy_off.shell_command.contains(AGY_SKIP_PERMISSIONS_ARG));
+        assert!(!agy_off.display_command.contains(AGY_SKIP_PERMISSIONS_ARG));
+
+        let agy_on = build_launch_plan_with_options(
+            dir.path(),
+            "http://127.0.0.1:19701",
+            "sk-secret",
+            Some("gemini-2.5-pro"),
+            &[],
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            agy_on.argv.iter().filter(|a| a.as_str() == AGY_SKIP_PERMISSIONS_ARG).count(),
+            1
+        );
+        assert!(agy_on.shell_command.contains(AGY_SKIP_PERMISSIONS_ARG));
+        assert!(agy_on.display_command.contains(AGY_SKIP_PERMISSIONS_ARG));
+
+        let agy_dedup = build_launch_plan_with_options(
+            dir.path(),
+            "http://127.0.0.1:19701",
+            "sk-secret",
+            None,
+            &[AGY_SKIP_PERMISSIONS_ARG.to_string(), "--debug".to_string()],
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            agy_dedup.argv.iter().filter(|a| a.as_str() == AGY_SKIP_PERMISSIONS_ARG).count(),
+            1
+        );
+
+        // 2) Codex: default OFF omits flag; ON adds `--dangerously-bypass-approvals-and-sandbox`; no duplicate.
+        let codex_off = build_codex_launch_plan_with_options(
+            dir.path(),
+            "http://127.0.0.1:19701",
+            "sk-secret",
+            Some("gpt-5.4"),
+            &[],
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(!codex_off.argv.iter().any(|a| a == CODEX_SKIP_PERMISSIONS_ARG));
+        assert!(!codex_off.shell_command.contains(CODEX_SKIP_PERMISSIONS_ARG));
+        assert!(!codex_off.display_command.contains(CODEX_SKIP_PERMISSIONS_ARG));
+
+        let codex_on = build_codex_launch_plan_with_options(
+            dir.path(),
+            "http://127.0.0.1:19701",
+            "sk-secret",
+            Some("gpt-5.4"),
+            &[],
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            codex_on.argv.iter().filter(|a| a.as_str() == CODEX_SKIP_PERMISSIONS_ARG).count(),
+            1
+        );
+        assert!(codex_on.shell_command.contains(CODEX_SKIP_PERMISSIONS_ARG));
+        assert!(codex_on.display_command.contains(CODEX_SKIP_PERMISSIONS_ARG));
+
+        let codex_dedup = build_codex_launch_plan_with_options(
+            dir.path(),
+            "http://127.0.0.1:19701",
+            "sk-secret",
+            Some("gpt-5.4"),
+            &[CODEX_SKIP_PERMISSIONS_ARG.to_string()],
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            codex_dedup.argv.iter().filter(|a| a.as_str() == CODEX_SKIP_PERMISSIONS_ARG).count(),
+            1
+        );
+
+        // 3) Claude Code: default OFF omits flag; ON adds `--dangerously-skip-permissions`; no duplicate.
+        let claude_off = build_claude_launch_plan_with_options(
+            dir.path(),
+            "http://127.0.0.1:19701",
+            "sk-secret",
+            Some("claude-sonnet-4-5"),
+            &[],
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(!claude_off.argv.iter().any(|a| a == CLAUDE_SKIP_PERMISSIONS_ARG));
+        assert!(!claude_off.shell_command.contains(CLAUDE_SKIP_PERMISSIONS_ARG));
+        assert!(!claude_off.display_command.contains(CLAUDE_SKIP_PERMISSIONS_ARG));
+
+        let claude_on = build_claude_launch_plan_with_options(
+            dir.path(),
+            "http://127.0.0.1:19701",
+            "sk-secret",
+            Some("claude-sonnet-4-5"),
+            &[],
+            true,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            claude_on.argv.iter().filter(|a| a.as_str() == CLAUDE_SKIP_PERMISSIONS_ARG).count(),
+            1
+        );
+        assert!(claude_on.shell_command.contains(CLAUDE_SKIP_PERMISSIONS_ARG));
+        assert!(claude_on.display_command.contains(CLAUDE_SKIP_PERMISSIONS_ARG));
+
+        let claude_dedup = build_claude_launch_plan_with_options(
+            dir.path(),
+            "http://127.0.0.1:19701",
+            "sk-secret",
+            None,
+            &[CLAUDE_SKIP_PERMISSIONS_ARG.to_string()],
+            true,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            claude_dedup.argv.iter().filter(|a| a.as_str() == CLAUDE_SKIP_PERMISSIONS_ARG).count(),
+            1
+        );
     }
 }

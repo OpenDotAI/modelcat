@@ -41,7 +41,7 @@
     });
 })();
 </script>
-<link rel="stylesheet" href="workspace.css?v=ux48">
+<link rel="stylesheet" href="workspace.css?v=ux49">
 <link rel="stylesheet" href="vendor/xterm/xterm.css?v=1">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <script>
@@ -1153,6 +1153,12 @@ window.modelcatApiUrl = (path) => {
                 <span id="launcher-action-hint" class="launcher-action-hint" hidden></span>
                 <span id="launcher-status" class="launcher-status" role="status"></span>
             </div>
+            <div class="launcher-cta-options">
+                <label id="launcher-skip-permissions-box" class="launcher-proxy-inline launcher-yolo-toggle" for="launcher-skip-permissions" title="跳过工具权限确认，直接执行命令与文件修改（默认关闭）" data-active="false">
+                    <span class="launcher-proxy-label launcher-yolo-label">免确认</span>
+                    <input id="launcher-skip-permissions" type="checkbox" switch role="switch" aria-label="跳过工具权限确认，直接执行命令与文件修改（默认关闭）">
+                </label>
+            </div>
         </div>
 
         <div class="launcher-footer">
@@ -1292,6 +1298,17 @@ window.modelcatApiUrl = (path) => {
                         </div>
                     </div>
                 </div>
+                <div class="term-ql-options" role="group" aria-label="启动选项">
+                    <label id="term-ql-proxy-box" class="launcher-proxy-inline term-ql-proxy" for="term-ql-proxy" title="让终端中的 AI 工具使用固定出口。" hidden>
+                        <output id="term-ql-proxy-badge" class="launcher-proxy-pill" data-state="idle" hidden></output>
+                        <span class="launcher-proxy-label">走固定出口</span>
+                        <input id="term-ql-proxy" type="checkbox" switch role="switch" aria-label="终端走固定出口代理">
+                    </label>
+                    <label id="term-ql-skip-permissions-box" class="launcher-proxy-inline launcher-yolo-toggle term-ql-yolo" for="term-ql-skip-permissions" title="跳过工具权限确认，直接执行命令与文件修改（默认关闭）" data-active="false">
+                        <span class="launcher-proxy-label launcher-yolo-label">免确认</span>
+                        <input id="term-ql-skip-permissions" type="checkbox" switch role="switch" aria-label="跳过工具权限确认，直接执行命令与文件修改（默认关闭）">
+                    </label>
+                </div>
                 <div id="term-ql-cli-missing" class="launcher-empty-callout term-ql-cli-missing" role="status" hidden>
                     <span id="term-ql-cli-missing-text" class="launcher-cli-missing-text"></span>
                     <button type="button" id="term-ql-cli-install-btn" class="quiet-button" data-icon="copy" hidden>复制安装命令</button>
@@ -1300,11 +1317,6 @@ window.modelcatApiUrl = (path) => {
             </div>
             <footer class="term-ql-foot">
                 <div class="term-ql-foot-left">
-                    <label id="term-ql-proxy-box" class="launcher-proxy-inline term-ql-proxy" for="term-ql-proxy" title="让终端中的 AI 工具使用固定出口。" hidden>
-                        <output id="term-ql-proxy-badge" class="launcher-proxy-pill" data-state="idle" hidden></output>
-                        <span class="launcher-proxy-label">走固定出口</span>
-                        <input id="term-ql-proxy" type="checkbox" switch role="switch" aria-label="终端走固定出口代理">
-                    </label>
                     <button type="button" id="term-ql-open-launcher" class="quiet-button term-ql-full-link" title="前往完整启动器（外部终端 / 复制命令）">完整启动器 ›</button>
                 </div>
                 <div class="term-ql-foot-right">
@@ -1550,11 +1562,11 @@ window.modelcatApiUrl = (path) => {
 <script src="request-history.js?v=ux9"></script>
 <script src="visuals.js?v=ux10"></script>
 <script src="connections.js?v=ux25"></script>
-<script src="launcher.js?v=ux20"></script>
+<script src="launcher.js?v=ux21"></script>
 <script src="vendor/xterm/xterm.js?v=1"></script>
 <script src="vendor/xterm/addon-fit.js?v=1"></script>
 <script src="vendor/xterm/addon-web-links.js?v=1"></script>
-<script src="terminal.js?v=ux10"></script>
+<script src="terminal.js?v=ux11"></script>
 <script>
 const $ = s => document.querySelector(s);
 let token = sessionStorage.getItem('node-token') || '';

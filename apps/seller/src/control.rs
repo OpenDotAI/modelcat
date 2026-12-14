@@ -3761,6 +3761,7 @@ async fn launcher_agy_preview(
         target.model.as_deref(),
         &req.extra_args,
         target.auto_split_scope,
+        req.skip_permissions,
     ) {
         Ok(plan) => ([("cache-control", "no-store")], Json(plan)).into_response(),
         Err(err) => error(err),
@@ -3787,6 +3788,7 @@ async fn launcher_agy_launch(
         target.model.as_deref(),
         &req.extra_args,
         target.auto_split_scope,
+        req.skip_permissions,
     ) {
         Ok(plan) => plan,
         Err(err) => return error(err),
@@ -3834,6 +3836,7 @@ async fn launcher_codex_preview(
         target.model.as_deref(),
         &req.extra_args,
         target.auto_split_scope,
+        req.skip_permissions,
     ) {
         Ok(plan) => ([("cache-control", "no-store")], Json(plan)).into_response(),
         Err(err) => error(err),
@@ -3860,6 +3863,7 @@ async fn launcher_codex_launch(
         target.model.as_deref(),
         &req.extra_args,
         target.auto_split_scope,
+        req.skip_permissions,
     ) {
         Ok(plan) => plan,
         Err(err) => return error(err),
@@ -3908,6 +3912,7 @@ async fn launcher_claude_preview(
         &req.extra_args,
         target.auto_split_scope,
         target.force_pin_claude_helpers,
+        req.skip_permissions,
     ) {
         Ok(plan) => ([("cache-control", "no-store")], Json(plan)).into_response(),
         Err(err) => error(err),
@@ -3935,6 +3940,7 @@ async fn launcher_claude_launch(
         &req.extra_args,
         target.auto_split_scope,
         target.force_pin_claude_helpers,
+        req.skip_permissions,
     ) {
         Ok(plan) => plan,
         Err(err) => return error(err),
@@ -4339,6 +4345,8 @@ struct CreateTerminalInput {
     cross_pool_auto: Option<bool>,
     #[serde(default)]
     pinned_canonical_id: Option<String>,
+    #[serde(default)]
+    skip_permissions: Option<bool>,
 }
 
 async fn terminal_sessions_create(
@@ -4463,6 +4471,7 @@ async fn terminal_sessions_create(
         cross_pool_auto: effective_cross_pool_auto,
         pinned_canonical_id,
         launch_override,
+        skip_permissions: input.skip_permissions.unwrap_or(false),
         extra_args: input.extra_args,
         cols: input.cols.unwrap_or(DEFAULT_COLS),
         rows: input.rows.unwrap_or(DEFAULT_ROWS),
@@ -6613,6 +6622,7 @@ mod compatibility_tests {
                             terminal: None,
                             extra_args: vec!["--search".into()],
                             cross_pool_auto: None,
+                            skip_permissions: false,
                         }),
                     )
                     .await;
@@ -6665,6 +6675,7 @@ mod compatibility_tests {
                             terminal: None,
                             extra_args: vec!["--print".into()],
                             cross_pool_auto: None,
+                            skip_permissions: false,
                         }),
                     )
                     .await;
@@ -6708,6 +6719,118 @@ mod compatibility_tests {
                     assert!(plan
                         .shell_command
                         .contains("claude --model 'claude-sonnet-4-5' '--print'"));
+                });
+        });
+    }
+
+    #[test]
+    fn launcher_preview_routes_reflect_skip_permissions_across_all_three_tools() {
+        crate::testenv::with_temp_data_dir("launcher-preview-skip-perms", || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let app = App::open_for_mode(false).await.unwrap();
+                    let project_dir = app.data_dir_path().join("proj");
+                    std::fs::create_dir_all(&project_dir).unwrap();
+                    let mut headers = HeaderMap::new();
+                    headers.insert(
+                        axum::http::header::HOST,
+                        axum::http::HeaderValue::from_static("127.0.0.1:19701"),
+                    );
+
+                    // Antigravity: OFF vs ON
+                    let agy_off_resp = launcher_agy_preview(
+                        State(app.clone()),
+                        headers.clone(),
+                        Json(crate::agy_launcher::AgyLaunchRequest {
+                            project_dir: project_dir.display().to_string(),
+                            model: Some("gemini-2.5-pro".into()),
+                            terminal: None,
+                            extra_args: vec![],
+                            cross_pool_auto: None,
+                            skip_permissions: false,
+                        }),
+                    )
+                    .await;
+                    assert_eq!(agy_off_resp.status(), StatusCode::OK);
+                    let agy_off: crate::agy_launcher::AgyLaunchPlan = serde_json::from_slice(
+                        &axum::body::to_bytes(agy_off_resp.into_body(), 8192).await.unwrap(),
+                    )
+                    .unwrap();
+                    assert!(!agy_off.argv.iter().any(|a| a == "--dangerously-skip-permissions"));
+                    assert!(!agy_off.display_command.contains("--dangerously-skip-permissions"));
+
+                    let agy_on_resp = launcher_agy_preview(
+                        State(app.clone()),
+                        headers.clone(),
+                        Json(crate::agy_launcher::AgyLaunchRequest {
+                            project_dir: project_dir.display().to_string(),
+                            model: Some("gemini-2.5-pro".into()),
+                            terminal: None,
+                            extra_args: vec![],
+                            cross_pool_auto: None,
+                            skip_permissions: true,
+                        }),
+                    )
+                    .await;
+                    assert_eq!(agy_on_resp.status(), StatusCode::OK);
+                    let agy_on: crate::agy_launcher::AgyLaunchPlan = serde_json::from_slice(
+                        &axum::body::to_bytes(agy_on_resp.into_body(), 8192).await.unwrap(),
+                    )
+                    .unwrap();
+                    assert!(agy_on.argv.iter().any(|a| a == "--dangerously-skip-permissions"));
+                    assert!(agy_on.display_command.contains("--dangerously-skip-permissions"));
+
+                    // Codex: OFF vs ON
+                    let codex_on_resp = launcher_codex_preview(
+                        State(app.clone()),
+                        headers.clone(),
+                        Json(crate::agy_launcher::AgyLaunchRequest {
+                            project_dir: project_dir.display().to_string(),
+                            model: Some("gpt-5.4".into()),
+                            terminal: None,
+                            extra_args: vec![],
+                            cross_pool_auto: None,
+                            skip_permissions: true,
+                        }),
+                    )
+                    .await;
+                    assert_eq!(codex_on_resp.status(), StatusCode::OK);
+                    let codex_on: crate::agy_launcher::AgyLaunchPlan = serde_json::from_slice(
+                        &axum::body::to_bytes(codex_on_resp.into_body(), 8192).await.unwrap(),
+                    )
+                    .unwrap();
+                    assert!(codex_on
+                        .argv
+                        .iter()
+                        .any(|a| a == "--dangerously-bypass-approvals-and-sandbox"));
+                    assert!(codex_on
+                        .display_command
+                        .contains("--dangerously-bypass-approvals-and-sandbox"));
+
+                    // Claude Code: ON
+                    let claude_on_resp = launcher_claude_preview(
+                        State(app.clone()),
+                        headers,
+                        Json(crate::agy_launcher::AgyLaunchRequest {
+                            project_dir: project_dir.display().to_string(),
+                            model: Some("claude-sonnet-4-5".into()),
+                            terminal: None,
+                            extra_args: vec![],
+                            cross_pool_auto: None,
+                            skip_permissions: true,
+                        }),
+                    )
+                    .await;
+                    assert_eq!(claude_on_resp.status(), StatusCode::OK);
+                    let claude_on: crate::agy_launcher::AgyLaunchPlan = serde_json::from_slice(
+                        &axum::body::to_bytes(claude_on_resp.into_body(), 8192).await.unwrap(),
+                    )
+                    .unwrap();
+                    assert!(claude_on.argv.iter().any(|a| a == "--dangerously-skip-permissions"));
+                    assert!(claude_on.display_command.contains("--dangerously-skip-permissions"));
                 });
         });
     }
