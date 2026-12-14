@@ -1682,6 +1682,7 @@ mod tests {
             model_id: None,
             cross_pool_auto: false,
             pinned_canonical_id: None,
+            skip_permissions: false,
             created_at: "2026-12-13T10:00:00Z".to_owned(),
             status: status.to_owned(),
             agent_state: agent_state.to_owned(),

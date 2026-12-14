@@ -47,6 +47,30 @@ import type {
     WorkspaceArrivalHandle,
     WorkspaceArrivalTarget,
 } from './desktop/types';
+import {
+    BUILTIN_SHORTCUT_META,
+    SHORTCUT_ACTION_META,
+    bindingFromKeyboardEvent,
+    bindingsEqual,
+    cloneShortcutsConfig,
+    findShortcutConflict,
+    formatShortcutBinding,
+    formatShortcutTokens,
+    getDefaultBinding,
+    getDefaultShortcutsConfig,
+    isBindingDefault,
+    isConfigDefault,
+    isMacPlatform,
+    loadShortcutsConfig,
+    matchShortcutAction,
+    matchTabNumberShortcut,
+    saveShortcutsConfig,
+    validateShortcutBinding,
+    type NewTabAction,
+    type ShortcutActionId,
+    type ShortcutBinding,
+    type ShortcutsConfig,
+} from './shortcuts';
 
 const byId = <T extends HTMLElement = HTMLElement>(id: string): T | null =>
     document.getElementById(id) as T | null;
@@ -809,6 +833,374 @@ function sendEgressProfileToGuest(): void {
     });
 }
 
+const isMacHost = isMacPlatform();
+let hostShortcutsConfig: ShortcutsConfig = loadShortcutsConfig(isMacHost);
+let recordingShortcutAction: ShortcutActionId | null = null;
+let pendingShortcutConflict: {
+    actionId: ShortcutActionId;
+    conflictActionId: ShortcutActionId;
+    conflictLabel: string;
+    binding: ShortcutBinding;
+} | null = null;
+let shortcutFeedbackMessage = '';
+let shortcutFeedbackTone: 'info' | 'error' = 'info';
+
+const TERMINAL_DEFAULT_PROXY_STORAGE_KEY = 'modelcat.terminal.defaultProxy';
+const LEGACY_LAUNCHER_USE_FIXED_EGRESS_KEY = 'modelcat.launcher.useFixedEgress';
+const LEGACY_LAUNCHER_EMBEDDED_PROXY_KEY = 'modelcat.launcher.embeddedProxy';
+
+function readHostTerminalDefaultProxy(): boolean {
+    try {
+        const raw = localStorage.getItem(TERMINAL_DEFAULT_PROXY_STORAGE_KEY);
+        if (raw === '1' || raw === 'true') return true;
+        if (raw === '0' || raw === 'false') return false;
+        const legacyUse = localStorage.getItem(LEGACY_LAUNCHER_USE_FIXED_EGRESS_KEY);
+        if (legacyUse === '1' || legacyUse === 'true') return true;
+        if (legacyUse === '0' || legacyUse === 'false') return false;
+        const legacyEmbedded = localStorage.getItem(LEGACY_LAUNCHER_EMBEDDED_PROXY_KEY);
+        if (legacyEmbedded === '1' || legacyEmbedded === 'true') return true;
+    } catch {
+        // Ignore storage read failures
+    }
+    return false;
+}
+
+function writeHostTerminalDefaultProxy(enabled: boolean): void {
+    try {
+        localStorage.setItem(TERMINAL_DEFAULT_PROXY_STORAGE_KEY, enabled ? '1' : '0');
+    } catch {
+        // Ignore storage write failures
+    }
+}
+
+let hostTerminalDefaultProxy = readHostTerminalDefaultProxy();
+
+function sendTerminalEgressDefaultToGuest(): void {
+    if (!guestReady) return;
+    sendToGuest({
+        type: 'terminal-egress-default',
+        enabled: hostTerminalDefaultProxy,
+    });
+}
+
+function syncHostTerminalDefaultProxyUi(): void {
+    const toggle = byId<HTMLInputElement>('host-egress-terminal-default');
+    if (toggle) {
+        toggle.checked = hostTerminalDefaultProxy;
+    }
+}
+
+function sendShortcutsToGuest(): void {
+    if (!guestReady) return;
+    sendToGuest({
+        type: 'shortcuts-config',
+        config: hostShortcutsConfig,
+    });
+}
+
+function setShortcutFeedback(message: string, tone: 'info' | 'error' = 'info'): void {
+    shortcutFeedbackMessage = message;
+    shortcutFeedbackTone = tone;
+    const el = byId('host-shortcuts-feedback');
+    if (!el) return;
+    if (!message) {
+        el.hidden = true;
+        el.textContent = '';
+        delete el.dataset.tone;
+        return;
+    }
+    el.hidden = false;
+    el.textContent = message;
+    el.dataset.tone = tone;
+}
+
+function clearPendingShortcutConflict(): void {
+    pendingShortcutConflict = null;
+    const banner = byId('host-shortcuts-conflict');
+    if (banner) banner.hidden = true;
+}
+
+function cancelShortcutRecording(clearFeedback = false): void {
+    const wasRecording = recordingShortcutAction !== null;
+    recordingShortcutAction = null;
+    clearPendingShortcutConflict();
+    if (clearFeedback) setShortcutFeedback('');
+    if (wasRecording) renderShortcutsSettings();
+}
+
+function commitShortcutsConfig(next: ShortcutsConfig, feedback = ''): void {
+    hostShortcutsConfig = cloneShortcutsConfig(next);
+    saveShortcutsConfig(hostShortcutsConfig);
+    sendShortcutsToGuest();
+    clearPendingShortcutConflict();
+    setShortcutFeedback(feedback, 'info');
+    renderShortcutsSettings();
+}
+
+function buildKeycapGroup(tokens: readonly string[]): DocumentFragment {
+    const frag = document.createDocumentFragment();
+    for (const token of tokens) {
+        const kbd = document.createElement('kbd');
+        kbd.className = 'shortcut-kbd';
+        kbd.textContent = token;
+        frag.append(kbd);
+    }
+    return frag;
+}
+
+function renderShortcutsSettings(): void {
+    const newTabKbd = byId('host-new-tab-kbd');
+    if (newTabKbd) {
+        newTabKbd.textContent = formatShortcutBinding(hostShortcutsConfig.bindings.new_terminal_tab, isMacHost);
+    }
+
+    const behaviorGroup = byId('host-new-tab-action');
+    if (behaviorGroup) {
+        for (const btn of behaviorGroup.querySelectorAll<HTMLButtonElement>('button[data-new-tab-action]')) {
+            const selected = btn.dataset.newTabAction === hostShortcutsConfig.newTabAction;
+            btn.setAttribute('aria-pressed', String(selected));
+        }
+    }
+
+    const resetAllBtn = byId<HTMLButtonElement>('host-shortcuts-reset-all');
+    if (resetAllBtn) {
+        resetAllBtn.disabled = isConfigDefault(hostShortcutsConfig, isMacHost);
+    }
+
+    const conflictBanner = byId('host-shortcuts-conflict');
+    const conflictText = byId('host-shortcuts-conflict-text');
+    if (conflictBanner && conflictText) {
+        if (pendingShortcutConflict) {
+            const comboText = formatShortcutBinding(pendingShortcutConflict.binding, isMacHost);
+            conflictText.textContent = `「${comboText}」当前已绑定给「${pendingShortcutConflict.conflictLabel}」。确认后将自动互换两者的快捷键。`;
+            conflictBanner.hidden = false;
+        } else {
+            conflictBanner.hidden = true;
+            conflictText.textContent = '';
+        }
+    }
+
+    const listEl = byId('host-shortcuts-list');
+    if (listEl) {
+        const frag = document.createDocumentFragment();
+        for (const meta of SHORTCUT_ACTION_META) {
+            const binding = hostShortcutsConfig.bindings[meta.id];
+            const isRecording = recordingShortcutAction === meta.id;
+            const isDefault = isBindingDefault(meta.id, binding, isMacHost);
+
+            const row = document.createElement('div');
+            row.className = 'shortcut-row';
+            row.setAttribute('role', 'listitem');
+            row.dataset.shortcutAction = meta.id;
+            if (isRecording) row.dataset.recording = 'true';
+
+            const info = document.createElement('div');
+            info.className = 'shortcut-row-meta';
+            const title = document.createElement('span');
+            title.className = 'settings-row-label shortcut-row-label';
+            title.textContent = meta.label;
+            const desc = document.createElement('small');
+            desc.className = 'field-hint shortcut-row-desc';
+            desc.textContent = meta.description;
+            info.append(title, desc);
+
+            const controls = document.createElement('div');
+            controls.className = 'shortcut-row-controls';
+
+            if (!isDefault && !isRecording) {
+                const resetBtn = document.createElement('button');
+                resetBtn.type = 'button';
+                resetBtn.className = 'quiet-button shortcut-reset-btn';
+                resetBtn.dataset.shortcutReset = meta.id;
+                resetBtn.textContent = '重置';
+                resetBtn.setAttribute('aria-label', `重置「${meta.label}」为默认快捷键`);
+                controls.append(resetBtn);
+            }
+
+            const keyBtn = document.createElement('button');
+            keyBtn.type = 'button';
+            keyBtn.className = 'shortcut-keycap-btn';
+            keyBtn.dataset.shortcutRecord = meta.id;
+            keyBtn.setAttribute('aria-pressed', String(isRecording));
+            if (isRecording) {
+                keyBtn.dataset.recording = 'true';
+                keyBtn.setAttribute('aria-label', `正在为「${meta.label}」录制快捷键，按 Esc 取消`);
+                const prompt = document.createElement('span');
+                prompt.className = 'shortcut-recording-label';
+                prompt.textContent = '请按下快捷键…';
+                keyBtn.append(prompt);
+            } else {
+                const formatted = formatShortcutBinding(binding, isMacHost);
+                keyBtn.setAttribute('aria-label', `${meta.label}，当前快捷键 ${formatted}，点击修改`);
+                keyBtn.title = '点击录制新快捷键';
+                keyBtn.append(buildKeycapGroup(formatShortcutTokens(binding, isMacHost)));
+            }
+            controls.append(keyBtn);
+
+            row.append(info, controls);
+            frag.append(row);
+        }
+        listEl.replaceChildren(frag);
+    }
+
+    const builtinListEl = byId('host-shortcuts-builtin-list');
+    if (builtinListEl) {
+        const frag = document.createDocumentFragment();
+        for (const item of BUILTIN_SHORTCUT_META) {
+            const row = document.createElement('div');
+            row.className = 'shortcut-row shortcut-row-builtin';
+            row.setAttribute('role', 'listitem');
+            row.dataset.shortcutBuiltin = item.id;
+
+            const info = document.createElement('div');
+            info.className = 'shortcut-row-meta';
+            const title = document.createElement('span');
+            title.className = 'settings-row-label shortcut-row-label';
+            title.textContent = item.label;
+            const desc = document.createElement('small');
+            desc.className = 'field-hint shortcut-row-desc';
+            desc.textContent = item.description;
+            info.append(title, desc);
+
+            const controls = document.createElement('div');
+            controls.className = 'shortcut-row-controls';
+            const tag = document.createElement('span');
+            tag.className = 'shortcut-builtin-tag';
+            tag.textContent = '内置';
+            const keyGroup = document.createElement('span');
+            keyGroup.className = 'shortcut-keycap-static';
+            keyGroup.append(buildKeycapGroup(isMacHost ? item.macKeys : item.otherKeys));
+            controls.append(tag, keyGroup);
+
+            row.append(info, controls);
+            frag.append(row);
+        }
+        builtinListEl.replaceChildren(frag);
+    }
+
+    if (shortcutFeedbackMessage) {
+        setShortcutFeedback(shortcutFeedbackMessage, shortcutFeedbackTone);
+    }
+}
+
+(() => {
+    byId('host-new-tab-action')?.addEventListener('click', event => {
+        const btn = event.target instanceof Element
+            ? event.target.closest<HTMLButtonElement>('button[data-new-tab-action]')
+            : null;
+        if (!btn) return;
+        const nextAction: NewTabAction = btn.dataset.newTabAction === 'quick_launch' ? 'quick_launch' : 'shell';
+        if (nextAction === hostShortcutsConfig.newTabAction) return;
+        const next = cloneShortcutsConfig(hostShortcutsConfig);
+        next.newTabAction = nextAction;
+        commitShortcutsConfig(next);
+    });
+
+    byId('host-shortcuts-list')?.addEventListener('click', event => {
+        const target = event.target instanceof Element ? event.target : null;
+        const resetBtn = target?.closest<HTMLButtonElement>('button[data-shortcut-reset]');
+        if (resetBtn?.dataset.shortcutReset) {
+            const actionId = resetBtn.dataset.shortcutReset as ShortcutActionId;
+            const defBinding = getDefaultBinding(actionId, isMacHost);
+            const conflict = findShortcutConflict(hostShortcutsConfig, actionId, defBinding);
+            const next = cloneShortcutsConfig(hostShortcutsConfig);
+            if (conflict) {
+                next.bindings[conflict.id] = { ...next.bindings[actionId] };
+            }
+            next.bindings[actionId] = defBinding;
+            recordingShortcutAction = null;
+            commitShortcutsConfig(next);
+            return;
+        }
+
+        const recordBtn = target?.closest<HTMLButtonElement>('button[data-shortcut-record]');
+        if (recordBtn?.dataset.shortcutRecord) {
+            const actionId = recordBtn.dataset.shortcutRecord as ShortcutActionId;
+            if (recordingShortcutAction === actionId) {
+                cancelShortcutRecording(true);
+            } else {
+                recordingShortcutAction = actionId;
+                clearPendingShortcutConflict();
+                setShortcutFeedback('请直接按下目标快捷键组合，按 Esc 取消', 'info');
+                renderShortcutsSettings();
+                const activeBtn = byId('host-shortcuts-list')?.querySelector<HTMLButtonElement>(
+                    `button[data-shortcut-record="${actionId}"]`
+                );
+                activeBtn?.focus({ preventScroll: true });
+            }
+        }
+    });
+
+    byId('host-shortcuts-reset-all')?.addEventListener('click', () => {
+        recordingShortcutAction = null;
+        commitShortcutsConfig(getDefaultShortcutsConfig(isMacHost), '已恢复全部默认快捷键');
+    });
+
+    byId('host-shortcuts-conflict-cancel')?.addEventListener('click', () => {
+        clearPendingShortcutConflict();
+        setShortcutFeedback('');
+        renderShortcutsSettings();
+    });
+
+    byId('host-shortcuts-conflict-confirm')?.addEventListener('click', () => {
+        if (!pendingShortcutConflict) return;
+        const { actionId, conflictActionId, binding } = pendingShortcutConflict;
+        const next = cloneShortcutsConfig(hostShortcutsConfig);
+        const previousBinding = { ...next.bindings[actionId] };
+        next.bindings[actionId] = { ...binding };
+        next.bindings[conflictActionId] = previousBinding;
+        recordingShortcutAction = null;
+        commitShortcutsConfig(next, `已更新并互换快捷键（${formatShortcutBinding(binding, isMacHost)}）`);
+    });
+
+    document.addEventListener('keydown', event => {
+        if (!recordingShortcutAction) return;
+        if (event.isComposing || event.keyCode === 229) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (event.key === 'Escape' && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
+            cancelShortcutRecording(true);
+            return;
+        }
+        const candidate = bindingFromKeyboardEvent(event, isMacHost);
+        if (!candidate) {
+            return;
+        }
+        const validation = validateShortcutBinding(candidate, isMacHost);
+        if (!validation.ok) {
+            setShortcutFeedback(validation.reason, 'error');
+            return;
+        }
+        const actionId = recordingShortcutAction;
+        if (bindingsEqual(hostShortcutsConfig.bindings[actionId], candidate)) {
+            recordingShortcutAction = null;
+            clearPendingShortcutConflict();
+            setShortcutFeedback('');
+            renderShortcutsSettings();
+            return;
+        }
+        const conflict = findShortcutConflict(hostShortcutsConfig, actionId, candidate);
+        if (conflict) {
+            recordingShortcutAction = null;
+            pendingShortcutConflict = {
+                actionId,
+                conflictActionId: conflict.id,
+                conflictLabel: conflict.label,
+                binding: candidate,
+            };
+            setShortcutFeedback('');
+            renderShortcutsSettings();
+            return;
+        }
+        const next = cloneShortcutsConfig(hostShortcutsConfig);
+        next.bindings[actionId] = candidate;
+        recordingShortcutAction = null;
+        commitShortcutsConfig(next, `已设置为 ${formatShortcutBinding(candidate, isMacHost)}`);
+    }, true);
+
+    renderShortcutsSettings();
+})();
+
 function sendRuntimeToGuest(): void {
     if (!guestReady) return;
     if (activeSshHost) {
@@ -1005,6 +1397,10 @@ function closeTopOpenHostDialog(): boolean {
 }
 
 window.modelcatHandleCloseShortcut = (): void => {
+    if (recordingShortcutAction) {
+        setShortcutFeedback('⌘W 为内置关闭窗格快捷键，无法绑定', 'error');
+        return;
+    }
     if (closeTopOpenHostDialog()) {
         return;
     }
@@ -1071,6 +1467,8 @@ window.addEventListener('message', event => {
         sendThemeToGuest();
         sendRuntimeToGuest();
         sendEgressProfileToGuest();
+        sendShortcutsToGuest();
+        sendTerminalEgressDefaultToGuest();
         sendToGuest({
             type: 'visibility',
             hidden: !isHostVisible(),
@@ -1227,7 +1625,7 @@ window.addEventListener('message', event => {
     }
 });
 
-const SETTINGS_TABS: readonly SettingsTab[] = ['cat', 'general', 'update'];
+const SETTINGS_TABS: readonly SettingsTab[] = ['cat', 'general', 'shortcuts', 'update'];
 let activeSettingsTab: SettingsTab = 'cat';
 
 function normalizeSettingsTab(raw: unknown): SettingsTab {
@@ -1237,6 +1635,9 @@ function normalizeSettingsTab(raw: unknown): SettingsTab {
     }
     if (clean === 'general' || clean === 'appearance' || clean === 'runtime' || clean === 'advanced' || clean === 'proxy') {
         return 'general';
+    }
+    if (clean === 'shortcuts' || clean === 'shortcut' || clean === 'keybindings' || clean === 'keyboard') {
+        return 'shortcuts';
     }
     if (clean === 'update' || clean === 'software-update') {
         return 'update';
@@ -1264,7 +1665,10 @@ function syncSettingsOfflineBar(): void {
 function openSettingsTab(tab: string, options: OpenSettingsTabOptions | HTMLElement | null = {}): SettingsTab {
     const opts: OpenSettingsTabOptions = options && !(options instanceof HTMLElement) ? options : {};
     const nextTab = normalizeSettingsTab(tab);
-    if (nextTab !== activeSettingsTab) disarmHostCatClearKey();
+    if (nextTab !== activeSettingsTab) {
+        disarmHostCatClearKey();
+        cancelShortcutRecording(true);
+    }
     activeSettingsTab = nextTab;
     const tabsRoot = byId('settings-tabs');
     if (tabsRoot) {
@@ -1282,6 +1686,9 @@ function openSettingsTab(tab: string, options: OpenSettingsTabOptions | HTMLElem
     }
     syncSettingsOfflineBar();
     renderSidebarCatPill();
+    if (nextTab === 'shortcuts') {
+        renderShortcutsSettings();
+    }
     if (nextTab === 'update') {
         void loadHostUpdateStatus(false);
     }
@@ -1427,6 +1834,7 @@ async function openPage(
         setTargetRemoteTokenVisible(false);
         setHostCatRelayKeyVisible(false);
         disarmHostCatClearKey();
+        cancelShortcutRecording(true);
         const configDialog = byId<HTMLDialogElement>('host-config-editor');
         if (configDialog?.open) configDialog.close();
     }
@@ -4496,6 +4904,18 @@ byId('host-egress-seat-check-btn')?.addEventListener('click', () => {
 byId('host-egress-goto-cat')?.addEventListener('click', event => {
     rememberOrigin(hostOrigin(event.currentTarget as HTMLElement | null));
     void openPage('settings', true, undefined, { section: 'cat-relay' });
+});
+
+byId('host-egress-goto-models')?.addEventListener('click', () => {
+    void openPage('models', true);
+});
+
+syncHostTerminalDefaultProxyUi();
+byId<HTMLInputElement>('host-egress-terminal-default')?.addEventListener('change', event => {
+    const input = event.currentTarget as HTMLInputElement;
+    hostTerminalDefaultProxy = Boolean(input.checked);
+    writeHostTerminalDefaultProxy(hostTerminalDefaultProxy);
+    sendTerminalEgressDefaultToGuest();
 });
 
 // =========================================================================
@@ -7735,38 +8155,78 @@ document.addEventListener('click', event => {
     closeSshHostMenu();
 });
 
+function isHostEditableElement(el: Element | null): boolean {
+    if (!el) return false;
+    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) {
+        return true;
+    }
+    return Boolean(el instanceof HTMLElement && el.isContentEditable);
+}
+
+function dispatchHostTerminalShortcut(action: string, tabIndex?: number): void {
+    if (!guestReady || !running || stopping) return;
+    if (targetMode === 'remote_vps' && !activeSshHost) return;
+    const payload: Record<string, unknown> = { type: 'shortcut-action', action };
+    if (typeof tabIndex === 'number') payload.tabIndex = tabIndex;
+
+    const needsTerminalPage = action !== 'jump_palette' || !usesGuest(page);
+    if (needsTerminalPage && page !== 'terminal') {
+        void openPage('terminal', false).then(() => {
+            focusGuestFrame(() => {
+                sendToGuest(payload);
+            });
+        });
+    } else {
+        focusGuestFrame(() => {
+            sendToGuest(payload);
+        });
+    }
+}
+
 document.addEventListener('keydown', event => {
-    if (event.isComposing || event.keyCode === 229) return;
+    if (event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
+    if (recordingShortcutAction) return;
     if (event.key === 'Escape' && sshMenuOpen) {
         event.preventDefault();
         closeSshHostMenu(true);
         return;
     }
-    if (
-        (event.metaKey || event.ctrlKey)
-        && !event.altKey
-        && !event.shiftKey
-        && event.key.toLowerCase() === 'p'
-    ) {
-        if (!guestReady || !running || stopping) return;
+    if (document.querySelector('dialog[open]')) return;
+    if (isHostEditableElement(document.activeElement)) return;
+    if (!guestReady || !running || stopping) return;
+    if (targetMode === 'remote_vps' && !activeSshHost) return;
+
+    const tabNum = matchTabNumberShortcut(event, isMacHost);
+    if (tabNum !== null) {
         event.preventDefault();
         event.stopPropagation();
-        if (!usesGuest(page)) {
-            void openPage('terminal', false).then(() => {
-                focusGuestFrame(() => {
-                    sendToGuest({ type: 'shortcut-jump-palette' });
-                });
-            });
-        } else {
-            focusGuestFrame(() => {
-                sendToGuest({ type: 'shortcut-jump-palette' });
-            });
-        }
+        if (!event.repeat) dispatchHostTerminalShortcut('switch_tab_n', tabNum);
+        return;
     }
+
+    const matchedAction = matchShortcutAction(event, hostShortcutsConfig, isMacHost);
+    if (matchedAction) {
+        if ((matchedAction === 'clear_terminal' || matchedAction === 'toggle_zoom') && page !== 'terminal') {
+            return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) dispatchHostTerminalShortcut(matchedAction);
+    }
+});
+
+window.addEventListener('mouseup', () => {
+    if (guestReady) sendToGuest({ type: 'host-pointer-release' });
+});
+
+window.addEventListener('pointercancel', () => {
+    if (guestReady) sendToGuest({ type: 'host-pointer-release' });
 });
 
 window.addEventListener('blur', () => {
     if (sshMenuOpen) closeSshHostMenu(false);
+    if (recordingShortcutAction) cancelShortcutRecording(false);
+    if (guestReady) sendToGuest({ type: 'host-pointer-release' });
 });
 
 byId('ssh-reconnect-retry')?.addEventListener('click', () => {

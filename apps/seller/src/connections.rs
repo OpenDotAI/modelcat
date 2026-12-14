@@ -3716,57 +3716,6 @@ pub(crate) fn resolve_launcher_scope_and_model(
     Some((chosen.scope.clone(), chosen.bare_model.clone()))
 }
 
-/// Resolve a launcher model selection for `/r/auto` smart cross-pool switching into
-/// `(RouteScope, provider_auto_slug)`.
-///
-/// Unlike `resolve_launcher_scope_and_model`, this always returns the real provider/catalog bare
-/// model slug (`auto_model`) instead of a collision-disambiguated suffix like `g-<hash>`, so
-/// `/r/auto` matches the underlying catalog and local models without returning 404.
-pub(crate) fn resolve_launcher_auto_target(
-    raw_model: &str,
-    expected_wire: &str,
-) -> Option<(RouteScope, String)> {
-    let trimmed = raw_model.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let entries = saved().ok()?;
-    let aliases = compute_readable_aliases(&entries);
-
-    let (alias_key, target_canonical) = if is_model_id(trimmed) {
-        let alias = aliases.alias_for_id(trimmed)?;
-        if aliases.resolve(alias, Some(expected_wire)) != Some(trimmed) {
-            return None;
-        }
-        (alias, Some(trimmed))
-    } else if is_readable_alias_prefix(trimmed) {
-        (trimmed, None)
-    } else {
-        return None;
-    };
-
-    let targets = aliases.by_alias.get(alias_key)?;
-    let chosen = if let Some(cid) = target_canonical {
-        targets.iter().find(|t| t.canonical_id == cid)
-    } else if targets.len() == 1 {
-        targets.first()
-    } else {
-        targets
-            .iter()
-            .find(|t| t.enabled && t.wire == expected_wire)
-            .or_else(|| targets.iter().find(|t| t.wire == expected_wire))
-            .or_else(|| targets.iter().find(|t| t.enabled))
-            .or_else(|| targets.first())
-    }?;
-
-    let auto_slug = if chosen.auto_model.is_empty() {
-        chosen.bare_model.clone()
-    } else {
-        chosen.auto_model.clone()
-    };
-    Some((chosen.scope.clone(), auto_slug))
-}
-
 /// Returns true if an enabled non-CAT connection literally exposes `model_name` as a model.
 pub(crate) fn is_literal_non_cat_model(model_name: &str) -> bool {
     let trimmed = model_name.trim();

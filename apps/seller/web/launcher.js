@@ -274,9 +274,8 @@
     const terminalField = byId("launcher-terminal-field");
     const terminalSelect = byId("launcher-terminal-select");
     const rawRefreshTerminalsBtn = byId("launcher-refresh-terminals");
-    const embeddedProxyBox = byId("launcher-embedded-proxy-box");
-    const embeddedProxyToggle = byId("launcher-embedded-proxy");
-    const embeddedProxyBadge = byId("launcher-embedded-proxy-badge");
+    const skipPermissionsBox = byId("launcher-skip-permissions-box");
+    const skipPermissionsToggle = byId("launcher-skip-permissions");
     const actionHintEl = byId("launcher-action-hint");
     const readinessErrorEl = byId("launcher-readiness-error");
     const cmdStrip = byId("launcher-cmd-strip");
@@ -320,7 +319,11 @@
     const STORAGE_DIR_KEY = "modelcat.launcher.projectDir";
     const STORAGE_RECENT_KEY = "modelcat.launcher.recentDirs";
     const STORAGE_MODEL_PREFIX = "modelcat.launcher.model.";
-    const STORAGE_EMBEDDED_PROXY_KEY = "modelcat.launcher.embeddedProxy";
+    const STORAGE_TERMINAL_DEFAULT_PROXY_KEY = "modelcat.terminal.defaultProxy";
+    const LEGACY_STORAGE_USE_FIXED_EGRESS_KEY = "modelcat.launcher.useFixedEgress";
+    const LEGACY_STORAGE_EMBEDDED_PROXY_KEY = "modelcat.launcher.embeddedProxy";
+    const STORAGE_SKIP_PERMISSIONS_KEY = "modelcat.launcher.skipPermissions";
+    const SKIP_PERMISSIONS_TITLE = "跳过工具权限确认，直接执行命令与文件修改（默认关闭）";
     const AUTO_MODEL_SENTINEL = "__auto__";
     const EMBEDDED_TERMINAL_ID = "embedded";
     const EMBEDDED_TERMINAL_ENTRY = {
@@ -366,14 +369,23 @@
     let userPickedTool = Boolean(storedTool);
     let userInteractedTool = false;
     const userPickedModelTools = /* @__PURE__ */ new Set();
-    let userToggledEmbeddedProxy = false;
     const rememberedModels = {};
     for (const t of VALID_TOOLS) {
       const localSaved = readStorage(STORAGE_MODEL_PREFIX + t);
       if (localSaved) rememberedModels[t] = localSaved;
     }
-    const storedEmbeddedProxyRaw = readStorage(STORAGE_EMBEDDED_PROXY_KEY);
-    let rememberedEmbeddedProxy = storedEmbeddedProxyRaw === "true" ? true : storedEmbeddedProxyRaw === "false" ? false : null;
+    function readTerminalDefaultProxyPref() {
+      const raw = readStorage(STORAGE_TERMINAL_DEFAULT_PROXY_KEY).trim().toLowerCase();
+      if (raw === "1" || raw === "true") return true;
+      if (raw === "0" || raw === "false") return false;
+      const legacyUse = readStorage(LEGACY_STORAGE_USE_FIXED_EGRESS_KEY).trim().toLowerCase();
+      if (legacyUse === "1" || legacyUse === "true") return true;
+      if (legacyUse === "0" || legacyUse === "false") return false;
+      const legacyEmb = readStorage(LEGACY_STORAGE_EMBEDDED_PROXY_KEY).trim().toLowerCase();
+      return legacyEmb === "1" || legacyEmb === "true";
+    }
+    let terminalDefaultProxy = readTerminalDefaultProxyPref();
+    let skipPermissions = readStorage(STORAGE_SKIP_PERMISSIONS_KEY) === "1";
     let smartDefaultApplied = false;
     let terminals = [EMBEDDED_TERMINAL_ENTRY];
     let selectedTerminal = EMBEDDED_TERMINAL_ID;
@@ -888,11 +900,6 @@
           payload.last_tool = normLast;
         }
       }
-      if (typeof patch.embedded_proxy === "boolean") {
-        rememberedEmbeddedProxy = patch.embedded_proxy;
-        writeStorage(STORAGE_EMBEDDED_PROXY_KEY, patch.embedded_proxy ? "true" : "false");
-        payload.embedded_proxy = patch.embedded_proxy;
-      }
       if (!api || isRemoteTarget() || Object.keys(payload).length === 0) return;
       void api("/api/launcher/preferences", payload).catch(() => {
       });
@@ -1033,16 +1040,19 @@
       }
       return { routeKind: "local", scopePrefix: "", bareModel: value, pinned: false };
     }
+    function isExplicitScopedModelValue(raw) {
+      return raw.startsWith("my/") || raw.startsWith("cat/") || raw.startsWith("pin/") || raw.startsWith("connection/") || raw.startsWith("pool/");
+    }
     function isCrossPoolAutoEffective() {
       if (!hasUsableAccount) {
         return false;
       }
       const raw = String(modelSelect.value || "").trim();
-      if (raw.startsWith("connection/") || raw.startsWith("pool/")) {
+      if (isExplicitScopedModelValue(raw)) {
         return false;
       }
       const meta = selectedModelRouteMeta();
-      if (meta && meta.routeKind === "pin") {
+      if (meta && (meta.routeKind === "cat_my" || meta.routeKind === "cat_paid" || meta.routeKind === "pin" || meta.pinned)) {
         return false;
       }
       if (meta && meta.routeKind === "local" && isPinnedClaudeModel(meta.bareModel || raw)) {
@@ -1058,27 +1068,20 @@
         return { baseUrl: cleanOrigin, model: trimmed, pinned: fallbackPinned };
       }
       const hasReservedScopedPrefix = (v) => isPinnedClaudeModel(v) || v.startsWith("pool/") || v.startsWith("connection/");
-      if (isCrossPoolAutoEffective() && latestSnapshot?.auto_route_prefix === true) {
+      const explicitScopeSelected = isExplicitScopedModelValue(trimmed) || Boolean(
+        routeMeta && typeof routeMeta === "object" && (routeMeta.routeKind === "cat_my" || routeMeta.routeKind === "cat_paid" || routeMeta.routeKind === "pin" || routeMeta.pinned)
+      );
+      if (!explicitScopeSelected && isCrossPoolAutoEffective() && latestSnapshot?.auto_route_prefix === true) {
         if (!trimmed) {
           return { baseUrl: cleanOrigin + "/r/auto", model: "", pinned: false };
-        }
-        if (trimmed.startsWith("connection/") || trimmed.startsWith("pool/")) {
-          return { baseUrl: cleanOrigin, model: trimmed, pinned: fallbackPinned };
         }
         if (routeMeta && typeof routeMeta === "object") {
           const bare = String(routeMeta.autoModel || routeMeta.bareModel || trimmed).trim();
           if (hasReservedScopedPrefix(bare)) {
             return { baseUrl: cleanOrigin, model: trimmed, pinned: fallbackPinned };
           }
-          if (routeMeta.routeKind === "cat_paid" && routeMeta.scopePrefix.startsWith("/r/cat/")) {
-            const lockedBare = String(routeMeta.bareModel || trimmed).trim();
-            if (isValidRouteScopePrefix(routeMeta.scopePrefix) && isValidBareModel(lockedBare) && !hasReservedScopedPrefix(lockedBare)) {
-              return { baseUrl: cleanOrigin + routeMeta.scopePrefix, model: lockedBare, pinned: false };
-            }
-          }
-          const pinHelpers = routeMeta.routeKind !== "cat_paid";
           if (isValidBareModel(bare)) {
-            return { baseUrl: cleanOrigin + "/r/auto", model: bare, pinned: pinHelpers };
+            return { baseUrl: cleanOrigin + "/r/auto", model: bare, pinned: true };
           }
         } else if (isValidBareModel(trimmed) && !hasReservedScopedPrefix(trimmed)) {
           return { baseUrl: cleanOrigin + "/r/auto", model: trimmed, pinned: true };
@@ -1133,6 +1136,7 @@
           shellQuote(providerTable)
         ];
         if (model) cmd.push("-m", shellQuote(model));
+        if (skipPermissions) cmd.push("--dangerously-bypass-approvals-and-sandbox");
         parts.push(cmd.join(" "));
       } else if (activeTool === "claude") {
         const cmd = [
@@ -1154,6 +1158,7 @@
         cmd.push("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=" + shellQuote("1"));
         cmd.push("claude");
         if (model) cmd.push("--model", shellQuote(model));
+        if (skipPermissions) cmd.push("--dangerously-skip-permissions");
         parts.push(cmd.join(" "));
       } else {
         const settings = { model_provider: "gemini" };
@@ -1165,6 +1170,7 @@
           "--settings",
           shellQuote(JSON.stringify(settings))
         ];
+        if (skipPermissions) cmd.push("--dangerously-skip-permissions");
         parts.push(cmd.join(" "));
       }
       return parts.join(" ");
@@ -1386,112 +1392,26 @@
         cliConnectBtn.hidden = !spec.showClientConnect;
       }
     }
-    function computeEmbeddedProxyState(forceEmbedded) {
-      const remote = isRemoteTarget();
-      const available = Boolean(embeddedProxyStatus?.available || embeddedProxyStatus?.ready);
-      const reason = String(embeddedProxyStatus?.egress_reason || "").trim().toLowerCase();
+    function isProxyAvailableForLaunch(status) {
+      if (!status) return false;
+      const available = Boolean(status.available || status.ready);
+      const reason = String(status.egress_reason || "").trim().toLowerCase();
       const hasPolicyBlock = Boolean(reason && reason !== "unconfigured");
-      const fixedEgressReady = available && !hasPolicyBlock;
-      const userWantsProxy = rememberedEmbeddedProxy === true;
-      const show = !remote && (forceEmbedded || isEmbeddedTerminalSelected()) && (available || hasPolicyBlock || userWantsProxy);
-      const checked = !show ? false : typeof rememberedEmbeddedProxy === "boolean" ? rememberedEmbeddedProxy : fixedEgressReady;
-      const disabled = launching || remote;
-      const baseProxyTooltip = "让终端中的 AI 工具使用固定出口。";
-      if (!show || !embeddedProxyStatus) {
-        return {
-          visible: show,
-          checked,
-          disabled,
-          badgeVisible: false,
-          badgeText: "",
-          badgeState: "idle",
-          badgeTitle: "",
-          boxTitle: baseProxyTooltip
-        };
-      }
-      if (!available && hasPolicyBlock) {
-        const blockLabel = reason === "quota_exhausted" ? "流量已用尽" : reason === "seat_expired" ? "已到期" : reason === "node_offline" ? "节点不可用" : "不可用";
-        return {
-          visible: show,
-          checked,
-          disabled,
-          badgeVisible: true,
-          badgeText: blockLabel,
-          badgeState: "warn",
-          badgeTitle: embeddedProxyStatus.note || "",
-          boxTitle: embeddedProxyStatus.note ? `${baseProxyTooltip}（${blockLabel}：${embeddedProxyStatus.note}）` : `${baseProxyTooltip}（${blockLabel}）`
-        };
-      }
-      if (!available) {
-        return {
-          visible: show,
-          checked,
-          disabled,
-          badgeVisible: false,
-          badgeText: "",
-          badgeState: "idle",
-          badgeTitle: embeddedProxyStatus.note || "",
-          boxTitle: baseProxyTooltip
-        };
-      }
-      const tier = String(embeddedProxyStatus.tier || "").toLowerCase();
-      const tierText = tier === "dedicated" ? "独享" : tier === "shared" ? "共享" : "";
-      const regionText = embeddedProxyStatus.region ? String(embeddedProxyStatus.region).toUpperCase() : "";
-      const detail = [regionText, tierText].filter(Boolean).join(" ");
-      const detailNote = [detail, embeddedProxyStatus.note].filter(Boolean).join(" - ");
-      const boxTitle = detailNote ? `${baseProxyTooltip}（当前：${detailNote}）` : baseProxyTooltip;
-      if (detail && !hasPolicyBlock) {
-        return {
-          visible: show,
-          checked,
-          disabled,
-          badgeVisible: true,
-          badgeText: detail,
-          badgeState: checked ? "ok" : "idle",
-          badgeTitle: embeddedProxyStatus.note || "",
-          boxTitle
-        };
-      }
-      return {
-        visible: show,
-        checked,
-        disabled,
-        badgeVisible: false,
-        badgeText: "",
-        badgeState: "idle",
-        badgeTitle: embeddedProxyStatus.note || "",
-        boxTitle
-      };
+      return available && !hasPolicyBlock;
     }
-    function renderEmbeddedProxyUi() {
-      const ui = computeEmbeddedProxyState(false);
-      if (embeddedProxyBox) {
-        embeddedProxyBox.hidden = !ui.visible;
-        embeddedProxyBox.title = ui.boxTitle;
-      }
-      if (embeddedProxyToggle) {
-        embeddedProxyToggle.checked = ui.checked;
-      }
-      if (embeddedProxyBadge) {
-        embeddedProxyBadge.hidden = !ui.badgeVisible;
-        if (ui.badgeVisible) {
-          embeddedProxyBadge.textContent = ui.badgeText;
-        }
-        embeddedProxyBadge.dataset.state = ui.badgeState;
-        embeddedProxyBadge.title = ui.badgeTitle;
-      }
-      emitQuickLaunchChange();
+    function setTerminalDefaultProxy(enabled) {
+      terminalDefaultProxy = Boolean(enabled);
+      writeStorage(STORAGE_TERMINAL_DEFAULT_PROXY_KEY, terminalDefaultProxy ? "1" : "0");
     }
-    async function refreshEmbeddedProxyStatus() {
+    async function refreshEmbeddedProxyStatus(force = false) {
       if (!api || isRemoteTarget()) return;
-      if (embeddedProxyInFlight) return embeddedProxyInFlight;
+      if (embeddedProxyInFlight && !force) return embeddedProxyInFlight;
       const req = (async () => {
         try {
           embeddedProxyStatus = await api("/api/terminal/proxy-status");
         } catch {
-          if (!embeddedProxyStatus) embeddedProxyStatus = null;
+          embeddedProxyStatus = null;
         }
-        renderEmbeddedProxyUi();
       })();
       embeddedProxyInFlight = req;
       try {
@@ -1500,13 +1420,22 @@
         if (embeddedProxyInFlight === req) embeddedProxyInFlight = null;
       }
     }
+    async function resolveLaunchProxyEnabled() {
+      if (!terminalDefaultProxy || isRemoteTarget() || !api) return false;
+      await refreshEmbeddedProxyStatus(true);
+      return isProxyAvailableForLaunch(embeddedProxyStatus);
+    }
+    function isProxyUnavailableApiError(error) {
+      const err = asApiError(error);
+      return err.code === "proxy_unavailable" || Boolean(err.egress_reason);
+    }
     function updateRemoteModeUi() {
       const remote = isRemoteTarget();
       const ssh = isSshHost();
       if (remoteNotice) remoteNotice.hidden = !remote;
       if (terminalField) terminalField.hidden = remote;
       copyBtn.hidden = false;
-      renderEmbeddedProxyUi();
+      emitQuickLaunchChange();
       const canPickDir = canPickProjectDir();
       chooseDirBtn.hidden = !canPickDir;
       projectDirInput.placeholder = remote ? "可选：输入本机项目目录（用于本机终端 cd，不会发送到远程节点）" : ssh ? "/Users/you/workspace/my-project（远端主机目录）" : "/Users/you/workspace/my-project";
@@ -1522,6 +1451,7 @@
       const cliMissing = !remote && isActiveCliMissing();
       const modelMissingReason = stalePaidFallback ? "原模型已离线，请重新选择" : "请先手动选择目标模型";
       renderCliMissingCallout();
+      syncSkipPermissionsUi();
       if (remote) {
         launchBtn.disabled = true;
         launchBtn.title = "请复制命令，在本机终端运行。";
@@ -1690,10 +1620,6 @@
             hydratedToolOrModel = true;
           }
         }
-        if (typeof data?.embedded_proxy === "boolean" && !userToggledEmbeddedProxy) {
-          rememberedEmbeddedProxy = data.embedded_proxy;
-          writeStorage(STORAGE_EMBEDDED_PROXY_KEY, data.embedded_proxy ? "true" : "false");
-        }
         renderTerminalPills();
         if (hydratedToolOrModel && latestSnapshot) {
           syncModelsForTool(true);
@@ -1730,6 +1656,31 @@
           refreshTerminalsBtn.disabled = false;
           if (cliRecheckBtn) cliRecheckBtn.disabled = false;
           renderCliMissingCallout();
+          syncSkipPermissionsUi();
+        }
+      }
+    }
+    function syncSkipPermissionsUi() {
+      if (skipPermissionsToggle) {
+        skipPermissionsToggle.checked = skipPermissions;
+        skipPermissionsToggle.disabled = launching;
+      }
+      if (skipPermissionsBox) {
+        skipPermissionsBox.dataset.active = skipPermissions ? "true" : "false";
+        skipPermissionsBox.title = SKIP_PERMISSIONS_TITLE;
+      }
+    }
+    function setSkipPermissions(enabled, opts = {}) {
+      skipPermissions = Boolean(enabled);
+      writeStorage(STORAGE_SKIP_PERMISSIONS_KEY, skipPermissions ? "1" : "0");
+      syncSkipPermissionsUi();
+      emitQuickLaunchChange();
+      if (opts.refresh !== false) {
+        if (isRemoteTarget()) {
+          void refreshPreview({ preserveValid: true });
+        } else if (projectDirInput.value.trim()) {
+          invalidatePlan();
+          void refreshPreview({ preserveValid: true });
         }
       }
     }
@@ -1739,7 +1690,8 @@
         model: modelSelect.value || null,
         terminal: selectedTerminal && selectedTerminal !== EMBEDDED_TERMINAL_ID ? selectedTerminal : null,
         extra_args: [],
-        cross_pool_auto: isCrossPoolAutoEffective()
+        cross_pool_auto: isCrossPoolAutoEffective(),
+        skip_permissions: skipPermissions
       };
     }
     function currentPreviewKey() {
@@ -2962,8 +2914,8 @@
         allowEmptyAuto: allowEmptyAutoModel,
         terminal: selectedTerminal,
         embedded: isEmbeddedTerminalSelected(),
-        embeddedProxy: Boolean(embeddedProxyToggle?.checked),
         crossPoolAuto: isCrossPoolAutoEffective(),
+        skipPermissions,
         endpoint: endpointBase(),
         payload: buildPayload()
       };
@@ -2973,21 +2925,46 @@
         setStatus("正在内置终端中启动 " + launchSnapshot.label + "…");
         try {
           const initialTermSize = window.modelcatTerminal?.estimateSize?.() || { cols: 120, rows: 36 };
-          const session = await api("/api/terminal/sessions", {
-            tool: launchSnapshot.tool,
-            cwd: dir,
-            model_id: launchSnapshot.model || null,
-            cross_pool_auto: launchSnapshot.crossPoolAuto,
-            proxy_enabled: launchSnapshot.embeddedProxy,
-            cols: initialTermSize.cols,
-            rows: initialTermSize.rows
-          });
+          const useProxy = await resolveLaunchProxyEnabled();
+          let session;
+          try {
+            session = await api("/api/terminal/sessions", {
+              tool: launchSnapshot.tool,
+              cwd: dir,
+              model_id: launchSnapshot.model || null,
+              cross_pool_auto: launchSnapshot.crossPoolAuto,
+              proxy_enabled: useProxy,
+              skip_permissions: launchSnapshot.skipPermissions,
+              cols: initialTermSize.cols,
+              rows: initialTermSize.rows
+            });
+          } catch (proxyErr) {
+            if (useProxy && isProxyUnavailableApiError(proxyErr)) {
+              embeddedProxyStatus = {
+                available: false,
+                egress_reason: asApiError(proxyErr).egress_reason || "unavailable",
+                note: errorMessage(proxyErr)
+              };
+              session = await api("/api/terminal/sessions", {
+                tool: launchSnapshot.tool,
+                cwd: dir,
+                model_id: launchSnapshot.model || null,
+                cross_pool_auto: launchSnapshot.crossPoolAuto,
+                proxy_enabled: false,
+                skip_permissions: launchSnapshot.skipPermissions,
+                cols: initialTermSize.cols,
+                rows: initialTermSize.rows
+              });
+              notify("固定出口暂不可用，已使用本机直连打开终端");
+            } else {
+              throw proxyErr;
+            }
+          }
           rememberRecentDir(dir);
           persistLauncherPrefs({
             tool: launchSnapshot.tool,
             model: launchSnapshot.model || (launchSnapshot.allowEmptyAuto ? AUTO_MODEL_SENTINEL : ""),
-            last_tool: launchSnapshot.tool,
-            embedded_proxy: launchSnapshot.embeddedProxy
+            last_tool: launchSnapshot.tool
           });
           const msg = "已在内置终端中启动 " + launchSnapshot.label;
           setStatus(msg, "ok");
@@ -2995,15 +2972,6 @@
         } catch (error) {
           const err = asApiError(error);
           const rawErrMsg = errorMessage(error);
-          if (err.code === "proxy_unavailable" || err.egress_reason) {
-            embeddedProxyStatus = {
-              available: false,
-              egress_reason: err.egress_reason || "unavailable",
-              note: rawErrMsg
-            };
-            renderEmbeddedProxyUi();
-            void refreshEmbeddedProxyStatus();
-          }
           const msg = "启动失败：" + rawErrMsg;
           setStatus(msg, "error", { code: err.code, egress_reason: err.egress_reason });
           notify(msg);
@@ -3209,11 +3177,8 @@
     window.addEventListener("resize", () => {
       if (modelPickerPanel && !modelPickerPanel.hidden) sizeModelPickerPanel();
     });
-    embeddedProxyToggle?.addEventListener("change", () => {
-      userToggledEmbeddedProxy = true;
-      rememberedEmbeddedProxy = Boolean(embeddedProxyToggle.checked);
-      renderEmbeddedProxyUi();
-      persistLauncherPrefs({ embedded_proxy: rememberedEmbeddedProxy });
+    skipPermissionsToggle?.addEventListener("change", () => {
+      setSkipPermissions(Boolean(skipPermissionsToggle.checked));
     });
     terminalSelect?.addEventListener("change", () => {
       void selectTerminal(terminalSelect.value);
@@ -3293,7 +3258,6 @@
       const modelMissing = isModelSelectionMissing();
       const cliMissing = !remote && isActiveCliMissing();
       const spec = activeCliSpec();
-      const proxyUi = computeEmbeddedProxyState(true);
       const currentModelVal = modelSelect.value;
       const isStale = Boolean(stalePaidFallback && !currentModelVal);
       const selectedItem = isStale ? null : pickerItemsByValue.get(currentModelVal) ?? null;
@@ -3352,12 +3316,8 @@
         selectedModelStale: isStale,
         pickerAutoItem: clonedAutoItem,
         pickerGroups: clonedGroups,
-        embeddedProxyVisible: proxyUi.visible,
-        embeddedProxyChecked: proxyUi.checked,
-        embeddedProxyDisabled: proxyUi.disabled,
-        embeddedProxyBadgeText: proxyUi.badgeVisible ? proxyUi.badgeText : "",
-        embeddedProxyBadgeState: proxyUi.badgeState,
-        embeddedProxyTitle: proxyUi.boxTitle,
+        skipPermissions,
+        skipPermissionsTitle: SKIP_PERMISSIONS_TITLE,
         cliMissing,
         cliMissingText: spec.missingText,
         cliInstallCommand: spec.installCommand || "",
@@ -3506,16 +3466,9 @@
       handleModelSelectionChanged();
       emitQuickLaunchChange();
     }
-    function setQuickLaunchEmbeddedProxy(checked) {
+    function setQuickLaunchSkipPermissions(checked) {
       clearQuickLaunchError();
-      userToggledEmbeddedProxy = true;
-      rememberedEmbeddedProxy = Boolean(checked);
-      if (embeddedProxyToggle) {
-        embeddedProxyToggle.checked = rememberedEmbeddedProxy;
-      }
-      renderEmbeddedProxyUi();
-      persistLauncherPrefs({ embedded_proxy: rememberedEmbeddedProxy });
-      emitQuickLaunchChange();
+      setSkipPermissions(Boolean(checked));
     }
     async function launchEmbeddedFromQuickLaunch(opts = {}) {
       if (!api || launching) {
@@ -3563,50 +3516,65 @@
         return { ok: false, error: msg };
       }
       const targetSlot = typeof opts.targetSlotIndex === "number" ? opts.targetSlotIndex : void 0;
-      const embeddedProxyEnabled = computeEmbeddedProxyState(true).checked;
       const launchSnapshot = {
         tool: activeTool,
         label: toolLabel(),
         model: modelSelect.value || "",
         allowEmptyAuto: allowEmptyAutoModel,
-        embeddedProxy: embeddedProxyEnabled,
-        crossPoolAuto: isCrossPoolAutoEffective()
+        crossPoolAuto: isCrossPoolAutoEffective(),
+        skipPermissions
       };
       clearQuickLaunchError();
       launching = true;
       updateActionButtons();
       try {
         const initialTermSize = window.modelcatTerminal?.estimateSize?.(targetSlot) || { cols: 120, rows: 36 };
-        const session = await api("/api/terminal/sessions", {
-          tool: launchSnapshot.tool,
-          cwd: dir,
-          model_id: launchSnapshot.model || null,
-          cross_pool_auto: launchSnapshot.crossPoolAuto,
-          proxy_enabled: launchSnapshot.embeddedProxy,
-          cols: initialTermSize.cols,
-          rows: initialTermSize.rows
-        });
+        const useProxy = await resolveLaunchProxyEnabled();
+        let session;
+        try {
+          session = await api("/api/terminal/sessions", {
+            tool: launchSnapshot.tool,
+            cwd: dir,
+            model_id: launchSnapshot.model || null,
+            cross_pool_auto: launchSnapshot.crossPoolAuto,
+            proxy_enabled: useProxy,
+            skip_permissions: launchSnapshot.skipPermissions,
+            cols: initialTermSize.cols,
+            rows: initialTermSize.rows
+          });
+        } catch (proxyErr) {
+          if (useProxy && isProxyUnavailableApiError(proxyErr)) {
+            embeddedProxyStatus = {
+              available: false,
+              egress_reason: asApiError(proxyErr).egress_reason || "unavailable",
+              note: errorMessage(proxyErr)
+            };
+            session = await api("/api/terminal/sessions", {
+              tool: launchSnapshot.tool,
+              cwd: dir,
+              model_id: launchSnapshot.model || null,
+              cross_pool_auto: launchSnapshot.crossPoolAuto,
+              proxy_enabled: false,
+              skip_permissions: launchSnapshot.skipPermissions,
+              cols: initialTermSize.cols,
+              rows: initialTermSize.rows
+            });
+            notify("固定出口暂不可用，已使用本机直连打开终端");
+          } else {
+            throw proxyErr;
+          }
+        }
         rememberRecentDir(dir);
         persistLauncherPrefs({
           tool: launchSnapshot.tool,
           model: launchSnapshot.model || (launchSnapshot.allowEmptyAuto ? AUTO_MODEL_SENTINEL : ""),
-          last_tool: launchSnapshot.tool,
-          embedded_proxy: launchSnapshot.embeddedProxy
+          last_tool: launchSnapshot.tool
         });
         window.modelcatTerminal?.attachSession?.(session, targetSlot);
         return { ok: true, session };
       } catch (error) {
         const err = asApiError(error);
         const rawErrMsg = errorMessage(error);
-        if (err.code === "proxy_unavailable" || err.egress_reason) {
-          embeddedProxyStatus = {
-            available: false,
-            egress_reason: err.egress_reason || "unavailable",
-            note: rawErrMsg
-          };
-          renderEmbeddedProxyUi();
-          void refreshEmbeddedProxyStatus();
-        }
         const msg = "启动失败：" + rawErrMsg;
         quickLaunchError = msg;
         quickLaunchErrorCode = err.code || "";
@@ -3688,7 +3656,8 @@
       setQuickLaunchProjectDir,
       pickQuickLaunchDir,
       setQuickLaunchModel,
-      setQuickLaunchEmbeddedProxy,
+      setQuickLaunchSkipPermissions,
+      setTerminalDefaultProxy,
       launchEmbeddedFromQuickLaunch,
       subscribeQuickLaunch
     };

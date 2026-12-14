@@ -8,6 +8,28 @@ import type {
 } from './types';
 
 export type PreviewFileKind = 'dir' | 'image' | 'markdown' | 'text' | 'binary';
+export type PreviewBrowserTab = 'artifacts' | 'workspace';
+export type SessionArtifactSource = 'pasted' | 'output';
+
+export interface SessionArtifactItem {
+    id: string;
+    path: string;
+    baseCwd: string | null;
+    name: string;
+    kind: PreviewFileKind;
+    source: SessionArtifactSource;
+    size?: number;
+    width?: number;
+    height?: number;
+    previewBlob?: Blob;
+    createdAt: number;
+}
+
+export interface OpenFilePreviewOptions {
+    sessionId?: string | null;
+    returnTab?: PreviewBrowserTab;
+    recordArtifact?: boolean;
+}
 
 export interface TerminalFileEntry {
     name: string;
@@ -66,11 +88,13 @@ export interface TerminalPreviewHost {
     isQuickLaunchOpen: () => boolean;
     isSlotDragging: () => boolean;
     hasSessions: () => boolean;
+    getFocusedSessionId: () => string | null;
     getFocusedSessionCwd: () => string | null;
     focusSlotElement: (target: EventTarget | null) => void;
     insertInputToFocused: (data: string) => boolean;
     focusActiveTerminal: () => void;
-    onDrawerGeometryChange: (forceResize: boolean) => void;
+    scrollFocusedToBottom: () => void;
+    onDrawerGeometryChange: (forceResize: boolean, pinBottom?: boolean) => void;
     onDrawerGeometryDrag: () => void;
 }
 
@@ -79,8 +103,10 @@ export interface TerminalPreviewController {
     open: (opts?: { forceRefresh?: boolean }) => void;
     close: (restoreFocus?: boolean) => void;
     toggle: () => void;
-    openFilePath: (rawPath: string, baseCwd?: string | null) => Promise<void>;
-    onFocusedSessionChanged: (cwd: string | null) => void;
+    openFilePath: (rawPath: string, baseCwd?: string | null, opts?: OpenFilePreviewOptions) => Promise<void>;
+    onFocusedSessionChanged: (sessionId: string | null, cwd: string | null) => void;
+    onSessionClosed: (sessionId: string) => void;
+    recordTerminalOutputLine: (sessionId: string, strippedLine: string, cwd: string | null) => void;
     syncRemoteMode: (isRemote: boolean) => void;
     syncHasSessions: (hasSessions: boolean) => void;
     onWorkspaceHide: () => void;
@@ -92,6 +118,8 @@ const MIN_PREVIEW_WIDTH_PX = 280;
 const MAX_PREVIEW_WIDTH_PX = 520;
 const MIN_STAGE_WIDTH_PX = 240;
 const MAX_CLIPBOARD_IMAGE_BYTES = 15 * 1024 * 1024;
+const MAX_ARTIFACTS_PER_SESSION = 50;
+const DRAWER_TRANSITION_FALLBACK_MS = 220;
 
 const PREVIEWABLE_EXTENSIONS = new Set([
     'png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'bmp', 'ico',
@@ -102,6 +130,7 @@ const PREVIEWABLE_EXTENSIONS = new Set([
     'csv', 'tsv', 'diff', 'patch', 'xml', 'sql',
     'c', 'h', 'cc', 'cpp', 'hpp', 'java', 'kt', 'swift', 'rb', 'php', 'lua',
     'ini', 'cfg', 'conf', 'env', 'lock', 'proto', 'graphql', 'vue', 'svelte',
+    'pdf',
 ]);
 
 const IMAGE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'bmp', 'ico']);
@@ -154,6 +183,103 @@ function extensionOf(name: string): string {
     const dot = base.lastIndexOf('.');
     if (dot <= 0 || dot === base.length - 1) return '';
     return base.slice(dot + 1).toLowerCase();
+}
+
+function kindForPath(rawPath: string): PreviewFileKind {
+    const ext = extensionOf(rawPath);
+    if (IMAGE_EXTENSIONS.has(ext)) return 'image';
+    if (ext === 'md' || ext === 'mdx') return 'markdown';
+    if (ext === 'pdf') return 'binary';
+    if (ext && PREVIEWABLE_EXTENSIONS.has(ext)) return 'text';
+    return 'binary';
+}
+
+function isClipboardImagePath(rawPath: string): boolean {
+    return /(?:^|\/)clipboard-images\//i.test(rawPath);
+}
+
+function normalizePosixPath(rawPath: string): string {
+    const isAbs = rawPath.startsWith('/');
+    const parts = rawPath.split('/');
+    const stack: string[] = [];
+    for (const part of parts) {
+        if (!part || part === '.') continue;
+        if (part === '..') {
+            if (stack.length > 0 && stack[stack.length - 1] !== '..') {
+                stack.pop();
+            } else if (!isAbs) {
+                stack.push('..');
+            }
+        } else {
+            stack.push(part);
+        }
+    }
+    if (isAbs) {
+        return '/' + stack.join('/');
+    }
+    return stack.join('/');
+}
+
+function resolveArtifactPath(rawPath: string, cwd: string | null): string {
+    const trimmed = rawPath.trim();
+    if (!trimmed) return '';
+    if (trimmed.startsWith('/')) {
+        return normalizePosixPath(trimmed);
+    }
+    if (trimmed.startsWith('~/')) {
+        const rest = normalizePosixPath(trimmed.slice(2));
+        return rest ? `~/${rest}` : '~/';
+    }
+    if (cwd && cwd.startsWith('/')) {
+        const base = cwd.replace(/\/+$/, '');
+        return normalizePosixPath(`${base}/${trimmed}`);
+    }
+    return normalizePosixPath(trimmed);
+}
+
+function shortenHomeForDisplay(rawPath: string): string {
+    const clean = rawPath.trim();
+    if (!clean) return '';
+    return clean.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, '~');
+}
+
+function formatArtifactLocation(item: SessionArtifactItem, focusedCwd: string | null): string {
+    if (item.source === 'pasted' || isClipboardImagePath(item.path)) {
+        return '';
+    }
+    const cleanPath = item.path.replace(/\/+$/, '');
+    const cleanCwd = (focusedCwd || item.baseCwd || '').replace(/\/+$/, '');
+    if (cleanCwd && cleanPath.startsWith(`${cleanCwd}/`)) {
+        const rel = cleanPath.slice(cleanCwd.length + 1);
+        if (!rel.includes('/')) {
+            return '当前目录';
+        }
+        return rel;
+    }
+    return shortenHomeForDisplay(cleanPath);
+}
+
+const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const ANSI_CSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
+const ANSI_SINGLE_RE = /\x1b[@-Z\\-_]/g;
+const CONTROL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
+
+export function stripAnsiForPathScan(raw: string): string {
+    if (!raw) return '';
+    return raw
+        .replace(ANSI_OSC_RE, '')
+        .replace(ANSI_CSI_RE, '')
+        .replace(ANSI_SINGLE_RE, '')
+        .replace(CONTROL_CHARS_RE, '');
+}
+
+function isNoisyOutputArtifactPath(cleaned: string): boolean {
+    if (!cleaned) return true;
+    if (/(?:^|\/)(?:\.git|node_modules)\//i.test(cleaned)) return true;
+    if (/(?:^|\/)target\/(?:debug|release)\//i.test(cleaned)) return true;
+    const base = basenameOf(cleaned);
+    if (/^\d+(?:\.\d+)+\.[A-Za-z0-9]+$/.test(base)) return true;
+    return false;
 }
 
 function errorMessageOf(err: unknown): string {
@@ -677,6 +803,11 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
     const browserViewEl = byId<HTMLDivElement>('term-preview-browser');
     const detailViewEl = byId<HTMLDivElement>('term-preview-detail');
 
+    const artifactsTabBtn = byId<HTMLButtonElement>('term-preview-tab-artifacts');
+    const artifactsCountEl = byId<HTMLSpanElement>('term-preview-artifacts-count');
+    const workspaceTabBtn = byId<HTMLButtonElement>('term-preview-tab-workspace');
+    const workspaceBarEl = byId<HTMLDivElement>('term-preview-workspace-bar');
+
     const upBtn = byId<HTMLButtonElement>('term-preview-up');
     const homeBtn = byId<HTMLButtonElement>('term-preview-home');
     const refreshBtn = byId<HTMLButtonElement>('term-preview-refresh');
@@ -699,6 +830,8 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
 
     let drawerOpen = false;
     let viewMode: 'browser' | 'detail' = 'browser';
+    let browserTab: PreviewBrowserTab = 'artifacts';
+    let detailReturnTab: PreviewBrowserTab = 'artifacts';
     let filterMode: 'all' | 'images' = 'all';
     let followSessionCwd = true;
     let currentDir = '';
@@ -709,9 +842,14 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
     let browserSeq = 0;
     let browserAbort: AbortController | null = null;
 
+    const sessionArtifacts = new Map<string, SessionArtifactItem[]>();
+    const sessionObjectUrls = new Map<string, Set<string>>();
+
     let currentFilePath = '';
     let currentFileName = '';
+    let currentDetailSessionId: string | null = null;
     let activeImageObjectUrl: string | null = null;
+    let activeImageSessionId: string | null = null;
     let imageZoomActual = false;
     let markdownRawMode = false;
     let textWrapMode = true;
@@ -720,6 +858,10 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
     let copyResetTimer = 0;
     let uploadingImage = false;
     let persistedWidthPx: number | null = null;
+    let transitionTimer = 0;
+    let transitionGen = 0;
+    let pendingTransitionPinBottom = false;
+    let pendingCloseReset = false;
 
     function loadPersistedWidth(): void {
         try {
@@ -756,27 +898,75 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         return Math.max(MIN_PREVIEW_WIDTH_PX, Math.min(maxAllowed, Math.round(rawWidth)));
     }
 
+    function computeDrawerWidthPx(): number {
+        if (persistedWidthPx !== null) {
+            return clampPreviewWidth(persistedWidthPx);
+        }
+        const bodyWidth = host.workspaceBodyEl.clientWidth || host.root.clientWidth || 1000;
+        return clampPreviewWidth(Math.round(bodyWidth * 0.34));
+    }
+
     function applyDrawerWidth(): void {
         if (!drawerEl) return;
-        if (persistedWidthPx !== null) {
-            const clamped = clampPreviewWidth(persistedWidthPx);
-            drawerEl.style.setProperty('--term-preview-width', `${clamped}px`);
-        } else {
-            drawerEl.style.removeProperty('--term-preview-width');
-        }
+        const widthPx = computeDrawerWidthPx();
+        drawerEl.style.setProperty('--term-preview-width', `${widthPx}px`);
     }
 
     loadPersistedWidth();
     applyDrawerWidth();
 
+    function registerSessionObjectUrl(sessionId: string | null, url: string): void {
+        if (!sessionId) return;
+        let urls = sessionObjectUrls.get(sessionId);
+        if (!urls) {
+            urls = new Set<string>();
+            sessionObjectUrls.set(sessionId, urls);
+        }
+        urls.add(url);
+    }
+
     function revokeActiveImageUrl(): void {
         if (activeImageObjectUrl) {
+            if (activeImageSessionId) {
+                sessionObjectUrls.get(activeImageSessionId)?.delete(activeImageObjectUrl);
+            }
             try {
                 URL.revokeObjectURL(activeImageObjectUrl);
             } catch {
                 // Ignore revoke errors
             }
             activeImageObjectUrl = null;
+            activeImageSessionId = null;
+        }
+    }
+
+    function revokeSessionObjectUrls(sessionId: string): void {
+        const urls = sessionObjectUrls.get(sessionId);
+        if (urls) {
+            for (const url of urls) {
+                try {
+                    URL.revokeObjectURL(url);
+                } catch {
+                    // Ignore revoke errors
+                }
+                if (activeImageObjectUrl === url) {
+                    activeImageObjectUrl = null;
+                    activeImageSessionId = null;
+                }
+            }
+            sessionObjectUrls.delete(sessionId);
+        }
+        if (activeImageSessionId === sessionId) {
+            revokeActiveImageUrl();
+        }
+    }
+
+    function setContentMode(mode: string | null): void {
+        if (!contentEl) return;
+        if (mode) {
+            contentEl.dataset.contentMode = mode;
+        } else {
+            delete contentEl.dataset.contentMode;
         }
     }
 
@@ -785,7 +975,9 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         detailSeq += 1;
         revokeActiveImageUrl();
         imageZoomActual = false;
+        currentDetailSessionId = null;
         setDetailHeader('', '');
+        setContentMode(null);
         if (contentEl) contentEl.replaceChildren();
         if (modeActionsEl) modeActionsEl.replaceChildren();
         setMetaItems([]);
@@ -800,18 +992,83 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         host.toggleBtn.disabled = host.isRemoteMode();
     }
 
-    function syncDrawerVisibility(forceResize: boolean): void {
+    function finishDrawerTransition(expectedGen: number): void {
+        if (expectedGen !== transitionGen) return;
+        window.clearTimeout(transitionTimer);
+        transitionTimer = 0;
+        const pinBottom = pendingTransitionPinBottom;
+        pendingTransitionPinBottom = false;
+        const shouldReset = pendingCloseReset && !drawerOpen;
+        pendingCloseReset = false;
+        if (shouldReset) {
+            resetDetailState();
+        }
+        host.onDrawerGeometryChange(true, pinBottom);
+        if (pinBottom) {
+            host.scrollFocusedToBottom();
+            requestAnimationFrame(() => {
+                host.scrollFocusedToBottom();
+            });
+        }
+    }
+
+    function scheduleDrawerTransitionCompletion(pinBottom: boolean): void {
+        transitionGen += 1;
+        const gen = transitionGen;
+        pendingTransitionPinBottom = pendingTransitionPinBottom || pinBottom;
+        window.clearTimeout(transitionTimer);
+        transitionTimer = window.setTimeout(() => {
+            finishDrawerTransition(gen);
+        }, DRAWER_TRANSITION_FALLBACK_MS);
+    }
+
+    if (drawerEl) {
+        drawerEl.addEventListener('transitionend', (ev: TransitionEvent) => {
+            if (ev.target !== drawerEl) return;
+            if (ev.propertyName !== 'width' && ev.propertyName !== 'flex-basis') return;
+            finishDrawerTransition(transitionGen);
+        });
+    }
+
+    function syncDrawerVisibility(
+        forceResize: boolean,
+        opts?: { pinBottom?: boolean; immediateCleanup?: boolean }
+    ): void {
         const visible = drawerOpen && host.hasSessions() && !host.isRemoteMode();
-        if (drawerEl) drawerEl.hidden = !visible;
-        if (resizerEl) resizerEl.hidden = !visible;
-        host.workspaceBodyEl.dataset.previewOpen = String(visible);
+        const pinBottom = Boolean(opts?.pinBottom);
         if (visible) {
+            pendingCloseReset = false;
             applyDrawerWidth();
-        } else {
+        } else if (opts?.immediateCleanup) {
+            pendingCloseReset = false;
             revokeActiveImageUrl();
         }
+        if (drawerEl) {
+            drawerEl.dataset.open = String(visible);
+            if (visible) {
+                drawerEl.removeAttribute('aria-hidden');
+                drawerEl.removeAttribute('inert');
+            } else {
+                drawerEl.setAttribute('aria-hidden', 'true');
+                drawerEl.setAttribute('inert', '');
+            }
+        }
+        if (resizerEl) {
+            resizerEl.dataset.open = String(visible);
+            resizerEl.tabIndex = visible ? 0 : -1;
+            if (visible) {
+                resizerEl.removeAttribute('aria-hidden');
+            } else {
+                resizerEl.setAttribute('aria-hidden', 'true');
+            }
+        }
+        host.workspaceBodyEl.dataset.previewOpen = String(visible);
         syncToggleButton();
-        host.onDrawerGeometryChange(forceResize);
+        host.onDrawerGeometryChange(forceResize, pinBottom);
+        if (pinBottom) {
+            host.scrollFocusedToBottom();
+        }
+        scheduleDrawerTransitionCompletion(pinBottom);
     }
 
     function setViewMode(next: 'browser' | 'detail'): void {
@@ -820,6 +1077,7 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         if (detailViewEl) detailViewEl.hidden = next !== 'detail';
         if (next === 'browser') {
             revokeActiveImageUrl();
+            setContentMode(null);
         }
     }
 
@@ -831,8 +1089,323 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         return 'file';
     }
 
-    function renderBrowserList(): void {
+    function getFocusedArtifacts(): SessionArtifactItem[] {
+        const sid = host.getFocusedSessionId();
+        if (!sid) return [];
+        return sessionArtifacts.get(sid) ?? [];
+    }
+
+    function syncArtifactsCountBadge(): void {
+        if (!artifactsCountEl) return;
+        const count = getFocusedArtifacts().length;
+        if (count > 0) {
+            artifactsCountEl.textContent = count > 99 ? '99+' : String(count);
+            artifactsCountEl.hidden = false;
+        } else {
+            artifactsCountEl.textContent = '';
+            artifactsCountEl.hidden = true;
+        }
+    }
+
+    function updateArtifactDimensions(sessionId: string | null, filePath: string, width: number, height: number): void {
+        if (!sessionId || width <= 0 || height <= 0) return;
+        const list = sessionArtifacts.get(sessionId);
+        if (!list || list.length === 0) return;
+        const normalized = normalizePosixPath(filePath);
+        let changed = false;
+        for (const item of list) {
+            if (item.path === filePath || item.id === normalized) {
+                if (item.width !== width || item.height !== height) {
+                    item.width = width;
+                    item.height = height;
+                    changed = true;
+                }
+                break;
+            }
+        }
+        if (changed && viewMode === 'browser' && browserTab === 'artifacts' && host.getFocusedSessionId() === sessionId) {
+            renderArtifactsList();
+        }
+    }
+
+    function upsertSessionArtifact(
+        sessionId: string,
+        entry: {
+            path: string;
+            baseCwd: string | null;
+            name?: string;
+            source: SessionArtifactSource;
+            size?: number;
+            width?: number;
+            height?: number;
+            previewBlob?: Blob;
+        }
+    ): void {
+        if (!sessionId || !entry.path.trim()) return;
+        const resolvedPath = resolveArtifactPath(entry.path, entry.baseCwd);
+        if (!resolvedPath) return;
+
+        const isClip = isClipboardImagePath(resolvedPath);
+        const effectiveSource: SessionArtifactSource = isClip ? 'pasted' : entry.source;
+        const id = resolvedPath;
+        const name = entry.name?.trim() || basenameOf(resolvedPath);
+        const kind = kindForPath(resolvedPath);
+
+        let list = sessionArtifacts.get(sessionId);
+        if (!list) {
+            list = [];
+            sessionArtifacts.set(sessionId, list);
+        }
+
+        const existingIdx = list.findIndex(item =>
+            item.id === id || (isClip && isClipboardImagePath(item.path) && item.name === name)
+        );
+        if (existingIdx >= 0) {
+            const existing = list[existingIdx];
+            if (existing.source === 'pasted' && entry.source === 'output') {
+                // Keep pasted artifact intact when PTY echoes its path back to terminal output.
+                return;
+            }
+            const merged: SessionArtifactItem = {
+                ...existing,
+                path: existing.source === 'pasted' ? existing.path : resolvedPath,
+                baseCwd: entry.baseCwd ?? existing.baseCwd,
+                name: name || existing.name,
+                kind,
+                source: existing.source === 'pasted' || effectiveSource === 'pasted' ? 'pasted' : 'output',
+                size: entry.size ?? existing.size,
+                width: entry.width ?? existing.width,
+                height: entry.height ?? existing.height,
+                previewBlob: entry.previewBlob ?? existing.previewBlob,
+                createdAt: Date.now(),
+            };
+            list.splice(existingIdx, 1);
+            list.unshift(merged);
+        } else {
+            list.unshift({
+                id,
+                path: resolvedPath,
+                baseCwd: entry.baseCwd,
+                name,
+                kind,
+                source: effectiveSource,
+                size: entry.size,
+                width: entry.width,
+                height: entry.height,
+                previewBlob: entry.previewBlob,
+                createdAt: Date.now(),
+            });
+            while (list.length > MAX_ARTIFACTS_PER_SESSION) {
+                const evicted = list.pop();
+                if (evicted) {
+                    evicted.previewBlob = undefined;
+                }
+            }
+        }
+
+        if (host.getFocusedSessionId() === sessionId) {
+            syncArtifactsCountBadge();
+            if (drawerOpen && viewMode === 'browser' && browserTab === 'artifacts') {
+                renderArtifactsList();
+            }
+        }
+    }
+
+    function insertPathToFocusedTerminal(filePath: string): void {
+        if (!filePath) return;
+        const escaped = shellEscapePath(filePath);
+        if (host.insertInputToFocused(`${escaped} `)) {
+            host.focusActiveTerminal();
+            host.scrollFocusedToBottom();
+            host.notify('已将路径插入终端');
+        } else {
+            host.notify('当前没有可输入的运行中终端会话', 'error');
+        }
+    }
+
+    function syncBrowserModeUi(): void {
+        if (browserViewEl) {
+            browserViewEl.dataset.browserTab = browserTab;
+        }
+        if (artifactsTabBtn) {
+            artifactsTabBtn.setAttribute('aria-pressed', String(browserTab === 'artifacts'));
+        }
+        if (workspaceTabBtn) {
+            workspaceTabBtn.setAttribute('aria-pressed', String(browserTab === 'workspace'));
+        }
+        if (workspaceBarEl) {
+            workspaceBarEl.hidden = browserTab !== 'workspace';
+        }
+        if (listEl) {
+            listEl.setAttribute('aria-label', browserTab === 'artifacts' ? '会话产物列表' : '目录文件列表');
+        }
+        syncArtifactsCountBadge();
+    }
+
+    function setBrowserTab(next: PreviewBrowserTab, opts?: { forceLoadWorkspace?: boolean }): void {
+        browserTab = next;
+        syncBrowserModeUi();
+        if (next === 'artifacts') {
+            renderArtifactsList();
+        } else {
+            const target = followSessionCwd
+                ? (host.getFocusedSessionCwd() || currentDir)
+                : (currentDir || host.getFocusedSessionCwd() || '');
+            if (opts?.forceLoadWorkspace || !dirEntries.length || !currentDir || (followSessionCwd && target && target !== currentDir)) {
+                void loadDirectory(target);
+            } else {
+                renderWorkspaceList();
+            }
+        }
+    }
+
+    function renderArtifactsList(): void {
         if (!listEl) return;
+        syncBrowserModeUi();
+        listEl.replaceChildren();
+
+        const focusedSessionId = host.getFocusedSessionId();
+        const focusedCwd = host.getFocusedSessionCwd();
+        const items = focusedSessionId ? (sessionArtifacts.get(focusedSessionId) ?? []) : [];
+
+        if (!items.length) {
+            const empty = document.createElement('div');
+            empty.className = 'term-preview-state term-preview-artifacts-empty';
+
+            const iconWrap = document.createElement('div');
+            iconWrap.className = 'term-preview-artifacts-empty-icon';
+            iconWrap.setAttribute('aria-hidden', 'true');
+            window.modelcatVisuals?.setIcon?.(iconWrap, 'image');
+
+            const hint = document.createElement('p');
+            hint.textContent = '粘贴截图（⌘V）或终端输出文件后，会显示在这里';
+
+            const browseBtn = document.createElement('button');
+            browseBtn.type = 'button';
+            browseBtn.className = 'quiet-button term-preview-switch-workspace-btn';
+            browseBtn.textContent = '浏览工作目录';
+            browseBtn.addEventListener('click', () => {
+                setBrowserTab('workspace', { forceLoadWorkspace: !dirEntries.length });
+            });
+
+            empty.append(iconWrap, hint, browseBtn);
+            listEl.append(empty);
+            return;
+        }
+
+        const frag = document.createDocumentFragment();
+        for (const item of items) {
+            const row = document.createElement('div');
+            row.className = 'term-preview-artifact-row';
+            row.setAttribute('role', 'listitem');
+            row.dataset.kind = item.kind;
+            row.dataset.source = item.source;
+            row.dataset.path = item.path;
+
+            const mainBtn = document.createElement('button');
+            mainBtn.type = 'button';
+            mainBtn.className = 'term-preview-artifact-main';
+            mainBtn.title = item.source === 'pasted' ? item.name : shortenHomeForDisplay(item.path);
+
+            const iconSpan = document.createElement('span');
+            iconSpan.className = 'term-preview-row-icon';
+            iconSpan.setAttribute('aria-hidden', 'true');
+            window.modelcatVisuals?.setIcon?.(iconSpan, iconNameForKind(item.kind));
+
+            const bodySpan = document.createElement('span');
+            bodySpan.className = 'term-preview-artifact-body';
+
+            const topSpan = document.createElement('span');
+            topSpan.className = 'term-preview-artifact-top';
+
+            const nameSpan = document.createElement('span');
+            nameSpan.className = 'term-preview-row-name';
+            nameSpan.textContent = item.name;
+
+            const sourceTag = document.createElement('span');
+            sourceTag.className = 'term-preview-source-tag';
+            sourceTag.dataset.source = item.source;
+            sourceTag.textContent = item.source === 'pasted' ? '粘贴截图' : '终端输出';
+
+            topSpan.append(nameSpan, sourceTag);
+
+            const subSpan = document.createElement('span');
+            subSpan.className = 'term-preview-artifact-sub';
+            if (item.source === 'pasted') {
+                if (item.width && item.height) {
+                    const dimSpan = document.createElement('span');
+                    dimSpan.textContent = `${item.width} × ${item.height}`;
+                    subSpan.append(dimSpan);
+                }
+                if (item.size && item.size > 0) {
+                    const sizeSpan = document.createElement('span');
+                    sizeSpan.textContent = formatFileSize(item.size);
+                    subSpan.append(sizeSpan);
+                }
+                if (subSpan.childElementCount === 0) {
+                    const fallbackSpan = document.createElement('span');
+                    fallbackSpan.textContent = '剪贴板图片';
+                    subSpan.append(fallbackSpan);
+                }
+            } else {
+                const locText = formatArtifactLocation(item, focusedCwd);
+                if (locText) {
+                    const locSpan = document.createElement('span');
+                    locSpan.className = 'term-preview-artifact-sub-text';
+                    locSpan.textContent = locText;
+                    subSpan.append(locSpan);
+                }
+                if (item.size && item.size > 0) {
+                    const sizeSpan = document.createElement('span');
+                    sizeSpan.textContent = formatFileSize(item.size);
+                    subSpan.append(sizeSpan);
+                }
+            }
+
+            bodySpan.append(topSpan, subSpan);
+            mainBtn.append(iconSpan, bodySpan);
+            mainBtn.addEventListener('click', () => {
+                detailReturnTab = 'artifacts';
+                if (item.source === 'pasted' && item.previewBlob) {
+                    showLocalImagePreview(
+                        {
+                            path: item.path,
+                            name: item.name,
+                            size: item.size ?? item.previewBlob.size,
+                            mime: item.previewBlob.type || 'image/png',
+                        },
+                        item.previewBlob,
+                        { sessionId: focusedSessionId, pinBottom: false }
+                    );
+                } else {
+                    void loadFilePreview(item.path, item.baseCwd, {
+                        sessionId: focusedSessionId,
+                        returnTab: 'artifacts',
+                        recordArtifact: false,
+                    });
+                }
+            });
+
+            const quickInsertBtn = document.createElement('button');
+            quickInsertBtn.type = 'button';
+            quickInsertBtn.className = 'quiet-button term-preview-row-insert';
+            quickInsertBtn.textContent = '插入路径';
+            quickInsertBtn.title = '将路径插入当前终端';
+            quickInsertBtn.addEventListener('click', ev => {
+                ev.stopPropagation();
+                insertPathToFocusedTerminal(item.path);
+            });
+
+            row.append(mainBtn, quickInsertBtn);
+            frag.append(row);
+        }
+        listEl.append(frag);
+    }
+
+    function renderWorkspaceList(): void {
+        if (!listEl) return;
+        syncBrowserModeUi();
+        if (browserTab !== 'workspace') return;
         if (dirEl) {
             dirEl.textContent = currentDir || '—';
             dirEl.title = currentDir || '';
@@ -927,12 +1500,24 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
                     followSessionCwd = false;
                     void loadDirectory(entry.path);
                 } else {
-                    void loadFilePreview(entry.path);
+                    void loadFilePreview(entry.path, currentDir, {
+                        sessionId: host.getFocusedSessionId(),
+                        returnTab: 'workspace',
+                        recordArtifact: false,
+                    });
                 }
             });
             frag.append(item);
         }
         listEl.append(frag);
+    }
+
+    function renderBrowserList(): void {
+        if (browserTab === 'artifacts') {
+            renderArtifactsList();
+        } else {
+            renderWorkspaceList();
+        }
     }
 
     async function loadDirectory(targetDir: string): Promise<void> {
@@ -945,7 +1530,7 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         const seq = ++browserSeq;
         browserLoading = true;
         browserError = '';
-        renderBrowserList();
+        if (browserTab === 'workspace') renderWorkspaceList();
 
         const qs = new URLSearchParams();
         if (targetDir.trim()) qs.set('dir', targetDir.trim());
@@ -963,12 +1548,12 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
             dirEntries = Array.isArray(res.entries) ? res.entries : [];
             browserLoading = false;
             browserError = '';
-            renderBrowserList();
+            if (browserTab === 'workspace') renderWorkspaceList();
         } catch (err: unknown) {
             if (seq !== browserSeq || isAbortError(err)) return;
             browserLoading = false;
             browserError = errorMessageOf(err);
-            renderBrowserList();
+            if (browserTab === 'workspace') renderWorkspaceList();
         }
     }
 
@@ -977,7 +1562,10 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         currentFileName = fileName || basenameOf(filePath);
         if (filenameEl) {
             filenameEl.textContent = currentFileName;
-            filenameEl.title = filePath;
+            filenameEl.title = isClipboardImagePath(filePath) ? currentFileName : filePath;
+        }
+        if (backBtn) {
+            backBtn.title = detailReturnTab === 'artifacts' ? '返回会话产物' : '返回工作目录';
         }
         if (insertBtn) insertBtn.disabled = !filePath;
         if (copyBtn) copyBtn.disabled = !filePath;
@@ -1000,22 +1588,27 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         filePath: string,
         fileName: string,
         size: number,
-        blob: Blob
+        blob: Blob,
+        sessionId: string | null = currentDetailSessionId
     ): void {
         if (!contentEl || !modeActionsEl || !subbarEl) return;
         revokeActiveImageUrl();
         const objUrl = URL.createObjectURL(blob);
         activeImageObjectUrl = objUrl;
+        activeImageSessionId = sessionId;
+        registerSessionObjectUrl(sessionId, objUrl);
         imageZoomActual = false;
 
         setDetailHeader(filePath, fileName);
         modeActionsEl.replaceChildren();
+        setContentMode('image-fit');
 
         const zoomBtn = document.createElement('button');
         zoomBtn.type = 'button';
         zoomBtn.className = 'quiet-button term-preview-mode-btn';
         zoomBtn.textContent = '原尺寸';
-        zoomBtn.title = '切换原尺寸与适配显示';
+        zoomBtn.title = '切换为原尺寸';
+        zoomBtn.setAttribute('aria-pressed', 'false');
         modeActionsEl.append(zoomBtn);
 
         const canvas = document.createElement('div');
@@ -1030,7 +1623,9 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
 
         const updateZoomUi = (): void => {
             canvas.dataset.zoom = imageZoomActual ? 'actual' : 'fit';
-            zoomBtn.textContent = imageZoomActual ? '适配' : '原尺寸';
+            setContentMode(imageZoomActual ? 'image-actual' : 'image-fit');
+            zoomBtn.textContent = imageZoomActual ? '适应窗口' : '原尺寸';
+            zoomBtn.title = imageZoomActual ? '切换为适应窗口' : '切换为原尺寸';
             zoomBtn.setAttribute('aria-pressed', String(imageZoomActual));
         };
         const toggleZoom = (): void => {
@@ -1038,17 +1633,28 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
             updateZoomUi();
         };
 
+        const markLoaded = (): void => {
+            requestAnimationFrame(() => {
+                img.classList.add('is-loaded');
+            });
+        };
+
         zoomBtn.addEventListener('click', toggleZoom);
         img.addEventListener('click', toggleZoom);
         img.addEventListener('load', () => {
+            markLoaded();
             const w = img.naturalWidth;
             const h = img.naturalHeight;
             const metaItems: string[] = [];
-            if (w > 0 && h > 0) metaItems.push(`${w} × ${h}`);
+            if (w > 0 && h > 0) {
+                metaItems.push(`${w} × ${h}`);
+                updateArtifactDimensions(sessionId, filePath, w, h);
+            }
             if (size > 0) metaItems.push(formatFileSize(size));
             setMetaItems(metaItems);
         });
         img.addEventListener('error', () => {
+            img.classList.add('is-loaded');
             setMetaItems(size > 0 ? [formatFileSize(size)] : []);
         });
 
@@ -1056,11 +1662,15 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         subbarEl.hidden = false;
         canvas.append(img);
         contentEl.replaceChildren(canvas);
+        if (img.complete && img.naturalWidth > 0) {
+            markLoaded();
+        }
     }
 
     function renderMarkdownPreview(data: TerminalFileJsonResponse): void {
         if (!contentEl || !modeActionsEl || !subbarEl) return;
         markdownRawMode = false;
+        setContentMode(null);
         setDetailHeader(data.path, data.name);
         modeActionsEl.replaceChildren();
 
@@ -1095,7 +1705,11 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
                 article.className = 'term-preview-markdown';
                 article.append(
                     renderSafeMarkdown(data.content ?? '', relPath => {
-                        void loadFilePreview(relPath, baseDir);
+                        void loadFilePreview(relPath, baseDir, {
+                            sessionId: currentDetailSessionId ?? host.getFocusedSessionId(),
+                            returnTab: detailReturnTab,
+                            recordArtifact: false,
+                        });
                     })
                 );
                 contentEl.append(article);
@@ -1113,6 +1727,7 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
 
     function renderTextPreview(data: TerminalFileJsonResponse): void {
         if (!contentEl || !modeActionsEl || !subbarEl) return;
+        setContentMode(null);
         setDetailHeader(data.path, data.name);
         modeActionsEl.replaceChildren();
 
@@ -1156,6 +1771,7 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
 
     function renderBinaryPreview(data: TerminalFileJsonResponse): void {
         if (!contentEl || !modeActionsEl || !subbarEl) return;
+        setContentMode(null);
         setDetailHeader(data.path, data.name);
         modeActionsEl.replaceChildren();
         setMetaItems(['二进制文件', formatFileSize(data.size)]);
@@ -1197,9 +1813,26 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         contentEl.replaceChildren(card);
     }
 
-    async function loadFilePreview(rawPath: string, baseCwd?: string | null): Promise<void> {
+    async function loadFilePreview(
+        rawPath: string,
+        baseCwd?: string | null,
+        opts?: OpenFilePreviewOptions
+    ): Promise<void> {
         const api = host.getApi();
         if (!api || host.isRemoteMode()) return;
+
+        const sessionId = opts?.sessionId ?? host.getFocusedSessionId();
+        const isClip = isClipboardImagePath(rawPath);
+        detailReturnTab = isClip ? 'artifacts' : (opts?.returnTab ?? 'artifacts');
+        currentDetailSessionId = sessionId;
+
+        if (opts?.recordArtifact !== false && sessionId && detailReturnTab === 'artifacts') {
+            upsertSessionArtifact(sessionId, {
+                path: rawPath,
+                baseCwd: baseCwd ?? host.getFocusedSessionCwd(),
+                source: isClip ? 'pasted' : 'output',
+            });
+        }
 
         if (!drawerOpen) {
             drawerOpen = true;
@@ -1212,6 +1845,7 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         detailAbort = controller;
         const seq = ++detailSeq;
 
+        setContentMode(null);
         setDetailHeader(rawPath, basenameOf(rawPath));
         if (modeActionsEl) modeActionsEl.replaceChildren();
         if (subbarEl) subbarEl.hidden = true;
@@ -1264,7 +1898,10 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
             if (seq !== detailSeq) return;
 
             if (payload.mode === 'image') {
-                renderImagePreview(payload.path, payload.name, payload.size, payload.blob);
+                if (isClipboardImagePath(payload.path)) {
+                    detailReturnTab = 'artifacts';
+                }
+                renderImagePreview(payload.path, payload.name, payload.size, payload.blob, sessionId);
             } else if (payload.data.kind === 'markdown') {
                 renderMarkdownPreview(payload.data);
             } else if (payload.data.kind === 'text') {
@@ -1293,23 +1930,12 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
     function returnToBrowser(): void {
         detailAbort?.abort();
         setViewMode('browser');
-        const target = currentDir || host.getFocusedSessionCwd() || '';
-        if (!dirEntries.length || !currentDir) {
-            void loadDirectory(target);
-        } else {
-            renderBrowserList();
-        }
+        setBrowserTab(detailReturnTab);
     }
 
     function insertCurrentPath(): void {
         if (!currentFilePath) return;
-        const escaped = shellEscapePath(currentFilePath);
-        if (host.insertInputToFocused(`${escaped} `)) {
-            host.focusActiveTerminal();
-            host.notify('已将路径插入终端');
-        } else {
-            host.notify('当前没有可输入的运行中终端会话', 'error');
-        }
+        insertPathToFocusedTerminal(currentFilePath);
     }
 
     async function copyCurrentPath(): Promise<void> {
@@ -1337,11 +1963,18 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
             syncDrawerVisibility(true);
         }
         if (viewMode === 'browser') {
-            const target = followSessionCwd
-                ? (host.getFocusedSessionCwd() || currentDir)
-                : (currentDir || host.getFocusedSessionCwd() || '');
-            if (!wasOpen || opts?.forceRefresh || target !== currentDir || !dirEntries.length) {
-                void loadDirectory(target);
+            syncBrowserModeUi();
+            if (browserTab === 'artifacts') {
+                renderArtifactsList();
+            } else {
+                const target = followSessionCwd
+                    ? (host.getFocusedSessionCwd() || currentDir)
+                    : (currentDir || host.getFocusedSessionCwd() || '');
+                if (!wasOpen || opts?.forceRefresh || target !== currentDir || !dirEntries.length) {
+                    void loadDirectory(target);
+                } else {
+                    renderWorkspaceList();
+                }
             }
         }
     }
@@ -1350,7 +1983,8 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         if (!drawerOpen) return;
         drawerOpen = false;
         browserAbort?.abort();
-        resetDetailState();
+        detailAbort?.abort();
+        pendingCloseReset = true;
         syncDrawerVisibility(true);
         if (restoreFocus) {
             host.focusActiveTerminal();
@@ -1385,19 +2019,34 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         host.focusActiveTerminal();
     }
 
-    function showLocalImagePreview(saved: TerminalClipboardImageResponse, blob: Blob): void {
+    function showLocalImagePreview(
+        saved: TerminalClipboardImageResponse,
+        blob: Blob,
+        opts?: { sessionId?: string | null; pinBottom?: boolean }
+    ): void {
         detailAbort?.abort();
         detailSeq += 1;
+        detailReturnTab = 'artifacts';
+        const sessionId = opts?.sessionId ?? host.getFocusedSessionId();
+        currentDetailSessionId = sessionId;
+        const pinBottom = Boolean(opts?.pinBottom);
+
         if (!drawerOpen) {
             drawerOpen = true;
-            syncDrawerVisibility(true);
+            syncDrawerVisibility(true, { pinBottom });
+        } else if (pinBottom) {
+            host.scrollFocusedToBottom();
+            requestAnimationFrame(() => {
+                host.scrollFocusedToBottom();
+            });
         }
         setViewMode('detail');
         renderImagePreview(
             saved.path,
             saved.name || basenameOf(saved.path),
             Number.isFinite(saved.size) && saved.size > 0 ? saved.size : blob.size,
-            blob
+            blob,
+            sessionId
         );
     }
 
@@ -1416,6 +2065,8 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
             return;
         }
         uploadingImage = true;
+        const targetSessionId = host.getFocusedSessionId();
+        const targetSessionCwd = host.getFocusedSessionCwd();
         refocusTerminalIfAppropriate();
         try {
             const rawMime = (file.type || '').trim().toLowerCase();
@@ -1425,14 +2076,29 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
             const saved = await api<TerminalClipboardImageResponse>('/api/terminal/clipboard-image', uploadBody);
             if (saved.path) {
                 const escaped = shellEscapePath(saved.path);
+                const finalSize = Number.isFinite(saved.size) && saved.size > 0 ? saved.size : file.size;
+                if (targetSessionId) {
+                    upsertSessionArtifact(targetSessionId, {
+                        path: saved.path,
+                        baseCwd: targetSessionCwd,
+                        name: saved.name || basenameOf(saved.path),
+                        source: 'pasted',
+                        size: finalSize,
+                        previewBlob: file,
+                    });
+                }
                 host.insertInputToFocused(`${escaped} `);
+                host.scrollFocusedToBottom();
                 refocusTerminalIfAppropriate();
                 host.notify('已保存截图并填入路径');
-                showLocalImagePreview(saved, file);
+                showLocalImagePreview(saved, file, { sessionId: targetSessionId, pinBottom: true });
+                host.scrollFocusedToBottom();
                 refocusTerminalIfAppropriate();
                 requestAnimationFrame(() => {
+                    host.scrollFocusedToBottom();
                     refocusTerminalIfAppropriate();
                     requestAnimationFrame(() => {
+                        host.scrollFocusedToBottom();
                         refocusTerminalIfAppropriate();
                     });
                 });
@@ -1453,6 +2119,13 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
     insertBtn?.addEventListener('click', () => insertCurrentPath());
     copyBtn?.addEventListener('click', () => void copyCurrentPath());
 
+    artifactsTabBtn?.addEventListener('click', () => {
+        setBrowserTab('artifacts');
+    });
+    workspaceTabBtn?.addEventListener('click', () => {
+        setBrowserTab('workspace');
+    });
+
     upBtn?.addEventListener('click', () => {
         if (!parentDir) return;
         followSessionCwd = false;
@@ -1470,15 +2143,23 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
     });
     filterAllBtn?.addEventListener('click', () => {
         filterMode = 'all';
-        renderBrowserList();
+        renderWorkspaceList();
     });
     filterImagesBtn?.addEventListener('click', () => {
         filterMode = 'images';
-        renderBrowserList();
+        renderWorkspaceList();
     });
     searchInput?.addEventListener('input', () => {
-        renderBrowserList();
+        renderWorkspaceList();
     });
+
+    window.addEventListener('resize', () => {
+        if (drawerOpen) {
+            applyDrawerWidth();
+        }
+    });
+
+    syncBrowserModeUi();
 
     // --- Drawer Resizer Drag + Keyboard ---
     if (resizerEl && drawerEl) {
@@ -1636,11 +2317,48 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
         open: openDrawer,
         close: closeDrawer,
         toggle: toggleDrawer,
-        openFilePath: (rawPath: string, baseCwd?: string | null) => loadFilePreview(rawPath, baseCwd),
-        onFocusedSessionChanged(cwd: string | null): void {
-            if (!drawerOpen || !followSessionCwd || viewMode !== 'browser') return;
-            if (cwd && cwd !== currentDir) {
+        openFilePath: (rawPath: string, baseCwd?: string | null, opts?: OpenFilePreviewOptions) =>
+            loadFilePreview(rawPath, baseCwd, opts),
+        onFocusedSessionChanged(_sessionId: string | null, cwd: string | null): void {
+            syncArtifactsCountBadge();
+            if (!drawerOpen || viewMode !== 'browser') return;
+            if (browserTab === 'artifacts') {
+                renderArtifactsList();
+                return;
+            }
+            if (followSessionCwd && cwd && cwd !== currentDir) {
                 void loadDirectory(cwd);
+            }
+        },
+        onSessionClosed(sessionId: string): void {
+            const viewingClosedSession = currentDetailSessionId === sessionId && viewMode === 'detail';
+            revokeSessionObjectUrls(sessionId);
+            const list = sessionArtifacts.get(sessionId);
+            if (list) {
+                for (const item of list) {
+                    item.previewBlob = undefined;
+                }
+                sessionArtifacts.delete(sessionId);
+            }
+            if (viewingClosedSession) {
+                resetDetailState();
+            }
+            syncArtifactsCountBadge();
+            if (drawerOpen && viewMode === 'browser' && browserTab === 'artifacts') {
+                renderArtifactsList();
+            }
+        },
+        recordTerminalOutputLine(sessionId: string, strippedLine: string, cwd: string | null): void {
+            if (!sessionId || !strippedLine) return;
+            const found = detectTerminalFilePaths(strippedLine);
+            if (!found.length) return;
+            for (const match of found) {
+                if (isNoisyOutputArtifactPath(match.path)) continue;
+                upsertSessionArtifact(sessionId, {
+                    path: match.path,
+                    baseCwd: cwd,
+                    source: 'output',
+                });
             }
         },
         syncRemoteMode(isRemote: boolean): void {
@@ -1649,19 +2367,23 @@ export function createTerminalPreviewController(host: TerminalPreviewHost): Term
                 browserAbort?.abort();
                 resetDetailState();
             }
-            syncDrawerVisibility(false);
+            syncDrawerVisibility(false, { immediateCleanup: true });
         },
         syncHasSessions(hasSessions: boolean): void {
             if (!hasSessions) {
                 browserAbort?.abort();
                 resetDetailState();
             }
-            syncDrawerVisibility(false);
-            if (hasSessions && drawerOpen && !host.isRemoteMode() && viewMode === 'browser' && !dirEntries.length) {
-                const target = followSessionCwd
-                    ? (host.getFocusedSessionCwd() || currentDir)
-                    : (currentDir || host.getFocusedSessionCwd() || '');
-                void loadDirectory(target);
+            syncDrawerVisibility(false, { immediateCleanup: !hasSessions });
+            if (hasSessions && drawerOpen && !host.isRemoteMode() && viewMode === 'browser') {
+                if (browserTab === 'artifacts') {
+                    renderArtifactsList();
+                } else if (!dirEntries.length) {
+                    const target = followSessionCwd
+                        ? (host.getFocusedSessionCwd() || currentDir)
+                        : (currentDir || host.getFocusedSessionCwd() || '');
+                    void loadDirectory(target);
+                }
             }
         },
         onWorkspaceHide(): void {

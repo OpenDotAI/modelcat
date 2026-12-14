@@ -3631,12 +3631,14 @@ fn resolve_launcher_target(
                 force_pin_claude_helpers: false,
             };
         };
-        if let Some((scope, bare)) =
-            connections::resolve_launcher_auto_target(raw, expected_wire)
+        // Explicit route scopes (`my/*`, `cat/*`, `cat/<slug>/*`, `cat/<slug>/my/*`, `pin/*`)
+        // MUST NEVER be downgraded to `/r/auto`, even if a caller passes `cross_pool_auto = true`.
+        if let Some((scope, locked_bare)) =
+            connections::resolve_launcher_scope_and_model(raw, expected_wire)
         {
-            if connections::is_readable_alias_prefix(&bare)
-                || connections::is_model_id(&bare)
-                || bare.starts_with("pool/")
+            if connections::is_readable_alias_prefix(&locked_bare)
+                || connections::is_model_id(&locked_bare)
+                || locked_bare.starts_with("pool/")
             {
                 return crate::embedded_terminal::LaunchTargetOverride {
                     base_url: base_url.to_owned(),
@@ -3645,32 +3647,20 @@ fn resolve_launcher_target(
                     force_pin_claude_helpers: true,
                 };
             }
-            // When 2+ paid CAT connections compete for the same model at potentially different
-            // rates, `CatSlug(slug)` selects a specific billing account — preserve its locked
-            // scope so `/r/auto` never silently bills a different paid connection/rate.
-            if matches!(scope, connections::RouteScope::CatSlug(_)) {
-                let locked_bare = connections::resolve_launcher_scope_and_model(raw, expected_wire)
-                    .map(|(_, b)| b)
-                    .unwrap_or(bare);
+            if !matches!(scope, connections::RouteScope::Auto) {
                 let clean_base = base_url.trim_end_matches('/');
                 return crate::embedded_terminal::LaunchTargetOverride {
                     base_url: format!("{clean_base}{}", scope.path_prefix()),
                     model: Some(locked_bare),
                     auto_split_scope: false,
-                    force_pin_claude_helpers: false,
+                    force_pin_claude_helpers: true,
                 };
             }
-            let pin_helpers = matches!(
-                scope,
-                connections::RouteScope::My
-                    | connections::RouteScope::CatSlugMy(_)
-                    | connections::RouteScope::Pin(_)
-            );
             return crate::embedded_terminal::LaunchTargetOverride {
                 base_url: crate::agy_launcher::apply_auto_route_scope_url(base_url),
-                model: Some(bare),
+                model: Some(locked_bare),
                 auto_split_scope: false,
-                force_pin_claude_helpers: pin_helpers,
+                force_pin_claude_helpers: false,
             };
         }
         if connections::is_model_id(raw)
@@ -3685,15 +3675,10 @@ fn resolve_launcher_target(
                 force_pin_claude_helpers: false,
             };
         }
-        let is_paid_cat = raw.starts_with("cat/")
-            && !raw
-                .strip_prefix("cat/")
-                .and_then(|rest| rest.split_once('/'))
-                .is_some_and(|(_, tail)| tail.starts_with("my/"));
-        // If an explicit paid `cat/...` alias did not resolve to any currently saved connection
-        // (for example, a disambiguated paid account `cat/alpha/g` was deleted before restart),
-        // fail closed on its locked scope instead of rewriting to `/r/auto` and billing another account.
-        if is_paid_cat {
+        // If an explicit `my/...`, `cat/...`, or `pin/...` alias did not resolve to any currently
+        // saved connection (for example, a source was deleted before restart), fail closed on its
+        // locked scope instead of rewriting to `/r/auto` and hijacking or billing another pool.
+        if connections::is_readable_alias_prefix(raw) {
             return crate::embedded_terminal::LaunchTargetOverride {
                 base_url: base_url.to_owned(),
                 model: normalized,
@@ -3776,6 +3761,7 @@ async fn launcher_agy_preview(
         target.model.as_deref(),
         &req.extra_args,
         target.auto_split_scope,
+        req.skip_permissions,
     ) {
         Ok(plan) => ([("cache-control", "no-store")], Json(plan)).into_response(),
         Err(err) => error(err),
@@ -3802,6 +3788,7 @@ async fn launcher_agy_launch(
         target.model.as_deref(),
         &req.extra_args,
         target.auto_split_scope,
+        req.skip_permissions,
     ) {
         Ok(plan) => plan,
         Err(err) => return error(err),
@@ -3849,6 +3836,7 @@ async fn launcher_codex_preview(
         target.model.as_deref(),
         &req.extra_args,
         target.auto_split_scope,
+        req.skip_permissions,
     ) {
         Ok(plan) => ([("cache-control", "no-store")], Json(plan)).into_response(),
         Err(err) => error(err),
@@ -3875,6 +3863,7 @@ async fn launcher_codex_launch(
         target.model.as_deref(),
         &req.extra_args,
         target.auto_split_scope,
+        req.skip_permissions,
     ) {
         Ok(plan) => plan,
         Err(err) => return error(err),
@@ -3923,6 +3912,7 @@ async fn launcher_claude_preview(
         &req.extra_args,
         target.auto_split_scope,
         target.force_pin_claude_helpers,
+        req.skip_permissions,
     ) {
         Ok(plan) => ([("cache-control", "no-store")], Json(plan)).into_response(),
         Err(err) => error(err),
@@ -3950,6 +3940,7 @@ async fn launcher_claude_launch(
         &req.extra_args,
         target.auto_split_scope,
         target.force_pin_claude_helpers,
+        req.skip_permissions,
     ) {
         Ok(plan) => plan,
         Err(err) => return error(err),
@@ -4354,6 +4345,8 @@ struct CreateTerminalInput {
     cross_pool_auto: Option<bool>,
     #[serde(default)]
     pinned_canonical_id: Option<String>,
+    #[serde(default)]
+    skip_permissions: Option<bool>,
 }
 
 async fn terminal_sessions_create(
@@ -4478,6 +4471,7 @@ async fn terminal_sessions_create(
         cross_pool_auto: effective_cross_pool_auto,
         pinned_canonical_id,
         launch_override,
+        skip_permissions: input.skip_permissions.unwrap_or(false),
         extra_args: input.extra_args,
         cols: input.cols.unwrap_or(DEFAULT_COLS),
         rows: input.rows.unwrap_or(DEFAULT_ROWS),
@@ -6628,6 +6622,7 @@ mod compatibility_tests {
                             terminal: None,
                             extra_args: vec!["--search".into()],
                             cross_pool_auto: None,
+                            skip_permissions: false,
                         }),
                     )
                     .await;
@@ -6680,6 +6675,7 @@ mod compatibility_tests {
                             terminal: None,
                             extra_args: vec!["--print".into()],
                             cross_pool_auto: None,
+                            skip_permissions: false,
                         }),
                     )
                     .await;
@@ -6723,6 +6719,118 @@ mod compatibility_tests {
                     assert!(plan
                         .shell_command
                         .contains("claude --model 'claude-sonnet-4-5' '--print'"));
+                });
+        });
+    }
+
+    #[test]
+    fn launcher_preview_routes_reflect_skip_permissions_across_all_three_tools() {
+        crate::testenv::with_temp_data_dir("launcher-preview-skip-perms", || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let app = App::open_for_mode(false).await.unwrap();
+                    let project_dir = app.data_dir_path().join("proj");
+                    std::fs::create_dir_all(&project_dir).unwrap();
+                    let mut headers = HeaderMap::new();
+                    headers.insert(
+                        axum::http::header::HOST,
+                        axum::http::HeaderValue::from_static("127.0.0.1:19701"),
+                    );
+
+                    // Antigravity: OFF vs ON
+                    let agy_off_resp = launcher_agy_preview(
+                        State(app.clone()),
+                        headers.clone(),
+                        Json(crate::agy_launcher::AgyLaunchRequest {
+                            project_dir: project_dir.display().to_string(),
+                            model: Some("gemini-2.5-pro".into()),
+                            terminal: None,
+                            extra_args: vec![],
+                            cross_pool_auto: None,
+                            skip_permissions: false,
+                        }),
+                    )
+                    .await;
+                    assert_eq!(agy_off_resp.status(), StatusCode::OK);
+                    let agy_off: crate::agy_launcher::AgyLaunchPlan = serde_json::from_slice(
+                        &axum::body::to_bytes(agy_off_resp.into_body(), 8192).await.unwrap(),
+                    )
+                    .unwrap();
+                    assert!(!agy_off.argv.iter().any(|a| a == "--dangerously-skip-permissions"));
+                    assert!(!agy_off.display_command.contains("--dangerously-skip-permissions"));
+
+                    let agy_on_resp = launcher_agy_preview(
+                        State(app.clone()),
+                        headers.clone(),
+                        Json(crate::agy_launcher::AgyLaunchRequest {
+                            project_dir: project_dir.display().to_string(),
+                            model: Some("gemini-2.5-pro".into()),
+                            terminal: None,
+                            extra_args: vec![],
+                            cross_pool_auto: None,
+                            skip_permissions: true,
+                        }),
+                    )
+                    .await;
+                    assert_eq!(agy_on_resp.status(), StatusCode::OK);
+                    let agy_on: crate::agy_launcher::AgyLaunchPlan = serde_json::from_slice(
+                        &axum::body::to_bytes(agy_on_resp.into_body(), 8192).await.unwrap(),
+                    )
+                    .unwrap();
+                    assert!(agy_on.argv.iter().any(|a| a == "--dangerously-skip-permissions"));
+                    assert!(agy_on.display_command.contains("--dangerously-skip-permissions"));
+
+                    // Codex: OFF vs ON
+                    let codex_on_resp = launcher_codex_preview(
+                        State(app.clone()),
+                        headers.clone(),
+                        Json(crate::agy_launcher::AgyLaunchRequest {
+                            project_dir: project_dir.display().to_string(),
+                            model: Some("gpt-5.4".into()),
+                            terminal: None,
+                            extra_args: vec![],
+                            cross_pool_auto: None,
+                            skip_permissions: true,
+                        }),
+                    )
+                    .await;
+                    assert_eq!(codex_on_resp.status(), StatusCode::OK);
+                    let codex_on: crate::agy_launcher::AgyLaunchPlan = serde_json::from_slice(
+                        &axum::body::to_bytes(codex_on_resp.into_body(), 8192).await.unwrap(),
+                    )
+                    .unwrap();
+                    assert!(codex_on
+                        .argv
+                        .iter()
+                        .any(|a| a == "--dangerously-bypass-approvals-and-sandbox"));
+                    assert!(codex_on
+                        .display_command
+                        .contains("--dangerously-bypass-approvals-and-sandbox"));
+
+                    // Claude Code: ON
+                    let claude_on_resp = launcher_claude_preview(
+                        State(app.clone()),
+                        headers,
+                        Json(crate::agy_launcher::AgyLaunchRequest {
+                            project_dir: project_dir.display().to_string(),
+                            model: Some("claude-sonnet-4-5".into()),
+                            terminal: None,
+                            extra_args: vec![],
+                            cross_pool_auto: None,
+                            skip_permissions: true,
+                        }),
+                    )
+                    .await;
+                    assert_eq!(claude_on_resp.status(), StatusCode::OK);
+                    let claude_on: crate::agy_launcher::AgyLaunchPlan = serde_json::from_slice(
+                        &axum::body::to_bytes(claude_on_resp.into_body(), 8192).await.unwrap(),
+                    )
+                    .unwrap();
+                    assert!(claude_on.argv.iter().any(|a| a == "--dangerously-skip-permissions"));
+                    assert!(claude_on.display_command.contains("--dangerously-skip-permissions"));
                 });
         });
     }
@@ -10041,5 +10149,311 @@ mod terminal_proxy_policy_tests {
         assert!(dir.join("unrelated.txt").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_launcher_target_preserves_explicit_scopes_and_prevents_local_nova_hijack() {
+        use axum::{
+            body::{to_bytes, Body},
+            http::{Request, StatusCode, Uri},
+            routing::post,
+            Router,
+        };
+        use std::sync::Mutex;
+        use tower::ServiceExt;
+
+        crate::testenv::with_temp_data_dir("explicit-scope-no-nova-hijack", || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let nova_hits: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+                let cat_hits: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+                let nova_srv = Arc::clone(&nova_hits);
+                let cat_srv = Arc::clone(&cat_hits);
+
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let mock = Router::new().fallback(post(move |uri: Uri, body: axum::body::Bytes| {
+                    let nova_hits = Arc::clone(&nova_srv);
+                    let cat_hits = Arc::clone(&cat_srv);
+                    async move {
+                        let path = uri.path().to_owned();
+                        if path.starts_with("/v1internal") {
+                            let parsed: serde_json::Value =
+                                serde_json::from_slice(&body).unwrap_or_default();
+                            nova_hits.lock().unwrap().push(
+                                parsed["model"].as_str().unwrap_or_default().to_owned(),
+                            );
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                [("content-type", "application/json")],
+                                r#"{"error":{"code":400,"message":"User location is not supported"}}"#,
+                            )
+                                .into_response();
+                        }
+                        cat_hits.lock().unwrap().push(path);
+                        (
+                            StatusCode::OK,
+                            [("content-type", "text/event-stream")],
+                            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"cat-my-neon-ok\"}]}}]}\n\n",
+                        )
+                            .into_response()
+                    }
+                }));
+                let server =
+                    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+                let app = App::open_for_mode(false).await.unwrap();
+                app.set_antigravity_endpoints(Some(crate::state::AntigravityEndpoints {
+                    authorize_url: format!("http://{addr}/auth"),
+                    token_url: format!("http://{addr}/token"),
+                    control_base: format!("http://{addr}/v1internal"),
+                    inference_base: format!("http://{addr}/v1internal"),
+                }))
+                .await;
+
+                let now_ts = chrono::Utc::now().timestamp();
+                let nova_conn: connections::Connection = serde_json::from_value(json!({
+                    "id": "acct-nova",
+                    "label": "nova",
+                    "base": format!("http://{addr}/v1internal"),
+                    "protocol": "antigravity",
+                    "models": ["gemini-4-neon-medium", "gemini-4-neon-high"],
+                    "key": "nova-access",
+                    "antigravity": {
+                        "refresh_token": "rt-nova",
+                        "expires_at": now_ts + 3600,
+                        "email": "nova@example.com",
+                        "project": "proj-nova",
+                        "project_resolved_at": now_ts,
+                        "models_cached_at": now_ts
+                    },
+                    "network_policy": {
+                        "mode": "direct",
+                        "strict_egress_lock": true
+                    },
+                    "enabled": true
+                }))
+                .unwrap();
+                let cat_single: connections::Connection = serde_json::from_value(json!({
+                    "id": "acct-cat-main",
+                    "label": "CAT Alpha",
+                    "base": format!("http://{addr}"),
+                    "protocol": "cat_platform",
+                    "cat_key_mode": "override",
+                    "key": "",
+                    "models": [],
+                    "cat_models": [
+                        {
+                            "route_id": "self-neon",
+                            "model": "gemini-4-neon",
+                            "invoke_model": "my/gemini-4-neon",
+                            "wire": "gemini",
+                            "source": "self_free",
+                            "online": true,
+                            "available": true
+                        },
+                        {
+                            "route_id": "paid-neon",
+                            "model": "gemini-4-neon",
+                            "invoke_model": "gemini-4-neon",
+                            "wire": "gemini",
+                            "source": "market_paid",
+                            "online": true,
+                            "available": true
+                        }
+                    ],
+                    "enabled": true
+                }))
+                .unwrap();
+                crate::keychain::set(
+                    &connections::cat_platform_key_ref("acct-cat-main"),
+                    "sk-cat-alpha",
+                )
+                .unwrap();
+                connections::persist(&[nova_conn.clone(), cat_single.clone()]).unwrap();
+
+                // 1) Direct unit checks on `resolve_launcher_target` with `cross_pool_auto = true`:
+                let my_target = resolve_launcher_target(
+                    "http://127.0.0.1:19701",
+                    Some("my/gemini-4-neon"),
+                    "gemini",
+                    true,
+                );
+                assert_eq!(my_target.base_url, "http://127.0.0.1:19701/r/my");
+                assert_eq!(my_target.model.as_deref(), Some("gemini-4-neon"));
+                assert!(!my_target.auto_split_scope);
+
+                let cat_target = resolve_launcher_target(
+                    "http://127.0.0.1:19701",
+                    Some("cat/gemini-4-neon"),
+                    "gemini",
+                    true,
+                );
+                assert_eq!(cat_target.base_url, "http://127.0.0.1:19701/r/cat");
+                assert_eq!(cat_target.model.as_deref(), Some("gemini-4-neon"));
+
+                let pin_target = resolve_launcher_target(
+                    "http://127.0.0.1:19701",
+                    Some("pin/nova/gemini-4-neon-medium"),
+                    "gemini",
+                    true,
+                );
+                assert_eq!(pin_target.base_url, "http://127.0.0.1:19701/r/pin/nova");
+                assert_eq!(pin_target.model.as_deref(), Some("gemini-4-neon-medium"));
+
+                // Unsaved/deleted explicit scope fails closed on its locked scope (NEVER `/r/auto`).
+                let missing_my = resolve_launcher_target(
+                    "http://127.0.0.1:19701",
+                    Some("my/deleted-model"),
+                    "gemini",
+                    true,
+                );
+                assert_eq!(missing_my.base_url, "http://127.0.0.1:19701");
+                assert_eq!(missing_my.model.as_deref(), Some("my/deleted-model"));
+                assert!(missing_my.auto_split_scope);
+
+                // Auto (`None`) and bare unscoped models STILL emit `/r/auto`.
+                let auto_none = resolve_launcher_target(
+                    "http://127.0.0.1:19701",
+                    None,
+                    "gemini",
+                    true,
+                );
+                assert_eq!(auto_none.base_url, "http://127.0.0.1:19701/r/auto");
+                assert_eq!(auto_none.model, None);
+
+                let auto_bare = resolve_launcher_target(
+                    "http://127.0.0.1:19701",
+                    Some("gemini-4-neon"),
+                    "gemini",
+                    true,
+                );
+                assert_eq!(auto_bare.base_url, "http://127.0.0.1:19701/r/auto");
+                assert_eq!(auto_bare.model.as_deref(), Some("gemini-4-neon"));
+
+                // 2) End-to-end router test: launcher preview -> emitted base_url -> actual Gemini request.
+                //    With BOTH local `nova` (geo-blocked HTTP 400) AND CAT `my/gemini-4-neon`,
+                //    launching with `my/gemini-4-neon` MUST hit CAT `/r/my` and NEVER touch `nova`!
+                let router = crate::control::router(app.clone());
+                let project_dir = std::env::temp_dir().to_string_lossy().into_owned();
+                let preview_resp = router
+                    .clone()
+                    .oneshot(
+                        Request::post("/api/launcher/agy/preview")
+                            .header("authorization", format!("Bearer {}", app.token))
+                            .header("host", "127.0.0.1:19701")
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({
+                                    "project_dir": project_dir,
+                                    "model": "my/gemini-4-neon",
+                                    "cross_pool_auto": true
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(preview_resp.status(), StatusCode::OK);
+                let preview_bytes = to_bytes(preview_resp.into_body(), 1 << 20).await.unwrap();
+                let plan: crate::agy_launcher::AgyLaunchPlan =
+                    serde_json::from_slice(&preview_bytes).unwrap();
+                assert_eq!(plan.base_url, "http://127.0.0.1:19701/r/my");
+                assert_eq!(
+                    plan.env.get("GOOGLE_GEMINI_BASE_URL").map(String::as_str),
+                    Some("http://127.0.0.1:19701/r/my")
+                );
+
+                let scope_path = plan
+                    .base_url
+                    .strip_prefix("http://127.0.0.1:19701")
+                    .expect("expected loopback base_url");
+                let infer_resp = router
+                    .clone()
+                    .oneshot(
+                        Request::post(format!(
+                            "{scope_path}/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse"
+                        ))
+                        .header("x-goog-api-key", &app.api_token)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "contents": [{"role": "user", "parts": [{"text": "hello"}]}]
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(infer_resp.status(), StatusCode::OK);
+                let infer_body = to_bytes(infer_resp.into_body(), 1 << 20).await.unwrap();
+                assert!(
+                    String::from_utf8_lossy(&infer_body).contains("cat-my-neon-ok"),
+                    "expected CAT my/* response, got: {}",
+                    String::from_utf8_lossy(&infer_body)
+                );
+                assert!(
+                    nova_hits.lock().unwrap().is_empty(),
+                    "explicit my/gemini-4-neon MUST NOT hit local nova, saw: {:?}",
+                    nova_hits.lock().unwrap()
+                );
+                assert_eq!(cat_hits.lock().unwrap().len(), 1);
+
+                // 3) Disambiguated multi-CAT `cat/<slug>/my/...` and `cat/<slug>/...` scopes also stay locked.
+                let cat_second: connections::Connection = serde_json::from_value(json!({
+                    "id": "acct-cat-beta",
+                    "label": "CAT Beta",
+                    "base": format!("http://{addr}"),
+                    "protocol": "cat_platform",
+                    "cat_key_mode": "override",
+                    "key": "",
+                    "models": [],
+                    "cat_models": [
+                        {
+                            "route_id": "self-neon-b",
+                            "model": "gemini-4-neon",
+                            "invoke_model": "my/gemini-4-neon",
+                            "wire": "gemini",
+                            "source": "self_free",
+                            "online": true,
+                            "available": true
+                        },
+                        {
+                            "route_id": "paid-neon-b",
+                            "model": "gemini-4-neon",
+                            "invoke_model": "gemini-4-neon",
+                            "wire": "gemini",
+                            "source": "market_paid",
+                            "online": true,
+                            "available": true
+                        }
+                    ],
+                    "enabled": true
+                }))
+                .unwrap();
+                connections::persist(&[nova_conn, cat_single, cat_second]).unwrap();
+
+                let slug_my = resolve_launcher_target(
+                    "http://127.0.0.1:19701",
+                    Some("cat/alpha/my/gemini-4-neon"),
+                    "gemini",
+                    true,
+                );
+                assert_eq!(slug_my.base_url, "http://127.0.0.1:19701/r/cat/alpha/my");
+                assert_eq!(slug_my.model.as_deref(), Some("gemini-4-neon"));
+
+                let slug_paid = resolve_launcher_target(
+                    "http://127.0.0.1:19701",
+                    Some("cat/alpha/gemini-4-neon"),
+                    "gemini",
+                    true,
+                );
+                assert_eq!(slug_paid.base_url, "http://127.0.0.1:19701/r/cat/alpha");
+                assert_eq!(slug_paid.model.as_deref(), Some("gemini-4-neon"));
+
+                server.abort();
+            });
+        });
     }
 }

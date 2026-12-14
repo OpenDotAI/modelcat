@@ -8,6 +8,8 @@
   var MAX_PREVIEW_WIDTH_PX = 520;
   var MIN_STAGE_WIDTH_PX = 240;
   var MAX_CLIPBOARD_IMAGE_BYTES = 15 * 1024 * 1024;
+  var MAX_ARTIFACTS_PER_SESSION = 50;
+  var DRAWER_TRANSITION_FALLBACK_MS = 220;
   var PREVIEWABLE_EXTENSIONS = /* @__PURE__ */ new Set([
     "png",
     "jpg",
@@ -67,7 +69,8 @@
     "proto",
     "graphql",
     "vue",
-    "svelte"
+    "svelte",
+    "pdf"
   ]);
   var IMAGE_EXTENSIONS = /* @__PURE__ */ new Set(["png", "jpg", "jpeg", "webp", "gif", "svg", "bmp", "ico"]);
   var ABSOLUTE_PATH_PREFIXES = [
@@ -113,6 +116,90 @@
     const dot = base.lastIndexOf(".");
     if (dot <= 0 || dot === base.length - 1) return "";
     return base.slice(dot + 1).toLowerCase();
+  }
+  function kindForPath(rawPath) {
+    const ext = extensionOf(rawPath);
+    if (IMAGE_EXTENSIONS.has(ext)) return "image";
+    if (ext === "md" || ext === "mdx") return "markdown";
+    if (ext === "pdf") return "binary";
+    if (ext && PREVIEWABLE_EXTENSIONS.has(ext)) return "text";
+    return "binary";
+  }
+  function isClipboardImagePath(rawPath) {
+    return /(?:^|\/)clipboard-images\//i.test(rawPath);
+  }
+  function normalizePosixPath(rawPath) {
+    const isAbs = rawPath.startsWith("/");
+    const parts = rawPath.split("/");
+    const stack = [];
+    for (const part of parts) {
+      if (!part || part === ".") continue;
+      if (part === "..") {
+        if (stack.length > 0 && stack[stack.length - 1] !== "..") {
+          stack.pop();
+        } else if (!isAbs) {
+          stack.push("..");
+        }
+      } else {
+        stack.push(part);
+      }
+    }
+    if (isAbs) {
+      return "/" + stack.join("/");
+    }
+    return stack.join("/");
+  }
+  function resolveArtifactPath(rawPath, cwd) {
+    const trimmed = rawPath.trim();
+    if (!trimmed) return "";
+    if (trimmed.startsWith("/")) {
+      return normalizePosixPath(trimmed);
+    }
+    if (trimmed.startsWith("~/")) {
+      const rest = normalizePosixPath(trimmed.slice(2));
+      return rest ? `~/${rest}` : "~/";
+    }
+    if (cwd && cwd.startsWith("/")) {
+      const base = cwd.replace(/\/+$/, "");
+      return normalizePosixPath(`${base}/${trimmed}`);
+    }
+    return normalizePosixPath(trimmed);
+  }
+  function shortenHomeForDisplay(rawPath) {
+    const clean = rawPath.trim();
+    if (!clean) return "";
+    return clean.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, "~");
+  }
+  function formatArtifactLocation(item, focusedCwd) {
+    if (item.source === "pasted" || isClipboardImagePath(item.path)) {
+      return "";
+    }
+    const cleanPath = item.path.replace(/\/+$/, "");
+    const cleanCwd = (focusedCwd || item.baseCwd || "").replace(/\/+$/, "");
+    if (cleanCwd && cleanPath.startsWith(`${cleanCwd}/`)) {
+      const rel = cleanPath.slice(cleanCwd.length + 1);
+      if (!rel.includes("/")) {
+        return "当前目录";
+      }
+      return rel;
+    }
+    return shortenHomeForDisplay(cleanPath);
+  }
+  var ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+  var ANSI_CSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
+  var ANSI_SINGLE_RE = /\x1b[@-Z\\-_]/g;
+  var CONTROL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
+  function stripAnsiForPathScan(raw) {
+    if (!raw) return "";
+    return raw.replace(ANSI_OSC_RE, "").replace(ANSI_CSI_RE, "").replace(ANSI_SINGLE_RE, "").replace(CONTROL_CHARS_RE, "");
+  }
+  function isNoisyOutputArtifactPath(cleaned) {
+    if (!cleaned) return true;
+    if (/(?:^|\/)(?:\.git|node_modules)\//i.test(cleaned)) return true;
+    if (/(?:^|\/)target\/(?:debug|release)\//i.test(cleaned)) return true;
+    const base = basenameOf(cleaned);
+    if (/^\d+(?:\.\d+)+\.[A-Za-z0-9]+$/.test(base)) return true;
+    return false;
   }
   function errorMessageOf(err) {
     if (err && typeof err === "object" && "message" in err) {
@@ -543,6 +630,10 @@
     const drawerEl = byId("term-preview-drawer");
     const browserViewEl = byId("term-preview-browser");
     const detailViewEl = byId("term-preview-detail");
+    const artifactsTabBtn = byId("term-preview-tab-artifacts");
+    const artifactsCountEl = byId("term-preview-artifacts-count");
+    const workspaceTabBtn = byId("term-preview-tab-workspace");
+    const workspaceBarEl = byId("term-preview-workspace-bar");
     const upBtn = byId("term-preview-up");
     const homeBtn = byId("term-preview-home");
     const refreshBtn = byId("term-preview-refresh");
@@ -563,6 +654,8 @@
     const contentEl = byId("term-preview-content");
     let drawerOpen = false;
     let viewMode = "browser";
+    let browserTab = "artifacts";
+    let detailReturnTab = "artifacts";
     let filterMode = "all";
     let followSessionCwd = true;
     let currentDir = "";
@@ -572,9 +665,13 @@
     let browserError = "";
     let browserSeq = 0;
     let browserAbort = null;
+    const sessionArtifacts = /* @__PURE__ */ new Map();
+    const sessionObjectUrls = /* @__PURE__ */ new Map();
     let currentFilePath = "";
     let currentFileName = "";
+    let currentDetailSessionId = null;
     let activeImageObjectUrl = null;
+    let activeImageSessionId = null;
     let imageZoomActual = false;
     let markdownRawMode = false;
     let textWrapMode = true;
@@ -583,6 +680,10 @@
     let copyResetTimer = 0;
     let uploadingImage = false;
     let persistedWidthPx = null;
+    let transitionTimer = 0;
+    let transitionGen = 0;
+    let pendingTransitionPinBottom = false;
+    let pendingCloseReset = false;
     function loadPersistedWidth() {
       try {
         const raw = localStorage.getItem(STORAGE_PREVIEW_WIDTH_KEY);
@@ -613,24 +714,67 @@
       );
       return Math.max(MIN_PREVIEW_WIDTH_PX, Math.min(maxAllowed, Math.round(rawWidth)));
     }
+    function computeDrawerWidthPx() {
+      if (persistedWidthPx !== null) {
+        return clampPreviewWidth(persistedWidthPx);
+      }
+      const bodyWidth = host.workspaceBodyEl.clientWidth || host.root.clientWidth || 1e3;
+      return clampPreviewWidth(Math.round(bodyWidth * 0.34));
+    }
     function applyDrawerWidth() {
       if (!drawerEl) return;
-      if (persistedWidthPx !== null) {
-        const clamped = clampPreviewWidth(persistedWidthPx);
-        drawerEl.style.setProperty("--term-preview-width", `${clamped}px`);
-      } else {
-        drawerEl.style.removeProperty("--term-preview-width");
-      }
+      const widthPx = computeDrawerWidthPx();
+      drawerEl.style.setProperty("--term-preview-width", `${widthPx}px`);
     }
     loadPersistedWidth();
     applyDrawerWidth();
+    function registerSessionObjectUrl(sessionId, url) {
+      if (!sessionId) return;
+      let urls = sessionObjectUrls.get(sessionId);
+      if (!urls) {
+        urls = /* @__PURE__ */ new Set();
+        sessionObjectUrls.set(sessionId, urls);
+      }
+      urls.add(url);
+    }
     function revokeActiveImageUrl() {
       if (activeImageObjectUrl) {
+        if (activeImageSessionId) {
+          sessionObjectUrls.get(activeImageSessionId)?.delete(activeImageObjectUrl);
+        }
         try {
           URL.revokeObjectURL(activeImageObjectUrl);
         } catch {
         }
         activeImageObjectUrl = null;
+        activeImageSessionId = null;
+      }
+    }
+    function revokeSessionObjectUrls(sessionId) {
+      const urls = sessionObjectUrls.get(sessionId);
+      if (urls) {
+        for (const url of urls) {
+          try {
+            URL.revokeObjectURL(url);
+          } catch {
+          }
+          if (activeImageObjectUrl === url) {
+            activeImageObjectUrl = null;
+            activeImageSessionId = null;
+          }
+        }
+        sessionObjectUrls.delete(sessionId);
+      }
+      if (activeImageSessionId === sessionId) {
+        revokeActiveImageUrl();
+      }
+    }
+    function setContentMode(mode) {
+      if (!contentEl) return;
+      if (mode) {
+        contentEl.dataset.contentMode = mode;
+      } else {
+        delete contentEl.dataset.contentMode;
       }
     }
     function resetDetailState() {
@@ -638,7 +782,9 @@
       detailSeq += 1;
       revokeActiveImageUrl();
       imageZoomActual = false;
+      currentDetailSessionId = null;
       setDetailHeader("", "");
+      setContentMode(null);
       if (contentEl) contentEl.replaceChildren();
       if (modeActionsEl) modeActionsEl.replaceChildren();
       setMetaItems([]);
@@ -651,18 +797,77 @@
       host.toggleBtn.dataset.active = String(visible);
       host.toggleBtn.disabled = host.isRemoteMode();
     }
-    function syncDrawerVisibility(forceResize) {
+    function finishDrawerTransition(expectedGen) {
+      if (expectedGen !== transitionGen) return;
+      window.clearTimeout(transitionTimer);
+      transitionTimer = 0;
+      const pinBottom = pendingTransitionPinBottom;
+      pendingTransitionPinBottom = false;
+      const shouldReset = pendingCloseReset && !drawerOpen;
+      pendingCloseReset = false;
+      if (shouldReset) {
+        resetDetailState();
+      }
+      host.onDrawerGeometryChange(true, pinBottom);
+      if (pinBottom) {
+        host.scrollFocusedToBottom();
+        requestAnimationFrame(() => {
+          host.scrollFocusedToBottom();
+        });
+      }
+    }
+    function scheduleDrawerTransitionCompletion(pinBottom) {
+      transitionGen += 1;
+      const gen = transitionGen;
+      pendingTransitionPinBottom = pendingTransitionPinBottom || pinBottom;
+      window.clearTimeout(transitionTimer);
+      transitionTimer = window.setTimeout(() => {
+        finishDrawerTransition(gen);
+      }, DRAWER_TRANSITION_FALLBACK_MS);
+    }
+    if (drawerEl) {
+      drawerEl.addEventListener("transitionend", (ev) => {
+        if (ev.target !== drawerEl) return;
+        if (ev.propertyName !== "width" && ev.propertyName !== "flex-basis") return;
+        finishDrawerTransition(transitionGen);
+      });
+    }
+    function syncDrawerVisibility(forceResize, opts) {
       const visible = drawerOpen && host.hasSessions() && !host.isRemoteMode();
-      if (drawerEl) drawerEl.hidden = !visible;
-      if (resizerEl) resizerEl.hidden = !visible;
-      host.workspaceBodyEl.dataset.previewOpen = String(visible);
+      const pinBottom = Boolean(opts?.pinBottom);
       if (visible) {
+        pendingCloseReset = false;
         applyDrawerWidth();
-      } else {
+      } else if (opts?.immediateCleanup) {
+        pendingCloseReset = false;
         revokeActiveImageUrl();
       }
+      if (drawerEl) {
+        drawerEl.dataset.open = String(visible);
+        if (visible) {
+          drawerEl.removeAttribute("aria-hidden");
+          drawerEl.removeAttribute("inert");
+        } else {
+          drawerEl.setAttribute("aria-hidden", "true");
+          drawerEl.setAttribute("inert", "");
+        }
+      }
+      if (resizerEl) {
+        resizerEl.dataset.open = String(visible);
+        resizerEl.tabIndex = visible ? 0 : -1;
+        if (visible) {
+          resizerEl.removeAttribute("aria-hidden");
+        } else {
+          resizerEl.setAttribute("aria-hidden", "true");
+        }
+      }
+      host.workspaceBodyEl.dataset.previewOpen = String(visible);
       syncToggleButton();
-      host.onDrawerGeometryChange(forceResize);
+      host.onDrawerGeometryChange(forceResize, pinBottom);
+      if (pinBottom) {
+        host.scrollFocusedToBottom();
+      }
+      scheduleDrawerTransitionCompletion(pinBottom);
     }
     function setViewMode(next) {
       viewMode = next;
@@ -670,6 +875,7 @@
       if (detailViewEl) detailViewEl.hidden = next !== "detail";
       if (next === "browser") {
         revokeActiveImageUrl();
+        setContentMode(null);
       }
     }
     function iconNameForKind(kind) {
@@ -679,8 +885,278 @@
       if (kind === "text") return "log";
       return "file";
     }
-    function renderBrowserList() {
+    function getFocusedArtifacts() {
+      const sid = host.getFocusedSessionId();
+      if (!sid) return [];
+      return sessionArtifacts.get(sid) ?? [];
+    }
+    function syncArtifactsCountBadge() {
+      if (!artifactsCountEl) return;
+      const count = getFocusedArtifacts().length;
+      if (count > 0) {
+        artifactsCountEl.textContent = count > 99 ? "99+" : String(count);
+        artifactsCountEl.hidden = false;
+      } else {
+        artifactsCountEl.textContent = "";
+        artifactsCountEl.hidden = true;
+      }
+    }
+    function updateArtifactDimensions(sessionId, filePath, width, height) {
+      if (!sessionId || width <= 0 || height <= 0) return;
+      const list = sessionArtifacts.get(sessionId);
+      if (!list || list.length === 0) return;
+      const normalized = normalizePosixPath(filePath);
+      let changed = false;
+      for (const item of list) {
+        if (item.path === filePath || item.id === normalized) {
+          if (item.width !== width || item.height !== height) {
+            item.width = width;
+            item.height = height;
+            changed = true;
+          }
+          break;
+        }
+      }
+      if (changed && viewMode === "browser" && browserTab === "artifacts" && host.getFocusedSessionId() === sessionId) {
+        renderArtifactsList();
+      }
+    }
+    function upsertSessionArtifact(sessionId, entry) {
+      if (!sessionId || !entry.path.trim()) return;
+      const resolvedPath = resolveArtifactPath(entry.path, entry.baseCwd);
+      if (!resolvedPath) return;
+      const isClip = isClipboardImagePath(resolvedPath);
+      const effectiveSource = isClip ? "pasted" : entry.source;
+      const id = resolvedPath;
+      const name = entry.name?.trim() || basenameOf(resolvedPath);
+      const kind = kindForPath(resolvedPath);
+      let list = sessionArtifacts.get(sessionId);
+      if (!list) {
+        list = [];
+        sessionArtifacts.set(sessionId, list);
+      }
+      const existingIdx = list.findIndex(
+        (item) => item.id === id || isClip && isClipboardImagePath(item.path) && item.name === name
+      );
+      if (existingIdx >= 0) {
+        const existing = list[existingIdx];
+        if (existing.source === "pasted" && entry.source === "output") {
+          return;
+        }
+        const merged = {
+          ...existing,
+          path: existing.source === "pasted" ? existing.path : resolvedPath,
+          baseCwd: entry.baseCwd ?? existing.baseCwd,
+          name: name || existing.name,
+          kind,
+          source: existing.source === "pasted" || effectiveSource === "pasted" ? "pasted" : "output",
+          size: entry.size ?? existing.size,
+          width: entry.width ?? existing.width,
+          height: entry.height ?? existing.height,
+          previewBlob: entry.previewBlob ?? existing.previewBlob,
+          createdAt: Date.now()
+        };
+        list.splice(existingIdx, 1);
+        list.unshift(merged);
+      } else {
+        list.unshift({
+          id,
+          path: resolvedPath,
+          baseCwd: entry.baseCwd,
+          name,
+          kind,
+          source: effectiveSource,
+          size: entry.size,
+          width: entry.width,
+          height: entry.height,
+          previewBlob: entry.previewBlob,
+          createdAt: Date.now()
+        });
+        while (list.length > MAX_ARTIFACTS_PER_SESSION) {
+          const evicted = list.pop();
+          if (evicted) {
+            evicted.previewBlob = void 0;
+          }
+        }
+      }
+      if (host.getFocusedSessionId() === sessionId) {
+        syncArtifactsCountBadge();
+        if (drawerOpen && viewMode === "browser" && browserTab === "artifacts") {
+          renderArtifactsList();
+        }
+      }
+    }
+    function insertPathToFocusedTerminal(filePath) {
+      if (!filePath) return;
+      const escaped = shellEscapePath(filePath);
+      if (host.insertInputToFocused(`${escaped} `)) {
+        host.focusActiveTerminal();
+        host.scrollFocusedToBottom();
+        host.notify("已将路径插入终端");
+      } else {
+        host.notify("当前没有可输入的运行中终端会话", "error");
+      }
+    }
+    function syncBrowserModeUi() {
+      if (browserViewEl) {
+        browserViewEl.dataset.browserTab = browserTab;
+      }
+      if (artifactsTabBtn) {
+        artifactsTabBtn.setAttribute("aria-pressed", String(browserTab === "artifacts"));
+      }
+      if (workspaceTabBtn) {
+        workspaceTabBtn.setAttribute("aria-pressed", String(browserTab === "workspace"));
+      }
+      if (workspaceBarEl) {
+        workspaceBarEl.hidden = browserTab !== "workspace";
+      }
+      if (listEl) {
+        listEl.setAttribute("aria-label", browserTab === "artifacts" ? "会话产物列表" : "目录文件列表");
+      }
+      syncArtifactsCountBadge();
+    }
+    function setBrowserTab(next, opts) {
+      browserTab = next;
+      syncBrowserModeUi();
+      if (next === "artifacts") {
+        renderArtifactsList();
+      } else {
+        const target = followSessionCwd ? host.getFocusedSessionCwd() || currentDir : currentDir || host.getFocusedSessionCwd() || "";
+        if (opts?.forceLoadWorkspace || !dirEntries.length || !currentDir || followSessionCwd && target && target !== currentDir) {
+          void loadDirectory(target);
+        } else {
+          renderWorkspaceList();
+        }
+      }
+    }
+    function renderArtifactsList() {
       if (!listEl) return;
+      syncBrowserModeUi();
+      listEl.replaceChildren();
+      const focusedSessionId = host.getFocusedSessionId();
+      const focusedCwd = host.getFocusedSessionCwd();
+      const items = focusedSessionId ? sessionArtifacts.get(focusedSessionId) ?? [] : [];
+      if (!items.length) {
+        const empty = document.createElement("div");
+        empty.className = "term-preview-state term-preview-artifacts-empty";
+        const iconWrap = document.createElement("div");
+        iconWrap.className = "term-preview-artifacts-empty-icon";
+        iconWrap.setAttribute("aria-hidden", "true");
+        window.modelcatVisuals?.setIcon?.(iconWrap, "image");
+        const hint = document.createElement("p");
+        hint.textContent = "粘贴截图（⌘V）或终端输出文件后，会显示在这里";
+        const browseBtn = document.createElement("button");
+        browseBtn.type = "button";
+        browseBtn.className = "quiet-button term-preview-switch-workspace-btn";
+        browseBtn.textContent = "浏览工作目录";
+        browseBtn.addEventListener("click", () => {
+          setBrowserTab("workspace", { forceLoadWorkspace: !dirEntries.length });
+        });
+        empty.append(iconWrap, hint, browseBtn);
+        listEl.append(empty);
+        return;
+      }
+      const frag = document.createDocumentFragment();
+      for (const item of items) {
+        const row = document.createElement("div");
+        row.className = "term-preview-artifact-row";
+        row.setAttribute("role", "listitem");
+        row.dataset.kind = item.kind;
+        row.dataset.source = item.source;
+        row.dataset.path = item.path;
+        const mainBtn = document.createElement("button");
+        mainBtn.type = "button";
+        mainBtn.className = "term-preview-artifact-main";
+        mainBtn.title = item.source === "pasted" ? item.name : shortenHomeForDisplay(item.path);
+        const iconSpan = document.createElement("span");
+        iconSpan.className = "term-preview-row-icon";
+        iconSpan.setAttribute("aria-hidden", "true");
+        window.modelcatVisuals?.setIcon?.(iconSpan, iconNameForKind(item.kind));
+        const bodySpan = document.createElement("span");
+        bodySpan.className = "term-preview-artifact-body";
+        const topSpan = document.createElement("span");
+        topSpan.className = "term-preview-artifact-top";
+        const nameSpan = document.createElement("span");
+        nameSpan.className = "term-preview-row-name";
+        nameSpan.textContent = item.name;
+        const sourceTag = document.createElement("span");
+        sourceTag.className = "term-preview-source-tag";
+        sourceTag.dataset.source = item.source;
+        sourceTag.textContent = item.source === "pasted" ? "粘贴截图" : "终端输出";
+        topSpan.append(nameSpan, sourceTag);
+        const subSpan = document.createElement("span");
+        subSpan.className = "term-preview-artifact-sub";
+        if (item.source === "pasted") {
+          if (item.width && item.height) {
+            const dimSpan = document.createElement("span");
+            dimSpan.textContent = `${item.width} × ${item.height}`;
+            subSpan.append(dimSpan);
+          }
+          if (item.size && item.size > 0) {
+            const sizeSpan = document.createElement("span");
+            sizeSpan.textContent = formatFileSize(item.size);
+            subSpan.append(sizeSpan);
+          }
+          if (subSpan.childElementCount === 0) {
+            const fallbackSpan = document.createElement("span");
+            fallbackSpan.textContent = "剪贴板图片";
+            subSpan.append(fallbackSpan);
+          }
+        } else {
+          const locText = formatArtifactLocation(item, focusedCwd);
+          if (locText) {
+            const locSpan = document.createElement("span");
+            locSpan.className = "term-preview-artifact-sub-text";
+            locSpan.textContent = locText;
+            subSpan.append(locSpan);
+          }
+          if (item.size && item.size > 0) {
+            const sizeSpan = document.createElement("span");
+            sizeSpan.textContent = formatFileSize(item.size);
+            subSpan.append(sizeSpan);
+          }
+        }
+        bodySpan.append(topSpan, subSpan);
+        mainBtn.append(iconSpan, bodySpan);
+        mainBtn.addEventListener("click", () => {
+          detailReturnTab = "artifacts";
+          if (item.source === "pasted" && item.previewBlob) {
+            showLocalImagePreview(
+              {
+                path: item.path,
+                name: item.name,
+                size: item.size ?? item.previewBlob.size,
+                mime: item.previewBlob.type || "image/png"
+              },
+              item.previewBlob,
+              { sessionId: focusedSessionId, pinBottom: false }
+            );
+          } else {
+            void loadFilePreview(item.path, item.baseCwd, {
+              sessionId: focusedSessionId,
+              returnTab: "artifacts",
+              recordArtifact: false
+            });
+          }
+        });
+        const quickInsertBtn = document.createElement("button");
+        quickInsertBtn.type = "button";
+        quickInsertBtn.className = "quiet-button term-preview-row-insert";
+        quickInsertBtn.textContent = "插入路径";
+        quickInsertBtn.title = "将路径插入当前终端";
+        quickInsertBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          insertPathToFocusedTerminal(item.path);
+        });
+        row.append(mainBtn, quickInsertBtn);
+        frag.append(row);
+      }
+      listEl.append(frag);
+    }
+    function renderWorkspaceList() {
+      if (!listEl) return;
+      syncBrowserModeUi();
+      if (browserTab !== "workspace") return;
       if (dirEl) {
         dirEl.textContent = currentDir || "—";
         dirEl.title = currentDir || "";
@@ -763,12 +1239,23 @@
             followSessionCwd = false;
             void loadDirectory(entry.path);
           } else {
-            void loadFilePreview(entry.path);
+            void loadFilePreview(entry.path, currentDir, {
+              sessionId: host.getFocusedSessionId(),
+              returnTab: "workspace",
+              recordArtifact: false
+            });
           }
         });
         frag.append(item);
       }
       listEl.append(frag);
+    }
+    function renderBrowserList() {
+      if (browserTab === "artifacts") {
+        renderArtifactsList();
+      } else {
+        renderWorkspaceList();
+      }
     }
     async function loadDirectory(targetDir) {
       const api = host.getApi();
@@ -779,7 +1266,7 @@
       const seq = ++browserSeq;
       browserLoading = true;
       browserError = "";
-      renderBrowserList();
+      if (browserTab === "workspace") renderWorkspaceList();
       const qs = new URLSearchParams();
       if (targetDir.trim()) qs.set("dir", targetDir.trim());
       qs.set("limit", "250");
@@ -795,12 +1282,12 @@
         dirEntries = Array.isArray(res.entries) ? res.entries : [];
         browserLoading = false;
         browserError = "";
-        renderBrowserList();
+        if (browserTab === "workspace") renderWorkspaceList();
       } catch (err) {
         if (seq !== browserSeq || isAbortError(err)) return;
         browserLoading = false;
         browserError = errorMessageOf(err);
-        renderBrowserList();
+        if (browserTab === "workspace") renderWorkspaceList();
       }
     }
     function setDetailHeader(filePath, fileName) {
@@ -808,7 +1295,10 @@
       currentFileName = fileName || basenameOf(filePath);
       if (filenameEl) {
         filenameEl.textContent = currentFileName;
-        filenameEl.title = filePath;
+        filenameEl.title = isClipboardImagePath(filePath) ? currentFileName : filePath;
+      }
+      if (backBtn) {
+        backBtn.title = detailReturnTab === "artifacts" ? "返回会话产物" : "返回工作目录";
       }
       if (insertBtn) insertBtn.disabled = !filePath;
       if (copyBtn) copyBtn.disabled = !filePath;
@@ -825,19 +1315,23 @@
       }
       subbarEl.hidden = items.length === 0 && (!modeActionsEl || modeActionsEl.childElementCount === 0);
     }
-    function renderImagePreview(filePath, fileName, size, blob) {
+    function renderImagePreview(filePath, fileName, size, blob, sessionId = currentDetailSessionId) {
       if (!contentEl || !modeActionsEl || !subbarEl) return;
       revokeActiveImageUrl();
       const objUrl = URL.createObjectURL(blob);
       activeImageObjectUrl = objUrl;
+      activeImageSessionId = sessionId;
+      registerSessionObjectUrl(sessionId, objUrl);
       imageZoomActual = false;
       setDetailHeader(filePath, fileName);
       modeActionsEl.replaceChildren();
+      setContentMode("image-fit");
       const zoomBtn = document.createElement("button");
       zoomBtn.type = "button";
       zoomBtn.className = "quiet-button term-preview-mode-btn";
       zoomBtn.textContent = "原尺寸";
-      zoomBtn.title = "切换原尺寸与适配显示";
+      zoomBtn.title = "切换为原尺寸";
+      zoomBtn.setAttribute("aria-pressed", "false");
       modeActionsEl.append(zoomBtn);
       const canvas = document.createElement("div");
       canvas.className = "term-preview-image-canvas";
@@ -849,34 +1343,50 @@
       img.src = objUrl;
       const updateZoomUi = () => {
         canvas.dataset.zoom = imageZoomActual ? "actual" : "fit";
-        zoomBtn.textContent = imageZoomActual ? "适配" : "原尺寸";
+        setContentMode(imageZoomActual ? "image-actual" : "image-fit");
+        zoomBtn.textContent = imageZoomActual ? "适应窗口" : "原尺寸";
+        zoomBtn.title = imageZoomActual ? "切换为适应窗口" : "切换为原尺寸";
         zoomBtn.setAttribute("aria-pressed", String(imageZoomActual));
       };
       const toggleZoom = () => {
         imageZoomActual = !imageZoomActual;
         updateZoomUi();
       };
+      const markLoaded = () => {
+        requestAnimationFrame(() => {
+          img.classList.add("is-loaded");
+        });
+      };
       zoomBtn.addEventListener("click", toggleZoom);
       img.addEventListener("click", toggleZoom);
       img.addEventListener("load", () => {
+        markLoaded();
         const w = img.naturalWidth;
         const h = img.naturalHeight;
         const metaItems = [];
-        if (w > 0 && h > 0) metaItems.push(`${w} × ${h}`);
+        if (w > 0 && h > 0) {
+          metaItems.push(`${w} × ${h}`);
+          updateArtifactDimensions(sessionId, filePath, w, h);
+        }
         if (size > 0) metaItems.push(formatFileSize(size));
         setMetaItems(metaItems);
       });
       img.addEventListener("error", () => {
+        img.classList.add("is-loaded");
         setMetaItems(size > 0 ? [formatFileSize(size)] : []);
       });
       setMetaItems(size > 0 ? [formatFileSize(size)] : []);
       subbarEl.hidden = false;
       canvas.append(img);
       contentEl.replaceChildren(canvas);
+      if (img.complete && img.naturalWidth > 0) {
+        markLoaded();
+      }
     }
     function renderMarkdownPreview(data) {
       if (!contentEl || !modeActionsEl || !subbarEl) return;
       markdownRawMode = false;
+      setContentMode(null);
       setDetailHeader(data.path, data.name);
       modeActionsEl.replaceChildren();
       const toggleBtn = document.createElement("button");
@@ -908,7 +1418,11 @@
           article.className = "term-preview-markdown";
           article.append(
             renderSafeMarkdown(data.content ?? "", (relPath) => {
-              void loadFilePreview(relPath, baseDir);
+              void loadFilePreview(relPath, baseDir, {
+                sessionId: currentDetailSessionId ?? host.getFocusedSessionId(),
+                returnTab: detailReturnTab,
+                recordArtifact: false
+              });
             })
           );
           contentEl.append(article);
@@ -924,6 +1438,7 @@
     }
     function renderTextPreview(data) {
       if (!contentEl || !modeActionsEl || !subbarEl) return;
+      setContentMode(null);
       setDetailHeader(data.path, data.name);
       modeActionsEl.replaceChildren();
       const wrapBtn = document.createElement("button");
@@ -961,6 +1476,7 @@
     }
     function renderBinaryPreview(data) {
       if (!contentEl || !modeActionsEl || !subbarEl) return;
+      setContentMode(null);
       setDetailHeader(data.path, data.name);
       modeActionsEl.replaceChildren();
       setMetaItems(["二进制文件", formatFileSize(data.size)]);
@@ -993,9 +1509,20 @@
       card.append(iconWrap, title, desc, actions);
       contentEl.replaceChildren(card);
     }
-    async function loadFilePreview(rawPath, baseCwd) {
+    async function loadFilePreview(rawPath, baseCwd, opts) {
       const api = host.getApi();
       if (!api || host.isRemoteMode()) return;
+      const sessionId = opts?.sessionId ?? host.getFocusedSessionId();
+      const isClip = isClipboardImagePath(rawPath);
+      detailReturnTab = isClip ? "artifacts" : opts?.returnTab ?? "artifacts";
+      currentDetailSessionId = sessionId;
+      if (opts?.recordArtifact !== false && sessionId && detailReturnTab === "artifacts") {
+        upsertSessionArtifact(sessionId, {
+          path: rawPath,
+          baseCwd: baseCwd ?? host.getFocusedSessionCwd(),
+          source: isClip ? "pasted" : "output"
+        });
+      }
       if (!drawerOpen) {
         drawerOpen = true;
         syncDrawerVisibility(true);
@@ -1006,6 +1533,7 @@
       const controller = new AbortController();
       detailAbort = controller;
       const seq = ++detailSeq;
+      setContentMode(null);
       setDetailHeader(rawPath, basenameOf(rawPath));
       if (modeActionsEl) modeActionsEl.replaceChildren();
       if (subbarEl) subbarEl.hidden = true;
@@ -1054,7 +1582,10 @@
         );
         if (seq !== detailSeq) return;
         if (payload.mode === "image") {
-          renderImagePreview(payload.path, payload.name, payload.size, payload.blob);
+          if (isClipboardImagePath(payload.path)) {
+            detailReturnTab = "artifacts";
+          }
+          renderImagePreview(payload.path, payload.name, payload.size, payload.blob, sessionId);
         } else if (payload.data.kind === "markdown") {
           renderMarkdownPreview(payload.data);
         } else if (payload.data.kind === "text") {
@@ -1082,22 +1613,11 @@
     function returnToBrowser() {
       detailAbort?.abort();
       setViewMode("browser");
-      const target = currentDir || host.getFocusedSessionCwd() || "";
-      if (!dirEntries.length || !currentDir) {
-        void loadDirectory(target);
-      } else {
-        renderBrowserList();
-      }
+      setBrowserTab(detailReturnTab);
     }
     function insertCurrentPath() {
       if (!currentFilePath) return;
-      const escaped = shellEscapePath(currentFilePath);
-      if (host.insertInputToFocused(`${escaped} `)) {
-        host.focusActiveTerminal();
-        host.notify("已将路径插入终端");
-      } else {
-        host.notify("当前没有可输入的运行中终端会话", "error");
-      }
+      insertPathToFocusedTerminal(currentFilePath);
     }
     async function copyCurrentPath() {
       if (!currentFilePath) return;
@@ -1123,9 +1643,16 @@
         syncDrawerVisibility(true);
       }
       if (viewMode === "browser") {
-        const target = followSessionCwd ? host.getFocusedSessionCwd() || currentDir : currentDir || host.getFocusedSessionCwd() || "";
-        if (!wasOpen || opts?.forceRefresh || target !== currentDir || !dirEntries.length) {
-          void loadDirectory(target);
+        syncBrowserModeUi();
+        if (browserTab === "artifacts") {
+          renderArtifactsList();
+        } else {
+          const target = followSessionCwd ? host.getFocusedSessionCwd() || currentDir : currentDir || host.getFocusedSessionCwd() || "";
+          if (!wasOpen || opts?.forceRefresh || target !== currentDir || !dirEntries.length) {
+            void loadDirectory(target);
+          } else {
+            renderWorkspaceList();
+          }
         }
       }
     }
@@ -1133,7 +1660,8 @@
       if (!drawerOpen) return;
       drawerOpen = false;
       browserAbort?.abort();
-      resetDetailState();
+      detailAbort?.abort();
+      pendingCloseReset = true;
       syncDrawerVisibility(true);
       if (restoreFocus) {
         host.focusActiveTerminal();
@@ -1159,19 +1687,29 @@
       if (isFocusInsidePreviewInteractive()) return;
       host.focusActiveTerminal();
     }
-    function showLocalImagePreview(saved, blob) {
+    function showLocalImagePreview(saved, blob, opts) {
       detailAbort?.abort();
       detailSeq += 1;
+      detailReturnTab = "artifacts";
+      const sessionId = opts?.sessionId ?? host.getFocusedSessionId();
+      currentDetailSessionId = sessionId;
+      const pinBottom = Boolean(opts?.pinBottom);
       if (!drawerOpen) {
         drawerOpen = true;
-        syncDrawerVisibility(true);
+        syncDrawerVisibility(true, { pinBottom });
+      } else if (pinBottom) {
+        host.scrollFocusedToBottom();
+        requestAnimationFrame(() => {
+          host.scrollFocusedToBottom();
+        });
       }
       setViewMode("detail");
       renderImagePreview(
         saved.path,
         saved.name || basenameOf(saved.path),
         Number.isFinite(saved.size) && saved.size > 0 ? saved.size : blob.size,
-        blob
+        blob,
+        sessionId
       );
     }
     async function handleClipboardImageFile(file) {
@@ -1189,6 +1727,8 @@
         return;
       }
       uploadingImage = true;
+      const targetSessionId = host.getFocusedSessionId();
+      const targetSessionCwd = host.getFocusedSessionCwd();
       refocusTerminalIfAppropriate();
       try {
         const rawMime = (file.type || "").trim().toLowerCase();
@@ -1196,14 +1736,29 @@
         const saved = await api("/api/terminal/clipboard-image", uploadBody);
         if (saved.path) {
           const escaped = shellEscapePath(saved.path);
+          const finalSize = Number.isFinite(saved.size) && saved.size > 0 ? saved.size : file.size;
+          if (targetSessionId) {
+            upsertSessionArtifact(targetSessionId, {
+              path: saved.path,
+              baseCwd: targetSessionCwd,
+              name: saved.name || basenameOf(saved.path),
+              source: "pasted",
+              size: finalSize,
+              previewBlob: file
+            });
+          }
           host.insertInputToFocused(`${escaped} `);
+          host.scrollFocusedToBottom();
           refocusTerminalIfAppropriate();
           host.notify("已保存截图并填入路径");
-          showLocalImagePreview(saved, file);
+          showLocalImagePreview(saved, file, { sessionId: targetSessionId, pinBottom: true });
+          host.scrollFocusedToBottom();
           refocusTerminalIfAppropriate();
           requestAnimationFrame(() => {
+            host.scrollFocusedToBottom();
             refocusTerminalIfAppropriate();
             requestAnimationFrame(() => {
+              host.scrollFocusedToBottom();
               refocusTerminalIfAppropriate();
             });
           });
@@ -1221,6 +1776,12 @@
     backBtn?.addEventListener("click", () => returnToBrowser());
     insertBtn?.addEventListener("click", () => insertCurrentPath());
     copyBtn?.addEventListener("click", () => void copyCurrentPath());
+    artifactsTabBtn?.addEventListener("click", () => {
+      setBrowserTab("artifacts");
+    });
+    workspaceTabBtn?.addEventListener("click", () => {
+      setBrowserTab("workspace");
+    });
     upBtn?.addEventListener("click", () => {
       if (!parentDir) return;
       followSessionCwd = false;
@@ -1238,15 +1799,21 @@
     });
     filterAllBtn?.addEventListener("click", () => {
       filterMode = "all";
-      renderBrowserList();
+      renderWorkspaceList();
     });
     filterImagesBtn?.addEventListener("click", () => {
       filterMode = "images";
-      renderBrowserList();
+      renderWorkspaceList();
     });
     searchInput?.addEventListener("input", () => {
-      renderBrowserList();
+      renderWorkspaceList();
     });
+    window.addEventListener("resize", () => {
+      if (drawerOpen) {
+        applyDrawerWidth();
+      }
+    });
+    syncBrowserModeUi();
     if (resizerEl && drawerEl) {
       let activeDragPointerId = null;
       let dragStartX = 0;
@@ -1377,11 +1944,47 @@
       open: openDrawer,
       close: closeDrawer,
       toggle: toggleDrawer,
-      openFilePath: (rawPath, baseCwd) => loadFilePreview(rawPath, baseCwd),
-      onFocusedSessionChanged(cwd) {
-        if (!drawerOpen || !followSessionCwd || viewMode !== "browser") return;
-        if (cwd && cwd !== currentDir) {
+      openFilePath: (rawPath, baseCwd, opts) => loadFilePreview(rawPath, baseCwd, opts),
+      onFocusedSessionChanged(_sessionId, cwd) {
+        syncArtifactsCountBadge();
+        if (!drawerOpen || viewMode !== "browser") return;
+        if (browserTab === "artifacts") {
+          renderArtifactsList();
+          return;
+        }
+        if (followSessionCwd && cwd && cwd !== currentDir) {
           void loadDirectory(cwd);
+        }
+      },
+      onSessionClosed(sessionId) {
+        const viewingClosedSession = currentDetailSessionId === sessionId && viewMode === "detail";
+        revokeSessionObjectUrls(sessionId);
+        const list = sessionArtifacts.get(sessionId);
+        if (list) {
+          for (const item of list) {
+            item.previewBlob = void 0;
+          }
+          sessionArtifacts.delete(sessionId);
+        }
+        if (viewingClosedSession) {
+          resetDetailState();
+        }
+        syncArtifactsCountBadge();
+        if (drawerOpen && viewMode === "browser" && browserTab === "artifacts") {
+          renderArtifactsList();
+        }
+      },
+      recordTerminalOutputLine(sessionId, strippedLine, cwd) {
+        if (!sessionId || !strippedLine) return;
+        const found = detectTerminalFilePaths(strippedLine);
+        if (!found.length) return;
+        for (const match of found) {
+          if (isNoisyOutputArtifactPath(match.path)) continue;
+          upsertSessionArtifact(sessionId, {
+            path: match.path,
+            baseCwd: cwd,
+            source: "output"
+          });
         }
       },
       syncRemoteMode(isRemote) {
@@ -1390,17 +1993,21 @@
           browserAbort?.abort();
           resetDetailState();
         }
-        syncDrawerVisibility(false);
+        syncDrawerVisibility(false, { immediateCleanup: true });
       },
       syncHasSessions(hasSessions) {
         if (!hasSessions) {
           browserAbort?.abort();
           resetDetailState();
         }
-        syncDrawerVisibility(false);
-        if (hasSessions && drawerOpen && !host.isRemoteMode() && viewMode === "browser" && !dirEntries.length) {
-          const target = followSessionCwd ? host.getFocusedSessionCwd() || currentDir : currentDir || host.getFocusedSessionCwd() || "";
-          void loadDirectory(target);
+        syncDrawerVisibility(false, { immediateCleanup: !hasSessions });
+        if (hasSessions && drawerOpen && !host.isRemoteMode() && viewMode === "browser") {
+          if (browserTab === "artifacts") {
+            renderArtifactsList();
+          } else if (!dirEntries.length) {
+            const target = followSessionCwd ? host.getFocusedSessionCwd() || currentDir : currentDir || host.getFocusedSessionCwd() || "";
+            void loadDirectory(target);
+          }
         }
       },
       onWorkspaceHide() {
@@ -1410,6 +2017,405 @@
       },
       handleClipboardImageFile
     };
+  }
+
+  // shortcuts.ts
+  var SHORTCUTS_STORAGE_KEY = "modelcat.shortcuts.v1";
+  var SHORTCUT_ACTION_IDS = [
+    "new_terminal_tab",
+    "quick_launch",
+    "jump_palette",
+    "clear_terminal",
+    "toggle_zoom",
+    "prev_tab",
+    "next_tab"
+  ];
+  function isMacPlatform() {
+    if (typeof navigator === "undefined") return true;
+    const platform = navigator.platform || navigator.userAgent || "";
+    return /mac/i.test(platform);
+  }
+  function getDefaultBinding(actionId, isMac = isMacPlatform()) {
+    if (isMac) {
+      switch (actionId) {
+        case "new_terminal_tab":
+          return { mod: true, ctrl: false, alt: false, shift: false, key: "t" };
+        case "quick_launch":
+          return { mod: true, ctrl: false, alt: false, shift: true, key: "n" };
+        case "jump_palette":
+          return { mod: true, ctrl: false, alt: false, shift: false, key: "p" };
+        case "clear_terminal":
+          return { mod: true, ctrl: false, alt: false, shift: false, key: "k" };
+        case "toggle_zoom":
+          return { mod: true, ctrl: false, alt: false, shift: true, key: "Enter" };
+        case "prev_tab":
+          return { mod: true, ctrl: false, alt: false, shift: true, key: "[" };
+        case "next_tab":
+          return { mod: true, ctrl: false, alt: false, shift: true, key: "]" };
+      }
+    }
+    switch (actionId) {
+      case "new_terminal_tab":
+        return { mod: true, ctrl: false, alt: false, shift: true, key: "t" };
+      case "quick_launch":
+        return { mod: true, ctrl: false, alt: false, shift: true, key: "n" };
+      case "jump_palette":
+        return { mod: true, ctrl: false, alt: false, shift: true, key: "p" };
+      case "clear_terminal":
+        return { mod: true, ctrl: false, alt: false, shift: true, key: "k" };
+      case "toggle_zoom":
+        return { mod: true, ctrl: false, alt: false, shift: true, key: "Enter" };
+      case "prev_tab":
+        return { mod: true, ctrl: false, alt: false, shift: true, key: "[" };
+      case "next_tab":
+        return { mod: true, ctrl: false, alt: false, shift: true, key: "]" };
+    }
+  }
+  function getDefaultShortcutsConfig(isMac = isMacPlatform()) {
+    return {
+      version: 1,
+      newTabAction: "shell",
+      bindings: {
+        new_terminal_tab: getDefaultBinding("new_terminal_tab", isMac),
+        quick_launch: getDefaultBinding("quick_launch", isMac),
+        jump_palette: getDefaultBinding("jump_palette", isMac),
+        clear_terminal: getDefaultBinding("clear_terminal", isMac),
+        toggle_zoom: getDefaultBinding("toggle_zoom", isMac),
+        prev_tab: getDefaultBinding("prev_tab", isMac),
+        next_tab: getDefaultBinding("next_tab", isMac)
+      }
+    };
+  }
+  var IGNORED_KEYS = /* @__PURE__ */ new Set([
+    "Meta",
+    "Control",
+    "Alt",
+    "Shift",
+    "CapsLock",
+    "NumLock",
+    "ScrollLock",
+    "OS",
+    "Fn",
+    "FnLock",
+    "Dead",
+    "Process",
+    "Unidentified",
+    "Compose"
+  ]);
+  var CODE_TO_KEY = {
+    BracketLeft: "[",
+    BracketRight: "]",
+    Backslash: "\\",
+    Slash: "/",
+    Comma: ",",
+    Period: ".",
+    Semicolon: ";",
+    Quote: "'",
+    Minus: "-",
+    Equal: "=",
+    Backquote: "`",
+    Enter: "Enter",
+    NumpadEnter: "Enter",
+    Space: "Space",
+    Tab: "Tab",
+    Backspace: "Backspace",
+    Delete: "Delete",
+    Escape: "Escape",
+    ArrowUp: "ArrowUp",
+    ArrowDown: "ArrowDown",
+    ArrowLeft: "ArrowLeft",
+    ArrowRight: "ArrowRight",
+    Home: "Home",
+    End: "End",
+    PageUp: "PageUp",
+    PageDown: "PageDown"
+  };
+  var SHIFTED_SYMBOL_TO_BASE = {
+    "{": "[",
+    "}": "]",
+    "|": "\\",
+    "?": "/",
+    "<": ",",
+    ">": ".",
+    ":": ";",
+    '"': "'",
+    "_": "-",
+    "+": "=",
+    "~": "`",
+    "!": "1",
+    "@": "2",
+    "#": "3",
+    "$": "4",
+    "%": "5",
+    "^": "6",
+    "&": "7",
+    "*": "8",
+    "(": "9",
+    ")": "0"
+  };
+  var NAMED_KEYS = /* @__PURE__ */ new Set([
+    "Enter",
+    "Space",
+    "Tab",
+    "Backspace",
+    "Delete",
+    "Escape",
+    "ArrowUp",
+    "ArrowDown",
+    "ArrowLeft",
+    "ArrowRight",
+    "Home",
+    "End",
+    "PageUp",
+    "PageDown"
+  ]);
+  function normalizeStoredKey(raw) {
+    if (typeof raw !== "string") return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (trimmed === " ") return "Space";
+    if (NAMED_KEYS.has(trimmed)) return trimmed;
+    if (/^F(?:[1-9]|1[0-2])$/i.test(trimmed)) {
+      return trimmed.toUpperCase();
+    }
+    if (trimmed.length === 1) {
+      const mapped = SHIFTED_SYMBOL_TO_BASE[trimmed] ?? trimmed;
+      const lower = mapped.toLowerCase();
+      if (/^[a-z0-9[\]\\/,.;'\-=`]$/.test(lower)) {
+        return lower;
+      }
+    }
+    return null;
+  }
+  function normalizeEventKey(ev) {
+    if (IGNORED_KEYS.has(ev.key)) return null;
+    const code = typeof ev.code === "string" ? ev.code : "";
+    if (code) {
+      if (/^Key[A-Z]$/.test(code)) {
+        return code.slice(3).toLowerCase();
+      }
+      if (/^Digit[0-9]$/.test(code)) {
+        return code.slice(5);
+      }
+      if (/^F(?:[1-9]|1[0-2])$/.test(code)) {
+        return code;
+      }
+      const fromCode = CODE_TO_KEY[code];
+      if (fromCode) return fromCode;
+    }
+    const key = typeof ev.key === "string" ? ev.key : "";
+    if (!key || IGNORED_KEYS.has(key)) return null;
+    if (key === " ") return "Space";
+    if (NAMED_KEYS.has(key)) return key;
+    if (/^F(?:[1-9]|1[0-2])$/i.test(key)) return key.toUpperCase();
+    if (key.length === 1) {
+      const unshifted = ev.shiftKey && SHIFTED_SYMBOL_TO_BASE[key] ? SHIFTED_SYMBOL_TO_BASE[key] : key;
+      const lower = unshifted.toLowerCase();
+      if (/^[a-z0-9[\]\\/,.;'\-=`]$/.test(lower)) {
+        return lower;
+      }
+    }
+    return null;
+  }
+  var RESERVED_SINGLE_MOD_KEYS = {
+    q: "退出应用",
+    w: "内置关闭窗格快捷键",
+    c: "系统复制",
+    v: "系统粘贴",
+    x: "系统剪切",
+    a: "系统全选",
+    z: "系统撤销",
+    h: "隐藏应用",
+    m: "最小化窗口",
+    ",": "打开设置",
+    Tab: "系统切换窗口",
+    Escape: "系统取消操作"
+  };
+  function validateShortcutBinding(binding, isMac = isMacPlatform()) {
+    const key = normalizeStoredKey(binding.key);
+    if (!key) {
+      return { ok: false, reason: "暂不支持该按键作为快捷键" };
+    }
+    if (key === "Escape" && !binding.mod && !binding.ctrl && !binding.alt && !binding.shift) {
+      return { ok: false, reason: "不能使用单独的 Escape 键" };
+    }
+    if (isMac) {
+      if (!binding.mod) {
+        if (binding.ctrl) {
+          return { ok: false, reason: "为避免拦截终端控制键（如 Ctrl+C / Ctrl+R），快捷键需包含 ⌘" };
+        }
+        if (binding.alt) {
+          return { ok: false, reason: "为避免影响终端字符与光标操作，快捷键需包含 ⌘" };
+        }
+        return { ok: false, reason: "自定义快捷键需包含 ⌘ 修饰键" };
+      }
+      if (binding.mod && !binding.ctrl && !binding.alt && !binding.shift) {
+        const reservedLabel = RESERVED_SINGLE_MOD_KEYS[key];
+        if (reservedLabel) {
+          return {
+            ok: false,
+            reason: `${formatShortcutBinding(binding, true)} 为${reservedLabel}保留快捷键，无法绑定`
+          };
+        }
+        if (/^[1-9]$/.test(key)) {
+          return {
+            ok: false,
+            reason: "⌘1–⌘9 已保留用于直接切换第 1–9 个终端标签页"
+          };
+        }
+      }
+      if (binding.mod && binding.shift && !binding.ctrl && !binding.alt && key === "z") {
+        return { ok: false, reason: "⌘⇧Z 为系统重做快捷键，无法绑定" };
+      }
+      return { ok: true };
+    }
+    const hasCtrl = binding.mod || binding.ctrl;
+    if (!hasCtrl && !binding.alt) {
+      return { ok: false, reason: "自定义快捷键需包含 Ctrl+Shift 或 Alt 修饰键" };
+    }
+    if (hasCtrl && !binding.shift && !binding.alt) {
+      return { ok: false, reason: "为避免拦截终端控制键（如 Ctrl+C / Ctrl+R），请同时配合 Shift 或 Alt" };
+    }
+    return { ok: true };
+  }
+  function sanitizeShortcutsConfig(raw, isMac = isMacPlatform()) {
+    const defaults = getDefaultShortcutsConfig(isMac);
+    if (!raw || typeof raw !== "object") {
+      return defaults;
+    }
+    const obj = raw;
+    const newTabAction = obj.newTabAction === "quick_launch" ? "quick_launch" : "shell";
+    const rawBindings = obj.bindings && typeof obj.bindings === "object" ? obj.bindings : {};
+    const bindings = { ...defaults.bindings };
+    const seen = /* @__PURE__ */ new Set();
+    const keySig = (b) => `${b.mod ? 1 : 0}:${b.ctrl ? 1 : 0}:${b.alt ? 1 : 0}:${b.shift ? 1 : 0}:${b.key}`;
+    const customAccepted = /* @__PURE__ */ new Set();
+    for (const id of SHORTCUT_ACTION_IDS) {
+      const entry = rawBindings[id];
+      if (!entry || typeof entry !== "object") continue;
+      const rec = entry;
+      const key = normalizeStoredKey(rec.key);
+      if (!key) continue;
+      const candidate = {
+        mod: Boolean(rec.mod),
+        ctrl: isMac ? Boolean(rec.ctrl) : false,
+        alt: Boolean(rec.alt),
+        shift: Boolean(rec.shift),
+        key
+      };
+      if (!validateShortcutBinding(candidate, isMac).ok) continue;
+      const sig = keySig(candidate);
+      if (seen.has(sig)) continue;
+      seen.add(sig);
+      bindings[id] = candidate;
+      customAccepted.add(id);
+    }
+    for (const id of SHORTCUT_ACTION_IDS) {
+      if (customAccepted.has(id)) continue;
+      const def = defaults.bindings[id];
+      const sig = keySig(def);
+      if (!seen.has(sig)) {
+        seen.add(sig);
+        bindings[id] = def;
+      } else {
+        return {
+          version: 1,
+          newTabAction,
+          bindings: defaults.bindings
+        };
+      }
+    }
+    return {
+      version: 1,
+      newTabAction,
+      bindings
+    };
+  }
+  function loadShortcutsConfig(isMac = isMacPlatform()) {
+    try {
+      const raw = localStorage.getItem(SHORTCUTS_STORAGE_KEY);
+      if (!raw) return getDefaultShortcutsConfig(isMac);
+      return sanitizeShortcutsConfig(JSON.parse(raw), isMac);
+    } catch {
+      return getDefaultShortcutsConfig(isMac);
+    }
+  }
+  function isPlainTerminalControlEvent(ev) {
+    return Boolean(ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey);
+  }
+  function matchesShortcutBinding(ev, binding, isMac = isMacPlatform()) {
+    if (isPlainTerminalControlEvent(ev)) return false;
+    if (!ev.metaKey && !ev.ctrlKey && !ev.altKey) return false;
+    const eventKey = normalizeEventKey(ev);
+    if (!eventKey || eventKey !== binding.key) return false;
+    if (isMac) {
+      return Boolean(ev.metaKey) === binding.mod && Boolean(ev.ctrlKey) === binding.ctrl && Boolean(ev.altKey) === binding.alt && Boolean(ev.shiftKey) === binding.shift;
+    }
+    const expectsCtrl = binding.mod || binding.ctrl;
+    return !ev.metaKey && Boolean(ev.ctrlKey) === expectsCtrl && Boolean(ev.altKey) === binding.alt && Boolean(ev.shiftKey) === binding.shift;
+  }
+  function matchShortcutAction(ev, config, isMac = isMacPlatform()) {
+    if (isPlainTerminalControlEvent(ev)) return null;
+    if (!ev.metaKey && !ev.ctrlKey && !ev.altKey) return null;
+    for (const id of SHORTCUT_ACTION_IDS) {
+      if (matchesShortcutBinding(ev, config.bindings[id], isMac)) {
+        return id;
+      }
+    }
+    return null;
+  }
+  function matchTabNumberShortcut(ev, isMac = isMacPlatform()) {
+    if (isMac) {
+      if (!ev.metaKey || ev.ctrlKey || ev.altKey || ev.shiftKey) return null;
+    } else {
+      if (!ev.ctrlKey || ev.metaKey || ev.altKey || ev.shiftKey) return null;
+    }
+    const key = normalizeEventKey(ev);
+    if (!key || !/^[1-9]$/.test(key)) return null;
+    return Number(key);
+  }
+  function formatKeyCap(key, isMac) {
+    switch (key) {
+      case "Enter":
+        return isMac ? "↩" : "Enter";
+      case "Backspace":
+        return isMac ? "⌫" : "Backspace";
+      case "Delete":
+        return isMac ? "⌦" : "Del";
+      case "Tab":
+        return isMac ? "⇥" : "Tab";
+      case "Space":
+        return "Space";
+      case "ArrowUp":
+        return "↑";
+      case "ArrowDown":
+        return "↓";
+      case "ArrowLeft":
+        return "←";
+      case "ArrowRight":
+        return "→";
+      default:
+        return key.length === 1 ? key.toUpperCase() : key;
+    }
+  }
+  function formatShortcutTokens(binding, isMac = isMacPlatform()) {
+    const tokens = [];
+    if (isMac) {
+      if (binding.mod) tokens.push("⌘");
+      if (binding.ctrl) tokens.push("⌃");
+      if (binding.alt) tokens.push("⌥");
+      if (binding.shift) tokens.push("⇧");
+    } else {
+      if (binding.mod || binding.ctrl) tokens.push("Ctrl");
+      if (binding.alt) tokens.push("Alt");
+      if (binding.shift) tokens.push("Shift");
+    }
+    tokens.push(formatKeyCap(binding.key, isMac));
+    return tokens;
+  }
+  function formatShortcutBinding(binding, isMac = isMacPlatform()) {
+    const tokens = formatShortcutTokens(binding, isMac);
+    return isMac ? tokens.join("") : tokens.join("+");
   }
 
   // terminal.ts
@@ -1518,6 +2524,7 @@
     const infoStatePillEl = byId("term-info-state-pill");
     const infoCwdEl = byId("term-info-cwd");
     const infoProxyBadgeEl = byId("term-info-proxy-badge");
+    const proxyPopoverEl = byId("term-proxy-popover");
     const restartBtn = byId("term-action-restart");
     const clearBtn = byId("term-action-clear");
     const closeBtn = byId("term-action-close");
@@ -1539,6 +2546,81 @@
     const qlCloseBtn = byId("term-ql-close");
     const qlToolsEl = byId("term-ql-tools");
     const qlDirInput = byId("term-ql-dir");
+    const isMac = isMacPlatform();
+    let shortcutsConfig = loadShortcutsConfig(isMac);
+    function syncShortcutTooltips() {
+      const jumpLabel = formatShortcutBinding(shortcutsConfig.bindings.jump_palette, isMac);
+      const qlLabel = formatShortcutBinding(shortcutsConfig.bindings.quick_launch, isMac);
+      const newTabLabel = formatShortcutBinding(shortcutsConfig.bindings.new_terminal_tab, isMac);
+      const zoomLabel = formatShortcutBinding(shortcutsConfig.bindings.toggle_zoom, isMac);
+      const clearLabel = formatShortcutBinding(shortcutsConfig.bindings.clear_terminal, isMac);
+      if (jumpBtn) {
+        const text = `快速跳转窗格 (${jumpLabel})`;
+        jumpBtn.title = text;
+        jumpBtn.setAttribute("aria-label", text);
+      }
+      if (quickLaunchBtn) {
+        const text = `启动 AI 工具 (${qlLabel})`;
+        quickLaunchBtn.title = text;
+        quickLaunchBtn.setAttribute("aria-label", text);
+      }
+      if (newShellBtn) {
+        const text = shortcutsConfig.newTabAction === "shell" ? `新建 Shell 会话 (${newTabLabel})` : "新建 Shell 会话";
+        newShellBtn.title = text;
+        newShellBtn.setAttribute("aria-label", text);
+      }
+      if (zoomRestoreBtn) {
+        zoomRestoreBtn.title = `还原分屏布局 (${zoomLabel})`;
+      }
+      if (clearBtn) {
+        clearBtn.title = `清屏 (${clearLabel})`;
+      }
+      for (const node of slotNodes) {
+        const isZoomed = zoomedSlotIndex === node.index;
+        node.zoomBtn.title = isZoomed ? `还原分屏 (${zoomLabel})` : `全屏此终端 (${zoomLabel})`;
+        node.clearBtn.title = `清屏 (${clearLabel})`;
+      }
+    }
+    let mouseDownInTerminal = false;
+    let dispatchingSyntheticMouseUp = false;
+    function finishStuckTerminalSelection() {
+      if (!mouseDownInTerminal) return;
+      mouseDownInTerminal = false;
+      if (dispatchingSyntheticMouseUp) return;
+      dispatchingSyntheticMouseUp = true;
+      try {
+        document.dispatchEvent(new MouseEvent("mouseup", {
+          bubbles: false,
+          cancelable: true,
+          button: 0,
+          buttons: 0
+        }));
+      } finally {
+        dispatchingSyntheticMouseUp = false;
+      }
+    }
+    document.addEventListener("mousedown", (ev) => {
+      if (ev.button !== 0) return;
+      if (ev.target instanceof Element && ev.target.closest(".term-pane")) {
+        mouseDownInTerminal = true;
+      }
+    }, true);
+    document.addEventListener("mousemove", (ev) => {
+      if (mouseDownInTerminal && (ev.buttons & 1) === 0) {
+        finishStuckTerminalSelection();
+      }
+    }, true);
+    document.addEventListener("mouseup", () => {
+      if (!dispatchingSyntheticMouseUp) {
+        mouseDownInTerminal = false;
+      }
+    }, true);
+    window.addEventListener("blur", () => {
+      finishStuckTerminalSelection();
+    });
+    window.addEventListener("pointercancel", () => {
+      finishStuckTerminalSelection();
+    });
     const qlChooseDirBtn = byId("term-ql-choose-dir");
     const qlRecentDirsEl = byId("term-ql-recent-dirs");
     const qlModelLabel = byId("term-ql-model-label");
@@ -1553,9 +2635,8 @@
     const qlCliMissingText = byId("term-ql-cli-missing-text");
     const qlCliInstallBtn = byId("term-ql-cli-install-btn");
     const qlErrorEl = byId("term-ql-error");
-    const qlProxyBox = byId("term-ql-proxy-box");
-    const qlProxyBadge = byId("term-ql-proxy-badge");
-    const qlProxyToggle = byId("term-ql-proxy");
+    const qlSkipPermissionsBox = byId("term-ql-skip-permissions-box");
+    const qlSkipPermissionsToggle = byId("term-ql-skip-permissions");
     const qlOpenLauncherBtn = byId("term-ql-open-launcher");
     const qlCancelBtn = byId("term-ql-cancel");
     const qlSubmitBtn = byId("term-ql-submit");
@@ -1566,7 +2647,9 @@
     parkingEl.hidden = true;
     parkingEl.setAttribute("aria-hidden", "true");
     root.append(parkingEl);
-    const STORAGE_EMBEDDED_PROXY_KEY = "modelcat.launcher.embeddedProxy";
+    const STORAGE_TERMINAL_DEFAULT_PROXY_KEY = "modelcat.terminal.defaultProxy";
+    const LEGACY_STORAGE_USE_FIXED_EGRESS_KEY = "modelcat.launcher.useFixedEgress";
+    const LEGACY_STORAGE_EMBEDDED_PROXY_KEY = "modelcat.launcher.embeddedProxy";
     const STORAGE_LAYOUT_KEY = "modelcat.terminal.layout.v1";
     const TERM_FONT_FAMILY = '"JetBrains Mono", "SF Mono", Menlo, Monaco, "PingFang SC", monospace';
     const TERM_FONT_SIZE = 13;
@@ -1891,19 +2974,17 @@
           return 4;
       }
     }
-    function formatProxyBadge(s, compact = false) {
+    function formatProxyBadge(s, _compact = false) {
       if (s.proxy_enabled) {
-        const tier = String(s.proxy_tier || "").toLowerCase();
-        const region = s.proxy_region ? ` ${String(s.proxy_region).toUpperCase()}` : "";
-        const tierLabel = tier === "dedicated" ? "独享" : tier === "shared" ? "共享" : "";
-        const text = compact ? `固定出口${region}` : `固定出口${region}${tierLabel ? " " + tierLabel : ""}`;
-        const title = tier === "dedicated" ? "终端代理已开启，AI 与研发白名单域名走独享专属固定出口，其余流量本机直连" : tier === "shared" ? "终端代理已开启，AI 与研发白名单域名走共享固定出口，其余流量本机直连" : "终端代理已开启，AI 与研发白名单域名走固定出口，其余流量本机直连";
+        const region = s.proxy_region ? String(s.proxy_region).trim().toUpperCase() : "";
+        const text = region ? `${region} 分流` : "固定出口";
+        const title = "当前会话已开启代理分流（AI 与研发白名单域名走固定出口），点击可切换为本机直连并重启";
         return { text, mode: "proxy", title };
       }
       return {
-        text: compact ? "直连" : "终端直连",
+        text: "本机直连",
         mode: "direct",
-        title: "仅 AI 模型请求经 ModelCat 走固定出口，其他命令直连本机网络"
+        title: "当前会话为本机直连，点击可切换为代理分流并重启"
       };
     }
     function emitBadgeUpdate() {
@@ -2134,18 +3215,205 @@
       }
       return false;
     }
-    function readEmbeddedProxyPref() {
+    function readTerminalDefaultProxyPref() {
       try {
-        const raw = (localStorage.getItem(STORAGE_EMBEDDED_PROXY_KEY) || "").trim().toLowerCase();
-        if (raw === "false" || raw === "0") return false;
-        return true;
+        const raw = (localStorage.getItem(STORAGE_TERMINAL_DEFAULT_PROXY_KEY) || "").trim().toLowerCase();
+        if (raw === "1" || raw === "true") return true;
+        if (raw === "0" || raw === "false") return false;
+        const legacyUse = (localStorage.getItem(LEGACY_STORAGE_USE_FIXED_EGRESS_KEY) || "").trim().toLowerCase();
+        if (legacyUse === "1" || legacyUse === "true") return true;
+        if (legacyUse === "0" || legacyUse === "false") return false;
+        const legacyEmb = (localStorage.getItem(LEGACY_STORAGE_EMBEDDED_PROXY_KEY) || "").trim().toLowerCase();
+        return legacyEmb === "1" || legacyEmb === "true";
       } catch {
-        return true;
+        return false;
       }
+    }
+    let terminalDefaultProxy = readTerminalDefaultProxyPref();
+    function setTerminalDefaultProxy(enabled) {
+      terminalDefaultProxy = Boolean(enabled);
+      try {
+        localStorage.setItem(STORAGE_TERMINAL_DEFAULT_PROXY_KEY, terminalDefaultProxy ? "1" : "0");
+      } catch {
+      }
+    }
+    function isProxyStatusAvailable(status) {
+      if (!status) return false;
+      const available = Boolean(status.available || status.ready);
+      const reason = String(status.egress_reason || "").trim().toLowerCase();
+      const hasPolicyBlock = Boolean(reason && reason !== "unconfigured");
+      return available && !hasPolicyBlock;
     }
     function isProxyUnavailableError(err) {
       const info = asApiError(err);
       return info.code === "proxy_unavailable" || Boolean(info.egress_reason);
+    }
+    let proxyPopoverOpen = false;
+    let proxyPopoverSessionId = null;
+    let proxyPopoverAnchor = null;
+    let proxyPopoverSeq = 0;
+    let proxyPopoverLoading = false;
+    let cachedProxyStatus = null;
+    function closeProxyPopover(restoreFocus = false) {
+      if (!proxyPopoverOpen) return;
+      proxyPopoverOpen = false;
+      proxyPopoverSeq += 1;
+      proxyPopoverLoading = false;
+      const anchor = proxyPopoverAnchor;
+      proxyPopoverSessionId = null;
+      proxyPopoverAnchor = null;
+      if (anchor) {
+        anchor.setAttribute("aria-expanded", "false");
+      }
+      if (proxyPopoverEl) {
+        proxyPopoverEl.hidden = true;
+        proxyPopoverEl.replaceChildren();
+      }
+      if (restoreFocus && anchor && document.contains(anchor)) {
+        anchor.focus({ preventScroll: true });
+      }
+    }
+    function positionProxyPopover() {
+      if (!proxyPopoverOpen || !proxyPopoverEl || !proxyPopoverAnchor) return;
+      const rect = proxyPopoverAnchor.getBoundingClientRect();
+      const margin = 8;
+      const popRect = proxyPopoverEl.getBoundingClientRect();
+      const width = popRect.width || 248;
+      const height = popRect.height || 120;
+      let left = rect.left;
+      if (left + width > window.innerWidth - margin) {
+        left = Math.max(margin, rect.right - width);
+      }
+      left = Math.max(margin, Math.min(left, window.innerWidth - width - margin));
+      let top = rect.bottom + 6;
+      if (top + height > window.innerHeight - margin && rect.top - height - 6 >= margin) {
+        top = rect.top - height - 6;
+      }
+      proxyPopoverEl.style.left = `${Math.round(left)}px`;
+      proxyPopoverEl.style.top = `${Math.round(top)}px`;
+    }
+    function proxyUnavailableHint(status) {
+      const reason = String(status?.egress_reason || "").trim().toLowerCase();
+      if (reason === "quota_exhausted") {
+        return "固定出口流量已用尽，请先在「固定出口」处理";
+      }
+      if (reason === "seat_expired") {
+        return "固定出口已到期，请先在「固定出口」续费";
+      }
+      if (reason === "node_offline") {
+        return "固定出口节点暂不可用，请先在「固定出口」检查";
+      }
+      return "固定出口未就绪，请先在「固定出口」启用";
+    }
+    function renderProxyPopover() {
+      if (!proxyPopoverOpen || !proxyPopoverEl || !proxyPopoverSessionId) return;
+      const sid = proxyPopoverSessionId;
+      const tab = tabs.get(sid);
+      if (!tab) {
+        closeProxyPopover(false);
+        return;
+      }
+      const s = tab.session;
+      proxyPopoverEl.replaceChildren();
+      const titleEl = document.createElement("div");
+      titleEl.className = "term-proxy-popover-title";
+      if (s.proxy_enabled) {
+        const region = s.proxy_region ? String(s.proxy_region).trim().toUpperCase() : "";
+        titleEl.textContent = region ? `当前会话：${region} 代理分流` : "当前会话：固定出口代理分流";
+      } else {
+        titleEl.textContent = "当前会话：本机直连";
+      }
+      const noteEl = document.createElement("p");
+      noteEl.className = "term-proxy-popover-note";
+      noteEl.textContent = "仅重启当前终端会话，不影响其他终端";
+      const actionsEl = document.createElement("div");
+      actionsEl.className = "term-proxy-popover-actions";
+      if (s.proxy_enabled) {
+        const switchBtn = document.createElement("button");
+        switchBtn.type = "button";
+        switchBtn.className = "primary term-proxy-popover-btn";
+        switchBtn.dataset.proxySwitchAction = "direct";
+        switchBtn.textContent = "切换为本机直连并重启";
+        switchBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          closeProxyPopover(false);
+          void restartSession(sid, null, { proxyEnabled: false });
+        });
+        actionsEl.append(switchBtn);
+      } else if (proxyPopoverLoading && !cachedProxyStatus) {
+        const hintEl = document.createElement("p");
+        hintEl.className = "term-proxy-popover-hint";
+        hintEl.textContent = "正在检查固定出口状态…";
+        const switchBtn = document.createElement("button");
+        switchBtn.type = "button";
+        switchBtn.className = "primary term-proxy-popover-btn";
+        switchBtn.textContent = "切换为代理分流并重启";
+        switchBtn.disabled = true;
+        actionsEl.append(hintEl, switchBtn);
+      } else if (isProxyStatusAvailable(cachedProxyStatus)) {
+        const switchBtn = document.createElement("button");
+        switchBtn.type = "button";
+        switchBtn.className = "primary term-proxy-popover-btn";
+        switchBtn.dataset.proxySwitchAction = "proxy";
+        switchBtn.textContent = "切换为代理分流并重启";
+        switchBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          closeProxyPopover(false);
+          void restartSession(sid, null, { proxyEnabled: true });
+        });
+        actionsEl.append(switchBtn);
+      } else {
+        const hintEl = document.createElement("p");
+        hintEl.className = "term-proxy-popover-hint";
+        hintEl.textContent = proxyUnavailableHint(cachedProxyStatus);
+        const settingsLink = document.createElement("button");
+        settingsLink.type = "button";
+        settingsLink.className = "egress-inline-link term-proxy-popover-link";
+        settingsLink.textContent = "前往设置 ›";
+        settingsLink.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          closeProxyPopover(false);
+          callbacks.openEgress?.();
+        });
+        actionsEl.append(hintEl, settingsLink);
+      }
+      proxyPopoverEl.append(titleEl, noteEl, actionsEl);
+      positionProxyPopover();
+    }
+    function openProxyPopover(sessionId, anchor) {
+      if (remoteMode || !proxyPopoverEl) return;
+      if (!tabs.has(sessionId)) return;
+      if (proxyPopoverOpen && proxyPopoverSessionId === sessionId && proxyPopoverAnchor === anchor) {
+        closeProxyPopover(true);
+        return;
+      }
+      closeLayoutMenu(false);
+      if (proxyPopoverOpen && proxyPopoverAnchor && proxyPopoverAnchor !== anchor) {
+        proxyPopoverAnchor.setAttribute("aria-expanded", "false");
+      }
+      proxyPopoverOpen = true;
+      proxyPopoverSessionId = sessionId;
+      proxyPopoverAnchor = anchor;
+      const seq = ++proxyPopoverSeq;
+      anchor.setAttribute("aria-expanded", "true");
+      proxyPopoverEl.hidden = false;
+      const tab = tabs.get(sessionId);
+      const needsStatusProbe = Boolean(tab && !tab.session.proxy_enabled && api);
+      proxyPopoverLoading = needsStatusProbe;
+      renderProxyPopover();
+      if (needsStatusProbe && api) {
+        void api("/api/terminal/proxy-status").then((status) => {
+          if (seq !== proxyPopoverSeq || !proxyPopoverOpen) return;
+          cachedProxyStatus = status || null;
+          proxyPopoverLoading = false;
+          renderProxyPopover();
+        }).catch(() => {
+          if (seq !== proxyPopoverSeq || !proxyPopoverOpen) return;
+          cachedProxyStatus = null;
+          proxyPopoverLoading = false;
+          renderProxyPopover();
+        });
+      }
     }
     function isSessionInGrid(id) {
       if (!id) return false;
@@ -2244,6 +3512,7 @@
         stageH = Math.max(240, (window.innerHeight || 720) - TERM_CHROME_HEIGHT);
       }
       const cell = estimateCharCell();
+      const rightSafetyPx = Math.max(10, Math.ceil(cell.width) + 2);
       if (multi && zoomedSlotIndex === null) {
         const colIdx = resolvedSlot % def.cols;
         const rowIdx = Math.floor(resolvedSlot / def.cols);
@@ -2253,7 +3522,7 @@
         const availH = Math.max(120, stageH - Math.max(0, def.rows - 1));
         const slotW = Math.max(MIN_PANE_WIDTH_PX, availW * colFrac);
         const slotH = Math.max(MIN_PANE_HEIGHT_PX, availH * rowFrac);
-        const innerW2 = Math.max(80, slotW - TERM_MULTIPANE_PAD_X);
+        const innerW2 = Math.max(80, slotW - TERM_MULTIPANE_PAD_X - rightSafetyPx);
         const innerH2 = Math.max(60, slotH - TERM_SLOT_HEAD_HEIGHT - TERM_MULTIPANE_PAD_Y);
         return {
           cols: Math.max(20, Math.min(300, Math.floor(innerW2 / cell.width))),
@@ -2262,11 +3531,16 @@
       }
       const padX = multi ? TERM_MULTIPANE_PAD_X : TERM_PANE_PAD_X;
       const padY = multi ? TERM_SLOT_HEAD_HEIGHT + TERM_MULTIPANE_PAD_Y : TERM_PANE_PAD_Y;
-      const innerW = Math.max(160, stageW - padX);
+      const innerW = Math.max(160, stageW - padX - rightSafetyPx);
       const innerH = Math.max(120, stageH - padY);
       const cols = Math.max(40, Math.min(300, Math.floor(innerW / cell.width)));
       const rows = Math.max(12, Math.min(120, Math.floor(innerH / cell.height)));
       return { cols, rows };
+    }
+    function isTerminalAtBottom(term, toleranceLines = 2) {
+      const buf = term?.buffer?.active;
+      if (!buf) return true;
+      return buf.baseY - buf.viewportY <= toleranceLines;
     }
     function fitTab(tab, sendResize = true, forceResize = false) {
       if (!tab || tab.disposed || !tab.fitAddon || !tab.term || !tab.paneEl || !tab.paneInnerEl) return;
@@ -2279,27 +3553,47 @@
         const rows = Math.max(1, Math.floor(proposed.rows));
         const innerRect = tab.paneInnerEl.getBoundingClientRect();
         const screenEl = tab.paneInnerEl.querySelector(".xterm-screen");
-        const rightSafetyPx = 4;
-        if (screenEl && innerRect.width > rightSafetyPx && tab.term.cols > 0) {
+        const viewportEl = tab.paneInnerEl.querySelector(".xterm-viewport");
+        const scrollbarWidth = viewportEl ? Math.max(0, viewportEl.offsetWidth - viewportEl.clientWidth) : 0;
+        let exactCellWidth = 0;
+        if (screenEl && tab.term.cols > 0) {
           const currentScreenWidth = screenEl.getBoundingClientRect().width;
           if (currentScreenWidth > 0) {
-            const exactCellWidth = currentScreenWidth / tab.term.cols;
-            const maxFitCols = Math.max(2, Math.floor((innerRect.width - rightSafetyPx) / exactCellWidth));
-            if (cols > maxFitCols) cols = maxFitCols;
+            exactCellWidth = currentScreenWidth / tab.term.cols;
           }
         }
+        if (exactCellWidth <= 0) {
+          exactCellWidth = estimateCharCell().width;
+        }
+        const rightSafetyPx = Math.max(10, Math.ceil(exactCellWidth) + 2) + scrollbarWidth;
+        if (innerRect.width > rightSafetyPx && exactCellWidth > 0) {
+          const maxFitCols = Math.max(2, Math.floor((innerRect.width - rightSafetyPx) / exactCellWidth));
+          if (cols > maxFitCols) cols = maxFitCols;
+        }
+        const wasAtBottom = isTerminalAtBottom(tab.term, 2);
+        let didResize = false;
         if (tab.term.cols !== cols || tab.term.rows !== rows) {
           tab.term.resize(cols, rows);
+          didResize = true;
         }
         if (screenEl && innerRect.width > rightSafetyPx) {
-          for (let guard = 0; guard < 4 && cols > 2; guard++) {
+          for (let guard = 0; guard < 6 && cols > 2; guard++) {
             const screenRect = screenEl.getBoundingClientRect();
             if (screenRect.width <= 0 || screenRect.right <= innerRect.right - rightSafetyPx) {
               break;
             }
             cols -= 1;
             tab.term.resize(cols, rows);
+            didResize = true;
           }
+        }
+        if (didResize && wasAtBottom) {
+          tab.term.scrollToBottom();
+          requestAnimationFrame(() => {
+            if (!tab.disposed && tab.term) {
+              tab.term.scrollToBottom();
+            }
+          });
         }
         const finalCols = tab.term.cols;
         const finalRows = tab.term.rows;
@@ -2415,22 +3709,8 @@
         term.open(paneInnerEl);
         term.attachCustomKeyEventHandler?.((ev) => {
           if (ev.type !== "keydown") return true;
+          if (ev.isComposing || ev.keyCode === 229) return true;
           const key = ev.key.toLowerCase();
-          if ((ev.metaKey || !navigator.platform.includes("Mac") && ev.ctrlKey) && !ev.altKey && !ev.shiftKey && key === "p") {
-            ev.preventDefault();
-            ev.stopPropagation();
-            toggleJumpPalette();
-            return false;
-          }
-          if ((ev.metaKey || ev.ctrlKey) && ev.shiftKey && !ev.altKey && ev.key === "Enter") {
-            if (isMultiPane()) {
-              ev.preventDefault();
-              ev.stopPropagation();
-              const slotIdx = slotSessionIds.indexOf(session.id);
-              toggleZoomForSlot(slotIdx >= 0 ? slotIdx : focusedSlotIndex);
-              return false;
-            }
-          }
           if (ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey) {
             if (key === "w") {
               if (ev.repeat) {
@@ -2455,10 +3735,30 @@
             if (key === "v") {
               return false;
             }
-            if (key === "k") {
-              term.clear();
-              return false;
+          }
+          const tabNum = matchTabNumberShortcut(ev, isMac);
+          if (tabNum !== null) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (!ev.repeat) {
+              switchToTabByNumber(tabNum);
             }
+            return false;
+          }
+          const matchedAction = matchShortcutAction(ev, shortcutsConfig, isMac);
+          if (matchedAction) {
+            if (matchedAction === "toggle_zoom" && !isMultiPane()) {
+              return true;
+            }
+            if (matchedAction === "clear_terminal" && (quickLaunchOpen || jumpPaletteOpen)) {
+              return true;
+            }
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (!ev.repeat) {
+              executeShortcutAction(matchedAction, { sourceSessionId: session.id });
+            }
+            return false;
           }
           return true;
         });
@@ -2484,6 +3784,9 @@
         lastCols: 0,
         lastRows: 0,
         outputBytes: 0,
+        outputDecoder: new TextDecoder("utf-8", { fatal: false }),
+        outputLineBuf: "",
+        outputLineFlushTimer: 0,
         exitNoticeShown: false,
         unread: Boolean(session.unread_since) && (!isPageVisible || !isTabDisplayed(session.id)),
         disposed: false
@@ -2493,11 +3796,18 @@
           if (ev.target instanceof Element && ev.target.closest('button, a, input, select, textarea, [role="button"]')) {
             return;
           }
+          const targetInXterm = ev.target instanceof Element && Boolean(ev.target.closest(".xterm"));
           const slotIdx = slotSessionIds.indexOf(entry.id);
-          if (slotIdx >= 0) {
+          if (slotIdx >= 0 && (slotIdx !== focusedSlotIndex || activeSessionId !== entry.id)) {
             focusSlot(slotIdx, false);
           }
           acknowledgeSession(entry.id);
+          if (targetInXterm) {
+            if (!document.hasFocus()) {
+              window.focus();
+            }
+            return;
+          }
           if (!document.hasFocus()) {
             window.focus();
           }
@@ -2505,7 +3815,11 @@
         });
         term.registerLinkProvider?.(
           createTerminalFileLinkProvider(term, (rawPath) => {
-            void previewController?.openFilePath(rawPath, entry.session.cwd ?? null);
+            void previewController?.openFilePath(rawPath, entry.session.cwd ?? null, {
+              sessionId: entry.id,
+              returnTab: "artifacts",
+              recordArtifact: true
+            });
           })
         );
         term.onData((data) => {
@@ -2627,6 +3941,42 @@
         void connectTabWs(tab);
       }, delay);
     }
+    function feedTabOutputForArtifacts(tab, chunkText) {
+      if (!chunkText || tab.disposed) return;
+      tab.outputLineBuf += chunkText;
+      if (tab.outputLineBuf.length > 16384) {
+        tab.outputLineBuf = tab.outputLineBuf.slice(-8192);
+      }
+      const parts = tab.outputLineBuf.split(/\r?\n|\r/);
+      if (parts.length > 1) {
+        const cwd = tab.session.cwd ?? null;
+        for (let i = 0; i < parts.length - 1; i++) {
+          const stripped = stripAnsiForPathScan(parts[i]).trim();
+          if (stripped) {
+            previewController?.recordTerminalOutputLine(tab.id, stripped, cwd);
+          }
+        }
+        tab.outputLineBuf = parts[parts.length - 1] ?? "";
+      }
+      window.clearTimeout(tab.outputLineFlushTimer);
+      if (tab.outputLineBuf) {
+        tab.outputLineFlushTimer = window.setTimeout(() => {
+          tab.outputLineFlushTimer = 0;
+          if (tab.disposed || !tab.outputLineBuf) return;
+          const stripped = stripAnsiForPathScan(tab.outputLineBuf).trim();
+          tab.outputLineBuf = "";
+          if (stripped) {
+            previewController?.recordTerminalOutputLine(tab.id, stripped, tab.session.cwd ?? null);
+          }
+        }, 240);
+      }
+    }
+    function resetTabOutputScanner(tab) {
+      window.clearTimeout(tab.outputLineFlushTimer);
+      tab.outputLineFlushTimer = 0;
+      tab.outputLineBuf = "";
+      tab.outputDecoder = new TextDecoder("utf-8", { fatal: false });
+    }
     async function connectTabWs(tab) {
       if (!api || tab.disposed || tab.connecting || !shouldStreamTab(tab)) return;
       if (tab.ws && (tab.ws.readyState === WebSocket.OPEN || tab.ws.readyState === WebSocket.CONNECTING)) {
@@ -2657,6 +4007,7 @@
           if (tab.hasConnectedOnce && tab.term) {
             tab.term.reset();
             tab.outputBytes = 0;
+            resetTabOutputScanner(tab);
             tab.exitNoticeShown = false;
           }
           tab.hasConnectedOnce = true;
@@ -2684,6 +4035,10 @@
             if (bytes.length > 0) {
               tab.outputBytes += bytes.length;
               scheduleOutputSettleSync();
+              const decoded = tab.outputDecoder.decode(bytes, { stream: true });
+              if (decoded) {
+                feedTabOutputForArtifacts(tab, decoded);
+              }
               if (isPageVisible && isWindowVisible() && isSessionInGrid(tab.id)) {
                 tab.term?.write(bytes);
                 if (!isTabDisplayed(tab.id) && !tab.unread) {
@@ -2713,6 +4068,7 @@
             }
             if (msg?.type === "reset") {
               tab.outputBytes = 0;
+              resetTabOutputScanner(tab);
               tab.exitNoticeShown = false;
               tab.term?.reset();
             } else if (msg?.type === "ready" && msg.session) {
@@ -2771,6 +4127,9 @@
       tab.disposed = true;
       window.clearTimeout(tab.reconnectTimer);
       window.clearTimeout(tab.stableOpenTimer);
+      window.clearTimeout(tab.outputLineFlushTimer);
+      tab.outputLineFlushTimer = 0;
+      tab.outputLineBuf = "";
       if (tab.ws) {
         try {
           tab.ws.close();
@@ -2788,6 +4147,7 @@
       if (attentionToastSessionId === id) {
         hideAttentionToast();
       }
+      previewController?.onSessionClosed(id);
     }
     function parkAllPanes() {
       for (const tab of tabs.values()) {
@@ -2949,8 +4309,12 @@
       const statePillEl = document.createElement("span");
       statePillEl.className = "term-state-pill term-slot-state";
       statePillEl.hidden = true;
-      const proxyEl = document.createElement("span");
+      const proxyEl = document.createElement("button");
+      proxyEl.type = "button";
       proxyEl.className = "term-slot-proxy";
+      proxyEl.setAttribute("aria-haspopup", "dialog");
+      proxyEl.setAttribute("aria-expanded", "false");
+      proxyEl.setAttribute("aria-controls", "term-proxy-popover");
       proxyEl.hidden = true;
       metaEl.append(dotEl, titleEl, statePillEl, proxyEl);
       const actionsEl = document.createElement("div");
@@ -3015,8 +4379,11 @@
       slotEl.addEventListener("pointerdown", (ev) => {
         const target = ev.target instanceof Element ? ev.target : null;
         const isInteractive = Boolean(target?.closest('button, a, input, select, textarea, [role="button"]'));
-        focusSlot(index, !isInteractive);
-        const sid = slotSessionIds[index];
+        const targetInXterm = Boolean(target?.closest(".xterm"));
+        const sid = slotSessionIds[index] ?? null;
+        if (!targetInXterm || index !== focusedSlotIndex || activeSessionId !== sid) {
+          focusSlot(index, !isInteractive && !targetInXterm);
+        }
         if (!isInteractive && sid) {
           acknowledgeSession(sid);
         }
@@ -3027,6 +4394,11 @@
         }
         ev.preventDefault();
         toggleZoomForSlot(index);
+      });
+      proxyEl.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const sid = slotSessionIds[index];
+        if (sid) openProxyPopover(sid, proxyEl);
       });
       zoomBtn.addEventListener("click", (ev) => {
         ev.stopPropagation();
@@ -3230,7 +4602,8 @@
         node.slotEl.dataset.empty = String(!tab);
         node.slotEl.dataset.zoomedSlot = String(isZoomed);
         node.zoomBtn.setAttribute("aria-pressed", String(isZoomed));
-        node.zoomBtn.title = isZoomed ? "还原分屏 (⌘⇧↩)" : "全屏此终端 (⌘⇧↩)";
+        const zoomShortcutText = formatShortcutBinding(shortcutsConfig.bindings.toggle_zoom, isMac);
+        node.zoomBtn.title = isZoomed ? `还原分屏 (${zoomShortcutText})` : `全屏此终端 (${zoomShortcutText})`;
         node.zoomBtn.setAttribute("aria-label", isZoomed ? "还原分屏" : "全屏此终端");
         const desiredZoomIcon = isZoomed ? SLOT_ICONS.restore : SLOT_ICONS.expand;
         if (node.zoomBtn.dataset.iconState !== (isZoomed ? "restore" : "expand")) {
@@ -3285,6 +4658,7 @@
           if (node.proxyEl.textContent !== badge.text) node.proxyEl.textContent = badge.text;
           node.proxyEl.dataset.mode = badge.mode;
           if (node.proxyEl.title !== badge.title) node.proxyEl.title = badge.title;
+          node.proxyEl.disabled = remoteMode;
           node.restartBtn.hidden = false;
           node.clearBtn.hidden = false;
           node.closeBtn.hidden = false;
@@ -3466,7 +4840,7 @@
       const focusedSid = slotSessionIds[focusedSlotIndex] ?? null;
       activeSessionId = focusedSid && tabs.has(focusedSid) ? focusedSid : null;
       const activeCwd = activeSessionId ? tabs.get(activeSessionId)?.session.cwd ?? null : null;
-      previewController?.onFocusedSessionChanged(activeCwd);
+      previewController?.onFocusedSessionChanged(activeSessionId, activeCwd);
     }
     function focusSlot(slotIdx, focusTerm = true) {
       const count = slotCount();
@@ -3486,7 +4860,7 @@
       scrollActiveTabIntoView();
       emitBadgeUpdate();
       const focusedCwd = activeSessionId ? tabs.get(activeSessionId)?.session.cwd ?? null : null;
-      previewController?.onFocusedSessionChanged(focusedCwd);
+      previewController?.onFocusedSessionChanged(activeSessionId, focusedCwd);
       if (focusTerm && activeSessionId && isPageVisible) {
         const tab = tabs.get(activeSessionId);
         if (tab) {
@@ -3551,6 +4925,7 @@
       }
     }
     function switchLayoutPreset(nextPreset) {
+      closeProxyPopover(false);
       if (nextPreset === layoutPreset) {
         closeLayoutMenu(false);
         return;
@@ -3875,6 +5250,7 @@
         infoProxyBadgeEl.textContent = badge.text;
         infoProxyBadgeEl.dataset.mode = badge.mode;
         infoProxyBadgeEl.title = badge.title;
+        infoProxyBadgeEl.disabled = remoteMode;
       }
     }
     function buildLayoutMenu() {
@@ -4263,20 +5639,13 @@
         }
       }
       renderQlError(state);
-      if (qlProxyBox) {
-        qlProxyBox.hidden = !state.embeddedProxyVisible;
-        qlProxyBox.title = state.embeddedProxyTitle;
+      if (qlSkipPermissionsBox) {
+        qlSkipPermissionsBox.dataset.active = state.skipPermissions ? "true" : "false";
+        qlSkipPermissionsBox.title = state.skipPermissionsTitle;
       }
-      if (qlProxyToggle) {
-        qlProxyToggle.checked = state.embeddedProxyChecked;
-        qlProxyToggle.disabled = state.embeddedProxyDisabled;
-      }
-      if (qlProxyBadge) {
-        qlProxyBadge.hidden = !state.embeddedProxyBadgeText;
-        if (state.embeddedProxyBadgeText) {
-          qlProxyBadge.textContent = state.embeddedProxyBadgeText;
-        }
-        qlProxyBadge.dataset.state = state.embeddedProxyBadgeState;
+      if (qlSkipPermissionsToggle) {
+        qlSkipPermissionsToggle.checked = state.skipPermissions;
+        qlSkipPermissionsToggle.disabled = state.launching;
       }
       if (qlCancelBtn) {
         qlCancelBtn.disabled = state.launching;
@@ -4477,8 +5846,8 @@
         }
       });
     });
-    qlProxyToggle?.addEventListener("change", () => {
-      window.modelcatLauncher?.setQuickLaunchEmbeddedProxy?.(Boolean(qlProxyToggle.checked));
+    qlSkipPermissionsToggle?.addEventListener("change", () => {
+      window.modelcatLauncher?.setQuickLaunchSkipPermissions?.(Boolean(qlSkipPermissionsToggle.checked));
     });
     qlCliInstallBtn?.addEventListener("click", () => {
       void copyQlCliInstallCommand();
@@ -4922,30 +6291,113 @@
         }
       }
     });
-    function isEditableOrXtermElement(el) {
+    function isNonXtermEditableElement(el) {
       if (!el) return false;
-      if (el.closest(".xterm")) return true;
+      if (el.closest(".xterm")) return false;
       if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) {
         return true;
       }
       return Boolean(el instanceof HTMLElement && el.isContentEditable);
     }
+    function switchToTabByNumber(tabIndex) {
+      if (remoteMode || !Number.isInteger(tabIndex) || tabIndex < 1 || tabIndex > 9) return;
+      const targetId = sessionsOrder[tabIndex - 1];
+      if (!targetId || !tabs.has(targetId)) return;
+      if (jumpPaletteOpen) closeJumpPalette(false);
+      if (quickLaunchOpen) closeQuickLaunch(false);
+      if (!isPageVisible) {
+        callbacks.openTerminalPage?.();
+      }
+      selectSession(targetId, true);
+      acknowledgeSession(targetId);
+    }
+    function cycleTerminalTab(delta) {
+      if (remoteMode) return;
+      if (sessionsOrder.length === 0) return;
+      if (jumpPaletteOpen) closeJumpPalette(false);
+      if (quickLaunchOpen) closeQuickLaunch(false);
+      if (proxyPopoverOpen) closeProxyPopover(false);
+      if (!isPageVisible) {
+        callbacks.openTerminalPage?.();
+      }
+      if (sessionsOrder.length === 1) {
+        selectSession(sessionsOrder[0], true);
+        acknowledgeSession(sessionsOrder[0]);
+        return;
+      }
+      const curId = activeSessionId && sessionsOrder.includes(activeSessionId) ? activeSessionId : slotSessionIds[focusedSlotIndex] ?? sessionsOrder[0];
+      const curIdx = Math.max(0, sessionsOrder.indexOf(curId));
+      const nextIdx = (curIdx + delta + sessionsOrder.length) % sessionsOrder.length;
+      const nextId = sessionsOrder[nextIdx];
+      if (!nextId) return;
+      selectSession(nextId, true);
+      acknowledgeSession(nextId);
+    }
+    function executeShortcutAction(action, opts = {}) {
+      if (remoteMode) return;
+      if (action === "switch_tab_n") {
+        if (typeof opts.tabIndex === "number") {
+          switchToTabByNumber(opts.tabIndex);
+        }
+        return;
+      }
+      switch (action) {
+        case "jump_palette":
+          toggleJumpPalette();
+          return;
+        case "new_terminal_tab":
+          if (jumpPaletteOpen) closeJumpPalette(false);
+          if (!isPageVisible) callbacks.openTerminalPage?.();
+          if (shortcutsConfig.newTabAction === "quick_launch") {
+            if (!quickLaunchOpen) {
+              openQuickLaunch(resolveToolbarQuickLaunchSlot(), quickLaunchBtn || newShellBtn);
+            }
+          } else {
+            if (quickLaunchOpen) closeQuickLaunch(false);
+            void createShellSession();
+          }
+          return;
+        case "quick_launch":
+          if (jumpPaletteOpen) closeJumpPalette(false);
+          if (!isPageVisible) callbacks.openTerminalPage?.();
+          if (!quickLaunchOpen) {
+            openQuickLaunch(resolveToolbarQuickLaunchSlot(), quickLaunchBtn || newShellBtn);
+          }
+          return;
+        case "clear_terminal": {
+          if (!isPageVisible || quickLaunchOpen || jumpPaletteOpen) return;
+          const targetId = opts.sourceSessionId || (isMultiPane() ? slotSessionIds[zoomedSlotIndex !== null ? zoomedSlotIndex : focusedSlotIndex] ?? activeSessionId : activeSessionId ?? slotSessionIds[0] ?? null);
+          const tab = targetId ? tabs.get(targetId) : null;
+          tab?.term?.clear();
+          return;
+        }
+        case "toggle_zoom": {
+          if (!isPageVisible || !isMultiPane()) return;
+          const slotIdx = opts.sourceSessionId ? slotSessionIds.indexOf(opts.sourceSessionId) : focusedSlotIndex;
+          toggleZoomForSlot(slotIdx >= 0 ? slotIdx : focusedSlotIndex);
+          return;
+        }
+        case "prev_tab":
+          cycleTerminalTab(-1);
+          return;
+        case "next_tab":
+          cycleTerminalTab(1);
+          return;
+      }
+    }
+    function setShortcutsConfig(rawConfig) {
+      shortcutsConfig = sanitizeShortcutsConfig(rawConfig, isMac);
+      syncShortcutTooltips();
+    }
+    function handleShortcutAction(action, opts) {
+      if (document.querySelector("dialog[open]")) return;
+      if (action === "new_terminal_tab" || action === "quick_launch" || action === "jump_palette" || action === "clear_terminal" || action === "toggle_zoom" || action === "prev_tab" || action === "next_tab" || action === "switch_tab_n") {
+        executeShortcutAction(action, opts);
+      }
+    }
     document.addEventListener("keydown", (ev) => {
       if (ev.isComposing || ev.keyCode === 229) return;
       const lowerKey = ev.key.toLowerCase();
-      if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && !ev.shiftKey && lowerKey === "p") {
-        if (document.querySelector("dialog[open]") || remoteMode) return;
-        if (jumpPaletteOpen && ev.ctrlKey && !ev.metaKey) {
-          ev.preventDefault();
-          ev.stopPropagation();
-          setJumpActiveIndex(jumpActiveIndex - 1, true);
-          return;
-        }
-        ev.preventDefault();
-        ev.stopPropagation();
-        toggleJumpPalette();
-        return;
-      }
       if (jumpPaletteOpen && !ev.defaultPrevented && !ev.metaKey && !ev.altKey) {
         if (ev.key === "ArrowDown" || ev.ctrlKey && lowerKey === "n") {
           ev.preventDefault();
@@ -4967,15 +6419,6 @@
           ev.stopPropagation();
           const picked = jumpRenderedEntries[jumpActiveIndex] ?? jumpRenderedEntries[0];
           activateJumpEntry(picked);
-          return;
-        }
-      }
-      if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && !ev.shiftKey && lowerKey === "k") {
-        if (document.querySelector("dialog[open]") || quickLaunchOpen) return;
-        if (!isEditableOrXtermElement(document.activeElement) || jumpPaletteOpen) {
-          ev.preventDefault();
-          ev.stopPropagation();
-          toggleJumpPalette();
           return;
         }
       }
@@ -5001,6 +6444,12 @@
           closeQuickLaunch(true);
           return;
         }
+        if (proxyPopoverOpen) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          closeProxyPopover(true);
+          return;
+        }
         if (layoutMenuOpen) {
           ev.preventDefault();
           closeLayoutMenu(true);
@@ -5021,9 +6470,36 @@
         }
         return;
       }
-      if (isPageVisible && !quickLaunchOpen && !jumpPaletteOpen && isMultiPane() && !ev.defaultPrevented && (ev.metaKey || ev.ctrlKey) && ev.shiftKey && !ev.altKey && ev.key === "Enter") {
+      if (ev.defaultPrevented || remoteMode || document.querySelector("dialog[open]")) {
+        return;
+      }
+      const matchedAction = matchShortcutAction(ev, shortcutsConfig, isMac);
+      if (matchedAction) {
+        if (matchedAction === "jump_palette") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (!ev.repeat) executeShortcutAction("jump_palette");
+          return;
+        }
+        if (isNonXtermEditableElement(document.activeElement)) {
+          return;
+        }
+        if (matchedAction === "clear_terminal" && (!isPageVisible || quickLaunchOpen || jumpPaletteOpen)) {
+          return;
+        }
+        if (matchedAction === "toggle_zoom" && (!isPageVisible || !isMultiPane() || quickLaunchOpen || jumpPaletteOpen)) {
+          return;
+        }
         ev.preventDefault();
-        toggleZoomForSlot(focusedSlotIndex);
+        ev.stopPropagation();
+        if (!ev.repeat) executeShortcutAction(matchedAction);
+        return;
+      }
+      const tabNum = matchTabNumberShortcut(ev, isMac);
+      if (tabNum !== null && !isNonXtermEditableElement(document.activeElement)) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (!ev.repeat) switchToTabByNumber(tabNum);
       }
     });
     function sessionPollSignature(s) {
@@ -5170,10 +6646,11 @@
         const preferredCwd = fallbackTab?.session?.cwd || null;
         const initialSize = estimateSize(targetSlotIndex);
         let useProxy = false;
-        if (readEmbeddedProxyPref()) {
+        if (terminalDefaultProxy) {
           try {
             const proxyStatus = await api("/api/terminal/proxy-status");
-            useProxy = Boolean(proxyStatus?.available);
+            cachedProxyStatus = proxyStatus || null;
+            useProxy = isProxyStatusAvailable(proxyStatus);
           } catch {
             useProxy = false;
           }
@@ -5262,6 +6739,12 @@
     }
     function closeTransientOverlay() {
       const now = performance.now();
+      if (proxyPopoverOpen) {
+        if (now - lastCloseShortcutAt < CLOSE_SHORTCUT_DEDUP_MS) return true;
+        lastCloseShortcutAt = now;
+        closeProxyPopover(true);
+        return true;
+      }
       if (jumpPaletteOpen) {
         if (now - lastCloseShortcutAt < CLOSE_SHORTCUT_DEDUP_MS) return true;
         lastCloseShortcutAt = now;
@@ -5302,6 +6785,9 @@
     }
     async function closeSession(id) {
       if (!api || !id || closingSessionIds.has(id)) return;
+      if (proxyPopoverSessionId === id) {
+        closeProxyPopover(false);
+      }
       closingSessionIds.add(id);
       sessionListSeq++;
       const idx = sessionsOrder.indexOf(id);
@@ -5347,14 +6833,19 @@
       syncActiveFromFocusedSlot();
       commitLayoutAndRefresh(isPageVisible, true);
     }
-    async function restartSession(sessionId, triggerBtn) {
+    async function restartSession(sessionId, triggerBtn, opts) {
       if (!api || !sessionId) return;
       const tab = tabs.get(sessionId);
       if (!tab) return;
+      if (proxyPopoverSessionId === sessionId) {
+        closeProxyPopover(false);
+      }
       sessionListSeq++;
       const s = tab.session;
       const oldId = tab.id;
       const slotIdx = slotSessionIds.indexOf(oldId);
+      const nextProxyEnabled = typeof opts?.proxyEnabled === "boolean" ? opts.proxyEnabled : Boolean(s.proxy_enabled);
+      const proxyModeChanged = typeof opts?.proxyEnabled === "boolean" && nextProxyEnabled !== Boolean(s.proxy_enabled);
       if (triggerBtn) triggerBtn.disabled = true;
       if (restartBtn) restartBtn.disabled = true;
       setBanner("");
@@ -5366,7 +6857,8 @@
           model_id: s.model_id || null,
           cross_pool_auto: Boolean(s.cross_pool_auto),
           pinned_canonical_id: s.pinned_canonical_id || null,
-          proxy_enabled: Boolean(s.proxy_enabled),
+          proxy_enabled: nextProxyEnabled,
+          skip_permissions: Boolean(s.skip_permissions),
           cols: tab.term?.cols || fallbackSize.cols,
           rows: tab.term?.rows || fallbackSize.rows
         });
@@ -5401,6 +6893,9 @@
         } else {
           selectSession(created.id, true);
         }
+        if (proxyModeChanged) {
+          notify(nextProxyEnabled ? "已切换为代理分流并重启当前终端" : "已切换为本机直连并重启当前终端");
+        }
       } catch (err) {
         const errInfo = asApiError(err);
         const msg = "重启失败：" + errorMessage(err);
@@ -5418,7 +6913,22 @@
       ro.observe(stageEl);
     }
     window.addEventListener("resize", () => {
+      if (proxyPopoverOpen) closeProxyPopover(false);
       if (isPageVisible) scheduleFitVisible();
+    });
+    document.addEventListener("click", (ev) => {
+      if (!proxyPopoverOpen) return;
+      const target = ev.target instanceof Node ? ev.target : null;
+      if (target && (proxyPopoverEl?.contains(target) || proxyPopoverAnchor?.contains(target))) {
+        return;
+      }
+      closeProxyPopover(false);
+    });
+    infoProxyBadgeEl?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      if (activeSessionId) {
+        openProxyPopover(activeSessionId, infoProxyBadgeEl);
+      }
     });
     const fitVisibleAfterFonts = () => {
       if (!isPageVisible) return;
@@ -5508,11 +7018,24 @@
       }, nextInterval);
     }
     function handleVisibilityChange() {
+      if (document.hidden || !isWindowVisible()) {
+        finishStuckTerminalSelection();
+      }
       syncPolling();
       syncTabStreams();
     }
     document.addEventListener("visibilitychange", handleVisibilityChange);
     window.addEventListener("modelcat-visibility", handleVisibilityChange);
+    function getFocusedSessionIdForPreview() {
+      const targetId = isMultiPane() ? slotSessionIds[zoomedSlotIndex !== null ? zoomedSlotIndex : focusedSlotIndex] ?? activeSessionId : activeSessionId ?? slotSessionIds[0] ?? null;
+      return targetId && tabs.has(targetId) ? targetId : null;
+    }
+    function scrollFocusedToBottomForPreview() {
+      const targetId = getFocusedSessionIdForPreview();
+      const tab = targetId ? tabs.get(targetId) : null;
+      if (!tab || tab.disposed) return;
+      tab.term?.scrollToBottom();
+    }
     if (workspaceBodyEl) {
       previewController = createTerminalPreviewController({
         root,
@@ -5526,7 +7049,11 @@
         isQuickLaunchOpen: () => quickLaunchOpen || jumpPaletteOpen,
         isSlotDragging: () => draggingSlotIndex !== null,
         hasSessions: () => sessionsOrder.length > 0,
-        getFocusedSessionCwd: () => activeSessionId ? tabs.get(activeSessionId)?.session.cwd ?? null : null,
+        getFocusedSessionId: getFocusedSessionIdForPreview,
+        getFocusedSessionCwd: () => {
+          const targetId = getFocusedSessionIdForPreview();
+          return targetId ? tabs.get(targetId)?.session.cwd ?? null : null;
+        },
         focusSlotElement: (target) => {
           if (!(target instanceof Element)) return;
           const slotEl = target.closest(".term-slot");
@@ -5538,7 +7065,7 @@
         },
         insertInputToFocused: (data) => {
           if (!data) return false;
-          const targetId = isMultiPane() ? slotSessionIds[zoomedSlotIndex !== null ? zoomedSlotIndex : focusedSlotIndex] ?? activeSessionId : activeSessionId ?? slotSessionIds[0] ?? null;
+          const targetId = getFocusedSessionIdForPreview();
           const tab = targetId ? tabs.get(targetId) : null;
           if (!tab || tab.disposed || tab.session.status !== "running") return false;
           if (flushPendingInput(tab) && sendWsJson(tab, { type: "input", data })) {
@@ -5554,7 +7081,7 @@
           return false;
         },
         focusActiveTerminal: () => {
-          const targetId = isMultiPane() ? slotSessionIds[zoomedSlotIndex !== null ? zoomedSlotIndex : focusedSlotIndex] ?? activeSessionId : activeSessionId ?? slotSessionIds[0] ?? null;
+          const targetId = getFocusedSessionIdForPreview();
           const tab = targetId ? tabs.get(targetId) : null;
           if (!tab || tab.disposed) return;
           const activeEl = document.activeElement;
@@ -5563,11 +7090,16 @@
           }
           tab.term?.focus();
         },
-        onDrawerGeometryChange: (forceResize) => {
+        scrollFocusedToBottom: scrollFocusedToBottomForPreview,
+        onDrawerGeometryChange: (forceResize, pinBottom = false) => {
           if (!isPageVisible) return;
           requestAnimationFrame(() => {
             fitVisibleTabs(forceResize, true);
-            requestAnimationFrame(() => fitVisibleTabs(false, true));
+            if (pinBottom) scrollFocusedToBottomForPreview();
+            requestAnimationFrame(() => {
+              fitVisibleTabs(false, true);
+              if (pinBottom) scrollFocusedToBottomForPreview();
+            });
           });
         },
         onDrawerGeometryDrag: () => {
@@ -5590,12 +7122,14 @@
       if (remoteMode) {
         closeQuickLaunch(false);
         closeJumpPalette(false);
+        closeProxyPopover(false);
         hideAttentionToast();
         setBanner("内置终端仅在本机可用；远程工作区请从启动器复制命令在本机运行。", "error");
       } else if (statusBannerEl?.textContent?.includes("内置终端仅在本机可用")) {
         setBanner("");
       }
     }
+    syncShortcutTooltips();
     window.modelcatTerminal = {
       configure(call, toast, opts = {}) {
         api = call;
@@ -5619,6 +7153,10 @@
       closeTransientOverlay,
       openJumpPalette: () => openJumpPalette(),
       toggleJumpPalette: () => toggleJumpPalette(),
+      releasePointerSelection: finishStuckTerminalSelection,
+      setShortcutsConfig,
+      setTerminalDefaultProxy,
+      handleShortcutAction,
       estimateSize: (targetSlotIndex) => estimateSize(typeof targetSlotIndex === "number" ? targetSlotIndex : void 0),
       applyTheme: applyThemeToAll,
       sync: syncSessionsFromServer,
@@ -5647,9 +7185,11 @@
         });
       },
       onHide() {
+        finishStuckTerminalSelection();
         isPageVisible = false;
         closeQuickLaunch(false);
         closeJumpPalette(false);
+        closeProxyPopover(false);
         closeLayoutMenu(false);
         previewController?.onWorkspaceHide();
         const activeTab = activeSessionId ? tabs.get(activeSessionId) : null;

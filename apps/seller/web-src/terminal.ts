@@ -13,8 +13,19 @@ import type {
 import {
     createTerminalFileLinkProvider,
     createTerminalPreviewController,
+    stripAnsiForPathScan,
     type TerminalPreviewController,
 } from './terminal-preview';
+import {
+    formatShortcutBinding,
+    isMacPlatform,
+    loadShortcutsConfig,
+    matchShortcutAction,
+    matchTabNumberShortcut,
+    sanitizeShortcutsConfig,
+    type ShortcutActionId,
+    type ShortcutsConfig,
+} from './shortcuts';
 
 type SellerTerminalApiClient = ApiCallFn;
 
@@ -42,6 +53,7 @@ interface TerminalSession extends TerminalSessionSummary {
     model_id?: string | null;
     cross_pool_auto?: boolean;
     pinned_canonical_id?: string | null;
+    skip_permissions?: boolean;
     proxy_tier?: string;
     proxy_region?: string;
     agent_state?: TerminalAgentState | string;
@@ -70,6 +82,7 @@ type JumpPaletteEntry =
 
 interface TerminalProxyStatus {
     available?: boolean;
+    ready?: boolean;
     egress_reason?: string;
     tier?: string;
     region?: string;
@@ -143,6 +156,9 @@ interface TabEntry {
     lastCols: number;
     lastRows: number;
     outputBytes: number;
+    outputDecoder: TextDecoder;
+    outputLineBuf: string;
+    outputLineFlushTimer: number;
     exitNoticeShown: boolean;
     unread: boolean;
     disposed: boolean;
@@ -174,7 +190,7 @@ interface SlotNode {
     dotEl: HTMLSpanElement;
     titleEl: HTMLSpanElement;
     statePillEl: HTMLSpanElement;
-    proxyEl: HTMLSpanElement;
+    proxyEl: HTMLButtonElement;
     zoomBtn: HTMLButtonElement;
     restartBtn: HTMLButtonElement;
     clearBtn: HTMLButtonElement;
@@ -340,7 +356,8 @@ function initTerminal(): void {
     const infoBarEl = byId('term-infobar');
     const infoStatePillEl = byId<HTMLSpanElement>('term-info-state-pill');
     const infoCwdEl = byId('term-info-cwd');
-    const infoProxyBadgeEl = byId('term-info-proxy-badge');
+    const infoProxyBadgeEl = byId<HTMLButtonElement>('term-info-proxy-badge');
+    const proxyPopoverEl = byId<HTMLDivElement>('term-proxy-popover');
     const restartBtn = byId<HTMLButtonElement>('term-action-restart');
     const clearBtn = byId<HTMLButtonElement>('term-action-clear');
     const closeBtn = byId<HTMLButtonElement>('term-action-close');
@@ -362,6 +379,94 @@ function initTerminal(): void {
     const qlCloseBtn = byId<HTMLButtonElement>('term-ql-close');
     const qlToolsEl = byId('term-ql-tools');
     const qlDirInput = byId<HTMLInputElement>('term-ql-dir');
+
+    const isMac = isMacPlatform();
+    let shortcutsConfig: ShortcutsConfig = loadShortcutsConfig(isMac);
+
+    function syncShortcutTooltips(): void {
+        const jumpLabel = formatShortcutBinding(shortcutsConfig.bindings.jump_palette, isMac);
+        const qlLabel = formatShortcutBinding(shortcutsConfig.bindings.quick_launch, isMac);
+        const newTabLabel = formatShortcutBinding(shortcutsConfig.bindings.new_terminal_tab, isMac);
+        const zoomLabel = formatShortcutBinding(shortcutsConfig.bindings.toggle_zoom, isMac);
+        const clearLabel = formatShortcutBinding(shortcutsConfig.bindings.clear_terminal, isMac);
+
+        if (jumpBtn) {
+            const text = `快速跳转窗格 (${jumpLabel})`;
+            jumpBtn.title = text;
+            jumpBtn.setAttribute('aria-label', text);
+        }
+        if (quickLaunchBtn) {
+            const text = `启动 AI 工具 (${qlLabel})`;
+            quickLaunchBtn.title = text;
+            quickLaunchBtn.setAttribute('aria-label', text);
+        }
+        if (newShellBtn) {
+            const text = shortcutsConfig.newTabAction === 'shell'
+                ? `新建 Shell 会话 (${newTabLabel})`
+                : '新建 Shell 会话';
+            newShellBtn.title = text;
+            newShellBtn.setAttribute('aria-label', text);
+        }
+        if (zoomRestoreBtn) {
+            zoomRestoreBtn.title = `还原分屏布局 (${zoomLabel})`;
+        }
+        if (clearBtn) {
+            clearBtn.title = `清屏 (${clearLabel})`;
+        }
+        for (const node of slotNodes) {
+            const isZoomed = zoomedSlotIndex === node.index;
+            node.zoomBtn.title = isZoomed ? `还原分屏 (${zoomLabel})` : `全屏此终端 (${zoomLabel})`;
+            node.clearBtn.title = `清屏 (${clearLabel})`;
+        }
+    }
+
+    // Guard against xterm.js sticky drag-selection when mouseup is lost outside the guest iframe or in WKWebView.
+    let mouseDownInTerminal = false;
+    let dispatchingSyntheticMouseUp = false;
+
+    function finishStuckTerminalSelection(): void {
+        if (!mouseDownInTerminal) return;
+        mouseDownInTerminal = false;
+        if (dispatchingSyntheticMouseUp) return;
+        dispatchingSyntheticMouseUp = true;
+        try {
+            document.dispatchEvent(new MouseEvent('mouseup', {
+                bubbles: false,
+                cancelable: true,
+                button: 0,
+                buttons: 0,
+            }));
+        } finally {
+            dispatchingSyntheticMouseUp = false;
+        }
+    }
+
+    document.addEventListener('mousedown', ev => {
+        if (ev.button !== 0) return;
+        if (ev.target instanceof Element && ev.target.closest('.term-pane')) {
+            mouseDownInTerminal = true;
+        }
+    }, true);
+
+    document.addEventListener('mousemove', ev => {
+        if (mouseDownInTerminal && (ev.buttons & 1) === 0) {
+            finishStuckTerminalSelection();
+        }
+    }, true);
+
+    document.addEventListener('mouseup', () => {
+        if (!dispatchingSyntheticMouseUp) {
+            mouseDownInTerminal = false;
+        }
+    }, true);
+
+    window.addEventListener('blur', () => {
+        finishStuckTerminalSelection();
+    });
+
+    window.addEventListener('pointercancel', () => {
+        finishStuckTerminalSelection();
+    });
     const qlChooseDirBtn = byId<HTMLButtonElement>('term-ql-choose-dir');
     const qlRecentDirsEl = byId('term-ql-recent-dirs');
     const qlModelLabel = byId<HTMLLabelElement>('term-ql-model-label');
@@ -376,9 +481,8 @@ function initTerminal(): void {
     const qlCliMissingText = byId('term-ql-cli-missing-text');
     const qlCliInstallBtn = byId<HTMLButtonElement>('term-ql-cli-install-btn');
     const qlErrorEl = byId('term-ql-error');
-    const qlProxyBox = byId<HTMLLabelElement>('term-ql-proxy-box');
-    const qlProxyBadge = byId('term-ql-proxy-badge');
-    const qlProxyToggle = byId<HTMLInputElement>('term-ql-proxy');
+    const qlSkipPermissionsBox = byId<HTMLLabelElement>('term-ql-skip-permissions-box');
+    const qlSkipPermissionsToggle = byId<HTMLInputElement>('term-ql-skip-permissions');
     const qlOpenLauncherBtn = byId<HTMLButtonElement>('term-ql-open-launcher');
     const qlCancelBtn = byId<HTMLButtonElement>('term-ql-cancel');
     const qlSubmitBtn = byId<HTMLButtonElement>('term-ql-submit');
@@ -393,7 +497,9 @@ function initTerminal(): void {
     parkingEl.setAttribute('aria-hidden', 'true');
     root.append(parkingEl);
 
-    const STORAGE_EMBEDDED_PROXY_KEY = 'modelcat.launcher.embeddedProxy';
+    const STORAGE_TERMINAL_DEFAULT_PROXY_KEY = 'modelcat.terminal.defaultProxy';
+    const LEGACY_STORAGE_USE_FIXED_EGRESS_KEY = 'modelcat.launcher.useFixedEgress';
+    const LEGACY_STORAGE_EMBEDDED_PROXY_KEY = 'modelcat.launcher.embeddedProxy';
     const STORAGE_LAYOUT_KEY = 'modelcat.terminal.layout.v1';
     const TERM_FONT_FAMILY = '"JetBrains Mono", "SF Mono", Menlo, Monaco, "PingFang SC", monospace';
     const TERM_FONT_SIZE = 13;
@@ -749,25 +855,17 @@ function initTerminal(): void {
         }
     }
 
-    function formatProxyBadge(s: TerminalSession, compact = false): { text: string; mode: 'proxy' | 'direct'; title: string } {
+    function formatProxyBadge(s: TerminalSession, _compact = false): { text: string; mode: 'proxy' | 'direct'; title: string } {
         if (s.proxy_enabled) {
-            const tier = String(s.proxy_tier || '').toLowerCase();
-            const region = s.proxy_region ? ` ${String(s.proxy_region).toUpperCase()}` : '';
-            const tierLabel = tier === 'dedicated' ? '独享' : (tier === 'shared' ? '共享' : '');
-            const text = compact
-                ? `固定出口${region}`
-                : `固定出口${region}${tierLabel ? ' ' + tierLabel : ''}`;
-            const title = tier === 'dedicated'
-                ? '终端代理已开启，AI 与研发白名单域名走独享专属固定出口，其余流量本机直连'
-                : (tier === 'shared'
-                    ? '终端代理已开启，AI 与研发白名单域名走共享固定出口，其余流量本机直连'
-                    : '终端代理已开启，AI 与研发白名单域名走固定出口，其余流量本机直连');
+            const region = s.proxy_region ? String(s.proxy_region).trim().toUpperCase() : '';
+            const text = region ? `${region} 分流` : '固定出口';
+            const title = '当前会话已开启代理分流（AI 与研发白名单域名走固定出口），点击可切换为本机直连并重启';
             return { text, mode: 'proxy', title };
         }
         return {
-            text: compact ? '直连' : '终端直连',
+            text: '本机直连',
             mode: 'direct',
-            title: '仅 AI 模型请求经 ModelCat 走固定出口，其他命令直连本机网络',
+            title: '当前会话为本机直连，点击可切换为代理分流并重启',
         };
     }
 
@@ -1030,19 +1128,227 @@ function initTerminal(): void {
         return false;
     }
 
-    function readEmbeddedProxyPref(): boolean {
+    function readTerminalDefaultProxyPref(): boolean {
         try {
-            const raw = (localStorage.getItem(STORAGE_EMBEDDED_PROXY_KEY) || '').trim().toLowerCase();
-            if (raw === 'false' || raw === '0') return false;
-            return true;
+            const raw = (localStorage.getItem(STORAGE_TERMINAL_DEFAULT_PROXY_KEY) || '').trim().toLowerCase();
+            if (raw === '1' || raw === 'true') return true;
+            if (raw === '0' || raw === 'false') return false;
+            const legacyUse = (localStorage.getItem(LEGACY_STORAGE_USE_FIXED_EGRESS_KEY) || '').trim().toLowerCase();
+            if (legacyUse === '1' || legacyUse === 'true') return true;
+            if (legacyUse === '0' || legacyUse === 'false') return false;
+            const legacyEmb = (localStorage.getItem(LEGACY_STORAGE_EMBEDDED_PROXY_KEY) || '').trim().toLowerCase();
+            return legacyEmb === '1' || legacyEmb === 'true';
         } catch {
-            return true;
+            return false;
         }
+    }
+
+    let terminalDefaultProxy = readTerminalDefaultProxyPref();
+
+    function setTerminalDefaultProxy(enabled: boolean): void {
+        terminalDefaultProxy = Boolean(enabled);
+        try {
+            localStorage.setItem(STORAGE_TERMINAL_DEFAULT_PROXY_KEY, terminalDefaultProxy ? '1' : '0');
+        } catch {
+            // Ignore storage write failures
+        }
+    }
+
+    function isProxyStatusAvailable(status: TerminalProxyStatus | null): boolean {
+        if (!status) return false;
+        const available = Boolean(status.available || status.ready);
+        const reason = String(status.egress_reason || '').trim().toLowerCase();
+        const hasPolicyBlock = Boolean(reason && reason !== 'unconfigured');
+        return available && !hasPolicyBlock;
     }
 
     function isProxyUnavailableError(err: unknown): boolean {
         const info = asApiError(err);
         return info.code === 'proxy_unavailable' || Boolean(info.egress_reason);
+    }
+
+    let proxyPopoverOpen = false;
+    let proxyPopoverSessionId: string | null = null;
+    let proxyPopoverAnchor: HTMLButtonElement | null = null;
+    let proxyPopoverSeq = 0;
+    let proxyPopoverLoading = false;
+    let cachedProxyStatus: TerminalProxyStatus | null = null;
+
+    function closeProxyPopover(restoreFocus = false): void {
+        if (!proxyPopoverOpen) return;
+        proxyPopoverOpen = false;
+        proxyPopoverSeq += 1;
+        proxyPopoverLoading = false;
+        const anchor = proxyPopoverAnchor;
+        proxyPopoverSessionId = null;
+        proxyPopoverAnchor = null;
+        if (anchor) {
+            anchor.setAttribute('aria-expanded', 'false');
+        }
+        if (proxyPopoverEl) {
+            proxyPopoverEl.hidden = true;
+            proxyPopoverEl.replaceChildren();
+        }
+        if (restoreFocus && anchor && document.contains(anchor)) {
+            anchor.focus({ preventScroll: true });
+        }
+    }
+
+    function positionProxyPopover(): void {
+        if (!proxyPopoverOpen || !proxyPopoverEl || !proxyPopoverAnchor) return;
+        const rect = proxyPopoverAnchor.getBoundingClientRect();
+        const margin = 8;
+        const popRect = proxyPopoverEl.getBoundingClientRect();
+        const width = popRect.width || 248;
+        const height = popRect.height || 120;
+        let left = rect.left;
+        if (left + width > window.innerWidth - margin) {
+            left = Math.max(margin, rect.right - width);
+        }
+        left = Math.max(margin, Math.min(left, window.innerWidth - width - margin));
+        let top = rect.bottom + 6;
+        if (top + height > window.innerHeight - margin && rect.top - height - 6 >= margin) {
+            top = rect.top - height - 6;
+        }
+        proxyPopoverEl.style.left = `${Math.round(left)}px`;
+        proxyPopoverEl.style.top = `${Math.round(top)}px`;
+    }
+
+    function proxyUnavailableHint(status: TerminalProxyStatus | null): string {
+        const reason = String(status?.egress_reason || '').trim().toLowerCase();
+        if (reason === 'quota_exhausted') {
+            return '固定出口流量已用尽，请先在「固定出口」处理';
+        }
+        if (reason === 'seat_expired') {
+            return '固定出口已到期，请先在「固定出口」续费';
+        }
+        if (reason === 'node_offline') {
+            return '固定出口节点暂不可用，请先在「固定出口」检查';
+        }
+        return '固定出口未就绪，请先在「固定出口」启用';
+    }
+
+    function renderProxyPopover(): void {
+        if (!proxyPopoverOpen || !proxyPopoverEl || !proxyPopoverSessionId) return;
+        const sid = proxyPopoverSessionId;
+        const tab = tabs.get(sid);
+        if (!tab) {
+            closeProxyPopover(false);
+            return;
+        }
+        const s = tab.session;
+        proxyPopoverEl.replaceChildren();
+
+        const titleEl = document.createElement('div');
+        titleEl.className = 'term-proxy-popover-title';
+        if (s.proxy_enabled) {
+            const region = s.proxy_region ? String(s.proxy_region).trim().toUpperCase() : '';
+            titleEl.textContent = region
+                ? `当前会话：${region} 代理分流`
+                : '当前会话：固定出口代理分流';
+        } else {
+            titleEl.textContent = '当前会话：本机直连';
+        }
+
+        const noteEl = document.createElement('p');
+        noteEl.className = 'term-proxy-popover-note';
+        noteEl.textContent = '仅重启当前终端会话，不影响其他终端';
+
+        const actionsEl = document.createElement('div');
+        actionsEl.className = 'term-proxy-popover-actions';
+
+        if (s.proxy_enabled) {
+            const switchBtn = document.createElement('button');
+            switchBtn.type = 'button';
+            switchBtn.className = 'primary term-proxy-popover-btn';
+            switchBtn.dataset.proxySwitchAction = 'direct';
+            switchBtn.textContent = '切换为本机直连并重启';
+            switchBtn.addEventListener('click', ev => {
+                ev.stopPropagation();
+                closeProxyPopover(false);
+                void restartSession(sid, null, { proxyEnabled: false });
+            });
+            actionsEl.append(switchBtn);
+        } else if (proxyPopoverLoading && !cachedProxyStatus) {
+            const hintEl = document.createElement('p');
+            hintEl.className = 'term-proxy-popover-hint';
+            hintEl.textContent = '正在检查固定出口状态…';
+            const switchBtn = document.createElement('button');
+            switchBtn.type = 'button';
+            switchBtn.className = 'primary term-proxy-popover-btn';
+            switchBtn.textContent = '切换为代理分流并重启';
+            switchBtn.disabled = true;
+            actionsEl.append(hintEl, switchBtn);
+        } else if (isProxyStatusAvailable(cachedProxyStatus)) {
+            const switchBtn = document.createElement('button');
+            switchBtn.type = 'button';
+            switchBtn.className = 'primary term-proxy-popover-btn';
+            switchBtn.dataset.proxySwitchAction = 'proxy';
+            switchBtn.textContent = '切换为代理分流并重启';
+            switchBtn.addEventListener('click', ev => {
+                ev.stopPropagation();
+                closeProxyPopover(false);
+                void restartSession(sid, null, { proxyEnabled: true });
+            });
+            actionsEl.append(switchBtn);
+        } else {
+            const hintEl = document.createElement('p');
+            hintEl.className = 'term-proxy-popover-hint';
+            hintEl.textContent = proxyUnavailableHint(cachedProxyStatus);
+            const settingsLink = document.createElement('button');
+            settingsLink.type = 'button';
+            settingsLink.className = 'egress-inline-link term-proxy-popover-link';
+            settingsLink.textContent = '前往设置 ›';
+            settingsLink.addEventListener('click', ev => {
+                ev.stopPropagation();
+                closeProxyPopover(false);
+                callbacks.openEgress?.();
+            });
+            actionsEl.append(hintEl, settingsLink);
+        }
+
+        proxyPopoverEl.append(titleEl, noteEl, actionsEl);
+        positionProxyPopover();
+    }
+
+    function openProxyPopover(sessionId: string, anchor: HTMLButtonElement): void {
+        if (remoteMode || !proxyPopoverEl) return;
+        if (!tabs.has(sessionId)) return;
+        if (proxyPopoverOpen && proxyPopoverSessionId === sessionId && proxyPopoverAnchor === anchor) {
+            closeProxyPopover(true);
+            return;
+        }
+        closeLayoutMenu(false);
+        if (proxyPopoverOpen && proxyPopoverAnchor && proxyPopoverAnchor !== anchor) {
+            proxyPopoverAnchor.setAttribute('aria-expanded', 'false');
+        }
+        proxyPopoverOpen = true;
+        proxyPopoverSessionId = sessionId;
+        proxyPopoverAnchor = anchor;
+        const seq = ++proxyPopoverSeq;
+        anchor.setAttribute('aria-expanded', 'true');
+        proxyPopoverEl.hidden = false;
+
+        const tab = tabs.get(sessionId);
+        const needsStatusProbe = Boolean(tab && !tab.session.proxy_enabled && api);
+        proxyPopoverLoading = needsStatusProbe;
+        renderProxyPopover();
+
+        if (needsStatusProbe && api) {
+            void api<TerminalProxyStatus>('/api/terminal/proxy-status')
+                .then(status => {
+                    if (seq !== proxyPopoverSeq || !proxyPopoverOpen) return;
+                    cachedProxyStatus = status || null;
+                    proxyPopoverLoading = false;
+                    renderProxyPopover();
+                })
+                .catch(() => {
+                    if (seq !== proxyPopoverSeq || !proxyPopoverOpen) return;
+                    cachedProxyStatus = null;
+                    proxyPopoverLoading = false;
+                    renderProxyPopover();
+                });
+        }
     }
 
     function isSessionInGrid(id: string | null | undefined): boolean {
@@ -1169,6 +1475,7 @@ function initTerminal(): void {
         }
 
         const cell = estimateCharCell();
+        const rightSafetyPx = Math.max(10, Math.ceil(cell.width) + 2);
         if (multi && zoomedSlotIndex === null) {
             const colIdx = resolvedSlot % def.cols;
             const rowIdx = Math.floor(resolvedSlot / def.cols);
@@ -1178,7 +1485,7 @@ function initTerminal(): void {
             const availH = Math.max(120, stageH - Math.max(0, def.rows - 1));
             const slotW = Math.max(MIN_PANE_WIDTH_PX, availW * colFrac);
             const slotH = Math.max(MIN_PANE_HEIGHT_PX, availH * rowFrac);
-            const innerW = Math.max(80, slotW - TERM_MULTIPANE_PAD_X);
+            const innerW = Math.max(80, slotW - TERM_MULTIPANE_PAD_X - rightSafetyPx);
             const innerH = Math.max(60, slotH - TERM_SLOT_HEAD_HEIGHT - TERM_MULTIPANE_PAD_Y);
             return {
                 cols: Math.max(20, Math.min(300, Math.floor(innerW / cell.width))),
@@ -1188,11 +1495,17 @@ function initTerminal(): void {
 
         const padX = multi ? TERM_MULTIPANE_PAD_X : TERM_PANE_PAD_X;
         const padY = multi ? (TERM_SLOT_HEAD_HEIGHT + TERM_MULTIPANE_PAD_Y) : TERM_PANE_PAD_Y;
-        const innerW = Math.max(160, stageW - padX);
+        const innerW = Math.max(160, stageW - padX - rightSafetyPx);
         const innerH = Math.max(120, stageH - padY);
         const cols = Math.max(40, Math.min(300, Math.floor(innerW / cell.width)));
         const rows = Math.max(12, Math.min(120, Math.floor(innerH / cell.height)));
         return { cols, rows };
+    }
+
+    function isTerminalAtBottom(term: XtermTerminal | null | undefined, toleranceLines = 2): boolean {
+        const buf = term?.buffer?.active;
+        if (!buf) return true;
+        return (buf.baseY - buf.viewportY) <= toleranceLines;
     }
 
     function fitTab(tab: TabEntry | null | undefined, sendResize = true, forceResize = false): void {
@@ -1207,31 +1520,56 @@ function initTerminal(): void {
 
             const innerRect = tab.paneInnerEl.getBoundingClientRect();
             const screenEl = tab.paneInnerEl.querySelector<HTMLElement>('.xterm-screen');
-            // Reserve 4px inside .term-pane-inner so xterm DOM renderer's subpixel
-            // letter-spacing drift at wide widths never clips the rightmost glyph.
-            const rightSafetyPx = 4;
-            if (screenEl && innerRect.width > rightSafetyPx && tab.term.cols > 0) {
+            const viewportEl = tab.paneInnerEl.querySelector<HTMLElement>('.xterm-viewport');
+            const scrollbarWidth = viewportEl
+                ? Math.max(0, viewportEl.offsetWidth - viewportEl.clientWidth)
+                : 0;
+            // Reserve horizontal breathing room inside .term-pane-inner for any scrollbar plus
+            // at least one full cell + 2px so xterm DOM renderer's subpixel glyph advance drift
+            // never clips the rightmost character in single-pane or multi-pane layouts.
+            let exactCellWidth = 0;
+            if (screenEl && tab.term.cols > 0) {
                 const currentScreenWidth = screenEl.getBoundingClientRect().width;
                 if (currentScreenWidth > 0) {
-                    const exactCellWidth = currentScreenWidth / tab.term.cols;
-                    const maxFitCols = Math.max(2, Math.floor((innerRect.width - rightSafetyPx) / exactCellWidth));
-                    if (cols > maxFitCols) cols = maxFitCols;
+                    exactCellWidth = currentScreenWidth / tab.term.cols;
                 }
             }
+            if (exactCellWidth <= 0) {
+                exactCellWidth = estimateCharCell().width;
+            }
+            const rightSafetyPx = Math.max(10, Math.ceil(exactCellWidth) + 2) + scrollbarWidth;
+            if (innerRect.width > rightSafetyPx && exactCellWidth > 0) {
+                const maxFitCols = Math.max(2, Math.floor((innerRect.width - rightSafetyPx) / exactCellWidth));
+                if (cols > maxFitCols) cols = maxFitCols;
+            }
+
+            const wasAtBottom = isTerminalAtBottom(tab.term, 2);
+            let didResize = false;
 
             if (tab.term.cols !== cols || tab.term.rows !== rows) {
                 tab.term.resize(cols, rows);
+                didResize = true;
             }
 
             if (screenEl && innerRect.width > rightSafetyPx) {
-                for (let guard = 0; guard < 4 && cols > 2; guard++) {
+                for (let guard = 0; guard < 6 && cols > 2; guard++) {
                     const screenRect = screenEl.getBoundingClientRect();
                     if (screenRect.width <= 0 || screenRect.right <= innerRect.right - rightSafetyPx) {
                         break;
                     }
                     cols -= 1;
                     tab.term.resize(cols, rows);
+                    didResize = true;
                 }
+            }
+
+            if (didResize && wasAtBottom) {
+                tab.term.scrollToBottom();
+                requestAnimationFrame(() => {
+                    if (!tab.disposed && tab.term) {
+                        tab.term.scrollToBottom();
+                    }
+                });
             }
 
             const finalCols = tab.term.cols;
@@ -1360,30 +1698,12 @@ function initTerminal(): void {
             }
             term.open(paneInnerEl);
 
-            // Smooth macOS Cmd+C / Cmd+V / Cmd+K / Cmd+P and multi-pane zoom shortcut handling while preserving Chinese IME.
+            // Smooth macOS Cmd+C / Cmd+V / Cmd+W / Cmd+1..9 and customizable terminal shortcuts while preserving IME & Ctrl+key control codes.
             term.attachCustomKeyEventHandler?.(ev => {
                 if (ev.type !== 'keydown') return true;
+                if (ev.isComposing || ev.keyCode === 229) return true;
                 const key = ev.key.toLowerCase();
-                if (
-                    (ev.metaKey || (!navigator.platform.includes('Mac') && ev.ctrlKey))
-                    && !ev.altKey
-                    && !ev.shiftKey
-                    && key === 'p'
-                ) {
-                    ev.preventDefault();
-                    ev.stopPropagation();
-                    toggleJumpPalette();
-                    return false;
-                }
-                if ((ev.metaKey || ev.ctrlKey) && ev.shiftKey && !ev.altKey && ev.key === 'Enter') {
-                    if (isMultiPane()) {
-                        ev.preventDefault();
-                        ev.stopPropagation();
-                        const slotIdx = slotSessionIds.indexOf(session.id);
-                        toggleZoomForSlot(slotIdx >= 0 ? slotIdx : focusedSlotIndex);
-                        return false;
-                    }
-                }
+
                 if (ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey) {
                     if (key === 'w') {
                         if (ev.repeat) {
@@ -1408,11 +1728,34 @@ function initTerminal(): void {
                         // Let browser perform native paste into xterm textarea (no double-paste).
                         return false;
                     }
-                    if (key === 'k') {
-                        term.clear();
-                        return false;
-                    }
                 }
+
+                const tabNum = matchTabNumberShortcut(ev, isMac);
+                if (tabNum !== null) {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    if (!ev.repeat) {
+                        switchToTabByNumber(tabNum);
+                    }
+                    return false;
+                }
+
+                const matchedAction = matchShortcutAction(ev, shortcutsConfig, isMac);
+                if (matchedAction) {
+                    if (matchedAction === 'toggle_zoom' && !isMultiPane()) {
+                        return true;
+                    }
+                    if (matchedAction === 'clear_terminal' && (quickLaunchOpen || jumpPaletteOpen)) {
+                        return true;
+                    }
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    if (!ev.repeat) {
+                        executeShortcutAction(matchedAction, { sourceSessionId: session.id });
+                    }
+                    return false;
+                }
+
                 return true;
             });
         }
@@ -1438,6 +1781,9 @@ function initTerminal(): void {
             lastCols: 0,
             lastRows: 0,
             outputBytes: 0,
+            outputDecoder: new TextDecoder('utf-8', { fatal: false }),
+            outputLineBuf: '',
+            outputLineFlushTimer: 0,
             exitNoticeShown: false,
             unread: Boolean(session.unread_since) && (!isPageVisible || !isTabDisplayed(session.id)),
             disposed: false,
@@ -1451,11 +1797,20 @@ function initTerminal(): void {
                 ) {
                     return;
                 }
+                const targetInXterm = ev.target instanceof Element && Boolean(ev.target.closest('.xterm'));
                 const slotIdx = slotSessionIds.indexOf(entry.id);
-                if (slotIdx >= 0) {
+                if (slotIdx >= 0 && (slotIdx !== focusedSlotIndex || activeSessionId !== entry.id)) {
                     focusSlot(slotIdx, false);
                 }
                 acknowledgeSession(entry.id);
+                if (targetInXterm) {
+                    // xterm.js handles focus on mousedown naturally; avoid synchronous focus churn
+                    // during pointerdown in macOS WKWebView that can disrupt click/mouseup delivery.
+                    if (!document.hasFocus()) {
+                        window.focus();
+                    }
+                    return;
+                }
                 if (!document.hasFocus()) {
                     window.focus();
                 }
@@ -1464,7 +1819,11 @@ function initTerminal(): void {
 
             term.registerLinkProvider?.(
                 createTerminalFileLinkProvider(term, rawPath => {
-                    void previewController?.openFilePath(rawPath, entry.session.cwd ?? null);
+                    void previewController?.openFilePath(rawPath, entry.session.cwd ?? null, {
+                        sessionId: entry.id,
+                        returnTab: 'artifacts',
+                        recordArtifact: true,
+                    });
                 })
             );
 
@@ -1600,6 +1959,44 @@ function initTerminal(): void {
         }, delay);
     }
 
+    function feedTabOutputForArtifacts(tab: TabEntry, chunkText: string): void {
+        if (!chunkText || tab.disposed) return;
+        tab.outputLineBuf += chunkText;
+        if (tab.outputLineBuf.length > 16384) {
+            tab.outputLineBuf = tab.outputLineBuf.slice(-8192);
+        }
+        const parts = tab.outputLineBuf.split(/\r?\n|\r/);
+        if (parts.length > 1) {
+            const cwd = tab.session.cwd ?? null;
+            for (let i = 0; i < parts.length - 1; i++) {
+                const stripped = stripAnsiForPathScan(parts[i]).trim();
+                if (stripped) {
+                    previewController?.recordTerminalOutputLine(tab.id, stripped, cwd);
+                }
+            }
+            tab.outputLineBuf = parts[parts.length - 1] ?? '';
+        }
+        window.clearTimeout(tab.outputLineFlushTimer);
+        if (tab.outputLineBuf) {
+            tab.outputLineFlushTimer = window.setTimeout(() => {
+                tab.outputLineFlushTimer = 0;
+                if (tab.disposed || !tab.outputLineBuf) return;
+                const stripped = stripAnsiForPathScan(tab.outputLineBuf).trim();
+                tab.outputLineBuf = '';
+                if (stripped) {
+                    previewController?.recordTerminalOutputLine(tab.id, stripped, tab.session.cwd ?? null);
+                }
+            }, 240);
+        }
+    }
+
+    function resetTabOutputScanner(tab: TabEntry): void {
+        window.clearTimeout(tab.outputLineFlushTimer);
+        tab.outputLineFlushTimer = 0;
+        tab.outputLineBuf = '';
+        tab.outputDecoder = new TextDecoder('utf-8', { fatal: false });
+    }
+
     async function connectTabWs(tab: TabEntry): Promise<void> {
         if (!api || tab.disposed || tab.connecting || !shouldStreamTab(tab)) return;
         if (tab.ws && (tab.ws.readyState === WebSocket.OPEN || tab.ws.readyState === WebSocket.CONNECTING)) {
@@ -1633,6 +2030,7 @@ function initTerminal(): void {
                     // Clear before server replays 128 KiB scrollback on reconnect.
                     tab.term.reset();
                     tab.outputBytes = 0;
+                    resetTabOutputScanner(tab);
                     tab.exitNoticeShown = false;
                 }
                 tab.hasConnectedOnce = true;
@@ -1662,6 +2060,10 @@ function initTerminal(): void {
                     if (bytes.length > 0) {
                         tab.outputBytes += bytes.length;
                         scheduleOutputSettleSync();
+                        const decoded = tab.outputDecoder.decode(bytes, { stream: true });
+                        if (decoded) {
+                            feedTabOutputForArtifacts(tab, decoded);
+                        }
                         if (isPageVisible && isWindowVisible() && isSessionInGrid(tab.id)) {
                             tab.term?.write(bytes);
                             if (!isTabDisplayed(tab.id) && !tab.unread) {
@@ -1687,6 +2089,7 @@ function initTerminal(): void {
                     try { msg = JSON.parse(event.data) as TerminalWsIncomingMessage; } catch { return; }
                     if (msg?.type === 'reset') {
                         tab.outputBytes = 0;
+                        resetTabOutputScanner(tab);
                         tab.exitNoticeShown = false;
                         tab.term?.reset();
                     } else if (msg?.type === 'ready' && msg.session) {
@@ -1747,6 +2150,9 @@ function initTerminal(): void {
         tab.disposed = true;
         window.clearTimeout(tab.reconnectTimer);
         window.clearTimeout(tab.stableOpenTimer);
+        window.clearTimeout(tab.outputLineFlushTimer);
+        tab.outputLineFlushTimer = 0;
+        tab.outputLineBuf = '';
         if (tab.ws) {
             try { tab.ws.close(); } catch { /* ignore */ }
             tab.ws = null;
@@ -1758,6 +2164,7 @@ function initTerminal(): void {
         if (attentionToastSessionId === id) {
             hideAttentionToast();
         }
+        previewController?.onSessionClosed(id);
     }
 
     function parkAllPanes(): void {
@@ -1940,8 +2347,12 @@ function initTerminal(): void {
         statePillEl.className = 'term-state-pill term-slot-state';
         statePillEl.hidden = true;
 
-        const proxyEl = document.createElement('span');
+        const proxyEl = document.createElement('button');
+        proxyEl.type = 'button';
         proxyEl.className = 'term-slot-proxy';
+        proxyEl.setAttribute('aria-haspopup', 'dialog');
+        proxyEl.setAttribute('aria-expanded', 'false');
+        proxyEl.setAttribute('aria-controls', 'term-proxy-popover');
         proxyEl.hidden = true;
 
         metaEl.append(dotEl, titleEl, statePillEl, proxyEl);
@@ -2025,8 +2436,11 @@ function initTerminal(): void {
         slotEl.addEventListener('pointerdown', ev => {
             const target = ev.target instanceof Element ? ev.target : null;
             const isInteractive = Boolean(target?.closest('button, a, input, select, textarea, [role="button"]'));
-            focusSlot(index, !isInteractive);
-            const sid = slotSessionIds[index];
+            const targetInXterm = Boolean(target?.closest('.xterm'));
+            const sid = slotSessionIds[index] ?? null;
+            if (!targetInXterm || index !== focusedSlotIndex || activeSessionId !== sid) {
+                focusSlot(index, !isInteractive && !targetInXterm);
+            }
             if (!isInteractive && sid) {
                 acknowledgeSession(sid);
             }
@@ -2042,6 +2456,12 @@ function initTerminal(): void {
         });
 
         // Slot header actions
+        proxyEl.addEventListener('click', ev => {
+            ev.stopPropagation();
+            const sid = slotSessionIds[index];
+            if (sid) openProxyPopover(sid, proxyEl);
+        });
+
         zoomBtn.addEventListener('click', ev => {
             ev.stopPropagation();
             toggleZoomForSlot(index);
@@ -2271,7 +2691,8 @@ function initTerminal(): void {
             node.slotEl.dataset.zoomedSlot = String(isZoomed);
 
             node.zoomBtn.setAttribute('aria-pressed', String(isZoomed));
-            node.zoomBtn.title = isZoomed ? '还原分屏 (⌘⇧↩)' : '全屏此终端 (⌘⇧↩)';
+            const zoomShortcutText = formatShortcutBinding(shortcutsConfig.bindings.toggle_zoom, isMac);
+            node.zoomBtn.title = isZoomed ? `还原分屏 (${zoomShortcutText})` : `全屏此终端 (${zoomShortcutText})`;
             node.zoomBtn.setAttribute('aria-label', isZoomed ? '还原分屏' : '全屏此终端');
             const desiredZoomIcon = isZoomed ? SLOT_ICONS.restore : SLOT_ICONS.expand;
             if (node.zoomBtn.dataset.iconState !== (isZoomed ? 'restore' : 'expand')) {
@@ -2333,6 +2754,7 @@ function initTerminal(): void {
                 if (node.proxyEl.textContent !== badge.text) node.proxyEl.textContent = badge.text;
                 node.proxyEl.dataset.mode = badge.mode;
                 if (node.proxyEl.title !== badge.title) node.proxyEl.title = badge.title;
+                node.proxyEl.disabled = remoteMode;
 
                 node.restartBtn.hidden = false;
                 node.clearBtn.hidden = false;
@@ -2535,7 +2957,7 @@ function initTerminal(): void {
         const focusedSid = slotSessionIds[focusedSlotIndex] ?? null;
         activeSessionId = focusedSid && tabs.has(focusedSid) ? focusedSid : null;
         const activeCwd = activeSessionId ? (tabs.get(activeSessionId)?.session.cwd ?? null) : null;
-        previewController?.onFocusedSessionChanged(activeCwd);
+        previewController?.onFocusedSessionChanged(activeSessionId, activeCwd);
     }
 
     function focusSlot(slotIdx: number, focusTerm = true): void {
@@ -2558,7 +2980,7 @@ function initTerminal(): void {
         scrollActiveTabIntoView();
         emitBadgeUpdate();
         const focusedCwd = activeSessionId ? (tabs.get(activeSessionId)?.session.cwd ?? null) : null;
-        previewController?.onFocusedSessionChanged(focusedCwd);
+        previewController?.onFocusedSessionChanged(activeSessionId, focusedCwd);
 
         if (focusTerm && activeSessionId && isPageVisible) {
             const tab = tabs.get(activeSessionId);
@@ -2633,6 +3055,7 @@ function initTerminal(): void {
     }
 
     function switchLayoutPreset(nextPreset: LayoutPresetId): void {
+        closeProxyPopover(false);
         if (nextPreset === layoutPreset) {
             closeLayoutMenu(false);
             return;
@@ -2995,6 +3418,7 @@ function initTerminal(): void {
             infoProxyBadgeEl.textContent = badge.text;
             infoProxyBadgeEl.dataset.mode = badge.mode;
             infoProxyBadgeEl.title = badge.title;
+            infoProxyBadgeEl.disabled = remoteMode;
         }
     }
 
@@ -3451,20 +3875,13 @@ function initTerminal(): void {
 
         renderQlError(state);
 
-        if (qlProxyBox) {
-            qlProxyBox.hidden = !state.embeddedProxyVisible;
-            qlProxyBox.title = state.embeddedProxyTitle;
+        if (qlSkipPermissionsBox) {
+            qlSkipPermissionsBox.dataset.active = state.skipPermissions ? 'true' : 'false';
+            qlSkipPermissionsBox.title = state.skipPermissionsTitle;
         }
-        if (qlProxyToggle) {
-            qlProxyToggle.checked = state.embeddedProxyChecked;
-            qlProxyToggle.disabled = state.embeddedProxyDisabled;
-        }
-        if (qlProxyBadge) {
-            qlProxyBadge.hidden = !state.embeddedProxyBadgeText;
-            if (state.embeddedProxyBadgeText) {
-                qlProxyBadge.textContent = state.embeddedProxyBadgeText;
-            }
-            qlProxyBadge.dataset.state = state.embeddedProxyBadgeState;
+        if (qlSkipPermissionsToggle) {
+            qlSkipPermissionsToggle.checked = state.skipPermissions;
+            qlSkipPermissionsToggle.disabled = state.launching;
         }
 
         if (qlCancelBtn) {
@@ -3690,8 +4107,8 @@ function initTerminal(): void {
                 }
             });
     });
-    qlProxyToggle?.addEventListener('change', () => {
-        window.modelcatLauncher?.setQuickLaunchEmbeddedProxy?.(Boolean(qlProxyToggle.checked));
+    qlSkipPermissionsToggle?.addEventListener('change', () => {
+        window.modelcatLauncher?.setQuickLaunchSkipPermissions?.(Boolean(qlSkipPermissionsToggle.checked));
     });
     qlCliInstallBtn?.addEventListener('click', () => {
         void copyQlCliInstallCommand();
@@ -4204,33 +4621,138 @@ function initTerminal(): void {
         }
     });
 
-    function isEditableOrXtermElement(el: Element | null): boolean {
+    function isNonXtermEditableElement(el: Element | null): boolean {
         if (!el) return false;
-        if (el.closest('.xterm')) return true;
+        if (el.closest('.xterm')) return false;
         if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) {
             return true;
         }
         return Boolean(el instanceof HTMLElement && el.isContentEditable);
     }
 
+    function switchToTabByNumber(tabIndex: number): void {
+        if (remoteMode || !Number.isInteger(tabIndex) || tabIndex < 1 || tabIndex > 9) return;
+        const targetId = sessionsOrder[tabIndex - 1];
+        if (!targetId || !tabs.has(targetId)) return;
+        if (jumpPaletteOpen) closeJumpPalette(false);
+        if (quickLaunchOpen) closeQuickLaunch(false);
+        if (!isPageVisible) {
+            callbacks.openTerminalPage?.();
+        }
+        selectSession(targetId, true);
+        acknowledgeSession(targetId);
+    }
+
+    function cycleTerminalTab(delta: -1 | 1): void {
+        if (remoteMode) return;
+        if (sessionsOrder.length === 0) return;
+        if (jumpPaletteOpen) closeJumpPalette(false);
+        if (quickLaunchOpen) closeQuickLaunch(false);
+        if (proxyPopoverOpen) closeProxyPopover(false);
+        if (!isPageVisible) {
+            callbacks.openTerminalPage?.();
+        }
+        if (sessionsOrder.length === 1) {
+            selectSession(sessionsOrder[0], true);
+            acknowledgeSession(sessionsOrder[0]);
+            return;
+        }
+        const curId = activeSessionId && sessionsOrder.includes(activeSessionId)
+            ? activeSessionId
+            : (slotSessionIds[focusedSlotIndex] ?? sessionsOrder[0]);
+        const curIdx = Math.max(0, sessionsOrder.indexOf(curId));
+        const nextIdx = (curIdx + delta + sessionsOrder.length) % sessionsOrder.length;
+        const nextId = sessionsOrder[nextIdx];
+        if (!nextId) return;
+        selectSession(nextId, true);
+        acknowledgeSession(nextId);
+    }
+
+    function executeShortcutAction(
+        action: ShortcutActionId | 'switch_tab_n',
+        opts: { sourceSessionId?: string; tabIndex?: number } = {}
+    ): void {
+        if (remoteMode) return;
+        if (action === 'switch_tab_n') {
+            if (typeof opts.tabIndex === 'number') {
+                switchToTabByNumber(opts.tabIndex);
+            }
+            return;
+        }
+        switch (action) {
+            case 'jump_palette':
+                toggleJumpPalette();
+                return;
+            case 'new_terminal_tab':
+                if (jumpPaletteOpen) closeJumpPalette(false);
+                if (!isPageVisible) callbacks.openTerminalPage?.();
+                if (shortcutsConfig.newTabAction === 'quick_launch') {
+                    if (!quickLaunchOpen) {
+                        openQuickLaunch(resolveToolbarQuickLaunchSlot(), quickLaunchBtn || newShellBtn);
+                    }
+                } else {
+                    if (quickLaunchOpen) closeQuickLaunch(false);
+                    void createShellSession();
+                }
+                return;
+            case 'quick_launch':
+                if (jumpPaletteOpen) closeJumpPalette(false);
+                if (!isPageVisible) callbacks.openTerminalPage?.();
+                if (!quickLaunchOpen) {
+                    openQuickLaunch(resolveToolbarQuickLaunchSlot(), quickLaunchBtn || newShellBtn);
+                }
+                return;
+            case 'clear_terminal': {
+                if (!isPageVisible || quickLaunchOpen || jumpPaletteOpen) return;
+                const targetId = opts.sourceSessionId
+                    || (isMultiPane()
+                        ? (slotSessionIds[zoomedSlotIndex !== null ? zoomedSlotIndex : focusedSlotIndex] ?? activeSessionId)
+                        : (activeSessionId ?? slotSessionIds[0] ?? null));
+                const tab = targetId ? tabs.get(targetId) : null;
+                tab?.term?.clear();
+                return;
+            }
+            case 'toggle_zoom': {
+                if (!isPageVisible || !isMultiPane()) return;
+                const slotIdx = opts.sourceSessionId
+                    ? slotSessionIds.indexOf(opts.sourceSessionId)
+                    : focusedSlotIndex;
+                toggleZoomForSlot(slotIdx >= 0 ? slotIdx : focusedSlotIndex);
+                return;
+            }
+            case 'prev_tab':
+                cycleTerminalTab(-1);
+                return;
+            case 'next_tab':
+                cycleTerminalTab(1);
+                return;
+        }
+    }
+
+    function setShortcutsConfig(rawConfig: unknown): void {
+        shortcutsConfig = sanitizeShortcutsConfig(rawConfig, isMac);
+        syncShortcutTooltips();
+    }
+
+    function handleShortcutAction(action: string, opts?: { tabIndex?: number }): void {
+        if (document.querySelector('dialog[open]')) return;
+        if (
+            action === 'new_terminal_tab'
+            || action === 'quick_launch'
+            || action === 'jump_palette'
+            || action === 'clear_terminal'
+            || action === 'toggle_zoom'
+            || action === 'prev_tab'
+            || action === 'next_tab'
+            || action === 'switch_tab_n'
+        ) {
+            executeShortcutAction(action, opts);
+        }
+    }
+
     document.addEventListener('keydown', ev => {
         if (ev.isComposing || ev.keyCode === 229) return;
         const lowerKey = ev.key.toLowerCase();
-
-        // Global Cmd+P / Ctrl+P from ANY tab inside index.html opens/toggles Quick-Jump Palette
-        if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && !ev.shiftKey && lowerKey === 'p') {
-            if (document.querySelector('dialog[open]') || remoteMode) return;
-            if (jumpPaletteOpen && ev.ctrlKey && !ev.metaKey) {
-                ev.preventDefault();
-                ev.stopPropagation();
-                setJumpActiveIndex(jumpActiveIndex - 1, true);
-                return;
-            }
-            ev.preventDefault();
-            ev.stopPropagation();
-            toggleJumpPalette();
-            return;
-        }
 
         if (jumpPaletteOpen && !ev.defaultPrevented && !ev.metaKey && !ev.altKey) {
             if (ev.key === 'ArrowDown' || (ev.ctrlKey && lowerKey === 'n')) {
@@ -4257,17 +4779,6 @@ function initTerminal(): void {
             }
         }
 
-        // Cmd+K / Ctrl+K opens Quick-Jump Palette ONLY when NOT focused inside an xterm or text input
-        if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && !ev.shiftKey && lowerKey === 'k') {
-            if (document.querySelector('dialog[open]') || quickLaunchOpen) return;
-            if (!isEditableOrXtermElement(document.activeElement) || jumpPaletteOpen) {
-                ev.preventDefault();
-                ev.stopPropagation();
-                toggleJumpPalette();
-                return;
-            }
-        }
-
         if (ev.key === 'Escape') {
             if (document.querySelector('dialog[open]')) {
                 return;
@@ -4288,6 +4799,12 @@ function initTerminal(): void {
                 ev.preventDefault();
                 ev.stopPropagation();
                 closeQuickLaunch(true);
+                return;
+            }
+            if (proxyPopoverOpen) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                closeProxyPopover(true);
                 return;
             }
             if (layoutMenuOpen) {
@@ -4322,19 +4839,39 @@ function initTerminal(): void {
             }
             return;
         }
-        if (
-            isPageVisible
-            && !quickLaunchOpen
-            && !jumpPaletteOpen
-            && isMultiPane()
-            && !ev.defaultPrevented
-            && (ev.metaKey || ev.ctrlKey)
-            && ev.shiftKey
-            && !ev.altKey
-            && ev.key === 'Enter'
-        ) {
+
+        if (ev.defaultPrevented || remoteMode || document.querySelector('dialog[open]')) {
+            return;
+        }
+
+        const matchedAction = matchShortcutAction(ev, shortcutsConfig, isMac);
+        if (matchedAction) {
+            if (matchedAction === 'jump_palette') {
+                ev.preventDefault();
+                ev.stopPropagation();
+                if (!ev.repeat) executeShortcutAction('jump_palette');
+                return;
+            }
+            if (isNonXtermEditableElement(document.activeElement)) {
+                return;
+            }
+            if (matchedAction === 'clear_terminal' && (!isPageVisible || quickLaunchOpen || jumpPaletteOpen)) {
+                return;
+            }
+            if (matchedAction === 'toggle_zoom' && (!isPageVisible || !isMultiPane() || quickLaunchOpen || jumpPaletteOpen)) {
+                return;
+            }
             ev.preventDefault();
-            toggleZoomForSlot(focusedSlotIndex);
+            ev.stopPropagation();
+            if (!ev.repeat) executeShortcutAction(matchedAction);
+            return;
+        }
+
+        const tabNum = matchTabNumberShortcut(ev, isMac);
+        if (tabNum !== null && !isNonXtermEditableElement(document.activeElement)) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (!ev.repeat) switchToTabByNumber(tabNum);
         }
     });
 
@@ -4510,10 +5047,11 @@ function initTerminal(): void {
             const preferredCwd = fallbackTab?.session?.cwd || null;
             const initialSize = estimateSize(targetSlotIndex);
             let useProxy = false;
-            if (readEmbeddedProxyPref()) {
+            if (terminalDefaultProxy) {
                 try {
                     const proxyStatus = await api<TerminalProxyStatus>('/api/terminal/proxy-status');
-                    useProxy = Boolean(proxyStatus?.available);
+                    cachedProxyStatus = proxyStatus || null;
+                    useProxy = isProxyStatusAvailable(proxyStatus);
                 } catch {
                     useProxy = false;
                 }
@@ -4608,6 +5146,12 @@ function initTerminal(): void {
 
     function closeTransientOverlay(): boolean {
         const now = performance.now();
+        if (proxyPopoverOpen) {
+            if (now - lastCloseShortcutAt < CLOSE_SHORTCUT_DEDUP_MS) return true;
+            lastCloseShortcutAt = now;
+            closeProxyPopover(true);
+            return true;
+        }
         if (jumpPaletteOpen) {
             if (now - lastCloseShortcutAt < CLOSE_SHORTCUT_DEDUP_MS) return true;
             lastCloseShortcutAt = now;
@@ -4653,6 +5197,9 @@ function initTerminal(): void {
 
     async function closeSession(id: string): Promise<void> {
         if (!api || !id || closingSessionIds.has(id)) return;
+        if (proxyPopoverSessionId === id) {
+            closeProxyPopover(false);
+        }
         closingSessionIds.add(id);
         sessionListSeq++;
         const idx = sessionsOrder.indexOf(id);
@@ -4703,14 +5250,26 @@ function initTerminal(): void {
         commitLayoutAndRefresh(isPageVisible, true);
     }
 
-    async function restartSession(sessionId: string, triggerBtn?: HTMLButtonElement | null): Promise<void> {
+    async function restartSession(
+        sessionId: string,
+        triggerBtn?: HTMLButtonElement | null,
+        opts?: { proxyEnabled?: boolean }
+    ): Promise<void> {
         if (!api || !sessionId) return;
         const tab = tabs.get(sessionId);
         if (!tab) return;
+        if (proxyPopoverSessionId === sessionId) {
+            closeProxyPopover(false);
+        }
         sessionListSeq++;
         const s = tab.session;
         const oldId = tab.id;
         const slotIdx = slotSessionIds.indexOf(oldId);
+        const nextProxyEnabled = typeof opts?.proxyEnabled === 'boolean'
+            ? opts.proxyEnabled
+            : Boolean(s.proxy_enabled);
+        const proxyModeChanged = typeof opts?.proxyEnabled === 'boolean'
+            && nextProxyEnabled !== Boolean(s.proxy_enabled);
         if (triggerBtn) triggerBtn.disabled = true;
         if (restartBtn) restartBtn.disabled = true;
         setBanner('');
@@ -4722,7 +5281,8 @@ function initTerminal(): void {
                 model_id: s.model_id || null,
                 cross_pool_auto: Boolean(s.cross_pool_auto),
                 pinned_canonical_id: s.pinned_canonical_id || null,
-                proxy_enabled: Boolean(s.proxy_enabled),
+                proxy_enabled: nextProxyEnabled,
+                skip_permissions: Boolean(s.skip_permissions),
                 cols: tab.term?.cols || fallbackSize.cols,
                 rows: tab.term?.rows || fallbackSize.rows,
             });
@@ -4760,6 +5320,9 @@ function initTerminal(): void {
             } else {
                 selectSession(created.id, true);
             }
+            if (proxyModeChanged) {
+                notify(nextProxyEnabled ? '已切换为代理分流并重启当前终端' : '已切换为本机直连并重启当前终端');
+            }
         } catch (err: unknown) {
             const errInfo = asApiError(err);
             const msg = '重启失败：' + errorMessage(err);
@@ -4779,7 +5342,22 @@ function initTerminal(): void {
         ro.observe(stageEl);
     }
     window.addEventListener('resize', () => {
+        if (proxyPopoverOpen) closeProxyPopover(false);
         if (isPageVisible) scheduleFitVisible();
+    });
+    document.addEventListener('click', ev => {
+        if (!proxyPopoverOpen) return;
+        const target = ev.target instanceof Node ? ev.target : null;
+        if (target && (proxyPopoverEl?.contains(target) || proxyPopoverAnchor?.contains(target))) {
+            return;
+        }
+        closeProxyPopover(false);
+    });
+    infoProxyBadgeEl?.addEventListener('click', ev => {
+        ev.stopPropagation();
+        if (activeSessionId) {
+            openProxyPopover(activeSessionId, infoProxyBadgeEl);
+        }
     });
     const fitVisibleAfterFonts = (): void => {
         if (!isPageVisible) return;
@@ -4885,12 +5463,29 @@ function initTerminal(): void {
     }
 
     function handleVisibilityChange(): void {
+        if (document.hidden || !isWindowVisible()) {
+            finishStuckTerminalSelection();
+        }
         syncPolling();
         syncTabStreams();
     }
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('modelcat-visibility', handleVisibilityChange);
+
+    function getFocusedSessionIdForPreview(): string | null {
+        const targetId = isMultiPane()
+            ? (slotSessionIds[zoomedSlotIndex !== null ? zoomedSlotIndex : focusedSlotIndex] ?? activeSessionId)
+            : (activeSessionId ?? slotSessionIds[0] ?? null);
+        return targetId && tabs.has(targetId) ? targetId : null;
+    }
+
+    function scrollFocusedToBottomForPreview(): void {
+        const targetId = getFocusedSessionIdForPreview();
+        const tab = targetId ? tabs.get(targetId) : null;
+        if (!tab || tab.disposed) return;
+        tab.term?.scrollToBottom();
+    }
 
     if (workspaceBodyEl) {
         previewController = createTerminalPreviewController({
@@ -4905,7 +5500,11 @@ function initTerminal(): void {
             isQuickLaunchOpen: () => quickLaunchOpen || jumpPaletteOpen,
             isSlotDragging: () => draggingSlotIndex !== null,
             hasSessions: () => sessionsOrder.length > 0,
-            getFocusedSessionCwd: () => (activeSessionId ? (tabs.get(activeSessionId)?.session.cwd ?? null) : null),
+            getFocusedSessionId: getFocusedSessionIdForPreview,
+            getFocusedSessionCwd: () => {
+                const targetId = getFocusedSessionIdForPreview();
+                return targetId ? (tabs.get(targetId)?.session.cwd ?? null) : null;
+            },
             focusSlotElement: (target: EventTarget | null) => {
                 if (!(target instanceof Element)) return;
                 const slotEl = target.closest<HTMLElement>('.term-slot');
@@ -4917,9 +5516,7 @@ function initTerminal(): void {
             },
             insertInputToFocused: (data: string): boolean => {
                 if (!data) return false;
-                const targetId = isMultiPane()
-                    ? (slotSessionIds[zoomedSlotIndex !== null ? zoomedSlotIndex : focusedSlotIndex] ?? activeSessionId)
-                    : (activeSessionId ?? slotSessionIds[0] ?? null);
+                const targetId = getFocusedSessionIdForPreview();
                 const tab = targetId ? tabs.get(targetId) : null;
                 if (!tab || tab.disposed || tab.session.status !== 'running') return false;
                 if (flushPendingInput(tab) && sendWsJson(tab, { type: 'input', data })) {
@@ -4935,9 +5532,7 @@ function initTerminal(): void {
                 return false;
             },
             focusActiveTerminal: () => {
-                const targetId = isMultiPane()
-                    ? (slotSessionIds[zoomedSlotIndex !== null ? zoomedSlotIndex : focusedSlotIndex] ?? activeSessionId)
-                    : (activeSessionId ?? slotSessionIds[0] ?? null);
+                const targetId = getFocusedSessionIdForPreview();
                 const tab = targetId ? tabs.get(targetId) : null;
                 if (!tab || tab.disposed) return;
                 const activeEl = document.activeElement;
@@ -4950,11 +5545,16 @@ function initTerminal(): void {
                 }
                 tab.term?.focus();
             },
-            onDrawerGeometryChange: (forceResize: boolean) => {
+            scrollFocusedToBottom: scrollFocusedToBottomForPreview,
+            onDrawerGeometryChange: (forceResize: boolean, pinBottom = false) => {
                 if (!isPageVisible) return;
                 requestAnimationFrame(() => {
                     fitVisibleTabs(forceResize, true);
-                    requestAnimationFrame(() => fitVisibleTabs(false, true));
+                    if (pinBottom) scrollFocusedToBottomForPreview();
+                    requestAnimationFrame(() => {
+                        fitVisibleTabs(false, true);
+                        if (pinBottom) scrollFocusedToBottomForPreview();
+                    });
                 });
             },
             onDrawerGeometryDrag: () => {
@@ -4978,12 +5578,15 @@ function initTerminal(): void {
         if (remoteMode) {
             closeQuickLaunch(false);
             closeJumpPalette(false);
+            closeProxyPopover(false);
             hideAttentionToast();
             setBanner('内置终端仅在本机可用；远程工作区请从启动器复制命令在本机运行。', 'error');
         } else if (statusBannerEl?.textContent?.includes('内置终端仅在本机可用')) {
             setBanner('');
         }
     }
+
+    syncShortcutTooltips();
 
     window.modelcatTerminal = {
         configure(call: ApiCallFn, toast?: NotifyFn, opts: TerminalCallbacks = {}): void {
@@ -5008,6 +5611,10 @@ function initTerminal(): void {
         closeTransientOverlay,
         openJumpPalette: () => openJumpPalette(),
         toggleJumpPalette: () => toggleJumpPalette(),
+        releasePointerSelection: finishStuckTerminalSelection,
+        setShortcutsConfig,
+        setTerminalDefaultProxy,
+        handleShortcutAction,
         estimateSize: (targetSlotIndex?: number | null) =>
             estimateSize(typeof targetSlotIndex === 'number' ? targetSlotIndex : undefined),
         applyTheme: applyThemeToAll,
@@ -5037,9 +5644,11 @@ function initTerminal(): void {
             });
         },
         onHide(): void {
+            finishStuckTerminalSelection();
             isPageVisible = false;
             closeQuickLaunch(false);
             closeJumpPalette(false);
+            closeProxyPopover(false);
             closeLayoutMenu(false);
             previewController?.onWorkspaceHide();
             const activeTab = activeSessionId ? tabs.get(activeSessionId) : null;

@@ -16,7 +16,7 @@
     document.documentElement.dataset.theme = resolved;
 })();
 </script>
-<link rel="stylesheet" href="workspace.css?v=ux48">
+<link rel="stylesheet" href="workspace.css?v=ux52">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <body class="workspace desktop" data-entry="loading">
 <aside class="sidebar" data-shell="host"></aside>
@@ -198,6 +198,28 @@
             </div>
         </div>
     </section>
+
+    <section class="desktop-panel preference-group settings-section egress-scope-card" id="host-egress-scope-panel" aria-labelledby="host-egress-scope-title">
+        <div class="egress-scope-head">
+            <h2 class="egress-primary-title" id="host-egress-scope-title">使用范围</h2>
+        </div>
+        <div class="egress-scope-list">
+            <div class="egress-scope-row">
+                <div class="egress-scope-meta">
+                    <span class="settings-row-label">本机模型账号</span>
+                    <small class="field-hint">本机登录的订阅账号与 API Key 调海外模型时使用，防止地区限制与频繁验证（云端自用不受影响，在「模型来源」中按来源单独设置）</small>
+                </div>
+                <button type="button" id="host-egress-goto-models" class="egress-inline-link egress-scope-link">前往模型来源 ›</button>
+            </div>
+            <div class="egress-scope-row">
+                <div class="egress-scope-meta">
+                    <label class="settings-row-label" for="host-egress-terminal-default">内置终端默认开启代理分流</label>
+                    <small id="host-egress-terminal-default-hint" class="field-hint">仅对新开的终端生效，不影响已在运行的会话；仅 AI 与研发白名单域名走固定出口，国内与公司内网自动直连</small>
+                </div>
+                <input id="host-egress-terminal-default" type="checkbox" switch role="switch" aria-describedby="host-egress-terminal-default-hint">
+            </div>
+        </div>
+    </section>
 </div>
 <div id="remote" hidden>
     <div id="host-remote-offline" class="host-cat-offline-bar" hidden>
@@ -303,6 +325,7 @@
     <div id="settings-tabs" class="settings-tabs" role="tablist" aria-label="设置分类">
         <button type="button" id="settings-tab-cat" class="settings-tab" role="tab" data-settings-tab="cat" aria-selected="true" aria-controls="settings-panel-cat" tabindex="0">CAT 账号</button>
         <button type="button" id="settings-tab-general" class="settings-tab" role="tab" data-settings-tab="general" aria-selected="false" aria-controls="settings-panel-general" tabindex="-1">通用</button>
+        <button type="button" id="settings-tab-shortcuts" class="settings-tab" role="tab" data-settings-tab="shortcuts" aria-selected="false" aria-controls="settings-panel-shortcuts" tabindex="-1">快捷键</button>
         <button type="button" id="settings-tab-update" class="settings-tab" role="tab" data-settings-tab="update" aria-selected="false" aria-controls="settings-panel-update" tabindex="-1">软件更新</button>
     </div>
 
@@ -566,7 +589,53 @@
         </details>
     </div>
 
-    <!-- Tab 3: 软件更新 -->
+    <!-- Tab 3: 快捷键 -->
+    <div id="settings-panel-shortcuts" class="settings-tab-panel" role="tabpanel" data-settings-panel="shortcuts" aria-labelledby="settings-tab-shortcuts" hidden>
+        <!-- Card 1: 行为偏好 -->
+        <section class="desktop-panel preference-group settings-section" id="host-shortcuts-behavior-panel" aria-labelledby="host-shortcuts-behavior-title">
+            <h2 class="section-title settings-section-title" id="host-shortcuts-behavior-title">行为偏好</h2>
+            <div class="settings-row shortcut-behavior-row">
+                <div class="settings-row-meta">
+                    <span class="settings-row-label" id="host-new-tab-action-label">新建标签页（<kbd id="host-new-tab-kbd" class="shortcut-inline-kbd">⌘T</kbd>）默认行为</span>
+                    <small class="field-hint">决定按下新建标签页快捷键时直接打开 Shell 还是弹出 AI 工具启动面板</small>
+                </div>
+                <div class="segments host-shortcut-segments" id="host-new-tab-action" role="group" aria-labelledby="host-new-tab-action-label">
+                    <button type="button" data-new-tab-action="shell" aria-pressed="true">新建 Shell 终端</button>
+                    <button type="button" data-new-tab-action="quick_launch" aria-pressed="false">打开启动 AI 工具</button>
+                </div>
+            </div>
+        </section>
+
+        <!-- Card 2: 终端快捷键 -->
+        <section class="desktop-panel preference-group settings-section" id="host-shortcuts-list-panel" aria-labelledby="host-shortcuts-list-title">
+            <div class="section-toolbar settings-section-toolbar shortcut-list-toolbar">
+                <div class="settings-title-group">
+                    <h2 class="section-title settings-section-title" id="host-shortcuts-list-title">终端快捷键</h2>
+                </div>
+                <div class="controls">
+                    <button type="button" id="host-shortcuts-reset-all" class="quiet-button" disabled>恢复全部默认</button>
+                </div>
+            </div>
+            <p class="field-hint shortcut-list-intro">点击任意快捷键即可录制新组合，按 Esc 取消录制。终端控制键（如 Ctrl+C、Ctrl+R）始终保留给命令行使用。</p>
+            <div id="host-shortcuts-feedback" class="shortcut-feedback" role="status" aria-live="polite" hidden></div>
+            <div id="host-shortcuts-conflict" class="shortcut-conflict-banner" role="alert" hidden>
+                <span id="host-shortcuts-conflict-text" class="shortcut-conflict-text"></span>
+                <div class="shortcut-conflict-actions">
+                    <button type="button" id="host-shortcuts-conflict-cancel" class="quiet-button">取消</button>
+                    <button type="button" id="host-shortcuts-conflict-confirm" class="primary">确认互换</button>
+                </div>
+            </div>
+            <div id="host-shortcuts-list" class="shortcut-list" role="list" aria-label="可自定义终端快捷键"></div>
+            <hr class="settings-divider shortcut-builtin-divider">
+            <div class="shortcut-builtin-header">
+                <span class="settings-subhead">内置快捷键</span>
+                <small class="field-hint">系统级与标签页直达快捷键，无需配置</small>
+            </div>
+            <div id="host-shortcuts-builtin-list" class="shortcut-list shortcut-list-builtin" role="list" aria-label="内置终端快捷键"></div>
+        </section>
+    </div>
+
+    <!-- Tab 4: 软件更新 -->
     <div id="settings-panel-update" class="settings-tab-panel" role="tabpanel" data-settings-panel="update" aria-labelledby="settings-tab-update" hidden>
         <div id="host-update-panel">
             <section class="desktop-panel preference-group settings-section" id="software-update-card" aria-labelledby="host-update-title">
@@ -765,7 +834,7 @@
 <script src="visuals.js?v=ux10"></script>
 <script src="desktop-account.js"></script>
 <script src="vm-monitor.js?v=axes2"></script>
-<script src="desktop.js?v=ux32"></script>
+<script src="desktop.js?v=ux33"></script>
 <script>
 {
     const $ = id => document.getElementById(id);

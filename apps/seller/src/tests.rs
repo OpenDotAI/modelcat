@@ -8395,9 +8395,20 @@ fn ia_egress_top_level_and_client_debug_in_models() {
         "vm.html #egress pane must merge local proxy into #host-egress-panel without a redundant second card"
     );
     assert!(
+        egress_pane.contains("id=\"host-egress-scope-panel\"")
+            && egress_pane.contains("id=\"host-egress-terminal-default\"")
+            && egress_pane.contains("id=\"host-egress-goto-models\""),
+        "vm.html #egress pane must include 使用范围 card with global terminal default switch and 模型来源 link"
+    );
+    assert!(
         !index_html.contains("id=\"cat-egress-proxy-panel\"")
-            && index_html.contains("id=\"cat-egress-proxy-row\""),
-        "index.html #egress-page must merge local proxy into #cat-egress-panel without a redundant second card"
+            && index_html.contains("id=\"cat-egress-proxy-row\"")
+            && index_html.contains("id=\"cat-egress-scope-panel\"")
+            && index_html.contains("id=\"cat-egress-terminal-default\"")
+            && !index_html.contains("id=\"launcher-embedded-proxy-box\"")
+            && !index_html.contains("id=\"term-ql-proxy-box\"")
+            && index_html.contains("id=\"term-proxy-popover\""),
+        "index.html must consolidate fixed-egress toggle onto egress page and expose clickable terminal proxy popover"
     );
     let remote_pane = vm_html
         .split("<div id=\"remote\" hidden>")
@@ -10957,21 +10968,33 @@ fn smart_cross_pool_auto_routing_zero_surprise_billing_and_launcher() {
                         serde_json::from_slice::<crate::agy_launcher::AgyLaunchPlan>(&bytes).unwrap()
                     }
                 };
-                let codex_auto = preview("/api/launcher/codex/preview", "my/free-m1", true).await;
-                assert_eq!(codex_auto.base_url, "http://127.0.0.1:19701/r/auto");
-                assert!(codex_auto.shell_command.contains(r#"base_url="http://127.0.0.1:19701/r/auto/v1""#));
-                assert!(codex_auto.shell_command.contains("-m 'free-m1'"));
+                // Explicit `my/*` NEVER downgrades to `/r/auto` even if `cross_pool_auto: true`.
+                let codex_explicit_my_even_with_auto =
+                    preview("/api/launcher/codex/preview", "my/free-m1", true).await;
+                assert_eq!(codex_explicit_my_even_with_auto.base_url, "http://127.0.0.1:19701/r/my");
+                assert!(codex_explicit_my_even_with_auto.shell_command.contains(r#"base_url="http://127.0.0.1:19701/r/my/v1""#));
+                assert!(codex_explicit_my_even_with_auto.shell_command.contains("-m 'free-m1'"));
+
+                // Auto (empty model) and bare unscoped models emit `/r/auto` when `cross_pool_auto: true`.
+                let codex_auto_empty = preview("/api/launcher/codex/preview", "", true).await;
+                assert_eq!(codex_auto_empty.base_url, "http://127.0.0.1:19701/r/auto");
+                assert!(codex_auto_empty.shell_command.contains(r#"base_url="http://127.0.0.1:19701/r/auto/v1""#));
+
+                let codex_auto_bare = preview("/api/launcher/codex/preview", "free-m1", true).await;
+                assert_eq!(codex_auto_bare.base_url, "http://127.0.0.1:19701/r/auto");
+                assert!(codex_auto_bare.shell_command.contains(r#"base_url="http://127.0.0.1:19701/r/auto/v1""#));
+                assert!(codex_auto_bare.shell_command.contains("-m 'free-m1'"));
 
                 let codex_locked = preview("/api/launcher/codex/preview", "my/free-m1", false).await;
                 assert_eq!(codex_locked.base_url, "http://127.0.0.1:19701/r/my");
                 assert!(codex_locked.shell_command.contains(r#"base_url="http://127.0.0.1:19701/r/my/v1""#));
                 assert!(codex_locked.shell_command.contains("-m 'free-m1'"));
 
-                let claude_auto = preview("/api/launcher/claude/preview", "my/claude-free", true).await;
-                assert_eq!(claude_auto.base_url, "http://127.0.0.1:19701/r/auto");
-                assert_eq!(claude_auto.env.get("ANTHROPIC_BASE_URL").map(String::as_str), Some("http://127.0.0.1:19701/r/auto"));
-                assert_eq!(claude_auto.env.get("ANTHROPIC_MODEL").map(String::as_str), Some("claude-free"));
-                assert_eq!(claude_auto.env.get("ANTHROPIC_DEFAULT_HAIKU_MODEL").map(String::as_str), Some("claude-free"));
+                let claude_explicit_my = preview("/api/launcher/claude/preview", "my/claude-free", true).await;
+                assert_eq!(claude_explicit_my.base_url, "http://127.0.0.1:19701/r/my");
+                assert_eq!(claude_explicit_my.env.get("ANTHROPIC_BASE_URL").map(String::as_str), Some("http://127.0.0.1:19701/r/my"));
+                assert_eq!(claude_explicit_my.env.get("ANTHROPIC_MODEL").map(String::as_str), Some("claude-free"));
+                assert_eq!(claude_explicit_my.env.get("ANTHROPIC_DEFAULT_HAIKU_MODEL").map(String::as_str), Some("claude-free"));
 
                 // Bare owned Claude model with cross_pool_auto=true also pins Haiku helpers so
                 // hidden background calls never spill to paid CAT Haiku.
@@ -12228,41 +12251,25 @@ fn connections_empty_state_no_duplicate_primary_cta_and_bounded_desktop_quit() {
         "shutdown_local_host_blocking must bound both async shutdown and thread wait to 3s"
     );
 
-    // Launcher proxy inline control: borderless, stationary order (status badge -> label -> switch), updated tooltip
+    // Option C fixed-egress consolidation: launcher & quick-launch omit per-launch 走固定出口 switch;
+    // global terminal default switch lives on 固定出口 page and terminal badge exposes single-session popover.
     let index_html = include_str!("../web/index.html");
+    let vm_html = include_str!("../web/vm.html");
     let workspace_css = include_str!("../web/workspace.css");
-    let proxy_box_idx = index_html
-        .find("id=\"launcher-embedded-proxy-box\"")
-        .expect("index.html must contain #launcher-embedded-proxy-box");
-    let proxy_box_end = index_html[proxy_box_idx..]
-        .find("</label>")
-        .expect("#launcher-embedded-proxy-box must close with </label>");
-    let proxy_box_html = &index_html[proxy_box_idx..proxy_box_idx + proxy_box_end];
     assert!(
-        proxy_box_html.contains("让终端中的 AI 工具使用固定出口。")
-            && !proxy_box_html.contains("独享支持全局"),
-        "launcher proxy tooltip must use updated clean copy"
+        !index_html.contains("id=\"launcher-embedded-proxy-box\"")
+            && !index_html.contains("id=\"launcher-embedded-proxy\"")
+            && !index_html.contains("id=\"term-ql-proxy-box\"")
+            && !index_html.contains("id=\"term-ql-proxy\""),
+        "launcher & quick-launch must omit per-launch 走固定出口 toggle after Option C consolidation"
     );
-    let label_pos = proxy_box_html.find("走固定出口").expect("label text");
-    let badge_pos = proxy_box_html
-        .find("id=\"launcher-embedded-proxy-badge\"")
-        .expect("status output");
-    let switch_pos = proxy_box_html
-        .find("id=\"launcher-embedded-proxy\"")
-        .expect("switch input");
     assert!(
-        badge_pos < label_pos && label_pos < switch_pos,
-        "launcher proxy control must place status badge before label -> switch to eliminate horizontal jump"
-    );
-    let term_field_idx = index_html
-        .find("id=\"launcher-terminal-field\"")
-        .expect("index.html must contain #launcher-terminal-field");
-    let cta_row_idx = index_html
-        .find("class=\"launcher-cta-row\"")
-        .expect("index.html must contain .launcher-cta-row");
-    assert!(
-        term_field_idx < proxy_box_idx && proxy_box_idx < cta_row_idx,
-        "#launcher-embedded-proxy-box must live in the 终端 field header row above .launcher-cta-row"
+        vm_html.contains("id=\"host-egress-scope-panel\"")
+            && vm_html.contains("id=\"host-egress-terminal-default\"")
+            && index_html.contains("id=\"cat-egress-scope-panel\"")
+            && index_html.contains("id=\"cat-egress-terminal-default\"")
+            && index_html.contains("id=\"term-proxy-popover\""),
+        "固定出口 page must host 使用范围 card + global terminal default switch, and terminal must include #term-proxy-popover"
     );
     let proxy_css_idx = workspace_css
         .find(".launcher-proxy-inline {")
@@ -12272,9 +12279,9 @@ fn connections_empty_state_no_duplicate_primary_cta_and_bounded_desktop_quit() {
         proxy_css_slice.contains("border: 0;")
             && proxy_css_slice.contains("background: transparent;")
             && proxy_css_slice.contains("padding: 0;")
-            && proxy_css_slice.contains(".launcher-proxy-pill[data-state=\"idle\"]")
-            && proxy_css_slice.contains(".launcher-proxy-pill[data-state=\"ok\"]"),
-        ".launcher-proxy-inline and .launcher-proxy-pill must be borderless with transparent background and style both idle and ok states"
+            && workspace_css.contains(".egress-scope-card")
+            && workspace_css.contains(".term-proxy-popover"),
+        "workspace.css must keep borderless inline toggle styling and style .egress-scope-card and .term-proxy-popover"
     );
     let terminal_js = include_str!("../web/terminal.js");
     assert!(
@@ -13334,7 +13341,7 @@ fn terminal_inline_quick_launch_overlay_and_launcher_bridge_invariants() {
         "id=\"term-ql-model-results\"",
         "id=\"term-ql-cli-missing\"",
         "id=\"term-ql-error\"",
-        "id=\"term-ql-proxy\"",
+        "id=\"term-ql-skip-permissions\"",
         "id=\"term-ql-open-launcher\"",
         "id=\"term-ql-cancel\"",
         "id=\"term-ql-submit\"",
@@ -13369,10 +13376,11 @@ fn terminal_inline_quick_launch_overlay_and_launcher_bridge_invariants() {
         "setQuickLaunchProjectDir",
         "pickQuickLaunchDir",
         "setQuickLaunchModel",
-        "setQuickLaunchEmbeddedProxy",
+        "setQuickLaunchSkipPermissions",
+        "setTerminalDefaultProxy",
         "launchEmbeddedFromQuickLaunch",
         "subscribeQuickLaunch",
-        "computeEmbeddedProxyState",
+        "resolveLaunchProxyEnabled",
     ] {
         assert!(
             launcher_js.contains(expected),
@@ -13446,6 +13454,10 @@ fn terminal_file_preview_drawer_and_clipboard_image_ui_contracts() {
         "id=\"term-preview-resizer\"",
         "id=\"term-preview-drawer\"",
         "id=\"term-preview-browser\"",
+        "id=\"term-preview-tab-artifacts\"",
+        "id=\"term-preview-tab-workspace\"",
+        "id=\"term-preview-artifacts-count\"",
+        "id=\"term-preview-workspace-bar\"",
         "id=\"term-preview-detail\"",
         "id=\"term-preview-filter-all\"",
         "id=\"term-preview-filter-images\"",
@@ -13470,6 +13482,10 @@ fn terminal_file_preview_drawer_and_clipboard_image_ui_contracts() {
         "handleClipboardImageFile",
         "modelcat.terminal.previewWidth",
         "已保存截图并填入路径",
+        "粘贴截图",
+        "终端输出",
+        "适应窗口",
+        "scrollToBottom",
     ] {
         assert!(
             terminal_js.contains(expected_cap),
@@ -13561,8 +13577,10 @@ fn terminal_agent_semantic_states_rollup_toast_and_jump_palette_invariants() {
     assert!(
         desktop_js.contains("blockedCount")
             && desktop_js.contains("doneCount")
-            && desktop_js.contains("shortcut-jump-palette"),
-        "desktop.js must bridge attention counts and Cmd+P shortcut to guest"
+            && desktop_js.contains("shortcut-action")
+            && desktop_js.contains("shortcuts-config")
+            && desktop_js.contains("host-pointer-release"),
+        "desktop.js must bridge attention counts, custom shortcuts, and pointer-release guard to guest"
     );
 
     for css_sel in [
@@ -13767,4 +13785,73 @@ fn cat_platform_account_summary_propagates_error_field_on_failure_and_null_on_su
             server.abort();
         });
     });
+}
+
+#[test]
+fn terminal_sticky_selection_right_edge_fit_and_custom_shortcuts_invariants() {
+    let vm_html = include_str!("../web/vm.html");
+    let index_html = include_str!("../web/index.html");
+    let desktop_js = include_str!("../web/desktop.js");
+    let terminal_js = include_str!("../web/terminal.js");
+    let workspace_css = include_str!("../web/workspace.css");
+
+    // 1. Settings -> Shortcuts panel structure & zero decorative middle dots in panel
+    for marker in [
+        "id=\"settings-tab-shortcuts\"",
+        "id=\"settings-panel-shortcuts\"",
+        "id=\"host-new-tab-action\"",
+        "id=\"host-shortcuts-reset-all\"",
+        "id=\"host-shortcuts-conflict\"",
+        "id=\"host-shortcuts-list\"",
+        "id=\"host-shortcuts-builtin-list\"",
+    ] {
+        assert!(
+            vm_html.contains(marker),
+            "vm.html must contain shortcuts settings marker {marker:?}"
+        );
+    }
+
+    // 2. Host <-> Guest bridge for pointer release, shortcuts config sync, and action dispatch
+    for marker in [
+        "host-pointer-release",
+        "shortcuts-config",
+        "shortcut-action",
+    ] {
+        assert!(
+            index_html.contains(marker),
+            "index.html must handle host message {marker:?}"
+        );
+        assert!(
+            desktop_js.contains(marker),
+            "desktop.js must emit host message {marker:?}"
+        );
+    }
+
+    // 3. Terminal sticky-selection guard & custom shortcuts implementation
+    for marker in [
+        "finishStuckTerminalSelection",
+        "mouseDownInTerminal",
+        "releasePointerSelection",
+        "setShortcutsConfig",
+        "handleShortcutAction",
+        "switchToTabByNumber",
+        "cycleTerminalTab",
+        "modelcat.shortcuts.v1",
+    ] {
+        assert!(
+            terminal_js.contains(marker),
+            "terminal.js must implement {marker:?}"
+        );
+    }
+
+    // 4. Right-edge unclipped container + shortcuts panel CSS
+    assert!(
+        workspace_css.contains(".term-pane-inner {\n    position: relative;\n    width: 100%;\n    height: 100%;\n    overflow: visible;\n}"),
+        "workspace.css must keep .term-pane-inner overflow: visible so rightmost glyphs never clip"
+    );
+    assert!(
+        workspace_css.contains(".shortcut-keycap-btn")
+            && workspace_css.contains(".shortcut-conflict-banner"),
+        "workspace.css must style custom shortcut recorder and conflict banner"
+    );
 }

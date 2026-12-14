@@ -272,6 +272,7 @@ export interface TerminalSessionSummary {
   model_id?: string | null;
   cross_pool_auto?: boolean;
   pinned_canonical_id?: string | null;
+  skip_permissions?: boolean;
   status?: string;
   agent_state?: TerminalAgentState | string;
   last_line?: string | null;
@@ -319,12 +320,8 @@ export interface QuickLaunchState {
   selectedModelStale: boolean;
   pickerAutoItem: QuickLaunchPickerItem | null;
   pickerGroups: QuickLaunchPickerGroup[];
-  embeddedProxyVisible: boolean;
-  embeddedProxyChecked: boolean;
-  embeddedProxyDisabled: boolean;
-  embeddedProxyBadgeText: string;
-  embeddedProxyBadgeState: 'idle' | 'ok' | 'warn' | 'error';
-  embeddedProxyTitle: string;
+  skipPermissions: boolean;
+  skipPermissionsTitle: string;
   cliMissing: boolean;
   cliMissingText: string;
   cliInstallCommand: string;
@@ -370,7 +367,8 @@ export interface ModelcatLauncher {
   setQuickLaunchProjectDir(dir: string, opts?: { immediate?: boolean }): void;
   pickQuickLaunchDir(): Promise<string | null>;
   setQuickLaunchModel(value: string): void;
-  setQuickLaunchEmbeddedProxy(checked: boolean): void;
+  setQuickLaunchSkipPermissions(checked: boolean): void;
+  setTerminalDefaultProxy?(enabled: boolean): void;
   launchEmbeddedFromQuickLaunch(opts?: { targetSlotIndex?: number | null }): Promise<QuickLaunchResult>;
   subscribeQuickLaunch(listener: () => void): () => void;
 }
@@ -392,6 +390,10 @@ export interface ModelcatTerminal {
   closeTransientOverlay?(): boolean;
   openJumpPalette?(): void;
   toggleJumpPalette?(): void;
+  releasePointerSelection?(): void;
+  setShortcutsConfig?(rawConfig: unknown): void;
+  setTerminalDefaultProxy?(enabled: boolean): void;
+  handleShortcutAction?(action: string, opts?: { tabIndex?: number }): void;
   estimateSize?(targetSlotIndex?: number | null): { cols: number; rows: number };
   applyTheme(theme?: string, mode?: string): void;
   sync(): Promise<void>;
@@ -453,6 +455,8 @@ export interface XtermBufferLine {
 
 export interface XtermBuffer {
   readonly active: {
+    readonly baseY: number;
+    readonly viewportY: number;
     getLine(y: number): XtermBufferLine | undefined;
     getNullCell(): XtermBufferCell;
   };

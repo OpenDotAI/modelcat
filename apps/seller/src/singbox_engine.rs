@@ -25,7 +25,7 @@ pub const SINGBOX_PROFILE_USER_AGENT: &str = "ModelCat/0.2";
 /// Preferred stable loopback port for the local anti-ban proxy (`http://127.0.0.1:19708`).
 /// Falls back to an ephemeral port (`:0`) if occupied (and always uses `:0` under `#[cfg(test)]`).
 pub const PREFERRED_LOCAL_PROXY_PORT: u16 = 19708;
-const PROFILE_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+const PROFILE_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 const PROFILE_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const TUN_CONFLICT_CACHE_TTL: Duration = Duration::from_secs(15);
 const TUN_CONFLICT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -369,6 +369,108 @@ pub async fn fetch_egress_profile(
     fetch_egress_profile_with_options(gateway_url, auth, region_opt, seat_id_opt, false).await
 }
 
+fn is_ip_literal_host(url: &reqwest::Url) -> bool {
+    url.host_str().is_some_and(|h| {
+        (h.starts_with('[') && h.ends_with(']')) || h.parse::<std::net::Ipv4Addr>().is_ok()
+    })
+}
+
+fn build_egress_profile_ipv4_client(url: &reqwest::Url) -> Option<reqwest::Client> {
+    if is_ip_literal_host(url) {
+        return None;
+    }
+    reqwest::Client::builder()
+        .no_proxy()
+        .local_address(Some(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)))
+        .connect_timeout(PROFILE_CONNECT_TIMEOUT)
+        .timeout(PROFILE_FETCH_TIMEOUT)
+        .user_agent(SINGBOX_PROFILE_USER_AGENT)
+        .build()
+        .ok()
+}
+
+async fn send_egress_profile_request(
+    url: &reqwest::Url,
+    auth: &EgressAuth,
+    fresh: bool,
+    primary: &reqwest::Client,
+    ipv4_fallback: Option<&reqwest::Client>,
+) -> std::result::Result<reqwest::Response, EgressProfileError> {
+    enum PreparedAuth<'a> {
+        Bearer(&'a str),
+        SellerNode {
+            node_id: &'a str,
+            node_secret: &'a str,
+        },
+    }
+
+    let prepared_auth = match auth {
+        EgressAuth::Bearer(token) => {
+            let trimmed = token.trim();
+            if trimmed.is_empty() {
+                return Err(EgressProfileError::AuthMissing(
+                    "bearer token is empty".into(),
+                ));
+            }
+            PreparedAuth::Bearer(trimmed)
+        }
+        EgressAuth::SellerNode {
+            node_id,
+            node_secret,
+        } => {
+            let nid = node_id.trim();
+            let secret = node_secret.trim();
+            if nid.is_empty() || secret.is_empty() {
+                return Err(EgressProfileError::AuthMissing(
+                    "seller node_id and node_secret are required".into(),
+                ));
+            }
+            PreparedAuth::SellerNode {
+                node_id: nid,
+                node_secret: secret,
+            }
+        }
+    };
+
+    let build_req = |client: &reqwest::Client| {
+        let mut req = client.get(url.clone());
+        if fresh {
+            req = req
+                .header(reqwest::header::CACHE_CONTROL, "no-cache")
+                .header(reqwest::header::PRAGMA, "no-cache");
+        }
+        match prepared_auth {
+            PreparedAuth::Bearer(tok) => req.bearer_auth(tok),
+            PreparedAuth::SellerNode {
+                node_id,
+                node_secret,
+            } => req.header("X-Node-ID", node_id).bearer_auth(node_secret),
+        }
+    };
+
+    match build_req(primary).send().await {
+        Ok(resp) => Ok(resp),
+        Err(first_err) => {
+            let can_retry_ipv4 = (first_err.is_connect() || first_err.is_timeout())
+                && !is_ip_literal_host(url);
+            if can_retry_ipv4 {
+                if let Some(v4_client) = ipv4_fallback {
+                    tracing::warn!(
+                        url = %url,
+                        error = %first_err,
+                        "CAT egress profile request failed; retrying over IPv4"
+                    );
+                    return build_req(v4_client)
+                        .send()
+                        .await
+                        .map_err(|e| EgressProfileError::Transport(e.to_string()));
+                }
+            }
+            Err(EgressProfileError::Transport(first_err.to_string()))
+        }
+    }
+}
+
 /// Same as [`fetch_egress_profile`], with an optional `fresh` flag that attaches
 /// `Cache-Control: no-cache` / `Pragma: no-cache` headers so live UI traffic polling
 /// bypasses any intermediate HTTP caches.
@@ -390,42 +492,9 @@ pub async fn fetch_egress_profile_with_options(
         .user_agent(SINGBOX_PROFILE_USER_AGENT)
         .build()
         .map_err(|e| EgressProfileError::Transport(format!("failed building HTTP client: {e}")))?;
-    let mut req = client.get(url);
-    if fresh {
-        req = req
-            .header(reqwest::header::CACHE_CONTROL, "no-cache")
-            .header(reqwest::header::PRAGMA, "no-cache");
-    }
-
-    match auth {
-        EgressAuth::Bearer(token) => {
-            let trimmed = token.trim();
-            if trimmed.is_empty() {
-                return Err(EgressProfileError::AuthMissing(
-                    "bearer token is empty".into(),
-                ));
-            }
-            req = req.bearer_auth(trimmed);
-        }
-        EgressAuth::SellerNode {
-            node_id,
-            node_secret,
-        } => {
-            let nid = node_id.trim();
-            let secret = node_secret.trim();
-            if nid.is_empty() || secret.is_empty() {
-                return Err(EgressProfileError::AuthMissing(
-                    "seller node_id and node_secret are required".into(),
-                ));
-            }
-            req = req.header("X-Node-ID", nid).bearer_auth(secret);
-        }
-    }
-
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| EgressProfileError::Transport(e.to_string()))?;
+    let ipv4_client = build_egress_profile_ipv4_client(&url);
+    let resp =
+        send_egress_profile_request(&url, auth, fresh, &client, ipv4_client.as_ref()).await?;
     let code_u16 = resp.status().as_u16();
 
     // Classify HTTP status BEFORE reading response body so truncated/dropped
@@ -2453,6 +2522,98 @@ default            10.8.0.1           UGScg               utun4
             }
             other => panic!("expected SeatForbidden, got {other:?}"),
         }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn fetch_egress_profile_falls_back_to_ipv4_on_connect_error_and_skips_ipv6_literals() {
+        use axum::{http::HeaderMap, routing::get, Json, Router};
+        use std::net::{IpAddr, Ipv4Addr};
+
+        assert_eq!(PROFILE_CONNECT_TIMEOUT, Duration::from_secs(6));
+
+        // Helper builds IPv4 fallback client for domain hosts only, skipping IPv4 & IPv6 literals.
+        let domain_url = reqwest::Url::parse("https://token.opendot.pro/market/api/egress/profile")
+            .unwrap();
+        let ipv4_url =
+            reqwest::Url::parse("http://127.0.0.1:8080/market/api/egress/profile").unwrap();
+        let ipv6_url =
+            reqwest::Url::parse("http://[::1]:8080/market/api/egress/profile").unwrap();
+        assert!(build_egress_profile_ipv4_client(&domain_url).is_some());
+        assert!(build_egress_profile_ipv4_client(&ipv4_url).is_none());
+        assert!(build_egress_profile_ipv4_client(&ipv6_url).is_none());
+
+        // Bind a closed port (simulating unreachable/blackholed primary path) and a live mock server.
+        let closed_listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let app = Router::new().route(
+            "/market/api/egress/profile",
+            get(|headers: HeaderMap| async move {
+                assert_eq!(
+                    headers.get("authorization").and_then(|v| v.to_str().ok()),
+                    Some("Bearer sk-ipv4-fallback")
+                );
+                assert_eq!(
+                    headers.get("cache-control").and_then(|v| v.to_str().ok()),
+                    Some("no-cache")
+                );
+                Json(serde_json::json!({
+                    "mode": "wss_relay"
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let primary = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(5))
+            .resolve("egress-ipv4-fallback.test", closed_addr)
+            .build()
+            .unwrap();
+        let ipv4_fallback = reqwest::Client::builder()
+            .no_proxy()
+            .local_address(Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)))
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(5))
+            .resolve("egress-ipv4-fallback.test", live_addr)
+            .build()
+            .unwrap();
+
+        let target_url =
+            reqwest::Url::parse("http://egress-ipv4-fallback.test/market/api/egress/profile")
+                .unwrap();
+        let resp = send_egress_profile_request(
+            &target_url,
+            &EgressAuth::Bearer("sk-ipv4-fallback".into()),
+            true,
+            &primary,
+            Some(&ipv4_fallback),
+        )
+        .await
+        .expect("connect failure on primary client must recover via IPv4 fallback");
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["mode"], "wss_relay");
+
+        // Without IPv4 fallback (or for IPv6 literals), transport failure surfaces directly.
+        let err = send_egress_profile_request(
+            &target_url,
+            &EgressAuth::Bearer("sk-ipv4-fallback".into()),
+            false,
+            &primary,
+            None,
+        )
+        .await
+        .expect_err("without IPv4 fallback, connect failure must error");
+        assert!(matches!(err, EgressProfileError::Transport(_)));
 
         server.abort();
     }
