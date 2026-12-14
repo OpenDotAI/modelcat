@@ -15,7 +15,13 @@ export interface DesktopNavigationApi {
     resolvePageId?(id: string, fallback?: string): string;
     select(id: string, focus?: boolean, networkOrigin?: string): void;
     onNavigate(handler: (destination: string) => void): void;
-    setTerminalBadge?(opts?: { count?: number; unread?: boolean }): void;
+    setTerminalBadge?(opts?: {
+        count?: number;
+        unread?: boolean;
+        blockedCount?: number;
+        doneCount?: number;
+        workingCount?: number;
+    }): void;
 }
 
 export interface NavigationOrigin {
@@ -80,12 +86,16 @@ export interface GuestMessage {
     kind?: string;
     count?: number;
     unread?: boolean;
+    blockedCount?: number;
+    doneCount?: number;
+    workingCount?: number;
     focus?: boolean;
     restore?: NavigationOrigin;
     origin?: NavigationOrigin;
     traceReturn?: boolean;
     section?: string;
     action?: string;
+    handled?: boolean;
     [key: string]: unknown;
 }
 
@@ -312,4 +322,62 @@ export interface HostUpdateApplyResponse {
     restarting?: boolean;
     version?: string | null;
     [key: string]: unknown;
+}
+
+export interface SshHostView {
+    id: string;
+    name: string;
+    ssh_target: string;
+    ssh_port?: number | null;
+    remote_port?: number | null;
+    has_saved_token: boolean;
+    last_connected_at?: string | null;
+    connected: boolean;
+    local_port?: number | null;
+    active_origin?: string | null;
+}
+
+export interface SshHostsListResponse {
+    hosts: SshHostView[];
+    active_host_id: string | null;
+    active_origin: string | null;
+    connected: boolean;
+    error?: string | null;
+    ssh_aliases: string[];
+}
+
+export interface SshHostSaveInput {
+    id?: string | null;
+    name: string;
+    ssh_target: string;
+    ssh_port?: number | null;
+    remote_port?: number | null;
+    remote_token?: string | null;
+    clear_token?: boolean;
+}
+
+export interface SshHostSaveResponse extends SshHostsListResponse {
+    id: string;
+}
+
+export interface SshConnectResult {
+    host_id: string;
+    name: string;
+    ssh_target: string;
+    origin: string;
+    token: string;
+    remote_port: number;
+    local_port: number;
+}
+
+export interface ActiveSshHostState {
+    host_id: string;
+    name: string;
+    ssh_target: string;
+    origin: string;
+    token: string;
+    remote_port: number;
+    local_port: number;
+    disconnected: boolean;
+    error: string;
 }

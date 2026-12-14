@@ -126,6 +126,10 @@ pub struct TerminalProxyStatus {
     pub note: String,
 }
 
+fn default_agent_state() -> String {
+    "idle".to_owned()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TerminalSessionSummary {
     pub id: String,
@@ -139,6 +143,8 @@ pub struct TerminalSessionSummary {
     pub pinned_canonical_id: Option<String>,
     pub created_at: String,
     pub status: String,
+    #[serde(default = "default_agent_state")]
+    pub agent_state: String,
     pub exit_code: Option<i32>,
     pub proxy_enabled: bool,
     pub proxy_url: Option<String>,
@@ -146,6 +152,8 @@ pub struct TerminalSessionSummary {
     pub proxy_region: Option<String>,
     pub last_output_at: String,
     pub unread_since: Option<String>,
+    #[serde(default)]
+    pub last_line: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -322,11 +330,731 @@ impl ScrollbackBuffer {
     }
 }
 
+const LAST_LINE_MAX_CHARS: usize = 120;
+const ROLLING_TAIL_MAX_CHARS: usize = 512;
+const BLOCKED_SETTLE_MS: i64 = 350;
+const WORKING_SETTLE_MS: i64 = 1800;
+const AI_OUTPUT_BURST_VISIBLE_BYTES: usize = 32;
+const POST_INPUT_ECHO_GUARD_MS: i64 = 50;
+
+#[derive(Clone, Debug)]
+enum AnsiParseState {
+    Ground,
+    Esc,
+    EscIntermediate,
+    Csi { params: String },
+    Osc { buf: String, esc_seen: bool, len: usize },
+    StString { esc_seen: bool, len: usize },
+}
+
+impl Default for AnsiParseState {
+    fn default() -> Self {
+        Self::Ground
+    }
+}
+
+fn is_attention_osc_payload(osc: &str) -> bool {
+    let trimmed = osc.trim_start();
+    // OSC 9 (iTerm2 / Ghostty / ConEmu notification), excluding ConEmu progress reset `9;4;0`.
+    if let Some(rest) = trimmed.strip_prefix("9;") {
+        return !rest.starts_with("4;0") && !rest.trim().is_empty();
+    }
+    // OSC 777 (`777;notify;<title>;<body>` desktop terminal notification).
+    if let Some(rest) = trimmed.strip_prefix("777;") {
+        return !rest.trim().is_empty();
+    }
+    false
+}
+
+fn is_box_border_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '─' | '━'
+            | '═'
+            | '╌'
+            | '╍'
+            | '┄'
+            | '┅'
+            | '┈'
+            | '┉'
+            | '╭'
+            | '╮'
+            | '╯'
+            | '╰'
+            | '┌'
+            | '┐'
+            | '└'
+            | '┘'
+            | '├'
+            | '┤'
+            | '┬'
+            | '┴'
+            | '┼'
+            | '│'
+            | '┃'
+            | '║'
+            | '▀'
+            | '▄'
+            | '█'
+            | '▌'
+            | '▐'
+            | '░'
+            | '▒'
+            | '▓'
+    )
+}
+
+/// Clean a single visible terminal line by stripping control chars, outer TUI box borders,
+/// collapsing internal whitespace runs, and truncating safely on a UTF-8 char boundary.
+pub fn sanitize_preview_line(raw: &str) -> Option<String> {
+    let trimmed_outer = raw
+        .trim_matches(|ch: char| ch.is_whitespace() || ch.is_control() || matches!(ch, '│' | '┃' | '║'));
+    if trimmed_outer.is_empty() {
+        return None;
+    }
+    if trimmed_outer
+        .chars()
+        .all(|ch| ch.is_whitespace() || ch.is_control() || is_box_border_char(ch))
+    {
+        return None;
+    }
+
+    let mut collapsed = String::with_capacity(trimmed_outer.len().min(256));
+    let mut prev_space = false;
+    for ch in trimmed_outer.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_space && !collapsed.is_empty() {
+                collapsed.push(' ');
+                prev_space = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_space = false;
+        }
+    }
+    let clean = collapsed.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let char_count = clean.chars().count();
+    if char_count <= LAST_LINE_MAX_CHARS {
+        Some(clean.to_owned())
+    } else {
+        let mut truncated: String = clean.chars().take(LAST_LINE_MAX_CHARS - 1).collect();
+        truncated.push('…');
+        Some(truncated)
+    }
+}
+
+/// Case-insensitive semantic matcher for interactive approval / input prompts.
+pub fn is_blocked_prompt(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+    const PATTERNS: &[&str] = &[
+        "[y/n]",
+        "(y/n)",
+        "(yes/no)",
+        "[yes/no]",
+        "allow ",
+        "do you want to",
+        "would you like to",
+        "proceed?",
+        "continue?",
+        "press enter",
+        "enter to confirm",
+        "esc to cancel",
+        "yes, allow",
+        "password:",
+        "passphrase",
+    ];
+    if PATTERNS.iter().any(|pat| lower.contains(pat)) {
+        return true;
+    }
+    // Match "approve" (e.g. "Please approve", "Approve?") without matching past-tense "approved".
+    for (idx, _) in lower.match_indices("approve") {
+        let rest = &lower[idx + "approve".len()..];
+        if !rest.starts_with('d') {
+            return true;
+        }
+    }
+    // Match "确认" (e.g. "是否确认", "请确认") without matching past-tense "已确认".
+    for (idx, _) in lower.match_indices("确认") {
+        let before = &lower[..idx];
+        if !before.ends_with('已') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detect automated terminal emulator protocol replies (`xterm.js` FocusIn/FocusOut,
+/// Cursor Position Report, Device Attributes, SGR mouse tracking, OSC color replies)
+/// so non-user protocol traffic never clears `blocked` or auto-acknowledges `done`.
+fn is_terminal_protocol_report(data: &[u8]) -> bool {
+    if data.is_empty() || data[0] != 0x1b {
+        return false;
+    }
+    if data == b"\x1b[I" || data == b"\x1b[O" || data == b"\x1b[0n" {
+        return true;
+    }
+    if let Some(csi) = data.strip_prefix(b"\x1b[") {
+        let Some((&final_byte, body)) = csi.split_last() else {
+            return false;
+        };
+        // SGR mouse report: `\x1b[<btn;x;yM` or `m`
+        if matches!(final_byte, b'M' | b'm') && body.first() == Some(&b'<') {
+            return body[1..]
+                .iter()
+                .all(|b| b.is_ascii_digit() || *b == b';');
+        }
+        // Cursor Position Report (`\x1b[row;colR`), DA (`\x1b[?...c` / `\x1b[>...c`), DECRPM (`\x1b[?...$y`)
+        if matches!(final_byte, b'R' | b'c') && !body.is_empty() {
+            return body
+                .iter()
+                .all(|b| b.is_ascii_digit() || matches!(*b, b';' | b'?' | b'>'));
+        }
+        if final_byte == b'y' && body.ends_with(b"$") {
+            return body[..body.len() - 1]
+                .iter()
+                .all(|b| b.is_ascii_digit() || matches!(*b, b';' | b'?'));
+        }
+    }
+    if let Some(osc) = data.strip_prefix(b"\x1b]") {
+        let terminated = osc.ends_with(b"\x07") || osc.ends_with(b"\x1b\\");
+        if terminated
+            && (osc.starts_with(b"4;")
+                || osc.starts_with(b"10;")
+                || osc.starts_with(b"11;")
+                || osc.starts_with(b"12;"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Stateful streaming PTY output stripper that extracts clean visible lines,
+/// maintains a ~512-char rolling tail, and detects terminal attention bells
+/// (outside-OSC BEL `\x07`, OSC 9, OSC 777).
+#[derive(Default)]
+struct PtyOutputTracker {
+    utf8_pending: Vec<u8>,
+    state: AnsiParseState,
+    completed_lines: VecDeque<String>,
+    completed_chars: usize,
+    current_line: String,
+    cr_pending: bool,
+    last_cup_row: Option<u16>,
+}
+
+struct ChunkScanOutcome {
+    attention_bell: bool,
+    visible_bytes: usize,
+    last_line: Option<String>,
+}
+
+impl PtyOutputTracker {
+    fn feed(&mut self, bytes: &[u8]) -> ChunkScanOutcome {
+        let mut bell = false;
+        let mut visible_bytes = 0usize;
+        if bytes.is_empty() {
+            return ChunkScanOutcome {
+                attention_bell: false,
+                visible_bytes: 0,
+                last_line: self.extract_last_line(),
+            };
+        }
+
+        self.utf8_pending.extend_from_slice(bytes);
+        let mut decoded = String::new();
+        loop {
+            if self.utf8_pending.is_empty() {
+                break;
+            }
+            match std::str::from_utf8(&self.utf8_pending) {
+                Ok(valid) => {
+                    decoded.push_str(valid);
+                    self.utf8_pending.clear();
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        if let Ok(valid) = std::str::from_utf8(&self.utf8_pending[..valid_up_to]) {
+                            decoded.push_str(valid);
+                        }
+                        self.utf8_pending.drain(..valid_up_to);
+                    }
+                    match err.error_len() {
+                        None => break,
+                        Some(bad_len) => {
+                            self.utf8_pending.drain(..bad_len);
+                        }
+                    }
+                }
+            }
+        }
+
+        for ch in decoded.chars() {
+            let state = std::mem::take(&mut self.state);
+            self.state = match state {
+                AnsiParseState::Ground => match ch {
+                    '\x1b' => AnsiParseState::Esc,
+                    '\x07' => {
+                        bell = true;
+                        AnsiParseState::Ground
+                    }
+                    '\r' => {
+                        self.cr_pending = true;
+                        AnsiParseState::Ground
+                    }
+                    '\n' => {
+                        self.cr_pending = false;
+                        self.last_cup_row = None;
+                        self.commit_current_line();
+                        visible_bytes += 1;
+                        AnsiParseState::Ground
+                    }
+                    '\x08' => {
+                        if !self.cr_pending {
+                            self.current_line.pop();
+                        }
+                        AnsiParseState::Ground
+                    }
+                    '\t' => {
+                        if self.cr_pending {
+                            self.current_line.clear();
+                            self.cr_pending = false;
+                        }
+                        self.current_line.push(' ');
+                        visible_bytes += 1;
+                        AnsiParseState::Ground
+                    }
+                    c if c.is_control() => AnsiParseState::Ground,
+                    c => {
+                        if self.cr_pending {
+                            self.current_line.clear();
+                            self.cr_pending = false;
+                        }
+                        self.push_current_char(c);
+                        if !c.is_whitespace() {
+                            visible_bytes += c.len_utf8();
+                        }
+                        AnsiParseState::Ground
+                    }
+                },
+                AnsiParseState::Esc => match ch {
+                    '[' => AnsiParseState::Csi {
+                        params: String::new(),
+                    },
+                    ']' => AnsiParseState::Osc {
+                        buf: String::new(),
+                        esc_seen: false,
+                        len: 0,
+                    },
+                    'P' | '_' | '^' | 'X' => AnsiParseState::StString {
+                        esc_seen: false,
+                        len: 0,
+                    },
+                    c if ('\x20'..='\x2f').contains(&c) => AnsiParseState::EscIntermediate,
+                    _ => AnsiParseState::Ground,
+                },
+                AnsiParseState::EscIntermediate => {
+                    if ('\x20'..='\x2f').contains(&ch) {
+                        AnsiParseState::EscIntermediate
+                    } else {
+                        AnsiParseState::Ground
+                    }
+                }
+                AnsiParseState::Csi { mut params } => {
+                    if ('\x20'..='\x3f').contains(&ch) {
+                        if params.len() < 32 {
+                            params.push(ch);
+                        }
+                        AnsiParseState::Csi { params }
+                    } else if ('\x40'..='\x7e').contains(&ch) {
+                        self.handle_csi_final(ch, &params);
+                        AnsiParseState::Ground
+                    } else if ch == '\x1b' {
+                        AnsiParseState::Esc
+                    } else {
+                        AnsiParseState::Ground
+                    }
+                }
+                AnsiParseState::Osc {
+                    mut buf,
+                    esc_seen,
+                    len,
+                } => {
+                    if esc_seen {
+                        if ch == '\\' {
+                            if is_attention_osc_payload(&buf) {
+                                bell = true;
+                            }
+                            AnsiParseState::Ground
+                        } else if ch == '[' {
+                            AnsiParseState::Csi {
+                                params: String::new(),
+                            }
+                        } else {
+                            AnsiParseState::Ground
+                        }
+                    } else if ch == '\x07' || ch == '\u{009c}' {
+                        if is_attention_osc_payload(&buf) {
+                            bell = true;
+                        }
+                        AnsiParseState::Ground
+                    } else if ch == '\x1b' {
+                        AnsiParseState::Osc {
+                            buf,
+                            esc_seen: true,
+                            len,
+                        }
+                    } else if len >= 2 * 1024 * 1024 {
+                        AnsiParseState::Ground
+                    } else {
+                        if buf.len() < 256 && !ch.is_control() {
+                            buf.push(ch);
+                        }
+                        AnsiParseState::Osc {
+                            buf,
+                            esc_seen: false,
+                            len: len + ch.len_utf8(),
+                        }
+                    }
+                }
+                AnsiParseState::StString { esc_seen, len } => {
+                    if (esc_seen && ch == '\\')
+                        || ch == '\x07'
+                        || ch == '\u{009c}'
+                        || len >= 2 * 1024 * 1024
+                    {
+                        AnsiParseState::Ground
+                    } else if ch == '\x1b' {
+                        AnsiParseState::StString {
+                            esc_seen: true,
+                            len,
+                        }
+                    } else {
+                        AnsiParseState::StString {
+                            esc_seen: false,
+                            len: len + ch.len_utf8(),
+                        }
+                    }
+                }
+            };
+        }
+
+        ChunkScanOutcome {
+            attention_bell: bell,
+            visible_bytes,
+            last_line: self.extract_last_line(),
+        }
+    }
+
+    fn push_current_char(&mut self, ch: char) {
+        self.current_line.push(ch);
+        if self.current_line.len() > 1024 {
+            let keep: String = self
+                .current_line
+                .chars()
+                .rev()
+                .take(256)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            self.current_line = keep;
+        }
+    }
+
+    fn handle_csi_final(&mut self, final_ch: char, params: &str) {
+        match final_ch {
+            // Cursor Forward (CUF): TUI apps frequently emit `\x1b[1C` instead of literal space.
+            'C' => {
+                if self.cr_pending {
+                    self.current_line.clear();
+                    self.cr_pending = false;
+                }
+                if !self.current_line.is_empty() && !self.current_line.ends_with(' ') {
+                    self.current_line.push(' ');
+                }
+            }
+            // Erase in Line (EL): `\x1b[2K` or `\r\x1b[K` clears the active line.
+            'K' => {
+                if params == "2" || (self.cr_pending && (params.is_empty() || params == "0")) {
+                    self.current_line.clear();
+                    self.cr_pending = false;
+                }
+            }
+            // Cursor Horizontal Absolute (CHA) col 1 acts like `\r`.
+            'G' => {
+                if params.is_empty() || params == "1" {
+                    self.cr_pending = true;
+                }
+            }
+            // Erase in Display (ED) full screen marks current line replaceable on next write.
+            'J' => {
+                if params == "2" || params == "3" {
+                    self.cr_pending = true;
+                }
+            }
+            // Cursor Down / Next Line in full-screen TUIs commits the completed row.
+            'B' | 'E' => {
+                self.cr_pending = false;
+                self.last_cup_row = None;
+                self.commit_current_line();
+            }
+            // Cursor Position (CUP `row;colH` / `f`) in full-screen TUIs:
+            'H' | 'f' => {
+                let row = params
+                    .split(';')
+                    .next()
+                    .and_then(|s| if s.is_empty() { Some(1u16) } else { s.parse::<u16>().ok() });
+                if row != self.last_cup_row {
+                    self.cr_pending = false;
+                    self.commit_current_line();
+                    self.last_cup_row = row;
+                } else if !self.current_line.is_empty() && !self.current_line.ends_with(' ') {
+                    self.current_line.push(' ');
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn commit_current_line(&mut self) {
+        let raw = std::mem::take(&mut self.current_line);
+        let Some(clean) = sanitize_preview_line(&raw) else {
+            return;
+        };
+        let char_len = clean.chars().count();
+        self.completed_chars += char_len;
+        self.completed_lines.push_back(clean);
+        while self.completed_lines.len() > 1
+            && (self.completed_chars > ROLLING_TAIL_MAX_CHARS || self.completed_lines.len() > 12)
+        {
+            if let Some(removed) = self.completed_lines.pop_front() {
+                self.completed_chars = self.completed_chars.saturating_sub(removed.chars().count());
+            }
+        }
+    }
+
+    fn extract_last_line(&self) -> Option<String> {
+        if let Some(current) = sanitize_preview_line(&self.current_line) {
+            return Some(current);
+        }
+        self.completed_lines.back().cloned()
+    }
+
+    #[cfg(test)]
+    fn rolling_tail_text(&self) -> String {
+        let mut lines: Vec<String> = self.completed_lines.iter().cloned().collect();
+        if let Some(cur) = sanitize_preview_line(&self.current_line) {
+            lines.push(cur);
+        }
+        lines.join("\n")
+    }
+}
+
+/// Strip ANSI/OSC sequences from a byte slice into clean newline-separated visible text
+/// without rolling-tail or 120-char preview truncation, returning `(stripped_text, detected_attention_bell)`.
+pub fn strip_ansi_to_plain_text(bytes: &[u8]) -> (String, bool) {
+    let text = String::from_utf8_lossy(bytes);
+    let mut out = String::with_capacity(text.len());
+    let mut state = AnsiParseState::Ground;
+    let mut bell = false;
+    for ch in text.chars() {
+        state = match state {
+            AnsiParseState::Ground => match ch {
+                '\x1b' => AnsiParseState::Esc,
+                '\x07' => {
+                    bell = true;
+                    AnsiParseState::Ground
+                }
+                '\n' => {
+                    out.push('\n');
+                    AnsiParseState::Ground
+                }
+                '\r' => AnsiParseState::Ground,
+                '\t' => {
+                    out.push(' ');
+                    AnsiParseState::Ground
+                }
+                c if c.is_control() => AnsiParseState::Ground,
+                c => {
+                    out.push(c);
+                    AnsiParseState::Ground
+                }
+            },
+            AnsiParseState::Esc => match ch {
+                '[' => AnsiParseState::Csi {
+                    params: String::new(),
+                },
+                ']' => AnsiParseState::Osc {
+                    buf: String::new(),
+                    esc_seen: false,
+                    len: 0,
+                },
+                'P' | '_' | '^' | 'X' => AnsiParseState::StString {
+                    esc_seen: false,
+                    len: 0,
+                },
+                c if ('\x20'..='\x2f').contains(&c) => AnsiParseState::EscIntermediate,
+                _ => AnsiParseState::Ground,
+            },
+            AnsiParseState::EscIntermediate => {
+                if ('\x20'..='\x2f').contains(&ch) {
+                    AnsiParseState::EscIntermediate
+                } else {
+                    AnsiParseState::Ground
+                }
+            }
+            AnsiParseState::Csi { mut params } => {
+                if ('\x20'..='\x3f').contains(&ch) {
+                    if params.len() < 32 {
+                        params.push(ch);
+                    }
+                    AnsiParseState::Csi { params }
+                } else if ('\x40'..='\x7e').contains(&ch) {
+                    if ch == 'C' && !out.ends_with(' ') && !out.ends_with('\n') && !out.is_empty() {
+                        out.push(' ');
+                    } else if matches!(ch, 'B' | 'E' | 'H' | 'f') && !out.ends_with('\n') && !out.is_empty() {
+                        out.push('\n');
+                    }
+                    AnsiParseState::Ground
+                } else if ch == '\x1b' {
+                    AnsiParseState::Esc
+                } else {
+                    AnsiParseState::Ground
+                }
+            }
+            AnsiParseState::Osc {
+                mut buf,
+                esc_seen,
+                len,
+            } => {
+                if esc_seen {
+                    if ch == '\\' {
+                        if is_attention_osc_payload(&buf) {
+                            bell = true;
+                        }
+                        AnsiParseState::Ground
+                    } else if ch == '[' {
+                        AnsiParseState::Csi {
+                            params: String::new(),
+                        }
+                    } else {
+                        AnsiParseState::Ground
+                    }
+                } else if ch == '\x07' || ch == '\u{009c}' {
+                    if is_attention_osc_payload(&buf) {
+                        bell = true;
+                    }
+                    AnsiParseState::Ground
+                } else if ch == '\x1b' {
+                    AnsiParseState::Osc {
+                        buf,
+                        esc_seen: true,
+                        len,
+                    }
+                } else if len >= 2 * 1024 * 1024 {
+                    AnsiParseState::Ground
+                } else {
+                    if buf.len() < 256 && !ch.is_control() {
+                        buf.push(ch);
+                    }
+                    AnsiParseState::Osc {
+                        buf,
+                        esc_seen: false,
+                        len: len + ch.len_utf8(),
+                    }
+                }
+            }
+            AnsiParseState::StString { esc_seen, len } => {
+                if (esc_seen && ch == '\\')
+                    || ch == '\x07'
+                    || ch == '\u{009c}'
+                    || len >= 2 * 1024 * 1024
+                {
+                    AnsiParseState::Ground
+                } else if ch == '\x1b' {
+                    AnsiParseState::StString {
+                        esc_seen: true,
+                        len,
+                    }
+                } else {
+                    AnsiParseState::StString {
+                        esc_seen: false,
+                        len: len + ch.len_utf8(),
+                    }
+                }
+            }
+        };
+    }
+    (out, bell)
+}
+
 struct SessionMeta {
     status: TerminalStatus,
     last_output_at: DateTime<Utc>,
+    last_input_at: DateTime<Utc>,
+    input_after_last_output: bool,
+    has_worked_since_ack: bool,
+    acknowledged: bool,
+    attention_bell: bool,
+    command_armed: bool,
+    visible_bytes_since_input: usize,
+    last_line: Option<String>,
+    output_tracker: PtyOutputTracker,
     unread_since: Option<DateTime<Utc>>,
     active_subscribers: usize,
+}
+
+fn compute_agent_state(
+    tool_kind: TerminalToolKind,
+    meta: &SessionMeta,
+    now: DateTime<Utc>,
+) -> &'static str {
+    if matches!(meta.status, TerminalStatus::Exited(_)) {
+        return "exited";
+    }
+
+    let since_output_ms = now
+        .signed_duration_since(meta.last_output_at)
+        .num_milliseconds()
+        .max(0);
+
+    // 2. Interactive approval / input prompt check (cleared immediately when input arrives after output).
+    let can_check_blocked = !meta.input_after_last_output
+        && (meta.has_worked_since_ack
+            || meta.attention_bell
+            || tool_kind != TerminalToolKind::Shell);
+    if can_check_blocked
+        && (since_output_ms >= BLOCKED_SETTLE_MS || meta.attention_bell)
+        && meta.last_line.as_deref().is_some_and(is_blocked_prompt)
+    {
+        return "blocked";
+    }
+
+    // 3. Actively producing output.
+    if since_output_ms < WORKING_SETTLE_MS && meta.has_worked_since_ack {
+        return "working";
+    }
+
+    // 4. Output has settled >= 1800ms after work and awaits user acknowledgment.
+    if !meta.acknowledged && meta.has_worked_since_ack {
+        return "done";
+    }
+
+    // 5. Calm ready state.
+    "idle"
 }
 
 pub struct TerminalSession {
@@ -375,11 +1103,16 @@ impl TerminalSession {
     }
 
     pub fn summary(&self) -> TerminalSessionSummary {
+        self.summary_at(Utc::now())
+    }
+
+    pub(crate) fn summary_at(&self, now: DateTime<Utc>) -> TerminalSessionSummary {
         let meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
         let (status, exit_code) = match meta.status {
             TerminalStatus::Running => ("running".to_owned(), None),
             TerminalStatus::Exited(code) => ("exited".to_owned(), code),
         };
+        let agent_state = compute_agent_state(self.tool_kind, &meta, now).to_owned();
         TerminalSessionSummary {
             id: self.id.clone(),
             title: self.title.clone(),
@@ -390,6 +1123,7 @@ impl TerminalSession {
             pinned_canonical_id: self.pinned_canonical_id.clone(),
             created_at: self.created_at.to_rfc3339(),
             status,
+            agent_state,
             exit_code,
             proxy_enabled: self.proxy_enabled,
             proxy_url: self.proxy_url.clone(),
@@ -397,7 +1131,19 @@ impl TerminalSession {
             proxy_region: self.proxy_region.clone(),
             last_output_at: meta.last_output_at.to_rfc3339(),
             unread_since: meta.unread_since.map(|dt| dt.to_rfc3339()),
+            last_line: meta.last_line.clone(),
         }
+    }
+
+    /// Mark session output as seen/acknowledged ("seen -> idle").
+    pub fn acknowledge(&self) {
+        let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+        meta.acknowledged = true;
+        meta.attention_bell = false;
+        meta.has_worked_since_ack = false;
+        meta.command_armed = false;
+        meta.visible_bytes_since_input = 0;
+        meta.unread_since = None;
     }
 
     /// Atomically snapshot current 128 KiB scrollback buffer and subscribe a fresh broadcast
@@ -454,6 +1200,32 @@ impl TerminalSession {
         let writer = guard
             .as_mut()
             .ok_or_else(|| TerminalError::Io("终端会话已关闭".into()))?;
+
+        // Arm `SessionMeta` BEFORE writing to the master PTY fd (dropping `meta` prior to
+        // blocking `write_all`) so the PTY reader thread never observes echo/output chunks
+        // ahead of causal input state, and skip automated xterm protocol replies.
+        if !is_terminal_protocol_report(data) {
+            let now = Utc::now();
+            let submits_turn = data.contains(&b'\r') || data.contains(&b'\n');
+            let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+            meta.last_input_at = now;
+            meta.input_after_last_output = true;
+            meta.attention_bell = false;
+            meta.acknowledged = true;
+            if submits_turn {
+                meta.has_worked_since_ack = false;
+                meta.visible_bytes_since_input = 0;
+                meta.command_armed = true;
+            } else if self.tool_kind != TerminalToolKind::Shell {
+                meta.has_worked_since_ack = false;
+                meta.visible_bytes_since_input = 0;
+            } else if !meta.has_worked_since_ack {
+                meta.command_armed = false;
+                meta.visible_bytes_since_input = 0;
+            }
+            meta.unread_since = None;
+        }
+
         writer
             .write_all(data)
             .map_err(|e| TerminalError::Io(format!("写入终端输入失败：{e}")))?;
@@ -529,17 +1301,50 @@ impl TerminalSession {
     }
 
     fn record_output(&self, chunk: Vec<u8>) {
-        let now = Utc::now();
-        {
-            let mut sb = self.scrollback.lock().unwrap_or_else(|e| e.into_inner());
-            sb.push(&chunk);
-            let _ = self.events.send(TerminalEvent::Output(chunk));
-        }
+        self.record_output_at(chunk, Utc::now());
+    }
+
+    fn record_output_at(&self, chunk: Vec<u8>, now: DateTime<Utc>) {
         let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+        let scan = meta.output_tracker.feed(&chunk);
         meta.last_output_at = now;
+        meta.input_after_last_output = false;
+        if scan.last_line.is_some() {
+            meta.last_line = scan.last_line;
+        }
+        if scan.attention_bell {
+            meta.attention_bell = true;
+            meta.has_worked_since_ack = true;
+            meta.acknowledged = false;
+        }
+        if scan.visible_bytes > 0 {
+            meta.visible_bytes_since_input =
+                meta.visible_bytes_since_input.saturating_add(scan.visible_bytes);
+            let since_input_ms = now
+                .signed_duration_since(meta.last_input_at)
+                .num_milliseconds()
+                .max(0);
+            let activates_work = if meta.command_armed {
+                true
+            } else if self.tool_kind != TerminalToolKind::Shell {
+                meta.visible_bytes_since_input > AI_OUTPUT_BURST_VISIBLE_BYTES
+                    || (since_input_ms > POST_INPUT_ECHO_GUARD_MS && scan.visible_bytes > 8)
+            } else {
+                false
+            };
+            if activates_work {
+                meta.has_worked_since_ack = true;
+                meta.acknowledged = false;
+            }
+        }
         if meta.active_subscribers == 0 && meta.unread_since.is_none() {
             meta.unread_since = Some(now);
         }
+        drop(meta);
+
+        let mut sb = self.scrollback.lock().unwrap_or_else(|e| e.into_inner());
+        sb.push(&chunk);
+        let _ = self.events.send(TerminalEvent::Output(chunk));
     }
 
     fn record_exit(&self, code: Option<i32>) {
@@ -847,6 +1652,15 @@ impl EmbeddedTerminalManager {
             meta: Mutex::new(SessionMeta {
                 status: TerminalStatus::Running,
                 last_output_at: now,
+                last_input_at: now,
+                input_after_last_output: false,
+                has_worked_since_ack: false,
+                acknowledged: true,
+                attention_bell: false,
+                command_armed: false,
+                visible_bytes_since_input: 0,
+                last_line: None,
+                output_tracker: PtyOutputTracker::default(),
                 unread_since: None,
                 active_subscribers: 0,
             }),
@@ -1313,22 +2127,30 @@ pub fn is_loopback_request_headers(headers: &axum::http::HeaderMap) -> bool {
     if headers.contains_key("x-forwarded-for") || headers.contains_key("forwarded") {
         return false;
     }
-    if let Some(host_val) = headers.get("host") {
-        let Ok(raw_host) = host_val.to_str() else {
-            return false;
-        };
-        let trimmed = raw_host.trim();
-        if trimmed.is_empty() {
-            return false;
-        }
-        let Ok(url) = reqwest::Url::parse(&format!("http://{trimmed}/")) else {
-            return false;
-        };
-        if !matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")) {
-            return false;
-        }
+    let mut host_vals = headers.get_all("host").iter();
+    let Some(host_val) = host_vals.next() else {
+        return false;
+    };
+    if host_vals.next().is_some() {
+        return false;
     }
-    true
+    let Ok(raw_host) = host_val.to_str() else {
+        return false;
+    };
+    let trimmed = raw_host.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(&format!("http://{trimmed}/")) else {
+        return false;
+    };
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    if !matches!(url.path(), "" | "/") || url.query().is_some() || url.fragment().is_some() {
+        return false;
+    }
+    matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
 }
 
 /// Strictly validate `Origin` header for terminal WebSocket upgrades to prevent
@@ -1734,10 +2556,26 @@ mod tests {
             Some("127.0.0.1:19701")
         ));
 
-        // Loopback Host header enforcement.
+        // Loopback Host header enforcement (required, single, strictly loopback).
+        let h_missing = axum::http::HeaderMap::new();
+        assert!(!is_loopback_request_headers(&h_missing));
+
         let mut h_ok = axum::http::HeaderMap::new();
         h_ok.insert("host", "127.0.0.1:19701".parse().unwrap());
         assert!(is_loopback_request_headers(&h_ok));
+
+        let mut h_ipv6 = axum::http::HeaderMap::new();
+        h_ipv6.insert("host", "[::1]:19701".parse().unwrap());
+        assert!(is_loopback_request_headers(&h_ipv6));
+
+        let mut h_localhost = axum::http::HeaderMap::new();
+        h_localhost.insert("host", "localhost".parse().unwrap());
+        assert!(is_loopback_request_headers(&h_localhost));
+
+        let mut h_dup = axum::http::HeaderMap::new();
+        h_dup.append("host", "127.0.0.1:19701".parse().unwrap());
+        h_dup.append("host", "evil.example.com".parse().unwrap());
+        assert!(!is_loopback_request_headers(&h_dup));
 
         let mut h_remote = axum::http::HeaderMap::new();
         h_remote.insert("host", "vps.example.com:19701".parse().unwrap());
@@ -1945,6 +2783,223 @@ mod tests {
             assert!(detected["claude"].path.is_none());
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ansi_osc_stripper_extracts_clean_last_line_and_detects_attention_bells() {
+        // 1) Window title OSC 0/2/7 ending with BEL `\x07` must NOT false-trigger attention_bell!
+        let mut tracker = PtyOutputTracker::default();
+        let osc_title = tracker.feed(b"\x1b]0;zsh - ~/workspace\x07\x1b]7;file://mac/Users/alice\x07\x1b[32mcreek@mac %\x1b[0m ");
+        assert!(!osc_title.attention_bell, "OSC 0/7 window title BEL must not trigger attention_bell");
+        assert_eq!(osc_title.last_line.as_deref(), Some("creek@mac %"));
+
+        // 2) Outside-OSC BEL `\x07`, OSC 9 (`;\x07` and `\x1b\\`), and OSC 777 MUST trigger attention_bell!
+        let raw_bel = tracker.feed(b"Allow running bash command? [y/N] \x07");
+        assert!(raw_bel.attention_bell, "outside-OSC BEL must trigger attention_bell");
+        assert!(
+            raw_bel
+                .last_line
+                .as_deref()
+                .unwrap_or("")
+                .contains("Allow running bash command? [y/N]")
+        );
+
+        let osc9_bel = tracker.feed(b"\x1b]9;Waiting for user confirmation\x07");
+        assert!(osc9_bel.attention_bell, "OSC 9 with BEL must trigger attention_bell");
+
+        let osc9_st = tracker.feed(b"\x1b]9;Task finished\x1b\\");
+        assert!(osc9_st.attention_bell, "OSC 9 with ST must trigger attention_bell");
+
+        let osc777 = tracker.feed(b"\x1b]777;notify;Codex;Approval needed\x07");
+        assert!(osc777.attention_bell, "OSC 777 must trigger attention_bell");
+
+        // 3) Split UTF-8 CJK + TUI box-drawing borders + CSI cursor-forward `\x1b[1C` + `\r` overwrite.
+        let mut tui = PtyOutputTracker::default();
+        tui.feed(b"\r\x1b[2KThinking...");
+        // Split '确' ([0xE7, 0xA1, 0xAE]) across two chunks inside a boxed TUI prompt:
+        tui.feed(b"\r\x1b[2K\xe2\x94\x82 \x1b[1;33m\xe7\xa1");
+        let fin = tui.feed(b"\xae\xe8\xae\xa4\x1b[1C\xe6\x89\xa7\xe8\xa1\x8c\xef\xbc\x9f[y/N]\x1b[0m \xe2\x94\x82\r\n\xe2\x95\xb0\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x95\xaf");
+        assert_eq!(
+            fin.last_line.as_deref(),
+            Some("确认 执行？[y/N]"),
+            "must decode split UTF-8, convert CSI CUF to space, and skip pure box-drawing footer"
+        );
+        assert!(tui.rolling_tail_text().len() <= ROLLING_TAIL_MAX_CHARS + 128);
+
+        // 4) UTF-8 safe truncation to <= 120 chars on long multibyte CJK lines.
+        let long_cjk = "测".repeat(200);
+        let truncated = sanitize_preview_line(&long_cjk).unwrap();
+        assert_eq!(truncated.chars().count(), LAST_LINE_MAX_CHARS);
+        assert!(truncated.ends_with('…'));
+    }
+
+    #[test]
+    fn is_blocked_prompt_recognizes_common_interactive_approval_prompts() {
+        for prompt in [
+            "Allow running bash command? [y/N]",
+            "Apply patch to 3 files? (y/n)",
+            "Continue installation? (yes/no)",
+            "Allow `cargo test` in /workspace?",
+            "Please approve tool execution",
+            "Do you want to proceed with changes?",
+            "Ready to deploy. Proceed?",
+            " overwrite existing config? Continue?",
+            "Press Enter to continue",
+            "❯ 1. Yes, allow once",
+            "是否确认执行此操作？",
+            "Password:",
+            "Enter passphrase for key '/Users/alice/.ssh/id_ed25519':",
+        ] {
+            assert!(
+                is_blocked_prompt(prompt),
+                "expected blocked prompt match for: {prompt:?}"
+            );
+        }
+
+        for non_prompt in [
+            "",
+            "creek@MacBook-Pro modelcat %",
+            "Compiling channel-node v0.2.2",
+            "DONE_WORK",
+            "test result: ok. 42 passed; 0 failed",
+            "All changes approved.",
+            "已确认所有测试通过",
+        ] {
+            assert!(
+                !is_blocked_prompt(non_prompt),
+                "must NOT match normal output as blocked: {non_prompt:?}"
+            );
+        }
+
+        // Automated terminal protocol reports must be recognized and ignored as user input.
+        assert!(is_terminal_protocol_report(b"\x1b[I"));
+        assert!(is_terminal_protocol_report(b"\x1b[O"));
+        assert!(is_terminal_protocol_report(b"\x1b[24;1R"));
+        assert!(is_terminal_protocol_report(b"\x1b[?62;4c"));
+        assert!(is_terminal_protocol_report(b"\x1b[<0;45;12M"));
+        assert!(is_terminal_protocol_report(b"\x1b]11;rgb:1414/1616/1818\x07"));
+        assert!(!is_terminal_protocol_report(b"y"));
+        assert!(!is_terminal_protocol_report(b"\x1b"));
+        assert!(!is_terminal_protocol_report(b"\x1b[A"));
+    }
+
+    #[test]
+    fn semantic_agent_state_lifecycle_shell_echo_blocked_working_done_ack_idle_and_exited() {
+        let dir = temp_dir("agent_states");
+        let mgr = EmbeddedTerminalManager::new();
+        let spec = base_spec(&dir, TerminalToolKind::Shell);
+        let resolved = ResolvedPtyCommand {
+            program: "/bin/cat".into(),
+            args: vec![],
+            cwd: dir.clone(),
+            env_set: BTreeMap::new(),
+            env_remove: vec![],
+        };
+        let created = mgr.create_session_with_command(spec, resolved).unwrap();
+        assert_eq!(created.agent_state, "idle");
+
+        let session = mgr.get_session(&created.id).unwrap();
+        let t0 = Utc::now();
+
+        // 1) Initial shell prompt output before any submitted command stays `idle`.
+        session.record_output_at(b"creek@mac % ".to_vec(), t0);
+        assert_eq!(session.summary_at(t0 + chrono::Duration::milliseconds(100)).agent_state, "idle");
+        assert_eq!(session.summary_at(t0 + chrono::Duration::seconds(3)).agent_state, "idle");
+
+        // 2) Typing single characters (`l`, `s`) WITHOUT `\r` does NOT arm working/done on echo!
+        session.write_input(b"ls").unwrap();
+        let t1 = Utc::now();
+        session.record_output_at(b"ls".to_vec(), t1 + chrono::Duration::milliseconds(10));
+        assert_eq!(
+            session.summary_at(t1 + chrono::Duration::milliseconds(200)).agent_state,
+            "idle",
+            "typing at shell prompt without Enter must stay idle"
+        );
+        assert_eq!(
+            session.summary_at(t1 + chrono::Duration::seconds(3)).agent_state,
+            "idle",
+            "settled keystroke echo without Enter must not mark done"
+        );
+
+        // 3) Submitting a command (`\r`) arms turn -> output marks `working`, then `blocked` on approval prompt!
+        session.write_input(b"\r").unwrap();
+        let t2 = Utc::now();
+        session.record_output_at(
+            b"\r\nAllow action? [y/N] ".to_vec(),
+            t2 + chrono::Duration::milliseconds(20),
+        );
+        // Within <350ms settle window (and no bell), state is `working`.
+        assert_eq!(
+            session.summary_at(t2 + chrono::Duration::milliseconds(120)).agent_state,
+            "working"
+        );
+        // After >=350ms settle, prompt is recognized as `blocked`!
+        let s_blocked = session.summary_at(t2 + chrono::Duration::milliseconds(450));
+        assert_eq!(s_blocked.agent_state, "blocked");
+        assert_eq!(s_blocked.last_line.as_deref(), Some("Allow action? [y/N]"));
+
+        // 4) User answers `y\r` -> immediately clears `blocked`, subsequent output transitions `working` -> `done`!
+        session.write_input(b"y\r").unwrap();
+        let t3 = Utc::now();
+        assert_eq!(
+            session.summary_at(t3 + chrono::Duration::milliseconds(10)).agent_state,
+            "idle",
+            "user input after blocked output must immediately clear blocked state"
+        );
+        session.record_output_at(
+            b"y\r\nBuilding artifact...\r\nDONE_WORK\r\n".to_vec(),
+            t3 + chrono::Duration::milliseconds(40),
+        );
+        assert_eq!(
+            session.summary_at(t3 + chrono::Duration::milliseconds(600)).agent_state,
+            "working"
+        );
+        let s_done = session.summary_at(t3 + chrono::Duration::milliseconds(2100));
+        assert_eq!(s_done.agent_state, "done");
+        assert_eq!(s_done.last_line.as_deref(), Some("DONE_WORK"));
+
+        // 5) `acknowledge()` transitions `done` -> `idle` ("seen -> idle").
+        session.acknowledge();
+        assert_eq!(
+            session.summary_at(t3 + chrono::Duration::milliseconds(2200)).agent_state,
+            "idle"
+        );
+
+        // 6) AI tool (`Codex`) burst >32 visible bytes transitions `working` -> `done` even without `\r` input.
+        let ai_spec = base_spec(&dir, TerminalToolKind::Codex);
+        let ai_resolved = ResolvedPtyCommand {
+            program: "/bin/cat".into(),
+            args: vec![],
+            cwd: dir.clone(),
+            env_set: BTreeMap::new(),
+            env_remove: vec![],
+        };
+        let ai_created = mgr.create_session_with_command(ai_spec, ai_resolved).unwrap();
+        let ai_session = mgr.get_session(&ai_created.id).unwrap();
+        let t4 = Utc::now();
+        ai_session.record_output_at(
+            b"Analyzing repository and running test suite across crates...\r\nAll checks passed.\r\n"
+                .to_vec(),
+            t4 + chrono::Duration::milliseconds(100),
+        );
+        assert_eq!(
+            ai_session.summary_at(t4 + chrono::Duration::milliseconds(500)).agent_state,
+            "working"
+        );
+        assert_eq!(
+            ai_session.summary_at(t4 + chrono::Duration::milliseconds(2500)).agent_state,
+            "done"
+        );
+
+        // 7) Exited session reports `agent_state == "exited"`.
+        ai_session.record_exit(Some(0));
+        assert_eq!(
+            ai_session.summary_at(t4 + chrono::Duration::milliseconds(2600)).agent_state,
+            "exited"
+        );
+
+        mgr.shutdown_all();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

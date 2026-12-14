@@ -2,7 +2,1494 @@
 
 "use strict";
 (() => {
+  // terminal-preview.ts
+  var STORAGE_PREVIEW_WIDTH_KEY = "modelcat.terminal.previewWidth";
+  var MIN_PREVIEW_WIDTH_PX = 280;
+  var MAX_PREVIEW_WIDTH_PX = 520;
+  var MIN_STAGE_WIDTH_PX = 240;
+  var MAX_CLIPBOARD_IMAGE_BYTES = 15 * 1024 * 1024;
+  var PREVIEWABLE_EXTENSIONS = /* @__PURE__ */ new Set([
+    "png",
+    "jpg",
+    "jpeg",
+    "webp",
+    "gif",
+    "svg",
+    "bmp",
+    "ico",
+    "md",
+    "mdx",
+    "txt",
+    "log",
+    "json",
+    "jsonl",
+    "yaml",
+    "yml",
+    "toml",
+    "rs",
+    "ts",
+    "tsx",
+    "js",
+    "jsx",
+    "mjs",
+    "cjs",
+    "go",
+    "py",
+    "sh",
+    "bash",
+    "zsh",
+    "css",
+    "scss",
+    "html",
+    "htm",
+    "csv",
+    "tsv",
+    "diff",
+    "patch",
+    "xml",
+    "sql",
+    "c",
+    "h",
+    "cc",
+    "cpp",
+    "hpp",
+    "java",
+    "kt",
+    "swift",
+    "rb",
+    "php",
+    "lua",
+    "ini",
+    "cfg",
+    "conf",
+    "env",
+    "lock",
+    "proto",
+    "graphql",
+    "vue",
+    "svelte"
+  ]);
+  var IMAGE_EXTENSIONS = /* @__PURE__ */ new Set(["png", "jpg", "jpeg", "webp", "gif", "svg", "bmp", "ico"]);
+  var ABSOLUTE_PATH_PREFIXES = [
+    "/Users/",
+    "/Volumes/",
+    "/tmp/",
+    "/var/",
+    "/private/",
+    "/opt/",
+    "/etc/",
+    "/home/",
+    "/root/",
+    "~/"
+  ];
+  function formatFileSize(bytes) {
+    if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+    if (bytes < 1024) return `${Math.floor(bytes)} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+  function shellEscapePath(rawPath) {
+    if (!rawPath) return "''";
+    if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(rawPath)) {
+      return rawPath;
+    }
+    return `'${rawPath.replace(/'/g, `'\\''`)}'`;
+  }
+  function basenameOf(rawPath) {
+    const clean = rawPath.replace(/\/+$/, "");
+    if (!clean) return "/";
+    const idx = clean.lastIndexOf("/");
+    return idx >= 0 ? clean.slice(idx + 1) || "/" : clean;
+  }
+  function dirnameOf(rawPath) {
+    const clean = rawPath.replace(/\/+$/, "");
+    const idx = clean.lastIndexOf("/");
+    if (idx <= 0) return "/";
+    return clean.slice(0, idx);
+  }
+  function extensionOf(name) {
+    const base = basenameOf(name);
+    const dot = base.lastIndexOf(".");
+    if (dot <= 0 || dot === base.length - 1) return "";
+    return base.slice(dot + 1).toLowerCase();
+  }
+  function errorMessageOf(err) {
+    if (err && typeof err === "object" && "message" in err) {
+      const msg = err.message;
+      if (typeof msg === "string" && msg.trim()) return msg;
+    }
+    return String(err);
+  }
+  function isAbortError(err) {
+    return Boolean(
+      err && typeof err === "object" && "name" in err && err.name === "AbortError"
+    );
+  }
+  function stripTrailingPunctuationAndLocation(token) {
+    let clean = token.replace(/[.,;!?)\]}'"`>]+$/g, "");
+    const locMatch = clean.match(/^(.*\.[A-Za-z0-9]{1,12}):\d+(?::\d+)?$/);
+    if (locMatch && locMatch[1]) {
+      clean = locMatch[1];
+    }
+    return clean;
+  }
+  function isPreviewablePathCandidate(rawToken, textBefore) {
+    if (!rawToken || rawToken.includes("://")) return null;
+    if (/[A-Za-z0-9_@:]$/.test(textBefore)) return null;
+    if (/https?:\/\/[^\s]*$/i.test(textBefore)) return null;
+    const cleaned = stripTrailingPunctuationAndLocation(rawToken);
+    if (!cleaned || cleaned.length < 3 || cleaned.length > 512) return null;
+    const ext = extensionOf(cleaned);
+    if (!ext || !PREVIEWABLE_EXTENSIONS.has(ext)) return null;
+    const hasAbsPrefix = ABSOLUTE_PATH_PREFIXES.some((prefix) => cleaned.startsWith(prefix));
+    const isRelPrefix = cleaned.startsWith("./") || cleaned.startsWith("../");
+    const hasSlash = cleaned.includes("/");
+    if (hasAbsPrefix || isRelPrefix) {
+      return cleaned;
+    }
+    if (hasSlash) {
+      if (/^\d+\/\d+/.test(cleaned)) return null;
+      return cleaned;
+    }
+    if (/^[A-Za-z0-9][A-Za-z0-9._-]*\.[A-Za-z0-9]{1,10}$/.test(cleaned)) {
+      return cleaned;
+    }
+    return null;
+  }
+  function detectTerminalFilePaths(lineText) {
+    const matches = [];
+    const tokenRe = /(?:~\/|\/(?:Users|Volumes|tmp|var|private|opt|etc|home|root)\/|\.\.?\/|[A-Za-z0-9._-]+\/)?[A-Za-z0-9._@+-]+(?:\/[A-Za-z0-9._@+-]+)*\.[A-Za-z0-9]{1,12}(?::\d+(?::\d+)?)?/g;
+    let m;
+    while ((m = tokenRe.exec(lineText)) !== null) {
+      const raw = m[0];
+      const before = lineText.slice(Math.max(0, m.index - 24), m.index);
+      const path = isPreviewablePathCandidate(raw, before);
+      if (!path) continue;
+      matches.push({
+        index: m.index,
+        length: path.length,
+        path
+      });
+    }
+    return matches;
+  }
+  function getWindowedBufferLines(term, zeroBasedLine) {
+    const active = term.buffer?.active;
+    if (!active) return { lines: [], startLine: zeroBasedLine };
+    const current = active.getLine(zeroBasedLine);
+    if (!current) return { lines: [], startLine: zeroBasedLine };
+    const lines = [];
+    let startLine = zeroBasedLine;
+    const currentText = current.translateToString(true);
+    if (current.isWrapped && currentText[0] !== " ") {
+      let up = zeroBasedLine;
+      let budget2 = 0;
+      let prev;
+      while ((prev = active.getLine(--up)) && budget2 < 2048) {
+        const s = prev.translateToString(true);
+        budget2 += s.length;
+        lines.push(s);
+        startLine = up;
+        if (!prev.isWrapped || s.includes(" ")) break;
+      }
+      lines.reverse();
+    }
+    lines.push(currentText);
+    let down = zeroBasedLine;
+    let budget = 0;
+    let next;
+    while ((next = active.getLine(++down)) && next.isWrapped && budget < 2048) {
+      const s = next.translateToString(true);
+      budget += s.length;
+      lines.push(s);
+      if (s.includes(" ")) break;
+    }
+    return { lines, startLine };
+  }
+  function mapStringIndexToBufferPos(term, startLine, startCol, offset) {
+    const active = term.buffer?.active;
+    if (!active) return [-1, -1];
+    const cell = active.getNullCell();
+    let lineIdx = startLine;
+    let col = startCol;
+    let remaining = offset;
+    while (remaining > 0) {
+      const line = active.getLine(lineIdx);
+      if (!line) return [-1, -1];
+      for (let x = col; x < line.length; x++) {
+        line.getCell(x, cell);
+        const chars = cell.getChars();
+        if (cell.getWidth()) {
+          remaining -= chars.length || 1;
+          if (x === line.length - 1 && chars === "") {
+            const nextLine = active.getLine(lineIdx + 1);
+            if (nextLine && nextLine.isWrapped) {
+              nextLine.getCell(0, cell);
+              if (cell.getWidth() === 2) {
+                remaining += 1;
+              }
+            }
+          }
+        }
+        if (remaining < 0) {
+          return [lineIdx, x];
+        }
+        if (remaining === 0) {
+          return [lineIdx, x + 1];
+        }
+      }
+      lineIdx += 1;
+      col = 0;
+    }
+    return [lineIdx, col];
+  }
+  function createTerminalFileLinkProvider(term, onActivatePath) {
+    return {
+      provideLinks(bufferLineNumber, callback) {
+        const zeroBasedLine = bufferLineNumber - 1;
+        const { lines, startLine } = getWindowedBufferLines(term, zeroBasedLine);
+        if (!lines.length) {
+          callback(void 0);
+          return;
+        }
+        const joined = lines.join("");
+        const found = detectTerminalFilePaths(joined);
+        if (!found.length) {
+          callback(void 0);
+          return;
+        }
+        const links = [];
+        for (const item of found) {
+          const [sLine, sCol] = mapStringIndexToBufferPos(term, startLine, 0, item.index);
+          const [eLine, eCol] = mapStringIndexToBufferPos(term, sLine, sCol, item.length);
+          if (sLine < 0 || sCol < 0 || eLine < 0 || eCol <= 0) continue;
+          links.push({
+            range: {
+              start: { x: sCol + 1, y: sLine + 1 },
+              end: { x: eCol, y: eLine + 1 }
+            },
+            text: item.path,
+            activate(_event, text) {
+              onActivatePath(text || item.path);
+            }
+          });
+        }
+        callback(links.length ? links : void 0);
+      }
+    };
+  }
+  function appendInlineMarkdown(container, text, onOpenRelativeFile) {
+    const tokenRe = /`([^`\n]+)`|\[([^\]\n]+)\]\(((?:\([^)\s]*\)|[^)\s])+)\)|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*/g;
+    let cursor = 0;
+    let m;
+    while ((m = tokenRe.exec(text)) !== null) {
+      if (m.index > cursor) {
+        container.append(document.createTextNode(text.slice(cursor, m.index)));
+      }
+      if (m[1] !== void 0) {
+        const code = document.createElement("code");
+        code.className = "term-md-inline-code";
+        code.textContent = m[1];
+        container.append(code);
+      } else if (m[2] !== void 0 && m[3] !== void 0) {
+        const label = m[2];
+        const href = m[3].trim();
+        if (/^https?:\/\//i.test(href)) {
+          const a = document.createElement("a");
+          a.className = "term-md-link";
+          a.href = href;
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          a.textContent = label;
+          container.append(a);
+        } else if (onOpenRelativeFile && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(href) && !href.startsWith("#")) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "term-md-file-link";
+          btn.textContent = label;
+          btn.title = href;
+          btn.addEventListener("click", () => onOpenRelativeFile(href));
+          container.append(btn);
+        } else {
+          container.append(document.createTextNode(label));
+        }
+      } else if (m[4] !== void 0) {
+        const strong = document.createElement("strong");
+        strong.textContent = m[4];
+        container.append(strong);
+      } else if (m[5] !== void 0) {
+        const em = document.createElement("em");
+        em.textContent = m[5];
+        container.append(em);
+      }
+      cursor = m.index + m[0].length;
+    }
+    if (cursor < text.length) {
+      container.append(document.createTextNode(text.slice(cursor)));
+    }
+  }
+  function renderSafeMarkdown(source, onOpenRelativeFile) {
+    const frag = document.createDocumentFragment();
+    const normalized = source.replace(/\r\n?/g, "\n");
+    const lines = normalized.split("\n");
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      const trimmed = line.trim();
+      if (!trimmed) {
+        i += 1;
+        continue;
+      }
+      const fenceMatch = trimmed.match(/^```([A-Za-z0-9_+-]*)/);
+      if (fenceMatch) {
+        const lang = fenceMatch[1] || "";
+        const codeLines = [];
+        i += 1;
+        while (i < lines.length && !lines[i].trim().startsWith("```")) {
+          codeLines.push(lines[i]);
+          i += 1;
+        }
+        if (i < lines.length) i += 1;
+        const wrap = document.createElement("div");
+        wrap.className = "term-md-code-block";
+        if (lang) {
+          const badge = document.createElement("div");
+          badge.className = "term-md-code-lang";
+          badge.textContent = lang;
+          wrap.append(badge);
+        }
+        const pre = document.createElement("pre");
+        pre.className = "term-md-pre";
+        const code = document.createElement("code");
+        code.textContent = codeLines.join("\n");
+        pre.append(code);
+        wrap.append(pre);
+        frag.append(wrap);
+        continue;
+      }
+      const headingMatch = line.match(/^\s*(#{1,4})\s+(.+?)\s*#*\s*$/);
+      if (headingMatch) {
+        const level = Math.min(4, Math.max(1, headingMatch[1].length));
+        const tag = `h${level}`;
+        const h = document.createElement(tag);
+        h.className = `term-md-h term-md-h${level}`;
+        appendInlineMarkdown(h, headingMatch[2], onOpenRelativeFile);
+        frag.append(h);
+        i += 1;
+        continue;
+      }
+      if (/^(?:---+|\*\*\*+|___+)$/.test(trimmed)) {
+        const hr = document.createElement("hr");
+        hr.className = "term-md-hr";
+        frag.append(hr);
+        i += 1;
+        continue;
+      }
+      if (/^\s*>\s?/.test(line)) {
+        const quoteLines = [];
+        while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+          quoteLines.push(lines[i].replace(/^\s*>\s?/, ""));
+          i += 1;
+        }
+        const bq = document.createElement("blockquote");
+        bq.className = "term-md-quote";
+        appendInlineMarkdown(bq, quoteLines.join(" "), onOpenRelativeFile);
+        frag.append(bq);
+        continue;
+      }
+      if (/^\s*[-*+]\s+/.test(line)) {
+        const ul = document.createElement("ul");
+        ul.className = "term-md-list";
+        while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+          const li = document.createElement("li");
+          appendInlineMarkdown(li, lines[i].replace(/^\s*[-*+]\s+/, ""), onOpenRelativeFile);
+          ul.append(li);
+          i += 1;
+        }
+        frag.append(ul);
+        continue;
+      }
+      if (/^\s*\d+\.\s+/.test(line)) {
+        const ol = document.createElement("ol");
+        ol.className = "term-md-list term-md-ol";
+        while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+          const li = document.createElement("li");
+          appendInlineMarkdown(li, lines[i].replace(/^\s*\d+\.\s+/, ""), onOpenRelativeFile);
+          ol.append(li);
+          i += 1;
+        }
+        frag.append(ol);
+        continue;
+      }
+      const paraLines = [];
+      while (i < lines.length && lines[i].trim() !== "" && !/^\s*(?:#{1,4}\s+|```|>\s?|[-*+]\s+|\d+\.\s+|(?:---+|\*\*\*+|___+)$)/.test(lines[i])) {
+        paraLines.push(lines[i].trim());
+        i += 1;
+      }
+      const p = document.createElement("p");
+      p.className = "term-md-p";
+      appendInlineMarkdown(p, paraLines.join(" "), onOpenRelativeFile);
+      frag.append(p);
+    }
+    return frag;
+  }
+  function hasImageExtension(nameOrPath) {
+    const trimmed = nameOrPath.trim().replace(/^['"]|['"]$/g, "");
+    if (!trimmed || trimmed.includes("\n") || trimmed.includes("\r")) return false;
+    const withoutQuery = trimmed.split(/[?#]/, 1)[0] || "";
+    const ext = extensionOf(withoutQuery);
+    return Boolean(ext && IMAGE_EXTENSIONS.has(ext));
+  }
+  function isNonImageFileEntry(file) {
+    const type = (file.type || "").trim().toLowerCase();
+    if (type && !type.startsWith("image/")) {
+      return true;
+    }
+    const name = (file.name || "").trim();
+    if (name) {
+      const ext = extensionOf(name);
+      if (ext && !IMAGE_EXTENSIONS.has(ext)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  function isImageFileCandidate(file) {
+    if (isNonImageFileEntry(file)) {
+      return false;
+    }
+    if (file.type && file.type.toLowerCase().startsWith("image/")) {
+      return true;
+    }
+    const ext = extensionOf(file.name || "");
+    return Boolean(ext && IMAGE_EXTENSIONS.has(ext));
+  }
+  function extractClipboardImageFile(clipboardData) {
+    if (!clipboardData) return null;
+    const files = clipboardData.files;
+    if (files && files.length > 0) {
+      for (let i = 0; i < files.length; i++) {
+        const candidate = files[i];
+        if (candidate && isNonImageFileEntry(candidate)) {
+          return null;
+        }
+      }
+    }
+    let imageFile = null;
+    const items = clipboardData.items;
+    if (items && items.length > 0) {
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        if (!item || item.kind !== "file") continue;
+        const itemType = (item.type || "").trim().toLowerCase();
+        const candidate = item.getAsFile();
+        if (!candidate) continue;
+        if (isNonImageFileEntry(candidate)) {
+          return null;
+        }
+        if (!imageFile && (itemType.startsWith("image/") || isImageFileCandidate(candidate))) {
+          imageFile = candidate;
+        }
+      }
+    }
+    if (!imageFile && files && files.length > 0) {
+      for (let i = 0; i < files.length; i++) {
+        const candidate = files[i];
+        if (candidate && isImageFileCandidate(candidate)) {
+          imageFile = candidate;
+          break;
+        }
+      }
+    }
+    if (!imageFile) return null;
+    const plainText = (clipboardData.getData("text/plain") || "").trim();
+    if (plainText) {
+      if (!hasImageExtension(plainText)) {
+        return null;
+      }
+      if (imageFile.name && !hasImageExtension(imageFile.name)) {
+        return null;
+      }
+    }
+    return imageFile;
+  }
+  function copyTextFallback(text) {
+    if (navigator.clipboard?.writeText) {
+      return navigator.clipboard.writeText(text);
+    }
+    return new Promise((resolve, reject) => {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      ta.style.pointerEvents = "none";
+      document.body.append(ta);
+      ta.select();
+      try {
+        const ok = document.execCommand("copy");
+        ta.remove();
+        if (ok) resolve();
+        else reject(new Error("复制失败"));
+      } catch (err) {
+        ta.remove();
+        reject(err);
+      }
+    });
+  }
+  function createTerminalPreviewController(host) {
+    const byId = (id) => document.getElementById(id);
+    const resizerEl = byId("term-preview-resizer");
+    const drawerEl = byId("term-preview-drawer");
+    const browserViewEl = byId("term-preview-browser");
+    const detailViewEl = byId("term-preview-detail");
+    const upBtn = byId("term-preview-up");
+    const homeBtn = byId("term-preview-home");
+    const refreshBtn = byId("term-preview-refresh");
+    const dirEl = byId("term-preview-dir");
+    const closeBrowserBtn = byId("term-preview-close");
+    const filterAllBtn = byId("term-preview-filter-all");
+    const filterImagesBtn = byId("term-preview-filter-images");
+    const searchInput = byId("term-preview-search");
+    const listEl = byId("term-preview-list");
+    const backBtn = byId("term-preview-back");
+    const filenameEl = byId("term-preview-filename");
+    const insertBtn = byId("term-preview-insert");
+    const copyBtn = byId("term-preview-copy");
+    const closeDetailBtn = byId("term-preview-detail-close");
+    const subbarEl = byId("term-preview-subbar");
+    const metaEl = byId("term-preview-meta");
+    const modeActionsEl = byId("term-preview-mode-actions");
+    const contentEl = byId("term-preview-content");
+    let drawerOpen = false;
+    let viewMode = "browser";
+    let filterMode = "all";
+    let followSessionCwd = true;
+    let currentDir = "";
+    let parentDir = null;
+    let dirEntries = [];
+    let browserLoading = false;
+    let browserError = "";
+    let browserSeq = 0;
+    let browserAbort = null;
+    let currentFilePath = "";
+    let currentFileName = "";
+    let activeImageObjectUrl = null;
+    let imageZoomActual = false;
+    let markdownRawMode = false;
+    let textWrapMode = true;
+    let detailSeq = 0;
+    let detailAbort = null;
+    let copyResetTimer = 0;
+    let uploadingImage = false;
+    let persistedWidthPx = null;
+    function loadPersistedWidth() {
+      try {
+        const raw = localStorage.getItem(STORAGE_PREVIEW_WIDTH_KEY);
+        if (!raw) return;
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed) && parsed >= MIN_PREVIEW_WIDTH_PX && parsed <= MAX_PREVIEW_WIDTH_PX) {
+          persistedWidthPx = Math.round(parsed);
+        }
+      } catch {
+      }
+    }
+    function savePersistedWidth(widthPx) {
+      persistedWidthPx = widthPx;
+      try {
+        if (widthPx === null) {
+          localStorage.removeItem(STORAGE_PREVIEW_WIDTH_KEY);
+        } else {
+          localStorage.setItem(STORAGE_PREVIEW_WIDTH_KEY, String(Math.round(widthPx)));
+        }
+      } catch {
+      }
+    }
+    function clampPreviewWidth(rawWidth) {
+      const bodyWidth = host.workspaceBodyEl.clientWidth || host.root.clientWidth || 1e3;
+      const maxAllowed = Math.max(
+        MIN_PREVIEW_WIDTH_PX,
+        Math.min(MAX_PREVIEW_WIDTH_PX, Math.floor(bodyWidth - MIN_STAGE_WIDTH_PX))
+      );
+      return Math.max(MIN_PREVIEW_WIDTH_PX, Math.min(maxAllowed, Math.round(rawWidth)));
+    }
+    function applyDrawerWidth() {
+      if (!drawerEl) return;
+      if (persistedWidthPx !== null) {
+        const clamped = clampPreviewWidth(persistedWidthPx);
+        drawerEl.style.setProperty("--term-preview-width", `${clamped}px`);
+      } else {
+        drawerEl.style.removeProperty("--term-preview-width");
+      }
+    }
+    loadPersistedWidth();
+    applyDrawerWidth();
+    function revokeActiveImageUrl() {
+      if (activeImageObjectUrl) {
+        try {
+          URL.revokeObjectURL(activeImageObjectUrl);
+        } catch {
+        }
+        activeImageObjectUrl = null;
+      }
+    }
+    function resetDetailState() {
+      detailAbort?.abort();
+      detailSeq += 1;
+      revokeActiveImageUrl();
+      imageZoomActual = false;
+      setDetailHeader("", "");
+      if (contentEl) contentEl.replaceChildren();
+      if (modeActionsEl) modeActionsEl.replaceChildren();
+      setMetaItems([]);
+      setViewMode("browser");
+    }
+    function syncToggleButton() {
+      if (!host.toggleBtn) return;
+      const visible = drawerOpen && host.hasSessions() && !host.isRemoteMode();
+      host.toggleBtn.setAttribute("aria-pressed", String(visible));
+      host.toggleBtn.dataset.active = String(visible);
+      host.toggleBtn.disabled = host.isRemoteMode();
+    }
+    function syncDrawerVisibility(forceResize) {
+      const visible = drawerOpen && host.hasSessions() && !host.isRemoteMode();
+      if (drawerEl) drawerEl.hidden = !visible;
+      if (resizerEl) resizerEl.hidden = !visible;
+      host.workspaceBodyEl.dataset.previewOpen = String(visible);
+      if (visible) {
+        applyDrawerWidth();
+      } else {
+        revokeActiveImageUrl();
+      }
+      syncToggleButton();
+      host.onDrawerGeometryChange(forceResize);
+    }
+    function setViewMode(next) {
+      viewMode = next;
+      if (browserViewEl) browserViewEl.hidden = next !== "browser";
+      if (detailViewEl) detailViewEl.hidden = next !== "detail";
+      if (next === "browser") {
+        revokeActiveImageUrl();
+      }
+    }
+    function iconNameForKind(kind) {
+      if (kind === "dir") return "folder";
+      if (kind === "image") return "image";
+      if (kind === "markdown") return "draft";
+      if (kind === "text") return "log";
+      return "file";
+    }
+    function renderBrowserList() {
+      if (!listEl) return;
+      if (dirEl) {
+        dirEl.textContent = currentDir || "—";
+        dirEl.title = currentDir || "";
+      }
+      if (upBtn) {
+        upBtn.disabled = !parentDir || browserLoading;
+      }
+      if (homeBtn) {
+        const focusedCwd = host.getFocusedSessionCwd();
+        homeBtn.disabled = !focusedCwd || browserLoading;
+        homeBtn.dataset.active = String(followSessionCwd);
+      }
+      if (filterAllBtn) {
+        filterAllBtn.setAttribute("aria-pressed", String(filterMode === "all"));
+      }
+      if (filterImagesBtn) {
+        filterImagesBtn.setAttribute("aria-pressed", String(filterMode === "images"));
+      }
+      listEl.replaceChildren();
+      if (browserLoading && dirEntries.length === 0) {
+        const loading = document.createElement("div");
+        loading.className = "term-preview-state";
+        loading.textContent = "正在加载目录…";
+        listEl.append(loading);
+        return;
+      }
+      if (browserError) {
+        const errBox = document.createElement("div");
+        errBox.className = "term-preview-state term-preview-state-error";
+        const msg = document.createElement("p");
+        msg.textContent = browserError;
+        const retry = document.createElement("button");
+        retry.type = "button";
+        retry.className = "quiet-button term-preview-retry-btn";
+        retry.textContent = "重试";
+        retry.addEventListener("click", () => void loadDirectory(currentDir || host.getFocusedSessionCwd() || ""));
+        errBox.append(msg, retry);
+        listEl.append(errBox);
+        return;
+      }
+      const query = (searchInput?.value || "").trim().toLowerCase();
+      const filtered = dirEntries.filter((entry) => {
+        if (filterMode === "images" && entry.kind !== "image" && entry.kind !== "dir") {
+          return false;
+        }
+        if (query && !entry.name.toLowerCase().includes(query)) {
+          return false;
+        }
+        return true;
+      });
+      if (!filtered.length) {
+        const empty = document.createElement("div");
+        empty.className = "term-preview-state";
+        empty.textContent = query ? "没有匹配的文件" : filterMode === "images" ? "当前目录暂无图片" : "当前目录为空";
+        listEl.append(empty);
+        return;
+      }
+      const frag = document.createDocumentFragment();
+      for (const entry of filtered) {
+        const item = document.createElement("button");
+        item.type = "button";
+        item.className = "term-preview-row";
+        item.setAttribute("role", "listitem");
+        item.dataset.kind = entry.kind;
+        item.dataset.path = entry.path;
+        item.title = entry.path;
+        const iconSpan = document.createElement("span");
+        iconSpan.className = "term-preview-row-icon";
+        iconSpan.setAttribute("aria-hidden", "true");
+        window.modelcatVisuals?.setIcon?.(iconSpan, iconNameForKind(entry.kind));
+        const nameSpan = document.createElement("span");
+        nameSpan.className = "term-preview-row-name";
+        nameSpan.textContent = entry.name;
+        const sizeSpan = document.createElement("span");
+        sizeSpan.className = "term-preview-row-size";
+        sizeSpan.textContent = entry.kind === "dir" ? "目录" : formatFileSize(entry.size);
+        item.append(iconSpan, nameSpan, sizeSpan);
+        item.addEventListener("click", () => {
+          if (entry.kind === "dir") {
+            followSessionCwd = false;
+            void loadDirectory(entry.path);
+          } else {
+            void loadFilePreview(entry.path);
+          }
+        });
+        frag.append(item);
+      }
+      listEl.append(frag);
+    }
+    async function loadDirectory(targetDir) {
+      const api = host.getApi();
+      if (!api || host.isRemoteMode()) return;
+      browserAbort?.abort();
+      const controller = new AbortController();
+      browserAbort = controller;
+      const seq = ++browserSeq;
+      browserLoading = true;
+      browserError = "";
+      renderBrowserList();
+      const qs = new URLSearchParams();
+      if (targetDir.trim()) qs.set("dir", targetDir.trim());
+      qs.set("limit", "250");
+      try {
+        const res = await api(
+          `/api/terminal/files?${qs.toString()}`,
+          void 0,
+          controller.signal
+        );
+        if (seq !== browserSeq) return;
+        currentDir = res.dir || targetDir;
+        parentDir = res.parent ?? null;
+        dirEntries = Array.isArray(res.entries) ? res.entries : [];
+        browserLoading = false;
+        browserError = "";
+        renderBrowserList();
+      } catch (err) {
+        if (seq !== browserSeq || isAbortError(err)) return;
+        browserLoading = false;
+        browserError = errorMessageOf(err);
+        renderBrowserList();
+      }
+    }
+    function setDetailHeader(filePath, fileName) {
+      currentFilePath = filePath;
+      currentFileName = fileName || basenameOf(filePath);
+      if (filenameEl) {
+        filenameEl.textContent = currentFileName;
+        filenameEl.title = filePath;
+      }
+      if (insertBtn) insertBtn.disabled = !filePath;
+      if (copyBtn) copyBtn.disabled = !filePath;
+    }
+    function setMetaItems(items) {
+      if (!metaEl || !subbarEl) return;
+      metaEl.replaceChildren();
+      for (const text of items) {
+        if (!text) continue;
+        const span = document.createElement("span");
+        span.className = "term-preview-meta-item";
+        span.textContent = text;
+        metaEl.append(span);
+      }
+      subbarEl.hidden = items.length === 0 && (!modeActionsEl || modeActionsEl.childElementCount === 0);
+    }
+    function renderImagePreview(filePath, fileName, size, blob) {
+      if (!contentEl || !modeActionsEl || !subbarEl) return;
+      revokeActiveImageUrl();
+      const objUrl = URL.createObjectURL(blob);
+      activeImageObjectUrl = objUrl;
+      imageZoomActual = false;
+      setDetailHeader(filePath, fileName);
+      modeActionsEl.replaceChildren();
+      const zoomBtn = document.createElement("button");
+      zoomBtn.type = "button";
+      zoomBtn.className = "quiet-button term-preview-mode-btn";
+      zoomBtn.textContent = "原尺寸";
+      zoomBtn.title = "切换原尺寸与适配显示";
+      modeActionsEl.append(zoomBtn);
+      const canvas = document.createElement("div");
+      canvas.className = "term-preview-image-canvas";
+      canvas.dataset.zoom = "fit";
+      const img = document.createElement("img");
+      img.className = "term-preview-img";
+      img.alt = fileName;
+      img.decoding = "async";
+      img.src = objUrl;
+      const updateZoomUi = () => {
+        canvas.dataset.zoom = imageZoomActual ? "actual" : "fit";
+        zoomBtn.textContent = imageZoomActual ? "适配" : "原尺寸";
+        zoomBtn.setAttribute("aria-pressed", String(imageZoomActual));
+      };
+      const toggleZoom = () => {
+        imageZoomActual = !imageZoomActual;
+        updateZoomUi();
+      };
+      zoomBtn.addEventListener("click", toggleZoom);
+      img.addEventListener("click", toggleZoom);
+      img.addEventListener("load", () => {
+        const w = img.naturalWidth;
+        const h = img.naturalHeight;
+        const metaItems = [];
+        if (w > 0 && h > 0) metaItems.push(`${w} × ${h}`);
+        if (size > 0) metaItems.push(formatFileSize(size));
+        setMetaItems(metaItems);
+      });
+      img.addEventListener("error", () => {
+        setMetaItems(size > 0 ? [formatFileSize(size)] : []);
+      });
+      setMetaItems(size > 0 ? [formatFileSize(size)] : []);
+      subbarEl.hidden = false;
+      canvas.append(img);
+      contentEl.replaceChildren(canvas);
+    }
+    function renderMarkdownPreview(data) {
+      if (!contentEl || !modeActionsEl || !subbarEl) return;
+      markdownRawMode = false;
+      setDetailHeader(data.path, data.name);
+      modeActionsEl.replaceChildren();
+      const toggleBtn = document.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className = "quiet-button term-preview-mode-btn";
+      toggleBtn.textContent = "原文";
+      modeActionsEl.append(toggleBtn);
+      const metaItems = ["Markdown", formatFileSize(data.size)];
+      if (data.truncated) metaItems.push("已截断");
+      setMetaItems(metaItems);
+      subbarEl.hidden = false;
+      const baseDir = dirnameOf(data.path);
+      const renderBody = () => {
+        contentEl.replaceChildren();
+        if (data.truncated) {
+          const notice = document.createElement("div");
+          notice.className = "term-preview-truncated";
+          notice.textContent = "文件超过 512 KiB，仅展示前 512 KiB 内容";
+          contentEl.append(notice);
+        }
+        if (markdownRawMode) {
+          const pre = document.createElement("pre");
+          pre.className = "term-preview-code";
+          pre.dataset.wrap = "true";
+          pre.textContent = data.content ?? "";
+          contentEl.append(pre);
+        } else {
+          const article = document.createElement("article");
+          article.className = "term-preview-markdown";
+          article.append(
+            renderSafeMarkdown(data.content ?? "", (relPath) => {
+              void loadFilePreview(relPath, baseDir);
+            })
+          );
+          contentEl.append(article);
+        }
+        toggleBtn.textContent = markdownRawMode ? "预览" : "原文";
+        toggleBtn.setAttribute("aria-pressed", String(markdownRawMode));
+      };
+      toggleBtn.addEventListener("click", () => {
+        markdownRawMode = !markdownRawMode;
+        renderBody();
+      });
+      renderBody();
+    }
+    function renderTextPreview(data) {
+      if (!contentEl || !modeActionsEl || !subbarEl) return;
+      setDetailHeader(data.path, data.name);
+      modeActionsEl.replaceChildren();
+      const wrapBtn = document.createElement("button");
+      wrapBtn.type = "button";
+      wrapBtn.className = "quiet-button term-preview-mode-btn";
+      modeActionsEl.append(wrapBtn);
+      const ext = extensionOf(data.name).toUpperCase();
+      const metaItems = [];
+      if (ext) metaItems.push(ext);
+      metaItems.push(formatFileSize(data.size));
+      if (data.truncated) metaItems.push("已截断");
+      setMetaItems(metaItems);
+      subbarEl.hidden = false;
+      contentEl.replaceChildren();
+      if (data.truncated) {
+        const notice = document.createElement("div");
+        notice.className = "term-preview-truncated";
+        notice.textContent = "文件超过 512 KiB，仅展示前 512 KiB 内容";
+        contentEl.append(notice);
+      }
+      const pre = document.createElement("pre");
+      pre.className = "term-preview-code";
+      pre.textContent = data.content ?? "";
+      contentEl.append(pre);
+      const syncWrap = () => {
+        pre.dataset.wrap = String(textWrapMode);
+        wrapBtn.textContent = textWrapMode ? "取消换行" : "自动换行";
+        wrapBtn.setAttribute("aria-pressed", String(textWrapMode));
+      };
+      wrapBtn.addEventListener("click", () => {
+        textWrapMode = !textWrapMode;
+        syncWrap();
+      });
+      syncWrap();
+    }
+    function renderBinaryPreview(data) {
+      if (!contentEl || !modeActionsEl || !subbarEl) return;
+      setDetailHeader(data.path, data.name);
+      modeActionsEl.replaceChildren();
+      setMetaItems(["二进制文件", formatFileSize(data.size)]);
+      subbarEl.hidden = false;
+      const card = document.createElement("div");
+      card.className = "term-preview-binary-card";
+      const iconWrap = document.createElement("div");
+      iconWrap.className = "term-preview-binary-icon";
+      iconWrap.setAttribute("aria-hidden", "true");
+      window.modelcatVisuals?.setIcon?.(iconWrap, "file");
+      const title = document.createElement("p");
+      title.className = "term-preview-binary-title";
+      title.textContent = data.name;
+      const desc = document.createElement("p");
+      desc.className = "term-preview-binary-desc";
+      desc.textContent = "暂不支持直接预览此二进制文件";
+      const actions = document.createElement("div");
+      actions.className = "term-preview-binary-actions";
+      const insertAction = document.createElement("button");
+      insertAction.type = "button";
+      insertAction.className = "quiet-button term-preview-action-btn";
+      insertAction.textContent = "插入路径";
+      insertAction.addEventListener("click", () => insertCurrentPath());
+      const copyAction = document.createElement("button");
+      copyAction.type = "button";
+      copyAction.className = "quiet-button term-preview-action-btn";
+      copyAction.textContent = "复制路径";
+      copyAction.addEventListener("click", () => void copyCurrentPath());
+      actions.append(insertAction, copyAction);
+      card.append(iconWrap, title, desc, actions);
+      contentEl.replaceChildren(card);
+    }
+    async function loadFilePreview(rawPath, baseCwd) {
+      const api = host.getApi();
+      if (!api || host.isRemoteMode()) return;
+      if (!drawerOpen) {
+        drawerOpen = true;
+        syncDrawerVisibility(true);
+      }
+      setViewMode("detail");
+      revokeActiveImageUrl();
+      detailAbort?.abort();
+      const controller = new AbortController();
+      detailAbort = controller;
+      const seq = ++detailSeq;
+      setDetailHeader(rawPath, basenameOf(rawPath));
+      if (modeActionsEl) modeActionsEl.replaceChildren();
+      if (subbarEl) subbarEl.hidden = true;
+      if (contentEl) {
+        const loading = document.createElement("div");
+        loading.className = "term-preview-state";
+        loading.textContent = "正在加载预览…";
+        contentEl.replaceChildren(loading);
+      }
+      const qs = new URLSearchParams();
+      qs.set("path", rawPath);
+      const cwd = baseCwd ?? host.getFocusedSessionCwd() ?? currentDir;
+      if (cwd) qs.set("cwd", cwd);
+      try {
+        const payload = await api(
+          `/api/terminal/file-content?${qs.toString()}`,
+          void 0,
+          controller.signal,
+          async (response) => {
+            const contentType = (response.headers.get("content-type") || "").toLowerCase();
+            if (contentType.startsWith("image/")) {
+              const blob = await response.blob();
+              const rawHeaderPath = response.headers.get("x-modelcat-file-path") || "";
+              let resolvedPath = rawPath;
+              if (rawHeaderPath) {
+                try {
+                  resolvedPath = decodeURIComponent(rawHeaderPath);
+                } catch {
+                  resolvedPath = rawHeaderPath;
+                }
+              }
+              const headerSize = Number(response.headers.get("x-modelcat-file-size") || "");
+              const size = Number.isFinite(headerSize) && headerSize >= 0 ? headerSize : blob.size;
+              return {
+                mode: "image",
+                path: resolvedPath,
+                name: basenameOf(resolvedPath),
+                size,
+                mime: contentType,
+                blob
+              };
+            }
+            const jsonData = await response.json();
+            return { mode: "json", data: jsonData };
+          }
+        );
+        if (seq !== detailSeq) return;
+        if (payload.mode === "image") {
+          renderImagePreview(payload.path, payload.name, payload.size, payload.blob);
+        } else if (payload.data.kind === "markdown") {
+          renderMarkdownPreview(payload.data);
+        } else if (payload.data.kind === "text") {
+          renderTextPreview(payload.data);
+        } else {
+          renderBinaryPreview(payload.data);
+        }
+      } catch (err) {
+        if (seq !== detailSeq || isAbortError(err)) return;
+        if (contentEl) {
+          const errBox = document.createElement("div");
+          errBox.className = "term-preview-state term-preview-state-error";
+          const msg = document.createElement("p");
+          msg.textContent = errorMessageOf(err);
+          const back = document.createElement("button");
+          back.type = "button";
+          back.className = "quiet-button term-preview-retry-btn";
+          back.textContent = "返回列表";
+          back.addEventListener("click", () => returnToBrowser());
+          errBox.append(msg, back);
+          contentEl.replaceChildren(errBox);
+        }
+      }
+    }
+    function returnToBrowser() {
+      detailAbort?.abort();
+      setViewMode("browser");
+      const target = currentDir || host.getFocusedSessionCwd() || "";
+      if (!dirEntries.length || !currentDir) {
+        void loadDirectory(target);
+      } else {
+        renderBrowserList();
+      }
+    }
+    function insertCurrentPath() {
+      if (!currentFilePath) return;
+      const escaped = shellEscapePath(currentFilePath);
+      if (host.insertInputToFocused(`${escaped} `)) {
+        host.focusActiveTerminal();
+        host.notify("已将路径插入终端");
+      } else {
+        host.notify("当前没有可输入的运行中终端会话", "error");
+      }
+    }
+    async function copyCurrentPath() {
+      if (!currentFilePath) return;
+      try {
+        await copyTextFallback(currentFilePath);
+        if (copyBtn) {
+          window.clearTimeout(copyResetTimer);
+          copyBtn.textContent = "已复制";
+          copyResetTimer = window.setTimeout(() => {
+            if (copyBtn) copyBtn.textContent = "复制路径";
+          }, 1600);
+        }
+        host.notify("已复制文件路径");
+      } catch {
+        host.notify("复制文件路径失败", "error");
+      }
+    }
+    function openDrawer(opts) {
+      if (host.isRemoteMode() || !host.hasSessions()) return;
+      const wasOpen = drawerOpen;
+      drawerOpen = true;
+      if (!wasOpen) {
+        syncDrawerVisibility(true);
+      }
+      if (viewMode === "browser") {
+        const target = followSessionCwd ? host.getFocusedSessionCwd() || currentDir : currentDir || host.getFocusedSessionCwd() || "";
+        if (!wasOpen || opts?.forceRefresh || target !== currentDir || !dirEntries.length) {
+          void loadDirectory(target);
+        }
+      }
+    }
+    function closeDrawer(restoreFocus = false) {
+      if (!drawerOpen) return;
+      drawerOpen = false;
+      browserAbort?.abort();
+      resetDetailState();
+      syncDrawerVisibility(true);
+      if (restoreFocus) {
+        host.focusActiveTerminal();
+      }
+    }
+    function toggleDrawer() {
+      if (drawerOpen) {
+        closeDrawer(true);
+      } else {
+        setViewMode("browser");
+        openDrawer({ forceRefresh: true });
+      }
+    }
+    function isFocusInsidePreviewInteractive() {
+      const active = document.activeElement;
+      if (!(active instanceof HTMLElement) || !drawerEl || !drawerEl.contains(active)) {
+        return false;
+      }
+      return active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.tagName === "SELECT" || active.isContentEditable;
+    }
+    function refocusTerminalIfAppropriate() {
+      if (!host.isPageVisible() || host.isQuickLaunchOpen()) return;
+      if (isFocusInsidePreviewInteractive()) return;
+      host.focusActiveTerminal();
+    }
+    function showLocalImagePreview(saved, blob) {
+      detailAbort?.abort();
+      detailSeq += 1;
+      if (!drawerOpen) {
+        drawerOpen = true;
+        syncDrawerVisibility(true);
+      }
+      setViewMode("detail");
+      renderImagePreview(
+        saved.path,
+        saved.name || basenameOf(saved.path),
+        Number.isFinite(saved.size) && saved.size > 0 ? saved.size : blob.size,
+        blob
+      );
+    }
+    async function handleClipboardImageFile(file) {
+      const api = host.getApi();
+      if (!api || host.isRemoteMode() || !host.hasSessions()) return;
+      if (uploadingImage) return;
+      if (file.size <= 0) {
+        host.notify("剪贴板图片内容为空", "error");
+        refocusTerminalIfAppropriate();
+        return;
+      }
+      if (file.size > MAX_CLIPBOARD_IMAGE_BYTES) {
+        host.notify("图片超过 15 MiB 限制，无法粘贴保存", "error");
+        refocusTerminalIfAppropriate();
+        return;
+      }
+      uploadingImage = true;
+      refocusTerminalIfAppropriate();
+      try {
+        const rawMime = (file.type || "").trim().toLowerCase();
+        const uploadBody = rawMime.startsWith("image/") || rawMime === "application/octet-stream" ? file : file.slice(0, file.size, "application/octet-stream");
+        const saved = await api("/api/terminal/clipboard-image", uploadBody);
+        if (saved.path) {
+          const escaped = shellEscapePath(saved.path);
+          host.insertInputToFocused(`${escaped} `);
+          refocusTerminalIfAppropriate();
+          host.notify("已保存截图并填入路径");
+          showLocalImagePreview(saved, file);
+          refocusTerminalIfAppropriate();
+          requestAnimationFrame(() => {
+            refocusTerminalIfAppropriate();
+            requestAnimationFrame(() => {
+              refocusTerminalIfAppropriate();
+            });
+          });
+        }
+      } catch (err) {
+        host.notify(`保存截图失败：${errorMessageOf(err)}`, "error");
+      } finally {
+        uploadingImage = false;
+        refocusTerminalIfAppropriate();
+      }
+    }
+    host.toggleBtn?.addEventListener("click", () => toggleDrawer());
+    closeBrowserBtn?.addEventListener("click", () => closeDrawer(true));
+    closeDetailBtn?.addEventListener("click", () => closeDrawer(true));
+    backBtn?.addEventListener("click", () => returnToBrowser());
+    insertBtn?.addEventListener("click", () => insertCurrentPath());
+    copyBtn?.addEventListener("click", () => void copyCurrentPath());
+    upBtn?.addEventListener("click", () => {
+      if (!parentDir) return;
+      followSessionCwd = false;
+      void loadDirectory(parentDir);
+    });
+    homeBtn?.addEventListener("click", () => {
+      const focusedCwd = host.getFocusedSessionCwd();
+      if (!focusedCwd) return;
+      followSessionCwd = true;
+      void loadDirectory(focusedCwd);
+    });
+    refreshBtn?.addEventListener("click", () => {
+      const target = currentDir || host.getFocusedSessionCwd() || "";
+      void loadDirectory(target);
+    });
+    filterAllBtn?.addEventListener("click", () => {
+      filterMode = "all";
+      renderBrowserList();
+    });
+    filterImagesBtn?.addEventListener("click", () => {
+      filterMode = "images";
+      renderBrowserList();
+    });
+    searchInput?.addEventListener("input", () => {
+      renderBrowserList();
+    });
+    if (resizerEl && drawerEl) {
+      let activeDragPointerId = null;
+      let dragStartX = 0;
+      let dragStartWidth = 0;
+      const finishDrag = (ev) => {
+        if (activeDragPointerId === null) return;
+        if (ev && ev.pointerId !== activeDragPointerId) return;
+        activeDragPointerId = null;
+        resizerEl.dataset.dragging = "false";
+        host.workspaceBodyEl.dataset.previewResizing = "false";
+        if (ev) {
+          try {
+            resizerEl.releasePointerCapture(ev.pointerId);
+          } catch {
+          }
+        }
+        host.onDrawerGeometryChange(true);
+      };
+      resizerEl.addEventListener("pointerdown", (ev) => {
+        if (ev.button !== 0 || !drawerOpen) return;
+        ev.preventDefault();
+        activeDragPointerId = ev.pointerId;
+        dragStartX = ev.clientX;
+        dragStartWidth = drawerEl.getBoundingClientRect().width || persistedWidthPx || 360;
+        resizerEl.dataset.dragging = "true";
+        host.workspaceBodyEl.dataset.previewResizing = "true";
+        try {
+          resizerEl.setPointerCapture(ev.pointerId);
+        } catch {
+        }
+      });
+      resizerEl.addEventListener("pointermove", (ev) => {
+        if (activeDragPointerId === null || ev.pointerId !== activeDragPointerId) return;
+        ev.preventDefault();
+        const deltaX = dragStartX - ev.clientX;
+        const nextWidth = clampPreviewWidth(dragStartWidth + deltaX);
+        savePersistedWidth(nextWidth);
+        drawerEl.style.setProperty("--term-preview-width", `${nextWidth}px`);
+        host.onDrawerGeometryDrag();
+      });
+      resizerEl.addEventListener("pointerup", finishDrag);
+      resizerEl.addEventListener("pointercancel", finishDrag);
+      resizerEl.addEventListener("dblclick", () => {
+        savePersistedWidth(null);
+        applyDrawerWidth();
+        host.onDrawerGeometryChange(true);
+      });
+      resizerEl.addEventListener("keydown", (ev) => {
+        if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
+        ev.preventDefault();
+        const current = drawerEl.getBoundingClientRect().width || persistedWidthPx || 360;
+        const delta = ev.key === "ArrowLeft" ? 24 : -24;
+        const nextWidth = clampPreviewWidth(current + delta);
+        savePersistedWidth(nextWidth);
+        drawerEl.style.setProperty("--term-preview-width", `${nextWidth}px`);
+        host.onDrawerGeometryChange(true);
+      });
+    }
+    host.root.addEventListener("paste", (ev) => {
+      if (!host.isPageVisible() || host.isRemoteMode() || host.isQuickLaunchOpen() || !host.hasSessions()) {
+        return;
+      }
+      const target = ev.target;
+      if (target instanceof HTMLElement) {
+        if ((target.tagName === "INPUT" || target.tagName === "TEXTAREA") && !target.classList.contains("xterm-helper-textarea") && !target.closest(".xterm")) {
+          return;
+        }
+      }
+      const imageFile = extractClipboardImageFile(ev.clipboardData);
+      if (!imageFile) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      void handleClipboardImageFile(imageFile);
+    }, true);
+    let fileDragDepth = 0;
+    function hasExternalFileTransfer(ev) {
+      if (host.isSlotDragging()) return false;
+      const dt = ev.dataTransfer;
+      if (!dt) return false;
+      const types = Array.from(dt.types || []);
+      if (types.includes("application/x-modelcat-term-slot")) return false;
+      return types.includes("Files");
+    }
+    function clearStageDropHighlight() {
+      fileDragDepth = 0;
+      delete host.stageEl.dataset.imageDrop;
+    }
+    host.stageEl.addEventListener("dragenter", (ev) => {
+      if (!hasExternalFileTransfer(ev) || host.isRemoteMode() || !host.hasSessions()) return;
+      ev.preventDefault();
+      fileDragDepth += 1;
+      host.stageEl.dataset.imageDrop = "true";
+    });
+    host.stageEl.addEventListener("dragover", (ev) => {
+      if (!hasExternalFileTransfer(ev) || host.isRemoteMode() || !host.hasSessions()) return;
+      ev.preventDefault();
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect = "copy";
+      host.stageEl.dataset.imageDrop = "true";
+    });
+    host.stageEl.addEventListener("dragleave", (ev) => {
+      if (!hasExternalFileTransfer(ev)) return;
+      fileDragDepth = Math.max(0, fileDragDepth - 1);
+      if (fileDragDepth === 0) {
+        delete host.stageEl.dataset.imageDrop;
+      }
+    });
+    host.stageEl.addEventListener("drop", (ev) => {
+      if (!hasExternalFileTransfer(ev) || host.isRemoteMode() || !host.hasSessions()) return;
+      clearStageDropHighlight();
+      const files = ev.dataTransfer?.files;
+      if (!files || files.length === 0) return;
+      let imageFile = null;
+      for (let i = 0; i < files.length; i++) {
+        const candidate = files[i];
+        if (candidate && isImageFileCandidate(candidate)) {
+          imageFile = candidate;
+          break;
+        }
+      }
+      if (!imageFile) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      host.focusSlotElement(ev.target);
+      void handleClipboardImageFile(imageFile);
+    });
+    return {
+      isOpen: () => drawerOpen && host.hasSessions() && !host.isRemoteMode(),
+      open: openDrawer,
+      close: closeDrawer,
+      toggle: toggleDrawer,
+      openFilePath: (rawPath, baseCwd) => loadFilePreview(rawPath, baseCwd),
+      onFocusedSessionChanged(cwd) {
+        if (!drawerOpen || !followSessionCwd || viewMode !== "browser") return;
+        if (cwd && cwd !== currentDir) {
+          void loadDirectory(cwd);
+        }
+      },
+      syncRemoteMode(isRemote) {
+        if (isRemote && drawerOpen) {
+          drawerOpen = false;
+          browserAbort?.abort();
+          resetDetailState();
+        }
+        syncDrawerVisibility(false);
+      },
+      syncHasSessions(hasSessions) {
+        if (!hasSessions) {
+          browserAbort?.abort();
+          resetDetailState();
+        }
+        syncDrawerVisibility(false);
+        if (hasSessions && drawerOpen && !host.isRemoteMode() && viewMode === "browser" && !dirEntries.length) {
+          const target = followSessionCwd ? host.getFocusedSessionCwd() || currentDir : currentDir || host.getFocusedSessionCwd() || "";
+          void loadDirectory(target);
+        }
+      },
+      onWorkspaceHide() {
+        clearStageDropHighlight();
+        browserAbort?.abort();
+        detailAbort?.abort();
+      },
+      handleClipboardImageFile
+    };
+  }
+
   // terminal.ts
+  var LAYOUT_PRESETS = [
+    { id: "1x1", label: "单屏", cols: 1, rows: 1, dimText: "1×1" },
+    { id: "1x2", label: "左右双屏", cols: 2, rows: 1, dimText: "1×2" },
+    { id: "2x1", label: "上下双屏", cols: 1, rows: 2, dimText: "2×1" },
+    { id: "2x2", label: "四宫格", cols: 2, rows: 2, dimText: "2×2" },
+    { id: "2x3", label: "六宫格", cols: 3, rows: 2, dimText: "2×3" },
+    { id: "3x3", label: "九宫格", cols: 3, rows: 3, dimText: "3×3" }
+  ];
+  var LAYOUT_PRESET_MAP = {
+    "1x1": LAYOUT_PRESETS[0],
+    "1x2": LAYOUT_PRESETS[1],
+    "2x1": LAYOUT_PRESETS[2],
+    "2x2": LAYOUT_PRESETS[3],
+    "2x3": LAYOUT_PRESETS[4],
+    "3x3": LAYOUT_PRESETS[5]
+  };
+  function isLayoutPresetId(value) {
+    return typeof value === "string" && Object.prototype.hasOwnProperty.call(LAYOUT_PRESET_MAP, value);
+  }
+  function equalWeights(count) {
+    const safeCount = Math.max(1, Math.floor(count));
+    const unit = 1 / safeCount;
+    return Array.from({ length: safeCount }, () => unit);
+  }
+  function normalizeWeights(raw, count, minWeight) {
+    const safeCount = Math.max(1, Math.floor(count));
+    if (safeCount === 1) return [1];
+    if (!Array.isArray(raw) || raw.length !== safeCount) {
+      return equalWeights(safeCount);
+    }
+    const nums = raw.map((v) => typeof v === "number" && Number.isFinite(v) && v > 0 ? v : NaN);
+    if (nums.some((v) => !Number.isFinite(v))) {
+      return equalWeights(safeCount);
+    }
+    const sum = nums.reduce((acc, v) => acc + v, 0);
+    if (!Number.isFinite(sum) || sum <= 0) {
+      return equalWeights(safeCount);
+    }
+    const normalized = nums.map((v) => v / sum);
+    const maxMin = Math.min(minWeight, 1 / (safeCount + 0.5));
+    const clamped = normalized.map((v) => Math.max(maxMin, v));
+    const clampedSum = clamped.reduce((acc, v) => acc + v, 0);
+    if (!Number.isFinite(clampedSum) || clampedSum <= 0) {
+      return equalWeights(safeCount);
+    }
+    return clamped.map((v) => v / clampedSum);
+  }
+  function clampNumber(value, min, max) {
+    if (max < min) return min;
+    return Math.min(max, Math.max(min, value));
+  }
+  function presetGridSvg(cols, rows) {
+    const x = 2;
+    const y = 2.5;
+    const w = 14;
+    const h = 13;
+    const lines = [];
+    for (let c = 1; c < cols; c++) {
+      const lx = (x + w * c / cols).toFixed(2);
+      lines.push(`<line x1="${lx}" y1="${y}" x2="${lx}" y2="${y + h}"/>`);
+    }
+    for (let r = 1; r < rows; r++) {
+      const ly = (y + h * r / rows).toFixed(2);
+      lines.push(`<line x1="${x}" y1="${ly}" x2="${x + w}" y2="${ly}"/>`);
+    }
+    return `<svg class="term-layout-glyph" viewBox="0 0 18 18" aria-hidden="true" focusable="false"><rect x="${x}" y="${y}" width="${w}" height="${h}" rx="2"/>` + lines.join("") + "</svg>";
+  }
+  var SLOT_ICONS = {
+    expand: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M14 4h6v6m0-6-7 7M4 14v6h6m-6 0 7-7"/></svg>',
+    restore: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20 10h-6V4m0 6 7-7M4 14h6v6m0-6-7 7"/></svg>',
+    restart: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M5 9a8 8 0 1 1 1 8M5 4v5h5"/><path d="m11 9 5 3-5 3V9Z"/></svg>',
+    clear: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 7h16M7 12h10M10 17h4"/></svg>',
+    close: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 6l12 12M18 6 6 18"/></svg>',
+    plus: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg>',
+    play: '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M8 5v14l11-7L8 5Z"/></svg>',
+    check: '<svg class="term-layout-check" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m5 12 4 4L19 6"/></svg>'
+  };
   function asApiError(err) {
     if (err && typeof err === "object") {
       return err;
@@ -19,27 +1506,84 @@
     if (!root) return;
     const tabBarEl = byId("term-tabbar");
     const tabListEl = byId("term-tab-list");
+    const jumpBtn = byId("term-jump-btn");
+    const quickLaunchBtn = byId("term-quick-launch-btn");
     const newShellBtn = byId("term-new-shell");
+    const zoomRestoreBtn = byId("term-zoom-restore");
+    const layoutSwitcherEl = byId("term-layout-switcher");
+    const layoutBtn = byId("term-layout-btn");
+    const layoutMenuEl = byId("term-layout-menu");
+    const filesBtn = byId("term-files-btn");
     const infoBarEl = byId("term-infobar");
+    const infoStatePillEl = byId("term-info-state-pill");
     const infoCwdEl = byId("term-info-cwd");
     const infoProxyBadgeEl = byId("term-info-proxy-badge");
     const restartBtn = byId("term-action-restart");
     const clearBtn = byId("term-action-clear");
     const closeBtn = byId("term-action-close");
+    const workspaceBodyEl = byId("term-workspace-body");
     const rawStageEl = byId("term-stage");
     const emptyEl = byId("term-empty");
     const emptyNewShellBtn = byId("term-empty-new-shell");
     const emptyLauncherBtn = byId("term-empty-open-launcher");
     const statusBannerEl = byId("term-status-banner");
+    const jumpPaletteEl = byId("term-jump-palette");
+    const jumpBackdropEl = jumpPaletteEl?.querySelector(".term-jp-backdrop") ?? null;
+    const jumpInputEl = byId("term-jp-input");
+    const jumpFiltersEl = byId("term-jp-filters");
+    const jumpListEl = byId("term-jp-list");
+    const attentionToastEl = byId("term-attention-toast");
+    const qlOverlayEl = byId("term-quick-launch");
+    const qlBackdropEl = qlOverlayEl?.querySelector(".term-ql-backdrop") ?? null;
+    const qlTitleEl = byId("term-ql-title");
+    const qlCloseBtn = byId("term-ql-close");
+    const qlToolsEl = byId("term-ql-tools");
+    const qlDirInput = byId("term-ql-dir");
+    const qlChooseDirBtn = byId("term-ql-choose-dir");
+    const qlRecentDirsEl = byId("term-ql-recent-dirs");
+    const qlModelLabel = byId("term-ql-model-label");
+    const qlModelPickerWrap = byId("term-ql-model-picker");
+    const qlModelTrigger = byId("term-ql-model-trigger");
+    const qlModelNameEl = byId("term-ql-model-name");
+    const qlModelSourceEl = byId("term-ql-model-source");
+    const qlModelPanel = byId("term-ql-model-panel");
+    const qlModelSearch = byId("term-ql-model-search");
+    const qlModelResults = byId("term-ql-model-results");
+    const qlCliMissingEl = byId("term-ql-cli-missing");
+    const qlCliMissingText = byId("term-ql-cli-missing-text");
+    const qlCliInstallBtn = byId("term-ql-cli-install-btn");
+    const qlErrorEl = byId("term-ql-error");
+    const qlProxyBox = byId("term-ql-proxy-box");
+    const qlProxyBadge = byId("term-ql-proxy-badge");
+    const qlProxyToggle = byId("term-ql-proxy");
+    const qlOpenLauncherBtn = byId("term-ql-open-launcher");
+    const qlCancelBtn = byId("term-ql-cancel");
+    const qlSubmitBtn = byId("term-ql-submit");
     if (!rawStageEl) return;
     const stageEl = rawStageEl;
+    const parkingEl = document.createElement("div");
+    parkingEl.className = "term-pane-parking";
+    parkingEl.hidden = true;
+    parkingEl.setAttribute("aria-hidden", "true");
+    root.append(parkingEl);
     const STORAGE_EMBEDDED_PROXY_KEY = "modelcat.launcher.embeddedProxy";
+    const STORAGE_LAYOUT_KEY = "modelcat.terminal.layout.v1";
     const TERM_FONT_FAMILY = '"JetBrains Mono", "SF Mono", Menlo, Monaco, "PingFang SC", monospace';
     const TERM_FONT_SIZE = 13;
     const TERM_LINE_HEIGHT = 1.28;
     const TERM_PANE_PAD_X = 32;
     const TERM_PANE_PAD_Y = 20;
+    const TERM_MULTIPANE_PAD_X = 20;
+    const TERM_MULTIPANE_PAD_Y = 12;
+    const TERM_SLOT_HEAD_HEIGHT = 26;
     const TERM_CHROME_HEIGHT = 64;
+    const MIN_PANE_WIDTH_PX = 140;
+    const MIN_PANE_HEIGHT_PX = 100;
+    const MIN_COL_WEIGHT = 0.14;
+    const MIN_ROW_WEIGHT = 0.15;
+    const TERM_SLOT_DRAG_MIME = "application/x-modelcat-term-slot";
+    const CLOSE_SHORTCUT_DEDUP_MS = 150;
+    let qlDirPicking = false;
     let api = null;
     let notify = () => {
     };
@@ -48,12 +1592,114 @@
     let activeSessionId = null;
     let sessionsOrder = [];
     const tabs = /* @__PURE__ */ new Map();
+    const closingSessionIds = /* @__PURE__ */ new Set();
+    let lastCloseShortcutAt = 0;
     let sessionListSeq = 0;
     let creatingShell = false;
+    const isSshHost = new URLSearchParams(location.search).get("ssh") === "1";
     let remoteMode = false;
     let resizeDebounceTimer = 0;
+    let dragFitRaf = 0;
+    let lastDragFitAt = 0;
     let pollTimer = 0;
+    let pollIntervalMs = 0;
     let bannerTimer = 0;
+    let layoutPreset = "1x1";
+    let colWeights = [1];
+    let rowWeights = [1];
+    let slotSessionIds = [null];
+    let focusedSlotIndex = 0;
+    let zoomedSlotIndex = null;
+    let pendingTargetSlotIndex = null;
+    let layoutMenuOpen = false;
+    let builtGridCols = 0;
+    let builtGridRows = 0;
+    let slotNodes = [];
+    let splitterNodes = [];
+    let draggingSlotIndex = null;
+    let layoutResetBtn = null;
+    const layoutOptionButtons = /* @__PURE__ */ new Map();
+    let previewController = null;
+    let quickLaunchOpen = false;
+    let quickLaunchTargetSlotIndex = null;
+    let quickLaunchTriggerEl = null;
+    let qlUnsubscribe = null;
+    let qlModelActiveIndex = -1;
+    let qlLastRecentSig = "";
+    let qlLastSubmitText = "";
+    let qlCliCopyTimer = 0;
+    let qlLastState = null;
+    const prevAgentStates = /* @__PURE__ */ new Map();
+    let hasSeededInitialAgentStates = false;
+    let settleBlockedSyncTimer = 0;
+    let settleDoneSyncTimer = 0;
+    let attentionToastTimer = 0;
+    let attentionToastSessionId = null;
+    let jumpPaletteOpen = false;
+    let jumpFilter = "all";
+    let jumpActiveIndex = 0;
+    let jumpRenderedEntries = [];
+    let jumpTriggerEl = null;
+    function currentPresetDef() {
+      return LAYOUT_PRESET_MAP[layoutPreset];
+    }
+    function isMultiPane() {
+      const def = currentPresetDef();
+      return def.cols * def.rows > 1;
+    }
+    function slotCount() {
+      const def = currentPresetDef();
+      return def.cols * def.rows;
+    }
+    function hasCustomWeights() {
+      const def = currentPresetDef();
+      if (def.cols === 1 && def.rows === 1) return false;
+      const eqCol = 1 / def.cols;
+      const eqRow = 1 / def.rows;
+      for (const w of colWeights) {
+        if (Math.abs(w - eqCol) > 5e-3) return true;
+      }
+      for (const w of rowWeights) {
+        if (Math.abs(w - eqRow) > 5e-3) return true;
+      }
+      return false;
+    }
+    function loadPersistedLayout() {
+      try {
+        const raw = localStorage.getItem(STORAGE_LAYOUT_KEY);
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object") return;
+        const rec = parsed;
+        const preset = isLayoutPresetId(rec.preset) ? rec.preset : "1x1";
+        const def = LAYOUT_PRESET_MAP[preset];
+        layoutPreset = preset;
+        colWeights = normalizeWeights(rec.colWeights, def.cols, MIN_COL_WEIGHT);
+        rowWeights = normalizeWeights(rec.rowWeights, def.rows, MIN_ROW_WEIGHT);
+        slotSessionIds = Array.from({ length: def.cols * def.rows }, () => null);
+        focusedSlotIndex = 0;
+        zoomedSlotIndex = null;
+      } catch {
+        layoutPreset = "1x1";
+        colWeights = [1];
+        rowWeights = [1];
+        slotSessionIds = [null];
+        focusedSlotIndex = 0;
+        zoomedSlotIndex = null;
+      }
+    }
+    function persistLayout() {
+      try {
+        const payload = {
+          preset: layoutPreset,
+          colWeights: colWeights.map((w) => Number(w.toFixed(6))),
+          rowWeights: rowWeights.map((w) => Number(w.toFixed(6)))
+        };
+        localStorage.setItem(STORAGE_LAYOUT_KEY, JSON.stringify(payload));
+      } catch {
+      }
+    }
+    loadPersistedLayout();
     const colorSchemeQuery = window.matchMedia("(prefers-color-scheme: dark)");
     function isDarkThemeActive() {
       const explicit = document.documentElement.dataset.theme;
@@ -184,18 +1830,279 @@
       const parts = clean.split("/");
       return parts[parts.length - 1] || clean;
     }
+    function shortenHomePath(dir) {
+      const raw = String(dir || "").trim();
+      if (!raw) return "—";
+      const replaced = raw.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, "~");
+      return replaced || raw;
+    }
+    function effectiveAgentState(s) {
+      const statusLower = String(s.status || "").trim().toLowerCase();
+      const rawState = String(s.agent_state || "").trim().toLowerCase();
+      if (statusLower === "exited" || rawState === "exited") return "exited";
+      if (rawState === "blocked") return "blocked";
+      if (rawState === "working") return "working";
+      if (rawState === "done") return "done";
+      if (rawState === "idle") return "idle";
+      return s.unread_since ? "done" : "idle";
+    }
+    function agentStateLabel(state) {
+      switch (state) {
+        case "blocked":
+          return "待确认";
+        case "working":
+          return "运行中";
+        case "done":
+          return "已完成";
+        case "exited":
+          return "已退出";
+        case "idle":
+        default:
+          return "空闲";
+      }
+    }
+    function agentStatePillText(state) {
+      switch (state) {
+        case "blocked":
+          return "待确认";
+        case "done":
+          return "已完成";
+        case "working":
+          return "运行中";
+        case "exited":
+          return "已退出";
+        case "idle":
+        default:
+          return "";
+      }
+    }
+    function agentStatePriority(state) {
+      switch (state) {
+        case "blocked":
+          return 0;
+        case "done":
+          return 1;
+        case "working":
+          return 2;
+        case "idle":
+          return 3;
+        case "exited":
+        default:
+          return 4;
+      }
+    }
+    function formatProxyBadge(s, compact = false) {
+      if (s.proxy_enabled) {
+        const tier = String(s.proxy_tier || "").toLowerCase();
+        const region = s.proxy_region ? ` ${String(s.proxy_region).toUpperCase()}` : "";
+        const tierLabel = tier === "dedicated" ? "独享" : tier === "shared" ? "共享" : "";
+        const text = compact ? `固定出口${region}` : `固定出口${region}${tierLabel ? " " + tierLabel : ""}`;
+        const title = tier === "dedicated" ? "终端代理已开启，AI 与研发白名单域名走独享专属固定出口，其余流量本机直连" : tier === "shared" ? "终端代理已开启，AI 与研发白名单域名走共享固定出口，其余流量本机直连" : "终端代理已开启，AI 与研发白名单域名走固定出口，其余流量本机直连";
+        return { text, mode: "proxy", title };
+      }
+      return {
+        text: compact ? "直连" : "终端直连",
+        mode: "direct",
+        title: "仅 AI 模型请求经 ModelCat 走固定出口，其他命令直连本机网络"
+      };
+    }
     function emitBadgeUpdate() {
       const count = sessionsOrder.length;
       let unread = false;
+      let blockedCount = 0;
+      let doneCount = 0;
+      let workingCount = 0;
       for (const id of sessionsOrder) {
         const tab = tabs.get(id);
-        if (tab?.unread) {
+        if (!tab) continue;
+        if (tab.unread) {
           unread = true;
-          break;
+        }
+        const state = effectiveAgentState(tab.session);
+        if (state === "blocked") blockedCount += 1;
+        else if (state === "done") doneCount += 1;
+        else if (state === "working") workingCount += 1;
+      }
+      if (blockedCount > 0 || doneCount > 0) {
+        unread = true;
+      }
+      const payload = { count, unread, blockedCount, doneCount, workingCount };
+      window.modelcatNavigation?.setTerminalBadge?.(payload);
+      callbacks.onBadgeChange?.(payload);
+    }
+    function scheduleOutputSettleSync() {
+      if (!api || remoteMode) return;
+      window.clearTimeout(settleBlockedSyncTimer);
+      settleBlockedSyncTimer = window.setTimeout(() => {
+        settleBlockedSyncTimer = 0;
+        void syncSessionsFromServer(true);
+      }, 420);
+      window.clearTimeout(settleDoneSyncTimer);
+      settleDoneSyncTimer = window.setTimeout(() => {
+        settleDoneSyncTimer = 0;
+        void syncSessionsFromServer(true);
+      }, 1900);
+    }
+    function hideAttentionToast() {
+      window.clearTimeout(attentionToastTimer);
+      attentionToastTimer = 0;
+      attentionToastSessionId = null;
+      if (attentionToastEl) {
+        attentionToastEl.hidden = true;
+        attentionToastEl.replaceChildren();
+        delete attentionToastEl.dataset.tone;
+      }
+    }
+    function acknowledgeSession(sessionId) {
+      const tab = tabs.get(sessionId);
+      if (!tab || tab.disposed) return;
+      let mutated = false;
+      if (tab.unread) {
+        tab.unread = false;
+        mutated = true;
+      }
+      const curState = effectiveAgentState(tab.session);
+      if (curState === "done") {
+        tab.session.agent_state = "idle";
+        tab.session.unread_since = null;
+        prevAgentStates.set(sessionId, "idle");
+        mutated = true;
+        if (attentionToastSessionId === sessionId) {
+          hideAttentionToast();
+        }
+        if (api && !remoteMode) {
+          const ackSeq = ++sessionListSeq;
+          void api(
+            `/api/terminal/sessions/${encodeURIComponent(sessionId)}/ack`,
+            {}
+          ).then((res) => {
+            if (res?.session && ackSeq === sessionListSeq) {
+              const latest = tabs.get(sessionId);
+              if (latest && !latest.disposed) {
+                latest.session = { ...latest.session, ...res.session };
+              }
+            }
+          }).catch(() => {
+          });
         }
       }
-      window.modelcatNavigation?.setTerminalBadge?.({ count, unread });
-      callbacks.onBadgeChange?.({ count, unread });
+      if (mutated) {
+        renderSlotHeaders();
+        renderTabBar();
+        renderInfoBar();
+        emitBadgeUpdate();
+        if (jumpPaletteOpen) {
+          renderJumpPaletteList(false);
+        }
+      }
+    }
+    function jumpToSession(sessionId) {
+      if (!tabs.has(sessionId)) return;
+      if (jumpPaletteOpen) {
+        closeJumpPalette(false);
+      }
+      if (attentionToastSessionId === sessionId) {
+        hideAttentionToast();
+      }
+      if (!isPageVisible) {
+        callbacks.openTerminalPage?.();
+      }
+      selectSession(sessionId, true);
+      acknowledgeSession(sessionId);
+      requestAnimationFrame(() => {
+        const tab = tabs.get(sessionId);
+        if (!tab || tab.disposed) return;
+        if (!document.hasFocus()) window.focus();
+        tab.term?.focus();
+      });
+    }
+    function isTerminalProtocolReport(chunk) {
+      if (!chunk || chunk.charCodeAt(0) !== 27) return false;
+      if (chunk === "\x1B[I" || chunk === "\x1B[O" || chunk === "\x1B[0n") return true;
+      if (/^\x1b\[<\d+;\d+;\d+[Mm]$/.test(chunk)) return true;
+      if (/^\x1b\[[?>]?\d+(?:;\d+)*[Rc]$/.test(chunk)) return true;
+      if (/^\x1b\[\??\d+(?:;\d+)*\$y$/.test(chunk)) return true;
+      if (/^\x1b\](?:4|10|11|12);[^\x07\x1b]*(?:\x07|\x1b\\)$/.test(chunk)) return true;
+      return false;
+    }
+    function showAttentionToast(session, kind) {
+      if (!isWindowVisible() && typeof Notification === "function" && Notification.permission === "granted") {
+        try {
+          const title = `${toolBadgeText(session.tool_kind)} ${agentStateLabel(kind)} (${pathBasename(session.cwd)})`;
+          const body = (session.last_line || "").trim() || shortenHomePath(session.cwd);
+          const nativeNotice = new Notification(title, {
+            body,
+            tag: `modelcat-term-${session.id}`
+          });
+          nativeNotice.onclick = () => {
+            window.focus();
+            void window.__TAURI__?.window?.getCurrentWindow?.()?.setFocus?.();
+            hideAttentionToast();
+            jumpToSession(session.id);
+            nativeNotice.close();
+          };
+        } catch {
+        }
+      }
+      if (!attentionToastEl) return;
+      window.clearTimeout(attentionToastTimer);
+      attentionToastSessionId = session.id;
+      attentionToastEl.dataset.tone = kind;
+      attentionToastEl.dataset.sessionId = session.id;
+      const mainBtn = document.createElement("button");
+      mainBtn.type = "button";
+      mainBtn.className = "term-toast-main";
+      const topRow = document.createElement("span");
+      topRow.className = "term-toast-top";
+      const dot = document.createElement("span");
+      dot.className = "term-toast-dot";
+      dot.dataset.agentState = kind;
+      dot.setAttribute("aria-hidden", "true");
+      const toolSpan = document.createElement("span");
+      toolSpan.className = "term-toast-tool";
+      toolSpan.textContent = toolBadgeText(session.tool_kind);
+      const dirSpan = document.createElement("span");
+      dirSpan.className = "term-toast-dir";
+      dirSpan.textContent = pathBasename(session.cwd);
+      const pillSpan = document.createElement("span");
+      pillSpan.className = "term-state-pill";
+      pillSpan.dataset.agentState = kind;
+      pillSpan.textContent = agentStateLabel(kind);
+      const ctaSpan = document.createElement("span");
+      ctaSpan.className = "term-toast-cta";
+      ctaSpan.textContent = "点击跳转 ›";
+      topRow.append(dot, toolSpan, dirSpan, pillSpan, ctaSpan);
+      mainBtn.append(topRow);
+      const snippet = (session.last_line || "").trim();
+      if (snippet) {
+        const lineEl = document.createElement("code");
+        lineEl.className = "term-toast-line";
+        lineEl.textContent = snippet;
+        mainBtn.append(lineEl);
+      }
+      mainBtn.addEventListener("click", () => {
+        const targetId = session.id;
+        hideAttentionToast();
+        jumpToSession(targetId);
+      });
+      const dismissBtn = document.createElement("button");
+      dismissBtn.type = "button";
+      dismissBtn.className = "quiet-button icon-button term-toast-close";
+      dismissBtn.title = "关闭提示";
+      dismissBtn.setAttribute("aria-label", "关闭提示");
+      dismissBtn.textContent = "×";
+      dismissBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        hideAttentionToast();
+      });
+      attentionToastEl.replaceChildren(mainBtn, dismissBtn);
+      attentionToastEl.hidden = false;
+      const durationMs = kind === "blocked" ? 12e3 : 8e3;
+      attentionToastTimer = window.setTimeout(() => {
+        if (attentionToastSessionId === session.id) {
+          hideAttentionToast();
+        }
+      }, durationMs);
     }
     function wsUrlForSession(id, ticket) {
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
@@ -240,6 +2147,46 @@
       const info = asApiError(err);
       return info.code === "proxy_unavailable" || Boolean(info.egress_reason);
     }
+    function isSessionInGrid(id) {
+      if (!id) return false;
+      return slotSessionIds.includes(id);
+    }
+    function isTabDisplayed(id) {
+      if (!id) return false;
+      if (!isMultiPane()) {
+        return slotSessionIds[0] === id;
+      }
+      if (zoomedSlotIndex !== null) {
+        return slotSessionIds[zoomedSlotIndex] === id;
+      }
+      return slotSessionIds.includes(id);
+    }
+    function displayedSessionIds() {
+      if (!isMultiPane()) {
+        const sid = slotSessionIds[0];
+        return sid && tabs.has(sid) ? [sid] : [];
+      }
+      if (zoomedSlotIndex !== null) {
+        const sid = slotSessionIds[zoomedSlotIndex];
+        return sid && tabs.has(sid) ? [sid] : [];
+      }
+      const ids = [];
+      const seen = /* @__PURE__ */ new Set();
+      for (const sid of slotSessionIds) {
+        if (sid && tabs.has(sid) && !seen.has(sid)) {
+          seen.add(sid);
+          ids.push(sid);
+        }
+      }
+      return ids;
+    }
+    function unassignedSessionIds() {
+      const assigned = /* @__PURE__ */ new Set();
+      for (const sid of slotSessionIds) {
+        if (sid) assigned.add(sid);
+      }
+      return sessionsOrder.filter((sid) => tabs.has(sid) && !assigned.has(sid));
+    }
     function estimateCharCell() {
       const fallback = { width: 7.8, height: Math.ceil(TERM_FONT_SIZE * TERM_LINE_HEIGHT) };
       try {
@@ -254,18 +2201,38 @@
         return fallback;
       }
     }
-    function estimateSize() {
-      const active = activeSessionId ? tabs.get(activeSessionId) : null;
-      if (active && !active.disposed && active.term && active.paneEl.offsetWidth >= 40 && active.paneEl.offsetHeight >= 40) {
-        const proposed = active.fitAddon?.proposeDimensions();
-        if (proposed && Number.isFinite(proposed.cols) && Number.isFinite(proposed.rows) && proposed.cols >= 20 && proposed.rows >= 8) {
-          return {
-            cols: Math.max(20, Math.min(300, Math.floor(proposed.cols))),
-            rows: Math.max(8, Math.min(120, Math.floor(proposed.rows)))
-          };
+    function estimateSize(targetSlotIndex) {
+      const def = currentPresetDef();
+      const multi = def.cols * def.rows > 1;
+      const resolvedSlot = clampNumber(
+        targetSlotIndex ?? pendingTargetSlotIndex ?? focusedSlotIndex,
+        0,
+        Math.max(0, def.cols * def.rows - 1)
+      );
+      if (!multi) {
+        const active = activeSessionId ? tabs.get(activeSessionId) : null;
+        if (active && !active.disposed && active.term && active.paneEl.offsetWidth >= 40 && active.paneEl.offsetHeight >= 40) {
+          const proposed = active.fitAddon?.proposeDimensions();
+          if (proposed && Number.isFinite(proposed.cols) && Number.isFinite(proposed.rows) && proposed.cols >= 20 && proposed.rows >= 8) {
+            return {
+              cols: Math.max(20, Math.min(300, Math.floor(proposed.cols))),
+              rows: Math.max(8, Math.min(120, Math.floor(proposed.rows)))
+            };
+          }
+          if (active.term.cols >= 20 && active.term.rows >= 8) {
+            return { cols: active.term.cols, rows: active.term.rows };
+          }
         }
-        if (active.term.cols >= 20 && active.term.rows >= 8) {
-          return { cols: active.term.cols, rows: active.term.rows };
+      } else {
+        const slotNode = zoomedSlotIndex !== null ? slotNodes[zoomedSlotIndex] : slotNodes[resolvedSlot];
+        if (slotNode && !slotNode.slotEl.hidden && slotNode.bodyEl.clientWidth >= 60 && slotNode.bodyEl.clientHeight >= 40) {
+          const cell2 = estimateCharCell();
+          const innerW2 = Math.max(80, slotNode.bodyEl.clientWidth - TERM_MULTIPANE_PAD_X);
+          const innerH2 = Math.max(60, slotNode.bodyEl.clientHeight - TERM_MULTIPANE_PAD_Y);
+          return {
+            cols: Math.max(20, Math.min(300, Math.floor(innerW2 / cell2.width))),
+            rows: Math.max(6, Math.min(120, Math.floor(innerH2 / cell2.height)))
+          };
         }
       }
       let stageW = stageEl.clientWidth;
@@ -276,16 +2243,34 @@
         stageW = Math.max(320, mainWidth);
         stageH = Math.max(240, (window.innerHeight || 720) - TERM_CHROME_HEIGHT);
       }
-      const innerW = Math.max(160, stageW - TERM_PANE_PAD_X);
-      const innerH = Math.max(120, stageH - TERM_PANE_PAD_Y);
       const cell = estimateCharCell();
+      if (multi && zoomedSlotIndex === null) {
+        const colIdx = resolvedSlot % def.cols;
+        const rowIdx = Math.floor(resolvedSlot / def.cols);
+        const colFrac = colWeights[colIdx] ?? 1 / def.cols;
+        const rowFrac = rowWeights[rowIdx] ?? 1 / def.rows;
+        const availW = Math.max(120, stageW - Math.max(0, def.cols - 1));
+        const availH = Math.max(120, stageH - Math.max(0, def.rows - 1));
+        const slotW = Math.max(MIN_PANE_WIDTH_PX, availW * colFrac);
+        const slotH = Math.max(MIN_PANE_HEIGHT_PX, availH * rowFrac);
+        const innerW2 = Math.max(80, slotW - TERM_MULTIPANE_PAD_X);
+        const innerH2 = Math.max(60, slotH - TERM_SLOT_HEAD_HEIGHT - TERM_MULTIPANE_PAD_Y);
+        return {
+          cols: Math.max(20, Math.min(300, Math.floor(innerW2 / cell.width))),
+          rows: Math.max(6, Math.min(120, Math.floor(innerH2 / cell.height)))
+        };
+      }
+      const padX = multi ? TERM_MULTIPANE_PAD_X : TERM_PANE_PAD_X;
+      const padY = multi ? TERM_SLOT_HEAD_HEIGHT + TERM_MULTIPANE_PAD_Y : TERM_PANE_PAD_Y;
+      const innerW = Math.max(160, stageW - padX);
+      const innerH = Math.max(120, stageH - padY);
       const cols = Math.max(40, Math.min(300, Math.floor(innerW / cell.width)));
       const rows = Math.max(12, Math.min(120, Math.floor(innerH / cell.height)));
       return { cols, rows };
     }
     function fitTab(tab, sendResize = true, forceResize = false) {
       if (!tab || tab.disposed || !tab.fitAddon || !tab.term || !tab.paneEl || !tab.paneInnerEl) return;
-      if (!isPageVisible || tab.id !== activeSessionId) return;
+      if (!isPageVisible || !isTabDisplayed(tab.id)) return;
       if (tab.paneEl.offsetWidth < 40 || tab.paneEl.offsetHeight < 40) return;
       try {
         const proposed = tab.fitAddon.proposeDimensions();
@@ -340,12 +2325,28 @@
       } catch {
       }
     }
-    function scheduleFitActive() {
+    function fitVisibleTabs(forceResize = false, sendResize = true) {
+      if (!isPageVisible) return;
+      for (const sid of displayedSessionIds()) {
+        const tab = tabs.get(sid);
+        if (tab) fitTab(tab, sendResize, forceResize);
+      }
+    }
+    function scheduleFitVisible() {
       window.clearTimeout(resizeDebounceTimer);
       resizeDebounceTimer = window.setTimeout(() => {
-        const tab = activeSessionId ? tabs.get(activeSessionId) : null;
-        if (tab) fitTab(tab, true);
+        fitVisibleTabs(false, true);
       }, 70);
+    }
+    function scheduleDragFit() {
+      if (dragFitRaf) return;
+      dragFitRaf = requestAnimationFrame(() => {
+        dragFitRaf = 0;
+        const now = performance.now();
+        if (now - lastDragFitAt < 50) return;
+        lastDragFitAt = now;
+        fitVisibleTabs(false, true);
+      });
     }
     const GATEKEEPER_HINT_ANSI = "\r\n\x1B[33m提示：进程可能被 macOS 安全机制（Gatekeeper）拦截。若系统弹窗提示「无法验证开发者」，请前往「系统设置 → 隐私与安全性」点击「仍要打开」，或在系统终端先运行一次确认放行后再重试。\x1B[0m\r\n";
     function isLikelyGatekeeperKill(tab, exitCode) {
@@ -369,7 +2370,7 @@
       const existing = tabs.get(session.id);
       if (existing) {
         existing.session = { ...existing.session, ...session };
-        if (session.unread_since && (!isPageVisible || activeSessionId !== session.id)) {
+        if (session.unread_since && (!isPageVisible || !isTabDisplayed(session.id))) {
           existing.unread = true;
         }
         if (existing.session.status === "exited" && !existing.exitNoticeShown) {
@@ -384,7 +2385,7 @@
       const paneInnerEl = document.createElement("div");
       paneInnerEl.className = "term-pane-inner";
       paneEl.append(paneInnerEl);
-      stageEl.append(paneEl);
+      parkingEl.append(paneEl);
       const TerminalCtor = window.Terminal;
       const FitAddonCtor = window.FitAddon?.FitAddon;
       const WebLinksCtor = window.WebLinksAddon?.WebLinksAddon;
@@ -415,7 +2416,34 @@
         term.attachCustomKeyEventHandler?.((ev) => {
           if (ev.type !== "keydown") return true;
           const key = ev.key.toLowerCase();
-          if (ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+          if ((ev.metaKey || !navigator.platform.includes("Mac") && ev.ctrlKey) && !ev.altKey && !ev.shiftKey && key === "p") {
+            ev.preventDefault();
+            ev.stopPropagation();
+            toggleJumpPalette();
+            return false;
+          }
+          if ((ev.metaKey || ev.ctrlKey) && ev.shiftKey && !ev.altKey && ev.key === "Enter") {
+            if (isMultiPane()) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              const slotIdx = slotSessionIds.indexOf(session.id);
+              toggleZoomForSlot(slotIdx >= 0 ? slotIdx : focusedSlotIndex);
+              return false;
+            }
+          }
+          if (ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey) {
+            if (key === "w") {
+              if (ev.repeat) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                return false;
+              }
+              if (closeTopOpenGuestDialog() || closeTransientOverlay() || closeFocusedSession()) {
+                ev.preventDefault();
+                ev.stopPropagation();
+              }
+              return false;
+            }
             if (key === "c" && term.hasSelection()) {
               const sel = term.getSelection();
               if (sel && navigator.clipboard?.writeText) {
@@ -457,7 +2485,7 @@
         lastRows: 0,
         outputBytes: 0,
         exitNoticeShown: false,
-        unread: Boolean(session.unread_since) && (!isPageVisible || activeSessionId !== session.id),
+        unread: Boolean(session.unread_since) && (!isPageVisible || !isTabDisplayed(session.id)),
         disposed: false
       };
       if (term) {
@@ -465,14 +2493,41 @@
           if (ev.target instanceof Element && ev.target.closest('button, a, input, select, textarea, [role="button"]')) {
             return;
           }
+          const slotIdx = slotSessionIds.indexOf(entry.id);
+          if (slotIdx >= 0) {
+            focusSlot(slotIdx, false);
+          }
+          acknowledgeSession(entry.id);
           if (!document.hasFocus()) {
             window.focus();
           }
           entry.term?.focus();
         });
+        term.registerLinkProvider?.(
+          createTerminalFileLinkProvider(term, (rawPath) => {
+            void previewController?.openFilePath(rawPath, entry.session.cwd ?? null);
+          })
+        );
         term.onData((data) => {
           const chunk = String(data || "");
           if (!chunk) return;
+          if (!isTerminalProtocolReport(chunk)) {
+            const curState = effectiveAgentState(entry.session);
+            if (curState === "done") {
+              acknowledgeSession(entry.id);
+            } else if (curState === "blocked") {
+              const nextLocal = chunk.includes("\r") || chunk.includes("\n") ? "working" : "idle";
+              entry.session.agent_state = nextLocal;
+              prevAgentStates.set(entry.id, nextLocal);
+              if (attentionToastSessionId === entry.id) {
+                hideAttentionToast();
+              }
+              renderSlotHeaders();
+              renderTabBar();
+              renderInfoBar();
+              emitBadgeUpdate();
+            }
+          }
           if (flushPendingInput(entry) && sendWsJson(entry, { type: "input", data: chunk })) return;
           if (entry.session.status !== "running" || entry.disposed) return;
           if (entry.pendingInputOverflow) return;
@@ -498,11 +2553,12 @@
     }
     function shouldStreamTab(tab) {
       return Boolean(
-        tab && !tab.disposed && !remoteMode && tab.session.status === "running" && isPageVisible && isWindowVisible() && activeSessionId === tab.id
+        tab && !tab.disposed && !remoteMode && tab.session.status === "running" && isPageVisible && isWindowVisible() && isSessionInGrid(tab.id)
       );
     }
     function showReconnectBanner(tab) {
-      if (!statusBannerEl || activeSessionId !== tab.id || !isPageVisible) return;
+      if (!statusBannerEl || !isPageVisible) return;
+      if (activeSessionId !== tab.id && !isTabDisplayed(tab.id)) return;
       window.clearTimeout(bannerTimer);
       statusBannerEl.replaceChildren();
       statusBannerEl.hidden = false;
@@ -617,7 +2673,7 @@
             }
           }, 4e3);
           flushPendingInput(tab);
-          if (isPageVisible && activeSessionId === tab.id) {
+          if (isPageVisible && isTabDisplayed(tab.id)) {
             fitTab(tab, true, true);
           }
         });
@@ -627,12 +2683,20 @@
             const bytes = new Uint8Array(event.data);
             if (bytes.length > 0) {
               tab.outputBytes += bytes.length;
-              if (isPageVisible && isWindowVisible() && activeSessionId === tab.id) {
+              scheduleOutputSettleSync();
+              if (isPageVisible && isWindowVisible() && isSessionInGrid(tab.id)) {
                 tab.term?.write(bytes);
+                if (!isTabDisplayed(tab.id) && !tab.unread) {
+                  tab.unread = true;
+                  renderTabBar();
+                  renderSlotHeaders();
+                  emitBadgeUpdate();
+                }
               } else {
                 if (!tab.unread) {
                   tab.unread = true;
                   renderTabBar();
+                  renderSlotHeaders();
                   emitBadgeUpdate();
                 }
                 suspendTabWs(tab);
@@ -654,21 +2718,27 @@
             } else if (msg?.type === "ready" && msg.session) {
               tab.session = { ...tab.session, ...msg.session };
               renderTabBar();
+              renderSlotHeaders();
               if (activeSessionId === tab.id) {
                 renderInfoBar();
-                if (isPageVisible) {
-                  fitTab(tab, true, true);
-                  requestAnimationFrame(() => fitTab(tab, true));
-                }
+              }
+              if (isPageVisible && isTabDisplayed(tab.id)) {
+                fitTab(tab, true, true);
+                requestAnimationFrame(() => fitTab(tab, true));
               }
             } else if (msg?.type === "exit") {
               tab.session.status = "exited";
+              tab.session.agent_state = "exited";
               tab.session.exit_code = msg.code ?? null;
+              prevAgentStates.set(tab.id, "exited");
               writeExitNotice(tab, msg.code ?? null);
               renderTabBar();
+              renderSlotHeaders();
+              emitBadgeUpdate();
               if (activeSessionId === tab.id) renderInfoBar();
+              if (jumpPaletteOpen) renderJumpPaletteList(false);
             } else if (msg?.type === "error" && msg.message) {
-              if (tab.disposed || activeSessionId !== tab.id) return;
+              if (tab.disposed || !isTabDisplayed(tab.id) && activeSessionId !== tab.id) return;
               const text = String(msg.message).trim();
               if (!text) return;
               if (tab.session.status === "exited" && text === "终端会话已关闭") return;
@@ -686,7 +2756,7 @@
       } catch (err) {
         const errInfo = asApiError(err);
         if (!tab.disposed && !tab.suspended && errInfo.status !== 404 && errInfo.status !== 403) {
-          if (!remoteMode && activeSessionId === tab.id) {
+          if (!remoteMode && (activeSessionId === tab.id || isTabDisplayed(tab.id))) {
             setBanner("终端连接失败，正在重试：" + errorMessage(err), "error");
           }
           scheduleReconnect(tab);
@@ -714,6 +2784,870 @@
       }
       tab.paneEl?.remove();
       tabs.delete(id);
+      prevAgentStates.delete(id);
+      if (attentionToastSessionId === id) {
+        hideAttentionToast();
+      }
+    }
+    function parkAllPanes() {
+      for (const tab of tabs.values()) {
+        if (tab.paneEl.parentElement !== parkingEl) {
+          parkingEl.append(tab.paneEl);
+        }
+        tab.paneEl.hidden = true;
+      }
+      for (const node of slotNodes) {
+        node.mountedSessionId = null;
+      }
+    }
+    function clearGridNodes() {
+      parkAllPanes();
+      stageEl.replaceChildren();
+      slotNodes = [];
+      splitterNodes = [];
+      builtGridCols = 0;
+      builtGridRows = 0;
+    }
+    function applyGridTrackTemplates() {
+      const def = currentPresetDef();
+      if (def.cols * def.rows <= 1) {
+        stageEl.style.removeProperty("grid-template-columns");
+        stageEl.style.removeProperty("grid-template-rows");
+        return;
+      }
+      if (zoomedSlotIndex !== null) {
+        stageEl.style.gridTemplateColumns = "minmax(0, 1fr)";
+        stageEl.style.gridTemplateRows = "minmax(0, 1fr)";
+        return;
+      }
+      const colTracks = [];
+      for (let c = 0; c < def.cols; c++) {
+        const w = colWeights[c] ?? 1 / def.cols;
+        colTracks.push(`minmax(0, ${(w * 100).toFixed(4)}fr)`);
+        if (c < def.cols - 1) colTracks.push("1px");
+      }
+      const rowTracks = [];
+      for (let r = 0; r < def.rows; r++) {
+        const h = rowWeights[r] ?? 1 / def.rows;
+        rowTracks.push(`minmax(0, ${(h * 100).toFixed(4)}fr)`);
+        if (r < def.rows - 1) rowTracks.push("1px");
+      }
+      stageEl.style.gridTemplateColumns = colTracks.join(" ");
+      stageEl.style.gridTemplateRows = rowTracks.join(" ");
+    }
+    function resetWeightsToEqual() {
+      const def = currentPresetDef();
+      colWeights = equalWeights(def.cols);
+      rowWeights = equalWeights(def.rows);
+      persistLayout();
+      applyGridTrackTemplates();
+      renderLayoutMenuState();
+      if (isPageVisible) {
+        requestAnimationFrame(() => fitVisibleTabs(true, true));
+      }
+    }
+    function attachSplitterEvents(splitter) {
+      splitter.el.addEventListener("dblclick", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        resetWeightsToEqual();
+      });
+      splitter.el.addEventListener("pointerdown", (ev) => {
+        if (ev.button !== 0 || zoomedSlotIndex !== null) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        const def = currentPresetDef();
+        const stageRect = stageEl.getBoundingClientRect();
+        const availW = Math.max(1, stageRect.width - Math.max(0, def.cols - 1));
+        const availH = Math.max(1, stageRect.height - Math.max(0, def.rows - 1));
+        const startX = ev.clientX;
+        const startY = ev.clientY;
+        const startCols = [...colWeights];
+        const startRows = [...rowWeights];
+        const pointerId = ev.pointerId;
+        try {
+          splitter.el.setPointerCapture(pointerId);
+        } catch {
+        }
+        stageEl.dataset.resizing = "true";
+        splitter.el.dataset.dragging = "true";
+        document.documentElement.dataset.termResizing = splitter.kind;
+        const onPointerMove = (moveEv) => {
+          let changed = false;
+          if (splitter.kind === "col" || splitter.kind === "corner") {
+            const idx = splitter.colIndex;
+            if (idx >= 0 && idx + 1 < startCols.length) {
+              const pairSum = startCols[idx] + startCols[idx + 1];
+              const minPxFrac = MIN_PANE_WIDTH_PX / availW;
+              const minAllowed = Math.min(pairSum * 0.45, Math.max(MIN_COL_WEIGHT, minPxFrac));
+              const deltaFrac = (moveEv.clientX - startX) / availW;
+              const nextA = clampNumber(startCols[idx] + deltaFrac, minAllowed, pairSum - minAllowed);
+              const nextB = pairSum - nextA;
+              colWeights[idx] = nextA;
+              colWeights[idx + 1] = nextB;
+              changed = true;
+            }
+          }
+          if (splitter.kind === "row" || splitter.kind === "corner") {
+            const idx = splitter.rowIndex;
+            if (idx >= 0 && idx + 1 < startRows.length) {
+              const pairSum = startRows[idx] + startRows[idx + 1];
+              const minPxFrac = MIN_PANE_HEIGHT_PX / availH;
+              const minAllowed = Math.min(pairSum * 0.45, Math.max(MIN_ROW_WEIGHT, minPxFrac));
+              const deltaFrac = (moveEv.clientY - startY) / availH;
+              const nextA = clampNumber(startRows[idx] + deltaFrac, minAllowed, pairSum - minAllowed);
+              const nextB = pairSum - nextA;
+              rowWeights[idx] = nextA;
+              rowWeights[idx + 1] = nextB;
+              changed = true;
+            }
+          }
+          if (changed) {
+            applyGridTrackTemplates();
+            scheduleDragFit();
+          }
+        };
+        const finishDrag = () => {
+          window.removeEventListener("pointermove", onPointerMove);
+          window.removeEventListener("pointerup", finishDrag);
+          window.removeEventListener("pointercancel", finishDrag);
+          try {
+            if (splitter.el.hasPointerCapture?.(pointerId)) {
+              splitter.el.releasePointerCapture(pointerId);
+            }
+          } catch {
+          }
+          delete stageEl.dataset.resizing;
+          delete splitter.el.dataset.dragging;
+          delete document.documentElement.dataset.termResizing;
+          persistLayout();
+          renderLayoutMenuState();
+          fitVisibleTabs(true, true);
+          requestAnimationFrame(() => fitVisibleTabs(true, true));
+        };
+        window.addEventListener("pointermove", onPointerMove);
+        window.addEventListener("pointerup", finishDrag);
+        window.addEventListener("pointercancel", finishDrag);
+      });
+    }
+    function createSlotNode(index, col, row) {
+      const slotEl = document.createElement("div");
+      slotEl.className = "term-slot";
+      slotEl.dataset.slotIndex = String(index);
+      slotEl.dataset.focused = "false";
+      slotEl.dataset.empty = "true";
+      const headEl = document.createElement("div");
+      headEl.className = "term-slot-head";
+      headEl.draggable = true;
+      const metaEl = document.createElement("div");
+      metaEl.className = "term-slot-meta";
+      const dotEl = document.createElement("span");
+      dotEl.className = "term-slot-dot";
+      dotEl.setAttribute("aria-hidden", "true");
+      const titleEl = document.createElement("span");
+      titleEl.className = "term-slot-title";
+      const statePillEl = document.createElement("span");
+      statePillEl.className = "term-state-pill term-slot-state";
+      statePillEl.hidden = true;
+      const proxyEl = document.createElement("span");
+      proxyEl.className = "term-slot-proxy";
+      proxyEl.hidden = true;
+      metaEl.append(dotEl, titleEl, statePillEl, proxyEl);
+      const actionsEl = document.createElement("div");
+      actionsEl.className = "term-slot-actions";
+      const zoomBtn = document.createElement("button");
+      zoomBtn.type = "button";
+      zoomBtn.className = "quiet-button term-slot-btn";
+      zoomBtn.dataset.slotAction = "zoom";
+      zoomBtn.setAttribute("aria-pressed", "false");
+      zoomBtn.title = "全屏此终端 (⌘⇧↩)";
+      zoomBtn.setAttribute("aria-label", "全屏此终端");
+      zoomBtn.innerHTML = SLOT_ICONS.expand;
+      const restartBtnSlot = document.createElement("button");
+      restartBtnSlot.type = "button";
+      restartBtnSlot.className = "quiet-button term-slot-btn";
+      restartBtnSlot.dataset.slotAction = "restart";
+      restartBtnSlot.title = "重启会话";
+      restartBtnSlot.setAttribute("aria-label", "重启会话");
+      restartBtnSlot.innerHTML = SLOT_ICONS.restart;
+      const clearBtnSlot = document.createElement("button");
+      clearBtnSlot.type = "button";
+      clearBtnSlot.className = "quiet-button term-slot-btn";
+      clearBtnSlot.dataset.slotAction = "clear";
+      clearBtnSlot.title = "清屏";
+      clearBtnSlot.setAttribute("aria-label", "清屏");
+      clearBtnSlot.innerHTML = SLOT_ICONS.clear;
+      const closeBtnSlot = document.createElement("button");
+      closeBtnSlot.type = "button";
+      closeBtnSlot.className = "quiet-button term-slot-btn term-slot-btn-close";
+      closeBtnSlot.dataset.slotAction = "close";
+      closeBtnSlot.title = "关闭会话 (⌘W)";
+      closeBtnSlot.setAttribute("aria-label", "关闭会话");
+      closeBtnSlot.innerHTML = SLOT_ICONS.close;
+      actionsEl.append(zoomBtn, restartBtnSlot, clearBtnSlot, closeBtnSlot);
+      headEl.append(metaEl, actionsEl);
+      const bodyEl = document.createElement("div");
+      bodyEl.className = "term-slot-body";
+      const emptySlotEl = document.createElement("div");
+      emptySlotEl.className = "term-slot-empty";
+      const emptyHint = document.createElement("p");
+      emptyHint.className = "term-slot-empty-label";
+      emptyHint.textContent = "空闲窗格";
+      const emptyActions = document.createElement("div");
+      emptyActions.className = "term-slot-empty-actions";
+      const emptyNewBtn = document.createElement("button");
+      emptyNewBtn.type = "button";
+      emptyNewBtn.className = "quiet-button term-slot-empty-btn";
+      emptyNewBtn.dataset.slotEmptyAction = "new-shell";
+      emptyNewBtn.innerHTML = `${SLOT_ICONS.plus}<span>新建终端</span>`;
+      const emptyLauncherBtnSlot = document.createElement("button");
+      emptyLauncherBtnSlot.type = "button";
+      emptyLauncherBtnSlot.className = "quiet-button term-slot-empty-btn";
+      emptyLauncherBtnSlot.dataset.slotEmptyAction = "launcher";
+      emptyLauncherBtnSlot.innerHTML = `${SLOT_ICONS.play}<span>启动工具</span>`;
+      emptyActions.append(emptyNewBtn, emptyLauncherBtnSlot);
+      const emptyAttachWrapEl = document.createElement("div");
+      emptyAttachWrapEl.className = "term-slot-attach-list";
+      emptyAttachWrapEl.hidden = true;
+      emptySlotEl.append(emptyHint, emptyActions, emptyAttachWrapEl);
+      bodyEl.append(emptySlotEl);
+      slotEl.append(headEl, bodyEl);
+      slotEl.addEventListener("pointerdown", (ev) => {
+        const target = ev.target instanceof Element ? ev.target : null;
+        const isInteractive = Boolean(target?.closest('button, a, input, select, textarea, [role="button"]'));
+        focusSlot(index, !isInteractive);
+        const sid = slotSessionIds[index];
+        if (!isInteractive && sid) {
+          acknowledgeSession(sid);
+        }
+      });
+      headEl.addEventListener("dblclick", (ev) => {
+        if (ev.target instanceof Element && ev.target.closest("button, a, input, select")) {
+          return;
+        }
+        ev.preventDefault();
+        toggleZoomForSlot(index);
+      });
+      zoomBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        toggleZoomForSlot(index);
+      });
+      restartBtnSlot.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const sid = slotSessionIds[index];
+        if (sid) void restartSession(sid, restartBtnSlot);
+      });
+      clearBtnSlot.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const sid = slotSessionIds[index];
+        if (!sid) return;
+        focusSlot(index, true);
+        const tab = tabs.get(sid);
+        tab?.term?.clear();
+        tab?.term?.focus();
+      });
+      closeBtnSlot.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const sid = slotSessionIds[index];
+        if (sid) void closeSession(sid);
+      });
+      emptyNewBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        focusSlot(index, false);
+        void createShellSession(index);
+      });
+      emptyLauncherBtnSlot.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        focusSlot(index, false);
+        openQuickLaunch(index, emptyLauncherBtnSlot);
+      });
+      headEl.addEventListener("dragstart", (ev) => {
+        if (ev.target instanceof Element && ev.target.closest("button, a, input, select")) {
+          ev.preventDefault();
+          return;
+        }
+        draggingSlotIndex = index;
+        slotEl.dataset.dragging = "true";
+        if (ev.dataTransfer) {
+          ev.dataTransfer.effectAllowed = "move";
+          try {
+            ev.dataTransfer.setData(TERM_SLOT_DRAG_MIME, String(index));
+          } catch {
+          }
+        }
+      });
+      headEl.addEventListener("dragend", () => {
+        draggingSlotIndex = null;
+        for (const node of slotNodes) {
+          delete node.slotEl.dataset.dragging;
+          delete node.slotEl.dataset.dragOver;
+        }
+      });
+      slotEl.addEventListener("dragover", (ev) => {
+        const types = Array.from(ev.dataTransfer?.types || []);
+        const isSlotDrag = draggingSlotIndex !== null || types.includes(TERM_SLOT_DRAG_MIME);
+        if (!isSlotDrag || draggingSlotIndex === index) return;
+        ev.preventDefault();
+        if (ev.dataTransfer) ev.dataTransfer.dropEffect = "move";
+        slotEl.dataset.dragOver = "true";
+      });
+      slotEl.addEventListener("dragleave", (ev) => {
+        if (!slotEl.contains(ev.relatedTarget)) {
+          delete slotEl.dataset.dragOver;
+        }
+      });
+      slotEl.addEventListener("drop", (ev) => {
+        const dt = ev.dataTransfer;
+        const types = Array.from(dt?.types || []);
+        const hasSlotMime = types.includes(TERM_SLOT_DRAG_MIME);
+        if (draggingSlotIndex === null && !hasSlotMime) {
+          return;
+        }
+        ev.preventDefault();
+        let sourceIdx = draggingSlotIndex;
+        if (sourceIdx === null && dt) {
+          const raw = dt.getData(TERM_SLOT_DRAG_MIME).trim();
+          if (/^\d+$/.test(raw)) {
+            sourceIdx = Number.parseInt(raw, 10);
+          }
+        }
+        draggingSlotIndex = null;
+        for (const node of slotNodes) {
+          delete node.slotEl.dataset.dragging;
+          delete node.slotEl.dataset.dragOver;
+        }
+        if (sourceIdx !== null && sourceIdx !== index && sourceIdx >= 0 && sourceIdx < slotSessionIds.length) {
+          swapSlots(sourceIdx, index);
+        }
+      });
+      return {
+        index,
+        col,
+        row,
+        slotEl,
+        headEl,
+        metaEl,
+        dotEl,
+        titleEl,
+        statePillEl,
+        proxyEl,
+        zoomBtn,
+        restartBtn: restartBtnSlot,
+        clearBtn: clearBtnSlot,
+        closeBtn: closeBtnSlot,
+        bodyEl,
+        emptyEl: emptySlotEl,
+        emptyNewBtn,
+        emptyLauncherBtn: emptyLauncherBtnSlot,
+        emptyAttachWrapEl,
+        mountedSessionId: null
+      };
+    }
+    function ensureGridSkeleton() {
+      const def = currentPresetDef();
+      if (def.cols * def.rows <= 1) {
+        if (builtGridCols > 0 || builtGridRows > 0) {
+          clearGridNodes();
+        }
+        return;
+      }
+      if (builtGridCols === def.cols && builtGridRows === def.rows && slotNodes.length === def.cols * def.rows) {
+        return;
+      }
+      clearGridNodes();
+      builtGridCols = def.cols;
+      builtGridRows = def.rows;
+      const frag = document.createDocumentFragment();
+      for (let r = 0; r < def.rows; r++) {
+        for (let c = 0; c < def.cols; c++) {
+          const idx = r * def.cols + c;
+          const node = createSlotNode(idx, c, r);
+          slotNodes.push(node);
+          frag.append(node.slotEl);
+        }
+      }
+      for (let c = 0; c < def.cols - 1; c++) {
+        const el = document.createElement("div");
+        el.className = "term-splitter term-splitter-col";
+        el.setAttribute("role", "separator");
+        el.setAttribute("aria-orientation", "vertical");
+        el.setAttribute("aria-label", "拖动调整左右窗格宽度，双击重置比例");
+        el.title = "拖动调整宽度，双击重置比例";
+        el.dataset.splitterKind = "col";
+        el.dataset.splitterIndex = String(c);
+        el.style.gridColumn = String(c * 2 + 2);
+        el.style.gridRow = `1 / ${def.rows * 2}`;
+        const sNode = { kind: "col", colIndex: c, rowIndex: -1, el };
+        attachSplitterEvents(sNode);
+        splitterNodes.push(sNode);
+        frag.append(el);
+      }
+      for (let r = 0; r < def.rows - 1; r++) {
+        const el = document.createElement("div");
+        el.className = "term-splitter term-splitter-row";
+        el.setAttribute("role", "separator");
+        el.setAttribute("aria-orientation", "horizontal");
+        el.setAttribute("aria-label", "拖动调整上下窗格高度，双击重置比例");
+        el.title = "拖动调整高度，双击重置比例";
+        el.dataset.splitterKind = "row";
+        el.dataset.splitterIndex = String(r);
+        el.style.gridColumn = `1 / ${def.cols * 2}`;
+        el.style.gridRow = String(r * 2 + 2);
+        const sNode = { kind: "row", colIndex: -1, rowIndex: r, el };
+        attachSplitterEvents(sNode);
+        splitterNodes.push(sNode);
+        frag.append(el);
+      }
+      for (let r = 0; r < def.rows - 1; r++) {
+        for (let c = 0; c < def.cols - 1; c++) {
+          const el = document.createElement("div");
+          el.className = "term-splitter term-splitter-corner";
+          el.setAttribute("role", "separator");
+          el.setAttribute("aria-label", "拖动同时调整行列比例，双击重置比例");
+          el.title = "拖动调整行列比例，双击重置比例";
+          el.dataset.splitterKind = "corner";
+          el.dataset.splitterCol = String(c);
+          el.dataset.splitterRow = String(r);
+          el.style.gridColumn = String(c * 2 + 2);
+          el.style.gridRow = String(r * 2 + 2);
+          const sNode = { kind: "corner", colIndex: c, rowIndex: r, el };
+          attachSplitterEvents(sNode);
+          splitterNodes.push(sNode);
+          frag.append(el);
+        }
+      }
+      stageEl.append(frag);
+    }
+    function renderSlotHeaders() {
+      if (!isMultiPane()) return;
+      const unassigned = unassignedSessionIds();
+      for (const node of slotNodes) {
+        const sid = slotSessionIds[node.index] ?? null;
+        const tab = sid ? tabs.get(sid) : null;
+        const isFocused = node.index === focusedSlotIndex;
+        const isZoomed = zoomedSlotIndex === node.index;
+        node.slotEl.dataset.focused = String(isFocused);
+        node.slotEl.dataset.empty = String(!tab);
+        node.slotEl.dataset.zoomedSlot = String(isZoomed);
+        node.zoomBtn.setAttribute("aria-pressed", String(isZoomed));
+        node.zoomBtn.title = isZoomed ? "还原分屏 (⌘⇧↩)" : "全屏此终端 (⌘⇧↩)";
+        node.zoomBtn.setAttribute("aria-label", isZoomed ? "还原分屏" : "全屏此终端");
+        const desiredZoomIcon = isZoomed ? SLOT_ICONS.restore : SLOT_ICONS.expand;
+        if (node.zoomBtn.dataset.iconState !== (isZoomed ? "restore" : "expand")) {
+          node.zoomBtn.dataset.iconState = isZoomed ? "restore" : "expand";
+          node.zoomBtn.innerHTML = desiredZoomIcon;
+        }
+        if (tab) {
+          const s = tab.session;
+          const agentState = effectiveAgentState(s);
+          const isExited = agentState === "exited";
+          const statusAttr = isExited ? "exited" : tab.unread ? "unread" : "running";
+          node.slotEl.dataset.status = statusAttr;
+          node.slotEl.dataset.agentState = agentState;
+          node.headEl.dataset.agentState = agentState;
+          node.dotEl.title = agentStateLabel(agentState);
+          const toolName = toolBadgeText(s.tool_kind);
+          const dirName = pathBasename(s.cwd);
+          const titleKey = `${toolName}\0${dirName}`;
+          if (node.titleEl.dataset.titleKey !== titleKey) {
+            node.titleEl.dataset.titleKey = titleKey;
+            const toolEl = document.createElement("span");
+            toolEl.className = "term-slot-tool";
+            toolEl.textContent = toolName;
+            if (dirName) {
+              const dirEl = document.createElement("span");
+              dirEl.className = "term-slot-dir";
+              dirEl.textContent = dirName;
+              node.titleEl.replaceChildren(toolEl, dirEl);
+            } else {
+              node.titleEl.replaceChildren(toolEl);
+            }
+          }
+          const pillText = agentStatePillText(agentState);
+          if (pillText) {
+            node.statePillEl.hidden = false;
+            node.statePillEl.dataset.agentState = agentState;
+            if (node.statePillEl.textContent !== pillText) {
+              node.statePillEl.textContent = pillText;
+            }
+            node.statePillEl.title = s.last_line ? `${agentStateLabel(agentState)}：${s.last_line}` : agentStateLabel(agentState);
+          } else {
+            node.statePillEl.hidden = true;
+            delete node.statePillEl.dataset.agentState;
+          }
+          const tooltipLines = [`${s.title || toolName} (${agentStateLabel(agentState)})`];
+          if (s.cwd) tooltipLines.push(s.cwd);
+          if (s.last_line) tooltipLines.push(s.last_line);
+          const tooltip = tooltipLines.join("\n");
+          if (node.metaEl.title !== tooltip) node.metaEl.title = tooltip;
+          const badge = formatProxyBadge(s, true);
+          node.proxyEl.hidden = false;
+          if (node.proxyEl.textContent !== badge.text) node.proxyEl.textContent = badge.text;
+          node.proxyEl.dataset.mode = badge.mode;
+          if (node.proxyEl.title !== badge.title) node.proxyEl.title = badge.title;
+          node.restartBtn.hidden = false;
+          node.clearBtn.hidden = false;
+          node.closeBtn.hidden = false;
+          node.emptyEl.hidden = true;
+        } else {
+          node.slotEl.dataset.status = "empty";
+          delete node.slotEl.dataset.agentState;
+          delete node.headEl.dataset.agentState;
+          node.dotEl.title = "";
+          node.statePillEl.hidden = true;
+          delete node.statePillEl.dataset.agentState;
+          if (node.titleEl.dataset.titleKey !== "__empty__") {
+            node.titleEl.dataset.titleKey = "__empty__";
+            const emptyTitleEl = document.createElement("span");
+            emptyTitleEl.className = "term-slot-dir";
+            emptyTitleEl.textContent = `窗格 ${node.index + 1}`;
+            node.titleEl.replaceChildren(emptyTitleEl);
+          }
+          node.metaEl.title = `窗格 ${node.index + 1}`;
+          node.proxyEl.hidden = true;
+          node.restartBtn.hidden = true;
+          node.clearBtn.hidden = true;
+          node.closeBtn.hidden = true;
+          node.emptyEl.hidden = false;
+          node.emptyNewBtn.disabled = remoteMode || creatingShell;
+          node.emptyLauncherBtn.disabled = remoteMode;
+          renderEmptySlotAttachOptions(node, unassigned);
+        }
+      }
+    }
+    function renderEmptySlotAttachOptions(node, unassigned) {
+      if (unassigned.length === 0) {
+        node.emptyAttachWrapEl.hidden = true;
+        node.emptyAttachWrapEl.dataset.sig = "";
+        node.emptyAttachWrapEl.replaceChildren();
+        return;
+      }
+      const sig = unassigned.map((id) => {
+        const t = tabs.get(id);
+        return `${id}:${t?.session.tool_kind || ""}:${t?.session.cwd || ""}`;
+      }).join("|");
+      if (node.emptyAttachWrapEl.dataset.sig === sig && !node.emptyAttachWrapEl.hidden) {
+        return;
+      }
+      node.emptyAttachWrapEl.dataset.sig = sig;
+      node.emptyAttachWrapEl.hidden = false;
+      const frag = document.createDocumentFragment();
+      const quickIds = unassigned.slice(0, 3);
+      for (const sid of quickIds) {
+        const t = tabs.get(sid);
+        if (!t) continue;
+        const pill = document.createElement("button");
+        pill.type = "button";
+        pill.className = "quiet-button term-slot-attach-pill";
+        pill.dataset.slotAttachSession = sid;
+        pill.title = t.session.cwd || toolBadgeText(t.session.tool_kind);
+        const toolSpan = document.createElement("span");
+        toolSpan.className = "term-slot-attach-tool";
+        toolSpan.textContent = toolBadgeText(t.session.tool_kind);
+        const dirSpan = document.createElement("span");
+        dirSpan.className = "term-slot-attach-dir";
+        dirSpan.textContent = pathBasename(t.session.cwd);
+        pill.append(toolSpan, dirSpan);
+        pill.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          assignSessionToSlot(node.index, sid, true);
+        });
+        frag.append(pill);
+      }
+      if (unassigned.length > 3) {
+        const select = document.createElement("select");
+        select.className = "term-slot-attach-select";
+        select.setAttribute("aria-label", "选择已有会话放入此窗格");
+        const placeholder = document.createElement("option");
+        placeholder.value = "";
+        placeholder.textContent = `更多会话 (${unassigned.length})`;
+        select.append(placeholder);
+        for (const sid of unassigned) {
+          const t = tabs.get(sid);
+          if (!t) continue;
+          const opt = document.createElement("option");
+          opt.value = sid;
+          opt.textContent = `${toolBadgeText(t.session.tool_kind)} ${pathBasename(t.session.cwd)}`;
+          select.append(opt);
+        }
+        select.addEventListener("change", () => {
+          const picked = select.value;
+          select.value = "";
+          if (picked && tabs.has(picked)) {
+            assignSessionToSlot(node.index, picked, true);
+          }
+        });
+        frag.append(select);
+      }
+      node.emptyAttachWrapEl.replaceChildren(frag);
+    }
+    function reconcileStageLayout() {
+      const multi = isMultiPane();
+      const hasSessions = sessionsOrder.length > 0;
+      stageEl.dataset.layout = layoutPreset;
+      stageEl.dataset.multipane = String(multi);
+      stageEl.dataset.zoomed = String(multi && zoomedSlotIndex !== null);
+      if (zoomRestoreBtn) {
+        zoomRestoreBtn.hidden = !(hasSessions && multi && zoomedSlotIndex !== null);
+      }
+      if (!multi) {
+        ensureGridSkeleton();
+        applyGridTrackTemplates();
+        const singleId = slotSessionIds[0] && tabs.has(slotSessionIds[0]) ? slotSessionIds[0] : null;
+        for (const [sid, tab] of tabs.entries()) {
+          if (sid === singleId) {
+            if (tab.paneEl.parentElement !== stageEl) {
+              stageEl.append(tab.paneEl);
+            }
+            tab.paneEl.hidden = false;
+          } else {
+            if (tab.paneEl.parentElement !== parkingEl) {
+              parkingEl.append(tab.paneEl);
+            }
+            tab.paneEl.hidden = true;
+          }
+        }
+        return;
+      }
+      ensureGridSkeleton();
+      applyGridTrackTemplates();
+      const desiredBySlot = /* @__PURE__ */ new Map();
+      const assignedSet = /* @__PURE__ */ new Set();
+      for (let i = 0; i < slotNodes.length; i++) {
+        const rawId = slotSessionIds[i] ?? null;
+        const validId = rawId && tabs.has(rawId) && !assignedSet.has(rawId) ? rawId : null;
+        slotSessionIds[i] = validId;
+        if (validId) assignedSet.add(validId);
+        desiredBySlot.set(i, validId);
+      }
+      for (const [sid, tab] of tabs.entries()) {
+        if (!assignedSet.has(sid)) {
+          if (tab.paneEl.parentElement !== parkingEl) {
+            parkingEl.append(tab.paneEl);
+          }
+          tab.paneEl.hidden = true;
+        }
+      }
+      for (const node of slotNodes) {
+        const targetId = desiredBySlot.get(node.index) ?? null;
+        const isZoomedOut = zoomedSlotIndex !== null && zoomedSlotIndex !== node.index;
+        node.slotEl.hidden = isZoomedOut;
+        if (zoomedSlotIndex !== null && zoomedSlotIndex === node.index) {
+          node.slotEl.style.gridColumn = "1";
+          node.slotEl.style.gridRow = "1";
+        } else {
+          node.slotEl.style.gridColumn = String(node.col * 2 + 1);
+          node.slotEl.style.gridRow = String(node.row * 2 + 1);
+        }
+        if (targetId) {
+          const tab = tabs.get(targetId);
+          if (tab) {
+            if (tab.paneEl.parentElement !== node.bodyEl) {
+              node.bodyEl.append(tab.paneEl);
+            }
+            tab.paneEl.hidden = false;
+            node.mountedSessionId = targetId;
+          }
+        } else {
+          node.mountedSessionId = null;
+        }
+      }
+      for (const sNode of splitterNodes) {
+        sNode.el.hidden = zoomedSlotIndex !== null;
+      }
+      renderSlotHeaders();
+    }
+    function syncActiveFromFocusedSlot() {
+      const count = slotCount();
+      focusedSlotIndex = clampNumber(focusedSlotIndex, 0, Math.max(0, count - 1));
+      if (zoomedSlotIndex !== null && (zoomedSlotIndex < 0 || zoomedSlotIndex >= count || !isMultiPane())) {
+        zoomedSlotIndex = null;
+      }
+      const focusedSid = slotSessionIds[focusedSlotIndex] ?? null;
+      activeSessionId = focusedSid && tabs.has(focusedSid) ? focusedSid : null;
+      const activeCwd = activeSessionId ? tabs.get(activeSessionId)?.session.cwd ?? null : null;
+      previewController?.onFocusedSessionChanged(activeCwd);
+    }
+    function focusSlot(slotIdx, focusTerm = true) {
+      const count = slotCount();
+      if (slotIdx < 0 || slotIdx >= count) return;
+      focusedSlotIndex = slotIdx;
+      const sid = slotSessionIds[slotIdx] ?? null;
+      activeSessionId = sid && tabs.has(sid) ? sid : null;
+      if (activeSessionId) {
+        const tab = tabs.get(activeSessionId);
+        if (tab && isPageVisible && tab.unread) {
+          tab.unread = false;
+        }
+      }
+      renderSlotHeaders();
+      renderTabBar();
+      renderInfoBar();
+      scrollActiveTabIntoView();
+      emitBadgeUpdate();
+      const focusedCwd = activeSessionId ? tabs.get(activeSessionId)?.session.cwd ?? null : null;
+      previewController?.onFocusedSessionChanged(focusedCwd);
+      if (focusTerm && activeSessionId && isPageVisible) {
+        const tab = tabs.get(activeSessionId);
+        if (tab) {
+          if (!document.hasFocus()) window.focus();
+          tab.term?.focus();
+        }
+      }
+    }
+    function assignSessionToSlot(slotIdx, sessionId, focusTerm = true) {
+      if (!tabs.has(sessionId)) return;
+      const count = slotCount();
+      const target = clampNumber(slotIdx, 0, Math.max(0, count - 1));
+      for (let i = 0; i < slotSessionIds.length; i++) {
+        if (i !== target && slotSessionIds[i] === sessionId) {
+          slotSessionIds[i] = null;
+        }
+      }
+      slotSessionIds[target] = sessionId;
+      focusedSlotIndex = target;
+      if (zoomedSlotIndex !== null) {
+        zoomedSlotIndex = target;
+      }
+      syncActiveFromFocusedSlot();
+      commitLayoutAndRefresh(focusTerm, true);
+    }
+    function swapSlots(indexA, indexB) {
+      if (indexA === indexB) return;
+      if (indexA < 0 || indexB < 0 || indexA >= slotSessionIds.length || indexB >= slotSessionIds.length) {
+        return;
+      }
+      const temp = slotSessionIds[indexA];
+      slotSessionIds[indexA] = slotSessionIds[indexB];
+      slotSessionIds[indexB] = temp;
+      if (focusedSlotIndex === indexA) focusedSlotIndex = indexB;
+      else if (focusedSlotIndex === indexB) focusedSlotIndex = indexA;
+      if (zoomedSlotIndex === indexA) zoomedSlotIndex = indexB;
+      else if (zoomedSlotIndex === indexB) zoomedSlotIndex = indexA;
+      syncActiveFromFocusedSlot();
+      commitLayoutAndRefresh(true, true);
+    }
+    function setZoomedSlot(slotIdx) {
+      if (!isMultiPane()) {
+        zoomedSlotIndex = null;
+        return;
+      }
+      if (slotIdx === null) {
+        zoomedSlotIndex = null;
+      } else {
+        const clamped = clampNumber(slotIdx, 0, Math.max(0, slotCount() - 1));
+        zoomedSlotIndex = clamped;
+        focusedSlotIndex = clamped;
+      }
+      syncActiveFromFocusedSlot();
+      commitLayoutAndRefresh(true, true);
+    }
+    function toggleZoomForSlot(slotIdx) {
+      if (!isMultiPane()) return;
+      if (zoomedSlotIndex === slotIdx) {
+        setZoomedSlot(null);
+      } else {
+        setZoomedSlot(slotIdx);
+      }
+    }
+    function switchLayoutPreset(nextPreset) {
+      if (nextPreset === layoutPreset) {
+        closeLayoutMenu(false);
+        return;
+      }
+      const prevSlots = [...slotSessionIds];
+      const prevFocusedSession = slotSessionIds[focusedSlotIndex] ?? activeSessionId;
+      const nextDef = LAYOUT_PRESET_MAP[nextPreset];
+      const nextCount = nextDef.cols * nextDef.rows;
+      layoutPreset = nextPreset;
+      colWeights = equalWeights(nextDef.cols);
+      rowWeights = equalWeights(nextDef.rows);
+      zoomedSlotIndex = null;
+      pendingTargetSlotIndex = null;
+      const nextSlots = Array.from({ length: nextCount }, () => null);
+      if (nextCount === 1) {
+        const chosen = prevFocusedSession && tabs.has(prevFocusedSession) ? prevFocusedSession : prevSlots.find((sid) => sid && tabs.has(sid)) || sessionsOrder[0] || null;
+        nextSlots[0] = chosen;
+        focusedSlotIndex = 0;
+      } else if (nextCount >= prevSlots.length) {
+        const used = /* @__PURE__ */ new Set();
+        for (let i = 0; i < prevSlots.length; i++) {
+          const sid = prevSlots[i];
+          if (sid && tabs.has(sid) && !used.has(sid)) {
+            nextSlots[i] = sid;
+            used.add(sid);
+          }
+        }
+        const remaining = sessionsOrder.filter((sid) => tabs.has(sid) && !used.has(sid));
+        let remCursor = 0;
+        for (let i = prevSlots.length; i < nextCount && remCursor < remaining.length; i++) {
+          nextSlots[i] = remaining[remCursor++];
+        }
+        if (prevFocusedSession && nextSlots.includes(prevFocusedSession)) {
+          focusedSlotIndex = nextSlots.indexOf(prevFocusedSession);
+        } else {
+          focusedSlotIndex = clampNumber(focusedSlotIndex, 0, nextCount - 1);
+        }
+      } else {
+        const used = /* @__PURE__ */ new Set();
+        for (let i = 0; i < nextCount; i++) {
+          const sid = prevSlots[i];
+          if (sid && tabs.has(sid) && !used.has(sid)) {
+            nextSlots[i] = sid;
+            used.add(sid);
+          }
+        }
+        if (prevFocusedSession && tabs.has(prevFocusedSession) && !nextSlots.includes(prevFocusedSession)) {
+          const emptyIdx = nextSlots.indexOf(null);
+          const targetIdx = emptyIdx >= 0 ? emptyIdx : nextCount - 1;
+          nextSlots[targetIdx] = prevFocusedSession;
+          focusedSlotIndex = targetIdx;
+        } else if (prevFocusedSession && nextSlots.includes(prevFocusedSession)) {
+          focusedSlotIndex = nextSlots.indexOf(prevFocusedSession);
+        } else {
+          focusedSlotIndex = clampNumber(focusedSlotIndex, 0, nextCount - 1);
+        }
+      }
+      slotSessionIds = nextSlots;
+      syncActiveFromFocusedSlot();
+      persistLayout();
+      renderLayoutMenuState();
+      closeLayoutMenu(false);
+      commitLayoutAndRefresh(true, true);
+    }
+    function commitLayoutAndRefresh(focusTerm, forceResize = false) {
+      if (isPageVisible) {
+        for (const sid of displayedSessionIds()) {
+          const tab = tabs.get(sid);
+          if (tab?.unread) tab.unread = false;
+        }
+      }
+      reconcileStageLayout();
+      renderTabBar();
+      renderInfoBar();
+      renderEmptyState();
+      renderLayoutMenuState();
+      scrollActiveTabIntoView();
+      emitBadgeUpdate();
+      syncTabStreams();
+      const active = activeSessionId ? tabs.get(activeSessionId) : null;
+      if (active) {
+        if (active.disconnected && isPageVisible) {
+          showReconnectBanner(active);
+        } else if (!active.disconnected && !remoteMode && statusBannerEl?.dataset.tone === "error") {
+          setBanner("");
+        }
+      } else if (!remoteMode && statusBannerEl?.dataset.tone === "error" && displayedSessionIds().length === 0) {
+        setBanner("");
+      }
+      if (isPageVisible) {
+        requestAnimationFrame(() => {
+          scrollActiveTabIntoView();
+          fitVisibleTabs(forceResize, true);
+          if (focusTerm && active) active.term?.focus();
+          requestAnimationFrame(() => fitVisibleTabs(false, true));
+        });
+      }
     }
     function scrollActiveTabIntoView() {
       if (!activeSessionId || !tabListEl || !isPageVisible) return;
@@ -721,49 +3655,46 @@
       activeTabEl?.scrollIntoView?.({ inline: "nearest", block: "nearest" });
     }
     function selectSession(id, focusTerm = true) {
-      if (!id || !tabs.has(id)) {
-        activeSessionId = sessionsOrder[0] || null;
-      } else {
-        activeSessionId = id;
+      if (!isMultiPane()) {
+        const chosen = id && tabs.has(id) ? id : sessionsOrder[0] || null;
+        slotSessionIds = [chosen];
+        focusedSlotIndex = 0;
+        syncActiveFromFocusedSlot();
+        commitLayoutAndRefresh(focusTerm, false);
+        return;
       }
-      for (const [sid, tab] of tabs.entries()) {
-        const isActive = sid === activeSessionId;
-        tab.paneEl.hidden = !isActive;
-        if (isActive && isPageVisible && tab.unread) {
-          tab.unread = false;
+      if (id && tabs.has(id)) {
+        const existingIdx = slotSessionIds.indexOf(id);
+        if (existingIdx >= 0) {
+          focusedSlotIndex = existingIdx;
+          if (zoomedSlotIndex !== null && zoomedSlotIndex !== existingIdx) {
+            zoomedSlotIndex = existingIdx;
+          }
+        } else {
+          const targetIdx = zoomedSlotIndex !== null ? zoomedSlotIndex : clampNumber(focusedSlotIndex, 0, Math.max(0, slotCount() - 1));
+          slotSessionIds[targetIdx] = id;
+          focusedSlotIndex = targetIdx;
         }
+      } else if (sessionsOrder.length > 0 && slotSessionIds.every((s) => !s || !tabs.has(s))) {
+        for (let i = 0; i < slotSessionIds.length && i < sessionsOrder.length; i++) {
+          slotSessionIds[i] = sessionsOrder[i];
+        }
+        focusedSlotIndex = 0;
       }
-      renderTabBar();
-      renderInfoBar();
-      renderEmptyState();
-      scrollActiveTabIntoView();
-      emitBadgeUpdate();
-      const active = activeSessionId ? tabs.get(activeSessionId) : null;
-      syncTabStreams();
-      if (active) {
-        if (active.disconnected && isPageVisible) {
-          showReconnectBanner(active);
-        } else if (!active.disconnected && !remoteMode && statusBannerEl?.dataset.tone === "error") {
-          setBanner("");
-        }
-        if (isPageVisible) {
-          requestAnimationFrame(() => {
-            scrollActiveTabIntoView();
-            fitTab(active, true);
-            if (focusTerm) active.term?.focus();
-            requestAnimationFrame(() => fitTab(active, true));
-          });
-        }
-      } else if (!remoteMode && statusBannerEl?.dataset.tone === "error") {
-        setBanner("");
-      }
+      syncActiveFromFocusedSlot();
+      commitLayoutAndRefresh(focusTerm, false);
     }
     function renderEmptyState() {
       const hasSessions = sessionsOrder.length > 0;
       if (tabBarEl) tabBarEl.hidden = !hasSessions;
       if (emptyEl) emptyEl.hidden = hasSessions;
-      if (infoBarEl) infoBarEl.hidden = !hasSessions;
+      if (infoBarEl) infoBarEl.hidden = !hasSessions || isMultiPane();
+      if (workspaceBodyEl) workspaceBodyEl.hidden = !hasSessions;
       stageEl.hidden = !hasSessions;
+      if (!hasSessions) {
+        closeLayoutMenu(false);
+      }
+      previewController?.syncHasSessions(hasSessions);
       syncPolling();
     }
     function renderTabBar() {
@@ -782,18 +3713,29 @@
           existingById.delete(sid);
         }
       }
+      const multi = isMultiPane();
+      const visibleSet = /* @__PURE__ */ new Set();
+      if (multi) {
+        for (const sid of slotSessionIds) {
+          if (sid) visibleSet.add(sid);
+        }
+      }
       let prevNode = null;
       for (const id of sessionsOrder) {
         const tab = tabs.get(id);
         if (!tab) continue;
         const s = tab.session;
         const isActive = id === activeSessionId;
-        const isExited = s.status === "exited";
+        const isVisibleInGrid = multi && visibleSet.has(id);
+        const agentState = effectiveAgentState(s);
+        const isExited = agentState === "exited";
         const dirName = pathBasename(s.cwd);
         const toolName = toolBadgeText(s.tool_kind);
         const titleKey = dirName ? `${toolName}\0${dirName}` : toolName;
-        const tooltip = `${s.title || toolName}
-${s.cwd || ""}`;
+        const tooltipParts = [`${s.title || toolName} (${agentStateLabel(agentState)})`];
+        if (s.cwd) tooltipParts.push(s.cwd);
+        if (s.last_line) tooltipParts.push(s.last_line);
+        const tooltip = tooltipParts.join("\n");
         const statusAttr = isExited ? "exited" : tab.unread ? "unread" : "running";
         let item = existingById.get(id);
         if (!item) {
@@ -810,9 +3752,13 @@ ${s.cwd || ""}`;
           dot.setAttribute("aria-hidden", "true");
           const titleSpan2 = document.createElement("span");
           titleSpan2.className = "term-tab-title";
-          mainBtn2.append(dot, titleSpan2);
+          const tabStatePill2 = document.createElement("span");
+          tabStatePill2.className = "term-state-pill term-tab-state";
+          tabStatePill2.hidden = true;
+          mainBtn2.append(dot, titleSpan2, tabStatePill2);
           mainBtn2.addEventListener("click", () => {
             selectSession(id, true);
+            acknowledgeSession(id);
           });
           mainBtn2.addEventListener("keydown", (event) => {
             if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
@@ -828,6 +3774,7 @@ ${s.cwd || ""}`;
             const targetId = sessionsOrder[targetIdx];
             if (targetId) {
               selectSession(targetId, false);
+              acknowledgeSession(targetId);
               const nextBtn = tabListEl.querySelector(
                 `.term-tab[data-session-id="${CSS.escape(targetId)}"] .term-tab-main`
               );
@@ -846,10 +3793,29 @@ ${s.cwd || ""}`;
           item.append(mainBtn2, closeTabBtn2);
         }
         item.dataset.active = String(isActive);
+        item.dataset.visibleInGrid = String(isVisibleInGrid);
         item.dataset.status = statusAttr;
+        item.dataset.agentState = agentState;
         const mainBtn = item.querySelector(".term-tab-main");
+        const dotSpan = item.querySelector(".term-tab-dot");
         const titleSpan = item.querySelector(".term-tab-title");
+        const tabStatePill = item.querySelector(".term-tab-state");
         const closeTabBtn = item.querySelector(".term-tab-close");
+        if (dotSpan) {
+          dotSpan.title = agentStateLabel(agentState);
+        }
+        if (tabStatePill) {
+          const showTabPill = agentState === "blocked" || agentState === "done" || agentState === "exited";
+          if (showTabPill) {
+            const label = agentStateLabel(agentState);
+            tabStatePill.hidden = false;
+            tabStatePill.dataset.agentState = agentState;
+            if (tabStatePill.textContent !== label) tabStatePill.textContent = label;
+          } else {
+            tabStatePill.hidden = true;
+            delete tabStatePill.dataset.agentState;
+          }
+        }
         if (mainBtn) {
           mainBtn.setAttribute("aria-selected", String(isActive));
           mainBtn.tabIndex = isActive ? 0 : -1;
@@ -883,66 +3849,1326 @@ ${s.cwd || ""}`;
       }
     }
     function renderInfoBar() {
+      if (isMultiPane()) return;
       const tab = activeSessionId ? tabs.get(activeSessionId) : null;
       if (!tab) return;
       const s = tab.session;
+      const agentState = effectiveAgentState(s);
+      if (infoStatePillEl) {
+        const pillText = agentStatePillText(agentState);
+        if (pillText) {
+          infoStatePillEl.hidden = false;
+          infoStatePillEl.dataset.agentState = agentState;
+          infoStatePillEl.textContent = pillText;
+          infoStatePillEl.title = s.last_line ? `${agentStateLabel(agentState)}：${s.last_line}` : agentStateLabel(agentState);
+        } else {
+          infoStatePillEl.hidden = true;
+          delete infoStatePillEl.dataset.agentState;
+        }
+      }
       if (infoCwdEl) {
         infoCwdEl.textContent = s.cwd || "—";
         infoCwdEl.title = s.cwd || "";
       }
       if (infoProxyBadgeEl) {
-        if (s.proxy_enabled) {
-          const tier = String(s.proxy_tier || "").toLowerCase();
-          const region = s.proxy_region ? ` ${String(s.proxy_region).toUpperCase()}` : "";
-          const tierLabel = tier === "dedicated" ? "独享" : tier === "shared" ? "共享" : "";
-          infoProxyBadgeEl.textContent = `固定出口${region}${tierLabel ? " " + tierLabel : ""}`;
-          infoProxyBadgeEl.dataset.mode = "proxy";
-          infoProxyBadgeEl.title = tier === "dedicated" ? "终端代理已开启，AI 与研发白名单域名走独享专属固定出口，其余流量本机直连" : tier === "shared" ? "终端代理已开启，AI 与研发白名单域名走共享固定出口，其余流量本机直连" : "终端代理已开启，AI 与研发白名单域名走固定出口，其余流量本机直连";
-        } else {
-          infoProxyBadgeEl.textContent = "终端直连";
-          infoProxyBadgeEl.dataset.mode = "direct";
-          infoProxyBadgeEl.title = "仅 AI 模型请求经 ModelCat 走固定出口，其他命令直连本机网络";
+        const badge = formatProxyBadge(s, false);
+        infoProxyBadgeEl.textContent = badge.text;
+        infoProxyBadgeEl.dataset.mode = badge.mode;
+        infoProxyBadgeEl.title = badge.title;
+      }
+    }
+    function buildLayoutMenu() {
+      if (!layoutMenuEl) return;
+      layoutOptionButtons.clear();
+      const frag = document.createDocumentFragment();
+      for (const preset of LAYOUT_PRESETS) {
+        const item = document.createElement("button");
+        item.type = "button";
+        item.className = "term-layout-option";
+        item.setAttribute("role", "menuitemradio");
+        item.setAttribute("aria-checked", "false");
+        item.dataset.layoutPreset = preset.id;
+        item.innerHTML = `<span class="term-layout-option-icon" aria-hidden="true">${presetGridSvg(preset.cols, preset.rows)}</span><span class="term-layout-option-label">${preset.label}</span><span class="term-layout-option-dim">${preset.dimText}</span><span class="term-layout-option-check" aria-hidden="true">${SLOT_ICONS.check}</span>`;
+        item.addEventListener("click", () => {
+          switchLayoutPreset(preset.id);
+        });
+        layoutOptionButtons.set(preset.id, item);
+        frag.append(item);
+      }
+      const sep = document.createElement("div");
+      sep.className = "term-layout-menu-sep";
+      sep.setAttribute("role", "separator");
+      frag.append(sep);
+      const resetBtn = document.createElement("button");
+      resetBtn.type = "button";
+      resetBtn.id = "term-layout-reset";
+      resetBtn.className = "term-layout-option term-layout-reset";
+      resetBtn.setAttribute("role", "menuitem");
+      resetBtn.textContent = "重置比例";
+      resetBtn.disabled = true;
+      resetBtn.addEventListener("click", () => {
+        resetWeightsToEqual();
+        closeLayoutMenu(false);
+      });
+      layoutResetBtn = resetBtn;
+      frag.append(resetBtn);
+      layoutMenuEl.replaceChildren(frag);
+      renderLayoutMenuState();
+    }
+    function renderLayoutMenuState() {
+      const def = currentPresetDef();
+      if (layoutBtn) {
+        if (layoutBtn.dataset.preset !== def.id) {
+          layoutBtn.dataset.preset = def.id;
+          layoutBtn.innerHTML = presetGridSvg(def.cols, def.rows);
+        }
+        layoutBtn.dataset.active = String(def.cols * def.rows > 1);
+        layoutBtn.title = `分屏布局（当前：${def.label}）`;
+        layoutBtn.setAttribute("aria-label", `分屏布局，当前为${def.label}`);
+      }
+      for (const [id, btn] of layoutOptionButtons.entries()) {
+        const selected = id === layoutPreset;
+        btn.setAttribute("aria-checked", String(selected));
+        btn.dataset.selected = String(selected);
+      }
+      if (layoutResetBtn) {
+        layoutResetBtn.disabled = !hasCustomWeights();
+      }
+    }
+    function openLayoutMenu() {
+      if (!layoutMenuEl || !layoutBtn) return;
+      layoutMenuOpen = true;
+      renderLayoutMenuState();
+      layoutMenuEl.hidden = false;
+      layoutBtn.setAttribute("aria-expanded", "true");
+    }
+    function closeLayoutMenu(restoreFocus = false) {
+      if (!layoutMenuOpen) return;
+      layoutMenuOpen = false;
+      if (layoutMenuEl) layoutMenuEl.hidden = true;
+      if (layoutBtn) {
+        layoutBtn.setAttribute("aria-expanded", "false");
+        if (restoreFocus) layoutBtn.focus();
+      }
+    }
+    function isQlModelPickerOpen() {
+      return Boolean(qlModelPanel && !qlModelPanel.hidden);
+    }
+    function qlModelPickerOptions() {
+      if (!qlModelResults) return [];
+      return [...qlModelResults.querySelectorAll(".launcher-model-option")];
+    }
+    function setQlModelActiveIndex(nextIndex, scrollIntoView = true) {
+      if (!qlModelSearch) return;
+      const options = qlModelPickerOptions();
+      if (!options.length) {
+        qlModelActiveIndex = -1;
+        qlModelSearch.removeAttribute("aria-activedescendant");
+        return;
+      }
+      const clamped = (nextIndex % options.length + options.length) % options.length;
+      qlModelActiveIndex = clamped;
+      for (let i = 0; i < options.length; i++) {
+        options[i].toggleAttribute("data-active", i === clamped);
+      }
+      const activeOption = options[clamped];
+      qlModelSearch.setAttribute("aria-activedescendant", activeOption.id);
+      if (scrollIntoView) activeOption.scrollIntoView({ block: "nearest" });
+    }
+    function sizeQlModelPickerPanel() {
+      if (!qlModelPanel || !qlModelTrigger || !qlModelResults || qlModelPanel.hidden) return;
+      const triggerRect = qlModelTrigger.getBoundingClientRect();
+      const rootRect = root?.getBoundingClientRect() ?? null;
+      const topBound = rootRect && rootRect.height > 0 ? rootRect.top : 0;
+      const bottomBound = rootRect && rootRect.height > 0 ? rootRect.bottom : window.innerHeight || document.documentElement.clientHeight || 0;
+      if (!bottomBound || !triggerRect.top && !triggerRect.bottom) return;
+      const spaceBelow = Math.floor(bottomBound - triggerRect.bottom - 12);
+      const spaceAbove = Math.floor(triggerRect.top - topBound - 12);
+      const openAbove = spaceBelow < 220 && spaceAbove > spaceBelow;
+      qlModelPanel.dataset.placement = openAbove ? "top" : "bottom";
+      const availableSpace = openAbove ? spaceAbove : spaceBelow;
+      const chromeHeight = 64;
+      const maxHeight = Math.max(96, Math.min(320, availableSpace - chromeHeight));
+      qlModelResults.style.maxHeight = maxHeight + "px";
+    }
+    function closeQlModelPicker(restoreFocus = false) {
+      if (!qlModelPanel || !qlModelTrigger || !qlModelResults || !qlModelSearch) return;
+      const wasOpen = !qlModelPanel.hidden;
+      qlModelPanel.hidden = true;
+      delete qlModelPanel.dataset.placement;
+      qlModelResults.style.maxHeight = "";
+      qlModelTrigger.setAttribute("aria-expanded", "false");
+      qlModelSearch.removeAttribute("aria-activedescendant");
+      qlModelActiveIndex = -1;
+      if (wasOpen && restoreFocus && !qlModelTrigger.disabled) {
+        qlModelTrigger.focus({ preventScroll: true });
+      }
+    }
+    function renderQlModelOption(item, optionSeq, isSelected) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.tabIndex = -1;
+      btn.className = "launcher-model-option";
+      btn.id = "term-ql-model-opt-" + optionSeq;
+      btn.setAttribute("role", "option");
+      btn.dataset.value = item.value;
+      if (item.isAuto) btn.dataset.auto = "true";
+      btn.setAttribute("aria-selected", String(isSelected));
+      const nameEl = document.createElement("span");
+      nameEl.className = "launcher-model-option-name";
+      if (item.isAuto) nameEl.dataset.auto = "true";
+      nameEl.textContent = item.displayName;
+      const metaEl = document.createElement("span");
+      metaEl.className = "launcher-model-option-meta";
+      if (item.sourceBadge) {
+        const badgeEl = document.createElement("span");
+        badgeEl.className = "launcher-model-badge";
+        if (item.badgeTone) badgeEl.dataset.tone = item.badgeTone;
+        badgeEl.textContent = item.sourceBadge;
+        metaEl.append(badgeEl);
+      }
+      const checkEl = document.createElement("span");
+      checkEl.className = "launcher-model-check";
+      checkEl.setAttribute("aria-hidden", "true");
+      if (isSelected) checkEl.textContent = "✓";
+      metaEl.append(checkEl);
+      btn.append(nameEl, metaEl);
+      return btn;
+    }
+    function refreshQlModelPicker(preferSelected = false) {
+      if (!qlModelPanel || !qlModelSearch || !qlModelResults || qlModelPanel.hidden || !qlLastState) return;
+      const state = qlLastState;
+      const prevActiveBtn = preferSelected ? null : qlModelPickerOptions()[qlModelActiveIndex] ?? null;
+      const hasPrevActive = Boolean(prevActiveBtn && prevActiveBtn.dataset.value !== void 0);
+      const prevActiveVal = hasPrevActive ? prevActiveBtn?.dataset.value ?? "" : "";
+      const rawQuery = qlModelSearch.value.trim().toLowerCase();
+      const tokens = rawQuery ? rawQuery.split(/\s+/).filter(Boolean) : [];
+      const selectedVal = state.selectedModelStale && !state.selectedModel ? null : state.selectedModel;
+      const matchesTokens = (item) => {
+        if (!tokens.length) return true;
+        const haystack = [
+          item.displayName,
+          item.value,
+          item.sourceBadge,
+          item.groupLabel,
+          item.searchExtra || ""
+        ].filter(Boolean).join(" ").toLowerCase();
+        return tokens.every((token) => haystack.includes(token));
+      };
+      const content = document.createDocumentFragment();
+      let optionSeq = 0;
+      let selectedOptionIndex = -1;
+      let preservedActiveIndex = -1;
+      if (state.pickerAutoItem && matchesTokens(state.pickerAutoItem)) {
+        const isSelected = selectedVal === "";
+        if (isSelected) selectedOptionIndex = optionSeq;
+        if (hasPrevActive && prevActiveVal === "") preservedActiveIndex = optionSeq;
+        const autoWrap = document.createElement("div");
+        autoWrap.className = "launcher-model-group launcher-model-group-auto";
+        autoWrap.append(renderQlModelOption(state.pickerAutoItem, optionSeq, isSelected));
+        optionSeq += 1;
+        content.append(autoWrap);
+      }
+      for (const groupSpec of state.pickerGroups) {
+        const matched = groupSpec.items.filter(matchesTokens);
+        if (!matched.length) continue;
+        const groupEl = document.createElement("div");
+        groupEl.className = "launcher-model-group";
+        groupEl.setAttribute("role", "group");
+        groupEl.setAttribute("aria-label", groupSpec.label);
+        const head = document.createElement("div");
+        head.className = "launcher-model-group-head";
+        const title = document.createElement("span");
+        title.textContent = groupSpec.label;
+        const count = document.createElement("span");
+        count.className = "launcher-model-group-count";
+        count.textContent = String(matched.length);
+        head.append(title, count);
+        groupEl.append(head);
+        for (const item of matched) {
+          const isSelected = selectedVal === item.value;
+          if (isSelected) selectedOptionIndex = optionSeq;
+          if (hasPrevActive && prevActiveVal === item.value) preservedActiveIndex = optionSeq;
+          groupEl.append(renderQlModelOption(item, optionSeq, isSelected));
+          optionSeq += 1;
+        }
+        content.append(groupEl);
+      }
+      if (!optionSeq) {
+        const empty = document.createElement("p");
+        empty.className = "launcher-model-empty";
+        empty.textContent = "未找到匹配的模型";
+        content.append(empty);
+      }
+      qlModelResults.replaceChildren(content);
+      sizeQlModelPickerPanel();
+      if (!optionSeq) {
+        setQlModelActiveIndex(-1, false);
+        return;
+      }
+      const targetIdx = preservedActiveIndex >= 0 ? preservedActiveIndex : (preferSelected || !tokens.length) && selectedOptionIndex >= 0 ? selectedOptionIndex : 0;
+      setQlModelActiveIndex(targetIdx, preferSelected);
+    }
+    function openQlModelPicker() {
+      if (!qlModelPanel || !qlModelTrigger || !qlModelSearch || qlModelTrigger.disabled) return;
+      if (!qlModelPanel.hidden) {
+        closeQlModelPicker(true);
+        return;
+      }
+      qlModelSearch.value = "";
+      qlModelPanel.hidden = false;
+      qlModelTrigger.setAttribute("aria-expanded", "true");
+      refreshQlModelPicker(true);
+      qlModelSearch.focus({ preventScroll: true });
+    }
+    function selectQlModelValue(value) {
+      window.modelcatLauncher?.setQuickLaunchModel?.(value);
+      closeQlModelPicker(true);
+      renderQuickLaunch();
+    }
+    function normalizeDirForChipMatch(value) {
+      const clean = String(value || "").trim();
+      if (!clean) return "";
+      return clean === "/" ? "/" : clean.replace(/\/+$/, "");
+    }
+    function renderQlRecentDirs(state) {
+      if (!qlRecentDirsEl) return;
+      const recent = state.recentDirs.slice(0, 5);
+      const current = normalizeDirForChipMatch(state.projectDir);
+      const sig = JSON.stringify([current, recent, state.launching]);
+      if (sig === qlLastRecentSig) return;
+      qlLastRecentSig = sig;
+      qlRecentDirsEl.replaceChildren();
+      if (!recent.length) {
+        qlRecentDirsEl.hidden = true;
+        return;
+      }
+      qlRecentDirsEl.hidden = false;
+      for (const dir of recent) {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "recent-chip";
+        chip.textContent = pathBasename(dir);
+        chip.title = dir;
+        chip.disabled = state.launching;
+        const norm = normalizeDirForChipMatch(dir);
+        chip.setAttribute("aria-pressed", String(Boolean(current) && norm === current));
+        chip.addEventListener("click", () => {
+          window.modelcatLauncher?.setQuickLaunchProjectDir?.(dir, { immediate: true });
+        });
+        qlRecentDirsEl.append(chip);
+      }
+    }
+    function renderQlError(state) {
+      if (!qlErrorEl) return;
+      const message = state.errorText || (!state.hasUsableAccount && !state.isRemote ? state.disabledReason : "");
+      qlErrorEl.replaceChildren();
+      qlErrorEl.hidden = !message;
+      if (!message) return;
+      qlErrorEl.append(document.createTextNode(message));
+      const reason = String(state.errorEgressReason || "").trim().toLowerCase();
+      const isProxyError = state.errorCode === "proxy_unavailable" || Boolean(reason) || message.includes("固定出口");
+      if (isProxyError) {
+        if ((reason === "quota_exhausted" || reason === "seat_expired") && typeof callbacks.getCatEgressUrl === "function") {
+          const link = document.createElement("a");
+          link.className = "egress-inline-link";
+          link.href = callbacks.getCatEgressUrl();
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          link.textContent = "续费 / 加油包 ↗";
+          qlErrorEl.append(" ", link);
+        } else if (typeof callbacks.openEgress === "function") {
+          const link = document.createElement("button");
+          link.type = "button";
+          link.className = "egress-inline-link";
+          link.textContent = "前往固定出口 →";
+          link.addEventListener("click", () => {
+            closeQuickLaunch(false);
+            callbacks.openEgress?.();
+          });
+          qlErrorEl.append(" ", link);
         }
       }
     }
-    async function syncSessionsFromServer() {
+    function renderQuickLaunch() {
+      if (!quickLaunchOpen || !qlOverlayEl) return;
+      const launcher = window.modelcatLauncher;
+      if (!launcher?.getQuickLaunchState) return;
+      const state = launcher.getQuickLaunchState();
+      qlLastState = state;
+      if (qlTitleEl) {
+        const titleText = quickLaunchTargetSlotIndex !== null && isMultiPane() ? `在窗格 ${quickLaunchTargetSlotIndex + 1} 启动工具` : "启动工具";
+        if (qlTitleEl.textContent !== titleText) qlTitleEl.textContent = titleText;
+      }
+      if (qlToolsEl) {
+        for (const btn of qlToolsEl.querySelectorAll("button[data-ql-tool]")) {
+          const toolId = btn.dataset.qlTool;
+          btn.setAttribute("aria-pressed", String(toolId === state.activeTool));
+          btn.disabled = state.launching;
+        }
+      }
+      if (qlDirInput) {
+        if (qlDirInput.value !== state.projectDir) {
+          qlDirInput.value = state.projectDir;
+        }
+        qlDirInput.placeholder = isSshHost ? "/Users/you/workspace/my-project（远端主机目录）" : "/Users/you/workspace/my-project";
+        qlDirInput.disabled = state.launching;
+      }
+      if (qlChooseDirBtn) {
+        qlChooseDirBtn.hidden = !state.canPickDir;
+        qlChooseDirBtn.disabled = state.launching || qlDirPicking;
+      }
+      renderQlRecentDirs(state);
+      if (qlModelTrigger && qlModelNameEl && qlModelSourceEl) {
+        qlModelTrigger.disabled = state.launching;
+        qlModelNameEl.textContent = state.selectedModelDisplay;
+        if (state.selectedModelIsAuto) qlModelNameEl.dataset.auto = "true";
+        else delete qlModelNameEl.dataset.auto;
+        if (state.selectedModelStale) qlModelTrigger.dataset.stale = "true";
+        else delete qlModelTrigger.dataset.stale;
+        if (state.selectedModelBadge) {
+          qlModelSourceEl.textContent = state.selectedModelBadge;
+          qlModelSourceEl.hidden = false;
+          if (state.selectedModelBadgeTone) qlModelSourceEl.dataset.tone = state.selectedModelBadgeTone;
+          else delete qlModelSourceEl.dataset.tone;
+          qlModelTrigger.title = state.selectedModelDisplay + " " + state.selectedModelBadge;
+        } else {
+          qlModelSourceEl.textContent = "";
+          qlModelSourceEl.hidden = true;
+          delete qlModelSourceEl.dataset.tone;
+          qlModelTrigger.title = state.selectedModelDisplay;
+        }
+      }
+      if (isQlModelPickerOpen()) {
+        refreshQlModelPicker(false);
+      }
+      if (qlCliMissingEl && qlCliMissingText) {
+        qlCliMissingEl.hidden = !state.cliMissing;
+        if (state.cliMissing) {
+          qlCliMissingText.textContent = state.cliMissingText;
+          if (qlCliInstallBtn) {
+            const nextCmd = state.cliInstallCommand || "";
+            if (qlCliInstallBtn.dataset.installCmd !== nextCmd) {
+              window.clearTimeout(qlCliCopyTimer);
+              delete qlCliInstallBtn.dataset.copied;
+              qlCliInstallBtn.dataset.installCmd = nextCmd;
+            }
+            qlCliInstallBtn.hidden = !nextCmd;
+            qlCliInstallBtn.title = nextCmd;
+            if (qlCliInstallBtn.dataset.copied !== "true") {
+              qlCliInstallBtn.replaceChildren(document.createTextNode("复制安装命令"));
+              window.modelcatVisuals?.setIcon?.(qlCliInstallBtn, "copy");
+            }
+          }
+        }
+      }
+      renderQlError(state);
+      if (qlProxyBox) {
+        qlProxyBox.hidden = !state.embeddedProxyVisible;
+        qlProxyBox.title = state.embeddedProxyTitle;
+      }
+      if (qlProxyToggle) {
+        qlProxyToggle.checked = state.embeddedProxyChecked;
+        qlProxyToggle.disabled = state.embeddedProxyDisabled;
+      }
+      if (qlProxyBadge) {
+        qlProxyBadge.hidden = !state.embeddedProxyBadgeText;
+        if (state.embeddedProxyBadgeText) {
+          qlProxyBadge.textContent = state.embeddedProxyBadgeText;
+        }
+        qlProxyBadge.dataset.state = state.embeddedProxyBadgeState;
+      }
+      if (qlCancelBtn) {
+        qlCancelBtn.disabled = state.launching;
+      }
+      if (qlSubmitBtn) {
+        qlSubmitBtn.disabled = !state.canLaunch;
+        qlSubmitBtn.title = state.disabledReason || "";
+        const nextBtnText = state.launching ? `正在启动 ${state.toolLabel}…` : `启动 ${state.toolLabel}`;
+        if (nextBtnText !== qlLastSubmitText || !qlSubmitBtn.querySelector(".glyph")) {
+          qlLastSubmitText = nextBtnText;
+          qlSubmitBtn.replaceChildren(document.createTextNode(nextBtnText));
+          window.modelcatVisuals?.setIcon?.(qlSubmitBtn, "play");
+        }
+      }
+    }
+    function resolveToolbarQuickLaunchSlot() {
+      if (!isMultiPane() || sessionsOrder.length === 0) return null;
+      if (zoomedSlotIndex !== null) {
+        return !slotSessionIds[zoomedSlotIndex] ? zoomedSlotIndex : null;
+      }
+      if (!slotSessionIds[focusedSlotIndex]) {
+        return focusedSlotIndex;
+      }
+      const firstEmpty = slotSessionIds.findIndex((sid) => !sid);
+      return firstEmpty >= 0 ? firstEmpty : null;
+    }
+    function openQuickLaunch(targetSlotIndex = null, triggerEl = null) {
+      if (remoteMode || !qlOverlayEl || !window.modelcatLauncher?.getQuickLaunchState) {
+        if (typeof targetSlotIndex === "number") {
+          pendingTargetSlotIndex = targetSlotIndex;
+        }
+        callbacks.openLauncher?.();
+        return;
+      }
+      closeLayoutMenu(false);
+      const validSlot = typeof targetSlotIndex === "number" && isMultiPane() && targetSlotIndex >= 0 && targetSlotIndex < slotCount() ? targetSlotIndex : null;
+      quickLaunchTargetSlotIndex = validSlot;
+      quickLaunchTriggerEl = triggerEl || (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+      if (jumpPaletteOpen) {
+        closeJumpPalette(false);
+      }
+      quickLaunchOpen = true;
+      qlLastRecentSig = "";
+      closeQlModelPicker(false);
+      qlUnsubscribe?.();
+      qlUnsubscribe = window.modelcatLauncher.subscribeQuickLaunch(() => {
+        renderQuickLaunch();
+      });
+      window.modelcatLauncher.prepareQuickLaunch();
+      renderQuickLaunch();
+      qlOverlayEl.hidden = false;
+      requestAnimationFrame(() => {
+        if (!quickLaunchOpen) return;
+        if (qlDirInput && !qlDirInput.value.trim()) {
+          qlDirInput.focus({ preventScroll: true });
+        } else if (qlSubmitBtn && !qlSubmitBtn.disabled) {
+          qlSubmitBtn.focus({ preventScroll: true });
+        } else if (qlCloseBtn) {
+          qlCloseBtn.focus({ preventScroll: true });
+        }
+      });
+    }
+    function closeQuickLaunch(restoreFocus = false) {
+      if (!quickLaunchOpen) return;
+      closeQlModelPicker(false);
+      quickLaunchOpen = false;
+      quickLaunchTargetSlotIndex = null;
+      qlUnsubscribe?.();
+      qlUnsubscribe = null;
+      qlLastState = null;
+      if (qlOverlayEl) qlOverlayEl.hidden = true;
+      const returnFocusTo = quickLaunchTriggerEl;
+      quickLaunchTriggerEl = null;
+      if (restoreFocus && isPageVisible) {
+        if (returnFocusTo && returnFocusTo.isConnected && !returnFocusTo.hidden && returnFocusTo.offsetParent !== null) {
+          returnFocusTo.focus({ preventScroll: true });
+        } else if (activeSessionId) {
+          tabs.get(activeSessionId)?.term?.focus();
+        }
+      }
+    }
+    async function submitQuickLaunch() {
+      if (!quickLaunchOpen) return;
+      const launcher = window.modelcatLauncher;
+      if (!launcher?.launchEmbeddedFromQuickLaunch) return;
+      const targetSlot = quickLaunchTargetSlotIndex;
+      const result = await launcher.launchEmbeddedFromQuickLaunch({ targetSlotIndex: targetSlot });
+      if (result.ok) {
+        closeQuickLaunch(false);
+        if (result.session?.id) {
+          const launchedId = result.session.id;
+          requestAnimationFrame(() => {
+            tabs.get(launchedId)?.term?.focus();
+          });
+        }
+      } else {
+        renderQuickLaunch();
+      }
+    }
+    async function copyQlCliInstallCommand() {
+      const cmd = qlLastState?.cliInstallCommand || "";
+      if (!cmd || !qlCliInstallBtn) return;
+      let copied = false;
+      if (navigator.clipboard?.writeText) {
+        try {
+          await navigator.clipboard.writeText(cmd);
+          copied = true;
+        } catch {
+          copied = false;
+        }
+      }
+      if (!copied) {
+        const ta = document.createElement("textarea");
+        ta.value = cmd;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.top = "-9999px";
+        ta.style.left = "-9999px";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        try {
+          ta.focus();
+          ta.select();
+          copied = Boolean(document.execCommand?.("copy"));
+        } catch {
+          copied = false;
+        } finally {
+          ta.remove();
+        }
+      }
+      if (!copied) {
+        notify("复制失败，请手动执行：" + cmd);
+        return;
+      }
+      notify("已复制安装命令：" + cmd);
+      window.clearTimeout(qlCliCopyTimer);
+      qlCliInstallBtn.dataset.copied = "true";
+      qlCliInstallBtn.replaceChildren(document.createTextNode("已复制"));
+      window.modelcatVisuals?.setIcon?.(qlCliInstallBtn, "check");
+      qlCliCopyTimer = window.setTimeout(() => {
+        if (!qlCliInstallBtn) return;
+        delete qlCliInstallBtn.dataset.copied;
+        qlCliInstallBtn.replaceChildren(document.createTextNode("复制安装命令"));
+        window.modelcatVisuals?.setIcon?.(qlCliInstallBtn, "copy");
+      }, 2e3);
+    }
+    qlBackdropEl?.addEventListener("click", () => {
+      closeQuickLaunch(true);
+    });
+    qlCloseBtn?.addEventListener("click", () => {
+      closeQuickLaunch(true);
+    });
+    qlCancelBtn?.addEventListener("click", () => {
+      closeQuickLaunch(true);
+    });
+    qlOpenLauncherBtn?.addEventListener("click", () => {
+      const slot = quickLaunchTargetSlotIndex;
+      closeQuickLaunch(false);
+      if (slot !== null) pendingTargetSlotIndex = slot;
+      callbacks.openLauncher?.();
+    });
+    qlSubmitBtn?.addEventListener("click", () => {
+      void submitQuickLaunch();
+    });
+    if (qlToolsEl) {
+      for (const btn of qlToolsEl.querySelectorAll("button[data-ql-tool]")) {
+        btn.addEventListener("click", () => {
+          const rawTool = btn.dataset.qlTool;
+          if (rawTool === "agy" || rawTool === "codex" || rawTool === "claude") {
+            closeQlModelPicker(false);
+            window.modelcatLauncher?.setQuickLaunchTool?.(rawTool);
+          }
+        });
+      }
+    }
+    qlDirInput?.addEventListener("input", () => {
+      window.modelcatLauncher?.setQuickLaunchProjectDir?.(qlDirInput.value);
+    });
+    qlDirInput?.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !event.isComposing && !isQlModelPickerOpen()) {
+        event.preventDefault();
+        const currentState = window.modelcatLauncher?.getQuickLaunchState?.();
+        if (currentState?.canLaunch) {
+          void submitQuickLaunch();
+        } else {
+          window.modelcatLauncher?.setQuickLaunchProjectDir?.(qlDirInput.value, { immediate: true });
+        }
+      }
+    });
+    qlChooseDirBtn?.addEventListener("click", () => {
+      if (qlDirPicking || !qlChooseDirBtn) return;
+      qlDirPicking = true;
+      qlChooseDirBtn.disabled = true;
+      void Promise.resolve(window.modelcatLauncher?.pickQuickLaunchDir?.()).catch(() => null).finally(() => {
+        qlDirPicking = false;
+        if (qlChooseDirBtn) {
+          qlChooseDirBtn.disabled = Boolean(qlLastState?.launching);
+        }
+      });
+    });
+    qlProxyToggle?.addEventListener("change", () => {
+      window.modelcatLauncher?.setQuickLaunchEmbeddedProxy?.(Boolean(qlProxyToggle.checked));
+    });
+    qlCliInstallBtn?.addEventListener("click", () => {
+      void copyQlCliInstallCommand();
+    });
+    const preventQlModelPickerBlurWhileOpen = (event) => {
+      if (isQlModelPickerOpen()) event.preventDefault();
+    };
+    qlModelTrigger?.addEventListener("mousedown", preventQlModelPickerBlurWhileOpen);
+    qlModelLabel?.addEventListener("mousedown", preventQlModelPickerBlurWhileOpen);
+    qlModelTrigger?.addEventListener("click", () => openQlModelPicker());
+    qlModelSearch?.addEventListener("input", () => refreshQlModelPicker(false));
+    qlModelResults?.addEventListener("click", (event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      const item = target?.closest(".launcher-model-option");
+      if (!item || item.dataset.value === void 0) return;
+      selectQlModelValue(item.dataset.value);
+    });
+    qlModelResults?.addEventListener("pointermove", (event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      const item = target?.closest(".launcher-model-option");
+      if (!item) return;
+      const idx = qlModelPickerOptions().indexOf(item);
+      if (idx >= 0 && idx !== qlModelActiveIndex) {
+        setQlModelActiveIndex(idx, false);
+      }
+    });
+    qlModelPanel?.addEventListener("keydown", (event) => {
+      if (qlModelPanel.hidden || event.isComposing || event.keyCode === 229) return;
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        setQlModelActiveIndex(qlModelActiveIndex + 1, true);
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        setQlModelActiveIndex(qlModelActiveIndex < 0 ? 0 : qlModelActiveIndex - 1, true);
+        return;
+      }
+      if (event.key === "Home" && (event.target !== qlModelSearch || !qlModelSearch?.value)) {
+        event.preventDefault();
+        setQlModelActiveIndex(0, true);
+        return;
+      }
+      if (event.key === "End" && (event.target !== qlModelSearch || !qlModelSearch?.value)) {
+        event.preventDefault();
+        const opts = qlModelPickerOptions();
+        if (opts.length) setQlModelActiveIndex(opts.length - 1, true);
+        return;
+      }
+      if (event.key === "Enter") {
+        event.preventDefault();
+        const opts = qlModelPickerOptions();
+        const picked = opts[qlModelActiveIndex] || opts[0];
+        if (picked && picked.dataset.value !== void 0) {
+          selectQlModelValue(picked.dataset.value);
+        }
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        closeQlModelPicker(true);
+      }
+    });
+    qlModelPickerWrap?.addEventListener("focusout", (event) => {
+      if (!isQlModelPickerOpen()) return;
+      const next = event.relatedTarget instanceof Node ? event.relatedTarget : null;
+      if (next && !qlModelPickerWrap.contains(next) && !qlModelLabel?.contains(next)) {
+        closeQlModelPicker(false);
+      }
+    });
+    window.addEventListener("resize", () => {
+      if (quickLaunchOpen && isQlModelPickerOpen()) sizeQlModelPickerPanel();
+    });
+    buildLayoutMenu();
+    layoutBtn?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      if (layoutMenuOpen) closeLayoutMenu(false);
+      else openLayoutMenu();
+    });
+    zoomRestoreBtn?.addEventListener("click", () => {
+      setZoomedSlot(null);
+    });
+    function parseOutputTimestampMs(s) {
+      if (!s.last_output_at) return 0;
+      const parsed = Date.parse(s.last_output_at);
+      return Number.isFinite(parsed) ? parsed : 0;
+    }
+    function setJumpActiveIndex(nextIndex, scroll = true) {
+      if (!jumpListEl) return;
+      const items = [...jumpListEl.querySelectorAll(".term-jp-item")];
+      if (items.length === 0) {
+        jumpActiveIndex = -1;
+        jumpInputEl?.removeAttribute("aria-activedescendant");
+        return;
+      }
+      const wrapped = (nextIndex % items.length + items.length) % items.length;
+      jumpActiveIndex = wrapped;
+      for (let i = 0; i < items.length; i++) {
+        const selected = i === wrapped;
+        items[i].dataset.active = String(selected);
+        items[i].setAttribute("aria-selected", String(selected));
+      }
+      const activeEl = items[wrapped];
+      if (activeEl?.id) {
+        jumpInputEl?.setAttribute("aria-activedescendant", activeEl.id);
+      }
+      if (scroll) {
+        activeEl?.scrollIntoView?.({ block: "nearest" });
+      }
+    }
+    function activateJumpEntry(entry) {
+      if (!entry) return;
+      if (entry.kind === "session") {
+        jumpToSession(entry.id);
+        return;
+      }
+      closeJumpPalette(false);
+      if (!isPageVisible) {
+        callbacks.openTerminalPage?.();
+      }
+      if (entry.action === "new-shell") {
+        void createShellSession();
+      } else if (entry.action === "quick-launch") {
+        requestAnimationFrame(() => {
+          openQuickLaunch(resolveToolbarQuickLaunchSlot(), jumpBtn || quickLaunchBtn);
+        });
+      }
+    }
+    function renderJumpPaletteList(resetActive = false) {
+      if (!jumpPaletteOpen || !jumpListEl) return;
+      let blockedTotal = 0;
+      let doneTotal = 0;
+      let workingTotal = 0;
+      const allSessions = [];
+      for (const id of sessionsOrder) {
+        const tab = tabs.get(id);
+        if (!tab) continue;
+        const state = effectiveAgentState(tab.session);
+        if (state === "blocked") blockedTotal += 1;
+        else if (state === "done") doneTotal += 1;
+        else if (state === "working") workingTotal += 1;
+        allSessions.push({ id, session: tab.session, state });
+      }
+      if (jumpFiltersEl) {
+        const countsByFilter = {
+          all: allSessions.length,
+          blocked: blockedTotal,
+          done: doneTotal,
+          working: workingTotal
+        };
+        for (const btn of jumpFiltersEl.querySelectorAll("button[data-jp-filter]")) {
+          const fid = btn.dataset.jpFilter || "all";
+          btn.setAttribute("aria-pressed", String(fid === jumpFilter));
+          const countSpan = btn.querySelector(".term-jp-filter-count");
+          if (countSpan) {
+            countSpan.textContent = String(countsByFilter[fid] ?? 0);
+          }
+        }
+      }
+      const rawQuery = (jumpInputEl?.value || "").trim().toLowerCase();
+      const tokens = rawQuery ? rawQuery.split(/\s+/).filter(Boolean) : [];
+      const matchedSessions = allSessions.filter(({ session, state }) => {
+        if (jumpFilter !== "all" && state !== jumpFilter) {
+          return false;
+        }
+        if (tokens.length === 0) return true;
+        const proxy = formatProxyBadge(session, true).text;
+        const haystack = [
+          toolBadgeText(session.tool_kind),
+          session.tool_kind || "",
+          session.title || "",
+          session.cwd || "",
+          shortenHomePath(session.cwd),
+          session.last_line || "",
+          agentStateLabel(state),
+          state,
+          proxy
+        ].join(" ").toLowerCase();
+        return tokens.every((tok) => haystack.includes(tok));
+      });
+      matchedSessions.sort((a, b) => {
+        const rankDiff = agentStatePriority(a.state) - agentStatePriority(b.state);
+        if (rankDiff !== 0) return rankDiff;
+        const tsDiff = parseOutputTimestampMs(b.session) - parseOutputTimestampMs(a.session);
+        if (tsDiff !== 0) return tsDiff;
+        return sessionsOrder.indexOf(a.id) - sessionsOrder.indexOf(b.id);
+      });
+      const prevEntry = !resetActive ? jumpRenderedEntries[jumpActiveIndex] : void 0;
+      const entries = matchedSessions.map((item) => ({
+        kind: "session",
+        id: item.id,
+        session: item.session,
+        state: item.state
+      }));
+      if (!remoteMode && jumpFilter === "all") {
+        const quickActions = [
+          {
+            kind: "action",
+            action: "new-shell",
+            symbol: "+",
+            label: "新建 Shell 终端",
+            hint: "在当前工作目录打开新终端会话",
+            keywords: "新建 shell 终端 terminal bash zsh new"
+          },
+          {
+            kind: "action",
+            action: "quick-launch",
+            symbol: "▷",
+            label: "启动 AI 工具…",
+            hint: "快速在窗格中启动 Antigravity / Codex / Claude Code",
+            keywords: "启动 ai 工具 launch agy antigravity codex claude"
+          }
+        ];
+        for (const act of quickActions) {
+          if (tokens.length === 0) {
+            entries.push(act);
+          } else {
+            const hay = `${act.label} ${act.hint} ${act.keywords}`.toLowerCase();
+            if (tokens.every((tok) => hay.includes(tok))) {
+              entries.push(act);
+            }
+          }
+        }
+      }
+      jumpRenderedEntries = entries;
+      const frag = document.createDocumentFragment();
+      if (entries.length === 0) {
+        const emptyMsg = document.createElement("p");
+        emptyMsg.className = "term-jp-empty";
+        emptyMsg.textContent = jumpFilter === "all" ? "未找到匹配的终端会话或快捷操作" : `当前没有「${agentStateLabel(jumpFilter)}」状态的终端会话`;
+        frag.append(emptyMsg);
+        jumpListEl.replaceChildren(frag);
+        setJumpActiveIndex(-1, false);
+        return;
+      }
+      let addedActionDivider = false;
+      let preservedIndex = -1;
+      for (let idx = 0; idx < entries.length; idx++) {
+        const entry = entries[idx];
+        if (prevEntry && entry.kind === prevEntry.kind && (entry.kind === "session" ? prevEntry.kind === "session" && entry.id === prevEntry.id : prevEntry.kind === "action" && entry.action === prevEntry.action)) {
+          preservedIndex = idx;
+        }
+        if (entry.kind === "action" && !addedActionDivider && matchedSessions.length > 0) {
+          addedActionDivider = true;
+          const sep = document.createElement("div");
+          sep.className = "term-jp-divider";
+          sep.setAttribute("role", "separator");
+          frag.append(sep);
+        }
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.id = `term-jp-opt-${idx}`;
+        btn.className = "term-jp-item";
+        btn.setAttribute("role", "option");
+        btn.setAttribute("aria-selected", "false");
+        btn.dataset.jpIndex = String(idx);
+        if (entry.kind === "session") {
+          const s = entry.session;
+          btn.dataset.jpSessionId = entry.id;
+          btn.dataset.agentState = entry.state;
+          const topRow = document.createElement("div");
+          topRow.className = "term-jp-item-top";
+          const dot = document.createElement("span");
+          dot.className = "term-jp-dot";
+          dot.dataset.agentState = entry.state;
+          dot.setAttribute("aria-hidden", "true");
+          const toolEl = document.createElement("span");
+          toolEl.className = "term-jp-tool";
+          toolEl.textContent = toolBadgeText(s.tool_kind);
+          const dirEl = document.createElement("span");
+          dirEl.className = "term-jp-dir";
+          dirEl.textContent = shortenHomePath(s.cwd);
+          const badgesWrap = document.createElement("span");
+          badgesWrap.className = "term-jp-badges";
+          const pillText = agentStatePillText(entry.state);
+          if (pillText) {
+            const statePill = document.createElement("span");
+            statePill.className = "term-state-pill";
+            statePill.dataset.agentState = entry.state;
+            statePill.textContent = pillText;
+            badgesWrap.append(statePill);
+          }
+          const egressInfo = formatProxyBadge(s, true);
+          const egressTag = document.createElement("span");
+          egressTag.className = "term-jp-egress";
+          egressTag.dataset.mode = egressInfo.mode;
+          egressTag.textContent = egressInfo.text;
+          badgesWrap.append(egressTag);
+          topRow.append(dot, toolEl, dirEl, badgesWrap);
+          const lineRow = document.createElement("code");
+          lineRow.className = "term-jp-line";
+          const preview = (s.last_line || "").trim();
+          if (preview) {
+            lineRow.textContent = preview;
+          } else {
+            lineRow.dataset.placeholder = "true";
+            lineRow.textContent = entry.state === "exited" ? "进程已退出" : "就绪，等待输入…";
+          }
+          btn.append(topRow, lineRow);
+        } else {
+          btn.dataset.jpAction = entry.action;
+          btn.classList.add("term-jp-action-item");
+          const topRow = document.createElement("div");
+          topRow.className = "term-jp-item-top";
+          const sym = document.createElement("span");
+          sym.className = "term-jp-action-sym";
+          sym.setAttribute("aria-hidden", "true");
+          sym.textContent = entry.symbol;
+          const labelEl = document.createElement("span");
+          labelEl.className = "term-jp-action-label";
+          labelEl.textContent = entry.label;
+          const hintEl = document.createElement("span");
+          hintEl.className = "term-jp-action-hint";
+          hintEl.textContent = entry.hint;
+          topRow.append(sym, labelEl, hintEl);
+          btn.append(topRow);
+        }
+        btn.addEventListener("pointermove", () => {
+          if (jumpActiveIndex !== idx) {
+            setJumpActiveIndex(idx, false);
+          }
+        });
+        btn.addEventListener("click", () => {
+          activateJumpEntry(entry);
+        });
+        frag.append(btn);
+      }
+      jumpListEl.replaceChildren(frag);
+      const targetIndex = preservedIndex >= 0 ? preservedIndex : 0;
+      setJumpActiveIndex(targetIndex, resetActive);
+    }
+    function openJumpPalette(triggerEl = null) {
+      if (remoteMode || !jumpPaletteEl) return;
+      closeLayoutMenu(false);
+      if (quickLaunchOpen) {
+        closeQuickLaunch(false);
+      }
+      jumpTriggerEl = triggerEl || (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+      jumpPaletteOpen = true;
+      jumpFilter = "all";
+      jumpActiveIndex = 0;
+      if (jumpInputEl) {
+        jumpInputEl.value = "";
+      }
+      jumpPaletteEl.hidden = false;
+      jumpBtn?.setAttribute("aria-expanded", "true");
+      renderJumpPaletteList(true);
+      jumpInputEl?.focus({ preventScroll: true });
+      void syncSessionsFromServer(true);
+      requestAnimationFrame(() => {
+        if (jumpPaletteOpen && jumpInputEl && document.activeElement !== jumpInputEl) {
+          jumpInputEl.focus({ preventScroll: true });
+        }
+      });
+    }
+    function closeJumpPalette(restoreFocus = false) {
+      if (!jumpPaletteOpen) return;
+      jumpPaletteOpen = false;
+      jumpRenderedEntries = [];
+      jumpActiveIndex = 0;
+      if (jumpPaletteEl) jumpPaletteEl.hidden = true;
+      jumpBtn?.setAttribute("aria-expanded", "false");
+      jumpInputEl?.removeAttribute("aria-activedescendant");
+      const returnTo = jumpTriggerEl;
+      jumpTriggerEl = null;
+      if (restoreFocus) {
+        if (returnTo && returnTo.isConnected && !returnTo.hidden && returnTo.offsetParent !== null) {
+          returnTo.focus({ preventScroll: true });
+        } else if (isPageVisible && activeSessionId) {
+          tabs.get(activeSessionId)?.term?.focus();
+        }
+      }
+    }
+    function toggleJumpPalette(triggerEl = null) {
+      if (jumpPaletteOpen) {
+        closeJumpPalette(true);
+      } else {
+        openJumpPalette(triggerEl);
+      }
+    }
+    jumpBtn?.addEventListener("click", () => {
+      toggleJumpPalette(jumpBtn);
+    });
+    jumpBackdropEl?.addEventListener("click", () => {
+      closeJumpPalette(true);
+    });
+    jumpInputEl?.addEventListener("input", () => {
+      renderJumpPaletteList(true);
+    });
+    if (jumpFiltersEl) {
+      for (const btn of jumpFiltersEl.querySelectorAll("button[data-jp-filter]")) {
+        btn.addEventListener("click", () => {
+          const nextFilter = btn.dataset.jpFilter || "all";
+          if (nextFilter === "all" || nextFilter === "blocked" || nextFilter === "done" || nextFilter === "working") {
+            jumpFilter = nextFilter;
+            renderJumpPaletteList(true);
+            jumpInputEl?.focus({ preventScroll: true });
+          }
+        });
+      }
+    }
+    jumpPaletteEl?.addEventListener("keydown", (ev) => {
+      if (!jumpPaletteOpen || ev.isComposing || ev.keyCode === 229) return;
+      if (ev.key === "ArrowDown" || ev.ctrlKey && !ev.metaKey && ev.key.toLowerCase() === "n") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        setJumpActiveIndex(jumpActiveIndex + 1, true);
+        return;
+      }
+      if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        setJumpActiveIndex(jumpActiveIndex - 1, true);
+        return;
+      }
+      if (ev.key === "Enter") {
+        if (ev.target instanceof HTMLButtonElement && ev.target.hasAttribute("data-jp-filter")) {
+          return;
+        }
+        ev.preventDefault();
+        ev.stopPropagation();
+        const picked = jumpRenderedEntries[jumpActiveIndex] ?? jumpRenderedEntries[0];
+        activateJumpEntry(picked);
+        return;
+      }
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        closeJumpPalette(true);
+      }
+    });
+    document.addEventListener("pointerdown", (ev) => {
+      const target = ev.target instanceof Node ? ev.target : null;
+      if (layoutMenuOpen && (!target || !layoutSwitcherEl?.contains(target))) {
+        closeLayoutMenu(false);
+      }
+      if (quickLaunchOpen && isQlModelPickerOpen() && target) {
+        if (!qlModelPickerWrap?.contains(target) && !qlModelLabel?.contains(target)) {
+          closeQlModelPicker(false);
+        }
+      }
+    });
+    function isEditableOrXtermElement(el) {
+      if (!el) return false;
+      if (el.closest(".xterm")) return true;
+      if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) {
+        return true;
+      }
+      return Boolean(el instanceof HTMLElement && el.isContentEditable);
+    }
+    document.addEventListener("keydown", (ev) => {
+      if (ev.isComposing || ev.keyCode === 229) return;
+      const lowerKey = ev.key.toLowerCase();
+      if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && !ev.shiftKey && lowerKey === "p") {
+        if (document.querySelector("dialog[open]") || remoteMode) return;
+        if (jumpPaletteOpen && ev.ctrlKey && !ev.metaKey) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          setJumpActiveIndex(jumpActiveIndex - 1, true);
+          return;
+        }
+        ev.preventDefault();
+        ev.stopPropagation();
+        toggleJumpPalette();
+        return;
+      }
+      if (jumpPaletteOpen && !ev.defaultPrevented && !ev.metaKey && !ev.altKey) {
+        if (ev.key === "ArrowDown" || ev.ctrlKey && lowerKey === "n") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          setJumpActiveIndex(jumpActiveIndex + 1, true);
+          return;
+        }
+        if (ev.key === "ArrowUp" || ev.ctrlKey && lowerKey === "p") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          setJumpActiveIndex(jumpActiveIndex - 1, true);
+          return;
+        }
+        if (ev.key === "Enter" && !ev.ctrlKey) {
+          if (ev.target instanceof HTMLButtonElement && ev.target.hasAttribute("data-jp-filter")) {
+            return;
+          }
+          ev.preventDefault();
+          ev.stopPropagation();
+          const picked = jumpRenderedEntries[jumpActiveIndex] ?? jumpRenderedEntries[0];
+          activateJumpEntry(picked);
+          return;
+        }
+      }
+      if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && !ev.shiftKey && lowerKey === "k") {
+        if (document.querySelector("dialog[open]") || quickLaunchOpen) return;
+        if (!isEditableOrXtermElement(document.activeElement) || jumpPaletteOpen) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          toggleJumpPalette();
+          return;
+        }
+      }
+      if (ev.key === "Escape") {
+        if (document.querySelector("dialog[open]")) {
+          return;
+        }
+        if (jumpPaletteOpen) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          closeJumpPalette(true);
+          return;
+        }
+        if (quickLaunchOpen && isQlModelPickerOpen()) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          closeQlModelPicker(true);
+          return;
+        }
+        if (quickLaunchOpen) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          closeQuickLaunch(true);
+          return;
+        }
+        if (layoutMenuOpen) {
+          ev.preventDefault();
+          closeLayoutMenu(true);
+          return;
+        }
+      }
+      if (!ev.defaultPrevented && ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && lowerKey === "w") {
+        if (ev.repeat) {
+          if (document.querySelector("dialog[open]") || jumpPaletteOpen || quickLaunchOpen || isPageVisible && sessionsOrder.length > 0) {
+            ev.preventDefault();
+            ev.stopPropagation();
+          }
+          return;
+        }
+        if (closeTopOpenGuestDialog() || closeTransientOverlay() || closeFocusedSession()) {
+          ev.preventDefault();
+          ev.stopPropagation();
+        }
+        return;
+      }
+      if (isPageVisible && !quickLaunchOpen && !jumpPaletteOpen && isMultiPane() && !ev.defaultPrevented && (ev.metaKey || ev.ctrlKey) && ev.shiftKey && !ev.altKey && ev.key === "Enter") {
+        ev.preventDefault();
+        toggleZoomForSlot(focusedSlotIndex);
+      }
+    });
+    function sessionPollSignature(s) {
+      return [
+        s.id,
+        s.status ?? "",
+        s.agent_state ?? "",
+        s.last_line ?? "",
+        s.exit_code ?? "",
+        s.title ?? "",
+        s.unread_since ?? "",
+        s.proxy_enabled ? "1" : "0",
+        s.proxy_region ?? "",
+        s.proxy_tier ?? ""
+      ].join("");
+    }
+    async function syncSessionsFromServer(fromPoll = false) {
       if (!api || remoteMode) return;
       const seq = ++sessionListSeq;
       try {
         const data = await api("/api/terminal/sessions");
         if (seq !== sessionListSeq) return;
         const list = Array.isArray(data?.sessions) ? data.sessions : [];
+        const prevOrder = sessionsOrder;
+        let changed = list.length !== prevOrder.length;
+        if (!changed) {
+          for (let i = 0; i < list.length; i++) {
+            const s = list[i];
+            const prevId = prevOrder[i];
+            const existing = prevId ? tabs.get(prevId) : void 0;
+            if (!s?.id || s.id !== prevId || !existing || sessionPollSignature(existing.session) !== sessionPollSignature(s)) {
+              changed = true;
+              break;
+            }
+          }
+        }
+        if (fromPoll && !changed) {
+          return;
+        }
         const seen = /* @__PURE__ */ new Set();
         const nextOrder = [];
+        let toastCandidate = null;
         for (const s of list) {
           if (!s?.id) continue;
           seen.add(s.id);
           nextOrder.push(s.id);
+          const prevState = prevAgentStates.get(s.id);
           ensureTab(s);
+          const nextState = effectiveAgentState(s);
+          prevAgentStates.set(s.id, nextState);
+          if (hasSeededInitialAgentStates && prevState !== nextState) {
+            const isFocusedByUser = isPageVisible && isWindowVisible() && isTabDisplayed(s.id) && activeSessionId === s.id;
+            if (nextState === "blocked" && !isFocusedByUser) {
+              toastCandidate = { session: s, kind: "blocked" };
+            } else if (nextState === "done" && prevState !== void 0 && (s.tool_kind === "agy" || s.tool_kind === "codex" || s.tool_kind === "claude") && (!isPageVisible || !isTabDisplayed(s.id) || !isWindowVisible()) && toastCandidate?.kind !== "blocked") {
+              toastCandidate = { session: s, kind: "done" };
+            }
+          }
+          if (attentionToastSessionId === s.id && nextState !== "blocked" && nextState !== "done") {
+            hideAttentionToast();
+          }
         }
+        hasSeededInitialAgentStates = true;
         for (const id of [...tabs.keys()]) {
           if (!seen.has(id)) {
             disposeTab(id);
           }
         }
         sessionsOrder = nextOrder;
-        if (!activeSessionId || !tabs.has(activeSessionId)) {
-          activeSessionId = sessionsOrder[0] || null;
+        for (let i = 0; i < slotSessionIds.length; i++) {
+          const sid = slotSessionIds[i];
+          if (sid && !tabs.has(sid)) {
+            slotSessionIds[i] = null;
+          }
         }
-        selectSession(activeSessionId, false);
+        if (sessionsOrder.length === 0) {
+          zoomedSlotIndex = null;
+          slotSessionIds = Array.from({ length: slotCount() }, () => null);
+          focusedSlotIndex = 0;
+          activeSessionId = null;
+          commitLayoutAndRefresh(false, false);
+          return;
+        }
+        if (!isMultiPane()) {
+          const keep = slotSessionIds[0] && tabs.has(slotSessionIds[0]) ? slotSessionIds[0] : activeSessionId && tabs.has(activeSessionId) ? activeSessionId : sessionsOrder[0];
+          slotSessionIds = [keep];
+          focusedSlotIndex = 0;
+        } else if (slotSessionIds.every((sid) => !sid)) {
+          for (let i = 0; i < slotSessionIds.length && i < sessionsOrder.length; i++) {
+            slotSessionIds[i] = sessionsOrder[i];
+          }
+          focusedSlotIndex = 0;
+        }
+        if (zoomedSlotIndex !== null && !slotSessionIds[zoomedSlotIndex]) {
+          zoomedSlotIndex = null;
+        }
+        syncActiveFromFocusedSlot();
+        commitLayoutAndRefresh(false, false);
+        if (jumpPaletteOpen) {
+          renderJumpPaletteList(false);
+        }
+        if (toastCandidate) {
+          showAttentionToast(toastCandidate.session, toastCandidate.kind);
+        }
       } catch {
       }
     }
-    async function createShellSession() {
+    function resolveTargetSlotForNewSession(explicitSlotIndex) {
+      const count = slotCount();
+      if (!isMultiPane()) return 0;
+      if (typeof explicitSlotIndex === "number" && explicitSlotIndex >= 0 && explicitSlotIndex < count) {
+        return explicitSlotIndex;
+      }
+      if (pendingTargetSlotIndex !== null && pendingTargetSlotIndex >= 0 && pendingTargetSlotIndex < count) {
+        const picked = pendingTargetSlotIndex;
+        pendingTargetSlotIndex = null;
+        return picked;
+      }
+      if (zoomedSlotIndex !== null) {
+        return zoomedSlotIndex;
+      }
+      if (!slotSessionIds[focusedSlotIndex]) {
+        return focusedSlotIndex;
+      }
+      const firstEmpty = slotSessionIds.findIndex((sid) => !sid);
+      if (firstEmpty >= 0) return firstEmpty;
+      return clampNumber(focusedSlotIndex, 0, Math.max(0, count - 1));
+    }
+    function setCreatingShellUi(busy) {
+      creatingShell = busy;
+      if (newShellBtn) newShellBtn.disabled = remoteMode || busy;
+      if (emptyNewShellBtn) emptyNewShellBtn.disabled = remoteMode || busy;
+      for (const node of slotNodes) {
+        node.emptyNewBtn.disabled = remoteMode || busy;
+      }
+    }
+    async function createShellSession(targetSlotIndex) {
       if (!api || creatingShell || remoteMode) return;
-      creatingShell = true;
-      if (newShellBtn) newShellBtn.disabled = true;
-      if (emptyNewShellBtn) emptyNewShellBtn.disabled = true;
+      setCreatingShellUi(true);
       setBanner("");
       try {
-        const activeTab = activeSessionId ? tabs.get(activeSessionId) : null;
-        const preferredCwd = activeTab?.session?.cwd || null;
-        const initialSize = estimateSize();
+        const focusedTab = activeSessionId ? tabs.get(activeSessionId) : null;
+        const fallbackTab = focusedTab || (slotSessionIds.map((id) => id ? tabs.get(id) : null).find(Boolean) ?? null);
+        const preferredCwd = fallbackTab?.session?.cwd || null;
+        const initialSize = estimateSize(targetSlotIndex);
         let useProxy = false;
         if (readEmbeddedProxyPref()) {
           try {
@@ -975,19 +5201,17 @@ ${s.cwd || ""}`;
             throw err;
           }
         }
-        attachSession(session);
+        attachSessionIntoSlot(session, targetSlotIndex);
       } catch (err) {
         const errInfo = asApiError(err);
         const msg = errorMessage(err);
         setBanner(msg, "error", { code: errInfo.code, egress_reason: errInfo.egress_reason });
         notify(msg);
       } finally {
-        creatingShell = false;
-        if (newShellBtn) newShellBtn.disabled = false;
-        if (emptyNewShellBtn) emptyNewShellBtn.disabled = false;
+        setCreatingShellUi(false);
       }
     }
-    function attachSession(session) {
+    function attachSessionIntoSlot(session, explicitSlotIndex) {
       if (!session?.id) return;
       sessionListSeq++;
       const termSession = session;
@@ -995,16 +5219,90 @@ ${s.cwd || ""}`;
         sessionsOrder.push(termSession.id);
       }
       const tab = ensureTab(termSession);
+      prevAgentStates.set(termSession.id, effectiveAgentState(termSession));
       tab.unread = false;
       tab.disconnected = false;
       tab.reconnectAttempts = 0;
       if (!remoteMode && statusBannerEl?.dataset.tone === "error") {
         setBanner("");
       }
-      selectSession(termSession.id, true);
+      if (!isMultiPane()) {
+        slotSessionIds = [termSession.id];
+        focusedSlotIndex = 0;
+        syncActiveFromFocusedSlot();
+        commitLayoutAndRefresh(true, true);
+        return;
+      }
+      const existingSlot = slotSessionIds.indexOf(termSession.id);
+      if (existingSlot >= 0) {
+        focusedSlotIndex = existingSlot;
+        if (zoomedSlotIndex !== null) zoomedSlotIndex = existingSlot;
+      } else {
+        const targetSlot = resolveTargetSlotForNewSession(explicitSlotIndex);
+        slotSessionIds[targetSlot] = termSession.id;
+        focusedSlotIndex = targetSlot;
+        if (zoomedSlotIndex !== null) zoomedSlotIndex = targetSlot;
+      }
+      syncActiveFromFocusedSlot();
+      commitLayoutAndRefresh(true, true);
+    }
+    function attachSession(session, targetSlotIndex) {
+      attachSessionIntoSlot(session, typeof targetSlotIndex === "number" ? targetSlotIndex : void 0);
+    }
+    function closeTopOpenGuestDialog() {
+      const openDialogs = Array.from(document.querySelectorAll("dialog[open]"));
+      const top = openDialogs.at(-1);
+      if (!top) return false;
+      const cancelEv = new Event("cancel", { cancelable: true });
+      if (top.dispatchEvent(cancelEv) && top.open) {
+        top.close();
+      }
+      lastCloseShortcutAt = performance.now();
+      return true;
+    }
+    function closeTransientOverlay() {
+      const now = performance.now();
+      if (jumpPaletteOpen) {
+        if (now - lastCloseShortcutAt < CLOSE_SHORTCUT_DEDUP_MS) return true;
+        lastCloseShortcutAt = now;
+        closeJumpPalette(true);
+        return true;
+      }
+      if (quickLaunchOpen) {
+        if (now - lastCloseShortcutAt < CLOSE_SHORTCUT_DEDUP_MS) return true;
+        lastCloseShortcutAt = now;
+        if (isQlModelPickerOpen()) {
+          closeQlModelPicker(true);
+        } else {
+          closeQuickLaunch(true);
+        }
+        return true;
+      }
+      return false;
+    }
+    function closeFocusedSession() {
+      if (closeTransientOverlay()) {
+        return true;
+      }
+      if (!isPageVisible) return false;
+      const now = performance.now();
+      if (now - lastCloseShortcutAt < CLOSE_SHORTCUT_DEDUP_MS) {
+        return true;
+      }
+      if (sessionsOrder.length === 0) {
+        return false;
+      }
+      const targetId = isMultiPane() ? slotSessionIds[zoomedSlotIndex !== null ? zoomedSlotIndex : focusedSlotIndex] ?? null : activeSessionId && tabs.has(activeSessionId) ? activeSessionId : slotSessionIds[0] ?? null;
+      lastCloseShortcutAt = now;
+      if (targetId && tabs.has(targetId)) {
+        void closeSession(targetId);
+        return true;
+      }
+      return true;
     }
     async function closeSession(id) {
-      if (!api || !id) return;
+      if (!api || !id || closingSessionIds.has(id)) return;
+      closingSessionIds.add(id);
       sessionListSeq++;
       const idx = sessionsOrder.indexOf(id);
       try {
@@ -1015,29 +5313,53 @@ ${s.cwd || ""}`;
           const msg = "关闭会话失败：" + errorMessage(err);
           setBanner(msg, "error");
           notify(msg);
+          closingSessionIds.delete(id);
           return;
         }
       }
+      closingSessionIds.delete(id);
       sessionListSeq++;
       disposeTab(id);
       sessionsOrder = sessionsOrder.filter((sid) => sid !== id);
-      if (activeSessionId === id) {
+      if (!isMultiPane()) {
         const fallback = sessionsOrder[Math.max(0, idx - 1)] || sessionsOrder[0] || null;
-        activeSessionId = fallback;
+        slotSessionIds = [fallback];
+        focusedSlotIndex = 0;
+        syncActiveFromFocusedSlot();
+        commitLayoutAndRefresh(isPageVisible, false);
+        return;
       }
-      selectSession(activeSessionId, isPageVisible);
+      const closedSlotIdx = slotSessionIds.indexOf(id);
+      if (closedSlotIdx >= 0) {
+        slotSessionIds[closedSlotIdx] = null;
+        const unassigned = unassignedSessionIds();
+        if (unassigned.length > 0) {
+          slotSessionIds[closedSlotIdx] = unassigned[0];
+        } else if (zoomedSlotIndex === closedSlotIdx) {
+          zoomedSlotIndex = null;
+        }
+      }
+      if (sessionsOrder.length === 0) {
+        zoomedSlotIndex = null;
+        slotSessionIds = Array.from({ length: slotCount() }, () => null);
+        focusedSlotIndex = 0;
+      }
+      syncActiveFromFocusedSlot();
+      commitLayoutAndRefresh(isPageVisible, true);
     }
-    async function restartActiveSession() {
-      if (!api || !activeSessionId) return;
-      const tab = tabs.get(activeSessionId);
+    async function restartSession(sessionId, triggerBtn) {
+      if (!api || !sessionId) return;
+      const tab = tabs.get(sessionId);
       if (!tab) return;
       sessionListSeq++;
       const s = tab.session;
       const oldId = tab.id;
+      const slotIdx = slotSessionIds.indexOf(oldId);
+      if (triggerBtn) triggerBtn.disabled = true;
       if (restartBtn) restartBtn.disabled = true;
       setBanner("");
       try {
-        const fallbackSize = estimateSize();
+        const fallbackSize = estimateSize(slotIdx >= 0 ? slotIdx : void 0);
         const created = await api("/api/terminal/sessions", {
           tool: s.tool_kind,
           cwd: s.cwd,
@@ -1071,40 +5393,52 @@ ${s.cwd || ""}`;
         nextTab.unread = false;
         nextTab.disconnected = false;
         nextTab.reconnectAttempts = 0;
-        selectSession(created.id, true);
+        if (slotIdx >= 0 && slotIdx < slotSessionIds.length) {
+          slotSessionIds[slotIdx] = created.id;
+          focusedSlotIndex = slotIdx;
+          syncActiveFromFocusedSlot();
+          commitLayoutAndRefresh(true, true);
+        } else {
+          selectSession(created.id, true);
+        }
       } catch (err) {
         const errInfo = asApiError(err);
         const msg = "重启失败：" + errorMessage(err);
         setBanner(msg, "error", { code: errInfo.code, egress_reason: errInfo.egress_reason });
         notify(msg);
       } finally {
+        if (triggerBtn) triggerBtn.disabled = false;
         if (restartBtn) restartBtn.disabled = false;
       }
     }
     if (typeof ResizeObserver !== "undefined") {
       const ro = new ResizeObserver(() => {
-        if (isPageVisible) scheduleFitActive();
+        if (isPageVisible) scheduleFitVisible();
       });
       ro.observe(stageEl);
     }
     window.addEventListener("resize", () => {
-      if (isPageVisible) scheduleFitActive();
+      if (isPageVisible) scheduleFitVisible();
     });
-    const fitActiveAfterFonts = () => {
-      if (!isPageVisible || !activeSessionId) return;
-      const active = tabs.get(activeSessionId);
-      if (active) {
-        requestAnimationFrame(() => fitTab(active, true));
-      }
+    const fitVisibleAfterFonts = () => {
+      if (!isPageVisible) return;
+      requestAnimationFrame(() => fitVisibleTabs(false, true));
     };
     if (document.fonts) {
-      void document.fonts.ready.then(fitActiveAfterFonts);
-      document.fonts.addEventListener?.("loadingdone", fitActiveAfterFonts);
+      void document.fonts.ready.then(fitVisibleAfterFonts);
+      document.fonts.addEventListener?.("loadingdone", fitVisibleAfterFonts);
     }
+    quickLaunchBtn?.addEventListener("click", () => {
+      openQuickLaunch(resolveToolbarQuickLaunchSlot(), quickLaunchBtn);
+    });
     newShellBtn?.addEventListener("click", () => void createShellSession());
     emptyNewShellBtn?.addEventListener("click", () => void createShellSession());
-    emptyLauncherBtn?.addEventListener("click", () => callbacks.openLauncher?.());
-    restartBtn?.addEventListener("click", () => void restartActiveSession());
+    emptyLauncherBtn?.addEventListener("click", () => {
+      openQuickLaunch(null, emptyLauncherBtn);
+    });
+    restartBtn?.addEventListener("click", () => {
+      if (activeSessionId) void restartSession(activeSessionId, restartBtn);
+    });
     clearBtn?.addEventListener("click", () => {
       const tab = activeSessionId ? tabs.get(activeSessionId) : null;
       tab?.term?.clear();
@@ -1121,24 +5455,57 @@ ${s.cwd || ""}`;
         window.clearInterval(pollTimer);
         pollTimer = 0;
       }
+      pollIntervalMs = 0;
     }
     function shouldPollBackgroundSessions() {
-      return Boolean(api) && sessionsOrder.length > 0 && !isPageVisible && isWindowVisible();
+      return Boolean(api) && !remoteMode && sessionsOrder.length > 0 && !isPageVisible && isWindowVisible();
+    }
+    function shouldPollVisibleSessions() {
+      return Boolean(api) && !remoteMode && isPageVisible && isWindowVisible();
+    }
+    function hasRunningOrWorkingSession() {
+      let anyRunning = false;
+      let anyWorking = false;
+      for (const id of sessionsOrder) {
+        const tab = tabs.get(id);
+        if (!tab) continue;
+        const st = effectiveAgentState(tab.session);
+        if (st !== "exited") anyRunning = true;
+        if (st === "working") anyWorking = true;
+      }
+      return { anyRunning, anyWorking };
+    }
+    function desiredPollIntervalMs() {
+      const { anyRunning, anyWorking } = hasRunningOrWorkingSession();
+      if (shouldPollVisibleSessions()) {
+        return anyWorking ? 1500 : 3e3;
+      }
+      if (shouldPollBackgroundSessions()) {
+        return anyRunning ? 2500 : 12e3;
+      }
+      if (Boolean(api) && !remoteMode && anyRunning && !isWindowVisible() && typeof Notification === "function" && Notification.permission === "granted") {
+        return 5e3;
+      }
+      return 0;
     }
     function syncPolling() {
-      if (!shouldPollBackgroundSessions()) {
+      const nextInterval = desiredPollIntervalMs();
+      if (!nextInterval) {
         stopPolling();
         return;
       }
-      if (!pollTimer) {
-        pollTimer = window.setInterval(() => {
-          if (!shouldPollBackgroundSessions()) {
-            stopPolling();
-            return;
-          }
-          void syncSessionsFromServer();
-        }, 12e3);
+      if (pollTimer && pollIntervalMs === nextInterval) {
+        return;
       }
+      stopPolling();
+      pollIntervalMs = nextInterval;
+      pollTimer = window.setInterval(() => {
+        if (!desiredPollIntervalMs()) {
+          stopPolling();
+          return;
+        }
+        void syncSessionsFromServer(true);
+      }, nextInterval);
     }
     function handleVisibilityChange() {
       syncPolling();
@@ -1146,10 +5513,84 @@ ${s.cwd || ""}`;
     }
     document.addEventListener("visibilitychange", handleVisibilityChange);
     window.addEventListener("modelcat-visibility", handleVisibilityChange);
+    if (workspaceBodyEl) {
+      previewController = createTerminalPreviewController({
+        root,
+        workspaceBodyEl,
+        stageEl,
+        toggleBtn: filesBtn,
+        getApi: () => api,
+        notify: (message, kind) => notify(message, kind),
+        isPageVisible: () => isPageVisible,
+        isRemoteMode: () => remoteMode,
+        isQuickLaunchOpen: () => quickLaunchOpen || jumpPaletteOpen,
+        isSlotDragging: () => draggingSlotIndex !== null,
+        hasSessions: () => sessionsOrder.length > 0,
+        getFocusedSessionCwd: () => activeSessionId ? tabs.get(activeSessionId)?.session.cwd ?? null : null,
+        focusSlotElement: (target) => {
+          if (!(target instanceof Element)) return;
+          const slotEl = target.closest(".term-slot");
+          if (!slotEl) return;
+          const idx = Number(slotEl.dataset.slotIndex);
+          if (Number.isInteger(idx) && idx >= 0 && idx < slotCount()) {
+            focusSlot(idx, false);
+          }
+        },
+        insertInputToFocused: (data) => {
+          if (!data) return false;
+          const targetId = isMultiPane() ? slotSessionIds[zoomedSlotIndex !== null ? zoomedSlotIndex : focusedSlotIndex] ?? activeSessionId : activeSessionId ?? slotSessionIds[0] ?? null;
+          const tab = targetId ? tabs.get(targetId) : null;
+          if (!tab || tab.disposed || tab.session.status !== "running") return false;
+          if (flushPendingInput(tab) && sendWsJson(tab, { type: "input", data })) {
+            return true;
+          }
+          if (tab.pendingInputOverflow) return false;
+          const byteLen = utf8ByteLength(data);
+          if (tab.pendingInput.length < 64 && tab.pendingInputBytes + byteLen <= 16384) {
+            tab.pendingInput.push(data);
+            tab.pendingInputBytes += byteLen;
+            return true;
+          }
+          return false;
+        },
+        focusActiveTerminal: () => {
+          const targetId = isMultiPane() ? slotSessionIds[zoomedSlotIndex !== null ? zoomedSlotIndex : focusedSlotIndex] ?? activeSessionId : activeSessionId ?? slotSessionIds[0] ?? null;
+          const tab = targetId ? tabs.get(targetId) : null;
+          if (!tab || tab.disposed) return;
+          const activeEl = document.activeElement;
+          if (activeEl instanceof HTMLTextAreaElement && activeEl.classList.contains("xterm-helper-textarea") && tab.paneEl.contains(activeEl)) {
+            return;
+          }
+          tab.term?.focus();
+        },
+        onDrawerGeometryChange: (forceResize) => {
+          if (!isPageVisible) return;
+          requestAnimationFrame(() => {
+            fitVisibleTabs(forceResize, true);
+            requestAnimationFrame(() => fitVisibleTabs(false, true));
+          });
+        },
+        onDrawerGeometryDrag: () => {
+          if (!isPageVisible) return;
+          scheduleDragFit();
+        }
+      });
+    }
     function syncRemoteUi() {
+      if (jumpBtn) jumpBtn.disabled = remoteMode;
+      if (quickLaunchBtn) quickLaunchBtn.disabled = remoteMode;
       if (newShellBtn) newShellBtn.disabled = remoteMode || creatingShell;
       if (emptyNewShellBtn) emptyNewShellBtn.disabled = remoteMode || creatingShell;
+      if (filesBtn) filesBtn.disabled = remoteMode;
+      for (const node of slotNodes) {
+        node.emptyNewBtn.disabled = remoteMode || creatingShell;
+        node.emptyLauncherBtn.disabled = remoteMode;
+      }
+      previewController?.syncRemoteMode(remoteMode);
       if (remoteMode) {
+        closeQuickLaunch(false);
+        closeJumpPalette(false);
+        hideAttentionToast();
         setBanner("内置终端仅在本机可用；远程工作区请从启动器复制命令在本机运行。", "error");
       } else if (statusBannerEl?.textContent?.includes("内置终端仅在本机可用")) {
         setBanner("");
@@ -1166,14 +5607,19 @@ ${s.cwd || ""}`;
         }
       },
       setRemoteMode(isRemote) {
-        const next = Boolean(isRemote);
+        const next = isSshHost ? false : Boolean(isRemote);
         if (next === remoteMode) return;
         remoteMode = next;
         syncRemoteUi();
+        syncPolling();
         syncTabStreams();
       },
       attachSession,
-      estimateSize,
+      closeFocusedSession,
+      closeTransientOverlay,
+      openJumpPalette: () => openJumpPalette(),
+      toggleJumpPalette: () => toggleJumpPalette(),
+      estimateSize: (targetSlotIndex) => estimateSize(typeof targetSlotIndex === "number" ? targetSlotIndex : void 0),
       applyTheme: applyThemeToAll,
       sync: syncSessionsFromServer,
       onShow() {
@@ -1181,32 +5627,46 @@ ${s.cwd || ""}`;
         syncPolling();
         syncRemoteUi();
         if (remoteMode) return;
+        reconcileStageLayout();
         syncTabStreams();
         const currentTab = activeSessionId ? tabs.get(activeSessionId) : null;
-        if (currentTab) {
-          if (!currentTab.disconnected && statusBannerEl?.dataset.tone === "error") {
-            setBanner("");
-          }
+        if (currentTab && !currentTab.disconnected && statusBannerEl?.dataset.tone === "error") {
+          setBanner("");
+        }
+        if (displayedSessionIds().length > 0) {
           requestAnimationFrame(() => {
-            fitTab(currentTab, true, true);
-            requestAnimationFrame(() => fitTab(currentTab, true));
+            fitVisibleTabs(true, true);
+            requestAnimationFrame(() => fitVisibleTabs(false, true));
           });
         }
         void syncSessionsFromServer().then(() => {
-          if (activeSessionId) selectSession(activeSessionId, true);
+          if (isPageVisible && activeSessionId && !quickLaunchOpen && !jumpPaletteOpen) {
+            const active = tabs.get(activeSessionId);
+            active?.term?.focus();
+          }
         });
       },
       onHide() {
         isPageVisible = false;
+        closeQuickLaunch(false);
+        closeJumpPalette(false);
+        closeLayoutMenu(false);
+        previewController?.onWorkspaceHide();
         const activeTab = activeSessionId ? tabs.get(activeSessionId) : null;
         const activeEl = document.activeElement;
         if (activeEl instanceof HTMLElement && root.contains(activeEl)) {
           activeTab?.term?.blur?.();
+          for (const tab of tabs.values()) {
+            if (tab !== activeTab) tab.term?.blur?.();
+          }
           if (document.activeElement instanceof HTMLElement && root.contains(document.activeElement)) {
             document.activeElement.blur();
           }
         } else {
           activeTab?.term?.blur?.();
+          for (const tab of tabs.values()) {
+            if (tab !== activeTab) tab.term?.blur?.();
+          }
         }
         syncPolling();
         syncTabStreams();

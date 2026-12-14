@@ -1,16 +1,22 @@
 import type {
     ApiCallFn,
     NotifyFn,
+    QuickLaunchPickerItem,
+    QuickLaunchState,
+    QuickLaunchToolId,
+    TerminalAgentState,
     TerminalCallbacks,
     TerminalSessionSummary,
     XtermFitAddon,
     XtermTerminal,
 } from './types';
+import {
+    createTerminalFileLinkProvider,
+    createTerminalPreviewController,
+    type TerminalPreviewController,
+} from './terminal-preview';
 
-interface SellerTerminalApiClient {
-    <T = unknown>(path: string, body?: unknown, signal?: AbortSignal): Promise<T>;
-    delete: <T = unknown>(path: string, signal?: AbortSignal) => Promise<T>;
-}
+type SellerTerminalApiClient = ApiCallFn;
 
 interface ApiErrorLike {
     message?: string;
@@ -24,13 +30,9 @@ interface BannerMeta {
     egress_reason?: string;
 }
 
-interface TerminalBadgePayload {
-    count: number;
-    unread: boolean;
-}
-
 interface TerminalRuntimeCallbacks extends TerminalCallbacks {
     openLauncher?: () => void;
+    openTerminalPage?: () => void;
     openEgress?: () => void;
     getCatEgressUrl?: () => string;
 }
@@ -42,8 +44,29 @@ interface TerminalSession extends TerminalSessionSummary {
     pinned_canonical_id?: string | null;
     proxy_tier?: string;
     proxy_region?: string;
+    agent_state?: TerminalAgentState | string;
+    last_line?: string | null;
+    last_output_at?: string;
     unread_since?: string | number | null;
 }
+
+type JumpFilterId = 'all' | 'blocked' | 'done' | 'working';
+
+type JumpPaletteEntry =
+    | {
+        kind: 'session';
+        id: string;
+        session: TerminalSession;
+        state: TerminalAgentState;
+    }
+    | {
+        kind: 'action';
+        action: 'new-shell' | 'quick-launch';
+        symbol: string;
+        label: string;
+        hint: string;
+        keywords: string;
+    };
 
 interface TerminalProxyStatus {
     available?: boolean;
@@ -125,6 +148,166 @@ interface TabEntry {
     disposed: boolean;
 }
 
+type LayoutPresetId = '1x1' | '1x2' | '2x1' | '2x2' | '2x3' | '3x3';
+
+interface LayoutPresetDef {
+    readonly id: LayoutPresetId;
+    readonly label: string;
+    readonly cols: number;
+    readonly rows: number;
+    readonly dimText: string;
+}
+
+interface PersistedLayoutState {
+    preset: LayoutPresetId;
+    colWeights: number[];
+    rowWeights: number[];
+}
+
+interface SlotNode {
+    index: number;
+    col: number;
+    row: number;
+    slotEl: HTMLDivElement;
+    headEl: HTMLDivElement;
+    metaEl: HTMLDivElement;
+    dotEl: HTMLSpanElement;
+    titleEl: HTMLSpanElement;
+    statePillEl: HTMLSpanElement;
+    proxyEl: HTMLSpanElement;
+    zoomBtn: HTMLButtonElement;
+    restartBtn: HTMLButtonElement;
+    clearBtn: HTMLButtonElement;
+    closeBtn: HTMLButtonElement;
+    bodyEl: HTMLDivElement;
+    emptyEl: HTMLDivElement;
+    emptyNewBtn: HTMLButtonElement;
+    emptyLauncherBtn: HTMLButtonElement;
+    emptyAttachWrapEl: HTMLDivElement;
+    mountedSessionId: string | null;
+}
+
+interface SplitterNode {
+    kind: 'col' | 'row' | 'corner';
+    colIndex: number;
+    rowIndex: number;
+    el: HTMLDivElement;
+}
+
+const LAYOUT_PRESETS: readonly LayoutPresetDef[] = [
+    { id: '1x1', label: '单屏', cols: 1, rows: 1, dimText: '1×1' },
+    { id: '1x2', label: '左右双屏', cols: 2, rows: 1, dimText: '1×2' },
+    { id: '2x1', label: '上下双屏', cols: 1, rows: 2, dimText: '2×1' },
+    { id: '2x2', label: '四宫格', cols: 2, rows: 2, dimText: '2×2' },
+    { id: '2x3', label: '六宫格', cols: 3, rows: 2, dimText: '2×3' },
+    { id: '3x3', label: '九宫格', cols: 3, rows: 3, dimText: '3×3' },
+];
+
+const LAYOUT_PRESET_MAP: Record<LayoutPresetId, LayoutPresetDef> = {
+    '1x1': LAYOUT_PRESETS[0],
+    '1x2': LAYOUT_PRESETS[1],
+    '2x1': LAYOUT_PRESETS[2],
+    '2x2': LAYOUT_PRESETS[3],
+    '2x3': LAYOUT_PRESETS[4],
+    '3x3': LAYOUT_PRESETS[5],
+};
+
+function isLayoutPresetId(value: unknown): value is LayoutPresetId {
+    return typeof value === 'string' && Object.prototype.hasOwnProperty.call(LAYOUT_PRESET_MAP, value);
+}
+
+function equalWeights(count: number): number[] {
+    const safeCount = Math.max(1, Math.floor(count));
+    const unit = 1 / safeCount;
+    return Array.from({ length: safeCount }, () => unit);
+}
+
+function normalizeWeights(raw: unknown, count: number, minWeight: number): number[] {
+    const safeCount = Math.max(1, Math.floor(count));
+    if (safeCount === 1) return [1];
+    if (!Array.isArray(raw) || raw.length !== safeCount) {
+        return equalWeights(safeCount);
+    }
+    const nums = raw.map(v => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : NaN));
+    if (nums.some(v => !Number.isFinite(v))) {
+        return equalWeights(safeCount);
+    }
+    const sum = nums.reduce((acc, v) => acc + v, 0);
+    if (!Number.isFinite(sum) || sum <= 0) {
+        return equalWeights(safeCount);
+    }
+    const normalized = nums.map(v => v / sum);
+    const maxMin = Math.min(minWeight, 1 / (safeCount + 0.5));
+    const clamped = normalized.map(v => Math.max(maxMin, v));
+    const clampedSum = clamped.reduce((acc, v) => acc + v, 0);
+    if (!Number.isFinite(clampedSum) || clampedSum <= 0) {
+        return equalWeights(safeCount);
+    }
+    return clamped.map(v => v / clampedSum);
+}
+
+function clampNumber(value: number, min: number, max: number): number {
+    if (max < min) return min;
+    return Math.min(max, Math.max(min, value));
+}
+
+function presetGridSvg(cols: number, rows: number): string {
+    const x = 2;
+    const y = 2.5;
+    const w = 14;
+    const h = 13;
+    const lines: string[] = [];
+    for (let c = 1; c < cols; c++) {
+        const lx = (x + (w * c) / cols).toFixed(2);
+        lines.push(`<line x1="${lx}" y1="${y}" x2="${lx}" y2="${y + h}"/>`);
+    }
+    for (let r = 1; r < rows; r++) {
+        const ly = (y + (h * r) / rows).toFixed(2);
+        lines.push(`<line x1="${x}" y1="${ly}" x2="${x + w}" y2="${ly}"/>`);
+    }
+    return (
+        '<svg class="term-layout-glyph" viewBox="0 0 18 18" aria-hidden="true" focusable="false">' +
+        `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="2"/>` +
+        lines.join('') +
+        '</svg>'
+    );
+}
+
+const SLOT_ICONS = {
+    expand:
+        '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
+        '<path d="M14 4h6v6m0-6-7 7M4 14v6h6m-6 0 7-7"/>' +
+        '</svg>',
+    restore:
+        '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
+        '<path d="M20 10h-6V4m0 6 7-7M4 14h6v6m0-6-7 7"/>' +
+        '</svg>',
+    restart:
+        '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
+        '<path d="M5 9a8 8 0 1 1 1 8M5 4v5h5"/><path d="m11 9 5 3-5 3V9Z"/>' +
+        '</svg>',
+    clear:
+        '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
+        '<path d="M4 7h16M7 12h10M10 17h4"/>' +
+        '</svg>',
+    close:
+        '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
+        '<path d="M6 6l12 12M18 6 6 18"/>' +
+        '</svg>',
+    plus:
+        '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
+        '<path d="M12 5v14M5 12h14"/>' +
+        '</svg>',
+    play:
+        '<svg class="term-slot-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
+        '<path d="M8 5v14l11-7L8 5Z"/>' +
+        '</svg>',
+    check:
+        '<svg class="term-layout-check" viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
+        '<path d="m5 12 4 4L19 6"/>' +
+        '</svg>',
+} as const;
+
 function asApiError(err: unknown): ApiErrorLike {
     if (err && typeof err === 'object') {
         return err as ApiErrorLike;
@@ -146,29 +329,88 @@ function initTerminal(): void {
 
     const tabBarEl = byId('term-tabbar');
     const tabListEl = byId('term-tab-list');
+    const jumpBtn = byId<HTMLButtonElement>('term-jump-btn');
+    const quickLaunchBtn = byId<HTMLButtonElement>('term-quick-launch-btn');
     const newShellBtn = byId<HTMLButtonElement>('term-new-shell');
+    const zoomRestoreBtn = byId<HTMLButtonElement>('term-zoom-restore');
+    const layoutSwitcherEl = byId('term-layout-switcher');
+    const layoutBtn = byId<HTMLButtonElement>('term-layout-btn');
+    const layoutMenuEl = byId('term-layout-menu');
+    const filesBtn = byId<HTMLButtonElement>('term-files-btn');
     const infoBarEl = byId('term-infobar');
+    const infoStatePillEl = byId<HTMLSpanElement>('term-info-state-pill');
     const infoCwdEl = byId('term-info-cwd');
     const infoProxyBadgeEl = byId('term-info-proxy-badge');
     const restartBtn = byId<HTMLButtonElement>('term-action-restart');
     const clearBtn = byId<HTMLButtonElement>('term-action-clear');
     const closeBtn = byId<HTMLButtonElement>('term-action-close');
+    const workspaceBodyEl = byId('term-workspace-body');
     const rawStageEl = byId('term-stage');
     const emptyEl = byId('term-empty');
     const emptyNewShellBtn = byId<HTMLButtonElement>('term-empty-new-shell');
     const emptyLauncherBtn = byId<HTMLButtonElement>('term-empty-open-launcher');
     const statusBannerEl = byId('term-status-banner');
+    const jumpPaletteEl = byId('term-jump-palette');
+    const jumpBackdropEl = jumpPaletteEl?.querySelector<HTMLElement>('.term-jp-backdrop') ?? null;
+    const jumpInputEl = byId<HTMLInputElement>('term-jp-input');
+    const jumpFiltersEl = byId('term-jp-filters');
+    const jumpListEl = byId('term-jp-list');
+    const attentionToastEl = byId('term-attention-toast');
+    const qlOverlayEl = byId('term-quick-launch');
+    const qlBackdropEl = qlOverlayEl?.querySelector<HTMLElement>('.term-ql-backdrop') ?? null;
+    const qlTitleEl = byId('term-ql-title');
+    const qlCloseBtn = byId<HTMLButtonElement>('term-ql-close');
+    const qlToolsEl = byId('term-ql-tools');
+    const qlDirInput = byId<HTMLInputElement>('term-ql-dir');
+    const qlChooseDirBtn = byId<HTMLButtonElement>('term-ql-choose-dir');
+    const qlRecentDirsEl = byId('term-ql-recent-dirs');
+    const qlModelLabel = byId<HTMLLabelElement>('term-ql-model-label');
+    const qlModelPickerWrap = byId('term-ql-model-picker');
+    const qlModelTrigger = byId<HTMLButtonElement>('term-ql-model-trigger');
+    const qlModelNameEl = byId('term-ql-model-name');
+    const qlModelSourceEl = byId('term-ql-model-source');
+    const qlModelPanel = byId('term-ql-model-panel');
+    const qlModelSearch = byId<HTMLInputElement>('term-ql-model-search');
+    const qlModelResults = byId('term-ql-model-results');
+    const qlCliMissingEl = byId('term-ql-cli-missing');
+    const qlCliMissingText = byId('term-ql-cli-missing-text');
+    const qlCliInstallBtn = byId<HTMLButtonElement>('term-ql-cli-install-btn');
+    const qlErrorEl = byId('term-ql-error');
+    const qlProxyBox = byId<HTMLLabelElement>('term-ql-proxy-box');
+    const qlProxyBadge = byId('term-ql-proxy-badge');
+    const qlProxyToggle = byId<HTMLInputElement>('term-ql-proxy');
+    const qlOpenLauncherBtn = byId<HTMLButtonElement>('term-ql-open-launcher');
+    const qlCancelBtn = byId<HTMLButtonElement>('term-ql-cancel');
+    const qlSubmitBtn = byId<HTMLButtonElement>('term-ql-submit');
 
     if (!rawStageEl) return;
     const stageEl: HTMLElement = rawStageEl;
 
+    // Hidden parking container keeps off-grid xterm panes alive without polluting #term-stage grid tracks.
+    const parkingEl = document.createElement('div');
+    parkingEl.className = 'term-pane-parking';
+    parkingEl.hidden = true;
+    parkingEl.setAttribute('aria-hidden', 'true');
+    root.append(parkingEl);
+
     const STORAGE_EMBEDDED_PROXY_KEY = 'modelcat.launcher.embeddedProxy';
+    const STORAGE_LAYOUT_KEY = 'modelcat.terminal.layout.v1';
     const TERM_FONT_FAMILY = '"JetBrains Mono", "SF Mono", Menlo, Monaco, "PingFang SC", monospace';
     const TERM_FONT_SIZE = 13;
     const TERM_LINE_HEIGHT = 1.28;
     const TERM_PANE_PAD_X = 32;
     const TERM_PANE_PAD_Y = 20;
+    const TERM_MULTIPANE_PAD_X = 20;
+    const TERM_MULTIPANE_PAD_Y = 12;
+    const TERM_SLOT_HEAD_HEIGHT = 26;
     const TERM_CHROME_HEIGHT = 64;
+    const MIN_PANE_WIDTH_PX = 140;
+    const MIN_PANE_HEIGHT_PX = 100;
+    const MIN_COL_WEIGHT = 0.14;
+    const MIN_ROW_WEIGHT = 0.15;
+    const TERM_SLOT_DRAG_MIME = 'application/x-modelcat-term-slot';
+    const CLOSE_SHORTCUT_DEDUP_MS = 150;
+    let qlDirPicking = false;
 
     let api: SellerTerminalApiClient | null = null;
     let notify: NotifyFn = () => {};
@@ -177,12 +419,128 @@ function initTerminal(): void {
     let activeSessionId: string | null = null;
     let sessionsOrder: string[] = [];
     const tabs = new Map<string, TabEntry>();
+    const closingSessionIds = new Set<string>();
+    let lastCloseShortcutAt = 0;
     let sessionListSeq = 0;
     let creatingShell = false;
+    const isSshHost = new URLSearchParams(location.search).get('ssh') === '1';
     let remoteMode = false;
     let resizeDebounceTimer = 0;
+    let dragFitRaf = 0;
+    let lastDragFitAt = 0;
     let pollTimer = 0;
+    let pollIntervalMs = 0;
     let bannerTimer = 0;
+
+    // Multi-pane layout state
+    let layoutPreset: LayoutPresetId = '1x1';
+    let colWeights: number[] = [1];
+    let rowWeights: number[] = [1];
+    let slotSessionIds: Array<string | null> = [null];
+    let focusedSlotIndex = 0;
+    let zoomedSlotIndex: number | null = null;
+    let pendingTargetSlotIndex: number | null = null;
+    let layoutMenuOpen = false;
+    let builtGridCols = 0;
+    let builtGridRows = 0;
+    let slotNodes: SlotNode[] = [];
+    let splitterNodes: SplitterNode[] = [];
+    let draggingSlotIndex: number | null = null;
+    let layoutResetBtn: HTMLButtonElement | null = null;
+    const layoutOptionButtons = new Map<LayoutPresetId, HTMLButtonElement>();
+    let previewController: TerminalPreviewController | null = null;
+
+    // In-terminal quick-launch overlay state
+    let quickLaunchOpen = false;
+    let quickLaunchTargetSlotIndex: number | null = null;
+    let quickLaunchTriggerEl: HTMLElement | null = null;
+    let qlUnsubscribe: (() => void) | null = null;
+    let qlModelActiveIndex = -1;
+    let qlLastRecentSig = '';
+    let qlLastSubmitText = '';
+    let qlCliCopyTimer = 0;
+    let qlLastState: QuickLaunchState | null = null;
+
+    // Semantic agent state tracking, attention toast, & Cmd+P quick-jump palette state
+    const prevAgentStates = new Map<string, TerminalAgentState>();
+    let hasSeededInitialAgentStates = false;
+    let settleBlockedSyncTimer = 0;
+    let settleDoneSyncTimer = 0;
+    let attentionToastTimer = 0;
+    let attentionToastSessionId: string | null = null;
+    let jumpPaletteOpen = false;
+    let jumpFilter: JumpFilterId = 'all';
+    let jumpActiveIndex = 0;
+    let jumpRenderedEntries: JumpPaletteEntry[] = [];
+    let jumpTriggerEl: HTMLElement | null = null;
+
+    function currentPresetDef(): LayoutPresetDef {
+        return LAYOUT_PRESET_MAP[layoutPreset];
+    }
+
+    function isMultiPane(): boolean {
+        const def = currentPresetDef();
+        return def.cols * def.rows > 1;
+    }
+
+    function slotCount(): number {
+        const def = currentPresetDef();
+        return def.cols * def.rows;
+    }
+
+    function hasCustomWeights(): boolean {
+        const def = currentPresetDef();
+        if (def.cols === 1 && def.rows === 1) return false;
+        const eqCol = 1 / def.cols;
+        const eqRow = 1 / def.rows;
+        for (const w of colWeights) {
+            if (Math.abs(w - eqCol) > 0.005) return true;
+        }
+        for (const w of rowWeights) {
+            if (Math.abs(w - eqRow) > 0.005) return true;
+        }
+        return false;
+    }
+
+    function loadPersistedLayout(): void {
+        try {
+            const raw = localStorage.getItem(STORAGE_LAYOUT_KEY);
+            if (!raw) return;
+            const parsed: unknown = JSON.parse(raw);
+            if (!parsed || typeof parsed !== 'object') return;
+            const rec = parsed as Record<string, unknown>;
+            const preset = isLayoutPresetId(rec.preset) ? rec.preset : '1x1';
+            const def = LAYOUT_PRESET_MAP[preset];
+            layoutPreset = preset;
+            colWeights = normalizeWeights(rec.colWeights, def.cols, MIN_COL_WEIGHT);
+            rowWeights = normalizeWeights(rec.rowWeights, def.rows, MIN_ROW_WEIGHT);
+            slotSessionIds = Array.from({ length: def.cols * def.rows }, () => null);
+            focusedSlotIndex = 0;
+            zoomedSlotIndex = null;
+        } catch {
+            layoutPreset = '1x1';
+            colWeights = [1];
+            rowWeights = [1];
+            slotSessionIds = [null];
+            focusedSlotIndex = 0;
+            zoomedSlotIndex = null;
+        }
+    }
+
+    function persistLayout(): void {
+        try {
+            const payload: PersistedLayoutState = {
+                preset: layoutPreset,
+                colWeights: colWeights.map(w => Number(w.toFixed(6))),
+                rowWeights: rowWeights.map(w => Number(w.toFixed(6))),
+            };
+            localStorage.setItem(STORAGE_LAYOUT_KEY, JSON.stringify(payload));
+        } catch {
+            // Ignore storage quota or private mode errors
+        }
+    }
+
+    loadPersistedLayout();
 
     const colorSchemeQuery = window.matchMedia('(prefers-color-scheme: dark)');
 
@@ -325,18 +683,317 @@ function initTerminal(): void {
         return parts[parts.length - 1] || clean;
     }
 
+    function shortenHomePath(dir: string | undefined): string {
+        const raw = String(dir || '').trim();
+        if (!raw) return '—';
+        const replaced = raw.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, '~');
+        return replaced || raw;
+    }
+
+    function effectiveAgentState(s: TerminalSession): TerminalAgentState {
+        const statusLower = String(s.status || '').trim().toLowerCase();
+        const rawState = String(s.agent_state || '').trim().toLowerCase();
+        if (statusLower === 'exited' || rawState === 'exited') return 'exited';
+        if (rawState === 'blocked') return 'blocked';
+        if (rawState === 'working') return 'working';
+        if (rawState === 'done') return 'done';
+        if (rawState === 'idle') return 'idle';
+        return s.unread_since ? 'done' : 'idle';
+    }
+
+    function agentStateLabel(state: TerminalAgentState): string {
+        switch (state) {
+            case 'blocked':
+                return '待确认';
+            case 'working':
+                return '运行中';
+            case 'done':
+                return '已完成';
+            case 'exited':
+                return '已退出';
+            case 'idle':
+            default:
+                return '空闲';
+        }
+    }
+
+    function agentStatePillText(state: TerminalAgentState): string {
+        switch (state) {
+            case 'blocked':
+                return '待确认';
+            case 'done':
+                return '已完成';
+            case 'working':
+                return '运行中';
+            case 'exited':
+                return '已退出';
+            case 'idle':
+            default:
+                return '';
+        }
+    }
+
+    function agentStatePriority(state: TerminalAgentState): number {
+        switch (state) {
+            case 'blocked':
+                return 0;
+            case 'done':
+                return 1;
+            case 'working':
+                return 2;
+            case 'idle':
+                return 3;
+            case 'exited':
+            default:
+                return 4;
+        }
+    }
+
+    function formatProxyBadge(s: TerminalSession, compact = false): { text: string; mode: 'proxy' | 'direct'; title: string } {
+        if (s.proxy_enabled) {
+            const tier = String(s.proxy_tier || '').toLowerCase();
+            const region = s.proxy_region ? ` ${String(s.proxy_region).toUpperCase()}` : '';
+            const tierLabel = tier === 'dedicated' ? '独享' : (tier === 'shared' ? '共享' : '');
+            const text = compact
+                ? `固定出口${region}`
+                : `固定出口${region}${tierLabel ? ' ' + tierLabel : ''}`;
+            const title = tier === 'dedicated'
+                ? '终端代理已开启，AI 与研发白名单域名走独享专属固定出口，其余流量本机直连'
+                : (tier === 'shared'
+                    ? '终端代理已开启，AI 与研发白名单域名走共享固定出口，其余流量本机直连'
+                    : '终端代理已开启，AI 与研发白名单域名走固定出口，其余流量本机直连');
+            return { text, mode: 'proxy', title };
+        }
+        return {
+            text: compact ? '直连' : '终端直连',
+            mode: 'direct',
+            title: '仅 AI 模型请求经 ModelCat 走固定出口，其他命令直连本机网络',
+        };
+    }
+
     function emitBadgeUpdate(): void {
         const count = sessionsOrder.length;
         let unread = false;
+        let blockedCount = 0;
+        let doneCount = 0;
+        let workingCount = 0;
         for (const id of sessionsOrder) {
             const tab = tabs.get(id);
-            if (tab?.unread) {
+            if (!tab) continue;
+            if (tab.unread) {
                 unread = true;
-                break;
+            }
+            const state = effectiveAgentState(tab.session);
+            if (state === 'blocked') blockedCount += 1;
+            else if (state === 'done') doneCount += 1;
+            else if (state === 'working') workingCount += 1;
+        }
+        if (blockedCount > 0 || doneCount > 0) {
+            unread = true;
+        }
+        const payload = { count, unread, blockedCount, doneCount, workingCount };
+        window.modelcatNavigation?.setTerminalBadge?.(payload);
+        callbacks.onBadgeChange?.(payload);
+    }
+
+    function scheduleOutputSettleSync(): void {
+        if (!api || remoteMode) return;
+        window.clearTimeout(settleBlockedSyncTimer);
+        settleBlockedSyncTimer = window.setTimeout(() => {
+            settleBlockedSyncTimer = 0;
+            void syncSessionsFromServer(true);
+        }, 420);
+        window.clearTimeout(settleDoneSyncTimer);
+        settleDoneSyncTimer = window.setTimeout(() => {
+            settleDoneSyncTimer = 0;
+            void syncSessionsFromServer(true);
+        }, 1900);
+    }
+
+    function hideAttentionToast(): void {
+        window.clearTimeout(attentionToastTimer);
+        attentionToastTimer = 0;
+        attentionToastSessionId = null;
+        if (attentionToastEl) {
+            attentionToastEl.hidden = true;
+            attentionToastEl.replaceChildren();
+            delete attentionToastEl.dataset.tone;
+        }
+    }
+
+    function acknowledgeSession(sessionId: string): void {
+        const tab = tabs.get(sessionId);
+        if (!tab || tab.disposed) return;
+        let mutated = false;
+        if (tab.unread) {
+            tab.unread = false;
+            mutated = true;
+        }
+        const curState = effectiveAgentState(tab.session);
+        if (curState === 'done') {
+            tab.session.agent_state = 'idle';
+            tab.session.unread_since = null;
+            prevAgentStates.set(sessionId, 'idle');
+            mutated = true;
+            if (attentionToastSessionId === sessionId) {
+                hideAttentionToast();
+            }
+            if (api && !remoteMode) {
+                const ackSeq = ++sessionListSeq;
+                void api<{ ok?: boolean; session?: TerminalSession }>(
+                    `/api/terminal/sessions/${encodeURIComponent(sessionId)}/ack`,
+                    {}
+                )
+                    .then(res => {
+                        if (res?.session && ackSeq === sessionListSeq) {
+                            const latest = tabs.get(sessionId);
+                            if (latest && !latest.disposed) {
+                                latest.session = { ...latest.session, ...res.session };
+                            }
+                        }
+                    })
+                    .catch(() => {});
             }
         }
-        window.modelcatNavigation?.setTerminalBadge?.({ count, unread });
-        callbacks.onBadgeChange?.({ count, unread });
+        if (mutated) {
+            renderSlotHeaders();
+            renderTabBar();
+            renderInfoBar();
+            emitBadgeUpdate();
+            if (jumpPaletteOpen) {
+                renderJumpPaletteList(false);
+            }
+        }
+    }
+
+    function jumpToSession(sessionId: string): void {
+        if (!tabs.has(sessionId)) return;
+        if (jumpPaletteOpen) {
+            closeJumpPalette(false);
+        }
+        if (attentionToastSessionId === sessionId) {
+            hideAttentionToast();
+        }
+        if (!isPageVisible) {
+            callbacks.openTerminalPage?.();
+        }
+        selectSession(sessionId, true);
+        acknowledgeSession(sessionId);
+        requestAnimationFrame(() => {
+            const tab = tabs.get(sessionId);
+            if (!tab || tab.disposed) return;
+            if (!document.hasFocus()) window.focus();
+            tab.term?.focus();
+        });
+    }
+
+    function isTerminalProtocolReport(chunk: string): boolean {
+        if (!chunk || chunk.charCodeAt(0) !== 0x1b) return false;
+        if (chunk === '\x1b[I' || chunk === '\x1b[O' || chunk === '\x1b[0n') return true;
+        if (/^\x1b\[<\d+;\d+;\d+[Mm]$/.test(chunk)) return true;
+        if (/^\x1b\[[?>]?\d+(?:;\d+)*[Rc]$/.test(chunk)) return true;
+        if (/^\x1b\[\??\d+(?:;\d+)*\$y$/.test(chunk)) return true;
+        if (/^\x1b\](?:4|10|11|12);[^\x07\x1b]*(?:\x07|\x1b\\)$/.test(chunk)) return true;
+        return false;
+    }
+
+    function showAttentionToast(session: TerminalSession, kind: 'blocked' | 'done'): void {
+        if (
+            !isWindowVisible()
+            && typeof Notification === 'function'
+            && Notification.permission === 'granted'
+        ) {
+            try {
+                const title = `${toolBadgeText(session.tool_kind)} ${agentStateLabel(kind)} (${pathBasename(session.cwd)})`;
+                const body = (session.last_line || '').trim() || shortenHomePath(session.cwd);
+                const nativeNotice = new Notification(title, {
+                    body,
+                    tag: `modelcat-term-${session.id}`,
+                });
+                nativeNotice.onclick = () => {
+                    window.focus();
+                    void window.__TAURI__?.window?.getCurrentWindow?.()?.setFocus?.();
+                    hideAttentionToast();
+                    jumpToSession(session.id);
+                    nativeNotice.close();
+                };
+            } catch {
+                // Ignore restricted Notification environments
+            }
+        }
+
+        if (!attentionToastEl) return;
+        window.clearTimeout(attentionToastTimer);
+        attentionToastSessionId = session.id;
+        attentionToastEl.dataset.tone = kind;
+        attentionToastEl.dataset.sessionId = session.id;
+
+        const mainBtn = document.createElement('button');
+        mainBtn.type = 'button';
+        mainBtn.className = 'term-toast-main';
+
+        const topRow = document.createElement('span');
+        topRow.className = 'term-toast-top';
+
+        const dot = document.createElement('span');
+        dot.className = 'term-toast-dot';
+        dot.dataset.agentState = kind;
+        dot.setAttribute('aria-hidden', 'true');
+
+        const toolSpan = document.createElement('span');
+        toolSpan.className = 'term-toast-tool';
+        toolSpan.textContent = toolBadgeText(session.tool_kind);
+
+        const dirSpan = document.createElement('span');
+        dirSpan.className = 'term-toast-dir';
+        dirSpan.textContent = pathBasename(session.cwd);
+
+        const pillSpan = document.createElement('span');
+        pillSpan.className = 'term-state-pill';
+        pillSpan.dataset.agentState = kind;
+        pillSpan.textContent = agentStateLabel(kind);
+
+        const ctaSpan = document.createElement('span');
+        ctaSpan.className = 'term-toast-cta';
+        ctaSpan.textContent = '点击跳转 ›';
+
+        topRow.append(dot, toolSpan, dirSpan, pillSpan, ctaSpan);
+        mainBtn.append(topRow);
+
+        const snippet = (session.last_line || '').trim();
+        if (snippet) {
+            const lineEl = document.createElement('code');
+            lineEl.className = 'term-toast-line';
+            lineEl.textContent = snippet;
+            mainBtn.append(lineEl);
+        }
+
+        mainBtn.addEventListener('click', () => {
+            const targetId = session.id;
+            hideAttentionToast();
+            jumpToSession(targetId);
+        });
+
+        const dismissBtn = document.createElement('button');
+        dismissBtn.type = 'button';
+        dismissBtn.className = 'quiet-button icon-button term-toast-close';
+        dismissBtn.title = '关闭提示';
+        dismissBtn.setAttribute('aria-label', '关闭提示');
+        dismissBtn.textContent = '×';
+        dismissBtn.addEventListener('click', ev => {
+            ev.stopPropagation();
+            hideAttentionToast();
+        });
+
+        attentionToastEl.replaceChildren(mainBtn, dismissBtn);
+        attentionToastEl.hidden = false;
+
+        const durationMs = kind === 'blocked' ? 12000 : 8000;
+        attentionToastTimer = window.setTimeout(() => {
+            if (attentionToastSessionId === session.id) {
+                hideAttentionToast();
+            }
+        }, durationMs);
     }
 
     function wsUrlForSession(id: string, ticket: string): string {
@@ -388,6 +1045,50 @@ function initTerminal(): void {
         return info.code === 'proxy_unavailable' || Boolean(info.egress_reason);
     }
 
+    function isSessionInGrid(id: string | null | undefined): boolean {
+        if (!id) return false;
+        return slotSessionIds.includes(id);
+    }
+
+    function isTabDisplayed(id: string | null | undefined): boolean {
+        if (!id) return false;
+        if (!isMultiPane()) {
+            return slotSessionIds[0] === id;
+        }
+        if (zoomedSlotIndex !== null) {
+            return slotSessionIds[zoomedSlotIndex] === id;
+        }
+        return slotSessionIds.includes(id);
+    }
+
+    function displayedSessionIds(): string[] {
+        if (!isMultiPane()) {
+            const sid = slotSessionIds[0];
+            return sid && tabs.has(sid) ? [sid] : [];
+        }
+        if (zoomedSlotIndex !== null) {
+            const sid = slotSessionIds[zoomedSlotIndex];
+            return sid && tabs.has(sid) ? [sid] : [];
+        }
+        const ids: string[] = [];
+        const seen = new Set<string>();
+        for (const sid of slotSessionIds) {
+            if (sid && tabs.has(sid) && !seen.has(sid)) {
+                seen.add(sid);
+                ids.push(sid);
+            }
+        }
+        return ids;
+    }
+
+    function unassignedSessionIds(): string[] {
+        const assigned = new Set<string>();
+        for (const sid of slotSessionIds) {
+            if (sid) assigned.add(sid);
+        }
+        return sessionsOrder.filter(sid => tabs.has(sid) && !assigned.has(sid));
+    }
+
     function estimateCharCell(): { width: number; height: number } {
         const fallback = { width: 7.8, height: Math.ceil(TERM_FONT_SIZE * TERM_LINE_HEIGHT) };
         try {
@@ -403,30 +1104,58 @@ function initTerminal(): void {
         }
     }
 
-    function estimateSize(): { cols: number; rows: number } {
-        const active = activeSessionId ? tabs.get(activeSessionId) : null;
-        if (
-            active
-            && !active.disposed
-            && active.term
-            && active.paneEl.offsetWidth >= 40
-            && active.paneEl.offsetHeight >= 40
-        ) {
-            const proposed = active.fitAddon?.proposeDimensions();
+    function estimateSize(targetSlotIndex?: number): { cols: number; rows: number } {
+        const def = currentPresetDef();
+        const multi = def.cols * def.rows > 1;
+        const resolvedSlot = clampNumber(
+            targetSlotIndex ?? pendingTargetSlotIndex ?? focusedSlotIndex,
+            0,
+            Math.max(0, def.cols * def.rows - 1)
+        );
+
+        if (!multi) {
+            const active = activeSessionId ? tabs.get(activeSessionId) : null;
             if (
-                proposed
-                && Number.isFinite(proposed.cols)
-                && Number.isFinite(proposed.rows)
-                && proposed.cols >= 20
-                && proposed.rows >= 8
+                active
+                && !active.disposed
+                && active.term
+                && active.paneEl.offsetWidth >= 40
+                && active.paneEl.offsetHeight >= 40
             ) {
-                return {
-                    cols: Math.max(20, Math.min(300, Math.floor(proposed.cols))),
-                    rows: Math.max(8, Math.min(120, Math.floor(proposed.rows))),
-                };
+                const proposed = active.fitAddon?.proposeDimensions();
+                if (
+                    proposed
+                    && Number.isFinite(proposed.cols)
+                    && Number.isFinite(proposed.rows)
+                    && proposed.cols >= 20
+                    && proposed.rows >= 8
+                ) {
+                    return {
+                        cols: Math.max(20, Math.min(300, Math.floor(proposed.cols))),
+                        rows: Math.max(8, Math.min(120, Math.floor(proposed.rows))),
+                    };
+                }
+                if (active.term.cols >= 20 && active.term.rows >= 8) {
+                    return { cols: active.term.cols, rows: active.term.rows };
+                }
             }
-            if (active.term.cols >= 20 && active.term.rows >= 8) {
-                return { cols: active.term.cols, rows: active.term.rows };
+        } else {
+            const slotNode = zoomedSlotIndex !== null
+                ? slotNodes[zoomedSlotIndex]
+                : slotNodes[resolvedSlot];
+            if (
+                slotNode
+                && !slotNode.slotEl.hidden
+                && slotNode.bodyEl.clientWidth >= 60
+                && slotNode.bodyEl.clientHeight >= 40
+            ) {
+                const cell = estimateCharCell();
+                const innerW = Math.max(80, slotNode.bodyEl.clientWidth - TERM_MULTIPANE_PAD_X);
+                const innerH = Math.max(60, slotNode.bodyEl.clientHeight - TERM_MULTIPANE_PAD_Y);
+                return {
+                    cols: Math.max(20, Math.min(300, Math.floor(innerW / cell.width))),
+                    rows: Math.max(6, Math.min(120, Math.floor(innerH / cell.height))),
+                };
             }
         }
 
@@ -439,9 +1168,28 @@ function initTerminal(): void {
             stageH = Math.max(240, (window.innerHeight || 720) - TERM_CHROME_HEIGHT);
         }
 
-        const innerW = Math.max(160, stageW - TERM_PANE_PAD_X);
-        const innerH = Math.max(120, stageH - TERM_PANE_PAD_Y);
         const cell = estimateCharCell();
+        if (multi && zoomedSlotIndex === null) {
+            const colIdx = resolvedSlot % def.cols;
+            const rowIdx = Math.floor(resolvedSlot / def.cols);
+            const colFrac = colWeights[colIdx] ?? (1 / def.cols);
+            const rowFrac = rowWeights[rowIdx] ?? (1 / def.rows);
+            const availW = Math.max(120, stageW - Math.max(0, def.cols - 1));
+            const availH = Math.max(120, stageH - Math.max(0, def.rows - 1));
+            const slotW = Math.max(MIN_PANE_WIDTH_PX, availW * colFrac);
+            const slotH = Math.max(MIN_PANE_HEIGHT_PX, availH * rowFrac);
+            const innerW = Math.max(80, slotW - TERM_MULTIPANE_PAD_X);
+            const innerH = Math.max(60, slotH - TERM_SLOT_HEAD_HEIGHT - TERM_MULTIPANE_PAD_Y);
+            return {
+                cols: Math.max(20, Math.min(300, Math.floor(innerW / cell.width))),
+                rows: Math.max(6, Math.min(120, Math.floor(innerH / cell.height))),
+            };
+        }
+
+        const padX = multi ? TERM_MULTIPANE_PAD_X : TERM_PANE_PAD_X;
+        const padY = multi ? (TERM_SLOT_HEAD_HEIGHT + TERM_MULTIPANE_PAD_Y) : TERM_PANE_PAD_Y;
+        const innerW = Math.max(160, stageW - padX);
+        const innerH = Math.max(120, stageH - padY);
         const cols = Math.max(40, Math.min(300, Math.floor(innerW / cell.width)));
         const rows = Math.max(12, Math.min(120, Math.floor(innerH / cell.height)));
         return { cols, rows };
@@ -449,7 +1197,7 @@ function initTerminal(): void {
 
     function fitTab(tab: TabEntry | null | undefined, sendResize = true, forceResize = false): void {
         if (!tab || tab.disposed || !tab.fitAddon || !tab.term || !tab.paneEl || !tab.paneInnerEl) return;
-        if (!isPageVisible || tab.id !== activeSessionId) return;
+        if (!isPageVisible || !isTabDisplayed(tab.id)) return;
         if (tab.paneEl.offsetWidth < 40 || tab.paneEl.offsetHeight < 40) return;
         try {
             const proposed = tab.fitAddon.proposeDimensions();
@@ -512,12 +1260,30 @@ function initTerminal(): void {
         }
     }
 
-    function scheduleFitActive(): void {
+    function fitVisibleTabs(forceResize = false, sendResize = true): void {
+        if (!isPageVisible) return;
+        for (const sid of displayedSessionIds()) {
+            const tab = tabs.get(sid);
+            if (tab) fitTab(tab, sendResize, forceResize);
+        }
+    }
+
+    function scheduleFitVisible(): void {
         window.clearTimeout(resizeDebounceTimer);
         resizeDebounceTimer = window.setTimeout(() => {
-            const tab = activeSessionId ? tabs.get(activeSessionId) : null;
-            if (tab) fitTab(tab, true);
+            fitVisibleTabs(false, true);
         }, 70);
+    }
+
+    function scheduleDragFit(): void {
+        if (dragFitRaf) return;
+        dragFitRaf = requestAnimationFrame(() => {
+            dragFitRaf = 0;
+            const now = performance.now();
+            if (now - lastDragFitAt < 50) return;
+            lastDragFitAt = now;
+            fitVisibleTabs(false, true);
+        });
     }
 
     const GATEKEEPER_HINT_ANSI =
@@ -544,7 +1310,7 @@ function initTerminal(): void {
         const existing = tabs.get(session.id);
         if (existing) {
             existing.session = { ...existing.session, ...session };
-            if (session.unread_since && (!isPageVisible || activeSessionId !== session.id)) {
+            if (session.unread_since && (!isPageVisible || !isTabDisplayed(session.id))) {
                 existing.unread = true;
             }
             if (existing.session.status === 'exited' && !existing.exitNoticeShown) {
@@ -560,7 +1326,7 @@ function initTerminal(): void {
         const paneInnerEl = document.createElement('div');
         paneInnerEl.className = 'term-pane-inner';
         paneEl.append(paneInnerEl);
-        stageEl.append(paneEl);
+        parkingEl.append(paneEl);
 
         const TerminalCtor = window.Terminal;
         const FitAddonCtor = window.FitAddon?.FitAddon;
@@ -594,11 +1360,43 @@ function initTerminal(): void {
             }
             term.open(paneInnerEl);
 
-            // Smooth macOS Cmd+C / Cmd+V / Cmd+K handling while preserving Chinese IME.
+            // Smooth macOS Cmd+C / Cmd+V / Cmd+K / Cmd+P and multi-pane zoom shortcut handling while preserving Chinese IME.
             term.attachCustomKeyEventHandler?.(ev => {
                 if (ev.type !== 'keydown') return true;
                 const key = ev.key.toLowerCase();
-                if (ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+                if (
+                    (ev.metaKey || (!navigator.platform.includes('Mac') && ev.ctrlKey))
+                    && !ev.altKey
+                    && !ev.shiftKey
+                    && key === 'p'
+                ) {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    toggleJumpPalette();
+                    return false;
+                }
+                if ((ev.metaKey || ev.ctrlKey) && ev.shiftKey && !ev.altKey && ev.key === 'Enter') {
+                    if (isMultiPane()) {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        const slotIdx = slotSessionIds.indexOf(session.id);
+                        toggleZoomForSlot(slotIdx >= 0 ? slotIdx : focusedSlotIndex);
+                        return false;
+                    }
+                }
+                if (ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey) {
+                    if (key === 'w') {
+                        if (ev.repeat) {
+                            ev.preventDefault();
+                            ev.stopPropagation();
+                            return false;
+                        }
+                        if (closeTopOpenGuestDialog() || closeTransientOverlay() || closeFocusedSession()) {
+                            ev.preventDefault();
+                            ev.stopPropagation();
+                        }
+                        return false;
+                    }
                     if (key === 'c' && term.hasSelection()) {
                         const sel = term.getSelection();
                         if (sel && navigator.clipboard?.writeText) {
@@ -641,7 +1439,7 @@ function initTerminal(): void {
             lastRows: 0,
             outputBytes: 0,
             exitNoticeShown: false,
-            unread: Boolean(session.unread_since) && (!isPageVisible || activeSessionId !== session.id),
+            unread: Boolean(session.unread_since) && (!isPageVisible || !isTabDisplayed(session.id)),
             disposed: false,
         };
 
@@ -653,15 +1451,45 @@ function initTerminal(): void {
                 ) {
                     return;
                 }
+                const slotIdx = slotSessionIds.indexOf(entry.id);
+                if (slotIdx >= 0) {
+                    focusSlot(slotIdx, false);
+                }
+                acknowledgeSession(entry.id);
                 if (!document.hasFocus()) {
                     window.focus();
                 }
                 entry.term?.focus();
             });
 
+            term.registerLinkProvider?.(
+                createTerminalFileLinkProvider(term, rawPath => {
+                    void previewController?.openFilePath(rawPath, entry.session.cwd ?? null);
+                })
+            );
+
             term.onData(data => {
                 const chunk = String(data || '');
                 if (!chunk) return;
+                if (!isTerminalProtocolReport(chunk)) {
+                    const curState = effectiveAgentState(entry.session);
+                    if (curState === 'done') {
+                        acknowledgeSession(entry.id);
+                    } else if (curState === 'blocked') {
+                        const nextLocal: TerminalAgentState = (chunk.includes('\r') || chunk.includes('\n'))
+                            ? 'working'
+                            : 'idle';
+                        entry.session.agent_state = nextLocal;
+                        prevAgentStates.set(entry.id, nextLocal);
+                        if (attentionToastSessionId === entry.id) {
+                            hideAttentionToast();
+                        }
+                        renderSlotHeaders();
+                        renderTabBar();
+                        renderInfoBar();
+                        emitBadgeUpdate();
+                    }
+                }
                 if (flushPendingInput(entry) && sendWsJson(entry, { type: 'input', data: chunk })) return;
                 if (entry.session.status !== 'running' || entry.disposed) return;
                 if (entry.pendingInputOverflow) return;
@@ -696,12 +1524,13 @@ function initTerminal(): void {
             tab.session.status === 'running' &&
             isPageVisible &&
             isWindowVisible() &&
-            activeSessionId === tab.id
+            isSessionInGrid(tab.id)
         );
     }
 
     function showReconnectBanner(tab: TabEntry): void {
-        if (!statusBannerEl || activeSessionId !== tab.id || !isPageVisible) return;
+        if (!statusBannerEl || !isPageVisible) return;
+        if (activeSessionId !== tab.id && !isTabDisplayed(tab.id)) return;
         window.clearTimeout(bannerTimer);
         statusBannerEl.replaceChildren();
         statusBannerEl.hidden = false;
@@ -821,7 +1650,7 @@ function initTerminal(): void {
                     }
                 }, 4000);
                 flushPendingInput(tab);
-                if (isPageVisible && activeSessionId === tab.id) {
+                if (isPageVisible && isTabDisplayed(tab.id)) {
                     fitTab(tab, true, true);
                 }
             });
@@ -832,12 +1661,20 @@ function initTerminal(): void {
                     const bytes = new Uint8Array(event.data);
                     if (bytes.length > 0) {
                         tab.outputBytes += bytes.length;
-                        if (isPageVisible && isWindowVisible() && activeSessionId === tab.id) {
+                        scheduleOutputSettleSync();
+                        if (isPageVisible && isWindowVisible() && isSessionInGrid(tab.id)) {
                             tab.term?.write(bytes);
+                            if (!isTabDisplayed(tab.id) && !tab.unread) {
+                                tab.unread = true;
+                                renderTabBar();
+                                renderSlotHeaders();
+                                emitBadgeUpdate();
+                            }
                         } else {
                             if (!tab.unread) {
                                 tab.unread = true;
                                 renderTabBar();
+                                renderSlotHeaders();
                                 emitBadgeUpdate();
                             }
                             suspendTabWs(tab);
@@ -855,21 +1692,27 @@ function initTerminal(): void {
                     } else if (msg?.type === 'ready' && msg.session) {
                         tab.session = { ...tab.session, ...msg.session };
                         renderTabBar();
+                        renderSlotHeaders();
                         if (activeSessionId === tab.id) {
                             renderInfoBar();
-                            if (isPageVisible) {
-                                fitTab(tab, true, true);
-                                requestAnimationFrame(() => fitTab(tab, true));
-                            }
+                        }
+                        if (isPageVisible && isTabDisplayed(tab.id)) {
+                            fitTab(tab, true, true);
+                            requestAnimationFrame(() => fitTab(tab, true));
                         }
                     } else if (msg?.type === 'exit') {
                         tab.session.status = 'exited';
+                        tab.session.agent_state = 'exited';
                         tab.session.exit_code = msg.code ?? null;
+                        prevAgentStates.set(tab.id, 'exited');
                         writeExitNotice(tab, msg.code ?? null);
                         renderTabBar();
+                        renderSlotHeaders();
+                        emitBadgeUpdate();
                         if (activeSessionId === tab.id) renderInfoBar();
+                        if (jumpPaletteOpen) renderJumpPaletteList(false);
                     } else if (msg?.type === 'error' && msg.message) {
-                        if (tab.disposed || activeSessionId !== tab.id) return;
+                        if (tab.disposed || (!isTabDisplayed(tab.id) && activeSessionId !== tab.id)) return;
                         const text = String(msg.message).trim();
                         if (!text) return;
                         if (tab.session.status === 'exited' && text === '终端会话已关闭') return;
@@ -888,7 +1731,7 @@ function initTerminal(): void {
         } catch (err: unknown) {
             const errInfo = asApiError(err);
             if (!tab.disposed && !tab.suspended && errInfo.status !== 404 && errInfo.status !== 403) {
-                if (!remoteMode && activeSessionId === tab.id) {
+                if (!remoteMode && (activeSessionId === tab.id || isTabDisplayed(tab.id))) {
                     setBanner('终端连接失败，正在重试：' + errorMessage(err), 'error');
                 }
                 scheduleReconnect(tab);
@@ -911,6 +1754,993 @@ function initTerminal(): void {
         try { tab.term?.dispose(); } catch { /* ignore */ }
         tab.paneEl?.remove();
         tabs.delete(id);
+        prevAgentStates.delete(id);
+        if (attentionToastSessionId === id) {
+            hideAttentionToast();
+        }
+    }
+
+    function parkAllPanes(): void {
+        for (const tab of tabs.values()) {
+            if (tab.paneEl.parentElement !== parkingEl) {
+                parkingEl.append(tab.paneEl);
+            }
+            tab.paneEl.hidden = true;
+        }
+        for (const node of slotNodes) {
+            node.mountedSessionId = null;
+        }
+    }
+
+    function clearGridNodes(): void {
+        parkAllPanes();
+        stageEl.replaceChildren();
+        slotNodes = [];
+        splitterNodes = [];
+        builtGridCols = 0;
+        builtGridRows = 0;
+    }
+
+    function applyGridTrackTemplates(): void {
+        const def = currentPresetDef();
+        if (def.cols * def.rows <= 1) {
+            stageEl.style.removeProperty('grid-template-columns');
+            stageEl.style.removeProperty('grid-template-rows');
+            return;
+        }
+        if (zoomedSlotIndex !== null) {
+            stageEl.style.gridTemplateColumns = 'minmax(0, 1fr)';
+            stageEl.style.gridTemplateRows = 'minmax(0, 1fr)';
+            return;
+        }
+        const colTracks: string[] = [];
+        for (let c = 0; c < def.cols; c++) {
+            const w = colWeights[c] ?? (1 / def.cols);
+            colTracks.push(`minmax(0, ${(w * 100).toFixed(4)}fr)`);
+            if (c < def.cols - 1) colTracks.push('1px');
+        }
+        const rowTracks: string[] = [];
+        for (let r = 0; r < def.rows; r++) {
+            const h = rowWeights[r] ?? (1 / def.rows);
+            rowTracks.push(`minmax(0, ${(h * 100).toFixed(4)}fr)`);
+            if (r < def.rows - 1) rowTracks.push('1px');
+        }
+        stageEl.style.gridTemplateColumns = colTracks.join(' ');
+        stageEl.style.gridTemplateRows = rowTracks.join(' ');
+    }
+
+    function resetWeightsToEqual(): void {
+        const def = currentPresetDef();
+        colWeights = equalWeights(def.cols);
+        rowWeights = equalWeights(def.rows);
+        persistLayout();
+        applyGridTrackTemplates();
+        renderLayoutMenuState();
+        if (isPageVisible) {
+            requestAnimationFrame(() => fitVisibleTabs(true, true));
+        }
+    }
+
+    function attachSplitterEvents(splitter: SplitterNode): void {
+        splitter.el.addEventListener('dblclick', ev => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            resetWeightsToEqual();
+        });
+
+        splitter.el.addEventListener('pointerdown', ev => {
+            if (ev.button !== 0 || zoomedSlotIndex !== null) return;
+            ev.preventDefault();
+            ev.stopPropagation();
+
+            const def = currentPresetDef();
+            const stageRect = stageEl.getBoundingClientRect();
+            const availW = Math.max(1, stageRect.width - Math.max(0, def.cols - 1));
+            const availH = Math.max(1, stageRect.height - Math.max(0, def.rows - 1));
+            const startX = ev.clientX;
+            const startY = ev.clientY;
+            const startCols = [...colWeights];
+            const startRows = [...rowWeights];
+            const pointerId = ev.pointerId;
+
+            try {
+                splitter.el.setPointerCapture(pointerId);
+            } catch {
+                // Synthetic tests may dispatch pointerdown without active pointer capture
+            }
+
+            stageEl.dataset.resizing = 'true';
+            splitter.el.dataset.dragging = 'true';
+            document.documentElement.dataset.termResizing = splitter.kind;
+
+            const onPointerMove = (moveEv: PointerEvent): void => {
+                let changed = false;
+                if (splitter.kind === 'col' || splitter.kind === 'corner') {
+                    const idx = splitter.colIndex;
+                    if (idx >= 0 && idx + 1 < startCols.length) {
+                        const pairSum = startCols[idx] + startCols[idx + 1];
+                        const minPxFrac = MIN_PANE_WIDTH_PX / availW;
+                        const minAllowed = Math.min(pairSum * 0.45, Math.max(MIN_COL_WEIGHT, minPxFrac));
+                        const deltaFrac = (moveEv.clientX - startX) / availW;
+                        const nextA = clampNumber(startCols[idx] + deltaFrac, minAllowed, pairSum - minAllowed);
+                        const nextB = pairSum - nextA;
+                        colWeights[idx] = nextA;
+                        colWeights[idx + 1] = nextB;
+                        changed = true;
+                    }
+                }
+                if (splitter.kind === 'row' || splitter.kind === 'corner') {
+                    const idx = splitter.rowIndex;
+                    if (idx >= 0 && idx + 1 < startRows.length) {
+                        const pairSum = startRows[idx] + startRows[idx + 1];
+                        const minPxFrac = MIN_PANE_HEIGHT_PX / availH;
+                        const minAllowed = Math.min(pairSum * 0.45, Math.max(MIN_ROW_WEIGHT, minPxFrac));
+                        const deltaFrac = (moveEv.clientY - startY) / availH;
+                        const nextA = clampNumber(startRows[idx] + deltaFrac, minAllowed, pairSum - minAllowed);
+                        const nextB = pairSum - nextA;
+                        rowWeights[idx] = nextA;
+                        rowWeights[idx + 1] = nextB;
+                        changed = true;
+                    }
+                }
+                if (changed) {
+                    applyGridTrackTemplates();
+                    scheduleDragFit();
+                }
+            };
+
+            const finishDrag = (): void => {
+                window.removeEventListener('pointermove', onPointerMove);
+                window.removeEventListener('pointerup', finishDrag);
+                window.removeEventListener('pointercancel', finishDrag);
+                try {
+                    if (splitter.el.hasPointerCapture?.(pointerId)) {
+                        splitter.el.releasePointerCapture(pointerId);
+                    }
+                } catch {
+                    // Ignore release failure
+                }
+                delete stageEl.dataset.resizing;
+                delete splitter.el.dataset.dragging;
+                delete document.documentElement.dataset.termResizing;
+                persistLayout();
+                renderLayoutMenuState();
+                fitVisibleTabs(true, true);
+                requestAnimationFrame(() => fitVisibleTabs(true, true));
+            };
+
+            window.addEventListener('pointermove', onPointerMove);
+            window.addEventListener('pointerup', finishDrag);
+            window.addEventListener('pointercancel', finishDrag);
+        });
+    }
+
+    function createSlotNode(index: number, col: number, row: number): SlotNode {
+        const slotEl = document.createElement('div');
+        slotEl.className = 'term-slot';
+        slotEl.dataset.slotIndex = String(index);
+        slotEl.dataset.focused = 'false';
+        slotEl.dataset.empty = 'true';
+
+        const headEl = document.createElement('div');
+        headEl.className = 'term-slot-head';
+        headEl.draggable = true;
+
+        const metaEl = document.createElement('div');
+        metaEl.className = 'term-slot-meta';
+
+        const dotEl = document.createElement('span');
+        dotEl.className = 'term-slot-dot';
+        dotEl.setAttribute('aria-hidden', 'true');
+
+        const titleEl = document.createElement('span');
+        titleEl.className = 'term-slot-title';
+
+        const statePillEl = document.createElement('span');
+        statePillEl.className = 'term-state-pill term-slot-state';
+        statePillEl.hidden = true;
+
+        const proxyEl = document.createElement('span');
+        proxyEl.className = 'term-slot-proxy';
+        proxyEl.hidden = true;
+
+        metaEl.append(dotEl, titleEl, statePillEl, proxyEl);
+
+        const actionsEl = document.createElement('div');
+        actionsEl.className = 'term-slot-actions';
+
+        const zoomBtn = document.createElement('button');
+        zoomBtn.type = 'button';
+        zoomBtn.className = 'quiet-button term-slot-btn';
+        zoomBtn.dataset.slotAction = 'zoom';
+        zoomBtn.setAttribute('aria-pressed', 'false');
+        zoomBtn.title = '全屏此终端 (⌘⇧↩)';
+        zoomBtn.setAttribute('aria-label', '全屏此终端');
+        zoomBtn.innerHTML = SLOT_ICONS.expand;
+
+        const restartBtnSlot = document.createElement('button');
+        restartBtnSlot.type = 'button';
+        restartBtnSlot.className = 'quiet-button term-slot-btn';
+        restartBtnSlot.dataset.slotAction = 'restart';
+        restartBtnSlot.title = '重启会话';
+        restartBtnSlot.setAttribute('aria-label', '重启会话');
+        restartBtnSlot.innerHTML = SLOT_ICONS.restart;
+
+        const clearBtnSlot = document.createElement('button');
+        clearBtnSlot.type = 'button';
+        clearBtnSlot.className = 'quiet-button term-slot-btn';
+        clearBtnSlot.dataset.slotAction = 'clear';
+        clearBtnSlot.title = '清屏';
+        clearBtnSlot.setAttribute('aria-label', '清屏');
+        clearBtnSlot.innerHTML = SLOT_ICONS.clear;
+
+        const closeBtnSlot = document.createElement('button');
+        closeBtnSlot.type = 'button';
+        closeBtnSlot.className = 'quiet-button term-slot-btn term-slot-btn-close';
+        closeBtnSlot.dataset.slotAction = 'close';
+        closeBtnSlot.title = '关闭会话 (⌘W)';
+        closeBtnSlot.setAttribute('aria-label', '关闭会话');
+        closeBtnSlot.innerHTML = SLOT_ICONS.close;
+
+        actionsEl.append(zoomBtn, restartBtnSlot, clearBtnSlot, closeBtnSlot);
+        headEl.append(metaEl, actionsEl);
+
+        const bodyEl = document.createElement('div');
+        bodyEl.className = 'term-slot-body';
+
+        const emptySlotEl = document.createElement('div');
+        emptySlotEl.className = 'term-slot-empty';
+
+        const emptyHint = document.createElement('p');
+        emptyHint.className = 'term-slot-empty-label';
+        emptyHint.textContent = '空闲窗格';
+
+        const emptyActions = document.createElement('div');
+        emptyActions.className = 'term-slot-empty-actions';
+
+        const emptyNewBtn = document.createElement('button');
+        emptyNewBtn.type = 'button';
+        emptyNewBtn.className = 'quiet-button term-slot-empty-btn';
+        emptyNewBtn.dataset.slotEmptyAction = 'new-shell';
+        emptyNewBtn.innerHTML = `${SLOT_ICONS.plus}<span>新建终端</span>`;
+
+        const emptyLauncherBtnSlot = document.createElement('button');
+        emptyLauncherBtnSlot.type = 'button';
+        emptyLauncherBtnSlot.className = 'quiet-button term-slot-empty-btn';
+        emptyLauncherBtnSlot.dataset.slotEmptyAction = 'launcher';
+        emptyLauncherBtnSlot.innerHTML = `${SLOT_ICONS.play}<span>启动工具</span>`;
+
+        emptyActions.append(emptyNewBtn, emptyLauncherBtnSlot);
+
+        const emptyAttachWrapEl = document.createElement('div');
+        emptyAttachWrapEl.className = 'term-slot-attach-list';
+        emptyAttachWrapEl.hidden = true;
+
+        emptySlotEl.append(emptyHint, emptyActions, emptyAttachWrapEl);
+        bodyEl.append(emptySlotEl);
+
+        slotEl.append(headEl, bodyEl);
+
+        // Focus handling
+        slotEl.addEventListener('pointerdown', ev => {
+            const target = ev.target instanceof Element ? ev.target : null;
+            const isInteractive = Boolean(target?.closest('button, a, input, select, textarea, [role="button"]'));
+            focusSlot(index, !isInteractive);
+            const sid = slotSessionIds[index];
+            if (!isInteractive && sid) {
+                acknowledgeSession(sid);
+            }
+        });
+
+        // Double-click slot header toggles zoom
+        headEl.addEventListener('dblclick', ev => {
+            if (ev.target instanceof Element && ev.target.closest('button, a, input, select')) {
+                return;
+            }
+            ev.preventDefault();
+            toggleZoomForSlot(index);
+        });
+
+        // Slot header actions
+        zoomBtn.addEventListener('click', ev => {
+            ev.stopPropagation();
+            toggleZoomForSlot(index);
+        });
+
+        restartBtnSlot.addEventListener('click', ev => {
+            ev.stopPropagation();
+            const sid = slotSessionIds[index];
+            if (sid) void restartSession(sid, restartBtnSlot);
+        });
+
+        clearBtnSlot.addEventListener('click', ev => {
+            ev.stopPropagation();
+            const sid = slotSessionIds[index];
+            if (!sid) return;
+            focusSlot(index, true);
+            const tab = tabs.get(sid);
+            tab?.term?.clear();
+            tab?.term?.focus();
+        });
+
+        closeBtnSlot.addEventListener('click', ev => {
+            ev.stopPropagation();
+            const sid = slotSessionIds[index];
+            if (sid) void closeSession(sid);
+        });
+
+        // Empty slot actions
+        emptyNewBtn.addEventListener('click', ev => {
+            ev.stopPropagation();
+            focusSlot(index, false);
+            void createShellSession(index);
+        });
+
+        emptyLauncherBtnSlot.addEventListener('click', ev => {
+            ev.stopPropagation();
+            focusSlot(index, false);
+            openQuickLaunch(index, emptyLauncherBtnSlot);
+        });
+
+        // Drag-and-drop swap between slots
+        headEl.addEventListener('dragstart', ev => {
+            if (ev.target instanceof Element && ev.target.closest('button, a, input, select')) {
+                ev.preventDefault();
+                return;
+            }
+            draggingSlotIndex = index;
+            slotEl.dataset.dragging = 'true';
+            if (ev.dataTransfer) {
+                ev.dataTransfer.effectAllowed = 'move';
+                try {
+                    ev.dataTransfer.setData(TERM_SLOT_DRAG_MIME, String(index));
+                } catch {
+                    // Ignore restricted dataTransfer
+                }
+            }
+        });
+
+        headEl.addEventListener('dragend', () => {
+            draggingSlotIndex = null;
+            for (const node of slotNodes) {
+                delete node.slotEl.dataset.dragging;
+                delete node.slotEl.dataset.dragOver;
+            }
+        });
+
+        slotEl.addEventListener('dragover', ev => {
+            const types = Array.from(ev.dataTransfer?.types || []);
+            const isSlotDrag = draggingSlotIndex !== null || types.includes(TERM_SLOT_DRAG_MIME);
+            if (!isSlotDrag || draggingSlotIndex === index) return;
+            ev.preventDefault();
+            if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
+            slotEl.dataset.dragOver = 'true';
+        });
+
+        slotEl.addEventListener('dragleave', ev => {
+            if (!slotEl.contains(ev.relatedTarget as Node | null)) {
+                delete slotEl.dataset.dragOver;
+            }
+        });
+
+        slotEl.addEventListener('drop', ev => {
+            const dt = ev.dataTransfer;
+            const types = Array.from(dt?.types || []);
+            const hasSlotMime = types.includes(TERM_SLOT_DRAG_MIME);
+            if (draggingSlotIndex === null && !hasSlotMime) {
+                return;
+            }
+            ev.preventDefault();
+            let sourceIdx = draggingSlotIndex;
+            if (sourceIdx === null && dt) {
+                const raw = dt.getData(TERM_SLOT_DRAG_MIME).trim();
+                if (/^\d+$/.test(raw)) {
+                    sourceIdx = Number.parseInt(raw, 10);
+                }
+            }
+            draggingSlotIndex = null;
+            for (const node of slotNodes) {
+                delete node.slotEl.dataset.dragging;
+                delete node.slotEl.dataset.dragOver;
+            }
+            if (sourceIdx !== null && sourceIdx !== index && sourceIdx >= 0 && sourceIdx < slotSessionIds.length) {
+                swapSlots(sourceIdx, index);
+            }
+        });
+
+        return {
+            index,
+            col,
+            row,
+            slotEl,
+            headEl,
+            metaEl,
+            dotEl,
+            titleEl,
+            statePillEl,
+            proxyEl,
+            zoomBtn,
+            restartBtn: restartBtnSlot,
+            clearBtn: clearBtnSlot,
+            closeBtn: closeBtnSlot,
+            bodyEl,
+            emptyEl: emptySlotEl,
+            emptyNewBtn,
+            emptyLauncherBtn: emptyLauncherBtnSlot,
+            emptyAttachWrapEl,
+            mountedSessionId: null,
+        };
+    }
+
+    function ensureGridSkeleton(): void {
+        const def = currentPresetDef();
+        if (def.cols * def.rows <= 1) {
+            if (builtGridCols > 0 || builtGridRows > 0) {
+                clearGridNodes();
+            }
+            return;
+        }
+        if (builtGridCols === def.cols && builtGridRows === def.rows && slotNodes.length === def.cols * def.rows) {
+            return;
+        }
+
+        clearGridNodes();
+        builtGridCols = def.cols;
+        builtGridRows = def.rows;
+
+        const frag = document.createDocumentFragment();
+        for (let r = 0; r < def.rows; r++) {
+            for (let c = 0; c < def.cols; c++) {
+                const idx = r * def.cols + c;
+                const node = createSlotNode(idx, c, r);
+                slotNodes.push(node);
+                frag.append(node.slotEl);
+            }
+        }
+
+        // Column splitters (vertical dividers)
+        for (let c = 0; c < def.cols - 1; c++) {
+            const el = document.createElement('div');
+            el.className = 'term-splitter term-splitter-col';
+            el.setAttribute('role', 'separator');
+            el.setAttribute('aria-orientation', 'vertical');
+            el.setAttribute('aria-label', '拖动调整左右窗格宽度，双击重置比例');
+            el.title = '拖动调整宽度，双击重置比例';
+            el.dataset.splitterKind = 'col';
+            el.dataset.splitterIndex = String(c);
+            el.style.gridColumn = String(c * 2 + 2);
+            el.style.gridRow = `1 / ${def.rows * 2}`;
+            const sNode: SplitterNode = { kind: 'col', colIndex: c, rowIndex: -1, el };
+            attachSplitterEvents(sNode);
+            splitterNodes.push(sNode);
+            frag.append(el);
+        }
+
+        // Row splitters (horizontal dividers)
+        for (let r = 0; r < def.rows - 1; r++) {
+            const el = document.createElement('div');
+            el.className = 'term-splitter term-splitter-row';
+            el.setAttribute('role', 'separator');
+            el.setAttribute('aria-orientation', 'horizontal');
+            el.setAttribute('aria-label', '拖动调整上下窗格高度，双击重置比例');
+            el.title = '拖动调整高度，双击重置比例';
+            el.dataset.splitterKind = 'row';
+            el.dataset.splitterIndex = String(r);
+            el.style.gridColumn = `1 / ${def.cols * 2}`;
+            el.style.gridRow = String(r * 2 + 2);
+            const sNode: SplitterNode = { kind: 'row', colIndex: -1, rowIndex: r, el };
+            attachSplitterEvents(sNode);
+            splitterNodes.push(sNode);
+            frag.append(el);
+        }
+
+        // Intersection corner splitters
+        for (let r = 0; r < def.rows - 1; r++) {
+            for (let c = 0; c < def.cols - 1; c++) {
+                const el = document.createElement('div');
+                el.className = 'term-splitter term-splitter-corner';
+                el.setAttribute('role', 'separator');
+                el.setAttribute('aria-label', '拖动同时调整行列比例，双击重置比例');
+                el.title = '拖动调整行列比例，双击重置比例';
+                el.dataset.splitterKind = 'corner';
+                el.dataset.splitterCol = String(c);
+                el.dataset.splitterRow = String(r);
+                el.style.gridColumn = String(c * 2 + 2);
+                el.style.gridRow = String(r * 2 + 2);
+                const sNode: SplitterNode = { kind: 'corner', colIndex: c, rowIndex: r, el };
+                attachSplitterEvents(sNode);
+                splitterNodes.push(sNode);
+                frag.append(el);
+            }
+        }
+
+        stageEl.append(frag);
+    }
+
+    function renderSlotHeaders(): void {
+        if (!isMultiPane()) return;
+        const unassigned = unassignedSessionIds();
+
+        for (const node of slotNodes) {
+            const sid = slotSessionIds[node.index] ?? null;
+            const tab = sid ? tabs.get(sid) : null;
+            const isFocused = node.index === focusedSlotIndex;
+            const isZoomed = zoomedSlotIndex === node.index;
+            node.slotEl.dataset.focused = String(isFocused);
+            node.slotEl.dataset.empty = String(!tab);
+            node.slotEl.dataset.zoomedSlot = String(isZoomed);
+
+            node.zoomBtn.setAttribute('aria-pressed', String(isZoomed));
+            node.zoomBtn.title = isZoomed ? '还原分屏 (⌘⇧↩)' : '全屏此终端 (⌘⇧↩)';
+            node.zoomBtn.setAttribute('aria-label', isZoomed ? '还原分屏' : '全屏此终端');
+            const desiredZoomIcon = isZoomed ? SLOT_ICONS.restore : SLOT_ICONS.expand;
+            if (node.zoomBtn.dataset.iconState !== (isZoomed ? 'restore' : 'expand')) {
+                node.zoomBtn.dataset.iconState = isZoomed ? 'restore' : 'expand';
+                node.zoomBtn.innerHTML = desiredZoomIcon;
+            }
+
+            if (tab) {
+                const s = tab.session;
+                const agentState = effectiveAgentState(s);
+                const isExited = agentState === 'exited';
+                const statusAttr = isExited ? 'exited' : (tab.unread ? 'unread' : 'running');
+                node.slotEl.dataset.status = statusAttr;
+                node.slotEl.dataset.agentState = agentState;
+                node.headEl.dataset.agentState = agentState;
+                node.dotEl.title = agentStateLabel(agentState);
+
+                const toolName = toolBadgeText(s.tool_kind);
+                const dirName = pathBasename(s.cwd);
+                const titleKey = `${toolName}\u0000${dirName}`;
+                if (node.titleEl.dataset.titleKey !== titleKey) {
+                    node.titleEl.dataset.titleKey = titleKey;
+                    const toolEl = document.createElement('span');
+                    toolEl.className = 'term-slot-tool';
+                    toolEl.textContent = toolName;
+                    if (dirName) {
+                        const dirEl = document.createElement('span');
+                        dirEl.className = 'term-slot-dir';
+                        dirEl.textContent = dirName;
+                        node.titleEl.replaceChildren(toolEl, dirEl);
+                    } else {
+                        node.titleEl.replaceChildren(toolEl);
+                    }
+                }
+
+                const pillText = agentStatePillText(agentState);
+                if (pillText) {
+                    node.statePillEl.hidden = false;
+                    node.statePillEl.dataset.agentState = agentState;
+                    if (node.statePillEl.textContent !== pillText) {
+                        node.statePillEl.textContent = pillText;
+                    }
+                    node.statePillEl.title = s.last_line
+                        ? `${agentStateLabel(agentState)}：${s.last_line}`
+                        : agentStateLabel(agentState);
+                } else {
+                    node.statePillEl.hidden = true;
+                    delete node.statePillEl.dataset.agentState;
+                }
+
+                const tooltipLines = [`${s.title || toolName} (${agentStateLabel(agentState)})`];
+                if (s.cwd) tooltipLines.push(s.cwd);
+                if (s.last_line) tooltipLines.push(s.last_line);
+                const tooltip = tooltipLines.join('\n');
+                if (node.metaEl.title !== tooltip) node.metaEl.title = tooltip;
+
+                const badge = formatProxyBadge(s, true);
+                node.proxyEl.hidden = false;
+                if (node.proxyEl.textContent !== badge.text) node.proxyEl.textContent = badge.text;
+                node.proxyEl.dataset.mode = badge.mode;
+                if (node.proxyEl.title !== badge.title) node.proxyEl.title = badge.title;
+
+                node.restartBtn.hidden = false;
+                node.clearBtn.hidden = false;
+                node.closeBtn.hidden = false;
+                node.emptyEl.hidden = true;
+            } else {
+                node.slotEl.dataset.status = 'empty';
+                delete node.slotEl.dataset.agentState;
+                delete node.headEl.dataset.agentState;
+                node.dotEl.title = '';
+                node.statePillEl.hidden = true;
+                delete node.statePillEl.dataset.agentState;
+                if (node.titleEl.dataset.titleKey !== '__empty__') {
+                    node.titleEl.dataset.titleKey = '__empty__';
+                    const emptyTitleEl = document.createElement('span');
+                    emptyTitleEl.className = 'term-slot-dir';
+                    emptyTitleEl.textContent = `窗格 ${node.index + 1}`;
+                    node.titleEl.replaceChildren(emptyTitleEl);
+                }
+                node.metaEl.title = `窗格 ${node.index + 1}`;
+                node.proxyEl.hidden = true;
+                node.restartBtn.hidden = true;
+                node.clearBtn.hidden = true;
+                node.closeBtn.hidden = true;
+                node.emptyEl.hidden = false;
+                node.emptyNewBtn.disabled = remoteMode || creatingShell;
+                node.emptyLauncherBtn.disabled = remoteMode;
+
+                renderEmptySlotAttachOptions(node, unassigned);
+            }
+        }
+    }
+
+    function renderEmptySlotAttachOptions(node: SlotNode, unassigned: readonly string[]): void {
+        if (unassigned.length === 0) {
+            node.emptyAttachWrapEl.hidden = true;
+            node.emptyAttachWrapEl.dataset.sig = '';
+            node.emptyAttachWrapEl.replaceChildren();
+            return;
+        }
+        const sig = unassigned
+            .map(id => {
+                const t = tabs.get(id);
+                return `${id}:${t?.session.tool_kind || ''}:${t?.session.cwd || ''}`;
+            })
+            .join('|');
+        if (node.emptyAttachWrapEl.dataset.sig === sig && !node.emptyAttachWrapEl.hidden) {
+            return;
+        }
+        node.emptyAttachWrapEl.dataset.sig = sig;
+        node.emptyAttachWrapEl.hidden = false;
+
+        const frag = document.createDocumentFragment();
+        const quickIds = unassigned.slice(0, 3);
+        for (const sid of quickIds) {
+            const t = tabs.get(sid);
+            if (!t) continue;
+            const pill = document.createElement('button');
+            pill.type = 'button';
+            pill.className = 'quiet-button term-slot-attach-pill';
+            pill.dataset.slotAttachSession = sid;
+            pill.title = t.session.cwd || toolBadgeText(t.session.tool_kind);
+            const toolSpan = document.createElement('span');
+            toolSpan.className = 'term-slot-attach-tool';
+            toolSpan.textContent = toolBadgeText(t.session.tool_kind);
+            const dirSpan = document.createElement('span');
+            dirSpan.className = 'term-slot-attach-dir';
+            dirSpan.textContent = pathBasename(t.session.cwd);
+            pill.append(toolSpan, dirSpan);
+            pill.addEventListener('click', ev => {
+                ev.stopPropagation();
+                assignSessionToSlot(node.index, sid, true);
+            });
+            frag.append(pill);
+        }
+
+        if (unassigned.length > 3) {
+            const select = document.createElement('select');
+            select.className = 'term-slot-attach-select';
+            select.setAttribute('aria-label', '选择已有会话放入此窗格');
+            const placeholder = document.createElement('option');
+            placeholder.value = '';
+            placeholder.textContent = `更多会话 (${unassigned.length})`;
+            select.append(placeholder);
+            for (const sid of unassigned) {
+                const t = tabs.get(sid);
+                if (!t) continue;
+                const opt = document.createElement('option');
+                opt.value = sid;
+                opt.textContent = `${toolBadgeText(t.session.tool_kind)} ${pathBasename(t.session.cwd)}`;
+                select.append(opt);
+            }
+            select.addEventListener('change', () => {
+                const picked = select.value;
+                select.value = '';
+                if (picked && tabs.has(picked)) {
+                    assignSessionToSlot(node.index, picked, true);
+                }
+            });
+            frag.append(select);
+        }
+
+        node.emptyAttachWrapEl.replaceChildren(frag);
+    }
+
+    function reconcileStageLayout(): void {
+        const multi = isMultiPane();
+        const hasSessions = sessionsOrder.length > 0;
+        stageEl.dataset.layout = layoutPreset;
+        stageEl.dataset.multipane = String(multi);
+        stageEl.dataset.zoomed = String(multi && zoomedSlotIndex !== null);
+
+        if (zoomRestoreBtn) {
+            zoomRestoreBtn.hidden = !(hasSessions && multi && zoomedSlotIndex !== null);
+        }
+
+        if (!multi) {
+            ensureGridSkeleton();
+            applyGridTrackTemplates();
+            const singleId = slotSessionIds[0] && tabs.has(slotSessionIds[0]) ? slotSessionIds[0] : null;
+            for (const [sid, tab] of tabs.entries()) {
+                if (sid === singleId) {
+                    if (tab.paneEl.parentElement !== stageEl) {
+                        stageEl.append(tab.paneEl);
+                    }
+                    tab.paneEl.hidden = false;
+                } else {
+                    if (tab.paneEl.parentElement !== parkingEl) {
+                        parkingEl.append(tab.paneEl);
+                    }
+                    tab.paneEl.hidden = true;
+                }
+            }
+            return;
+        }
+
+        ensureGridSkeleton();
+        applyGridTrackTemplates();
+
+        const desiredBySlot = new Map<number, string | null>();
+        const assignedSet = new Set<string>();
+        for (let i = 0; i < slotNodes.length; i++) {
+            const rawId = slotSessionIds[i] ?? null;
+            const validId = rawId && tabs.has(rawId) && !assignedSet.has(rawId) ? rawId : null;
+            slotSessionIds[i] = validId;
+            if (validId) assignedSet.add(validId);
+            desiredBySlot.set(i, validId);
+        }
+
+        // First park any panes that are no longer assigned to any slot (or moving slots)
+        for (const [sid, tab] of tabs.entries()) {
+            if (!assignedSet.has(sid)) {
+                if (tab.paneEl.parentElement !== parkingEl) {
+                    parkingEl.append(tab.paneEl);
+                }
+                tab.paneEl.hidden = true;
+            }
+        }
+
+        for (const node of slotNodes) {
+            const targetId = desiredBySlot.get(node.index) ?? null;
+            const isZoomedOut = zoomedSlotIndex !== null && zoomedSlotIndex !== node.index;
+            node.slotEl.hidden = isZoomedOut;
+
+            if (zoomedSlotIndex !== null && zoomedSlotIndex === node.index) {
+                node.slotEl.style.gridColumn = '1';
+                node.slotEl.style.gridRow = '1';
+            } else {
+                node.slotEl.style.gridColumn = String(node.col * 2 + 1);
+                node.slotEl.style.gridRow = String(node.row * 2 + 1);
+            }
+
+            if (targetId) {
+                const tab = tabs.get(targetId);
+                if (tab) {
+                    if (tab.paneEl.parentElement !== node.bodyEl) {
+                        node.bodyEl.append(tab.paneEl);
+                    }
+                    tab.paneEl.hidden = false;
+                    node.mountedSessionId = targetId;
+                }
+            } else {
+                node.mountedSessionId = null;
+            }
+        }
+
+        for (const sNode of splitterNodes) {
+            sNode.el.hidden = zoomedSlotIndex !== null;
+        }
+
+        renderSlotHeaders();
+    }
+
+    function syncActiveFromFocusedSlot(): void {
+        const count = slotCount();
+        focusedSlotIndex = clampNumber(focusedSlotIndex, 0, Math.max(0, count - 1));
+        if (zoomedSlotIndex !== null && (zoomedSlotIndex < 0 || zoomedSlotIndex >= count || !isMultiPane())) {
+            zoomedSlotIndex = null;
+        }
+        const focusedSid = slotSessionIds[focusedSlotIndex] ?? null;
+        activeSessionId = focusedSid && tabs.has(focusedSid) ? focusedSid : null;
+        const activeCwd = activeSessionId ? (tabs.get(activeSessionId)?.session.cwd ?? null) : null;
+        previewController?.onFocusedSessionChanged(activeCwd);
+    }
+
+    function focusSlot(slotIdx: number, focusTerm = true): void {
+        const count = slotCount();
+        if (slotIdx < 0 || slotIdx >= count) return;
+        focusedSlotIndex = slotIdx;
+        const sid = slotSessionIds[slotIdx] ?? null;
+        activeSessionId = sid && tabs.has(sid) ? sid : null;
+
+        if (activeSessionId) {
+            const tab = tabs.get(activeSessionId);
+            if (tab && isPageVisible && tab.unread) {
+                tab.unread = false;
+            }
+        }
+
+        renderSlotHeaders();
+        renderTabBar();
+        renderInfoBar();
+        scrollActiveTabIntoView();
+        emitBadgeUpdate();
+        const focusedCwd = activeSessionId ? (tabs.get(activeSessionId)?.session.cwd ?? null) : null;
+        previewController?.onFocusedSessionChanged(focusedCwd);
+
+        if (focusTerm && activeSessionId && isPageVisible) {
+            const tab = tabs.get(activeSessionId);
+            if (tab) {
+                if (!document.hasFocus()) window.focus();
+                tab.term?.focus();
+            }
+        }
+    }
+
+    function assignSessionToSlot(slotIdx: number, sessionId: string, focusTerm = true): void {
+        if (!tabs.has(sessionId)) return;
+        const count = slotCount();
+        const target = clampNumber(slotIdx, 0, Math.max(0, count - 1));
+        // Prevent duplicate placement of the same session in two slots simultaneously
+        for (let i = 0; i < slotSessionIds.length; i++) {
+            if (i !== target && slotSessionIds[i] === sessionId) {
+                slotSessionIds[i] = null;
+            }
+        }
+        slotSessionIds[target] = sessionId;
+        focusedSlotIndex = target;
+        if (zoomedSlotIndex !== null) {
+            zoomedSlotIndex = target;
+        }
+        syncActiveFromFocusedSlot();
+        commitLayoutAndRefresh(focusTerm, true);
+    }
+
+    function swapSlots(indexA: number, indexB: number): void {
+        if (indexA === indexB) return;
+        if (indexA < 0 || indexB < 0 || indexA >= slotSessionIds.length || indexB >= slotSessionIds.length) {
+            return;
+        }
+        const temp = slotSessionIds[indexA];
+        slotSessionIds[indexA] = slotSessionIds[indexB];
+        slotSessionIds[indexB] = temp;
+
+        if (focusedSlotIndex === indexA) focusedSlotIndex = indexB;
+        else if (focusedSlotIndex === indexB) focusedSlotIndex = indexA;
+
+        if (zoomedSlotIndex === indexA) zoomedSlotIndex = indexB;
+        else if (zoomedSlotIndex === indexB) zoomedSlotIndex = indexA;
+
+        syncActiveFromFocusedSlot();
+        commitLayoutAndRefresh(true, true);
+    }
+
+    function setZoomedSlot(slotIdx: number | null): void {
+        if (!isMultiPane()) {
+            zoomedSlotIndex = null;
+            return;
+        }
+        if (slotIdx === null) {
+            zoomedSlotIndex = null;
+        } else {
+            const clamped = clampNumber(slotIdx, 0, Math.max(0, slotCount() - 1));
+            zoomedSlotIndex = clamped;
+            focusedSlotIndex = clamped;
+        }
+        syncActiveFromFocusedSlot();
+        commitLayoutAndRefresh(true, true);
+    }
+
+    function toggleZoomForSlot(slotIdx: number): void {
+        if (!isMultiPane()) return;
+        if (zoomedSlotIndex === slotIdx) {
+            setZoomedSlot(null);
+        } else {
+            setZoomedSlot(slotIdx);
+        }
+    }
+
+    function switchLayoutPreset(nextPreset: LayoutPresetId): void {
+        if (nextPreset === layoutPreset) {
+            closeLayoutMenu(false);
+            return;
+        }
+
+        const prevSlots = [...slotSessionIds];
+        const prevFocusedSession = slotSessionIds[focusedSlotIndex] ?? activeSessionId;
+        const nextDef = LAYOUT_PRESET_MAP[nextPreset];
+        const nextCount = nextDef.cols * nextDef.rows;
+
+        layoutPreset = nextPreset;
+        colWeights = equalWeights(nextDef.cols);
+        rowWeights = equalWeights(nextDef.rows);
+        zoomedSlotIndex = null;
+        pendingTargetSlotIndex = null;
+
+        const nextSlots: Array<string | null> = Array.from({ length: nextCount }, () => null);
+
+        if (nextCount === 1) {
+            const chosen = (prevFocusedSession && tabs.has(prevFocusedSession))
+                ? prevFocusedSession
+                : (prevSlots.find(sid => sid && tabs.has(sid)) || sessionsOrder[0] || null);
+            nextSlots[0] = chosen;
+            focusedSlotIndex = 0;
+        } else if (nextCount >= prevSlots.length) {
+            const used = new Set<string>();
+            for (let i = 0; i < prevSlots.length; i++) {
+                const sid = prevSlots[i];
+                if (sid && tabs.has(sid) && !used.has(sid)) {
+                    nextSlots[i] = sid;
+                    used.add(sid);
+                }
+            }
+            const remaining = sessionsOrder.filter(sid => tabs.has(sid) && !used.has(sid));
+            let remCursor = 0;
+            for (let i = prevSlots.length; i < nextCount && remCursor < remaining.length; i++) {
+                nextSlots[i] = remaining[remCursor++];
+            }
+            if (prevFocusedSession && nextSlots.includes(prevFocusedSession)) {
+                focusedSlotIndex = nextSlots.indexOf(prevFocusedSession);
+            } else {
+                focusedSlotIndex = clampNumber(focusedSlotIndex, 0, nextCount - 1);
+            }
+        } else {
+            const used = new Set<string>();
+            for (let i = 0; i < nextCount; i++) {
+                const sid = prevSlots[i];
+                if (sid && tabs.has(sid) && !used.has(sid)) {
+                    nextSlots[i] = sid;
+                    used.add(sid);
+                }
+            }
+            if (prevFocusedSession && tabs.has(prevFocusedSession) && !nextSlots.includes(prevFocusedSession)) {
+                const emptyIdx = nextSlots.indexOf(null);
+                const targetIdx = emptyIdx >= 0 ? emptyIdx : nextCount - 1;
+                nextSlots[targetIdx] = prevFocusedSession;
+                focusedSlotIndex = targetIdx;
+            } else if (prevFocusedSession && nextSlots.includes(prevFocusedSession)) {
+                focusedSlotIndex = nextSlots.indexOf(prevFocusedSession);
+            } else {
+                focusedSlotIndex = clampNumber(focusedSlotIndex, 0, nextCount - 1);
+            }
+        }
+
+        slotSessionIds = nextSlots;
+        syncActiveFromFocusedSlot();
+        persistLayout();
+        renderLayoutMenuState();
+        closeLayoutMenu(false);
+        commitLayoutAndRefresh(true, true);
+    }
+
+    function commitLayoutAndRefresh(focusTerm: boolean, forceResize = false): void {
+        if (isPageVisible) {
+            for (const sid of displayedSessionIds()) {
+                const tab = tabs.get(sid);
+                if (tab?.unread) tab.unread = false;
+            }
+        }
+
+        reconcileStageLayout();
+        renderTabBar();
+        renderInfoBar();
+        renderEmptyState();
+        renderLayoutMenuState();
+        scrollActiveTabIntoView();
+        emitBadgeUpdate();
+        syncTabStreams();
+
+        const active = activeSessionId ? tabs.get(activeSessionId) : null;
+        if (active) {
+            if (active.disconnected && isPageVisible) {
+                showReconnectBanner(active);
+            } else if (!active.disconnected && !remoteMode && statusBannerEl?.dataset.tone === 'error') {
+                setBanner('');
+            }
+        } else if (!remoteMode && statusBannerEl?.dataset.tone === 'error' && displayedSessionIds().length === 0) {
+            setBanner('');
+        }
+
+        if (isPageVisible) {
+            requestAnimationFrame(() => {
+                scrollActiveTabIntoView();
+                fitVisibleTabs(forceResize, true);
+                if (focusTerm && active) active.term?.focus();
+                requestAnimationFrame(() => fitVisibleTabs(false, true));
+            });
+        }
     }
 
     function scrollActiveTabIntoView(): void {
@@ -920,53 +2750,52 @@ function initTerminal(): void {
     }
 
     function selectSession(id: string | null, focusTerm = true): void {
-        if (!id || !tabs.has(id)) {
-            activeSessionId = sessionsOrder[0] || null;
-        } else {
-            activeSessionId = id;
+        if (!isMultiPane()) {
+            const chosen = id && tabs.has(id) ? id : (sessionsOrder[0] || null);
+            slotSessionIds = [chosen];
+            focusedSlotIndex = 0;
+            syncActiveFromFocusedSlot();
+            commitLayoutAndRefresh(focusTerm, false);
+            return;
         }
 
-        for (const [sid, tab] of tabs.entries()) {
-            const isActive = sid === activeSessionId;
-            tab.paneEl.hidden = !isActive;
-            if (isActive && isPageVisible && tab.unread) {
-                tab.unread = false;
+        if (id && tabs.has(id)) {
+            const existingIdx = slotSessionIds.indexOf(id);
+            if (existingIdx >= 0) {
+                focusedSlotIndex = existingIdx;
+                if (zoomedSlotIndex !== null && zoomedSlotIndex !== existingIdx) {
+                    zoomedSlotIndex = existingIdx;
+                }
+            } else {
+                const targetIdx = zoomedSlotIndex !== null
+                    ? zoomedSlotIndex
+                    : clampNumber(focusedSlotIndex, 0, Math.max(0, slotCount() - 1));
+                slotSessionIds[targetIdx] = id;
+                focusedSlotIndex = targetIdx;
             }
+        } else if (sessionsOrder.length > 0 && slotSessionIds.every(s => !s || !tabs.has(s))) {
+            // Initial hydration of an empty multi-pane grid when sessions exist
+            for (let i = 0; i < slotSessionIds.length && i < sessionsOrder.length; i++) {
+                slotSessionIds[i] = sessionsOrder[i];
+            }
+            focusedSlotIndex = 0;
         }
 
-        renderTabBar();
-        renderInfoBar();
-        renderEmptyState();
-        scrollActiveTabIntoView();
-        emitBadgeUpdate();
-
-        const active = activeSessionId ? tabs.get(activeSessionId) : null;
-        syncTabStreams();
-        if (active) {
-            if (active.disconnected && isPageVisible) {
-                showReconnectBanner(active);
-            } else if (!active.disconnected && !remoteMode && statusBannerEl?.dataset.tone === 'error') {
-                setBanner('');
-            }
-            if (isPageVisible) {
-                requestAnimationFrame(() => {
-                    scrollActiveTabIntoView();
-                    fitTab(active, true);
-                    if (focusTerm) active.term?.focus();
-                    requestAnimationFrame(() => fitTab(active, true));
-                });
-            }
-        } else if (!remoteMode && statusBannerEl?.dataset.tone === 'error') {
-            setBanner('');
-        }
+        syncActiveFromFocusedSlot();
+        commitLayoutAndRefresh(focusTerm, false);
     }
 
     function renderEmptyState(): void {
         const hasSessions = sessionsOrder.length > 0;
         if (tabBarEl) tabBarEl.hidden = !hasSessions;
         if (emptyEl) emptyEl.hidden = hasSessions;
-        if (infoBarEl) infoBarEl.hidden = !hasSessions;
+        if (infoBarEl) infoBarEl.hidden = !hasSessions || isMultiPane();
+        if (workspaceBodyEl) workspaceBodyEl.hidden = !hasSessions;
         stageEl.hidden = !hasSessions;
+        if (!hasSessions) {
+            closeLayoutMenu(false);
+        }
+        previewController?.syncHasSessions(hasSessions);
         syncPolling();
     }
 
@@ -987,17 +2816,30 @@ function initTerminal(): void {
             }
         }
 
+        const multi = isMultiPane();
+        const visibleSet = new Set<string>();
+        if (multi) {
+            for (const sid of slotSessionIds) {
+                if (sid) visibleSet.add(sid);
+            }
+        }
+
         let prevNode: HTMLElement | null = null;
         for (const id of sessionsOrder) {
             const tab = tabs.get(id);
             if (!tab) continue;
             const s = tab.session;
             const isActive = id === activeSessionId;
-            const isExited = s.status === 'exited';
+            const isVisibleInGrid = multi && visibleSet.has(id);
+            const agentState = effectiveAgentState(s);
+            const isExited = agentState === 'exited';
             const dirName = pathBasename(s.cwd);
             const toolName = toolBadgeText(s.tool_kind);
             const titleKey = dirName ? `${toolName}\u0000${dirName}` : toolName;
-            const tooltip = `${s.title || toolName}\n${s.cwd || ''}`;
+            const tooltipParts = [`${s.title || toolName} (${agentStateLabel(agentState)})`];
+            if (s.cwd) tooltipParts.push(s.cwd);
+            if (s.last_line) tooltipParts.push(s.last_line);
+            const tooltip = tooltipParts.join('\n');
             const statusAttr = isExited ? 'exited' : (tab.unread ? 'unread' : 'running');
 
             let item = existingById.get(id);
@@ -1019,9 +2861,14 @@ function initTerminal(): void {
                 const titleSpan = document.createElement('span');
                 titleSpan.className = 'term-tab-title';
 
-                mainBtn.append(dot, titleSpan);
+                const tabStatePill = document.createElement('span');
+                tabStatePill.className = 'term-state-pill term-tab-state';
+                tabStatePill.hidden = true;
+
+                mainBtn.append(dot, titleSpan, tabStatePill);
                 mainBtn.addEventListener('click', () => {
                     selectSession(id, true);
+                    acknowledgeSession(id);
                 });
                 mainBtn.addEventListener('keydown', (event: KeyboardEvent) => {
                     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
@@ -1037,6 +2884,7 @@ function initTerminal(): void {
                     const targetId = sessionsOrder[targetIdx];
                     if (targetId) {
                         selectSession(targetId, false);
+                        acknowledgeSession(targetId);
                         const nextBtn = tabListEl.querySelector<HTMLButtonElement>(
                             `.term-tab[data-session-id="${CSS.escape(targetId)}"] .term-tab-main`
                         );
@@ -1058,10 +2906,29 @@ function initTerminal(): void {
             }
 
             item.dataset.active = String(isActive);
+            item.dataset.visibleInGrid = String(isVisibleInGrid);
             item.dataset.status = statusAttr;
+            item.dataset.agentState = agentState;
             const mainBtn = item.querySelector<HTMLButtonElement>('.term-tab-main');
+            const dotSpan = item.querySelector<HTMLSpanElement>('.term-tab-dot');
             const titleSpan = item.querySelector<HTMLSpanElement>('.term-tab-title');
+            const tabStatePill = item.querySelector<HTMLSpanElement>('.term-tab-state');
             const closeTabBtn = item.querySelector<HTMLButtonElement>('.term-tab-close');
+            if (dotSpan) {
+                dotSpan.title = agentStateLabel(agentState);
+            }
+            if (tabStatePill) {
+                const showTabPill = agentState === 'blocked' || agentState === 'done' || agentState === 'exited';
+                if (showTabPill) {
+                    const label = agentStateLabel(agentState);
+                    tabStatePill.hidden = false;
+                    tabStatePill.dataset.agentState = agentState;
+                    if (tabStatePill.textContent !== label) tabStatePill.textContent = label;
+                } else {
+                    tabStatePill.hidden = true;
+                    delete tabStatePill.dataset.agentState;
+                }
+            }
             if (mainBtn) {
                 mainBtn.setAttribute('aria-selected', String(isActive));
                 mainBtn.tabIndex = isActive ? 0 : -1;
@@ -1099,74 +2966,1549 @@ function initTerminal(): void {
     }
 
     function renderInfoBar(): void {
+        if (isMultiPane()) return;
         const tab = activeSessionId ? tabs.get(activeSessionId) : null;
         if (!tab) return;
         const s = tab.session;
+        const agentState = effectiveAgentState(s);
 
+        if (infoStatePillEl) {
+            const pillText = agentStatePillText(agentState);
+            if (pillText) {
+                infoStatePillEl.hidden = false;
+                infoStatePillEl.dataset.agentState = agentState;
+                infoStatePillEl.textContent = pillText;
+                infoStatePillEl.title = s.last_line
+                    ? `${agentStateLabel(agentState)}：${s.last_line}`
+                    : agentStateLabel(agentState);
+            } else {
+                infoStatePillEl.hidden = true;
+                delete infoStatePillEl.dataset.agentState;
+            }
+        }
         if (infoCwdEl) {
             infoCwdEl.textContent = s.cwd || '—';
             infoCwdEl.title = s.cwd || '';
         }
         if (infoProxyBadgeEl) {
-            if (s.proxy_enabled) {
-                const tier = String(s.proxy_tier || '').toLowerCase();
-                const region = s.proxy_region ? ` ${String(s.proxy_region).toUpperCase()}` : '';
-                const tierLabel = tier === 'dedicated' ? '独享' : (tier === 'shared' ? '共享' : '');
-                infoProxyBadgeEl.textContent = `固定出口${region}${tierLabel ? ' ' + tierLabel : ''}`;
-                infoProxyBadgeEl.dataset.mode = 'proxy';
-                infoProxyBadgeEl.title = tier === 'dedicated'
-                    ? '终端代理已开启，AI 与研发白名单域名走独享专属固定出口，其余流量本机直连'
-                    : (tier === 'shared'
-                        ? '终端代理已开启，AI 与研发白名单域名走共享固定出口，其余流量本机直连'
-                        : '终端代理已开启，AI 与研发白名单域名走固定出口，其余流量本机直连');
-            } else {
-                infoProxyBadgeEl.textContent = '终端直连';
-                infoProxyBadgeEl.dataset.mode = 'direct';
-                infoProxyBadgeEl.title = '仅 AI 模型请求经 ModelCat 走固定出口，其他命令直连本机网络';
+            const badge = formatProxyBadge(s, false);
+            infoProxyBadgeEl.textContent = badge.text;
+            infoProxyBadgeEl.dataset.mode = badge.mode;
+            infoProxyBadgeEl.title = badge.title;
+        }
+    }
+
+    function buildLayoutMenu(): void {
+        if (!layoutMenuEl) return;
+        layoutOptionButtons.clear();
+        const frag = document.createDocumentFragment();
+
+        for (const preset of LAYOUT_PRESETS) {
+            const item = document.createElement('button');
+            item.type = 'button';
+            item.className = 'term-layout-option';
+            item.setAttribute('role', 'menuitemradio');
+            item.setAttribute('aria-checked', 'false');
+            item.dataset.layoutPreset = preset.id;
+            item.innerHTML =
+                `<span class="term-layout-option-icon" aria-hidden="true">${presetGridSvg(preset.cols, preset.rows)}</span>` +
+                `<span class="term-layout-option-label">${preset.label}</span>` +
+                `<span class="term-layout-option-dim">${preset.dimText}</span>` +
+                `<span class="term-layout-option-check" aria-hidden="true">${SLOT_ICONS.check}</span>`;
+            item.addEventListener('click', () => {
+                switchLayoutPreset(preset.id);
+            });
+            layoutOptionButtons.set(preset.id, item);
+            frag.append(item);
+        }
+
+        const sep = document.createElement('div');
+        sep.className = 'term-layout-menu-sep';
+        sep.setAttribute('role', 'separator');
+        frag.append(sep);
+
+        const resetBtn = document.createElement('button');
+        resetBtn.type = 'button';
+        resetBtn.id = 'term-layout-reset';
+        resetBtn.className = 'term-layout-option term-layout-reset';
+        resetBtn.setAttribute('role', 'menuitem');
+        resetBtn.textContent = '重置比例';
+        resetBtn.disabled = true;
+        resetBtn.addEventListener('click', () => {
+            resetWeightsToEqual();
+            closeLayoutMenu(false);
+        });
+        layoutResetBtn = resetBtn;
+        frag.append(resetBtn);
+
+        layoutMenuEl.replaceChildren(frag);
+        renderLayoutMenuState();
+    }
+
+    function renderLayoutMenuState(): void {
+        const def = currentPresetDef();
+        if (layoutBtn) {
+            if (layoutBtn.dataset.preset !== def.id) {
+                layoutBtn.dataset.preset = def.id;
+                layoutBtn.innerHTML = presetGridSvg(def.cols, def.rows);
+            }
+            layoutBtn.dataset.active = String(def.cols * def.rows > 1);
+            layoutBtn.title = `分屏布局（当前：${def.label}）`;
+            layoutBtn.setAttribute('aria-label', `分屏布局，当前为${def.label}`);
+        }
+        for (const [id, btn] of layoutOptionButtons.entries()) {
+            const selected = id === layoutPreset;
+            btn.setAttribute('aria-checked', String(selected));
+            btn.dataset.selected = String(selected);
+        }
+        if (layoutResetBtn) {
+            layoutResetBtn.disabled = !hasCustomWeights();
+        }
+    }
+
+    function openLayoutMenu(): void {
+        if (!layoutMenuEl || !layoutBtn) return;
+        layoutMenuOpen = true;
+        renderLayoutMenuState();
+        layoutMenuEl.hidden = false;
+        layoutBtn.setAttribute('aria-expanded', 'true');
+    }
+
+    function closeLayoutMenu(restoreFocus = false): void {
+        if (!layoutMenuOpen) return;
+        layoutMenuOpen = false;
+        if (layoutMenuEl) layoutMenuEl.hidden = true;
+        if (layoutBtn) {
+            layoutBtn.setAttribute('aria-expanded', 'false');
+            if (restoreFocus) layoutBtn.focus();
+        }
+    }
+
+    function isQlModelPickerOpen(): boolean {
+        return Boolean(qlModelPanel && !qlModelPanel.hidden);
+    }
+
+    function qlModelPickerOptions(): HTMLButtonElement[] {
+        if (!qlModelResults) return [];
+        return [...qlModelResults.querySelectorAll<HTMLButtonElement>('.launcher-model-option')];
+    }
+
+    function setQlModelActiveIndex(nextIndex: number, scrollIntoView = true): void {
+        if (!qlModelSearch) return;
+        const options = qlModelPickerOptions();
+        if (!options.length) {
+            qlModelActiveIndex = -1;
+            qlModelSearch.removeAttribute('aria-activedescendant');
+            return;
+        }
+        const clamped = ((nextIndex % options.length) + options.length) % options.length;
+        qlModelActiveIndex = clamped;
+        for (let i = 0; i < options.length; i++) {
+            options[i].toggleAttribute('data-active', i === clamped);
+        }
+        const activeOption = options[clamped];
+        qlModelSearch.setAttribute('aria-activedescendant', activeOption.id);
+        if (scrollIntoView) activeOption.scrollIntoView({ block: 'nearest' });
+    }
+
+    function sizeQlModelPickerPanel(): void {
+        if (!qlModelPanel || !qlModelTrigger || !qlModelResults || qlModelPanel.hidden) return;
+        const triggerRect = qlModelTrigger.getBoundingClientRect();
+        const rootRect = root?.getBoundingClientRect() ?? null;
+        const topBound = rootRect && rootRect.height > 0 ? rootRect.top : 0;
+        const bottomBound = rootRect && rootRect.height > 0
+            ? rootRect.bottom
+            : (window.innerHeight || document.documentElement.clientHeight || 0);
+        if (!bottomBound || (!triggerRect.top && !triggerRect.bottom)) return;
+        const spaceBelow = Math.floor(bottomBound - triggerRect.bottom - 12);
+        const spaceAbove = Math.floor(triggerRect.top - topBound - 12);
+        const openAbove = spaceBelow < 220 && spaceAbove > spaceBelow;
+        qlModelPanel.dataset.placement = openAbove ? 'top' : 'bottom';
+        const availableSpace = openAbove ? spaceAbove : spaceBelow;
+        const chromeHeight = 64;
+        const maxHeight = Math.max(96, Math.min(320, availableSpace - chromeHeight));
+        qlModelResults.style.maxHeight = maxHeight + 'px';
+    }
+
+    function closeQlModelPicker(restoreFocus = false): void {
+        if (!qlModelPanel || !qlModelTrigger || !qlModelResults || !qlModelSearch) return;
+        const wasOpen = !qlModelPanel.hidden;
+        qlModelPanel.hidden = true;
+        delete qlModelPanel.dataset.placement;
+        qlModelResults.style.maxHeight = '';
+        qlModelTrigger.setAttribute('aria-expanded', 'false');
+        qlModelSearch.removeAttribute('aria-activedescendant');
+        qlModelActiveIndex = -1;
+        if (wasOpen && restoreFocus && !qlModelTrigger.disabled) {
+            qlModelTrigger.focus({ preventScroll: true });
+        }
+    }
+
+    function renderQlModelOption(
+        item: QuickLaunchPickerItem,
+        optionSeq: number,
+        isSelected: boolean
+    ): HTMLButtonElement {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.tabIndex = -1;
+        btn.className = 'launcher-model-option';
+        btn.id = 'term-ql-model-opt-' + optionSeq;
+        btn.setAttribute('role', 'option');
+        btn.dataset.value = item.value;
+        if (item.isAuto) btn.dataset.auto = 'true';
+        btn.setAttribute('aria-selected', String(isSelected));
+
+        const nameEl = document.createElement('span');
+        nameEl.className = 'launcher-model-option-name';
+        if (item.isAuto) nameEl.dataset.auto = 'true';
+        nameEl.textContent = item.displayName;
+
+        const metaEl = document.createElement('span');
+        metaEl.className = 'launcher-model-option-meta';
+        if (item.sourceBadge) {
+            const badgeEl = document.createElement('span');
+            badgeEl.className = 'launcher-model-badge';
+            if (item.badgeTone) badgeEl.dataset.tone = item.badgeTone;
+            badgeEl.textContent = item.sourceBadge;
+            metaEl.append(badgeEl);
+        }
+        const checkEl = document.createElement('span');
+        checkEl.className = 'launcher-model-check';
+        checkEl.setAttribute('aria-hidden', 'true');
+        if (isSelected) checkEl.textContent = '✓';
+        metaEl.append(checkEl);
+
+        btn.append(nameEl, metaEl);
+        return btn;
+    }
+
+    function refreshQlModelPicker(preferSelected = false): void {
+        if (!qlModelPanel || !qlModelSearch || !qlModelResults || qlModelPanel.hidden || !qlLastState) return;
+        const state = qlLastState;
+        const prevActiveBtn = preferSelected ? null : (qlModelPickerOptions()[qlModelActiveIndex] ?? null);
+        const hasPrevActive = Boolean(prevActiveBtn && prevActiveBtn.dataset.value !== undefined);
+        const prevActiveVal = hasPrevActive ? (prevActiveBtn?.dataset.value ?? '') : '';
+        const rawQuery = qlModelSearch.value.trim().toLowerCase();
+        const tokens = rawQuery ? rawQuery.split(/\s+/).filter(Boolean) : [];
+        const selectedVal = state.selectedModelStale && !state.selectedModel ? null : state.selectedModel;
+
+        const matchesTokens = (item: QuickLaunchPickerItem): boolean => {
+            if (!tokens.length) return true;
+            const haystack = [
+                item.displayName,
+                item.value,
+                item.sourceBadge,
+                item.groupLabel,
+                item.searchExtra || '',
+            ]
+                .filter(Boolean)
+                .join(' ')
+                .toLowerCase();
+            return tokens.every(token => haystack.includes(token));
+        };
+
+        const content = document.createDocumentFragment();
+        let optionSeq = 0;
+        let selectedOptionIndex = -1;
+        let preservedActiveIndex = -1;
+
+        if (state.pickerAutoItem && matchesTokens(state.pickerAutoItem)) {
+            const isSelected = selectedVal === '';
+            if (isSelected) selectedOptionIndex = optionSeq;
+            if (hasPrevActive && prevActiveVal === '') preservedActiveIndex = optionSeq;
+            const autoWrap = document.createElement('div');
+            autoWrap.className = 'launcher-model-group launcher-model-group-auto';
+            autoWrap.append(renderQlModelOption(state.pickerAutoItem, optionSeq, isSelected));
+            optionSeq += 1;
+            content.append(autoWrap);
+        }
+
+        for (const groupSpec of state.pickerGroups) {
+            const matched = groupSpec.items.filter(matchesTokens);
+            if (!matched.length) continue;
+            const groupEl = document.createElement('div');
+            groupEl.className = 'launcher-model-group';
+            groupEl.setAttribute('role', 'group');
+            groupEl.setAttribute('aria-label', groupSpec.label);
+
+            const head = document.createElement('div');
+            head.className = 'launcher-model-group-head';
+            const title = document.createElement('span');
+            title.textContent = groupSpec.label;
+            const count = document.createElement('span');
+            count.className = 'launcher-model-group-count';
+            count.textContent = String(matched.length);
+            head.append(title, count);
+            groupEl.append(head);
+
+            for (const item of matched) {
+                const isSelected = selectedVal === item.value;
+                if (isSelected) selectedOptionIndex = optionSeq;
+                if (hasPrevActive && prevActiveVal === item.value) preservedActiveIndex = optionSeq;
+                groupEl.append(renderQlModelOption(item, optionSeq, isSelected));
+                optionSeq += 1;
+            }
+            content.append(groupEl);
+        }
+
+        if (!optionSeq) {
+            const empty = document.createElement('p');
+            empty.className = 'launcher-model-empty';
+            empty.textContent = '未找到匹配的模型';
+            content.append(empty);
+        }
+
+        qlModelResults.replaceChildren(content);
+        sizeQlModelPickerPanel();
+        if (!optionSeq) {
+            setQlModelActiveIndex(-1, false);
+            return;
+        }
+        const targetIdx = preservedActiveIndex >= 0
+            ? preservedActiveIndex
+            : ((preferSelected || !tokens.length) && selectedOptionIndex >= 0
+                ? selectedOptionIndex
+                : 0);
+        setQlModelActiveIndex(targetIdx, preferSelected);
+    }
+
+    function openQlModelPicker(): void {
+        if (!qlModelPanel || !qlModelTrigger || !qlModelSearch || qlModelTrigger.disabled) return;
+        if (!qlModelPanel.hidden) {
+            closeQlModelPicker(true);
+            return;
+        }
+        qlModelSearch.value = '';
+        qlModelPanel.hidden = false;
+        qlModelTrigger.setAttribute('aria-expanded', 'true');
+        refreshQlModelPicker(true);
+        qlModelSearch.focus({ preventScroll: true });
+    }
+
+    function selectQlModelValue(value: string): void {
+        window.modelcatLauncher?.setQuickLaunchModel?.(value);
+        closeQlModelPicker(true);
+        renderQuickLaunch();
+    }
+
+    function normalizeDirForChipMatch(value: string): string {
+        const clean = String(value || '').trim();
+        if (!clean) return '';
+        return clean === '/' ? '/' : clean.replace(/\/+$/, '');
+    }
+
+    function renderQlRecentDirs(state: QuickLaunchState): void {
+        if (!qlRecentDirsEl) return;
+        const recent = state.recentDirs.slice(0, 5);
+        const current = normalizeDirForChipMatch(state.projectDir);
+        const sig = JSON.stringify([current, recent, state.launching]);
+        if (sig === qlLastRecentSig) return;
+        qlLastRecentSig = sig;
+        qlRecentDirsEl.replaceChildren();
+        if (!recent.length) {
+            qlRecentDirsEl.hidden = true;
+            return;
+        }
+        qlRecentDirsEl.hidden = false;
+        for (const dir of recent) {
+            const chip = document.createElement('button');
+            chip.type = 'button';
+            chip.className = 'recent-chip';
+            chip.textContent = pathBasename(dir);
+            chip.title = dir;
+            chip.disabled = state.launching;
+            const norm = normalizeDirForChipMatch(dir);
+            chip.setAttribute('aria-pressed', String(Boolean(current) && norm === current));
+            chip.addEventListener('click', () => {
+                window.modelcatLauncher?.setQuickLaunchProjectDir?.(dir, { immediate: true });
+            });
+            qlRecentDirsEl.append(chip);
+        }
+    }
+
+    function renderQlError(state: QuickLaunchState): void {
+        if (!qlErrorEl) return;
+        const message = state.errorText
+            || (!state.hasUsableAccount && !state.isRemote ? state.disabledReason : '');
+        qlErrorEl.replaceChildren();
+        qlErrorEl.hidden = !message;
+        if (!message) return;
+        qlErrorEl.append(document.createTextNode(message));
+        const reason = String(state.errorEgressReason || '').trim().toLowerCase();
+        const isProxyError = state.errorCode === 'proxy_unavailable'
+            || Boolean(reason)
+            || message.includes('固定出口');
+        if (isProxyError) {
+            if ((reason === 'quota_exhausted' || reason === 'seat_expired')
+                && typeof callbacks.getCatEgressUrl === 'function') {
+                const link = document.createElement('a');
+                link.className = 'egress-inline-link';
+                link.href = callbacks.getCatEgressUrl();
+                link.target = '_blank';
+                link.rel = 'noopener noreferrer';
+                link.textContent = '续费 / 加油包 ↗';
+                qlErrorEl.append(' ', link);
+            } else if (typeof callbacks.openEgress === 'function') {
+                const link = document.createElement('button');
+                link.type = 'button';
+                link.className = 'egress-inline-link';
+                link.textContent = '前往固定出口 →';
+                link.addEventListener('click', () => {
+                    closeQuickLaunch(false);
+                    callbacks.openEgress?.();
+                });
+                qlErrorEl.append(' ', link);
             }
         }
     }
 
-    async function syncSessionsFromServer(): Promise<void> {
+    function renderQuickLaunch(): void {
+        if (!quickLaunchOpen || !qlOverlayEl) return;
+        const launcher = window.modelcatLauncher;
+        if (!launcher?.getQuickLaunchState) return;
+        const state = launcher.getQuickLaunchState();
+        qlLastState = state;
+
+        if (qlTitleEl) {
+            const titleText = quickLaunchTargetSlotIndex !== null && isMultiPane()
+                ? `在窗格 ${quickLaunchTargetSlotIndex + 1} 启动工具`
+                : '启动工具';
+            if (qlTitleEl.textContent !== titleText) qlTitleEl.textContent = titleText;
+        }
+
+        if (qlToolsEl) {
+            for (const btn of qlToolsEl.querySelectorAll<HTMLButtonElement>('button[data-ql-tool]')) {
+                const toolId = btn.dataset.qlTool;
+                btn.setAttribute('aria-pressed', String(toolId === state.activeTool));
+                btn.disabled = state.launching;
+            }
+        }
+
+        if (qlDirInput) {
+            if (qlDirInput.value !== state.projectDir) {
+                qlDirInput.value = state.projectDir;
+            }
+            qlDirInput.placeholder = isSshHost
+                ? '/Users/you/workspace/my-project（远端主机目录）'
+                : '/Users/you/workspace/my-project';
+            qlDirInput.disabled = state.launching;
+        }
+
+        if (qlChooseDirBtn) {
+            qlChooseDirBtn.hidden = !state.canPickDir;
+            qlChooseDirBtn.disabled = state.launching || qlDirPicking;
+        }
+
+        renderQlRecentDirs(state);
+
+        if (qlModelTrigger && qlModelNameEl && qlModelSourceEl) {
+            qlModelTrigger.disabled = state.launching;
+            qlModelNameEl.textContent = state.selectedModelDisplay;
+            if (state.selectedModelIsAuto) qlModelNameEl.dataset.auto = 'true';
+            else delete qlModelNameEl.dataset.auto;
+            if (state.selectedModelStale) qlModelTrigger.dataset.stale = 'true';
+            else delete qlModelTrigger.dataset.stale;
+
+            if (state.selectedModelBadge) {
+                qlModelSourceEl.textContent = state.selectedModelBadge;
+                qlModelSourceEl.hidden = false;
+                if (state.selectedModelBadgeTone) qlModelSourceEl.dataset.tone = state.selectedModelBadgeTone;
+                else delete qlModelSourceEl.dataset.tone;
+                qlModelTrigger.title = state.selectedModelDisplay + ' ' + state.selectedModelBadge;
+            } else {
+                qlModelSourceEl.textContent = '';
+                qlModelSourceEl.hidden = true;
+                delete qlModelSourceEl.dataset.tone;
+                qlModelTrigger.title = state.selectedModelDisplay;
+            }
+        }
+
+        if (isQlModelPickerOpen()) {
+            refreshQlModelPicker(false);
+        }
+
+        if (qlCliMissingEl && qlCliMissingText) {
+            qlCliMissingEl.hidden = !state.cliMissing;
+            if (state.cliMissing) {
+                qlCliMissingText.textContent = state.cliMissingText;
+                if (qlCliInstallBtn) {
+                    const nextCmd = state.cliInstallCommand || '';
+                    if (qlCliInstallBtn.dataset.installCmd !== nextCmd) {
+                        window.clearTimeout(qlCliCopyTimer);
+                        delete qlCliInstallBtn.dataset.copied;
+                        qlCliInstallBtn.dataset.installCmd = nextCmd;
+                    }
+                    qlCliInstallBtn.hidden = !nextCmd;
+                    qlCliInstallBtn.title = nextCmd;
+                    if (qlCliInstallBtn.dataset.copied !== 'true') {
+                        qlCliInstallBtn.replaceChildren(document.createTextNode('复制安装命令'));
+                        window.modelcatVisuals?.setIcon?.(qlCliInstallBtn, 'copy');
+                    }
+                }
+            }
+        }
+
+        renderQlError(state);
+
+        if (qlProxyBox) {
+            qlProxyBox.hidden = !state.embeddedProxyVisible;
+            qlProxyBox.title = state.embeddedProxyTitle;
+        }
+        if (qlProxyToggle) {
+            qlProxyToggle.checked = state.embeddedProxyChecked;
+            qlProxyToggle.disabled = state.embeddedProxyDisabled;
+        }
+        if (qlProxyBadge) {
+            qlProxyBadge.hidden = !state.embeddedProxyBadgeText;
+            if (state.embeddedProxyBadgeText) {
+                qlProxyBadge.textContent = state.embeddedProxyBadgeText;
+            }
+            qlProxyBadge.dataset.state = state.embeddedProxyBadgeState;
+        }
+
+        if (qlCancelBtn) {
+            qlCancelBtn.disabled = state.launching;
+        }
+        if (qlSubmitBtn) {
+            qlSubmitBtn.disabled = !state.canLaunch;
+            qlSubmitBtn.title = state.disabledReason || '';
+            const nextBtnText = state.launching
+                ? `正在启动 ${state.toolLabel}…`
+                : `启动 ${state.toolLabel}`;
+            if (nextBtnText !== qlLastSubmitText || !qlSubmitBtn.querySelector('.glyph')) {
+                qlLastSubmitText = nextBtnText;
+                qlSubmitBtn.replaceChildren(document.createTextNode(nextBtnText));
+                window.modelcatVisuals?.setIcon?.(qlSubmitBtn, 'play');
+            }
+        }
+    }
+
+    function resolveToolbarQuickLaunchSlot(): number | null {
+        if (!isMultiPane() || sessionsOrder.length === 0) return null;
+        if (zoomedSlotIndex !== null) {
+            return !slotSessionIds[zoomedSlotIndex] ? zoomedSlotIndex : null;
+        }
+        if (!slotSessionIds[focusedSlotIndex]) {
+            return focusedSlotIndex;
+        }
+        const firstEmpty = slotSessionIds.findIndex(sid => !sid);
+        return firstEmpty >= 0 ? firstEmpty : null;
+    }
+
+    function openQuickLaunch(targetSlotIndex: number | null = null, triggerEl: HTMLElement | null = null): void {
+        if (remoteMode || !qlOverlayEl || !window.modelcatLauncher?.getQuickLaunchState) {
+            if (typeof targetSlotIndex === 'number') {
+                pendingTargetSlotIndex = targetSlotIndex;
+            }
+            callbacks.openLauncher?.();
+            return;
+        }
+        closeLayoutMenu(false);
+        const validSlot = typeof targetSlotIndex === 'number'
+            && isMultiPane()
+            && targetSlotIndex >= 0
+            && targetSlotIndex < slotCount()
+            ? targetSlotIndex
+            : null;
+        quickLaunchTargetSlotIndex = validSlot;
+        quickLaunchTriggerEl = triggerEl || (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+        if (jumpPaletteOpen) {
+            closeJumpPalette(false);
+        }
+        quickLaunchOpen = true;
+        qlLastRecentSig = '';
+        closeQlModelPicker(false);
+
+        qlUnsubscribe?.();
+        qlUnsubscribe = window.modelcatLauncher.subscribeQuickLaunch(() => {
+            renderQuickLaunch();
+        });
+        window.modelcatLauncher.prepareQuickLaunch();
+        renderQuickLaunch();
+        qlOverlayEl.hidden = false;
+
+        requestAnimationFrame(() => {
+            if (!quickLaunchOpen) return;
+            if (qlDirInput && !qlDirInput.value.trim()) {
+                qlDirInput.focus({ preventScroll: true });
+            } else if (qlSubmitBtn && !qlSubmitBtn.disabled) {
+                qlSubmitBtn.focus({ preventScroll: true });
+            } else if (qlCloseBtn) {
+                qlCloseBtn.focus({ preventScroll: true });
+            }
+        });
+    }
+
+    function closeQuickLaunch(restoreFocus = false): void {
+        if (!quickLaunchOpen) return;
+        closeQlModelPicker(false);
+        quickLaunchOpen = false;
+        quickLaunchTargetSlotIndex = null;
+        qlUnsubscribe?.();
+        qlUnsubscribe = null;
+        qlLastState = null;
+        if (qlOverlayEl) qlOverlayEl.hidden = true;
+
+        const returnFocusTo = quickLaunchTriggerEl;
+        quickLaunchTriggerEl = null;
+        if (restoreFocus && isPageVisible) {
+            if (
+                returnFocusTo
+                && returnFocusTo.isConnected
+                && !returnFocusTo.hidden
+                && returnFocusTo.offsetParent !== null
+            ) {
+                returnFocusTo.focus({ preventScroll: true });
+            } else if (activeSessionId) {
+                tabs.get(activeSessionId)?.term?.focus();
+            }
+        }
+    }
+
+    async function submitQuickLaunch(): Promise<void> {
+        if (!quickLaunchOpen) return;
+        const launcher = window.modelcatLauncher;
+        if (!launcher?.launchEmbeddedFromQuickLaunch) return;
+        const targetSlot = quickLaunchTargetSlotIndex;
+        const result = await launcher.launchEmbeddedFromQuickLaunch({ targetSlotIndex: targetSlot });
+        if (result.ok) {
+            closeQuickLaunch(false);
+            if (result.session?.id) {
+                const launchedId = result.session.id;
+                requestAnimationFrame(() => {
+                    tabs.get(launchedId)?.term?.focus();
+                });
+            }
+        } else {
+            renderQuickLaunch();
+        }
+    }
+
+    async function copyQlCliInstallCommand(): Promise<void> {
+        const cmd = qlLastState?.cliInstallCommand || '';
+        if (!cmd || !qlCliInstallBtn) return;
+        let copied = false;
+        if (navigator.clipboard?.writeText) {
+            try {
+                await navigator.clipboard.writeText(cmd);
+                copied = true;
+            } catch {
+                copied = false;
+            }
+        }
+        if (!copied) {
+            const ta = document.createElement('textarea');
+            ta.value = cmd;
+            ta.setAttribute('readonly', '');
+            ta.style.position = 'fixed';
+            ta.style.top = '-9999px';
+            ta.style.left = '-9999px';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            try {
+                ta.focus();
+                ta.select();
+                copied = Boolean(document.execCommand?.('copy'));
+            } catch {
+                copied = false;
+            } finally {
+                ta.remove();
+            }
+        }
+        if (!copied) {
+            notify('复制失败，请手动执行：' + cmd);
+            return;
+        }
+        notify('已复制安装命令：' + cmd);
+        window.clearTimeout(qlCliCopyTimer);
+        qlCliInstallBtn.dataset.copied = 'true';
+        qlCliInstallBtn.replaceChildren(document.createTextNode('已复制'));
+        window.modelcatVisuals?.setIcon?.(qlCliInstallBtn, 'check');
+        qlCliCopyTimer = window.setTimeout(() => {
+            if (!qlCliInstallBtn) return;
+            delete qlCliInstallBtn.dataset.copied;
+            qlCliInstallBtn.replaceChildren(document.createTextNode('复制安装命令'));
+            window.modelcatVisuals?.setIcon?.(qlCliInstallBtn, 'copy');
+        }, 2000);
+    }
+
+    // Quick-launch overlay event bindings
+    qlBackdropEl?.addEventListener('click', () => {
+        closeQuickLaunch(true);
+    });
+    qlCloseBtn?.addEventListener('click', () => {
+        closeQuickLaunch(true);
+    });
+    qlCancelBtn?.addEventListener('click', () => {
+        closeQuickLaunch(true);
+    });
+    qlOpenLauncherBtn?.addEventListener('click', () => {
+        const slot = quickLaunchTargetSlotIndex;
+        closeQuickLaunch(false);
+        if (slot !== null) pendingTargetSlotIndex = slot;
+        callbacks.openLauncher?.();
+    });
+    qlSubmitBtn?.addEventListener('click', () => {
+        void submitQuickLaunch();
+    });
+    if (qlToolsEl) {
+        for (const btn of qlToolsEl.querySelectorAll<HTMLButtonElement>('button[data-ql-tool]')) {
+            btn.addEventListener('click', () => {
+                const rawTool = btn.dataset.qlTool;
+                if (rawTool === 'agy' || rawTool === 'codex' || rawTool === 'claude') {
+                    closeQlModelPicker(false);
+                    window.modelcatLauncher?.setQuickLaunchTool?.(rawTool as QuickLaunchToolId);
+                }
+            });
+        }
+    }
+    qlDirInput?.addEventListener('input', () => {
+        window.modelcatLauncher?.setQuickLaunchProjectDir?.(qlDirInput.value);
+    });
+    qlDirInput?.addEventListener('keydown', (event: KeyboardEvent) => {
+        if (event.key === 'Enter' && !event.isComposing && !isQlModelPickerOpen()) {
+            event.preventDefault();
+            const currentState = window.modelcatLauncher?.getQuickLaunchState?.();
+            if (currentState?.canLaunch) {
+                void submitQuickLaunch();
+            } else {
+                window.modelcatLauncher?.setQuickLaunchProjectDir?.(qlDirInput.value, { immediate: true });
+            }
+        }
+    });
+    qlChooseDirBtn?.addEventListener('click', () => {
+        if (qlDirPicking || !qlChooseDirBtn) return;
+        qlDirPicking = true;
+        qlChooseDirBtn.disabled = true;
+        void Promise.resolve(window.modelcatLauncher?.pickQuickLaunchDir?.())
+            .catch(() => null)
+            .finally(() => {
+                qlDirPicking = false;
+                if (qlChooseDirBtn) {
+                    qlChooseDirBtn.disabled = Boolean(qlLastState?.launching);
+                }
+            });
+    });
+    qlProxyToggle?.addEventListener('change', () => {
+        window.modelcatLauncher?.setQuickLaunchEmbeddedProxy?.(Boolean(qlProxyToggle.checked));
+    });
+    qlCliInstallBtn?.addEventListener('click', () => {
+        void copyQlCliInstallCommand();
+    });
+
+    const preventQlModelPickerBlurWhileOpen = (event: MouseEvent): void => {
+        if (isQlModelPickerOpen()) event.preventDefault();
+    };
+    qlModelTrigger?.addEventListener('mousedown', preventQlModelPickerBlurWhileOpen);
+    qlModelLabel?.addEventListener('mousedown', preventQlModelPickerBlurWhileOpen);
+    qlModelTrigger?.addEventListener('click', () => openQlModelPicker());
+    qlModelSearch?.addEventListener('input', () => refreshQlModelPicker(false));
+    qlModelResults?.addEventListener('click', (event: MouseEvent) => {
+        const target = event.target instanceof Element ? event.target : null;
+        const item = target?.closest<HTMLButtonElement>('.launcher-model-option');
+        if (!item || item.dataset.value === undefined) return;
+        selectQlModelValue(item.dataset.value);
+    });
+    qlModelResults?.addEventListener('pointermove', (event: PointerEvent) => {
+        const target = event.target instanceof Element ? event.target : null;
+        const item = target?.closest<HTMLButtonElement>('.launcher-model-option');
+        if (!item) return;
+        const idx = qlModelPickerOptions().indexOf(item);
+        if (idx >= 0 && idx !== qlModelActiveIndex) {
+            setQlModelActiveIndex(idx, false);
+        }
+    });
+    qlModelPanel?.addEventListener('keydown', (event: KeyboardEvent) => {
+        if (qlModelPanel.hidden || event.isComposing || event.keyCode === 229) return;
+        if (event.key === 'ArrowDown') {
+            event.preventDefault();
+            setQlModelActiveIndex(qlModelActiveIndex + 1, true);
+            return;
+        }
+        if (event.key === 'ArrowUp') {
+            event.preventDefault();
+            setQlModelActiveIndex(qlModelActiveIndex < 0 ? 0 : qlModelActiveIndex - 1, true);
+            return;
+        }
+        if (event.key === 'Home' && (event.target !== qlModelSearch || !qlModelSearch?.value)) {
+            event.preventDefault();
+            setQlModelActiveIndex(0, true);
+            return;
+        }
+        if (event.key === 'End' && (event.target !== qlModelSearch || !qlModelSearch?.value)) {
+            event.preventDefault();
+            const opts = qlModelPickerOptions();
+            if (opts.length) setQlModelActiveIndex(opts.length - 1, true);
+            return;
+        }
+        if (event.key === 'Enter') {
+            event.preventDefault();
+            const opts = qlModelPickerOptions();
+            const picked = opts[qlModelActiveIndex] || opts[0];
+            if (picked && picked.dataset.value !== undefined) {
+                selectQlModelValue(picked.dataset.value);
+            }
+            return;
+        }
+        if (event.key === 'Escape') {
+            event.preventDefault();
+            event.stopPropagation();
+            closeQlModelPicker(true);
+        }
+    });
+    qlModelPickerWrap?.addEventListener('focusout', (event: FocusEvent) => {
+        if (!isQlModelPickerOpen()) return;
+        const next = event.relatedTarget instanceof Node ? event.relatedTarget : null;
+        if (next && !qlModelPickerWrap.contains(next) && !qlModelLabel?.contains(next)) {
+            closeQlModelPicker(false);
+        }
+    });
+    window.addEventListener('resize', () => {
+        if (quickLaunchOpen && isQlModelPickerOpen()) sizeQlModelPickerPanel();
+    });
+
+    buildLayoutMenu();
+
+    layoutBtn?.addEventListener('click', ev => {
+        ev.stopPropagation();
+        if (layoutMenuOpen) closeLayoutMenu(false);
+        else openLayoutMenu();
+    });
+
+    zoomRestoreBtn?.addEventListener('click', () => {
+        setZoomedSlot(null);
+    });
+
+    function parseOutputTimestampMs(s: TerminalSession): number {
+        if (!s.last_output_at) return 0;
+        const parsed = Date.parse(s.last_output_at);
+        return Number.isFinite(parsed) ? parsed : 0;
+    }
+
+    function setJumpActiveIndex(nextIndex: number, scroll = true): void {
+        if (!jumpListEl) return;
+        const items = [...jumpListEl.querySelectorAll<HTMLButtonElement>('.term-jp-item')];
+        if (items.length === 0) {
+            jumpActiveIndex = -1;
+            jumpInputEl?.removeAttribute('aria-activedescendant');
+            return;
+        }
+        const wrapped = ((nextIndex % items.length) + items.length) % items.length;
+        jumpActiveIndex = wrapped;
+        for (let i = 0; i < items.length; i++) {
+            const selected = i === wrapped;
+            items[i].dataset.active = String(selected);
+            items[i].setAttribute('aria-selected', String(selected));
+        }
+        const activeEl = items[wrapped];
+        if (activeEl?.id) {
+            jumpInputEl?.setAttribute('aria-activedescendant', activeEl.id);
+        }
+        if (scroll) {
+            activeEl?.scrollIntoView?.({ block: 'nearest' });
+        }
+    }
+
+    function activateJumpEntry(entry: JumpPaletteEntry | undefined): void {
+        if (!entry) return;
+        if (entry.kind === 'session') {
+            jumpToSession(entry.id);
+            return;
+        }
+        closeJumpPalette(false);
+        if (!isPageVisible) {
+            callbacks.openTerminalPage?.();
+        }
+        if (entry.action === 'new-shell') {
+            void createShellSession();
+        } else if (entry.action === 'quick-launch') {
+            requestAnimationFrame(() => {
+                openQuickLaunch(resolveToolbarQuickLaunchSlot(), jumpBtn || quickLaunchBtn);
+            });
+        }
+    }
+
+    function renderJumpPaletteList(resetActive = false): void {
+        if (!jumpPaletteOpen || !jumpListEl) return;
+
+        let blockedTotal = 0;
+        let doneTotal = 0;
+        let workingTotal = 0;
+        const allSessions: Array<{ id: string; session: TerminalSession; state: TerminalAgentState }> = [];
+
+        for (const id of sessionsOrder) {
+            const tab = tabs.get(id);
+            if (!tab) continue;
+            const state = effectiveAgentState(tab.session);
+            if (state === 'blocked') blockedTotal += 1;
+            else if (state === 'done') doneTotal += 1;
+            else if (state === 'working') workingTotal += 1;
+            allSessions.push({ id, session: tab.session, state });
+        }
+
+        if (jumpFiltersEl) {
+            const countsByFilter: Record<JumpFilterId, number> = {
+                all: allSessions.length,
+                blocked: blockedTotal,
+                done: doneTotal,
+                working: workingTotal,
+            };
+            for (const btn of jumpFiltersEl.querySelectorAll<HTMLButtonElement>('button[data-jp-filter]')) {
+                const fid = (btn.dataset.jpFilter || 'all') as JumpFilterId;
+                btn.setAttribute('aria-pressed', String(fid === jumpFilter));
+                const countSpan = btn.querySelector<HTMLElement>('.term-jp-filter-count');
+                if (countSpan) {
+                    countSpan.textContent = String(countsByFilter[fid] ?? 0);
+                }
+            }
+        }
+
+        const rawQuery = (jumpInputEl?.value || '').trim().toLowerCase();
+        const tokens = rawQuery ? rawQuery.split(/\s+/).filter(Boolean) : [];
+
+        const matchedSessions = allSessions.filter(({ session, state }) => {
+            if (jumpFilter !== 'all' && state !== jumpFilter) {
+                return false;
+            }
+            if (tokens.length === 0) return true;
+            const proxy = formatProxyBadge(session, true).text;
+            const haystack = [
+                toolBadgeText(session.tool_kind),
+                session.tool_kind || '',
+                session.title || '',
+                session.cwd || '',
+                shortenHomePath(session.cwd),
+                session.last_line || '',
+                agentStateLabel(state),
+                state,
+                proxy,
+            ]
+                .join(' ')
+                .toLowerCase();
+            return tokens.every(tok => haystack.includes(tok));
+        });
+
+        // Attention-first ordering: blocked -> done -> working -> idle -> exited
+        matchedSessions.sort((a, b) => {
+            const rankDiff = agentStatePriority(a.state) - agentStatePriority(b.state);
+            if (rankDiff !== 0) return rankDiff;
+            const tsDiff = parseOutputTimestampMs(b.session) - parseOutputTimestampMs(a.session);
+            if (tsDiff !== 0) return tsDiff;
+            return sessionsOrder.indexOf(a.id) - sessionsOrder.indexOf(b.id);
+        });
+
+        const prevEntry = !resetActive ? jumpRenderedEntries[jumpActiveIndex] : undefined;
+        const entries: JumpPaletteEntry[] = matchedSessions.map(item => ({
+            kind: 'session',
+            id: item.id,
+            session: item.session,
+            state: item.state,
+        }));
+
+        if (!remoteMode && jumpFilter === 'all') {
+            const quickActions: Array<Extract<JumpPaletteEntry, { kind: 'action' }>> = [
+                {
+                    kind: 'action',
+                    action: 'new-shell',
+                    symbol: '+',
+                    label: '新建 Shell 终端',
+                    hint: '在当前工作目录打开新终端会话',
+                    keywords: '新建 shell 终端 terminal bash zsh new',
+                },
+                {
+                    kind: 'action',
+                    action: 'quick-launch',
+                    symbol: '▷',
+                    label: '启动 AI 工具…',
+                    hint: '快速在窗格中启动 Antigravity / Codex / Claude Code',
+                    keywords: '启动 ai 工具 launch agy antigravity codex claude',
+                },
+            ];
+            for (const act of quickActions) {
+                if (tokens.length === 0) {
+                    entries.push(act);
+                } else {
+                    const hay = `${act.label} ${act.hint} ${act.keywords}`.toLowerCase();
+                    if (tokens.every(tok => hay.includes(tok))) {
+                        entries.push(act);
+                    }
+                }
+            }
+        }
+
+        jumpRenderedEntries = entries;
+        const frag = document.createDocumentFragment();
+
+        if (entries.length === 0) {
+            const emptyMsg = document.createElement('p');
+            emptyMsg.className = 'term-jp-empty';
+            emptyMsg.textContent = jumpFilter === 'all'
+                ? '未找到匹配的终端会话或快捷操作'
+                : `当前没有「${agentStateLabel(jumpFilter)}」状态的终端会话`;
+            frag.append(emptyMsg);
+            jumpListEl.replaceChildren(frag);
+            setJumpActiveIndex(-1, false);
+            return;
+        }
+
+        let addedActionDivider = false;
+        let preservedIndex = -1;
+
+        for (let idx = 0; idx < entries.length; idx++) {
+            const entry = entries[idx];
+            if (
+                prevEntry
+                && entry.kind === prevEntry.kind
+                && (entry.kind === 'session'
+                    ? (prevEntry.kind === 'session' && entry.id === prevEntry.id)
+                    : (prevEntry.kind === 'action' && entry.action === prevEntry.action))
+            ) {
+                preservedIndex = idx;
+            }
+
+            if (entry.kind === 'action' && !addedActionDivider && matchedSessions.length > 0) {
+                addedActionDivider = true;
+                const sep = document.createElement('div');
+                sep.className = 'term-jp-divider';
+                sep.setAttribute('role', 'separator');
+                frag.append(sep);
+            }
+
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.id = `term-jp-opt-${idx}`;
+            btn.className = 'term-jp-item';
+            btn.setAttribute('role', 'option');
+            btn.setAttribute('aria-selected', 'false');
+            btn.dataset.jpIndex = String(idx);
+
+            if (entry.kind === 'session') {
+                const s = entry.session;
+                btn.dataset.jpSessionId = entry.id;
+                btn.dataset.agentState = entry.state;
+
+                const topRow = document.createElement('div');
+                topRow.className = 'term-jp-item-top';
+
+                const dot = document.createElement('span');
+                dot.className = 'term-jp-dot';
+                dot.dataset.agentState = entry.state;
+                dot.setAttribute('aria-hidden', 'true');
+
+                const toolEl = document.createElement('span');
+                toolEl.className = 'term-jp-tool';
+                toolEl.textContent = toolBadgeText(s.tool_kind);
+
+                const dirEl = document.createElement('span');
+                dirEl.className = 'term-jp-dir';
+                dirEl.textContent = shortenHomePath(s.cwd);
+
+                const badgesWrap = document.createElement('span');
+                badgesWrap.className = 'term-jp-badges';
+
+                const pillText = agentStatePillText(entry.state);
+                if (pillText) {
+                    const statePill = document.createElement('span');
+                    statePill.className = 'term-state-pill';
+                    statePill.dataset.agentState = entry.state;
+                    statePill.textContent = pillText;
+                    badgesWrap.append(statePill);
+                }
+
+                const egressInfo = formatProxyBadge(s, true);
+                const egressTag = document.createElement('span');
+                egressTag.className = 'term-jp-egress';
+                egressTag.dataset.mode = egressInfo.mode;
+                egressTag.textContent = egressInfo.text;
+                badgesWrap.append(egressTag);
+
+                topRow.append(dot, toolEl, dirEl, badgesWrap);
+
+                const lineRow = document.createElement('code');
+                lineRow.className = 'term-jp-line';
+                const preview = (s.last_line || '').trim();
+                if (preview) {
+                    lineRow.textContent = preview;
+                } else {
+                    lineRow.dataset.placeholder = 'true';
+                    lineRow.textContent = entry.state === 'exited' ? '进程已退出' : '就绪，等待输入…';
+                }
+
+                btn.append(topRow, lineRow);
+            } else {
+                btn.dataset.jpAction = entry.action;
+                btn.classList.add('term-jp-action-item');
+
+                const topRow = document.createElement('div');
+                topRow.className = 'term-jp-item-top';
+
+                const sym = document.createElement('span');
+                sym.className = 'term-jp-action-sym';
+                sym.setAttribute('aria-hidden', 'true');
+                sym.textContent = entry.symbol;
+
+                const labelEl = document.createElement('span');
+                labelEl.className = 'term-jp-action-label';
+                labelEl.textContent = entry.label;
+
+                const hintEl = document.createElement('span');
+                hintEl.className = 'term-jp-action-hint';
+                hintEl.textContent = entry.hint;
+
+                topRow.append(sym, labelEl, hintEl);
+                btn.append(topRow);
+            }
+
+            btn.addEventListener('pointermove', () => {
+                if (jumpActiveIndex !== idx) {
+                    setJumpActiveIndex(idx, false);
+                }
+            });
+            btn.addEventListener('click', () => {
+                activateJumpEntry(entry);
+            });
+
+            frag.append(btn);
+        }
+
+        jumpListEl.replaceChildren(frag);
+        const targetIndex = preservedIndex >= 0 ? preservedIndex : 0;
+        setJumpActiveIndex(targetIndex, resetActive);
+    }
+
+    function openJumpPalette(triggerEl: HTMLElement | null = null): void {
+        if (remoteMode || !jumpPaletteEl) return;
+        closeLayoutMenu(false);
+        if (quickLaunchOpen) {
+            closeQuickLaunch(false);
+        }
+        jumpTriggerEl = triggerEl || (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+        jumpPaletteOpen = true;
+        jumpFilter = 'all';
+        jumpActiveIndex = 0;
+        if (jumpInputEl) {
+            jumpInputEl.value = '';
+        }
+        jumpPaletteEl.hidden = false;
+        jumpBtn?.setAttribute('aria-expanded', 'true');
+        renderJumpPaletteList(true);
+        jumpInputEl?.focus({ preventScroll: true });
+        void syncSessionsFromServer(true);
+        requestAnimationFrame(() => {
+            if (jumpPaletteOpen && jumpInputEl && document.activeElement !== jumpInputEl) {
+                jumpInputEl.focus({ preventScroll: true });
+            }
+        });
+    }
+
+    function closeJumpPalette(restoreFocus = false): void {
+        if (!jumpPaletteOpen) return;
+        jumpPaletteOpen = false;
+        jumpRenderedEntries = [];
+        jumpActiveIndex = 0;
+        if (jumpPaletteEl) jumpPaletteEl.hidden = true;
+        jumpBtn?.setAttribute('aria-expanded', 'false');
+        jumpInputEl?.removeAttribute('aria-activedescendant');
+
+        const returnTo = jumpTriggerEl;
+        jumpTriggerEl = null;
+        if (restoreFocus) {
+            if (
+                returnTo
+                && returnTo.isConnected
+                && !returnTo.hidden
+                && returnTo.offsetParent !== null
+            ) {
+                returnTo.focus({ preventScroll: true });
+            } else if (isPageVisible && activeSessionId) {
+                tabs.get(activeSessionId)?.term?.focus();
+            }
+        }
+    }
+
+    function toggleJumpPalette(triggerEl: HTMLElement | null = null): void {
+        if (jumpPaletteOpen) {
+            closeJumpPalette(true);
+        } else {
+            openJumpPalette(triggerEl);
+        }
+    }
+
+    jumpBtn?.addEventListener('click', () => {
+        toggleJumpPalette(jumpBtn);
+    });
+    jumpBackdropEl?.addEventListener('click', () => {
+        closeJumpPalette(true);
+    });
+    jumpInputEl?.addEventListener('input', () => {
+        renderJumpPaletteList(true);
+    });
+    if (jumpFiltersEl) {
+        for (const btn of jumpFiltersEl.querySelectorAll<HTMLButtonElement>('button[data-jp-filter]')) {
+            btn.addEventListener('click', () => {
+                const nextFilter = (btn.dataset.jpFilter || 'all') as JumpFilterId;
+                if (
+                    nextFilter === 'all'
+                    || nextFilter === 'blocked'
+                    || nextFilter === 'done'
+                    || nextFilter === 'working'
+                ) {
+                    jumpFilter = nextFilter;
+                    renderJumpPaletteList(true);
+                    jumpInputEl?.focus({ preventScroll: true });
+                }
+            });
+        }
+    }
+    jumpPaletteEl?.addEventListener('keydown', (ev: KeyboardEvent) => {
+        if (!jumpPaletteOpen || ev.isComposing || ev.keyCode === 229) return;
+        if (ev.key === 'ArrowDown' || (ev.ctrlKey && !ev.metaKey && ev.key.toLowerCase() === 'n')) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            setJumpActiveIndex(jumpActiveIndex + 1, true);
+            return;
+        }
+        if (ev.key === 'ArrowUp') {
+            ev.preventDefault();
+            ev.stopPropagation();
+            setJumpActiveIndex(jumpActiveIndex - 1, true);
+            return;
+        }
+        if (ev.key === 'Enter') {
+            if (ev.target instanceof HTMLButtonElement && ev.target.hasAttribute('data-jp-filter')) {
+                return;
+            }
+            ev.preventDefault();
+            ev.stopPropagation();
+            const picked = jumpRenderedEntries[jumpActiveIndex] ?? jumpRenderedEntries[0];
+            activateJumpEntry(picked);
+            return;
+        }
+        if (ev.key === 'Escape') {
+            ev.preventDefault();
+            ev.stopPropagation();
+            closeJumpPalette(true);
+        }
+    });
+
+    document.addEventListener('pointerdown', ev => {
+        const target = ev.target instanceof Node ? ev.target : null;
+        if (layoutMenuOpen && (!target || !layoutSwitcherEl?.contains(target))) {
+            closeLayoutMenu(false);
+        }
+        if (quickLaunchOpen && isQlModelPickerOpen() && target) {
+            if (!qlModelPickerWrap?.contains(target) && !qlModelLabel?.contains(target)) {
+                closeQlModelPicker(false);
+            }
+        }
+    });
+
+    function isEditableOrXtermElement(el: Element | null): boolean {
+        if (!el) return false;
+        if (el.closest('.xterm')) return true;
+        if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) {
+            return true;
+        }
+        return Boolean(el instanceof HTMLElement && el.isContentEditable);
+    }
+
+    document.addEventListener('keydown', ev => {
+        if (ev.isComposing || ev.keyCode === 229) return;
+        const lowerKey = ev.key.toLowerCase();
+
+        // Global Cmd+P / Ctrl+P from ANY tab inside index.html opens/toggles Quick-Jump Palette
+        if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && !ev.shiftKey && lowerKey === 'p') {
+            if (document.querySelector('dialog[open]') || remoteMode) return;
+            if (jumpPaletteOpen && ev.ctrlKey && !ev.metaKey) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                setJumpActiveIndex(jumpActiveIndex - 1, true);
+                return;
+            }
+            ev.preventDefault();
+            ev.stopPropagation();
+            toggleJumpPalette();
+            return;
+        }
+
+        if (jumpPaletteOpen && !ev.defaultPrevented && !ev.metaKey && !ev.altKey) {
+            if (ev.key === 'ArrowDown' || (ev.ctrlKey && lowerKey === 'n')) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                setJumpActiveIndex(jumpActiveIndex + 1, true);
+                return;
+            }
+            if (ev.key === 'ArrowUp' || (ev.ctrlKey && lowerKey === 'p')) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                setJumpActiveIndex(jumpActiveIndex - 1, true);
+                return;
+            }
+            if (ev.key === 'Enter' && !ev.ctrlKey) {
+                if (ev.target instanceof HTMLButtonElement && ev.target.hasAttribute('data-jp-filter')) {
+                    return;
+                }
+                ev.preventDefault();
+                ev.stopPropagation();
+                const picked = jumpRenderedEntries[jumpActiveIndex] ?? jumpRenderedEntries[0];
+                activateJumpEntry(picked);
+                return;
+            }
+        }
+
+        // Cmd+K / Ctrl+K opens Quick-Jump Palette ONLY when NOT focused inside an xterm or text input
+        if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && !ev.shiftKey && lowerKey === 'k') {
+            if (document.querySelector('dialog[open]') || quickLaunchOpen) return;
+            if (!isEditableOrXtermElement(document.activeElement) || jumpPaletteOpen) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                toggleJumpPalette();
+                return;
+            }
+        }
+
+        if (ev.key === 'Escape') {
+            if (document.querySelector('dialog[open]')) {
+                return;
+            }
+            if (jumpPaletteOpen) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                closeJumpPalette(true);
+                return;
+            }
+            if (quickLaunchOpen && isQlModelPickerOpen()) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                closeQlModelPicker(true);
+                return;
+            }
+            if (quickLaunchOpen) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                closeQuickLaunch(true);
+                return;
+            }
+            if (layoutMenuOpen) {
+                ev.preventDefault();
+                closeLayoutMenu(true);
+                return;
+            }
+        }
+        if (
+            !ev.defaultPrevented
+            && ev.metaKey
+            && !ev.ctrlKey
+            && !ev.altKey
+            && !ev.shiftKey
+            && lowerKey === 'w'
+        ) {
+            if (ev.repeat) {
+                if (
+                    document.querySelector('dialog[open]')
+                    || jumpPaletteOpen
+                    || quickLaunchOpen
+                    || (isPageVisible && sessionsOrder.length > 0)
+                ) {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                }
+                return;
+            }
+            if (closeTopOpenGuestDialog() || closeTransientOverlay() || closeFocusedSession()) {
+                ev.preventDefault();
+                ev.stopPropagation();
+            }
+            return;
+        }
+        if (
+            isPageVisible
+            && !quickLaunchOpen
+            && !jumpPaletteOpen
+            && isMultiPane()
+            && !ev.defaultPrevented
+            && (ev.metaKey || ev.ctrlKey)
+            && ev.shiftKey
+            && !ev.altKey
+            && ev.key === 'Enter'
+        ) {
+            ev.preventDefault();
+            toggleZoomForSlot(focusedSlotIndex);
+        }
+    });
+
+    function sessionPollSignature(s: TerminalSession): string {
+        return [
+            s.id,
+            s.status ?? '',
+            s.agent_state ?? '',
+            s.last_line ?? '',
+            s.exit_code ?? '',
+            s.title ?? '',
+            s.unread_since ?? '',
+            s.proxy_enabled ? '1' : '0',
+            s.proxy_region ?? '',
+            s.proxy_tier ?? '',
+        ].join('\u001f');
+    }
+
+    async function syncSessionsFromServer(fromPoll = false): Promise<void> {
         if (!api || remoteMode) return;
         const seq = ++sessionListSeq;
         try {
             const data = await api<TerminalSessionsListResponse>('/api/terminal/sessions');
             if (seq !== sessionListSeq) return;
             const list = Array.isArray(data?.sessions) ? data.sessions : [];
+            const prevOrder = sessionsOrder;
+            let changed = list.length !== prevOrder.length;
+            if (!changed) {
+                for (let i = 0; i < list.length; i++) {
+                    const s = list[i];
+                    const prevId = prevOrder[i];
+                    const existing = prevId ? tabs.get(prevId) : undefined;
+                    if (!s?.id || s.id !== prevId || !existing || sessionPollSignature(existing.session) !== sessionPollSignature(s)) {
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            if (fromPoll && !changed) {
+                return;
+            }
             const seen = new Set<string>();
             const nextOrder: string[] = [];
+            let toastCandidate: { session: TerminalSession; kind: 'blocked' | 'done' } | null = null;
             for (const s of list) {
                 if (!s?.id) continue;
                 seen.add(s.id);
                 nextOrder.push(s.id);
+                const prevState = prevAgentStates.get(s.id);
                 ensureTab(s);
+                const nextState = effectiveAgentState(s);
+                prevAgentStates.set(s.id, nextState);
+
+                if (hasSeededInitialAgentStates && prevState !== nextState) {
+                    const isFocusedByUser = isPageVisible
+                        && isWindowVisible()
+                        && isTabDisplayed(s.id)
+                        && activeSessionId === s.id;
+                    if (nextState === 'blocked' && !isFocusedByUser) {
+                        toastCandidate = { session: s, kind: 'blocked' };
+                    } else if (
+                        nextState === 'done'
+                        && prevState !== undefined
+                        && (s.tool_kind === 'agy' || s.tool_kind === 'codex' || s.tool_kind === 'claude')
+                        && (!isPageVisible || !isTabDisplayed(s.id) || !isWindowVisible())
+                        && toastCandidate?.kind !== 'blocked'
+                    ) {
+                        toastCandidate = { session: s, kind: 'done' };
+                    }
+                }
+                if (
+                    attentionToastSessionId === s.id
+                    && nextState !== 'blocked'
+                    && nextState !== 'done'
+                ) {
+                    hideAttentionToast();
+                }
             }
+            hasSeededInitialAgentStates = true;
             for (const id of [...tabs.keys()]) {
                 if (!seen.has(id)) {
                     disposeTab(id);
                 }
             }
             sessionsOrder = nextOrder;
-            if (!activeSessionId || !tabs.has(activeSessionId)) {
-                activeSessionId = sessionsOrder[0] || null;
+
+            // Clean removed session IDs from slots
+            for (let i = 0; i < slotSessionIds.length; i++) {
+                const sid = slotSessionIds[i];
+                if (sid && !tabs.has(sid)) {
+                    slotSessionIds[i] = null;
+                }
             }
-            selectSession(activeSessionId, false);
+
+            if (sessionsOrder.length === 0) {
+                zoomedSlotIndex = null;
+                slotSessionIds = Array.from({ length: slotCount() }, () => null);
+                focusedSlotIndex = 0;
+                activeSessionId = null;
+                commitLayoutAndRefresh(false, false);
+                return;
+            }
+
+            if (!isMultiPane()) {
+                const keep = slotSessionIds[0] && tabs.has(slotSessionIds[0])
+                    ? slotSessionIds[0]
+                    : (activeSessionId && tabs.has(activeSessionId) ? activeSessionId : sessionsOrder[0]);
+                slotSessionIds = [keep];
+                focusedSlotIndex = 0;
+            } else if (slotSessionIds.every(sid => !sid)) {
+                // Hydrate empty multi-pane slots from server session list
+                for (let i = 0; i < slotSessionIds.length && i < sessionsOrder.length; i++) {
+                    slotSessionIds[i] = sessionsOrder[i];
+                }
+                focusedSlotIndex = 0;
+            }
+
+            if (zoomedSlotIndex !== null && !slotSessionIds[zoomedSlotIndex]) {
+                zoomedSlotIndex = null;
+            }
+
+            syncActiveFromFocusedSlot();
+            commitLayoutAndRefresh(false, false);
+            if (jumpPaletteOpen) {
+                renderJumpPaletteList(false);
+            }
+            if (toastCandidate) {
+                showAttentionToast(toastCandidate.session, toastCandidate.kind);
+            }
         } catch {
             // Silently ignore transient polling errors
         }
     }
 
-    async function createShellSession(): Promise<void> {
+    function resolveTargetSlotForNewSession(explicitSlotIndex?: number): number {
+        const count = slotCount();
+        if (!isMultiPane()) return 0;
+        if (typeof explicitSlotIndex === 'number' && explicitSlotIndex >= 0 && explicitSlotIndex < count) {
+            return explicitSlotIndex;
+        }
+        if (pendingTargetSlotIndex !== null && pendingTargetSlotIndex >= 0 && pendingTargetSlotIndex < count) {
+            const picked = pendingTargetSlotIndex;
+            pendingTargetSlotIndex = null;
+            return picked;
+        }
+        if (zoomedSlotIndex !== null) {
+            return zoomedSlotIndex;
+        }
+        if (!slotSessionIds[focusedSlotIndex]) {
+            return focusedSlotIndex;
+        }
+        const firstEmpty = slotSessionIds.findIndex(sid => !sid);
+        if (firstEmpty >= 0) return firstEmpty;
+        return clampNumber(focusedSlotIndex, 0, Math.max(0, count - 1));
+    }
+
+    function setCreatingShellUi(busy: boolean): void {
+        creatingShell = busy;
+        if (newShellBtn) newShellBtn.disabled = remoteMode || busy;
+        if (emptyNewShellBtn) emptyNewShellBtn.disabled = remoteMode || busy;
+        for (const node of slotNodes) {
+            node.emptyNewBtn.disabled = remoteMode || busy;
+        }
+    }
+
+    async function createShellSession(targetSlotIndex?: number): Promise<void> {
         if (!api || creatingShell || remoteMode) return;
-        creatingShell = true;
-        if (newShellBtn) newShellBtn.disabled = true;
-        if (emptyNewShellBtn) emptyNewShellBtn.disabled = true;
+        setCreatingShellUi(true);
         setBanner('');
         try {
-            const activeTab = activeSessionId ? tabs.get(activeSessionId) : null;
-            const preferredCwd = activeTab?.session?.cwd || null;
-            const initialSize = estimateSize();
+            const focusedTab = activeSessionId ? tabs.get(activeSessionId) : null;
+            const fallbackTab = focusedTab || (slotSessionIds.map(id => (id ? tabs.get(id) : null)).find(Boolean) ?? null);
+            const preferredCwd = fallbackTab?.session?.cwd || null;
+            const initialSize = estimateSize(targetSlotIndex);
             let useProxy = false;
             if (readEmbeddedProxyPref()) {
                 try {
@@ -1199,20 +4541,18 @@ function initTerminal(): void {
                     throw err;
                 }
             }
-            attachSession(session);
+            attachSessionIntoSlot(session, targetSlotIndex);
         } catch (err: unknown) {
             const errInfo = asApiError(err);
             const msg = errorMessage(err);
             setBanner(msg, 'error', { code: errInfo.code, egress_reason: errInfo.egress_reason });
             notify(msg);
         } finally {
-            creatingShell = false;
-            if (newShellBtn) newShellBtn.disabled = false;
-            if (emptyNewShellBtn) emptyNewShellBtn.disabled = false;
+            setCreatingShellUi(false);
         }
     }
 
-    function attachSession(session: TerminalSessionSummary): void {
+    function attachSessionIntoSlot(session: TerminalSessionSummary, explicitSlotIndex?: number): void {
         if (!session?.id) return;
         sessionListSeq++;
         const termSession = session as TerminalSession;
@@ -1220,17 +4560,100 @@ function initTerminal(): void {
             sessionsOrder.push(termSession.id);
         }
         const tab = ensureTab(termSession);
+        prevAgentStates.set(termSession.id, effectiveAgentState(termSession));
         tab.unread = false;
         tab.disconnected = false;
         tab.reconnectAttempts = 0;
         if (!remoteMode && statusBannerEl?.dataset.tone === 'error') {
             setBanner('');
         }
-        selectSession(termSession.id, true);
+
+        if (!isMultiPane()) {
+            slotSessionIds = [termSession.id];
+            focusedSlotIndex = 0;
+            syncActiveFromFocusedSlot();
+            commitLayoutAndRefresh(true, true);
+            return;
+        }
+
+        const existingSlot = slotSessionIds.indexOf(termSession.id);
+        if (existingSlot >= 0) {
+            focusedSlotIndex = existingSlot;
+            if (zoomedSlotIndex !== null) zoomedSlotIndex = existingSlot;
+        } else {
+            const targetSlot = resolveTargetSlotForNewSession(explicitSlotIndex);
+            slotSessionIds[targetSlot] = termSession.id;
+            focusedSlotIndex = targetSlot;
+            if (zoomedSlotIndex !== null) zoomedSlotIndex = targetSlot;
+        }
+        syncActiveFromFocusedSlot();
+        commitLayoutAndRefresh(true, true);
+    }
+
+    function attachSession(session: TerminalSessionSummary, targetSlotIndex?: number | null): void {
+        attachSessionIntoSlot(session, typeof targetSlotIndex === 'number' ? targetSlotIndex : undefined);
+    }
+
+    function closeTopOpenGuestDialog(): boolean {
+        const openDialogs = Array.from(document.querySelectorAll<HTMLDialogElement>('dialog[open]'));
+        const top = openDialogs.at(-1);
+        if (!top) return false;
+        const cancelEv = new Event('cancel', { cancelable: true });
+        if (top.dispatchEvent(cancelEv) && top.open) {
+            top.close();
+        }
+        lastCloseShortcutAt = performance.now();
+        return true;
+    }
+
+    function closeTransientOverlay(): boolean {
+        const now = performance.now();
+        if (jumpPaletteOpen) {
+            if (now - lastCloseShortcutAt < CLOSE_SHORTCUT_DEDUP_MS) return true;
+            lastCloseShortcutAt = now;
+            closeJumpPalette(true);
+            return true;
+        }
+        if (quickLaunchOpen) {
+            if (now - lastCloseShortcutAt < CLOSE_SHORTCUT_DEDUP_MS) return true;
+            lastCloseShortcutAt = now;
+            if (isQlModelPickerOpen()) {
+                closeQlModelPicker(true);
+            } else {
+                closeQuickLaunch(true);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    function closeFocusedSession(): boolean {
+        if (closeTransientOverlay()) {
+            return true;
+        }
+        if (!isPageVisible) return false;
+        const now = performance.now();
+        if (now - lastCloseShortcutAt < CLOSE_SHORTCUT_DEDUP_MS) {
+            return true;
+        }
+        if (sessionsOrder.length === 0) {
+            return false;
+        }
+        const targetId = isMultiPane()
+            ? (slotSessionIds[zoomedSlotIndex !== null ? zoomedSlotIndex : focusedSlotIndex] ?? null)
+            : (activeSessionId && tabs.has(activeSessionId) ? activeSessionId : (slotSessionIds[0] ?? null));
+        lastCloseShortcutAt = now;
+        if (targetId && tabs.has(targetId)) {
+            void closeSession(targetId);
+            return true;
+        }
+        // In multi-pane mode, keep the window open when an empty pane is focused while other sessions exist.
+        return true;
     }
 
     async function closeSession(id: string): Promise<void> {
-        if (!api || !id) return;
+        if (!api || !id || closingSessionIds.has(id)) return;
+        closingSessionIds.add(id);
         sessionListSeq++;
         const idx = sessionsOrder.indexOf(id);
         try {
@@ -1241,30 +4664,58 @@ function initTerminal(): void {
                 const msg = '关闭会话失败：' + errorMessage(err);
                 setBanner(msg, 'error');
                 notify(msg);
+                closingSessionIds.delete(id);
                 return;
             }
         }
+        closingSessionIds.delete(id);
         sessionListSeq++;
         disposeTab(id);
         sessionsOrder = sessionsOrder.filter(sid => sid !== id);
-        if (activeSessionId === id) {
+
+        if (!isMultiPane()) {
             const fallback = sessionsOrder[Math.max(0, idx - 1)] || sessionsOrder[0] || null;
-            activeSessionId = fallback;
+            slotSessionIds = [fallback];
+            focusedSlotIndex = 0;
+            syncActiveFromFocusedSlot();
+            commitLayoutAndRefresh(isPageVisible, false);
+            return;
         }
-        selectSession(activeSessionId, isPageVisible);
+
+        const closedSlotIdx = slotSessionIds.indexOf(id);
+        if (closedSlotIdx >= 0) {
+            slotSessionIds[closedSlotIdx] = null;
+            const unassigned = unassignedSessionIds();
+            if (unassigned.length > 0) {
+                slotSessionIds[closedSlotIdx] = unassigned[0];
+            } else if (zoomedSlotIndex === closedSlotIdx) {
+                zoomedSlotIndex = null;
+            }
+        }
+
+        if (sessionsOrder.length === 0) {
+            zoomedSlotIndex = null;
+            slotSessionIds = Array.from({ length: slotCount() }, () => null);
+            focusedSlotIndex = 0;
+        }
+
+        syncActiveFromFocusedSlot();
+        commitLayoutAndRefresh(isPageVisible, true);
     }
 
-    async function restartActiveSession(): Promise<void> {
-        if (!api || !activeSessionId) return;
-        const tab = tabs.get(activeSessionId);
+    async function restartSession(sessionId: string, triggerBtn?: HTMLButtonElement | null): Promise<void> {
+        if (!api || !sessionId) return;
+        const tab = tabs.get(sessionId);
         if (!tab) return;
         sessionListSeq++;
         const s = tab.session;
         const oldId = tab.id;
+        const slotIdx = slotSessionIds.indexOf(oldId);
+        if (triggerBtn) triggerBtn.disabled = true;
         if (restartBtn) restartBtn.disabled = true;
         setBanner('');
         try {
-            const fallbackSize = estimateSize();
+            const fallbackSize = estimateSize(slotIdx >= 0 ? slotIdx : undefined);
             const created = await api<TerminalSession>('/api/terminal/sessions', {
                 tool: s.tool_kind,
                 cwd: s.cwd,
@@ -1295,47 +4746,61 @@ function initTerminal(): void {
             } else if (!sessionsOrder.includes(created.id)) {
                 sessionsOrder.push(created.id);
             }
+
             const nextTab = ensureTab(created);
             nextTab.unread = false;
             nextTab.disconnected = false;
             nextTab.reconnectAttempts = 0;
-            selectSession(created.id, true);
+
+            if (slotIdx >= 0 && slotIdx < slotSessionIds.length) {
+                slotSessionIds[slotIdx] = created.id;
+                focusedSlotIndex = slotIdx;
+                syncActiveFromFocusedSlot();
+                commitLayoutAndRefresh(true, true);
+            } else {
+                selectSession(created.id, true);
+            }
         } catch (err: unknown) {
             const errInfo = asApiError(err);
             const msg = '重启失败：' + errorMessage(err);
             setBanner(msg, 'error', { code: errInfo.code, egress_reason: errInfo.egress_reason });
             notify(msg);
         } finally {
+            if (triggerBtn) triggerBtn.disabled = false;
             if (restartBtn) restartBtn.disabled = false;
         }
     }
 
-    // ResizeObserver for responsive xterm.js canvas sizing
+    // ResizeObserver for responsive xterm.js canvas sizing across all visible panes
     if (typeof ResizeObserver !== 'undefined') {
         const ro = new ResizeObserver(() => {
-            if (isPageVisible) scheduleFitActive();
+            if (isPageVisible) scheduleFitVisible();
         });
         ro.observe(stageEl);
     }
     window.addEventListener('resize', () => {
-        if (isPageVisible) scheduleFitActive();
+        if (isPageVisible) scheduleFitVisible();
     });
-    const fitActiveAfterFonts = (): void => {
-        if (!isPageVisible || !activeSessionId) return;
-        const active = tabs.get(activeSessionId);
-        if (active) {
-            requestAnimationFrame(() => fitTab(active, true));
-        }
+    const fitVisibleAfterFonts = (): void => {
+        if (!isPageVisible) return;
+        requestAnimationFrame(() => fitVisibleTabs(false, true));
     };
     if (document.fonts) {
-        void document.fonts.ready.then(fitActiveAfterFonts);
-        document.fonts.addEventListener?.('loadingdone', fitActiveAfterFonts);
+        void document.fonts.ready.then(fitVisibleAfterFonts);
+        document.fonts.addEventListener?.('loadingdone', fitVisibleAfterFonts);
     }
 
+    quickLaunchBtn?.addEventListener('click', () => {
+        openQuickLaunch(resolveToolbarQuickLaunchSlot(), quickLaunchBtn);
+    });
     newShellBtn?.addEventListener('click', () => void createShellSession());
     emptyNewShellBtn?.addEventListener('click', () => void createShellSession());
-    emptyLauncherBtn?.addEventListener('click', () => callbacks.openLauncher?.());
-    restartBtn?.addEventListener('click', () => void restartActiveSession());
+    emptyLauncherBtn?.addEventListener('click', () => {
+        openQuickLaunch(null, emptyLauncherBtn);
+    });
+    restartBtn?.addEventListener('click', () => {
+        if (activeSessionId) void restartSession(activeSessionId, restartBtn);
+    });
     clearBtn?.addEventListener('click', () => {
         const tab = activeSessionId ? tabs.get(activeSessionId) : null;
         tab?.term?.clear();
@@ -1354,26 +4819,69 @@ function initTerminal(): void {
             window.clearInterval(pollTimer);
             pollTimer = 0;
         }
+        pollIntervalMs = 0;
     }
 
     function shouldPollBackgroundSessions(): boolean {
-        return Boolean(api) && sessionsOrder.length > 0 && !isPageVisible && isWindowVisible();
+        return Boolean(api) && !remoteMode && sessionsOrder.length > 0 && !isPageVisible && isWindowVisible();
+    }
+
+    function shouldPollVisibleSessions(): boolean {
+        return Boolean(api) && !remoteMode && isPageVisible && isWindowVisible();
+    }
+
+    function hasRunningOrWorkingSession(): { anyRunning: boolean; anyWorking: boolean } {
+        let anyRunning = false;
+        let anyWorking = false;
+        for (const id of sessionsOrder) {
+            const tab = tabs.get(id);
+            if (!tab) continue;
+            const st = effectiveAgentState(tab.session);
+            if (st !== 'exited') anyRunning = true;
+            if (st === 'working') anyWorking = true;
+        }
+        return { anyRunning, anyWorking };
+    }
+
+    function desiredPollIntervalMs(): number {
+        const { anyRunning, anyWorking } = hasRunningOrWorkingSession();
+        if (shouldPollVisibleSessions()) {
+            return anyWorking ? 1500 : 3000;
+        }
+        if (shouldPollBackgroundSessions()) {
+            return anyRunning ? 2500 : 12000;
+        }
+        if (
+            Boolean(api)
+            && !remoteMode
+            && anyRunning
+            && !isWindowVisible()
+            && typeof Notification === 'function'
+            && Notification.permission === 'granted'
+        ) {
+            return 5000;
+        }
+        return 0;
     }
 
     function syncPolling(): void {
-        if (!shouldPollBackgroundSessions()) {
+        const nextInterval = desiredPollIntervalMs();
+        if (!nextInterval) {
             stopPolling();
             return;
         }
-        if (!pollTimer) {
-            pollTimer = window.setInterval(() => {
-                if (!shouldPollBackgroundSessions()) {
-                    stopPolling();
-                    return;
-                }
-                void syncSessionsFromServer();
-            }, 12000);
+        if (pollTimer && pollIntervalMs === nextInterval) {
+            return;
         }
+        stopPolling();
+        pollIntervalMs = nextInterval;
+        pollTimer = window.setInterval(() => {
+            if (!desiredPollIntervalMs()) {
+                stopPolling();
+                return;
+            }
+            void syncSessionsFromServer(true);
+        }, nextInterval);
     }
 
     function handleVisibilityChange(): void {
@@ -1384,10 +4892,93 @@ function initTerminal(): void {
     document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('modelcat-visibility', handleVisibilityChange);
 
+    if (workspaceBodyEl) {
+        previewController = createTerminalPreviewController({
+            root,
+            workspaceBodyEl,
+            stageEl,
+            toggleBtn: filesBtn,
+            getApi: () => api,
+            notify: (message: string, kind?: string) => notify(message, kind),
+            isPageVisible: () => isPageVisible,
+            isRemoteMode: () => remoteMode,
+            isQuickLaunchOpen: () => quickLaunchOpen || jumpPaletteOpen,
+            isSlotDragging: () => draggingSlotIndex !== null,
+            hasSessions: () => sessionsOrder.length > 0,
+            getFocusedSessionCwd: () => (activeSessionId ? (tabs.get(activeSessionId)?.session.cwd ?? null) : null),
+            focusSlotElement: (target: EventTarget | null) => {
+                if (!(target instanceof Element)) return;
+                const slotEl = target.closest<HTMLElement>('.term-slot');
+                if (!slotEl) return;
+                const idx = Number(slotEl.dataset.slotIndex);
+                if (Number.isInteger(idx) && idx >= 0 && idx < slotCount()) {
+                    focusSlot(idx, false);
+                }
+            },
+            insertInputToFocused: (data: string): boolean => {
+                if (!data) return false;
+                const targetId = isMultiPane()
+                    ? (slotSessionIds[zoomedSlotIndex !== null ? zoomedSlotIndex : focusedSlotIndex] ?? activeSessionId)
+                    : (activeSessionId ?? slotSessionIds[0] ?? null);
+                const tab = targetId ? tabs.get(targetId) : null;
+                if (!tab || tab.disposed || tab.session.status !== 'running') return false;
+                if (flushPendingInput(tab) && sendWsJson(tab, { type: 'input', data })) {
+                    return true;
+                }
+                if (tab.pendingInputOverflow) return false;
+                const byteLen = utf8ByteLength(data);
+                if (tab.pendingInput.length < 64 && tab.pendingInputBytes + byteLen <= 16384) {
+                    tab.pendingInput.push(data);
+                    tab.pendingInputBytes += byteLen;
+                    return true;
+                }
+                return false;
+            },
+            focusActiveTerminal: () => {
+                const targetId = isMultiPane()
+                    ? (slotSessionIds[zoomedSlotIndex !== null ? zoomedSlotIndex : focusedSlotIndex] ?? activeSessionId)
+                    : (activeSessionId ?? slotSessionIds[0] ?? null);
+                const tab = targetId ? tabs.get(targetId) : null;
+                if (!tab || tab.disposed) return;
+                const activeEl = document.activeElement;
+                if (
+                    activeEl instanceof HTMLTextAreaElement
+                    && activeEl.classList.contains('xterm-helper-textarea')
+                    && tab.paneEl.contains(activeEl)
+                ) {
+                    return;
+                }
+                tab.term?.focus();
+            },
+            onDrawerGeometryChange: (forceResize: boolean) => {
+                if (!isPageVisible) return;
+                requestAnimationFrame(() => {
+                    fitVisibleTabs(forceResize, true);
+                    requestAnimationFrame(() => fitVisibleTabs(false, true));
+                });
+            },
+            onDrawerGeometryDrag: () => {
+                if (!isPageVisible) return;
+                scheduleDragFit();
+            },
+        });
+    }
+
     function syncRemoteUi(): void {
+        if (jumpBtn) jumpBtn.disabled = remoteMode;
+        if (quickLaunchBtn) quickLaunchBtn.disabled = remoteMode;
         if (newShellBtn) newShellBtn.disabled = remoteMode || creatingShell;
         if (emptyNewShellBtn) emptyNewShellBtn.disabled = remoteMode || creatingShell;
+        if (filesBtn) filesBtn.disabled = remoteMode;
+        for (const node of slotNodes) {
+            node.emptyNewBtn.disabled = remoteMode || creatingShell;
+            node.emptyLauncherBtn.disabled = remoteMode;
+        }
+        previewController?.syncRemoteMode(remoteMode);
         if (remoteMode) {
+            closeQuickLaunch(false);
+            closeJumpPalette(false);
+            hideAttentionToast();
             setBanner('内置终端仅在本机可用；远程工作区请从启动器复制命令在本机运行。', 'error');
         } else if (statusBannerEl?.textContent?.includes('内置终端仅在本机可用')) {
             setBanner('');
@@ -1405,14 +4996,20 @@ function initTerminal(): void {
             }
         },
         setRemoteMode(isRemote: boolean): void {
-            const next = Boolean(isRemote);
+            const next = isSshHost ? false : Boolean(isRemote);
             if (next === remoteMode) return;
             remoteMode = next;
             syncRemoteUi();
+            syncPolling();
             syncTabStreams();
         },
         attachSession,
-        estimateSize,
+        closeFocusedSession,
+        closeTransientOverlay,
+        openJumpPalette: () => openJumpPalette(),
+        toggleJumpPalette: () => toggleJumpPalette(),
+        estimateSize: (targetSlotIndex?: number | null) =>
+            estimateSize(typeof targetSlotIndex === 'number' ? targetSlotIndex : undefined),
         applyTheme: applyThemeToAll,
         sync: syncSessionsFromServer,
         onShow(): void {
@@ -1420,32 +5017,46 @@ function initTerminal(): void {
             syncPolling();
             syncRemoteUi();
             if (remoteMode) return;
+            reconcileStageLayout();
             syncTabStreams();
             const currentTab = activeSessionId ? tabs.get(activeSessionId) : null;
-            if (currentTab) {
-                if (!currentTab.disconnected && statusBannerEl?.dataset.tone === 'error') {
-                    setBanner('');
-                }
+            if (currentTab && !currentTab.disconnected && statusBannerEl?.dataset.tone === 'error') {
+                setBanner('');
+            }
+            if (displayedSessionIds().length > 0) {
                 requestAnimationFrame(() => {
-                    fitTab(currentTab, true, true);
-                    requestAnimationFrame(() => fitTab(currentTab, true));
+                    fitVisibleTabs(true, true);
+                    requestAnimationFrame(() => fitVisibleTabs(false, true));
                 });
             }
             void syncSessionsFromServer().then(() => {
-                if (activeSessionId) selectSession(activeSessionId, true);
+                if (isPageVisible && activeSessionId && !quickLaunchOpen && !jumpPaletteOpen) {
+                    const active = tabs.get(activeSessionId);
+                    active?.term?.focus();
+                }
             });
         },
         onHide(): void {
             isPageVisible = false;
+            closeQuickLaunch(false);
+            closeJumpPalette(false);
+            closeLayoutMenu(false);
+            previewController?.onWorkspaceHide();
             const activeTab = activeSessionId ? tabs.get(activeSessionId) : null;
             const activeEl = document.activeElement;
             if (activeEl instanceof HTMLElement && root.contains(activeEl)) {
                 activeTab?.term?.blur?.();
+                for (const tab of tabs.values()) {
+                    if (tab !== activeTab) tab.term?.blur?.();
+                }
                 if (document.activeElement instanceof HTMLElement && root.contains(document.activeElement)) {
                     document.activeElement.blur();
                 }
             } else {
                 activeTab?.term?.blur?.();
+                for (const tab of tabs.values()) {
+                    if (tab !== activeTab) tab.term?.blur?.();
+                }
             }
             syncPolling();
             syncTabStreams();

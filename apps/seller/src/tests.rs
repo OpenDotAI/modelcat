@@ -10991,7 +10991,7 @@ fn smart_cross_pool_auto_routing_zero_surprise_billing_and_launcher() {
                 // Connection slug `"auto"` remains valid (backward compat for `/r/cat/auto/...`).
                 assert!(crate::connections::is_valid_cat_scope_slug("auto"));
 
-                // 10. Frontend launcher.js invariants (always-on /r/auto free switch, decluttered model header, anti-flash readiness guard).
+                // 10. Frontend launcher.js invariants (always-on /r/auto free switch, decluttered model header, no redundant readiness stepper).
                 let launcher_js = include_str!("../web/launcher.js");
                 assert!(launcher_js.contains("cross_pool_auto: isCrossPoolAutoEffective()"));
                 assert!(!launcher_js.contains("launcher-cross-pool-toggle"));
@@ -10999,17 +10999,20 @@ fn smart_cross_pool_auto_routing_zero_surprise_billing_and_launcher() {
                 assert!(!launcher_js.contains("会话内 /model 自由切"));
                 assert!(!launcher_js.contains("CAT 私有 $0 就绪"));
                 assert!(!launcher_js.contains("CAT 私有 · $0"));
+                assert!(!launcher_js.contains("CAT 私有可用"));
                 assert!(launcher_js.contains("preserveValid"));
-                assert!(launcher_js.contains("hideReadiness"));
+                assert!(launcher_js.contains("launcher-action-hint"));
                 assert!(launcher_js.contains("maybePrewarmLauncher"));
                 assert!(launcher_js.contains("launcherPrewarmed"));
                 assert!(launcher_js.contains("backgroundRefresh"));
                 assert!(launcher_js.contains("initialTerminalsPending"));
                 let index_html = include_str!("../web/index.html");
-                assert!(index_html.contains(
-                    r#"id="launcher-readiness" class="launcher-readiness" aria-label="启动就绪检查" hidden"#
-                ));
+                assert!(!index_html.contains(r#"id="launcher-readiness""#));
+                assert!(index_html.contains(r#"id="launcher-action-hint""#));
                 let workspace_css = include_str!("../web/workspace.css");
+                assert!(!workspace_css.contains(".launcher-readiness {"));
+                assert!(!workspace_css.contains(".readiness-node"));
+                assert!(workspace_css.contains(".launcher-action-hint"));
                 assert!(workspace_css.contains(".launcher-footer:not(:has(> :not([hidden])))"));
 
                 cat_srv.1.abort();
@@ -12375,45 +12378,63 @@ fn overview_topology_is_simplified_and_free_of_middle_dots() {
     let visuals_js = include_str!("../web/visuals.js");
     let workspace_css = include_str!("../web/workspace.css");
 
-    // 1. Flagship 3-layer Bézier hardware stage: unified full-bleed Hero canvas + dock plate + wire shadows + symmetric cubic S-curves + uniform-width floating pills & coin badges
+    // 1. Symmetric 2 -> 1 -> 2 true data-flow topology (Left Ingress -> ModelCat Hub -> Right Egress) with matching inline wire badges
     assert!(
-        (visuals_js.contains("gateway: \"M309 102H432\"")
-            || visuals_js.contains("gateway: 'M309 102H432'"))
-            && (visuals_js.contains("agent: \"M108 37C170 37 170 86 231 86\"")
-                || visuals_js.contains("agent: 'M108 37C170 37 170 86 231 86'"))
-            && visuals_js.contains("mc-wire-online-left")
-            && visuals_js.contains("mc-wire-shadow-blur")
-            && visuals_js.contains("topology-dock-plate")
-            && visuals_js.contains("route-shadow")
-            && visuals_js.contains("route-port"),
-        "visuals.js must render 3-layer dock plate, wire cast shadows, symmetric cubic Bézier S-curves, gradient wire defs, and terminal ports"
+        (visuals_js.contains("agent: \"M134 48C199.5 48 199.5 84 265 84\"")
+            || visuals_js.contains("agent: 'M134 48C199.5 48 199.5 84 265 84'"))
+            && (visuals_js.contains("gateway: \"M134 148C199.5 148 199.5 112 265 112\"")
+                || visuals_js.contains("gateway: 'M134 148C199.5 148 199.5 112 265 112'"))
+            && (visuals_js.contains("cloud: \"M335 84C400.5 84 400.5 48 466 48\"")
+                || visuals_js.contains("cloud: 'M335 84C400.5 84 400.5 48 466 48'"))
+            && (visuals_js.contains("localModel: \"M335 112C400.5 112 400.5 148 466 148\"")
+                || visuals_js.contains("localModel: 'M335 112C400.5 112 400.5 148 466 148'"))
+            && visuals_js.contains("mc-wire-online-in")
+            && visuals_js.contains("mc-wire-online-out")
+            && visuals_js.contains("route-port")
+            && !visuals_js.contains("topology-dock-plate")
+            && !visuals_js.contains("mc-wire-shadow-blur"),
+        "visuals.js must render symmetric 2->1->2 left-to-right S-curves, directional wire gradients, and anchor ports without skeuomorphic dock plates or wire shadows"
     );
     assert!(
         visuals_js.contains("topology-pill")
-            && visuals_js.contains("topology-stage-grid")
-            && visuals_js.contains("topology-stage-halo")
-            && visuals_js.contains("topology-badge-dot")
-            && visuals_js.contains("topology-badge-label")
+            && visuals_js.contains("topology-wire-badge")
+            && visuals_js.contains("topology-wire-badge-icon")
+            && visuals_js.contains("topology-wire-badge-label")
+            && visuals_js.contains("remoteBadge: gateway")
+            && visuals_js.contains("云端模型")
+            && visuals_js.contains("本地模型")
+            && visuals_js.contains("我的其他设备")
+            && !visuals_js.contains("topology-stage-grid")
+            && !visuals_js.contains("topology-stage-halo")
+            && !visuals_js.contains("topology-badge-dot")
+            && !visuals_js.contains("topology-egress-badge")
             && !visuals_js.contains("tunnel-sheath")
             && !visuals_js.contains("tunnel-chevron")
             && !visuals_js.contains("topology-tunnel-overlays"),
-        "visuals.js must render sleek horizontal pills, dot-grid/halo stage, and circular coin badges without legacy tunnel sheaths or chevrons"
+        "visuals.js must render uniform 2->1->2 endpoint pills and matching inline wire badges with synced gateway state and no legacy coin/dock/tunnel chrome"
     );
     assert!(
-        workspace_css.contains(".topology-badge-dot")
-            && workspace_css.contains(".topology-stage-grid")
-            && workspace_css.contains(".topology-dock-plate")
-            && workspace_css.contains(".route-shadow")
-            && workspace_css.contains("--hero-canvas-bg")
-            && workspace_css.contains("--hero-grid-dot")
-            && !workspace_css.contains("--stage-tray-bg")
-            && workspace_css.contains("--core-lip")
-            && workspace_css.contains("--pill-lip")
+        workspace_css.contains(".topology-wire-badge")
             && workspace_css.contains(".topology-pill")
-            && workspace_css.contains("width: 96px;")
+            && workspace_css.contains("width: 116px;")
+            && !workspace_css.contains(".topology-badge-dot")
+            && !workspace_css.contains(".topology-stage-grid")
+            && !workspace_css.contains(".topology-dock-plate")
+            && !workspace_css.contains(".route-shadow")
+            && !workspace_css.contains("--hero-canvas-bg")
+            && !workspace_css.contains("--hero-grid-dot")
+            && !workspace_css.contains("--stage-tray-bg")
+            && !workspace_css.contains("--core-lip")
+            && !workspace_css.contains("--pill-lip")
             && !workspace_css.contains(".tunnel-sheath")
             && !workspace_css.contains(".tunnel-flow"),
-        "workspace.css must style the unified full-bleed 3-layer Hero stage with fixed-width aligned pills and no inner tray box or legacy tunnel rules"
+        "workspace.css must style the clean macOS 2->1->2 topology with consistent inline wire badges and uniform pills without heavy skeuomorphic dock/lip/grid chrome"
+    );
+    assert!(
+        index_html.contains("node.dataset.node === 'gateway' || node.dataset.node === 'remoteBadge'")
+            && index_html.contains("node.dataset.node === 'egress'")
+            && index_html.contains("openEgressPage();"),
+        "index.html must route clicks on gateway pill, remoteBadge, and egress wire badge to remote access and fixed egress pages"
     );
 
     // 1b. Connections edit drawer & diagnostics UX polish
@@ -12625,7 +12646,7 @@ fn trial_drawer_embeds_searchable_model_picker_and_removes_middle_dots() {
         "terminal.js must render terminal tab titles with separate spans and zero · middle dot"
     );
 
-    // 5. Overview topology center hub removes redundant ModelCat caption text and uses sculpted macOS ceramic/obsidian elevation
+    // 5. Overview topology center hub removes redundant ModelCat caption text and uses clean macOS squircle elevation
     let visuals_js = include_str!("../web/visuals.js");
     assert!(
         visuals_js.contains(
@@ -12636,10 +12657,10 @@ fn trial_drawer_embeds_searchable_model_picker_and_removes_middle_dots() {
     assert!(
         workspace_css
             .contains(".topology-panel .topology[data-topology=\"workspace\"] .topology-core")
-            && workspace_css.contains("linear-gradient(170deg, #ffffff 0%, #fdfbf8 58%, #f3ede3 100%)")
-            && workspace_css.contains("linear-gradient(170deg, #3a3d43 0%, #2c2f34 60%, #23252a 100%)")
-            && workspace_css.contains("border-bottom: 3px solid var(--core-lip)"),
-        "workspace.css must apply sculpted light ceramic and dark obsidian 3-layer elevation exclusively to the workspace center topology-core"
+            && workspace_css.contains("border-radius: 16px;")
+            && workspace_css.contains("border: 1px solid var(--core-edge);")
+            && !workspace_css.contains("border-bottom: 3px solid var(--core-lip)"),
+        "workspace.css must apply clean 16px squircle elevation without thick 3px skeuomorphic rim to the workspace center topology-core"
     );
 
     // 6. Connections diagnostics card avoids internal jargon/middle dots and uses consistent 映射到 CAT / 远程访问 terminology
@@ -13169,4 +13190,581 @@ fn private_bridge_summary_exposes_sample_wire_and_filters_ssot_non_chat_models()
             && connections_js.contains("Antigravity / Gemini 原生客户端"),
         "connections.js must route Gemini-wire Claude/OpenAI models to Antigravity / Gemini 原生客户端"
     );
+}
+
+#[test]
+fn terminal_multiview_grid_layout_splitters_zoom_and_stream_invariants() {
+    let index_html = include_str!("../web/index.html");
+    let terminal_js = include_str!("../web/terminal.js");
+    let workspace_css = include_str!("../web/workspace.css");
+
+    // 1. Toolbar switcher, popover menu, and zoom restore button live in #term-tabbar
+    assert!(
+        index_html.contains("id=\"term-layout-btn\"")
+            && index_html.contains("id=\"term-layout-menu\"")
+            && index_html.contains("id=\"term-zoom-restore\""),
+        "index.html must expose #term-layout-btn, #term-layout-menu, and #term-zoom-restore"
+    );
+
+    // 2. All 6 layout presets, persistence key, multi-stream grid check, zoom/swap, and DOM parking
+    for expected in [
+        "modelcat.terminal.layout.v1",
+        "单屏",
+        "左右双屏",
+        "上下双屏",
+        "四宫格",
+        "六宫格",
+        "九宫格",
+        "重置比例",
+        "term-pane-parking",
+        "isSessionInGrid",
+        "swapSlots",
+        "toggleZoomForSlot",
+        "resetWeightsToEqual",
+        "term-splitter-col",
+        "term-splitter-row",
+        "term-splitter-corner",
+    ] {
+        assert!(
+            terminal_js.contains(expected),
+            "terminal.js must include multi-pane grid capability {expected:?}"
+        );
+    }
+
+    // 3. Zero native alert/confirm/prompt dialogs and zero decorative middle dots
+    assert!(
+        !terminal_js.contains("window.confirm")
+            && !terminal_js.contains("window.alert")
+            && !terminal_js.contains("window.prompt")
+            && !terminal_js.contains('·'),
+        "terminal.js must never use native browser dialogs or decorative middle dots"
+    );
+
+    // 4. CSS defines grid stage, hairline splitters, responsive slot proxy badge, and drag-swap cue
+    for css_selector in [
+        ".term-layout-menu",
+        ".term-stage[data-multipane=\"true\"]",
+        ".term-splitter-col",
+        ".term-splitter-row",
+        ".term-splitter-corner",
+        ".term-slot-head",
+        ".term-slot[data-drag-over=\"true\"]::after",
+        "@container (max-width: 240px)",
+    ] {
+        assert!(
+            workspace_css.contains(css_selector),
+            "workspace.css must define multi-pane terminal styling {css_selector:?}"
+        );
+    }
+}
+
+#[test]
+fn desktop_smart_cmd_w_close_shortcut_invariants() {
+    let desktop_rs = include_str!("desktop.rs");
+    let desktop_js = include_str!("../web/desktop.js");
+    let terminal_js = include_str!("../web/terminal.js");
+    let index_html = include_str!("../web/index.html");
+
+    // 1. Native desktop menu replaces default CloseWindow with desktop-close and exposes hide_main_window
+    for expected in [
+        "\"desktop-close\"",
+        "\"Cmd+W\"",
+        "fn hide_main_window",
+        "fn handle_desktop_close",
+        "is_predefined_close_window",
+        "WINDOW_SUBMENU_ID",
+        "window.modelcatHandleCloseShortcut?.()",
+    ] {
+        assert!(
+            desktop_rs.contains(expected),
+            "desktop.rs must include smart Cmd+W handler contract {expected:?}"
+        );
+    }
+
+    // 2. Host bridges Cmd+W to guest terminal on terminal page and falls back to hide_main_window
+    for expected in [
+        "window.modelcatHandleCloseShortcut",
+        "shortcut-close-terminal",
+        "shortcut-close-terminal-result",
+        "hide_main_window",
+    ] {
+        assert!(
+            desktop_js.contains(expected),
+            "desktop.js must include smart Cmd+W host contract {expected:?}"
+        );
+    }
+
+    // 3. Guest index.html forwards shortcut-close-terminal to modelcatTerminal.closeFocusedSession
+    assert!(
+        index_html.contains("shortcut-close-terminal")
+            && index_html.contains("shortcut-close-terminal-result")
+            && index_html.contains("closeFocusedSession"),
+        "index.html must bridge shortcut-close-terminal to modelcatTerminal.closeFocusedSession"
+    );
+
+    // 4. Terminal exposes closeFocusedSession with dedup guard and zero middle dots
+    assert!(
+        terminal_js.contains("closeFocusedSession")
+            && terminal_js.contains("CLOSE_SHORTCUT_DEDUP_MS")
+            && terminal_js.contains("closingSessionIds")
+            && !terminal_js.contains('·'),
+        "terminal.js must expose closeFocusedSession with dedup/in-flight guards and zero middle dots"
+    );
+}
+
+#[test]
+fn terminal_inline_quick_launch_overlay_and_launcher_bridge_invariants() {
+    let index_html = include_str!("../web/index.html");
+    let launcher_js = include_str!("../web/launcher.js");
+    let terminal_js = include_str!("../web/terminal.js");
+    let workspace_css = include_str!("../web/workspace.css");
+
+    // 1. Markup: toolbar quick-launch button, empty CTA, and scoped overlay inside #terminal-workspace
+    for expected in [
+        "id=\"term-quick-launch-btn\"",
+        "id=\"term-quick-launch\"",
+        "id=\"term-ql-title\"",
+        "id=\"term-ql-tools\"",
+        "id=\"term-ql-dir\"",
+        "id=\"term-ql-choose-dir\"",
+        "id=\"term-ql-recent-dirs\"",
+        "id=\"term-ql-model-trigger\"",
+        "id=\"term-ql-model-panel\"",
+        "id=\"term-ql-model-search\"",
+        "id=\"term-ql-model-results\"",
+        "id=\"term-ql-cli-missing\"",
+        "id=\"term-ql-error\"",
+        "id=\"term-ql-proxy\"",
+        "id=\"term-ql-open-launcher\"",
+        "id=\"term-ql-cancel\"",
+        "id=\"term-ql-submit\"",
+        "id=\"term-empty-open-launcher\" class=\"primary\" data-icon=\"play\">启动工具</button>",
+    ] {
+        assert!(
+            index_html.contains(expected),
+            "index.html must include in-terminal quick-launch markup {expected:?}"
+        );
+    }
+
+    let term_ws_start = index_html
+        .find("id=\"terminal-workspace\"")
+        .expect("index.html must contain #terminal-workspace");
+    let term_ql_pos = index_html
+        .find("id=\"term-quick-launch\"")
+        .expect("index.html must contain #term-quick-launch");
+    let term_ws_end = index_html[term_ws_start..]
+        .find("</section>")
+        .map(|offset| term_ws_start + offset)
+        .expect("#terminal-workspace must have closing </section>");
+    assert!(
+        term_ql_pos > term_ws_start && term_ql_pos < term_ws_end,
+        "#term-quick-launch must be scoped directly inside #terminal-workspace"
+    );
+
+    // 2. Launcher exposes headless SSOT quick-launch bridge without clobbering external terminal preference
+    for expected in [
+        "getQuickLaunchState",
+        "prepareQuickLaunch",
+        "setQuickLaunchTool",
+        "setQuickLaunchProjectDir",
+        "pickQuickLaunchDir",
+        "setQuickLaunchModel",
+        "setQuickLaunchEmbeddedProxy",
+        "launchEmbeddedFromQuickLaunch",
+        "subscribeQuickLaunch",
+        "computeEmbeddedProxyState",
+    ] {
+        assert!(
+            launcher_js.contains(expected),
+            "launcher.js must expose quick-launch bridge capability {expected:?}"
+        );
+    }
+
+    // 3. Terminal overlay controller wires entry points, slot targeting, Cmd+W / Esc dismiss, and zero page jump
+    for expected in [
+        "openQuickLaunch",
+        "closeQuickLaunch",
+        "submitQuickLaunch",
+        "resolveToolbarQuickLaunchSlot",
+        "launchEmbeddedFromQuickLaunch",
+        "启动工具",
+        "在窗格 ",
+        "quickLaunchOpen",
+    ] {
+        assert!(
+            terminal_js.contains(expected),
+            "terminal.js must implement in-terminal quick-launch capability {expected:?}"
+        );
+    }
+
+    // 4. Zero forbidden strings (免费, 自有免费, native dialogs, decorative middle dot)
+    assert!(
+        !terminal_js.contains("免费")
+            && !terminal_js.contains("自有免费")
+            && !terminal_js.contains("window.confirm")
+            && !terminal_js.contains("window.alert")
+            && !terminal_js.contains("window.prompt")
+            && !terminal_js.contains('·'),
+        "terminal.js must never contain misleading 免费 labels, native dialogs, or decorative middle dots"
+    );
+    assert!(
+        !launcher_js.contains("自有免费")
+            && !launcher_js.contains("免费")
+            && !launcher_js.contains("window.confirm")
+            && !launcher_js.contains("window.alert")
+            && !launcher_js.contains("window.prompt"),
+        "launcher.js must never contain misleading 免费 labels or native dialogs"
+    );
+
+    // 5. CSS defines scoped overlay, Light/Dark backdrop scrim, compact card, and unclipped model picker panel
+    for css_selector in [
+        ".term-quick-launch",
+        ".term-ql-backdrop",
+        ":root[data-theme=\"dark\"] .term-ql-backdrop",
+        ".term-ql-card",
+        ".term-ql-tools",
+        ".term-ql-model-trigger",
+        ".term-ql-model-panel",
+        ".term-ql-foot",
+    ] {
+        assert!(
+            workspace_css.contains(css_selector),
+            "workspace.css must define quick-launch overlay styling {css_selector:?}"
+        );
+    }
+}
+
+#[test]
+fn terminal_file_preview_drawer_and_clipboard_image_ui_contracts() {
+    let index_html = include_str!("../web/index.html");
+    let terminal_js = include_str!("../web/terminal.js");
+    let workspace_css = include_str!("../web/workspace.css");
+
+    for expected_id in [
+        "id=\"term-files-btn\"",
+        "id=\"term-workspace-body\"",
+        "id=\"term-preview-resizer\"",
+        "id=\"term-preview-drawer\"",
+        "id=\"term-preview-browser\"",
+        "id=\"term-preview-detail\"",
+        "id=\"term-preview-filter-all\"",
+        "id=\"term-preview-filter-images\"",
+        "id=\"term-preview-search\"",
+        "id=\"term-preview-insert\"",
+        "id=\"term-preview-copy\"",
+    ] {
+        assert!(
+            index_html.contains(expected_id),
+            "index.html must include file preview drawer element {expected_id:?}"
+        );
+    }
+
+    for expected_cap in [
+        "/api/terminal/files",
+        "/api/terminal/file-content",
+        "/api/terminal/clipboard-image",
+        "createObjectURL",
+        "revokeObjectURL",
+        "registerLinkProvider",
+        "renderSafeMarkdown",
+        "handleClipboardImageFile",
+        "modelcat.terminal.previewWidth",
+        "已保存截图并填入路径",
+    ] {
+        assert!(
+            terminal_js.contains(expected_cap),
+            "terminal.js must implement file preview / clipboard paste capability {expected_cap:?}"
+        );
+    }
+
+    // Security invariants: no decorative middle dot, no native dialogs, no token in img src query
+    assert!(
+        !terminal_js.contains('·')
+            && !terminal_js.contains("window.confirm")
+            && !terminal_js.contains("window.alert")
+            && !terminal_js.contains("window.prompt")
+            && !terminal_js.contains("?token="),
+        "terminal.js must uphold UI and auth security invariants"
+    );
+
+    for css_selector in [
+        ".term-workspace-body",
+        ".term-preview-resizer",
+        ".term-preview-drawer",
+        ".term-preview-image-canvas",
+        ".term-preview-markdown",
+        ".term-preview-code",
+        ".term-preview-binary-card",
+        ".term-stage[data-image-drop=\"true\"]::after",
+    ] {
+        assert!(
+            workspace_css.contains(css_selector),
+            "workspace.css must define file preview drawer selector {css_selector:?}"
+        );
+    }
+}
+
+#[test]
+fn terminal_agent_semantic_states_rollup_toast_and_jump_palette_invariants() {
+    let index_html = include_str!("../web/index.html");
+    let terminal_js = include_str!("../web/terminal.js");
+    let navigation_js = include_str!("../web/navigation.js");
+    let desktop_js = include_str!("../web/desktop.js");
+    let workspace_css = include_str!("../web/workspace.css");
+
+    for html_marker in [
+        "id=\"term-jump-btn\"",
+        "id=\"term-jump-palette\"",
+        "id=\"term-jp-input\"",
+        "id=\"term-jp-filters\"",
+        "id=\"term-jp-list\"",
+        "id=\"term-attention-toast\"",
+        "id=\"term-info-state-pill\"",
+    ] {
+        assert!(
+            index_html.contains(html_marker),
+            "index.html must include agent-aware workspace element {html_marker:?}"
+        );
+    }
+
+    for term_cap in [
+        "/ack",
+        "acknowledgeSession",
+        "effectiveAgentState",
+        "openJumpPalette",
+        "toggleJumpPalette",
+        "closeTransientOverlay",
+        "showAttentionToast",
+        "blockedCount",
+        "doneCount",
+        "workingCount",
+        "待确认",
+        "已完成",
+        "运行中",
+        "新建 Shell 终端",
+        "启动 AI 工具…",
+    ] {
+        assert!(
+            terminal_js.contains(term_cap),
+            "terminal.js must implement agent semantic capability {term_cap:?}"
+        );
+    }
+
+    assert!(
+        navigation_js.contains("blockedCount")
+            && navigation_js.contains("doneCount")
+            && navigation_js.contains("个待确认")
+            && navigation_js.contains("个已完成"),
+        "navigation.js must render attention rollup badge and tooltip"
+    );
+
+    assert!(
+        desktop_js.contains("blockedCount")
+            && desktop_js.contains("doneCount")
+            && desktop_js.contains("shortcut-jump-palette"),
+        "desktop.js must bridge attention counts and Cmd+P shortcut to guest"
+    );
+
+    for css_sel in [
+        ".term-state-pill[data-agent-state=\"blocked\"]",
+        ".term-state-pill[data-agent-state=\"done\"]",
+        ".term-slot[data-agent-state=\"blocked\"] .term-slot-head",
+        ".sidebar-term-count[data-attention=\"blocked\"]",
+        ".sidebar-term-count[data-attention=\"done\"]",
+        ".term-jump-palette",
+        ".term-attention-toast",
+    ] {
+        assert!(
+            workspace_css.contains(css_sel),
+            "workspace.css must style agent state / jump palette / toast selector {css_sel:?}"
+        );
+    }
+}
+
+#[test]
+fn cat_platform_account_summary_propagates_error_field_on_failure_and_null_on_success() {
+    crate::testenv::with_temp_data_dir("cat-summary-error-propagation", || {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            use crate::state::App;
+            use axum::{
+                body::Body,
+                http::{Request, StatusCode},
+                response::IntoResponse,
+                routing::get,
+                Json, Router,
+            };
+            use serde_json::{json, Value};
+            use std::sync::{
+                atomic::{AtomicUsize, Ordering},
+                Arc,
+            };
+            use tower::ServiceExt;
+
+            // phase 0 = 503, phase 1 = 401, phase 2 = 200 ok
+            let phase = Arc::new(AtomicUsize::new(0));
+            let gw_router = Router::new()
+                .route(
+                    "/market/api/balance",
+                    get({
+                        let phase = Arc::clone(&phase);
+                        move || {
+                            let phase = Arc::clone(&phase);
+                            async move {
+                                match phase.load(Ordering::SeqCst) {
+                                    0 => (
+                                        StatusCode::SERVICE_UNAVAILABLE,
+                                        Json(json!({"error": "overloaded"})),
+                                    )
+                                        .into_response(),
+                                    1 => (
+                                        StatusCode::UNAUTHORIZED,
+                                        Json(json!({"error": "invalid key"})),
+                                    )
+                                        .into_response(),
+                                    _ => (
+                                        StatusCode::OK,
+                                        Json(json!({
+                                            "balance_usd": 4.598,
+                                            "remaining_usd": 4.598,
+                                            "currency": "USD"
+                                        })),
+                                    )
+                                        .into_response(),
+                                }
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/market/api/buyer/models",
+                    get({
+                        let phase = Arc::clone(&phase);
+                        move || {
+                            let phase = Arc::clone(&phase);
+                            async move {
+                                match phase.load(Ordering::SeqCst) {
+                                    0 => (
+                                        StatusCode::SERVICE_UNAVAILABLE,
+                                        Json(json!({"error": "overloaded"})),
+                                    )
+                                        .into_response(),
+                                    1 => (
+                                        StatusCode::UNAUTHORIZED,
+                                        Json(json!({"error": "invalid key"})),
+                                    )
+                                        .into_response(),
+                                    _ => (
+                                        StatusCode::OK,
+                                        Json(json!({
+                                            "currency": "USD",
+                                            "allow_paid_fallback": true,
+                                            "self_free": [],
+                                            "market_paid": []
+                                        })),
+                                    )
+                                        .into_response(),
+                                }
+                            }
+                        }
+                    }),
+                );
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, gw_router).await;
+            });
+
+            let app = App::open().await.unwrap();
+            {
+                let mut cfg = app.config.write().await;
+                cfg.cat_relay.gateway_url = origin.clone();
+            }
+            crate::keychain::set(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_REF, "sk-test-err-prop")
+                .unwrap();
+            crate::keychain::set(crate::cat_relay::CAT_RELAY_GLOBAL_KEY_ORIGIN_REF, &origin)
+                .unwrap();
+
+            let router = crate::control::router(Arc::clone(&app));
+
+            // 1. 503 failure populates "error" with HTTP 503 message, NOT blaming API key.
+            let resp_503 = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/cat-platform/account-summary")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp_503.status(), StatusCode::OK);
+            let body_503: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp_503.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body_503["configured"], json!(true));
+            assert_eq!(body_503["balance_ok"], json!(false));
+            assert_eq!(body_503["balance_auth_failed"], json!(false));
+            assert_eq!(
+                body_503["error"],
+                json!("CAT 网关暂时不可用（HTTP 503），请稍后重试")
+            );
+
+            // 2. 401 failure populates "error" with auth failure message.
+            phase.store(1, Ordering::SeqCst);
+            let resp_401 = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/cat-platform/account-summary")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp_401.status(), StatusCode::OK);
+            let body_401: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp_401.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body_401["balance_ok"], json!(false));
+            assert_eq!(body_401["balance_auth_failed"], json!(true));
+            assert_eq!(
+                body_401["error"],
+                json!("CAT API Key 无效或已停用，请检查密钥")
+            );
+
+            // 3. 200 success sets "error": null.
+            phase.store(2, Ordering::SeqCst);
+            let resp_ok = router
+                .clone()
+                .oneshot(
+                    Request::get("/api/cat-platform/account-summary")
+                        .header("authorization", format!("Bearer {}", app.token))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp_ok.status(), StatusCode::OK);
+            let body_ok: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp_ok.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body_ok["balance_ok"], json!(true));
+            assert_eq!(body_ok["balance_auth_failed"], json!(false));
+            assert_eq!(body_ok["error"], Value::Null);
+            assert_eq!(body_ok["balance_usd"], json!(4.598));
+
+            server.abort();
+        });
+    });
 }

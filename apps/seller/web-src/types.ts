@@ -34,9 +34,14 @@ export interface NavPage {
   alias?: string;
 }
 
+export type TerminalAgentState = 'working' | 'blocked' | 'done' | 'idle' | 'exited';
+
 export interface TerminalBadgePayload {
   count?: number;
   unread?: boolean;
+  blockedCount?: number;
+  doneCount?: number;
+  workingCount?: number;
 }
 
 export interface ModelcatNavigation {
@@ -261,20 +266,85 @@ export interface TerminalSessionSummary {
   id: string;
   title?: string;
   tool?: string;
+  tool_kind?: string;
   cwd?: string;
   model?: string;
+  model_id?: string | null;
   cross_pool_auto?: boolean;
   pinned_canonical_id?: string | null;
   status?: string;
+  agent_state?: TerminalAgentState | string;
+  last_line?: string | null;
   state?: string;
   exit_code?: number | null;
   exited?: boolean;
   proxy_enabled?: boolean;
   proxy_mode?: string;
   egress_region?: string;
-  created_at?: number;
-  updated_at?: number;
+  created_at?: number | string;
+  updated_at?: number | string;
+  last_output_at?: string;
+  unread_since?: string | number | null;
   [key: string]: unknown;
+}
+
+export type QuickLaunchToolId = 'agy' | 'codex' | 'claude';
+
+export interface QuickLaunchPickerItem {
+  value: string;
+  displayName: string;
+  sourceBadge: string;
+  badgeTone?: 'free' | 'paid';
+  groupLabel: string;
+  searchExtra?: string;
+  isAuto?: boolean;
+}
+
+export interface QuickLaunchPickerGroup {
+  label: string;
+  items: QuickLaunchPickerItem[];
+}
+
+export interface QuickLaunchState {
+  activeTool: QuickLaunchToolId;
+  toolLabel: string;
+  projectDir: string;
+  recentDirs: string[];
+  canPickDir: boolean;
+  selectedModel: string;
+  selectedModelDisplay: string;
+  selectedModelBadge: string;
+  selectedModelBadgeTone?: 'free' | 'paid';
+  selectedModelIsAuto: boolean;
+  selectedModelStale: boolean;
+  pickerAutoItem: QuickLaunchPickerItem | null;
+  pickerGroups: QuickLaunchPickerGroup[];
+  embeddedProxyVisible: boolean;
+  embeddedProxyChecked: boolean;
+  embeddedProxyDisabled: boolean;
+  embeddedProxyBadgeText: string;
+  embeddedProxyBadgeState: 'idle' | 'ok' | 'warn' | 'error';
+  embeddedProxyTitle: string;
+  cliMissing: boolean;
+  cliMissingText: string;
+  cliInstallCommand: string;
+  hasUsableAccount: boolean;
+  hasAnyToolAccount: boolean;
+  canLaunch: boolean;
+  launching: boolean;
+  disabledReason: string;
+  errorText: string;
+  errorCode?: string;
+  errorEgressReason?: string;
+  isRemote: boolean;
+}
+
+export interface QuickLaunchResult {
+  ok: boolean;
+  error?: string;
+  code?: string;
+  egress_reason?: string;
+  session?: TerminalSessionSummary;
 }
 
 export interface LauncherCallbacks {
@@ -294,10 +364,20 @@ export interface ModelcatLauncher {
   refresh(): void;
   onShow(): void;
   onHide?(): void;
+  getQuickLaunchState(): QuickLaunchState;
+  prepareQuickLaunch(): void;
+  setQuickLaunchTool(tool: QuickLaunchToolId): void;
+  setQuickLaunchProjectDir(dir: string, opts?: { immediate?: boolean }): void;
+  pickQuickLaunchDir(): Promise<string | null>;
+  setQuickLaunchModel(value: string): void;
+  setQuickLaunchEmbeddedProxy(checked: boolean): void;
+  launchEmbeddedFromQuickLaunch(opts?: { targetSlotIndex?: number | null }): Promise<QuickLaunchResult>;
+  subscribeQuickLaunch(listener: () => void): () => void;
 }
 
 export interface TerminalCallbacks {
   openLauncher?: () => void;
+  openTerminalPage?: () => void;
   openEgress?: () => void;
   getCatEgressUrl?: () => string;
   onBadgeChange?: (badge: TerminalBadgePayload) => void;
@@ -307,8 +387,12 @@ export interface TerminalCallbacks {
 export interface ModelcatTerminal {
   configure(call: ApiCallFn, toast?: NotifyFn, opts?: TerminalCallbacks): void;
   setRemoteMode(isRemote: boolean): void;
-  attachSession(session: TerminalSessionSummary): void;
-  estimateSize?(): { cols: number; rows: number };
+  attachSession(session: TerminalSessionSummary, targetSlotIndex?: number | null): void;
+  closeFocusedSession?(): boolean;
+  closeTransientOverlay?(): boolean;
+  openJumpPalette?(): void;
+  toggleJumpPalette?(): void;
+  estimateSize?(targetSlotIndex?: number | null): { cols: number; rows: number };
   applyTheme(theme?: string, mode?: string): void;
   sync(): Promise<void>;
   onShow(): void;
@@ -355,10 +439,55 @@ export interface XtermDisposable {
   dispose(): void;
 }
 
+export interface XtermBufferCell {
+  getChars(): string;
+  getWidth(): number;
+}
+
+export interface XtermBufferLine {
+  readonly isWrapped: boolean;
+  readonly length: number;
+  translateToString(trimRight?: boolean, startColumn?: number, endColumn?: number): string;
+  getCell(x: number, cell?: XtermBufferCell): XtermBufferCell | undefined;
+}
+
+export interface XtermBuffer {
+  readonly active: {
+    getLine(y: number): XtermBufferLine | undefined;
+    getNullCell(): XtermBufferCell;
+  };
+}
+
+export interface XtermBufferPoint {
+  x: number;
+  y: number;
+}
+
+export interface XtermBufferRange {
+  start: XtermBufferPoint;
+  end: XtermBufferPoint;
+}
+
+export interface XtermLink {
+  range: XtermBufferRange;
+  text: string;
+  activate(event: MouseEvent, text: string): void;
+  hover?(event: MouseEvent, text: string): void;
+  leave?(event: MouseEvent, text: string): void;
+}
+
+export interface XtermLinkProvider {
+  provideLinks(
+    bufferLineNumber: number,
+    callback: (links: XtermLink[] | undefined) => void
+  ): void;
+}
+
 export interface XtermTerminal {
   cols: number;
   rows: number;
   options: Record<string, unknown>;
+  buffer?: XtermBuffer;
   open(parent: HTMLElement): void;
   loadAddon(addon: unknown): void;
   write(data: string | Uint8Array, callback?: () => void): void;
@@ -376,6 +505,7 @@ export interface XtermTerminal {
   onResize(listener: (size: { cols: number; rows: number }) => void): XtermDisposable;
   onTitleChange?(listener: (title: string) => void): XtermDisposable;
   attachCustomKeyEventHandler?(handler: (event: KeyboardEvent) => boolean): void;
+  registerLinkProvider?(linkProvider: XtermLinkProvider): XtermDisposable;
 }
 
 export interface XtermFitAddon {
@@ -414,6 +544,7 @@ declare global {
       hooks?: DrawerHooks
     ) => DrawerController;
     modelcatFormatApiError?: (raw: string) => string;
+    modelcatHandleCloseShortcut?: () => void;
     modelcatHistory?: ModelcatHistory;
     modelcatLauncher?: ModelcatLauncher;
     modelcatNavigateTo?: (tab: string, opts?: Record<string, unknown>) => void;

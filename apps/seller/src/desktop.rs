@@ -1,6 +1,10 @@
 use crate::vm;
 use anyhow::Result;
 use channel_node::local_host::{LocalHostState, TargetMode, TargetModeView, TARGET_MODE_FILE};
+use channel_node::ssh_tunnel::{
+    SshConnectResult, SshHostSaveInput, SshHostSaveResponse, SshHostsListResponse,
+    SshTunnelManager, SSH_HOSTS_FILE,
+};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -73,6 +77,65 @@ fn emit_main_window_visibility(app: &tauri::AppHandle, visible: bool, focused: b
     }
 }
 
+fn hide_or_close_main_window(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    {
+        emit_main_window_visibility(app, false, false);
+        let _ = window.hide();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        handle_desktop_quit(app);
+    }
+}
+
+fn handle_desktop_close(app: &tauri::AppHandle) {
+    for (label, window) in app.webview_windows() {
+        if label != "main" && window.is_focused().unwrap_or(false) {
+            let _ = window.close();
+            return;
+        }
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        if !window.is_visible().unwrap_or(false) {
+            return;
+        }
+        if window.url().is_ok_and(|url| url.scheme() == "tauri") {
+            let _ = window.eval("window.modelcatHandleCloseShortcut?.()");
+        } else {
+            hide_or_close_main_window(app, &window);
+        }
+    }
+}
+
+#[tauri::command]
+fn hide_main_window(app: tauri::AppHandle, window: tauri::WebviewWindow) {
+    if window.label() != "main" {
+        let _ = window.close();
+        return;
+    }
+    hide_or_close_main_window(&app, &window);
+}
+
+fn is_predefined_close_window(kind: &MenuItemKind<tauri::Wry>) -> bool {
+    matches!(
+        kind,
+        MenuItemKind::Predefined(item)
+            if item
+                .text()
+                .ok()
+                .is_some_and(|text| text.replace('&', "").to_ascii_lowercase().contains("close"))
+    )
+}
+
+fn is_predefined_separator(kind: &MenuItemKind<tauri::Wry>) -> bool {
+    matches!(
+        kind,
+        MenuItemKind::Predefined(item) if item.text().ok().is_some_and(|text| text.is_empty())
+    )
+}
+
 fn show_main_window(app: &tauri::AppHandle) {
     if app.state::<Arc<LocalHostState>>().is_exiting() {
         return;
@@ -101,6 +164,7 @@ fn hide_all_windows_for_quit(app: &tauri::AppHandle) {
 const DESKTOP_QUIT_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 fn handle_desktop_quit(app: &tauri::AppHandle) {
+    app.state::<Arc<SshTunnelManager>>().disconnect_sync();
     let local_host = app.state::<Arc<LocalHostState>>().inner().clone();
     if local_host.is_legacy_vm() {
         vm::stop_workspace(app, true);
@@ -130,6 +194,7 @@ fn handle_desktop_quit(app: &tauri::AppHandle) {
 }
 
 fn handle_system_exit(app: &tauri::AppHandle) {
+    app.state::<Arc<SshTunnelManager>>().disconnect_sync();
     let local_host = app.state::<Arc<LocalHostState>>().inner().clone();
     if local_host.is_legacy_vm() {
         vm::stop_workspace_on_system_exit(app);
@@ -139,6 +204,19 @@ fn handle_system_exit(app: &tauri::AppHandle) {
 }
 
 fn handle_stop_workspace(app: &tauri::AppHandle) {
+    let ssh_tunnel = app.state::<Arc<SshTunnelManager>>().inner().clone();
+    if ssh_tunnel.status().active_host_id.is_some() {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            ssh_tunnel.disconnect().await;
+            if let Some(window) = app.get_webview_window("main") {
+                let url = tauri::Url::parse("tauri://localhost/vm.html").unwrap();
+                let _ = window.navigate(url);
+                show_main_window(&app);
+            }
+        });
+        return;
+    }
     let local_host = app.state::<Arc<LocalHostState>>().inner().clone();
     if local_host.is_legacy_vm() {
         vm::stop_workspace(app, false);
@@ -147,6 +225,7 @@ fn handle_stop_workspace(app: &tauri::AppHandle) {
     let is_local_host = matches!(local_host.current_mode(), TargetMode::LocalHost { .. });
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
+        ssh_tunnel.disconnect().await;
         local_host.shutdown_local_host().await;
         if let Some(window) = app.get_webview_window("main") {
             let target = if is_local_host {
@@ -199,6 +278,7 @@ async fn host_target_set(
     if matches!(mode, TargetMode::LegacyVm) && !state.is_legacy_vm_available() {
         return Err("当前版本仅支持本机模式或远程 Linux VPS".into());
     }
+    app.state::<Arc<SshTunnelManager>>().disconnect_sync();
     let view = state
         .set_target_mode(mode, remote_token)
         .await
@@ -227,11 +307,13 @@ async fn host_start_local(
 #[tauri::command]
 async fn host_stop_local(
     window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
     state: tauri::State<'_, Arc<LocalHostState>>,
 ) -> std::result::Result<TargetModeView, String> {
     if window.label() != "main" {
         return Err("请在 ModelCat 主窗口停止本地服务".into());
     }
+    app.state::<Arc<SshTunnelManager>>().disconnect().await;
     state.shutdown_local_host().await;
     let mut view = state.current_view().await;
     if view.mode == "local_host" {
@@ -240,10 +322,83 @@ async fn host_stop_local(
     Ok(view)
 }
 
+#[tauri::command]
+async fn ssh_hosts_list(
+    window: tauri::WebviewWindow,
+    ssh_tunnel: tauri::State<'_, Arc<SshTunnelManager>>,
+) -> std::result::Result<SshHostsListResponse, String> {
+    if window.label() != "main" {
+        return Err("请在 ModelCat 主窗口管理 SSH 主机".into());
+    }
+    Ok(ssh_tunnel.list_response())
+}
+
+#[tauri::command]
+async fn ssh_host_save(
+    window: tauri::WebviewWindow,
+    ssh_tunnel: tauri::State<'_, Arc<SshTunnelManager>>,
+    host: SshHostSaveInput,
+) -> std::result::Result<SshHostSaveResponse, String> {
+    if window.label() != "main" {
+        return Err("请在 ModelCat 主窗口管理 SSH 主机".into());
+    }
+    ssh_tunnel
+        .save_host(host)
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn ssh_host_delete(
+    window: tauri::WebviewWindow,
+    ssh_tunnel: tauri::State<'_, Arc<SshTunnelManager>>,
+    id: String,
+) -> std::result::Result<SshHostsListResponse, String> {
+    if window.label() != "main" {
+        return Err("请在 ModelCat 主窗口管理 SSH 主机".into());
+    }
+    ssh_tunnel
+        .delete_host(&id)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn ssh_host_connect(
+    window: tauri::WebviewWindow,
+    ssh_tunnel: tauri::State<'_, Arc<SshTunnelManager>>,
+    id: String,
+) -> std::result::Result<SshConnectResult, String> {
+    if window.label() != "main" {
+        return Err("请在 ModelCat 主窗口连接 SSH 主机".into());
+    }
+    ssh_tunnel
+        .connect(&id)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn ssh_host_disconnect(
+    window: tauri::WebviewWindow,
+    ssh_tunnel: tauri::State<'_, Arc<SshTunnelManager>>,
+) -> std::result::Result<SshHostsListResponse, String> {
+    if window.label() != "main" {
+        return Err("请在 ModelCat 主窗口断开 SSH 连接".into());
+    }
+    Ok(ssh_tunnel.disconnect().await)
+}
+
 async fn resolve_workspace_endpoint(
     local_host: &LocalHostState,
     vm_state: &vm::VmState,
+    ssh_tunnel: &SshTunnelManager,
 ) -> std::result::Result<(String, String, bool), String> {
+    if let Some(ssh_endpoint) = ssh_tunnel.active_endpoint() {
+        return Ok(ssh_endpoint);
+    }
+    if ssh_tunnel.status().active_host_id.is_some() {
+        return Err("SSH 隧道已断开，请重新连接或切回本机".to_string());
+    }
     if local_host.is_legacy_vm() {
         let (origin, token) = vm_state
             .active_management_endpoint()
@@ -288,6 +443,7 @@ fn workspace_http_client(is_loopback: bool) -> std::result::Result<reqwest::Clie
 }
 
 async fn workspace_api_request(
+    window: &tauri::WebviewWindow,
     local_host: &LocalHostState,
     vm_state: &vm::VmState,
     method: reqwest::Method,
@@ -295,7 +451,9 @@ async fn workspace_api_request(
     body: Option<serde_json::Value>,
     timeout: std::time::Duration,
 ) -> std::result::Result<serde_json::Value, String> {
-    let (base_url, token, is_loopback) = resolve_workspace_endpoint(local_host, vm_state).await?;
+    let ssh_tunnel = window.state::<Arc<SshTunnelManager>>();
+    let (base_url, token, is_loopback) =
+        resolve_workspace_endpoint(local_host, vm_state, ssh_tunnel.inner()).await?;
     let client = workspace_http_client(is_loopback)?;
     let url = format!("{}{}", base_url.trim_end_matches('/'), path_and_query);
     let mut req = client
@@ -341,6 +499,7 @@ async fn host_workspace_config_get(
         return Err("请在 ModelCat 主窗口读取工作区配置".into());
     }
     workspace_api_request(
+        &window,
         local_host.inner(),
         vm_state.inner(),
         reqwest::Method::GET,
@@ -362,6 +521,7 @@ async fn host_workspace_config_put(
         return Err("请在 ModelCat 主窗口修改工作区配置".into());
     }
     workspace_api_request(
+        &window,
         local_host.inner(),
         vm_state.inner(),
         reqwest::Method::POST,
@@ -382,6 +542,7 @@ async fn host_cat_relay_config_get(
         return Err("请在 ModelCat 主窗口读取固定出口配置".into());
     }
     workspace_api_request(
+        &window,
         local_host.inner(),
         vm_state.inner(),
         reqwest::Method::GET,
@@ -415,6 +576,7 @@ async fn host_cat_relay_config_put(
         payload.insert("clear_api_key".into(), serde_json::Value::Bool(clear));
     }
     workspace_api_request(
+        &window,
         local_host.inner(),
         vm_state.inner(),
         reqwest::Method::PUT,
@@ -452,12 +614,13 @@ async fn host_cat_relay_regions(
         None => "/api/cat-relay/regions".to_owned(),
     };
     workspace_api_request(
+        &window,
         local_host.inner(),
         vm_state.inner(),
         reqwest::Method::GET,
         &path,
         None,
-        std::time::Duration::from_secs(12),
+        std::time::Duration::from_secs(20),
     )
     .await
 }
@@ -501,6 +664,7 @@ async fn host_cat_relay_profile(
         _ => "/api/cat-relay/profile".to_owned(),
     };
     workspace_api_request(
+        &window,
         local_host.inner(),
         vm_state.inner(),
         reqwest::Method::GET,
@@ -541,6 +705,7 @@ async fn host_cat_relay_check(
         );
     }
     workspace_api_request(
+        &window,
         local_host.inner(),
         vm_state.inner(),
         reqwest::Method::POST,
@@ -561,6 +726,7 @@ async fn host_terminal_proxy_status(
         return Err("请在 ModelCat 主窗口读取本地固定出口代理状态".into());
     }
     workspace_api_request(
+        &window,
         local_host.inner(),
         vm_state.inner(),
         reqwest::Method::GET,
@@ -599,12 +765,13 @@ async fn host_cat_account_summary(
         None => "/api/cat-platform/account-summary".to_owned(),
     };
     workspace_api_request(
+        &window,
         local_host.inner(),
         vm_state.inner(),
         reqwest::Method::GET,
         &path,
         None,
-        std::time::Duration::from_secs(12),
+        std::time::Duration::from_secs(20),
     )
     .await
 }
@@ -620,6 +787,7 @@ async fn host_private_bridge_pause(
         return Err("请在 ModelCat 主窗口控制远程访问开关".into());
     }
     workspace_api_request(
+        &window,
         local_host.inner(),
         vm_state.inner(),
         reqwest::Method::PUT,
@@ -641,6 +809,7 @@ async fn host_bind_node(
         return Err("请在 ModelCat 主窗口绑定节点".into());
     }
     workspace_api_request(
+        &window,
         local_host.inner(),
         vm_state.inner(),
         reqwest::Method::POST,
@@ -670,6 +839,7 @@ async fn host_bridge_quick_bind(
         None => serde_json::json!({}),
     };
     workspace_api_request(
+        &window,
         local_host.inner(),
         vm_state.inner(),
         reqwest::Method::POST,
@@ -734,6 +904,7 @@ async fn host_update_apply(
             match channel_node::updater::schedule_macos_app_relaunch(&app_path, std::process::id()) {
                 Ok(()) => {
                     lock.keep_locked_for_restart();
+                    app.state::<Arc<SshTunnelManager>>().disconnect_sync();
                     let local_host = local_host.inner().clone();
                     let app_handle = app.clone();
                     tauri::async_runtime::spawn(async move {
@@ -792,6 +963,7 @@ async fn host_node_unbind(
         return Err("请在 ModelCat 主窗口解绑节点".into());
     }
     workspace_api_request(
+        &window,
         local_host.inner(),
         vm_state.inner(),
         reqwest::Method::POST,
@@ -980,21 +1152,29 @@ fn open_login(url: &tauri::Url) {
 pub fn run() -> Result<()> {
     let state = Arc::new(vm::VmState::default());
     let local_host = Arc::new(LocalHostState::default());
+    let ssh_tunnel = Arc::new(SshTunnelManager::default());
     let updater = Arc::new(channel_node::updater::UpdaterState::new());
     let window_visibility = Arc::new(MainWindowVisibility::default());
     let result = tauri::Builder::default()
         .manage(state)
         .manage(local_host)
+        .manage(ssh_tunnel)
         .manage(updater)
         .manage(window_visibility)
         .manage(crate::codex_login::CodexLogin::default())
         .manage(crate::codex_login::AuthorizationWindows::default())
         .invoke_handler(tauri::generate_handler![
             desktop_appearance,
+            hide_main_window,
             host_target_get,
             host_target_set,
             host_start_local,
             host_stop_local,
+            ssh_hosts_list,
+            ssh_host_save,
+            ssh_host_delete,
+            ssh_host_connect,
+            ssh_host_disconnect,
             host_workspace_config_get,
             host_workspace_config_put,
             host_cat_relay_config_get,
@@ -1046,15 +1226,62 @@ pub fn run() -> Result<()> {
                 }
                 application.insert(&settings, 2)?;
             }
+            #[cfg(target_os = "macos")]
+            let close_accel = Some("Cmd+W");
+            #[cfg(not(target_os = "macos"))]
+            let close_accel = Some("CmdOrCtrl+W");
+            for item in menu.items()? {
+                let MenuItemKind::Submenu(submenu) = item else {
+                    continue;
+                };
+                let submenu_text = submenu.text().ok();
+                if submenu_text.as_deref() == Some("File") {
+                    let items = submenu.items()?;
+                    for (idx, sub_item) in items.iter().enumerate().rev() {
+                        if is_predefined_close_window(sub_item) {
+                            submenu.remove_at(idx)?;
+                        }
+                    }
+                    let close = MenuItem::with_id(app, "desktop-close", "关闭", true, close_accel)?;
+                    submenu.insert(&close, 0)?;
+                } else if submenu.id() == tauri::menu::WINDOW_SUBMENU_ID
+                    || submenu_text.as_deref() == Some("Window")
+                {
+                    // Remove Tauri's duplicate CloseWindow predefined item (and trailing separator)
+                    // so Cmd+W routes solely through desktop-close.
+                    let items = submenu.items()?;
+                    let mut removed_close = false;
+                    for (idx, sub_item) in items.iter().enumerate().rev() {
+                        if is_predefined_close_window(sub_item) {
+                            submenu.remove_at(idx)?;
+                            removed_close = true;
+                        }
+                    }
+                    if removed_close {
+                        let remaining = submenu.items()?;
+                        if let Some(last) = remaining.last() {
+                            if is_predefined_separator(last) {
+                                submenu.remove_at(remaining.len() - 1)?;
+                            }
+                        }
+                    }
+                }
+            }
             menu.append(&Submenu::with_items(app, "工作区", true, &[&tools, &stop])?)?;
             Ok(menu)
         })
         .on_menu_event(|app, event| {
+            if event.id() == "desktop-close" {
+                handle_desktop_close(app);
+                return;
+            }
             if event.id() == "desktop-quit" {
                 handle_desktop_quit(app);
+                return;
             }
             if event.id() == "stop-workspace" {
                 handle_stop_workspace(app);
+                return;
             }
             let page = match event.id().as_ref() {
                 "desktop-settings" => "settings",
@@ -1094,14 +1321,24 @@ pub fn run() -> Result<()> {
                 .unwrap_or_else(|_| {
                     PathBuf::from(channel_node::state::data_dir()).join(TARGET_MODE_FILE)
                 });
+            let ssh_hosts_config = app
+                .path()
+                .app_config_dir()
+                .map(|dir| dir.join(SSH_HOSTS_FILE))
+                .unwrap_or_else(|_| {
+                    PathBuf::from(channel_node::state::data_dir()).join(SSH_HOSTS_FILE)
+                });
             let local_host = app.state::<Arc<LocalHostState>>().inner().clone();
             local_host.set_resource_dir(app.path().resource_dir().ok());
             let initial_mode = local_host.configure_path(target_config);
+            let ssh_tunnel = app.state::<Arc<SshTunnelManager>>().inner().clone();
+            ssh_tunnel.configure_path(ssh_hosts_config);
             sync_workspace_tools_menu_label(app.handle(), matches!(initial_mode, TargetMode::LegacyVm));
 
             let appearance = saved_appearance(app.handle()).unwrap_or_default();
             app.set_theme(appearance.theme());
             let nav_host = local_host.clone();
+            let nav_ssh = ssh_tunnel.clone();
             let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("vm.html".into()))
                 .title(title)
                 .inner_size(1120.0, 780.0)
@@ -1111,8 +1348,9 @@ pub fn run() -> Result<()> {
                 .on_navigation(move |target| {
                     let allowed_tauri =
                         target.scheme() == "tauri" && target.host_str() == Some("localhost");
+                    let origin = target.origin().ascii_serialization();
                     let allowed_target =
-                        nav_host.is_origin_allowed(&target.origin().ascii_serialization());
+                        nav_host.is_origin_allowed(&origin) || nav_ssh.is_origin_allowed(&origin);
                     let allowed_legacy_vm = nav_host.is_legacy_vm()
                         && target.scheme() == "http"
                         && target.host_str() == Some("127.0.0.1")

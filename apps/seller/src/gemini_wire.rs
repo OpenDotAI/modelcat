@@ -1850,4 +1850,193 @@ mod tests {
             });
         });
     }
+
+    #[test]
+    fn scoped_my_effort_suffix_routes_to_cat_base_model_and_records_request_log() {
+        use axum::{body::Body, http::Request, routing::post, Router};
+        use std::sync::Mutex;
+        use tower::ServiceExt;
+
+        crate::testenv::with_temp_data_dir("gemini-wire-my-effort-suffix-e2e", || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let seen_requests: Arc<Mutex<Vec<(String, Value)>>> =
+                    Arc::new(Mutex::new(Vec::new()));
+                let seen_srv = Arc::clone(&seen_requests);
+
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let mock_router = Router::new().fallback(post(move |uri: Uri, body: Bytes| {
+                    let seen = Arc::clone(&seen_srv);
+                    async move {
+                        let path_and_query = uri
+                            .path_and_query()
+                            .map(|pq| pq.as_str().to_owned())
+                            .unwrap_or_else(|| uri.path().to_owned());
+                        let parsed: Value = serde_json::from_slice(&body).unwrap_or_default();
+                        seen.lock().unwrap().push((path_and_query.clone(), parsed));
+                        let chunk = json!({
+                            "candidates": [{"content": {"parts": [{"text": "cat-base-ok"}]}}],
+                            "usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 5}
+                        });
+                        let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+                        ([(header::CONTENT_TYPE, "text/event-stream")], sse).into_response()
+                    }
+                }));
+                let server =
+                    tokio::spawn(async move { axum::serve(listener, mock_router).await.unwrap() });
+
+                let app = App::open_for_mode(false).await.unwrap();
+                let cat_conn: Connection = serde_json::from_value(json!({
+                    "id": "acct-cat-base-models",
+                    "label": "CAT Base",
+                    "base": format!("http://{addr}"),
+                    "protocol": "cat_platform",
+                    "cat_key_mode": "override",
+                    "key": "",
+                    "models": [],
+                    "cat_models": [
+                        {
+                            "route_id": "self-neon-base",
+                            "model": "gemini-4-neon",
+                            "invoke_model": "my/gemini-4-neon",
+                            "wire": "gemini",
+                            "source": "self_free",
+                            "online": true,
+                            "available": true
+                        },
+                        {
+                            "route_id": "self-claude-base",
+                            "model": "claude-sonnet-5-5",
+                            "invoke_model": "my/claude-sonnet-5-5",
+                            "wire": "gemini",
+                            "source": "self_free",
+                            "online": true,
+                            "available": true
+                        }
+                    ],
+                    "enabled": true
+                }))
+                .unwrap();
+                crate::keychain::set(
+                    &connections::cat_platform_key_ref("acct-cat-base-models"),
+                    "sk-cat-base-test",
+                )
+                .unwrap();
+                connections::persist(&[cat_conn]).unwrap();
+
+                let router = crate::control::router(app.clone());
+
+                // 1. GET /r/my/v1beta/models/gemini-4-neon-medium succeeds (200) instead of 404.
+                let get_resp = router
+                    .clone()
+                    .oneshot(
+                        Request::get("/r/my/v1beta/models/gemini-4-neon-medium")
+                            .header("x-goog-api-key", &app.api_token)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(get_resp.status(), StatusCode::OK);
+                let get_bytes = axum::body::to_bytes(get_resp.into_body(), 16384)
+                    .await
+                    .unwrap();
+                let get_json: Value = serde_json::from_slice(&get_bytes).unwrap();
+                assert_eq!(get_json["name"], "models/gemini-4-neon-medium");
+
+                // Unrelated model family still fails closed with 404.
+                let get_404 = router
+                    .clone()
+                    .oneshot(
+                        Request::get("/r/my/v1beta/models/gemini-4-carbon-high")
+                            .header("x-goog-api-key", &app.api_token)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(get_404.status(), StatusCode::NOT_FOUND);
+
+                // 2. POST /r/my/v1beta/models/gemini-4-neon-medium:streamGenerateContent routes to
+                //    /v1beta/models/my/gemini-4-neon:streamGenerateContent?alt=sse and records a LocalRecord.
+                let req_body = json!({
+                    "contents": [{"role": "user", "parts": [{"text": "hello neon"}]}],
+                    "generationConfig": {"thinkingConfig": {"thinkingLevel": "MEDIUM"}}
+                });
+                let post_resp = router
+                    .clone()
+                    .oneshot(
+                        Request::post("/r/my/v1beta/models/gemini-4-neon-medium:streamGenerateContent?alt=sse")
+                            .header("x-goog-api-key", &app.api_token)
+                            .header("content-type", "application/json")
+                            .body(Body::from(req_body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(post_resp.status(), StatusCode::OK);
+                let post_bytes = axum::body::to_bytes(post_resp.into_body(), 16384)
+                    .await
+                    .unwrap();
+                assert!(String::from_utf8_lossy(&post_bytes).contains("cat-base-ok"));
+
+                // 3. POST /r/my/v1beta/models/claude-sonnet-5-5-high:streamGenerateContent also routes cleanly.
+                let claude_resp = router
+                    .clone()
+                    .oneshot(
+                        Request::post("/r/my/v1beta/models/claude-sonnet-5-5-high:streamGenerateContent?alt=sse")
+                            .header("x-goog-api-key", &app.api_token)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({
+                                    "contents": [{"role": "user", "parts": [{"text": "hello claude"}]}]
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(claude_resp.status(), StatusCode::OK);
+                let _ = axum::body::to_bytes(claude_resp.into_body(), 16384)
+                    .await
+                    .unwrap();
+
+                let seen = seen_requests.lock().unwrap().clone();
+                assert_eq!(seen.len(), 2);
+                assert_eq!(
+                    seen[0].0,
+                    "/v1beta/models/my/gemini-4-neon:streamGenerateContent?alt=sse"
+                );
+                assert_eq!(
+                    seen[0].1["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+                    "MEDIUM"
+                );
+                assert_eq!(
+                    seen[1].0,
+                    "/v1beta/models/my/claude-sonnet-5-5:streamGenerateContent?alt=sse"
+                );
+
+                // Verify LocalRecord entries were recorded in Request Logs (not dropped before trace_response).
+                let mut records_found = false;
+                for _ in 0..20 {
+                    let recs = app.records.lock().unwrap();
+                    if recs.iter().any(|r| r.model == "gemini-4-neon")
+                        && recs.iter().any(|r| r.model == "claude-sonnet-5-5")
+                    {
+                        records_found = true;
+                        break;
+                    }
+                    drop(recs);
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                assert!(
+                    records_found,
+                    "expected Request Logs to record both gemini-4-neon and claude-sonnet-5-5"
+                );
+
+                server.abort();
+            });
+        });
+    }
 }

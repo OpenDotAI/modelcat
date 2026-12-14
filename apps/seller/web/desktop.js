@@ -154,6 +154,18 @@
   var targetInfo = null;
   var switchingTarget = false;
   var bootFailed = false;
+  var sshHosts = [];
+  var sshAliases = [];
+  var activeSshHost = null;
+  var sshSwitchError = null;
+  var sshBusy = false;
+  var sshMenuOpen = false;
+  var sshDeleteArmedId = null;
+  var sshDeleteArmTimer = 0;
+  var sshHealthPollTimer = 0;
+  var sshHealthCheckInFlight = false;
+  var sshDialogEditingId = null;
+  var sshDialogAutoFilledName = "";
   var isLegacyVm = () => targetMode === "legacy_vm";
   var isLocalHost = () => targetMode === "local_host";
   function rememberOrigin(origin) {
@@ -175,6 +187,7 @@
     if (returnBar) returnBar.hidden = !canReturn || !origin && !fallbackToSettings;
     navigation.select(page, false, origin?.page || "settings");
     renderSidebarCatPill();
+    renderSshHostUi();
   }
   var contextBackBtn = byId("context-back");
   if (contextBackBtn) {
@@ -207,6 +220,12 @@
     const url = new URL(view.active_url);
     if (!url.pathname.endsWith("/")) url.pathname += "/";
     if (view.token) url.hash = "token=" + encodeURIComponent(view.token);
+    return url.href;
+  }
+  function buildSshGuestUrl(host) {
+    const url = new URL(host.origin);
+    if (!url.pathname.endsWith("/")) url.pathname += "/";
+    if (host.token) url.hash = "token=" + encodeURIComponent(host.token);
     return url.href;
   }
   function selectedTargetRadio() {
@@ -410,13 +429,14 @@
     return running && !stopping && (destination === "overview" || !meta.host);
   }
   function render() {
-    const legacy = isLegacyVm();
-    const local = isLocalHost();
+    const sshActive = activeSshHost !== null;
+    const legacy = !sshActive && isLegacyVm();
+    const local = !sshActive && isLocalHost();
     const signIn = legacy && ready && !verified && page !== "settings";
-    const showWorkspace = ready && page === "overview" && (legacy && verified || local && (!running || stopping || starting || handingOff));
+    const showWorkspace = !sshActive && ready && page === "overview" && (legacy && verified || local && (!running || stopping || starting || handingOff));
     const showGuest = guestReady && usesGuest(page);
-    const waitingForDirectGuest = !legacy && !showWorkspace && (!ready || usesGuest(page) && !guestReady && !bootFailed);
-    const showDirectOffline = !legacy && ready && !showGuest && !waitingForDirectGuest && !showWorkspace && page !== "settings" && page !== "egress" && page !== "remote";
+    const waitingForDirectGuest = !legacy && !showWorkspace && (!ready || usesGuest(page) && !guestReady && !bootFailed && !activeSshHost?.disconnected);
+    const showDirectOffline = !legacy && !sshActive && ready && !showGuest && !waitingForDirectGuest && !showWorkspace && page !== "settings" && page !== "egress" && page !== "remote";
     document.body.toggleAttribute("data-guest-visible", showGuest);
     if (guest) guest.inert = !showGuest;
     const stageMain = document.querySelector(".desktop-stage > main");
@@ -428,7 +448,7 @@
     if (bootLoader) {
       bootLoader.hidden = !waitingForDirectGuest || dockingState !== "idle";
       if (bootText) {
-        bootText.textContent = targetMode === "remote_vps" ? "正在连接远程 ModelCat VPS…" : "正在启动本机工作区…";
+        bootText.textContent = activeSshHost ? "正在连接 SSH 主机 " + activeSshHost.name + "…" : targetMode === "remote_vps" ? "正在连接远程 ModelCat VPS…" : "正在启动本机工作区…";
       }
     }
     const hostHeading = byId("host-heading");
@@ -552,7 +572,7 @@
     clearTimeout(guestLoadTimer);
     guestLoadTimer = 0;
   }
-  function loadGuest(url, destination, fromLaunch = false) {
+  function loadGuest(url, destination, fromLaunch = false, sshMode = false) {
     if (!url || !guest) return;
     clearGuestLoadTimer();
     const target = new URL(url);
@@ -560,14 +580,26 @@
     guestOrigin = target.origin;
     target.searchParams.set("desktop", "1");
     target.searchParams.set("embedded", "1");
+    if (sshMode) target.searchParams.set("ssh", "1");
     target.searchParams.set("page", destination);
     target.searchParams.set("theme", resolveAppearanceTheme(savedAppearance));
     if (fromLaunch) target.searchParams.set("launch", "1");
     guest.src = target.href;
-    if (!isLegacyVm()) {
+    if (!isLegacyVm() || sshMode) {
       const expectedOrigin = guestOrigin;
       guestLoadTimer = setTimeout(() => {
-        if (!guestReady && guestOrigin === expectedOrigin && !isLegacyVm()) {
+        if (!guestReady && guestOrigin === expectedOrigin && (!isLegacyVm() || sshMode)) {
+          if (activeSshHost && sshMode) {
+            activeSshHost = {
+              ...activeSshHost,
+              disconnected: true,
+              error: "SSH 远端页面响应超时，请重新连接或切回本机。"
+            };
+            cancelDocking();
+            renderSshHostUi();
+            render();
+            return;
+          }
           bootFailed = true;
           handingOff = false;
           running = false;
@@ -618,6 +650,18 @@
   }
   function sendRuntimeToGuest() {
     if (!guestReady) return;
+    if (activeSshHost) {
+      sendToGuest({
+        type: "runtime",
+        health: {
+          ...runtimeHealth || {},
+          target_mode: "ssh_host",
+          ssh_host_name: activeSshHost.name,
+          ssh_target: activeSshHost.ssh_target
+        }
+      });
+      return;
+    }
     sendToGuest({
       type: "runtime",
       health: { ...runtimeHealth || {}, target_mode: targetMode }
@@ -663,6 +707,7 @@
     if (!effectiveVisible) {
       skipWorkspaceArrival();
       stopHostEgressPoll();
+      stopSshHealthPoll();
       clearHostEgressProxyWarmupTimer();
       clearHostRemoteConnectPoll();
       clearHostCatAccountRetry(false);
@@ -670,6 +715,10 @@
     } else if (!wasVisible) {
       window.vmMonitor?.setVisible(isLegacyVm() && verified && running && !stopping && page === "tools");
       syncHostEgressPoll();
+      if (activeSshHost && !activeSshHost.disconnected) {
+        void pollSshTunnelHealthOnce();
+        startSshHealthPoll();
+      }
       if (shouldPollHostEgress()) void pollHostEgressProfileOnce();
       if (page === "remote" && isHostCatRelayOnline() && hostLocalCatBridgeState?.bound && !hostLocalCatBridgeState.private_bridge_paused) {
         scheduleHostRemoteConnectPoll(effectiveFocused ? 300 : 12e3);
@@ -746,9 +795,56 @@
     runtimeHealth = event.detail;
     sendRuntimeToGuest();
   });
+  var closeShortcutSeq = 0;
+  var pendingCloseShortcutId = 0;
+  var pendingCloseShortcutTimer = 0;
+  function clearPendingCloseShortcut() {
+    if (pendingCloseShortcutTimer) {
+      clearTimeout(pendingCloseShortcutTimer);
+      pendingCloseShortcutTimer = 0;
+    }
+    pendingCloseShortcutId = 0;
+  }
+  function invokeHideMainWindow() {
+    clearPendingCloseShortcut();
+    void invoke("hide_main_window").catch(() => {
+    });
+  }
+  function closeTopOpenHostDialog() {
+    const openDialogs = Array.from(document.querySelectorAll("dialog[open]"));
+    const top = openDialogs.at(-1);
+    if (!top) return false;
+    const cancelEvent = new Event("cancel", { cancelable: true });
+    if (top.dispatchEvent(cancelEvent) && top.open) {
+      top.close();
+    }
+    return true;
+  }
+  window.modelcatHandleCloseShortcut = () => {
+    if (closeTopOpenHostDialog()) {
+      return;
+    }
+    if (usesGuest(page) && guestReady && guest?.contentWindow && guestOrigin) {
+      clearPendingCloseShortcut();
+      const requestId = ++closeShortcutSeq;
+      pendingCloseShortcutId = requestId;
+      pendingCloseShortcutTimer = window.setTimeout(() => {
+        if (pendingCloseShortcutId === requestId) {
+          invokeHideMainWindow();
+        }
+      }, 250);
+      sendToGuest({ type: "shortcut-close-terminal", requestId });
+      return;
+    }
+    invokeHideMainWindow();
+  };
   window.addEventListener("message", (event) => {
     if (!guest || event.source !== guest.contentWindow || event.origin !== guestOrigin) return;
     const message = event.data;
+    if (message?.type === "guest-pointerdown" || message?.type === "guest-escape") {
+      if (sshMenuOpen) closeSshHostMenu(message.type === "guest-escape");
+      return;
+    }
     if (message?.type === "modelcat:choose-project-dir") {
       const initial = typeof message.initial === "string" && message.initial.trim() ? message.initial.trim() : null;
       const port = event.ports[0];
@@ -840,10 +936,20 @@
           }
         }
       }
+    } else if (guestReady && message?.type === "shortcut-close-terminal-result") {
+      if (message.requestId !== pendingCloseShortcutId) return;
+      const handled = Boolean(message.handled);
+      clearPendingCloseShortcut();
+      if (!handled) {
+        invokeHideMainWindow();
+      }
     } else if (guestReady && message?.type === "terminal-badge") {
       navigation.setTerminalBadge?.({
         count: Number(message.count || 0),
-        unread: Boolean(message.unread)
+        unread: Boolean(message.unread),
+        blockedCount: Number(message.blockedCount || 0),
+        doneCount: Number(message.doneCount || 0),
+        workingCount: Number(message.workingCount || 0)
       });
     } else if (guestReady && message?.type === "arrival-visible") {
       workspaceArrival?.cleanup();
@@ -884,8 +990,14 @@
         void openPage("settings", true, void 0, { section });
       }
     } else if (guestReady && usesGuest(page) && message?.type === "host") {
+      if (message.action === "ssh-disconnect") {
+        void switchToLocalHost();
+        return;
+      }
       if (message.action === "stop") {
-        if (isLegacyVm() || isLocalHost()) void stopWorkspace();
+        if (activeSshHost) {
+          void switchToLocalHost();
+        } else if (isLegacyVm() || isLocalHost()) void stopWorkspace();
         else {
           const feedback = byId("target-mode-status");
           if (feedback) feedback.textContent = "远程 VPS 请在服务器端停止，或在此切换回本机模式。";
@@ -1138,6 +1250,12 @@
     render();
     if (usesGuest(page)) {
       if (opening || guestOrigin) return;
+      if (activeSshHost) {
+        if (!activeSshHost.disconnected) {
+          loadGuest(buildSshGuestUrl(activeSshHost), usesGuest(page) ? page : destination, false, true);
+        }
+        return;
+      }
       opening = true;
       try {
         let url = "";
@@ -1685,6 +1803,10 @@
   }
   async function restore() {
     try {
+      if (activeSshHost === null) {
+        await invoke("ssh_host_disconnect").catch(() => {
+        });
+      }
       const target = await invoke("host_target_get");
       targetMode = target?.mode || "local_host";
       targetInfo = target;
@@ -1766,56 +1888,12 @@
       guestReady = false;
       guestOrigin = "";
       guest?.removeAttribute("src");
+      activeSshHost = null;
+      stopSshHealthPoll();
       targetMode = view.mode;
       targetInfo = view;
       bootFailed = false;
-      hostCatRelayLoadSeq++;
-      hostCatRelayLoading = false;
-      hostCatRelayProbeSeq++;
-      hostCatRelayProfileSeq++;
-      hostCatRelayCheckSeq++;
-      hostCatRelayChecking = false;
-      setHostEgressCheckButtonState("idle");
-      hostEgressProxySeq++;
-      hostEgressProxyInFlight = false;
-      hostEgressProfile = null;
-      hostEgressRegions = null;
-      hostEgressProxyStatus = null;
-      stopHostEgressPoll();
-      resetHostEgressProxyOffline();
-      resetHostEgressPrewarmCache();
-      clearHostEgressCheckState();
-      hostCatRelayLoaded = false;
-      hostCatRelayDirty = false;
-      hostCatRelayEditing = false;
-      hostCatRelayState = null;
-      hostCatRelayConfigFingerprint = "";
-      syncHostCatRelayCollapse();
-      setHostCatRefreshButtonState("idle");
-      clearHostCatAccountRetry(true);
-      hostCatAccountSeq++;
-      hostCatAccountSummary = null;
-      hostCatAccountState = "idle";
-      hostCatAccountRefreshSpinning = false;
-      hostLocalCatBridgeState = null;
-      hostCatAccountBusy = false;
-      hostCatAccountInFlightTargetKey = "";
-      hostPrivateBridgeMutationSeq++;
-      hostPrivateBridgeBusy = false;
-      hostRemoteQuickBindBusy = false;
-      clearHostRemoteConnectPoll();
-      hostBindingOpSeq++;
-      hostBindingBusy = false;
-      hostRemoteManualOpen = false;
-      closeHostBindingPanel();
-      resetHostCatAccountWalletDom("尚未读取", "正在同步目标节点的 CAT 余额与路由偏好…");
-      setHostCatAccountStatus("");
-      hostWorkspaceConfigLoadSeq++;
-      hostWorkspaceConfigLoaded = false;
-      hostWorkspaceConfig = null;
-      hostProxyDirty = false;
-      setHostProxySaveButtonDone(false);
-      hostConcurrencyDirty = false;
+      resetHostNodeCaches();
       setTargetModeEditorOpen(false);
       syncTargetUi(view);
       if (view.mode === "local_host") {
@@ -2160,6 +2238,9 @@
     }
   }
   function hostCatRelayTargetKey() {
+    if (activeSshHost) {
+      return "ssh_host|" + activeSshHost.host_id + "|" + activeSshHost.origin;
+    }
     return String(targetMode || "") + "|" + String(targetInfo?.active_url || "");
   }
   function hostEgressCheckFingerprint(cfg = hostCatRelayState) {
@@ -2194,6 +2275,7 @@
     return balanceUsd !== null ? balanceUsd : remainingUsd;
   }
   function isHostCatRelayOnline() {
+    if (activeSshHost) return !activeSshHost.disconnected;
     if (!running || stopping || bootFailed) return false;
     if (targetMode === "remote_vps" && targetInfo?.healthy === false) return false;
     return true;
@@ -4743,7 +4825,7 @@
     if (!summary) return false;
     if (summary.balance_auth_failed === true) return true;
     const err = typeof summary.error === "string" ? summary.error : "";
-    return /\b(401|403)\b|unauthoriz|forbidden|invalid.*key|密钥无效|认证失败/i.test(err);
+    return /\b(401|403)\b|unauthoriz|forbidden|invalid.*key|api\s*key\s*无效|密钥无效|已停用|认证失败/i.test(err);
   }
   function mergeTransientCatAccountSummary(prev, next) {
     if (!next) return null;
@@ -4892,6 +4974,12 @@
       return;
     }
     setHostCatWalletCollapsed(false);
+    if (summary.balance_ok || summary.preferences_ok) {
+      const saveStatusEl = byId("host-cat-relay-save-status");
+      if (saveStatusEl && (saveStatusEl.dataset.tone === "error" || saveStatusEl.classList.contains("is-error"))) {
+        setHostCatRelaySaveStatus("");
+      }
+    }
     if (accountNameEl) {
       const cleanDisplayName = typeof summary.display_name === "string" ? summary.display_name.trim() : "";
       accountNameEl.textContent = cleanDisplayName;
@@ -4970,7 +5058,11 @@
     if (subhint) {
       const balanceUsd = typeof summary.balance_usd === "number" && Number.isFinite(summary.balance_usd) ? summary.balance_usd : null;
       const remainingUsd = typeof summary.remaining_usd === "number" && Number.isFinite(summary.remaining_usd) ? summary.remaining_usd : null;
-      if (balanceUsd !== null && remainingUsd !== null && remainingUsd < balanceUsd - 5e-3) {
+      const summaryErr = typeof summary.error === "string" ? summary.error.trim() : "";
+      if (!summary.balance_ok && summaryErr) {
+        subhint.textContent = summaryErr;
+        subhint.hidden = false;
+      } else if (balanceUsd !== null && remainingUsd !== null && remainingUsd < balanceUsd - 5e-3) {
         subhint.textContent = "账户余额 " + formatHostCatBalanceAmount(balanceUsd, currency) + "，当前 CAT API Key 限额 " + formatHostCatBalanceAmount(remainingUsd, currency);
         subhint.hidden = false;
       } else {
@@ -6281,9 +6373,721 @@
       if (applyBtn) applyBtn.disabled = !hostUpdateReport?.can_apply;
     }
   });
+  function resetHostNodeCaches() {
+    hostCatRelayLoadSeq++;
+    hostCatRelayLoading = false;
+    hostCatRelayProbeSeq++;
+    hostCatRelayProfileSeq++;
+    hostCatRelayCheckSeq++;
+    hostCatRelayChecking = false;
+    setHostEgressCheckButtonState("idle");
+    hostEgressProxySeq++;
+    hostEgressProxyInFlight = false;
+    hostEgressProfile = null;
+    hostEgressRegions = null;
+    hostEgressProxyStatus = null;
+    stopHostEgressPoll();
+    resetHostEgressProxyOffline();
+    resetHostEgressPrewarmCache();
+    clearHostEgressCheckState();
+    hostCatRelayLoaded = false;
+    hostCatRelayDirty = false;
+    hostCatRelayEditing = false;
+    hostCatRelayState = null;
+    hostCatRelayConfigFingerprint = "";
+    syncHostCatRelayCollapse();
+    setHostCatRefreshButtonState("idle");
+    clearHostCatAccountRetry(true);
+    hostCatAccountSeq++;
+    hostCatAccountSummary = null;
+    hostCatAccountState = "idle";
+    hostCatAccountRefreshSpinning = false;
+    hostLocalCatBridgeState = null;
+    hostCatAccountBusy = false;
+    hostCatAccountInFlightTargetKey = "";
+    hostPrivateBridgeMutationSeq++;
+    hostPrivateBridgeBusy = false;
+    hostRemoteQuickBindBusy = false;
+    clearHostRemoteConnectPoll();
+    hostBindingOpSeq++;
+    hostBindingBusy = false;
+    hostRemoteManualOpen = false;
+    closeHostBindingPanel();
+    resetHostCatAccountWalletDom("尚未读取", "正在同步目标节点的 CAT 余额与路由偏好…");
+    setHostCatAccountStatus("");
+    hostWorkspaceConfigLoadSeq++;
+    hostWorkspaceConfigLoaded = false;
+    hostWorkspaceConfig = null;
+    hostProxyDirty = false;
+    setHostProxySaveButtonDone(false);
+    hostConcurrencyDirty = false;
+  }
+  var SSH_HEALTH_POLL_MS = 5e3;
+  var SSH_GUEST_PAGES = /* @__PURE__ */ new Set(["overview", "requests", "models", "local", "terminal"]);
+  function clearSshDeleteArm() {
+    clearTimeout(sshDeleteArmTimer);
+    sshDeleteArmTimer = 0;
+    sshDeleteArmedId = null;
+  }
+  function stopSshHealthPoll() {
+    clearInterval(sshHealthPollTimer);
+    sshHealthPollTimer = 0;
+  }
+  function startSshHealthPoll() {
+    stopSshHealthPoll();
+    if (!activeSshHost || activeSshHost.disconnected || !isHostVisible()) return;
+    sshHealthPollTimer = window.setInterval(() => {
+      void pollSshTunnelHealthOnce();
+    }, SSH_HEALTH_POLL_MS);
+  }
+  function applySshHostsList(res) {
+    if (!res) return;
+    sshHosts = Array.isArray(res.hosts) ? res.hosts : [];
+    sshAliases = Array.isArray(res.ssh_aliases) ? res.ssh_aliases : [];
+    if (activeSshHost && !sshBusy) {
+      const stillMatches = res.active_host_id === activeSshHost.host_id;
+      if (!stillMatches || !res.connected) {
+        activeSshHost = {
+          ...activeSshHost,
+          disconnected: true,
+          error: res.error && res.error.trim() ? res.error.trim() : "SSH 隧道已断开"
+        };
+        stopSshHealthPoll();
+      }
+    }
+    renderSshHostUi();
+    if (sshMenuOpen) renderSshHostMenu();
+    const dialog = byId("ssh-host-dialog");
+    if (dialog?.open) renderSshAliasChips();
+  }
+  async function refreshSshHosts() {
+    if (!window.__TAURI__?.core?.invoke) return null;
+    try {
+      const res = await invoke("ssh_hosts_list");
+      applySshHostsList(res);
+      return res;
+    } catch {
+      return null;
+    }
+  }
+  async function pollSshTunnelHealthOnce() {
+    if (sshHealthCheckInFlight || sshBusy || !activeSshHost || activeSshHost.disconnected || !isHostVisible()) {
+      return;
+    }
+    sshHealthCheckInFlight = true;
+    try {
+      const res = await invoke("ssh_hosts_list");
+      applySshHostsList(res);
+    } catch {
+    } finally {
+      sshHealthCheckInFlight = false;
+    }
+  }
+  function renderSshHostUi() {
+    const switcherBtn = byId("sidebar-host-switcher");
+    const labelEl = byId("sidebar-host-label");
+    const badgeEl = byId("sidebar-host-badge");
+    if (switcherBtn && labelEl && badgeEl) {
+      const isSsh = activeSshHost !== null;
+      const localName = targetMode === "remote_vps" && targetInfo?.remote_label?.trim() ? targetInfo.remote_label.trim() : "本机";
+      const displayName = isSsh ? activeSshHost.name : localName;
+      const state = sshBusy ? "connecting" : isSsh ? activeSshHost.disconnected ? "error" : "online" : running && !bootFailed ? "online" : "idle";
+      switcherBtn.dataset.mode = isSsh ? "ssh" : "local";
+      switcherBtn.dataset.state = state;
+      switcherBtn.disabled = sshBusy;
+      switcherBtn.setAttribute("aria-expanded", String(sshMenuOpen));
+      if (labelEl.textContent !== displayName) labelEl.textContent = displayName;
+      badgeEl.hidden = !isSsh;
+      const tooltip = isSsh ? activeSshHost.disconnected ? `SSH 连接已断开：${activeSshHost.name}（${activeSshHost.ssh_target}）` : `当前 SSH 主机：${activeSshHost.name}（${activeSshHost.ssh_target}），点击切换` : `当前主机：${displayName}，点击切换本机或 SSH 远端主机`;
+      switcherBtn.title = tooltip;
+      switcherBtn.setAttribute("aria-label", tooltip);
+    }
+    const reconnectBar = byId("ssh-reconnect-bar");
+    const reconnectText = byId("ssh-reconnect-text");
+    const reconnectRetry = byId("ssh-reconnect-retry");
+    const reconnectLocal = byId("ssh-reconnect-local");
+    if (reconnectBar) {
+      const showDisconnected = Boolean(activeSshHost && activeSshHost.disconnected);
+      const showSwitchError = !showDisconnected && Boolean(sshSwitchError);
+      const showBar = showDisconnected || showSwitchError;
+      reconnectBar.hidden = !showBar;
+      if (showDisconnected && activeSshHost) {
+        if (reconnectText) {
+          reconnectText.textContent = activeSshHost.error ? `${activeSshHost.name}：${activeSshHost.error}` : `SSH 隧道已断开（${activeSshHost.name}）`;
+        }
+        if (reconnectRetry) {
+          reconnectRetry.disabled = sshBusy;
+          reconnectRetry.textContent = sshBusy ? "正在重连…" : "重新连接";
+        }
+        if (reconnectLocal) {
+          reconnectLocal.disabled = sshBusy;
+          reconnectLocal.textContent = "切回本机";
+        }
+      } else if (showSwitchError && sshSwitchError) {
+        const currentLabel = activeSshHost ? activeSshHost.name : "本机";
+        if (reconnectText) {
+          reconnectText.textContent = `连接 ${sshSwitchError.hostName} 失败（已保持 ${currentLabel} 连接）：${sshSwitchError.message}`;
+        }
+        if (reconnectRetry) {
+          reconnectRetry.disabled = sshBusy;
+          reconnectRetry.textContent = sshBusy ? "正在连接…" : "重试连接";
+        }
+        if (reconnectLocal) {
+          reconnectLocal.disabled = false;
+          reconnectLocal.textContent = "关闭提示";
+        }
+      }
+    }
+  }
+  function closeSshHostMenu(restoreFocus = false) {
+    if (!sshMenuOpen) return;
+    sshMenuOpen = false;
+    clearSshDeleteArm();
+    const menu = byId("sidebar-host-menu");
+    const trigger = byId("sidebar-host-switcher");
+    if (menu) menu.hidden = true;
+    if (trigger) {
+      trigger.setAttribute("aria-expanded", "false");
+      if (restoreFocus) trigger.focus({ preventScroll: true });
+    }
+  }
+  function renderSshHostMenu() {
+    const menu = byId("sidebar-host-menu");
+    if (!menu) return;
+    menu.replaceChildren();
+    const localActive = activeSshHost === null;
+    const localItem = document.createElement("button");
+    localItem.type = "button";
+    localItem.className = "ssh-host-menu-item";
+    localItem.setAttribute("role", "menuitemradio");
+    localItem.setAttribute("aria-checked", String(localActive));
+    localItem.dataset.hostChoice = "local";
+    if (localActive) localItem.dataset.active = "true";
+    const localDot = document.createElement("span");
+    localDot.className = "ssh-host-menu-dot";
+    localDot.dataset.tone = running && !bootFailed ? "online" : "idle";
+    localDot.setAttribute("aria-hidden", "true");
+    const localMeta = document.createElement("span");
+    localMeta.className = "ssh-host-menu-meta";
+    const localTitle = document.createElement("span");
+    localTitle.className = "ssh-host-menu-name";
+    localTitle.textContent = "本机";
+    const localSub = document.createElement("span");
+    localSub.className = "ssh-host-menu-sub";
+    localSub.textContent = targetMode === "remote_vps" && targetInfo?.remote_label?.trim() ? targetInfo.remote_label.trim() : "此设备";
+    localMeta.append(localTitle, localSub);
+    const localCheck = document.createElement("span");
+    localCheck.className = "ssh-host-menu-check";
+    localCheck.setAttribute("aria-hidden", "true");
+    localCheck.textContent = localActive ? "✓" : "";
+    localItem.append(localDot, localMeta, localCheck);
+    localItem.addEventListener("click", () => {
+      closeSshHostMenu();
+      if (activeSshHost) {
+        void switchToLocalHost();
+      }
+    });
+    menu.append(localItem);
+    for (const host of sshHosts) {
+      const isCurrent = activeSshHost?.host_id === host.id;
+      const isConnected = isCurrent && !activeSshHost?.disconnected;
+      const isArmed = sshDeleteArmedId === host.id;
+      const row = document.createElement("div");
+      row.className = "ssh-host-menu-row";
+      if (isCurrent) row.dataset.active = "true";
+      const itemBtn = document.createElement("button");
+      itemBtn.type = "button";
+      itemBtn.className = "ssh-host-menu-item";
+      itemBtn.setAttribute("role", "menuitemradio");
+      itemBtn.setAttribute("aria-checked", String(isCurrent));
+      itemBtn.dataset.sshHostId = host.id;
+      itemBtn.disabled = sshBusy;
+      if (isCurrent) itemBtn.dataset.active = "true";
+      const dot = document.createElement("span");
+      dot.className = "ssh-host-menu-dot";
+      dot.dataset.tone = isConnected ? "online" : isCurrent && activeSshHost?.disconnected ? "error" : "idle";
+      dot.setAttribute("aria-hidden", "true");
+      const meta = document.createElement("span");
+      meta.className = "ssh-host-menu-meta";
+      const nameEl = document.createElement("span");
+      nameEl.className = "ssh-host-menu-name";
+      nameEl.textContent = host.name;
+      const subEl = document.createElement("span");
+      subEl.className = "ssh-host-menu-sub";
+      subEl.textContent = host.ssh_target;
+      meta.append(nameEl, subEl);
+      const check = document.createElement("span");
+      check.className = "ssh-host-menu-check";
+      check.setAttribute("aria-hidden", "true");
+      check.textContent = isCurrent ? "✓" : "";
+      itemBtn.append(dot, meta, check);
+      itemBtn.addEventListener("click", () => {
+        closeSshHostMenu();
+        if (!isConnected) {
+          void connectSshHost(host.id);
+        }
+      });
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = isArmed ? "ssh-host-menu-del armed" : "ssh-host-menu-del";
+      delBtn.dataset.deleteSshHost = host.id;
+      delBtn.dataset.armed = String(isArmed);
+      delBtn.disabled = sshBusy;
+      delBtn.textContent = isArmed ? "确认删除" : "×";
+      delBtn.title = isArmed ? "再次点击确认删除此 SSH 主机" : "删除 SSH 主机";
+      delBtn.setAttribute("aria-label", isArmed ? `确认删除 ${host.name}` : `删除 ${host.name}`);
+      delBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        if (sshDeleteArmedId !== host.id) {
+          clearSshDeleteArm();
+          sshDeleteArmedId = host.id;
+          sshDeleteArmTimer = window.setTimeout(() => {
+            sshDeleteArmedId = null;
+            if (sshMenuOpen) renderSshHostMenu();
+          }, 4e3);
+          renderSshHostMenu();
+          return;
+        }
+        clearSshDeleteArm();
+        void deleteSshHost(host.id);
+      });
+      row.append(itemBtn, delBtn);
+      menu.append(row);
+    }
+    const divider = document.createElement("div");
+    divider.className = "ssh-host-menu-divider";
+    divider.setAttribute("role", "separator");
+    menu.append(divider);
+    const addBtn = document.createElement("button");
+    addBtn.type = "button";
+    addBtn.id = "ssh-host-add-btn";
+    addBtn.className = "ssh-host-menu-add";
+    addBtn.setAttribute("role", "menuitem");
+    addBtn.textContent = "+ 添加 SSH 主机…";
+    addBtn.addEventListener("click", () => {
+      closeSshHostMenu();
+      openSshHostDialog();
+    });
+    menu.append(addBtn);
+  }
+  function openSshHostMenu() {
+    const menu = byId("sidebar-host-menu");
+    const trigger = byId("sidebar-host-switcher");
+    if (!menu || !trigger || sshBusy) return;
+    sshMenuOpen = true;
+    clearSshDeleteArm();
+    renderSshHostMenu();
+    menu.hidden = false;
+    trigger.setAttribute("aria-expanded", "true");
+    void refreshSshHosts();
+  }
+  function setSshDialogError(message) {
+    const errEl = byId("ssh-host-error");
+    if (!errEl) return;
+    const clean = message.trim();
+    errEl.textContent = clean;
+    errEl.hidden = !clean;
+  }
+  function renderSshAliasChips() {
+    const block = byId("ssh-host-aliases-block");
+    const container = byId("ssh-host-alias-chips");
+    const targetInput = byId("ssh-host-target");
+    const nameInput = byId("ssh-host-name");
+    if (!block || !container) return;
+    if (!sshAliases.length) {
+      block.hidden = true;
+      container.replaceChildren();
+      return;
+    }
+    block.hidden = false;
+    const currentTarget = (targetInput?.value || "").trim();
+    container.replaceChildren();
+    for (const alias of sshAliases) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "ssh-alias-chip";
+      chip.dataset.sshAlias = alias;
+      chip.textContent = alias;
+      chip.setAttribute("aria-pressed", String(currentTarget === alias));
+      chip.disabled = sshBusy;
+      chip.addEventListener("click", () => {
+        if (targetInput) targetInput.value = alias;
+        if (nameInput) {
+          const curName = nameInput.value.trim();
+          if (!curName || curName === sshDialogAutoFilledName) {
+            nameInput.value = alias;
+            sshDialogAutoFilledName = alias;
+          }
+        }
+        setSshDialogError("");
+        renderSshAliasChips();
+        targetInput?.focus({ preventScroll: true });
+      });
+      container.append(chip);
+    }
+  }
+  function setSshDialogBusy(busyState) {
+    const form = byId("ssh-host-form");
+    const submitBtn = byId("ssh-host-submit");
+    const cancelBtn = byId("ssh-host-cancel");
+    const closeBtn = byId("ssh-host-close");
+    if (form) {
+      for (const el of form.querySelectorAll("input, button")) {
+        if (el === cancelBtn || el === closeBtn) continue;
+        el.disabled = busyState;
+      }
+    }
+    if (cancelBtn) cancelBtn.disabled = busyState;
+    if (closeBtn) closeBtn.disabled = busyState;
+    if (submitBtn) {
+      submitBtn.disabled = busyState;
+      submitBtn.textContent = busyState ? "正在建立 SSH 隧道…" : "连接并保存";
+    }
+  }
+  function openSshHostDialog() {
+    const dialog = byId("ssh-host-dialog");
+    if (!dialog) return;
+    sshDialogEditingId = null;
+    sshDialogAutoFilledName = "";
+    const form = byId("ssh-host-form");
+    form?.reset();
+    const adv = byId("ssh-host-advanced");
+    if (adv) adv.open = false;
+    setSshDialogError("");
+    setSshDialogBusy(false);
+    renderSshAliasChips();
+    if (!dialog.open) dialog.showModal();
+    void refreshSshHosts().then(() => {
+      if (dialog.open) renderSshAliasChips();
+    });
+    const targetInput = byId("ssh-host-target");
+    requestAnimationFrame(() => {
+      targetInput?.focus({ preventScroll: true });
+    });
+  }
+  async function connectSshHost(id, opts = {}) {
+    if (sshBusy) return false;
+    sshBusy = true;
+    sshSwitchError = null;
+    closeSshHostMenu();
+    renderSshHostUi();
+    try {
+      const res = await invoke("ssh_host_connect", { id });
+      sshSwitchError = null;
+      activeSshHost = {
+        host_id: res.host_id,
+        name: res.name,
+        ssh_target: res.ssh_target,
+        origin: res.origin,
+        token: res.token,
+        remote_port: res.remote_port,
+        local_port: res.local_port,
+        disconnected: false,
+        error: ""
+      };
+      clearGuestLoadTimer();
+      guestReady = false;
+      guestOrigin = "";
+      guest?.removeAttribute("src");
+      resetHostNodeCaches();
+      navigation.setTerminalBadge?.({ count: 0, unread: false });
+      const targetPage = SSH_GUEST_PAGES.has(page) ? page : "terminal";
+      page = targetPage;
+      verified = true;
+      ready = true;
+      running = true;
+      busy = false;
+      stopping = false;
+      starting = false;
+      startFailed = false;
+      bootFailed = false;
+      runtimeHealth = {
+        vm_running: true,
+        node_running: true,
+        target_mode: "ssh_host",
+        ssh_host_name: res.name,
+        ssh_target: res.ssh_target
+      };
+      if (status) status.textContent = "";
+      savePage();
+      beginDocking("stage", "连接 " + res.name);
+      render();
+      loadGuest(buildSshGuestUrl(activeSshHost), page, false, true);
+      startSshHealthPoll();
+      void refreshSshHosts();
+      return true;
+    } catch (error) {
+      const msg = String(error || "无法建立 SSH 隧道");
+      if (opts.fromDialog) {
+        throw new Error(msg);
+      }
+      if (activeSshHost && activeSshHost.host_id === id) {
+        activeSshHost = {
+          ...activeSshHost,
+          disconnected: true,
+          error: msg
+        };
+      } else {
+        const targetHost = sshHosts.find((h) => h.id === id);
+        sshSwitchError = {
+          hostId: id,
+          hostName: targetHost?.name || targetHost?.ssh_target || "目标主机",
+          message: msg
+        };
+      }
+      renderSshHostUi();
+      return false;
+    } finally {
+      sshBusy = false;
+      renderSshHostUi();
+    }
+  }
+  async function switchToLocalHost() {
+    if (sshBusy) return;
+    sshSwitchError = null;
+    closeSshHostMenu();
+    stopSshHealthPoll();
+    if (!activeSshHost) {
+      renderSshHostUi();
+      return;
+    }
+    sshBusy = true;
+    renderSshHostUi();
+    try {
+      try {
+        const list = await invoke("ssh_host_disconnect");
+        sshHosts = Array.isArray(list?.hosts) ? list.hosts : sshHosts;
+        sshAliases = Array.isArray(list?.ssh_aliases) ? list.ssh_aliases : sshAliases;
+      } catch {
+      }
+      activeSshHost = null;
+      clearGuestLoadTimer();
+      guestReady = false;
+      guestOrigin = "";
+      guest?.removeAttribute("src");
+      resetHostNodeCaches();
+      navigation.setTerminalBadge?.({ count: 0, unread: false });
+      if (targetMode === "local_host") {
+        try {
+          const started = await invoke("host_start_local");
+          targetInfo = started;
+          syncTargetUi(started);
+          verified = true;
+          ready = true;
+          running = true;
+          bootFailed = false;
+          runtimeHealth = { vm_running: true, node_running: true };
+          render();
+          if (usesGuest(page)) {
+            beginDocking("stage", "切回本机");
+            loadGuest(buildTargetGuestUrl(started), page, false, false);
+          } else {
+            syncHostCatRelayPanel(true);
+            syncHostWorkspaceConfigPanel(true);
+          }
+        } catch (error) {
+          running = false;
+          bootFailed = true;
+          if (status) status.textContent = String(error);
+          render();
+        }
+      } else if (targetMode === "remote_vps") {
+        const view = await invoke("host_target_get").catch(() => targetInfo);
+        if (view) {
+          targetInfo = view;
+          syncTargetUi(view);
+        }
+        running = Boolean(targetInfo?.active_url) && targetInfo?.healthy !== false;
+        bootFailed = !running;
+        render();
+        if (usesGuest(page) && targetInfo?.active_url) {
+          beginDocking("stage", "连接远程节点");
+          loadGuest(buildTargetGuestUrl(targetInfo), page, false, false);
+        } else {
+          syncHostCatRelayPanel(true);
+          syncHostWorkspaceConfigPanel(true);
+        }
+      } else {
+        render();
+        if (usesGuest(page)) {
+          void openPage(page);
+        }
+      }
+    } finally {
+      sshBusy = false;
+      renderSshHostUi();
+    }
+  }
+  async function deleteSshHost(id) {
+    if (sshBusy) return;
+    const wasActive = activeSshHost?.host_id === id;
+    if (sshSwitchError?.hostId === id) {
+      sshSwitchError = null;
+    }
+    sshBusy = true;
+    renderSshHostUi();
+    if (sshMenuOpen) renderSshHostMenu();
+    let shouldSwitchLocal = false;
+    try {
+      const list = await invoke("ssh_host_delete", { id });
+      sshHosts = Array.isArray(list?.hosts) ? list.hosts : [];
+      sshAliases = Array.isArray(list?.ssh_aliases) ? list.ssh_aliases : sshAliases;
+      if (wasActive) {
+        closeSshHostMenu();
+        shouldSwitchLocal = true;
+      }
+    } catch (error) {
+      const targetHost = sshHosts.find((h) => h.id === id);
+      sshSwitchError = {
+        hostId: id,
+        hostName: targetHost?.name || targetHost?.ssh_target || "目标主机",
+        message: "删除失败：" + String(error)
+      };
+    } finally {
+      sshBusy = false;
+      renderSshHostUi();
+      if (sshMenuOpen) renderSshHostMenu();
+    }
+    if (shouldSwitchLocal) {
+      await switchToLocalHost();
+    }
+  }
+  byId("sidebar-host-switcher")?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    if (sshMenuOpen) closeSshHostMenu();
+    else openSshHostMenu();
+  });
+  document.addEventListener("click", (event) => {
+    if (!sshMenuOpen) return;
+    const wrap = byId("sidebar-host-switcher-wrap");
+    const target = event.target;
+    if (wrap && target instanceof Node && wrap.contains(target)) return;
+    closeSshHostMenu();
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (event.key === "Escape" && sshMenuOpen) {
+      event.preventDefault();
+      closeSshHostMenu(true);
+      return;
+    }
+    if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "p") {
+      if (!guestReady || !running || stopping) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!usesGuest(page)) {
+        void openPage("terminal", false).then(() => {
+          focusGuestFrame(() => {
+            sendToGuest({ type: "shortcut-jump-palette" });
+          });
+        });
+      } else {
+        focusGuestFrame(() => {
+          sendToGuest({ type: "shortcut-jump-palette" });
+        });
+      }
+    }
+  });
+  window.addEventListener("blur", () => {
+    if (sshMenuOpen) closeSshHostMenu(false);
+  });
+  byId("ssh-reconnect-retry")?.addEventListener("click", () => {
+    if (activeSshHost && activeSshHost.disconnected) {
+      void connectSshHost(activeSshHost.host_id);
+    } else if (sshSwitchError) {
+      void connectSshHost(sshSwitchError.hostId);
+    }
+  });
+  byId("ssh-reconnect-local")?.addEventListener("click", () => {
+    if (activeSshHost && activeSshHost.disconnected) {
+      void switchToLocalHost();
+    } else if (sshSwitchError) {
+      sshSwitchError = null;
+      renderSshHostUi();
+    }
+  });
+  byId("ssh-host-dialog")?.addEventListener("cancel", (event) => {
+    if (sshBusy) event.preventDefault();
+  });
+  byId("ssh-host-dialog")?.addEventListener("close", () => {
+    sshDialogEditingId = null;
+    sshDialogAutoFilledName = "";
+    setSshDialogError("");
+    setSshDialogBusy(false);
+  });
+  byId("ssh-host-target")?.addEventListener("input", () => {
+    setSshDialogError("");
+    renderSshAliasChips();
+  });
+  byId("ssh-host-form")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (sshBusy) return;
+    const nameInput = byId("ssh-host-name");
+    const targetInput = byId("ssh-host-target");
+    const portInput = byId("ssh-host-port");
+    const remotePortInput = byId("ssh-host-remote-port");
+    const tokenInput = byId("ssh-host-token");
+    const sshTarget = (targetInput?.value || "").trim();
+    if (!sshTarget) {
+      setSshDialogError("请输入 SSH 主机（例如 macmini 或 user@192.168.1.10）");
+      targetInput?.focus();
+      return;
+    }
+    if (sshTarget.startsWith("-") || /\s/.test(sshTarget)) {
+      setSshDialogError("SSH 主机不能以 - 开头或包含空格");
+      targetInput?.focus();
+      return;
+    }
+    const parseOptionalPort = (el, label) => {
+      const raw = (el?.value || "").trim();
+      if (!raw) return null;
+      const parsed = Number.parseInt(raw, 10);
+      if (!Number.isInteger(parsed) || String(parsed) !== raw || parsed < 1 || parsed > 65535) {
+        throw new Error(`${label}必须为 1 到 65535 之间的整数`);
+      }
+      return parsed;
+    };
+    let sshPort = null;
+    let remotePort = null;
+    try {
+      sshPort = parseOptionalPort(portInput, "SSH 端口");
+      remotePort = parseOptionalPort(remotePortInput, "远端 ModelCat 端口");
+    } catch (validationError) {
+      setSshDialogError(validationError instanceof Error ? validationError.message : String(validationError));
+      return;
+    }
+    const name = (nameInput?.value || "").trim() || sshTarget;
+    const remoteToken = (tokenInput?.value || "").trim() || null;
+    setSshDialogError("");
+    setSshDialogBusy(true);
+    try {
+      const payload = {
+        id: sshDialogEditingId,
+        name,
+        ssh_target: sshTarget,
+        ssh_port: sshPort,
+        remote_port: remotePort,
+        remote_token: remoteToken,
+        clear_token: false
+      };
+      const saved = await invoke("ssh_host_save", { host: payload });
+      sshDialogEditingId = saved.id;
+      applySshHostsList(saved);
+      await connectSshHost(saved.id, { fromDialog: true });
+      const dialog = byId("ssh-host-dialog");
+      sshDialogEditingId = null;
+      if (dialog?.open) dialog.close();
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      setSshDialogError(msg);
+    } finally {
+      setSshDialogBusy(false);
+    }
+  });
   var tauriApi = window.__TAURI__;
   if (tauriApi?.core?.invoke) {
     void updateAppearance();
+    void refreshSshHosts();
     const tauriEvent = tauriApi.event;
     const listeners = tauriEvent ? Promise.all([
       tauriEvent.listen("tauri://blur", skipWorkspaceArrival),

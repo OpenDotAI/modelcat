@@ -3151,7 +3151,6 @@ declare const inDesktop: boolean | undefined;
         rows.push(['剩余额度', quotaSummary]);
       }
     }
-    if (meta.expires_at) rows.push(['令牌过期', formatTimestamp(meta.expires_at)]);
     agyMetaBox.replaceChildren(
       ...rows.map(([k, v]) => {
         const div = document.createElement('div');
@@ -3173,7 +3172,6 @@ declare const inDesktop: boolean | undefined;
     const rows: Array<[string, string]> = [];
     if (meta.email) rows.push(['Claude 账号', meta.email]);
     if (meta.org_id) rows.push(['组织 ID', meta.org_id]);
-    if (meta.expires_at) rows.push(['令牌过期', formatTimestamp(meta.expires_at)]);
     claudeMetaBox.replaceChildren(
       ...rows.map(([k, v]) => {
         const div = document.createElement('div');

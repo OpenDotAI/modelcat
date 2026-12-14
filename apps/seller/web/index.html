@@ -41,7 +41,7 @@
     });
 })();
 </script>
-<link rel="stylesheet" href="workspace.css?v=ux42">
+<link rel="stylesheet" href="workspace.css?v=ux48">
 <link rel="stylesheet" href="vendor/xterm/xterm.css?v=1">
 <link rel="icon" href="modelcat.svg" type="image/svg+xml">
 <script>
@@ -59,7 +59,7 @@ window.modelcatApiUrl = (path) => {
 <body class="workspace">
 <div id="standalone-docking" class="docking-overlay" data-docking="idle" data-docking-scope="window" aria-label="正在启动工作区" hidden></div>
 <aside class="sidebar" data-shell="guest"></aside>
-<script src="navigation.js?v=ux8"></script>
+<script src="navigation.js?v=ux10"></script>
 <main class="workspace-main">
 <header class="page-heading">
     <h1 id="page-title" tabindex="-1">概览</h1>
@@ -1150,30 +1150,12 @@ window.modelcatApiUrl = (path) => {
             <div class="launcher-cta-primary-group">
                 <button type="button" class="primary launcher-launch-btn" id="launcher-launch-btn" data-icon="play" disabled>启动 Antigravity</button>
                 <button type="button" class="quiet-button launcher-copy-btn" id="launcher-copy-btn" data-icon="copy" disabled>复制命令</button>
+                <span id="launcher-action-hint" class="launcher-action-hint" hidden></span>
                 <span id="launcher-status" class="launcher-status" role="status"></span>
             </div>
         </div>
 
         <div class="launcher-footer">
-            <div id="launcher-readiness" class="launcher-readiness" aria-label="启动就绪检查" hidden>
-                <button type="button" class="readiness-node" id="readiness-account" data-state="todo">
-                    <span class="readiness-dot" aria-hidden="true"></span>
-                    <span class="readiness-label">模型来源</span>
-                    <span class="readiness-value" id="readiness-account-value">检查中</span>
-                </button>
-                <span class="readiness-connector" id="readiness-conn-1" aria-hidden="true"></span>
-                <button type="button" class="readiness-node" id="readiness-dir" data-state="todo">
-                    <span class="readiness-dot" aria-hidden="true"></span>
-                    <span class="readiness-label">项目目录</span>
-                    <span class="readiness-value" id="readiness-dir-value">选择目录</span>
-                </button>
-                <span class="readiness-connector" id="readiness-conn-2" aria-hidden="true"></span>
-                <button type="button" class="readiness-node" id="readiness-terminal" data-state="todo">
-                    <span class="readiness-dot" aria-hidden="true"></span>
-                    <span class="readiness-label">终端</span>
-                    <span class="readiness-value" id="readiness-terminal-value">检测中</span>
-                </button>
-            </div>
             <p id="launcher-readiness-error" class="launcher-readiness-error" role="alert" hidden></p>
 
             <div id="launcher-cmd-strip" class="launcher-cmd-strip" hidden>
@@ -1197,32 +1179,162 @@ window.modelcatApiUrl = (path) => {
     <header id="term-tabbar" class="term-tabbar" hidden>
         <div id="term-tab-list" class="term-tab-list" role="tablist" aria-label="终端会话标签"></div>
         <div class="term-tabbar-actions">
+            <button type="button" id="term-zoom-restore" class="quiet-button term-zoom-restore-btn" hidden title="还原分屏布局 (⌘⇧↩)">还原分屏</button>
+            <button type="button" id="term-jump-btn" class="quiet-button icon-button term-new-btn term-jump-btn" data-icon="search" title="快速跳转窗格 (⌘P)" aria-label="快速跳转窗格 (⌘P)" aria-haspopup="dialog" aria-expanded="false" aria-controls="term-jump-palette"></button>
+            <div class="term-layout-switcher" id="term-layout-switcher">
+                <button type="button" id="term-layout-btn" class="quiet-button icon-button term-layout-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="term-layout-menu" title="分屏布局" aria-label="分屏布局"></button>
+                <div id="term-layout-menu" class="term-layout-menu" role="menu" aria-label="分屏布局" hidden></div>
+            </div>
+            <button type="button" id="term-files-btn" class="quiet-button icon-button term-files-btn" data-icon="folder" title="文件与图片预览" aria-label="文件与图片预览" aria-pressed="false" aria-controls="term-preview-drawer"></button>
+            <button type="button" id="term-quick-launch-btn" class="quiet-button icon-button term-new-btn term-quick-launch-btn" data-icon="play" title="启动 AI 工具" aria-label="启动 AI 工具"></button>
             <button type="button" id="term-new-shell" class="quiet-button icon-button term-new-btn" data-icon="plus" title="新建 Shell 会话" aria-label="新建 Shell 会话"></button>
         </div>
     </header>
     <p id="term-status-banner" class="term-status-banner" role="status" hidden></p>
     <div id="term-infobar" class="term-infobar" hidden>
         <div class="term-info-meta">
+            <span id="term-info-state-pill" class="term-state-pill" hidden></span>
             <code id="term-info-cwd" class="term-info-cwd">—</code>
             <span id="term-info-proxy-badge" class="term-info-pill term-info-proxy" data-mode="direct" title="仅 AI 走 ModelCat 网关">终端直连</span>
         </div>
         <div class="term-info-actions">
             <button type="button" id="term-action-restart" class="quiet-button" data-icon="restart">重启</button>
             <button type="button" id="term-action-clear" class="quiet-button">清屏</button>
-            <button type="button" id="term-action-close" class="quiet-button term-action-close">关闭</button>
+            <button type="button" id="term-action-close" class="quiet-button term-action-close" title="关闭当前会话 (⌘W)">关闭</button>
         </div>
     </div>
     <div id="term-empty" class="term-empty">
         <div class="term-empty-icon" data-icon="terminal" aria-hidden="true"></div>
         <h3>暂无终端会话</h3>
-        <p class="muted">从启动器打开开发工具，或新建终端。</p>
+        <p class="muted">直接启动 AI 开发工具，或新建终端。</p>
         <div class="controls">
-            <button type="button" id="term-empty-open-launcher" class="primary" data-icon="play">前往启动器</button>
+            <button type="button" id="term-empty-open-launcher" class="primary" data-icon="play">启动工具</button>
             <button type="button" id="term-empty-new-shell" class="quiet-button" data-icon="plus">新建终端</button>
         </div>
     </div>
-    <div id="term-stage" class="term-stage" hidden></div>
+    <div id="term-workspace-body" class="term-workspace-body" hidden>
+        <div id="term-stage" class="term-stage" hidden></div>
+        <div id="term-preview-resizer" class="term-preview-resizer" role="separator" aria-orientation="vertical" aria-label="调整预览侧栏宽度" tabindex="0" hidden></div>
+        <aside id="term-preview-drawer" class="term-preview-drawer" aria-label="文件与图片预览" hidden>
+            <div id="term-preview-browser" class="term-preview-view">
+                <header class="term-preview-head">
+                    <div class="term-preview-head-nav">
+                        <button type="button" id="term-preview-up" class="quiet-button icon-button term-preview-icon-btn" data-icon="up" title="上级目录" aria-label="上级目录"></button>
+                        <button type="button" id="term-preview-home" class="quiet-button icon-button term-preview-icon-btn" data-icon="folder" title="回到会话目录" aria-label="回到会话目录"></button>
+                        <button type="button" id="term-preview-refresh" class="quiet-button icon-button term-preview-icon-btn" data-icon="refresh" title="刷新目录" aria-label="刷新目录"></button>
+                    </div>
+                    <code id="term-preview-dir" class="term-preview-dir" title="">—</code>
+                    <button type="button" id="term-preview-close" class="quiet-button icon-button term-preview-close-btn" title="关闭预览面板" aria-label="关闭预览面板">×</button>
+                </header>
+                <div class="term-preview-filterbar">
+                    <div class="term-preview-filter-pills" role="group" aria-label="文件类型筛选">
+                        <button type="button" id="term-preview-filter-all" class="term-preview-pill" data-filter="all" aria-pressed="true">全部</button>
+                        <button type="button" id="term-preview-filter-images" class="term-preview-pill" data-filter="images" aria-pressed="false">仅图片</button>
+                    </div>
+                    <input type="search" id="term-preview-search" class="term-preview-search" placeholder="筛选文件名…" aria-label="筛选文件名" autocomplete="off" spellcheck="false">
+                </div>
+                <div id="term-preview-list" class="term-preview-list" role="list" aria-label="目录文件列表"></div>
+            </div>
+            <div id="term-preview-detail" class="term-preview-view" hidden>
+                <header class="term-preview-head term-preview-detail-head">
+                    <button type="button" id="term-preview-back" class="quiet-button term-preview-back-btn" title="返回文件列表">← 列表</button>
+                    <span id="term-preview-filename" class="term-preview-filename" title=""></span>
+                    <div class="term-preview-detail-actions">
+                        <button type="button" id="term-preview-insert" class="quiet-button term-preview-action-btn" title="将路径插入当前终端">插入路径</button>
+                        <button type="button" id="term-preview-copy" class="quiet-button term-preview-action-btn" title="复制完整路径">复制路径</button>
+                        <button type="button" id="term-preview-detail-close" class="quiet-button icon-button term-preview-close-btn" title="关闭预览面板" aria-label="关闭预览面板">×</button>
+                    </div>
+                </header>
+                <div id="term-preview-subbar" class="term-preview-subbar" hidden>
+                    <span id="term-preview-meta" class="term-preview-meta"></span>
+                    <div id="term-preview-mode-actions" class="term-preview-mode-actions"></div>
+                </div>
+                <div id="term-preview-content" class="term-preview-content"></div>
+            </div>
+        </aside>
+    </div>
+    <div id="term-quick-launch" class="term-quick-launch" role="dialog" aria-modal="true" aria-labelledby="term-ql-title" hidden>
+        <div class="term-ql-backdrop" data-ql-dismiss="true"></div>
+        <div class="term-ql-card" role="document">
+            <header class="term-ql-head">
+                <h3 id="term-ql-title" class="term-ql-title">启动工具</h3>
+                <button type="button" id="term-ql-close" class="quiet-button icon-button term-ql-close" aria-label="关闭" title="关闭 (Esc)">×</button>
+            </header>
+            <div class="term-ql-body">
+                <div class="term-ql-field">
+                    <div class="segments term-ql-tools" id="term-ql-tools" role="group" aria-label="选择开发工具">
+                        <button type="button" data-ql-tool="agy" aria-pressed="true">Antigravity</button>
+                        <button type="button" data-ql-tool="codex" aria-pressed="false">Codex</button>
+                        <button type="button" data-ql-tool="claude" aria-pressed="false">Claude Code</button>
+                    </div>
+                </div>
+                <div class="term-ql-field">
+                    <label for="term-ql-dir" class="term-ql-label" data-icon="folder">项目目录</label>
+                    <div class="term-ql-dir-row">
+                        <input id="term-ql-dir" type="text" placeholder="/Users/you/workspace/my-project" autocomplete="off" autocapitalize="none" spellcheck="false">
+                        <button type="button" id="term-ql-choose-dir" class="term-ql-dir-btn" data-icon="folder">选择目录</button>
+                    </div>
+                    <div id="term-ql-recent-dirs" class="recent-chips term-ql-recent-dirs" hidden></div>
+                </div>
+                <div class="term-ql-field">
+                    <label for="term-ql-model-trigger" id="term-ql-model-label" class="term-ql-label" data-icon="models">模型</label>
+                    <div class="launcher-model-picker term-ql-model-picker" id="term-ql-model-picker">
+                        <button id="term-ql-model-trigger" class="launcher-model-trigger term-ql-model-trigger" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="term-ql-model-panel">
+                            <span class="launcher-model-trigger-name" id="term-ql-model-name" data-auto="true">自动（使用 Antigravity 默认模型）</span>
+                            <span class="launcher-model-trigger-source" id="term-ql-model-source" hidden></span>
+                            <span class="launcher-model-trigger-chevron" aria-hidden="true"></span>
+                        </button>
+                        <div id="term-ql-model-panel" class="launcher-model-panel term-ql-model-panel" role="dialog" aria-label="选择启动模型" hidden>
+                            <div class="launcher-model-search-wrap">
+                                <input id="term-ql-model-search" type="search" placeholder="搜索模型或来源…" aria-label="搜索模型或来源" aria-controls="term-ql-model-results" autocomplete="off" spellcheck="false">
+                            </div>
+                            <div id="term-ql-model-results" class="launcher-model-results" role="listbox" aria-label="可选模型列表"></div>
+                        </div>
+                    </div>
+                </div>
+                <div id="term-ql-cli-missing" class="launcher-empty-callout term-ql-cli-missing" role="status" hidden>
+                    <span id="term-ql-cli-missing-text" class="launcher-cli-missing-text"></span>
+                    <button type="button" id="term-ql-cli-install-btn" class="quiet-button" data-icon="copy" hidden>复制安装命令</button>
+                </div>
+                <p id="term-ql-error" class="term-ql-error" role="alert" hidden></p>
+            </div>
+            <footer class="term-ql-foot">
+                <div class="term-ql-foot-left">
+                    <label id="term-ql-proxy-box" class="launcher-proxy-inline term-ql-proxy" for="term-ql-proxy" title="让终端中的 AI 工具使用固定出口。" hidden>
+                        <output id="term-ql-proxy-badge" class="launcher-proxy-pill" data-state="idle" hidden></output>
+                        <span class="launcher-proxy-label">走固定出口</span>
+                        <input id="term-ql-proxy" type="checkbox" switch role="switch" aria-label="终端走固定出口代理">
+                    </label>
+                    <button type="button" id="term-ql-open-launcher" class="quiet-button term-ql-full-link" title="前往完整启动器（外部终端 / 复制命令）">完整启动器 ›</button>
+                </div>
+                <div class="term-ql-foot-right">
+                    <button type="button" id="term-ql-cancel" class="quiet-button">取消</button>
+                    <button type="button" id="term-ql-submit" class="primary" data-icon="play" disabled>启动 Antigravity</button>
+                </div>
+            </footer>
+        </div>
+    </div>
 </section>
+
+<div id="term-jump-palette" class="term-jump-palette" role="dialog" aria-modal="true" aria-label="快速跳转终端窗格" hidden>
+    <div class="term-jp-backdrop" data-jp-dismiss="true"></div>
+    <div class="term-jp-card" role="document">
+        <div class="term-jp-search-row">
+            <span class="term-jp-search-icon" data-icon="search" aria-hidden="true"></span>
+            <input id="term-jp-input" class="term-jp-input" type="search" placeholder="搜索会话、目录、工具或输出…" aria-label="搜索会话、目录、工具或输出" aria-controls="term-jp-list" autocomplete="off" autocapitalize="none" spellcheck="false">
+            <kbd class="term-jp-kbd">ESC</kbd>
+        </div>
+        <div class="term-jp-filters" id="term-jp-filters" role="group" aria-label="按会话状态筛选">
+            <button type="button" class="term-jp-filter" data-jp-filter="all" aria-pressed="true"><span>全部</span><span class="term-jp-filter-count" data-jp-count="all">0</span></button>
+            <button type="button" class="term-jp-filter" data-jp-filter="blocked" aria-pressed="false"><span>待确认</span><span class="term-jp-filter-count" data-jp-count="blocked">0</span></button>
+            <button type="button" class="term-jp-filter" data-jp-filter="done" aria-pressed="false"><span>已完成</span><span class="term-jp-filter-count" data-jp-count="done">0</span></button>
+            <button type="button" class="term-jp-filter" data-jp-filter="working" aria-pressed="false"><span>运行中</span><span class="term-jp-filter-count" data-jp-count="working">0</span></button>
+        </div>
+        <div id="term-jp-list" class="term-jp-list" role="listbox" aria-label="终端会话与快捷操作"></div>
+    </div>
+</div>
+
+<div id="term-attention-toast" class="term-attention-toast" role="status" aria-live="polite" hidden></div>
 
 <!-- Original Handcrafted Interactive Model Trial Drawer (Cat Stride + Animated Route + Metrics + Streaming) -->
 <dialog id="model-trial-drawer" class="app-drawer connection-wizard" aria-labelledby="model-trial-title">
@@ -1402,15 +1514,47 @@ window.modelcatApiUrl = (path) => {
     <p id="detail-feedback" role="status"></p>
 </dialog>
 
+<dialog id="remote-dir-picker" class="task-dialog remote-dir-picker" aria-labelledby="remote-dir-picker-title">
+    <header>
+        <div>
+            <h2 id="remote-dir-picker-title">选择远端目录</h2>
+            <small class="field-hint">浏览远端主机文件夹，点击进入下级目录。</small>
+        </div>
+        <button type="button" id="remote-dir-close" class="quiet-button host-config-close-btn" aria-label="关闭" title="关闭">×</button>
+    </header>
+    <div class="remote-dir-body">
+        <div class="remote-dir-nav">
+            <button type="button" id="remote-dir-up" class="quiet-button remote-dir-up-btn" disabled>上级</button>
+            <code id="remote-dir-current" class="remote-dir-path" title="">—</code>
+        </div>
+        <div class="remote-dir-controls">
+            <div id="remote-dir-shortcuts" class="remote-dir-shortcuts" role="group" aria-label="快捷位置">
+                <button type="button" id="remote-dir-home-chip" class="remote-dir-chip" data-dir="">主目录</button>
+                <button type="button" id="remote-dir-volumes-chip" class="remote-dir-chip" data-dir="/Volumes" hidden>/Volumes</button>
+            </div>
+            <input id="remote-dir-filter" class="remote-dir-filter" type="search" placeholder="筛选当前目录…" aria-label="筛选当前目录" autocomplete="off" spellcheck="false">
+        </div>
+        <p id="remote-dir-error" class="remote-dir-error" role="alert" hidden></p>
+        <div id="remote-dir-list" class="remote-dir-list" role="listbox" aria-label="远端目录列表"></div>
+    </div>
+    <footer class="remote-dir-footer">
+        <span id="remote-dir-count" class="remote-dir-count"></span>
+        <div class="remote-dir-footer-actions">
+            <button type="button" id="remote-dir-cancel" class="quiet-button">取消</button>
+            <button type="button" id="remote-dir-confirm" class="primary" disabled>选择此目录</button>
+        </div>
+    </footer>
+</dialog>
+
 <script src="drawer.js?v=ux3"></script>
 <script src="request-history.js?v=ux9"></script>
-<script src="visuals.js?v=ux9"></script>
+<script src="visuals.js?v=ux10"></script>
 <script src="connections.js?v=ux25"></script>
-<script src="launcher.js?v=ux17"></script>
+<script src="launcher.js?v=ux20"></script>
 <script src="vendor/xterm/xterm.js?v=1"></script>
 <script src="vendor/xterm/addon-fit.js?v=1"></script>
 <script src="vendor/xterm/addon-web-links.js?v=1"></script>
-<script src="terminal.js?v=ux5"></script>
+<script src="terminal.js?v=ux10"></script>
 <script>
 const $ = s => document.querySelector(s);
 let token = sessionStorage.getItem('node-token') || '';
@@ -1426,6 +1570,17 @@ updateInternetStatus();
 const pageParams = new URLSearchParams(location.search);
 const inDesktop = pageParams.get('desktop') === '1';
 const embedded = inDesktop && pageParams.get('embedded') === '1' && parent !== window;
+if (embedded) {
+    document.addEventListener('pointerdown', () => {
+        try { parent.postMessage({ type: 'guest-pointerdown' }, '*'); } catch {}
+    }, true);
+    document.addEventListener('keydown', event => {
+        if (event.key === 'Escape') {
+            try { parent.postMessage({ type: 'guest-escape' }, '*'); } catch {}
+        }
+    }, true);
+}
+const isSshHost = pageParams.get('ssh') === '1';
 let reportedReady = false;
 let workspaceRouteHidden = false;
 let hostWindowHidden = false;
@@ -1501,8 +1656,9 @@ function clearStopCoreArm() {
 }
 function updateStopCoreLink() {
     if (!stopCoreLink || !embedded) return;
+    const isSsh = isSshTarget();
     const isRemote = runtimeHealth?.target_mode === 'remote_vps';
-    const label = isRemote ? '切换连接目标' : stopCoreArmed ? '再次点击确认停止' : '停止工作区';
+    const label = isSsh ? '断开 SSH 连接' : isRemote ? '切换连接目标' : stopCoreArmed ? '再次点击确认停止' : '停止工作区';
     stopCoreLink.title = label;
     stopCoreLink.setAttribute('aria-label', label);
     stopCoreLink.dataset.armed = stopCoreArmed ? 'true' : 'false';
@@ -1520,6 +1676,11 @@ if (stopCoreLink) {
     const handleCoreStop = async event => {
         event.preventDefault();
         if (embedded) {
+            if (isSshTarget()) {
+                clearStopCoreArm();
+                parent.postMessage({ type: 'host', action: 'ssh-disconnect' }, '*');
+                return;
+            }
             if (runtimeHealth?.target_mode === 'remote_vps') {
                 clearStopCoreArm();
                 parent.postMessage({ type: 'host', action: 'settings', section: 'runtime' }, '*');
@@ -1566,7 +1727,12 @@ if (stopCoreLink) {
     });
 }
 
+function isSshTarget() {
+    return isSshHost || runtimeHealth?.target_mode === 'ssh_host';
+}
+
 function isRemoteTarget() {
+    if (isSshTarget()) return false;
     if (runtimeHealth?.target_mode === 'remote_vps' || runtimeHealth?.target_mode === 'legacy_vm') return true;
     if (nodeSnapshot?.vm_workspace === true) return true;
     const host = location.hostname;
@@ -1576,20 +1742,26 @@ function isRemoteTarget() {
 
 function syncRemoteTargetCopy() {
     const remote = isRemoteTarget();
+    const ssh = isSshTarget();
     const tokenInput = $('#token');
     if (tokenInput) {
-        tokenInput.placeholder = remote ? '节点管理密钥' : '本地管理密钥';
+        tokenInput.placeholder = (remote || ssh) ? '节点管理密钥' : '本地管理密钥';
     }
     const topologyTitle = $('#topology-title');
     if (topologyTitle) {
-        topologyTitle.textContent = remote ? '远程工作区' : '本机工作区';
+        const sshName = typeof runtimeHealth?.ssh_host_name === 'string' ? runtimeHealth.ssh_host_name.trim() : '';
+        topologyTitle.textContent = ssh
+            ? (sshName ? `${sshName}（SSH）` : 'SSH 远端工作区')
+            : remote
+                ? '远程工作区'
+                : '本机工作区';
     }
     const toggle = $('#token-toggle');
     if (toggle && tokenInput) {
         const visible = tokenInput.type === 'text' && tokenInput.value.length > 0;
         const label = visible
-            ? (remote ? '隐藏节点管理密钥' : '隐藏本地管理密钥')
-            : (remote ? '显示节点管理密钥' : '显示本地管理密钥');
+            ? ((remote || ssh) ? '隐藏节点管理密钥' : '隐藏本地管理密钥')
+            : ((remote || ssh) ? '显示节点管理密钥' : '显示本地管理密钥');
         toggle.title = label;
         toggle.setAttribute('aria-label', label);
     }
@@ -1650,11 +1822,19 @@ window.modelcatFormatApiError = formatFriendlyApiError;
 
 async function apiRequest(method, path, body, signal, readResponse) {
     const hasBody = body !== undefined && body !== null && method !== 'GET' && method !== 'HEAD';
+    const isBinaryBody = hasBody && (
+        body instanceof Blob
+        || body instanceof ArrayBuffer
+        || ArrayBuffer.isView(body)
+    );
+    const contentType = isBinaryBody
+        ? ((body instanceof Blob && body.type) ? body.type : 'application/octet-stream')
+        : 'application/json';
     const r = await fetch(window.modelcatApiUrl(path), {
         signal,
         method,
-        headers: { Authorization: 'Bearer ' + token, ...(hasBody ? { 'Content-Type': 'application/json' } : {}) },
-        body: hasBody ? JSON.stringify(body) : undefined,
+        headers: { Authorization: 'Bearer ' + token, ...(hasBody ? { 'Content-Type': contentType } : {}) },
+        body: hasBody ? (isBinaryBody ? body : JSON.stringify(body)) : undefined,
     });
     if (r.status === 401 && path === '/api/status') {
         maskLocalKey();
@@ -1812,7 +1992,7 @@ let lastOverviewCatSyncAt = 0;
 
 window.addEventListener('modelcat-runtime', event => {
     runtimeHealth = event.detail;
-    window.modelcatLauncher?.setHostMode?.(runtimeHealth?.target_mode || '');
+    window.modelcatLauncher?.setHostMode?.(runtimeHealth?.target_mode || (isSshHost ? 'ssh_host' : ''));
     window.modelcatTerminal?.setRemoteMode?.(isRemoteTarget());
     syncRemoteTargetCopy();
     updateStopCoreLink();
@@ -1989,6 +2169,29 @@ function renderWorkspaceRuntime() {
         }
     }
 
+    const relayConnCount = (s?.connections || []).filter(c => c?.enabled !== false && c?.network_policy?.mode === 'cat_relay').length;
+    let egressState = 'idle';
+    let egressRegion = '';
+    if (catRelaySettingsState?.ready) {
+        const ep = catEgressProfile;
+        if (!ep) {
+            egressState = 'pending';
+        } else if (ep.mode === 'anytls') {
+            egressState = ep.singbox_ready === false ? 'pending' : 'online';
+            egressRegion = String(ep.region || '').trim().toUpperCase();
+        } else if (ep.mode === 'wss_relay' || ep.mode === 'standard') {
+            egressState = 'online';
+            egressRegion = String(ep.region || '').trim().toUpperCase();
+        } else if (ep.mode === 'suspended') {
+            const info = classifyCatSuspendedEgress(ep.error_code);
+            egressState = info.kind === 'no_seat' ? 'idle' : 'pending';
+        } else {
+            egressState = 'pending';
+        }
+    } else if (relayConnCount > 0) {
+        egressState = 'pending';
+    }
+
     visuals.topologyState({
         workspace: workspaceState,
         active,
@@ -1999,7 +2202,9 @@ function renderWorkspaceRuntime() {
         gatewayUrl: s?.binding?.gateway_url,
         hasCloud: s?.local_models?.some(id => !localIds.has(id)),
         hasLocal: s?.local_models?.some(id => localIds.has(id)),
-        egressReady: Boolean(catRelaySettingsState?.ready && (!catEgressProfile || catEgressProfile.mode === 'anytls' || catEgressProfile.mode === 'wss_relay' || catEgressProfile.mode === 'standard')),
+        egressReady: egressState === 'online',
+        egressState,
+        egressRegion,
         vmWorkspace: Boolean(s?.vm_workspace)
     });
     visuals.stateBadge($('#topology-status'), workspaceState, healthText(workspaceRunning, '运行中', '已停止'));
@@ -4329,9 +4534,18 @@ function renderCatAccountSummary(summary) {
         }
     }
 
+    if (summary.configured && (summary.balance_ok || summary.preferences_ok)) {
+        const saveStatusEl = $('#cat-relay-save-status');
+        if (saveStatusEl && (saveStatusEl.dataset.tone === 'error' || saveStatusEl.classList.contains('is-error'))) {
+            setCatRelaySaveStatus('');
+        }
+    }
+
     if (subhint) {
         if (!summary.configured) {
             subhint.textContent = '配置全局 CAT API Key 后同步可用余额、已充值与已消费记录。';
+        } else if (!summary.balance_ok && typeof summary.error === 'string' && summary.error.trim()) {
+            subhint.textContent = summary.error.trim();
         } else {
             const parts = [];
             const balanceUsd = typeof summary.balance_usd === 'number' && Number.isFinite(summary.balance_usd)
@@ -4944,6 +5158,9 @@ function showPage(tab, focus = false, fromHost = false, traceReturn = false) {
     }
     window.modelcatHistory.dismissDetail();
     window.modelcatConnections.dismissEditor();
+    if (currentPage !== tab) {
+        window.modelcatTerminal?.closeTransientOverlay?.();
+    }
     currentPage = tab;
 
     document.querySelectorAll('[data-tab-pane]').forEach(pane => pane.hidden = pane.dataset.tabPane !== tab);
@@ -5285,10 +5502,13 @@ window.modelcatTerminal?.configure(api, notify, {
     openLauncher() {
         showPage('local', true);
     },
+    openTerminalPage() {
+        showPage('terminal', false);
+    },
     openEgress: openEgressPage,
     getCatEgressUrl: () => resolveCatEgressGatewayBase() + '/market?view=buyer&tab=egress',
-    onBadgeChange({ count, unread }) {
-        if (embedded) parent.postMessage({ type: 'terminal-badge', count, unread }, '*');
+    onBadgeChange(badge) {
+        if (embedded) parent.postMessage({ type: 'terminal-badge', ...badge }, '*');
     },
 });
 
@@ -5304,8 +5524,12 @@ $('.topology-panel .topology').addEventListener('click', event => {
         }
         return;
     }
-    if (node.dataset.node === 'gateway') {
+    if (node.dataset.node === 'gateway' || node.dataset.node === 'remoteBadge') {
         openBindingSettings();
+        return;
+    }
+    if (node.dataset.node === 'egress') {
+        openEgressPage();
         return;
     }
     showPage('models', true);
@@ -5687,7 +5911,7 @@ setInterval(triggerCatAutoRefreshIfActive, 60_000);
 
 if (embedded) {
     window.addEventListener('message', event => {
-        if (event.source !== parent || !['tauri://localhost', 'null'].includes(event.origin)) return;
+        if (event.source !== parent || !['tauri://localhost', 'http://tauri.localhost', 'https://tauri.localhost', 'null'].includes(event.origin)) return;
         const message = event.data;
         if (message?.type === 'visibility') {
             hostWindowHidden = Boolean(message.hidden);
@@ -5713,7 +5937,31 @@ if (embedded) {
             window.modelcatConnections?.onHide?.();
             window.modelcatConnections?.dismissEditor?.();
             window.modelcatHistory.dismissDetail();
+            window.modelcatTerminal?.closeTransientOverlay?.();
             window.modelcatTerminal?.onHide?.();
+        } else if (message?.type === 'shortcut-close-terminal') {
+            let handled = false;
+            const openDialogs = Array.from(document.querySelectorAll('dialog[open]'));
+            const topDialog = openDialogs.at(-1);
+            if (topDialog) {
+                const cancelEv = new Event('cancel', { cancelable: true });
+                if (topDialog.dispatchEvent(cancelEv) && topDialog.open) {
+                    topDialog.close();
+                }
+                handled = true;
+            } else {
+                handled = Boolean(
+                    window.modelcatTerminal?.closeTransientOverlay?.()
+                    || (currentPage === 'terminal' && window.modelcatTerminal?.closeFocusedSession?.())
+                );
+            }
+            parent.postMessage({
+                type: 'shortcut-close-terminal-result',
+                requestId: message.requestId,
+                handled,
+            }, '*');
+        } else if (message?.type === 'shortcut-jump-palette') {
+            window.modelcatTerminal?.openJumpPalette?.();
         } else if (message?.type === 'theme') {
             window.modelcatApplyTheme?.(message.theme, message.mode);
         } else if (message?.type === 'window-focus') {
