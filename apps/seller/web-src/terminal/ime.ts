@@ -1,4 +1,4 @@
-import type { XtermDisposable, XtermTerminal } from './types';
+import type { XtermDisposable, XtermTerminal } from '../types';
 
 interface XtermCompositionHelperLike {
     _isComposing?: boolean;
