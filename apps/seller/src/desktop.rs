@@ -1113,6 +1113,37 @@ fn canvas_color(theme: Theme) -> Color {
     }
 }
 
+fn validate_external_http_url(raw: &str) -> std::result::Result<tauri::Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("链接地址不能为空".into());
+    }
+    let parsed = tauri::Url::parse(trimmed).map_err(|_| "无效的链接地址".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "安全策略仅允许打开 http/https 链接（已拒绝 {}）",
+            parsed.scheme()
+        ));
+    }
+    if parsed.host_str().is_none() {
+        return Err("链接缺少有效主机名".into());
+    }
+    Ok(parsed)
+}
+
+#[tauri::command]
+fn host_open_external_url(
+    window: tauri::WebviewWindow,
+    url: String,
+) -> std::result::Result<(), String> {
+    if window.label() != "main" {
+        return Err("请在 ModelCat 主窗口打开外部链接".into());
+    }
+    let parsed = validate_external_http_url(&url)?;
+    open_login(&parsed);
+    Ok(())
+}
+
 fn open_login(url: &tauri::Url) {
     if cfg!(debug_assertions)
         && std::env::var_os("MODELCAT_OAUTH_PREVIEW").is_some()
@@ -1147,8 +1178,21 @@ fn open_login(url: &tauri::Url) {
         if let Err(error) = result {
             eprintln!("Could not open the Chrome preview: {error}");
         }
-    } else if url.scheme() == "https" {
-        let _ = std::process::Command::new("open").arg(url.as_str()).spawn();
+    } else if matches!(url.scheme(), "http" | "https") {
+        #[cfg(target_os = "macos")]
+        let _ = std::process::Command::new("/usr/bin/open")
+            .arg(url.as_str())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        #[cfg(not(target_os = "macos"))]
+        let _ = std::process::Command::new("open")
+            .arg(url.as_str())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
     }
 }
 
@@ -1193,6 +1237,7 @@ pub fn run() -> Result<()> {
             host_node_unbind,
             host_update_check,
             host_update_apply,
+            host_open_external_url,
             choose_project_directory,
             vm::vm_default_directory,
             vm::vm_workspace_directory,
@@ -1436,4 +1481,41 @@ pub fn run() -> Result<()> {
         }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_external_http_url;
+
+    #[test]
+    fn validate_external_http_url_allows_only_http_and_https() {
+        assert_eq!(
+            validate_external_http_url("  https://github.com/OpenDotAI/modelcat  ")
+                .unwrap()
+                .as_str(),
+            "https://github.com/OpenDotAI/modelcat"
+        );
+        assert_eq!(
+            validate_external_http_url("http://127.0.0.1:3000/test")
+                .unwrap()
+                .as_str(),
+            "http://127.0.0.1:3000/test"
+        );
+
+        for rejected in [
+            "",
+            "   ",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "ssh://root@example.com",
+            "ftp://example.com/file",
+            "not a url",
+        ] {
+            assert!(
+                validate_external_http_url(rejected).is_err(),
+                "expected rejection for {rejected:?}"
+            );
+        }
+    }
 }

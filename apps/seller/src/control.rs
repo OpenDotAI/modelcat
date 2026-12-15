@@ -97,6 +97,7 @@ pub fn router(app: Arc<App>) -> Router {
             post(terminal_sessions_ack),
         )
         .route("/api/terminal/files", get(terminal_files_list))
+        .route("/api/terminal/files-stat", post(terminal_files_stat))
         .route("/api/terminal/file-content", get(terminal_file_content))
         .route(
             "/api/terminal/clipboard-image",
@@ -4241,10 +4242,9 @@ async fn ensure_active_terminal_proxy(
     };
     let proxy_url = app
         .cat_relays
-        .ensure_proxy_with_node_and_seat_fresh_detailed(
+        .ensure_proxy_with_node_detailed(
             &default_gateway,
             &token,
-            None,
             None,
             None,
             node_id.as_deref(),
@@ -4663,6 +4663,8 @@ async fn terminal_sessions_ack(
 
 const TERMINAL_FILES_DEFAULT_LIMIT: usize = 250;
 const TERMINAL_FILES_MAX_LIMIT: usize = 500;
+const TERMINAL_FILES_STAT_MAX_PATHS: usize = 32;
+const TERMINAL_FILES_STAT_MAX_PATH_LEN: usize = 4096;
 const TERMINAL_IMAGE_MAX_BYTES: u64 = 20 * 1024 * 1024;
 const TERMINAL_TEXT_MAX_BYTES: usize = 512 * 1024;
 const TERMINAL_CLIPBOARD_IMAGE_MAX_BYTES: usize = 15 * 1024 * 1024;
@@ -4675,6 +4677,23 @@ struct TerminalFilesQuery {
     limit: Option<usize>,
     #[serde(default)]
     show_hidden: Option<bool>,
+}
+
+#[derive(serde::Deserialize)]
+struct TerminalFilesStatInput {
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct TerminalFileStatItem {
+    input: String,
+    path: String,
+    name: String,
+    size: u64,
+    is_image: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -5196,6 +5215,94 @@ async fn terminal_files_list(
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": format!("读取目录任务失败：{err}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn terminal_files_stat(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    connect_info: MaybeConnectInfo,
+    Json(input): Json<TerminalFilesStatInput>,
+) -> Response {
+    if let Some(resp) = require_local_terminal_boundary(&app, &headers, connect_info) {
+        return resp;
+    }
+
+    let raw_paths = input.paths;
+    let raw_cwd = input.cwd.unwrap_or_default();
+    let data_dir = app.data_dir_path();
+
+    let res = tokio::task::spawn_blocking(move || -> Vec<TerminalFileStatItem> {
+        let home = preview_home_dir();
+        let cwd_base = if !raw_cwd.trim().is_empty() {
+            Some(expand_tilde_path(&raw_cwd, home.as_deref()))
+        } else {
+            None
+        };
+        let mut seen_inputs = std::collections::HashSet::new();
+        let mut existing = Vec::new();
+
+        for raw in raw_paths.into_iter().take(TERMINAL_FILES_STAT_MAX_PATHS) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > TERMINAL_FILES_STAT_MAX_PATH_LEN
+                || trimmed.chars().any(char::is_control)
+            {
+                continue;
+            }
+            if !seen_inputs.insert(trimmed.to_owned()) {
+                continue;
+            }
+            let expanded = expand_tilde_path(trimmed, home.as_deref());
+            let candidate = if expanded.is_relative() {
+                let Some(base) = cwd_base.as_ref() else {
+                    continue;
+                };
+                base.join(expanded)
+            } else {
+                expanded
+            };
+            let Ok(canonical) = std::fs::canonicalize(&candidate) else {
+                continue;
+            };
+            if is_forbidden_preview_path(&canonical, &data_dir) {
+                continue;
+            }
+            let Ok(meta) = std::fs::metadata(&canonical) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let canonical_str = canonical.to_string_lossy().into_owned();
+            let name = canonical
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| canonical_str.clone());
+            let (kind, _ext) = classify_preview_file(&canonical, false);
+            existing.push(TerminalFileStatItem {
+                input: raw,
+                path: canonical_str,
+                name,
+                size: meta.len(),
+                is_image: kind == "image",
+            });
+        }
+        existing
+    })
+    .await;
+
+    match res {
+        Ok(existing) => (
+            [("cache-control", "no-store")],
+            Json(json!({ "existing": existing })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("检查文件状态任务失败：{err}") })),
         )
             .into_response(),
     }
@@ -9091,6 +9198,7 @@ mod terminal_proxy_policy_tests {
                     )
                     .unwrap();
                     assert_eq!(status_uncfg_val["available"], false);
+                    assert_eq!(status_uncfg_val["running"], false);
                     assert_eq!(status_uncfg_val["egress_reason"], "unconfigured");
 
                     // 2) Mock CAT gateway returning 403 suspended_quota:
@@ -9123,6 +9231,29 @@ mod terminal_proxy_policy_tests {
                     )
                     .await;
                     assert_eq!(save_resp.status(), StatusCode::OK);
+
+                    // Configured but cold (not yet started): available=true, running=false.
+                    let status_cold = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .uri("/api/terminal/proxy-status")
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(status_cold.status(), StatusCode::OK);
+                    let status_cold_val: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(status_cold.into_body(), 8192)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(status_cold_val["available"], true);
+                    assert_eq!(status_cold_val["running"], false);
 
                     let quota_resp = r
                         .clone()
@@ -9182,6 +9313,7 @@ mod terminal_proxy_policy_tests {
                     )
                     .unwrap();
                     assert_eq!(status_blocked_val["available"], false);
+                    assert_eq!(status_blocked_val["running"], false);
                     assert_eq!(status_blocked_val["egress_reason"], "quota_exhausted");
 
                     app.shutdown_cat_relays();
@@ -9597,6 +9729,11 @@ mod terminal_proxy_policy_tests {
                             "GET",
                             "/api/terminal/file-content?path=notes.md",
                             Vec::new(),
+                        ),
+                        (
+                            "POST",
+                            "/api/terminal/files-stat",
+                            br#"{"paths":["notes.md"]}"#.to_vec(),
                         ),
                     ] {
                         let mut req = Request::builder()
@@ -10090,6 +10227,128 @@ mod terminal_proxy_policy_tests {
                         .await
                         .unwrap();
                     assert_eq!(env_example_preview.status(), StatusCode::OK);
+
+                    // 13) POST /api/terminal/files-stat verifies real regular files, allows
+                    //     clipboard-images/paste-*.png, and omits missing files, directories,
+                    //     .env, and ModelCat control.token.
+                    let stat_unauth = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/api/terminal/files-stat")
+                                .header("host", "127.0.0.1:19701")
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    json!({
+                                        "paths": ["notes.md"],
+                                        "cwd": workdir.to_string_lossy()
+                                    })
+                                    .to_string(),
+                                ))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(stat_unauth.status(), StatusCode::UNAUTHORIZED);
+
+                    let stat_subdir = workdir.join("some-dir");
+                    std::fs::create_dir_all(&stat_subdir).unwrap();
+                    let stat_resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/api/terminal/files-stat")
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    json!({
+                                        "cwd": workdir.to_string_lossy(),
+                                        "paths": [
+                                            "notes.md",
+                                            "shot.png",
+                                            "output.txt",
+                                            "SKILL.md",
+                                            "some-dir",
+                                            ".env",
+                                            ".env.example",
+                                            token_path.to_string_lossy(),
+                                            raw_saved_path,
+                                            ""
+                                        ]
+                                    })
+                                    .to_string(),
+                                ))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(stat_resp.status(), StatusCode::OK);
+                    let stat_val: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(stat_resp.into_body(), 16_384)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    let existing = stat_val["existing"].as_array().unwrap();
+                    let inputs: Vec<&str> = existing
+                        .iter()
+                        .map(|item| item["input"].as_str().unwrap())
+                        .collect();
+                    assert_eq!(
+                        inputs,
+                        vec!["notes.md", "shot.png", ".env.example", raw_saved_path],
+                        "expected only existing non-forbidden regular files, got: {stat_val}"
+                    );
+                    assert_eq!(existing[0]["name"], "notes.md");
+                    assert_eq!(existing[0]["is_image"], false);
+                    assert!(existing[0]["size"].as_u64().unwrap() > 0);
+                    assert_eq!(existing[1]["name"], "shot.png");
+                    assert_eq!(existing[1]["is_image"], true);
+                    assert_eq!(existing[3]["is_image"], true);
+                    assert!(existing[3]["name"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("paste-"));
+
+                    // Verify 32-entry cap on paths array.
+                    let mut capped_paths = Vec::new();
+                    for idx in 0..40 {
+                        let fname = format!("cap-{idx}.txt");
+                        std::fs::write(workdir.join(&fname), "ok").unwrap();
+                        capped_paths.push(fname);
+                    }
+                    let cap_resp = r
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/api/terminal/files-stat")
+                                .header("host", "127.0.0.1:19701")
+                                .header("authorization", format!("Bearer {}", app.token))
+                                .header("content-type", "application/json")
+                                .body(Body::from(
+                                    json!({
+                                        "cwd": workdir.to_string_lossy(),
+                                        "paths": capped_paths
+                                    })
+                                    .to_string(),
+                                ))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(cap_resp.status(), StatusCode::OK);
+                    let cap_val: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(cap_resp.into_body(), 32_768)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(cap_val["existing"].as_array().unwrap().len(), 32);
+
                     let _ = std::fs::remove_dir_all(&workdir);
                 });
         });
